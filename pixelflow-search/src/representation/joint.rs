@@ -3,8 +3,11 @@
 //! (x+s*y,0). Any pure consumer of cuts with the same s inherits that
 //! equality. The producer evaluates the original DAG on a single row.
 
-use super::{IndexExpr, O};
-use pixelflow_ir::{ExprData, Fold, KnownRange, LatticeShape, Lit, Term};
+use super::{IndexExpr, O, Term as Expr};
+use pixelflow_ir::{
+    Binder, ExprData, Fold, KnownRange, LatticeShape, Lit, SideTable, Term, arena::UniformDecl,
+};
+use std::collections::BTreeMap;
 
 /// An overlapping row strip for one expression, extent and sample origin.
 /// Both dimensions use the lattice's pixel-index type. Row y starts at
@@ -35,14 +38,116 @@ impl JointKey {
         }
         let grid = Grid::new(shape, origin)?;
         let step = slope(term, [grid, grid])?;
-        if step == 0 || step >= width {
+        let (key, strip) = Self::strip(shape, step, origin)?;
+        // Require one common cut, with the same syntax and coefficients
+        // certified on both domains. Separate proofs could pick different cuts.
+        (slope(term, [grid, strip])? == step).then_some(key)
+    }
+
+    fn strip(shape: LatticeShape, step: u32, origin: [f32; 2]) -> Option<(Self, Grid)> {
+        let [width, height] = shape.extent();
+        if step == 0 || step >= width || height < 2 {
             return None;
         }
         let keys = width.checked_add(step.checked_mul(height - 1)?)?;
         let strip = Grid::new(LatticeShape::new([keys, 1]), origin)?;
-        // Require one common cut, with the same syntax and coefficients
-        // certified on both domains. Separate proofs could pick different cuts.
-        (slope(term, [grid, strip])? == step).then_some(Self { shape, step, keys })
+        Some((Self { shape, step, keys }, strip))
+    }
+
+    /// For each binding, a strip reproduces the value of its cut on the
+    /// frame. Keep closed prefixes at a change of lifetime, even when the
+    /// reader has the same key. No free index can escape its binder.
+    pub(crate) fn boundaries<'a>(
+        term: Term<'a>,
+        shape: LatticeShape,
+        varies: &dyn Fn(&UniformDecl) -> bool,
+    ) -> Vec<(Expr<'a>, Sort, Self)> {
+        let [width, height] = shape.extent();
+        if width < 2 || height < 2 {
+            return Vec::new();
+        }
+        let origin = [0.5; 2];
+        let Some(grid) = Grid::new(shape, origin) else {
+            return Vec::new();
+        };
+        let root = term.node();
+        let dag = root.dag();
+        let (live, facts) = analyze(&[root], [grid, grid]);
+        let key = |n| {
+            facts[n].and_then(|f| match f.key {
+                Dependence::Strip(s) if s < width => Some(s),
+                _ => None,
+            })
+        };
+        // An interior gather would open an otherwise closed output ABI
+        // and preclude the contiguous row-copy implementation.
+        if key(root).is_some()
+            && term.env().uniforms.is_empty()
+            && term.env().buffers.is_empty()
+            && Self::prove(term, shape, origin).is_some()
+        {
+            return Vec::new();
+        }
+        let mut dynamic = dag.side_table(false);
+        let mut boundary = dag.side_table(false);
+        let mut reader = dag.side_table(None);
+        // Include edges to unsupported readers, but never to dead terms
+        // left behind by an earlier rebuild of the arena.
+        for n in dag.iter().filter(|&n| live[n]) {
+            dynamic[n] = match *n {
+                ExprData::Uniform(u) => {
+                    let decl = &term.env().uniforms
+                        [usize::try_from(u.0).expect("invalid joint uniform slot")];
+                    decl.default.is_none() || varies(decl)
+                }
+                _ => n.children().any(|c| dynamic[c]),
+            };
+            for c in n.children() {
+                if let Some(s) = key(c) {
+                    boundary[c] |= key(n) != Some(s)
+                        || (dynamic[n] && !dynamic[c])
+                        || facts[c].map(|f| f.sort) != facts[n].map(|f| f.sort)
+                        || matches!(*n, ExprData::Reduce(_))
+                        || reader[c].is_some_and(|r| r != n);
+                    reader[c] = Some(n);
+                }
+            }
+        }
+        let mut groups = BTreeMap::<u32, Vec<_>>::new();
+        for n in dag.iter().filter(|&n| boundary[n]) {
+            if n.free_index().is_none() {
+                groups
+                    .entry(key(n).expect("missing joint step"))
+                    .or_default()
+                    .push(n);
+            }
+        }
+        if std::env::var_os("PF_PATH_AUDIT").is_some() {
+            eprintln!(
+                "JOINT_GRID reachable={} strips={} slopes={} sites={}",
+                dag.iter().filter(|&n| live[n]).count(),
+                dag.iter().filter(|&n| key(n).is_some()).count(),
+                groups.len(),
+                groups.values().map(Vec::len).sum::<usize>(),
+            );
+        }
+        // Recheck the extended row once per slope, sharing the proof of
+        // common ancestors across closed and changing cuts.
+        let mut out = Vec::new();
+        for (step, sites) in groups {
+            let Some((key, strip)) = Self::strip(shape, step, origin) else {
+                continue;
+            };
+            let (_, checked) = analyze(&sites, [grid, strip]);
+            for site in sites {
+                if let Some(f) = checked[site]
+                    && f.key == Dependence::Strip(step)
+                {
+                    out.push((site, f.sort, key));
+                }
+            }
+        }
+        out
     }
 
     /// Original consumer lattice.
@@ -156,7 +261,7 @@ enum Dependence {
 // particular, IAdd(X,Y) adds the representations of two reals. Treating
 // that circuit as a real addition would manufacture a false cut.
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Sort {
+pub(crate) enum Sort {
     Real,
     Word,
     Mask,
@@ -254,77 +359,129 @@ fn linear(op: O, inputs: &[Fact]) -> Option<Linear> {
     }
 }
 
-fn slope(term: Term<'_>, grids: [Grid; 2]) -> Option<u32> {
-    let root = term.node();
-    let dag = root.dag();
+// Failure belongs to a node and its users. An open parent does not
+// invalidate the closed fragments underneath it.
+fn analyze(roots: &[Expr<'_>], grids: [Grid; 2]) -> (SideTable<bool>, SideTable<Option<Fact>>) {
+    let dag = roots.first().expect("empty joint proof").dag();
     let mut live = dag.side_table(false);
-    for n in root.descendants() {
+    for &n in roots {
         live[n] = true;
     }
-    let mut facts = dag.side_table(Fact {
-        form: None,
-        key: Dependence::Independent,
-        sort: Sort::Real,
-    });
+    for n in dag.iter().rev() {
+        if live[n] {
+            for c in n.children() {
+                live[c] = true;
+            }
+        }
+    }
+    let mut facts: SideTable<Option<Fact>> = dag.side_table(None);
     for n in dag.iter().filter(|&n| live[n]) {
-        let (form, inherited, sort) = match *n {
-            ExprData::Const(lit) => {
-                let (form, sort) = match lit {
-                    Lit::Real(x) if x.is_finite() => (Linear::literal(x), Sort::Real),
-                    Lit::Real(_) => return None,
-                    Lit::Int(x) if u64::from(x.unsigned_abs()) <= Fold::EXACT_BOUND => {
-                        (Linear::literal(x as f32), Sort::Word)
-                    }
-                    Lit::Int(_) => (None, Sort::Word),
-                    Lit::Mask(_) => (None, Sort::Mask),
-                };
-                (form, Dependence::Constant, sort)
+        facts[n] = node_fact(n, grids, &facts);
+    }
+    (live, facts)
+}
+
+fn node_fact(n: Expr<'_>, grids: [Grid; 2], facts: &SideTable<Option<Fact>>) -> Option<Fact> {
+    let (form, inherited, sort) = match *n {
+        ExprData::Const(lit) => {
+            let (form, sort) = match lit {
+                Lit::Real(x) if x.is_finite() => (Linear::literal(x), Sort::Real),
+                Lit::Real(_) => return None,
+                Lit::Int(x) if u64::from(x.unsigned_abs()) <= Fold::EXACT_BOUND => {
+                    (Linear::literal(x as f32), Sort::Word)
+                }
+                Lit::Int(_) => (None, Sort::Word),
+                Lit::Mask(_) => (None, Sort::Mask),
+            };
+            (form, Dependence::Constant, sort)
+        }
+        ExprData::Var(i @ 0..=1) => {
+            let forms = grids.map(|g| g.0[usize::from(i)]);
+            let ([start, ..], _) = forms[0].coefficients();
+            (
+                Some(Linear {
+                    forms,
+                    may_negative: start < 0,
+                    may_negative_zero: false,
+                }),
+                Dependence::Independent,
+                Sort::Real,
+            )
+        }
+        // Compare matching iterations at the same frame binding. Neither
+        // input is a literal coefficient for the affine proof.
+        ExprData::Uniform(_) => (None, Dependence::Constant, Sort::Real),
+        ExprData::Var(i) if Binder::from_var(i).is_some() => {
+            (None, Dependence::Constant, Sort::Real)
+        }
+        ExprData::Reduce(header) => {
+            let sort = match header.fold().monoid().identity() {
+                Lit::Real(_) => Sort::Real,
+                Lit::Int(_) => Sort::Word,
+                Lit::Mask(_) => Sort::Mask,
+            };
+            let body = facts[n.kids()[0]]?;
+            if body.sort != sort {
+                return None;
             }
-            ExprData::Var(i @ 0..=1) => {
-                let forms = grids.map(|g| g.0[usize::from(i)]);
-                let ([start, ..], _) = forms[0].coefficients();
-                (
-                    Some(Linear {
-                        forms,
-                        may_negative: start < 0,
-                        may_negative_zero: false,
-                    }),
-                    Dependence::Independent,
-                    Sort::Real,
-                )
-            }
-            ExprData::Op(op) => {
-                if n.child_count() != op.arity() {
+            // Value bounds are outside this binder and can read an outer
+            // index. A valid strip preserves every such bound as well.
+            let mut key = body.key;
+            for bound in n.children().skip(1) {
+                let fact = facts[bound]?;
+                if fact.sort != Sort::Real {
                     return None;
                 }
-                if matches!(op, O::Shl | O::Shr | O::Sar) {
-                    pixelflow_ir::ShiftCount::from_literal(n.kids()[1].as_f32()?)?;
-                }
-                let mut inputs = [Fact {
-                    form: None,
-                    key: Dependence::Constant,
-                    sort: Sort::Real,
-                }; 3];
-                for (arg, kid) in inputs.iter_mut().zip(n.children()) {
-                    *arg = facts[kid];
-                }
-                let sorts = inputs.map(|arg| arg.sort);
-                let args = inputs.get(..op.arity())?;
-                let sort = Sort::result(op, &sorts[..args.len()])?;
-                let key = args
-                    .iter()
-                    .fold(Dependence::Constant, |acc, arg| acc.join(arg.key));
-                (linear(op, args), key, sort)
+                key = key.join(fact.key);
             }
-            _ => return None,
-        };
-        let key = match inherited {
-            Dependence::Independent => form.map_or(inherited, Linear::key),
-            _ => inherited,
-        };
-        facts[n] = Fact { form, key, sort };
+            (None, key, sort)
+        }
+        ExprData::Op(op) => {
+            if n.child_count() != op.arity() {
+                return None;
+            }
+            if matches!(op, O::Shl | O::Shr | O::Sar) {
+                pixelflow_ir::ShiftCount::from_literal(n.kids()[1].as_f32()?)?;
+            }
+            let mut inputs = [Fact {
+                form: None,
+                key: Dependence::Constant,
+                sort: Sort::Real,
+            }; 3];
+            for (arg, kid) in inputs.iter_mut().zip(n.children()) {
+                *arg = facts[kid]?;
+            }
+            let sorts = inputs.map(|arg| arg.sort);
+            let args = inputs.get(..op.arity())?;
+            let sort = Sort::result(op, &sorts[..args.len()])?;
+            let key = args
+                .iter()
+                .fold(Dependence::Constant, |acc, arg| acc.join(arg.key));
+            (linear(op, args), key, sort)
+        }
+        _ => return None,
+    };
+    let key = match inherited {
+        Dependence::Independent => form.map_or(inherited, Linear::key),
+        _ => inherited,
+    };
+    Some(Fact { form, key, sort })
+}
+
+fn slope(term: Term<'_>, grids: [Grid; 2]) -> Option<u32> {
+    let root = term.node();
+    // Whole-image row copy is restricted to closed pointwise programs.
+    // Only the frame table path below a reader can carry bind-time inputs.
+    if root.descendants().any(|n| {
+        matches!(
+            *n,
+            ExprData::Uniform(_) | ExprData::Reduce(_) | ExprData::Var(2..)
+        )
+    }) {
+        return None;
     }
-    match facts[root].key {
+    let (_, facts) = analyze(&[root], grids);
+    match facts[root]?.key {
         Dependence::Strip(step) => Some(step),
         _ => None,
     }
@@ -343,6 +500,45 @@ mod tests {
         let [sx, sy] = scale.map(|v| a.push_const(v));
         let u = a.push_binary(O::Mul, x, sx);
         a.push_ternary(O::MulAdd, y, sy, u)
+    }
+
+    #[test]
+    fn joint_reduction_keeps_its_binder_and_refuses_a_second_slope() {
+        use pixelflow_ir::{Bound, Monoid};
+        let mut a = ExprArena::new();
+        let binder = Binder::from_slot(0).unwrap();
+        let xy = cut(&mut a, [1., 2.]);
+        let i = a.push_var(binder.var());
+        let indexed = a.push_binary(O::Add, xy, i);
+        let body = a.push_unary(O::Sin, indexed);
+        let other = cut(&mut a, [1., 3.]);
+        for op in [Monoid::SUM, Monoid::MIN, Monoid::MAX, Monoid::PRODUCT] {
+            let sum = a.push_reduce(
+                Fold::strided(op, binder, 3),
+                Bound::Lit(2),
+                Bound::Lit(14),
+                body,
+            );
+            let mixed = a.push_binary(O::Add, other, sum);
+            let x = a.push_var(0);
+            let root = a.push_binary(O::Add, mixed, x);
+            let candidates = JointKey::boundaries(a.term(root), SHAPE, &|_| true);
+            assert!(
+                candidates
+                    .iter()
+                    .any(|(s, _, k)| *s == a.at(sum) && k.step() == 2)
+            );
+            assert!(
+                candidates
+                    .iter()
+                    .any(|(s, _, k)| *s == a.at(other) && k.step() == 3)
+            );
+            assert!(
+                candidates
+                    .iter()
+                    .all(|(s, _, _)| *s != a.at(mixed) && s.free_index().is_none())
+            );
+        }
     }
 
     #[test]

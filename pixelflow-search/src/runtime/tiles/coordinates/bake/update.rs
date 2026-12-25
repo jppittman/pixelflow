@@ -86,21 +86,6 @@ impl Grid {
 // outside the current viewport and values beneath an inactive inner guard.
 // Require every operation in the proposed producer to be defined there,
 // independently of the current inputs and the source's narrower demand.
-fn total_arithmetic(n: Term<'_>) -> bool {
-    use OpKind::*;
-    match n.kind() {
-        Add | Sub | Mul | Neg | Abs | Min | Max | Floor | Ceil | MulAdd | Sin | Cos => true,
-        Div => literal(n.kids()[1]).is_some_and(|r| r.0 != 0),
-        Sqrt => {
-            let v = n.kids()[0];
-            v.kind() == Add
-                && v.children()
-                    .all(|c| c.kind() == Mul && c.kids()[0] == c.kids()[1])
-        }
-        _ => false,
-    }
-}
-
 fn total_update(k: &Kernel) -> bool {
     use OpKind::*;
     k.root().descendants().all(|n| match *n {

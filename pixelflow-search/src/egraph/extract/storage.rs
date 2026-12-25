@@ -395,6 +395,37 @@ impl Applications<'_> {
     }
 }
 
+// The storage graph speaks in Gather, but the backend must also compute
+// floor, bounds and a linear address. Ask the ordinary IR lowering for
+// that work. Stop at operands already priced by the shared extractor.
+// Keep RawGather on the backend side of the vocabulary boundary.
+fn physical_read(read: Term<'_>, shape: LatticeShape, model: &SearchModel) -> usize {
+    let mut a = ExprArena::new();
+    let id = a.splice_term(read);
+    let root = pixelflow_ir::passes::expand_gather(&mut a, id);
+    let load = a.at(root);
+    assert_eq!(load.kind(), OpKind::RawGather, "missing physical load");
+    let mut visible = a.dag().side_table(false);
+    for n in a.at(id).descendants() {
+        visible[n] = true;
+    }
+    let work = Work::new(&a, shape, &model.costs);
+    let visits = u128::from(shape.evals(work.scope(load)));
+    let address = load.kids()[1]
+        .descendants()
+        .filter(|&n| !visible[n])
+        .try_fold(0u128, |sum, n| sum.checked_add(work.price(n)))
+        .expect("coordinate address cost overflow");
+    let unit = model.materialization_cost(Inputs {
+        read: model.costs.cost(load.kind()) as u128,
+        ..Inputs::default()
+    });
+    let price = unit
+        .checked_add(model.direct_residual_cost(address / visits))
+        .expect("coordinate read price overflow");
+    usize::try_from(price).expect("coordinate read cost exceeds usize")
+}
+
 /// Per-frame work and latency of a physical read. Work already includes
 /// its frequency and amortized setup. Reapplying the lattice would square
 /// the number of reads.
@@ -458,7 +489,7 @@ pub(crate) enum Storage {
     Index(ExprId),
     Cells(ExprId),
     Persistent(ExprId),
-    Baked(ExprId),
+    Baked(usize),
     Update(usize),
 }
 
@@ -473,7 +504,8 @@ pub(crate) struct FrameOffers<'a> {
     pub projections: &'a BTreeMap<ExprId, Projection>,
     pub cells: &'a BTreeMap<ExprId, Projection>,
     pub persistent: &'a BTreeMap<ExprId, Projection>,
-    pub baked: &'a BTreeMap<ExprId, crate::runtime::tiles::BakedOffer>,
+    // Distinct proofs can offer competing captures at the same source site.
+    pub baked: &'a [(ExprId, crate::runtime::tiles::BakedOffer)],
     pub updates: &'a [crate::runtime::tiles::UpdateOffer],
 }
 
@@ -920,7 +952,8 @@ pub(crate) fn frame(
     });
     let captures = baked
         .iter()
-        .map(|(&id, b)| (id, Storage::Baked(id), &b.projection, None));
+        .enumerate()
+        .map(|(slot, (id, b))| (*id, Storage::Baked(slot), &b.projection, None));
     let mut pending_cells = Vec::with_capacity(cells.len() + persistent.len() + baked.len());
     for (id, choice, p, retention) in fresh.chain(retained).chain(captures) {
         let [(decl, producer)] = p.producers.as_slice() else {
@@ -931,16 +964,17 @@ pub(crate) fn frame(
             &[*decl],
             "coordinate reader table differs from producer"
         );
-        assert_eq!(
-            p.residual.root().kind(),
-            OpKind::Gather,
-            "missing coordinate read"
-        );
+        // A physical buffer stores f32 lanes. Price the gather itself
+        // and keep any word/mask decoding inside the typed alternative.
+        let root = p.residual.root();
+        let gather = match root.kind() {
+            OpKind::Bits | OpKind::Gt => root.kids()[0],
+            _ => root,
+        };
+        assert_eq!(gather.kind(), OpKind::Gather, "missing coordinate read");
         let class = classes[arena.at(id)].expect("unreachable coordinate offer");
         let (read, nodes) = crate::egraph::insert::storage_classes(p.residual.term(), &mut graph)?;
-        let operands: Vec<_> = p
-            .residual
-            .root()
+        let operands: Vec<_> = gather
             .children()
             .map(|child| nodes[child].expect("missing coordinate operand"))
             .collect();
@@ -951,8 +985,8 @@ pub(crate) fn frame(
                 frames,
                 model,
             };
-            if let Storage::Baked(site) = choice {
-                prices.baked_price(*decl, producer, baked[&site].samples())
+            if let Storage::Baked(slot) = choice {
+                prices.baked_price(*decl, producer, baked[slot].1.samples())
             } else {
                 prices.table_price(*decl, producer, retention)
             }
@@ -963,7 +997,7 @@ pub(crate) fn frame(
             graph.find(read),
             "coordinate offer refused"
         );
-        pending_cells.push((id, node, choice));
+        pending_cells.push((id, node, choice, p.residual.term().at(gather)));
     }
     // A single implication proves the *whole* branch. Neither the guarded
     // value nor its sentinel is globally interchangeable with the original
@@ -1000,28 +1034,22 @@ pub(crate) fn frame(
             graph.find(result),
             "guarded alternative refused"
         );
-        pending_cells.push((offer.site, node, Storage::Update(slot)));
+        pending_cells.push((
+            offer.site,
+            node,
+            Storage::Update(slot),
+            offer.residual.term().at(gather),
+        ));
     }
     graph.rebuild();
     let mut cell_sites = BTreeMap::<ENode, Vec<Storage>>::new();
-    for (id, node, choice) in pending_cells {
+    for (id, node, choice, gather) in pending_cells {
         let node = graph.as_frozen().canonical_node(node);
         let sites = cell_sites.entry(node).or_default();
         if sites.is_empty() {
             let local = model.focused("cell", arena.term(id));
-            let unit = local.materialization_cost(Inputs {
-                read: local.costs.cost(OpKind::Gather) as u128,
-                ..Inputs::default()
-            });
-            assert!(
-                prices
-                    .gathers
-                    .insert(
-                        node,
-                        usize::try_from(unit).expect("coordinate read cost exceeds usize")
-                    )
-                    .is_none()
-            );
+            let unit = physical_read(gather, shape, &local);
+            assert!(prices.gathers.insert(node, unit).is_none());
         }
         sites.push(choice);
     }
@@ -1085,6 +1113,34 @@ mod coordinate_storage_tests {
     use crate::runtime::tiles::FramePrices;
     use pixelflow_ir::{Kernel, arena::BufferIdentity};
 
+    #[test]
+    fn price_the_lowered_address_without_charging_its_input_twice() {
+        let mut a = ExprArena::new();
+        let buf = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 190,
+            height: 1,
+        });
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let step = a.push_const(2.);
+        let key = a.push_ternary(OpKind::MulAdd, y, step, x);
+        let zero = a.push_const(0.);
+        let g = a.push_gather(buf, key, zero);
+        let shape = LatticeShape::new([64, 64]);
+        let mut m = SearchModel::default();
+        let price = |model: &SearchModel| physical_read(a.term(g), shape, model);
+        let base = price(&m);
+        m.costs.set_cost(OpKind::MulAdd, 1000);
+        assert_eq!(price(&m), base, "the key belongs to the shared DAG");
+        let floor = m.costs.cost(OpKind::Floor);
+        m.costs.set_cost(OpKind::Floor, floor + 7);
+        assert_eq!(price(&m), base + 7, "one varying floor per sample");
+        let load = m.costs.cost(OpKind::RawGather);
+        m.costs.set_cost(OpKind::RawGather, load + 11);
+        assert_eq!(price(&m), base + 18, "one physical load per sample");
+    }
+
     /// Two consumers use different axes of the same 8-entry function.
     /// The table setup must be paid once while both gathers remain live.
     #[test]
@@ -1141,7 +1197,7 @@ mod coordinate_storage_tests {
                     projections: &BTreeMap::new(),
                     cells: &cells,
                     persistent: &BTreeMap::new(),
-                    baked: &BTreeMap::new(),
+                    baked: &[],
                     updates: &[],
                 },
             )
