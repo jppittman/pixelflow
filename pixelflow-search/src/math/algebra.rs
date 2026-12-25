@@ -1690,7 +1690,7 @@ mod platform_specific_fold_tests {
         assert_eq!(folds_lit(OpKind::Ne, &[real(2.0), real(2.0)]), Some(f));
         // And such a mask selects an arm whole. (`If` is the consumer this
         // test folds; the end-to-end path through a real `and` is covered by
-        // `pixelflow-codegen/tests/transcendental_jit.rs`.)
+        // `pixelflow-codegen/src/pipeline/tests/transcendental_jit.rs`.)
         assert_eq!(
             folds_lit(OpKind::If, &[t, real(7.0), real(9.0)]),
             Some(real(7.0))

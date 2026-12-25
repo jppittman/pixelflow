@@ -25,9 +25,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
-use pixelflow_codegen::emit::{self, EmitTraffic, Trips};
-use pixelflow_codegen::isa::{self, Isa};
-use pixelflow_codegen::jit_cache;
+use crate::emit::{self, EmitTraffic, Trips};
+use crate::isa::{self, Isa};
+use crate::jit_cache;
 use pixelflow_ir::arena::UniformDecl;
 use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, OpKind, Uniform};
@@ -133,7 +133,7 @@ fn run_arena(
     shape: LatticeShape,
     block: &[f32],
 ) -> (Vec<f32>, EmitTraffic) {
-    let compiled = emit::compile(arena, root, shape).expect("the kernel compiles");
+    let compiled = crate::pipeline::compile(arena, root, shape).expect("the kernel compiles");
     (call(&compiled.code, block, shape), compiled.traffic)
 }
 
@@ -866,14 +866,14 @@ fn a_nest_priced_past_u64_still_compiles() {
 /// What the compile counted for `kernel` as written at [`SHAPE`], and the
 /// frame it needed.
 fn traffic_of(kernel: &Kernel) -> (EmitTraffic, u64) {
-    let compiled = emit::compile_term(kernel.term(), SHAPE).expect("the kernel compiles");
+    let compiled =
+        crate::pipeline::compile_term(kernel.term(), SHAPE).expect("the kernel compiles");
     (compiled.traffic, compiled.frame_bytes)
 }
 
 /// How many lanes one batch of the column fold holds on this host.
 fn lanes() -> u64 {
-    u64::try_from(pixelflow_codegen::jit_vector_bytes() / size_of::<f32>())
-        .expect("a lane count fits u64")
+    u64::try_from(crate::jit_vector_bytes() / size_of::<f32>()).expect("a lane count fits u64")
 }
 
 /// An X-only reduction is shared across rows. Its enclosing scope
@@ -1265,7 +1265,7 @@ fn a_fold_that_starts_at_a_mask() -> (ExprArena, ExprId) {
 #[should_panic(expected = "BoundSort")]
 fn a_bound_that_is_a_mask_is_refused_by_name() {
     let (a, root) = a_fold_that_starts_at_a_mask();
-    let _refused = emit::compile(&a, root, SHAPE);
+    let _refused = crate::pipeline::compile(&a, root, SHAPE);
 }
 
 /// The cache's entry reaches the same refusal: `Kernel::over_values` takes no

@@ -76,7 +76,7 @@ instructions do, not a list of defects, and nothing here should be "fixed" by
 spending hot-path instructions to match scalar Rust.
 
 Behavior every target agrees on, pinned by
-`pixelflow-codegen/tests/transcendental_jit.rs`:
+`pixelflow-codegen/src/pipeline/tests/transcendental_jit.rs`:
 
 | Op | Behavior |
 |---|---|

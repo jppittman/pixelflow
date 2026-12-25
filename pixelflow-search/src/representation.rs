@@ -235,11 +235,11 @@ fn range(n: Term<'_>, req: &Requirement) -> Result<KnownRange> {
     let (lo, hi) = h.attach(n.children().skip(1));
     let low = endpoint(lo, req)?[0];
     let high = endpoint(hi, req)?[1];
-    // Value bounds have unit stride. The declared envelope can be empty.
-    Ok(KnownRange::new(
-        u64::from(low.min(high))..u64::from(high),
-        1,
-    ))
+    // Tighten the binder envelope with the declared schedule counts.
+    let domain = h.index_domain();
+    let lo = domain.range().start.max(u64::from(low));
+    let hi = domain.range().end.min(u64::from(high));
+    Ok(KnownRange::new(lo.min(hi)..hi, domain.stride()))
 }
 
 // Only a direct clamp of a lattice coordinate establishes a finite interval.
@@ -634,7 +634,9 @@ fn candidates(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<Vec<Se
             unreachable!()
         };
         let slot = &mut index_max[h.fold().binder().slot() as usize];
-        let last = range(n, req)?.peel_back().map_or(0, |(_, i)| i);
+        let last = pixelflow_ir::fold::IndexDomain::from(range(n, req)?)
+            .bounds()
+            .map_or(0, |[_, i]| i);
         *slot = Some(slot.unwrap_or(0).max(last));
     }
     let mut legal: Vec<_> = native(src, root, req)

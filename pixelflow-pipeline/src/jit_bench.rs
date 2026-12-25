@@ -11,7 +11,7 @@ use std::fmt;
 use pixelflow_codegen::CompileError;
 use pixelflow_codegen::emit::CompileResult;
 pub mod lattice;
-use pixelflow_codegen::emit::compile;
+use pixelflow_codegen::jit_cache::FrameImages;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, OpKind};
 
 /// Number of timed samples per expression. Take the median.
@@ -852,7 +852,9 @@ impl BenchProgram {
         root: ExprId,
         shape: LatticeShape,
     ) -> Result<Self, BenchError> {
-        Self::prepare_lattice(arena.term(root), shape, || compile(arena, root, shape))
+        Self::prepare_lattice(arena.term(root), shape, || {
+            FrameImages::new(None).profile_extracted(arena.term(root), shape)
+        })
     }
 
     fn prepare_lattice(
@@ -1556,8 +1558,9 @@ pub fn benchmark_compile_fresh(
     root: ExprId,
 ) -> Result<CompileCostResult, BenchError> {
     for _ in 0..COMPILE_WARMUP_ITERS {
-        let result =
-            compile(arena, root, LatticeShape::POINT).map_err(BenchError::CompileFailed)?;
+        let result = FrameImages::new(None)
+            .profile_extracted(arena.term(root), LatticeShape::POINT)
+            .map_err(BenchError::CompileFailed)?;
         std::hint::black_box(result.code.as_bytes().first());
     }
 
@@ -1565,8 +1568,9 @@ pub fn benchmark_compile_fresh(
     let mut code_bytes = 0usize;
     for t in &mut times {
         let start = nanos_now();
-        let result =
-            compile(arena, root, LatticeShape::POINT).map_err(BenchError::CompileFailed)?;
+        let result = FrameImages::new(None)
+            .profile_extracted(arena.term(root), LatticeShape::POINT)
+            .map_err(BenchError::CompileFailed)?;
         std::hint::black_box(result.code.as_bytes().first());
         code_bytes = result.code.as_bytes().len();
         drop(result); // munmap inside the timed window

@@ -114,7 +114,7 @@ impl<P> Schedule<P> {
             domains,
             policy,
         }: FrameRequest<'_>,
-        compile: impl Fn(
+        mut compile: impl FnMut(
             &Kernel,
             &pixelflow_core::lattice::manifold::PlaneCache,
             &pixelflow_core::lattice::materialize::Decisions,
@@ -146,7 +146,7 @@ impl<P> Schedule<P> {
             },
         )
         .map_err(|e| format!("frame placement failed {e:?}"))?;
-        let build =
+        let mut build =
             |kernel: &Kernel, decisions: &pixelflow_core::lattice::materialize::Decisions| {
                 let reads = &kernel.link_signature().expanded.uniforms;
                 let read = reads.iter().chain(decisions.uniforms());
@@ -155,6 +155,11 @@ impl<P> Schedule<P> {
                 for (i, param) in params.iter().enumerate() {
                     if reads.contains(&param.decl()) {
                         slots.push(i);
+                    } else if matches!(domains, pixelflow_core::lattice::materialize::Domains::Paged(camera) if camera.contains(&param.identity()))
+                    {
+                        // A projection may use only one axis. These private
+                        // schedule slots never enter the frame-input ABI.
+                        continue;
                     } else if !original
                         .link_signature()
                         .expanded
@@ -397,6 +402,9 @@ pub struct PackedFrame {
 }
 
 impl PackedFrame {
+    pub(super) fn from_bound(frame: Manifold, shifts: [u32; 4]) -> Self {
+        Self { frame, shifts }
+    }
     /// The bound pixel program for a driver-owned raster pool.
     #[must_use]
     pub fn manifold(&self) -> &Manifold {

@@ -10,7 +10,7 @@
 
 use core::fmt;
 
-/// Why [`emit::compile`](crate::emit::compile) and
+/// Why [`lattice::compile`](crate::lattice::compile) and
 /// [`jit_cache::compile`](crate::jit_cache::compile) can fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompileError {

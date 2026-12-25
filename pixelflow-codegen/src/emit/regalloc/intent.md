@@ -44,7 +44,7 @@
   invariant violation and panics with the instruction. Neither case permits borrowing an untracked register.
 
 ## Enforced by
-- [Register pressure](../../../tests/register_pressure.rs), [deep frames](../../../tests/deep_frame.rs),
+- [Register pressure](../../pipeline/tests/register_pressure.rs), [deep frames](../../../tests/deep_frame.rs),
   [residency](../../../tests/residency.rs), [loop values](../../../tests/loops.rs) and
   [stack probes](../../../tests/stack_probe.rs) observe execution, including branches and repeated reads.
 - [Allocation rows](../../allocation_tests.rs) reach the scan from a trial model. A reprice moves registers and no value.

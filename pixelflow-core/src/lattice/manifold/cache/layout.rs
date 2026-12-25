@@ -70,7 +70,7 @@ impl Manifold {
                         first_reader,
                         tile: plane.tile,
                         edges: plane.edges,
-                        source: plane.source.program_layout(&[], &[]),
+                        source: plane.source.program_layout(params, &[]),
                         gates: input.reader.gates.clone(),
                         window: input.reader.window.clone(),
                     }))

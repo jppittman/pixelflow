@@ -44,6 +44,8 @@ pub use cache::producer_shapes;
 pub mod archive;
 pub mod image;
 mod record;
+mod spans;
+pub use spans::{PageGrid, SpanSource};
 mod strip;
 use strip::PixelStrip;
 mod term;
@@ -190,12 +192,15 @@ enum Directory {
         owners: [Owner; 2],
     },
     Shared(Arc<Tables>),
+    /// A joined frame delegates every read to the owning page's directory.
+    Pages(Arc<spans::Pages>),
 }
 
 impl Directory {
     fn bases(&self) -> *const *const f32 {
         let words: &[usize] = match self {
             Self::Open => panic!("missing discrete arguments"),
+            Self::Pages(_) => panic!("joined frames have page-local arguments"),
             Self::Inline { bases, .. } => bases,
             Self::Shared(tables) => &tables.bases,
         };
@@ -218,6 +223,7 @@ impl Directory {
         }
         match self {
             Self::Open => unreachable!("directory was initialized above"),
+            Self::Pages(_) => panic!("bind discrete inputs before joining pages"),
             Self::Inline { bases, owners } => (bases, owners),
             Self::Shared(tables) => {
                 let t = Arc::make_mut(tables);
@@ -372,10 +378,10 @@ pub struct Manifold {
     /// The lattice shape this manifold was compiled for, `[x, y]`: the shape
     /// [`Lattice::collapse`](crate::Lattice::collapse) fills.
     extent: [u32; crate::lattice::AXES],
-    link: Arc<Link>,
     uniforms: Arc<Bindings>,
     directory: Directory,
     cache: Option<Arc<cache::Resident>>,
+    cover: Option<spans::Cover>,
 }
 
 impl Manifold {
@@ -464,7 +470,9 @@ impl Manifold {
     ) -> Self {
         let (arena, root) = term::extract(field, extent);
         let term = term::capture(field, Kernel::from_parts(arena, root));
-        Self::regions_with(&term, extent, regions, jit_cache::compile_extracted)
+        Self::regions_with(&term, extent, regions, |k, s| {
+            jit_cache::FrameImages::new(None).extracted(k, s)
+        })
     }
 
     pub(super) fn compile_pixels(kernel: &Kernel, extent: [u32; 2]) -> Self {
@@ -693,7 +701,7 @@ impl SourceProgram {
                 slots,
                 captured,
                 parameters,
-                link: Arc::clone(&link),
+                link,
                 resident: Vec::new(),
                 compiled: RwLock::new(ShapeCache {
                     schedule: None,
@@ -703,7 +711,7 @@ impl SourceProgram {
             extent,
             directory,
             cache: None,
-            link,
+            cover: None,
             uniforms: Arc::new(defaults),
         }
     }
@@ -719,7 +727,7 @@ impl Manifold {
     /// The kernel's arguments, in the order the block holds them.
     #[must_use]
     pub fn uniforms(&self) -> &[UniformDecl] {
-        &self.link.decls
+        &self.codes.link.decls
     }
 
     /// Prepare a reusable block initialized from this manifold. Allocate
@@ -732,7 +740,7 @@ impl Manifold {
             } else {
                 Arc::new(self.uniforms.as_ref().clone())
             },
-            link: Arc::clone(&self.link),
+            link: Arc::clone(&self.codes.link),
         }
     }
 
@@ -750,6 +758,10 @@ impl Manifold {
     /// # Panics
     /// Each open parameter must receive exactly one value of its declared shape.
     pub fn set_inputs(&mut self, values: &[DiscreteArgument]) {
+        assert!(
+            !matches!(self.directory, Directory::Pages(_)),
+            "bind page inputs before joining"
+        );
         let cached = self.cache.as_deref();
         let open = self.codes.parameters - cached.map_or(0, cache::Resident::count);
         if values.is_empty() {
@@ -981,7 +993,11 @@ impl Manifold {
     #[must_use]
     pub fn with_uniforms(&self, block: &UniformBlock) -> Self {
         assert!(
-            Arc::ptr_eq(&block.link, &self.link),
+            !matches!(self.directory, Directory::Pages(_)),
+            "bind page arguments before joining"
+        );
+        assert!(
+            Arc::ptr_eq(&block.link, &self.codes.link),
             "Manifold::with_uniforms: the block was laid out for a different program"
         );
         // Here rather than in the collapse that would find it, which may be
@@ -1004,6 +1020,10 @@ impl Manifold {
     /// [`Lattice::eval_at`](crate::Lattice::eval_at), which compiles at
     /// `[1, 1]` so every coordinate this kernel is ever asked about shares
     /// one compiled program.
+    ///
+    /// # Panics
+    /// A scheduled pixel program requires pixel centers. Use
+    /// [`Self::collapse_rows`] with [`PlaneRegion::rows`] for that case.
     #[must_use]
     pub fn eval_at(&self, x: f32, y: f32) -> f32 {
         let mut out = [0.0f32];
@@ -1032,7 +1052,8 @@ impl Manifold {
     /// # Panics
     ///
     /// Panics if the region's width or row count is zero, `stride` is less
-    /// than the width, or `out` cannot hold the band.
+    /// than the width, or `out` cannot hold the band. Scheduled pixel
+    /// programs require pixel centers within the scheduled extent.
     pub fn collapse_rows(&self, region: PlaneRegion, out: &mut [f32], stride: usize) {
         self.check("collapse_rows", region, stride, out.len());
         // SAFETY: see `collapse`. `out` is an `f32` plane, which is what the
@@ -1048,7 +1069,8 @@ impl Manifold {
     /// # Panics
     ///
     /// Panics if the region's width or row count is zero, `stride` is less
-    /// than the width, or `out` cannot hold the band.
+    /// than the width, or `out` cannot hold the band. Scheduled pixel
+    /// programs require pixel centers within the scheduled extent.
     pub fn collapse_int_rows(&self, region: PlaneRegion, out: &mut [u32], stride: usize) {
         self.check("collapse_int_rows", region, stride, out.len());
         // SAFETY: see `collapse`. `u32` and `f32` share size and alignment,
@@ -1066,6 +1088,18 @@ impl Manifold {
     fn check(&self, what: &str, region: PlaneRegion, stride: usize, out_len: usize) {
         let (width, rows) = (region.width, region.rows);
         assert!(width > 0 && rows > 0, "{what}: empty region {width}×{rows}");
+        if self.cover.is_some() {
+            let [x, y] = region
+                .pixel_origin
+                .expect("scheduled programs require pixel centers");
+            assert!(
+                x.checked_add(width)
+                    .is_some_and(|right| right <= self.extent[0] as usize)
+                    && y.checked_add(rows)
+                        .is_some_and(|bottom| bottom <= self.extent[1] as usize),
+                "{what}: outside scheduled frame"
+            );
+        }
         assert!(
             stride >= width,
             "{what}: stride {stride} is narrower than the {width} samples a row holds"
@@ -1090,6 +1124,20 @@ impl Manifold {
     /// elements — which [`Manifold::check`] asserted for the slice it
     /// came from.
     unsafe fn collapse(&self, region: PlaneRegion, out: *mut f32, stride: usize) {
+        if let Directory::Pages(pages) = &self.directory {
+            // SAFETY: every intersection is inside the checked output region.
+            unsafe {
+                pages.draw(
+                    self.extent,
+                    spans::Destination {
+                        region,
+                        out,
+                        stride,
+                    },
+                )
+            };
+            return;
+        }
         let uniforms = self
             .uniforms
             .values()
@@ -1097,6 +1145,21 @@ impl Manifold {
         let tables = self.directory.bases();
         if let Some(cache) = &self.cache {
             cache.prepare(uniforms, region);
+        }
+        if let Some(cover) = self.cover {
+            // SAFETY: check() proved the complete output span. The cover
+            // validates each resident shape and stays inside that span.
+            unsafe {
+                cover.execute(
+                    self,
+                    spans::Destination {
+                        region,
+                        out,
+                        stride,
+                    },
+                )
+            };
+            return;
         }
         if let Some(strip) = &self.codes.strip
             && let Some(rows) = strip.rows(region, self.extent)
@@ -1233,7 +1296,7 @@ impl crate::Lattice {
             let (sampled, period) = Self::sample_x(field, rate);
             return (Manifold::compile_blocks(&sampled, extent, regions), period);
         }
-        let compile = jit_cache::compile_extracted;
+        let compile: RegionCompiler = |k, s| jit_cache::FrameImages::new(None).extracted(k, s);
         let (sampled, period) = Self::sample_with(field, rate, compile, image);
         (
             Manifold::regions_with(&sampled, extent, regions, compile),
@@ -1279,7 +1342,9 @@ impl crate::Lattice {
         let sampled = a.add(&f.mul(&b.sub(&a))).linked();
         let extent = [block, 1];
         let program = if extracted {
-            Manifold::regions_with(&sampled, extent, regions, jit_cache::compile_extracted)
+            Manifold::regions_with(&sampled, extent, regions, |k, s| {
+                jit_cache::FrameImages::new(None).extracted(k, s)
+            })
         } else {
             Manifold::compile_blocks(&sampled, extent, regions)
         };

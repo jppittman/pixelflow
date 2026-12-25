@@ -22,7 +22,7 @@
 //! cargo run --release -p pixelflow-graphics --example constant_traffic
 //! ```
 
-use pixelflow_codegen::emit;
+use pixelflow_codegen::jit_cache::FrameImages;
 use pixelflow_core::{CellGridShape, Kernel};
 use pixelflow_graphics::fonts::Font;
 use pixelflow_ir::LatticeShape;
@@ -37,7 +37,9 @@ fn report(label: &str, kernel: &Kernel, shape: LatticeShape) {
     let optimized =
         optimize_runtime(kernel.linked().term(), shape).expect("the runtime tier declined");
     let (a, r) = &*optimized;
-    let result = emit::compile(a, *r, shape).expect("emit");
+    let result = FrameImages::new(None)
+        .profile_extracted(a.term(*r), shape)
+        .expect("emit");
     let t = &result.traffic;
     let [w, h] = shape.extent();
     println!(

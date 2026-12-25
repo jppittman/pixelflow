@@ -1,6 +1,7 @@
 //! Build-local, closed execution plans. Instructions are linked by the
 //! target loader. This stream describes only slots, tables and demand.
 //! Equal code can serve many distinct captures, including closed strips.
+pub use super::spans::SpanPlan;
 use super::{Vec, term};
 use crate::lattice::materialize::domain::Gate;
 use alloc::{collections::BTreeMap, sync::Arc};
@@ -15,6 +16,32 @@ pub struct Archive {
     tables: BTreeMap<Vec<u32>, usize>,
 }
 impl Archive {
+    /// Write one complete schedule, sharing earlier text and captures.
+    /// The writer should append to this layout and leave its sealing to this method.
+    ///
+    /// # Errors
+    /// Propagates the writer's error and discards everything added by this attempt.
+    ///
+    /// # Panics
+    /// Panics if a previous layout is unfinished.
+    pub fn try_layout<E>(
+        &mut self,
+        write: impl FnOnce(&mut Self) -> Result<(), E>,
+    ) -> Result<Vec<u8>, E> {
+        assert!(self.data.is_empty(), "unfinished scene layout");
+        // Interning assigns consecutive indices. Roll back only the new
+        // suffix, leaving indices in previously returned layouts intact.
+        let text = self.text.len();
+        let tables = self.tables.len();
+        if let Err(error) = write(self) {
+            self.data.clear();
+            self.text.retain(|_, i| *i < text);
+            self.tables.retain(|_, i| *i < tables);
+            return Err(error);
+        }
+        Ok(self.take_layout())
+    }
+
     /// End one schedule and keep the shared dictionaries for the next.
     #[must_use]
     pub fn take_layout(&mut self) -> Vec<u8> {
@@ -177,6 +204,35 @@ impl<'a> Loader<'a> {
             })
             .collect()
     }
+}
+
+#[test]
+fn failed_layout_preserves_earlier_indices_and_discards_new_entries() {
+    let mut archive = Archive::default();
+    archive.capture(&[1]);
+    let first = archive.take_layout();
+    let failed = archive.try_layout(|w| {
+        w.capture(&[1]);
+        w.capture(&[2]);
+        w.text.insert(alloc::vec![1], 0);
+        Err("failed second variant")
+    });
+    assert_eq!(failed.unwrap_err(), "failed second variant");
+    let next = archive
+        .try_layout(|w| {
+            w.capture(&[1]);
+            w.capture(&[3]);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert_eq!(first, 0_u32.to_le_bytes());
+    assert_eq!(next, [0_u32.to_le_bytes(), 1_u32.to_le_bytes()].concat());
+    let (data, code) = archive.finish();
+    assert!(code.is_empty());
+    let tables = Loader::tables(&data);
+    assert_eq!(tables.len(), 2);
+    assert_eq!(tables[0][0].to_bits(), 1);
+    assert_eq!(tables[1][0].to_bits(), 3);
 }
 
 #[test]

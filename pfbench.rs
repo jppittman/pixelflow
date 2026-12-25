@@ -1,4 +1,4 @@
-use pixelflow_codegen::emit::compile;
+use pixelflow_codegen::lattice::compile;
 use pixelflow_ir::arena::ExprArena;
 use pixelflow_ir::{LatticeShape, OpKind};
 use std::{hint::black_box, time::Instant};

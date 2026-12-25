@@ -8,6 +8,12 @@
 //! optimizer, so there is no way to ask for a compiled kernel and
 //! accidentally get an unoptimized one.
 //!
+//! Direct machine emission is internal. External arena clients compile a lattice.
+//!
+//! ```compile_fail
+//! use pixelflow_codegen::emit::{compile, compile_term, compile_term_with_schedule};
+//! ```
+//!
 //! This is also where every OS dependency lives. Executable memory needs
 //! `mmap`/`mprotect`; the language does not link `libc`.
 
@@ -100,7 +106,10 @@ pub use isa::platform_cost_vector;
 mod host_policy {
     pub(crate) use super::isa::named_rows::checkpoint;
     pub use super::isa::{platform_frame_model, platform_search_model};
+    pub(crate) use super::pipeline::compile;
 }
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub use pipeline::lattice;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use pipeline::legalize;
 #[cfg(target_arch = "wasm32")]
@@ -111,6 +120,7 @@ pub use web::cost_vector as platform_cost_vector;
 pub use web::simd_bytes as jit_vector_bytes;
 #[cfg(target_arch = "wasm32")]
 mod host_policy {
+    pub(crate) use super::emit::compile;
     pub use super::web::{
         search_model as platform_search_model, search_model as platform_frame_model,
     };

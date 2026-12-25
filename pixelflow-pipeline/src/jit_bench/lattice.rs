@@ -247,7 +247,7 @@ impl BenchSession {
         variants: impl IntoIterator<Item = (&'a ExprArena, ExprId, &'a SearchModel)>,
         shape: LatticeShape,
     ) -> Result<Vec<BenchProgram>, BenchError> {
-        use pixelflow_codegen::emit::compile_term_with_schedule;
+        use pixelflow_codegen::jit_cache::FrameImages;
         let mut variants = variants.into_iter().peekable();
         let caller = variants.peek().expect("nonempty timing batch").0;
         variants
@@ -258,7 +258,7 @@ impl BenchSession {
                     "different caller slots"
                 );
                 BenchProgram::prepare_lattice(arena.term(root), shape, || {
-                    compile_term_with_schedule(arena.term(root), shape, model)
+                    FrameImages::new(Some(model)).profile_extracted(arena.term(root), shape)
                 })
             })
             .collect()
@@ -344,9 +344,9 @@ impl BenchSession {
                 }
             });
             compiled.push(BenchProgram::prepare_lattice(term, shape, || {
-                use pixelflow_codegen::emit::compile_term_with_schedule;
-                let traced = compile_term_with_schedule(term, shape, &measured)?;
-                let plain = compile_term_with_schedule(term, shape, &model)?;
+                use pixelflow_codegen::jit_cache::FrameImages;
+                let traced = FrameImages::new(Some(&measured)).profile_extracted(term, shape)?;
+                let plain = FrameImages::new(Some(&model)).profile_extracted(term, shape)?;
                 assert!(
                     traced.code.as_bytes() == plain.code.as_bytes(),
                     "observer changed native image"
@@ -608,7 +608,9 @@ mod tests {
         let [first, alt, repeat] = run.run.timings.as_slice() else {
             panic!("three arms required")
         };
-        let plain = pixelflow_codegen::emit::compile(&a, root, shape).expect("default compilation");
+        let plain = pixelflow_codegen::jit_cache::FrameImages::new(None)
+            .profile_extracted(a.term(root), shape)
+            .expect("default compilation");
         assert_eq!(first.traffic, plain.traffic);
         assert_eq!(first.traffic, repeat.traffic);
         assert_eq!(repeat.identical_to, 0);

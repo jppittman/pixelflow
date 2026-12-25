@@ -760,7 +760,8 @@ fn measure(k: &Kernel, rules: &RuleSet) -> String {
     let emit_result = if emit_arena.retired_axis(emit_root).is_some() {
         Err(None)
     } else {
-        pixelflow_codegen::emit::compile(&emit_arena, emit_root, LatticeShape::new(k.extent))
+        pixelflow_codegen::jit_cache::FrameImages::new(None)
+            .profile_extracted(emit_arena.term(emit_root), LatticeShape::new(k.extent))
             .map_err(Some)
     };
     match emit_result {

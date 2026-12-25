@@ -5,6 +5,7 @@ use super::*;
 use alloc::collections::BTreeMap;
 use pixelflow_search::runtime::tiles::Persistent;
 
+#[derive(Clone)]
 pub(super) struct Origin {
     pub(super) code: Manifold,
     block: UniformBlock,
@@ -40,6 +41,7 @@ pub(super) struct Key {
     captures: Vec<u32>,
 }
 
+#[derive(Clone)]
 pub(super) struct Window {
     pub(super) group: usize,
     pub(super) slots: Vec<usize>,

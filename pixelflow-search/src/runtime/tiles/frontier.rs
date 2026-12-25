@@ -186,6 +186,7 @@ pub struct FrameInput<'a> {
 }
 
 struct Cuts<'a> {
+    domains: super::Domains,
     extent: [u32; 2],
     chosen: &'a [(ExprId, Variance)],
     filtered: Vec<(ExprId, Kernel)>,
@@ -946,7 +947,7 @@ impl Frontier<'_> {
         out
     }
 
-    fn fragment(&self, id: ExprId) -> Kernel {
+    fn fragment(&self, id: ExprId, domains: super::Domains) -> Kernel {
         let mut fragment = ExprArena::new();
         let root = fragment.splice_term(self.arena.term(id));
         assert!(
@@ -954,8 +955,8 @@ impl Frontier<'_> {
                 .term(root)
                 .node()
                 .descendants()
-                .any(|n| matches!(*n, ExprData::Uniform(_))),
-            "a cached field reads a uniform"
+                .any(|n| matches!(*n, ExprData::Uniform(u) if !domains.scheduled(fragment.uniform_decl(u).id))),
+            "a cached field reads a frame input"
         );
         Kernel::from_parts(fragment, root).with_reachable_buffers_from(&self.field)
     }
@@ -975,6 +976,7 @@ impl Frontier<'_> {
         let sites: Vec<_> = chosen.iter().map(|c| (c.id, c.spatial)).collect();
         self.lower(
             Cuts {
+                domains: super::Domains::Spatial,
                 extent,
                 chosen: &sites,
                 filtered: Vec::new(),
@@ -988,6 +990,7 @@ impl Frontier<'_> {
     fn lower(
         &self,
         Cuts {
+            domains,
             extent,
             chosen,
             filtered,
@@ -1047,7 +1050,7 @@ impl Frontier<'_> {
         }
         for &(id, spatial) in chosen {
             let grid = spatial.project_coordinates(extent, 1);
-            let plane = read(self.fragment(id), grid);
+            let plane = read(self.fragment(id, domains), grid);
             let [x, y] =
                 spatial.project_coordinates([Kernel::x(), Kernel::y()], Kernel::constant(0.));
             let read = plane.at(x, y).linked();
@@ -1186,7 +1189,8 @@ impl FrameInput<'_> {
         let mut dynamic = arena.dag().side_table(false);
         for n in arena.dag().iter() {
             dynamic[n] = match *n {
-                ExprData::Uniform(_) | ExprData::Param(_) | ExprData::Placeholder(_) => true,
+                ExprData::Uniform(u) => !domains.scheduled(arena.uniform_decl(u).id),
+                ExprData::Param(_) | ExprData::Placeholder(_) => true,
                 ExprData::Buffer(b) => !field
                     .buffer_data()
                     .any(|(key, _)| key == arena.buffer_decl(b).id),
@@ -1231,7 +1235,9 @@ impl FrameInput<'_> {
         };
         let (mut cells, captures, updates) = match (mode, exact_enabled, domains) {
             (Coordinates::Off, _, _) => Default::default(),
-            (_, true, super::Domains::WithIndices) => domain.options(&arena, root, mode),
+            (_, true, super::Domains::WithIndices | super::Domains::Paged(_)) => {
+                domain.options(&arena, root, mode)
+            }
             _ => {
                 if trace {
                     eprintln!("COORDINATE_DECLINED requires exact frame and table bindings");
@@ -1242,7 +1248,7 @@ impl FrameInput<'_> {
         // Joint cuts use ordinary CPU captures or per-binding tables.
         // Their proofs are independent of moving-label schedules.
         let mut captures: Vec<_> = captures.into_iter().collect();
-        if exact_enabled && matches!(domains, super::Domains::WithIndices) {
+        if exact_enabled && domains != super::Domains::Spatial {
             let (joint, refreshed) = domain.joint(&arena, root);
             if trace {
                 eprintln!(
@@ -1434,6 +1440,7 @@ impl FrameInput<'_> {
         filtered.extend(indexed);
         let residual = view.lower(
             Cuts {
+                domains,
                 extent,
                 chosen: &exact,
                 filtered,

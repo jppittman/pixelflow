@@ -9,12 +9,12 @@
 //! compile. The completeness sweep catches the emission gap; this catches the
 //! semantics — the bytes must also be right.
 
-use pixelflow_codegen::jit_cache;
+use crate::jit_cache;
 use pixelflow_ir::{ExprArena, Kernel, Lit};
 
 /// One point of a kernel compiled at [`pixelflow_ir::LatticeShape::POINT`],
 /// read back through the origin block.
-fn eval_point(jit: &pixelflow_codegen::emit::CompiledKernel, x: f32, y: f32) -> f32 {
+fn eval_point(jit: &crate::emit::CompiledKernel, x: f32, y: f32) -> f32 {
     let mut out = [0.0f32; 1];
     let origin = [x, y];
     // SAFETY: every kernel this file compiles declares no buffer and no
@@ -28,7 +28,7 @@ fn eval_point(jit: &pixelflow_codegen::emit::CompiledKernel, x: f32, y: f32) -> 
     out[0]
 }
 
-fn eval_points(jit: &pixelflow_codegen::emit::CompiledKernel, inputs: &[(f32, f32)]) -> Vec<f32> {
+fn eval_points(jit: &crate::emit::CompiledKernel, inputs: &[(f32, f32)]) -> Vec<f32> {
     inputs.iter().map(|&(x, y)| eval_point(jit, x, y)).collect()
 }
 
@@ -418,7 +418,7 @@ fn shift_of_x(
 
 fn compile_shift(op: pixelflow_ir::OpKind, count: f32) -> bool {
     let (a, root) = shift_of_x(op, count);
-    pixelflow_codegen::emit::compile(&a, root, pixelflow_ir::LatticeShape::POINT).is_ok()
+    crate::pipeline::compile(&a, root, pixelflow_ir::LatticeShape::POINT).is_ok()
 }
 
 /// A shift count is refused where the `Const` narrows to the encoder's `u8`,
@@ -441,29 +441,28 @@ fn a_negative_zero_shift_count_is_the_count_zero() {
     use pixelflow_ir::{LatticeShape, OpKind};
 
     let lanes = [1.0f32, -2.5, f32::from_bits(0xDEAD_BEEF), f32::MAX];
-    let assert_unmoved =
-        |route: &str, op: OpKind, jit: &pixelflow_codegen::emit::CompiledKernel| {
-            for x in lanes {
-                let got = eval_point(jit, x, 0.0);
-                let oracle = op
-                    .eval_binary(Lit::Int(x.to_bits() as i32), Lit::Real(-0.0))
-                    .expect("the oracle covers the shifts");
-                assert_eq!(
-                    got.to_bits(),
-                    x.to_bits(),
-                    "{route}: {op:?} by -0.0 moved {x}"
-                );
-                assert_eq!(
-                    got.to_bits(),
-                    oracle.bits(),
-                    "{route}: {op:?} by -0.0 on {x}: JIT and oracle disagree"
-                );
-            }
-        };
+    let assert_unmoved = |route: &str, op: OpKind, jit: &crate::emit::CompiledKernel| {
+        for x in lanes {
+            let got = eval_point(jit, x, 0.0);
+            let oracle = op
+                .eval_binary(Lit::Int(x.to_bits() as i32), Lit::Real(-0.0))
+                .expect("the oracle covers the shifts");
+            assert_eq!(
+                got.to_bits(),
+                x.to_bits(),
+                "{route}: {op:?} by -0.0 moved {x}"
+            );
+            assert_eq!(
+                got.to_bits(),
+                oracle.bits(),
+                "{route}: {op:?} by -0.0 on {x}: JIT and oracle disagree"
+            );
+        }
+    };
 
     for op in [OpKind::Shl, OpKind::Shr] {
         let (a, root) = shift_of_x(op, -0.0);
-        let emitted = pixelflow_codegen::emit::compile(&a, root, LatticeShape::POINT)
+        let emitted = crate::pipeline::compile(&a, root, LatticeShape::POINT)
             .expect("a count of -0.0 compiles")
             .code;
         assert_unmoved("emit::compile", op, &emitted);
@@ -475,7 +474,7 @@ fn a_negative_zero_shift_count_is_the_count_zero() {
     }
 
     let (a, root) = shift_of_x(OpKind::Shl, 1.0);
-    let by_one = pixelflow_codegen::emit::compile(&a, root, LatticeShape::POINT)
+    let by_one = crate::pipeline::compile(&a, root, LatticeShape::POINT)
         .expect("a count of 1 compiles")
         .code;
     assert_eq!(
@@ -497,7 +496,7 @@ fn a_lane_crossing_shift_count_is_refused() {
 /// declining is a compile error, so the bad count never reaches the emitter.
 fn jit_compile_shift(
     count: impl FnOnce(&mut pixelflow_ir::ExprArena) -> pixelflow_ir::ExprId,
-) -> pixelflow_codegen::CompileError {
+) -> crate::CompileError {
     let mut a = pixelflow_ir::ExprArena::new();
     let x = a.push_var(0);
     let c = count(&mut a);
@@ -508,10 +507,10 @@ fn jit_compile_shift(
         .expect("a count that is no ShiftCount does not compile")
 }
 
-fn is_a_refused_shift_count(error: &pixelflow_codegen::CompileError) -> bool {
+fn is_a_refused_shift_count(error: &crate::CompileError) -> bool {
     matches!(
         error,
-        pixelflow_codegen::CompileError::Optimization(
+        crate::CompileError::Optimization(
             pixelflow_search::runtime::OptimizationError::Admission {
                 unit: None,
                 reason: pixelflow_search::egraph::Declined::ShiftCount(_),

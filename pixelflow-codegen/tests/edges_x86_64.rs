@@ -6,7 +6,7 @@
 //! pinned here against the code the x86 emitters produce. The aarch64 column is
 //! not written: this host cannot run it.
 //!
-//! The kernels are compiled through [`emit::compile`], the emitter with no
+//! The kernels are compiled through [`FrameImages::profile_extracted`], the emitter with no
 //! optimizer in front of it. The e-graph may commute `Min`/`Max` (AGENTS.md,
 //! "within a target, the optimizer may still produce a different answer"), so
 //! the instruction's own answer is only observable on the unoptimized route.
@@ -15,14 +15,16 @@
 
 #![cfg(target_arch = "x86_64")]
 
-use pixelflow_codegen::emit::{CompiledKernel, compile_term};
+use pixelflow_codegen::emit::CompiledKernel;
+use pixelflow_codegen::jit_cache::FrameImages;
 use pixelflow_ir::{Kernel, LatticeShape};
 
 const NAN: f32 = f32::NAN;
 
 /// The emitter's code for `k`, at one point.
 fn compiled(k: &Kernel) -> CompiledKernel {
-    compile_term(k.term(), LatticeShape::POINT)
+    FrameImages::new(None)
+        .profile_extracted(k.term(), LatticeShape::POINT)
         .expect("the kernel compiles")
         .code
 }

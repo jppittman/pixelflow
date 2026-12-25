@@ -145,12 +145,11 @@ enum Arm {
     Intervention(RewriteTarget, Assignment, Arc<Mutex<Capture>>),
     Learned(Arc<Head>),
     Direct(Arc<joint_sweep::direct::Rank>),
-    Rows(Arc<joint_sweep::direct::Rank>, Arc<SearchModel>),
 }
 impl Arm {
     fn order(&self, src: Query, b: BoundEdit<'_>) -> Disposition {
         match self {
-            Self::Stock | Self::Direct(_) | Self::Rows(..) => {
+            Self::Stock | Self::Direct(_) => {
                 unreachable!("this policy has no sketch")
             }
             Self::Neutral => Disposition::Rank(1),
@@ -230,7 +229,9 @@ fn select(src: &Source, arm: Arm) -> Product {
     let (a, r) = pixelflow_ir::passes::lower_dwrt_owned(&a, r).expect("lowering");
     let extract_ns = ex.elapsed().as_nanos();
     let emit = Instant::now();
-    let bytes = pixelflow_codegen::emit::compile(&a, r, SHAPE).expect("native emission");
+    let bytes = pixelflow_codegen::jit_cache::FrameImages::new(None)
+        .profile_extracted(a.term(r), SHAPE)
+        .expect("native emission");
     let elapsed = start.elapsed();
     let emit_ns = emit.elapsed().as_nanos();
     assert!(

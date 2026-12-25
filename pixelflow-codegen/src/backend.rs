@@ -41,14 +41,30 @@ pub(crate) trait Backend {
     }
 }
 
-/// `term` with its slots in `link`'s order; `term` itself when it has none.
-pub(crate) fn linked<'a>(
+/// A caller may retain unused inputs. Slot order is independent of the search key.
+#[derive(Clone, Copy)]
+pub(crate) struct Slots<'a> {
+    pub buffers: &'a [pixelflow_ir::arena::BufferDecl],
+    pub uniforms: &'a [pixelflow_ir::arena::UniformDecl],
+}
+impl<'a> From<&'a Canonical> for Slots<'a> {
+    fn from(c: &'a Canonical) -> Self {
+        Self {
+            buffers: &c.buffers,
+            uniforms: &c.uniforms,
+        }
+    }
+}
+
+/// Rebind a selected expression to the caller's slots.
+pub(crate) fn linked<'a, 'b>(
     term: &'a (ExprArena, ExprId),
-    link: &Canonical,
+    link: impl Into<Slots<'b>>,
 ) -> Cow<'a, (ExprArena, ExprId)> {
+    let link = link.into();
     if link.buffers.is_empty() && link.uniforms.is_empty() {
         return Cow::Borrowed(term);
     }
     let (arena, root) = term;
-    Cow::Owned(arena.relink(*root, &link.buffers, &link.uniforms))
+    Cow::Owned(arena.relink(*root, link.buffers, link.uniforms))
 }

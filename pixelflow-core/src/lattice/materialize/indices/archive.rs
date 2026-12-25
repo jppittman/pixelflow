@@ -132,6 +132,7 @@ impl Tables {
                     gates,
                     samples: storage(grid),
                     ready: false,
+                    shared: None,
                     resident,
                 }
             })

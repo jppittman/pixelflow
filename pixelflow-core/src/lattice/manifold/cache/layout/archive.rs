@@ -152,7 +152,7 @@ impl ProgramLayout {
                             1 => Edges::Padded,
                             v => panic!("invalid edge {v}"),
                         };
-                        let source = Self::load(r, &[], &[]);
+                        let source = Self::load(r, params, &[]);
                         assert_eq!(source.extent.map(|v| v as usize), tile);
                         Arc::new(Plane::reserved(source, grid, edges))
                     } else {

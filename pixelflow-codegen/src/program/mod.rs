@@ -31,7 +31,7 @@ pub(crate) use scopes::Nest;
 use alloc::vec::Vec;
 
 use pixelflow_ir::Lit;
-use pixelflow_ir::fold::{Binder, Bound, Fold, KnownRange};
+use pixelflow_ir::fold::{Binder, Bound, Fold, IndexDomain, KnownRange};
 use pixelflow_ir::kind::OpKind;
 use pixelflow_ir::variance::Variance;
 
@@ -253,30 +253,15 @@ impl Looping {
     /// The trips of the loop over `[lo, hi)`, or `None` when a bound is a
     /// value.
     pub(crate) fn range(self, lo: Bound<ValueId>, hi: Bound<ValueId>) -> Option<Counted> {
-        let exact = match self {
-            Self::Fold(fold) => KnownRange::of(fold, lo, hi)?,
-            Self::Sweep { stride, .. } => {
-                let span = lo.lit()?..hi.lit()?;
-                // Addresses can be wider than exact sample values. Preserve
-                // the integer sweep but never certify it as a real index.
-                if span.end > Fold::EXACT_BOUND {
-                    let n = span.end.checked_sub(span.start).expect("reversed sweep");
-                    assert!(n.is_multiple_of(stride), "partial sweep stride");
-                    return Some(Counted {
-                        trips: n / stride,
-                        stride,
-                        empty: n == 0,
-                        exact: None,
-                    });
-                }
-                KnownRange::new(span, stride)
-            }
+        let indices = match self {
+            Self::Fold(fold) => IndexDomain::from(KnownRange::of(fold, lo, hi)?),
+            Self::Sweep { stride, .. } => IndexDomain::new(lo.lit()?..hi.lit()?, stride),
         };
         Some(Counted {
-            trips: exact.len(),
-            stride: exact.stride(),
-            empty: exact.is_empty(),
-            exact: Some(exact),
+            trips: indices.trips(),
+            stride: indices.stride(),
+            empty: indices.trips() == 0,
+            indices,
         })
     }
 }
@@ -284,8 +269,8 @@ impl Looping {
 /// A loop whose bounds are literals, as selection reads it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Counted {
-    /// Every visited value has an exact real representation.
-    pub(crate) exact: Option<KnownRange>,
+    /// Includes wide address sweeps. Conversion to a real needs a separate proof.
+    pub(crate) indices: IndexDomain,
     /// How many times the body runs.
     pub(crate) trips: u64,
     /// The step between indices.
