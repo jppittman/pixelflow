@@ -9,6 +9,9 @@
   Each `IsaBackend` supplies a lane representation, a [register file](register_file.rs),
   instructions over `Stage`, constraints, constant data and encoding.
 - [Native selection](select.rs) implements the [shared selector](../selection.rs) over machine values.
+  The [interleave rows](../../../pixelflow-search/src/egraph/decision/interleave.rs) compare
+  supported groups dividing a full column loop. NEON supports one, two or four vectors. Independent
+  grouping leaves product order, reductions and tail stores alone.
   [Allocation](regalloc/intent.md) binds these to locations. `Assemble` resolves
   [labels and displacements](asm.rs) and writes the instruction stream and pool.
 - [Scheduling](../program/counters.rs) checks the exact range before comparing the

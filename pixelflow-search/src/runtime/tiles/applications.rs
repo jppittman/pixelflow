@@ -1,11 +1,11 @@
 //! Application search. Every call has a named composite. Only selected calls
 //! also have an expansion. Only the extractor sees tile-local facts and prices.
-use super::super::{Callees, Job, OptimizationError, Program, Run, saturated_for};
+use super::super::{Callees, Job, OptimizationError};
 use super::cache_cost::{CacheModel, Inputs};
 use super::{Frozen, TilePlan, TileProgram, Tiling, runtime_optimizer};
 use crate::egraph::{
-    CostFunction, CostModel, ENode,
-    decision::{Extraction, SearchModel},
+    CostModel,
+    decision::SearchModel,
     extract::{Pricing, extract_dag_over},
 };
 use pixelflow_ir::{
@@ -18,6 +18,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// A candidate and the decisions that survived parent extraction.
 pub struct ApplicationPlan {
+    // Placement preserves specialized names. For a native caller this
+    // contains the actual selected call graph beside the flat work quote.
+    residual: Option<(ExprArena, ExprId)>,
     /// Fully linked code ready for emission.
     pub plan: TilePlan,
     /// Distinct call sites before optimization.
@@ -36,31 +39,12 @@ impl ApplicationPlan {
     /// Finish the extracted expression with just its reachable captures.
     #[must_use]
     pub fn into_kernel(self, field: &Kernel) -> Kernel {
-        Kernel::from_parts(self.plan.arena, self.plan.root).with_reachable_buffers_from(field)
+        let (a, r) = self.residual.unwrap_or((self.plan.arena, self.plan.root));
+        Kernel::from_parts(a, r).with_reachable_buffers_from(field)
     }
 }
 
-struct Prices {
-    base: CostModel,
-    model: CacheModel,
-    calls: BTreeMap<KernelKey, usize>,
-}
-impl CostFunction for Prices {
-    fn trips(&self, header: pixelflow_ir::FoldHeader) -> u64 {
-        self.base.trips(header)
-    }
-
-    fn extraction(&self) -> &Extraction {
-        self.base.extraction()
-    }
-
-    fn node_cost(&self, node: &ENode, parent: Option<OpKind>) -> usize {
-        match node {
-            ENode::Ref { key } => self.calls[key],
-            _ => self.base.node_cost(node, parent),
-        }
-    }
-}
+use crate::egraph::extract::storage::Prices;
 
 // Check actual argument values, independent of the syntax extraction might
 // later select. Unknown operations give no proof and remain in the expression.
@@ -173,188 +157,68 @@ fn measured(
     (work.total(root), work.scope(root))
 }
 
-// The parent extractor prices an opaque leaf on its own. Before linking,
-// compare the live choices together. An operation disappears only when
-// its last user leaves. Neither a rejected leaf nor a dead site is a user.
-fn shared_reads(
-    caller: Term<'_>,
-    live: &[KernelKey],
-    links: &mut BTreeMap<KernelKey, (ExprArena, ExprId)>,
-    direct: &BTreeMap<KernelKey, (ExprId, Bake)>,
-    Pricing { shape, costs }: Pricing<'_, Prices>,
-) -> BTreeSet<KernelKey> {
-    let Prices {
-        base: costs, model, ..
-    } = costs;
-    if direct.is_empty() {
-        return BTreeSet::new();
-    }
-    struct Site {
-        key: KernelKey,
-        body: ExprId,
-        read: ExprId,
-        setup: u128,
-        producer: usize,
-    }
-    // Two warps can demand the same physical plane. A shared charge
-    // requires both the same binding identity and the same amortization.
-    // Keep independent charges where the offer names no single plane.
-    let mut planes = BTreeMap::new();
-    let mut pool = ExprArena::new();
-    let mut fixed = Vec::new();
-    let mut sites = Vec::new();
-    for &key in live {
-        let (arena, result) = &links[&key];
-        let root = pool.splice(arena, *result);
-        if let Some((body, bake)) = direct.get(&key) {
-            let index = sites.len();
-            let producer = match bake.read.buffers() {
-                [plane] => *planes.entry((plane.id, bake.setup)).or_insert(index),
-                _ => index,
-            };
-            sites.push(Site {
-                key,
-                body: pool.splice(arena, *body),
-                read: root,
-                setup: model.materialize_traced(
-                    Inputs {
-                        setup: bake.setup,
-                        ..Inputs::default()
-                    },
-                    &costs.extraction.trace,
-                ),
-                producer,
-            });
-        } else {
-            fixed.push(root);
+impl Prices {
+    fn quote_shared(
+        &mut self,
+        caller: Term<'_>,
+        links: &BTreeMap<KernelKey, (ExprArena, ExprId)>,
+
+        shape: LatticeShape,
+    ) {
+        let mut pool = ExprArena::new();
+        let roots: Vec<_> = caller
+            .node()
+            .descendants()
+            .filter_map(|n| {
+                let ExprData::Ref(k) = n.get() else {
+                    return None;
+                };
+                let (a, id) = &links[&k.key()];
+                Some((k.key(), pool.splice(a, *id)))
+            })
+            .collect();
+        if roots.len() < 2 {
+            return;
         }
-    }
-    if sites.is_empty() {
-        return BTreeSet::new();
-    }
-    // Price only implementations. The caller still has opaque leaves and
-    // pins the operations it already performs outside those leaves.
-    let work = super::work::Work::new(&pool, shape, costs);
-    fixed.push(pool.splice_term(caller));
-    // Keep the price of an operation fixed while ownership changes.
-    // Arithmetic shared with the original program belongs to that program.
-    // Only work introduced exclusively by lookups uses the read coefficient.
-    let mut original = pool.dag().side_table(false);
-    let mut scratch = pool.dag().scratch();
-    for site in &sites {
-        for n in pool.at(site.body).descendants_in(&mut scratch) {
-            original[n] = true;
+        let mut source = pool.dag().side_table(false);
+        for &(_, r) in &roots {
+            source[pool.at(r)] = true;
         }
-    }
-    let cost = |n| {
-        let units = work.price(n);
-        let trace = &costs.extraction.trace;
-        if original[n] {
-            model.direct_traced(
-                Inputs {
-                    residual: units,
-                    ..Inputs::default()
-                },
-                trace,
-            )
-        } else {
-            model.materialize_traced(
-                Inputs {
-                    read: units,
-                    ..Inputs::default()
-                },
-                trace,
-            )
-        }
-    };
-    // Try both starting points. Two reads can pay for themselves together
-    // even when neither can eliminate a shared operation on its own.
-    let sweep = |start_sampled: bool| {
-        let mut users = pool.dag().side_table(0usize);
-        let mut scratch = pool.dag().scratch();
-        for &root in &fixed {
-            for n in pool.at(root).descendants_in(&mut scratch) {
-                users[n] += 1;
-            }
-        }
-        let mut price = 0u128;
-        let mut readers = vec![0usize; sites.len()];
-        for s in &sites {
-            let root = if start_sampled {
-                if readers[s.producer] == 0 {
-                    price = price
-                        .checked_add(s.setup)
-                        .expect("plane setup exceeds u128");
+        let measured = super::work::Work::new(&pool, shape, &self.base);
+        let mut marked = pool.dag().side_table(0usize);
+        for (idx, &(key, id)) in roots.iter().enumerate() {
+            let root = pool.at(id);
+            let mut todo = vec![root];
+            let mut price = 0u128;
+            let mut shared = false;
+            while let Some(n) = todo.pop() {
+                if marked[n] == idx + 1 {
+                    continue;
                 }
-                readers[s.producer] += 1;
-                s.read
-            } else {
-                s.body
-            };
-            for n in pool.at(root).descendants_in(&mut scratch) {
-                if users[n] == 0 {
-                    price = price
-                        .checked_add(cost(n))
-                        .expect("application work exceeds u128");
+                marked[n] = idx + 1;
+                if n != root && source[n] {
+                    shared = true;
+                    continue;
                 }
-                users[n] += 1;
+                price = price
+                    .checked_add(measured.price(n))
+                    .expect("nested call price overflow");
+                todo.extend(n.children());
             }
-        }
-        let mut reads = BTreeSet::new();
-        for s in &sites {
-            let old = if start_sampled {
-                readers[s.producer] = readers[s.producer]
-                    .checked_sub(1)
-                    .expect("missing plane reader");
-                s.read
-            } else {
-                s.body
-            };
-            for n in pool.at(old).descendants_in(&mut scratch) {
-                users[n] = users[n].checked_sub(1).expect("missing application user");
+            if shared {
+                price = price.div_ceil(u128::from(shape.evals(measured.scope(root))));
+                self.calls.insert(
+                    key,
+                    usize::try_from(price.min(usize::MAX as u128)).expect("bounded held price"),
+                );
             }
-            let mut extra = |root| {
-                pool.at(root)
-                    .descendants_in(&mut scratch)
-                    .filter(|&n| users[n] == 0)
-                    .map(cost)
-                    .try_fold(0u128, u128::checked_add)
-                    .expect("marginal work exceeds u128")
-            };
-            let body = extra(s.body);
-            let read = extra(s.read)
-                .checked_add(if readers[s.producer] == 0 { s.setup } else { 0 })
-                .expect("read and setup exceed u128");
-            price = price
-                .checked_sub(if start_sampled { read } else { body })
-                .expect("marginal cost exceeded the current plan")
-                .checked_add(read.min(body))
-                .expect("selected work exceeds u128");
-            let chosen = if read < body {
-                reads.insert(s.key);
-                readers[s.producer] += 1;
-                s.read
-            } else {
-                s.body
-            };
-            for n in pool.at(chosen).descendants_in(&mut scratch) {
-                users[n] += 1;
-            }
-        }
-        (price, reads.len(), reads)
-    };
-    let (_, _, selected) = sweep(false).min(sweep(true));
-    for s in sites {
-        if !selected.contains(&s.key) {
-            links.get_mut(&s.key).expect("missing direct call").1 = direct[&s.key].0;
         }
     }
-    selected
 }
 
 /// Compare early expansion with late linking in the same e-class.
 /// Caller and child may capture uniforms and tables. Nested calls in
-/// arguments have their own e-classes. Each child is also extracted for
+/// arguments have their own e-classes. Each child is priced at
 /// its projected argument domain. Only complete pointwise tiles are legal.
 #[must_use]
 pub fn applications(a: &ExprArena, root: ExprId, extent: [u32; 2]) -> Vec<ApplicationPlan> {
@@ -380,6 +244,7 @@ pub fn applications_with_search(
         return super::discover_with_search(a, root, extent, model)
             .into_iter()
             .map(|plan| ApplicationPlan {
+                residual: None,
                 plan,
                 calls: 0,
                 held: 0,
@@ -400,83 +265,24 @@ pub(in crate::runtime) fn frame(
     shape: LatticeShape,
     callees: &mut Callees<'_>,
 ) -> Option<Result<(ExprArena, ExprId), OptimizationError>> {
-    // Direct references have the identity coordinate map. Where none
-    // merits opening, keep the parallel unit walk. It also owns nested
-    // units, whose individual saturation budgets must be preserved.
-    let costs = &callees.model.costs;
-    let calls = &callees.model.calls;
-    let has_warp = term
-        .node()
-        .descendants()
-        .any(|n| matches!(*n, ExprData::Apply(_)));
-    let mut nested = false;
-    if !has_warp {
-        if matches!(*term.node(), ExprData::Ref(_)) {
-            return None;
-        }
-        let mut choice = false;
-        for node in term.node().descendants() {
-            if let ExprData::Ref(k) = node.get() {
-                let body = k.kernel().root();
-                if body.free_index().is_some() {
-                    return None;
-                }
-                // The search opens a name that holds another to reach the
-                // inner one. A large one keeps its own saturation budget.
-                if body.names_a_kernel() {
-                    if !CallSite::OPAQUE.worth_opening(&k.kernel().linked(), costs, calls) {
-                        return None;
-                    }
-                    nested = true;
-                    continue;
-                }
-                // With a positive sharing incentive only the whole caller
-                // can decide. Do not reject a site before that census.
-                choice |= calls.hold.shared_factors > calls.open.shared_factors
-                    || CallSite::OPAQUE.worth_opening(k.kernel(), costs, calls);
-            }
-        }
-        if !choice && !nested {
-            return None;
-        }
-    }
-    // Closed reductions can move as a unit. Never lift a call out of a
-    // binder it reads, or substitute before symbolic differentiation.
-    if !closed_calls(term) {
+    if !term.node().names_a_kernel() || !closed_calls(term) {
         return None;
     }
-    let opened = exact(term, shape.extent(), |_, _, _| None, callees).map(|plans| {
-        let p = plans.into_iter().next().expect("frame traversal").plan;
-        (p.arena, p.root)
-    });
-    if !nested {
-        return Some(opened);
-    }
-    Some(opened.and_then(|opened| {
-        let run = Run::new(shape, saturated_for).with_search(callees.model);
-        let apart = Program::of(term).optimize(run)?;
-        Ok(cheaper(apart, opened, |(arena, root)| {
-            measured(arena, *root, shape, &callees.model.costs).0
-        }))
-    }))
-}
-
-/// Of two implementations of one program, the one that does less `work`, and
-/// `first` when neither does.
-///
-/// A name that holds another name is opened to reach the inner one, so the
-/// caller's graph has no leaf for it and extraction cannot choose to keep it.
-/// The choice is made here instead, between whole programs.
-fn cheaper(
-    first: (ExprArena, ExprId),
-    second: (ExprArena, ExprId),
-    work: impl Fn(&(ExprArena, ExprId)) -> u128,
-) -> (ExprArena, ExprId) {
-    if work(&second) < work(&first) {
-        second
-    } else {
-        first
-    }
+    // All closed call shapes, including an identity reference and parents of
+    // nested calls, have exactly one caller job. No per-child optimization or
+    // second whole-program competition after the caller settles.
+    Some(
+        exact(term, shape.extent(), |_, _, _| None, callees).map(|mut plans| {
+            assert_eq!(plans.len(), 1);
+            let result = plans.pop().expect("frame traversal");
+            match callees.linkage {
+                super::super::Linkage::Calls(_) => {
+                    result.residual.expect("missing native call graph")
+                }
+                super::super::Linkage::Flat => (result.plan.arena, result.plan.root),
+            }
+        }),
+    )
 }
 
 fn closed_calls(term: Term<'_>) -> bool {
@@ -518,41 +324,18 @@ fn exact(
             factor,
             offer: |_: Application<'_>| None,
             model: callees.model,
-            opening: Opening::Selective(callees),
+            opening: Opening::Selective(callees.linkage),
         },
     )
 }
 
 /// Which calls a search opens into the caller's graph, beside their opaque
 /// leaf.
-enum Opening<'a, 's> {
-    /// Offer small bodies to the caller for cross-boundary simplification.
-    Selective(&'a mut Callees<'s>),
-    /// Only a call whose expansion reaches another call. The planner prices
-    /// the linked expression or an offered read. Compilation optimizes
-    /// the selected residual. Opening a terminal body here explores the
-    /// whole callee in the caller's graph — for a drawing, thousands of
-    /// classes, capped inside the first round (O1 of
-    /// docs/language/2026-09-09-composition-is-linking.md).
-    Reachable,
-}
-
-/// Only the economic decision is tunable. Unsupported operations never
-/// enter the saturation graph, even with an unlimited search allowance.
-/// What the caller knows about one call that could be opened.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct CallSite {
-    arguments: Arguments,
-    /// Factors the body shares with the rest of the caller.
-    shared: usize,
-    crossing: Crossing,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Arguments {
-    Computed,
-    /// At least one is a literal, which the body could fold.
-    Literal,
+enum Opening {
+    /// Exact e-class alternatives, including a priced opaque body.
+    Selective(super::super::Linkage),
+    /// Discover authorized filtered reads before exact search.
+    Storage,
 }
 
 /// Why this body might be useful in the caller. A parent may also take
@@ -564,68 +347,72 @@ enum Crossing {
     Coordinate,
 }
 
-impl CallSite {
-    /// A call about which nothing favourable is known.
-    const OPAQUE: Self = Self {
-        arguments: Arguments::Computed,
-        shared: 0,
-        crossing: Crossing::Ordinary,
-    };
+struct Expansion<'a> {
+    body: &'a Kernel,
+    literal: bool,
+    shared: usize,
+    crossing: Crossing,
+}
 
-    fn worth_opening(self, body: &Kernel, costs: &CostModel, model: &CacheModel) -> bool {
-        let Self {
-            arguments,
-            shared,
-            crossing,
-        } = self;
-        let mut inputs = Inputs {
-            shared_factors: shared as u128,
-            calls: 1,
-            literals: u128::from(arguments == Arguments::Literal),
-            ..Inputs::default()
-        };
-        let trace = &costs.extraction.trace;
-        let can_prune = crossing == Crossing::Ordinary
-            && !trace.enabled()
-            && model.open.body_work >= model.hold.body_work;
-        let mut has_fold = false;
-        for node in body.root().descendants() {
-            has_fold |= matches!(*node, ExprData::Reduce(_));
-            if let ExprData::Op(op) = *node
-                && !crate::egraph::Vocabulary::Runtime.admits(op)
-            {
-                return false;
-            }
-            inputs.body_work = inputs
-                .body_work
-                .checked_add(costs.cost(node.kind()) as u128)
-                .expect("callee work exceeds u128");
-            // Prior to entering a binder, the visited work is a lower bound.
-            // In an ordinary call with these slopes, a loss stays a loss. An
-            // observer gets one complete comparison, never a row per prefix.
-            if can_prune && !has_fold && !model.opens(inputs) {
-                return false;
-            }
+/// Unsupported operations never enter the saturation graph, even with
+/// an unlimited search allowance.
+fn prices_expansion(
+    Expansion {
+        body,
+        literal,
+        shared,
+        crossing,
+    }: Expansion<'_>,
+    costs: &CostModel,
+    model: &CacheModel,
+) -> bool {
+    let mut inputs = Inputs {
+        shared_factors: shared as u128,
+        calls: 1,
+        literals: u128::from(literal),
+        ..Inputs::default()
+    };
+    let evaluator = &costs.extraction.evaluator;
+    let can_prune = crossing == Crossing::Ordinary
+        && !evaluator.enabled()
+        && model.open.body_work >= model.hold.body_work;
+    let mut has_fold = false;
+    for node in body.root().descendants() {
+        has_fold |= matches!(*node, ExprData::Reduce(_));
+        if let ExprData::Op(op) = *node
+            && !crate::egraph::Vocabulary::Runtime.admits(op)
+        {
+            return false;
         }
-        if has_fold {
-            let matrix = super::operation_matrix(body, costs);
-            inputs.body_work = super::Frequencies::rows(LatticeShape::POINT).price(&matrix, costs);
+        inputs.body_work = inputs
+            .body_work
+            .checked_add(costs.cost(node.kind()) as u128)
+            .expect("callee work exceeds u128");
+        // Prior to entering a binder, the visited work is a lower bound.
+        // In an ordinary call with these slopes, a loss stays a loss. An
+        // observer gets one complete comparison, never a row per prefix.
+        if can_prune && !has_fold && !model.opens(inputs) {
+            return false;
         }
-        match crossing {
-            Crossing::Ordinary => {}
-            Crossing::Parent => inputs.parent_work = inputs.body_work,
-            Crossing::Coordinate => inputs.coordinate_work = inputs.body_work,
-        }
-        model.opens_traced(inputs, trace)
     }
+    if has_fold {
+        let matrix = super::operation_matrix(body, costs);
+        inputs.body_work = super::Frequencies::rows(LatticeShape::POINT).price(&matrix, costs);
+    }
+    match crossing {
+        Crossing::Ordinary => {}
+        Crossing::Parent => inputs.parent_work = inputs.body_work,
+        Crossing::Coordinate => inputs.coordinate_work = inputs.body_work,
+    }
+    model.opens_with(inputs, evaluator)
 }
 
 /// What varies between the searches over one term: how a coordinate
 /// factors, what a site may be replaced by, and which calls are opened.
-struct Hooks<'a, 's, F, O> {
+struct Hooks<'s, F, O> {
     factor: F,
     offer: O,
-    opening: Opening<'a, 's>,
+    opening: Opening,
     model: &'s SearchModel,
 }
 
@@ -637,7 +424,7 @@ pub struct Bake {
     pub setup: u128,
 }
 
-/// Offer filtered implementations only after exact saturation.
+/// Select authorized reads before the residual enters exact saturation.
 /// The callback sees each site's actual arguments in frame coordinates.
 ///
 /// # Errors
@@ -652,7 +439,7 @@ pub fn repeated(
     })
 }
 
-/// Offer implementations for applications after exact saturation. All
+/// Offer implementations for applications before exact saturation. All
 /// sites of one definition share its linked local body within this search.
 ///
 /// # Errors
@@ -805,7 +592,7 @@ impl Sites {
             Hooks {
                 factor: |_: Node<'_, ExprData>, _: Variance, _: [u32; 2]| None,
                 offer,
-                opening: Opening::Reachable,
+                opening: Opening::Storage,
                 model,
             },
         )?;
@@ -818,7 +605,6 @@ fn search_with(
     extent: [u32; 2],
     hooks: Hooks<
         '_,
-        '_,
         impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
         impl FnMut(Application<'_>) -> Option<Bake>,
     >,
@@ -826,7 +612,7 @@ fn search_with(
     let Hooks {
         factor,
         mut offer,
-        mut opening,
+        opening,
         model,
     } = hooks;
     let search = model;
@@ -845,7 +631,7 @@ fn search_with(
     let var = variance::table(a.dag());
     // Suppress even this census when its coefficient cancels. Pricing
     // the emitted DAG always counts shared arithmetic exactly once.
-    let sharing = (search.trace().enabled()
+    let sharing = (search.evaluator().enabled()
         || model.hold.shared_factors != model.open.shared_factors)
         .then(|| {
             let ids = a
@@ -860,12 +646,17 @@ fn search_with(
     let mut cuts = vec![];
     let mut leaves = BTreeMap::new();
     let mut alternatives = vec![];
+    let native = match opening {
+        Opening::Selective(super::super::Linkage::Calls(abi)) => Some(abi),
+        _ => None,
+    };
+    let mut deferred = BTreeSet::new();
     let mut decisions = BTreeMap::new();
     let mut boundaries = BTreeMap::new();
-    // Cache only unwarped bodies. Argument maps, demand and child
-    // extraction depend on the site or traversal. A concrete reference
+    // Cache only unwarped bodies. Argument maps and demand depend on the site. A concrete reference
     // identifies both the code and its captured bindings.
     let mut definitions = BTreeMap::new();
+    let mut validated = BTreeSet::new();
     let mut resolve = |k: &KernelRef| {
         definitions
             .entry(k.key())
@@ -880,9 +671,24 @@ fn search_with(
     };
     for n in a.dag().iter() {
         let id = a.id_of(n);
+        if let ExprData::Ref(k) | ExprData::Apply(k) = n.get()
+            && validated.insert(k.key())
+        {
+            crate::egraph::insert::validate_runtime_body(resolve(k).0.term()).map_err(
+                |reason| OptimizationError::Admission {
+                    unit: Some(k.key()),
+                    reason,
+                },
+            )?;
+        }
         let (callee, [x, y]) = match (n.get(), &*n.kids()) {
             (ExprData::Apply(k), &[x, y]) => (k, [a.id_of(x), a.id_of(y)]),
-            (ExprData::Ref(k), _) if !k.kernel().root().names_a_kernel() => (k, identity),
+            (ExprData::Ref(k), _)
+                if !k.kernel().root().names_a_kernel()
+                    || matches!(opening, Opening::Selective(_)) =>
+            {
+                (k, identity)
+            }
             (ExprData::Ref(k), _) => {
                 // Expose any inner call at the original coordinates. Its
                 // expansion is cut back to the priced leaf below.
@@ -906,15 +712,22 @@ fn search_with(
         // boundary in that structure, never to seed the e-graph.
         let (local, parent) = resolve(callee);
         let nested = exposed.contains(&id);
-        if parent || nested || matches!(opening, Opening::Selective(_)) {
-            let arguments = if [x, y]
+        if matches!(opening, Opening::Storage) && (nested || parent) {
+            // Placement needs inner sampled sites, not speculative arithmetic
+            // rewrites. The residual retains all terminal names.
+            let args = [x, y].map(|arg| caller.splice_replacing(a, arg, &cuts));
+            let r = caller.splice_term(local.term());
+            let expansion = caller.warp(r, args);
+            if parent {
+                cuts.push((id, expansion));
+                continue;
+            }
+            boundaries.entry(expansion).or_insert(leaf);
+        }
+        if matches!(opening, Opening::Selective(_)) {
+            let literal = [x, y]
                 .iter()
-                .any(|&arg| matches!(a.at(arg).get(), ExprData::Const(_)))
-            {
-                Arguments::Literal
-            } else {
-                Arguments::Computed
-            };
+                .any(|&arg| matches!(a.at(arg).get(), ExprData::Const(_)));
             // A named input also crosses a boundary. Expose the composition
             // in exact search so shared coordinate arithmetic (e.g. cell
             // metrics feeding an atlas lookup) can fold in the caller.
@@ -928,19 +741,32 @@ fn search_with(
             } else {
                 Crossing::Ordinary
             };
-            let site = CallSite {
-                arguments,
-                shared,
-                crossing,
-            };
+            let exposure = (shared, crossing);
             let open = *decisions
-                .entry((callee.key(), site))
-                .or_insert_with(|| site.worth_opening(&local, costs, &model));
-            if open || nested {
+                .entry((callee.key(), literal, exposure))
+                .or_insert_with(|| {
+                    prices_expansion(
+                        Expansion {
+                            body: &local,
+                            literal,
+                            shared,
+                            crossing,
+                        },
+                        costs,
+                        &model,
+                    )
+                });
+            // Native bodies were already validated. Price affects priority
+            // under the graph budget, never the equality of a legal pair.
+            if !open && native.is_some() {
+                deferred.insert(key);
+            }
+            let offer_body = native.is_some() || open;
+            if offer_body || nested {
                 let args = [x, y].map(|arg| caller.splice_replacing(a, arg, &cuts));
                 let r = caller.splice_term(local.term());
                 let expansion = caller.warp(r, args);
-                if open {
+                if offer_body {
                     alternatives.push((leaf, expansion));
                 } else {
                     boundaries.entry(expansion).or_insert(leaf);
@@ -969,18 +795,91 @@ fn search_with(
             *expansion = caller.splice_replacing(&source, *expansion, &cuts);
         }
     }
+    // The family rows can share one optimization root per canonical body. A mixture
+    // of open bodies and closed templates can introduce references back into
+    // a definition. Only a closed family is eligible for this representation.
+    //
+    // Both alternatives remain in the caller e-class. One name stands for
+    // calling the selected implementation, the other for splicing that
+    // very same implementation, with the site's own capture map.
+    let mut templates = BTreeMap::<Vec<u8>, Vec<KernelKey>>::new();
+    let mut inline_names = BTreeMap::new();
+    let mut reserved = 0usize;
+    if native.is_some() && calls.len() > 1 && calls.iter().all(|(key, c)| c.callee.key() == *key) {
+        let mut groups = BTreeMap::<Vec<u8>, Vec<KernelKey>>::new();
+        for (&key, c) in &calls {
+            groups
+                .entry(c.local.term().canonical().key)
+                .or_default()
+                .push(key);
+        }
+        let nodes = groups
+            .values()
+            .map(|keys| calls[&keys[0]].local.root().descendants().count())
+            .sum::<usize>();
+        let base = caller.at(outer).descendants().count();
+        let bound = base
+            .checked_add(nodes)
+            .and_then(|n| n.checked_add(calls.len()))
+            .expect("family budget overflow");
+        let cap = optimizer
+            .limits_for(crate::egraph::InputSize { classes: base })
+            .minted;
+        if groups.values().all(|keys| keys.len() > 1)
+            && bound <= cap
+            && search.share_definitions(super::invocation::family::Inputs {
+                expanded: groups
+                    .values()
+                    .map(|keys| {
+                        keys.len() as u128
+                            * calls[&keys[0]].local.root().descendants().count() as u128
+                    })
+                    .sum(),
+                unique: nodes as u128,
+                sites: calls.len() as u128,
+                preferred: (calls.len() - deferred.len()) as u128,
+            })
+        {
+            for (leaf, expansion) in &mut alternatives {
+                let ExprData::Ref(name) = caller.at(*leaf).get() else {
+                    panic!("unnamed template")
+                };
+                let key = name.key();
+                let alias = KernelStore::intern(&name.kernel().by_ref());
+                assert!(
+                    !leaves.contains_key(&alias.key()),
+                    "template name collision"
+                );
+                assert!(inline_names.insert(alias.key(), key).is_none());
+                leaves.insert(alias.key(), (alias.clone(), leaves[&key].1));
+                *expansion = caller.push_ref(alias);
+            }
+            reserved = nodes;
+            templates = groups;
+        }
+    }
     let mut alternatives: Vec<_> = alternatives
         .into_iter()
         .map(|(leaf, expansion)| (caller.at(leaf), caller.at(expansion)))
         .collect();
-    let reached = crate::egraph::budget_expansions(
-        caller.term(outer),
-        &mut alternatives,
+    let reached = crate::egraph::insert::Expansions {
+        term: caller.term(outer),
+        choices: &mut alternatives,
+    }
+    .rank(
         search,
+        |leaf| {
+            let ExprData::Ref(k) = leaf.get() else {
+                panic!("missing name on call alternative")
+            };
+            deferred.contains(&k.key())
+        },
         |classes| {
             optimizer
                 .limits_for(crate::egraph::InputSize { classes })
                 .minted
+                .checked_sub(reserved)
+                .expect("template exceeds caller budget")
         },
     );
     // A child exposed while considering a parent is not necessarily in
@@ -988,18 +887,69 @@ fn search_with(
     // that never discovered that child. Only project and price live sites.
     let discovered = calls.len();
     calls.retain(|_, call| reached[caller.at(call.leaf)]);
-    leaves.retain(|key, _| calls.contains_key(key));
+    leaves.retain(|key, _| calls.contains_key(key) || inline_names.contains_key(key));
     let job = Job {
         term: caller.term(outer),
         leaves: &leaves,
         alternatives: &alternatives,
     };
     let canon = job.term.canonical();
-    let obtained = saturated_for(&job, &canon, &mut optimizer)
-        .map_err(|reason| OptimizationError::Admission { unit: None, reason })?;
-    let frozen = obtained.saturated.frozen.problem();
-    let graph = frozen.egraph();
-    let class = frozen.root();
+    // A family of independent, held identity calls can share the
+    // implementation of one canonical definition. Keep its root separate
+    // from the caller: each binding has distinct input identities. An
+    // expansion can introduce back-edges to named leaves, which forbids
+    // reusing its result as a closed implementation.
+    let mut groups = templates;
+    if matches!(opening, Opening::Selective(_)) && alternatives.is_empty() {
+        for (key, call) in &calls {
+            if call.callee.key() == *key {
+                groups
+                    .entry(call.local.term().canonical().key)
+                    .or_default()
+                    .push(*key);
+            }
+        }
+    }
+    let mut size = if groups.is_empty() {
+        0
+    } else {
+        job.term.node().descendants().count()
+    };
+    let groups: Vec<_> = groups
+        .into_values()
+        .filter(|keys| {
+            if keys.len() < 2 {
+                return false;
+            }
+            let nodes = calls[&keys[0]].local.root().descendants().count();
+            let classes = size.checked_add(nodes).expect("definition size overflow");
+            let limit = optimizer
+                .limits_for(crate::egraph::InputSize { classes })
+                .minted;
+            if classes > limit {
+                return false;
+            }
+            size = classes;
+            true
+        })
+        .collect();
+    let definitions: Vec<_> = groups
+        .iter()
+        .map(|keys| (keys[0], calls[&keys[0]].local.term()))
+        .collect();
+    let obtained = match opening {
+        Opening::Storage => {
+            assert!(
+                alternatives.is_empty() && definitions.is_empty(),
+                "placement must not perform saturation"
+            );
+            None
+        }
+        Opening::Selective(_) => Some(
+            job.saturated_with_definitions(&canon, &mut optimizer, &definitions)
+                .map_err(|reason| OptimizationError::Admission { unit: None, reason })?,
+        ),
+    };
     // Several sites can share a coordinate. Expand it once across all
     // schedules, even when the coordinate itself contains applications.
     let mut expanded = a.clone();
@@ -1024,12 +974,31 @@ fn search_with(
             let shape = LatticeShape::new(tile);
             let mut prices = Prices {
                 base: costs.clone(),
-                model,
                 calls: BTreeMap::new(),
             };
+            let mut implementations = BTreeMap::new();
+            if let Some(obtained) = &obtained {
+                let frozen = &obtained.saturated;
+                let graph = frozen.frozen.problem().egraph();
+                assert_eq!(groups.len(), frozen.definitions.len());
+                for (keys, &root) in groups.iter().zip(&frozen.definitions) {
+                    let problem = Frozen::new(graph, root);
+                    let dag = extract_dag_over(problem.problem(), &Pricing { costs, shape });
+                    let (arena, r) = dag.to_arena(graph);
+                    let source = calls[&keys[0]].local.term().canonical();
+                    let (template, r) = arena.relink(r, &source.buffers, &source.uniforms);
+                    for key in keys {
+                        let slots = calls[key].local.term().canonical();
+                        assert_eq!(slots.key, source.key, "nonmatching definition");
+                        let implementation =
+                            template.clone().with_tables(slots.buffers, slots.uniforms);
+                        assert!(implementations.insert(*key, (implementation, r)).is_none());
+                    }
+                }
+            }
             let mut facts = vec![];
             let mut blocks = BTreeMap::new();
-            let mut direct = BTreeMap::new();
+            let mut recipes = BTreeMap::new();
             let mut links = BTreeMap::new();
             for (&key, call) in &calls {
                 let mut body = ExprArena::new();
@@ -1048,26 +1017,16 @@ fn search_with(
                 });
                 // A tile replaces a partition coordinate by a uniform.
                 // Other arguments keep the caller's already known scopes.
-                let actual = call.args.map(|arg| match partitions[&arg] {
-                    Some((axis, step)) if tile[axis] == step => Variance::CONST,
-                    _ => var[a.at(arg)],
-                });
-                // Repeated-frame planning has already exposed the nested
-                // sites in the caller. Recursively searching those sites
-                // here would saturate alternatives even for bodies later
-                // replaced by a table. Exact compilation still extracts
-                // each child on the traversal of its surviving axes.
-                let r = match &mut opening {
-                    Opening::Reachable => body.splice_term(call.local.term()),
-                    Opening::Selective(callees) => {
-                        // Only the child's own traversal is reusable. Keep
-                        // this caller's argument substitution and price local.
-                        let child = callees.extract(&call.callee, child_shape(shape, actual))?;
-                        body.splice(&child.0, child.1)
-                    }
+
+                // A late link executes this body as quoted. Never run a second
+                // extractor over it behind the caller's back.
+                let term = match implementations.get(&key) {
+                    Some((arena, root)) => arena.term(*root),
+                    None => call.local.term(),
                 };
-                let mut result = body.warp(r, args);
-                let (mut work, scope) = measured(&body, result, shape, &prices.base);
+                let r = body.splice_term(term);
+                let result = body.warp(r, args);
+                let (work, scope) = measured(&body, result, shape, &prices.base);
                 facts.push((key, scope));
                 if let Some(bake) = offer(Application {
                     call,
@@ -1076,25 +1035,9 @@ fn search_with(
                 }) {
                     let r = body.splice_term(bake.read.term());
                     let read = body.warp(r, args);
-                    let (lookup, variance) = measured(&body, read, shape, &prices.base);
-                    let prices = model.score_traced(
-                        Inputs {
-                            removed: work,
-                            read: lookup,
-                            setup: bake.setup,
-                            ..Inputs::default()
-                        },
-                        search.trace(),
-                    );
-                    let cost = prices.materialize;
-                    // Both implementations occupy the same opaque leaf.
-                    // Never assert filtered equality.
-                    if variance == scope {
-                        // The independent minimum is a quote to the caller.
-                        // The joint decision happens after extraction.
-                        direct.insert(key, (result, bake));
-                        work = prices.direct.min(cost);
-                        result = read;
+                    assert!(matches!(opening, Opening::Storage));
+                    if body.at(read).variance() == scope {
+                        assert!(recipes.insert(key, (read, bake)).is_none());
                     }
                 }
                 // Like CostModel::fold_cost, keep the maximum price for
@@ -1107,30 +1050,75 @@ fn search_with(
                 );
                 links.insert(key, (body, result));
             }
-            let view = graph.projected(facts);
-            let problem = Frozen::new(&view, class);
-            let dag = extract_dag_over(
-                problem.problem(),
-                &Pricing {
-                    costs: &prices,
-                    shape,
-                },
-            );
-            let (out, r) = dag.to_arena_with_refs(&view, |key| leaves[&key].0.clone());
-            // A frozen graph with opaque calls can be shared by callers
-            // with different uniform and buffer identities. Restore the
-            // current names before measuring sharing or linking any body.
-            let frozen = &obtained.saturated;
-            let (mut out, r) =
-                if frozen.uniforms == canon.uniforms && frozen.buffers == canon.buffers {
+            let (mut out, r) = if let Some(obtained) = &obtained {
+                // Price a held application over the caller's actual DAG.
+                // A source sibling can already demand an entire nested
+                // result. Never charge its body to both names. Speculative
+                // calls in an expansion are not source siblings.
+                for (&alias, &key) in &inline_names {
+                    // The ordinary price of the already selected definition,
+                    // before any invocation overhead. No second saturation.
+                    let unit = prices.calls[&key];
+                    assert!(prices.calls.insert(alias, unit).is_none());
+                    let (body, root) = &links[&key];
+                    facts.push((alias, body.at(*root).variance()));
+                }
+                if let Some(abi) = native {
+                    // The native callee cannot borrow an operation from a sibling
+                    // in the caller. Only the expanded alternative can share.
+                    for (&key, (body, root)) in &links {
+                        let profile = super::invocation::Profile::at(body, *root, costs);
+                        let price = profile.price(abi, search);
+                        *prices.calls.get_mut(&key).expect("unpriced application") = price;
+                    }
+                } else {
+                    prices.quote_shared(job.term, &links, shape);
+                }
+                let frozen = &obtained.saturated;
+                let original = frozen.frozen.problem();
+                let view = original.egraph().projected(facts);
+                let problem = Frozen::new(&view, original.root());
+                let dag = extract_dag_over(
+                    problem.problem(),
+                    &Pricing {
+                        costs: &prices,
+                        shape,
+                    },
+                );
+                let (out, r) = dag.to_arena_with_refs(&view, |key| leaves[&key].0.clone());
+                let result = if frozen.uniforms == canon.uniforms && frozen.buffers == canon.buffers
+                {
                     (out, r)
                 } else {
                     job.restore_names(frozen, &canon, out, r)
                 };
-            #[cfg(feature = "saturation-telemetry")]
-            if tile == extent {
-                obtained.record(dag.report, &out, r);
-            }
+                let result = if inline_names.is_empty() {
+                    result
+                } else {
+                    let (source, root) = result;
+                    let mut arena = ExprArena::new();
+                    let mut cuts = Vec::new();
+                    for n in source.at(root).descendants() {
+                        let ExprData::Ref(name) = n.get() else {
+                            continue;
+                        };
+                        if let Some(key) = inline_names.get(&name.key()) {
+                            let (body, id) = &links[key];
+                            cuts.push((source.id_of(n), arena.splice_term(body.term(*id))));
+                        }
+                    }
+                    let r = arena.splice_replacing(&source, root, &cuts);
+                    (arena, r)
+                };
+                #[cfg(feature = "saturation-telemetry")]
+                if tile == extent {
+                    obtained.record(dag.report, &result.0, result.1);
+                }
+                result
+            } else {
+                assert_eq!(tile, extent, "placement cannot introduce a traversal");
+                (caller.clone(), outer)
+            };
             let live: Vec<_> = out
                 .at(r)
                 .descendants()
@@ -1139,19 +1127,77 @@ fn search_with(
                     _ => None,
                 })
                 .collect();
-            let selected = shared_reads(
-                out.term(r),
-                &live,
-                &mut links,
-                &direct,
-                Pricing {
-                    shape,
-                    costs: &prices,
-                },
-            );
+            let selected = if recipes.is_empty() {
+                BTreeSet::new()
+            } else {
+                let selected = crate::egraph::extract::storage::Applications {
+                    live: &live,
+                    links: &links,
+                    recipes: &recipes,
+                }
+                .select(out.term(r), shape, search)
+                .map_err(|reason| OptimizationError::Admission { unit: None, reason })?;
+                // Only selected, authorized recipes replace a named call.
+                for key in &selected {
+                    links.get_mut(key).expect("missing cache site").1 = recipes[key].0;
+                }
+                selected
+            };
             let (sampled, retained): (Vec<_>, Vec<_>) =
                 live.into_iter().partition(|k| selected.contains(k));
             let callee = |key| calls[&key].callee.key();
+            let residual = if native.is_some() {
+                assert!(
+                    sampled.is_empty(),
+                    "native call changed the sampling contract"
+                );
+                let mut program = ExprArena::new();
+                let mut replace = Vec::new();
+                for n in out.at(r).descendants() {
+                    let ExprData::Ref(name) = n.get() else {
+                        continue;
+                    };
+                    // A leaf is a fully applied site. Use exactly the implementation
+                    // quoted to the extractor, including warp and captured bindings.
+                    let (body, root) = &links[&name.key()];
+                    let mut definition = ExprArena::new();
+                    let result = definition.splice_term(body.term(*root));
+                    assert!(
+                        !definition.at(result).names_a_kernel(),
+                        "unresolved nested call"
+                    );
+                    let callee = KernelStore::intern(&Kernel::from_parts(definition, result));
+                    replace.push((out.id_of(n), program.push_ref(callee)));
+                }
+                let entry = program.splice_replacing(&out, r, &replace);
+                Some((program, entry))
+            } else if obtained.is_some() {
+                None
+            } else {
+                let mut named = ExprArena::new();
+                // Keep every discovered leaf even when no filtered read
+                // won. Reverting to the source would hide nested sites.
+                let id = {
+                    // Preserve exact composites. Replace only reads for which
+                    // this caller granted reconstruction permission.
+                    let mut cuts = Vec::new();
+                    for node in out.at(r).descendants() {
+                        if let ExprData::Ref(k) = node.get() {
+                            let id = if selected.contains(&k.key()) {
+                                let (read, value) = &links[&k.key()];
+                                named.splice(read, *value)
+                            } else if k.key() == callee(k.key()) {
+                                named.push_ref(k.clone())
+                            } else {
+                                named.splice_term(k.kernel().term())
+                            };
+                            cuts.push((out.id_of(node), id));
+                        }
+                    }
+                    named.splice_replacing(&out, r, &cuts)
+                };
+                Some((named, id))
+            };
             let retained_callees: Vec<_> = retained.into_iter().map(callee).collect();
             let linked = pixelflow_ir::passes::link(&mut out, r, &links);
             let mut clean = ExprArena::new();
@@ -1172,6 +1218,7 @@ fn search_with(
             }
             let (clean, root) = clean.relink(root, clean.buffers(), &uniforms);
             plans.push(ApplicationPlan {
+                residual,
                 plan: TileProgram {
                     arena: clean,
                     root,
@@ -1183,7 +1230,7 @@ fn search_with(
                 retained_callees,
                 sampled: sampled.into_iter().map(callee).collect(),
                 #[cfg(test)]
-                saturation: Some(obtained.saturated.clone()),
+                saturation: obtained.as_ref().map(|o| o.saturated.clone()),
             });
         }
     }
@@ -1195,6 +1242,7 @@ fn search_with(
 // and the outer argument's frequency. Never take a Cartesian product
 // of two projections of the same traversal. Individual nodes are priced
 // with their exact pulled-back dependencies above.
+#[cfg(test)]
 fn child_shape(parent: LatticeShape, [a, b]: [Variance; 2]) -> LatticeShape {
     let [w, h] = parent.extent();
     let independent = |v| match v {
@@ -1221,36 +1269,32 @@ fn child_shape(parent: LatticeShape, [a, b]: [Variance; 2]) -> LatticeShape {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::optimize_runtime;
+    use crate::runtime::{Program, Run, optimize_runtime, saturated_for};
     use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
 
     #[test]
-    fn two_warps_can_share_the_child_but_a_transpose_needs_the_other_shape() {
+    fn the_caller_prices_two_warps_and_a_transpose_in_their_actual_coordinates() {
         let x = Kernel::x();
         let y = Kernel::y();
         let name = x.by_ref();
-        let key = x.term().key();
         let mut callees = Callees::default();
         let wide = LatticeShape::new([17, 3]);
-        let tall = LatticeShape::new([3, 17]);
-        // Both parents read the same child at full rate, with different
-        // coordinates. A parent may also transpose the traversal.
-        for (u, v, extent) in [
-            (x.abs(), y.clone(), wide.extent()),
-            (x.floor(), y.clone(), wide.extent()),
-            (y.clone(), x.clone(), tall.extent()),
+        for (u, v) in [
+            (x.abs(), y.clone()),
+            (x.floor(), y.clone()),
+            (y.clone(), x.clone()),
         ] {
             let field = name.at(u, v);
             let (a, root) = callees.optimize(field.term(), wide).expect("extract warp");
             assert!(!a.at(root).names_a_kernel());
             assert_eq!(a.term(root).canonical(), field.linked().term().canonical());
-            assert!(
-                callees.bodies.contains_key(&(key, extent)),
-                "missing {key:?} at {extent:?} in {:?}",
-                callees.bodies.keys()
-            );
+            // No per-callee extraction table. The caller owns the warp.
+            let plan = search(field.term(), wide.extent(), |_, _, _| None)
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert!(plan.saturation.is_some());
         }
-        assert_eq!(callees.bodies.len(), 2);
     }
 
     #[test]
@@ -1271,16 +1315,12 @@ mod tests {
             let (a, r) = callees.optimize(root.term(), shape).expect("nested calls");
             assert!(!a.at(r).names_a_kernel());
             assert_eq!(a.term(r).canonical().uniforms, vec![input.decl()]);
-            for unit in [&left, &right, &child] {
-                assert!(
-                    callees.bodies.contains_key(&(unit.term().key(), [3, 17])),
-                    "missing nested extraction for {:?} in {:?}",
-                    unit.term().key(),
-                    callees.bodies.keys()
-                );
+            // A reassociated sum can have a different syntax. Both coordinate
+            // operations and the current captured input must remain live.
+            for kind in [OpKind::Floor, OpKind::Abs] {
+                assert!(a.at(r).descendants().any(|n| n.kind() == kind));
             }
         }
-        assert_eq!(callees.bodies.len(), 6);
     }
 
     #[test]
@@ -1478,12 +1518,17 @@ mod tests {
         });
         let large = (0..12).fold(Kernel::x(), |a, _| a.sin());
         let full = 12 * model.costs.cost(OpKind::Sin) as u128;
-        let open = |m: &SearchModel, crossing| {
-            CallSite {
-                crossing,
-                ..CallSite::OPAQUE
-            }
-            .worth_opening(&large, &m.costs, &m.calls)
+        let open = |m: &SearchModel, why| {
+            prices_expansion(
+                Expansion {
+                    body: &large,
+                    literal: false,
+                    shared: 0,
+                    crossing: why,
+                },
+                &m.costs,
+                &m.calls,
+            )
         };
         assert!(!open(&model, Crossing::Ordinary));
         assert!(open(&model, Crossing::Parent));
@@ -1544,38 +1589,57 @@ mod tests {
     #[test]
     fn opening_prices_the_body_before_saturation() {
         let costs = CostModel::latency_prior();
-        let small = Kernel::x().add(&Kernel::y());
-        let computed = CallSite::OPAQUE;
-        let literal = CallSite {
-            arguments: Arguments::Literal,
-            ..computed
+        let worth_opening = |body: &Kernel, literal, model: &CacheModel| {
+            prices_expansion(
+                Expansion {
+                    body,
+                    literal,
+                    shared: 0,
+                    crossing: Crossing::Ordinary,
+                },
+                &costs,
+                model,
+            )
         };
-        assert!(computed.worth_opening(&small, &costs, &CacheModel::default()));
+        let small = Kernel::x().add(&Kernel::y());
+        assert!(worth_opening(&small, false, &CacheModel::default()));
         let mut model = CacheModel::default();
         model.hold.calls = 0;
-        assert!(!computed.worth_opening(&small, &costs, &model));
+        assert!(!worth_opening(&small, false, &model));
         let large = (0..12).fold(small, |v, _| v.sin());
         model.hold.shared_factors = 1_000_000;
-        assert!(
-            CallSite {
+        assert!(prices_expansion(
+            Expansion {
+                body: &large,
+                literal: false,
                 shared: 2,
-                ..computed
-            }
-            .worth_opening(&large, &costs, &model)
-        );
-        assert!(!computed.worth_opening(&large, &costs, &model));
-        model.hold.literals = 1_000_000;
-        assert!(literal.worth_opening(&large, &costs, &model));
-        assert!(!literal.worth_opening(&large, &costs, &CacheModel::default()));
-        let loop_body = |i: &Kernel| Kernel::x().mul(i);
-        assert!(computed.worth_opening(
-            &Kernel::sum_over(2, loop_body),
+                crossing: Crossing::Ordinary
+            },
             &costs,
+            &model
+        ));
+        assert!(!prices_expansion(
+            Expansion {
+                body: &large,
+                literal: false,
+                shared: 0,
+                crossing: Crossing::Ordinary
+            },
+            &costs,
+            &model
+        ));
+        model.hold.literals = 1_000_000;
+        assert!(worth_opening(&large, true, &model));
+        assert!(!worth_opening(&large, true, &CacheModel::default()));
+        let loop_body = |i: &Kernel| Kernel::x().mul(i);
+        assert!(worth_opening(
+            &Kernel::sum_over(2, loop_body),
+            false,
             &CacheModel::default()
         ));
-        assert!(!literal.worth_opening(
+        assert!(!worth_opening(
             &Kernel::sum_over(64, loop_body),
-            &costs,
+            true,
             &CacheModel::default()
         ));
         let call = large.at(Kernel::y(), Kernel::x());
@@ -1688,12 +1752,34 @@ mod tests {
             let apart = Program::of(around.term()).optimize(run).unwrap();
             let chosen = crate::runtime::optimize_runtime(around.term(), shape).unwrap();
             assert!(!chosen.0.at(chosen.1).names_a_kernel());
-            assert!(work(&chosen) <= work(&apart));
+            assert!(
+                work(&chosen) <= work(&apart),
+                "chosen {} {:?} apart {} {:?}",
+                work(&chosen),
+                chosen
+                    .0
+                    .at(chosen.1)
+                    .descendants()
+                    .map(|n| n.kind())
+                    .collect::<Vec<_>>(),
+                work(&apart),
+                apart
+                    .0
+                    .at(apart.1)
+                    .descendants()
+                    .map(|n| n.kind())
+                    .collect::<Vec<_>>()
+            );
         }
 
-        // A large body keeps the budget its name reserves for it.
+        // A large name stays opaque within the same caller search.
         let large = (0..64).fold(inner, |k, _| k.sin()).by_ref();
-        assert!(frame(large.add(&x).term(), shape, &mut Callees::default()).is_none());
+        let plan = search(large.add(&x).term(), shape.extent(), |_, _, _| None)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(plan.saturation.is_some());
+        assert!(plan.held > 0);
     }
 
     #[test]
@@ -1708,7 +1794,10 @@ mod tests {
             let y = a.push_var(1);
             let r = a.push_gather(slot, x, y);
             let caller = call.add(&bias.kernel()).add(&Kernel::from_parts(a, r));
-            let p = repeated(caller.term(), [13, 9], |_, _, _| None).unwrap();
+            let p = search(caller.term(), [13, 9], |_, _, _| None)
+                .unwrap()
+                .pop()
+                .unwrap();
             assert_eq!(p.plan.arena.uniforms(), &[bias.decl()]);
             assert_eq!(p.plan.arena.buffers(), &[input]);
             p.saturation.unwrap()
@@ -1730,8 +1819,12 @@ mod tests {
         let field = call.by_ref();
         let plan = repeated(field.term(), [32; 2], |_, _, _| None).unwrap();
         assert_eq!(plan.held, 1);
-        let graph = &plan.saturation.as_ref().unwrap().frozen;
-        assert!(graph.problem().egraph().num_classes() < 64);
+        assert!(plan.saturation.is_none(), "placement built a second graph");
+        assert!(
+            plan.residual
+                .as_ref()
+                .is_some_and(|(a, r)| a.at(*r).names_a_kernel())
+        );
         assert_eq!(
             plan.plan
                 .arena
@@ -1778,7 +1871,7 @@ mod tests {
     }
 
     #[test]
-    fn one_planner_saturation_with_and_without_reconstruction() {
+    fn only_exact_residuals_run_saturation() {
         let x = Kernel::x();
         let y = Kernel::y();
         let art = Kernel::sum_over(3, |i| (0..12).fold(x.mul(&y).add(i), |v, _| v.sin()));
@@ -1810,12 +1903,10 @@ mod tests {
         let costly = priced(1_000_000_000);
         assert_eq!(cheap.sampled.len(), 1);
         assert_eq!(cheap.plan.arena.buffers().len(), 1);
-        // Whether the read is taken is extraction's choice, never
-        // saturation's: both planner runs share one graph.
-        assert!(std::sync::Arc::ptr_eq(
-            costly.saturation.as_ref().unwrap(),
-            cheap.saturation.as_ref().unwrap()
-        ));
+        // Filtered reads have a distinct sampling contract. Only the exact
+        // residual enters expression search.
+        assert!(cheap.saturation.is_none() && costly.saturation.is_none());
+        assert!(exact.saturation.is_some());
         for plan in [exact, costly] {
             assert!(plan.sampled.is_empty());
             assert!(plan.plan.arena.buffers().is_empty());

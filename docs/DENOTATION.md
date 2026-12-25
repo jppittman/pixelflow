@@ -450,12 +450,15 @@ with prepared entries never calls the optimizer.
 optimized; `Kernel → program` by `P` is closed and is the only place
 anything is optimized. "There is no tier": the JIT is `P` run at runtime
 and a build-time compile is `P` run at build time with the same key.
-Optimization is a deterministic function of the arena, the shape and the
-optimizer configuration (rule set and order, cost table, budget, guide and
-reranker identity), and the compile cache key is exactly that triple. The
-budget is denominated in rule applications, deterministic in the input;
-wall clock is a fail-loud ceiling that panics the build, never a budget
-dimension and never a reason to emit a worse kernel.
+For a fixed policy, optimization depends on the term, shape, target, rule
+order, costs and application budget. [Saturation](../pixelflow-search/src/egraph/optimizer.rs)
+can reuse an explored graph across compatible extraction requests. A
+runtime scheduling callback has no persistent graph key. The ordinary
+[JIT cache](../pixelflow-codegen/src/jit_cache.rs) holds the target fixed
+for the process. Its key uses the expanded expression with canonical input
+slots and the shape. Where applicable it also includes the expression as
+written and the named-row checkpoint. Wall time is a safety ceiling.
+Exceeding it fails the build.
 
 **The five laws** (`archive/plans/2026-09-02-optimizer-api.md`, as audited):
 
@@ -472,18 +475,16 @@ dimension and never a reason to emit a worse kernel.
    extracted result denotes the same function; a guide changes cost and
    compile time, never meaning. Follows from 1–3; a guide only orders and
    truncates.
-5. **Cost and extraction.** A non-additive cost enters as a `Reranker` over
-   whole extractions, never as a pass. The first half, "an additive cost
-   makes `extract_dag` an argmin", is **violated**: extraction runs a tree
-   DP and a shared-DAG DP (#1116) and keeps the cheaper by true DAG cost,
-   but both choose greedily bottom-up, so neither is an argmin. Sharing is
-   priced (each distinct node once), with a fold body as a scope: paid `trips`
-   times, sharing nothing with the code around it, no hoisting credit, so the
-   DAG price of a term without sharing equals its tree price. An `If` pays half of what only one
-   arm reads (rounded half up, as the tree price averages the arms) and the rest
-   once, in full; exclusivity is judged against the `If`'s own operands, so an
-   outer reader makes it overcharge, never undercharge. Said so in
-   `extract.rs`; nothing may assume otherwise.
+5. **Cost and extraction.** One `CostFunction` prices alternatives and
+   complete selections at the requested shape. The [extractor](../pixelflow-search/src/egraph/extract.rs)
+   builds a tree candidate. When the policy admits the shared pass, it also
+   accounts for shared producers and checks changes against the whole root.
+   Fold multiplicity and conditional demand affect the price of each use.
+   Selection compares the completed candidates on the same scale, keeping
+   the tree on ties. `TreeOnly` records a policy skip or exhaustion of the
+   shared pass's reach-set budget. Even additive costs give no guarantee
+   of a global minimum. Two choices can improve the result together while
+   each would lose in isolation.
 
 Because rules are equalities of meaning, the optimizer may produce a
 different answer than the unoptimized term wherever no value was promised
@@ -592,7 +593,7 @@ Each of these was once a thing here. The date is when it stopped.
 | `Field`, the combinator tier, a scalar fallback, SSE2 | the JIT's tier | 2026-09-22 |
 | a lattice origin or coordinate frame, Z and W axes, `Union` of ranges | a contramap on the kernel; a `Uniform`; one index range | 2026-09-06, 2026-09-09 |
 | variance as a type parameter (`Varying`/`Uniform` wrappers) | a computed factorization | 2026-09 |
-| a learned extraction cost model | the latency prior, with a `Reranker` seam | 2026-09-01 |
+| a separate `Reranker` after extraction | the same cost function for alternative and complete program prices | 2026-12-24 |
 | a lattice traversal baked into the IR as folds | the CPU backend's own pass chain | 2026-10-15 |
 | `f32` as the default number, for pixels or inside the compiler | one algebra among several, chosen by cost | 2026-12-22 |
 | `matmul` as a primitive | a fold over a shared bound index | never was |

@@ -80,7 +80,7 @@ use pixelflow_pipeline::training::guide_linear::{
 };
 use pixelflow_pipeline::training::split::{assert_train_fence, train_fence_keys};
 use pixelflow_pipeline::training::stats::percentile_sorted;
-use pixelflow_search::egraph::{
+use pixelflow_search::egraph::native::{
     AnytimeCurveOutput, ApplicationId, Budget, CostModel, EpisodeLabels, KeepJournal, Optimizer,
     RuleId, RuleSet, config_for_node_count, run_anytime_curve,
 };
@@ -376,7 +376,7 @@ fn rule_label_of(rules: &RuleSet, id: RuleId) -> String {
 }
 
 fn strict_positives(out: &AnytimeCurveOutput) -> BTreeSet<ApplicationId> {
-    EpisodeLabels::compute_strict(&out.egraph, out.root, &out.extraction.choices).load_bearing
+    EpisodeLabels::compute_strict(&out.egraph, out.root, out.extraction.choices()).load_bearing
 }
 
 fn prefix_diag(
@@ -541,7 +541,7 @@ struct CurveInput<'a> {
 fn arm_optimizer(input: &CurveInput<'_>, guide: Option<Box<dyn SaturationGuide>>) -> Optimizer {
     Optimizer::production()
         .cost(input.costs.clone())
-        .guide(guide)
+        .guide(guide.map(pixelflow_search::nnue::guide::into_policy))
         .observe(Some(Box::new(KeepJournal)))
         .budget(Budget::Explicit {
             iterations: SWEEP_SAFETY_CEILING,

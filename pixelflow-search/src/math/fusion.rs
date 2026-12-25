@@ -12,6 +12,7 @@
 //!
 
 use crate::arena_pat;
+use crate::egraph::decision::binding;
 use crate::egraph::{EClassId, EGraph, ENode, Rewrite, RewriteAction, RootShapes};
 use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::{ExprArena, ExprId};
@@ -48,7 +49,20 @@ impl Rewrite for FmaFusion {
         RootShapes::kind(OpKind::Add)
     }
 
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
+            graph,
+            binding::Member { class: site, node },
+            binding::Order::FIRST,
+        )
+    }
+
+    fn scheduled(
+        &self,
+        egraph: &EGraph,
+        binding::Member { class: _, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
         // Match: Add(Mul(a, b), c)
         let &ENode::Op { op, children } = node else {
             return None;
@@ -63,19 +77,15 @@ impl Rewrite for FmaFusion {
         let left = children[0];
         let right = children[1];
 
-        // Try left = Mul(a, b), right = c
-        if let Some((a, b)) = extract_mul(egraph, left) {
-            let node = ENode::apply(OpKind::MulAdd, &[a, b, right]);
-            return Some(RewriteAction::Create(node));
-        }
-
-        // Try left = c, right = Mul(a, b)
-        if let Some((a, b)) = extract_mul(egraph, right) {
-            let node = ENode::apply(OpKind::MulAdd, &[a, b, left]);
-            return Some(RewriteAction::Create(node));
-        }
-
-        None
+        let product = |source: binding::Operand, addend| {
+            source.binary(egraph, OpKind::Mul).map(move |(row, a, b)| {
+                let fused = ENode::apply(OpKind::MulAdd, &[a, b, addend]);
+                (row, RewriteAction::Create(fused))
+            })
+        };
+        let choices = product(binding::Operand::Left(left), right)
+            .chain(product(binding::Operand::Swapped(right), left));
+        order.select(egraph, choices)
     }
 
     fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
@@ -119,37 +129,33 @@ impl Rewrite for RecipSqrt {
         RootShapes::kinds(&[OpKind::Div, OpKind::Recip])
     }
 
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
-        // Match: Div(1, Sqrt(x)) or Recip(Sqrt(x))
-        let &ENode::Op { op, children } = node else {
-            return None;
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
+            graph,
+            binding::Member { class: site, node },
+            binding::Order::FIRST,
+        )
+    }
+
+    fn scheduled(
+        &self,
+        graph: &EGraph,
+        binding::Member { class: _, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
+        let operand = match (node.op()?, node.children_slice()) {
+            (OpKind::Div, &[num, denom]) if is_one(graph, num) => binding::Operand::Right(denom),
+            (OpKind::Recip, &[arg]) => binding::Operand::Left(arg),
+            _ => return None,
         };
-
-        match op {
-            OpKind::Div if children.len() == 2 => {
-                // Check if numerator is 1
-                let num = children[0];
-                let denom = children[1];
-
-                if !is_one(egraph, num) {
-                    return None;
-                }
-
-                // Check if denominator is sqrt(x)
-                if let Some(x) = extract_sqrt(egraph, denom) {
-                    return Some(RewriteAction::Create(ENode::apply(OpKind::Rsqrt, &[x])));
-                }
-            }
-            OpKind::Recip if children.len() == 1 => {
-                // Check if argument is sqrt(x)
-                if let Some(x) = extract_sqrt(egraph, children[0]) {
-                    return Some(RewriteAction::Create(ENode::apply(OpKind::Rsqrt, &[x])));
-                }
-            }
-            _ => {}
-        }
-
-        None
+        let choices =
+            super::bindings::unary_operand(graph, operand, OpKind::Sqrt).map(|(row, x)| {
+                (
+                    row,
+                    RewriteAction::Create(ENode::apply(OpKind::Rsqrt, &[x])),
+                )
+            });
+        order.select(graph, choices)
     }
 
     fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
@@ -165,35 +171,11 @@ impl Rewrite for RecipSqrt {
 // Helper Functions
 // ============================================================================
 
-fn extract_mul(egraph: &EGraph, class: EClassId) -> Option<(EClassId, EClassId)> {
-    for node in egraph.nodes(class) {
-        if let &ENode::Op { op, children } = node
-            && op == OpKind::Mul
-            && children.len() == 2
-        {
-            return Some((children[0], children[1]));
-        }
-    }
-    None
-}
-
 fn is_one(egraph: &EGraph, class: EClassId) -> bool {
     egraph
         .nodes(class)
         .filter_map(ENode::as_f32)
         .any(|v| (v - 1.0).abs() < 1e-10)
-}
-
-fn extract_sqrt(egraph: &EGraph, class: EClassId) -> Option<EClassId> {
-    for node in egraph.nodes(class) {
-        if let &ENode::Op { op, children } = node
-            && op == OpKind::Sqrt
-            && children.len() == 1
-        {
-            return Some(children[0]);
-        }
-    }
-    None
 }
 
 // ============================================================================

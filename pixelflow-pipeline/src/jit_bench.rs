@@ -324,9 +324,12 @@ fn assert_plausible(raw_ns: f64, op_count: usize) {
 /// folding produced the arena the caller hands us, which is what identifies
 /// legitimately-instant constant-folded expressions for the plausibility
 /// floor (audit M4).
+#[cfg(test)]
 fn op_count(arena: &ExprArena, root: ExprId) -> usize {
-    arena
-        .at(root)
+    term_op_count(arena.term(root))
+}
+fn term_op_count(term: pixelflow_ir::Term<'_>) -> usize {
+    term.node()
         .descendants()
         .filter(|n| !matches!(n.kind(), OpKind::Var | OpKind::Const | OpKind::Buffer))
         .count()
@@ -849,18 +852,26 @@ impl BenchProgram {
         root: ExprId,
         shape: LatticeShape,
     ) -> Result<Self, BenchError> {
-        if !arena.buffers().is_empty() {
-            return Err(BenchError::UnboundBuffers(arena.buffers().len()));
+        Self::prepare_lattice(arena.term(root), shape, || compile(arena, root, shape))
+    }
+
+    fn prepare_lattice(
+        term: pixelflow_ir::Term<'_>,
+        shape: LatticeShape,
+        emit: impl FnOnce() -> Result<CompileResult, CompileError>,
+    ) -> Result<Self, BenchError> {
+        if !term.env().buffers.is_empty() {
+            return Err(BenchError::UnboundBuffers(term.env().buffers.len()));
         }
         assert!(!shape.extent().contains(&0), "empty benchmark extent");
-        let image = compile(arena, root, shape).map_err(BenchError::CompileFailed)?;
-        let uniforms = pixelflow_ir::Bindings::new(arena.uniforms());
+        let image = emit().map_err(BenchError::CompileFailed)?;
+        let uniforms = pixelflow_ir::Bindings::new(&term.env().uniforms);
         let uniforms = uniforms.values().map_err(BenchError::OpenArguments)?;
         Ok(Self {
             image,
             uniforms: uniforms.to_vec(),
             shape,
-            ops: op_count(arena, root),
+            ops: term_op_count(term),
         })
     }
 

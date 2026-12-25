@@ -6,7 +6,7 @@
 //! (`bin/skew_test_linear_guide.rs`) share exactly one definition of "what
 //! a strict-label JSONL row means as a feature vector" and "what the linear
 //! model's forward pass computes" — the same anti-drift discipline
-//! `pixelflow_search::egraph::candidate`'s own module doc states ("there is
+//! `pixelflow_search::egraph::native::candidate`'s own module doc states ("there is
 //! exactly one place a caller can get this wrong"). Two independent
 //! re-derivations of this encoding were exactly the failure mode the skew
 //! test exists to catch; keeping both binaries importing the same `Sample`/
@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use pixelflow_ir::OpKind;
-use pixelflow_search::egraph::{Fingerprint, RuleId, RuleSet};
+use pixelflow_search::egraph::native::{Fingerprint, RuleId, RuleSet};
 use pixelflow_search::nnue::guide::linear::{
     LinearCandidateGuide, LinearWeights, PerRuleRateGuide,
 };
@@ -105,7 +105,7 @@ pub fn op_index_table() -> (Vec<String>, HashMap<String, usize>) {
 /// Build the canonical-rule-label -> dense-slot table for THIS build's
 /// production rule set, alongside the labels in slot order.
 ///
-/// The labels are [`pixelflow_search::egraph::rule_label`]'s own spelling
+/// The labels are [`pixelflow_search::egraph::native::rule_label`]'s own spelling
 /// (via [`RuleSet::label_of`]), so a checkpoint written keyed by label reads
 /// back into the same slots on any build whose rule set still contains those
 /// rules — and loudly fails to on one that does not.
@@ -603,7 +603,7 @@ mod tests {
 ///
 /// # Rule identity
 ///
-/// `rule_names` holds [`pixelflow_search::egraph::rule_label`]'s canonical
+/// `rule_names` holds [`pixelflow_search::egraph::native::rule_label`]'s canonical
 /// labels in `w_rule` slot order, and `rule_fingerprint` is the
 /// [`RuleSet::fingerprint`] of the vocabulary they came from. Together they
 /// are what makes `w_rule` safe to read on another build: a same-length
@@ -1078,7 +1078,7 @@ mod checkpoint_tests {
         // Same rules, reversed order: same length, same names, different
         // fingerprint.
         ckpt.rule_fingerprint = {
-            let mut reversed = pixelflow_search::egraph::all_rules();
+            let mut reversed = pixelflow_search::egraph::native::all_rules();
             reversed.reverse();
             format!("{}", RuleSet::new(reversed).fingerprint())
         };

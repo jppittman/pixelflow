@@ -593,7 +593,7 @@ pub fn analyze_neighborhood(n: usize, f: &[f64], valid: BitMask) -> Neighborhood
 mod tests {
     use super::*;
     use pixelflow_ir::{ExprArena, LatticeShape, OpKind};
-    use pixelflow_search::egraph::{CostModel, Extraction, Optimizer, Vocabulary, insert};
+    use pixelflow_search::egraph::native::{CostModel, Extraction, Optimizer, Vocabulary, insert};
 
     #[test]
     fn fwht_parseval_and_mobius_exact_cubic_recovery() {

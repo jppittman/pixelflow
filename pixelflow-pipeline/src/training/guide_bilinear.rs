@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use pixelflow_ir::OpKind;
-use pixelflow_search::egraph::{RuleId, RuleSet};
+use pixelflow_search::egraph::native::{RuleId, RuleSet};
 use pixelflow_search::nnue::factored::EMBED_DIM;
 use pixelflow_search::nnue::guide::CandidateSummary;
 use pixelflow_search::nnue::guide::bilinear::BilinearWeights;
@@ -288,7 +288,7 @@ pub fn load_bilinear_guide(
 /// carried forward. That keeps `BilinearCandidateGuide::new`'s refusal
 /// meaningful: a checkpoint from another vocabulary produces a fingerprint
 /// this function refuses to invent, and the load fails here.
-fn parse_fingerprint(text: &str) -> pixelflow_search::egraph::Fingerprint {
+fn parse_fingerprint(text: &str) -> pixelflow_search::egraph::native::Fingerprint {
     let live = RuleSet::production();
     let live_fp = live.fingerprint();
     assert_eq!(

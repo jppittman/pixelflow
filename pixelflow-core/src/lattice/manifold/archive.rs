@@ -1,0 +1,202 @@
+//! Build-local, closed execution plans. Instructions are linked by the
+//! target loader. This stream describes only slots, tables and demand.
+//! Equal code can serve many distinct captures. No sampled pixels cross.
+use super::{Vec, term};
+use crate::lattice::materialize::domain::Gate;
+use alloc::{collections::BTreeMap, sync::Arc};
+pub use pixelflow_codegen::emit::CompiledKernel;
+use pixelflow_ir::OpKind;
+
+/// Manifest and unique host text sections shared across the schedules of one scene.
+#[derive(Default)]
+pub struct Archive {
+    pub(crate) data: Vec<u8>,
+    text: BTreeMap<Vec<u8>, usize>,
+    tables: BTreeMap<Vec<u32>, usize>,
+}
+impl Archive {
+    /// End one schedule and keep the shared dictionaries for the next.
+    #[must_use]
+    pub fn take_layout(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.data)
+    }
+    /// Consume the build output in the order expected by the linker.
+    #[must_use]
+    pub fn finish(self) -> (Vec<u8>, Vec<Vec<u8>>) {
+        assert!(self.data.is_empty(), "unfinished scene layout");
+        let mut code = alloc::vec![Vec::new();self.text.len()];
+        for (bytes, i) in self.text {
+            code[i] = bytes;
+        }
+        let mut tables = alloc::vec![Vec::new();self.tables.len()];
+        for (words, i) in self.tables {
+            tables[i] = words;
+        }
+        let mut bytes = Vec::new();
+        term::word(&mut bytes, tables.len());
+        for words in tables {
+            term::word(&mut bytes, words.len());
+            for v in words {
+                bytes.extend(v.to_le_bytes());
+            }
+        }
+        (bytes, code)
+    }
+    pub(crate) fn capture(&mut self, words: &[u32]) {
+        // Only immutable bytes can be shared. Slot identities and shapes
+        // are emitted separately for every use, even within one schedule.
+        let i = match self.tables.get(words) {
+            Some(&i) => i,
+            None => {
+                let i = self.tables.len();
+                self.tables.insert(words.to_vec(), i);
+                i
+            }
+        };
+        self.word(i);
+    }
+    pub(crate) fn entry(&mut self, code: &CompiledKernel) {
+        // Intern storage after selection. The call site's layout, ABI
+        // and enclosing stage remain distinct even for identical bytes.
+        let bytes = code.as_bytes();
+        let id = match self.text.get(bytes) {
+            Some(&i) => i,
+            None => {
+                let i = self.text.len();
+                self.text.insert(bytes.to_vec(), i);
+                i
+            }
+        };
+        self.word(id);
+    }
+    /// Append one checked build-local count.
+    pub fn word(&mut self, n: usize) {
+        term::word(&mut self.data, n)
+    }
+    /// Append the positions of arguments in a block.
+    pub fn slots(&mut self, s: &[usize]) {
+        self.word(s.len());
+        for &i in s {
+            self.word(i);
+        }
+    }
+    pub(crate) fn bits(&mut self, v: u32) {
+        self.data.extend(v.to_le_bytes())
+    }
+    pub(crate) fn op(&mut self, v: OpKind) {
+        self.data.extend(v.marshal().to_bytes())
+    }
+    pub(crate) fn gates(&mut self, gates: &[Gate]) {
+        self.word(gates.len());
+        for g in gates {
+            let (accepted, ts) = g.columns();
+            self.bits(accepted);
+            self.word(ts.len());
+            for (column, slot, cmp, value) in ts {
+                self.bits(column);
+                self.word(slot);
+                self.op(cmp);
+                self.bits(value);
+            }
+        }
+    }
+}
+
+/// A trusted manifest and the matching executable text of the same build.
+/// The private cursor cannot be built from user-supplied data.
+pub struct Loader<'a> {
+    data: &'a [u8],
+    tables: &'a [Arc<[f32]>],
+    link: &'a dyn Fn(usize, usize) -> CompiledKernel,
+}
+impl<'a> Loader<'a> {
+    /// # Safety
+    /// Supply the exact manifest and indexed text sections produced together
+    /// by this build, for the active target, with the declared table counts.
+    pub unsafe fn new(
+        data: &'a [u8],
+        tables: &'a [Arc<[f32]>],
+        link: &'a dyn Fn(usize, usize) -> CompiledKernel,
+    ) -> Self {
+        Self { data, tables, link }
+    }
+    /// Decode immutable input tables once per linked family.
+    #[must_use]
+    pub fn tables(mut bytes: &[u8]) -> Vec<Arc<[f32]>> {
+        let count = term::number(&mut bytes) as usize;
+        assert!(count <= bytes.len() / 4, "truncated capture list");
+        let result = (0..count)
+            .map(|_| {
+                let n = term::number(&mut bytes) as usize;
+                let (data, rest) = bytes.split_at(n.checked_mul(4).expect("capture size overflow"));
+                bytes = rest;
+                let (words, tail) = data.as_chunks::<4>();
+                assert!(tail.is_empty(), "incomplete capture word");
+                words.iter().copied().map(f32::from_le_bytes).collect()
+            })
+            .collect();
+        assert!(bytes.is_empty(), "trailing capture data");
+        result
+    }
+    pub(crate) fn capture(&mut self, n: usize) -> Arc<[f32]> {
+        let index = self.word();
+        let data = &self.tables[index];
+        assert_eq!(data.len(), n, "capture shape mismatch");
+        Arc::clone(data)
+    }
+    /// Decode one count.
+    pub fn word(&mut self) -> usize {
+        self.bits() as usize
+    }
+    /// Decode a list of argument positions.
+    pub fn slots(&mut self) -> Vec<usize> {
+        (0..self.word()).map(|_| self.word()).collect()
+    }
+    /// Refuse disagreement about the manifest schema.
+    pub fn finish(self) {
+        assert!(self.data.is_empty(), "trailing scene data")
+    }
+    pub(crate) fn bits(&mut self) -> u32 {
+        term::number(&mut self.data)
+    }
+    pub(crate) fn op(&mut self) -> OpKind {
+        term::op(&mut self.data)
+    }
+    pub(crate) fn entry(&mut self, tables: usize) -> CompiledKernel {
+        let index = self.word();
+        (self.link)(index, tables)
+    }
+    pub(crate) fn gates(&mut self) -> Vec<Gate> {
+        (0..self.word())
+            .map(|_| {
+                let accepted = self.bits();
+                Gate::from_columns(
+                    accepted,
+                    (0..self.word()).map(|_| (self.bits(), self.word(), self.op(), self.bits())),
+                )
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn archive_interns_exact_bits_across_layouts() {
+    let mut w = Archive::default();
+    w.capture(&[0]);
+    let first = w.take_layout();
+    w.capture(&[0]);
+    w.capture(&[(-0.0f32).to_bits()]);
+    let second = w.take_layout();
+    let (bytes, text) = w.finish();
+    assert!(text.is_empty());
+    let tables = Loader::tables(&bytes);
+    assert_eq!(tables.len(), 2);
+    let no_code = |_, _| panic!("unexpected text");
+    // SAFETY: these complete layouts contain only the above table indices.
+    let mut a = unsafe { Loader::new(&first, &tables, &no_code) };
+    let mut b = unsafe { Loader::new(&second, &tables, &no_code) };
+    assert!(Arc::ptr_eq(&a.capture(1), &b.capture(1)));
+    assert_eq!(b.capture(1)[0].to_bits(), (-0.0f32).to_bits());
+    a.finish();
+    b.finish();
+}

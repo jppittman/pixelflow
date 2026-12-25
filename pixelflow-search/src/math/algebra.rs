@@ -8,6 +8,7 @@
 use std::marker::PhantomData;
 
 use crate::arena_pat;
+use crate::egraph::decision::binding;
 use crate::egraph::{EClassId, EGraph, ENode, Rewrite, RewriteAction, RootShapes};
 use pixelflow_ir::arena::{ExprArena, ExprId};
 use pixelflow_ir::{Lit, OpKind};
@@ -175,26 +176,23 @@ impl<T: InversePair> Rewrite for Involution<T> {
         Some(T::derived())
     }
 
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
-        if node.op() != Some(T::inverse()) {
-            return None;
-        }
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
+            graph,
+            binding::Member { class: site, node },
+            binding::Order::FIRST,
+        )
+    }
 
-        let children = node.children();
-        if children.len() != 1 {
-            return None;
-        }
-        let inner_id = children[0];
-
-        for inner_node in egraph.nodes(inner_id) {
-            if inner_node.op() == Some(T::inverse()) {
-                let inner_children = inner_node.children();
-                if inner_children.len() == 1 {
-                    return Some(RewriteAction::Union(inner_children[0]));
-                }
-            }
-        }
-        None
+    fn scheduled(
+        &self,
+        graph: &EGraph,
+        binding::Member { class: _, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
+        let choices = super::bindings::nested_unary(graph, node, [T::inverse(), T::inverse()])
+            .map(|(row, x)| (row, RewriteAction::Union(x)));
+        order.select(graph, choices)
     }
 
     fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
@@ -241,27 +239,39 @@ impl<T: InversePair> Rewrite for Cancellation<T> {
         Some(T::derived())
     }
 
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
+            graph,
+            binding::Member { class: site, node },
+            binding::Order::FIRST,
+        )
+    }
+
+    fn scheduled(
+        &self,
+        graph: &EGraph,
+        binding::Member { class: _, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
         if node.op() != Some(T::derived()) {
             return None;
         }
         let (numerator, canceller) = node.binary_operands()?;
-
-        for inner_node in egraph.nodes(numerator) {
-            if inner_node.op() == Some(T::base())
-                && let Some((a, b)) = inner_node.binary_operands()
-            {
-                // (a ⊕ b) ⊖ b → a
-                if egraph.find(b) == egraph.find(canceller) {
-                    return Some(RewriteAction::Union(a));
+        let canceller = graph.find(canceller);
+        let choices = binding::Operand::Left(numerator)
+            .binary(graph, T::base())
+            .filter_map(|(mut row, a, b)| {
+                if graph.find(b) == canceller {
+                    return Some((row, RewriteAction::Union(a)));
                 }
-                // (b ⊕ a) ⊖ b → a (if BASE is commutative)
-                if T::base().is_commutative() && egraph.find(a) == egraph.find(canceller) {
-                    return Some(RewriteAction::Union(b));
+                if !T::base().is_commutative() || graph.find(a) != canceller {
+                    return None;
                 }
-            }
-        }
-        None
+                row.ordered = 0;
+                row.swap_left = 1;
+                Some((row, RewriteAction::Union(b)))
+            });
+        order.select(graph, choices)
     }
 
     fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
@@ -373,7 +383,20 @@ impl Rewrite for Associative {
         Some(self.op)
     }
 
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
+            graph,
+            binding::Member { class: site, node },
+            binding::Order::FIRST,
+        )
+    }
+
+    fn scheduled(
+        &self,
+        egraph: &EGraph,
+        binding::Member { class: _, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
         let node_op = node.op()?;
         if node_op != self.op {
             return None;
@@ -381,23 +404,20 @@ impl Rewrite for Associative {
 
         let (left, right) = node.binary_operands()?;
 
-        for child in egraph.nodes(left) {
-            let Some(child_op) = child.op() else { continue };
-            if child_op != self.op {
-                continue;
-            }
-            let Some((a, b)) = child.binary_operands() else {
-                continue;
-            };
-
-            return Some(RewriteAction::Associate {
-                op: self.op,
-                a,
-                b,
-                c: right,
+        let choices = binding::Operand::Left(left)
+            .binary(egraph, self.op)
+            .map(|(row, a, b)| {
+                (
+                    row,
+                    RewriteAction::Associate {
+                        op: self.op,
+                        a,
+                        b,
+                        c: right,
+                    },
+                )
             });
-        }
-        None
+        order.select(egraph, choices)
     }
 
     fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
@@ -438,7 +458,20 @@ impl Rewrite for ReverseAssociative {
         Some(self.op)
     }
 
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
+            graph,
+            binding::Member { class: site, node },
+            binding::Order::FIRST,
+        )
+    }
+
+    fn scheduled(
+        &self,
+        egraph: &EGraph,
+        binding::Member { class: _, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
         let node_op = node.op()?;
         if node_op != self.op {
             return None;
@@ -446,24 +479,20 @@ impl Rewrite for ReverseAssociative {
 
         let (left, right) = node.binary_operands()?;
 
-        // Check if the right child has a node with the same op
-        for child in egraph.nodes(right) {
-            let Some(child_op) = child.op() else { continue };
-            if child_op != self.op {
-                continue;
-            }
-            let Some((b, c)) = child.binary_operands() else {
-                continue;
-            };
-
-            return Some(RewriteAction::ReverseAssociate {
-                op: self.op,
-                a: left,
-                b,
-                c,
+        let choices = binding::Operand::Right(right)
+            .binary(egraph, self.op)
+            .map(|(row, b, c)| {
+                (
+                    row,
+                    RewriteAction::ReverseAssociate {
+                        op: self.op,
+                        a: left,
+                        b,
+                        c,
+                    },
+                )
             });
-        }
-        None
+        order.select(egraph, choices)
     }
 
     fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
@@ -550,34 +579,45 @@ impl Rewrite for Distributive {
         RootShapes::kind(self.outer)
     }
 
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
+            graph,
+            binding::Member { class: site, node },
+            binding::Order::FIRST,
+        )
+    }
+
+    fn scheduled(
+        &self,
+        egraph: &EGraph,
+        binding::Member { class: _, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
         let node_op = node.op()?;
         if node_op != self.outer {
             return None;
         }
 
         let (a, other) = node.binary_operands()?;
-
-        for child_node in egraph.nodes(other) {
-            let Some(child_op) = child_node.op() else {
-                continue;
-            };
-            if child_op != self.inner {
-                continue;
-            }
-            let Some((b, c)) = child_node.binary_operands() else {
-                continue;
-            };
-
-            return Some(RewriteAction::Distribute {
-                outer: self.outer,
-                inner: self.inner,
-                a,
-                b,
-                c,
-            });
+        if !egraph.may_hold(other, self.inner) {
+            return None;
         }
-        None
+
+        let choices = binding::Operand::Right(other)
+            .binary(egraph, self.inner)
+            .map(|(row, b, c)| {
+                (
+                    row,
+                    RewriteAction::Distribute {
+                        outer: self.outer,
+                        inner: self.inner,
+                        a,
+                        b,
+                        c,
+                    },
+                )
+            });
+        order.select(egraph, choices)
     }
 
     fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
@@ -605,6 +645,36 @@ impl Factor {
     }
 }
 
+/// Each port is one-hot in the basis of canonical operand classes.
+/// Bit (2*i+j) is (L R^T)[i,j] over GF(2). The sparse dot product of two
+/// one-hot rows is just equality of their column indices. Keep all four
+/// bits until selection: equal operands can yield multiple matches.
+#[inline]
+fn common_ports<T: Eq>(l: [T; 2], r: [T; 2]) -> u8 {
+    u8::from(l[0] == r[0])
+        | (u8::from(l[0] == r[1]) << 1)
+        | (u8::from(l[1] == r[0]) << 2)
+        | (u8::from(l[1] == r[1]) << 3)
+}
+
+/// Iterate the support of L Rᵀ in row-major order. Two equal ports
+/// remain separate coordinates even when their producers coincide.
+fn factor_inputs<T: Copy>(
+    mut matches: u8,
+    l: [T; 2],
+    r: [T; 2],
+) -> impl Iterator<Item = (usize, [T; 3])> {
+    std::iter::from_fn(move || {
+        if matches == 0 {
+            return None;
+        }
+        let k = matches.trailing_zeros() as usize;
+        matches &= matches - 1;
+        let (i, j) = (k >> 1, k & 1);
+        Some((k, [l[i], l[i ^ 1], r[j ^ 1]]))
+    })
+}
+
 impl Rewrite for Factor {
     fn name(&self) -> &str {
         "factor"
@@ -614,50 +684,67 @@ impl Rewrite for Factor {
         RootShapes::kind(self.outer)
     }
 
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
-        let node_op = node.op()?;
-        if node_op != self.outer {
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
+            graph,
+            binding::Member { class: site, node },
+            binding::Order::FIRST,
+        )
+    }
+
+    fn scheduled(
+        &self,
+        graph: &EGraph,
+        binding::Member { class: _, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
+        if node.op()? != self.outer {
+            return None;
+        }
+        let (left, right) = node.binary_operands()?;
+        if !graph.may_hold(left, self.inner) || !graph.may_hold(right, self.inner) {
             return None;
         }
 
-        let (left, right) = node.binary_operands()?;
-
-        for l_node in egraph.nodes(left) {
-            let l_op = l_node.op()?;
-            if l_op != self.inner {
-                continue;
-            }
-            let (la, lb) = l_node.binary_operands()?;
-
-            for r_node in egraph.nodes(right) {
-                let r_op = r_node.op()?;
-                if r_op != self.inner {
-                    continue;
+        // A leaf rejects just that member. Preserve member positions across
+        // filtering so the schedule can distinguish two equivalent products.
+        let products = |id| {
+            graph.nodes(id).enumerate().filter_map(|(i, n)| {
+                if n.op() != Some(self.inner) {
+                    return None;
                 }
-                let (ra, rb) = r_node.binary_operands()?;
-
-                let (common, unique_l, unique_r) = if egraph.find(la) == egraph.find(ra) {
-                    (la, lb, rb)
-                } else if egraph.find(la) == egraph.find(rb) {
-                    (la, lb, ra)
-                } else if egraph.find(lb) == egraph.find(ra) {
-                    (lb, la, rb)
-                } else if egraph.find(lb) == egraph.find(rb) {
-                    (lb, la, ra)
-                } else {
-                    continue;
-                };
-
-                return Some(RewriteAction::Factor {
-                    outer: self.outer,
-                    inner: self.inner,
-                    common,
-                    unique_l,
-                    unique_r,
-                });
-            }
-        }
-        None
+                let (a, b) = n
+                    .binary_operands()
+                    .expect("factor expects a binary product");
+                Some((i, [a, b]))
+            })
+        };
+        let choices = products(left).flat_map(|(li, l)| {
+            let lc = l.map(|x| graph.find(x));
+            products(right).flat_map(move |(ri, r)| {
+                let gram = common_ports(lc, r.map(|x| graph.find(x)));
+                factor_inputs(gram, l, r).map(move |(port, [common, unique_l, unique_r])| {
+                    let input = binding::Inputs {
+                        left_member: li as u128,
+                        right_member: ri as u128,
+                        ordered: u128::from(port == 0),
+                        swap_right: u128::from(port == 1),
+                        swap_left: u128::from(port == 2),
+                        swap_both: u128::from(port == 3),
+                        ..binding::Inputs::default()
+                    };
+                    let action = RewriteAction::Factor {
+                        outer: self.outer,
+                        inner: self.inner,
+                        common,
+                        unique_l,
+                        unique_r,
+                    };
+                    (input, action)
+                })
+            })
+        });
+        order.select(graph, choices)
     }
 
     fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
@@ -965,14 +1052,68 @@ impl Rewrite for Halving {
 /// holds it to that.
 const MAX_FOLD_ARGUMENTS: usize = 3;
 
-/// Constant folding: op(const, ...) → const
-///
-/// Evaluates operations on constant arguments at compile time.
-/// This is essential for rules like Canonicalize to work fully:
-/// - `X / 2` → `X * recip(2)` → `X * 0.5` (requires folding recip(2))
+/// Evaluate literal operations and exact integer coefficients at compile
+/// time. A direct reciprocal estimate remains target dependent.
 pub struct ConstantFold;
 
 impl ConstantFold {
+    /// A sum of the bound index is an arithmetic progression. All terms
+    /// are nonnegative, so the total also bounds every partial sum. Each
+    /// bound and the trip count are at most 2^24. Twice the sum fits u64.
+    fn index_sum(graph: &EGraph, node: &ENode) -> Option<RewriteAction> {
+        let (fold, _, _, body) = node.as_reduce()?;
+        let range = node.known_range()?;
+        if fold.monoid() != pixelflow_ir::Monoid::SUM || range.is_empty() {
+            return None;
+        }
+        let bounds = range.range();
+        let last = bounds.end - range.stride();
+        let total = range.len() * (bounds.start + last) / 2;
+        if total > pixelflow_ir::Fold::EXACT_BOUND {
+            return None;
+        }
+        let index = ENode::Var(fold.binder().var());
+        graph
+            .nodes(body)
+            .any(|n| *n == index)
+            .then(|| RewriteAction::Create(ENode::constant(total as f32)))
+    }
+
+    /// FactorFold can expose (x * n) / d with integral weights. Offer
+    /// x * (n / d) only for an exact integer quotient. Keep both the source
+    /// division and the ordinary canonicalization, including its estimate.
+    fn integer_ratio(
+        graph: &EGraph,
+        product: EClassId,
+        divisor: EClassId,
+    ) -> Option<RewriteAction> {
+        use crate::egraph::fold_rules::{HeadRef, PlanBuilder};
+        let integer = |class| {
+            let v = constant_of(graph, class)?.real()?;
+            let i = v as i32;
+            (i != 0 && i.unsigned_abs() as u64 <= pixelflow_ir::Fold::EXACT_BOUND && i as f32 == v)
+                .then_some(i)
+        };
+        let d = integer(divisor)?;
+        if !graph.may_hold(product, OpKind::Mul) {
+            return None;
+        }
+        let (x, q) = graph.nodes(product).find_map(|node| {
+            if node.op() != Some(OpKind::Mul) {
+                return None;
+            }
+            let (a, b) = node.binary_operands()?;
+            [(a, b), (b, a)].into_iter().find_map(|(x, coefficient)| {
+                let n = integer(coefficient)?;
+                (n % d == 0).then(|| (x, n / d))
+            })
+        })?;
+        let mut plan = PlanBuilder::default();
+        let coefficient = plan.constant(q as f32);
+        let root = plan.op(OpKind::Mul, vec![HeadRef::Class(x), coefficient]);
+        Some(RewriteAction::Plan(plan.finish(root)))
+    }
+
     /// Propagate fixed inputs through a DAG before it consumes any e-graph
     /// budget. Use the rule's literal semantics. Only a proven mask can
     /// discard an arm, including when the surviving arm is still symbolic.
@@ -1078,6 +1219,13 @@ impl Rewrite for ConstantFold {
         // takes more than `MAX_FOLD_ARGUMENTS`, so the prefix always fits.
         let mut buffer = [Lit::Real(0.0); MAX_FOLD_ARGUMENTS];
         let (op, arity) = match node {
+            ENode::Reduce { .. } => return Self::index_sum(egraph, node),
+            ENode::Op {
+                op: OpKind::Div,
+                children,
+            } if constant_of(egraph, children[0]).is_none() => {
+                return Self::integer_ratio(egraph, children[0], children[1]);
+            }
             ENode::Op { op, children } => {
                 for (slot, &child_id) in buffer.iter_mut().zip(children.iter()) {
                     *slot = constant_of(egraph, child_id)?;
@@ -1188,6 +1336,108 @@ mod platform_specific_fold_tests {
     use super::*;
     use crate::egraph::rewrite::{Rewrite, RewriteAction};
     use crate::egraph::{EGraph, ENode};
+
+    #[test]
+    fn exact_index_sums_respect_bounds_stride_and_binder() {
+        use pixelflow_ir::{Binder, Bound, Fold, Monoid};
+        let mut g = EGraph::new();
+        let binder = Binder::from_slot(0).unwrap();
+        let i = g.add(ENode::Var(binder.var()));
+        let x = g.add(ENode::Var(0));
+        let negative = g.add(ENode::constant(-3.0));
+        let sum = |lo, hi, step, body| {
+            let node = ENode::reduce(Fold::strided(Monoid::SUM, binder, step), lo, hi, body);
+            assert!(ConstantFold.root_shapes().admits(&node));
+            match ConstantFold.apply(&g, i, &node) {
+                None => None,
+                Some(RewriteAction::Create(ENode::Const(Lit::Real(n)))) => Some(n),
+                other => panic!("unexpected sum rewrite {other:?}"),
+            }
+        };
+        use Bound::{Lit as Fixed, Value};
+        for step in [1, 2, 3, 7] {
+            for lo in [0, 1, 17] {
+                let hi = lo + 9 * step;
+                let want: u64 = (lo..hi).step_by(step as usize).sum();
+                assert_eq!(sum(Fixed(lo), Fixed(hi), step, i), Some(want as f32));
+            }
+        }
+        let m = Fold::EXACT_BOUND / 2;
+        assert_eq!(
+            sum(Fixed(m - 1), Fixed(m + 3), 2, i),
+            Some(Fold::EXACT_BOUND as f32)
+        );
+        assert_eq!(sum(Fixed(m), Fixed(m + 2), 1, i), None);
+        assert_eq!(sum(Fixed(0), Fixed(Fold::EXACT_BOUND), 1, i), None);
+        assert_eq!(sum(Fixed(6), Fixed(6), 1, i), None);
+        assert_eq!(sum(Value(negative), Fixed(6), 1, i), None);
+        assert_eq!(sum(Fixed(1), Value(x), 1, i), None);
+        assert_eq!(sum(Fixed(1), Fixed(6), 1, x), None);
+        let product = ENode::reduce(Fold::new(Monoid::PRODUCT, binder), Fixed(1), Fixed(5), i);
+        assert!(ConstantFold.apply(&g, i, &product).is_none());
+    }
+
+    #[test]
+    fn exact_coefficient_division_preserves_other_readers() {
+        use crate::egraph::{Budget, Optimizer, RuleSet};
+        let limit = pixelflow_ir::Fold::EXACT_BOUND as f32;
+        for (n, d, q) in [
+            (42., 7., 6.),
+            (-42., 7., -6.),
+            (limit, -2., -limit / 2.),
+            (-limit, -limit, 1.),
+        ] {
+            for swap in [false, true] {
+                let mut opt = Optimizer::production()
+                    .rules(RuleSet::new(vec![ConstantFold::new()]))
+                    .budget(Budget::Applications(1));
+                let mut g = opt.egraph();
+                let x = g.add(ENode::Var(0));
+                let a = g.add(ENode::constant(n));
+                let b = g.add(ENode::constant(d));
+                let factors = if swap { [a, x] } else { [x, a] };
+                let product = g.add(ENode::apply(OpKind::Mul, &factors));
+                let quotient = g.add(ENode::apply(OpKind::Div, &[product, b]));
+                let reader = g.add(ENode::apply(OpKind::Add, &[product, quotient]));
+                assert_eq!(opt.saturate_term(&mut g).applications, 1);
+                let k = g.add(ENode::constant(q));
+                let reduced = g.add(ENode::apply(OpKind::Mul, &[x, k]));
+                assert_eq!(g.find(quotient), g.find(reduced));
+                assert_ne!(g.find(product), g.find(reduced));
+                assert!(
+                    g.nodes(product)
+                        .any(|n| *n == ENode::apply(OpKind::Mul, &factors))
+                );
+                assert!(g.nodes(reader).any(|n| n.binary_operands().is_some_and(
+                    |(p, r)| g.find(p) == g.find(product) && g.find(r) == g.find(reduced)
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn inexact_or_undefined_coefficients_stay_in_the_graph() {
+        let limit = pixelflow_ir::Fold::EXACT_BOUND as f32;
+        for (n, d) in [
+            (13., 3.),
+            (0., 3.),
+            (3., 0.),
+            (3., -0.),
+            (1.5, 0.5),
+            (limit + 2., 2.),
+            (-limit - 2., 2.),
+            (f32::INFINITY, 1.),
+        ] {
+            let mut g = EGraph::new();
+            let x = g.add(ENode::Var(0));
+            let a = g.add(ENode::constant(n));
+            let b = g.add(ENode::constant(d));
+            let product = g.add(ENode::apply(OpKind::Mul, &[x, a]));
+            let op = ENode::apply(OpKind::Div, &[product, b]);
+            let id = g.add(op);
+            assert!(ConstantFold.apply(&g, id, &op).is_none(), "{n} / {d}");
+        }
+    }
 
     #[test]
     fn fixed_predicates_keep_only_the_reachable_symbolic_arm() {
@@ -1394,11 +1644,8 @@ mod platform_specific_fold_tests {
         );
     }
 
-    /// `Recip`/`Rsqrt` are estimate instructions, and each target estimates
-    /// differently: `rcpps` gives ~12 bits, `vrcp14ps` ~14, aarch64 runs
-    /// `FRECPE` plus a `FRECPS` Newton step. `recip(3.0)` executes as
-    /// `0.33325195` on SSE2 against the exact `0.33333334` the folder would
-    /// compute — so unlike the cases above there is no argument that is safe.
+    /// A build on x86 can still be targeting NEON. Refuse every
+    /// argument, including powers of two that x86 divides exactly.
     #[test]
     fn never_folds_reciprocal_estimates() {
         for x in [3.0f32, 2.0, 1.0, 0.5, 16.0] {
@@ -1466,5 +1713,76 @@ mod platform_specific_fold_tests {
             folds_lit(OpKind::If, &[nan, Lit::Real(7.0), Lit::Real(9.0)]),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::{common_ports, factor_inputs};
+    #[test]
+    fn factor_visits_products_after_a_leaf_on_either_side() {
+        use super::{EGraph, ENode, Factor, OpKind, Rewrite, RewriteAction};
+        let mut g = EGraph::new();
+        let x = g.add(ENode::Var(0));
+        let y = g.add(ENode::Var(1));
+        let one = g.add(ENode::constant(1.0));
+        let x1 = g.add(ENode::apply(OpKind::Mul, &[x, one]));
+        let xy = g.add(ENode::apply(OpKind::Mul, &[x, y]));
+        assert_eq!(g.union(x, x1), x);
+        g.rebuild();
+        assert_eq!(g.nodes(x).next(), Some(&ENode::Var(0)));
+        let factor = Factor::new(OpKind::Add, OpKind::Mul);
+        for (left, right, u, v) in [(x, xy, one, y), (xy, x, y, one)] {
+            let node = ENode::apply(OpKind::Add, &[left, right]);
+            let site = g.add(node);
+            let Some(RewriteAction::Factor {
+                common,
+                unique_l,
+                unique_r,
+                ..
+            }) = factor.apply(&g, site, &node)
+            else {
+                panic!("failed to see x*1 beside x")
+            };
+            assert_eq!([common, unique_l, unique_r], [x, u, v]);
+        }
+    }
+
+    #[test]
+    fn sparse_contraction_agrees_with_one_hot_and_original_order() {
+        for assignment in 0u16..256 {
+            let [a, b, c, d] = std::array::from_fn(|i| (assignment >> (2 * i)) & 3);
+            let l = [a, b];
+            let r = [c, d];
+            let mut expected = 0u8;
+            for (i, &left) in l.iter().enumerate() {
+                for (j, &right) in r.iter().enumerate() {
+                    let dot = (0..4).fold(false, |p, k| p ^ ((left == k) & (right == k)));
+                    expected |= u8::from(dot) << (2 * i + j);
+                }
+            }
+            let mask = common_ports(l, r);
+            assert_eq!(mask, expected);
+            // Distinct site labels expose wrong tie-breaking even when
+            // every operand already belongs to the same class.
+            let old = if a == c {
+                Some([0, 1, 3])
+            } else if a == d {
+                Some([0, 1, 2])
+            } else if b == c {
+                Some([1, 0, 3])
+            } else if b == d {
+                Some([1, 0, 2])
+            } else {
+                None
+            };
+            let mut bindings = factor_inputs(mask, [0, 1], [2, 3]);
+            let first = bindings.next().map(|(_, inputs)| inputs);
+            assert_eq!(first, old);
+            assert_eq!(
+                usize::from(first.is_some()) + bindings.count(),
+                mask.count_ones() as usize
+            );
+        }
     }
 }

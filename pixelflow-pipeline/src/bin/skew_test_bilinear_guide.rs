@@ -67,7 +67,7 @@ use serde::Serialize;
 
 use pixelflow_pipeline::training::guide_bilinear::{BilinearGuideCheckpoint, BilinearSample};
 use pixelflow_pipeline::training::guide_linear::Record;
-use pixelflow_search::egraph::RuleSet;
+use pixelflow_search::egraph::native::RuleSet;
 use pixelflow_search::nnue::guide::SaturationGuide;
 use pixelflow_search::nnue::guide::bilinear::{BilinearCandidateGuide, BilinearTrainer};
 

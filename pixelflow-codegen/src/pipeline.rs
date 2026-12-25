@@ -156,6 +156,24 @@ impl Pass for AttachProduct {
 }
 
 impl crate::jit_cache::Cpu {
+    pub(crate) fn scheduled_rows(
+        &self,
+        kernel: &pixelflow_ir::Kernel,
+        shape: LatticeShape,
+        model: &pixelflow_search::egraph::decision::SearchModel,
+    ) -> Result<CompileResult, CompileError> {
+        compile_rows_with_schedule(kernel, shape, model)
+    }
+
+    pub(crate) fn scheduled_emit(
+        &self,
+        term: Term<'_>,
+        shape: LatticeShape,
+        model: &pixelflow_search::egraph::decision::SearchModel,
+    ) -> Result<CompileResult, CompileError> {
+        compile_term_with_schedule(term, shape, model)
+    }
+
     pub(crate) fn compile_rows(
         &self,
         kernel: &pixelflow_ir::Kernel,
@@ -183,23 +201,173 @@ pub(crate) fn rows_machine(
     search: &mut pixelflow_search::runtime::RowSearch<'_>,
     link: &pixelflow_ir::key::Canonical,
 ) -> Result<(emit::Machine, usize), CompileError> {
-    let lanes = core::num::NonZeroU32::new((emit::vector_bytes(target.isa()) / 4) as u32)
-        .expect("SIMD width");
-    let shape = search.shape();
-    let product = target.isa() == Isa::Neon && shape.extent()[0].is_multiple_of(2 * lanes.get());
-    let program = search
-        .extract(product.then_some(lanes))
-        .map_err(CompileError::Optimization)?;
-    let term = crate::backend::linked(&program.term, link);
-    machine_with_product(
-        target,
-        term.0.term(term.1),
-        shape,
-        program.product,
-        target.search_model(),
+    search.bind_model(target.row_model(search.row_kind()));
+    bound_rows_machine(
+        RowEmitter {
+            target,
+            model: target.search_model(),
+        },
+        search,
+        link,
     )
 }
 
+/// Compile one training variant through native row extraction and emission,
+/// including legal products and retained calls. The model governs both the
+/// caller and its definitions. The JIT image cache is bypassed. Use the
+/// expanded declarations of `kernel.link_signature()` for the context ABI.
+///
+/// # Errors
+/// Returns the same optimization and emission errors as native row compilation.
+///
+/// # Panics
+/// The extent and coordinate preconditions of [compile_term] apply.
+pub fn compile_rows_with_schedule(
+    kernel: &pixelflow_ir::Kernel,
+    shape: LatticeShape,
+    model: &pixelflow_search::egraph::decision::SearchModel,
+) -> Result<CompileResult, CompileError> {
+    let abi = &kernel.link_signature().expanded;
+    let search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape);
+    let local = model.focused("row", kernel.term());
+    let model = local.as_ref();
+    let rows = model.for_rows(search.row_kind());
+    let mut search = search.with_search(&rows);
+    let (machine, tables) = bound_rows_machine(
+        RowEmitter {
+            target: isa::target(),
+            model: &rows,
+        },
+        &mut search,
+        abi,
+    )?;
+    let mut result = machine.load()?;
+    result.code.tables = tables;
+    Ok(result)
+}
+
+/// The target and its effective row emission prices after selection.
+#[derive(Clone, Copy)]
+struct RowEmitter<'m> {
+    target: Target,
+    model: &'m pixelflow_search::egraph::decision::SearchModel,
+}
+
+fn bound_rows_machine(
+    RowEmitter { target, model }: RowEmitter<'_>,
+    search: &mut pixelflow_search::runtime::RowSearch<'_>,
+    link: &pixelflow_ir::key::Canonical,
+) -> Result<(emit::Machine, usize), CompileError> {
+    let shape = search.shape();
+    let program = select_rows(target, search)?;
+    RowEmitter { target, model }.emit_rows(&program, shape, link)
+}
+
+fn row_lanes(target: Target, shape: LatticeShape) -> Option<core::num::NonZeroU32> {
+    let lanes = core::num::NonZeroU32::new((emit::vector_bytes(target.isa()) / 4) as u32)
+        .expect("SIMD width");
+    (target.isa() == Isa::Neon && shape.extent()[0].is_multiple_of(2 * lanes.get()))
+        .then_some(lanes)
+}
+
+fn select_rows(
+    target: Target,
+    search: &mut pixelflow_search::runtime::RowSearch<'_>,
+) -> Result<pixelflow_search::runtime::ColumnProgram, CompileError> {
+    let product = row_lanes(target, search.shape());
+    match target.isa() {
+        Isa::Neon => search.extract_with_calls(isa::NEON_BATCH, product),
+        Isa::Avx2 | Isa::Avx512 => search.extract(product),
+    }
+    .map_err(CompileError::Optimization)
+}
+
+impl crate::jit_cache::Cpu {
+    /// The first cold shape chooses a scalar witness for this exact caller.
+    /// Shapes are requested largest first. Only the schedule and emission
+    /// see the next extent. A product or an arbitrary callback stays local.
+    pub(crate) fn compile_band(
+        &self,
+        kernel: &pixelflow_ir::Kernel,
+        shape: LatticeShape,
+        crate::jit_cache::Band { model, witness }: crate::jit_cache::Band<'_>,
+    ) -> Result<emit::CompiledKernel, CompileError> {
+        use pixelflow_search::runtime::RowSearch;
+        let target = isa::target();
+        let abi = &kernel.link_signature().expanded;
+        let search = RowSearch::new(kernel.term(), shape);
+        let kind = search.row_kind();
+        let local;
+        let rows;
+        let (selection, emission) = if let Some(model) = model {
+            local = model.focused("row", kernel.term());
+            rows = local.for_rows(kind);
+            (rows.as_ref(), rows.as_ref())
+        } else {
+            (target.row_model(kind), target.search_model())
+        };
+        let mut search = search.with_search(selection);
+        let share = search.can_share_bands(row_lanes(target, shape));
+        let owned;
+        let hit = witness.is_some();
+        let program = if let Some(p) = witness.as_ref() {
+            assert!(share && p.product.is_none(), "invalid band witness");
+            p
+        } else {
+            owned = select_rows(target, &mut search)?;
+            &owned
+        };
+        let (machine, tables) = RowEmitter {
+            target,
+            model: emission,
+        }
+        .emit_rows(program, shape, abi)?;
+        if std::env::var_os("PF_PATH_AUDIT").is_some() {
+            eprintln!(
+                "BAND_EMIT {:?} shared={hit} bytes={}",
+                shape.extent(),
+                machine.code.len()
+            );
+        }
+        let mut code = machine.load()?.code;
+        code.tables = tables;
+        if share && !hit {
+            assert!(
+                program.product.is_none(),
+                "product requires shape-local selection"
+            );
+            *witness = Some(pixelflow_search::runtime::ColumnProgram {
+                term: program.term.clone(),
+                product: None,
+            });
+        }
+        Ok(code)
+    }
+}
+
+impl RowEmitter<'_> {
+    fn emit_rows(
+        self,
+        program: &pixelflow_search::runtime::ColumnProgram,
+        shape: LatticeShape,
+        link: &pixelflow_ir::key::Canonical,
+    ) -> Result<(emit::Machine, usize), CompileError> {
+        let RowEmitter { target, model } = self;
+        let term = crate::backend::linked(&program.term, link);
+        let (arena, root) = (&term.0, term.1);
+        if arena.at(root).names_a_kernel() {
+            assert!(program.product.is_none() && target.isa() == Isa::Neon);
+            return batch_machine(RowEmitter { target, model }, arena.term(root), shape);
+        }
+        machine_with_product(
+            target,
+            arena.term(root),
+            shape,
+            program.product.clone(),
+            model,
+        )
+    }
+}
 /// Emit a selected expression using the target instruction set and register file.
 /// The supplied model prices traversal, batching, legal reduction counters,
 /// branch guards and register allocation. Start with `platform_search_model()`
@@ -221,6 +389,67 @@ pub fn compile_term_with_schedule(
     Ok(result)
 }
 
+/// Compile the closed implementations selected in the caller, without
+/// revisiting either admission or extraction. All entries inherit the
+/// enclosing directory, including holes for slots used only by siblings.
+fn batch_machine(
+    RowEmitter { target, model }: RowEmitter<'_>,
+    term: Term<'_>,
+    shape: LatticeShape,
+) -> Result<(emit::Machine, usize), CompileError> {
+    use crate::program::Batches;
+    use pixelflow_ir::ExprData;
+    let mut definitions = alloc::collections::BTreeMap::new();
+    for n in term.node().descendants() {
+        let ExprData::Ref(name) = n.get() else {
+            continue;
+        };
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(name.kernel().term());
+        assert!(!arena.at(root).names_a_kernel(), "a callee must be closed");
+        let (body, root) = arena.relink(root, &term.env().buffers, &term.env().uniforms);
+        let local = model.focused("definition", body.term(root));
+        let model = local.as_ref();
+
+        let front = |lanes, native| {
+            schedule_for_batches(
+                LatticeShape::new([lanes, 1]),
+                lanes,
+                native,
+                Batches::Callee,
+            )
+            .then(crate::program::JoinGuards(model))
+            .then(crate::program::PriceCounters(model))
+        };
+        let body = emit::Link::Definition.machine_linked(
+            target,
+            emit::Lowering {
+                front,
+                input: body.term(root),
+            },
+            model,
+        )?;
+        assert!(
+            definitions.insert(name.key().bits(), body).is_none(),
+            "duplicate native definition"
+        );
+    }
+    assert!(!definitions.is_empty(), "missing batch definitions");
+    let local = model.focused("caller", term);
+    let model = local.as_ref();
+    let front = |lanes, native| {
+        schedule_for_batches(shape, lanes, native, Batches::Caller(model))
+            .then(crate::program::JoinGuards(model))
+            .then(crate::program::PriceCounters(model))
+    };
+    let entry = emit::Link::Entry(definitions).machine_linked(
+        target,
+        emit::Lowering { front, input: term },
+        model,
+    )?;
+    Ok((entry, term.env().buffers.len()))
+}
+
 fn machine_with_product(
     target: Target,
     term: Term<'_>,
@@ -228,6 +457,8 @@ fn machine_with_product(
     product: Option<ProductFold>,
     model: &pixelflow_search::egraph::decision::SearchModel,
 ) -> Result<(emit::Machine, usize), CompileError> {
+    let local = model.focused("emit", term);
+    let model = local.as_ref();
     let retired = term.node().retired_axis();
     assert!(
         retired.is_none(),
@@ -272,6 +503,8 @@ pub fn compile(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod interleave;
+    mod native_calls;
     use super::*;
     use crate::pass::Pass;
     use crate::{
@@ -279,6 +512,93 @@ pub(crate) mod tests {
         schedule::Lower,
     };
     use pixelflow_ir::kind::OpSet;
+
+    #[test]
+    fn band_selection_leaves_static_products_shape_local() {
+        use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
+        let mut a = ExprArena::new();
+        let index = Binder::from_slot(0).unwrap();
+        let i = a.push_var(index.var());
+        let root = a.push_reduce(
+            Fold::new(Monoid::SUM, index),
+            Bound::Lit(0),
+            Bound::Lit(128),
+            i,
+        );
+        let job =
+            pixelflow_search::runtime::RowSearch::new(a.term(root), LatticeShape::new([64, 8]));
+        assert!(!job.can_share_bands(core::num::NonZeroU32::new(4)));
+        assert!(job.can_share_bands(None));
+    }
+
+    #[test]
+    fn one_band_witness_drives_two_emissions_and_never_crosses_dynamic_policies() {
+        use crate::jit_cache::Cpu;
+        use pixelflow_ir::Kernel;
+        use pixelflow_search::egraph::decision::{SearchModel, Site};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let k = Kernel::x().sin().add(&Kernel::y().cos());
+        let events = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&events);
+        let model = SearchModel::default()
+            .with_fixed_focus(|_, _| Vec::new())
+            .observe(move |row| {
+                if matches!(row.site, Site::Ready(_)) {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        let mut slot = None;
+        let primary = LatticeShape::new([32, 8]);
+        let tail = LatticeShape::new([32, 4]);
+        let first = Cpu
+            .compile_band(
+                &k,
+                primary,
+                crate::jit_cache::Band {
+                    model: Some(&model),
+                    witness: &mut slot,
+                },
+            )
+            .unwrap();
+        assert!(!first.as_bytes().is_empty());
+        let selected = Arc::clone(&slot.as_ref().expect("ordinary witness").term);
+        assert!(events.swap(0, Ordering::Relaxed) > 0);
+        let second = Cpu
+            .compile_band(
+                &k,
+                tail,
+                crate::jit_cache::Band {
+                    model: Some(&model),
+                    witness: &mut slot,
+                },
+            )
+            .unwrap();
+        assert!(!second.as_bytes().is_empty());
+        assert!(Arc::ptr_eq(&selected, &slot.unwrap().term));
+        assert_eq!(events.swap(0, Ordering::Relaxed), 0);
+        for dynamic in [
+            model.clone().with_focus(|_, _| Vec::new()),
+            model.with_scheduler(|batch| batch.iter().map(|r| r.score).collect()),
+        ] {
+            let mut slot = None;
+            for shape in [primary, tail] {
+                Cpu.compile_band(
+                    &k,
+                    shape,
+                    crate::jit_cache::Band {
+                        model: Some(&dynamic),
+                        witness: &mut slot,
+                    },
+                )
+                .unwrap();
+                assert!(slot.is_none());
+                assert!(events.swap(0, Ordering::Relaxed) > 0);
+            }
+        }
+    }
 
     /// The stages that make a schedule, at a width a test chooses: everything
     /// a compile runs before scoping.

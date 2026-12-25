@@ -29,6 +29,8 @@
 //!
 //! See docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md.
 
+pub(crate) mod named_rows;
+
 use pixelflow_search::egraph::decision::induction;
 use std::fmt;
 use std::sync::OnceLock;
@@ -77,6 +79,12 @@ pub fn platform_cost_model() -> &'static pixelflow_search::egraph::CostModel {
 #[must_use]
 pub fn platform_search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
     target().search_model()
+}
+
+/// Model for the frame graph, including named producer and read operands.
+#[must_use]
+pub fn platform_frame_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+    target().row_model(pixelflow_search::runtime::interactions::RowKind::Named)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -254,6 +262,23 @@ impl Target {
             let mut model = pixelflow_search::egraph::decision::SearchModel::from_cost_model(
                 self.cost_model().clone(),
             );
+            // Preserve the schedule experiment as a change of priors.
+            // If four does not divide the row, a tie keeps one vector.
+            #[cfg(feature = "schedule-experiment")]
+            if self.isa() == Isa::Neon {
+                const VECTORS: u32 = match option_env!("PF_EXPERIMENT_PIXELS") {
+                    None => 2,
+                    Some(s) => match s.as_bytes() {
+                        b"4" => 1,
+                        b"8" => 2,
+                        b"16" => 4,
+                        _ => panic!("PF_EXPERIMENT_PIXELS must be 4, 8 or 16"),
+                    },
+                };
+                model.interleave.single.fixed = u32::from(VECTORS != 1);
+                model.interleave.pair.fixed = u32::from(VECTORS != 2);
+                model.interleave.quad.fixed = u32::from(VECTORS != 4);
+            }
             model.induction = match self.isa() {
                 Isa::Neon => NEON_COUNTERS,
                 Isa::Avx2 | Isa::Avx512 => induction::Matrix::default(),
@@ -451,6 +476,25 @@ fn runnable_on(host: Target) -> Vec<Target> {
     }
     targets
 }
+
+/// Literal ABI work for a direct NEON batch. Two branches (BL, RET),
+/// three argument moves, two SP updates, a pair store for the inputs,
+/// a result store and a result load. The callee reads each used axis.
+pub const NEON_BATCH: pixelflow_search::runtime::tiles::invocation::Protocol = {
+    use pixelflow_search::runtime::tiles::invocation::{Inputs, Protocol};
+    Protocol {
+        fixed: Inputs {
+            body: 0,
+            branches: 2,
+            moves: 3,
+            stack: 2,
+            loads: 1,
+            stores: 2,
+            calls: 1,
+        },
+        coordinate_loads: 1,
+    }
+};
 
 #[cfg(test)]
 mod tests {

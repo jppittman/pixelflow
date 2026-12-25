@@ -103,6 +103,20 @@ fn imm5_lane(lane: u8) -> u32 {
 /// before the instruction.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Inst<S: Stage> {
+    /// The scan supplies the live-through set after binding the result.
+    Call {
+        live: Option<super::RegisterMask>,
+        dst: S::Write<Vector>,
+        ctx: S::Read<Pointer>,
+        x: S::Read<Vector>,
+        y: S::Read<Vector>,
+        symbol: u64,
+    },
+    Argument {
+        dst: S::Write<Vector>,
+        base: S::Read<Pointer>,
+        axis: u8,
+    },
     /// `op dst.4s, a.4s, b.4s`
     Alu {
         op: Alu,
@@ -502,6 +516,26 @@ impl Inst<Selected> {
                 src: f.read(*src),
                 stride: *stride,
             },
+            Inst::Call {
+                live,
+                dst,
+                ctx,
+                x,
+                y,
+                symbol,
+            } => Inst::Call {
+                live: *live,
+                dst: f.write(dst),
+                ctx: f.read(*ctx),
+                x: f.read(*x),
+                y: f.read(*y),
+                symbol: *symbol,
+            },
+            Inst::Argument { dst, base, axis } => Inst::Argument {
+                dst: f.write(dst),
+                base: f.read(*base),
+                axis: *axis,
+            },
             Inst::Coordinate { dst, src } => Inst::Coordinate {
                 dst: f.write(dst),
                 src: f.read(*src),
@@ -712,6 +746,11 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             Inst::Advance { dst, src, stride } => {
                 0x1100_0000 | (stride.bits() << 10) | rn(src) | rd(dst)
             }
+            Inst::Call { .. } => unreachable!("call requires a linked entry"),
+            Inst::Argument { dst, base, axis } => {
+                assert!(*axis < 2);
+                0x3dc0_0000 | u32::from(*axis) << 10 | rn(base) | rd(dst)
+            }
             Inst::Coordinate { dst, src } => 0x4e04_0c00 | rn(src) | rd(dst),
             Inst::Repeat { index, end, .. } => 0x6b00_001f | rn(index) | rm(end),
             Inst::FcvtzsX { dst, src } => 0x9E38_0000 | rn(src) | rd(dst),
@@ -826,6 +865,160 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             _ => {}
         }
     }
+}
+
+fn word(out: &mut Encoding<'_>, value: u32) {
+    out.bytes(&value.to_le_bytes());
+}
+
+/// Transfer the physical members of a mask once, in hardware order.
+/// An unpaired register has a single transfer, never a dummy register.
+#[derive(Clone, Copy, PartialEq)]
+enum Transfer {
+    Save,
+    Restore,
+}
+enum Spill {
+    General { mask: u32, offset: u32 },
+    Vector { mask: u32, offset: u32 },
+}
+
+fn transfer(out: &mut Encoding<'_>, direction: Transfer, spill: Spill) {
+    let (mut mask, offset, pair, single, unit) = match spill {
+        Spill::Vector { mask, offset } => (mask, offset, 0xad00_0000, 0x3d80_0000, 16),
+        Spill::General { mask, offset } => (mask, offset, 0xa900_0000, 0xf900_0000, 8),
+    };
+    assert_eq!(offset % unit, 0);
+    let mut slot = offset / unit;
+    let opcode = SP_RN | (u32::from(direction == Transfer::Restore) << 22);
+    while mask != 0 {
+        let a = mask.trailing_zeros();
+        mask &= mask - 1;
+        if mask == 0 {
+            assert!(slot < 4096);
+            word(out, single | opcode | (slot << 10) | a);
+        } else {
+            let b = mask.trailing_zeros();
+            mask &= mask - 1;
+            assert!(slot <= 63);
+            word(out, pair | opcode | (slot << 15) | (b << 10) | a);
+        }
+        slot += 2;
+    }
+}
+
+// One save/restore at the entry called from Rust. x18 and x29 are
+// never minted. Internal leaf definitions have no access to these banks.
+const OUTER_GPR: u32 = (0x3ff << 19) | (1 << 30);
+const OUTER_SIMD: u32 = 0xff << 8;
+const OUTER_FRAME: u32 = 96 + 128;
+
+fn outer(out: &mut Encoding<'_>, direction: Transfer) {
+    if direction == Transfer::Save {
+        word(out, SUB_SP | OUTER_FRAME << 10);
+    }
+    transfer(
+        out,
+        direction,
+        Spill::General {
+            mask: OUTER_GPR,
+            offset: 0,
+        },
+    );
+    transfer(
+        out,
+        direction,
+        Spill::Vector {
+            mask: OUTER_SIMD,
+            offset: 96,
+        },
+    );
+    if direction == Transfer::Restore {
+        word(out, ADD_SP | OUTER_FRAME << 10);
+    }
+}
+
+/// Physical operands fixed by register allocation at the call site.
+struct CallSite {
+    symbol: u64,
+    dst: u32,
+    ctx: u32,
+    point: [u32; 2],
+    live: super::RegisterMask,
+}
+
+/// A leaf takes two vectors at x1 and returns one there. Its register
+/// writes come from the leases used to build this exact machine image.
+fn batch_call(
+    out: &mut Encoding<'_>,
+    CallSite {
+        symbol,
+        dst,
+        ctx,
+        point: [x, y],
+        live,
+    }: CallSite,
+    writes: super::RegisterMask,
+) {
+    let [lv, lg, 0, 0] = live else {
+        panic!("unknown NEON live file")
+    };
+    let [wv, wg, 0, 0] = writes else {
+        panic!("unknown NEON clobber file")
+    };
+    assert_eq!(wg & !0x3ffff, 0);
+    assert_eq!(wv & !0xffff00ff, 0);
+    assert_eq!(
+        lv & (1 << dst),
+        0,
+        "saving a call result as an incoming value"
+    );
+    // The argument moves also clobber x0..x2. x30 belongs to the entry.
+    let g = (lg & (wg | 7)) as u32;
+    let v = (lv & wv) as u32;
+    let vectors = (32 + 8 * g.count_ones()).next_multiple_of(16);
+    let frame = vectors + 16 * v.count_ones();
+    word(out, SUB_SP | frame << 10);
+    word(out, 0xad00_0000 | y << 10 | SP_RN | x);
+    transfer(
+        out,
+        Transfer::Save,
+        Spill::General {
+            mask: g,
+            offset: 32,
+        },
+    );
+    transfer(
+        out,
+        Transfer::Save,
+        Spill::Vector {
+            mask: v,
+            offset: vectors,
+        },
+    );
+    word(out, 0xaa00_03e0 | ctx << 16);
+    word(out, 0x9100_03e1);
+    word(out, 0xd280_0082);
+    out.call(symbol, patch_imm26);
+    word(out, 0x9400_0000);
+    transfer(
+        out,
+        Transfer::Restore,
+        Spill::General {
+            mask: g,
+            offset: 32,
+        },
+    );
+    transfer(
+        out,
+        Transfer::Restore,
+        Spill::Vector {
+            mask: v,
+            offset: vectors,
+        },
+    );
+    word(out, 0x3dc0_0000 | SP_RN | dst);
+    word(out, ADD_SP | frame << 10);
 }
 
 /// `b`'s word with the displacement clear.
@@ -1274,7 +1467,64 @@ fn scalar_index(b: &mut Builder<Neon>, index: Value<Vector>) -> Value<Integer> {
 }
 
 impl IsaBackend for Neon {
+    // A deep vector spill forms its address in a separate register.
+    const VECTOR_SPILL_GPRS: usize = 1;
     type Inst<S: Stage> = Inst<S>;
+    fn opcode_token(inst: &Inst<Selected>) -> u64 {
+        match inst {
+            Inst::Call { .. } => 0x101_0000_0000,
+            Inst::Argument { .. } => 0x102_0000_0000,
+            Inst::Alu { op, .. } => 0x103_0000_0000 | *op as u64,
+            Inst::Fmla { .. } => 0x104_0000_0000,
+            Inst::Unary { op, .. } => 0x105_0000_0000 | *op as u64,
+            Inst::Select { form, .. } => 0x106_0000_0000 | *form as u64,
+            Inst::Shl { .. } => 0x107_0000_0000,
+            Inst::Ushr { .. } => 0x108_0000_0000,
+            Inst::Sshr { .. } => 0x109_0000_0000,
+            Inst::Mov { .. } => 0x10a_0000_0000,
+            Inst::DupLane0 { .. } => 0x10b_0000_0000,
+            Inst::UmovW { .. } => 0x10c_0000_0000,
+            Inst::InsFirst { .. } => 0x10d_0000_0000,
+            Inst::InsLane { .. } => 0x10e_0000_0000,
+            Inst::MvnW { .. } => 0x10f_0000_0000,
+            Inst::Zero { .. } => 0x110_0000_0000,
+            Inst::FmovImm { .. } => 0x111_0000_0000,
+            Inst::Index { .. } => 0x112_0000_0000,
+            Inst::Advance { .. } => 0x113_0000_0000,
+            Inst::Coordinate { .. } => 0x114_0000_0000,
+            Inst::Repeat { .. } => 0x115_0000_0000,
+            Inst::Madd { .. } => 0x116_0000_0000,
+            Inst::AddLsl2 { .. } => 0x117_0000_0000,
+            Inst::StoreBatch { .. } => 0x118_0000_0000,
+            Inst::St1Lane { .. } => 0x119_0000_0000,
+            Inst::FcvtzsX { .. } => 0x11a_0000_0000,
+            Inst::FmovToGp { .. } => 0x11b_0000_0000,
+            Inst::MovX { .. } => 0x11c_0000_0000,
+            Inst::MovInt { .. } => 0x11d_0000_0000,
+            Inst::AddImmHi { .. } => 0x11e_0000_0000,
+            Inst::AddSpHi { .. } => 0x11f_0000_0000,
+            Inst::LdrQ { .. } => 0x120_0000_0000,
+            Inst::StrQ { .. } => 0x121_0000_0000,
+            Inst::LoadConst { .. } => 0x122_0000_0000,
+            Inst::SpillQ { .. } => 0x123_0000_0000,
+            Inst::ReloadQ { .. } => 0x124_0000_0000,
+            Inst::SpillPtr { .. } => 0x125_0000_0000,
+            Inst::ReloadPtr { .. } => 0x126_0000_0000,
+            Inst::SpillInt { .. } => 0x127_0000_0000,
+            Inst::ReloadInt { .. } => 0x128_0000_0000,
+            Inst::LdrX { .. } => 0x129_0000_0000,
+            Inst::LdrS { .. } => 0x12a_0000_0000,
+            Inst::LdrW { .. } => 0x12b_0000_0000,
+            Inst::LdrSIndexed { .. } => 0x12c_0000_0000,
+            Inst::B { .. } => 0x12d_0000_0000,
+            Inst::CbzFar { .. } => 0x12e_0000_0000,
+            Inst::AdrpAdd { .. } => 0x12f_0000_0000,
+            Inst::ProbePage => 0x130_0000_0000,
+            Inst::Enter { .. } => 0x131_0000_0000,
+            Inst::Ret { .. } => 0x132_0000_0000,
+            Inst::Fallthrough { .. } => 0x133_0000_0000,
+        }
+    }
     type Constant = PoolEntry;
     /// The pool's base, once `enter` has defined it.
     type Anchors = Option<Value<Pointer>>;
@@ -1311,20 +1561,48 @@ impl IsaBackend for Neon {
         },
         16,
     );
-    const POOL_REACH: u64 = 4096;
-    // A pair overlaps independent arithmetic without quadrupling guarded bodies.
-    #[cfg(not(feature = "schedule-experiment"))]
-    const COLUMN_BATCHES: u32 = 2;
-    #[cfg(feature = "schedule-experiment")]
-    const COLUMN_BATCHES: u32 = match option_env!("PF_EXPERIMENT_PIXELS") {
-        None => 2,
-        Some(s) => match s.as_bytes() {
-            b"4" => 1,
-            b"8" => 2,
-            b"16" => 4,
-            _ => panic!("PF_EXPERIMENT_PIXELS must be 4, 8 or 16"),
+    const CALLER_FILE: RegisterFile = RegisterFile::new(
+        Members {
+            vector: &[
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                23, 24, 25, 26, 27, 28, 29, 30, 31,
+            ],
+            general: &[
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23,
+                24, 25, 26, 27, 28,
+            ],
+            opmask: &[],
+            flags: &[],
         },
-    };
+        EntryRegisters {
+            ctx: 0,
+            out: 1,
+            pitch: 2,
+        },
+        16,
+    );
+    const POOL_REACH: u64 = 4096;
+    // The NEON store advances one cursor over these complete groups.
+    const COLUMN_FACTORS: &'static [u32] = &[1, 2, 4];
+
+    fn call(
+        b: &mut Builder<Self>,
+        super::Callee { ctx, symbol }: super::Callee,
+        [x, y]: [Self::Lane; 2],
+    ) -> Self::Lane {
+        define(b, |dst| Inst::Call {
+            live: None,
+            dst,
+            ctx,
+            x,
+            y,
+            symbol,
+        })
+    }
+
+    fn argument(b: &mut Builder<Self>, base: Value<Pointer>, axis: u8) -> Self::Lane {
+        define(b, |dst| Inst::Argument { dst, base, axis })
+    }
 
     fn lane(
         b: &mut Builder<Self>,
@@ -1742,6 +2020,54 @@ impl IsaBackend for Neon {
 
     fn walk<T: Stage>(inst: &Inst<Selected>, f: &mut impl Rebind<T>) -> Inst<T> {
         inst.walk(f)
+    }
+
+    fn call_live<'a, 'm>(
+        inst: &'a mut Inst<Bound<'m, Self>>,
+    ) -> Option<&'a mut Option<super::RegisterMask>> {
+        match inst {
+            Inst::Call { live, .. } => Some(live),
+            _ => None,
+        }
+    }
+
+    fn encode_caller(
+        inst: &Inst<Bound<'_, Self>>,
+        out: &mut Encoding<'_>,
+        defs: &super::Definitions,
+    ) {
+        match inst {
+            Inst::Enter { .. } => {
+                outer(out, Transfer::Save);
+                inst.assemble(out);
+            }
+            Inst::Ret { size } => {
+                step_sp(ADD_SP, frame_bytes(size), &mut |w| word(out, w));
+                outer(out, Transfer::Restore);
+                word(out, RET);
+            }
+            Inst::Call {
+                dst,
+                ctx,
+                x,
+                y,
+                symbol,
+                live,
+            } => {
+                batch_call(
+                    out,
+                    CallSite {
+                        symbol: *symbol,
+                        dst: rd(dst),
+                        ctx: rd(ctx),
+                        point: [rd(x), rd(y)],
+                        live: live.expect("unbound call liveness"),
+                    },
+                    defs[symbol].writes,
+                );
+            }
+            _ => inst.assemble(out),
+        }
     }
 
     fn encode(inst: &Inst<Bound<'_, Self>>, out: &mut Encoding<'_>) {

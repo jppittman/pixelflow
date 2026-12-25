@@ -1,0 +1,698 @@
+//! Storage alternatives live only for one extraction. Direct and indirect
+//! names denote the same logical call. Only the sampling contract can lower
+//! the indirect name to a filtered read, after selection. A filtered value
+//! never enters an arithmetic equality, rewrite, or saturation cache.
+use super::{ENode, Frozen, Pricing, Work as _, extract_dag_over};
+use crate::egraph::{
+    CostFunction, CostNode, Declined, EGraph, Vocabulary,
+    decision::{Extraction, SearchModel},
+};
+use crate::runtime::tiles::{Bake, cache_cost::Inputs, work::Work};
+use pixelflow_ir::{ExprArena, ExprData, ExprId, KernelKey, KernelStore, LatticeShape, Term};
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::egraph::CostModel;
+pub(crate) struct Prices {
+    pub(crate) base: CostModel,
+    pub(crate) calls: BTreeMap<KernelKey, usize>,
+}
+impl CostFunction for Prices {
+    fn trips(&self, header: pixelflow_ir::FoldHeader) -> u64 {
+        self.base.trips(header)
+    }
+
+    fn extraction(&self) -> &Extraction {
+        self.base.extraction()
+    }
+
+    fn node_cost(&self, node: CostNode<'_>) -> usize {
+        match node.0 {
+            ENode::Ref { key } => self.calls[key],
+            _ => self.base.node_cost(node),
+        }
+    }
+}
+
+use crate::runtime::interactions::{SCALE, encode};
+use pixelflow_ir::{Node, SideTable, Variance};
+
+pub(crate) fn ticks(prior: u128) -> i128 {
+    i128::try_from(prior)
+        .expect("storage cost exceeds i128")
+        .checked_mul(SCALE)
+        .expect("storage ticks overflow")
+}
+
+/// Operation edges are owned by the consumer. Count the body port of
+/// a fold per trip and its bounds once. A fold discharges the same bound
+/// operations in the prior and in the directed operand matrix.
+pub(crate) struct Edges(Option<(SideTable<i128>, SideTable<Variance>)>);
+impl Edges {
+    pub(crate) fn new(arena: &ExprArena, model: &SearchModel) -> Self {
+        let Some(weights) = model.costs.extraction.interactions.as_ref() else {
+            return Self(None);
+        };
+        let scopes = pixelflow_ir::variance::table(arena.dag());
+        let mut costs = arena.dag().side_table(0i128);
+        for n in arena.dag().iter() {
+            // References have no opcode. Their prices are on the ref leaf,
+            // just as in wires::charge in both extraction objectives.
+            if matches!(n.get(), ExprData::Ref(_) | ExprData::Apply(_)) {
+                continue;
+            }
+            for (port, p) in n.children().enumerate() {
+                if matches!(p.get(), ExprData::Ref(_) | ExprData::Apply(_)) {
+                    continue;
+                }
+                let id = encode((p.kind(), n.kind(), port.try_into().expect("invalid port")));
+                let uses = match (n.get(), port) {
+                    (ExprData::Reduce(h), 0) => i128::from(model.costs.trips(*h)),
+                    _ => 1,
+                };
+                if let Some(&v) = weights.0.get(&id) {
+                    costs[n] = costs[n]
+                        .checked_add(i128::from(v) * uses)
+                        .expect("edge sum overflow");
+                }
+            }
+        }
+        pixelflow_ir::operations::visit_fold_bodies(arena, &scopes, |n, h, body| {
+            let inner = body
+                .iter()
+                .try_fold(0i128, |total, &v| total.checked_add(costs[v]))
+                .expect("fold edge sum overflow");
+            let charge = inner
+                .checked_mul(model.costs.trips(h).into())
+                .expect("fold edge trips overflow");
+            costs[n] = costs[n].checked_add(charge).expect("fold edge overflow");
+        });
+        Self(Some((costs, scopes)))
+    }
+    pub(crate) fn on(&self, shape: LatticeShape, n: Node<'_, ExprData>) -> i128 {
+        let Some((costs, scopes)) = &self.0 else {
+            return 0;
+        };
+        let scope = scopes[n];
+        if scope.depends_on_binder() {
+            return 0;
+        }
+        costs[n]
+            .checked_mul(shape.evals(scope).into())
+            .expect("wire frequency overflow")
+    }
+}
+/// A whole schedule is priced once, including shared work and one setup
+/// per physical producer. Equal scores retain the first implementation.
+pub(crate) struct Winner<T> {
+    pub(crate) value: T,
+    pub(crate) cost: i128,
+}
+impl<T> Winner<T> {
+    pub(crate) fn direct(value: T, cost: i128) -> Self {
+        Self { value, cost }
+    }
+    pub(crate) fn offer(&mut self, value: T, cost: i128) {
+        if cost < self.cost {
+            *self = Self { value, cost };
+        }
+    }
+}
+
+pub(crate) struct Applications<'a> {
+    pub live: &'a [KernelKey],
+    pub links: &'a BTreeMap<KernelKey, (ExprArena, ExprId)>,
+    pub recipes: &'a BTreeMap<KernelKey, (ExprId, Bake)>,
+}
+
+impl Applications<'_> {
+    pub(crate) fn select(
+        self,
+        caller: Term<'_>,
+        shape: LatticeShape,
+        search: &SearchModel,
+    ) -> Result<BTreeSet<KernelKey>, Declined> {
+        let Self {
+            live,
+            links,
+            recipes,
+        } = self;
+        let costs = &search.costs;
+        struct Site {
+            key: KernelKey,
+            body: ExprId,
+            read: ExprId,
+            setup: i128,
+            producer: usize,
+        }
+        // Two warps can demand the same physical plane. A shared charge
+        // requires both the same binding identity and the same amortization.
+        // Keep independent charges where the offer names no single plane.
+        let mut planes = BTreeMap::new();
+        let mut pool = ExprArena::new();
+        let mut fixed = Vec::new();
+        let mut sites = Vec::new();
+        for &key in live {
+            let (arena, result) = &links[&key];
+            let root = pool.splice(arena, *result);
+            if let Some((read, bake)) = recipes.get(&key) {
+                let index = sites.len();
+                let producer = match bake.read.buffers() {
+                    [plane] => *planes.entry((plane.id, bake.setup)).or_insert(index),
+                    _ => index,
+                };
+                sites.push(Site {
+                    key,
+                    body: root,
+                    read: pool.splice(arena, *read),
+                    setup: ticks(search.materialization_cost(Inputs {
+                        setup: bake.setup,
+                        ..Inputs::default()
+                    })),
+                    producer,
+                });
+            } else {
+                fixed.push(root);
+            }
+        }
+        if sites.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        // Price only implementations. The caller still has opaque leaves and
+        // pins the operations it already performs outside those leaves.
+        fixed.push(pool.splice_term(caller));
+        let work = Work::new(&pool, shape, costs);
+        // Keep the price of an operation fixed while ownership changes.
+        // Arithmetic shared with the original program belongs to that program.
+        // Only work introduced exclusively by lookups uses the read coefficient.
+        let mut original = pool.dag().side_table(false);
+        let mut scratch = pool.dag().scratch();
+        for site in &sites {
+            for n in pool.at(site.body).descendants_in(&mut scratch) {
+                original[n] = true;
+            }
+        }
+        let wires = Edges::new(&pool, search);
+        let cost = |n| {
+            let units = work.price(n);
+            let price = if original[n] {
+                search.direct_residual_cost(units)
+            } else {
+                search.materialization_cost(Inputs {
+                    read: units,
+                    ..Inputs::default()
+                })
+            };
+            ticks(price)
+                .checked_add(wires.on(shape, n))
+                .expect("operand price overflow")
+        };
+        // Admit the actual caller. The alias names a reference to the same
+        // definition. Tag it with this site's recipe only within this extraction.
+        // Never admit the interpolation expression as equal to the source.
+        let mut graph = EGraph::new();
+        let mut names = BTreeMap::new();
+        for n in caller.node().descendants() {
+            if let ExprData::Ref(k) = n.get() {
+                graph.admit_unit(k.key(), n.variance());
+                assert!(
+                    names.insert(k.key(), k.clone()).is_none(),
+                    "duplicate named leaf"
+                );
+            }
+        }
+        let root = crate::egraph::insert(caller, &mut graph, Vocabulary::Runtime)?;
+        let mut aliases = BTreeMap::new();
+        for site in &sites {
+            let direct = names[&site.key].clone();
+            let mut alias = KernelStore::intern(&direct.kernel().by_ref());
+            while names.contains_key(&alias.key()) {
+                alias = KernelStore::intern(&alias.kernel().by_ref());
+            }
+            let scope = graph.as_frozen().ref_variance(site.key);
+            graph.admit_unit(alias.key(), scope);
+            let a = graph.add(ENode::Ref { key: site.key });
+            let b = graph.add(ENode::Ref { key: alias.key() });
+            assert_ne!(a, b, "recipe alias collision");
+            graph.union(a, b);
+            assert_eq!(graph.find(a), graph.find(b), "missing storage alternative");
+            assert!(aliases.insert(site.key, alias.key()).is_none());
+            assert!(names.insert(alias.key(), alias).is_none());
+        }
+        graph.rebuild();
+        let root = graph.find(root);
+        let frozen = Frozen::new(graph.freeze(), root);
+        let problem = frozen.problem();
+        let mut users = pool.dag().side_table(0usize);
+        let mut scratch = pool.dag().scratch();
+        for &root in &fixed {
+            for n in pool.at(root).descendants_in(&mut scratch) {
+                users[n] += 1;
+            }
+        }
+        // Charge each operation once and retain shared producers until the
+        // last selected reader leaves. Reprice complete extracted maps because
+        // changing two sites can release work neither could release in isolation.
+        let score = |selected: &BTreeSet<KernelKey>| {
+            let mut seen = pool.dag().side_table(false);
+            let mut scratch = pool.dag().scratch();
+            let mut charged = vec![false; sites.len()];
+            let mut total = 0i128;
+            for s in &sites {
+                let source = if selected.contains(&s.key) {
+                    if !core::mem::replace(&mut charged[s.producer], true) {
+                        total = total.checked_add(s.setup).expect("storage setup overflow");
+                    }
+                    s.read
+                } else {
+                    s.body
+                };
+                for n in pool.at(source).descendants_in(&mut scratch) {
+                    if users[n] == 0 && !core::mem::replace(&mut seen[n], true) {
+                        total = total.checked_add(cost(n)).expect("storage work overflow");
+                    }
+                }
+            }
+            total
+        };
+        let mut winner = Winner::direct(BTreeSet::new(), score(&BTreeSet::new()));
+        let baseline = winner.cost;
+        // The two marginal prices are measured against fixed demand contexts,
+        // never against an earlier site's greedy choice. Both run the ordinary
+        // weighted extractor over the very same frozen graph.
+        for sampled in [false, true] {
+            let mut demand = pool.dag().side_table(0usize);
+            let mut readers = vec![0usize; sites.len()];
+            for s in &sites {
+                let root = if sampled {
+                    readers[s.producer] += 1;
+                    s.read
+                } else {
+                    s.body
+                };
+                for n in pool.at(root).descendants_in(&mut scratch) {
+                    demand[n] += 1;
+                }
+            }
+            let mut charges = Prices {
+                base: costs.clone(),
+                calls: live.iter().map(|&key| (key, 0)).collect(),
+            };
+            for s in &sites {
+                let old = if sampled { s.read } else { s.body };
+                for n in pool.at(old).descendants_in(&mut scratch) {
+                    demand[n] = demand[n].checked_sub(1).expect("missing storage demand");
+                }
+                let mut extra = |root| {
+                    pool.at(root)
+                        .descendants_in(&mut scratch)
+                        .filter(|&n| users[n] == 0 && demand[n] == 0)
+                        .map(cost)
+                        .try_fold(0i128, i128::checked_add)
+                        .expect("marginal work overflow")
+                };
+                let body = extra(s.body);
+                let setup = if readers[s.producer] == usize::from(sampled) {
+                    s.setup
+                } else {
+                    0
+                };
+                let read = extra(s.read)
+                    .checked_add(setup)
+                    .expect("storage read overflow");
+                // Equal common work cancels. Preserve sub-row setup differences
+                // by using already integrated lattice prices, even for one unit.
+                let common = body.min(read);
+                let residual = |v: i128| {
+                    usize::try_from(v.checked_sub(common).expect("storage delta overflow"))
+                        .expect("storage price exceeds usize")
+                };
+                *charges.calls.get_mut(&s.key).expect("missing direct price") = residual(body);
+                assert!(
+                    charges
+                        .calls
+                        .insert(aliases[&s.key], residual(read))
+                        .is_none()
+                );
+                for n in pool.at(old).descendants_in(&mut scratch) {
+                    demand[n] += 1;
+                }
+            }
+            let picked = extract_dag_over(
+                problem,
+                &Pricing {
+                    costs: &charges,
+                    shape: LatticeShape::POINT,
+                },
+            );
+            let refs: BTreeSet<_> = picked
+                .selection
+                .picks()
+                .filter_map(|(class, node)| {
+                    match problem
+                        .egraph()
+                        .node_for_tag(class, node)
+                        .expect("lost placement pick")
+                    {
+                        ENode::Ref { key } => Some(*key),
+                        _ => None,
+                    }
+                })
+                .collect();
+            let mut reads = BTreeSet::new();
+            for s in &sites {
+                let read = refs.contains(&aliases[&s.key]);
+                assert_ne!(read, refs.contains(&s.key), "ambiguous storage selection");
+                if read {
+                    reads.insert(s.key);
+                }
+            }
+            let price = score(&reads);
+            if std::env::var_os("PF_PATH_AUDIT").is_some() {
+                eprintln!(
+                    "STORAGE_DP {} {} {} {} {} {}",
+                    shape.extent()[0],
+                    shape.extent()[1],
+                    sites.len(),
+                    usize::from(sampled),
+                    reads.len(),
+                    price
+                );
+            }
+            winner.offer(reads, price);
+        }
+        if std::env::var_os("PF_PATH_AUDIT").is_some() {
+            eprintln!(
+                "STORAGE {} {} {} {} {}",
+                sites.len(),
+                winner.value.len(),
+                baseline,
+                winner.cost,
+                search.interaction_count()
+            );
+        }
+        Ok(winner.value)
+    }
+}
+
+/// Per-frame work and latency of a physical read. Work already includes
+/// its frequency and amortized setup. Reapplying the lattice would square
+/// the number of reads.
+struct Physical<'a> {
+    model: &'a SearchModel,
+    reads: BTreeMap<KernelKey, (usize, i128, usize)>,
+    pinned: BTreeMap<KernelKey, (usize, i128)>,
+}
+impl CostFunction for Physical<'_> {
+    fn node_cost(&self, node: CostNode<'_>) -> usize {
+        match node.0 {
+            ENode::Ref { key } => self.reads[key].2,
+            _ => usize::try_from(
+                self.model
+                    .direct_residual_cost(self.model.costs.node_cost(node) as u128),
+            )
+            .expect("direct physical price exceeds usize"),
+        }
+    }
+    fn retained(&self, node: CostNode<'_>) -> (usize, i128) {
+        match node.0 {
+            ENode::Ref { key } => self.pinned[key],
+            _ => (0, 0),
+        }
+    }
+    fn integrated(&self, node: CostNode<'_>) -> Option<(usize, i128)> {
+        if let ENode::Ref { key } = node.0 {
+            let (work, correction, _) = self.reads[key];
+            Some((work, correction))
+        } else {
+            None
+        }
+    }
+    fn signed_work(&self) -> bool {
+        true
+    }
+    fn integrated_demand(&self) -> bool {
+        true
+    }
+    fn trips(&self, header: pixelflow_ir::FoldHeader) -> u64 {
+        self.model.costs.trips(header)
+    }
+    fn extraction(&self) -> &Extraction {
+        self.model.costs.extraction()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Storage {
+    Plane(ExprId),
+    Index(ExprId),
+}
+
+pub(crate) struct LinkedFrame<'a> {
+    pub arena: &'a ExprArena,
+    pub root: ExprId,
+    pub edges: &'a Edges,
+}
+
+pub(crate) struct FrameOffers<'a> {
+    pub offers: &'a BTreeMap<ExprId, Option<Bake>>,
+    pub projections: &'a BTreeMap<ExprId, crate::runtime::tiles::indices::Projection>,
+}
+
+/// One extraction for the whole linked frame. Each alternative is an opaque
+/// name for its exact source. Only the winning names carry a physical recipe
+/// into lowering. No approximate expression is introduced into the graph.
+pub(crate) fn frame(
+    LinkedFrame { arena, root, edges }: LinkedFrame<'_>,
+    crate::runtime::tiles::FramePrices {
+        extent,
+        frames,
+        model,
+    }: crate::runtime::tiles::FramePrices<'_>,
+    FrameOffers {
+        offers,
+        projections,
+    }: FrameOffers<'_>,
+) -> Result<(BTreeSet<Storage>, u128), Declined> {
+    let mut graph = EGraph::new();
+    let (entry, classes) = crate::egraph::insert::storage_classes(arena.term(root), &mut graph)?;
+    let shape = LatticeShape::new(extent);
+    let work = Work::new(arena, shape, &model.costs);
+    let mut prices = Physical {
+        model,
+        reads: BTreeMap::new(),
+        pinned: BTreeMap::new(),
+    };
+    // Count the paths crossing the cut. An operand with an outside
+    // reader (and everything it depends on) survives this substitution.
+    let mut readers = arena.dag().side_table(0usize);
+    let mut released = arena.dag().side_table(0usize);
+    let mut pending = Vec::new();
+    for node in arena.dag().iter() {
+        for child in node.children() {
+            readers[child] += 1;
+        }
+    }
+    let mut sites = BTreeMap::new();
+    let mut scratch = arena.dag().scratch();
+    let mut filtered = 0usize;
+    let mut sampled = 0usize;
+    let spatial = offers.iter().map(|(&id, b)| (id, b.as_ref(), None));
+    let indexed = projections.iter().map(|(&id, p)| (id, None, Some(p)));
+    for (id, recipe, projection) in spatial.chain(indexed) {
+        let n = arena.at(id);
+        let scope = match (projection, recipe) {
+            (Some(_), _) => "index",
+            (_, Some(_)) => "filtered",
+            _ => "plane",
+        };
+        let local = model.focused(scope, arena.term(id));
+        let model = local.as_ref();
+        let class = classes[n].expect("a storage site has no source class");
+        let scope = work.scope(n);
+        let visits = u128::from(shape.evals(scope));
+        let (prior, correction) = if let Some(p) = projection {
+            p.price(shape, model)
+        } else if let Some(bake) = recipe {
+            filtered += 1;
+            let mut a = ExprArena::new();
+            let r = a.splice_term(bake.read.term());
+            let read = Work::new(&a, shape, &model.costs);
+            let wires = Edges::new(&a, model);
+            let (units, adjustment) = a
+                .at(r)
+                .descendants()
+                .try_fold((0u128, 0i128), |(p, d), node| {
+                    Some((
+                        p.checked_add(read.price(node))?,
+                        d.checked_add(wires.on(shape, node))?,
+                    ))
+                })
+                .expect("filtered read price overflow");
+            (
+                model.materialization_cost(Inputs {
+                    setup: bake.setup,
+                    read: units,
+                    ..Inputs::default()
+                }),
+                adjustment,
+            )
+        } else {
+            let grid = scope.project_coordinates(extent, 1);
+            let small = LatticeShape::new(grid);
+            let stores = u128::from(grid[0]) * u128::from(grid[1]);
+            let (producer, adjustment) = n
+                .descendants_in(&mut scratch)
+                .try_fold((0u128, 0i128), |(p, d), child| {
+                    Some((
+                        p.checked_add(work.on(small, child))?,
+                        d.checked_add(edges.on(small, child))?,
+                    ))
+                })
+                .expect("projected producer price overflow");
+            let mut inputs = Inputs {
+                producer,
+                stores,
+                planes: 1,
+                bytes: stores * 4,
+                ..Inputs::default()
+            };
+            inputs.add_reads(scope, visits * u128::from(frames.get()));
+            let total = model.materialization_cost(inputs);
+            let horizon = u128::from(frames.get());
+            let base = total.div_ceil(horizon);
+            let rounding = ticks(base * horizon - total);
+            (
+                base,
+                adjustment
+                    .checked_sub(rounding)
+                    .expect("storage correction overflow")
+                    / i128::from(frames.get()),
+            )
+        };
+        let integrated = usize::try_from(prior).expect("frame cost exceeds usize");
+        let local = usize::try_from(prior.div_ceil(visits)).expect("local latency exceeds usize");
+        // Canonical includes binding identities. This graph is local to
+        // extraction and never resolves a scheduled name via KernelStore.
+        let (key, choice) = match projection {
+            Some(p) => {
+                // Different source folds can specialize to one residual.
+                // Give each site its own opaque choice while retaining
+                // shared buffer identities in the actual lowering recipe.
+                let mut name = p.residual.clone();
+                while sites.contains_key(&name.term().key()) {
+                    name = name.by_ref();
+                }
+                (name.term().key(), Storage::Index(id))
+            }
+            None => (arena.term(id).key(), Storage::Plane(id)),
+        };
+        // A plane replaces its entire subgraph. An index offer already
+        // prices the residual loop and its reachable invariant operands.
+        // Charging pinned operands again would penalize shared geometry.
+        if projection.is_none() {
+            pending.push(n);
+        }
+        while let Some(parent) = pending.pop() {
+            for child in parent.children() {
+                released[child] += 1;
+                if released[child] == readers[child] {
+                    pending.push(child);
+                }
+            }
+        }
+        let mut held = 0u128;
+        let mut adjustment = 0i128;
+        for child in n.descendants_in(&mut scratch) {
+            if projection.is_none() && child != n && released[child] < readers[child] {
+                held = held
+                    .checked_add(work.price(child))
+                    .expect("pinned work overflow");
+                adjustment = adjustment
+                    .checked_add(edges.on(shape, child))
+                    .expect("pinned edge overflow");
+            }
+            released[child] = 0;
+        }
+        let held = model.direct_residual_cost(held);
+        assert!(
+            prices
+                .pinned
+                .insert(
+                    key,
+                    (
+                        held.try_into().expect("pinned work exceeds usize"),
+                        adjustment
+                    )
+                )
+                .is_none()
+        );
+        assert!(
+            sites.insert(key, choice).is_none(),
+            "distinct storage sites share a key"
+        );
+        assert!(
+            prices
+                .reads
+                .insert(key, (integrated, correction, local))
+                .is_none()
+        );
+        graph.admit_unit(key, scope);
+        let alias = graph.add(ENode::Ref { key });
+        graph.union(class, alias);
+        assert_eq!(
+            graph.find(class),
+            graph.find(alias),
+            "unadmitted frame alternative"
+        );
+    }
+    graph.rebuild();
+    let root = graph.find(entry);
+    let frozen = Frozen::new(graph.freeze(), root);
+    let problem = frozen.problem();
+    let picked = extract_dag_over(
+        problem,
+        &Pricing {
+            costs: &prices,
+            shape,
+        },
+    );
+    let mut chosen = BTreeSet::new();
+    for (class, tag) in picked.selection.picks() {
+        let node = problem
+            .egraph()
+            .node_for_tag(class, tag)
+            .expect("missing frame selection");
+        if let ENode::Ref { key } = node {
+            let id = sites[key];
+            if let Storage::Plane(site) = id {
+                sampled += usize::from(offers[&site].is_some());
+            }
+            assert!(chosen.insert(id), "duplicated storage selection");
+        }
+    }
+    let score = picked
+        .signed
+        .expect("physical selection requires a signed price")
+        .rank(picked.dag_cost as u128);
+    if std::env::var_os("PF_PATH_AUDIT").is_some() {
+        eprintln!(
+            "STORAGE_INDEX {} {}",
+            projections.len(),
+            chosen
+                .iter()
+                .filter(|s| matches!(s, Storage::Index(_)))
+                .count()
+        );
+        eprintln!(
+            "STORAGE_FRAME {} {} {} {} {} {} {}",
+            arena.len(),
+            sites.len() - filtered,
+            filtered,
+            chosen.len() - sampled,
+            sampled,
+            picked.dag_cost,
+            model.interaction_count()
+        );
+    }
+    Ok((chosen, score))
+}

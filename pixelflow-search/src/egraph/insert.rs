@@ -111,22 +111,6 @@ pub enum Declined {
 ///
 /// On a fold index that escaped its builder (a placeholder), and on a value
 /// bound that is a mask literal.
-/// Exact source-to-e-graph correspondence captured at the [`insert_with_witness`]
-/// boundary: the inserted root e-class plus the exact `(EClassId, ENodeId, ENode)`
-/// entry for every reachable node in bottom-up post-order.
-///
-/// Preserves exact operation, typed literal, uniform, buffer, kernel, ordered
-/// child, and DAG-sharing identities so downstream extractors can track the
-/// programmer's original factorization across unions without heuristic
-/// `(tag, arity)` recovery.
-#[derive(Clone, Debug)]
-pub struct InsertedWitness {
-    /// Root e-class returned by insertion.
-    pub root: EClassId,
-    /// Exact `(class_id, node_tag, inserted_canonical_enode)` per reachable node.
-    pub entries: Vec<(EClassId, ENodeId, ENode)>,
-}
-
 pub fn insert(
     term: Term<'_>,
     egraph: &mut EGraph,
@@ -141,10 +125,28 @@ pub fn insert(
     )
 }
 
+/// Exact source-to-e-graph correspondence captured at the [`insert_with_witness`]
+/// boundary: the inserted root e-class plus the exact `(EClassId, ENodeId, ENode)`
+/// entry for every reachable node in bottom-up post-order.
+///
+/// Preserves exact operation, typed literal, uniform, buffer, kernel, ordered
+/// child, and DAG-sharing identities so downstream extractors can track the
+/// programmer's original factorization across unions without heuristic
+/// `(tag, arity)` recovery.
+#[derive(Clone, Debug)]
+#[cfg(feature = "native-api")]
+pub struct InsertedWitness {
+    /// Root e-class returned by insertion.
+    pub root: EClassId,
+    /// Exact `(class_id, node_tag, inserted_canonical_enode)` per reachable node.
+    pub entries: Vec<(EClassId, ENodeId, ENode)>,
+}
+
 /// Insert `term` into `egraph` while recording the exact [`InsertedWitness`]
 /// correspondence `(EClassId, ENodeId, ENode)` for every reachable source node.
 ///
 /// Shares [`insert`]'s exact traversal and refusal logic.
+#[cfg(feature = "native-api")]
 pub fn insert_with_witness(
     term: Term<'_>,
     egraph: &mut EGraph,
@@ -174,6 +176,11 @@ pub(crate) fn with_expansions<'a>(
         let named = insert_root(term.at(leaf), graph, Vocabulary::Runtime, &mut memo, None)?;
         let inline = insert_root(term.at(body), graph, Vocabulary::Runtime, &mut memo, None)?;
         graph.union(named, inline);
+        assert_eq!(
+            graph.find(named),
+            graph.find(inline),
+            "call and implementation must share an e-class"
+        );
     }
     let root = insert_root(term, graph, Vocabulary::Runtime, &mut memo, None)?;
     Ok(graph.find(root))
@@ -199,6 +206,53 @@ fn add_node_maybe_record(
     } else {
         egraph.add(node)
     }
+}
+
+/// Validate the runtime vocabulary even for a definition held opaque.
+/// Admission is independent of whether a body is selected for expansion.
+pub(crate) fn validate_runtime_body(term: Term<'_>) -> Result<(), Declined> {
+    for n in term.node().descendants() {
+        match *n {
+            ExprData::Param(id) => return Err(Declined::Param(id)),
+            ExprData::Placeholder(id) => panic!("escaped fold index {id}"),
+            ExprData::Op(kind) => validate_op(n, kind, Vocabulary::Runtime)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_op(
+    n: Node<'_, ExprData>,
+    kind: pixelflow_ir::OpKind,
+    vocab: Vocabulary,
+) -> Result<(), Declined> {
+    if !vocab.admits(kind) {
+        return Err(Declined::Op(kind));
+    }
+    if n.child_count() != kind.arity() {
+        return Err(Declined::Arity {
+            op: kind,
+            operands: n.child_count(),
+        });
+    }
+    if let Some(direction) = ShiftDirection::of(kind)
+        && shift::spelled(n).is_none()
+    {
+        return Err(Declined::ShiftCount(direction));
+    }
+    Ok(())
+}
+
+/// Retain the class for each source node so physical alternatives attach to
+/// the same DAG without re-inserting all of their overlapping subtrees.
+pub(super) fn storage_classes(
+    term: Term<'_>,
+    graph: &mut EGraph,
+) -> Result<(EClassId, SideTable<Option<EClassId>>), Declined> {
+    let mut memo = term.node().dag().side_table(None);
+    let root = insert_root(term, graph, Vocabulary::Runtime, &mut memo, None)?;
+    Ok((root, memo))
 }
 
 fn insert_root(
@@ -269,22 +323,12 @@ fn insert_root(
                         let kind = *kind;
                         // Check before descending so an unrepresentable op
                         // is reported at the node that carries it.
-                        if !vocab.admits(kind) {
-                            return Err(Declined::Op(kind));
-                        }
-                        if n.child_count() != kind.arity() {
-                            return Err(Declined::Arity {
-                                op: kind,
-                                operands: n.child_count(),
-                            });
-                        }
+                        validate_op(n, kind, vocab)?;
                         tasks.push(Task::Complete(n));
                         // A shift's count is the shift's own parameter, not
                         // a term to visit: only its operand is.
-                        if let Some(direction) = ShiftDirection::of(kind) {
-                            let Some((operand, _)) = shift::spelled(n) else {
-                                return Err(Declined::ShiftCount(direction));
-                            };
+                        if ShiftDirection::of(kind).is_some() {
+                            let (operand, _) = shift::spelled(n).expect("validated shift");
                             tasks.push(Task::Visit(operand));
                             continue;
                         }
@@ -407,6 +451,7 @@ fn node_literal(n: Node<'_, ExprData>) -> Option<Lit> {
 /// counted only if something else reaches it. A measure of the term itself
 /// is a walk of the term.
 #[must_use]
+#[cfg(feature = "native-api")]
 pub fn inserted_class_count(term: Term<'_>) -> usize {
     let mut seen = term.node().dag().side_table(false);
     let mut count = 0;
@@ -456,73 +501,90 @@ fn visit<'a>(
 /// Default priority is smaller bodies first, ties in source order. The charge is marginal
 /// in the common interned DAG. Congruence can reduce it further.
 /// Return the reached nodes so extraction only projects admitted calls.
+#[cfg(test)]
 pub(crate) fn budget_expansions<'a>(
     term: Term<'a>,
     choices: &mut Vec<(Node<'a, ExprData>, Node<'a, ExprData>)>,
     model: &SearchModel,
     limit: impl FnOnce(usize) -> usize,
 ) -> SideTable<bool> {
-    let dag = term.node().dag();
-    let mut seen = dag.side_table(false);
-    if choices.is_empty() {
-        visit(term.node(), &mut seen, |_| {});
-        return seen;
-    }
-    let mut waiting = dag.side_table(Vec::<usize>::new());
-    let mut added = Vec::new();
-    let mut ranks = Vec::with_capacity(choices.len());
-    let weights = model.exploration.expansion;
-    for (i, &(leaf, body)) in choices.iter().enumerate() {
-        waiting[leaf].push(i);
-        waiting[body].push(i);
-        let mut input = expansion::Inputs::default();
-        visit(body, &mut seen, |n| {
-            added.push(n);
-            input.calls += u128::from(matches!(n.get(), ExprData::Ref(_) | ExprData::Apply(_)));
-            input.folds += u128::from(matches!(n.get(), ExprData::Reduce(_)));
-            input.operands += n.child_count() as u128;
-        });
-        input.nodes = added.len() as u128;
-        ranks.push(model.trace().price(
-            Site::Expansion(i),
-            expansion::COLUMNS,
-            input.row(),
-            weights.row(),
-        ));
-        for n in added.drain(..) {
-            seen[n] = false;
+    Expansions { term, choices }.rank(model, |_| false, limit)
+}
+
+pub(crate) struct Expansions<'a, 'm> {
+    pub term: Term<'a>,
+    pub choices: &'m mut Vec<(Node<'a, ExprData>, Node<'a, ExprData>)>,
+}
+
+impl<'a> Expansions<'a, '_> {
+    pub(crate) fn rank(
+        self,
+        model: &SearchModel,
+        deferred: impl Fn(Node<'a, ExprData>) -> bool,
+        limit: impl FnOnce(usize) -> usize,
+    ) -> SideTable<bool> {
+        let Self { term, choices } = self;
+        let dag = term.node().dag();
+        let mut seen = dag.side_table(false);
+        if choices.is_empty() {
+            visit(term.node(), &mut seen, |_| {});
+            return seen;
         }
-    }
-    let mut ready = std::collections::BTreeSet::new();
-    let mut offered = vec![false; choices.len()];
-    let mut accepted = Vec::new();
-    visit(term.node(), &mut seen, |n| added.push(n));
-    let mut remaining = limit(added.len()).saturating_sub(added.len());
-    loop {
-        for n in added.drain(..) {
-            for &i in &waiting[n] {
-                if !core::mem::replace(&mut offered[i], true) {
-                    ready.insert((ranks[i], i));
-                }
-            }
-        }
-        let Some((_, i)) = ready.pop_first() else {
-            break;
-        };
-        let (leaf, body) = choices[i];
-        visit(leaf, &mut seen, |n| added.push(n));
-        visit(body, &mut seen, |n| added.push(n));
-        if let Some(left) = remaining.checked_sub(added.len()) {
-            remaining = left;
-            accepted.push((leaf, body));
-        } else {
+        let mut waiting = dag.side_table(Vec::<usize>::new());
+        let mut added = Vec::new();
+        let mut rows = Vec::with_capacity(choices.len());
+        let weights = model.exploration.expansion;
+        for (i, &(leaf, body)) in choices.iter().enumerate() {
+            waiting[leaf].push(i);
+            waiting[body].push(i);
+            let mut input = expansion::Inputs {
+                deferred: u128::from(deferred(leaf)),
+                ..Default::default()
+            };
+            visit(body, &mut seen, |n| {
+                added.push(n);
+                input.calls += u128::from(matches!(n.get(), ExprData::Ref(_) | ExprData::Apply(_)));
+                input.folds += u128::from(matches!(n.get(), ExprData::Reduce(_)));
+                input.operands += n.child_count() as u128;
+            });
+            input.nodes = added.len() as u128;
+            rows.push((Site::Expansion(i), input.row(), weights.row()));
             for n in added.drain(..) {
                 seen[n] = false;
             }
         }
+        let ranks = model.evaluator().schedule(expansion::COLUMNS, &rows);
+        let mut ready = std::collections::BTreeSet::new();
+        let mut offered = vec![false; choices.len()];
+        let mut accepted = Vec::new();
+        visit(term.node(), &mut seen, |n| added.push(n));
+        let mut remaining = limit(added.len()).saturating_sub(added.len());
+        loop {
+            for n in added.drain(..) {
+                for &i in &waiting[n] {
+                    if !core::mem::replace(&mut offered[i], true) {
+                        ready.insert((ranks[i], i));
+                    }
+                }
+            }
+            let Some((_, i)) = ready.pop_first() else {
+                break;
+            };
+            let (leaf, body) = choices[i];
+            visit(leaf, &mut seen, |n| added.push(n));
+            visit(body, &mut seen, |n| added.push(n));
+            if let Some(left) = remaining.checked_sub(added.len()) {
+                remaining = left;
+                accepted.push((leaf, body));
+            } else {
+                for n in added.drain(..) {
+                    seen[n] = false;
+                }
+            }
+        }
+        *choices = accepted;
+        seen
     }
-    *choices = accepted;
-    seen
 }
 
 #[cfg(test)]

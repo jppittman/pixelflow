@@ -36,7 +36,7 @@ use pixelflow_pipeline::global_refinement::{
 use pixelflow_pipeline::jit_bench::BenchSession;
 use pixelflow_pipeline::self_hosted_engine::SelfHostedMoveScreener;
 use pixelflow_pipeline::unified_optimizer::{UnifiedOptConfig, run_unified_circuit_optimizer};
-use pixelflow_search::egraph::EGraph;
+use pixelflow_search::egraph::native::EGraph;
 
 #[path = "support/lattice_fixtures.rs"]
 mod lattice_fixtures;

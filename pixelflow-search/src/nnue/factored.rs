@@ -18,17 +18,6 @@
 //!   `EdgeSink` is where a walk sends it — a parent-child edge is the
 //!   up/down context primitive the Guide's candidate-context design folds.
 //!
-//! The extraction (value) head that used to sit on top of this — an
-//! accumulator feature vector, a backbone + value MLP, its checkpoint format
-//! — tied the static table on schedule-free kernels (workshop paper on branch
-//! `claude/workshop-writeup`, PR #1072, closed without merging — not in this
-//! tree; see docs/compiler/2026-09-01-schedule-cost-model-denotation.md) and its
-//! shape was deleted on 2026-09-01; history is in VCS. What this module keeps
-//! is the denotation a future residual reranker needs — the op vocabulary,
-//! the edge stream, and
-//! per-node variance classification
-//! (docs/compiler/2026-09-01-schedule-cost-model-denotation.md).
-
 extern crate alloc;
 
 use alloc::vec::Vec;
@@ -815,35 +804,8 @@ impl CostDag for ArenaCostDag<'_> {
 }
 
 // ============================================================================
-// Variance classification (denotation kept, accumulator shape deleted)
-// ============================================================================
-//
-// The extraction-head program's value head — `ExprNnue`'s trunk and value
-// MLP — was deleted after it tied the static table on schedule-free kernels
-// (workshop paper on branch `claude/workshop-writeup`, PR #1072, closed
-// without merging — not in this tree; see
-// docs/compiler/2026-09-01-schedule-cost-model-denotation.md). An earlier pass
-// on this branch also restored the 4K per-level-sectioned edge accumulator that used to
-// feed it (flat + depth-encoded, × parent/child, plus this variance
-// histogram) under the name `LevelSectionedEdges`. Per JP's 2026-09-01
-// ruling — "delete the shape, keep the denotation" — that accumulator was
-// never actually level-indexed (variance entered only as four scalar
-// fractions bolted onto a bag-of-edges sum), so restoring it was restoring
-// the deleted SHAPE under a new name. It has been removed again; a
-// genuinely level-indexed accumulator is specified for the future in
-// docs/compiler/2026-09-01-schedule-cost-model-denotation.md and is not built
-// here. What survives is the denotation underneath it: per-node variance
-// classification, kept as the free function below plus
-// [`crate::egraph::extract::Extraction::chosen_variance`], which classifies
-// the materialised (chosen) DAG rather than re-deriving variance from the
-// e-graph (P1(c) of docs/archive/plans/2026-08-17-cost-model-domain.md).
-
-/// Classify every node of `arena` into const / frame-uniform / scanline-
-/// uniform / pixel-varying, and return the fraction in each bucket. Shared
-/// by any caller that classifies an [`ExprArena`] directly and by
-/// [`crate::egraph::extract::Extraction::chosen_variance`], which
-/// materialises the chosen DAG and classifies that —
-/// one definition, imported, not restated.
+/// Fraction of materialized nodes in each variance bucket.
+#[cfg(test)]
 pub(crate) fn variance_histogram(arena: &ExprArena) -> [f32; SCALAR_FEATURE_COUNT] {
     let table = pixelflow_ir::variance::table(arena.dag());
     let total = arena.len() as f32;
@@ -960,13 +922,6 @@ mod tests {
     }
 
     // ========================================================================
-    // Variance classification (denotation kept, accumulator shape deleted —
-    // see the module doc comment above `variance_histogram`). The
-    // arena/extraction parity test lives in `egraph::extract` next to
-    // `Extraction::chosen_variance`, mirroring
-    // `a_materialized_selection_records_the_edge_stream_of_its_arena`.
-    // ========================================================================
-
     #[test]
     fn variance_histogram_classifies_a_pure_constant_arena_as_all_const() {
         let mut arena = ExprArena::new();

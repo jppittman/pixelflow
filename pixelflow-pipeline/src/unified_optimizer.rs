@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::global_refinement::ProductionBaseline;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, OpKind};
-use pixelflow_search::egraph::{
+use pixelflow_search::egraph::native::{
     EClassId, EGraph, ENode, PredictedRewrite, RewriteTarget, Saturation, Vocabulary, insert,
 };
 

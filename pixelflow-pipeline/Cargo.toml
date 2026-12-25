@@ -16,7 +16,7 @@ training = []
 profiling = ["pprof"]
 
 [dependencies]
-pixelflow-codegen = { path = "../pixelflow-codegen" }
+pixelflow-codegen = { path = "../pixelflow-codegen", features = ["schedule-model", "dag-policy"] }
 pixelflow-ir = { path = "../pixelflow-ir" }
 # `provenance-journal` unconditional (not gated behind `training`): the
 # hindsight labeler and guided-saturation harnesses (`guide_headroom`,

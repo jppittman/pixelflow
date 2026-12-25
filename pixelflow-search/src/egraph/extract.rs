@@ -5,8 +5,11 @@
 //! [`pixelflow_ir::ExprArena`].
 
 mod fixed_point;
+mod incremental;
+pub(crate) mod storage;
+mod wires;
 use super::and_or::{Candidate, Child, Demand, Frozen, Live, LiveTable, Problem};
-use super::cost::CostFunction;
+use super::cost::{CostFunction, CostNode};
 use super::decision::{self, Site};
 use super::graph::{EGraph, FrozenGraph};
 use super::node::{EClassId, ENode};
@@ -15,12 +18,13 @@ use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Lit, OpKind, Variance};
+use wires::{Signed, Work};
 
 /// A witnessed choice map: an e-graph, a root e-class, and a well-founded
 /// choice function from every e-class reachable from `root` to the node
 /// index selected for it.
 ///
-/// This is the reranker's state, the one choice map the search edits: a swap
+/// This is the experiment's state, the one choice map the search edits: a swap
 /// changes one class's entry and asks whether the map still names a
 /// term. "Well-founded" means every reachable e-class has a recorded choice
 /// and the choice graph is acyclic (bottom-up realizable) — an unvalidated
@@ -33,12 +37,14 @@ use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Lit, OpKind, Variance};
 /// directly, and a `Selection` is the term. `Extraction::to_selection`
 /// converts, and the conversion cannot fail for a value of this type. See
 /// docs/archive/plans/2026-08-17-cost-model-domain.md §1 "Extraction (J2)".
+#[cfg(feature = "native-api")]
 pub struct Extraction<'g> {
     egraph: &'g EGraph,
     root: EClassId,
     choices: Vec<Option<usize>>,
 }
 
+#[cfg(feature = "native-api")]
 impl<'g> Extraction<'g> {
     /// The hand-built path's smart constructor: fills any e-class
     /// reachable from `root` still lacking a choice via
@@ -58,13 +64,8 @@ impl<'g> Extraction<'g> {
     ) -> Self {
         let root = egraph.find(root);
         backfill_well_founded(egraph, root, &mut choices);
-        assert!(
-            !choices_have_cycle_from(egraph, root, &choices),
-            "Extraction::from_backfill: choice graph is cyclic after backfill for root {} — \
-             a well-founded backfill cannot itself introduce a cycle; the caller sealed a \
-             state that was never cycle-checked",
-            root.0
-        );
+        Selection::of_map(egraph.as_frozen(), root, &choices)
+            .unwrap_or_else(|why| panic!("invalid extraction after backfill: {why}"));
         Self {
             egraph,
             root,
@@ -81,48 +82,29 @@ impl<'g> Extraction<'g> {
     }
 
     /// Initialize an [`Extraction`] directly from the Production DP solution
-    /// (`extract_dag(egraph, root, costs)`), backfilling any unreachable classes.
+    /// (`extract_dag(egraph, root, costs)`), keeping only reachable choices.
     #[must_use]
     pub fn from_dp<C: CostFunction>(egraph: &'g EGraph, root: EClassId, costs: &C) -> Self {
         let dag = extract_dag(egraph, root, costs);
-        Self::from_backfill(egraph, root, dag.choices)
+        Self::from_selection(egraph, &dag.selection)
     }
 
     /// Return all canonical e-classes currently reachable from `self.root`
     /// through `self.choices` (in post-order: children before parents).
     #[must_use]
     pub fn active_classes(&self) -> Vec<EClassId> {
-        let mut visited = alloc::vec![false; self.egraph.num_classes()];
-        let mut out = Vec::new();
-        fn dfs(
-            ext: &Extraction<'_>,
-            class: EClassId,
-            visited: &mut [bool],
-            out: &mut Vec<EClassId>,
-        ) {
-            let canonical = ext.egraph.find(class);
-            let idx = canonical.index();
-            if visited[idx] {
-                return;
-            }
-            visited[idx] = true;
-            if let Some(node_idx) = ext.choice(canonical)
-                && let Some(node) = ext.egraph.nodes(canonical).nth(node_idx)
-            {
-                for child in node.children() {
-                    dfs(ext, child, visited, out);
-                }
-            }
-            out.push(canonical);
-        }
-        dfs(self, self.root, &mut visited, &mut out);
-        out
+        self.to_selection()
+            .picks()
+            .map(|(class, _)| class)
+            .collect()
     }
 
-    /// The e-graph this extraction selects nodes from.
-    #[must_use]
-    pub fn egraph(&self) -> &'g EGraph {
-        self.egraph
+    pub(super) fn from_selection(egraph: &'g EGraph, term: &Selection) -> Self {
+        Self {
+            egraph,
+            root: term.root(),
+            choices: term.to_map(egraph.as_frozen()),
+        }
     }
 
     /// The extraction's (canonical) root e-class.
@@ -137,22 +119,6 @@ impl<'g> Extraction<'g> {
     pub fn choice(&self, class: EClassId) -> Option<usize> {
         let idx = self.egraph.find(class).index();
         self.choices.get(idx).copied().flatten()
-    }
-
-    /// Variance histogram (fraction const / frame-uniform / scanline-uniform
-    /// / pixel-varying) of the CHOSEN nodes, not the class-wide fact
-    /// (`EGraph::variance`, an intersection over every member).
-    ///
-    /// Materialises the term once and classifies that arena — P1(c) of
-    /// docs/archive/plans/2026-08-17-cost-model-domain.md: once a rewrite merges a
-    /// pixel-varying node into a class alongside a constant one, the
-    /// class-wide fact reports CONST regardless of which node the
-    /// extraction actually chose, so only the materialised DAG describes
-    /// what was picked.
-    #[must_use]
-    pub fn chosen_variance(&self) -> [f32; crate::nnue::factored::SCALAR_FEATURE_COUNT] {
-        let (arena, _root) = self.to_selection().to_arena(self.egraph.as_frozen());
-        crate::nnue::factored::variance_histogram(&arena)
     }
 
     /// Materialize this extraction's chosen DAG into a fresh [`ExprArena`].
@@ -179,81 +145,10 @@ impl<'g> Extraction<'g> {
         )
     }
 
-    /// Attempt to build a candidate extraction that swaps `class`'s choice
-    /// to `node_idx`, backfilling any newly-introduced children and
-    /// rejecting (returning `None`) if the swap closes a cycle through
-    /// already-chosen classes.
-    ///
-    /// This is [`IncrementalExtractor::extract_choices_only`]'s
-    /// per-candidate constructor — unlike [`Extraction::from_backfill`], a
-    /// cycle here is a normal search outcome (reject this candidate, try
-    /// another), not a bug.
-    ///
-    /// ## Acyclicity check scope, and the one case it does NOT match
-    /// `choices_have_cycle_from` bit-for-bit
-    ///
-    /// The check is scoped to `canonical`'s own new outgoing edges
-    /// ([`choices_have_cycle_through`]) rather than re-walking the whole
-    /// tree from `root`: this swap changes exactly one vertex's outgoing
-    /// edge — `canonical`'s — plus adds fresh backfilled subtrees hanging
-    /// off `node_idx`'s children, each internally acyclic by construction
-    /// ([`backfill_well_founded`] never revisits a class that already has a
-    /// choice, so a backfilled region can only ever terminate by joining
-    /// the pre-existing tree, not by cutting back into it). PROVIDED
-    /// `canonical` is itself currently reachable from `root`, a graph
-    /// mutated at exactly one vertex's outgoing edge gains a cycle if and
-    /// only if that vertex becomes reachable from itself through the new
-    /// edge, so checking forward reachability from `node_idx`'s children
-    /// back to `canonical` is equivalent to (but bounded by the
-    /// forward-reachable set from the new children, not the whole
-    /// root-reachable tree, unlike) a full re-walk from root.
-    ///
-    /// That proviso can fail: `extract_choices_only`'s refinement loop
-    /// takes its `active` class list once per pass and then mutates
-    /// `current_extraction` as it goes, so a class visited later in the
-    /// same pass can, by the time its own `try_swap` call runs, no longer
-    /// be root-reachable at all — an earlier accepted swap in the same
-    /// pass severed the only path to it. For such a `canonical`, this
-    /// check and a full `choices_have_cycle_from(root)` walk can disagree
-    /// (this one may reject a "cycle" the root walk would call
-    /// unreachable-hence-irrelevant, or the reverse). That disagreement
-    /// never reaches an observable output, though: every consumer that
-    /// scores or materialises a candidate walks forward from `root` only
-    /// ([`Extraction::to_selection`], which is what a [`Reranker`]'s score is
-    /// computed from), so a `canonical` unreachable from root is invisible
-    /// to it regardless of what this function decides; accept or reject,
-    /// the candidate's score is bit-identical to `current_cost` and it
-    /// never wins the refinement loop's strict `<` comparison.
+    /// Replace one choice. A cycle is a rejected move.
     #[must_use]
     pub fn try_swap(&self, class: EClassId, node_idx: usize) -> Option<Self> {
-        let canonical = self.egraph.find(class);
-        let mut choices = self.choices.clone();
-        choices[canonical.index()] = Some(node_idx);
-
-        let new_children = operation_operands(self.egraph.nodes(canonical).nth(node_idx));
-
-        for &child in new_children {
-            backfill_well_founded(self.egraph, child, &mut choices);
-        }
-
-        // A leaf swap (Var/Const/Buffer, or an Op with no children) adds no
-        // outgoing edge at all, so it cannot possibly close a cycle — only
-        // removes `canonical`'s old edges, which can only ever break a
-        // cycle, never create one. Skip the walk entirely rather than
-        // paying for a reachability check with nothing to find.
-        if !new_children.is_empty() {
-            let has_cycle =
-                choices_have_cycle_through(self.egraph, canonical, new_children, &choices);
-            if has_cycle {
-                return None;
-            }
-        }
-
-        Some(Self {
-            egraph: self.egraph,
-            root: self.root,
-            choices,
-        })
+        self.try_swap_many(&[(class, node_idx)])
     }
 
     /// Simultaneously replace multiple distinct e-classes' chosen nodes in one
@@ -263,28 +158,37 @@ impl<'g> Extraction<'g> {
     /// through any swapped class.
     #[must_use]
     pub fn try_swap_many(&self, swaps: &[(EClassId, usize)]) -> Option<Self> {
-        if swaps.is_empty() {
-            return Some(Self {
-                egraph: self.egraph,
-                root: self.root,
-                choices: self.choices.clone(),
-            });
-        }
         let mut choices = self.choices.clone();
-        for &(class, node_idx) in swaps {
+        for (i, &(class, node_idx)) in swaps.iter().enumerate() {
             let canonical = self.egraph.find(class);
+            assert!(
+                !swaps[..i]
+                    .iter()
+                    .any(|&(other, _)| self.egraph.find(other) == canonical),
+                "a compound swap assigned the same class twice"
+            );
             choices[canonical.index()] = Some(node_idx);
         }
         for &(class, node_idx) in swaps {
             let canonical = self.egraph.find(class);
-            let new_children = operation_operands(self.egraph.nodes(canonical).nth(node_idx));
+            let new_children = self
+                .egraph
+                .nodes(canonical)
+                .nth(node_idx)
+                .expect("swap index outside class")
+                .children_slice();
             for &child in new_children {
                 backfill_well_founded(self.egraph, child, &mut choices);
             }
         }
         for &(class, node_idx) in swaps {
             let canonical = self.egraph.find(class);
-            let new_children = operation_operands(self.egraph.nodes(canonical).nth(node_idx));
+            let new_children = self
+                .egraph
+                .nodes(canonical)
+                .nth(node_idx)
+                .expect("swap index outside class")
+                .children_slice();
             if !new_children.is_empty()
                 && choices_have_cycle_through(self.egraph, canonical, new_children, &choices)
             {
@@ -300,288 +204,9 @@ impl<'g> Extraction<'g> {
 }
 
 // ============================================================================
-// Swap-refinement search (Reranker seam)
-// ============================================================================
-//
-// The extraction-head program that used to drive this search with a trained
-// NNUE tied the static table on schedule-free kernels (workshop paper on
-// branch `claude/workshop-writeup`, PR #1072, closed without merging — not
-// in this tree; see docs/compiler/2026-09-01-schedule-cost-model-denotation.md)
-// — but JP's ruling on the
-// program's SHAPE was narrower than "delete everything it touched":
-// "I don't think what we have was the correct shape. I think it's right as
-// an idea. [...] Egraph extraction is the place where code gen's schedule
-// choice is going to go." What was wrong was a bag-of-edges MLP that
-// predicted TOTAL cost and tried to replace the additive table outright;
-// what was right is this local search — swap one e-class's choice, rescore,
-// keep strict improvements — as the reranking primitive a future
-// non-additive cost model needs. So the search stays, generic over a
-// [`Reranker`] seam with no implementation shipped: the NNUE-specific
-// scoring is deleted with the program that trained it, not the search that
-// used to call it.
-
-/// A pluggable scoring function for [`IncrementalExtractor`]'s
-/// swap-refinement search. Lower is better — the search treats this as a
-/// cost, not a probability or utility, and accepts a candidate only on a
-/// strict improvement.
-///
-/// No implementation ships in this crate. This trait is the seam a future
-/// residual reranker over the additive latency-prior table plugs into; only
-/// test-only rerankers exist today (see `egraph::extract::tests`).
-pub trait Reranker {
-    /// Score the DAG `extraction` selects, materialised as `arena` — the
-    /// arena `extraction`'s term materializes as, computed once per
-    /// candidate by the search loop.
-    fn score(&self, extraction: &Extraction<'_>, arena: &pixelflow_ir::ExprArena) -> f64;
-}
-
-/// Incremental swap-refinement extractor, generic over a [`Reranker`].
-///
-/// [`Extraction::from_backfill`] constructs a well-founded starting witness.
-/// The policy prices another round of swaps and ranks each class's members
-/// within its inspection allowance. Only strict improvements by the
-/// external objective can replace a choice. Refinement stops at a fixed
-/// point or after ten rounds even if the policy would continue.
-pub struct IncrementalExtractor<'a, R: Reranker + ?Sized> {
-    reranker: &'a R,
-    policy: &'a decision::Extraction,
-}
-
-impl<'a, R: Reranker + ?Sized> IncrementalExtractor<'a, R> {
-    /// Bound and order inspections under an external strict objective.
-    #[must_use]
-    pub fn with_policy(reranker: &'a R, policy: &'a decision::Extraction) -> Self {
-        Self { reranker, policy }
-    }
-
-    fn inspections(
-        &self,
-        graph: &EGraph,
-        class: EClassId,
-        ranked: &mut Vec<(u128, usize, ENodeId)>,
-    ) -> usize {
-        use decision::{refine, scan};
-        ranked.clear();
-        let p = self.policy;
-        let mut inputs = refine::Inputs {
-            fixed: 1,
-            ..refine::Inputs::default()
-        };
-        for (position, tag) in graph.tags(class).enumerate() {
-            let node = graph.as_frozen().node(tag);
-            inputs.members += 1;
-            inputs.operands += node.children_slice().len() as u128;
-            let rank = p.trace.price(
-                Site::Refine(class, position),
-                scan::COLUMNS,
-                scan::Inputs::observe(position, node).row(),
-                p.refine.row(),
-            );
-            ranked.push((rank, position, tag));
-        }
-        ranked.sort_unstable();
-        let limit = p.trace.price(
-            Site::RefineLimit(class),
-            refine::COLUMNS,
-            inputs.row(),
-            p.refine_limit.row(),
-        );
-        usize::try_from(limit.min(inputs.members))
-            .expect("inspection count cannot exceed class size")
-    }
-
-    /// Run the extraction refinement loop and return `(score, extraction)`.
-    ///
-    /// [`Extraction::to_selection`] on the result is the extracted DAG.
-    #[must_use]
-    pub fn extract_choices_only<'g>(
-        &self,
-        egraph: &'g EGraph,
-        root_class: EClassId,
-    ) -> (f64, Extraction<'g>) {
-        const MAX_PASSES: usize = 10;
-
-        // Pass 1: Bootstrap with a well-founded choice per reachable e-class.
-        // For unmerged classes this is the original expression's node; where
-        // saturation merges reordered node lists it is the first admissible
-        // node instead — refinement below then improves whatever valid
-        // start this provides.
-        let num_classes = egraph.num_classes();
-        let choices: Vec<Option<usize>> = alloc::vec![None; num_classes];
-        let mut current_extraction = Extraction::from_backfill(egraph, root_class, choices);
-        let mut current_cost = self.score(&current_extraction);
-        let mut ranked = Vec::new();
-
-        let mut accepted = 0;
-        for completed in 0..MAX_PASSES {
-            let active = self.get_active_classes(&current_extraction);
-            if !self.policy.try_refining(decision::round::Inputs {
-                fixed: 1,
-                active: active.len() as u128,
-                completed: completed as u128,
-                accepted,
-            }) {
-                break;
-            }
-            accepted = 0;
-
-            for &class in &active {
-                let canonical = egraph.find(class);
-                // One member: nothing to swap to.
-                if egraph.nodes(canonical).nth(1).is_none() {
-                    continue;
-                }
-
-                let current_node_idx = current_extraction.choice(canonical).unwrap_or_else(|| {
-                    panic!(
-                        "extract_choices_only: e-class {} is active (reachable from root) \
-                         but has no recorded choice — backfill_well_founded should have \
-                         populated every class returned by get_active_classes",
-                        canonical.0
-                    )
-                });
-
-                // Best-improvement: evaluate ALL candidates, pick the
-                // cheapest. Each candidate is evaluated on a COMPLETE choice
-                // state (the swap applied AND the newly reachable subtree
-                // backfilled, cycle-checked via `Extraction::try_swap`), so
-                // the state scored is the state adopted.
-                let mut best_swap_cost = current_cost;
-                let mut best_swap: Option<Extraction<'g>> = None;
-
-                let limit = self.inspections(egraph, canonical, &mut ranked);
-                for &(_, node_idx, tag) in ranked.iter().take(limit) {
-                    let node = egraph.as_frozen().node(tag);
-                    if node_idx == current_node_idx {
-                        continue;
-                    }
-
-                    // Skip self-referential candidates (would create cycles).
-                    {
-                        let children = node.children_slice();
-                        if children.iter().any(|&c| egraph.find(c) == canonical) {
-                            continue;
-                        }
-                    }
-
-                    // Rejects candidates that close a cycle through classes
-                    // that already held choices.
-                    let Some(candidate) = current_extraction.try_swap(canonical, node_idx) else {
-                        continue;
-                    };
-
-                    let test_cost = self.score(&candidate);
-                    if test_cost < best_swap_cost {
-                        best_swap_cost = test_cost;
-                        best_swap = Some(candidate);
-                    }
-                }
-
-                if let Some(swapped) = best_swap {
-                    // Adopt EXACTLY the state that was cycle-checked and
-                    // scored — no post-acceptance re-derivation.
-                    current_extraction = swapped;
-                    current_cost = best_swap_cost;
-                    accepted += 1;
-                }
-            }
-
-            if accepted == 0 {
-                break; // Fixpoint
-            }
-        }
-
-        (current_cost, current_extraction)
-    }
-
-    /// Materialise `extraction` and hand it to `self.reranker`.
-    fn score(&self, extraction: &Extraction<'_>) -> f64 {
-        let (arena, _root) = extraction
-            .to_selection()
-            .to_arena(extraction.egraph().as_frozen());
-        let score = self.reranker.score(extraction, &arena);
-        assert!(
-            score.is_finite(),
-            "external e-graph reranker returned a non-finite score"
-        );
-        score
-    }
-
-    /// Walk the current best tree and collect active (reachable) e-class IDs.
-    fn get_active_classes(&self, extraction: &Extraction<'_>) -> Vec<EClassId> {
-        let egraph = extraction.egraph();
-        let root = extraction.root();
-
-        let mut active = Vec::new();
-        let mut visited: alloc::vec::Vec<bool> = alloc::vec![false; egraph.num_classes()];
-        let mut stack = vec![root];
-
-        while let Some(class) = stack.pop() {
-            let canonical = egraph.find(class);
-            let idx = canonical.index();
-            if visited[idx] {
-                continue;
-            }
-            visited[idx] = true;
-
-            active.push(canonical);
-
-            let node_idx = extraction.choice(canonical).unwrap_or_else(|| {
-                panic!(
-                    "get_active_classes: e-class {} reachable from root has no recorded \
-                     choice — extract_choices_only must call backfill_well_founded \
-                     transitively before invoking get_active_classes",
-                    canonical.0
-                )
-            });
-            if let Some(node) = egraph.nodes(canonical).nth(node_idx) {
-                {
-                    let children = node.children_slice();
-                    for &child in children {
-                        stack.push(child);
-                    }
-                }
-            }
-        }
-
-        active
-    }
-}
-
-/// Fill in a **well-founded** choice for every e-class reachable from
-/// `start` that doesn't yet have a recorded choice.
-///
-/// This restores the invariant relied on throughout `extract_choices_only`
-/// and its helpers (`get_active_classes`, the refinement loop, and
-/// `Extraction::to_selection`): every e-class reachable from the root via the
-/// *currently chosen* nodes has a `Some` entry in `choices`, and the choice
-/// graph is a DAG.
-///
-/// The previous version filled `Some(0)` (the "original/first" node) — which
-/// is only the original expression's node for an UNMERGED class. After
-/// saturation unions, a class's node list is a merge, so two classes can each
-/// hold a node referencing the other at index 0 and the node-0 choice
-/// function is CYCLIC. A cyclic bootstrap is unrecoverable downstream: every
-/// refinement swap fails the cycle check (the pre-existing cycle is reachable
-/// no matter what is swapped) and the cyclic set flows to materialization
-/// (observed: a full-DEV bench run died by OOM there; the restart-DFS
-/// `break_choice_cycles` repair did not terminate on the same graph).
-///
-/// So the fill is constructed well-founded instead of repaired after the
-/// fact: Kahn-style admission. A class is admitted once ANY of its nodes has
-/// all children admitted (leaves admit immediately; classes that already hold
-/// a choice count as admitted, since their subtrees are complete by this same
-/// invariant). The admitted node is recorded as the choice. Every well-formed
-/// e-graph admits all reachable classes — each class was created holding a
-/// node whose children existed before it, so creation order is a topological
-/// witness — and a class that never admits is a corrupt graph, reported by
-/// panic rather than papered over.
-///
-/// # Panics
-///
-/// Panics if some reachable class cannot be admitted (the e-graph holds a
-/// class none of whose nodes has admissible children — a structurally corrupt
-/// graph, never a rewrite judgment call).
+// Admit a class once one of its members has all operands available.
+// A cyclic region with no finite witness is a malformed input.
+#[cfg(feature = "native-api")]
 fn backfill_well_founded(egraph: &EGraph, start: EClassId, choices: &mut [Option<usize>]) {
     let num_classes = choices.len();
 
@@ -594,7 +219,7 @@ fn backfill_well_founded(egraph: &EGraph, start: EClassId, choices: &mut [Option
     while let Some(class) = stack.pop() {
         let canonical = egraph.find(class);
         let idx = canonical.index();
-        if idx >= num_classes || scope_pos[idx].is_some() || choices[idx].is_some() {
+        if scope_pos[idx].is_some() || choices[idx].is_some() {
             continue;
         }
         scope_pos[idx] = Some(scope.len());
@@ -677,53 +302,6 @@ fn backfill_well_founded(egraph: &EGraph, start: EClassId, choices: &mut [Option
     );
 }
 
-/// Check whether the current extraction choices contain a cycle reachable from `root`.
-fn choices_have_cycle_from(egraph: &EGraph, root: EClassId, choices: &[Option<usize>]) -> bool {
-    let num_classes = egraph.num_classes();
-    let mut color: Vec<u8> = alloc::vec![0; num_classes];
-    let mut stack: Vec<(EClassId, bool)> = alloc::vec![(root, false)];
-
-    while let Some((class, children_done)) = stack.pop() {
-        let canonical = egraph.find(class);
-        let idx = canonical.index();
-        if idx >= num_classes {
-            continue;
-        }
-
-        if children_done {
-            color[idx] = 2;
-            continue;
-        }
-
-        match color[idx] {
-            1 => return true,
-            2 => continue,
-            _ => {}
-        }
-
-        color[idx] = 1;
-        stack.push((canonical, true));
-
-        // `unwrap_or(0)` here is an ANALYSIS default, not an identity
-        // sentinel, and the difference is why it stays: a class with no
-        // recorded choice contributes no edge to the extracted DAG, so
-        // walking its node 0 can only add phantom edges — which can only
-        // report a cycle that is not there (a rejected swap, i.e. cost),
-        // never miss one that is. Nothing materialised comes out of here;
-        // the one place a missing choice would become a wrong *term* is
-        // `Selection::of_map`, which refuses it instead.
-        let node_idx = choices.get(idx).and_then(|o| *o).unwrap_or(0);
-        for &child in operation_operands(egraph.nodes(canonical).nth(node_idx))
-            .iter()
-            .rev()
-        {
-            stack.push((child, false));
-        }
-    }
-
-    false
-}
-
 /// Push `op` over `operands` into `arena`, at the count the operands give.
 ///
 /// One to three operands are the arena's unary, binary and ternary builders,
@@ -745,36 +323,15 @@ fn push_op(arena: &mut ExprArena, op: OpKind, operands: &[ExprId]) -> ExprId {
     }
 }
 
-/// The operand classes of an operation node, a shift's one operand included;
-/// none for any other node, which is what the reachability walks below follow.
-fn operation_operands(node: Option<&ENode>) -> &[EClassId] {
-    match node {
-        Some(ENode::Op { children, .. }) => children,
-        Some(ENode::Shift { operand, .. }) => core::slice::from_ref(operand),
-        _ => &[],
-    }
-}
-
-/// Check whether `canonical` is forward-reachable from `new_children` by
-/// following `choices`. Used by [`Extraction::try_swap`] as the equivalent,
-/// but far cheaper, replacement for a full [`choices_have_cycle_from`]
-/// re-walk from root — see that method's doc comment for why scoping the
-/// check to the one changed vertex's new edges is sound. Plain reachability
-/// (no gray/black coloring) is enough here, unlike
-/// [`choices_have_cycle_from`]: we are not distinguishing "cycle" from
-/// "revisited via legitimate DAG sharing" for the whole tree, only asking
-/// whether ANY forward path from the new edges leads back to `canonical` —
-/// which is exactly what a cycle through the swapped vertex means.
-///
-/// Bounded by the size of the forward-reachable set from `new_children`,
-/// not `egraph.num_classes()`.
+/// Every new cycle must cross a changed edge. Follow all operand kinds,
+/// including binders and shifts, back toward the class being replaced.
+#[cfg(feature = "native-api")]
 fn choices_have_cycle_through(
     egraph: &EGraph,
     canonical: EClassId,
     new_children: &[EClassId],
     choices: &[Option<usize>],
 ) -> bool {
-    let num_classes = choices.len();
     let mut visited: alloc::collections::BTreeSet<EClassId> = alloc::collections::BTreeSet::new();
     let mut stack: Vec<EClassId> = new_children.to_vec();
 
@@ -784,14 +341,12 @@ fn choices_have_cycle_through(
             return true;
         }
         let idx = c.index();
-        if idx >= num_classes || !visited.insert(c) {
+        if !visited.insert(c) {
             continue;
         }
-        // Same analysis default as `choices_have_cycle_from`, safe for the
-        // same reason: extra edges can only over-report reachability, which
-        // costs a rejected swap and never a wrong term.
-        let node_idx = choices.get(idx).and_then(|o| *o).unwrap_or(0);
-        stack.extend_from_slice(operation_operands(egraph.nodes(c).nth(node_idx)));
+        let node_idx = choices[idx].expect("reachable class lacks a choice after backfill");
+        let node = egraph.nodes(c).nth(node_idx).expect("choice outside class");
+        stack.extend_from_slice(node.children_slice());
     }
 
     false
@@ -969,8 +524,7 @@ impl Selection {
 
     /// The selection a hand-built choice map names, or why it names none.
     ///
-    /// For a map nothing has vouched for: a test's, a research harness's, a
-    /// reranker's search state. Extraction does not come through here — a
+    /// Validate a witness supplied by a research tool. Extraction does not come through here — a
     /// settlement makes its [`Selection`] directly — and the differential
     /// assertion in `costed` checks the two constructions agree.
     ///
@@ -1084,7 +638,8 @@ impl Selection {
     /// This selection as a choice map over `egraph`'s classes: each pick's
     /// position in its class's members, `Some` for the classes it reaches.
     /// Walks each pick's class to find the position, for the callers that keep
-    /// positions (the reranker's `Optimized::choices`).
+    /// positions (the experiment's `Optimized::choices`).
+    #[cfg(feature = "native-api")]
     pub(crate) fn to_map(&self, egraph: &FrozenGraph) -> Vec<Option<usize>> {
         let mut map = alloc::vec![None; egraph.num_classes()];
         for (class, node) in self.picks() {
@@ -1190,13 +745,13 @@ impl Selection {
     /// the term holds no fold**: a fold's body is a scope paid `trips` times
     /// ([`Self::dag_price`]), which the arena's node count does not see.
     ///
-    /// Approximation limits, recorded rather than hidden (JP-15, JP-112): a
-    /// fold body gets no hoisting credit, so a binder-invariant node inside it
-    /// is paid per trip though codegen hoists it; an `If`'s exclusivity is
+    /// The tree price repeats the entire body. The DAG price passes
+    /// invariant work out to its enclosing scope. An `If`'s exclusivity is
     /// judged against its own operands, so a node an outer parent also reads
     /// is paid in full there and again at half inside the `If` (an
     /// overcharge, never an undercharge); and extraction is greedy
     /// bottom-up, so a richer graph can still extract a worse term (E5).
+    #[cfg(feature = "provenance-journal")]
     pub(crate) fn price<C: CostFunction>(
         &self,
         egraph: &FrozenGraph,
@@ -1219,11 +774,20 @@ impl Selection {
         costs: &C,
         evals: impl Fn(Variance) -> u64,
     ) -> ChoiceCost {
+        self.price_work::<usize, _>(problem, costs, evals).0
+    }
+
+    fn price_work<W: Work, C: CostFunction>(
+        &self,
+        problem: Problem<'_>,
+        costs: &C,
+        evals: impl Fn(Variance) -> u64,
+    ) -> (ChoiceCost, W, W) {
         let egraph = problem.egraph();
-        let mut tree: Vec<usize> = Vec::with_capacity(self.len());
+        let mut tree: Vec<W> = Vec::with_capacity(self.len());
         let mut cp: Vec<usize> = Vec::with_capacity(self.len());
         let mut variance: Vec<Variance> = Vec::with_capacity(self.len());
-        let mut owns: Vec<usize> = Vec::with_capacity(self.len());
+        let mut owns: Vec<W> = Vec::with_capacity(self.len());
         let mut shapes: Vec<Scoped> = Vec::with_capacity(self.len());
         for position in 0..self.len() {
             let node = self.node(egraph, position);
@@ -1246,7 +810,18 @@ impl Selection {
             // the same literals.
             let twin = node.literal_twin(|class| self.node(egraph, pick_of(class)).literal());
             let form = twin.as_ref().unwrap_or(node);
-            let (own, cp_own) = node_prices(costs, form, node_variance, evals(node_variance));
+            let visits = evals(node_variance);
+            let (prior, cp_own) = node_prices(costs, form, node_variance, visits);
+            let own = W::charge(
+                wires::Charge {
+                    prior,
+                    node,
+                    form,
+                    visits,
+                },
+                operands.iter().map(|&i| self.node(egraph, i).shape()),
+                costs,
+            );
             // Saturating throughout: a tree cost is exponential in the sharing
             // it refuses to price, so it reaches the ceiling on real inputs.
             let demand = problem.graph().demand(self.picks[position].node);
@@ -1256,7 +831,7 @@ impl Selection {
                 demand,
                 operands.iter().map(|&operand| tree[operand]),
             );
-            tree.push(own.saturating_add(below));
+            tree.push(own.add(below));
             cp.push(cp_own.saturating_add(critical_path_below(
                 form,
                 operands.iter().map(|&operand| cp[operand]),
@@ -1265,18 +840,31 @@ impl Selection {
             owns.push(own);
             shapes.push(match form {
                 ENode::Reduce { header, .. } => Scoped::Fold {
+                    index: header.fold().binder().var(),
                     trips: costs.trips(*header),
                 },
-                ENode::Op { op: OpKind::If, .. } => Scoped::If(demand),
+                ENode::Op { op: OpKind::If, .. } if !both_arms(costs, demand) => Scoped::If(demand),
                 _ => Scoped::Plain,
             });
         }
-        let dag = self.dag_price(&owns, &shapes, costs.extraction());
-        ChoiceCost {
-            tree: *tree.last().expect("a selection holds at least its root"),
+        let dag = self.dag_price(
+            &owns,
+            Scopes {
+                shapes: &shapes,
+                variance: &variance,
+            },
+            costs.extraction(),
+        );
+        let tree = *tree.last().expect("a selection holds at least its root");
+        (
+            ChoiceCost {
+                tree: tree.prior(),
+                dag: dag.prior(),
+                critical_path: *cp.last().expect("a selection holds at least its root"),
+            },
+            tree,
             dag,
-            critical_path: *cp.last().expect("a selection holds at least its root"),
-        }
+        )
     }
 
     /// The DAG price of the term: what each distinct node costs, paid once,
@@ -1286,10 +874,9 @@ impl Selection {
     /// effective own cost. `R(n)` is `n` and the reach sets of its operands,
     /// except that
     ///
-    /// - a **fold** leaves its body out of the set it hands up and pays
-    ///   `trips` times the body's price (the sum of the body's effective costs
-    ///   over `R(body)`): what a fold body shares with the code around it is
-    ///   shared inside it, and charged in both;
+    /// - a **fold** pays `trips` times the effective cost of members of
+    ///   `R(body)` that read this binder. For a nonempty range it passes up
+    ///   every invariant member alongside its bounds for sharing.
     /// - an **`If`** hands up `R(m) ∪ (R(a) ∩ R(b))` and pays half the
     ///   effective cost of what is exclusive to one arm, `R(a) ∖ (R(m) ∪ R(b))`
     ///   and its mirror, rounded half up. A guard skips an arm's own block, and
@@ -1299,26 +886,36 @@ impl Selection {
     ///
     /// The price is the sum of the effective costs over `R(root)`. This is the
     /// one definition [`shared_dag_dp_pass`] settles by, so the claim and the
-    /// price agree, and on a term with no sharing it is the tree price
+    /// price agree. Without sharing or folds it is the tree price
     /// ([`below`]). Exclusivity is judged against the `If`'s own operands, not
     /// the whole program: a node an outer parent also reads is left out of the
     /// `If`'s set, so it is paid in full by that parent *and* at half inside
     /// the `If`. That overcharges (it never undercharges) and is recorded as
-    /// the approximation limit. No node gets hoisting credit.
-    fn dag_price(&self, owns: &[usize], shapes: &[Scoped], prices: &decision::Extraction) -> usize {
+    /// the approximation limit.
+    fn dag_price<W: Work>(
+        &self,
+        owns: &[W],
+        Scopes { shapes, variance }: Scopes<'_>,
+        prices: &decision::Extraction,
+    ) -> W {
         // The selected program is topological. Give its classes dense
         // indices in that order, then use the same reach sets as settlement.
         // Every edge is known, so a last read retires the whole row.
-        self.price_selection(owns, shapes, prices, ReachSets::new(self.len(), usize::MAX))
+        self.price_selection(
+            owns,
+            Scopes { shapes, variance },
+            prices,
+            ReachSets::new(self.len(), usize::MAX),
+        )
     }
 
-    fn price_selection(
+    fn price_selection<W: Work>(
         &self,
-        owns: &[usize],
-        shapes: &[Scoped],
+        owns: &[W],
+        Scopes { shapes, variance }: Scopes<'_>,
         prices: &decision::Extraction,
-        mut sets: ReachSets,
-    ) -> usize {
+        mut sets: ReachSets<W>,
+    ) -> W {
         let mut readers = alloc::vec![0usize; self.len()];
         for &i in &self.operands {
             readers[i] += 1;
@@ -1330,20 +927,22 @@ impl Selection {
                 Scoped::Plain => {
                     let (largest, below) =
                         sets.union(operands.iter().copied().map(Live::from_index));
-                    (largest, 0, below)
+                    (largest, W::default(), below)
                 }
-                Scoped::Fold { trips } => {
-                    let (&body, bounds) = operands.split_first().expect("a fold has a body");
-                    let body = sets.total[Live::from_index(body)];
-                    let (largest, below) = sets.union(bounds.iter().copied().map(Live::from_index));
-                    (largest, fold_work(body, trips), below)
+                Scoped::Fold { index, trips } => {
+                    let (extra, kept, _) = sets.fold_scope(
+                        operands.iter().copied().map(Live::from_index),
+                        trips,
+                        |live| variance[live.index()].depends_on(index),
+                    );
+                    (None, extra, kept)
                 }
                 Scoped::If(demand) => {
                     let &[mask, yes, no] = operands else {
                         unreachable!("an If has three operands")
                     };
                     let (yes, no) = demand.arms(yes, no);
-                    let (half, kept) = sets.if_scope(
+                    let (half, kept, _) = sets.if_scope(
                         Live::from_index(mask),
                         Live::from_index(yes),
                         Live::from_index(no),
@@ -1352,8 +951,8 @@ impl Selection {
                     (None, half, kept)
                 }
             };
-            let own = owns[position].saturating_add(extra);
-            let total = own.saturating_add(below);
+            let own = owns[position].add(extra);
+            let total = own.add(below);
             if position + 1 == self.len() {
                 return total;
             }
@@ -1388,14 +987,16 @@ impl Selection {
 /// record, kept for the callers that read it.
 #[derive(Clone, Debug)]
 pub struct ExtractedDAG {
+    signed: Option<Signed>,
     /// The root e-class of the expression.
+    #[cfg(feature = "native-api")]
     pub root: EClassId,
 
     /// The node settled on for each class settlement reached, by canonical
     /// e-class id: a superset of the term, which holds only the classes the
     /// root reaches through the nodes chosen. Nothing materializes from this
     /// field; editing it does not change the term.
-    pub choices: Vec<Option<usize>>,
+    pub(crate) choices: Vec<Option<usize>>,
 
     /// The term: the classes the root reaches through [`Self::choices`],
     /// children before parents.
@@ -1452,9 +1053,6 @@ pub enum ExtractionObjective {
     /// Only the tree objective produced a term. Consult the pass stats to
     /// distinguish a policy skip from the reach-set memory ceiling.
     TreeOnly,
-    /// The choices were supplied from outside the two-objective DP — a
-    /// `Reranker`'s. Neither objective's pass ran.
-    External,
 }
 
 impl ExtractionObjective {
@@ -1465,7 +1063,6 @@ impl ExtractionObjective {
             Self::Shared => "shared",
             Self::TreeCheaper => "tree_cheaper",
             Self::TreeOnly => "tree_only",
-            Self::External => "external",
         }
     }
 }
@@ -1491,25 +1088,10 @@ pub struct SharedPassStats {
 pub struct ExtractionReport {
     /// Which term was returned.
     pub objective: ExtractionObjective,
-    /// Absent when a policy skipped the pass or choices came from an
-    /// external reranker. Present even when the pass hit its memory limit.
+    /// Present whenever the sharing pass ran, including a memory limit stop.
     pub shared_pass: Option<SharedPassStats>,
-    /// What the winning arm's DP believed it had chosen, against the term it
-    /// actually named. `None` only under [`ExtractionObjective::External`],
-    /// where no DP ran. See [`ClaimAudit`].
-    pub audit: Option<ClaimAudit>,
-}
-
-impl ExtractionReport {
-    /// Choices supplied from outside the DP: no objective, no pass.
-    #[must_use]
-    pub fn external() -> Self {
-        Self {
-            objective: ExtractionObjective::External,
-            shared_pass: None,
-            audit: None,
-        }
-    }
+    /// Compare the winning pass's claim with the cost of the emitted term.
+    pub audit: ClaimAudit,
 }
 
 /// Which column of [`ChoiceCost`] a DP arm's own minimized value is on.
@@ -1580,6 +1162,13 @@ impl ClaimAudit {
 }
 
 impl ExtractedDAG {
+    /// Settlement evidence for diagnostics. Only the reachable picks form the term.
+    #[cfg(feature = "native-api")]
+    #[must_use]
+    pub fn choices(&self) -> &[Option<usize>] {
+        &self.choices
+    }
+
     /// Materialise the term as an arena, in `graph`, the graph it was
     /// extracted from.
     pub(crate) fn to_arena(&self, graph: &FrozenGraph) -> (ExprArena, ExprId) {
@@ -1667,17 +1256,8 @@ pub fn extract_dag<C: CostFunction>(egraph: &EGraph, root: EClassId, costs: &C) 
     extract_dag_scoped(egraph, root, costs, LatticeShape::POINT)
 }
 
-/// The arena [`extract_dag`] selects, with the tree cost it reports: the
-/// production extractor's choices through the production seal.
-///
-/// Not a second extractor: it owns no extraction. It exists as the
-/// materializer for a caller holding a saturated graph and a
-/// [`CostFunction`] the [`CostModel`](super::cost::CostModel) table cannot
-/// express, which [`Optimized::to_arena`](super::optimizer::Optimized::to_arena)
-/// cannot take (`pixelflow-codegen`'s `halve_fold_jit` prices loops out).
-/// Its name and shape are pending the decision on a public materializer for
-/// an [`ExtractedDAG`]; in-crate callers use [`extract_dag`] and
-/// `ExtractedDAG::to_arena` directly.
+/// Materialize the native extraction at point extent and return its tree cost.
+#[cfg(feature = "native-api")]
 pub fn extract<C: CostFunction>(
     egraph: &EGraph,
     root: EClassId,
@@ -1800,6 +1380,7 @@ pub(crate) fn extract_recorded<C: CostFunction, T: TieBreak + Copy, R: StageReco
                 dag: term.cost.dag as u128,
                 nodes: term.selection.len() as u128,
             },
+            |base| term.signed.and_then(|quote| quote.wire_rank(base)),
         )
     };
     let tree_score = score(Site::Tree, &tree);
@@ -1840,6 +1421,7 @@ pub(crate) struct Pricing<'a, C> {
 /// A settled term, the cost of it, and what the DP that produced it claimed
 /// it was worth.
 struct CostedChoices {
+    signed: Option<Signed>,
     choices: Vec<Option<usize>>,
     selection: Selection,
     cost: ChoiceCost,
@@ -1934,6 +1516,7 @@ fn costed<C: CostFunction>(
         choices,
         selection,
         root_cost,
+        root_adjustment,
         root_critical_path,
     } = dp;
     // Two constructions of one value — the settlement's, over its own rows,
@@ -1944,23 +1527,28 @@ fn costed<C: CostFunction>(
         Selection::of_map(at.egraph(), at.root(), &choices).as_ref(),
         "the selection a settlement made and the one its settled map names are different terms"
     );
-    let cost = selection.price_over(at, pricing);
+    let (cost, signed) = if pricing.costs.signed_work() {
+        let (cost, tree, dag) =
+            selection.price_work::<Signed, _>(at, pricing.costs, |v| pricing.shape.evals(v));
+        let claimed = match scale {
+            CostScale::Tree => tree,
+            CostScale::Dag => dag,
+        };
+        assert_eq!(
+            (root_cost, root_adjustment),
+            (claimed.prior, claimed.adjustment),
+            "wire settlement and whole-witness replay differ"
+        );
+        (cost, Some(dag))
+    } else {
+        (selection.price_over(at, pricing), None)
+    };
     let audit = ClaimAudit {
         claimed: root_cost,
         scale,
     };
-    // The DP minimizes `claimed`; the caller pays `cost`. `fold_components`
-    // settles a class strictly after the children of the candidate it settles
-    // on, so nothing rewrites a pick and every reach set is final before its
-    // parent reads it — they are the same term, so they must be the same
-    // number. An extractor whose objective differs from the price of what it
-    // returns is optimizing something no one pays, which is exactly what the
-    // DFS post-order did (docs/results/2026-09-08-cse-mispricing.md).
-    //
-    // A `debug_assert` rather than a test: this way every extraction any test
-    // in the workspace performs is a self-consistency check, which is the only
-    // way to cover corpora this crate cannot name. The defect this closes was
-    // found by it firing on core-term's terminal scene.
+    // Repricing the final witness independently checks that every reader
+    // saw the updated choice, including after a root-wide improvement.
     debug_assert_eq!(
         audit.claimed,
         audit.scale.of(cost),
@@ -1983,6 +1571,7 @@ fn costed<C: CostFunction>(
         selection,
         cost,
         audit,
+        signed,
     }
 }
 
@@ -1994,12 +1583,15 @@ fn assemble(
     shared_pass: Option<SharedPassStats>,
 ) -> ExtractedDAG {
     let CostedChoices {
+        signed,
         choices,
         selection,
         cost,
         audit,
     } = costed;
     ExtractedDAG {
+        signed,
+        #[cfg(feature = "native-api")]
         root: selection.root(),
         choices,
         selection,
@@ -2009,9 +1601,18 @@ fn assemble(
         report: ExtractionReport {
             objective,
             shared_pass,
-            audit: Some(audit),
+            audit,
         },
     }
+}
+
+/// With both arms priced in full, all their producers remain available
+/// to other readers. Sealing an exclusive arm would charge shared work
+/// twice. Proven demand still excludes a statically impossible arm.
+fn both_arms(costs: &impl CostFunction, demand: Demand) -> bool {
+    let policy = costs.extraction();
+    demand == Demand::Either
+        && (costs.integrated_demand() || (policy.guard.one == 1 && policy.guard.extra == 1))
 }
 
 /// Derive local work and latency from one hardware quote. Work uses
@@ -2023,7 +1624,10 @@ fn node_prices(
     variance: Variance,
     weight: u64,
 ) -> (usize, usize) {
-    let unit = costs.node_cost(node, None);
+    let unit = costs.node_cost(CostNode(node));
+    if let Some((work, _)) = costs.integrated(CostNode(node)) {
+        return (work, unit);
+    }
     let work = costs.extraction().own(node, variance, unit, weight);
     let latency = match node {
         ENode::Reduce { header, .. } => {
@@ -2077,21 +1681,20 @@ fn node_prices(
 /// extraction away from `If` toward computing both arms. The select itself
 /// is the node's own cost. This can price an `If` below one of its arms, so
 /// the settlement is no longer exact at an `If` — see [`Settling`].
-fn below(
+fn below<W: Work>(
     costs: &impl CostFunction,
     node: &ENode,
     demand: Demand,
-    mut operand: impl Iterator<Item = usize>,
-) -> usize {
+    mut operand: impl Iterator<Item = W>,
+) -> W {
     match node {
         ENode::Reduce { header, .. } => {
             let body = operand.next().expect("a fold has a body");
-            let body = usize::try_from((body as u64).saturating_mul(costs.trips(*header)))
-                .unwrap_or(usize::MAX);
+            let body = body.repeat(costs.trips(*header));
             // Each value bound is evaluated once per evaluation of the fold:
             // `+ cost(lo) + cost(hi)` (docs/language/2026-10-20-a-bound-is-a-value.md
             // §1.5).
-            operand.fold(body, usize::saturating_add)
+            operand.fold(body, W::add)
         }
         ENode::Op { op: OpKind::If, .. } => {
             let mask = operand.next().expect("an If has a mask");
@@ -2100,11 +1703,12 @@ fn below(
             let arms = match demand {
                 Demand::Then => if_true,
                 Demand::Else => if_false,
-                Demand::Either => costs.extraction().arms(if_true, if_false),
+                Demand::Either if costs.integrated_demand() => if_true.add(if_false),
+                Demand::Either => W::arms(costs.extraction(), if_true, if_false),
             };
-            mask.saturating_add(arms)
+            mask.add(arms)
         }
-        _ => operand.fold(0usize, usize::saturating_add),
+        _ => operand.fold(W::default(), W::add),
     }
 }
 
@@ -2124,12 +1728,32 @@ fn critical_path_below(node: &ENode, mut operand: impl Iterator<Item = usize>) -
     }
 }
 
+/// Per-node scope boundaries and the free variables of their chosen forms.
+struct Scopes<'a> {
+    shapes: &'a [Scoped],
+    variance: &'a [Variance],
+}
+
+/// The local substitution and the ordered readers affected by it.
+#[derive(Clone, Copy)]
+struct Edit<'a, W> {
+    choice: Candidate,
+    price: Priced<W>,
+    readers: &'a [Live],
+}
+
+/// A specific selected alternative with its literal substitutions.
+struct Resolved<'a> {
+    choice: Candidate,
+    form: &'a ENode,
+}
+
 /// What a chosen node opens in the DAG price: nothing, a fold's body scope
 /// paid `trips` times, or an `If`'s two arm scopes paid as their average.
 #[derive(Clone, Copy)]
 enum Scoped {
     Plain,
-    Fold { trips: u64 },
+    Fold { index: u8, trips: u64 },
     If(Demand),
 }
 
@@ -2138,7 +1762,6 @@ enum Scoped {
 /// alternate order for equal scores changes only the corresponding type.
 pub(crate) struct Dp<'a, C, T, R> {
     costs: &'a C,
-    members: decision::MemberOrder<'a>,
     shape: LatticeShape,
     ties: T,
     rec: R,
@@ -2157,7 +1780,6 @@ impl<'a, C: CostFunction, T, R> Dp<'a, C, T, R> {
     pub(crate) fn new(costs: &'a C, shape: LatticeShape, ties: T, rec: R) -> Self {
         Self {
             costs,
-            members: costs.extraction().member_order(),
             shape,
             ties,
             rec,
@@ -2171,16 +1793,16 @@ impl<'a, C: CostFunction, T, R> Dp<'a, C, T, R> {
 }
 
 /// Physical measurements of a candidate, before ranking.
-struct Estimate {
-    cost: usize,
+struct Estimate<W> {
+    cost: W,
     critical_path: usize,
-    own: usize,
+    own: W,
     var: Variance,
     evaluations: u64,
 }
 
 impl<C: CostFunction, T, R: StageRecorder> Dp<'_, C, T, R> {
-    fn priced(
+    fn priced<W: Work>(
         &mut self,
         scale: CostScale,
         candidate: Candidate,
@@ -2191,28 +1813,33 @@ impl<C: CostFunction, T, R: StageRecorder> Dp<'_, C, T, R> {
             own,
             var,
             evaluations,
-        }: Estimate,
-    ) -> Priced {
+        }: Estimate<W>,
+    ) -> Priced<W> {
         let (class, idx) = (candidate.class(), candidate.idx());
         let sites = match scale {
             CostScale::Tree => [
-                Site::TreeMember(class, idx),
-                Site::TreeMemberTie(class, idx),
+                Site::TreeMember(decision::Group::of(class), idx),
+                Site::TreeMemberTie(decision::Group::of(class), idx),
             ],
             CostScale::Dag => [
-                Site::SharedMember(class, idx),
-                Site::SharedMemberTie(class, idx),
+                Site::SharedMember(decision::Group::of(class), idx),
+                Site::SharedMemberTie(decision::Group::of(class), idx),
             ],
         };
-        let key = self.members.key(
+        let retained = self.costs.retained(CostNode(
+            problem.egraph().node(problem.graph().node_id(candidate)),
+        ));
+        let comparison = cost.with_retained(retained);
+        let key = self.costs.extraction().member_key(
             sites,
             decision::member::Inputs {
-                work: cost as u128,
+                work: comparison.prior() as u128,
                 critical_path: critical_path as u128,
-                local: own as u128,
+                local: own.prior() as u128,
                 dependencies: problem.graph().children(candidate).len() as u128,
                 evaluations: u128::from(evaluations),
             },
+            |base| comparison.wire_rank(base),
         );
         let priced = Priced {
             key,
@@ -2222,7 +1849,7 @@ impl<C: CostFunction, T, R: StageRecorder> Dp<'_, C, T, R> {
             var,
         };
         self.rec
-            .candidate(candidate.class(), candidate.idx(), &priced);
+            .candidate(candidate.class(), candidate.idx(), &priced.physical());
         priced
     }
 }
@@ -2300,17 +1927,26 @@ impl TieBreak for Canonical {
 /// Production's instance is `()`, whose methods are empty and inline away —
 /// the pass allocates nothing and branches nowhere for a trace nobody reads.
 pub(crate) trait StageRecorder {
+    /// A witness recording needs every intermediate reader quote, including rollback.
+    const READERS: bool = true;
+    #[cfg(test)]
+    fn verify_increment(&mut self) -> bool {
+        false
+    }
+    #[cfg(test)]
+    fn verify_rejection(&mut self) -> bool {
+        false
+    }
     /// Physical work and the ordered pair of member scores.
     fn candidate(&mut self, class: EClassId, idx: usize, price: &Priced);
-    /// The candidate the class settled on.
-    fn settled(&mut self, class: EClassId, idx: usize);
+    /// The winning quote, including a saved quote restored on rollback.
+    fn settled(&mut self, _class: EClassId, _idx: usize, _price: &Priced) {}
 }
 
 impl StageRecorder for () {
+    const READERS: bool = false;
     #[inline]
     fn candidate(&mut self, _: EClassId, _: usize, _: &Priced) {}
-    #[inline]
-    fn settled(&mut self, _: EClassId, _: usize) {}
 }
 
 /// Both pricing passes fold the same component DAG. Only mutually
@@ -2330,19 +1966,25 @@ impl StageRecorder for () {
 /// conditional can be cheaper than an arm. Revisit choices to a local
 /// fixed point before exposing the component to its consumers.
 trait Settling {
+    type Work: Work;
+    /// Only a DAG price depends on work shared across sibling subterms.
+    fn refine(pass: &mut Settlement<'_, Self>, pending: &mut LiveTable<bool>) -> Option<()>
+    where
+        Self: Sized;
+
     /// Candidate ordering also determines safe bounds in a cyclic component.
-    fn member_order(&self) -> decision::MemberOrder<'_>;
+    fn policy(&self) -> &decision::Extraction;
 
     /// Price `candidate`, whose e-node is `node`. Every child class is
     /// settled, and none of them is the candidate's own.
-    fn price(&mut self, candidate: Candidate, node: &ENode) -> Priced;
+    fn price(&mut self, candidate: Candidate, node: &ENode) -> Priced<Self::Work>;
 
     /// Which of two candidates priced **equally** the class keeps.
     fn prefer(&self, class: EClassId, incumbent: usize, challenger: usize) -> bool;
 
     /// Settle the candidate's class on `candidate`, which was priced as
     /// `priced`. Returning `false` abandons the pass.
-    fn settle(&mut self, candidate: Candidate, priced: Priced) -> bool;
+    fn settle(&mut self, candidate: Candidate, priced: Priced<Self::Work>) -> bool;
 }
 
 /// What pricing one candidate produced: the cost it competes on, and the two
@@ -2354,23 +1996,43 @@ trait Settling {
 /// A changed witness reprices its selected readers in dependency order.
 /// Direct self-references can never supply a finite witness.
 #[derive(Clone, Copy)]
-pub(crate) struct Priced {
+pub(crate) struct Priced<W = usize> {
     /// Primary and secondary scores. Neither propagates to a parent.
     pub(crate) key: decision::member::Key,
     /// The candidate's DP cost.
-    pub(crate) cost: usize,
+    pub(crate) cost: W,
     /// Max-plus critical-path latency through this candidate's chosen sub-DAG.
     pub(crate) critical_path: usize,
     /// Its weighted own cost.
-    pub(crate) own: usize,
+    pub(crate) own: W,
     /// Its variance, [`node_variance`] over its children's chosen forms.
     pub(crate) var: Variance,
 }
 
+impl<W: Work> Priced<W> {
+    fn physical(self) -> Priced {
+        Priced {
+            cost: self.cost.prior(),
+            own: self.own.prior(),
+            key: self.key,
+            var: self.var,
+            critical_path: self.critical_path,
+        }
+    }
+}
+
+/// A zero ready row leaves only (member key, class id) to compare. A heap
+/// can maintain that order incrementally. Any other policy, observer or
+/// scheduler requires one current quote per class in discovery order.
+enum Frontier {
+    ByMember(BinaryHeap<Reverse<(decision::member::Key, EClassId, Live)>>),
+    Batch(Vec<Live>),
+}
+
 /// What a settlement tracks beside the problem it settles: the candidates it
 /// is still waiting on, the cheapest priced so far for each class, and the
-/// classes ready to be settled, cheapest first.
-struct Settlement<'a, S> {
+/// classes ready for scheduling. A better quote updates the class in place.
+struct Settlement<'a, S: Settling> {
     problem: Problem<'a>,
     pricer: &'a mut S,
     /// Unsettled distinct child classes per candidate, by
@@ -2378,14 +2040,7 @@ struct Settlement<'a, S> {
     waiting: Vec<usize>,
     /// The cheapest candidate priced so far for each live class: its price
     /// and index.
-    best: LiveTable<Option<(Priced, usize)>>,
-    /// Ordered by both member scores, then by the class's **e-graph id**
-    /// (the live index rides along and decides nothing, the id being unique).
-    /// Classes with equal keys settle in id order, and under
-    /// `Insertion` that settle order is what picks the incumbent, so the key
-    /// must stay the id the e-graph gave and not the position the class holds
-    /// in the root's reach.
-    heap: BinaryHeap<Reverse<(decision::member::Key, EClassId, Live)>>,
+    best: LiveTable<Option<(Priced<S::Work>, usize)>>,
 }
 
 impl<'a, S: Settling> Settlement<'a, S> {
@@ -2396,13 +2051,12 @@ impl<'a, S: Settling> Settlement<'a, S> {
             pricer,
             waiting: alloc::vec![0; graph.slot_count()],
             best: graph.table(None),
-            heap: BinaryHeap::new(),
         }
     }
 
     /// Price one candidate and let it take its class's incumbent if it is
     /// cheaper, or equal and preferred.
-    fn relax(&mut self, candidate: Candidate) {
+    fn relax(&mut self, candidate: Candidate, ready: &mut Frontier) {
         let (class, live, idx) = (candidate.class(), candidate.live(), candidate.idx());
         let node = self
             .problem
@@ -2420,14 +2074,61 @@ impl<'a, S: Settling> Settlement<'a, S> {
         if !takes {
             return;
         }
+        match ready {
+            Frontier::ByMember(heap) => heap.push(Reverse((priced.key, class, live))),
+            Frontier::Batch(classes) => {
+                if self.best[live].is_none() {
+                    classes.push(live);
+                }
+            }
+        }
         self.best[live] = Some((priced, idx));
-        self.heap.push(Reverse((priced.key, class, live)));
+    }
+
+    /// Compare the entire current frontier. A newly available operand
+    /// can improve a quote or make another class ready between decisions.
+    fn next_ready(&self, ready: &mut Frontier, pending: &LiveTable<bool>) -> Option<Live> {
+        let classes = match ready {
+            Frontier::ByMember(heap) => {
+                while let Some(Reverse((key, _, live))) = heap.pop() {
+                    // A cheaper quote may have superseded this entry.
+                    if pending[live]
+                        && self.best[live].expect("queued class has a quote").0.key == key
+                    {
+                        return Some(live);
+                    }
+                }
+                return None;
+            }
+            Frontier::Batch(classes) => classes,
+        };
+        if classes.is_empty() {
+            return None;
+        }
+        let priorities = self.class_priorities(classes, Site::Ready, self.pricer.policy().ready);
+        let (index, _) = priorities
+            .into_iter()
+            .enumerate()
+            .min_by_key(|&(index, priority)| {
+                let live = classes[index];
+                let (price, _) = self.best[live].expect("ready class has a quote");
+                (priority, price.key, self.problem.graph().class(live))
+            })
+            .expect("nonempty frontier");
+        Some(classes.remove(index))
     }
 
     fn run(mut self) -> Option<DpOutcome> {
         let (egraph, graph) = (self.problem.egraph(), self.problem.graph());
         let mut pending = graph.table(false);
         let mut choice = alloc::vec![None; egraph.num_classes()];
+        let policy = self.pricer.policy();
+        let mut ready =
+            if policy.ready == decision::schedule::Weights::ZERO && !policy.evaluator.enabled() {
+                Frontier::ByMember(BinaryHeap::new())
+            } else {
+                Frontier::Batch(Vec::new())
+            };
 
         let mut order = Vec::new();
         for component in graph.components() {
@@ -2444,36 +2145,23 @@ impl<'a, S: Settling> Settlement<'a, S> {
                         .count();
                     self.waiting[graph.slot(candidate)] = count;
                     if count == 0 {
-                        self.relax(candidate);
+                        self.relax(candidate, &mut ready);
                     }
                 }
             }
-            while let Some(Reverse((key, _, live))) = self.heap.pop() {
-                if !pending[live] {
-                    continue;
-                }
-                let (priced, idx) = self.best[live].expect("queued class has a price");
-                if priced.key != key {
-                    continue;
-                }
+            while let Some(live) = self.next_ready(&mut ready, &pending) {
+                let (priced, idx) = self.best[live].expect("ready class has a quote");
                 let chosen = graph.candidate(live, idx).expect("priced candidate exists");
                 if !self.pricer.settle(chosen, priced) {
                     return None;
                 }
                 pending[live] = false;
                 order.push(live);
-                // The queue belongs to this component. Once its last class
-                // settles, every remaining entry is stale and no parent
-                // can be waiting here. Later components seed themselves.
-                if order.len() == component.len() {
-                    self.heap.clear();
-                    break;
-                }
                 for parent in graph.parents(live).filter(|p| pending[p.live()]) {
                     let remaining = &mut self.waiting[graph.slot(parent)];
                     *remaining = remaining.checked_sub(1).expect("duplicate parent edge");
                     if *remaining == 0 {
-                        self.relax(parent);
+                        self.relax(parent, &mut ready);
                     }
                 }
             }
@@ -2484,9 +2172,10 @@ impl<'a, S: Settling> Settlement<'a, S> {
             if component.len() > 1 {
                 self.converge(&mut order, &mut pending)?;
             }
-            for &live in component {
-                choice[graph.class(live).index()] = Some(self.best[live].expect("settled class").1);
-            }
+        }
+        S::refine(&mut self, &mut pending)?;
+        for live in graph.lives() {
+            choice[graph.class(live).index()] = Some(self.best[live].expect("settled class").1);
         }
         let root_priced = self.best[graph.root_live()]
             .expect("a settled class has been priced")
@@ -2495,27 +2184,16 @@ impl<'a, S: Settling> Settlement<'a, S> {
         Some(DpOutcome {
             choices: choice,
             selection,
-            root_cost: root_priced.cost,
+            root_cost: root_priced.cost.prior(),
+            root_adjustment: root_priced.cost.adjustment(),
             root_critical_path: root_priced.critical_path,
         })
     }
 }
 
-/// Fold dependencies before consumers, settling each component locally.
-///
-/// `None` is [`Settling::settle`] asking to stop — the shared pass over its
-/// memory budget. Otherwise every class some well-founded term reaches has a
-/// choice, and the map is acyclic **by construction**: a class is settled
-/// strictly after the children of the candidate it settles on, so no repair
-/// stage is required to make the result materialisable.
-///
-/// A candidate that names its own class waits on a child that settles only
-/// after the class does, and a settled class's parent entries are skipped,
-/// so such a candidate is never priced and needs no case of its own.
-///
-/// The [`DpOutcome`] carries the root's settled cost beside the map: that is
-/// the value this driver *minimized*, and it is the only number that can be
-/// checked against the price of the term the map names.
+/// Settle dependencies before consumers, then refine the shared choices
+/// against the whole root. Each edit excludes cycles through its readers.
+/// A shared pass that crosses its memory budget returns `None`.
 fn fold_components<S: Settling>(problem: Problem<'_>, pricer: &mut S) -> Option<DpOutcome> {
     Settlement::new(problem, pricer).run()
 }
@@ -2531,6 +2209,7 @@ pub(crate) struct DpOutcome {
     /// The term the root settled on.
     pub(crate) selection: Selection,
     pub(crate) root_cost: usize,
+    root_adjustment: i128,
     pub(crate) root_critical_path: usize,
 }
 
@@ -2541,7 +2220,19 @@ pub(crate) fn tree_dp_pass<C: CostFunction, T: TieBreak, R: StageRecorder>(
     problem: Problem<'_>,
     dp: &mut Dp<'_, C, T, R>,
 ) -> DpOutcome {
-    let mut pricer = TreePricer {
+    if dp.costs.signed_work() {
+        tree_dp_pass_with::<Signed, _, _, _>(problem, dp)
+    } else {
+        tree_dp_pass_with::<usize, _, _, _>(problem, dp)
+    }
+}
+
+fn tree_dp_pass_with<W: Work, C: CostFunction, T: TieBreak, R: StageRecorder>(
+    problem: Problem<'_>,
+    dp: &mut Dp<'_, C, T, R>,
+) -> DpOutcome {
+    let mut pricer = TreePricer::<_, _, _, W> {
+        kinds: W::SIGNED.then(|| problem.graph().table(None)),
         problem,
         dp,
         cost: problem.graph().table(None),
@@ -2559,11 +2250,12 @@ pub(crate) fn tree_dp_pass<C: CostFunction, T: TieBreak, R: StageRecorder>(
 
 /// [`tree_dp_pass`]'s pricing: a candidate costs its own weighted cost plus
 /// its children's settled costs, combined as [`below`] says.
-struct TreePricer<'a, 'c, C, T, R> {
+struct TreePricer<'a, 'c, C, T, R, W> {
+    kinds: Option<LiveTable<Option<OpKind>>>,
     problem: Problem<'a>,
     dp: &'a mut Dp<'c, C, T, R>,
     /// The settled cost of each live class.
-    cost: LiveTable<Option<usize>>,
+    cost: LiveTable<Option<W>>,
     /// The settled critical-path latency of each live class.
     critical_path: LiveTable<Option<usize>>,
     /// By e-class id, the table `node_variance` reads.
@@ -2573,18 +2265,37 @@ struct TreePricer<'a, 'c, C, T, R> {
     chosen: Vec<Option<Lit>>,
 }
 
-impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_, '_, C, T, R> {
-    fn member_order(&self) -> decision::MemberOrder<'_> {
-        self.dp.members
+impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
+    for TreePricer<'_, '_, C, T, R, W>
+{
+    type Work = W;
+    fn refine(_: &mut Settlement<'_, Self>, _: &mut LiveTable<bool>) -> Option<()> {
+        Some(())
     }
 
-    fn price(&mut self, candidate: Candidate, node: &ENode) -> Priced {
+    fn policy(&self) -> &decision::Extraction {
+        self.dp.costs.extraction()
+    }
+
+    fn price(&mut self, candidate: Candidate, node: &ENode) -> Priced<W> {
         let egraph = self.problem.egraph();
         let var = node_variance(egraph, node, &self.var, candidate.class());
         let twin = node.literal_twin(|class| self.chosen[egraph.find(class).index()]);
         let form = twin.as_ref().unwrap_or(node);
         let evaluations = self.dp.shape.evals(var);
-        let (own, cp_own) = node_prices(self.dp.costs, form, var, evaluations);
+        let (prior, cp_own) = node_prices(self.dp.costs, form, var, evaluations);
+        let own = W::charge(
+            wires::Charge {
+                prior,
+                node,
+                form,
+                visits: evaluations,
+            },
+            self.problem
+                .operands(candidate, node)
+                .map(|live| self.kinds.as_ref().expect("wire producer kinds")[live]),
+            self.dp.costs,
+        );
         let (cost, critical_path) = match node {
             ENode::At { .. } | ENode::Pair(_) | ENode::Lift { .. } => {
                 unreachable!("a collection cannot occur inside a scalar expression")
@@ -2611,7 +2322,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_,
                 let settled_cp = operands.map(|live| {
                     self.critical_path[live].expect("a priced candidate's children are settled")
                 });
-                let total = own.saturating_add(below(
+                let total = own.add(below(
                     self.dp.costs,
                     form,
                     graph.demand(graph.node_id(candidate)),
@@ -2641,16 +2352,21 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_,
             .prefer(self.problem.egraph(), class, incumbent, challenger)
     }
 
-    fn settle(&mut self, candidate: Candidate, priced: Priced) -> bool {
+    fn settle(&mut self, candidate: Candidate, priced: Priced<W>) -> bool {
         let picked = self
             .problem
             .egraph()
             .node(self.problem.graph().node_id(candidate));
         self.chosen[candidate.class().index()] = picked.literal();
+        if let Some(kinds) = &mut self.kinds {
+            kinds[candidate.live()] = picked.shape();
+        }
         self.cost[candidate.live()] = Some(priced.cost);
         self.critical_path[candidate.live()] = Some(priced.critical_path);
         self.var[candidate.class().index()] = priced.var;
-        self.dp.rec.settled(candidate.class(), candidate.idx());
+        self.dp
+            .rec
+            .settled(candidate.class(), candidate.idx(), &priced.physical());
         true
     }
 }
@@ -2659,8 +2375,8 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for TreePricer<'_,
 /// candidate is the cost of **the set of classes its sub-DAG contains**, each
 /// member priced once.
 ///
-/// Same driver as [`tree_dp_pass`]; the only change is what a candidate
-/// costs. Each class carries the set of classes its chosen sub-DAG reaches
+/// After component settlement, revisit choices in the context of the root.
+/// Each class carries the set of classes its chosen sub-DAG reaches
 /// (a [`Reach`]), and a candidate unions its children's sets, adding a
 /// class's own cost the first time that class enters the union. Two siblings
 /// that both reach `sin(X)` therefore pay for it once, which is what the
@@ -2689,9 +2405,22 @@ pub(crate) fn shared_dag_dp_pass<C: CostFunction, T: TieBreak, R: StageRecorder>
     dp: &mut Dp<'_, C, T, R>,
     budget: usize,
 ) -> SharedPassOutcome {
+    if dp.costs.signed_work() {
+        shared_dag_dp_pass_with::<Signed, _, _, _>(problem, dp, budget)
+    } else {
+        shared_dag_dp_pass_with::<usize, _, _, _>(problem, dp, budget)
+    }
+}
+
+fn shared_dag_dp_pass_with<W: Work, C: CostFunction, T: TieBreak, R: StageRecorder>(
+    problem: Problem<'_>,
+    dp: &mut Dp<'_, C, T, R>,
+    budget: usize,
+) -> SharedPassOutcome {
     let graph = problem.graph();
     let live = graph.len();
-    let mut pricer = SharedPricer {
+    let mut pricer = SharedPricer::<_, _, _, W> {
+        kinds: W::SIGNED.then(|| problem.graph().table(None)),
         problem,
         dp,
         critical_path: graph.table(None),
@@ -2711,18 +2440,18 @@ pub(crate) fn shared_dag_dp_pass<C: CostFunction, T: TieBreak, R: StageRecorder>
 
 /// The reach sets, indexed by [`Live`], and the budget they are held
 /// under.
-struct ReachSets {
+struct ReachSets<W> {
     /// `reach[i]` is the set of classes the chosen sub-DAG at live class `i`
     /// contains, itself included — `None` until the class settles.
     reach: LiveTable<Option<Reach>>,
     /// The weighted own cost of each live class's chosen node: what a union
     /// pays when that class first enters it.
-    own: LiveTable<usize>,
+    own: LiveTable<W>,
     /// The settled cost of each live class: `own` summed over its set
     /// (itself included), each member once. What a candidate whose largest
     /// child is this class pays below itself for everything in that class's
     /// set.
-    total: LiveTable<usize>,
+    total: LiveTable<W>,
     /// Within one `residue` walk, a class is in the union iff it is in the
     /// largest child's bits (when that set is dense) or `stamp[i] == epoch`
     /// (every other member, the largest child's included when it is
@@ -2750,12 +2479,12 @@ fn fold_work(price: usize, trips: u64) -> usize {
     usize::try_from((price as u64).saturating_mul(trips)).unwrap_or(usize::MAX)
 }
 
-impl ReachSets {
+impl<W: Work> ReachSets<W> {
     fn new(live: usize, budget: usize) -> Self {
         Self {
             reach: LiveTable::from_fn(live, |_| None),
-            own: LiveTable::from_fn(live, |_| 0),
-            total: LiveTable::from_fn(live, |_| 0),
+            own: LiveTable::from_fn(live, |_| W::default()),
+            total: LiveTable::from_fn(live, |_| W::default()),
             stamp: LiveTable::from_fn(live, |_| 0),
             epoch: 0,
             scratch: Vec::new(),
@@ -2777,7 +2506,7 @@ impl ReachSets {
 
     /// Install the union of the base, the residue and this class.
     /// Replacements and first-time settlements use identical accounting.
-    fn commit(&mut self, me: Live, largest: Option<Live>, own: usize, total: usize) -> bool {
+    fn commit(&mut self, me: Live, largest: Option<Live>, own: W, total: W) -> bool {
         self.scratch
             .push(u32::try_from(me.index()).expect("reach index exceeds class id space"));
         let set = largest
@@ -2809,20 +2538,60 @@ impl ReachSets {
     /// only a dense one is skipped. A saturating sum of non-negative terms
     /// is `min(sum, usize::MAX)` however the terms are grouped, so the two
     /// agree even where a sentinel cost saturates.
-    fn cost_below(&mut self, children: &[Child]) -> usize {
+    fn cost_below(&mut self, children: &[Child]) -> W {
         self.union(children.iter().map(|c| c.live)).1
     }
 
     fn union(
         &mut self,
         children: impl ExactSizeIterator<Item = Live> + Clone,
-    ) -> (Option<Live>, usize) {
+    ) -> (Option<Live>, W) {
         let largest = self.residue(children);
-        let base = largest.map_or(0, |child| self.total[child]);
+        let base = largest.map_or(W::default(), |child| self.total[child]);
         let total = self.scratch.iter().fold(base, |below, &member| {
-            below.saturating_add(self.own[Live::from_index(member as usize)])
+            below.add(self.own[Live::from_index(member as usize)])
         });
         (largest, total)
+    }
+
+    /// Only the members that read this binder execute on every trip.
+    /// Pass the other members up alongside the bounds so a second reader
+    /// (including an enclosing fold) can reuse them. The variance belongs to
+    /// the chosen form, including any nested binder it already discharged.
+    /// Also return the unscaled step for a subsequent incremental edit.
+    fn fold_scope(
+        &mut self,
+        mut bounds: impl Iterator<Item = Live>,
+        trips: u64,
+        varies: impl Fn(Live) -> bool,
+    ) -> (W, W, W) {
+        let body = bounds.next().expect("a fold has a body");
+        self.scratch.clear();
+        self.epoch += 1;
+        let mut kept = W::default();
+        let mut step = W::default();
+        let mut keep = |member: u32| {
+            let live = Live::from_index(member as usize);
+            if self.stamp[live] != self.epoch {
+                self.stamp[live] = self.epoch;
+                self.scratch.push(member);
+                kept = kept.add(self.own[live]);
+            }
+        };
+        for bound in bounds {
+            settled(&self.reach, bound).for_each(&mut keep);
+        }
+        if trips != 0 {
+            settled(&self.reach, body).for_each(|member| {
+                let live = Live::from_index(member as usize);
+                if varies(live) {
+                    step = step.add(self.own[live]);
+                } else {
+                    keep(member);
+                }
+            });
+        }
+        (step.repeat(trips), kept, step)
     }
 
     /// An `If`'s scope: what its operands' sets hand up and what its arms'
@@ -2832,14 +2601,14 @@ impl ReachSets {
     /// `scratch` the members the `If`'s own set holds beyond itself: the mask's
     /// set and what both arms read. The sum of their `own` is the second
     /// return value. Walks the three sets; the marks are cleared before it
-    /// returns.
+    /// returns. The final pair preserves each private sum before rounding.
     fn if_scope(
         &mut self,
         mask: Live,
         if_true: Live,
         if_false: Live,
         prices: &decision::Extraction,
-    ) -> (usize, usize) {
+    ) -> (W, W, [W; 2]) {
         const IN_MASK: u8 = 1;
         const IN_TRUE: u8 = 2;
         const IN_FALSE: u8 = 4;
@@ -2855,25 +2624,25 @@ impl ReachSets {
             });
         }
         self.scratch.clear();
-        let own_of = |own: &LiveTable<usize>, member: u32| own[Live::from_index(member as usize)];
-        let (mut kept, mut only_true, mut only_false) = (0usize, 0usize, 0usize);
+        let own_of = |own: &LiveTable<W>, member: u32| own[Live::from_index(member as usize)];
+        let (mut kept, mut only_true, mut only_false) = (W::default(), W::default(), W::default());
         for &member in &members[0] {
             self.scratch.push(member);
-            kept = kept.saturating_add(own_of(&self.own, member));
+            kept = kept.add(own_of(&self.own, member));
         }
         for &member in &members[1] {
             match self.marks[member as usize] {
-                IN_TRUE => only_true = only_true.saturating_add(own_of(&self.own, member)),
+                IN_TRUE => only_true = only_true.add(own_of(&self.own, member)),
                 marks if marks & IN_MASK == 0 && marks & IN_FALSE != 0 => {
                     self.scratch.push(member);
-                    kept = kept.saturating_add(own_of(&self.own, member));
+                    kept = kept.add(own_of(&self.own, member));
                 }
                 _ => {}
             }
         }
         for &member in &members[2] {
             if self.marks[member as usize] == IN_FALSE {
-                only_false = only_false.saturating_add(own_of(&self.own, member));
+                only_false = only_false.add(own_of(&self.own, member));
             }
         }
         for list in &members {
@@ -2882,7 +2651,11 @@ impl ReachSets {
             }
         }
         self.walked = members;
-        (prices.arms(only_true, only_false), kept)
+        (
+            W::arms(prices, only_true, only_false),
+            kept,
+            [only_true, only_false],
+        )
     }
 
     /// Replace `scratch` with the classes the children's sets hold beyond
@@ -2955,7 +2728,8 @@ fn settled(reach: &LiveTable<Option<Reach>>, live: Live) -> &Reach {
 }
 
 /// [`shared_dag_dp_pass`]'s pricing.
-struct SharedPricer<'a, 'c, C, T, R> {
+struct SharedPricer<'a, 'c, C, T, R, W> {
+    kinds: Option<LiveTable<Option<OpKind>>>,
     problem: Problem<'a>,
     dp: &'a mut Dp<'c, C, T, R>,
     /// The settled critical-path latency of each live class.
@@ -2964,36 +2738,61 @@ struct SharedPricer<'a, 'c, C, T, R> {
     /// By e-class id, the literal each settled class was chosen as: what a
     /// fold whose bound is that class is priced by.
     chosen: Vec<Option<Lit>>,
-    sets: ReachSets,
+    sets: ReachSets<W>,
 }
 
-impl<C: CostFunction, T: TieBreak, R: StageRecorder> SharedPricer<'_, '_, C, T, R> {
-    /// A candidate's children split at its scope boundary: the work its fold
-    /// body adds, and the children whose sub-DAGs enter the reach set it
-    /// hands its parents.
-    ///
-    /// A fold body is a scope ([`Selection::dag_price`]): its sub-DAG is paid
-    /// `trips` times and **not** merged into the set the fold passes up, so
-    /// what the body shares with the code around it is charged in both. Any
-    /// other node's scope is the whole row and adds no work. `node` names the
-    /// classes (its body first, then its value bounds); `form` is the node as
-    /// priced (the literal twin, when its bounds were chosen as literals), whose
-    /// header holds the trips.
+impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> SharedPricer<'_, '_, C, T, R, W> {
+    /// The physical row shared by full settlement and incremental reader updates.
+    fn local(&self, candidate: Candidate, node: &ENode, form: &ENode) -> (W, usize, Variance, u64) {
+        let egraph = self.problem.egraph();
+        let var = node_variance(egraph, node, &self.var, candidate.class());
+        let evaluations = self.dp.shape.evals(var);
+        let (prior, cp_own) = node_prices(self.dp.costs, form, var, evaluations);
+        let own = W::charge(
+            wires::Charge {
+                prior,
+                node,
+                form,
+                visits: evaluations,
+            },
+            self.problem
+                .operands(candidate, node)
+                .map(|live| self.kinds.as_ref().expect("wire producer kinds")[live]),
+            self.dp.costs,
+        );
+        let settled_cp = self.problem.operands(candidate, node).map(|live| {
+            self.critical_path[live].expect("a priced candidate's children are settled")
+        });
+        let critical_path = cp_own.saturating_add(critical_path_below(form, settled_cp));
+        (own, critical_path, var, evaluations)
+    }
+
+    /// Keep the original bound operands even when the chosen literals
+    /// supply a more precise trip count for the header.
     fn fold_scope(
-        &self,
+        &mut self,
         candidate: Candidate,
         node: &ENode,
         form: &ENode,
-    ) -> Option<(usize, Vec<Child>)> {
-        let entry = |class| self.problem.child(candidate, class);
-        let scope_total = |class: EClassId| self.sets.total[entry(class).live];
-        match (form, node.children_slice()) {
-            (ENode::Reduce { header, .. }, [body, bounds @ ..]) => {
-                let work = fold_work(scope_total(*body), self.dp.costs.trips(*header));
-                Some((work, self.open_children(bounds, &entry)))
-            }
-            _ => None,
-        }
+    ) -> Option<(W, W, W)> {
+        let ENode::Reduce { header, .. } = form else {
+            return None;
+        };
+        let (&body, bounds) = node
+            .children_slice()
+            .split_first()
+            .expect("a fold has a body");
+        let entry = |class| self.problem.child(candidate, class).live;
+        let index = header.fold().binder().var();
+        Some(
+            self.sets.fold_scope(
+                core::iter::once(body)
+                    .chain(bounds.iter().copied())
+                    .map(entry),
+                self.dp.costs.trips(*header),
+                |live| self.var[self.problem.graph().class(live).index()].depends_on(index),
+            ),
+        )
     }
 
     /// An `If`'s mask, true arm and false arm, as live classes.
@@ -3010,47 +2809,38 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> SharedPricer<'_, '_, C, T, 
         let [mask, if_true, if_false] = children.as_ref() else {
             unreachable!("an If has a mask and two arms")
         };
-        let (yes, no) = graph
-            .demand(graph.node_id(candidate))
-            .arms(*if_true, *if_false);
-        Some([live_of(*mask), live_of(yes), live_of(no)])
-    }
-
-    /// The distinct row entries of `classes`, in first-occurrence order.
-    fn open_children(
-        &self,
-        classes: &[EClassId],
-        entry: &impl Fn(EClassId) -> Child,
-    ) -> Vec<Child> {
-        let mut open: Vec<Child> = Vec::with_capacity(classes.len());
-        for &class in classes {
-            let child = entry(class);
-            if open.iter().all(|seen| seen.live != child.live) {
-                open.push(child);
-            }
+        let demand = graph.demand(graph.node_id(candidate));
+        if both_arms(self.dp.costs, demand) {
+            return None;
         }
-        open
+        let (yes, no) = demand.arms(*if_true, *if_false);
+        Some([live_of(*mask), live_of(yes), live_of(no)])
     }
 }
 
-impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for SharedPricer<'_, '_, C, T, R> {
-    fn member_order(&self) -> decision::MemberOrder<'_> {
-        self.dp.members
+impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
+    for SharedPricer<'_, '_, C, T, R, W>
+{
+    type Work = W;
+    fn refine(pass: &mut Settlement<'_, Self>, pending: &mut LiveTable<bool>) -> Option<()> {
+        pass.converge_root(pending)
     }
 
-    fn price(&mut self, candidate: Candidate, node: &ENode) -> Priced {
-        let egraph = self.problem.egraph();
-        let var = node_variance(egraph, node, &self.var, candidate.class());
-        let twin = node.literal_twin(|class| self.chosen[egraph.find(class).index()]);
+    fn policy(&self) -> &decision::Extraction {
+        self.dp.costs.extraction()
+    }
+
+    fn price(&mut self, candidate: Candidate, node: &ENode) -> Priced<W> {
+        let twin =
+            node.literal_twin(|class| self.chosen[self.problem.egraph().find(class).index()]);
         let form = twin.as_ref().unwrap_or(node);
-        let evaluations = self.dp.shape.evals(var);
-        let (own, cp_own) = node_prices(self.dp.costs, form, var, evaluations);
+        let (own, critical_path, var, evaluations) = self.local(candidate, node, form);
         let (own, below) = match self.if_operands(candidate, node) {
             Some([mask, if_true, if_false]) => {
-                let (half, kept) =
+                let (half, kept, _) =
                     self.sets
                         .if_scope(mask, if_true, if_false, self.dp.costs.extraction());
-                (own.saturating_add(half), kept)
+                (own.add(half), kept)
             }
             None => match self.fold_scope(candidate, node, form) {
                 None => (
@@ -3058,14 +2848,10 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for SharedPricer<'
                     self.sets
                         .cost_below(self.problem.graph().children(candidate)),
                 ),
-                Some((work, open)) => (own.saturating_add(work), self.sets.cost_below(&open)),
+                Some((work, kept, _)) => (own.add(work), kept),
             },
         };
-        let cost = own.saturating_add(below);
-        let settled_cp = self.problem.operands(candidate, node).map(|live| {
-            self.critical_path[live].expect("a priced candidate's children are settled")
-        });
-        let critical_path = cp_own.saturating_add(critical_path_below(form, settled_cp));
+        let cost = own.add(below);
         self.dp.priced(
             CostScale::Dag,
             candidate,
@@ -3086,12 +2872,15 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for SharedPricer<'
             .prefer(self.problem.egraph(), class, incumbent, challenger)
     }
 
-    fn settle(&mut self, candidate: Candidate, priced: Priced) -> bool {
+    fn settle(&mut self, candidate: Candidate, priced: Priced<W>) -> bool {
         let picked = self
             .problem
             .egraph()
             .node(self.problem.graph().node_id(candidate));
         self.chosen[candidate.class().index()] = picked.literal();
+        if let Some(kinds) = &mut self.kinds {
+            kinds[candidate.live()] = picked.shape();
+        }
         // Rebuild the winner's union rather than carrying one per class in
         // flight: the driver prices candidates for many unsettled classes
         // before any of them settles, so a stored winner set would be a
@@ -3103,23 +2892,29 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder> Settling for SharedPricer<'
                     .if_scope(mask, yes, no, self.dp.costs.extraction());
                 None
             }
-            None => match self.fold_scope(candidate, picked, picked) {
-                None => self.sets.residue(
-                    self.problem
-                        .graph()
-                        .children(candidate)
-                        .iter()
-                        .map(|c| c.live),
-                ),
-                Some((_, open)) => self.sets.residue(open.iter().map(|c| c.live)),
-            },
+            None => {
+                let twin = picked
+                    .literal_twin(|class| self.chosen[self.problem.egraph().find(class).index()]);
+                match self.fold_scope(candidate, picked, twin.as_ref().unwrap_or(picked)) {
+                    None => self.sets.residue(
+                        self.problem
+                            .graph()
+                            .children(candidate)
+                            .iter()
+                            .map(|c| c.live),
+                    ),
+                    Some(_) => None,
+                }
+            }
         };
         if !self.sets.commit(me, largest, priced.own, priced.cost) {
             return false;
         }
         self.critical_path[me] = Some(priced.critical_path);
         self.var[candidate.class().index()] = priced.var;
-        self.dp.rec.settled(candidate.class(), candidate.idx());
+        self.dp
+            .rec
+            .settled(candidate.class(), candidate.idx(), &priced.physical());
         true
     }
 }
@@ -3249,7 +3044,7 @@ mod tests {
 
     use crate::egraph::and_or::AndOrGraph;
     use crate::egraph::cost::{CostModel, DEFAULT_UNKNOWN_TRIPS};
-    use crate::egraph::shift::ShiftDirection;
+    use crate::egraph::native::shift::ShiftDirection;
     use pixelflow_ir::OpKind;
     use pixelflow_ir::ShiftCount;
 
@@ -3395,7 +3190,6 @@ mod tests {
             "fixture must fit the production budget for this half of the test"
         );
         assert_ne!(scoped.report.objective, ExtractionObjective::TreeOnly);
-        assert_ne!(scoped.report.objective, ExtractionObjective::External);
         let shared = extract_dag_shared_arm(&egraph, root, &costs, LatticeShape::POINT);
         assert_eq!(shared.choices, full_choices);
     }
@@ -3684,7 +3478,6 @@ mod tests {
             fn candidate(&mut self, class: EClassId, _idx: usize, price: &Priced) {
                 self.0.push((class, price.cost));
             }
-            fn settled(&mut self, _: EClassId, _: usize) {}
         }
 
         let (egraph, merged, n1) = cyclic_capable_egraph();
@@ -3734,7 +3527,6 @@ mod tests {
             fn candidate(&mut self, class: EClassId, _idx: usize, price: &Priced) {
                 self.0.push((class, price.cost, price.own));
             }
-            fn settled(&mut self, _: EClassId, _: usize) {}
         }
 
         let binder = Binder::from_slot(0).expect("a live binder");
@@ -3806,7 +3598,7 @@ mod tests {
         }
         let dag = extract_dag(&egraph, class, &costs);
         assert_eq!(dag.total_cost, whole);
-        let audit = dag.report.audit.expect("the DP ran");
+        let audit = dag.report.audit;
         assert_eq!(
             audit.signed_error(dag.cost()),
             0,
@@ -3875,7 +3667,7 @@ mod tests {
     ///
     /// This is a different walk from `Selection::of_map`, which follows only
     /// the picks reachable from the root. It reads the whole map, so a pick
-    /// off the chosen subgraph (which the reranker's `try_swap` still reads)
+    /// off the chosen subgraph (which the experiment's `try_swap` still reads)
     /// is covered too.
     fn assert_every_pick_is_admitted(egraph: &EGraph, choices: &[Option<usize>], what: &str) {
         let picks: Vec<(usize, Vec<usize>)> = choices
@@ -4179,14 +3971,14 @@ mod tests {
         assert_eq!(costs.critical_path_cost(&arena, arena_root), 84);
     }
 
-    /// Critical-path tie-breaking changed only the two point tree maps (and
-    /// brought the 256-node point tree map into agreement with the shared arm).
-    /// All shared and production choices stayed identical.
+    /// Factoring past leaf members adds 14 IDs to the 64-node fixture.
+    /// The complete choice maps include those IDs. The three reachable
+    /// DAGs, their costs and both 256-node fixtures were unchanged.
     const SETTLEMENT_DIGESTS: [[u64; 3]; 3] = [
         [
-            0x0126_79f9_2714_6ff2,
-            0xf9c8_412f_a72c_3fe0,
-            0xf9c8_412f_a72c_3fe0,
+            0xe56e_60f7_35b9_2813,
+            0xe13c_9d70_3743_0701,
+            0xe13c_9d70_3743_0701,
         ],
         [
             0xf9d6_e836_a077_a4e6,
@@ -4338,137 +4130,18 @@ mod tests {
     }
 
     // ========================================================================
-    // Swap-refinement search (Reranker seam)
-    // ========================================================================
-
-    /// A trivial, test-only [`Reranker`]: the sum of `costs.cost(op)` over
-    /// every node the candidate's materialised arena contains — the same
-    /// additive latency-prior table [`extract_dag`] minimizes, just summed
-    /// over the arena instead of folded bottom-up through the e-graph. No
-    /// sharing discount (each arena node is already deduped by
-    /// `Selection::to_arena`, so this is a DAG cost, not a tree cost) — fine
-    /// for the sharing-free graphs these tests build.
-    struct TableReranker<'a> {
-        costs: &'a CostModel,
-    }
-
-    impl Reranker for TableReranker<'_> {
-        fn score(&self, _extraction: &Extraction<'_>, arena: &pixelflow_ir::ExprArena) -> f64 {
-            let mut total = 0.0f64;
-            for n in arena.dag().iter() {
-                total += self.costs.cost(n.kind()) as f64;
-            }
-            total
-        }
-    }
-
     #[test]
-    fn external_swap_rounds_are_priced_without_overriding_the_objective() {
-        use std::sync::{Arc, Mutex};
+    #[should_panic(expected = "swap index outside class")]
+    fn missing_swap_target_is_a_caller_error() {
         let mut graph = EGraph::new();
-        let x = graph.add(ENode::Var(0));
-        let two = graph.add(ENode::constant(2.0));
-        let sum = graph.add(ENode::apply(OpKind::Add, &[x, x]));
-        let product = graph.add(ENode::apply(OpKind::Mul, &[x, two]));
-        let root = graph.union(sum, product);
-        graph.rebuild();
-
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = seen.clone();
-        let mut model = decision::SearchModel::default().observe(move |obs| {
-            log.lock().unwrap().push((obs.site, obs.score));
-        });
-        let run = |m: &decision::SearchModel, costs: &CostModel| {
-            let reranker = TableReranker { costs };
-            let extractor = IncrementalExtractor::with_policy(&reranker, &m.costs.extraction);
-            let (score, dag) = extractor.extract_choices_only(&graph, root);
-            let (arena, r) = dag.to_selection().to_arena(graph.as_frozen());
-            (score, arena.at(r).kind())
-        };
-        model.extraction_mut().refine_round.fixed = 2;
-        let mut costs = CostModel::latency_prior();
-        let (_, initial) = run(&model, &costs);
-        assert_eq!(
-            *seen.lock().unwrap(),
-            [(Site::RefineRound, 2), (Site::KeepWitness, 1)]
-        );
-        // Make the bootstrap form expensive, regardless of class member order.
-        costs.set_cost(initial, 100);
-        let (start, _) = run(&model, &costs);
-        seen.lock().unwrap().clear();
-        model.extraction_mut().refine_round = decision::round::Weights {
-            completed: 2,
-            ..decision::round::Weights::ZERO
-        };
-        let (price, chosen) = run(&model, &costs);
-        assert!(price < start);
-        assert_ne!(chosen, initial);
-        let rounds: Vec<_> = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|(site, cost)| (*site == Site::RefineRound).then_some(*cost))
-            .collect();
-        assert_eq!(rounds, [0, 2]);
+        let root = graph.add(ENode::Var(0));
+        let _candidate = Extraction::bootstrap(&graph, root).try_swap(root, 1);
     }
 
     #[test]
-    fn swap_search_reproduces_extract_dags_choice_on_a_cost_ambiguous_class() {
-        // Same setup as `extract_latency_prior_picks_cheaper_equivalent_form`:
-        // x+x and x*2 are unioned, so the class has a genuine choice to make.
-        // The bootstrap pass may start on either node; the swap-refinement
-        // loop must walk to the same cheaper form `extract_dag` reaches via
-        // its (unrelated) bottom-up DP — same table, same answer, two
-        // different search strategies.
-        let mut egraph = EGraph::new();
-        let x = egraph.add(ENode::Var(0));
-        let two = egraph.add(ENode::constant(2.0));
-        let x_plus_x = egraph.add(ENode::apply(OpKind::Add, &[x, x]));
-        let x_times_2 = egraph.add(ENode::apply(OpKind::Mul, &[x, two]));
-        let merged = egraph.union(x_plus_x, x_times_2);
-        egraph.rebuild();
-
-        let costs = CostModel::latency_prior();
-        let dag = extract_dag(&egraph, merged, &costs);
-
-        let reranker = TableReranker { costs: &costs };
-        let mut policy = decision::Extraction::default();
-        policy.refine_limit.fixed = 8;
-        let extractor = IncrementalExtractor::with_policy(&reranker, &policy);
-        let (search_cost, extraction) = extractor.extract_choices_only(&egraph, merged);
-        let (arena, root) = extraction.to_selection().to_arena(egraph.as_frozen());
-
-        assert_eq!(
-            search_cost, dag.total_cost as f64,
-            "swap-refinement search must reach the same additive cost as extract_dag's DP"
-        );
-        let root_node = arena.at(root).get();
-        assert!(
-            matches!(
-                root_node,
-                pixelflow_ir::ExprData::Op(pixelflow_ir::OpKind::Add)
-            ) && arena.at(root).child_count() == 2,
-            "swap search should have converged on the Add form, got {root_node:?}"
-        );
-    }
-
-    #[test]
-    fn swap_search_bootstrap_survives_a_merge_reordered_class() {
-        // The real round-1 failure this search once hit: the old bootstrap
-        // picked node index 0 everywhere, but after saturation merges "node
-        // 0" of two classes can reference each other — a CYCLIC bootstrap.
-        // `Extraction::from_backfill` (which the search's bootstrap pass
-        // uses) must return a well-founded choice set for ANY node
-        // ordering, which materialises without panicking regardless of
-        // what the reranker says.
-        let (egraph, merged, _n1) = cyclic_capable_egraph();
-        let costs = CostModel::latency_prior();
-        let reranker = TableReranker { costs: &costs };
-        let mut policy = decision::Extraction::default();
-        policy.refine_limit.fixed = 8;
-        let extractor = IncrementalExtractor::with_policy(&reranker, &policy);
-        let (_cost, extraction) = extractor.extract_choices_only(&egraph, merged);
-        let (arena, root) = extraction.to_selection().to_arena(egraph.as_frozen());
+    fn bootstrap_survives_a_merge_reordered_class() {
+        let (graph, root, _) = cyclic_capable_egraph();
+        let (arena, root) = Extraction::bootstrap(&graph, root).to_arena();
         assert!(arena.term(root).node_count() <= arena.len());
     }
 
@@ -4553,7 +4226,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "cyclic")]
+    #[should_panic(expected = "choices are CYCLIC")]
     fn extraction_constructors_refuse_a_cyclic_choice_set() {
         // `from_backfill` refuses a cyclic vector up front.
         let (egraph, merged, n1) = cyclic_capable_egraph();
@@ -4571,8 +4244,8 @@ mod tests {
     struct VarAboveTwoNegs;
 
     impl CostFunction for VarAboveTwoNegs {
-        fn node_cost(&self, node: &ENode, _parent: Option<pixelflow_ir::OpKind>) -> usize {
-            match node {
+        fn node_cost(&self, node: CostNode<'_>) -> usize {
+            match node.0 {
                 ENode::Partition { .. }
                 | ENode::Collect { .. }
                 | ENode::At { .. }
@@ -4778,11 +4451,6 @@ mod tests {
     }
 
     // =========================================================================
-    // Extraction::chosen_variance (2026-09-01: denotation kept, accumulator
-    // shape deleted — see the module doc comment above
-    // `crate::nnue::factored::variance_histogram`)
-    // =========================================================================
-
     /// A known const/frame/scanline/pixel mix, built once as an arena and
     /// once as the equivalent e-graph, must classify identically: the term an
     /// extraction materializes is the DAG that was built by hand —
@@ -4824,7 +4492,8 @@ mod tests {
         let extraction = Extraction::from_backfill(&eg, eroot, choices);
 
         let from_arena = variance_histogram(&arena);
-        let from_extraction = extraction.chosen_variance();
+        let (chosen, _) = extraction.to_arena();
+        let from_extraction = variance_histogram(&chosen);
 
         assert_eq!(
             from_arena, from_extraction,
@@ -5212,8 +4881,8 @@ mod tests {
     struct SinAboveTheCycleSentinel;
 
     impl CostFunction for SinAboveTheCycleSentinel {
-        fn node_cost(&self, node: &ENode, _parent: Option<pixelflow_ir::OpKind>) -> usize {
-            match node {
+        fn node_cost(&self, node: CostNode<'_>) -> usize {
+            match node.0 {
                 ENode::Partition { .. }
                 | ENode::Collect { .. }
                 | ENode::At { .. }
@@ -5272,7 +4941,10 @@ mod tests {
         let mut self_referential: Vec<Option<usize>> = alloc::vec![None; egraph.num_classes()];
         self_referential[merged.index()] = Some(neg_idx);
         assert!(
-            choices_have_cycle_from(&egraph, merged, &self_referential),
+            matches!(
+                Selection::of_map(egraph.as_frozen(), merged, &self_referential),
+                Err(Refused::Cyclic(_))
+            ),
             "the fixture's Neg must name its own class, or the test pins nothing"
         );
 
@@ -5282,7 +4954,7 @@ mod tests {
             .nth(sin_idx)
             .expect("sin_idx indexes the merged class");
         assert!(
-            costs.node_cost(sin_node, None) > usize::MAX / 4,
+            costs.node_cost(CostNode(sin_node)) > usize::MAX / 4,
             "the premise: Sin is dearer than CYCLE_COST, so pricing the self-reference \
              at it would have won"
         );
@@ -5350,7 +5022,7 @@ mod tests {
             for shape in [LatticeShape::POINT, LatticeShape::new([256, 256])] {
                 let (tree, shared) = extract_dag_objectives(&egraph, root, &costs, shape);
                 for (label, dag) in [("tree arm", &tree), ("shared arm", &shared)] {
-                    let audit = dag.report.audit.expect("both arms run a DP");
+                    let audit = dag.report.audit;
                     assert_eq!(
                         audit.claimed,
                         audit.scale.of(dag.cost()),
@@ -5365,7 +5037,7 @@ mod tests {
                 // The sharing-aware arm's scale is the one the kernel pays,
                 // so its claim IS `dag_cost` — the property #1116 bought and
                 // the post-order traversal took back.
-                let audit = shared.report.audit.expect("the shared arm runs a DP");
+                let audit = shared.report.audit;
                 assert_eq!(audit.scale, CostScale::Dag);
                 assert_eq!(audit.claimed, shared.dag_cost);
                 assert_eq!(audit.signed_error(shared.cost()), 0);
@@ -5429,7 +5101,7 @@ mod tests {
         let costs = CostModel::latency_prior();
         let (egraph, root) = saturated_sdf_egraph(256);
         let tree = extract_dag_tree_arm(&egraph, root, &costs, LatticeShape::POINT);
-        let audit = tree.report.audit.expect("the tree arm runs a DP");
+        let audit = tree.report.audit;
         assert_eq!(audit.scale, CostScale::Tree);
         assert!(
             audit.claimed > 1e12 as usize,
@@ -5504,7 +5176,6 @@ mod tests {
             fn candidate(&mut self, class: EClassId, _idx: usize, price: &Priced) {
                 self.0.push((class, price.cost, price.own));
             }
-            fn settled(&mut self, _: EClassId, _: usize) {}
         }
 
         let mut egraph = EGraph::new();
@@ -5559,7 +5230,6 @@ mod tests {
             fn candidate(&mut self, class: EClassId, _idx: usize, price: &Priced) {
                 self.0.push((class, price.cost, price.own));
             }
-            fn settled(&mut self, _: EClassId, _: usize) {}
         }
 
         // A chain of 300 gives the graph 600+ live classes: 10 dense words,
@@ -5642,7 +5312,7 @@ mod tests {
     fn a_prohibitive_chain_saturates() {
         struct Prohibitive;
         impl CostFunction for Prohibitive {
-            fn node_cost(&self, _: &ENode, _: Option<OpKind>) -> usize {
+            fn node_cost(&self, _: CostNode<'_>) -> usize {
                 usize::MAX / 2
             }
         }
@@ -5703,7 +5373,7 @@ mod tests {
 
         let tree = extract_dag_tree_arm(&egraph, root, &costs, shape);
         assert_eq!(tree.report.objective, ExtractionObjective::TreeOnly);
-        let audit = tree.report.audit.expect("the tree arm runs a DP");
+        let audit = tree.report.audit;
         assert_eq!(audit.scale, CostScale::Tree);
         assert_eq!(audit.claimed, tree.total_cost);
     }
@@ -5767,7 +5437,7 @@ mod tests {
 
         for shape in [LatticeShape::POINT, LatticeShape::new([1920, 1080])] {
             let dag = extract_dag_scoped(&egraph, root, &costs, shape);
-            let audit = dag.report.audit.expect("a DP ran");
+            let audit = dag.report.audit;
             assert_eq!(
                 audit.claimed,
                 audit.scale.of(dag.cost()),
@@ -5850,29 +5520,83 @@ mod tests {
         let costs = CostModel::latency_prior();
         let (egraph, root, p) = fold_beside_its_subterm(Reader::FoldOnly);
         let dag = extract_dag(&egraph, root, &costs);
-        assert_eq!(dag.dag_cost, p.header + 40 * (p.sin + p.body));
-        assert_eq!(dag.total_cost, dag.dag_cost, "no sharing: tree equals dag");
+        assert_eq!(dag.dag_cost, p.header + p.sin + 40 * p.body);
+        assert_eq!(dag.total_cost, p.header + 40 * (p.sin + p.body));
     }
 
-    /// **What a fold body shares with the code around it is paid in both.**
-    /// `Σ_{j<40} |sin(X) − j| + sin(X)` reads one `Sin` from inside the body
-    /// and from outside: the body is a scope, so it is charged in each, as it
-    /// would be if the two were separate bodies. Both arms and the final price
-    /// agree, and the shared arm's claim is the price of the term it returns.
+    /// A second reader of the hoisted sine adds no cost to the DAG.
     #[test]
-    fn a_subterm_read_inside_and_outside_a_fold_body_is_paid_in_each_scope() {
+    fn a_fold_invariant_is_shared_with_an_outside_reader() {
         let costs = CostModel::latency_prior();
         let (egraph, root, p) = fold_beside_its_subterm(Reader::Beside);
-        let expected = p.add + p.header + 40 * (p.sin + p.body) + p.sin;
+        let expected = p.add + p.header + 40 * p.body + p.sin;
+        let tree_cost = p.add + p.header + 40 * (p.sin + p.body) + p.sin;
         for shape in [LatticeShape::POINT] {
             let (tree, shared) = extract_dag_objectives(&egraph, root, &costs, shape);
             for (label, dag) in [("tree arm", &tree), ("shared arm", &shared)] {
                 assert_eq!(dag.dag_cost, expected, "{label}");
-                let audit = dag.report.audit.expect("both arms run a DP");
+                assert_eq!(dag.total_cost, tree_cost, "{label}");
+                let audit = dag.report.audit;
                 assert_eq!(audit.claimed, audit.scale.of(dag.cost()), "{label}");
             }
-            assert_eq!(shared.report.audit.expect("a DP ran").claimed, expected);
+            assert_eq!(shared.report.audit.claimed, expected);
         }
+    }
+
+    #[test]
+    fn nested_folds_discharge_only_their_own_binder() {
+        use pixelflow_ir::{Binder, Bound, Fold, Monoid};
+        let prices = CostModel::latency_prior();
+        for inner_slot in [0, 1] {
+            let outer = Fold::new(Monoid::SUM, Binder::from_slot(0).unwrap());
+            let inner = Fold::new(Monoid::SUM, Binder::from_slot(inner_slot).unwrap());
+            let mut g = EGraph::new();
+            let i = g.add(ENode::Var(outer.binder().var()));
+            let j = g.add(ENode::Var(inner.binder().var()));
+            let sin = g.add(ENode::apply(OpKind::Sin, &[i]));
+            let product = g.add(ENode::apply(OpKind::Mul, &[sin, j]));
+            let sub = g.add(ENode::reduce(inner, Bound::Lit(0), Bound::Lit(5), product));
+            let sum = g.add(ENode::apply(OpKind::Add, &[i, sub]));
+            let root = g.add(ENode::reduce(outer, Bound::Lit(0), Bound::Lit(3), sum));
+            g.rebuild();
+            let add = prices.cost(OpKind::Add);
+            let mul = prices.cost(OpKind::Mul);
+            let sine = prices.cost(OpKind::Sin);
+            let expected = if inner_slot == 0 {
+                // Shadowing closes the entire inner fold.
+                prices.fold_cost(outer, 3, add) + prices.fold_cost(inner, 5, sine + mul)
+            } else {
+                // The sine varies with i only, so it runs three times.
+                prices.fold_cost(outer, 3, add + sine + prices.fold_cost(inner, 5, mul))
+            };
+            let dag = extract_dag_shared_arm(&g, root, &prices, LatticeShape::POINT);
+            assert_eq!(dag.dag_cost, expected);
+        }
+    }
+
+    #[test]
+    fn a_closed_call_in_a_fold_keeps_its_row_frequency() {
+        use pixelflow_ir::{Binder, Bound, Fold, Kernel, KernelStore, Monoid};
+        let mut costs = CostModel::latency_prior();
+        costs.extraction.node.calls = 17;
+        let mut graph = EGraph::new();
+        let key = KernelStore::intern(&Kernel::y().sin()).key();
+        graph.admit_unit(key, Variance::Y);
+        let call = graph.add(ENode::Ref { key });
+        let fold = Fold::new(Monoid::SUM, Binder::from_slot(0).unwrap());
+        let i = graph.add(ENode::Var(fold.binder().var()));
+        let x = graph.add(ENode::Var(0));
+        let indexed = graph.add(ENode::apply(OpKind::Add, &[i, x]));
+        let body = graph.add(ENode::apply(OpKind::Mul, &[indexed, call]));
+        let root = graph.add(ENode::reduce(fold, Bound::Lit(0), Bound::Lit(8), body));
+        graph.rebuild();
+        let shape = LatticeShape::new([9, 7]);
+        let dag = extract_dag_shared_arm(&graph, root, &costs, shape);
+        let step = costs.cost(OpKind::Add) + costs.cost(OpKind::Mul);
+        assert_eq!(
+            dag.dag_cost,
+            7 * 17 + 9 * 7 * costs.fold_cost(fold, 8, step)
+        );
     }
 
     /// **An `If`'s arms are paid as their average in the DAG price**, as the tree
@@ -5897,10 +5621,10 @@ mod tests {
         let (tree, shared) = extract_dag_objectives(&egraph, root, &costs, LatticeShape::POINT);
         for (label, dag) in [("tree arm", &tree), ("shared arm", &shared)] {
             assert_eq!(dag.dag_cost, expected, "{label}");
-            let audit = dag.report.audit.expect("both arms run a DP");
+            let audit = dag.report.audit;
             assert_eq!(audit.claimed, audit.scale.of(dag.cost()), "{label}");
         }
-        assert_eq!(shared.report.audit.expect("a DP ran").claimed, expected);
+        assert_eq!(shared.report.audit.claimed, expected);
     }
 
     /// What an arm shares with the mask runs unguarded and is paid in full,
@@ -5929,7 +5653,7 @@ mod tests {
             + (mul + mul).div_ceil(2);
         let dag = extract_dag_scoped(&egraph, root, &costs, LatticeShape::POINT);
         assert_eq!(dag.dag_cost, expected);
-        let audit = dag.report.audit.expect("a DP ran");
+        let audit = dag.report.audit;
         assert_eq!(audit.claimed, audit.scale.of(dag.cost()));
     }
 }

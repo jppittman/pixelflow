@@ -1,7 +1,7 @@
 //! Seed equalities once under the exploration policy. The same frozen
 //! problem serves all extraction prices, tiles and targets.
 use super::Job;
-use crate::egraph::decision::{Policy, chain};
+use crate::egraph::decision::{ExplorationOrder, chain};
 use crate::egraph::{Declined, EClassId, EGraph, ENode, insert::with_expansions};
 use pixelflow_ir::OpKind;
 use std::collections::BTreeSet;
@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 pub(super) fn seed(
     job: &Job<'_>,
     graph: &mut EGraph,
-    policy: Policy<'_>,
+    policy: ExplorationOrder<'_>,
 ) -> Result<EClassId, Declined> {
     for (&key, &(_, variance)) in job.leaves {
         graph.admit_unit(key, variance);
@@ -22,7 +22,11 @@ pub(super) fn seed(
     Ok(graph.find(root))
 }
 
-pub(super) fn seed_chains(graph: &mut EGraph, root: EClassId, policy: Policy<'_>) -> EClassId {
+pub(super) fn seed_chains(
+    graph: &mut EGraph,
+    root: EClassId,
+    policy: ExplorationOrder<'_>,
+) -> EClassId {
     // Snapshot chain heads before adding any synthetic selects. A suffix
     // used only as the next miss belongs to its enclosing chain.
     let heads = chain_heads(graph, root);
@@ -161,7 +165,15 @@ fn opportunity(
 /// A ? p : (B ? q : r) = (A | B) ? (A ? p : q) : r.
 /// Offer just the maximal chain once. Reapplying the equality to its
 /// own output produces redundant unions of masks. Keep growth bounded.
-fn factor_demand(graph: &mut EGraph, root: EClassId, policy: Policy<'_>) -> Option<EClassId> {
+fn factor_demand(
+    graph: &mut EGraph,
+    root: EClassId,
+    policy: ExplorationOrder<'_>,
+) -> Option<EClassId> {
+    let ExplorationOrder {
+        policy: exploration,
+        evaluator,
+    } = policy;
     let mut arms = Vec::new();
     let mut fallback = root;
     while let Some([mask, hit, miss]) = conditional(graph, fallback) {
@@ -175,7 +187,7 @@ fn factor_demand(graph: &mut EGraph, root: EClassId, policy: Policy<'_>) -> Opti
         return None;
     }
     let inputs = opportunity(graph, &arms, fallback)?;
-    if !policy.offer_guard(root, inputs) {
+    if !exploration.offer_guard(root, inputs, evaluator) {
         return None;
     }
     let (mut guard, mut body) = arms.pop().expect("at least two arms");
@@ -268,7 +280,15 @@ mod tests {
         let term = field.term();
         let mut graph = EGraph::new();
         let root = insert(term, &mut graph, Vocabulary::Runtime).unwrap();
-        factor_demand(&mut graph, root, Policy::DEFAULT).is_some()
+        factor_demand(
+            &mut graph,
+            root,
+            ExplorationOrder {
+                policy: &crate::egraph::decision::Exploration::DEFAULT,
+                evaluator: &crate::egraph::decision::Evaluator::LINEAR,
+            },
+        )
+        .is_some()
     }
 
     #[test]
@@ -361,7 +381,17 @@ mod tests {
         let mut graph = EGraph::new();
         let root = insert(unsafe_chain.term(), &mut graph, Vocabulary::Runtime).unwrap();
         model.exploration.keep_chain.fixed = u32::MAX;
-        assert!(factor_demand(&mut graph, root, model.policy()).is_none());
+        assert!(
+            factor_demand(
+                &mut graph,
+                root,
+                ExplorationOrder {
+                    policy: &model.exploration,
+                    evaluator: model.evaluator()
+                }
+            )
+            .is_none()
+        );
         assert_eq!(
             seen.lock().unwrap().len(),
             4,

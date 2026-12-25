@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity, ExprArena, ExprId};
 use pixelflow_ir::{Binder, Bound, Fold, Monoid, OpKind};
-use pixelflow_search::egraph::{
+use pixelflow_search::egraph::native::{
     Rewrite, RuleIdx, RuleSet, Saturation, Vocabulary, all_rules, derivative_rules, fold_rules,
     insert, saturate_with_full_budget,
 };

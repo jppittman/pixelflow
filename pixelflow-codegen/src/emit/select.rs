@@ -89,14 +89,24 @@ impl<'m, B: IsaBackend, M: Prices> Native<'m, B, M> {
     }
 }
 
-impl<B: IsaBackend, M: Prices> Selection for Native<'_, B, M> {
+impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B, M> {
     type Output = Function<B>;
     type Index = Value<Integer>;
     type Pointer = Value<Pointer>;
     type Lane = B::Lane;
     type Arm = Pending;
     type Loop = Loop;
-    const COLUMN_BATCHES: u32 = B::COLUMN_BATCHES;
+    fn column_batches(&self, batches: u32, definitions: usize, arms: usize) -> u32 {
+        B::COLUMN_FACTORS
+            .iter()
+            .copied()
+            .filter(|&width| batches.is_multiple_of(width))
+            .min_by_key(|&width| {
+                self.prices
+                    .column_cost(width, batches / width, super::Column { definitions, arms })
+            })
+            .expect("the single-vector column store is always legal")
+    }
     const NATIVE: OpSet = B::NATIVE;
     fn cost_vector(&self) -> &pixelflow_ir::PlatformCostVector {
         self.prices.costs()
@@ -120,6 +130,19 @@ impl<B: IsaBackend, M: Prices> Selection for Native<'_, B, M> {
     }
     fn coordinate(&mut self, i: Self::Index) -> Self::Lane {
         B::coordinate(&mut self.b, i)
+    }
+    fn call(&mut self, key: pixelflow_ir::KernelKey, x: Self::Lane, y: Self::Lane) -> Self::Lane {
+        B::call(
+            &mut self.b,
+            super::Callee {
+                ctx: self.entry.ctx,
+                symbol: key.bits(),
+            },
+            [x, y],
+        )
+    }
+    fn argument(&mut self, axis: u8) -> Self::Lane {
+        B::argument(&mut self.b, self.entry.out, axis)
     }
     fn table(&mut self, slot: u16) -> Result<Self::Pointer, CompileError> {
         let directory = B::context(&mut self.b, self.entry.ctx, 2)?;

@@ -7,18 +7,19 @@
 //! that is defined again rather than stored, then the one that costs no store,
 //! then the one read farthest out.
 //!
-//! **A constant is defined where it is read.** An instruction the backend can
+//! **A repeatable definition can stay deferred.** By default, an instruction the backend can
 //! recompute ([`IsaBackend::rematerializable`]: a pool load, a zero, an
 //! all-ones) is not placed where it is selected. It is held until a read finds
 //! its value in no register, and is placed again before that read, as often as
-//! that happens. It has no slot and no store; one nothing reads is never placed.
+//! that happens. It has no slot and no store. A trial may instead place it
+//! once and let it spill. Unused definitions stay deferred.
 //!
-//! **A spilled value is stored right after its definition**, never at the
+//! **A spilled value is stored at a dominating point**, never at the
 //! eviction point, which a guard can skip. The scan only learns that a value
 //! must be stored when it first evicts it, so the store is inserted
 //! retroactively: it is kept beside the definition it follows and placed
 //! there when the blocks are bound. A definition that runs every trip of a
-//! loop which is over by then has its store at the loop's exit instead, once.
+//! loop which is over by then may instead be stored at its exit, once.
 //!
 //! **A loop carries its hottest values.** The values live into a loop's head
 //! that its reads save the most reloads on, and the loop's own parameters, keep
@@ -56,8 +57,10 @@
 //! size reaches `Enter` and `Ret` through a handle the scan fills when it
 //! ends. There is no register-number table.
 
-use super::policy::{self, Budget, Candidate, Eviction, Prices, Saved};
-use super::resource::{Frame, FrameBytes, In, InOut, Leases, Lent, Out, Pool, SlotLease, SlotName};
+use super::policy::{self, Budget, Candidate, Eviction, Order, Prices, Saved, Seat};
+use super::resource::{
+    Frame, FrameBytes, In, InOut, Leases, Lent, Out, Pool, Pressure, SlotLease, SlotName,
+};
 use super::{Allocated, Emitted, Origin, RegisterAllocator};
 use crate::emit::asm::Label;
 use crate::emit::build::{self, Spiller};
@@ -69,6 +72,7 @@ use crate::error::CompileError;
 use crate::pass::Pass;
 use alloc::collections::{BTreeMap, BinaryHeap};
 use alloc::vec::Vec;
+use core::cell::OnceCell;
 use core::cmp::Reverse;
 use core::ops::Range;
 
@@ -158,7 +162,7 @@ struct Liveness {
 }
 
 impl Liveness {
-    fn of<B: IsaBackend>(function: &Function<B>) -> Self {
+    fn of<B: IsaBackend>(function: &Function<B>, prices: &impl Prices) -> (Self, Budget) {
         let lives = function
             .classes
             .iter()
@@ -245,10 +249,36 @@ impl Liveness {
         }
         live.positions = position;
 
+        // A trial compares placing each repeatable definition once against
+        // placing it at its reads. Resolve this before computing dependencies,
+        // carry costs and the mandatory narrow frame reserve.
+        let direct = prices.price_definitions().then(|| {
+            let mut counts = alloc::vec![0usize; function.classes.len()];
+            for operand in function
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .flat_map(|p| &p.operands)
+            {
+                match operand {
+                    Operand::Reg { value, access } if access.reads() => {
+                        counts[value.id as usize] += 1
+                    }
+                    Operand::Target(t) => {
+                        for arg in &t.args {
+                            counts[arg.id as usize] += 1;
+                        }
+                    }
+                    Operand::Reg { .. } | Operand::Frame(_) => {}
+                }
+            }
+            counts
+        });
+        let mut floor = [0usize; 4];
         let mut position = 0;
         for block in &function.blocks {
             for pushed in &block.insts {
-                let reread = B::reread(&pushed.inst);
+                let mut reread = B::reread(&pushed.inst);
                 if B::rematerializable(&pushed.inst)
                     && let [Operand::Reg { value, .. }, reads @ ..] = &pushed.operands[..]
                 {
@@ -257,25 +287,47 @@ impl Liveness {
                         Operand::Reg { value, .. } => Some(*value),
                         Operand::Target(_) | Operand::Frame(_) => None,
                     });
-                    life.recompute = reads.next().map_or(Recompute::Leaf, Recompute::Reads);
+                    let operand = reads.next();
+                    if let Some(counts) = &direct
+                        && counts[value.id as usize] != 0
+                        && !prices.defer(
+                            value.id,
+                            policy::Definition {
+                                pool: matches!(reread, Reread::Pool),
+                                idiom: matches!(reread, Reread::Idiom),
+                                dependent: operand.is_some(),
+                                reads: counts[value.id as usize],
+                            },
+                        )
+                    {
+                        reread = Reread::Slot;
+                    } else {
+                        life.recompute = operand.map_or(Recompute::Leaf, Recompute::Reads);
+                    }
                     assert!(
                         reads.next().is_none(),
                         "a rematerializable instruction reads at most one value"
                     );
                 }
+                // The scan pins all reads and their recomputation chains.
+                // Count tied writes separately in case the live input needs
+                // copying. A carried parameter's new home is already charged
+                // to carry capacity, its incoming argument is a pinned read.
+                let mut needed = [0usize; 4];
                 for operand in &pushed.operands {
                     match operand {
                         Operand::Reg { value, access } if access.reads() => {
-                            live.read(*value, position);
+                            live.read(*value, position, &mut needed);
                         }
                         Operand::Reg { value, .. } => {
+                            needed[value.class.file() as usize] += 1;
                             let life = &mut live.lives[value.id as usize];
                             (life.def, life.from, life.last) = (position, position, position);
                             life.reread = reread;
                         }
                         Operand::Target(target) => {
                             for &arg in &target.args {
-                                live.read(arg, position);
+                                live.read(arg, position, &mut needed);
                             }
                             let params = &function.blocks[at[&target.label]].params;
                             for param in params {
@@ -287,10 +339,16 @@ impl Liveness {
                         Operand::Frame(_) => unreachable!("selection names no frame slot"),
                     }
                 }
+                if needed[FileId::Vector as usize] > 0 {
+                    needed[FileId::General as usize] += B::VECTOR_SPILL_GPRS;
+                }
+                for (peak, n) in floor.iter_mut().zip(needed) {
+                    *peak = (*peak).max(n);
+                }
                 position += 1;
             }
         }
-        live
+        (live, floor)
     }
 
     /// Group the reads by value, and give each value the range of the returned
@@ -307,7 +365,8 @@ impl Liveness {
     }
 
     /// Value `v` is read at `position`.
-    fn read(&mut self, v: ValueName, position: usize) {
+    fn read(&mut self, v: ValueName, position: usize, needed: &mut Budget) {
+        needed[v.class.file() as usize] += 1;
         self.reads.push((v.id, position));
         let life = &mut self.lives[v.id as usize];
         life.read = true;
@@ -319,14 +378,14 @@ impl Liveness {
             }
         }
         if let Recompute::Reads(base) = life.recompute {
-            self.read(base, position);
+            self.read(base, position, needed);
         }
     }
 }
 
 /// Give every narrow value that is read a slot; lay the narrow region out for
 /// them. A vector value's slot is leased when it is first stored.
-fn layout(lives: &mut [Life], frame: &mut Frame) -> Result<(), CompileError> {
+fn layout(lives: &mut [Life], frame: &mut Frame, prices: &impl Prices) -> Result<(), CompileError> {
     let mut narrow: Vec<usize> = (0..lives.len())
         .filter(|&id| {
             lives[id].read
@@ -337,7 +396,16 @@ fn layout(lives: &mut [Life], frame: &mut Frame) -> Result<(), CompileError> {
                 )
         })
         .collect();
-    narrow.sort_by_key(|&id| (lives[id].from, id));
+    if prices.ordered(Order::Narrow) {
+        narrow.sort_by_cached_key(|&id| {
+            (
+                lives[id].from,
+                prices.rank(Order::Narrow, id as u64, id as u64),
+            )
+        });
+    } else {
+        narrow.sort_by_key(|&id| (lives[id].from, id));
+    }
 
     // The peak number of narrow values live at once, by a difference array
     // over positions.
@@ -367,12 +435,19 @@ fn layout(lives: &mut [Life], frame: &mut Frame) -> Result<(), CompileError> {
             active.pop();
             frame.release(leases.remove(&done).expect("an active value holds a slot"));
         }
-        let lease = frame.lease_narrow();
+        let lease = frame.lease_narrow(id as u64, prices);
         lives[id].slot = Some(lease.name());
         leases.insert(id, lease);
         active.push(Reverse((lives[id].last, id)));
     }
     Ok(())
+}
+
+/// The price may leave extra leases free. A carry must never claim the
+/// space needed to place an instruction, even for an all-zero price row.
+fn carry_capacity(available: usize, needed: usize, reserve: u128) -> usize {
+    let keep = reserve.max(needed as u128).min(available as u128);
+    available - usize::try_from(keep).expect("bounded by the physical register count")
 }
 
 /// The values each loop carries in registers, from before its head to its
@@ -383,8 +458,8 @@ fn layout(lives: &mut [Life], frame: &mut Frame) -> Result<(), CompileError> {
 /// and `prices` says what its reads inside the loop would cost: one reload
 /// per read per time the read runs, and for a parameter one store per trip.
 /// A carry that saves nothing at those prices is not a candidate.
-/// A value is a candidate of the outermost loop that it is live into, so a
-/// carry is not counted once for the loop and again for each loop nested in it.
+/// Consider overlapping scopes once per value, outermost first by default.
+/// Disjoint siblings may carry the same value independently.
 fn plan_carries(
     live: &Liveness,
     reads: &[usize],
@@ -411,6 +486,7 @@ fn plan_carries(
     }
 
     let mut candidates = Vec::new();
+    let mut scopes = Vec::new();
     for (id, life) in live.lives.iter().enumerate() {
         let file = life.class.file();
         if !life.read || budget[file as usize] == 0 {
@@ -418,6 +494,7 @@ fn plan_carries(
         }
         let own = &reads[life.reads.clone()];
         let mut chosen: Vec<usize> = Vec::new();
+        scopes.clear();
         for (l, facts) in loops.iter().enumerate() {
             // A loop's parameters are defined at its head.
             let param = life.def == facts.head && facts.takes(id as u64);
@@ -428,12 +505,19 @@ fn plan_carries(
                 own.partition_point(|&p| p < facts.head),
                 own.partition_point(|&p| p <= facts.latch),
             );
-            if from == to {
-                continue;
+            if from != to {
+                scopes.push((l, param, from, to));
             }
+        }
+        if prices.ordered(Order::CarryScope) {
+            scopes
+                .sort_by_cached_key(|&(l, ..)| prices.rank(Order::CarryScope, id as u64, l as u64));
+        }
+        for &(l, param, from, to) in &scopes {
+            let facts = &loops[l];
             let covered = chosen
                 .iter()
-                .any(|&o| (loops[o].head..=loops[o].latch).contains(&facts.head));
+                .any(|&o| loops[o].head <= facts.latch && facts.head <= loops[o].latch);
             if covered {
                 continue;
             }
@@ -456,6 +540,7 @@ fn plan_carries(
             chosen.push(l);
             candidates.push(Candidate {
                 weight,
+                tie: prices.rank(Order::CarryTie, id as u64, id as u64),
                 class: file,
                 live_across: inside[l].clone(),
                 root: (id as u64, l),
@@ -494,7 +579,7 @@ impl<'m, B: IsaBackend, M: Prices> Pass for LinearScan<'m, B, M> {
 impl<'m, B: IsaBackend, M: Prices> RegisterAllocator<'m, B> for LinearScan<'m, B, M> {
     /// # Errors
     /// [`CompileError::BudgetExceeded`] when the narrow region passes 4,096 slots
-    /// or the frame passes `MAX_FRAME`.
+    /// or the frame passes `MAX_FRAME`, or a carry plan exhausts a file.
     ///
     /// # Panics
     /// A selection bug, never a fact about a kernel: an instruction holding more
@@ -513,20 +598,23 @@ impl<'m, B: IsaBackend, M: Prices> RegisterAllocator<'m, B> for LinearScan<'m, B
             frame_bytes,
             prices,
         } = self;
-        let mut live = Liveness::of(&function);
+        let focus = prices.has_focus().then(|| ValueGraph::of(&function));
+        let (mut live, floor) = Liveness::of(&function, prices);
         let reads = live.index_reads();
-        layout(&mut live.lives, frame)?;
+        layout(&mut live.lives, frame, prices)?;
         let hoisted = live.lives.iter().filter(|life| life.hoisted).count() as u64;
         let batches = function.batches.into();
-        let beyond = |file, reserve: u128| {
-            let kept = usize::try_from(reserve).unwrap_or(usize::MAX);
-            B::FILE.members(file).len().saturating_sub(kept)
+        let beyond = |file, reserve| {
+            carry_capacity(pool.file.members(file).len(), floor[file as usize], reserve)
         };
         let budget = [
             beyond(FileId::Vector, prices.vector_reserve(batches)),
             beyond(FileId::General, prices.general_reserve(batches)),
-            0,
-            0,
+            beyond(
+                FileId::Opmask,
+                prices.opmask_reserve(pool.file.members(FileId::Opmask).len(), batches),
+            ),
+            0, // Flags cannot survive a block boundary.
         ];
         let plan = plan_carries(&live, &reads, budget, prices);
         let Liveness {
@@ -583,6 +671,7 @@ impl<'m, B: IsaBackend, M: Prices> RegisterAllocator<'m, B> for LinearScan<'m, B
             .map(|(i, l)| (l.head, i))
             .collect();
         let mut scan = Scan {
+            focus,
             pool,
             frame: &mut *frame,
             frame_bytes,
@@ -596,6 +685,7 @@ impl<'m, B: IsaBackend, M: Prices> RegisterAllocator<'m, B> for LinearScan<'m, B
             active: Vec::new(),
             want: BTreeMap::new(),
             edges: BTreeMap::new(),
+            pressure: Pressure::at_entry(pool, &free),
             free,
             held,
             pinned: Vec::new(),
@@ -640,8 +730,18 @@ impl<'m, B: IsaBackend, M: Prices> RegisterAllocator<'m, B> for LinearScan<'m, B
             scan.edges.keys()
         );
         let Scan {
-            records, mut late, ..
+            records,
+            mut late,
+            pressure,
+            plan,
+            ..
         } = scan;
+        let carried = plan
+            .iter()
+            .try_fold(0u64, |count, values| {
+                count.checked_add(u64::try_from(values.len()).expect("loop carry count fits u64"))
+            })
+            .expect("total loop carries exceed u64");
 
         let slots = frame.minted();
         frame_bytes.set(frame.bytes());
@@ -671,6 +771,9 @@ impl<'m, B: IsaBackend, M: Prices> RegisterAllocator<'m, B> for LinearScan<'m, B
             constants: function.constants,
             labels,
             text_end,
+            writes: pool.writes(),
+            pressure,
+            carried,
             frame_bytes: frame.bytes(),
             slots,
             hoisted,
@@ -721,10 +824,6 @@ impl<'m, B: IsaBackend> Held<'m, B> {
         Some(&self.0[self.at(id).ok()?].1)
     }
 
-    fn number(&self, id: u64) -> u8 {
-        self.get(id).expect("a value is held").number()
-    }
-
     /// A lease is a register, so a value already held cannot take another:
     /// the one it had would be dropped, and its register lost.
     fn insert(&mut self, id: u64, lent: Lent<'m, B>) {
@@ -757,9 +856,70 @@ struct Move {
     param: ValueName,
 }
 
+/// Ordered producer links before the scan consumes the selected instructions.
+/// Entry values and phi parameters are typed leaves, so queries cannot follow
+/// a loop backedge. Value numbers index this table but never become tokens.
+struct ValueGraph<R> {
+    nodes: Vec<Definition<R>>,
+    reads: Vec<usize>,
+}
+
+struct Definition<R> {
+    token: u64,
+    reads: Range<usize>,
+    eviction: OnceCell<R>,
+}
+
+impl<R> ValueGraph<R> {
+    fn of<B: IsaBackend>(function: &Function<B>) -> Self {
+        let mut nodes: Vec<_> = function
+            .classes
+            .iter()
+            .map(|&class| Definition {
+                token: 1 + class as u64,
+                reads: 0..0,
+                eviction: OnceCell::new(),
+            })
+            .collect();
+        let mut reads = Vec::new();
+        for instruction in function.blocks.iter().flat_map(|block| &block.insts) {
+            let start = reads.len();
+            for operand in &instruction.operands {
+                if let Operand::Reg {
+                    value,
+                    access: Access::Read,
+                } = operand
+                {
+                    reads.push(value.id as usize);
+                }
+            }
+            for operand in &instruction.operands {
+                if let Operand::Reg { value, access } = operand
+                    && !access.reads()
+                {
+                    let node = &mut nodes[value.id as usize];
+                    node.token = B::opcode_token(&instruction.inst);
+                    node.reads = start..reads.len();
+                }
+            }
+        }
+        Self { nodes, reads }
+    }
+
+    fn probe(&self, id: u64, path: &[u16]) -> Option<u64> {
+        let mut node = &self.nodes[id as usize];
+        for &port in path {
+            let producer = self.reads[node.reads.clone()].get(usize::from(port))?;
+            node = &self.nodes[*producer];
+        }
+        Some(node.token)
+    }
+}
+
 /// The scan's state: which registers are free, which values are in one, and
 /// the instructions placed so far.
-struct Scan<'f, 'm, B: IsaBackend, M> {
+struct Scan<'f, 'm, B: IsaBackend, M: Prices> {
+    focus: Option<ValueGraph<M::EvictionRows>>,
     pool: &'m Pool<B>,
     frame: &'f mut Frame,
     frame_bytes: &'m FrameBytes,
@@ -786,6 +946,7 @@ struct Scan<'f, 'm, B: IsaBackend, M> {
     edges: BTreeMap<Label, Vec<Edge>>,
     /// The leases nothing holds, by file.
     free: [Vec<Lent<'m, B>>; 4],
+    pressure: Pressure,
     /// The values in a register, by id.
     held: Held<'m, B>,
     /// The values the instruction being placed reads or defines: the ones
@@ -818,8 +979,17 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
     /// it is done with returned.
     fn instruction(&mut self, pushed: Pushed<B::Inst<Selected>>) -> Result<(), CompileError> {
         if B::rematerializable(&pushed.inst) {
-            self.defer(pushed);
-            return Ok(());
+            let Some(Operand::Reg {
+                value,
+                access: Access::Write,
+            }) = pushed.operands.first()
+            else {
+                panic!("a repeatable instruction must define its first operand")
+            };
+            if !matches!(self.lives[value.id as usize].recompute, Recompute::No) {
+                self.defer(pushed);
+                return Ok(());
+            }
         }
         let targets: Vec<&Target> = pushed
             .operands
@@ -845,10 +1015,23 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
         for read in reads() {
             self.pin(read.id);
         }
-        for read in reads() {
+        let prices = self.prices;
+        let reload = |read: ValueName| {
             if self.held.get(read.id).is_none() {
                 self.reload_into(read)?;
             }
+            Ok::<_, CompileError>(())
+        };
+        if prices.ordered(Order::Read) {
+            let mut pending: Vec<_> = reads().enumerate().collect();
+            pending
+                .sort_by_cached_key(|&(port, read)| prices.rank(Order::Read, read.id, port as u64));
+            pending
+                .into_iter()
+                .map(|(_, read)| read)
+                .try_for_each(reload)?;
+        } else {
+            reads().try_for_each(reload)?;
         }
         for target in &targets {
             if let Some(l) = self.entered(target) {
@@ -987,10 +1170,20 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
             let lent = lent.expect("a value carried across a loop is in a register at its head");
             active.carried.push((value, lent.number()));
         }
-        for (&arg, param) in facts.latch_args.iter().zip(&facts.params) {
-            if active.homes.contains(&param.id) && !facts.takes(arg.id) {
-                self.want.entry(arg.id).or_insert(param.id);
-            }
+        let mut homes: Vec<_> = facts
+            .latch_args
+            .iter()
+            .zip(&facts.params)
+            .filter(|(arg, param)| active.homes.contains(&param.id) && !facts.takes(arg.id))
+            .enumerate()
+            .collect();
+        if self.prices.ordered(Order::Home) {
+            homes.sort_by_cached_key(|&(port, (_, param))| {
+                self.prices.rank(Order::Home, param.id, port as u64)
+            });
+        }
+        for (_, (arg, param)) in homes {
+            self.want.entry(arg.id).or_insert(param.id);
         }
         Ok(())
     }
@@ -1120,6 +1313,14 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
         for lent in leases {
             self.free[lent.file() as usize].push(lent);
         }
+        for file in [
+            FileId::Vector,
+            FileId::General,
+            FileId::Opmask,
+            FileId::Flags,
+        ] {
+            self.pressure.observe(file, self.free[file as usize].len());
+        }
     }
 
     /// Pass `target`'s arguments to its parameters. A parameter the loop
@@ -1133,7 +1334,21 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
         let back = self.blocks_at[&target.label].0 <= self.block;
         let carrying = self.loop_at.get(&target.label).copied();
         let mut moves = Vec::new();
-        for (&arg, param) in target.args.iter().zip(&params) {
+        assert_eq!(
+            target.args.len(),
+            params.len(),
+            "loop argument count mismatch"
+        );
+        let mut ports: Vec<_> = (0..params.len()).collect();
+        if self.prices.ordered(Order::Parameter) {
+            ports.sort_by_cached_key(|&port| {
+                self.prices
+                    .rank(Order::Parameter, params[port].id, port as u64)
+            });
+        }
+        for port in ports {
+            let arg = target.args[port];
+            let param = &params[port];
             if arg.id == param.id || !self.lives[param.id as usize].read {
                 continue;
             }
@@ -1162,14 +1377,30 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
         Ok(())
     }
 
-    /// A register for a parameter that `arg` is passed to: the lease of the
-    /// argument when nothing else wants that, and a copy's otherwise.
+    /// A live or shared argument requires a copy. Otherwise the argument's
+    /// register competes with any free register that could hold a copy.
     fn home(&mut self, arg: ValueName, args: &[ValueName]) -> Result<Lent<'m, B>, CompileError> {
         let once = args.iter().filter(|other| other.id == arg.id).count() == 1;
-        match once && !self.live_after(arg.id) {
-            true => Ok(self.held.remove(arg.id).expect("an argument is held")),
-            false => self.copy_of(arg),
+        if !once || self.live_after(arg.id) {
+            return self.copy_of(arg);
         }
+        let source = self.held.get(arg.id).expect("an argument is held");
+        let file = source.file();
+        let keep = self.destination(arg.id, source, Seat::Home);
+        let copy = self.free[file as usize]
+            .iter()
+            .map(|lent| self.destination(arg.id, lent, Seat::Copy))
+            .min();
+        if copy.is_some_and(|cost| cost < keep) {
+            let home = self.copy_of(arg)?;
+            let old = self
+                .held
+                .remove(arg.id)
+                .expect("the copied argument was pinned");
+            self.free[file as usize].push(old);
+            return Ok(home);
+        }
+        Ok(self.held.remove(arg.id).expect("an argument is held"))
     }
 
     /// The backward branch of loop `l`: move each carried parameter's argument
@@ -1231,7 +1462,10 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
             // being passed on.
             let free = pending
                 .iter()
-                .position(|m| !pending.iter().any(|other| other.arg.id == m.param.id));
+                .enumerate()
+                .filter(|(_, m)| !pending.iter().any(|other| other.arg.id == m.param.id))
+                .min_by_key(|&(port, m)| self.prices.rank(Order::Move, m.param.id, port as u64))
+                .map(|(port, _)| port);
             let free = free.unwrap_or_else(|| {
                 panic!(
                     "{:?}: a backward branch's moves form a register cycle; no selected function passes a loop parameter to another",
@@ -1338,7 +1572,9 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
             life.from,
             life.last
         );
-        let slot = self.frame.lease_vector(life.from..=life.last)?;
+        let slot = self
+            .frame
+            .lease_vector(value.id, life.from..=life.last, self.prices)?;
         life.slot = Some(slot);
         Ok(slot)
     }
@@ -1347,19 +1583,36 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
     /// defined in a loop that is over by now, at the loop's exit, where it
     /// runs once and not every trip. Either dominates every read the slot is
     /// for, and the value has stayed in its register since the definition.
-    fn store_point(&self, value: u64) -> StorePoint {
-        let def = self.lives[value as usize].def;
-        // The outermost, because the nest is listed outer loop first.
-        let over = self
+    fn store_point(
+        &self,
+        value: u64,
+        insts: &[Pushed<B::Inst<Selected>>],
+    ) -> Result<StorePoint, CompileError> {
+        let needs_address = insts.iter().flat_map(|p| &p.operands).any(
+            |op| matches!(op, Operand::Reg { value: v, .. } if v.id as usize >= self.lives.len()),
+        );
+        let life = &self.lives[value as usize];
+        let exits = self
             .loops
             .iter()
-            .find(|l| (l.head..=l.latch).contains(&def) && l.latch < self.position);
-        if let Some(l) = over {
-            return StorePoint::Entry(l.exit);
-        }
-        let (block, index) =
-            self.defined[value as usize].expect("a value in a register was defined");
-        StorePoint::After(block, index)
+            .filter(|l| (l.head..=l.latch).contains(&life.def) && l.latch < self.position)
+            .map(|l| StorePoint::Entry(l.exit));
+        let definition = self.defined[value as usize].map(|(b, i)| StorePoint::After(b, i));
+        exits
+            .chain(definition)
+            .filter(|point| {
+                !needs_address
+                    || match point {
+                        StorePoint::After(..) => life.free_general != 0,
+                        StorePoint::Entry(block) => self.free_general_at_entry[*block] != 0,
+                    }
+            })
+            .enumerate()
+            .min_by_key(|&(index, _)| self.prices.rank(Order::Store, value, index as u64))
+            .map(|(_, at)| at)
+            .ok_or(CompileError::BudgetExceeded(
+                "no dominating spill location with a free address register",
+            ))
     }
 
     /// Store `value`, which is in its defining register, right after its
@@ -1375,8 +1628,8 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
         };
         let slot = self.slot(name)?;
         self.lives[value as usize].stored = true;
-        let at = self.store_point(value);
         let insts = self.spill_of(name, slot);
+        let at = self.store_point(value, &insts)?;
         // The point the store follows is behind the scan, where no lease can be
         // taken. The store reads `value` from the register it has held since
         // its definition, and the address of a slot too deep for it to encode
@@ -1398,6 +1651,8 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
                     );
                     if !access.reads() {
                         let number = self.general_free_at(value, at)?;
+                        self.pressure
+                            .late_address(self.general_mask_at(value, at), number);
                         self.held.insert(pointer.id, self.pool.past(number));
                         assert!(
                             address.replace(pointer.id).is_none(),
@@ -1427,24 +1682,31 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
         Ok(())
     }
 
+    fn general_mask_at(&self, value: u64, at: StorePoint) -> u64 {
+        match at {
+            StorePoint::After(..) => self.lives[value as usize].free_general,
+            StorePoint::Entry(block) => self.free_general_at_entry[block],
+        }
+    }
+
     /// A general register lent to nothing at `at`, where `value`'s store goes,
     /// from the allocator's record of that point ([`Life::free_general`],
-    /// [`Self::free_general_at_entry`]): the lowest-numbered, as
-    /// [`Self::acquire`] would choose now.
+    /// [`Self::free_general_at_entry`]). Rank those as [`Self::acquire`] would.
     ///
     /// # Errors
     /// [`CompileError::BudgetExceeded`] when every general register was lent
     /// there.
     fn general_free_at(&self, value: u64, at: StorePoint) -> Result<u8, CompileError> {
-        let free = match at {
-            StorePoint::After(..) => self.lives[value as usize].free_general,
-            StorePoint::Entry(block) => self.free_general_at_entry[block],
-        };
-        B::FILE
+        let free = self.general_mask_at(value, at);
+        self.pool.file
             .members(FileId::General)
             .iter()
             .copied()
-            .find(|&number| free & 1 << number != 0)
+            .filter(|&number| free & 1 << number != 0)
+            .min_by_key(|&number| {
+                let extended = !B::FILE.members(FileId::General).contains(&number);
+                self.prices.destination(value, policy::Destination{number,seat:Seat::Free,extended})
+            })
             .ok_or(CompileError::BudgetExceeded(
                 "a vector slot past the reach of one store, defined where every general register was lent",
             ))
@@ -1454,12 +1716,15 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
     /// ones not yet stored: what a loop head expects of the state it is
     /// entered in.
     fn flush(&mut self) -> Result<(), CompileError> {
-        let dropped: Vec<u64> = self
+        let mut dropped: Vec<u64> = self
             .held
             .iter()
             .map(|(id, _)| id)
             .filter(|&id| !self.kept(id))
             .collect();
+        if self.prices.ordered(Order::Flush) {
+            dropped.sort_by_cached_key(|&id| self.prices.rank(Order::Flush, id, id));
+        }
         for id in dropped {
             self.store_at_definition(id)?;
             let lent = self.held.remove(id).expect("the key was just read");
@@ -1489,22 +1754,47 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
         self.next_read(value).is_some() || self.loops.iter().any(around)
     }
 
-    /// A free lease of `class`'s file, the lowest-numbered; when there is none,
-    /// the one the cheapest value gives up.
-    fn acquire(&mut self, class: ClassId) -> Result<Lent<'m, B>, CompileError> {
-        let file = class.file();
+    /// Rank only leases the scan can transfer to the new value.
+    #[inline]
+    fn destination(&self, value: u64, lent: &Lent<'m, B>, seat: Seat) -> ([u128; 2], u8) {
+        let number = lent.number();
+        (
+            self.prices.destination(
+                value,
+                policy::Destination {
+                    number,
+                    seat,
+                    extended: lent.extended(),
+                },
+            ),
+            number,
+        )
+    }
+
+    fn acquire(&mut self, value: ValueName) -> Result<Lent<'m, B>, CompileError> {
+        let file = value.class.file();
         if self.free[file as usize].is_empty() {
             self.evict(file)?;
         }
-        let bank = &mut self.free[file as usize];
-        let lowest = bank
+        let best = self.free[file as usize]
             .iter()
             .enumerate()
-            .min_by_key(|(_, lent)| lent.number())
+            .min_by_key(|(_, lent)| self.destination(value.id, lent, Seat::Free))
             .map(|(i, _)| i)
             .expect("eviction frees a register or panics");
-        let lent = bank.swap_remove(lowest);
-        Ok(lent)
+        Ok(self.free[file as usize].swap_remove(best))
+    }
+
+    /// Pinned, temporary and carried registers cannot fund a copy or a write.
+    fn evictable(&self, file: FileId) -> impl Iterator<Item = u64> + '_ {
+        self.held.iter().filter_map(move |(id, lent)| {
+            (lent.file() == file
+                && file != FileId::Flags
+                && (id as usize) < self.lives.len()
+                && !self.pinned.contains(&id)
+                && !self.kept(id))
+            .then_some(id)
+        })
     }
 
     /// Free a register of `file`: the one whose value costs the least to give
@@ -1528,23 +1818,30 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
             let given_up = Eviction {
                 stored,
                 unstored,
+                rematerialize: life.remat.is_some(),
+                pool: life.remat.is_some() && matches!(life.reread, Reread::Pool),
                 nearness,
             };
-            (self.prices.eviction(id, given_up), id)
+            // The definition is immutable across spills. The live inputs
+            // above still change at every decision.
+            let rows = self.focus.as_ref().map(|graph| {
+                graph.nodes[id as usize]
+                    .eviction
+                    .get_or_init(|| self.prices.eviction_rows(&|path| graph.probe(id, path)))
+            });
+            (self.prices.eviction(id, given_up, rows), id)
         };
-        let victim = self
-            .held
-            .iter()
-            .filter(|&(id, lent)| {
-                lent.file() == file
-                    && file != FileId::Flags
-                    && (id as usize) < self.lives.len()
-                    && !self.pinned.contains(&id)
-                    && !self.kept(id)
-            })
-            .map(|(id, _)| rank(id))
-            .min();
+        let victim = self.evictable(file).map(rank).min();
         let Some((_, victim)) = victim else {
+            if self
+                .held
+                .iter()
+                .any(|(id, lent)| lent.file() == file && self.kept(id))
+            {
+                return Err(CompileError::BudgetExceeded(
+                    "loop carries leave no evictable register for this placement",
+                ));
+            }
             panic!(
                 "instruction {} of {:?} holds more {file:?} registers than the file has",
                 self.position, self.at
@@ -1653,7 +1950,25 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
             }
         }
         let mut binder = self.binder(&via);
-        let bound = B::walk(inst, &mut binder);
+        let mut bound = B::walk(inst, &mut binder);
+        // Binding may give a dying input's location to the result. Only
+        // values that preceded this call AND survive it need protection.
+        if let Some(mask) = B::call_live(&mut bound) {
+            let mut live = [0u64; 4];
+            for (id, lease) in self.held.iter() {
+                if !self.live_after(id)
+                    || operands.iter().any(|op| {
+                        matches!(op,
+                            Operand::Reg{value,access} if value.id == id && !access.reads()
+                        )
+                    })
+                {
+                    continue;
+                }
+                live[lease.file() as usize] |= 1u64 << lease.number();
+            }
+            assert!(mask.replace(live).is_none(), "call bound twice");
+        }
         assert!(
             (self.block, self.records[self.block].len()) != (0, 0) || binder.framed,
             "the entry block's first instruction does not make the frame, so the ABI registers have nowhere to be stored"
@@ -1683,10 +1998,8 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
         Ok(())
     }
 
-    /// If `inst` has a tied write whose tied read would require a copy because
-    /// it stays live after this instruction, ask the backend for an equivalent
-    /// destructive encoding tied to another read operand in the same register
-    /// file that can be overwritten in place without a copy.
+    /// Compare the selected tie with equivalent destructive encodings the
+    /// backend offers. A still-live input requires a register for a copy.
     fn try_retie(
         &self,
         inst: &B::Inst<Selected>,
@@ -1704,10 +2017,28 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
                 unreachable!("a tie names a register operand")
             };
             let update = self.want.get(&value.id) == Some(&tied.id) && !self.read_again(tied.id);
-            if update || !self.live_after(tied.id) {
-                continue;
-            }
-            let mut fallback: Option<(B::Inst<Selected>, ValueName)> = None;
+            let copy = !update && self.live_after(tied.id);
+            let file = tied.class.file();
+            let can_copy =
+                || !self.free[file as usize].is_empty() || self.evictable(file).next().is_some();
+            // Compare every legal destructive encoding in the same context.
+            let focused = self.focus.as_ref().map(|graph| {
+                self.prices
+                    .retie_prices(&|path| graph.probe(value.id, path))
+            });
+            let prices = focused.as_deref().unwrap_or(self.prices);
+            let mut best = (!copy || can_copy()).then(|| {
+                prices.retie(
+                    value.id,
+                    policy::Tie {
+                        port: *read,
+                        changed: false,
+                        copy,
+                        update,
+                    },
+                )
+            });
+            let mut selected = None;
             for (alt_read, alt_op) in operands.iter().enumerate() {
                 let Operand::Reg {
                     value: alt_val,
@@ -1736,18 +2067,28 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
                 }
                 let alt_update =
                     self.want.get(&value.id) == Some(&alt_val.id) && !self.read_again(alt_val.id);
-                if alt_update {
-                    if let Some(new_inst) = B::retie_to_read(inst, operands, alt_read) {
-                        return Some(self.verify_retie(new_inst, *value, *alt_val));
-                    }
-                } else if !self.live_after(alt_val.id)
-                    && fallback.is_none()
-                    && let Some(new_inst) = B::retie_to_read(inst, operands, alt_read)
-                {
-                    fallback = Some((new_inst, *alt_val));
+                let Some(new_inst) = B::retie_to_read(inst, operands, alt_read) else {
+                    continue;
+                };
+                let alt_copy = !alt_update && self.live_after(alt_val.id);
+                if alt_copy && !can_copy() {
+                    continue;
+                }
+                let price = prices.retie(
+                    value.id,
+                    policy::Tie {
+                        port: alt_read,
+                        changed: true,
+                        copy: alt_copy,
+                        update: alt_update,
+                    },
+                );
+                if best.is_none_or(|cost| price < cost) {
+                    best = Some(price);
+                    selected = Some((new_inst, *alt_val));
                 }
             }
-            if let Some((new_inst, alt_val)) = fallback {
+            if let Some((new_inst, alt_val)) = selected {
                 return Some(self.verify_retie(new_inst, *value, alt_val));
             }
         }
@@ -1755,7 +2096,7 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
     }
 
     /// Recompute the operands of a re-tied instruction and assert that the
-    /// tied write now overwrites `expected_read` without requiring a copy.
+    /// tied write now overwrites the requested input or its copy.
     fn verify_retie(
         &self,
         new_inst: B::Inst<Selected>,
@@ -1763,7 +2104,7 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
         expected_read: ValueName,
     ) -> (B::Inst<Selected>, Vec<Operand>) {
         let new_operands = inst_operands::<B>(&new_inst);
-        debug_assert!(
+        assert!(
             new_operands.iter().any(|op| {
                 let Operand::Reg {
                     value: new_val,
@@ -1778,13 +2119,9 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
                 else {
                     return false;
                 };
-                let new_update = self.want.get(&new_val.id) == Some(&new_tied.id)
-                    && !self.read_again(new_tied.id);
-                new_val.id == expected_write.id
-                    && new_tied.id == expected_read.id
-                    && (new_update || !self.live_after(new_tied.id))
+                new_val.id == expected_write.id && new_tied.id == expected_read.id
             }),
-            "retie_to_read did not tie {expected_write:?} to reusable read {expected_read:?}"
+            "retie_to_read did not tie {expected_write:?} to read {expected_read:?}"
         );
         (new_inst, new_operands)
     }
@@ -1808,57 +2145,83 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
 
     /// Define `value` in a free lease, or one an eviction frees.
     fn write(&mut self, value: ValueName) -> Result<(), CompileError> {
-        let lent = self.acquire(value.class)?;
+        let lent = self.acquire(value)?;
+        self.pressure
+            .observe(lent.file(), self.free[lent.file() as usize].len());
         self.pinned.push(value.id);
         self.held.insert(value.id, lent);
         Ok(())
     }
 
-    /// Define `value` as [`Self::write`] does, with two exceptions. A value a
-    /// backward branch passes to a carried parameter that is read no more takes
-    /// the parameter's register, so the branch has nothing to move, and is kept
-    /// there to the latch as the parameter was. Otherwise the lease is the
-    /// lowest-numbered of the free list's and the `dying` reads' of its file,
-    /// which is the one [`Self::acquire`] finds once the dying reads are
-    /// returned; a dying read's goes to `via`, since the read is bound through
-    /// it.
+    /// A plain write can also reuse a dying read or the dead parameter
+    /// whose next value it defines. Neither is available to an early write.
     fn write_plain(
         &mut self,
         value: ValueName,
         dying: &mut Vec<u64>,
         via: &mut Vec<(u64, u64)>,
     ) -> Result<(), CompileError> {
+        enum Place {
+            Home(u64),
+            Dying(usize, u64),
+            Free(usize),
+        }
+        let file = value.class.file();
         let home = self
             .want
             .get(&value.id)
             .copied()
             .filter(|&param| !self.read_again(param))
-            .and_then(|param| Some((param, self.held.remove(param)?)));
-        if let Some((param, lent)) = home {
-            self.lives[value.id as usize].carried_until = self.lives[param as usize].carried_until;
-            // The parameter may be a read of this instruction, `i + 1` into
-            // `i`'s register: the read is bound through the value that took it.
-            via.push((param, value.id));
-            self.pinned.push(value.id);
-            self.held.insert(value.id, lent);
-            return Ok(());
-        }
-        let file = value.class.file();
-        let dead = dying
+            .and_then(|param| {
+                self.held.get(param).map(|lent| {
+                    (
+                        self.destination(value.id, lent, Seat::Home),
+                        Place::Home(param),
+                    )
+                })
+            });
+        let dead = dying.iter().enumerate().filter_map(|(at, &id)| {
+            let lent = self.held.get(id)?;
+            (lent.file() == file).then(|| {
+                (
+                    self.destination(value.id, lent, Seat::Dying),
+                    Place::Dying(at, id),
+                )
+            })
+        });
+        let free = self.free[file as usize]
             .iter()
             .enumerate()
-            .filter(|&(_, &id)| self.held.get(id).is_some_and(|lent| lent.file() == file))
-            .min_by_key(|&(_, &id)| self.held.number(id))
-            .map(|(at, &id)| (at, id));
-        let free = self.free[file as usize].iter().map(Lent::number).min();
-        let lent = match dead {
-            Some((at, id)) if free.is_none_or(|free| self.held.number(id) < free) => {
+            .map(|(at, lent)| {
+                (
+                    self.destination(value.id, lent, Seat::Free),
+                    Place::Free(at),
+                )
+            });
+        let best = home
+            .into_iter()
+            .chain(dead)
+            .chain(free)
+            .min_by_key(|(cost, _)| *cost);
+        let lent = match best.map(|(_, place)| place) {
+            Some(Place::Home(param)) => {
+                self.lives[value.id as usize].carried_until =
+                    self.lives[param as usize].carried_until;
+                via.push((param, value.id));
+                self.pinned.push(value.id);
+                let lent = self.held.remove(param).expect("the selected home is held");
+                self.held.insert(value.id, lent);
+                return Ok(());
+            }
+            Some(Place::Dying(at, id)) => {
                 dying.swap_remove(at);
                 via.push((id, value.id));
                 self.held.remove(id).expect("a dying read is held")
             }
-            _ => self.acquire(value.class)?,
+            Some(Place::Free(at)) => self.free[file as usize].swap_remove(at),
+            None => self.acquire(value)?,
         };
+        self.pressure.observe(file, self.free[file as usize].len());
         self.pinned.push(value.id);
         self.held.insert(value.id, lent);
         Ok(())
@@ -1992,6 +2355,44 @@ mod tests {
     }
 
     #[test]
+    fn a_repriced_opmask_reserve_carries_only_spare_masks() {
+        use crate::emit::avx512::Avx512;
+
+        let bank = Avx512::FILE.members(FileId::Opmask);
+        assert!(!bank.contains(&0));
+        let live = Liveness {
+            lives: (0..bank.len())
+                .map(|i| life(ClassId::Opmask, 0, i..i + 1, Reread::Slot))
+                .collect(),
+            reads: Vec::new(),
+            loops: alloc::vec![loop_facts(2, 6, 10, None, Vec::new())],
+            positions: 8,
+        };
+        let reads = alloc::vec![4; bank.len()];
+        let needed = 3; // Two mask reads and one write.
+        let plan = |prices: &SearchModel| {
+            let reserve = Prices::opmask_reserve(prices, bank.len(), 1);
+            let masks = carry_capacity(bank.len(), needed, reserve);
+            plan_carries(&live, &reads, [0, 0, masks, 0], prices)
+        };
+        let stock = SearchModel::production();
+        assert_eq!(plan(stock), alloc::vec![Vec::<u64>::new()]);
+        let trial = stock
+            .reweighted([(("allocation.opmask_reserve", "available"), 0)])
+            .unwrap();
+        let held = plan(&trial);
+        assert!(!held[0].is_empty());
+        assert_eq!(held[0].len() + needed, bank.len());
+        let single = trial
+            .reweighted([(
+                ("allocation.opmask_reserve", "fixed"),
+                (bank.len() - 1) as u32,
+            )])
+            .unwrap();
+        assert_eq!(plan(&single), alloc::vec![alloc::vec![0]]);
+    }
+
+    #[test]
     fn zero_weight_values_are_never_carried() {
         // Value 0 is a zero-memory idiom (`Reread::Idiom`) read 4 times in a
         // hot loop; value 1 is a pool constant (`Reread::Pool`) read once.
@@ -2051,6 +2452,11 @@ mod tests {
         };
         let plan = plan_carries(&live, &reads, [1, 0, 0, 0], SearchModel::production());
         assert_eq!(plan, alloc::vec![alloc::vec![1], Vec::new()]);
+        let inner_first = SearchModel::production()
+            .reweighted([(("allocation.carry_scope", "reverse"), 2)])
+            .unwrap();
+        let plan = plan_carries(&live, &reads, [1, 0, 0, 0], &inner_first);
+        assert_eq!(plan, alloc::vec![Vec::new(), alloc::vec![1]]);
     }
 
     #[test]

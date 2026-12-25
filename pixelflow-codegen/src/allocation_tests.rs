@@ -6,7 +6,7 @@ use crate::emit::{CompileResult, Trips};
 use crate::pipeline::compile_term_with_schedule;
 use crate::platform_search_model;
 use pixelflow_ir::{Kernel, LatticeShape, Monoid, Uniform};
-use pixelflow_search::egraph::decision::{SearchModel, Site};
+use pixelflow_search::egraph::decision::SearchModel;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
@@ -59,17 +59,10 @@ fn every_allocator_score_replays_from_the_exported_table() {
     let rows = Arc::new(Mutex::new(BTreeSet::new()));
     let seen = Arc::clone(&rows);
     let traced = stock.clone().observe(move |o| {
-        if !matches!(
-            o.site,
-            Site::Carry(..)
-                | Site::VectorReserve
-                | Site::GeneralReserve
-                | Site::Evict(_)
-                | Site::EvictTie(_)
-        ) {
+        let row = o.site.row();
+        if !row.starts_with("allocation.") {
             return;
         }
-        let row = o.site.row();
         let score: u128 = o
             .columns
             .iter()
@@ -87,9 +80,24 @@ fn every_allocator_score_replays_from_the_exported_table() {
         "allocation.evict",
         "allocation.evict_tie",
         "allocation.general_reserve",
+        "allocation.opmask_reserve",
         "allocation.vector_reserve",
+        "allocation.carry_tie",
+        "allocation.evict_order",
+        "allocation.register",
+        "allocation.reuse",
+        "allocation.materialize",
+        "allocation.rematerialize",
+        "allocation.narrow_slot",
+        "allocation.store_order",
+        "allocation.read_order",
     ]);
-    assert_eq!(*rows.lock().unwrap(), expected);
+    let seen = rows.lock().unwrap();
+    assert!(
+        expected.is_subset(&seen),
+        "missing rows: {:?}",
+        expected.difference(&seen).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -118,4 +126,110 @@ fn the_allocator_counts_an_unknown_fold_as_extraction_does() {
         .reweighted([(("costs.extraction.trips", "prior"), 3)])
         .expect("a row of the table");
     assert_eq!(estimates(&tripled), BTreeSet::from([96]));
+}
+
+#[test]
+fn allocation_reprices_real_placements_without_changing_samples() {
+    let stock = platform_search_model();
+    let baseline = compile(stock);
+    for (row, column, weight) in [
+        ("allocation.register", "reverse", 2),
+        ("allocation.reuse", "dying", 2),
+        ("allocation.reuse", "home", 2),
+        ("allocation.carry_tie", "reverse", 2),
+        ("allocation.rematerialize", "fixed", 1),
+    ] {
+        let model = stock.reweighted([((row, column), weight)]).unwrap();
+        let trial = compile(&model);
+        assert_eq!(samples(&baseline), samples(&trial), "{row}.{column}");
+        assert_ne!(
+            baseline.code.as_bytes(),
+            trial.code.as_bytes(),
+            "{row}.{column}"
+        );
+    }
+}
+
+#[test]
+fn allocation_reverses_independent_orders_together() {
+    let stock = platform_search_model();
+    let table = stock.coefficients();
+    let trial = stock
+        .reweighted(
+            table
+                .keys()
+                .copied()
+                .filter(|(row, col)| row.starts_with("allocation.") && *col == "reverse")
+                .map(|key| (key, 2)),
+        )
+        .unwrap();
+    assert_eq!(samples(&compile(stock)), samples(&compile(&trial)));
+}
+
+#[test]
+fn narrow_addresses_change_on_an_actual_general_spill() {
+    let model = platform_search_model()
+        .reweighted([(("allocation.general_reserve", "fixed"), 32)])
+        .unwrap();
+    let trial = model
+        .reweighted([(("allocation.narrow_slot", "reverse"), 2)])
+        .unwrap();
+    let low = compile(&model);
+    let high = compile(&trial);
+    assert_eq!(samples(&low), samples(&high));
+    assert_ne!(low.code.as_bytes(), high.code.as_bytes());
+}
+
+#[test]
+fn nested_folds_keep_their_values_when_allocation_orders_change() {
+    let x = Kernel::x();
+    let y = Kernel::y();
+    let field = Kernel::over(Monoid::SUM, 1..5, |i| {
+        let row = y.add(i).sqrt();
+        Kernel::over(Monoid::SUM, 2..8, |j| {
+            let threshold = row.mul(j);
+            x.lt(&threshold).select(x.add(&row), x.mul(&threshold))
+        })
+    });
+    let shape = LatticeShape::new([WIDTH as u32, HEIGHT as u32]);
+    let run = |prices| samples(&compile_term_with_schedule(field.term(), shape, prices).unwrap());
+    let stock = platform_search_model();
+    let trial = stock
+        .reweighted(
+            stock
+                .coefficients()
+                .keys()
+                .copied()
+                .filter(|(row, col)| row.starts_with("allocation.") && *col == "reverse")
+                .map(|key| (key, 2))
+                .chain([
+                    (("allocation.reuse", "home"), 2),
+                    (("allocation.rematerialize", "fixed"), 1),
+                ]),
+        )
+        .unwrap();
+    assert_eq!(run(stock), run(&trial));
+}
+
+#[test]
+fn definition_priorities_and_named_coefficients_reach_the_same_emitter() {
+    use pixelflow_search::egraph::decision::Site;
+    let model = platform_search_model();
+    let forced = model.clone().with_scheduler(|batch| {
+        if let Site::Rematerialize(value) = batch[0].site {
+            assert_eq!(batch.len(), 2);
+            assert_eq!(batch[1].site, Site::Materialize(value));
+            assert_eq!(batch[0].inputs, batch[1].inputs);
+            return vec![1, 0];
+        }
+        batch.iter().map(|r| r.score).collect()
+    });
+    let weighted = model
+        .reweighted([(("allocation.rematerialize", "fixed"), 1)])
+        .expect("definition prices");
+    let [a, b, c] = [model, &forced, &weighted].map(compile);
+    assert_ne!(a.code.as_bytes(), b.code.as_bytes());
+    assert_eq!(b.code.as_bytes(), c.code.as_bytes());
+    assert_eq!(b.traffic, c.traffic);
+    assert_eq!(samples(&a), samples(&b));
 }

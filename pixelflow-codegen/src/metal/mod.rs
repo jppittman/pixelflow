@@ -40,22 +40,34 @@ unsafe extern "C" {
     ) -> bool;
 }
 
-const RUN_ROWS: u32 = 4;
+use pixelflow_search::egraph::decision::SearchModel;
 
+// All prices use the same sample window, including the ordinary frame.
+const WINDOW: u32 = 8;
+
+#[derive(PartialEq)]
 enum Grid {
     Frame,
-    Runs { tile: [u32; 2], axes: Vec<usize> },
+    Runs {
+        tile: [u32; 2],
+        axes: Vec<usize>,
+        rows: u32,
+    },
 }
 impl Grid {
     fn rows(&self) -> u32 {
         match self {
             Self::Frame => 1,
-            Self::Runs { .. } => RUN_ROWS,
+            Self::Runs { rows, .. } => *rows,
         }
     }
 }
 
-struct Pipeline(NonNull<c_void>, Grid);
+struct Pipeline(
+    NonNull<c_void>,
+    Grid,
+    #[cfg(feature = "schedule-experiment")] CString,
+);
 // SAFETY: Metal resources are thread-portable and dispatch is exclusive and synchronous.
 unsafe impl Send for Pipeline {}
 impl Drop for Pipeline {
@@ -152,7 +164,13 @@ impl Staged {
     /// Prepare exactly the unbound tables as plane parameters.
     pub fn compile(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         let mut slots = vec![];
-        let program = Program::link(kernel, shape, Metal::indices(), Some(&mut slots))?;
+        let program = Program::link(
+            kernel,
+            shape,
+            Metal::indices(),
+            Some(&mut slots),
+            Prices::run_only(metal_search_model()),
+        )?;
         Ok(Self { program, slots })
     }
 
@@ -290,9 +308,35 @@ impl Program<u32> {
         }
     }
 
+    /// Samples per thread for the selected vertical run, or no run for a frame.
+    #[must_use]
+    pub fn run_height(&self) -> Option<u32> {
+        match self.pipeline.1 {
+            Grid::Frame => None,
+            Grid::Runs { rows, .. } => Some(rows),
+        }
+    }
+
     /// Compile a packed word kernel sampled at pixel centers.
     pub fn pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
-        Self::build(
+        Self::pixels_with_run_model(kernel, shape, metal_search_model())
+    }
+
+    /// Compile pixels with trial run-height prices. Other stages retain their production models.
+    pub fn pixels_with_run_model(
+        kernel: &Kernel,
+        shape: LatticeShape,
+        model: &SearchModel,
+    ) -> Result<Self, Error> {
+        Self::priced_pixels(kernel, shape, Prices::run_only(model))
+    }
+
+    fn priced_pixels(
+        kernel: &Kernel,
+        shape: LatticeShape,
+        prices: Prices<'_>,
+    ) -> Result<Self, Error> {
+        Self::link(
             kernel,
             shape,
             Metal {
@@ -300,7 +344,26 @@ impl Program<u32> {
                 destination: Destination::Plane,
                 sampling: Sampling::Pixels,
             },
+            None,
+            prices,
         )
+    }
+}
+
+struct Prices<'m> {
+    runs: &'m SearchModel,
+    traversal: &'m SearchModel,
+    frame: &'m SearchModel,
+}
+
+impl<'m> Prices<'m> {
+    // Preserve the historical Metal defaults and isolated height experiments.
+    fn run_only(runs: &'m SearchModel) -> Self {
+        Self {
+            runs,
+            traversal: SearchModel::production(),
+            frame: metal_search_model(),
+        }
     }
 }
 
@@ -330,7 +393,13 @@ impl Program<Surface> {
 
 impl<T> Program<T> {
     fn build(kernel: &Kernel, shape: LatticeShape, metal: Metal) -> Result<Self, Error> {
-        Self::link(kernel, shape, metal, None)
+        Self::link(
+            kernel,
+            shape,
+            metal,
+            None,
+            Prices::run_only(metal_search_model()),
+        )
     }
 
     fn link(
@@ -338,6 +407,7 @@ impl<T> Program<T> {
         shape: LatticeShape,
         metal: Metal,
         mut slots: Option<&mut Vec<(usize, BufferDecl)>>,
+        prices: Prices<'_>,
     ) -> Result<Self, Error> {
         let extent = shape.extent();
         let [w, h] = extent;
@@ -349,8 +419,9 @@ impl<T> Program<T> {
         if plan.buffers.len() > 29 {
             return Err("Metal supports up to 29 input tables".into());
         }
+        let runs = Runs(prices.runs);
         let tile = match metal.sampling {
-            Sampling::Pixels => metal.schedule(kernel, shape)?,
+            Sampling::Pixels => runs.schedule_with_search(kernel, shape, prices.traversal)?,
             Sampling::Indices => None,
             #[cfg(feature = "schedule-experiment")]
             Sampling::Reference => None,
@@ -361,11 +432,12 @@ impl<T> Program<T> {
                 t.root,
                 shape,
                 Grid::Runs {
+                    rows: runs.best(&t).expect("selected tile has a legal run").0,
                     tile: t.tile,
                     axes: t.axes,
                 },
             )?,
-            None => metal.compile(kernel, shape)?,
+            None => metal.compile_with_search(kernel, shape, prices.frame)?,
         };
         for (slot, decl) in plan.buffers.iter().enumerate() {
             let Some((_, data)) = kernel.buffer_data().find(|(id, _)| *id == decl.id) else {
@@ -503,34 +575,49 @@ struct Metal {
 // Compare work per run, counting Y-independent expressions once per
 // thread. Neighboring lanes keep contiguous X addresses on every store.
 fn run_cost(plan: &TilePlan, rows: u32) -> u128 {
-    let repeats = u64::from(RUN_ROWS / rows);
-    let samples = u64::from(RUN_ROWS);
+    let repeats = u64::from(WINDOW / rows);
+    let samples = u64::from(WINDOW);
     plan.work
         .price(pixelflow_search::runtime::tiles::Frequencies([
             repeats, repeats, samples, samples,
         ]))
 }
-impl PixelCost for Metal {
+struct Runs<'a>(&'a SearchModel);
+
+impl Runs<'_> {
+    fn best(&self, tile: &TilePlan) -> Option<(u32, u128)> {
+        if !tile.axes.contains(&1) {
+            return None;
+        }
+        [4, 8]
+            .into_iter()
+            .filter(|&rows| tile.tile[1].is_multiple_of(rows))
+            .map(|rows| (rows, run_cost(tile, rows)))
+            .min_by_key(|&(rows, work)| self.0.run_cost(rows, WINDOW / rows, work))
+    }
+}
+
+impl PixelCost for Runs<'_> {
     fn frame_cost(&self, frame: &TilePlan) -> u128 {
         run_cost(frame, 1)
     }
     fn tile_cost(&self, tile: &TilePlan) -> Option<u128> {
-        // An X strip alone establishes no new reuse along the run.
-        (tile.axes.contains(&1) && tile.tile[1].is_multiple_of(RUN_ROWS))
-            .then(|| run_cost(tile, RUN_ROWS))
+        self.best(tile).map(|(_, work)| work)
     }
 }
+fn metal_search_model() -> &'static SearchModel {
+    static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
+        std::sync::LazyLock::new(|| {
+            pixelflow_search::egraph::decision::SearchModel::from_cost_model(cost_model().clone())
+        });
+    &MODEL
+}
+
 impl Backend for Metal {
     type Program = Pipeline;
     type Error = Error;
     fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel {
-        static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
-            std::sync::LazyLock::new(|| {
-                pixelflow_search::egraph::decision::SearchModel::from_cost_model(
-                    cost_model().clone(),
-                )
-            });
-        &MODEL
+        metal_search_model()
     }
     fn emit(
         &self,
@@ -577,6 +664,7 @@ impl Metal {
             "#include <metal_stdlib>\nusing namespace metal;\nkernel void collapse({output}, device const float* u [[buffer(1)]], {tables}uint2 tid [[thread_position_in_grid]]) {{\n"
         );
         let rows = grid.rows();
+        assert!(h.is_multiple_of(rows), "incomplete vertical run");
         let threads = h / rows;
         code.push_str(&format!(
             "if(tid.x >= {w}u || tid.y >= {threads}u) return;\n"
@@ -589,6 +677,7 @@ impl Metal {
             Grid::Runs {
                 tile: [tw, th],
                 axes,
+                ..
             } => {
                 code.push_str(&format!("const uint2 base=uint2(tid.x,tid.y*{rows}u);\nconst uint2 tile=base/uint2({tw}u,{th}u);\n"));
                 code.push_str(&format!("#pragma unroll\nfor(uint row=0;row<{rows}u;++row) {{\nconst uint2 p=base+uint2(0,row);\n"));
@@ -615,7 +704,14 @@ impl Metal {
         let raw =
             unsafe { pf_compile(source.as_ptr(), message.as_mut_ptr().cast(), message.len()) };
         NonNull::new(raw)
-            .map(|raw| Pipeline(raw, grid))
+            .map(|raw| {
+                Pipeline(
+                    raw,
+                    grid,
+                    #[cfg(feature = "schedule-experiment")]
+                    source,
+                )
+            })
             .ok_or_else(|| diagnostic(&message))
     }
 }
@@ -676,6 +772,119 @@ impl Dialect for Msl<'_> {
         let last = u64::from(decl.width) * u64::from(decl.height) - 1;
         format!("table{slot}[min(uint({index}),{last}u)]")
     }
+}
+
+/// Compare two run heights on a fixed kernel with GPU timestamps.
+/// Four initial dispatches per arm are excluded from the measurements.
+#[cfg(feature = "schedule-experiment")]
+pub fn profile_runs(
+    trial: crate::metal_bench::Trial<'_>,
+    models: [&SearchModel; 2],
+) -> Result<crate::metal_bench::RunPair, Error> {
+    let batch = measure(trial, models.map(Prices::run_only), |ids| ids[1] == 0)?;
+    Ok(crate::metal_bench::RunPair {
+        samples: batch.samples,
+        identical: batch.ids[1] == 0,
+        changed_outputs: batch.changed[1],
+    })
+}
+
+/// Trial models govern extraction, traversal and run height simultaneously.
+/// Full frames remain legal. The caller decides cancellation from identities.
+#[cfg(feature = "schedule-experiment")]
+pub fn profile_schedules<const N: usize>(
+    trial: crate::metal_bench::Trial<'_>,
+    models: [&SearchModel; N],
+    cancel: impl FnOnce([usize; N]) -> bool,
+) -> Result<crate::metal_bench::ScheduleBatch<N>, Error> {
+    measure(
+        trial,
+        models.map(|m| Prices {
+            runs: m,
+            traversal: m,
+            frame: m,
+        }),
+        cancel,
+    )
+}
+
+#[cfg(feature = "schedule-experiment")]
+fn measure<const N: usize>(
+    crate::metal_bench::Trial {
+        kernel,
+        shape,
+        seed,
+        rounds,
+    }: crate::metal_bench::Trial<'_>,
+    prices: [Prices<'_>; N],
+    cancel: impl FnOnce([usize; N]) -> bool,
+) -> Result<crate::metal_bench::ScheduleBatch<N>, Error> {
+    if !matches!(N, 2 | 4) || rounds == 0 {
+        return Err("Metal timing needs two or four arms and at least one round".into());
+    }
+    let n = shape
+        .extent()
+        .into_iter()
+        .map(|v| v as usize)
+        .product::<usize>();
+    let mut programs = prices
+        .into_iter()
+        .map(|p| Program::priced_pixels(kernel, shape, p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let ids = std::array::from_fn(|i| {
+        let a = &programs[i].pipeline;
+        (0..=i)
+            .find(|&j| {
+                let b = &programs[j].pipeline;
+                a.1 == b.1 && a.2 == b.2
+            })
+            .expect("non-reflexive Metal identity")
+    });
+    let outputs = programs
+        .iter_mut()
+        .map(|p| p.collapse().map(<[u32]>::to_vec))
+        .collect::<Result<Vec<_>, _>>()?;
+    let changed = std::array::from_fn(|i| {
+        assert_eq!(outputs[i].len(), n, "truncated Metal plane");
+        assert!(
+            outputs[i] == outputs[ids[i]],
+            "identical Metal programs disagree"
+        );
+        outputs[i]
+            .iter()
+            .zip(&outputs[0])
+            .filter(|(a, b)| a != b)
+            .count()
+    });
+    let mut samples: [Vec<f64>; N] = std::array::from_fn(|_| Vec::new());
+    if !cancel(ids) {
+        // Four warm launches including the initial output check. Keep
+        // the existing pair order and reverse the four-arm cycle on odd rounds.
+        const WARM: usize = 3;
+        let total = rounds.checked_add(WARM).expect("too many Metal rounds");
+        for j in 0..total {
+            for pos in 0..N {
+                let stride = if j % 2 == 0 { 1 } else { N - 1 };
+                let arm = (seed as usize % N + j % N + pos * stride) % N;
+                let (out, t) = programs[arm].profile()?;
+                assert!(!t.execution.is_zero(), "missing GPU timestamps");
+                if j >= WARM {
+                    samples[arm].push(t.execution.as_secs_f64() * 1e9 / n as f64);
+                }
+                if j == total - 1 {
+                    assert!(
+                        out == outputs[arm],
+                        "Metal arm {arm} output changed on repeat"
+                    );
+                }
+            }
+        }
+    }
+    Ok(crate::metal_bench::ScheduleBatch {
+        ids,
+        changed,
+        samples,
+    })
 }
 
 /// Verify the chosen dispatch against the frame and time both on a fixed input.
@@ -797,4 +1006,48 @@ fn metal_emits_native_popcount_and_addsat() {
     let body = sample(&a, root, dialect, Sort::Word).unwrap().body;
     assert!(body.contains("popcount("), "{body}");
     assert!(body.contains("addsat("), "{body}");
+}
+
+#[test]
+fn run_height_reweights_only_complete_vertical_partitions() {
+    use pixelflow_search::egraph::decision::Site;
+    use std::sync::{Arc, Mutex};
+    let base = metal_search_model();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let events = seen.clone();
+    let trial = base
+        .reweighted([
+            (("runs.height", "rows"), 0),
+            (("runs.height", "threads"), 1),
+        ])
+        .unwrap()
+        .observe(move |o| {
+            if let Site::RunHeight(rows) = o.site {
+                assert_eq!(o.site.row(), "runs.height");
+                assert_eq!(o.score, u128::from(WINDOW / rows));
+                events.lock().unwrap().push(rows);
+            }
+        });
+    let field = Kernel::y()
+        .mul(&Kernel::constant(0.125))
+        .floor()
+        .mul(&Kernel::constant(100.0))
+        .add(&Kernel::x())
+        .trunc_to_int()
+        .into_kernel();
+    let shape = LatticeShape::new([37, 24]);
+    let mut tile = Runs(base)
+        .schedule_with_search(&field, shape, SearchModel::production())
+        .unwrap()
+        .expect("vertical run");
+    assert_eq!(Runs(base).best(&tile).unwrap().0, 4);
+    assert_eq!(Runs(&trial).best(&tile).unwrap().0, 8);
+    tile.tile[1] = 12;
+    assert_eq!(Runs(&trial).best(&tile).unwrap().0, 4);
+    tile.tile[1] = 6;
+    assert!(Runs(&trial).best(&tile).is_none());
+    tile.tile[1] = 8;
+    tile.axes = vec![0];
+    assert!(Runs(&trial).best(&tile).is_none());
+    assert_eq!(*seen.lock().unwrap(), vec![4, 8, 4]);
 }

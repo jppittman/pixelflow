@@ -77,7 +77,7 @@ use pixelflow_ir::ExprArena;
 use pixelflow_pipeline::training::corpus::read_corpus;
 use pixelflow_pipeline::training::split::{Family, SplitManifest, Tier, parse_family};
 use pixelflow_pipeline::training::stats::stride_sample;
-use pixelflow_search::egraph::{
+use pixelflow_search::egraph::native::{
     CandidateFeatures, CostModel, EpisodeLabels, Firing, Label, Limits,
     REGISTERED_PRIMARY_BUDGET_APPLICATIONS, RuleId, RuleSet, Saturation, SaturationStop,
     extract_dag,
@@ -189,7 +189,7 @@ const SATURATE_MAX_ITERS: usize = 100;
 /// Used only for downstream joinability (e.g. "did this same candidate
 /// appear elsewhere in this expression's replay"), never as a training
 /// feature itself.
-fn key_fingerprint(key: &pixelflow_search::egraph::CandidateKey) -> u64 {
+fn key_fingerprint(key: &pixelflow_search::egraph::native::CandidateKey) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     key.hash(&mut hasher);
     hasher.finish()
@@ -359,7 +359,7 @@ fn mint_split(
         stats.families.insert(family);
 
         let mut egraph = Saturation::over(RuleSet::new(all_rules()));
-        let root_class = pixelflow_search::egraph::insert(
+        let root_class = pixelflow_search::egraph::native::insert(
             arena.term(*root),
             &mut egraph,
             pixelflow_search::egraph::Vocabulary::Templates,
@@ -389,11 +389,12 @@ fn mint_split(
         }
 
         let extraction = extract_dag(&egraph, root_class, &costs);
-        let labels = EpisodeLabels::compute_strict(&egraph, extraction.root, &extraction.choices);
+        let labels = EpisodeLabels::compute_strict(&egraph, extraction.root, extraction.choices());
 
         let total_applications = egraph.journal().recorded_count();
-        let mut seen_keys: std::collections::HashSet<pixelflow_search::egraph::CandidateKey> =
-            std::collections::HashSet::new();
+        let mut seen_keys: std::collections::HashSet<
+            pixelflow_search::egraph::native::CandidateKey,
+        > = std::collections::HashSet::new();
         let mut expr_positives = 0usize;
 
         for (app_id, record) in egraph.journal().applications() {

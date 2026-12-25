@@ -8,7 +8,7 @@ use crate::egraph::{
     decision::{Extraction, SearchModel, Site},
     extract::{Pricing, extract_dag_over},
 };
-use pixelflow_ir::{ExprArena, ExprData, ExprId, LatticeShape, OpKind, arena::UniformIdentity};
+use pixelflow_ir::{ExprArena, ExprData, ExprId, LatticeShape, arena::UniformIdentity};
 
 /// Expected work across pulls, partitioned by dependence on bindings.
 pub mod repeat {
@@ -146,7 +146,7 @@ impl SearchModel {
             frames: u128::from(requested),
             guarded: u128::from(requested >> guards.min(31)),
         };
-        let scaled = self.trace().price(
+        let scaled = self.evaluator().price(
             Site::Activity,
             activity::COLUMNS,
             input.row(),
@@ -160,12 +160,15 @@ impl SearchModel {
             samples: u128::from(grid[0]) * u128::from(grid[1]),
             demanded,
         };
-        let price = |site, row: offer::Weights| {
-            self.trace()
-                .price(site, offer::COLUMNS, inputs.row(), row.row())
-        };
-        (price(Site::OfferPlane, self.temporal.offer) < price(Site::SkipPlane, self.temporal.skip))
-            .then_some(frames)
+        let [offer, skip] = self.evaluator().priorities(
+            [Site::OfferPlane, Site::SkipPlane],
+            inputs.row(),
+            crate::egraph::decision::Columns(
+                offer::COLUMNS,
+                [self.temporal.offer.row(), self.temporal.skip.row()],
+            ),
+        );
+        (offer < skip).then_some(frames)
     }
 }
 
@@ -238,19 +241,23 @@ impl<'a> Repeated<'a> {
 }
 
 impl CostFunction for Repeated<'_> {
-    fn node_cost(&self, node: &ENode, parent: Option<OpKind>) -> usize {
-        let dependencies = node.children_slice().iter().fold(Support::Fixed, |s, &c| {
-            s.join(self.support[self.graph.find(c).index()])
-        });
-        let work = self.model.costs.node_cost(node, parent) as u128;
+    fn node_cost(&self, node: crate::egraph::CostNode<'_>) -> usize {
+        let dependencies = node
+            .0
+            .children_slice()
+            .iter()
+            .fold(Support::Fixed, |s, &c| {
+                s.join(self.support[self.graph.find(c).index()])
+            });
+        let work = self.model.costs.node_cost(node) as u128;
         let mut inputs = repeat::Inputs::default();
         match dependencies {
             Support::Fixed => inputs.fixed = work,
             Support::One(_) => inputs.single = work,
             Support::Many => inputs.dynamic = work,
         }
-        let score = self.model.trace().price(
-            Site::Temporal(node.shape()),
+        let score = self.model.evaluator().price(
+            Site::Temporal(node.kind()),
             repeat::COLUMNS,
             inputs.row(),
             self.model.temporal.repeat.row(),
@@ -265,10 +272,6 @@ impl CostFunction for Repeated<'_> {
 
     fn trips(&self, header: pixelflow_ir::FoldHeader) -> u64 {
         self.model.costs.trips(header)
-    }
-
-    fn cost_by_kind(&self, op: OpKind, parent: Option<OpKind>) -> usize {
-        self.model.costs.cost_by_kind(op, parent)
     }
 }
 
@@ -362,25 +365,29 @@ pub fn keys_with_search(arena: &ExprArena, model: &SearchModel) -> Vec<UniformId
             entry.readers += readers[node];
         }
     }
-    let mut keys: Vec<_> = work
+    let (keys, rows): (Vec<_>, Vec<_>) = work
         .into_iter()
-        .map(|(key, inputs)| {
-            let score = model.trace().price(
-                Site::Binding(key),
-                priority::COLUMNS,
-                inputs.row(),
-                model.temporal.binding.row(),
-            );
-            (key, score)
+        .map(|(key, input)| {
+            (
+                key,
+                (
+                    Site::Binding(key),
+                    input.row(),
+                    model.temporal.binding.row(),
+                ),
+            )
         })
-        .collect();
-    keys.sort_by_key(|&(_, cost)| core::cmp::Reverse(cost));
+        .unzip();
+    let scores = model.evaluator().schedule(priority::COLUMNS, &rows);
+    let mut keys: Vec<_> = keys.into_iter().zip(scores).collect();
+    keys.sort_by_key(|&(_, value)| core::cmp::Reverse(value));
     keys.into_iter().map(|(key, _)| key).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pixelflow_ir::OpKind;
     use pixelflow_ir::{Kernel, Uniform};
 
     #[test]

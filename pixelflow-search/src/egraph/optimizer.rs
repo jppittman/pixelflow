@@ -1,44 +1,10 @@
-//! The optimizer: one entry point from a term to its optimized form.
+//! Native saturation configuration and diagnostics.
 //!
-//! Saturating an e-graph and extracting from it is four steps — build the
-//! graph with a rule set, saturate under a budget, extract under a cost
-//! model, materialise the choice. Three production call sites did those four
-//! steps independently and had already drifted: two agreed byte-for-byte, and
-//! the third (the `Dwrt` expansion tier in `pixelflow-compiler`'s
-//! `ir_bridge`) used a different budget than the other two. Nothing detected
-//! that, because there was no place where the four steps were written down
-//! together.
-//!
-//! [`Optimizer`] is that place. Everything the research program wants to vary
-//! is a field on it that defaults to what production does today: the rule set
-//! and its [`Fingerprint`], the [`Budget`], the cost
-//! model, an optional `Reranker`, and an optional
-//! `Observer` when the `provenance-journal` feature is enabled.
-//!
-//! # Why an optional lever is safe without a correctness review
-//!
-//! The laws are audited in `docs/archive/plans/2026-09-02-optimizer-api.md`. The one
-//! that makes this API worth having is **L4, guide neutrality**:
-//!
-//! 1. Every rewrite rule preserves denotation, so every equality in the graph
-//!    is a semantic equality and an e-class *is* an equivalence class (L1).
-//! 2. Saturation only ever adds equalities, so any policy that orders or
-//!    truncates can only make the graph hold a *subset* of the equalities an
-//!    exhaustive run would hold — never a different one (L2).
-//! 3. Extraction picks one node from the root's class, and by (1) every node
-//!    in that class denotes the root's function.
-//!
-//! Therefore the extracted term denotes the same function under **any**
-//! ordering policy and **any** budget. A policy changes cost and compile
-//! time, never meaning — so a policy PR owes a *quality* measurement, not a
-//! numeric-equivalence suite. `laws.rs` pins this rather than leaving it as
-//! an argument.
-//!
-//! This law guarantees meaning. The cost estimates remain heuristic.
-//! [`super::extract_dag`] starts with tree pricing and can also track
-//! shared dependencies under a memory budget. It compares the resulting
-//! settled witnesses. An explicit `Reranker` can price whole extractions
-//! and search local swaps. Neither procedure guarantees a global minimum.
+//! Compiler clients use [`crate::Saturate`]. Each native rewrite must
+//! prove an equality. A policy can change the set of equalities reached
+//! under a budget, but every member of the root class must still denote
+//! the input. Extraction compares settled choices under the same prices.
+//! Tree and sharing-aware estimates are both heuristic.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -47,20 +13,18 @@ use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
 
 use super::and_or::{Frozen, Problem};
 use super::cost::CostModel;
-use super::decision::{Exploration, Policy, SearchModel};
-use super::extract::{
-    ChoiceCost, ExtractionReport, IncrementalExtractor, Pricing, Reranker, Selection,
-};
+use super::decision::{Exploration, SearchModel};
+use super::extract::{ChoiceCost, ExtractionReport, Pricing, Selection};
 use super::graph::{
     ApplicationMask, EGraph, FrozenGraph, Limits, Saturation, SaturationStats, SaturationStop,
 };
 use super::guided::GuidedEpisode;
 use super::node::EClassId;
+use super::policy::Policy;
 #[cfg(feature = "provenance-journal")]
 use super::provenance::ApplicationRecord;
 use super::rules::{Fingerprint, RuleSet};
 use super::saturate::InputSize;
-use crate::nnue::guide::SaturationGuide;
 
 /// A sink for what saturation did.
 ///
@@ -221,6 +185,15 @@ impl Budget {
     }
 }
 
+/// The chosen schedule fixes both the allowances and their safety assertion.
+#[derive(Clone, Copy)]
+pub(super) struct RunBudget {
+    pub limits: Limits,
+    input: InputSize,
+    tier: &'static str,
+    ceiling: std::time::Duration,
+}
+
 /// What one [`Optimizer::run`] did.
 #[derive(Clone, Debug)]
 pub struct OptimizerStats {
@@ -247,33 +220,26 @@ pub struct OptimizerStats {
 /// the runtime tier link what comes out differently.
 #[derive(Clone, Debug)]
 pub struct Optimized {
-    /// The node index chosen for each canonical e-class, by class id. Under
-    /// the DP it is the settlement's record, a superset of the term (every
-    /// class the settlement drained, not only those the root reaches);
-    /// under a `Reranker`, where no settlement ran, it is the term's own
-    /// reach. [`Self::to_arena`] materializes the term, not this field;
-    /// editing it does not change what comes out.
-    pub choices: Vec<Option<usize>>,
+    /// Members selected by the winning pass, including settled classes outside the term.
+    pub(crate) choices: Vec<Option<usize>>,
     /// The term: the classes the root reaches through [`Self::choices`],
     /// well-founded and in the order it materializes in.
     pub(super) selection: Selection,
-    /// What the term costs, in both the shape the extraction DP minimizes
-    /// ([`ChoiceCost::tree`]) and the shape the emitted kernel pays
-    /// ([`ChoiceCost::dag`]): the price of the selected term, so it holds
-    /// under a `Reranker` too, whose search has its own scale and never
-    /// produced this number before. It describes the term [`Self::to_arena`]
-    /// emits: nothing is repaired after extraction (a shift's count is a
-    /// parameter of its node, never a class a choice could get wrong).
+    /// The price of the selected term, including shared work and critical path.
     pub cost: ChoiceCost,
-    /// Which objective chose [`Self::choices`], and what the sharing-aware
-    /// pass cost — `ExtractionObjective::External` under a `Reranker`.
-    /// A cost quoted without this is a cost from an unknown extractor.
+    /// Which pass chose the term and what it cost to run.
     pub extraction: ExtractionReport,
     /// What the run did.
     pub stats: OptimizerStats,
 }
 
 impl Optimized {
+    /// Read-only settlement evidence for provenance and witness analysis.
+    #[must_use]
+    pub fn choices(&self) -> &[Option<usize>] {
+        &self.choices
+    }
+
     /// Stable node ids of the selected expression, children before parents.
     ///
     /// Only classes reachable from this result are included. The settlement
@@ -333,21 +299,10 @@ impl Optimized {
 /// One entry point from a saturated-and-extracted term to its optimized form,
 /// with every research lever an optional field that defaults to production.
 ///
-/// ```
-/// use pixelflow_ir::Kernel;
-/// use pixelflow_search::egraph::{Optimizer, Vocabulary, insert};
-///
-/// let term = Kernel::x().mul(&Kernel::x()).add(&Kernel::y());
-/// let mut optimizer = Optimizer::production();
-/// let mut egraph = optimizer.egraph(); // carries the rule set
-/// let root = insert(term.term(), &mut egraph, Vocabulary::Runtime).expect("supported");
-/// let out = optimizer.run(&mut egraph, root);
-/// let (arena, arena_root) = out.to_arena(&egraph, root);
-/// ```
-///
-/// The two-step — build the graph, then run — is not ceremony: the tiers
-/// insert their terms under different vocabularies, and that boundary is
-/// genuinely theirs. What they must not each decide for themselves is the rule set, the budget, the
+/// The two-step — build the graph, then run — is not ceremony: the three
+/// tiers insert their terms differently (an AST through `EGraphContext`, an
+/// arena through `add_arena`), and that boundary is genuinely theirs. What
+/// they must not each decide for themselves is the rule set, the budget, the
 /// cost model, and the extractor, which is exactly what this type owns.
 pub struct Optimizer {
     rules: RuleSet,
@@ -355,11 +310,9 @@ pub struct Optimizer {
     exploration: Exploration,
     cost: CostModel,
     shape: LatticeShape,
-    rerank: Option<Box<dyn Reranker>>,
-    guide: Option<Box<dyn SaturationGuide>>,
+    guide: Option<Box<dyn Policy>>,
     mask: Option<ApplicationMask>,
-    /// The guided episode's carried state — dedup set, feature constant,
-    /// rule-embedding cache — created on the first guided [`Self::run`] and
+    /// The guided episode's carried state — dedup set and feature constant — created on the first guided [`Self::run`] and
     /// reused by later ones, so a caller stepping an anytime curve through
     /// several application budgets on ONE e-graph sees one continuous guided
     /// run. `None` whenever `guide` is `None`.
@@ -449,7 +402,7 @@ fn tiered_ceiling_override() -> CeilingOverride {
 impl Optimizer {
     /// The production configuration: the production rule set,
     /// [`Budget::Production`], [`CostModel::latency_prior`], no lattice
-    /// (everything weighted by one), no reranker, no observer.
+    /// (everything weighted by one), no observer.
     #[must_use]
     pub fn production() -> Self {
         let model = SearchModel::production();
@@ -459,7 +412,6 @@ impl Optimizer {
             exploration: model.exploration.clone(),
             cost: model.costs.clone(),
             shape: LatticeShape::POINT,
-            rerank: None,
             guide: None,
             mask: None,
             episode: None,
@@ -511,28 +463,8 @@ impl Optimizer {
         self
     }
 
-    /// Refine the extraction with a `Reranker` over whole extractions.
-    ///
-    /// Use this for a cost that additive DP cannot express, such as a
-    /// schedule residual. The policy bounds the search. Each accepted
-    /// swap strictly improves the supplied whole-term score.
-    #[must_use]
-    pub fn rerank(mut self, rerank: Option<Box<dyn Reranker>>) -> Self {
-        self.rerank = rerank;
-        self
-    }
-
-    /// Order the rewrite candidates saturation applies.
-    ///
-    /// A [`SaturationGuide`] supplies
-    /// **order only** — it never constructs a rewrite action, never unions,
-    /// never sees a mutable e-graph. That is what makes law **L4** (see this
-    /// module's docs) hold without a numeric-equivalence suite: every
-    /// ordering leaves the graph holding a subset of the equalities an
-    /// exhaustive run would hold, and every node of the root's class denotes
-    /// the root's function, so the extracted term means the same thing under
-    /// any guide. A guide owes a *quality* measurement, not a correctness
-    /// argument.
+    /// A [`Policy`] ranks or discards matched rewrites. The runner alone
+    /// validates and commits each match, preserving equivalence under any policy.
     ///
     /// [`Self::production`] leaves this `None` and takes the unguided sweep,
     /// byte for byte. `Budget::Applications` is the budget a guided arm
@@ -543,7 +475,7 @@ impl Optimizer {
     /// can be re-pointed at a fresh guide without inheriting the previous
     /// one's dedup set.
     #[must_use]
-    pub fn guide(mut self, guide: Option<Box<dyn SaturationGuide>>) -> Self {
+    pub fn guide(mut self, guide: Option<Box<dyn Policy>>) -> Self {
         self.guide = guide;
         self.episode = None;
         self
@@ -557,7 +489,7 @@ impl Optimizer {
     /// (docs/archive/plans/2026-09-01-guide-return-to-go.md §4.1).
     ///
     /// A field, not a second saturation entry point, for the same reason
-    /// [`Self::rerank`] and [`Self::guide`] are fields: withholding an
+    /// [`Self::guide`] is a field: withholding an
     /// application is a *policy* over the same one loop, and #1085/#1108
     /// exist to keep there being one loop. Like every other lever it is
     /// covered by L4 — a withheld application can only leave the graph
@@ -636,7 +568,7 @@ impl Optimizer {
     /// canonical key fixes only up to commutative spelling: the key is
     /// order-free and the e-graph memo is not, so `(X + Y) * (Y + X)` keys
     /// one subterm and inserts two classes. It leaves out what only the extraction reads — the cost model,
-    /// the lattice, the reranker — and what changes no result: the observer
+    /// the lattice — and what changes no result: the observer
     /// and the wall-clock ceiling.
     ///
     /// It does not cover the [`Vocabulary`](super::Vocabulary): which terms
@@ -645,14 +577,16 @@ impl Optimizer {
     /// inserts under `Vocabulary::Runtime`. A second tier sharing a cache
     /// would have to add it.
     ///
-    /// `None` for a guided or masked run. A [`SaturationGuide`] has no
+    /// `None` for a scheduled, guided or masked run. A [`Policy`] has no
     /// identity to key on and reorders the sweep, and a replay mask withholds
     /// an application: neither run is a function of the input and the rules,
     /// so no graph it leaves may be served to another caller.
     #[must_use]
     pub fn saturation_key(&self) -> Option<SaturationKey> {
-        (self.guide.is_none() && self.mask.is_none())
-            .then(|| SaturationKey::of(self.rules.fingerprint(), self.budget, &self.exploration))
+        (self.guide.is_none()
+            && self.mask.is_none()
+            && !self.cost.extraction.evaluator.has_scheduler())
+        .then(|| SaturationKey::of(self.rules.fingerprint(), self.budget, &self.exploration))
     }
 
     /// The limits this optimizer's budget resolves to for an input of these
@@ -660,11 +594,19 @@ impl Optimizer {
     /// fixed while it varies only the application dimension.
     #[must_use]
     pub fn limits_for(&self, input: InputSize) -> Limits {
-        self.budget.with_preset(
-            self.exploration
-                .preset(input, &self.cost.extraction.trace)
-                .1,
-        )
+        self.run_budget(input).limits
+    }
+
+    pub(super) fn run_budget(&self, input: InputSize) -> RunBudget {
+        let (tier, config) = self
+            .exploration
+            .preset(input, &self.cost.extraction.evaluator);
+        RunBudget {
+            input,
+            tier,
+            limits: self.budget.with_preset(config),
+            ceiling: config.safety_ceiling,
+        }
     }
 
     /// How many distinct candidate keys the carried guided episode has
@@ -696,11 +638,19 @@ impl Optimizer {
     /// none, so a production graph records nothing.
     #[must_use]
     pub fn egraph(&self) -> Saturation {
-        let saturation = Saturation::over(self.rules.clone());
+        let mut saturation = Saturation::over(self.rules.clone());
+        saturation.set_binding_order(&self.exploration, &self.cost.extraction.evaluator);
         if self.has_observer() {
             return saturation;
         }
         saturation.without_journal()
+    }
+
+    /// Candidate deduplication belongs to one graph. A new input cannot
+    /// resume the episode of a previous call to the same compiler pass.
+    pub(crate) fn fresh_graph(&mut self) -> Saturation {
+        self.episode = None;
+        self.egraph()
     }
 
     /// Whether anything is attached to hear what saturation did.
@@ -729,21 +679,17 @@ impl Optimizer {
     /// reports success is the failure mode this API exists to remove.
     pub fn run(&mut self, egraph: &mut Saturation, root: EClassId) -> Optimized {
         let input = self.inserted_size(egraph);
-        self.run_bounded(egraph, root, self.limits_for(input), input)
+        self.run_bounded(egraph, root, self.run_budget(input))
     }
 
-    /// [`Self::run`] with the limits named outright — the seam
-    /// [`super::anytime`] steps a curve on, where each step's budget is the
-    /// *gap* to the next checkpoint and `input` is only still needed to
-    /// name the tier the ceiling belongs to.
-    pub(crate) fn run_bounded(
+    /// A checkpoint spends a portion of the original schedule.
+    pub(super) fn run_bounded(
         &mut self,
         egraph: &mut Saturation,
         root: EClassId,
-        limits: Limits,
-        input: InputSize,
+        budget: RunBudget,
     ) -> Optimized {
-        let stats = self.saturate_bounded(egraph, limits, input);
+        let stats = self.saturate_bounded(egraph, budget);
         self.extract(egraph, root, stats)
     }
 
@@ -761,7 +707,7 @@ impl Optimizer {
     /// was set and the saturation exceeded it.
     pub fn saturate_term(&mut self, egraph: &mut Saturation) -> OptimizerStats {
         let input = self.inserted_size(egraph);
-        self.saturate_bounded(egraph, self.limits_for(input), input)
+        self.saturate_bounded(egraph, self.run_budget(input))
     }
 
     /// Extract from a saturated `egraph` under this configuration's cost model
@@ -773,22 +719,13 @@ impl Optimizer {
     /// through so an [`Optimized`] reads the same whichever way it was made.
     #[must_use]
     pub fn extract(&self, egraph: &EGraph, root: EClassId, stats: OptimizerStats) -> Optimized {
-        // A reranked extraction reads the e-graph and no extraction problem,
-        // so none is built for it.
-        match self.rerank.as_ref() {
-            Some(reranker) => self.reranked(reranker.as_ref(), egraph, root, stats),
-            None => self.extract_over(Frozen::new(egraph.as_frozen(), root).problem(), stats),
-        }
+        let frozen = Frozen::new(egraph.as_frozen(), root);
+        self.extract_over(frozen.problem(), stats)
     }
 
-    /// [`Self::extract`] over an extraction problem already read from its
-    /// graph, for an optimizer with no reranker: a cache that holds one
-    /// saturated graph for many shapes holds the problem beside it
-    /// ([`Frozen`]), so each shape adds its weights and its settlement and
-    /// nothing else.
-    #[must_use]
+    /// Price a reusable, immutable search space for this lattice.
     pub(crate) fn extract_over(&self, problem: Problem<'_>, stats: OptimizerStats) -> Optimized {
-        let dag = self.settle_over(problem, "Optimizer::extract_over");
+        let dag = self.settle_over(problem);
         let cost = dag.cost();
         Optimized {
             choices: dag.choices,
@@ -803,35 +740,14 @@ impl Optimizer {
     /// Budgeted search may stop after any successful rewrite. There is no
     /// saturation report to attach and no additional rule should run.
     ///
-    /// # Panics
-    ///
-    /// This entry is for the lattice DP. An optimizer with a reranker must
-    /// use [`Self::extract`] with its real saturation statistics.
     #[must_use]
     pub fn extract_prefix(&self, graph: &EGraph, root: EClassId) -> (ExprArena, ExprId) {
         let frozen = graph.as_frozen();
-        self.settle_over(
-            Frozen::new(frozen, root).problem(),
-            "Optimizer::extract_prefix",
-        )
-        .to_arena(frozen)
+        self.settle_over(Frozen::new(frozen, root).problem())
+            .to_arena(frozen)
     }
 
-    fn settle_over(
-        &self,
-        problem: Problem<'_>,
-        site: &'static str,
-    ) -> super::extract::ExtractedDAG {
-        assert!(
-            self.rerank.is_none(),
-            "{site}: a reranker scores an `Extraction`, which lends an `&EGraph`, and a \
-             frozen graph is not one; rerank through `Optimizer::extract`. The runtime tier's optimizer \
-             sets no reranker (`runtime_optimizer`)."
-        );
-        // Both the cost and the term are those of the settlement — the DP's
-        // table is priced after settlement rather than read off the DP
-        // (#1111) — and the term is well-founded by construction (children chosen
-        // before their consumers).
+    fn settle_over(&self, problem: Problem<'_>) -> super::extract::ExtractedDAG {
         super::extract::extract_dag_over(
             problem,
             &Pricing {
@@ -841,10 +757,10 @@ impl Optimizer {
         )
     }
 
-    pub(crate) fn exploration_policy(&self) -> Policy<'_> {
-        Policy {
-            exploration: &self.exploration,
-            trace: &self.cost.extraction.trace,
+    pub(crate) fn exploration_policy(&self) -> super::decision::ExplorationOrder<'_> {
+        super::decision::ExplorationOrder {
+            policy: &self.exploration,
+            evaluator: &self.cost.extraction.evaluator,
         }
     }
 
@@ -877,36 +793,6 @@ impl Optimizer {
             .dag
     }
 
-    /// The reranker's extraction. Its search has its own scale entirely, so
-    /// its cost is read from the term it returns, as the DP's is (#1111); the
-    /// term is its [`Extraction`](super::extract::Extraction)'s, well-founded
-    /// by construction.
-    fn reranked(
-        &self,
-        reranker: &dyn Reranker,
-        egraph: &EGraph,
-        root: EClassId,
-        stats: OptimizerStats,
-    ) -> Optimized {
-        let (_, extraction) = IncrementalExtractor::with_policy(reranker, &self.cost.extraction)
-            .extract_choices_only(egraph, root);
-        let selection = extraction.to_selection();
-        let cost = selection.price(
-            egraph.as_frozen(),
-            &Pricing {
-                costs: &self.cost,
-                shape: self.shape,
-            },
-        );
-        Optimized {
-            choices: selection.to_map(egraph.as_frozen()),
-            selection,
-            cost,
-            extraction: ExtractionReport::external(),
-            stats,
-        }
-    }
-
     /// The size of the input `egraph` was handed, read off its class count.
     ///
     /// Only the first call on a graph can read it: once rules have fired the
@@ -926,12 +812,13 @@ impl Optimizer {
         }
     }
 
-    fn saturate_bounded(
-        &mut self,
-        egraph: &mut Saturation,
-        limits: Limits,
-        input: InputSize,
-    ) -> OptimizerStats {
+    fn saturate_bounded(&mut self, egraph: &mut Saturation, budget: RunBudget) -> OptimizerStats {
+        let RunBudget {
+            input,
+            tier,
+            limits,
+            ceiling: safety_ceiling,
+        } = budget;
         // Before the run, so a long research run does not discover at its end
         // that its graph never kept the journal the observer was to hear.
         #[cfg(feature = "provenance-journal")]
@@ -949,14 +836,11 @@ impl Optimizer {
         egraph.set_replay_mask(self.mask.clone());
         let saturation = self.saturate(egraph, limits);
 
-        // Name and budget from one lookup, so the panic below cannot name a
-        // tier other than the one whose ceiling it is asserting.
-        let (tier, tier_config) = self.exploration.preset(input, &super::decision::Trace::OFF);
         let ceiling = match self.hard_ceiling {
             HardCeiling::None => None,
             HardCeiling::Fixed(d) => Some(d),
             HardCeiling::Tiered => match tiered_ceiling_override() {
-                CeilingOverride::UseTierDefault => Some(tier_config.safety_ceiling),
+                CeilingOverride::UseTierDefault => Some(safety_ceiling),
                 CeilingOverride::Fixed(d) => Some(d),
                 CeilingOverride::Disabled => None,
             },
@@ -1003,7 +887,7 @@ impl Optimizer {
 impl Optimizer {
     /// The one place this type decides *how* saturation runs: the unguided
     /// sweep, or the guided ordering when a
-    /// [`SaturationGuide`] is set.
+    /// [`Policy`] is set.
     ///
     /// Both arms are held to the same [`Limits`] and report the same
     /// [`SaturationStats`], and neither can report
@@ -1014,12 +898,17 @@ impl Optimizer {
     /// application counter (the budget's denominator) meaning one thing.
     fn saturate(&mut self, egraph: &mut Saturation, limits: Limits) -> SaturationStats {
         let Some(guide) = self.guide.as_ref() else {
-            return egraph.saturate_ordered(limits, self.exploration_policy());
+            return egraph.saturate_ordered(
+                limits,
+                &self.exploration,
+                &self.cost.extraction.evaluator,
+            );
         };
         assert!(
             self.exploration.rule == Exploration::DEFAULT.rule
                 && self.exploration.class == Exploration::DEFAULT.class
-                && self.exploration.scan == Exploration::DEFAULT.scan,
+                && self.exploration.scan == Exploration::DEFAULT.scan
+                && self.exploration.rebuild == Exploration::DEFAULT.rebuild,
             "a guide replaces the deterministic sweep. Configure exploration.guided for guided ordering"
         );
         self.episode
@@ -1028,10 +917,7 @@ impl Optimizer {
                 egraph,
                 guide.as_ref(),
                 limits,
-                Policy {
-                    exploration: &self.exploration,
-                    trace: &self.cost.extraction.trace,
-                },
+                (&self.exploration, &self.cost.extraction.evaluator),
             )
     }
 }
@@ -1044,15 +930,14 @@ impl Default for Optimizer {
 
 #[cfg(test)]
 mod tests {
+    use super::super::policy::{Candidate, Decision, SearchContext};
     use super::*;
-    use crate::egraph::extract::Extraction;
-    use crate::nnue::guide::CandidateSummary;
 
     struct Flat;
 
-    impl SaturationGuide for Flat {
-        fn score_candidates(&self, candidates: &[CandidateSummary]) -> Vec<f32> {
-            vec![0.0; candidates.len()]
+    impl Policy for Flat {
+        fn evaluate(&self, _: SearchContext, candidates: &[Candidate<'_>]) -> Vec<Decision> {
+            vec![Decision::Explore(0.0); candidates.len()]
         }
     }
 
@@ -1141,36 +1026,5 @@ mod tests {
             .observe(Some(Box::new(KeepJournal)))
             .no_ceiling();
         let _optimized = observed.run(&mut egraph, root);
-    }
-
-    /// A reranker scores an `Extraction`, which lends an `&EGraph`; a problem
-    /// read from a frozen graph has none to lend. The entry that takes one
-    /// refuses an optimizer holding a reranker, rather than extract without it
-    /// and report a term the reranker never saw.
-    struct Zero;
-    impl Reranker for Zero {
-        fn score(&self, _extraction: &Extraction<'_>, _arena: &ExprArena) -> f64 {
-            0.0
-        }
-    }
-
-    #[test]
-    #[should_panic(expected = "Optimizer::extract_prefix: a reranker")]
-    fn extracting_a_partial_graph_refuses_a_reranker() {
-        let mut saturation = Optimizer::production().egraph();
-        let root = saturation.add(crate::egraph::ENode::Var(0));
-        let optimizer = Optimizer::production().rerank(Some(Box::new(Zero)));
-        let _term = optimizer.extract_prefix(saturation.graph(), root);
-    }
-
-    #[test]
-    #[should_panic(expected = "Optimizer::extract_over: a reranker")]
-    fn extracting_over_a_frozen_graph_refuses_a_reranker() {
-        let mut saturation = Optimizer::production().egraph();
-        let root = saturation.add(crate::egraph::ENode::Var(0));
-        let mut optimizer = Optimizer::production().rerank(Some(Box::new(Zero)));
-        let stats = optimizer.saturate_term(&mut saturation);
-        let _optimized =
-            optimizer.extract_over(Frozen::new(saturation.as_frozen(), root).problem(), stats);
     }
 }

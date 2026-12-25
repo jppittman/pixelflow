@@ -12,8 +12,8 @@
 //!
 //! # What "agree" means
 //!
-//! Never bit-identical (item 4 of the note: the tiers' estimates differ by
-//! design, and the optimizer fuses and reassociates). A lane is compared only
+//! The optimizer may fuse and reassociate differently on the two tiers
+//! (item 4 of the note). A lane is compared only
 //! where an `f64` oracle written here, sharing no code with the compiler, is
 //! well-conditioned: evaluated at `(x, y)` and at `(x, y)(1 ± ε)` it moves by
 //! no more than a bounded multiple of `ε` times the magnitude of its terms.
@@ -28,9 +28,9 @@
 //!   optimizer chose (fused or not), so the difference is a few ulps of the
 //!   sum of the terms' magnitudes. `1e-5` of it; `1e-4` for the two kernels
 //!   that sum thousands of terms;
-//! - `Recip` and `Rsqrt` (AGENTS.md, "Floating point at the edges"): `rcpps`
-//!   and `rsqrtps` are good to `1.5 * 2^-12`, `vrcp14ps` and `vrsqrt14ps` to
-//!   `2^-14`, so two tiers differ by at most `4.3e-4` of a term: `5e-4`;
+//! - `Recip` and `Rsqrt` retain the original `5e-4` bound on terms computed
+//!   with estimates. Both x86 emitters now use hardware division. Direct
+//!   instruction tests check those results against the rounded quotient.
 //! - `sin`/`cos`: the degree-11 Chebyshev polynomial is accurate to `6e-7`
 //!   absolute (`SIN_CHEB` in `pixelflow-ir`'s `passes`), so two tiers differ
 //!   by at most about `1.2e-6` plus rounding: `4e-6` absolute;

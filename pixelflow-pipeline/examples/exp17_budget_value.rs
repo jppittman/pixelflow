@@ -42,7 +42,7 @@ use pixelflow_pipeline::global_refinement::{
     CompactGraphView, GlobalRefinementConfig, ProductionBaseline, ScreeningPolicy,
     run_global_refinement,
 };
-use pixelflow_search::egraph::{ENodeId, RuleIdx};
+use pixelflow_search::egraph::native::{ENodeId, RuleIdx};
 
 #[path = "support/lattice_fixtures.rs"]
 mod lattice_fixtures;
