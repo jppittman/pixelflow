@@ -1,0 +1,558 @@
+//! Compile and bind the discrete producers selected by schedule extraction.
+use super::Decisions;
+use super::domain;
+use crate::Kernel;
+use crate::{
+    Manifold, PlaneRegion, Uniform, UniformBlock,
+    lattice::manifold::{DiscreteArgument, DiscreteParam, ProgramLayout},
+};
+use alloc::{sync::Arc, vec, vec::Vec};
+
+struct Producer {
+    code: Manifold,
+    block: UniformBlock,
+    args: Vec<(usize, Uniform)>,
+    input: DiscreteParam,
+    gates: Vec<domain::Gate>,
+    samples: Arc<Vec<f32>>,
+    ready: bool,
+}
+
+/// Immutable snapshots of the index tables are shared by all bands of a frame.
+#[derive(Default)]
+pub struct Tables(Vec<Producer>);
+
+/// Physical binding and demand layout for comparing compiled frame variants.
+/// This records the wiring alongside the code. Compare the emitted entries
+/// and the scene's specialization guard separately.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TableLayout {
+    residual: ProgramLayout,
+    producers: Vec<(ProgramLayout, Vec<domain::Gate>)>,
+}
+
+impl Tables {
+    /// Describe one variant without filling its planes or binding a frame.
+    /// Identities are relative to the supplied scene arguments and the
+    /// table order, so separate compilations can be compared directly.
+    ///
+    /// # Panics
+    /// A residual with unaccounted input slots or a mismatched table
+    /// parameter list does not describe a compiled frame variant.
+    #[must_use]
+    pub fn layout(&self, program: &Manifold, params: &[Uniform]) -> TableLayout {
+        let inputs: Vec<_> = self.0.iter().map(|p| p.input).collect();
+        let residual = program.program_layout(params, &inputs);
+        let producers = self
+            .0
+            .iter()
+            .map(|p| {
+                for &(slot, u) in &p.args {
+                    assert_eq!(
+                        params[slot].identity(),
+                        u.identity(),
+                        "index binding changed"
+                    );
+                }
+                (p.code.program_layout(params, &[]), p.gates.clone())
+            })
+            .collect();
+        TableLayout {
+            residual,
+            producers,
+        }
+    }
+
+    /// Compile one entry per distinct index factor of a closed field.
+    ///
+    /// # Panics
+    /// Fails if an index would escape its loop, substitution fails to
+    /// recover the original term, or a producer has no reader.
+    #[must_use]
+    pub fn compile(residual: &Kernel, decisions: &Decisions, params: &[Uniform]) -> Self {
+        let images = pixelflow_codegen::jit_cache::FrameImages::new(None);
+        decisions.tables(residual, params, |k, shape| images.extracted(k, shape))
+    }
+
+    /// Compile only the selected index factors under the policy captured
+    /// at frame extraction. No further search changes the proven expression.
+    ///
+    /// # Panics
+    /// Fails on an invalid producer ABI or code generation failure.
+    #[must_use]
+    pub fn compile_with_search(
+        residual: &Kernel,
+        decisions: &Decisions,
+        params: &[Uniform],
+    ) -> Self {
+        let images = pixelflow_codegen::jit_cache::FrameImages::new(Some(&decisions.model));
+        decisions.tables(residual, params, |k, shape| images.extracted(k, shape))
+    }
+}
+
+impl Decisions {
+    fn tables(
+        &self,
+        residual: &Kernel,
+        params: &[Uniform],
+        compile: impl Fn(
+            &Kernel,
+            pixelflow_ir::LatticeShape,
+        ) -> Result<
+            pixelflow_codegen::jit_cache::Linked,
+            pixelflow_codegen::CompileError,
+        >,
+    ) -> Tables {
+        let decisions = self;
+        if decisions.indices.is_empty() {
+            return Tables::default();
+        }
+        let factors = decisions.indices.clone();
+        let decls: Vec<_> = params.iter().map(|u| u.decl()).collect();
+        let keys: Vec<_> = factors.iter().map(|(input, _)| input.id).collect();
+        let mut readers = domain::readers(residual, &decls, &keys);
+        let programs = factors
+            .into_iter()
+            .map(|(decl, body)| {
+                let input = DiscreteParam::for_declaration(decl);
+                let [n, _] = input.extent();
+                // This exact arithmetic is the term validated at the cut.
+                // Independently optimizing each port can give two readers
+                // different rounded values for the same hash or threshold.
+                let code = Manifold::regions_with(&body, input.extent(), [], &compile);
+                let args = params
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|(_, u)| code.uniforms().contains(&u.decl()))
+                    .collect();
+                let reader = readers
+                    .remove(&decl.id)
+                    .expect("index factor has no reader");
+                Producer {
+                    block: code.block(),
+                    code,
+                    args,
+                    input,
+                    gates: reader.gates,
+                    ready: false,
+                    samples: Arc::new(vec![0.; n as usize]),
+                }
+            })
+            .collect();
+        Tables(programs)
+    }
+}
+
+impl Tables {
+    /// All prepared one-dimensional producer entries in table order.
+    pub fn resident_entries(
+        &self,
+    ) -> impl Iterator<Item = &pixelflow_codegen::emit::CompiledKernel> {
+        self.0.iter().flat_map(|p| p.code.resident_entries())
+    }
+
+    /// Attach this schedule's frame inputs alongside lazily cached planes.
+    ///
+    /// # Panics
+    /// Requires the open program built for this schedule's residual.
+    #[must_use]
+    pub fn attach(&self, code: Manifold, cache: &crate::lattice::manifold::PlaneCache) -> Manifold {
+        if self.0.is_empty() {
+            return code.with_cache(cache);
+        }
+        let inputs: Vec<_> = self.0.iter().map(|p| p.input).collect();
+        code.with_cached_planes(cache, &inputs)
+    }
+
+    /// Whether a frame argument is consumed by any index producer.
+    #[must_use]
+    pub fn reads(&self, arg: Uniform) -> bool {
+        self.0.iter().any(|p| p.args.iter().any(|(_, u)| *u == arg))
+    }
+
+    /// Counts of entries and scalar elements across all producers.
+    #[must_use]
+    pub fn size(&self) -> (usize, usize) {
+        (self.0.len(), self.0.iter().map(|p| p.samples.len()).sum())
+    }
+
+    /// Fill each demanded table once. Earlier frames keep their snapshots.
+    ///
+    /// # Panics
+    /// Fails if a producer rejects one of its declared frame arguments.
+    #[must_use]
+    pub fn bind(&mut self, values: &[f32]) -> Vec<DiscreteArgument> {
+        if self.0.is_empty() {
+            return Vec::new();
+        }
+        // SAFETY: gate comparisons and producers must see the same
+        // subnormal inputs as raster workers. Restore the binding thread's
+        // floating-point mode before returning the immutable snapshot.
+        let _guard = unsafe { crate::FastMathGuard::new() };
+        self.0
+            .iter_mut()
+            .map(|p| {
+                if (!p.ready || !p.args.is_empty()) && p.gates.iter().all(|g| g.admits(values)) {
+                    for &(slot, arg) in &p.args {
+                        p.block.set(arg, values[slot]).expect("bind index input");
+                    }
+                    let n = p.samples.len();
+                    p.code.with_uniforms(&p.block).collapse_rows(
+                        PlaneRegion::at_index(n, 1, 0, 0),
+                        Arc::make_mut(&mut p.samples).as_mut_slice(),
+                        n,
+                    );
+                    p.ready = true;
+                }
+                p.input.snapshot(p.samples.clone())
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use super::super::{Domains, Plan, SearchModel};
+
+    fn schedule(
+        field: &Kernel,
+        extent: [u32; 2],
+        params: &[Uniform],
+        model: &SearchModel,
+    ) -> (Kernel, Decisions) {
+        Plan::frame(
+            field,
+            crate::lattice::materialize::Frame {
+                extent,
+                varying: params,
+                sampling: None,
+                frames: core::num::NonZeroU32::MIN,
+                model,
+                domains: Domains::WithIndices,
+            },
+        )
+        .unwrap()
+        .0
+    }
+
+    fn plan_for(field: &Kernel, extent: [u32; 2], params: &[Uniform]) -> (Tables, Kernel) {
+        let (k, d) = schedule(field, extent, params, &SearchModel::default());
+        (Tables::compile(&k, &d, params), k)
+    }
+
+    fn term(index: &Kernel, u: &Kernel) -> Kernel {
+        let a = index.add(u);
+        let b = a.mul(&a).add(&a);
+        b.mul(&b)
+    }
+
+    fn distance(index: &Kernel, u: &Kernel) -> Kernel {
+        let delta = Kernel::x().sub(&term(index, u));
+        delta.mul(&delta).add(&Kernel::y())
+    }
+
+    #[test]
+    fn frame_layout_uses_argument_positions_and_gate_limits_instead_of_ids() {
+        let layout = |arg_slot: usize, threshold, n| {
+            let shape = [64, 12];
+            let params = [Uniform::new(0.), Uniform::new(0.)];
+            let arg = params[arg_slot].kernel();
+            let active = params[1 - arg_slot]
+                .kernel()
+                .gt(&Kernel::constant(threshold));
+            let field = active.select(Kernel::min_over(n, |i| distance(i, &arg)), 0.);
+            let model = SearchModel::default();
+            let (k, d) = schedule(&field, shape, &params, &model);
+            let mut tables = Tables::compile_with_search(&k, &d, &params);
+            assert_eq!(tables.size().0, 1);
+            let program = tables.attach(
+                Manifold::compile_pixel_bands_with_search(
+                    &k,
+                    crate::lattice::manifold::Bands {
+                        extent: shape,
+                        rows: 4,
+                    },
+                    &model,
+                ),
+                &d.prepare_shared_with_search(),
+            );
+            let first = tables.layout(&program, &params);
+            let bound = program.with_inputs(&tables.bind(&[3., 2.]));
+            assert_eq!(first, tables.layout(&bound, &params));
+            first
+        };
+        let reference = layout(0, 1., 8);
+        assert_eq!(reference, layout(0, 1., 8));
+        assert_ne!(reference, layout(1, 1., 8));
+        assert_ne!(reference, layout(0, 0., 8));
+        assert_ne!(reference, layout(0, 1., 7));
+    }
+
+    #[test]
+    fn frame_layout_compares_capture_contents_and_rebound_plane_inputs() {
+        let shape = [8, 8];
+        let layout = |value, default| {
+            let slot = DiscreteParam::new(shape);
+            let arg = Uniform::new(default);
+            let input = slot.capture(slot.nearest(), Arc::from(vec![value; 64]));
+            let program = Manifold::compile(&input.add(&arg.kernel()), shape);
+            Tables::default().layout(&program, &[])
+        };
+        let original = layout(3., 0.);
+        assert_eq!(original, layout(3., 0.));
+        assert_ne!(original, layout(2., 0.));
+        assert_ne!(original, layout(3., 1.));
+    }
+
+    #[test]
+    fn explicit_table_emission_uses_the_frame_policy_once() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        let events = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&events);
+        let model = SearchModel::default().observe(move |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+        });
+        let arg = Uniform::new(0.);
+        let field = Kernel::min_over(32, |i| distance(i, &arg.kernel()));
+        let (residual, choices) = schedule(&field, [64, 12], &[arg], &model);
+        assert_eq!(choices.indices.len(), 1);
+        let ordinary = Tables::compile(&residual, &choices, &[arg]);
+        assert_eq!(ordinary.resident_entries().count(), 1);
+        events.store(0, Ordering::Relaxed);
+        let mut tables = Tables::compile_with_search(&residual, &choices, &[arg]);
+        assert_eq!(tables.resident_entries().count(), 1);
+        assert!(
+            events.swap(0, Ordering::Relaxed) > 0,
+            "producer bypassed the explicit policy"
+        );
+        assert_eq!(tables.bind(&[0.])[0].binding().1[0], 0.);
+        assert_eq!(tables.bind(&[1.])[0].binding().1[0], 4.);
+        assert_eq!(
+            events.load(Ordering::Relaxed),
+            0,
+            "binding must not compile"
+        );
+    }
+
+    #[test]
+    fn one_table_per_domain_and_snapshots_keep_integer_samples() {
+        let arg = Uniform::new(0.);
+        let u = arg.kernel();
+        let a = Kernel::min_over(4, |i| distance(i, &u));
+        let b = Kernel::sum_over(4, |i| distance(i, &u));
+        let c = Kernel::min_over(7, |i| distance(i, &u));
+        let input = a.add(&b).add(&c);
+        let (mut plan, residual) = plan_for(&input, [64, 12], &[arg]);
+        assert_eq!(plan.size(), (2, 11));
+        let first = plan.bind(&[0.]);
+        let second = plan.bind(&[1.]);
+        for (tables, bias) in [(&first, 0.), (&second, 1.)] {
+            for table in tables {
+                let (_, entries) = table.binding();
+                for (i, &val) in entries.iter().enumerate() {
+                    let x = i as f32 + bias;
+                    assert_eq!(val, (x * x + x) * (x * x + x));
+                }
+            }
+        }
+        assert!(residual.root().free_index().is_none());
+        let code = Manifold::compile(&residual, [64, 12]).with_inputs(&first);
+        let expected = Manifold::compile(&input, [64, 12]);
+        for x in [0., 5., 31.] {
+            assert_eq!(code.eval_at(x, 2.), expected.eval_at(x, 2.));
+        }
+    }
+
+    #[test]
+    fn a_hash_is_the_same_arithmetic_on_the_index_lattice() {
+        let t = Uniform::new(98.27);
+        let u = t.kernel();
+        let hash = |i: &Kernel| {
+            let key = i.mul(&Kernel::constant(7.31)).add(&u);
+            let value = key
+                .mul(&Kernel::constant(12.9898))
+                .sin()
+                .mul(&Kernel::constant(43758.547));
+            value.sub(&value.floor()).mul(&Kernel::constant(360.))
+        };
+        let field = Kernel::min_over(40, |i| Kernel::x().sub(&hash(i)).abs().add(&Kernel::y()));
+        let (mut tables, _) = plan_for(&field, [960, 540], &[t]);
+        assert_eq!(tables.size(), (1, 40));
+        let mut expected = [0f32; 40];
+        let reference = Manifold::regions_with(
+            &hash(&Kernel::x()),
+            [40, 1],
+            [],
+            pixelflow_codegen::jit_cache::compile_extracted,
+        );
+        reference.collapse_rows(PlaneRegion::at_index(40, 1, 0, 0), &mut expected, 40);
+        let first = tables.bind(&[98.27]);
+        assert_eq!(first[0].binding().1, &expected);
+    }
+
+    #[test]
+    fn matrix_controls_the_index_cut_and_preserves_spatial_inputs() {
+        let field = Kernel::min_over(5, |i| distance(i, &Kernel::y()));
+        assert_eq!(plan_for(&field, [32, 4], &[]).0.size(), (0, 0));
+        let t = Uniform::new(0.);
+        let moving = Kernel::min_over(8, |i| distance(i, &t.kernel()));
+        let mut model = SearchModel::default();
+        let selected = |m: &SearchModel| schedule(&moving, [64, 32], &[t], m).1.indices.len();
+        assert_eq!(selected(&model), 1);
+        model.calls.materialize.read = 1_000_000;
+        assert_eq!(selected(&model), 0);
+    }
+
+    #[test]
+    fn only_a_closed_argument_can_prove_the_table_extent() {
+        let n = Uniform::new(18.);
+        let t = Uniform::new(0.);
+        let field = Kernel::over_values(
+            pixelflow_ir::Monoid::MIN,
+            &Kernel::constant(0.),
+            &n.kernel(),
+            |i| distance(i, &t.kernel()),
+        );
+        let sizes = |args: &[Uniform]| {
+            let frames = core::num::NonZeroU32::MIN;
+            let ((k, decisions), _) = Plan::frame(
+                &field,
+                crate::lattice::materialize::Frame {
+                    extent: [64, 32],
+                    varying: args,
+                    sampling: Some(super::super::Automatic { frames }.into()),
+                    frames,
+                    model: &SearchModel::default(),
+                    domains: Domains::WithIndices,
+                },
+            )
+            .unwrap();
+            Tables::compile(&k, &decisions, args).size()
+        };
+        assert_eq!(sizes(&[t]), (1, 18));
+        assert_eq!(sizes(&[t, n]), (0, 0));
+    }
+
+    #[test]
+    fn identical_specialized_recipes_keep_distinct_source_choices() {
+        let live = Uniform::new(1.);
+        let fold = |capture: Uniform| {
+            Kernel::min_over(18, |i| distance(i, &capture.kernel().add(&live.kernel())))
+        };
+        let field = fold(Uniform::new(0.)).add(&fold(Uniform::new(0.)));
+        let frames = core::num::NonZeroU32::MIN;
+        let ((k, decisions), _) = Plan::frame(
+            &field,
+            crate::lattice::materialize::Frame {
+                extent: [64, 32],
+                varying: &[live],
+                sampling: Some(super::super::Automatic { frames }.into()),
+                frames,
+                model: &SearchModel::default(),
+                domains: Domains::WithIndices,
+            },
+        )
+        .unwrap();
+        let mut plan = Tables::compile(&k, &decisions, &[live]);
+        assert_eq!(plan.size(), (1, 18));
+        assert_eq!(plan.bind(&[2.])[0].binding().1[0], 36.);
+    }
+
+    #[test]
+    fn a_contradiction_cannot_taint_an_index_with_pixel_variance() {
+        let t = Uniform::new(0.);
+        let p = Kernel::x().gt(&Kernel::constant(12.));
+        let q = Kernel::y().lt(&Kernel::constant(8.));
+        let impossible = p
+            .and(&q)
+            .and(&p.select(Kernel::constant(0.).gt(&Kernel::constant(1.)), &q));
+        let field = Kernel::min_over(8, |i| {
+            distance(i, &impossible.select(Kernel::x(), t.kernel()))
+        });
+        let (mut tables, _) = plan_for(&field, [64, 12], &[t]);
+        assert_eq!(tables.size(), (1, 8));
+        assert_eq!(tables.bind(&[2.])[0].binding().1[0], 36.);
+    }
+
+    #[test]
+    fn a_mixed_guard_can_exclude_every_pixel_or_keep_the_whole_table() {
+        let t = Uniform::new(0.);
+        let active = t.kernel().gt(&Kernel::constant(0.));
+        let left = Kernel::x().lt(&Kernel::constant(7.));
+        let body = Kernel::min_over(8, |i| distance(i, &t.kernel()));
+        let (mut tables, _) = plan_for(&active.and(&left).select(&body, 0.), [64, 12], &[t]);
+        let first = tables.bind(&[2.]);
+        assert_eq!(first[0].binding().1[0], 36.);
+        let idle = tables.bind(&[-1.]);
+        assert_eq!(first[0].binding().1.as_ptr(), idle[0].binding().1.as_ptr());
+        let (mut either, _) = plan_for(&active.or(&left).select(&body, 0.), [64, 12], &[t]);
+        assert_eq!(either.bind(&[-2.])[0].binding().1[0], 4.);
+    }
+
+    #[test]
+    fn subnormal_guard_uses_the_consumer_float_mode() {
+        let u = Uniform::new(0.);
+        let reduction = Kernel::min_over(4, |i| distance(i, &Kernel::constant(2.)));
+        let field = u.kernel().lt(&Kernel::constant(0.)).select(0., reduction);
+        let (mut tables, residual) = plan_for(&field, [32, 4], &[u]);
+        assert_eq!(tables.size(), (1, 4));
+        let tiny = core::hint::black_box(-f32::from_bits(1));
+        let args = tables.bind(&[tiny]);
+        let inline = Manifold::compile(&field, [32, 4]);
+        let indexed = Manifold::compile(&residual, [32, 4]).with_inputs(&args);
+        let at = |m: &Manifold| {
+            let mut block = m.block();
+            block.set(u, tiny).expect("bind guard");
+            m.with_uniforms(&block).eval_at(0., 0.)
+        };
+        // SAFETY: match raster evaluation and restore this test thread's mode.
+        let _guard = unsafe { crate::FastMathGuard::new() };
+        assert_eq!(at(&indexed), at(&inline));
+    }
+
+    #[test]
+    fn repeated_predicates_cancel_and_unknown_ones_keep_demand() {
+        let t = Uniform::new(0.);
+        let s = Uniform::new(0.);
+        let p = t.kernel().gt(&Kernel::constant(0.));
+        let q = s.kernel().lt(&Kernel::constant(1.));
+        let guard = p.and(&q).or(&p.and(&q.select(&q, &p)));
+        let factor = Kernel::min_over(8, |i| distance(i, &t.kernel()));
+        let (mut plan, _) = plan_for(&guard.select(&factor, 0.), [64, 32], &[t, s]);
+        assert_eq!(plan.size(), (1, 8));
+        let first = plan.bind(&[2., 3.]);
+        assert_eq!(first[0].binding().1[0], 36.);
+        let skipped = plan.bind(&[-1., 2.]);
+        assert_eq!(
+            first[0].binding().1.as_ptr(),
+            skipped[0].binding().1.as_ptr()
+        );
+        let unknown = t.kernel().sin().lt(&Kernel::constant(0.));
+        let (mut other, _) = plan_for(&p.or(&unknown).select(&factor, 0.), [64, 32], &[t]);
+        assert_eq!(other.bind(&[-2.])[0].binding().1[0], 4.);
+    }
+
+    #[test]
+    fn guard_can_only_skip_a_producer_when_all_readers_are_excluded() {
+        let input = Uniform::new(0.);
+        let guard = input.kernel().lt(&Kernel::constant(0.));
+        let k = Kernel::min_over(8, |i| distance(i, &input.kernel()));
+        let guarded = guard.select(&k, 0.);
+        let (mut plan, _) = plan_for(&guarded, [32, 4], &[input]);
+        assert_eq!(plan.size(), (1, 8));
+        let first = plan.bind(&[-2.]);
+        assert_eq!(first[0].binding().1[0], 4.);
+        let skipped = plan.bind(&[1.]);
+        assert_eq!(
+            first[0].binding().1.as_ptr(),
+            skipped[0].binding().1.as_ptr()
+        );
+        let (mut shared, _) = plan_for(&guarded.add(&k), [32, 4], &[input]);
+        assert_eq!(shared.bind(&[2.])[0].binding().1[0], 36.);
+    }
+}
+
+mod archive;

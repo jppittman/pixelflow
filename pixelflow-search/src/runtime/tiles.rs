@@ -4,11 +4,16 @@
 
 mod applications;
 pub mod cache_cost;
+mod cofactor;
+pub use cofactor::{Arm, Gate};
 mod frontier;
+pub(crate) mod indices;
+pub use indices::Domains;
+pub mod invocation;
 pub mod sweep;
 pub mod traversal;
 pub mod uniform_strip;
-mod work;
+pub(crate) mod work;
 use super::{Frozen, Job, Run, runtime_optimizer, saturated_for};
 use crate::egraph::{
     CostModel,
@@ -19,7 +24,10 @@ pub use applications::{
     Application, ApplicationPlan, Bake, applications, applications_with_search, repeated,
     repeated_sites, repeated_with_model, repeated_with_search,
 };
-pub use frontier::{BindingGuard, Candidate, Estimate, Frontier, Order, Quote};
+pub use frontier::{
+    BindingGuard, Candidate, Estimate, FrameInput, FramePlacement, FramePrices, Frontier,
+    LinkedCall, Order, Quote,
+};
 use pixelflow_ir::{
     ExprArena, ExprData, ExprId, LatticeShape, Lit, Node, OpKind, Term,
     arena::{UniformDecl, UniformIdentity},
@@ -136,38 +144,37 @@ pub fn pixel_tile_with_search(
     if plans.len() == 1 {
         return Ok(None);
     }
-    let price = |site, p: &TilePlan, backend, row: traversal::Weights| {
-        model.trace().price(
-            site,
-            traversal::COLUMNS,
-            traversal::Inputs::new(p, extent, backend).row(),
-            row.row(),
-        )
-    };
-    let frame = &plans[0];
-    let frame_cost = price(
-        Site::Frame(frame.tile),
-        frame,
-        target.frame_cost(frame),
-        model.traversal.frame,
-    );
-    Ok(plans
+    // The original frame is first and wins ties. Only supported plans enter
+    // the matrix, so a learned traversal cannot select an illegal tile.
+    let mut legal = Vec::new();
+    let mut rows = Vec::new();
+    for (i, plan) in plans.into_iter().enumerate() {
+        let (site, backend, weights) = if i == 0 {
+            (
+                Site::Frame(plan.tile),
+                target.frame_cost(&plan),
+                model.traversal.frame,
+            )
+        } else {
+            if plan.axes.is_empty() {
+                continue;
+            }
+            let Some(price) = target.tile_cost(&plan) else {
+                continue;
+            };
+            (Site::Tile(plan.tile), price, model.traversal.tile)
+        };
+        let input = traversal::Inputs::new(&plan, extent, backend);
+        rows.push((site, input.row(), weights.row()));
+        legal.push((i != 0).then_some(plan));
+    }
+    let ranks = model.evaluator().schedule(traversal::COLUMNS, &rows);
+    let (_, winner) = ranks
         .into_iter()
-        .filter(|p| !p.axes.is_empty())
-        .filter_map(|p| {
-            Some((
-                price(
-                    Site::Tile(p.tile),
-                    &p,
-                    target.tile_cost(&p)?,
-                    model.traversal.tile,
-                ),
-                p,
-            ))
-        })
-        .filter(|(cost, _)| *cost < frame_cost)
-        .min_by_key(|(cost, _)| *cost)
-        .map(|(_, plan)| plan))
+        .zip(legal)
+        .min_by_key(|(rank, _)| *rank)
+        .expect("the original frame is always legal");
+    Ok(winner)
 }
 
 /// Recognize floor(axis * scale). Verify every coordinate instead of

@@ -14,7 +14,8 @@
 //! for a measurement harness to record. That is deliberate — an allocator that
 //! optimized this number is exactly the thing the measurements above refused.
 //!
-//! The counting is done by [`EmitTraffic::of`] over the allocated blocks: each
+//! Register peaks and carry decisions come from the scan. [`EmitTraffic::of`]
+//! counts the resulting instructions over the allocated blocks. Each
 //! instruction the allocator inserted carries the reason it did
 //! ([`Origin`]), so an instruction is counted by why it exists and nothing
 //! decorates an encoder.
@@ -53,6 +54,12 @@ pub struct ScopeTraffic {
     /// slot this kernel wrote, which is why it is counted apart from the loads
     /// and the stores.
     pub remats: u64,
+    /// All emitted rematerialization instructions, including the pool reads
+    /// in `remats`, register-only idioms and recomputations.
+    pub rematerializations: u64,
+    /// Emitted allocator copy instructions, including destructive operand
+    /// copies and loop moves. Counts records before instruction encoding.
+    pub copies: u64,
     /// Stack stores emitted: spills, parks, a fold's slot-held roots.
     pub stores: u64,
     /// Bytes of machine code the scope's own instructions occupy, excluding
@@ -65,7 +72,9 @@ impl ScopeTraffic {
     /// the 2026-09-04 measurements found does not predict AVX-512 time.
     #[must_use]
     const fn memory_ops(&self) -> u64 {
-        self.loads + self.stores
+        self.loads
+            .checked_add(self.stores)
+            .expect("scope memory operations exceed u64")
     }
 }
 
@@ -163,11 +172,23 @@ pub struct EmitTraffic {
     pub scaffold: ScopeTraffic,
     /// Bytes one spilled register occupies: the backend's vector width.
     pub vector_bytes: u32,
-    /// Vector registers the allocator hands out: the size of its pool. The
-    /// selection pipeline leases the whole file, and counts it so.
+    /// Vector registers available in the active pool, including any reduction
+    /// for a caller's register convention.
     pub pool: u8,
-    /// Parked roots that hold a register across the scopes inside them
-    /// rather than a slot.
+    /// Peak simultaneously leased physical vector registers. Each file has
+    /// its own peak over this allocation. Includes temporary leases, counts
+    /// a tied register once, excludes reserved hardware registers and free
+    /// leases. These peaks need not occur at the same instruction.
+    pub peak_vector: u8,
+    /// Peak general registers, including live ABI inputs and temporary spill
+    /// addresses at their insertion points. Unused entry arguments are dead.
+    pub peak_general: u8,
+    /// Peak simultaneously leased opmask registers.
+    pub peak_opmask: u8,
+    /// Peak simultaneously leased flags registers.
+    pub peak_flags: u8,
+    /// Selected (loop, value) pairs, including parameters and invariants.
+    /// An outer carry spanning nested loops counts once. No trip weighting.
     pub carried: u64,
 }
 
@@ -176,8 +197,7 @@ impl EmitTraffic {
     /// instructions as the driver tallied them, its loads and stores by why the
     /// allocator inserted them, and its bytes between its blocks' addresses.
     /// The function's frame and return are the body's instructions here, so
-    /// the scaffold is empty and nothing is carried. The pool is the whole
-    /// vector file, which the allocator leases from.
+    /// the scaffold is empty. The allocator records the peak leases and carries.
     #[must_use]
     pub(super) fn of<B: IsaBackend>(allocated: &Allocated<'_, B>, assembled: &Assembled) -> Self {
         let mut scopes = alloc::vec![ScopeTraffic::default(); allocated.scheduled.len()];
@@ -196,8 +216,12 @@ impl EmitTraffic {
             scope.bytes += (assembled.address(end) - assembled.address(block.label)) as u64;
             for emitted in &block.insts {
                 match emitted.origin {
-                    Origin::Selected | Origin::Copy => {}
-                    Origin::Remat => scope.remats += u64::from(B::reads_pool(&emitted.inst)),
+                    Origin::Selected => {}
+                    Origin::Copy => scope.copies += 1,
+                    Origin::Remat => {
+                        scope.rematerializations += 1;
+                        scope.remats += u64::from(B::reads_pool(&emitted.inst));
+                    }
                     Origin::Reload => scope.loads += 1,
                     Origin::Spill => scope.stores += 1,
                 }
@@ -212,9 +236,12 @@ impl EmitTraffic {
             trips,
             scaffold: ScopeTraffic::default(),
             vector_bytes: B::FILE.vector_bytes() as u32,
-            pool: u8::try_from(B::FILE.members(FileId::Vector).len())
-                .expect("a vector file has far fewer than 256 registers"),
-            carried: 0,
+            pool: allocated.pressure.capacity(FileId::Vector),
+            peak_vector: allocated.pressure.peak(FileId::Vector),
+            peak_general: allocated.pressure.peak(FileId::General),
+            peak_opmask: allocated.pressure.peak(FileId::Opmask),
+            peak_flags: allocated.pressure.peak(FileId::Flags),
+            carried: allocated.carried,
         }
     }
 
@@ -231,13 +258,31 @@ impl EmitTraffic {
     /// The scaffold is excluded: it is the same code under every allocation of
     /// a kernel, so including it only adds a constant to both sides of every
     /// comparison this number exists to make.
+    ///
+    /// # Panics
+    /// If a scope lacks a matching trip count or vice versa, or if an exact
+    /// count overflows `u64`.
     #[must_use]
     pub fn dynamic_memory_ops(&self) -> Option<u64> {
-        self.scopes
-            .iter()
-            .zip(&self.trips)
-            .map(|(s, trips)| Some(s.memory_ops() * trips.known()?))
-            .sum()
+        assert_eq!(
+            self.scopes.len(),
+            self.trips.len(),
+            "each scope needs one trip count"
+        );
+        if self.trips.iter().any(|t| t.known().is_none()) {
+            return None;
+        }
+        let mut total = 0u64;
+        for (scope, trips) in self.scopes.iter().zip(&self.trips) {
+            let weighted = scope
+                .memory_ops()
+                .checked_mul(trips.weight())
+                .expect("weighted scope memory operations exceed u64");
+            total = total
+                .checked_add(weighted)
+                .expect("total memory operations exceed u64");
+        }
+        Some(total)
     }
 }
 
@@ -247,6 +292,151 @@ pub(super) use crate::selection::scope_ix;
 #[cfg(test)]
 mod tests {
     use super::{EmitTraffic, ScopeTraffic, Trips};
+
+    #[test]
+    fn simultaneous_leases_include_abi_reads_and_a_destructive_copy() {
+        use crate::emit::{
+            Assemble, FileId, FrameBytes, Isa, IsaBackend, LaneOp, Link, avx2::Avx2 as B, build,
+            regalloc,
+        };
+        use crate::pass::Pass;
+        use crate::program::BinaryOp;
+        use core::marker::PhantomData;
+        use pixelflow_ir::lit::Lit;
+
+        let (mut b, entry) = build::Builder::<B>::new();
+        B::enter(&mut b);
+        let x = B::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 0,
+            },
+        )
+        .expect("uniform");
+        let zero = B::lane(&mut b, LaneOp::Const(Lit::Real(0.0))).expect("zero");
+        let pool = B::lane(&mut b, LaneOp::Const(Lit::Real(1.5))).expect("pool constant");
+        // Keeping all three inputs live forces a fourth register for the FMA.
+        let product = B::lane(&mut b, LaneOp::MulAdd(x, zero, pool)).expect("fma");
+        let xy = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, x, zero)).expect("x + zero");
+        let zp =
+            B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, pool, product)).expect("pool + product");
+        B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, xy, zp)).expect("sum");
+        B::ret(&mut b);
+        let mut function = b.finish();
+        function.scheduled.push(0);
+        let pool = regalloc::resource::Pool::<B>::mint();
+        let machine = regalloc::LinearScan {
+            pool: &pool,
+            frame: &mut regalloc::resource::Frame::empty(B::FILE.vector_bytes()),
+            frame_bytes: &FrameBytes::pending(),
+            prices: Isa::Avx2.guaranteed().search_model(),
+        }
+        .then(Assemble(PhantomData, Link::Entry(Default::default())))
+        .run(function)
+        .expect("allocate and assemble");
+        let t = machine.traffic;
+        // ctx was leased but never written. Enter and ret each write flags.
+        assert_eq!(machine.writes[FileId::General as usize], 0);
+        assert_eq!(
+            (t.peak_general, t.peak_vector, t.peak_opmask, t.peak_flags),
+            (1, 4, 0, 1)
+        );
+        assert_eq!(t.carried, 0);
+        assert_eq!(t.body().copies, 1);
+        assert_eq!(t.body().rematerializations, 2);
+        assert_eq!(t.body().remats, 1);
+    }
+
+    #[test]
+    fn counted_carries_respond_to_the_active_register_budget() {
+        use crate::emit::{FileId, Isa, IsaBackend, Link, avx2::Avx2 as B, compile_on, lanes_of};
+        use crate::pass::Pass;
+        use crate::program::{Layout, Nest, Own};
+        use pixelflow_ir::{Kernel, LatticeShape};
+        use pixelflow_search::egraph::decision::SearchModel;
+        let kernel = Kernel::x().add(&Kernel::y().sqrt());
+        let compile = |prices: &SearchModel| {
+            let shape = LatticeShape::new([256, 8]);
+            let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
+                .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
+                .run(kernel.term())
+                .expect("legalize");
+            compile_on::<B, _, _, _>(
+                crate::emit::Lowering {
+                    front: |_| Nest.then(Own).then(Layout),
+                    input: lowered,
+                },
+                prices,
+                Link::Entry(Default::default()),
+            )
+            .expect("compile")
+            .traffic
+        };
+        let stock = Isa::Avx2.guaranteed().search_model();
+        let general = u32::try_from(B::FILE.members(FileId::General).len()).expect("general file");
+        let reserve = |fixed| {
+            stock
+                .reweighted([
+                    (("allocation.vector_reserve", "fixed"), 32),
+                    (("allocation.general_reserve", "fixed"), fixed),
+                ])
+                .expect("reserve both files")
+        };
+        // One general carry across a nested pair of loops counts only once.
+        let held = compile(&reserve(general - 1));
+        let spilled = compile(&reserve(general));
+        assert_eq!(held.carried, 1);
+        assert_eq!(spilled.carried, 0);
+        assert_eq!(held.peak_flags, 1);
+        assert!(held.peak_vector <= held.pool);
+    }
+
+    #[test]
+    #[should_panic(expected = "each scope needs one trip count")]
+    fn missing_trip_is_an_error() {
+        let _count = EmitTraffic {
+            scopes: alloc::vec![ScopeTraffic::default()],
+            ..EmitTraffic::default()
+        }
+        .dynamic_memory_ops();
+    }
+
+    #[test]
+    #[should_panic(expected = "scope memory operations exceed u64")]
+    fn scope_overflow_is_an_error() {
+        let _count = ScopeTraffic {
+            loads: u64::MAX,
+            stores: 1,
+            ..ScopeTraffic::default()
+        }
+        .memory_ops();
+    }
+
+    #[test]
+    #[should_panic(expected = "weighted scope memory operations exceed u64")]
+    fn weighted_overflow_is_an_error() {
+        let _count = EmitTraffic {
+            scopes: alloc::vec![ScopeTraffic {
+                loads: 2,
+                ..ScopeTraffic::default()
+            }],
+            trips: alloc::vec![Trips::Known(u64::MAX)],
+            ..EmitTraffic::default()
+        }
+        .dynamic_memory_ops();
+    }
+
+    #[test]
+    #[should_panic(expected = "total memory operations exceed u64")]
+    fn cumulative_overflow_is_an_error() {
+        let _count = EmitTraffic {
+            scopes: alloc::vec![ScopeTraffic { loads: 1, ..ScopeTraffic::default() }; 2],
+            trips: alloc::vec![Trips::ONCE, Trips::Known(u64::MAX)],
+            ..EmitTraffic::default()
+        }
+        .dynamic_memory_ops();
+    }
 
     /// `memory_ops` is read by a measurement harness, not by anything this
     /// crate itself branches on, so a wrong formula would ship silently

@@ -20,12 +20,17 @@ pub(crate) trait Backend {
     // Optimize named units before linking. Extraction can reorder slots, so
     // restore the canonical ABI shared by the caller and the compiled code.
     fn compile(&self, kernel: &Kernel, shape: LatticeShape) -> Result<Self::Program, Self::Error> {
-        let optimized = pixelflow_search::runtime::optimize_runtime_with_search(
-            kernel.term(),
-            shape,
-            self.search_model(),
-        )
-        .map_err(CompileError::Optimization)?;
+        self.compile_with_search(kernel, shape, self.search_model())
+    }
+    fn compile_with_search(
+        &self,
+        kernel: &Kernel,
+        shape: LatticeShape,
+        model: &pixelflow_search::egraph::decision::SearchModel,
+    ) -> Result<Self::Program, Self::Error> {
+        let optimized =
+            pixelflow_search::runtime::optimize_runtime_with_search(kernel.term(), shape, model)
+                .map_err(CompileError::Optimization)?;
         let term = linked(&optimized, &kernel.link_signature().expanded);
         self.emit(&term.0, term.1, shape)
     }

@@ -6,6 +6,7 @@ use alloc::collections::BTreeMap;
 use pixelflow_ir::{Lit, arena::UniformDecl, variance};
 use pixelflow_search::egraph::Interval;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum Step {
     X,
     Y,
@@ -17,7 +18,7 @@ enum Step {
 
 /// A frame-wide node, read once per bind: its payload over the positions of
 /// its operands.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Fixed {
     Const(Lit),
     Uniform(usize),
@@ -28,7 +29,7 @@ enum Fixed {
     Opaque,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Window {
     fixed: Vec<(usize, Fixed)>,
     moving: Vec<(usize, Step)>,
@@ -37,6 +38,11 @@ pub(crate) struct Window {
     tests: Vec<(usize, Interval)>,
     reads: Vec<[usize; 2]>,
 }
+
+// The only intervals stored in a Window are closed crops built from
+// finite positive radii. Their endpoints cannot be NaN, so structural
+// comparison of the demand program is reflexive.
+impl Eq for Window {}
 
 fn point(x: f32) -> Option<Interval> {
     x.is_finite().then(|| Interval::point(x))
@@ -85,6 +91,7 @@ impl Window {
         let tests: Vec<(ExprId, Interval)> = bounds
             .iter()
             .map(|(&id, &limit)| {
+                assert!(limit.is_finite() && limit > 0., "invalid crop radius");
                 (
                     lower(id),
                     Interval::point(-limit).hull(Interval::point(limit)),
@@ -342,3 +349,5 @@ impl Evaluation<'_> {
         );
     }
 }
+
+mod archive;

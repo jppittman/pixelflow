@@ -14,7 +14,11 @@ bench = false
 workspace = true
 
 [features]
-schedule-experiment = []
+# Load the same versioned CPU scene checkpoints that the pipeline trains.
+dag-policy = ["dep:serde", "dep:serde_json"]
+# Expose price injection independently of the experimental schedule priors.
+schedule-model = []
+schedule-experiment = ["schedule-model"]
 metal = ["dep:cc"]
 # Forwards to `pixelflow-search/saturation-telemetry`: `jit_cache::compile`
 # calls into `pixelflow_search::runtime::optimize_runtime_arena`, whose
@@ -22,6 +26,8 @@ metal = ["dep:cc"]
 saturation-telemetry = ["pixelflow-search/saturation-telemetry"]
 
 [dependencies]
+serde = { version = "1.0", features = ["derive"], optional = true }
+serde_json = { version = "1.0", optional = true }
 wasm-encoder = { version = "0.240", default-features = false }
 pixelflow-ir = { path = "../pixelflow-ir" }
 # The compile entries own the optimize-then-emit pipeline, which is the reason
@@ -33,6 +39,8 @@ pixelflow-search = { path = "../pixelflow-search" }
 libc = { version = "0.2", default-features = false }
 
 [dev-dependencies]
+# Direct native rewrite fixtures live only in integration tests.
+pixelflow-search = { path = "../pixelflow-search", features = ["native-api"] }
 criterion = "0.5"
 pixelflow-ir = { path = "../pixelflow-ir" }
 

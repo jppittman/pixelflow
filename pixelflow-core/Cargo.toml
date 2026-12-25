@@ -31,4 +31,6 @@ name = "units_past_the_class_limit"
 required-features = ["saturation-telemetry"]
 
 [dev-dependencies]
+# Direct native rewrite fixtures live only in integration tests.
+pixelflow-search = { path = "../pixelflow-search", features = ["native-api"] }
 pixelflow-ir = { path = "../pixelflow-ir" }

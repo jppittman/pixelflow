@@ -4,6 +4,11 @@
 whose argument snapshot can be rendered into a particular frame.
 
 ## Owns
+- [CpuScene and SceneLibrary](contract/archive.rs) freeze selected variants
+  and restore the same [binding contract](contract.rs) for the extents
+  supplied at build time. A different authored scene or set of captures
+  needs its own family. Unsupported extents return an explicit scheduling
+  error. A new plan never mutates one already in flight.
 - [Pixel](pixel.rs) specifies byte positions. [Colour](color.rs) supplies
   `Rgba8`, `Bgra8`, `PlatformPixel` and input colours. [Packing](packed.rs)
   uses [ColorCube](../colors.rs) to scale by 255, clamp, truncate, shift and
@@ -13,7 +18,8 @@ whose argument snapshot can be rendered into a particular frame.
   CPU claims to the [persistent team](../../../pixelflow-core/src/raster/intent.md).
   The logical columns are writable. Padding must survive.
 - [Schedule](packed.rs) obtains producer plans from [core](../../../pixelflow-core/src/lattice/materialize.rs).
-  It prepares a general program and optionally one guarded program. Selection
+  It consumes one [joint cache selection](../../../pixelflow-search/src/egraph/extract/storage.rs)
+  per root and prepares a general program and optionally one guarded program. Selection
   happens once at bind time. A specialized argument is omitted only on an
   exact bit match. Check open arguments across the program and its planes.
 

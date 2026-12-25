@@ -425,6 +425,7 @@ pub(super) trait X86: Sized + 'static {
     type Prefix: Scheme;
     /// The vector instructions only this tier has.
     type Extra<S: Stage>;
+    fn extra_token(inst: &Self::Extra<Selected>) -> u64;
     /// One IR lane value as this tier holds it ([`IsaBackend::Lane`]).
     type Held: Copy;
     /// The allocatable vector registers, by number.
@@ -482,6 +483,56 @@ pub(super) trait X86: Sized + 'static {
 /// tier supplies the hooks.
 impl<B: X86> IsaBackend for B {
     type Inst<S: Stage> = Op<S, B>;
+    fn opcode_token(inst: &Op<Selected, B>) -> u64 {
+        match inst {
+            Op::General(gp) => match gp {
+                Gp::Mov { .. } => 0x301_0000_0000,
+                Gp::MovInt { .. } => 0x302_0000_0000,
+                Gp::MovImm32 { .. } => 0x303_0000_0000,
+                Gp::Movabs { .. } => 0x304_0000_0000,
+                Gp::Imul { .. } => 0x305_0000_0000,
+                Gp::Add { .. } => 0x306_0000_0000,
+                Gp::Lea4 { .. } => 0x307_0000_0000,
+                Gp::MovLoad { .. } => 0x308_0000_0000,
+                Gp::SpillPtr { .. } => 0x309_0000_0000,
+                Gp::ReloadPtr { .. } => 0x30a_0000_0000,
+                Gp::SpillInt { .. } => 0x30b_0000_0000,
+                Gp::ReloadInt { .. } => 0x30c_0000_0000,
+                Gp::Bump { .. } => 0x30d_0000_0000,
+                Gp::Advance { .. } => 0x30e_0000_0000,
+                Gp::CompareIndex { .. } => 0x30f_0000_0000,
+                Gp::Test { .. } => 0x310_0000_0000,
+                Gp::CmpByte { .. } => 0x311_0000_0000,
+                Gp::Jcc { .. } => 0x312_0000_0000,
+                Gp::Jmp { .. } => 0x313_0000_0000,
+                Gp::Fallthrough { .. } => 0x314_0000_0000,
+                Gp::Enter { .. } => 0x315_0000_0000,
+                Gp::Ret { .. } => 0x316_0000_0000,
+            },
+            Op::Vector(vector) => match vector {
+                Inst::Alu { op, .. } => 0x201_0000_0000 | *op as u64,
+                Inst::Unary { op, .. } => 0x202_0000_0000 | *op as u64,
+                Inst::Round { mode, .. } => 0x203_0000_0000 | *mode as u64,
+                Inst::Shift { direction, .. } => 0x204_0000_0000 | *direction as u64,
+                Inst::Fma { form, .. } => 0x205_0000_0000 | *form as u64,
+                Inst::Ones { .. } => 0x206_0000_0000,
+                Inst::Zero { .. } => 0x207_0000_0000,
+                Inst::Mov { .. } => 0x208_0000_0000,
+                Inst::LoadConst { .. } => 0x209_0000_0000,
+                Inst::SpillVector { .. } => 0x20a_0000_0000,
+                Inst::ReloadVector { .. } => 0x20b_0000_0000,
+                Inst::IndexScalar { .. } => 0x20c_0000_0000,
+                Inst::SplatScalar { .. } => 0x20d_0000_0000,
+                Inst::Cvtt { .. } => 0x20e_0000_0000,
+                Inst::Movq { .. } => 0x20f_0000_0000,
+                Inst::StoreBatch { .. } => 0x210_0000_0000,
+                Inst::Broadcast { .. } => 0x211_0000_0000,
+                Inst::BroadcastIndexed { .. } => 0x212_0000_0000,
+                Inst::BroadcastRow { .. } => 0x213_0000_0000,
+                Inst::Extra(extra) => B::extra_token(extra),
+            },
+        }
+    }
     type Constant = u32;
     type Anchors = ();
     type Lane = B::Held;

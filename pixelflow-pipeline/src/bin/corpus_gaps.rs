@@ -34,7 +34,7 @@ use pixelflow_pipeline::collapse_bench::{self, lanes};
 use pixelflow_pipeline::shader_bench::{NAMED_KERNEL_NAMES, SHADERTOY_KERNEL_NAMES, named_kernel};
 use pixelflow_pipeline::training::{bezier_family, sh_family};
 use pixelflow_search::arena_corpus::load_arena_dump as load_arena;
-use pixelflow_search::egraph::{
+use pixelflow_search::egraph::native::{
     Budget, CostModel, InputSize, KeepJournal, Optimizer, RuleSet, Vocabulary,
     collect_rule_templates, insert,
 };

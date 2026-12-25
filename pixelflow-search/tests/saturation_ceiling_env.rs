@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::{ExprArena, ExprId};
-use pixelflow_search::egraph::Optimizer;
+use pixelflow_search::egraph::native::Optimizer;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -41,7 +41,7 @@ fn arena_shape(arena: &ExprArena, root: ExprId) -> Vec<u8> {
 fn optimize(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
     let mut optimizer = Optimizer::production();
     let mut eg = optimizer.egraph();
-    let root_class = pixelflow_search::egraph::insert(
+    let root_class = pixelflow_search::egraph::native::insert(
         arena.term(root),
         &mut eg,
         pixelflow_search::egraph::Vocabulary::Templates,

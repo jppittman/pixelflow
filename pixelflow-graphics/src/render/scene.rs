@@ -65,10 +65,14 @@ mod metal {
             let field = crate::render::packed::surface_kernel(color);
             let schedule = crate::render::packed::Schedule::compile(
                 &field,
-                self.extent,
-                &params,
-                sampling,
-                |kernel, cache| {
+                crate::render::packed::FrameRequest {
+                    extent: self.extent,
+                    params: &params,
+                    sampling: sampling.map(Into::into),
+                    domains: pixelflow_core::lattice::materialize::Domains::Spatial,
+                    policy: None,
+                },
+                |kernel, cache, _| {
                     self.compile_surface(&cache.capture(kernel))
                         .map(|p| Arc::new(Mutex::new(p)))
                 },
@@ -146,10 +150,14 @@ mod webgpu {
             let field = crate::render::packed::packed_kernel(color, [0, 8, 16, 24]);
             let schedule = crate::render::packed::Schedule::compile(
                 &field,
-                self.extent,
-                &params,
-                sampling,
-                |kernel, cache| {
+                crate::render::packed::FrameRequest {
+                    extent: self.extent,
+                    params: &params,
+                    sampling: sampling.map(Into::into),
+                    domains: pixelflow_core::lattice::materialize::Domains::Spatial,
+                    policy: None,
+                },
+                |kernel, cache, _| {
                     self.compile_surface(&cache.capture(kernel))
                         .map(|p| Arc::new(Mutex::new(p)))
                 },

@@ -113,7 +113,7 @@ impl SearchModel {
             })
         };
         let inputs = Inputs::for_work(&work, w / lanes, h, span).row();
-        let score = |site, row: Weights| self.trace().price(site, COLUMNS, inputs, row.row());
+        let score = |site, row: Weights| self.evaluator().price(site, COLUMNS, inputs, row.row());
         let rows = score(Site::SweepRows(extent, lanes), self.sweep.rows);
         let columns = score(Site::SweepColumns(extent, lanes), self.sweep.columns);
         if columns < rows {

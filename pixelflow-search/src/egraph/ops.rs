@@ -315,7 +315,7 @@ mod tests {
         for vocabulary in [Vocabulary::Templates, Vocabulary::Runtime] {
             for kind in OpKind::all().filter(|&kind| vocabulary.admits(kind)) {
                 assert!(
-                    (1..=crate::egraph::node::MAX_OPERANDS).contains(&kind.arity()),
+                    (1..=crate::egraph::native::node::MAX_OPERANDS).contains(&kind.arity()),
                     "{vocabulary:?} admits {kind:?}, arity {}",
                     kind.arity()
                 );

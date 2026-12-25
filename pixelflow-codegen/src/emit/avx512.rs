@@ -231,6 +231,26 @@ impl Lane {
 impl X86 for Avx512 {
     type Prefix = EvexPrefix;
     type Extra<S: Stage> = Extra<S>;
+    fn extra_token(inst: &Extra<Selected>) -> u64 {
+        match inst {
+            Extra::Blend { .. } => 0x501_0000_0000,
+            Extra::InsertHigh { .. } => 0x502_0000_0000,
+            Extra::CmpK { pred, .. } => 0x503_0000_0000 | *pred as u64,
+            Extra::Movm2d { .. } => 0x504_0000_0000,
+            Extra::Popcount { .. } => 0x505_0000_0000,
+            Extra::Ptestm { .. } => 0x506_0000_0000,
+            Extra::KorTest { .. } => 0x507_0000_0000,
+            Extra::KFromGpr { .. } => 0x508_0000_0000,
+            Extra::Gather { .. } => 0x509_0000_0000,
+            Extra::StoreMasked { .. } => 0x50a_0000_0000,
+            Extra::BlendK { .. } => 0x50b_0000_0000,
+            Extra::KLogic { op, .. } => 0x50c_0000_0000 | *op as u64,
+            Extra::KOnes { .. } => 0x50d_0000_0000,
+            Extra::KMov { .. } => 0x50e_0000_0000,
+            Extra::SpillMask { .. } => 0x50f_0000_0000,
+            Extra::ReloadMask { .. } => 0x510_0000_0000,
+        }
+    }
     type Held = Lane;
 
     // All thirty-two `zmm`. `k0` is not an opmask member: an EVEX `aaa` of 0

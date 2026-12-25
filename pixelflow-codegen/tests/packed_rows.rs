@@ -116,3 +116,70 @@ fn budget_can_select_a_point_no_linear_price_can_reach() {
     assert_eq!(tied.points().len(), 1);
     assert_eq!(tied.pick(usize::MAX, Duration::MAX).scratch_bytes, 0);
 }
+
+#[test]
+fn both_frozen_rank_products_match_the_boolean_dot_products() {
+    use pixelflow_search::{contraction::rows, egraph::RankTable};
+    for i in 0..2 {
+        let _table = RankTable::schedule(
+            |choices| rows::select(choices[i].0),
+            |plan, [left, right], out| {
+                let [m, k, n] = plan.product().dimensions();
+                assert_eq!(k, 32);
+                assert_eq!(m, left.len());
+                let w = n / 32;
+                out.fill(u32::MAX);
+                Program::from_plan(plan)
+                    .execute([left, right], out)
+                    .unwrap();
+                for c in 0..n {
+                    let column = (0..k).fold(0, |acc, j| {
+                        acc | (((right[j * w + c / 32] >> (c % 32)) & 1) << j)
+                    });
+                    for (r, &word) in left.iter().enumerate() {
+                        let bit = (out[r * w + c / 32] >> (c % 32)) & 1;
+                        assert_eq!(bit, (word & column).count_ones() & 1, "{r} {c}");
+                    }
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn host_ranks_choose_between_rules_in_one_application() {
+    use pixelflow_codegen::packed::rewrite_ranks;
+    use pixelflow_ir::OpKind::{Add, Mul};
+    use pixelflow_search::egraph::{
+        decision::SearchModel,
+        native::{ENode, Optimizer, RuleSet, Saturation, optimizer::Budget},
+    };
+    use std::sync::Arc;
+    let host = rewrite_ranks();
+    assert!(Arc::ptr_eq(&host, &rewrite_ranks()));
+    for (table, expected) in [(Arc::new(host.neutral()), Add), (host, Mul)] {
+        let policy = SearchModel::default().with_rewrite_ranks(table);
+        let mut opt = Optimizer::production()
+            .model(&policy)
+            .budget(Budget::Applications(1));
+        assert!(opt.saturation_key().is_none());
+        let mut graph = Saturation::over(RuleSet::production());
+        let x = graph.add(ENode::Var(0));
+        let y = graph.add(ENode::Var(1));
+        let pairs = [Add, Mul].map(|op| (op, graph.add(ENode::apply(op, &[x, y]))));
+        assert_eq!(graph.find_rewrite_matches().len(), 2);
+        let _stats = opt.saturate_term(&mut graph);
+        assert_eq!(graph.application_count(), 1);
+        for (op, c) in pairs {
+            let applied = graph
+                .nodes(graph.find(c))
+                .any(|n| *n == ENode::apply(op, &[y, x]));
+            assert_eq!(
+                applied,
+                op == expected,
+                "wrong committed operand swap at {op:?}"
+            );
+        }
+        eprintln!("one application over Add and Mul committed {expected:?}");
+    }
+}

@@ -9,6 +9,11 @@
 - `all_math_rules` assembles [algebra](algebra.rs), [parity](parity.rs), [trigonometry](trig.rs),
   [exponentials](exp.rs) and [powers](power.rs). `all_rules` appends [fusion](fusion.rs)
   and the [chain rule](../egraph/derivative.rs). Their order is part of the [rule fingerprint](../egraph/rules.rs).
+- When several operand bindings produce different edits, expose them to
+  [binding selection](../../../docs/compiler/2026-12-22-search-decision-matrices.md#scheduling-legal-bindings)
+  through [Rewrite::scheduled](../egraph/rewrite.rs). The rule owns legality.
+  The exploration model owns the choice. Confirm that changing the row can
+  change the actual commit while preserving the application budget.
 - `ConstantFold` implements literal evaluation. Both a saturation rewrite and specialization of known
   inputs use the same evaluation checks. A proven literal mask can discard an unreachable branch
   even if the surviving expression still has open arguments.

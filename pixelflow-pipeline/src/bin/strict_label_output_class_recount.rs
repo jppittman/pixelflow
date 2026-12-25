@@ -44,7 +44,7 @@ use serde::Serialize;
 
 use pixelflow_ir::{ExprArena, ExprData, Lit};
 use pixelflow_pipeline::training::corpus::read_corpus;
-use pixelflow_search::egraph::{
+use pixelflow_search::egraph::native::{
     APP_CHECKPOINT_GRID, AnytimeCurveOutput, ApplicationId, Budget, CostModel, EClassId, EGraph,
     ENode, ENodeId, EpisodeLabels, KeepJournal, Optimizer, Origin, RuleId, RuleSet,
     config_for_node_count, run_anytime_curve,
@@ -195,7 +195,7 @@ fn render_chosen(eg: &EGraph, choices: &[Option<usize>], class: EClassId) -> Str
 /// The extracted path: its classes, and the tag the extraction chose in each.
 fn chosen_path(out: &AnytimeCurveOutput) -> HashMap<EClassId, ENodeId> {
     let eg = &out.egraph;
-    let choices = &out.extraction.choices;
+    let choices = out.extraction.choices();
     let mut chosen: HashMap<EClassId, ENodeId> = HashMap::new();
     let mut stack = vec![out.root];
     while let Some(c) = stack.pop() {
@@ -233,7 +233,7 @@ fn rule_name(rules: &RuleSet, id: RuleId) -> String {
 }
 
 /// The [`RuleId`] a recorded application carries, or a loud failure.
-fn rule_of(rec: &pixelflow_search::egraph::ApplicationRecord) -> RuleId {
+fn rule_of(rec: &pixelflow_search::egraph::native::ApplicationRecord) -> RuleId {
     rec.rule
 }
 
@@ -267,7 +267,7 @@ struct Labels {
 fn labels_of(out: &AnytimeCurveOutput) -> Labels {
     let eg = &out.egraph;
     let root = out.root;
-    let choices = &out.extraction.choices;
+    let choices = out.extraction.choices();
     let strict = EpisodeLabels::compute_strict(eg, root, choices).load_bearing;
     let tight = EpisodeLabels::compute_tight(eg, root, choices).load_bearing;
     let loose = EpisodeLabels::compute(eg, root, choices).load_bearing;
@@ -374,7 +374,7 @@ fn tally_expression(
                 class_on_path: 0,
                 tight: 0,
                 chosen_origin_in_output_class: BTreeSet::new(),
-                extracted: render_chosen(eg, &out.extraction.choices, out.root),
+                extracted: render_chosen(eg, out.extraction.choices(), out.root),
                 const_one_on_path: path.iter().any(|(c, tag)| {
                     let i = eg.tags(*c).position(|t| t == *tag).expect("tag in class");
                     matches!(eg.nodes(*c).nth(i), Some(&ENode::Const(Lit::Real(b))) if b == 1.0)

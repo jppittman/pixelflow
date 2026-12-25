@@ -8,7 +8,7 @@
 //! stride — see [`phase3_unguided_baseline`]'s sampling, restated here so
 //! this binary has no dependency on that one's internal helpers) and the ONE
 //! shared anytime curve definition
-//! ([`pixelflow_search::egraph::run_anytime_curve`]). UNGUIDED only, both
+//! ([`pixelflow_search::egraph::native::run_anytime_curve`]). UNGUIDED only, both
 //! arms: no Guide is loaded or trained here.
 //!
 //! For each arm (`base` = `all_rules()`, 62 rules; `batch` = `all_rules() +
@@ -38,7 +38,7 @@ use pixelflow_ir::{ExprArena, ExprId};
 use pixelflow_pipeline::training::corpus::read_corpus;
 use pixelflow_pipeline::training::eval::{loss_pct, stop_name, tier_name};
 use pixelflow_pipeline::training::stats::percentile_sorted;
-use pixelflow_search::egraph::{
+use pixelflow_search::egraph::native::{
     APP_CHECKPOINT_GRID, AnytimeCurveOutput, Budget, CostModel, Optimizer, RuleSet, SaturationStop,
     all_rules, config_for_node_count, run_anytime_curve,
 };
@@ -112,7 +112,7 @@ fn median(vals: &[f64]) -> f64 {
 
 fn run_curves(
     sampled: &[&(&'static str, String, ExprArena, ExprId)],
-    rules: fn() -> Vec<Box<dyn pixelflow_search::egraph::Rewrite>>,
+    rules: fn() -> Vec<Box<dyn pixelflow_search::egraph::native::Rewrite>>,
     safety_timeout: Duration,
     arm_label: &str,
 ) -> Vec<ExprCurve> {

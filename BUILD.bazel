@@ -112,6 +112,10 @@ rust_library(
 
 rust_library(
     name = "pixelflow_search",
+    compile_data = [
+        "pixelflow-search/src/egraph/graph/clock.rules",
+        "pixelflow-search/src/egraph/graph/clock.weights",
+    ],
     srcs = glob(["pixelflow-search/src/**/*.rs"]),
     crate_root = "pixelflow-search/src/lib.rs",
     edition = "2024",

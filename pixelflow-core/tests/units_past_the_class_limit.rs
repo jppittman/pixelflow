@@ -19,7 +19,7 @@
 
 use pixelflow_core::{Kernel, Lattice, Manifold, Uniform};
 use pixelflow_ir::OpKind;
-use pixelflow_search::egraph::{EGraph, HARD_MINTED_LIMIT, Vocabulary, insert};
+use pixelflow_search::egraph::native::{EGraph, HARD_MINTED_LIMIT, Vocabulary, insert};
 
 /// How many units the program holds.
 const UNITS: usize = 64;

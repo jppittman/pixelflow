@@ -53,6 +53,7 @@
 //! IS the trig angle addition rule via Euler's identity.
 
 pub mod algebra;
+mod bindings;
 pub mod exp;
 pub mod fusion;
 pub mod inflate;

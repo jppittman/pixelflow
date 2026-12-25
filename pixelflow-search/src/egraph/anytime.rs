@@ -193,7 +193,8 @@ pub fn run_anytime_curve(
     let input = super::saturate::InputSize {
         classes: egraph.num_classes(),
     };
-    let env = optimizer.limits_for(input);
+    let mut schedule = optimizer.run_budget(input);
+    let env = schedule.limits;
 
     let mut checkpoints: Vec<AnytimeCheckpoint> = Vec::with_capacity(grid.len());
     let mut sweeps_total = 0usize;
@@ -220,16 +221,12 @@ pub fn run_anytime_curve(
         // again and the x-axis a prefix sum of itself.
         let already = egraph.application_count();
         let delta = (target as u64).saturating_sub(already);
-        let out = optimizer.run_bounded(
-            &mut egraph,
-            root_class,
-            Limits {
-                iterations: sweeps_left,
-                minted: env.minted,
-                applications: Some(delta),
-            },
-            input,
-        );
+        schedule.limits = Limits {
+            iterations: sweeps_left,
+            minted: env.minted,
+            applications: Some(delta),
+        };
+        let out = optimizer.run_bounded(&mut egraph, root_class, schedule);
         assert_ne!(
             out.stats.stop,
             SaturationStop::Timeout,

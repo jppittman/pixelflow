@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use pixelflow_ir::arena::UniformDecl;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Lit};
-use pixelflow_search::egraph::{
+use pixelflow_search::egraph::native::{
     Declined, EClassId, EGraph, ENode, ENodeId, InsertedWitness, Optimized, Optimizer,
     RewriteTarget, RuleIdx, Saturation,
 };
@@ -199,8 +199,22 @@ impl ProductionBaseline {
     /// Split [`Optimizer::run`] at its timing boundary, keeping the lattice
     /// and production objective for the entire run.
     pub fn measure(source: pixelflow_ir::Term<'_>, shape: LatticeShape) -> Result<Self, Declined> {
+        Self::measure_with_search(source, shape, pixelflow_codegen::platform_search_model())
+    }
+
+    /// Run a fresh saturation and extraction with the caller's policy and observer.
+    /// The returned expression retains the source's argument slots. Pass the same
+    /// model to native compilation to measure a complete policy intervention.
+    ///
+    /// # Errors
+    /// Returns the admission error for terms outside the flat runtime vocabulary.
+    pub fn measure_with_search(
+        source: pixelflow_ir::Term<'_>,
+        shape: LatticeShape,
+        model: &pixelflow_search::egraph::decision::SearchModel,
+    ) -> Result<Self, Declined> {
         let start = Instant::now();
-        let mut optimizer = Self::optimizer(shape);
+        let mut optimizer = pixelflow_search::runtime::runtime_optimizer(shape).model(model);
         let (mut eg, witness) = pixelflow_search::runtime::seed_with_witness(source, &optimizer)?;
         let stats = optimizer.saturate_term(&mut eg);
         let graph = eg.into_graph();
@@ -2433,7 +2447,7 @@ mod tests {
     use crate::circuit_eval::CompoundCircuitDiff;
     use crate::factor_pgo::{CircuitMatrixEvaluator, KernelSummaryCache, OpVocab};
     use pixelflow_ir::OpKind;
-    use pixelflow_search::egraph::{Vocabulary, insert_with_witness};
+    use pixelflow_search::egraph::native::{Vocabulary, insert_with_witness};
 
     #[test]
     fn timed_production_matches_runtime_extraction() {
@@ -2518,7 +2532,7 @@ mod tests {
 
     #[test]
     fn production_baseline_and_warm_start_preserve_the_lattice_selection() {
-        use pixelflow_search::egraph::Extraction;
+        use pixelflow_search::egraph::native::Extraction;
 
         let kernel = crate::shader_bench::named_shadertoy_kernel("kaleidoscope_fold")
             .expect("missing shape-sensitive shader");

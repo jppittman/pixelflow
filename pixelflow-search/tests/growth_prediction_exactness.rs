@@ -28,7 +28,7 @@
 #![cfg(feature = "saturation-telemetry")]
 
 use pixelflow_ir::{ExprArena, ExprId, OpKind};
-use pixelflow_search::egraph::{Optimizer, Vocabulary, insert};
+use pixelflow_search::egraph::native::{Optimizer, Vocabulary, insert};
 
 /// sin(sqrt(x*x + y*y) * freq) * amp + bias — the swirl shader core.
 fn swirl() -> (ExprArena, ExprId) {

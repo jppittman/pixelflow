@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a field's meaning changes, so a stale file is rejected
 /// rather than silently mixed into an analysis.
-pub const SCHEMA: &str = "collapse-cost-v3";
+pub const SCHEMA: &str = "collapse-cost-v4";
 
 /// Emitted traffic in one scope of the collapse nest.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,7 +18,11 @@ pub struct ScopeRow {
     pub bytes: u64,
     pub instructions: u64,
     pub loads: u64,
+    /// Constant pool reads only.
     pub remats: u64,
+    /// All allocator rematerializations, including pool reads.
+    pub rematerializations: u64,
+    pub copies: u64,
     pub stores: u64,
 }
 
@@ -27,7 +31,9 @@ impl ScopeRow {
     /// optimized.
     #[must_use]
     pub const fn memory_ops(&self) -> u64 {
-        self.loads + self.stores
+        self.loads
+            .checked_add(self.stores)
+            .expect("scope memory operations exceed u64")
     }
 }
 
@@ -52,9 +58,17 @@ pub struct StaticFeatures {
     pub frame_bytes: u32,
     /// Values LICM lifted out of the body.
     pub hoisted: u64,
-    /// Of those, the ones holding a register across the loops inside.
+    /// Selected (loop, value) pairs across the entire allocation.
     pub carried: u64,
-    /// Registers the allocator could hand out.
+    /// Peak simultaneous physical leases in each file, including temporaries.
+    pub peak_vector: u8,
+    /// Peak simultaneous general leases.
+    pub peak_general: u8,
+    /// Peak simultaneous opmask leases.
+    pub peak_opmask: u8,
+    /// Peak simultaneous flags leases.
+    pub peak_flags: u8,
+    /// Vector registers the allocator could hand out.
     pub pool: u32,
     /// Bytes one spilled register occupies — 16 for NEON, 32 for AVX2, 64 for AVX-512.
     pub vector_bytes: u32,

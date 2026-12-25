@@ -115,6 +115,7 @@
 //! or leave it unset to see records on stderr.
 
 mod alternatives;
+pub mod interactions;
 pub mod temporal;
 pub mod tiles;
 use crate::egraph::and_or::Frozen;
@@ -282,12 +283,16 @@ pub fn optimize_runtime_with_search(
     Callees::new(model).optimize(term, shape).map(Arc::new)
 }
 
-// One immutable definition at one projected traversal has one extraction,
-// even if several parents reach it. Keep only the extracted terms for this
-// root. The shared saturation cache has its own lifetime and byte limit.
+// The caller owns one extraction. Callee bodies are candidates in that job.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Linkage {
+    Flat,
+    Calls(tiles::invocation::Protocol),
+}
+
 struct Callees<'a> {
+    linkage: Linkage,
     model: &'a SearchModel,
-    bodies: BTreeMap<(KernelKey, [u32; 2]), (ExprArena, ExprId)>,
 }
 
 impl Default for Callees<'_> {
@@ -300,7 +305,7 @@ impl<'a> Callees<'a> {
     fn new(model: &'a SearchModel) -> Self {
         Self {
             model,
-            bodies: BTreeMap::new(),
+            linkage: Linkage::Flat,
         }
     }
 
@@ -309,37 +314,25 @@ impl<'a> Callees<'a> {
         term: Term<'_>,
         shape: LatticeShape,
     ) -> Result<(ExprArena, ExprId), OptimizationError> {
-        if let Some(result) = tiles::frame(term, shape, self) {
-            return result;
-        }
-        Program::of(term).optimize(Run::new(shape, saturated_for).with_search(self.model))
-    }
-
-    fn extract(
-        &mut self,
-        callee: &KernelRef,
-        shape: LatticeShape,
-    ) -> Result<&(ExprArena, ExprId), OptimizationError> {
-        let key = (callee.key(), shape.extent());
-        if !self.bodies.contains_key(&key) {
-            // Recursion needs the same table. Insert only completed bodies.
-            let body = self
-                .optimize(callee.kernel().term(), shape)
-                .map_err(|err| match err {
+        // A bare identity alias is the complete program. There is no caller
+        // operation to move across its boundary. Optimize its definition once.
+        if let ExprData::Ref(k) = term.node().get() {
+            return self
+                .optimize(k.kernel().term(), shape)
+                .map_err(|error| match error {
                     OptimizationError::Admission { unit: None, reason } => {
                         OptimizationError::Admission {
-                            unit: Some(callee.key()),
+                            unit: Some(k.key()),
                             reason,
                         }
                     }
                     other => other,
-                })?;
-            assert!(
-                self.bodies.insert(key, body).is_none(),
-                "recursive callee {key:?}"
-            );
+                });
         }
-        Ok(&self.bodies[&key])
+        if let Some(result) = tiles::frame(term, shape, self) {
+            return result;
+        }
+        Program::of(term).optimize(Run::new(shape, saturated_for).with_search(self.model))
     }
 }
 
@@ -388,6 +381,15 @@ impl<'a> RowSearch<'a> {
         }
     }
 
+    /// Keep a fixed-policy extraction only while the model is unchanged.
+    /// A scheduler can change its priorities even with the same model.
+    pub fn bind_model(&mut self, model: &'a SearchModel) {
+        if !core::ptr::eq(self.model, model) {
+            self.model = model;
+            self.ordinary = None;
+        }
+    }
+
     /// Reprice this row, invalidating an earlier local extraction.
     #[must_use]
     pub fn with_search(mut self, model: &'a SearchModel) -> Self {
@@ -396,10 +398,52 @@ impl<'a> RowSearch<'a> {
         self
     }
 
+    /// Whether the original caller contains a named application or reference.
+    #[must_use]
+    pub fn row_kind(&self) -> interactions::RowKind {
+        if self.term.node().names_a_kernel() {
+            interactions::RowKind::Named
+        } else {
+            interactions::RowKind::Anonymous
+        }
+    }
+
+    /// Ordinary row terms describe a sample at a supplied origin. The
+    /// extent affects pricing. A product traversal can instead carry its
+    /// domain in its witness, so let each shape choose that path separately.
+    #[must_use]
+    pub fn can_share_bands(&self, lanes: Option<NonZeroU32>) -> bool {
+        self.model.fixed_row_policy() && (lanes.is_none() || product_trips(self.term).is_none())
+    }
+
     /// The shape used for extraction and emission.
     #[must_use]
     pub fn shape(&self) -> LatticeShape {
         self.shape
+    }
+
+    /// A target with a native batch-call ABI can keep the named leaves
+    /// chosen by exact extraction. This result never enters the flat cache.
+    ///
+    /// # Errors
+    /// Propagates failures during admission, differentiation and extraction.
+    pub fn extract_with_calls(
+        &mut self,
+        abi: tiles::invocation::Protocol,
+        lanes: Option<NonZeroU32>,
+    ) -> Result<ColumnProgram, OptimizationError> {
+        if self.row_kind() == interactions::RowKind::Anonymous {
+            return self.extract(lanes);
+        }
+        let mut callees = Callees {
+            model: self.model,
+            linkage: Linkage::Calls(abi),
+        };
+        let term = callees.optimize(self.term, self.shape)?;
+        Ok(ColumnProgram {
+            term: Arc::new(term),
+            product: None,
+        })
     }
 
     /// Request product reductions only on tiers that support them.
@@ -432,7 +476,11 @@ impl<'a> RowSearch<'a> {
             Some(term) => Arc::clone(term),
             None => {
                 let term = optimize_runtime_with_search(self.term, self.shape, self.model)?;
-                self.ordinary = Some(Arc::clone(&term));
+                // Model changes clear this slot. A callback has no stable
+                // identity, so it must never populate the slot or mark it ready.
+                if !self.model.evaluator().has_scheduler() {
+                    self.ordinary = Some(Arc::clone(&term));
+                }
                 term
             }
         };
@@ -992,6 +1040,8 @@ impl<'a> Run<'a> {
 
 /// A term saturated once, for every lattice it is later extracted at.
 struct Saturated {
+    /// Additional roots for repeated, independently bound implementations.
+    definitions: Vec<crate::egraph::EClassId>,
     walk: Option<crate::egraph::traversal::Walk>,
     /// The saturated graph beside what extraction needs of it that no lattice
     /// changes — the classes the root reaches, their candidates and who
@@ -1088,6 +1138,7 @@ pub fn runtime_optimizer(shape: LatticeShape) -> Optimizer {
 ///
 /// As with runtime insertion, unadmitted references and applications require
 /// the program's unit walk and are declined here.
+#[cfg(feature = "native-api")]
 pub fn seed_with_witness(
     term: Term<'_>,
     optimizer: &Optimizer,
@@ -1108,16 +1159,20 @@ type Slot = Arc<OnceLock<Result<Arc<Saturated>, Declined>>>;
 /// configuration that saturated it.
 type CacheKey = (
     Vec<u8>,
-    Option<(KernelKey, Vec<KernelKey>, Vec<KernelKey>)>,
+    Option<(KernelKey, Vec<KernelKey>, Vec<KernelKey>, Vec<KernelKey>)>,
     SaturationKey,
 );
 
 fn cache_key_bytes(key: &CacheKey) -> usize {
     key.0.capacity()
         + key.2.heap_bytes()
-        + key.1.as_ref().map_or(0, |(_, leaves, opened)| {
-            (leaves.capacity() + opened.capacity()) * core::mem::size_of::<KernelKey>()
-        })
+        + key
+            .1
+            .as_ref()
+            .map_or(0, |(_, leaves, opened, definitions)| {
+                (leaves.capacity() + opened.capacity() + definitions.capacity())
+                    * core::mem::size_of::<KernelKey>()
+            })
 }
 
 /// Residency and cumulative activity snapshot of the runtime saturation cache.
@@ -1311,120 +1366,156 @@ fn saturated_for(
     canon: &Canonical,
     optimizer: &mut Optimizer,
 ) -> Result<Obtained, Declined> {
-    // Saturation is a deterministic function of the structure and the
-    // *optimizer configuration* — and the second term was once missing, so
-    // the claim that the first suffices became false the moment two
-    // configurations coexisted in a process (a warm-up at one budget and
-    // steady state at another). Exploration settings and alternative
-    // membership affect this graph. Prices applied only after saturation
-    // leave its key unchanged. Runtime sets neither a guide nor a mask.
-    let key = (
-        canon.key.clone(),
-        // Named alternatives can alias slots in the surrounding caller.
-        // Reuse their concrete graph only with the same binding identities.
-        // A nested application exposed under an expanded Ref can differ
-        // even when the outer expression has the same canonical form.
-        (!job.alternatives.is_empty()).then(|| {
-            (
-                KernelKey::of_canonical(canon),
-                job.leaves.keys().copied().collect(),
-                // The same names can now have different sets of inline alternatives.
-                job.alternatives
-                    .iter()
-                    .map(|(leaf, _)| {
-                        let ExprData::Ref(r) = leaf.get() else {
-                            panic!("expected a named application alternative");
-                        };
-                        r.key()
-                    })
-                    .collect(),
-            )
-        }),
-        optimizer
-            .saturation_key()
-            .expect("the runtime tier's optimizer is cacheable: it sets no guide and no mask"),
-    );
-
-    let (slot, evicted) = {
-        let mut cache = saturation_cache();
-        cache.lookup(key.clone())
-    };
-    // Drop evicted frozen graphs outside the global lock.
-    drop(evicted);
-
-    // Outside the map's lock, so distinct structures saturate concurrently;
-    // inside the slot's, so one structure saturates once.
-    let mut ran_here = false;
-    let result = slot
-        .get_or_init(|| {
-            ran_here = true;
-            saturate(job, canon, optimizer).map(Arc::new)
-        })
-        .clone();
-    if ran_here {
-        let bytes = result.as_ref().map_or(0, |sat| sat.heap_bytes);
-        let evicted = {
-            let mut cache = saturation_cache();
-            cache.record_bytes(&key, &slot, bytes)
-        };
-        drop(evicted);
-    }
-    let saturated = result?;
-    Ok(match ran_here {
-        true => Obtained::fresh(saturated),
-        false => Obtained::cached(saturated),
-    })
+    job.saturated_with_definitions(canon, optimizer, &[])
 }
 
-/// [`saturate`], uncached: the [`Saturate`] a measurement runs.
+impl Job<'_> {
+    fn saturated_with_definitions(
+        &self,
+        canon: &Canonical,
+        optimizer: &mut Optimizer,
+        definitions: &[(KernelKey, Term<'_>)],
+    ) -> Result<Obtained, Declined> {
+        // Saturation is a deterministic function of the structure and the
+        // *optimizer configuration* — and the second term was once missing, so
+        // the claim that the first suffices became false the moment two
+        // configurations coexisted in a process (a warm-up at one budget and
+        // steady state at another). Exploration settings and alternative
+        // membership affect this graph. Prices applied only after saturation
+        // leave its key unchanged. Runtime sets neither a guide nor a mask.
+        let Some(saturation_key) = optimizer.saturation_key() else {
+            // A learned traversal may change between invocations.
+            return self
+                .execute_with_definitions(canon, optimizer, definitions)
+                .map(|saturated| Obtained::fresh(Arc::new(saturated)));
+        };
+        let key = (
+            canon.key.clone(),
+            // Named alternatives can alias slots in the surrounding caller.
+            // Reuse their concrete graph only with the same binding identities.
+            // A nested application exposed under an expanded Ref can differ
+            // even when the outer expression has the same canonical form.
+            (!self.alternatives.is_empty() || !definitions.is_empty()).then(|| {
+                (
+                    KernelKey::of_canonical(canon),
+                    self.leaves.keys().copied().collect(),
+                    // The same names can now have different sets of inline alternatives.
+                    self.alternatives
+                        .iter()
+                        .map(|(leaf, _)| {
+                            let ExprData::Ref(r) = leaf.get() else {
+                                panic!("expected a named application alternative");
+                            };
+                            r.key()
+                        })
+                        .collect(),
+                    definitions.iter().map(|(key, _)| *key).collect(),
+                )
+            }),
+            saturation_key,
+        );
+
+        let (slot, evicted) = {
+            let mut cache = saturation_cache();
+            cache.lookup(key.clone())
+        };
+        // Drop evicted frozen graphs outside the global lock.
+        drop(evicted);
+
+        // Outside the map's lock, so distinct structures saturate concurrently;
+        // inside the slot's, so one structure saturates once.
+        let mut ran_here = false;
+        let result = slot
+            .get_or_init(|| {
+                ran_here = true;
+                self.execute_with_definitions(canon, optimizer, definitions)
+                    .map(Arc::new)
+            })
+            .clone();
+        if ran_here {
+            let bytes = result.as_ref().map_or(0, |sat| sat.heap_bytes);
+            let evicted = {
+                let mut cache = saturation_cache();
+                cache.record_bytes(&key, &slot, bytes)
+            };
+            drop(evicted);
+        }
+        let saturated = result?;
+        Ok(match ran_here {
+            true => Obtained::fresh(saturated),
+            false => Obtained::cached(saturated),
+        })
+    }
+}
+
+/// [`Job::execute_with_definitions`], uncached: the [`Saturate`] a measurement runs.
 #[cfg(test)]
 fn saturate_fresh(
     job: &Job<'_>,
     canon: &Canonical,
     optimizer: &mut Optimizer,
 ) -> Result<Obtained, Declined> {
-    saturate(job, canon, optimizer).map(|saturated| Obtained::fresh(Arc::new(saturated)))
+    job.execute_with_definitions(canon, optimizer, &[])
+        .map(|saturated| Obtained::fresh(Arc::new(saturated)))
 }
 
 /// Insert `job`'s term and saturate it under `optimizer`'s configuration,
 /// its units admitted as leaves.
-fn saturate(
-    job: &Job<'_>,
-    canon: &Canonical,
-    optimizer: &mut Optimizer,
-) -> Result<Saturated, Declined> {
-    let mut egraph = optimizer.egraph();
-    let root_class = alternatives::seed(job, &mut egraph, optimizer.exploration_policy())?;
-    #[cfg(feature = "saturation-telemetry")]
-    let inserted_classes = egraph.num_classes();
-    #[cfg(feature = "saturation-telemetry")]
-    let started = std::time::Instant::now();
-    let stats = optimizer.saturate_term(&mut egraph);
-
-    let walk = optimizer
-        .rule_set()
-        .product_rule()
-        .and_then(|rule| crate::egraph::traversal::derive(&mut egraph, root_class, rule));
-    let frozen = Frozen::new(egraph.into_graph().freeze(), root_class);
-    let heap_bytes = frozen.heap_bytes()
-        + walk
-            .as_ref()
-            .map_or(0, crate::egraph::traversal::Walk::heap_bytes)
-        + canon.buffers.len() * core::mem::size_of::<BufferDecl>()
-        + canon.uniforms.len() * core::mem::size_of::<UniformDecl>();
-    Ok(Saturated {
-        walk,
-        frozen,
-        heap_bytes,
-        stats,
-        buffers: canon.buffers.clone(),
-        uniforms: canon.uniforms.clone(),
+impl Job<'_> {
+    fn execute_with_definitions(
+        &self,
+        canon: &Canonical,
+        optimizer: &mut Optimizer,
+        definitions: &[(KernelKey, Term<'_>)],
+    ) -> Result<Saturated, Declined> {
+        let mut egraph = optimizer.egraph();
+        // Insert a template once for all its bindings. This is another root,
+        // never an equality between the template and an arbitrary instance.
+        let mut roots = Vec::with_capacity(definitions.len());
+        for &(_, body) in definitions {
+            roots.push(crate::egraph::insert::insert(
+                body,
+                &mut egraph,
+                crate::egraph::Vocabulary::Runtime,
+            )?);
+        }
+        let root_class = alternatives::seed(self, &mut egraph, optimizer.exploration_policy())?;
         #[cfg(feature = "saturation-telemetry")]
-        facts: SaturationFacts {
-            inserted_classes,
-            started,
-        },
-    })
+        let inserted_classes = egraph.num_classes();
+        #[cfg(feature = "saturation-telemetry")]
+        let started = std::time::Instant::now();
+        let stats = optimizer.saturate_term(&mut egraph);
+
+        let walk = optimizer
+            .rule_set()
+            .product_rule()
+            .and_then(|rule| crate::egraph::traversal::derive(&mut egraph, root_class, rule));
+        for root in &mut roots {
+            *root = egraph.find(*root);
+        }
+        let frozen = Frozen::new(egraph.into_graph().freeze(), root_class);
+        let heap_bytes = frozen.heap_bytes()
+            + roots.capacity() * core::mem::size_of::<crate::egraph::EClassId>()
+            + walk
+                .as_ref()
+                .map_or(0, crate::egraph::traversal::Walk::heap_bytes)
+            + canon.buffers.len() * core::mem::size_of::<BufferDecl>()
+            + canon.uniforms.len() * core::mem::size_of::<UniformDecl>();
+        Ok(Saturated {
+            definitions: roots,
+            walk,
+            frozen,
+            heap_bytes,
+            stats,
+            buffers: canon.buffers.clone(),
+            uniforms: canon.uniforms.clone(),
+            #[cfg(feature = "saturation-telemetry")]
+            facts: SaturationFacts {
+                inserted_classes,
+                started,
+            },
+        })
+    }
 }
 
 /// Whether the runtime tier can represent `kind` in its e-graph — i.e.,
@@ -1476,6 +1567,31 @@ mod tests {
         let mut narrower = RowSearch::new(field.term(), LatticeShape::new([32, 8]));
         let other = narrower.extract(None).expect("different extent");
         assert!(!Arc::ptr_eq(&first.term, &other.term));
+    }
+
+    #[test]
+    fn ordinary_rows_replay_the_scheduler_on_each_extraction() {
+        use crate::egraph::decision::Site;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let scheduled = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&scheduled);
+        let model = SearchModel::default().with_scheduler(move |batch| {
+            if matches!(batch[0].site, Site::Ready(_)) {
+                seen.store(true, Ordering::Relaxed);
+            }
+            batch.iter().map(|row| row.score).collect()
+        });
+        let field = Kernel::x().sin().add(&Kernel::y().cos());
+        let mut job = RowSearch::new(field.term(), LatticeShape::new([64, 8])).with_search(&model);
+        for _ in 0..2 {
+            job.extract(None).expect("ordinary rows");
+            assert!(
+                scheduled.swap(false, Ordering::Relaxed),
+                "missing ready batch"
+            );
+            assert!(job.ordinary.is_none(), "a scheduler has no cache identity");
+        }
     }
 
     #[test]
@@ -3587,7 +3703,6 @@ pub(crate) mod production_telemetry {
 /// and digest what comes out.
 ///
 /// The research levers ([`Optimizer::guide`](crate::egraph::Optimizer::guide),
-/// [`Optimizer::rerank`](crate::egraph::Optimizer::rerank),
 /// [`Optimizer::mask`](crate::egraph::Optimizer::mask)) are all
 /// `Option`s that [`Optimizer::production`](crate::egraph::Optimizer::production)
 /// leaves `None`, so adding one may not move a single production byte. L4

@@ -163,56 +163,54 @@ impl Footprint {
 struct Demand {
     bounds: Bounds,
     bands: Bounds,
-    guards: BTreeMap<ExprId, bool>,
+    guards: BTreeMap<ExprId, Arm>,
 }
 
-pub(super) fn infer(field: &Kernel) -> BTreeMap<Site, Footprint> {
-    let mut a = ExprArena::new();
-    use pixelflow_ir::passes::{expand_refs, open_calls};
-    let mut root = a.splice_term(field.term());
-    // Analyze the same nested sites that application extraction exposes.
-    // Anchor the proof on the expanded result, so an identical unguarded
-    // reader hidden in a different caller also weakens its bounds.
-    let mut calls = Vec::new();
-    while a.at(root).names_a_kernel() {
-        root = open_calls(&mut a, root, |callee, args, out| {
-            calls.push((callee.key(), args, out));
-        });
-    }
+pub(super) fn infer(
+    a: &ExprArena,
+    root: ExprId,
+    calls: &[pixelflow_search::runtime::tiles::LinkedCall],
+) -> BTreeMap<Site, Footprint> {
     let mut sites = BTreeMap::<ExprId, Vec<_>>::new();
-    for (key, args, out) in calls {
-        let out = expand_refs(&mut a, out);
-        let args = args.map(|p| expand_refs(&mut a, p));
-        sites.entry(out).or_default().push((key, args));
+    for call in calls {
+        sites
+            .entry(call.result)
+            .or_default()
+            .push((call.callee.key(), call.args));
     }
-    let axes = axes(&a);
+    let axes = axes(a);
     let mut result = BTreeMap::new();
-    visit(&a, root, &axes, |id, required| {
-        let bounds = &required.bounds;
-        if let Some(calls) = sites.get(&id) {
-            for &(key, [x, y]) in calls {
-                let args = [x, y];
-                let bounds = args.map(|p| bounds.get(&p).copied());
-                if bounds.iter().any(Option::is_some) {
-                    result.insert(
-                        (key, args.map(|p| a.term(p).key())),
-                        Footprint {
-                            arguments: args.map(|p| axes[a.at(p)]),
-                            bounds,
-                            uniform_guards: required.guards.len(),
-                        },
-                    );
+    visit(
+        a,
+        root,
+        |n| matches!(axes[n], Axis::Flat),
+        |id, required| {
+            let bounds = &required.bounds;
+            if let Some(calls) = sites.get(&id) {
+                for &(key, [x, y]) in calls {
+                    let args = [x, y];
+                    let bounds = args.map(|p| bounds.get(&p).copied());
+                    if bounds.iter().any(Option::is_some) {
+                        result.insert(
+                            (key, args.map(|p| a.term(p).key())),
+                            Footprint {
+                                arguments: args.map(|p| axes[a.at(p)]),
+                                bounds,
+                                uniform_guards: required.guards.len(),
+                            },
+                        );
+                    }
                 }
             }
-        }
-    });
+        },
+    );
     result
 }
 
 fn visit(
     a: &ExprArena,
     root: ExprId,
-    axes: &SideTable<Axis>,
+    keep_guard: impl Fn(Node<'_, ExprData>) -> bool,
     mut inspect: impl FnMut(ExprId, &Demand),
 ) {
     let mut demand = a.dag().side_table(None::<Demand>);
@@ -234,8 +232,10 @@ fn visit(
                 if i == 1 {
                     restrict(a, guard, &mut incoming);
                 }
-                if matches!(axes[guard], Axis::Flat) && !matches!(*guard, ExprData::Const(_)) {
-                    incoming.guards.insert(a.id_of(guard), i == 1);
+                if keep_guard(guard) {
+                    incoming
+                        .guards
+                        .insert(a.id_of(guard), if i == 1 { Arm::Then } else { Arm::Else });
                 }
             }
             let slot = &mut demand[child];
@@ -256,18 +256,8 @@ fn visit(
     }
 }
 
-/// A sufficient reason to skip a producer. Only direct comparisons have
-/// identical arithmetic on the host and in the compiled frame.
-pub(crate) struct Gate {
-    slot: usize,
-    limit: f32,
-    arm: bool,
-}
-impl Gate {
-    pub(crate) fn admits(&self, values: &[f32]) -> bool {
-        (values[self.slot] < self.limit) == self.arm
-    }
-}
+use pixelflow_search::runtime::tiles::Arm;
+pub(crate) use pixelflow_search::runtime::tiles::Gate;
 
 pub(crate) struct Reader {
     pub gates: Vec<Gate>,
@@ -282,41 +272,34 @@ pub(crate) fn readers(
     let mut a = ExprArena::new();
     let root = a.splice_term(kernel.linked().term());
     let mut result = BTreeMap::new();
-    visit(&a, root, &axes(&a), |id, d| {
-        let ExprData::Buffer(b) = *a.at(id) else {
-            return;
-        };
-        let key = a.buffer_decl(b).id;
-        if !inputs.contains(&key) {
-            return;
-        }
-        let gates = d
-            .guards
-            .iter()
-            .filter_map(|(&guard, &arm)| {
-                let guard = a.at(guard);
-                let (ExprData::Op(OpKind::Lt), &[l, r]) = (guard.get(), &*guard.kids()) else {
-                    return None;
-                };
-                let ExprData::Uniform(u) = *l else {
-                    return None;
-                };
-                let slot = uniforms.iter().position(|v| v.id == a.uniform_decl(u).id)?;
-                Some(Gate {
-                    slot,
-                    limit: literal(r)?,
-                    arm,
-                })
-            })
-            .collect();
-        let reads = a.dag().iter().filter_map(|n| match (n.get(), &*n.kids()) {
-            (ExprData::Op(OpKind::Gather), &[buf, x, y]) if a.id_of(buf) == id => {
-                Some([a.id_of(x), a.id_of(y)])
+    // Mixed predicates can still exclude a reader for every pixel.
+    // Project their unknown spatial atoms instead of discarding the guard.
+    visit(
+        &a,
+        root,
+        |_| true,
+        |id, d| {
+            let ExprData::Buffer(b) = *a.at(id) else {
+                return;
+            };
+            let key = a.buffer_decl(b).id;
+            if !inputs.contains(&key) {
+                return;
             }
-            _ => None,
-        });
-        let window = super::window::Window::new(&a, reads, &d.bands, uniforms);
-        result.insert(key, Reader { gates, window });
-    });
+            let gates = d
+                .guards
+                .iter()
+                .filter_map(|(&guard, &arm)| Gate::project(a.term(guard), arm, uniforms))
+                .collect();
+            let reads = a.dag().iter().filter_map(|n| match (n.get(), &*n.kids()) {
+                (ExprData::Op(OpKind::Gather), &[buf, x, y]) if a.id_of(buf) == id => {
+                    Some([a.id_of(x), a.id_of(y)])
+                }
+                _ => None,
+            });
+            let window = super::window::Window::new(&a, reads, &d.bands, uniforms);
+            result.insert(key, Reader { gates, window });
+        },
+    );
     result
 }

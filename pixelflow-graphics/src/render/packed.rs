@@ -20,6 +20,7 @@
 //! one channel and no pack — it knows lattices, buffers and bit patterns and
 //! nothing about colour. This is where byte lanes and pixel formats begin.
 
+use pixelflow_core::lattice::materialize::SearchModel;
 use pixelflow_core::{Lattice, Manifold, PlaneRegion, UniformBlock};
 use pixelflow_ir::Kernel;
 use pixelflow_ir::arena::UniformDecl;
@@ -79,37 +80,49 @@ pub fn packed_kernel(color: &Rgba, shifts: [u32; 4]) -> Kernel {
 
 // Positions in the frame's public argument list that the linked code
 // actually consumes. A fixed branch can remove several at once.
-struct Variant<P> {
-    program: P,
-    slots: Vec<usize>,
+pub(super) struct Variant<P> {
+    pub(super) program: P,
+    pub(super) slots: Vec<usize>,
 }
 
 /// At most two compiled programs. Choose the schedule before binding, once
 /// per frame. The general field remains valid for every binding.
 pub(super) struct Schedule<P> {
-    general: Variant<P>,
-    temporal: Option<(
+    pub(super) general: Variant<P>,
+    pub(super) temporal: Option<(
         pixelflow_core::lattice::materialize::BindingGuard,
         Variant<P>,
     )>,
 }
 
+/// The frame contract and the storage domains supported by this target.
+pub(super) struct FrameRequest<'a> {
+    pub extent: [u32; 2],
+    pub params: &'a [pixelflow_core::Uniform],
+    pub sampling: Option<pixelflow_core::lattice::materialize::Sampling>,
+    pub domains: pixelflow_core::lattice::materialize::Domains,
+    pub policy: Option<&'a SearchModel>,
+}
+
 impl<P> Schedule<P> {
     pub(super) fn compile(
         field: &Kernel,
-        extent: [u32; 2],
-        params: &[pixelflow_core::Uniform],
-        sampling: Option<impl Into<pixelflow_core::lattice::materialize::Sampling>>,
+        FrameRequest {
+            extent,
+            params,
+            sampling,
+            domains,
+            policy,
+        }: FrameRequest<'_>,
         compile: impl Fn(
             &Kernel,
             &pixelflow_core::lattice::manifold::PlaneCache,
+            &pixelflow_core::lattice::materialize::Decisions,
         ) -> Result<P, Box<dyn std::error::Error>>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         use pixelflow_core::lattice::materialize::Plan;
         let original = field;
-        let repeated = sampling.is_some();
-        let sampling = sampling.map(Into::into);
-        use pixelflow_core::lattice::materialize::{CacheModel, Sampling};
+        use pixelflow_core::lattice::materialize::{Sampling, platform_frame_model};
         let frames = match &sampling {
             Some(Sampling::Fixed(r)) => r.frames,
             Some(Sampling::Inferred(p)) => p.frames,
@@ -118,54 +131,62 @@ impl<P> Schedule<P> {
             None if !params.is_empty() => core::num::NonZeroU32::MAX,
             None => core::num::NonZeroU32::MIN,
         };
-        let model = CacheModel::default();
-        let selected;
-        let (field, sampled) = if let Some(contract) = sampling {
-            selected = Plan::repeated_with_model(field, extent, params, contract, model)
-                .map_err(|e| format!("application extraction failed {e:?}"))?;
-            (&selected.0, &selected.1)
-        } else {
-            (field, &Default::default())
-        };
-        let cache = sampled.prepare_shared();
-        let plan = Plan::for_frames(field, frames, model);
-        let build = |plan: &Plan<'_>| {
-            let (kernel, decisions) = if repeated {
-                plan.deferred_frame(extent, params)
-            } else {
-                plan.deferred_pixels(extent)
-            };
-            let reads = &kernel.link_signature().expanded.uniforms;
-            let read = reads
-                .iter()
-                .chain(decisions.uniforms())
-                .chain(sampled.uniforms());
-            pixelflow_core::OpenArguments::none_beyond(read, params)?;
-            let mut slots = Vec::new();
-            for (i, param) in params.iter().enumerate() {
-                if reads.contains(&param.decl()) {
-                    slots.push(i);
-                } else if !original
-                    .link_signature()
-                    .expanded
-                    .uniforms
-                    .contains(&param.decl())
-                {
-                    return Err(format!("unknown scene input {param:?}").into());
+        let model = policy.unwrap_or_else(|| platform_frame_model());
+        let frame = model.focused("frame", field.term());
+        let model = frame.as_ref();
+        let ((general, decisions), guarded) = Plan::frame(
+            field,
+            pixelflow_core::lattice::materialize::Frame {
+                extent,
+                varying: params,
+                sampling,
+                frames,
+                model,
+                domains,
+            },
+        )
+        .map_err(|e| format!("frame placement failed {e:?}"))?;
+        let build =
+            |kernel: &Kernel, decisions: &pixelflow_core::lattice::materialize::Decisions| {
+                let reads = &kernel.link_signature().expanded.uniforms;
+                let read = reads.iter().chain(decisions.uniforms());
+                pixelflow_core::OpenArguments::none_beyond(read, params)?;
+                let mut slots = Vec::new();
+                for (i, param) in params.iter().enumerate() {
+                    if reads.contains(&param.decl()) {
+                        slots.push(i);
+                    } else if !original
+                        .link_signature()
+                        .expanded
+                        .uniforms
+                        .contains(&param.decl())
+                    {
+                        return Err(format!("unknown scene input {param:?}").into());
+                    }
                 }
-            }
-            let program = compile(&kernel, &decisions.prepare_shared().sharing(&cache))?;
-            Ok::<_, Box<dyn std::error::Error>>(Variant { program, slots })
-        };
-        let general = build(&plan)?;
-        let temporal = match plan
-            .temporal_field(extent, params)
-            .map_err(|e| format!("temporal extraction: {e:?}"))?
-        {
-            Some((guard, k)) => Some((guard, build(&Plan::for_frames(&k, frames, model))?)),
+                let cache = match policy {
+                    Some(_) => decisions.prepare_shared_with_search(),
+                    None => decisions.prepare_shared(),
+                };
+                let program = compile(kernel, &cache, decisions)?;
+                Ok::<_, Box<dyn std::error::Error>>(Variant { program, slots })
+            };
+        let general = build(&general, &decisions)?;
+        let temporal = match guarded {
+            Some((guard, kernel, decisions)) => Some((guard, build(&kernel, &decisions)?)),
             None => None,
         };
         Ok(Self { general, temporal })
+    }
+
+    pub(super) fn guard(&self) -> Option<pixelflow_core::lattice::materialize::BindingGuard> {
+        self.temporal.as_ref().map(|(g, _)| *g)
+    }
+
+    pub(super) fn programs(&self) -> impl Iterator<Item = (&P, &[usize])> {
+        std::iter::once(&self.general)
+            .chain(self.temporal.iter().map(|(_, v)| v))
+            .map(|v| (&v.program, v.slots.as_slice()))
     }
 
     /// The program for `values`, and what to bind on it.
@@ -225,8 +246,8 @@ pub(crate) fn pack_scalar(rgba: [f32; 4], shifts: [u32; 4]) -> u32 {
 pub struct PackedManifold {
     /// The byte lanes this kernel packs into. A frame stores raw words, so
     /// whoever consumes them must confirm their format agrees.
-    shifts: [u32; 4],
-    program: Manifold,
+    pub(super) shifts: [u32; 4],
+    pub(super) program: Manifold,
 }
 
 impl PackedManifold {
@@ -264,15 +285,42 @@ impl PackedManifold {
         self
     }
 
-    pub(super) fn on_lattice(field: &Kernel, shifts: [u32; 4], lattice: &Lattice) -> Self {
+    pub(super) fn with_tables(
+        mut self,
+        cache: &pixelflow_core::lattice::manifold::PlaneCache,
+        tables: &pixelflow_core::lattice::materialize::Tables,
+    ) -> Self {
+        self.program = tables.attach(self.program, cache);
+        self
+    }
+
+    pub(super) fn on_lattice(
+        field: &Kernel,
+        lattice: &Lattice,
+        policy: Option<&SearchModel>,
+    ) -> Self {
         Self {
-            shifts,
-            program: Manifold::compile_pixel_bands(
-                field,
-                lattice.extent,
-                Manifold::DEFAULT_BAND_ROWS,
-            ),
+            shifts: super::pixel::packed_shifts_of::<super::color::PlatformPixel>("compile_scene"),
+            program: match policy {
+                Some(model) => Manifold::compile_pixel_bands_with_search(
+                    field,
+                    pixelflow_core::lattice::manifold::Bands {
+                        extent: lattice.extent,
+                        rows: Manifold::DEFAULT_BAND_ROWS,
+                    },
+                    model,
+                ),
+                None => Manifold::compile_pixel_bands(
+                    field,
+                    lattice.extent,
+                    Manifold::DEFAULT_BAND_ROWS,
+                ),
+            },
         }
+    }
+
+    pub(super) fn program(&self) -> &Manifold {
+        &self.program
     }
 
     /// The byte lanes this program's kernel packs into.
@@ -581,10 +629,14 @@ mod tests {
             let field = heavy.add(&params[0].kernel());
             let mut schedule = Schedule::compile(
                 &field,
-                [17, 3],
-                &params,
-                None::<crate::render::scene::Reconstruction>,
-                |kernel, _| Ok(kernel.uniforms().len()),
+                crate::render::packed::FrameRequest {
+                    extent: [17, 3],
+                    params: &params,
+                    sampling: None,
+                    domains: pixelflow_core::lattice::materialize::Domains::Spatial,
+                    policy: None,
+                },
+                |kernel, _, _| Ok(kernel.uniforms().len()),
             )
             .unwrap();
             for offset in [0., 0.25, -0., -1., 0.] {

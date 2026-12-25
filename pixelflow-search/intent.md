@@ -10,14 +10,12 @@
 - Prove scalar representation candidates meet the entry requirements before comparing operation costs.
 - [Mathematical rewrites](src/math/intent.md), [e-graph saturation and extraction](src/egraph/intent.md)
   and [research features](src/nnue/intent.md). The [production optimizer](src/egraph/optimizer.rs)
-  uses the latency prior, with no learned guide or reranker.
+  uses deterministic exploration and the latency prior by default.
 - [Runtime optimization](src/runtime.rs) handles named units, application search, a cache of frozen
-  saturations and extraction at the requested lattice shape. A compile-local `Callees` table reuses
-  already extracted bodies by immutable kernel key and projected extent.
-  Scalar researchers call `seed_with_witness` to retain source node identities
-  and share the same [conditional alternatives](src/runtime/alternatives.rs)
-  with runtime jobs before any application budget is spent. Named programs
-  require the runtime unit walk.
+  saturations and extraction at the requested lattice shape. Closed sites share a caller job.
+  Repeated implementations have separate roots and retain each binding.
+  `seed_with_witness` keeps scalar node identities and uses the same [conditional alternatives](src/runtime/alternatives.rs)
+  as runtime jobs before the first application. Named programs require the runtime unit walk.
 - [Application planning](src/runtime/tiles/applications.rs) offers selected exact expansions beside
   priced opaque calls. Exact search can expose parents and composed coordinates. Ordinary terminal
   bodies compete on work, literal arguments and shared factors before the insertion budget is spent.
@@ -27,7 +25,6 @@
   For one rectangle the [sweep comparison](src/runtime/tiles/sweep.rs) prices repeated X
   work, repeated Y work, mixed work and latency, and vector stores. [Codegen](../pixelflow-codegen/src/program/intent.md)
   supplies the actual SIMD width and binding constraints before scheduling.
-
 - [Work](src/runtime/tiles/work.rs) and [retained summaries](../pixelflow-ir/src/operations.rs) share fold accounting.
   [Contract columns once per target](tests/symbolic_prices.rs) and price the four bound rows per extent.
   The [coefficient table](src/egraph/decision/coefficients.rs) exports weights and accepts checked updates.
@@ -38,7 +35,7 @@
 - An estimate cannot establish an equation. A read offered by [lattice materialization](../pixelflow-core/src/lattice/materialize.rs)
   must satisfy its reconstruction contract. Search cannot substitute a filtered sample as an exact equality.
 - Machine instructions, register allocation and device resources belong to [target implementations](../pixelflow-codegen/src/intent.md).
-  The [saturation guide](src/nnue/guide/intent.md) can order opportunities only.
+  The [saturation guide](src/nnue/guide/intent.md) can prioritize or discard proposed rewrites.
 
 ## Contract
 - [Saturate](src/saturate_pass.rs) implements `Optimize`. The [macro caller](../pixelflow-compiler/src/lib.rs)
@@ -61,13 +58,13 @@
   [Application tests](src/runtime/tiles/applications.rs) cover sharing, opening decisions and captured identities.
 - [Budget tests](tests/production_budget_determinism.rs), [telemetry checks](tests/growth_telemetry_determinism.rs)
   and the [journal boundary](../scripts/check-provenance-journal-scope.sh) protect the production search.
-
 - [Bind-time comparison](src/runtime/tiles/uniform_strip.rs) has an [end-to-end test](../pixelflow-core/tests/uniform_strip.rs).
   The [separation experiment](../pixelflow-pipeline/tests/separation.rs) tests a proof before consulting its oracle.
 
 ## Behind
-- An opaque call limits which work enters the caller's saturation. The selected bodies are still linked
-  into the emitted expression. This boundary alone does not promise a machine call or a limit on spills.
+- An opaque call limits which work enters the caller's saturation. A selected closed site
+  can survive to an actual call through the [NEON row ABI](../docs/COMPILER_PATHS.md#what-competes-at-a-native-boundary).
+  Flat paths still link their residual definitions.
 
 ## Decided in
 [Search decisions](../docs/compiler/2026-12-22-search-decision-matrices.md) · [Replayable example](examples/decision_rows.rs) ·
@@ -77,4 +74,4 @@
 · [Inlining during extraction](../docs/MASTER_PLAN.md#inlining-during-extraction)
 · [Shared search and target decisions](../docs/MASTER_PLAN.md#shared-search-and-target-decisions)
 
-[Expression grouping](src/contraction.rs) prices legal expansions with the target opcode model. [Packed row schedules](src/contraction/rows.rs) price traversals and recursive splits separately, tracking peak temporary words for each legal plan. Neither picker runs candidates during compilation. The [packed panel](src/contraction/rows/panel.rs) combines selected rows by XOR for parity and OR for demand.
+[Expression grouping](src/contraction.rs) prices legal expansions with the target opcode model. [Packed row schedules](src/contraction/rows.rs) price traversals and recursive splits separately, tracking peak temporary words for each legal plan. Neither picker runs candidates during compilation.

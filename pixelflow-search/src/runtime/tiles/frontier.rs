@@ -3,6 +3,7 @@
 //! chooses the cuts and constructs the residual.
 use super::cache_cost::{CacheModel, Inputs, Scores};
 use crate::egraph::decision::{SearchModel, Site};
+use crate::egraph::extract::storage::{Edges, Winner, ticks};
 use crate::runtime::temporal::{self, priority};
 use core::num::NonZeroU32;
 use pixelflow_ir::{ExprArena, ExprData, ExprId, Kernel, OpKind, Variance};
@@ -41,6 +42,17 @@ pub struct BindingGuard {
 }
 
 impl BindingGuard {
+    /// Exact slot and bit pattern for ahead-of-time specialization.
+    #[must_use]
+    pub fn parts(self) -> (usize, u32) {
+        (self.slot, self.sample)
+    }
+    /// Recover the same comparison in the receiving process.
+    #[must_use]
+    pub fn from_parts(slot: usize, sample: u32) -> Self {
+        Self { slot, sample }
+    }
+
     /// The parameter removed from the specialized program.
     #[must_use]
     pub fn slot(self) -> usize {
@@ -57,6 +69,7 @@ impl BindingGuard {
 /// Shared expression graph after coordinate substitution.
 pub struct Frontier<'a> {
     field: &'a Kernel,
+    edges: Edges,
     arena: ExprArena,
     root: ExprId,
     candidates: Vec<Candidate>,
@@ -122,12 +135,73 @@ pub(super) fn shared_factors(
     shared
 }
 
+/// One fully substituted call and the coordinates at its use.
+pub struct LinkedCall {
+    pub callee: pixelflow_ir::KernelRef,
+    pub args: [ExprId; 2],
+    pub result: ExprId,
+}
+
+/// The extraction result. Each specialization has its own distinct rooted
+/// expression and may be evaluated under the same policy as the general one.
+pub struct FramePlacement {
+    /// Discrete inputs consumed by selected index projections.
+    pub indices: Vec<(pixelflow_ir::arena::BufferDecl, Kernel)>,
+    pub residual: Kernel,
+    pub calls: usize,
+    pub filtered: usize,
+    pub rank: u128,
+    pub guards: Vec<(BindingGuard, Kernel)>,
+}
+
+use super::Bake;
+use std::collections::BTreeMap;
+type Offers = BTreeMap<ExprId, Option<Bake>>;
+/// The lattice and prices used for every storage alternative in a frame.
+#[derive(Clone, Copy)]
+pub struct FramePrices<'a> {
+    pub extent: [u32; 2],
+    pub frames: NonZeroU32,
+    pub model: &'a SearchModel,
+}
+
+/// The field and its admissible storage operations for one frame.
+pub struct FrameInput<'a> {
+    pub field: &'a Kernel,
+    /// Varying uniforms eligible for binding guards.
+    pub params: &'a [pixelflow_ir::Uniform],
+    /// Authorize filtered alternatives for callers with a sampling contract.
+    pub collect: Option<&'a mut Collect<'a>>,
+    pub exact_enabled: bool,
+    pub domains: super::Domains,
+    pub varies: &'a dyn Fn(&pixelflow_ir::arena::UniformDecl) -> bool,
+}
+
+struct Cuts<'a> {
+    extent: [u32; 2],
+    chosen: &'a [(ExprId, Variance)],
+    filtered: Vec<(ExprId, Kernel)>,
+}
+
+type Collect<'a> = dyn FnMut(&ExprArena, ExprId, &[LinkedCall]) -> Vec<(ExprId, Bake)> + 'a;
+
 impl Applications {
-    fn link(field: &Kernel) -> (ExprArena, ExprId, Option<Self>) {
+    fn link(
+        field: &Kernel,
+        collect: Option<&mut Collect<'_>>,
+        specialize: impl Fn(&mut ExprArena, &mut [ExprId]),
+    ) -> (ExprArena, ExprId, Option<Self>, Offers) {
+        let mut offers = Offers::new();
         let mut source = ExprArena::new();
         let root = source.splice_term(field.term());
         if !field.root().names_a_kernel() {
-            return (source, root, None);
+            let mut entry = root;
+            specialize(&mut source, core::slice::from_mut(&mut entry));
+            if entry == root {
+                return (source, root, None, offers);
+            }
+            let (source, entry) = source.compact(entry);
+            return (source, entry, None, offers);
         }
         let calls = source
             .dag()
@@ -138,8 +212,55 @@ impl Applications {
         let mut expanded = source.clone();
         let mut roots = vec![root];
         roots.extend_from_slice(&calls);
+        // Collect lexical demand before expansion erases call boundaries.
+        // One substitution memo covers the field, all named sites, and all
+        // coordinates, including applications exposed by another caller.
+        let mut observed = Vec::new();
+        let offset = roots.len();
+        if collect.is_some() {
+            let mut r = root;
+            while expanded.at(r).names_a_kernel() {
+                r = pixelflow_ir::passes::open_calls(&mut expanded, r, |callee, [x, y], out| {
+                    observed.push(callee.clone());
+                    roots.extend([out, x, y]);
+                });
+            }
+        }
         pixelflow_ir::passes::expand_refs_many(&mut expanded, &mut roots);
+        specialize(&mut expanded, &mut roots);
         let (arena, root, mapping) = expanded.compact_tracked(roots[0]);
+        if let Some(collect) = collect {
+            let (rows, tail) = roots[offset..].as_chunks::<3>();
+            assert!(
+                tail.is_empty() && rows.len() == observed.len(),
+                "missing linked call coordinates"
+            );
+            let images: Vec<_> = observed
+                .into_iter()
+                .zip(rows)
+                .filter_map(|(callee, row)| {
+                    let result = row[0];
+                    if mapping[expanded.at(result)].is_none()
+                        || expanded.free_index(result).is_some()
+                        || row[1..].iter().any(|&v| expanded.free_index(v).is_some())
+                    {
+                        return None;
+                    }
+                    Some(LinkedCall {
+                        callee,
+                        result,
+                        args: [row[1], row[2]],
+                    })
+                })
+                .collect();
+            for (out, bake) in collect(&expanded, roots[0], &images) {
+                let id = mapping[expanded.at(out)].expect("unreachable sampling contract");
+                assert!(
+                    offers.insert(id, Some(bake)).is_none(),
+                    "duplicate filtered site"
+                );
+            }
+        }
         let sites: Vec<_> = calls
             .into_iter()
             .zip(&roots[1..])
@@ -164,6 +285,7 @@ impl Applications {
                 sites,
                 shared_factors,
             }),
+            offers,
         )
     }
 }
@@ -179,6 +301,8 @@ pub struct Quote {
     pub inputs: Inputs,
     /// Cumulative implementation costs.
     pub scores: Scores,
+    /// Materialized score including operand prices, in extraction ticks.
+    pub signed_ticks: i128,
 }
 
 /// The traversal whose legal cuts are being considered. A large mixed
@@ -219,8 +343,10 @@ pub struct Estimate {
     pub count: usize,
     /// Unweighted measurements for the winning implementation.
     pub inputs: Inputs,
-    /// Predicted cost over the requested horizon.
+    /// Unsigned operation and storage prior over the requested horizon.
     pub cost: u128,
+    /// Full score in extraction ticks, including signed operand prices.
+    pub signed_ticks: i128,
 }
 
 // Find the live outer boundary of each projection in a single reverse
@@ -345,11 +471,13 @@ impl<'a> Frontier<'a> {
     }
 
     fn build(field: &'a Kernel, frames: NonZeroU32, model: Arc<SearchModel>) -> Self {
-        let (arena, root, applications) = Applications::link(field);
+        let (arena, root, applications, _) = Applications::link(field, None, |_, _| {});
+        let edges = Edges::new(&arena, &model);
         // Derivatives must see the continuous expression before sampling.
         if arena.dag().iter().any(|n| n.kind() == OpKind::Dwrt) {
             return Self {
                 field,
+                edges,
                 arena,
                 root,
                 candidates: Vec::new(),
@@ -384,6 +512,7 @@ impl<'a> Frontier<'a> {
             }
         }
         let mut candidates = Vec::new();
+        let mut rows = Vec::new();
         // Mark cuts permanently and visits for just one candidate. Each
         // price counts shared dependencies once and stops at earlier cuts.
         let mut frontier = arena.dag().side_table(false);
@@ -407,6 +536,7 @@ impl<'a> Frontier<'a> {
             // order so a shared input is offered before its consumers.
             let mut cost = 0usize;
             let mut nodes = 0u128;
+            let mut correction = 0i128;
             pending.push(node);
             while let Some(n) = pending.pop() {
                 if frontier[n] || visited[n] == Some(id) {
@@ -414,6 +544,9 @@ impl<'a> Frontier<'a> {
                 }
                 visited[n] = Some(id);
                 nodes += 1;
+                correction = correction
+                    .checked_add(edges.on(pixelflow_ir::LatticeShape::POINT, n))
+                    .expect("cache admission correction overflow");
                 cost = cost
                     .checked_add(usize::try_from(unit.price(n)).expect("unit cost exceeds usize"))
                     .expect("candidate unit cost exceeds usize");
@@ -424,10 +557,9 @@ impl<'a> Frontier<'a> {
                 ..Inputs::default()
             };
             upper.add_reads(v, 1);
-            let price = model.calls.score_traced(upper, model.trace());
-            let priority = model.trace().price(
+            let price = model.calls.score_with(upper, model.evaluator());
+            rows.push((
                 Site::Cut(op, v),
-                priority::COLUMNS,
                 priority::Inputs {
                     work: cost as u128,
                     nodes,
@@ -435,21 +567,31 @@ impl<'a> Frontier<'a> {
                 }
                 .row(),
                 model.temporal.cut.row(),
-            );
-            frontier[node] = price.direct > price.materialize;
-            candidates.push(Candidate {
+            ));
+            frontier[node] = ticks(price.direct)
+                .checked_add(correction)
+                .expect("cache admission price overflow")
+                > ticks(price.materialize);
+            candidates.push((id, v, op, cost, readers[node]));
+        }
+        let scores = model.evaluator().schedule(priority::COLUMNS, &rows);
+        let mut candidates: Vec<_> = candidates
+            .into_iter()
+            .zip(scores)
+            .map(|((id, spatial, op, cost, readers), priority)| Candidate {
                 id,
-                spatial: v,
+                spatial,
                 op,
                 cost,
+                readers,
                 priority,
-                readers: readers[node],
-            });
-        }
+            })
+            .collect();
         candidates.sort_by_key(|c| core::cmp::Reverse(c.priority));
         let frontiers = frontiers(&arena, root, &frontier, &candidates, &unit);
         Self {
             field,
+            edges,
             arena,
             root,
             candidates,
@@ -487,12 +629,14 @@ impl Frontier<'_> {
         use pixelflow_ir::LatticeShape;
         // Linear indices must be exactly representable on this path.
         const EXACT_INDICES: u64 = 1 << 24;
-        let mut best = &self.candidates[..0];
+
+        let best = &self.candidates[..0];
         let mut winner = Estimate {
             order: None,
             count: 0,
             inputs: Inputs::default(),
             cost: 0,
+            signed_ticks: 0,
         };
         if extent.contains(&0) {
             return (best, winner);
@@ -502,9 +646,18 @@ impl Frontier<'_> {
         let work = super::work::Work::new(&self.arena, shape, &self.model.costs);
         let dag = self.arena.dag();
         let root = self.arena.at(self.root);
+        let edges = &self.edges;
         let mut initial = dag.side_table(0usize);
         initial[root] = 1;
         for n in root.descendants() {
+            let correction = edges
+                .on(shape, n)
+                .checked_mul(i128::from(self.frames.get()))
+                .expect("direct operand work overflow");
+            winner.signed_ticks = winner
+                .signed_ticks
+                .checked_add(correction)
+                .expect("direct operand score overflow");
             let charge = work
                 .price(n)
                 .checked_mul(frames)
@@ -521,11 +674,18 @@ impl Frontier<'_> {
         winner.cost = self
             .model
             .calls
-            .direct_traced(winner.inputs, self.model.trace());
+            .direct_with(winner.inputs, self.model.evaluator());
+        let direct_edges = winner.signed_ticks;
+        winner.signed_ticks = ticks(winner.cost)
+            .checked_add(direct_edges)
+            .expect("direct schedule price overflow");
         let baseline = winner.inputs;
         if self.frontiers.is_empty() {
             return (best, winner);
         }
+        // Each prefix is a complete exact implementation of the root.
+        // Give it the same signed, whole-schedule comparison as filtered reads.
+        let mut selected = Winner::direct((best, winner), winner.signed_ticks);
         let mut scratch = dag.scratch();
         let mut producer = dag.side_table(None);
         let mut pending = Vec::new();
@@ -535,6 +695,7 @@ impl Frontier<'_> {
                 readers[n] = initial[n];
             }
             let mut inputs = baseline;
+            let mut delta = direct_edges;
             for (index, c) in cuts.iter().enumerate() {
                 let grid = c.grid(extent);
                 let samples = u64::from(grid[0]) * u64::from(grid[1]);
@@ -544,11 +705,19 @@ impl Frontier<'_> {
                 }
                 let node = self.arena.at(c.id);
                 let small = LatticeShape::new(grid);
-                let build = *producer[node].get_or_insert_with(|| {
+                let (build, added) = *producer[node].get_or_insert_with(|| {
                     node.descendants_in(&mut scratch)
-                        .try_fold(0u128, |sum, n| sum.checked_add(work.on(small, n)))
-                        .expect("producer exceeds u128")
+                        .try_fold((0u128, 0i128), |(sum, adj), n| {
+                            Some((
+                                sum.checked_add(work.on(small, n))?,
+                                adj.checked_add(edges.on(small, n))?,
+                            ))
+                        })
+                        .expect("producer price overflow")
                 });
+                delta = delta
+                    .checked_add(added)
+                    .expect("producer correction overflow");
                 assert_ne!(readers[node], 0, "dead cut in a live frontier");
                 readers[node] = 0;
                 pending.push(node);
@@ -563,6 +732,13 @@ impl Frontier<'_> {
                         .checked_sub(charge)
                         .expect("released more than the whole consumer");
                     inputs.removed += charge;
+                    let saved = edges
+                        .on(shape, n)
+                        .checked_mul(i128::from(self.frames.get()))
+                        .expect("edge savings overflow");
+                    delta = delta
+                        .checked_sub(saved)
+                        .expect("consumer correction overflow");
                     moved = moved
                         .checked_add(work.on(small, n))
                         .expect("moved work exceeds u128");
@@ -591,25 +767,39 @@ impl Frontier<'_> {
                 inputs.stores += u128::from(samples);
                 inputs.bytes += u128::from(samples) * size_of::<f32>() as u128;
                 inputs.planes += 1;
-                let scores = self.model.calls.score_traced(inputs, self.model.trace());
+                let scores = self.model.calls.score_with(inputs, self.model.evaluator());
+                let price = ticks(scores.materialize)
+                    .checked_add(delta)
+                    .expect("spatial storage score overflow");
                 record(Quote {
+                    signed_ticks: price,
                     order: *order,
                     count: index + 1,
                     inputs,
                     scores,
                 });
-                if scores.materialize < winner.cost {
-                    best = &cuts[..=index];
-                    winner = Estimate {
-                        order: Some(*order),
-                        count: index + 1,
-                        inputs,
-                        cost: scores.materialize,
-                    };
-                }
+                let entry = Estimate {
+                    order: Some(*order),
+                    count: index + 1,
+                    inputs,
+                    cost: scores.materialize,
+                    signed_ticks: price,
+                };
+
+                selected.offer((&cuts[..=index], entry), price);
             }
         }
-        (best, winner)
+        if std::env::var_os("PF_PATH_AUDIT").is_some() {
+            eprintln!(
+                "STORAGE_EXACT {} {} {} {} {}",
+                self.candidates.len(),
+                selected.value.1.count,
+                winner.signed_ticks,
+                selected.cost,
+                self.model.interaction_count()
+            );
+        }
+        selected.value
     }
 
     /// Choose a specialization but leave its cached dependencies unpopulated.
@@ -622,27 +812,55 @@ impl Frontier<'_> {
         extent: [u32; 2],
         params: &[pixelflow_ir::Uniform],
     ) -> Result<Option<(BindingGuard, Kernel)>, crate::runtime::OptimizationError> {
-        // With only one frame input, repeats are whole frames. Let the
-        // producer skip the submission instead of baking the entire image.
-        if params.len() < 2
-            || extent.contains(&0)
-            || self
+        if !self.may_specialize(extent, params) {
+            return Ok(None);
+        }
+        // Explicit temporal queries compare to the same extracted algebra
+        // without fixing any bindings. The packed frame path supplies its own
+        // exact alternatives and calls guards directly on the linked frame.
+        let (body, root) =
+            temporal::extract_with_search(&self.arena, self.root, extent, &self.model)?;
+        let extracted = Kernel::from_parts(body, root).with_reachable_buffers_from(self.field);
+        let ordinary = Frontier::build(&extracted, self.frames, Arc::clone(&self.model));
+        let mut best = ordinary.estimate(extent).signed_ticks;
+        let mut winner = None;
+        for (guard, specialized) in ordinary.guards(extent, params) {
+            let plan = Frontier::build(&specialized, self.frames, Arc::clone(&self.model));
+            let Estimate {
+                count,
+                signed_ticks: residual,
+                ..
+            } = plan.estimate(extent);
+            if residual >= best || count == 0 {
+                continue;
+            }
+            best = residual;
+            winner = Some((guard, specialized));
+        }
+        Ok(winner)
+    }
+
+    fn may_specialize(&self, extent: [u32; 2], params: &[pixelflow_ir::Uniform]) -> bool {
+        // With only one frame input repeats are whole frames.
+        params.len() >= 2
+            && !extent.contains(&0)
+            && !self
                 .arena
                 .dag()
                 .iter()
                 .any(|n| matches!(n.kind(), OpKind::Dwrt | OpKind::Reduce | OpKind::RawGather))
-        {
-            return Ok(None);
+    }
+
+    fn guards(
+        &self,
+        extent: [u32; 2],
+        params: &[pixelflow_ir::Uniform],
+    ) -> Vec<(BindingGuard, Kernel)> {
+        if !self.may_specialize(extent, params) {
+            return Vec::new();
         }
-        let (body, root) =
-            temporal::extract_with_search(&self.arena, self.root, extent, &self.model)?;
-        // Compare to the same extracted algebra without fixing any bindings.
-        // A cheaper reassociation alone cannot justify a second atlas.
-        let extracted = Kernel::from_parts(body, root).with_reachable_buffers_from(self.field);
-        let ordinary = Frontier::build(&extracted, self.frames, Arc::clone(&self.model));
-        let mut best = ordinary.estimate(extent).cost;
-        let (body, root) = (&ordinary.arena, ordinary.root);
-        let mut winner = None;
+        let (body, root) = (&self.arena, self.root);
+        let mut out = Vec::new();
         // Ambiguous slots and missing defaults cannot be guarded. They
         // should never consume a place in the exploration budget.
         let candidates: Vec<_> = temporal::keys_with_search(body, &self.model)
@@ -664,7 +882,7 @@ impl Frontier<'_> {
             bindings: candidates.len() as u128,
             nodes: body.len() as u128,
         };
-        let limit = self.model.trace().price(
+        let limit = self.model.evaluator().price(
             Site::BindingBudget,
             temporal::budget::COLUMNS,
             inputs.row(),
@@ -692,28 +910,20 @@ impl Frontier<'_> {
             let result = arena.splice_replacing(body, root, &replacements);
             let specialized =
                 Kernel::from_parts(arena, result).with_reachable_buffers_from(self.field);
-            let plan = Frontier::build(&specialized, self.frames, Arc::clone(&self.model));
-            let Estimate {
-                count,
-                cost: residual,
-                ..
-            } = plan.estimate(extent);
-            if residual >= best || count == 0 {
-                continue;
-            }
-            best = residual;
-            let guard = BindingGuard {
-                slot: position,
-                sample: resting.to_bits(),
-            };
-            winner = Some((guard, specialized));
+            out.push((
+                BindingGuard {
+                    slot: position,
+                    sample: resting.to_bits(),
+                },
+                specialized,
+            ));
         }
-        Ok(winner)
+        out
     }
 
-    fn fragment(&self, candidate: &Candidate) -> Kernel {
+    fn fragment(&self, id: ExprId) -> Kernel {
         let mut fragment = ExprArena::new();
-        let root = fragment.splice_term(self.arena.term(candidate.id));
+        let root = fragment.splice_term(self.arena.term(id));
         assert!(
             !fragment
                 .term(root)
@@ -727,24 +937,57 @@ impl Frontier<'_> {
 
     /// Bind the selected functions to reads supplied by the lattice and
     /// specialize all uniforms outside the varying set to their defaults.
-    /// When names are retained, restore only the calls that cross no
-    /// substitution. Both choices use the same already-linked DAG.
+    /// Preserve original names when valid and intern the new composite
+    /// when fixing inputs has changed the meaning of a closed call.
     #[must_use]
     pub fn residual(
         &self,
         extent: [u32; 2],
         varies: impl Fn(&pixelflow_ir::arena::UniformDecl) -> bool,
-        mut read: impl FnMut(Kernel, [u32; 2]) -> Kernel,
+        read: impl FnMut(Kernel, [u32; 2]) -> Kernel,
     ) -> Kernel {
         let chosen = self.selected(extent);
+        let sites: Vec<_> = chosen.iter().map(|c| (c.id, c.spatial)).collect();
+        self.lower(
+            Cuts {
+                extent,
+                chosen: &sites,
+                filtered: Vec::new(),
+            },
+            varies,
+            read,
+        )
+    }
+
+    fn lower(
+        &self,
+        Cuts {
+            extent,
+            chosen,
+            filtered,
+        }: Cuts<'_>,
+        varies: impl Fn(&pixelflow_ir::arena::UniformDecl) -> bool,
+        mut read: impl FnMut(Kernel, [u32; 2]) -> Kernel,
+    ) -> Kernel {
         // A declaration without a default must stay open. The caller's
         // argument check will report any unbound slot before execution.
         let keep = |decl: &pixelflow_ir::arena::UniformDecl| decl.default.is_none() || varies(decl);
         let specialize = !self.arena.uniforms().iter().all(keep);
         let restore = self
             .boundary_inputs()
-            .is_none_or(|i| self.model.calls.restores_traced(i, self.model.trace()));
-        if chosen.is_empty() && !specialize {
+            .is_none_or(|i| self.model.calls.restores_with(i, self.model.evaluator()));
+        if std::env::var_os("PF_PATH_AUDIT").is_some() {
+            eprintln!(
+                "FRONTIER {} {} {} {} {} {}",
+                extent[0],
+                extent[1],
+                self.arena.len(),
+                self.applications.as_ref().map_or(0, |a| a.sites.len()),
+                chosen.len(),
+                restore
+            );
+        }
+        if chosen.is_empty() && filtered.is_empty() && !specialize {
             if !restore {
                 return Kernel::from_parts(self.arena.clone(), self.root)
                     .with_reachable_buffers_from(self.field);
@@ -771,14 +1014,16 @@ impl Frontier<'_> {
                 }
             }
         }
-        for candidate in chosen {
-            let grid = candidate.grid(extent);
-            let plane = read(self.fragment(candidate), grid);
-            let [x, y] = candidate
-                .spatial
-                .project_coordinates([Kernel::x(), Kernel::y()], Kernel::constant(0.));
+        for (id, lookup) in filtered {
+            replacements.push((id, out.splice_term(lookup.term())));
+        }
+        for &(id, spatial) in chosen {
+            let grid = spatial.project_coordinates(extent, 1);
+            let plane = read(self.fragment(id), grid);
+            let [x, y] =
+                spatial.project_coordinates([Kernel::x(), Kernel::y()], Kernel::constant(0.));
             let read = plane.at(x, y).linked();
-            replacements.push((candidate.id, out.splice_term(read.term())));
+            replacements.push((id, out.splice_term(read.term())));
         }
         if restore {
             self.keep_applications(&mut out, &mut replacements);
@@ -799,8 +1044,9 @@ impl Frontier<'_> {
         };
         Kernel::from_parts(out, root).with_reachable_buffers_from(self.field)
     }
-    // Discovery sees through applications. Restore the original call wherever
-    // doing so cannot reintroduce a subtree replaced by a plane read.
+    // A name is usable verbatim only if no input or plane beneath it
+    // changed. A changed application gets a new key for the residual,
+    // never the original identity with stale captures.
     fn keep_applications(&self, out: &mut ExprArena, cuts: &mut Vec<(ExprId, ExprId)>) {
         let Some(applications) = &self.applications else {
             return;
@@ -813,12 +1059,162 @@ impl Frontier<'_> {
             let crosses = n.children().any(|c| crossing[c]);
             crossing[n] |= crosses;
         }
+        let mut replaced = self.arena.dag().side_table(false);
+        for &(id, _) in cuts.iter() {
+            replaced[self.arena.at(id)] = true;
+        }
+        let mut rebound = 0;
         for &(linked, original) in &applications.sites {
             let node = self.arena.at(linked);
-            if !crossing[node] {
-                cuts.push((linked, out.splice(&applications.source, original)));
-                crossing[node] = true;
+            if replaced[node] {
+                continue;
+            }
+            let id = if !crossing[node] {
+                out.splice(&applications.source, original)
+            } else if node.free_index().is_none() {
+                let r = out.splice_replacing(&self.arena, linked, cuts);
+                let r = crate::math::algebra::ConstantFold::specialize(out, r);
+                let mut body = ExprArena::new();
+                let entry = body.splice(out, r);
+                let bound = Kernel::from_parts(body, entry).with_reachable_buffers_from(self.field);
+                rebound += 1;
+                out.push_ref(pixelflow_ir::KernelStore::intern(&bound))
+            } else {
+                // An index-dependent call must stay in its binder.
+                continue;
+            };
+            cuts.push((linked, id));
+            replaced[node] = true;
+        }
+        if std::env::var_os("PF_PATH_AUDIT").is_some() {
+            eprintln!("REBOUND {} {}", applications.sites.len(), rebound);
+        }
+    }
+}
+
+impl<'a> Frontier<'a> {
+    /// Price all eligible exact and contract-authorized reads together.
+    /// Read allocation only happens for reachable winners.
+    pub fn frame(
+        input: FrameInput<'a>,
+        prices: FramePrices<'_>,
+        read: impl FnMut(Kernel, [u32; 2]) -> Kernel,
+    ) -> Result<FramePlacement, crate::runtime::OptimizationError> {
+        let FrameInput {
+            field,
+            params,
+            collect,
+            exact_enabled,
+            domains,
+            varies,
+        } = input;
+        let FramePrices {
+            extent,
+            frames,
+            model,
+        } = prices;
+        assert!(!extent.contains(&0), "empty placement domain");
+        let (arena, root, applications, mut offers) =
+            Applications::link(field, collect, |a, roots| {
+                super::indices::close_bounds(a, roots, varies);
+            });
+        let scopes = pixelflow_ir::variance::table(arena.dag());
+        let mut dynamic = arena.dag().side_table(false);
+        for n in arena.dag().iter() {
+            dynamic[n] = match *n {
+                ExprData::Uniform(_) | ExprData::Param(_) | ExprData::Placeholder(_) => true,
+                ExprData::Buffer(b) => !field
+                    .buffer_data()
+                    .any(|(key, _)| key == arena.buffer_decl(b).id),
+                _ => n.children().any(|child| dynamic[child]),
+            };
+            let v = scopes[n];
+            if !exact_enabled
+                || dynamic[n]
+                || !matches!(v, Variance::X | Variance::Y | Variance::COORDS)
+                || !matches!(n.get(), ExprData::Op(_) | ExprData::Reduce(_))
+                || n.kind().is_bitwise_domain()
+                || n.free_index().is_some()
+            {
+                continue;
+            }
+            let [w, h] = v.project_coordinates(extent, 1);
+            // A flat floating-point address must represent every sample exactly.
+            if u64::from(w) * u64::from(h) <= 1 << 24 {
+                offers.entry(arena.id_of(n)).or_insert(None);
             }
         }
+        let edges = Edges::new(&arena, model);
+        use crate::egraph::extract::storage::{FrameOffers, LinkedFrame, Storage};
+        let mut projected = domains.offers(&arena, &scopes, varies);
+        let (selected, rank) = crate::egraph::extract::storage::frame(
+            LinkedFrame {
+                arena: &arena,
+                root,
+                edges: &edges,
+            },
+            prices,
+            FrameOffers {
+                offers: &offers,
+                projections: &projected,
+            },
+        )
+        .map_err(|reason| crate::runtime::OptimizationError::Admission { unit: None, reason })?;
+        let mut exact = Vec::new();
+        let mut filtered = Vec::new();
+        let mut indices = BTreeMap::new();
+        let mut indexed = Vec::new();
+        for site in selected {
+            let id = match site {
+                Storage::Plane(id) => id,
+                Storage::Index(id) => {
+                    let p = projected.remove(&id).expect("index choice without recipe");
+                    for (decl, body) in p.producers {
+                        indices.entry(decl.id).or_insert((decl, body));
+                    }
+                    indexed.push((id, p.residual));
+                    continue;
+                }
+            };
+            if let Some(bake) = offers.remove(&id).expect("lost recipe") {
+                filtered.push((id, bake.read));
+            } else {
+                let n = arena.at(id);
+                exact.push((id, scopes[n]));
+            }
+        }
+        let calls = applications.as_ref().map_or(0, |a| a.sites.len());
+        let view = Self {
+            field,
+            edges,
+            arena,
+            root,
+            applications,
+            candidates: Vec::new(),
+            frontiers: Vec::new(),
+            model: Arc::new(model.clone()),
+            frames,
+        };
+        let count = filtered.len();
+        filtered.extend(indexed);
+        let residual = view.lower(
+            Cuts {
+                extent,
+                chosen: &exact,
+                filtered,
+            },
+            varies,
+            read,
+        );
+        let live = &residual.link_signature().expanded.buffers;
+        indices.retain(|_, (decl, _)| live.contains(decl));
+        Ok(FramePlacement {
+            indices: indices.into_values().collect(),
+            residual,
+            calls,
+            filtered: count,
+            rank,
+            guards: view.guards(extent, params),
+        })
     }
 }

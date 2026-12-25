@@ -93,7 +93,7 @@ use pixelflow_pipeline::training::split::{
     SplitManifest, Tier, assert_train_fence, parse_family, train_fence_keys,
 };
 use pixelflow_pipeline::training::stats::stride_sample;
-use pixelflow_search::egraph::{
+use pixelflow_search::egraph::native::{
     ApplicationId, Budget, CandidateFeatures, CostModel, EGraph, EpisodeLabels, Firing,
     KeepJournal, Label, Optimizer, Origin, REGISTERED_PRIMARY_BUDGET_APPLICATIONS, RuleSet,
     Saturation, SaturationStop, config_for_node_count, extract_dag,
@@ -200,7 +200,7 @@ struct Args {
 
     /// Per-expression e-class cap passed to every saturation call. Unset
     /// (the default) resolves to production's OWN classical-tier cap, read
-    /// from `pixelflow_search::egraph::config_for_node_count` rather than
+    /// from `pixelflow_search::egraph::native::config_for_node_count` rather than
     /// hardcoded — round 3's instruction is explicit that the cap must
     /// track that function, not restate its current value (5,000) as a
     /// literal that could silently drift out of step. Pass a value
@@ -552,14 +552,14 @@ fn run_trajectory(guide: Option<BuiltGuide>, term: Term<'_>, ladder: Ladder<'_>)
     let guide = guide.map(|g| Box::new(g) as Box<dyn SaturationGuide>);
     let mut optimizer = Optimizer::production()
         .cost(costs.clone())
-        .guide(guide)
+        .guide(guide.map(pixelflow_search::nnue::guide::into_policy))
         // The trajectory's labels are read off the journal after the run, so
         // recording has to be asked for: `Optimizer` records only for an
         // observer (#1118), and production sets none.
         .observe(Some(Box::new(KeepJournal)))
         .hard_ceiling(SATURATE_TIMEOUT);
     let mut egraph = optimizer.egraph();
-    let root_class = pixelflow_search::egraph::insert(
+    let root_class = pixelflow_search::egraph::native::insert(
         term,
         &mut egraph,
         pixelflow_search::egraph::Vocabulary::Templates,
@@ -595,7 +595,7 @@ fn run_trajectory(guide: Option<BuiltGuide>, term: Term<'_>, ladder: Ladder<'_>)
 
     let ext_last = last_ext
         .unwrap_or_else(|| panic!("run_trajectory: budgets slice was empty — no checkpoint ran"));
-    let labels = EpisodeLabels::compute_strict(&egraph, ext_last.root, &ext_last.choices);
+    let labels = EpisodeLabels::compute_strict(&egraph, ext_last.root, ext_last.choices());
     let ended = last_stop != SaturationStop::ApplicationBudget;
 
     RawTrajectory {
@@ -828,8 +828,9 @@ fn mint_expression(
         // stays measurable and every consumer decides explicitly — the two
         // datasets share one schema, or `R2gRecord`'s flattened `Record`
         // stops being the same record.
-        let mut seen_keys: std::collections::HashSet<pixelflow_search::egraph::CandidateKey> =
-            std::collections::HashSet::new();
+        let mut seen_keys: std::collections::HashSet<
+            pixelflow_search::egraph::native::CandidateKey,
+        > = std::collections::HashSet::new();
         for (app_id, record) in traj.egraph.journal().applications() {
             let rule = record.rule;
             let firing = Firing {
@@ -1509,7 +1510,7 @@ fn main() {
 mod tests {
     use super::*;
     use pixelflow_search::egraph::RuleId;
-    use pixelflow_search::egraph::{APP_CHECKPOINT_GRID, run_anytime_curve};
+    use pixelflow_search::egraph::native::{APP_CHECKPOINT_GRID, run_anytime_curve};
     use pixelflow_search::nnue::factored::EMBED_DIM;
 
     impl GuideCache {

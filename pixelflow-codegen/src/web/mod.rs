@@ -46,6 +46,7 @@ impl Pixels {
             wasm::Abi::Linear {
                 pages: self.minimum_pages()?,
             },
+            crate::platform_search_model(),
         )
     }
 
@@ -135,12 +136,21 @@ pub fn pixels(kernel: &Kernel, extent: [u32; 2], args: &[Uniform]) -> Result<Pix
 
 /// Emit the JIT entry for a table directory, sample origin and row stride.
 pub fn executable(arena: &ExprArena, root: ExprId, shape: LatticeShape) -> Result<Vec<u8>, Error> {
-    let tables = arena
-        .buffers()
+    executable_with_schedule(arena.term(root), shape, crate::platform_search_model())
+}
+
+pub(crate) fn executable_with_schedule(
+    term: pixelflow_ir::Term<'_>,
+    shape: LatticeShape,
+    model: &pixelflow_search::egraph::decision::SearchModel,
+) -> Result<Vec<u8>, Error> {
+    let tables = term
+        .env()
+        .buffers
         .iter()
         .map(|b| (0, b.width.checked_mul(b.height).expect("table overflow")))
         .collect::<Vec<_>>();
-    wasm::pixels(arena.term(root), shape, &tables, wasm::Abi::Directory)
+    wasm::pixels(term, shape, &tables, wasm::Abi::Directory, model)
 }
 
 #[cfg(test)]

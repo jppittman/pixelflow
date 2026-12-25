@@ -805,7 +805,9 @@ pub fn run_tropical_global_refinement(
 mod tests {
     use super::*;
     use pixelflow_ir::{ExprArena, LatticeShape, OpKind};
-    use pixelflow_search::egraph::{EClassId, ENode, Optimizer, Vocabulary, insert_with_witness};
+    use pixelflow_search::egraph::native::{
+        EClassId, ENode, Optimizer, Vocabulary, insert_with_witness,
+    };
 
     use crate::circuit_eval::CircuitMatrixCircuitEval;
     use crate::factor_pgo::{CircuitMatrixEvaluator, KernelSummaryCache, NodeTag, OpVocab};
@@ -817,7 +819,7 @@ mod tests {
         class_nodes: Vec<Vec<(NodeTag, Vec<usize>)>>,
     ) -> CompactGraphView {
         let c_len = class_nodes.len();
-        let mut dummy = pixelflow_search::egraph::EGraph::new();
+        let mut dummy = pixelflow_search::egraph::native::EGraph::new();
         let orig_class: Vec<EClassId> = (0..c_len)
             .map(|i| dummy.add(ENode::Const(pixelflow_ir::Lit::Int(i as i32))))
             .collect();

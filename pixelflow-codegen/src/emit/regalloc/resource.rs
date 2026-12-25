@@ -11,6 +11,7 @@
 //! and a register the ISA or the ABI fixes (`rsp`, `sp`, `xzr`, `x30`, `k0`)
 //! is not a register here at all but bits of the word that names it.
 
+use super::policy::{Prices, SlotPool};
 use crate::emit::{
     Class, File, FileId, FlagsFile, GeneralFile, IsaBackend, OpmaskFile, VectorFile,
 };
@@ -36,6 +37,8 @@ pub(in crate::emit) const FRAME_OVERFLOW: &str = "spill frame overflow: exceeds 
 /// VEX prefix would drop bit 4 and encode `zmm20` as `ymm12`.
 pub(in crate::emit) struct Reg<B: IsaBackend, F: File> {
     number: u8,
+    written: Cell<bool>,
+    extended: bool,
     _brand: PhantomData<fn() -> (B, F)>,
 }
 
@@ -49,8 +52,9 @@ impl<B: IsaBackend, F: File> Reg<B, F> {
     }
 }
 
-/// Every member of `B::FILE`, minted. One per compile.
+/// Every member of the active register file, minted. One per compile.
 pub(in crate::emit) struct Pool<B: IsaBackend> {
+    pub(super) file: super::super::RegisterFile,
     vector: Box<[Reg<B, VectorFile>]>,
     general: Box<[Reg<B, GeneralFile>]>,
     opmask: Box<[Reg<B, OpmaskFile>]>,
@@ -60,22 +64,43 @@ pub(in crate::emit) struct Pool<B: IsaBackend> {
 impl<B: IsaBackend> Pool<B> {
     /// The only constructor of a [`Reg`].
     pub(in crate::emit) fn mint() -> Self {
-        fn file<B: IsaBackend, F: File>() -> Box<[Reg<B, F>]> {
-            B::FILE
-                .members(F::ID)
+        Self::with_file(B::FILE)
+    }
+
+    pub(in crate::emit) fn with_file(bank: super::super::RegisterFile) -> Self {
+        fn file<B: IsaBackend, F: File>(bank: super::super::RegisterFile) -> Box<[Reg<B, F>]> {
+            bank.members(F::ID)
                 .iter()
                 .map(|&number| Reg {
                     number,
+                    written: Cell::new(false),
+                    extended: !B::FILE.members(F::ID).contains(&number),
                     _brand: PhantomData,
                 })
                 .collect()
         }
         Self {
-            vector: file(),
-            general: file(),
-            opmask: file(),
-            flags: file(),
+            file: bank,
+            vector: file(bank),
+            general: file(bank),
+            opmask: file(bank),
+            flags: file(bank),
         }
+    }
+
+    /// Include tied writes, copies, rematerialization and late spill addresses.
+    pub(super) fn writes(&self) -> super::super::RegisterMask {
+        fn mask<B: IsaBackend, F: File>(file: &[Reg<B, F>]) -> u64 {
+            file.iter()
+                .filter(|reg| reg.written.get())
+                .fold(0, |m, r| m | 1u64 << r.number)
+        }
+        [
+            mask(&self.vector),
+            mask(&self.general),
+            mask(&self.opmask),
+            mask(&self.flags),
+        ]
     }
 
     /// A lease of general register `number` at a point the scan has left: the
@@ -92,6 +117,70 @@ impl<B: IsaBackend> Pool<B> {
         let reg = reg.unwrap_or_else(|| panic!("general register {number} is in no pool"));
         Lent::General(Lease(reg))
     }
+}
+
+/// Physical pressure is capacity minus the fewest free leases, independently
+/// per file. Sample only states where a free list can shrink. Transfers, ties,
+/// and returning leases cannot raise the peak. No walk over live values.
+pub(in crate::emit) struct Pressure {
+    capacity: [u8; 4],
+    fewest_free: [usize; 4],
+}
+
+impl Pressure {
+    pub(super) fn at_entry<B: IsaBackend>(pool: &Pool<B>, free: &[Vec<Lent<'_, B>>; 4]) -> Self {
+        let capacity = [
+            FileId::Vector,
+            FileId::General,
+            FileId::Opmask,
+            FileId::Flags,
+        ]
+        .map(|file| u8::try_from(pool.file.members(file).len()).expect("register count fits u8"));
+        Self {
+            capacity,
+            fewest_free: free.each_ref().map(Vec::len),
+        }
+    }
+
+    pub(super) fn observe(&mut self, file: FileId, free: usize) {
+        let fewest = &mut self.fewest_free[file as usize];
+        *fewest = (*fewest).min(free);
+    }
+
+    /// A spill inserted behind the scan borrows one address register
+    /// temporarily, relative to the free set at the insertion point.
+    pub(super) fn late_address(&mut self, free: u64, number: u8) {
+        let bit = 1u64 << number;
+        assert_ne!(free & bit, 0, "a late address needs a free register");
+        self.observe(FileId::General, (free ^ bit).count_ones() as usize);
+    }
+
+    pub(in crate::emit) fn capacity(&self, file: FileId) -> u8 {
+        self.capacity[file as usize]
+    }
+
+    pub(in crate::emit) fn peak(&self, file: FileId) -> u8 {
+        let free = u8::try_from(self.fewest_free[file as usize]).expect("free count fits u8");
+        self.capacity(file)
+            .checked_sub(free)
+            .expect("free leases exceed capacity")
+    }
+}
+
+#[test]
+fn late_addresses_count_at_the_store_and_release_between_stores() {
+    let mut pressure = Pressure {
+        capacity: [16, 8, 7, 1],
+        fewest_free: [16, 6, 7, 1],
+    };
+    pressure.observe(FileId::Opmask, 4);
+    pressure.observe(FileId::Opmask, 6);
+    let free_at_store = (1 << 3) | (1 << 12) | (1 << 14);
+    pressure.late_address(free_at_store, 3);
+    pressure.late_address(free_at_store, 14);
+    assert_eq!(pressure.peak(FileId::General), 6);
+    assert_eq!(pressure.peak(FileId::Opmask), 3);
+    assert_eq!(pressure.peak(FileId::Vector), 0);
 }
 
 /// The allocator's exclusive right to one register for one allocation.
@@ -115,11 +204,13 @@ impl<'m, B: IsaBackend, F: File> Lease<'m, B, F> {
 
     /// The register as an instruction's write or early write.
     pub(super) fn write<C: Class<File = F>>(&self) -> Out<'m, B, C> {
+        self.0.written.set(true);
         Out(self.0, PhantomData)
     }
 
     /// The register as a read the instruction overwrites in place.
     pub(super) fn tie<C: Class<File = F>>(&self) -> InOut<'m, B, C> {
+        self.0.written.set(true);
         InOut(self.0, PhantomData)
     }
 }
@@ -144,7 +235,17 @@ impl<B: IsaBackend> Lent<'_, B> {
         }
     }
 
-    /// The register's hardware number, the scan's tie-break: lowest first.
+    /// The caller has made a bank outside the volatile leaf set available.
+    pub(super) fn extended(&self) -> bool {
+        match self {
+            Lent::Vector(lease) => lease.0.extended,
+            Lent::General(lease) => lease.0.extended,
+            Lent::Opmask(lease) => lease.0.extended,
+            Lent::Flags(lease) => lease.0.extended,
+        }
+    }
+
+    /// The register's hardware number.
     pub(super) fn number(&self) -> u8 {
         match self {
             Lent::Vector(lease) => lease.number(),
@@ -198,7 +299,7 @@ impl<'m, B: IsaBackend> Leases<'m, B> {
             general.remove(at)
         }
         let mut general = all(&pool.general);
-        let abi = B::FILE.entry();
+        let abi = pool.file.entry();
         let entry = EntryLeases {
             ctx: take(&mut general, abi.ctx),
             out: take(&mut general, abi.out),
@@ -304,8 +405,8 @@ const fn align_up(n: u64, to: u64) -> u64 {
 /// - **A vector slot is leased for a span.** A value is stored right after its
 ///   definition, but the scan only learns it must be when it first evicts the
 ///   value, so slots are not handed out in the order their spans begin. A
-///   slot is shared by values whose spans are disjoint, the one freed
-///   latest first.
+///   slot is shared by values whose spans are disjoint. The stock price
+///   favors the one freed latest.
 /// - **Size.** The vector region's high-water mark, or the narrow region
 ///   alone when no vector was spilled, aligned to the stack pointer's 16.
 /// - **The stack pointer is the frame's.** Its only readers are frame-slot
@@ -365,20 +466,27 @@ impl Frame {
         name
     }
 
-    /// The lowest free narrow slot.
+    /// A free narrow slot. The stock row chooses the lowest offset.
     ///
     /// # Panics
     /// More narrow values live than the peak [`reserve_narrow`](Self::reserve_narrow)
     /// laid out is an allocator bug: the peak is measured before the scan.
-    pub(super) fn lease_narrow(&mut self) -> SlotLease {
-        let name = self
-            .free_narrow
-            .pop_first()
-            .expect("more narrow values live than the peak the frame was laid out for");
+    pub(super) fn lease_narrow(&mut self, value: u64, prices: &impl Prices) -> SlotLease {
+        let name = if prices.price_slots(SlotPool::Narrow) {
+            let best = self
+                .free_narrow
+                .iter()
+                .copied()
+                .min_by_key(|&slot| prices.slot(value, self.slot(slot).offset(), None));
+            best.map(|slot| self.free_narrow.take(&slot).expect("ranked slot is free"))
+        } else {
+            self.free_narrow.pop_first()
+        }
+        .expect("more narrow values live than the peak the frame was laid out for");
         SlotLease { name }
     }
 
-    /// The vector slot freed latest: one no other value's span
+    /// A vector slot whose span no other value's span
     /// meets, minting one past the vector region's high-water mark when there
     /// is none.
     ///
@@ -391,16 +499,26 @@ impl Frame {
     /// [`CompileError::BudgetExceeded`] when the frame would pass `MAX_FRAME`.
     pub(super) fn lease_vector(
         &mut self,
+        value: u64,
         span: RangeInclusive<usize>,
+        prices: &impl Prices,
     ) -> Result<SlotName, CompileError> {
-        let freed = self
+        let mut free = self
             .vector_ends
             .range(..(*span.start(), SlotName(0)))
-            .next_back()
+            .rev()
             .copied();
+        // Iterating latest end first preserves the existing equal-end order.
+        let freed = if prices.price_slots(SlotPool::Vector) {
+            free.min_by_key(|&(end, slot)| {
+                prices.slot(value, self.slot(slot).offset(), Some((end, *span.start())))
+            })
+        } else {
+            free.next()
+        };
         let name = match freed {
             Some(slot) => {
-                self.vector_ends.remove(&slot);
+                assert!(self.vector_ends.remove(&slot), "ranked vector slot is free");
                 slot.1
             }
             None => {
@@ -411,7 +529,10 @@ impl Frame {
                 self.mint(offset)
             }
         };
-        self.vector_ends.insert((*span.end(), name));
+        assert!(
+            self.vector_ends.insert((*span.end(), name)),
+            "vector slot leased twice"
+        );
         Ok(name)
     }
 
@@ -423,7 +544,10 @@ impl Frame {
 
     /// Return a narrow slot: its value is dead.
     pub(super) fn release(&mut self, slot: SlotLease) {
-        self.free_narrow.insert(slot.name);
+        assert!(
+            self.free_narrow.insert(slot.name),
+            "narrow slot returned twice"
+        );
     }
 
     /// How many slots the frame has minted: the narrow region's, then the
@@ -473,5 +597,44 @@ impl FrameBytes {
         self.0
             .get()
             .expect("the frame's size is read before the scan ended")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pixelflow_search::egraph::decision::SearchModel;
+
+    #[test]
+    fn price_only_free_slots_and_keep_the_end_of_a_span_live() {
+        let stock = SearchModel::production();
+        let trial = stock
+            .reweighted([
+                (("allocation.narrow_slot", "reverse"), 2),
+                (("allocation.vector_slot", "end"), 2),
+            ])
+            .unwrap();
+        for (prices, first_offset, reused_offset) in [(stock, 0, 32), (&trial, 8, 16)] {
+            let mut frame = Frame::empty(16);
+            frame.reserve_narrow(2).unwrap();
+            let first = frame.lease_narrow(0, prices);
+            let second = frame.lease_narrow(1, prices);
+            assert_eq!(frame.slot(first.name()).offset(), first_offset);
+            assert_ne!(first.name(), second.name());
+            frame.release(first);
+            let next = frame.lease_narrow(2, prices);
+            assert_eq!(frame.slot(next.name()).offset(), first_offset);
+
+            let a = frame.lease_vector(3, 0..=5, prices).unwrap();
+            let b = frame.lease_vector(4, 2..=7, prices).unwrap();
+            assert_ne!(a, b);
+            // Both intervals end before the next begins.
+            let reused = frame.lease_vector(5, 8..=10, prices).unwrap();
+            assert_eq!(frame.slot(reused).offset(), reused_offset);
+            // A late eviction can ask to store an older definition. Even
+            // the interval ending exactly at 5 overlaps this one.
+            let overlapping = frame.lease_vector(6, 5..=11, prices).unwrap();
+            assert_eq!(frame.slot(overlapping).offset(), 48);
+        }
     }
 }

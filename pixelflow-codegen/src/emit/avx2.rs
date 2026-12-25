@@ -137,6 +137,16 @@ impl Lane {
 impl X86 for Avx2 {
     type Prefix = VexPrefix;
     type Extra<S: Stage> = Extra<S>;
+    fn extra_token(inst: &Extra<Selected>) -> u64 {
+        match inst {
+            Extra::Cmp { pred, .. } => 0x401_0000_0000 | *pred as u64,
+            Extra::BlendMask { .. } => 0x402_0000_0000,
+            Extra::Gather { .. } => 0x403_0000_0000,
+            Extra::MoveMask { .. } => 0x404_0000_0000,
+            Extra::ExtractHigh { .. } => 0x405_0000_0000,
+            Extra::ExtractLane { .. } => 0x406_0000_0000,
+        }
+    }
     type Held = Lane;
 
     // AVX2 has no extended file: `ymm0-15`.

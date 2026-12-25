@@ -8,7 +8,7 @@
 use pixelflow_ir::{OpKind, Variance};
 
 use crate::decision::features;
-use crate::egraph::decision::{SearchModel, Site, Trace};
+use crate::egraph::decision::{Evaluator, SearchModel, Site};
 
 features! {
     /// Work removed when the last reader disappears, over the horizon.
@@ -57,6 +57,11 @@ features! {
     setup,
 }
 
+struct Plane {
+    stores: u128,
+    compare_bytes: u128,
+}
+
 impl Inputs {
     /// Split stores out of a tabulation to avoid charging them twice.
     ///
@@ -75,7 +80,7 @@ impl Inputs {
         }
     }
 
-    pub(super) fn add_reads(&mut self, axes: Variance, visits: u128) {
+    pub(crate) fn add_reads(&mut self, axes: Variance, visits: u128) {
         let column = match axes {
             Variance::X => &mut self.x_reads,
             Variance::Y => &mut self.y_reads,
@@ -183,11 +188,11 @@ impl DecisionMatrix {
     /// The measured consumer work must fit the accumulator.
     #[must_use]
     pub fn score(&self, inputs: Inputs) -> Scores {
-        self.score_traced(inputs, &Trace::OFF)
+        self.score_with(inputs, &Evaluator::LINEAR)
     }
 
-    pub(crate) fn direct_traced(&self, inputs: Inputs, trace: &Trace) -> u128 {
-        trace.price(
+    pub(crate) fn direct_with(&self, inputs: Inputs, evaluator: &Evaluator) -> u128 {
+        evaluator.price(
             Site::Call("direct"),
             COLUMNS,
             inputs.row(),
@@ -195,8 +200,8 @@ impl DecisionMatrix {
         )
     }
 
-    pub(crate) fn materialize_traced(&self, inputs: Inputs, trace: &Trace) -> u128 {
-        trace.price(
+    pub(crate) fn materialize_with(&self, inputs: Inputs, evaluator: &Evaluator) -> u128 {
+        evaluator.price(
             Site::Call("materialize"),
             COLUMNS,
             inputs.row(),
@@ -204,7 +209,7 @@ impl DecisionMatrix {
         )
     }
 
-    pub(crate) fn score_traced(&self, inputs: Inputs, trace: &Trace) -> Scores {
+    pub(crate) fn score_with(&self, inputs: Inputs, evaluator: &Evaluator) -> Scores {
         let direct = Inputs {
             residual: inputs
                 .residual
@@ -213,9 +218,9 @@ impl DecisionMatrix {
             ..Inputs::default()
         };
         Scores {
-            direct: self.direct_traced(direct, trace),
-            materialize: self.materialize_traced(inputs, trace),
-            reuse: trace.price(Site::Call("reuse"), COLUMNS, inputs.row(), self.reuse.row()),
+            direct: self.direct_with(direct, evaluator),
+            materialize: self.materialize_with(inputs, evaluator),
+            reuse: evaluator.price(Site::Call("reuse"), COLUMNS, inputs.row(), self.reuse.row()),
         }
     }
     /// Compare a compatible resident plane with a new construction. When
@@ -231,20 +236,30 @@ impl DecisionMatrix {
         compare_bytes: u128,
         tabulate: impl FnOnce() -> u128,
     ) -> bool {
-        self.prefers_reuse_traced(stores, compare_bytes, tabulate, &Trace::OFF)
+        self.prefers_reuse_with(
+            Plane {
+                stores,
+                compare_bytes,
+            },
+            tabulate,
+            &Evaluator::LINEAR,
+        )
     }
 
-    fn prefers_reuse_traced(
+    fn prefers_reuse_with(
         &self,
-        stores: u128,
-        compare_bytes: u128,
+        Plane {
+            stores,
+            compare_bytes,
+        }: Plane,
         tabulate: impl FnOnce() -> u128,
-        trace: &Trace,
+        evaluator: &Evaluator,
     ) -> bool {
         assert_ne!(stores, 0, "empty plane");
         let a = self.reuse;
         let b = self.materialize;
-        if compare_bytes == 0
+        if !evaluator.enabled()
+            && compare_bytes == 0
             && a.producer <= b.producer
             && a.stores <= b.stores
             && a.bytes <= b.bytes
@@ -253,59 +268,80 @@ impl DecisionMatrix {
         {
             return true;
         }
-        let score = self.score_traced(
-            Inputs {
-                compare_bytes,
-                ..Inputs::plane(tabulate(), stores)
-            },
-            trace,
+        let inputs = Inputs {
+            compare_bytes,
+            ..Inputs::plane(tabulate(), stores)
+        };
+        let [build_price, reuse_price] = evaluator.priorities(
+            [Site::Call("materialize"), Site::Call("reuse")],
+            inputs.row(),
+            crate::egraph::decision::Columns(COLUMNS, [b.row(), a.row()]),
         );
-        score.reuse < score.materialize
+        reuse_price < build_price
     }
 
     /// Whether the search can afford this legal expansion.
     #[must_use]
     pub fn opens(&self, inputs: Inputs) -> bool {
-        self.opens_traced(inputs, &Trace::OFF)
+        self.opens_with(inputs, &Evaluator::LINEAR)
     }
 
-    pub(crate) fn opens_traced(&self, inputs: Inputs, trace: &Trace) -> bool {
-        trace.price(Site::Call("open"), COLUMNS, inputs.row(), self.open.row())
-            <= trace.price(Site::Call("hold"), COLUMNS, inputs.row(), self.hold.row())
+    pub(crate) fn opens_with(&self, inputs: Inputs, evaluator: &Evaluator) -> bool {
+        let [open, hold] = evaluator.priorities(
+            [Site::Call("open"), Site::Call("hold")],
+            inputs.row(),
+            crate::egraph::decision::Columns(COLUMNS, [self.open.row(), self.hold.row()]),
+        );
+        open <= hold
     }
     /// Keep names on a tie to preserve future specialization opportunities.
     #[must_use]
     pub fn restores(&self, inputs: Inputs) -> bool {
-        self.restores_traced(inputs, &Trace::OFF)
+        self.restores_with(inputs, &Evaluator::LINEAR)
     }
 
-    pub(crate) fn restores_traced(&self, inputs: Inputs, trace: &Trace) -> bool {
-        trace.price(
-            Site::Call("restore"),
-            COLUMNS,
+    pub(crate) fn restores_with(&self, inputs: Inputs, evaluator: &Evaluator) -> bool {
+        let [restore, linked] = evaluator.priorities(
+            [Site::Call("restore"), Site::Call("linked")],
             inputs.row(),
-            self.restore.row(),
-        ) <= trace.price(
-            Site::Call("linked"),
-            COLUMNS,
-            inputs.row(),
-            self.linked.row(),
-        )
+            crate::egraph::decision::Columns(COLUMNS, [self.restore.row(), self.linked.row()]),
+        );
+        restore <= linked
     }
 }
 
 impl SearchModel {
+    /// Price the live arithmetic of a direct storage alternative. Only the
+    /// residual column is active, so an unobserved extraction can contract
+    /// that one entry without constructing a full row for every node.
+    #[inline]
+    pub(crate) fn direct_residual_cost(&self, residual: u128) -> u128 {
+        if !self.evaluator().enabled() {
+            return residual
+                .checked_mul(u128::from(self.calls.direct.residual))
+                .expect("direct physical price overflow");
+        }
+        self.calls.direct_with(
+            Inputs {
+                residual,
+                ..Inputs::default()
+            },
+            self.evaluator(),
+        )
+    }
+
     /// Price one legal materialization and emit its unweighted observation.
     ///
     /// # Panics
     /// The cost must fit u128.
     #[must_use]
     pub fn materialization_cost(&self, inputs: Inputs) -> u128 {
-        self.calls.materialize_traced(inputs, self.trace())
+        self.calls.materialize_with(inputs, self.evaluator())
     }
 
     /// Compare a compatible plane with fresh generation. A proof of strict
-    /// dominance avoids both inventory and scoring.
+    /// dominance avoids inventory only for an unobserved linear policy.
+    /// Schedulers and observers see both alternatives even with equal captures.
     ///
     /// # Panics
     /// A plane must be nonempty and both prices must fit u128.
@@ -316,14 +352,32 @@ impl SearchModel {
         compare_bytes: u128,
         tabulate: impl FnOnce() -> u128,
     ) -> bool {
-        self.calls
-            .prefers_reuse_traced(stores, compare_bytes, tabulate, self.trace())
+        self.calls.prefers_reuse_with(
+            Plane {
+                stores,
+                compare_bytes,
+            },
+            tabulate,
+            self.evaluator(),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plane_dominance_does_not_hide_a_decision_from_the_scheduler() {
+        let model = SearchModel::default().with_scheduler(|rows| {
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].site.row(), "calls.materialize");
+            assert_eq!(rows[1].site.row(), "calls.reuse");
+            assert!(rows[1].score < rows[0].score);
+            vec![0, 1]
+        });
+        assert!(!model.prefers_reuse(64, 0, || 101));
+    }
 
     #[test]
     fn skipping_the_inventory_agrees_with_the_full_plane_comparison() {

@@ -109,6 +109,7 @@ impl Unions {
                         | ScheduledOp::Binary(..)
                         | ScheduledOp::MulAdd(..)
                         | ScheduledOp::ShiftImm(..)
+                        | ScheduledOp::Call(..)
                         | ScheduledOp::Gather(..)
                         | ScheduledOp::Broadcast(..)
                         | ScheduledOp::TableRow(..)
@@ -252,9 +253,11 @@ impl ArmBlock {
                 ScheduledOp::NibbleProduct(super::NibbleJoin::Or, ..) => OpKind::BitMatOr,
                 ScheduledOp::NibbleProduct(super::NibbleJoin::Xor, ..) => OpKind::BitMatXor,
                 ScheduledOp::Const(_) | ScheduledOp::Var(_) | ScheduledOp::Lanes => OpKind::Const,
-                // Trapping table reads, loops, effects, and table/matrix
-                // setup definitions are always guarded for safety.
-                ScheduledOp::Gather(..)
+                // A call may hide a trapping table read. Keep calls and ABI
+                // loads under their guards alongside explicit memory reads.
+                ScheduledOp::Call(..)
+                | ScheduledOp::Argument(..)
+                | ScheduledOp::Gather(..)
                 | ScheduledOp::Broadcast(..)
                 | ScheduledOp::TableRow(..)
                 | ScheduledOp::Reduce { .. }

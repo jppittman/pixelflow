@@ -4,10 +4,13 @@
 //! The key insight from Stockfish-style training: we want NNUE to predict
 //! "what's achievable within budget", not the theoretical optimum.
 
+#[cfg(feature = "native-api")]
 use rustc_hash::FxHashMap as HashMap;
 
-use super::decision::{Exploration, Site, Tier, Trace, allowance, size};
+use super::decision::{Evaluator, Exploration, Site, Tier, allowance, size};
+#[cfg(feature = "native-api")]
 use super::graph::{Limits, Saturation, SaturationStop};
+#[cfg(feature = "native-api")]
 use super::rules::RuleId;
 
 /// Result of a budget-limited saturation run.
@@ -17,6 +20,7 @@ use super::rules::RuleId;
 /// - Whether saturation completed or was cut off
 /// - E-graph size before and after
 #[derive(Clone, Debug)]
+#[cfg(feature = "native-api")]
 pub struct SaturationResult {
     /// Number of iterations completed.
     pub iterations: usize,
@@ -63,6 +67,7 @@ pub struct SaturationResult {
     pub stop: SaturationStop,
 }
 
+#[cfg(feature = "native-api")]
 impl SaturationResult {
     /// Calculate the improvement ratio (how much the e-graph grew).
     #[must_use]
@@ -98,7 +103,7 @@ impl SaturationResult {
 /// # Example
 ///
 /// ```
-/// use pixelflow_search::egraph::{ENode, Optimizer, SaturationStop, saturate_with_budget};
+/// use pixelflow_search::egraph::native::{ENode, Optimizer, SaturationStop, saturate_with_budget};
 /// use pixelflow_ir::OpKind;
 ///
 /// let mut eg = Optimizer::production().egraph(); // carries the rule set
@@ -107,6 +112,7 @@ impl SaturationResult {
 /// let result = saturate_with_budget(&mut eg, 100);
 /// assert_eq!(result.saturated, result.stop == SaturationStop::Quiesced);
 /// ```
+#[cfg(feature = "native-api")]
 pub fn saturate_with_budget(egraph: &mut Saturation, max_iterations: usize) -> SaturationResult {
     saturate_with_full_budget(
         egraph,
@@ -120,6 +126,7 @@ pub fn saturate_with_budget(egraph: &mut Saturation, max_iterations: usize) -> S
 ///
 /// Unlike `saturate_with_budget`, this gives full control over safety limits.
 /// The e-graph stops growing when ANY limit is reached.
+#[cfg(feature = "native-api")]
 pub fn saturate_with_full_budget(
     egraph: &mut Saturation,
     max_iterations: usize,
@@ -246,17 +253,18 @@ pub const CLASSICAL_CLASS_CEILING: usize = 50_000;
 const _: () = assert!(CLASSICAL_CLASS_CEILING <= super::graph::HARD_MINTED_LIMIT);
 const _: () = assert!(CLASSICAL_CLASS_FLOOR <= CLASSICAL_CLASS_CEILING);
 
+#[cfg(feature = "native-api")]
 impl SaturationConfig {
     /// Trivial expressions (≤10 nodes): minimal budget.
     #[must_use]
     pub fn blitz() -> Self {
-        Exploration::DEFAULT.config("blitz", Exploration::DEFAULT.blitz, 0, &Trace::OFF)
+        Exploration::DEFAULT.config("blitz", Exploration::DEFAULT.blitz, 0, &Evaluator::LINEAR)
     }
 
     /// Normal complexity (11-50 nodes): balanced.
     #[must_use]
     pub fn rapid() -> Self {
-        Exploration::DEFAULT.config("rapid", Exploration::DEFAULT.rapid, 0, &Trace::OFF)
+        Exploration::DEFAULT.config("rapid", Exploration::DEFAULT.rapid, 0, &Evaluator::LINEAR)
     }
 
     /// Complex expressions (51+ nodes) at the classical **floor**: the flat
@@ -287,7 +295,7 @@ impl SaturationConfig {
             "classical",
             Exploration::DEFAULT.classical,
             inserted_classes,
-            &Trace::OFF,
+            &Evaluator::LINEAR,
         )
     }
 
@@ -314,7 +322,7 @@ impl SaturationConfig {
     /// with a reason:
     ///
     /// ```
-    /// use pixelflow_search::egraph::SaturationConfig;
+    /// use pixelflow_search::egraph::native::SaturationConfig;
     /// use std::time::Duration;
     ///
     /// let config = SaturationConfig {
@@ -372,26 +380,27 @@ pub struct InputSize {
 }
 
 impl Exploration {
-    fn band(&self, classes: usize, trace: &Trace) -> (&'static str, Tier) {
+    fn band(&self, classes: usize, evaluator: &Evaluator) -> (&'static str, Tier) {
         let input = size::Inputs {
             fixed: 1,
             classes: classes as u128,
         };
-        [
+        let tiers = [
             ("blitz", self.blitz),
             ("rapid", self.rapid),
             ("classical", self.classical),
-        ]
-        .into_iter()
-        .min_by_key(|(name, tier)| {
-            trace.price(
-                Site::Band(name),
-                size::COLUMNS,
-                input.row(),
-                tier.loss.row(),
-            )
-        })
-        .expect("three exploration alternatives")
+        ];
+        let scores = evaluator.priorities(
+            tiers.map(|(name, _)| Site::Band(name)),
+            input.row(),
+            crate::egraph::decision::Columns(size::COLUMNS, tiers.map(|(_, tier)| tier.loss.row())),
+        );
+        tiers
+            .into_iter()
+            .zip(scores)
+            .min_by_key(|&(_, score)| score)
+            .expect("three exploration alternatives")
+            .0
     }
 
     fn config(
@@ -399,31 +408,35 @@ impl Exploration {
         name: &'static str,
         tier: Tier,
         classes: usize,
-        trace: &Trace,
+        evaluator: &Evaluator,
     ) -> SaturationConfig {
         let input = size::Inputs {
             fixed: 1,
             classes: classes as u128,
         };
-        let raw = trace.price(
-            Site::Growth(name),
-            size::COLUMNS,
+        let [growth, floor, iterations] = evaluator.project(
+            [
+                Site::Growth(name),
+                Site::Floor(name),
+                Site::Iterations(name),
+            ],
             input.row(),
-            tier.growth.row(),
+            crate::egraph::decision::Columns(
+                size::COLUMNS,
+                [tier.growth.row(), tier.floor.row(), tier.iterations.row()],
+            ),
         );
-        // A tuning run may change the policy inside this envelope, never
-        // increase the memory ceiling. The runner enforces a second hard cap.
         assert!(
-            tier.floor > 0 && tier.floor as usize <= CLASSICAL_CLASS_CEILING,
-            "invalid class floor for {name}"
+            (1..=CLASSICAL_CLASS_CEILING as u128).contains(&floor),
+            "invalid class floor {floor} for {name}"
         );
-        let minted = raw.clamp(u128::from(tier.floor), CLASSICAL_CLASS_CEILING as u128);
+        let minted = growth.clamp(floor, CLASSICAL_CLASS_CEILING as u128);
         let input = allowance::Inputs {
             fixed: 1,
             classes: classes as u128,
             minted,
         };
-        let applications = trace.price(
+        let applications = evaluator.price(
             Site::Applications(name),
             allowance::COLUMNS,
             input.row(),
@@ -433,7 +446,7 @@ impl Exploration {
             .expect("saturation ceiling supports at most u32::MAX applications");
         assert!(count > 0, "preset needs a positive application allowance");
         SaturationConfig {
-            max_iterations: tier.iterations as usize,
+            max_iterations: usize::try_from(iterations).expect("sweep allowance exceeds usize"),
             max_minted: usize::try_from(minted)
                 .expect("class count is bounded by the hard ceiling"),
             max_applications: u64::from(count),
@@ -446,10 +459,10 @@ impl Exploration {
     pub(crate) fn preset(
         &self,
         input: InputSize,
-        trace: &Trace,
+        evaluator: &Evaluator,
     ) -> (&'static str, SaturationConfig) {
-        let (name, tier) = self.band(input.classes, trace);
-        (name, self.config(name, tier, input.classes, trace))
+        let (name, tier) = self.band(input.classes, evaluator);
+        (name, self.config(name, tier, input.classes, evaluator))
     }
 }
 
@@ -462,7 +475,7 @@ impl Exploration {
 /// | 51+ | classical, sized by the same count | Complex expressions need thorough search, and a cap the input itself does not fill |
 #[must_use]
 pub fn config_for_input(input: InputSize) -> SaturationConfig {
-    Exploration::DEFAULT.preset(input, &Trace::OFF).1
+    Exploration::DEFAULT.preset(input, &Evaluator::LINEAR).1
 }
 
 /// The tier's **floor** preset for a rough size — classical at its flat
@@ -471,10 +484,11 @@ pub fn config_for_input(input: InputSize) -> SaturationConfig {
 /// caller that has only an arena's node count gets, and what every tier
 /// resolves to for an input of at most 625 inserted classes.
 #[must_use]
+#[cfg(feature = "native-api")]
 pub fn config_for_node_count(node_count: usize) -> SaturationConfig {
     let policy = &Exploration::DEFAULT;
-    let (name, tier) = policy.band(node_count, &Trace::OFF);
-    policy.config(name, tier, 0, &Trace::OFF)
+    let (name, tier) = policy.band(node_count, &Evaluator::LINEAR);
+    policy.config(name, tier, 0, &Evaluator::LINEAR)
 }
 
 #[cfg(test)]

@@ -9,11 +9,23 @@
   `Pool::mint` creates register tokens. `Leases::new` lends them. An encoder only borrows from a lease.
 - [Linear scan](local.rs) binds instructions, joins branch paths, places spills and reloads, and manages
   rematerialization and loop carries. [Policy](policy.rs) selects carries.
-  It asks `Prices` what a carry, an eviction and a body's reserve are worth. The model's `allocation` rows
-  [answer from outside `emit/`](../../prices.rs), so the allocator names no optimizer.
-- A spill store goes after the definition. A store placed at eviction might execute in only one arm.
+  The model's [allocation rows](../../../../pixelflow-search/src/egraph/decision/allocation.rs)
+  [answer through `Prices` outside `emit/`](../../prices.rs), so the allocator names no optimizer.
+  The rows rank overlapping carry scopes, carries and eviction ties, read and parameter ordering,
+  competing loop homes, ready moves and flushes. They compare reusable registers, physical numbers
+  and equivalent destructive encodings, deferred definitions against spillable ones, and available
+  frame slots. Only simultaneously free locations and dependency-ready moves compete.
+- A spill store goes after the definition or at a completed enclosing loop's exit. The model ranks
+  only points that dominate subsequent reloads. A store placed at eviction might execute in only one arm.
   For a distant slot, `Life::free_general` and `Scan::free_general_at_entry` record which address register
   was actually free at that point. `Pool::past` lends it for the inserted store.
+
+- On an outer NEON row with definitions, the C entry owns preservation of
+  the additional register banks. A leaf only gets volatile registers.
+  [Call masks](local.rs) include loop carries and exclude a newly bound
+  destination. [Writes](resource.rs) include tied updates, register copies,
+  rematerialization and late spill addresses. See the
+  [call cost contract](../../../../docs/COMPILER_PATHS.md#what-competes-at-a-native-boundary).
 
 ## Never
 - [Selection](../select.rs) and the [machine builder](../build.rs) express fixed constraints as operands.

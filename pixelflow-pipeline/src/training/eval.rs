@@ -1,6 +1,6 @@
 //! Shared evaluation label and metric helpers for phase-3 harnesses.
 
-use pixelflow_search::egraph::SaturationStop;
+use pixelflow_search::egraph::native::SaturationStop;
 
 /// Expression-size tier label used across phase-3 evaluation tables.
 #[must_use]

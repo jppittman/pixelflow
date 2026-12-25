@@ -16,7 +16,7 @@
 //!   `ΔT̂ ≈ ∇_{h_c} T̂ · (h_alt - h_{σ(c)})`.
 
 use pixelflow_ir::{ExprArena, ExprId, OpKind};
-use pixelflow_search::egraph::{CostModel, EClassId, EGraph, ENode, Extraction};
+use pixelflow_search::egraph::native::{CostModel, EClassId, EGraph, ENode, Extraction};
 
 use crate::bitsliced_extract::{
     BitMask, BitSlicedEGraph, BitSlicedScratch, BitSlicedScratch64, CompactMove, CompoundBatch,
@@ -2634,7 +2634,7 @@ pub fn run_bitsliced_differentiable_hill_climb<'g>(
 mod tests {
     use super::*;
     use pixelflow_ir::LatticeShape;
-    use pixelflow_search::egraph::{Optimizer, Vocabulary, insert};
+    use pixelflow_search::egraph::native::{Optimizer, Vocabulary, insert};
 
     #[test]
     #[should_panic(expected = "circuit evaluator cannot represent")]

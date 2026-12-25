@@ -5,7 +5,7 @@
 
 use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::{ExprArena, ExprId};
-use pixelflow_search::egraph::{
+use pixelflow_search::egraph::native::{
     APPLICATIONS_PER_CLASS, Budget, CLASSICAL_CLASS_CEILING, CLASSICAL_CLASS_FLOOR,
     CLASSICAL_CLASSES_PER_INSERTED_CLASS, HARD_MINTED_LIMIT, InputSize, Optimizer,
     SaturationConfig, config_for_node_count,
@@ -256,7 +256,7 @@ fn production_limits_key_on_the_inserted_class_count() {
 /// arena it happened to build.
 #[test]
 fn the_tier_is_read_off_the_graph() {
-    use pixelflow_search::egraph::ENode;
+    use pixelflow_search::egraph::native::ENode;
 
     // A left-leaning sum of `terms` distinct variables: `2 * terms - 1`
     // classes. Returns the classes inserted and the minted-id cap the
@@ -319,7 +319,7 @@ fn saturation_is_deterministic_under_cpu_contention() {
     for _ in 0..6 {
         let mut optimizer = Optimizer::production();
         let mut eg = optimizer.egraph();
-        let root_class = pixelflow_search::egraph::insert(
+        let root_class = pixelflow_search::egraph::native::insert(
             arena.term(root),
             &mut eg,
             pixelflow_search::egraph::Vocabulary::Templates,
@@ -355,7 +355,7 @@ fn saturation_is_deterministic_under_cpu_contention() {
 #[test]
 #[should_panic(expected = "already been rewritten")]
 fn a_size_keyed_budget_refuses_a_graph_already_rewritten() {
-    use pixelflow_search::egraph::ENode;
+    use pixelflow_search::egraph::native::ENode;
 
     let mut optimizer = Optimizer::production().no_ceiling();
     let mut eg = optimizer.egraph();
