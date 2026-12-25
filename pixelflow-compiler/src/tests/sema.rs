@@ -1246,6 +1246,10 @@ fn words_are_distinct_from_numbers_and_masks() {
         quote! { pub fn W(x:f32) -> u32 { x.trunc_to_int() << x } },
         quote! { pub fn W(x:f32) -> u32 { x.trunc_to_int() | (x > 0.0) } },
         quote! { pub fn W(x:f32) -> f32 { x.trunc_to_int() + x } },
+        quote! { pub fn W(x:f32) -> f32 { x.int_to_float() } },
+        quote! { pub fn W(x:f32) -> u32 { x.wrapping_add(1) } },
+        quote! { pub fn W(x:f32) -> u32 { x.trunc_to_int().wrapping_mul(x) } },
+        quote! { pub fn W(x:f32) -> u32 { x.trunc_to_int().wrapping_add(x > 0.) } },
         quote! { pub fn W(x:f32) -> u32 { x << 8 } },
     ] {
         refusal(input);

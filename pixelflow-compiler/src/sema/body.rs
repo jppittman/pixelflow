@@ -1018,6 +1018,15 @@ impl<'a> FnAnalyzer<'a> {
                 self.expect(&call.receiver, Ty::F32, "trunc_to_int takes an f32")?;
                 Ok(Ty::U32)
             }
+            MethodTyping::SignedValue => {
+                self.expect(&call.receiver, Ty::U32, "int_to_float reads a signed word")?;
+                Ok(Ty::F32)
+            }
+            MethodTyping::Wrapping => {
+                let what = format!("`.{method_name}` takes two words");
+                self.expect(&call.receiver, Ty::U32, &what)?;
+                self.expect(&call.args[0], Ty::U32, &what)
+            }
             MethodTyping::Arithmetic => {
                 self.all_f32(call, &format!("`.{method_name}` takes `f32`s"))
             }

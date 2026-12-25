@@ -1009,6 +1009,55 @@ impl Rules<'_> {
     }
 }
 
+/// Prove a word is formed from quantized values by discrete arithmetic.
+/// Like floor, quantization is locally constant away from its jumps. A
+/// numeric conversion back to Real preserves that property. A bit cast
+/// of a real, or an opaque input with no such proof, is a different case.
+///
+/// Only follow the word subgraph. In particular this is independent of
+/// the coordinate variance of the values that were quantized.
+fn discrete_word(arena: &ExprArena, root: ExprId) -> bool {
+    let mut stack = alloc::vec![root];
+    let mut seen = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let n = arena.at(id);
+        match *n {
+            ExprData::Const(Lit::Int(_)) | ExprData::Op(OpKind::TruncToInt) => {}
+            ExprData::Op(
+                OpKind::IAdd
+                | OpKind::ISub
+                | OpKind::IMul
+                | OpKind::IMin
+                | OpKind::IMax
+                | OpKind::BitAnd
+                | OpKind::BitOr
+                | OpKind::BitXor
+                | OpKind::Popcount
+                | OpKind::UAddSat
+                | OpKind::UMin,
+            ) => stack.extend(n.children().map(|c| arena.id_of(c))),
+            ExprData::Op(OpKind::Shl | OpKind::Shr | OpKind::Sar) => {
+                let ExprData::Const(Lit::Real(count)) = *n.kids()[1] else {
+                    return false;
+                };
+                if crate::ShiftCount::from_literal(count).is_none() {
+                    return false;
+                }
+                stack.push(arena.id_of(n.kids()[0]));
+            }
+            ExprData::Op(OpKind::If) => {
+                // As in the real selection rule, ignore the mask derivative.
+                stack.extend(n.children().skip(1).map(|c| arena.id_of(c)));
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Which children's derivatives the rule for `node` consumes. Must stay in
 /// lockstep with [`diff_node`]: a child pushed here is differentiated eagerly;
 /// a child omitted here must not be read from the memo there. Ops with no
@@ -1030,12 +1079,10 @@ fn push_deriv_children(arena: &ExprArena, id: ExprId, var: u8, stack: &mut Vec<E
         (ExprData::Op(op), &[a]) => match op {
             // d = 0 without touching the operand.
             OpKind::Floor | OpKind::Ceil | OpKind::Round => {}
+            // A real observation of a discrete word checks its proof directly.
+            OpKind::IntToFloat => {}
             // No rule: the error surfaces at the node, not its children.
-            OpKind::TruncToInt
-            | OpKind::IntToFloat
-            | OpKind::Bits
-            | OpKind::Float
-            | OpKind::Popcount => {}
+            OpKind::TruncToInt | OpKind::Bits | OpKind::Float | OpKind::Popcount => {}
             _ => stack.push(arena.id_of(a)),
         },
         (ExprData::Op(op), &[a, b]) => match op {
@@ -1124,10 +1171,10 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
                 OpKind::Floor | OpKind::Ceil | OpKind::Round => {
                     return Ok(arena.push_const(0.0));
                 }
-                // The conversions, and the reinterpretations: `Real → Int`
-                // and back are not `Real → Real`, so there is no derivative
-                // to take. Refused by name until the arena's types make the
-                // case unbuildable (docs/language/2026-10-17-the-arena-is-typed.md T5).
+                OpKind::IntToFloat if discrete_word(arena, a) => {
+                    return Ok(arena.push_const(0.0));
+                }
+                // Raw words and bit casts do not have a real derivative.
                 OpKind::TruncToInt
                 | OpKind::IntToFloat
                 | OpKind::Bits
@@ -2446,6 +2493,32 @@ mod dwrt_tests {
         );
         assert_eq!(&*a.at(red).kids(), &[a.at(body), a.at(count)]);
         assert_eq!(a.at(red).known_range(), None);
+    }
+
+    #[test]
+    fn real_observation_of_a_quantized_word_is_a_step() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let zero = a.push_const(0.);
+        let literal = a.push_lit(Lit::Int(255));
+        let word = a.push_unary(OpKind::TruncToInt, x);
+        let address = a.push_binary(OpKind::BitAnd, word, literal);
+        let observed = a.push_unary(OpKind::IntToFloat, address);
+        let value = a.push_binary(OpKind::Add, observed, x);
+        let dx = a.push_binary(OpKind::Dwrt, value, zero);
+        let (out, root) = lower_dwrt_owned(&a, dx).expect("real staircase plus X");
+        assert!(matches!(*out.at(root), ExprData::Const(Lit::Real(1.0))));
+
+        let bad_shift = a.push_binary(OpKind::Shl, word, x);
+        let observed = a.push_unary(OpKind::IntToFloat, bad_shift);
+        let dx = a.push_binary(OpKind::Dwrt, observed, zero);
+        assert!(lower_dwrt_owned(&a, dx).is_err());
+
+        let raw = a.push_unary(OpKind::Bits, x);
+        let mixed = a.push_binary(OpKind::BitAnd, raw, literal);
+        let observed = a.push_unary(OpKind::IntToFloat, mixed);
+        let dx = a.push_binary(OpKind::Dwrt, observed, zero);
+        assert!(lower_dwrt_owned(&a, dx).is_err());
     }
 
     /// `is_err()` alone can't tell a specific "no rule for this op" message
