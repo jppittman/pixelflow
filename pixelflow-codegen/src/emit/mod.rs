@@ -833,8 +833,8 @@ struct Edges {
     next: Label,
 }
 
-/// What [`compile`] hands back: the code, and what was emitted, counted —
-/// the static half of what a measurement harness prices a kernel by.
+/// The executable and static traffic counts for one compiled program.
+/// [`crate::lattice::compile`] returns these together for measurement.
 pub struct CompileResult {
     /// The executable code.
     pub code: CompiledKernel,
