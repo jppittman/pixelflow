@@ -82,6 +82,54 @@ to the certificate, and reserve an extra unit for adjacent differences.
 All of this happens before emission. No derivative or series evaluation
 runs per pixel for a selected table.
 
+## Discovering coordinates for a guarded power
+
+The [power analysis](../../pixelflow-search/src/representation/transfer/power.rs)
+recognizes a clamped scalar with a linear branch and an affine fractional
+power on the other side of a positive cutoff. The guard, its strictness
+and the linear branch survive in every implementation. Nothing interpolates
+across the join. At a discontinuity the guarantee applies to the supplied
+coordinate. Rounding in an upstream warp can change which side of the
+cutoff that coordinate reaches.
+
+    t = clamp(X, 0, 1)
+    if t <= c { m * t } else { a * t.pow(p) + b }
+
+The direct candidate accepts X or Y, including a subsequent warp of the
+declared transfer. The proof covers 2⁻¹² ≤ c ≤ 1/4, 1/8 ≤ p < 1,
+0 < a ≤ 2, |b| ≤ 1 and |m| ≤ 64. Coefficients are representable dyadic
+literals. The exponent can also be a ratio of positive literals with
+denominator at most 65536. The usual direct power uses the target's
+log2 and exp2 expansions. The derivative tests check their coefficients
+against the reduced-domain error budget. A direct implementation is
+required to admit the contract, so this path currently needs ε ≥ 2⁻¹⁰.
+
+For each k starting at zero, let u = t^(1/2^k) and q = 2^k p. The high
+segment becomes a u^q + b. Each step adds one square root. Include the
+first q ≥ 2, where the largest second derivative moves to the upper end.
+This is a bounded search over a family of coordinates. It can miss a
+cheaper representation outside that family.
+
+Round c^(1/2^k) down to Q24 and cap it at 1/2 to obtain l. Normalize the
+table argument to (u − l)/(1 − l) and clamp before addressing. This keeps
+the amplification at most two. The shared symbolic derivative pass gives
+the two derivative coefficients of u^q at one. Derivative j is homogeneous
+of degree q − j. Evaluate the magnitude bound at l for negative degree
+and at one otherwise. Include a and the coordinate factor (1 − l)^j.
+The same bound and word-range checks as above determine each table size.
+
+For each candidate add L/2¹⁸ for the root chain and normalization.
+Reserve 2⁻²¹ for sample generation and 3·2⁻²¹ for rounding a ratio
+to Q24, using |ln t| < 9 on the upper branch. Directed integer products
+and square roots at Q52 enclose each winning sample before rounding
+to Q14. An enclosure outside the allowance stops compilation.
+
+The ordinary frame matrix sees the residual expression including the
+guard and coordinate arithmetic. Its physical read, setup and byte rows
+price gathers and captures. Its opcode prices cover packed shuffles.
+Only selected tables receive storage. Unconstrained color arithmetic
+keeps its existing behavior.
+
 ## Packed endpoints
 
 Uniformly spaced endpoints that fit signed halfwords can also use the
@@ -159,4 +207,20 @@ binding only. TIME measures warm scalar band execution in nanoseconds.
 ```sh
 cargo test --release --locked -p pixelflow-graphics --test symbolic_transfer -- --nocapture --test-threads=1
 cargo test --release --locked -p pixelflow-graphics --test symbolic_transfer -- --ignored symbolic_bench --nocapture --test-threads=1
+```
+
+The [sRGB test](../../pixelflow-graphics/tests/symbolic_transfer/srgb.rs) applies the
+[linear-light to sRGB curve](https://www.w3.org/TR/css-color-4/#color-conversion-code)
+to a radial input. It checks the scalar error against an independent
+reference and checks the archived tables and packed pixels of an ordinary
+CPU scene. The benchmark rotates direct, unwarped interpolation, automatic
+and two packed choices. Only the automatic arm uses unchanged prices during
+selection. All arms use the same target for emission. The scene comparison
+uses default compilation in both cases, resolving the direct implementation
+before scene planning in its control. Its red channel varies while the
+other channels are constant.
+
+```sh
+PF_PATH_AUDIT=1 cargo test --locked --release -p pixelflow-graphics --test symbolic_transfer -- srgb:: --nocapture --test-threads=1
+cargo test --locked --release -p pixelflow-graphics --test symbolic_transfer -- --ignored srgb::srgb_bench --nocapture --test-threads=1
 ```

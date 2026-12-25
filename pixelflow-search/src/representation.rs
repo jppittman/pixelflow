@@ -609,7 +609,10 @@ fn candidates(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<Vec<Se
         let last = range(n, req)?.peel_back().map_or(0, |(_, i)| i);
         *slot = Some(slot.unwrap_or(0).max(last));
     }
-    let mut legal: Vec<_> = native(src, root, req).into_iter().collect();
+    let mut legal: Vec<_> = native(src, root, req)
+        .into_iter()
+        .chain(transfer::guarded_power(src, root, req))
+        .collect();
     let mut failure = None;
     let has_fractional_inputs = req.inputs.iter().any(|d| matches!(d, Domain::Real(_)))
         || src

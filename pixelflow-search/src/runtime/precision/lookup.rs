@@ -46,17 +46,18 @@ impl Bank {
                             1
                         },
                     });
-                let read = table.reader(a, arg, decl);
+                let read = table.read_at(a, arg, |a, t| table.reader(a, t, decl));
                 proof.alternatives.push(cert);
                 alternatives.push(read);
                 if std::env::var_os("PF_PATH_AUDIT").is_some() {
                     eprintln!(
-                        "TRANSFER_OFFER {:?} entries={} error={}/{} packed={}",
+                        "TRANSFER_OFFER {:?} entries={} error={}/{} packed={} roots={}",
                         table.strategy,
                         table.len(),
                         cert.error.0,
                         cert.error.1,
-                        table.packed
+                        table.packed,
+                        table.roots()
                     );
                 }
             }
@@ -69,11 +70,12 @@ impl Bank {
             if k.buffers().contains(decl) {
                 if std::env::var_os("PF_PATH_AUDIT").is_some() {
                     eprintln!(
-                        "TRANSFER_CAPTURE {:?} entries={} bytes={} packed={}",
+                        "TRANSFER_CAPTURE {:?} entries={} bytes={} packed={} roots={}",
                         table.strategy,
                         table.len(),
                         decl.width * decl.height * 4,
-                        table.packed
+                        table.packed,
+                        table.roots()
                     );
                 }
                 k = k.with_buffer_data(decl.id, table.data(decl, &self.derivatives).into());
@@ -96,7 +98,7 @@ impl Bank {
             .filter_map(|(t, d)| {
                 k.buffers()
                     .contains(d)
-                    .then_some((t.strategy, t.len(), t.packed))
+                    .then_some((t.strategy, t.len(), t.packed, t.roots()))
             })
             .collect();
         eprintln!("TRANSFER_TRIAL {trial} rank={rank} tables={picked:?}");
