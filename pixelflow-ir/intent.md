@@ -20,7 +20,7 @@
 - No device reads, materialization policy, SIMD width, register assignment or traversal choice. [Core](../pixelflow-core/src/lattice/intent.md) binds the lattice. [Codegen](../pixelflow-codegen/src/emit/intent.md) executes a chosen order.
 
 ## Contract
-- The [crate surface](src/lib.rs) exposes `Kernel::term`, `ExprArena`, `Dag` and `Rooted`. [Term](src/term.rs) pairs a node with its environment across open and finished phases. Rebuild through the destination arena to remap declarations.
+- The [crate surface](src/lib.rs) exposes `Kernel::term`, `ExprArena`, `Dag` and `Rooted`. [Term](src/term.rs) pairs a node with its environment across open and finished phases. Rebuild through the destination arena to remap declarations. [`rebuild_many`](src/passes.rs) maps a caller and all its sites through one substitution. [`inspect_reachable_from`](src/kernel.rs) shares the linked expression between inspection and capture transfer.
 - `Uniform` has a declared identity. `Bindings::set` can return `Inadmissible` and `values` can return `OpenArguments`. Preserve both errors across [program binding](../pixelflow-codegen/src/program/intent.md).
 - `KernelStore::intern` is available with `std`. `KernelKey` names the reachable definition. Reuse of artifacts also needs compatible inputs, target and shape.
 - [Optimization](src/optimize.rs) and [passes](src/passes.rs) give compiler stages a common transformation interface. Applications use the [core facade](../pixelflow-core/intent.md).

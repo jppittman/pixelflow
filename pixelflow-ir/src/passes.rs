@@ -181,14 +181,27 @@ fn is_transcendental_binary(op: OpKind) -> bool {
 /// Panics if a replacement does not belong to the arena or rebuilding
 /// an operation would violate its argument or binder invariants.
 #[must_use]
-pub fn rebuild_arena<F>(arena: &mut ExprArena, root: ExprId, mut lower: F) -> ExprId
+pub fn rebuild_arena<F>(arena: &mut ExprArena, mut root: ExprId, lower: F) -> ExprId
 where
     F: FnMut(&mut ExprArena, &ExprData, &[ExprId]) -> Option<ExprId>,
 {
-    let Ok(id) = try_rebuild_arena::<!, _>(arena, root, |arena, data, kids| {
-        Ok(lower(arena, data, kids))
+    rebuild_many(arena, core::slice::from_mut(&mut root), lower);
+    root
+}
+
+/// Rebuild several roots with a single substitution memo. All site
+/// identities move with their caller, including sites shared by two roots.
+///
+/// # Panics
+/// As for [`rebuild_arena`], replacement terms must belong to this arena
+/// and preserve operation and binder invariants.
+pub fn rebuild_many<F>(arena: &mut ExprArena, roots: &mut [ExprId], mut lower: F)
+where
+    F: FnMut(&mut ExprArena, &ExprData, &[ExprId]) -> Option<ExprId>,
+{
+    let Ok(()) = try_rebuild_roots::<!, _>(arena, roots, &[], |a, _, data, kids| {
+        Ok(lower(a, data, kids))
     });
-    id
 }
 
 /// [`rebuild_arena`], with the hook also told which node of the input it is
@@ -2634,6 +2647,27 @@ mod dwrt_tests {
             "expected Const(0.0), got {:?}",
             *lowered.at(lroot)
         );
+    }
+
+    #[test]
+    fn rebuilding_a_caller_and_its_sites_visits_each_expression_once() {
+        let mut arena = ExprArena::new();
+        let x = arena.push_var(0);
+        let y = arena.push_var(1);
+        let site = arena.push_binary(OpKind::Sub, x, y);
+        let caller = arena.push_binary(OpKind::Mul, site, site);
+        let mut roots = [caller, site, caller, x];
+        let mut visits = 0;
+        rebuild_many(&mut arena, &mut roots, |a, data, _| {
+            visits += 1;
+            matches!(data, ExprData::Var(0)).then(|| a.push_const(7.))
+        });
+        assert_eq!(visits, 4);
+        let [caller, site, again, replaced] = roots;
+        assert_eq!(again, caller);
+        assert_ne!(x, replaced);
+        assert_eq!(&*arena.at(caller).kids(), &[arena.at(site), arena.at(site)]);
+        assert_eq!(&*arena.at(site).kids(), &[arena.at(replaced), arena.at(y)]);
     }
 
     #[test]
