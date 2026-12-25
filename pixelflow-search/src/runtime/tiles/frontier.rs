@@ -1229,7 +1229,7 @@ impl FrameInput<'_> {
             varies,
             filtered: &|id| offers.get(&id).is_some_and(Option::is_some),
         };
-        let (mut cells, mut captures, updates) = match (mode, exact_enabled, domains) {
+        let (mut cells, captures, updates) = match (mode, exact_enabled, domains) {
             (Coordinates::Off, _, _) => Default::default(),
             (_, true, super::Domains::WithIndices) => domain.options(&arena, root, mode),
             _ => {
@@ -1239,6 +1239,16 @@ impl FrameInput<'_> {
                 Default::default()
             }
         };
+        // Closed joint cuts use the ordinary CPU capture ABI. They do
+        // not require the opt-in moving-label or persistence schedules.
+        let mut captures: Vec<_> = captures.into_iter().collect();
+        if exact_enabled && matches!(domains, super::Domains::WithIndices) {
+            let joint = domain.joint(&arena, root);
+            if trace {
+                eprintln!("STORAGE_JOINT offers={}", joint.len());
+            }
+            captures.extend(joint);
+        }
         let bake_proposals = captures.len();
         let mut retained = if matches!(
             mode,
@@ -1280,6 +1290,7 @@ impl FrameInput<'_> {
         let mut updates: Vec<_> = updates.into_iter().map(Some).collect();
         let mut changing = BTreeMap::new();
         let mut active = 0usize;
+        let mut captures: Vec<_> = captures.into_iter().map(Some).collect();
         let mut baked_wins = 0usize;
         for site in selected {
             let id = match site {
@@ -1298,9 +1309,9 @@ impl FrameInput<'_> {
                     lookups.push((offer.site, offer.residual));
                     continue;
                 }
-                Storage::Baked(id) => {
+                Storage::Baked(slot) => {
                     baked_wins += 1;
-                    let offer = captures.remove(&id).expect("missing AOT cell proof");
+                    let (id, offer) = captures[slot].take().expect("duplicate AOT cell selection");
                     let (read, recipe) = offer.split();
                     baked.entry(recipe.decl.id).or_insert(recipe);
                     lookups.push((id, read));
@@ -1427,7 +1438,8 @@ impl FrameInput<'_> {
             );
         }
         baked.retain(|_, recipe| live.contains(&recipe.decl));
-        if trace && matches!(mode, Coordinates::Bake | Coordinates::Update) {
+        if trace && (bake_proposals > 0 || matches!(mode, Coordinates::Bake | Coordinates::Update))
+        {
             eprintln!(
                 "STORAGE_BAKE offers={bake_proposals} wins={baked_wins} live={} samples={}",
                 baked.len(),
@@ -1568,6 +1580,52 @@ mod coordinate_tests {
     use super::*;
     use crate::runtime::tiles::Domains;
     use pixelflow_ir::Uniform;
+
+    #[test]
+    fn joint_reads_preserve_word_and_mask_types_in_the_selected_graph() {
+        let clock = Uniform::new(0.);
+        let t = clock.kernel();
+        let value = Kernel::x()
+            .add(&Kernel::y().mul(&Kernel::constant(3.)))
+            .sin()
+            .cos()
+            .sin();
+        let model = SearchModel::default();
+        let word = value.bits().xor(&t.bits()).into_kernel();
+        let mask = value.gt(&Kernel::constant(0.)).select(t, 0.);
+        for (field, decoder) in [(word, OpKind::Bits), (mask, OpKind::Gt)] {
+            let choice = FrameInput {
+                field: &field,
+                params: &[clock],
+                collect: None,
+                exact_enabled: true,
+                domains: Domains::WithIndices,
+                varies: &|_| true,
+            }
+            .place(
+                FramePrices {
+                    extent: [64, 32],
+                    frames: NonZeroU32::new(8).unwrap(),
+                    model: &model,
+                },
+                |_, _| panic!("joint key should be cheaper than a spatial plane"),
+                Coordinates::Off,
+            )
+            .unwrap();
+            assert_eq!(choice.baked.len(), 1);
+            let producer = &choice.baked[0];
+            assert_eq!(producer.samples(), 64 + 3 * 31);
+            assert!(producer.producer.uniforms().is_empty());
+            assert_eq!(choice.residual.buffers(), &[producer.decl]);
+            assert!(
+                choice
+                    .residual
+                    .root()
+                    .descendants()
+                    .any(|n| n.kind() == decoder && n.kids()[0].kind() == OpKind::Gather)
+            );
+        }
+    }
 
     #[test]
     fn coordinate_read_competes_with_direct_in_the_frame_extractor() {

@@ -209,3 +209,90 @@ fn packed_gradient_is_one_closed_capture_across_worker_bands() {
         }));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn moving_overlay_keeps_one_closed_gradient_in_the_frame() {
+    use crate::unit::Unit;
+    use pixelflow_compiler::kernel;
+    use pixelflow_core::{Lattice, PlaneRegion};
+    use pixelflow_ir::Kernel;
+    let lattice = Lattice::new([960, 540]);
+    let shade = Unit::smooth_coverage(kernel!(|| X * (1.0 / 2048.0) + Y * (1.0 / 1024.0)));
+    let center = Uniform::new(112.);
+    let distance = Kernel::x().sub(&center.kernel()).abs();
+    let fade = Unit::ramp(8., 24., distance);
+    let color = Rgba::new(shade.mul(&fade), fade.invert(), 1., 1.);
+    let scene = lattice.compile_scene(&color, [center]).unwrap();
+    let costly = pixelflow_core::lattice::materialize::platform_frame_model()
+        .reweighted([(("calls.materialize", "read"), 1_000_000)])
+        .unwrap();
+    let direct = CpuScene::compile_with_search(
+        &lattice,
+        CpuField {
+            color: &color,
+            params: [center],
+            sampling: None,
+        },
+        &costly,
+    )
+    .unwrap();
+    let captures = |scene: &CpuScene<1>| {
+        let mut archive = Archive::default();
+        let _manifest = scene.archive(&mut archive);
+        let (data, code) = archive.finish();
+        assert!(
+            !code.is_empty(),
+            "moving overlay must execute at render time"
+        );
+        Loader::tables(&data)
+    };
+    let tables = captures(&scene);
+    assert_eq!(tables.len(), 1);
+    assert_eq!(tables[0].len(), 2038);
+    for (k, &value) in tables[0].iter().enumerate() {
+        let t = (k as f32 + 1.5) / 2048.;
+        let expected = t * t * (3. - 2. * t);
+        assert!(
+            (value - expected).abs() <= 1. / 510.,
+            "gradient[{k}] = {value}"
+        );
+    }
+    assert!(captures(&direct).is_empty());
+    let bind = |scene: &CpuScene<1>, pos| {
+        let p = scene.variants().next().unwrap().0;
+        let mut args = p.block();
+        args.set(center, pos).unwrap();
+        p.with_uniforms(&args)
+    };
+    let render = |bound: &pixelflow_core::Manifold| {
+        let mut out = vec![0; 960 * 540];
+        let rows = bound.preferred_band_rows();
+        for y in (0..540).step_by(rows).rev() {
+            bound.collapse_int_rows(
+                PlaneRegion::rows(960, y, rows.min(540 - y)),
+                &mut out[y * 960..],
+                960,
+            );
+        }
+        out
+    };
+    // Keep two live bindings, consume the newer one first, then replay it.
+    let a = bind(&scene, 112.);
+    let b = bind(&scene, 704.);
+    let frames = [(&b, 704.), (&a, 112.)].map(|(bound, pos)| {
+        let cached = render(bound);
+        let reference = render(&bind(&direct, pos));
+        assert!(cached.iter().zip(reference).all(|(a, b)| {
+            a.to_le_bytes()
+                .into_iter()
+                .zip(b.to_le_bytes())
+                .all(|(v, w)| v.abs_diff(w) <= 1)
+        }));
+        cached
+    });
+    assert_ne!(frames[0][112], frames[1][112]);
+    assert_ne!(frames[0][704], frames[1][704]);
+    assert_eq!(frames[0][450], frames[1][450]);
+    assert!(frames[0] == render(&b));
+}

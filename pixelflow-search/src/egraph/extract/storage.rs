@@ -458,7 +458,7 @@ pub(crate) enum Storage {
     Index(ExprId),
     Cells(ExprId),
     Persistent(ExprId),
-    Baked(ExprId),
+    Baked(usize),
     Update(usize),
 }
 
@@ -473,7 +473,8 @@ pub(crate) struct FrameOffers<'a> {
     pub projections: &'a BTreeMap<ExprId, Projection>,
     pub cells: &'a BTreeMap<ExprId, Projection>,
     pub persistent: &'a BTreeMap<ExprId, Projection>,
-    pub baked: &'a BTreeMap<ExprId, crate::runtime::tiles::BakedOffer>,
+    // Distinct proofs can offer competing captures at the same source site.
+    pub baked: &'a [(ExprId, crate::runtime::tiles::BakedOffer)],
     pub updates: &'a [crate::runtime::tiles::UpdateOffer],
 }
 
@@ -920,7 +921,8 @@ pub(crate) fn frame(
     });
     let captures = baked
         .iter()
-        .map(|(&id, b)| (id, Storage::Baked(id), &b.projection, None));
+        .enumerate()
+        .map(|(slot, (id, b))| (*id, Storage::Baked(slot), &b.projection, None));
     let mut pending_cells = Vec::with_capacity(cells.len() + persistent.len() + baked.len());
     for (id, choice, p, retention) in fresh.chain(retained).chain(captures) {
         let [(decl, producer)] = p.producers.as_slice() else {
@@ -931,16 +933,17 @@ pub(crate) fn frame(
             &[*decl],
             "coordinate reader table differs from producer"
         );
-        assert_eq!(
-            p.residual.root().kind(),
-            OpKind::Gather,
-            "missing coordinate read"
-        );
+        // A physical buffer stores f32 lanes. Price the gather itself
+        // and keep any word/mask decoding inside the typed alternative.
+        let root = p.residual.root();
+        let gather = match root.kind() {
+            OpKind::Bits | OpKind::Gt => root.kids()[0],
+            _ => root,
+        };
+        assert_eq!(gather.kind(), OpKind::Gather, "missing coordinate read");
         let class = classes[arena.at(id)].expect("unreachable coordinate offer");
         let (read, nodes) = crate::egraph::insert::storage_classes(p.residual.term(), &mut graph)?;
-        let operands: Vec<_> = p
-            .residual
-            .root()
+        let operands: Vec<_> = gather
             .children()
             .map(|child| nodes[child].expect("missing coordinate operand"))
             .collect();
@@ -951,8 +954,8 @@ pub(crate) fn frame(
                 frames,
                 model,
             };
-            if let Storage::Baked(site) = choice {
-                prices.baked_price(*decl, producer, baked[&site].samples())
+            if let Storage::Baked(slot) = choice {
+                prices.baked_price(*decl, producer, baked[slot].1.samples())
             } else {
                 prices.table_price(*decl, producer, retention)
             }
@@ -1141,7 +1144,7 @@ mod coordinate_storage_tests {
                     projections: &BTreeMap::new(),
                     cells: &cells,
                     persistent: &BTreeMap::new(),
-                    baked: &BTreeMap::new(),
+                    baked: &[],
                     updates: &[],
                 },
             )

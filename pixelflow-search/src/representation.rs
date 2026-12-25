@@ -13,6 +13,7 @@ mod joint;
 mod projection;
 pub use indices::IndexExpr;
 pub use joint::JointKey;
+pub(crate) use joint::Sort as JointSort;
 
 type Term<'a> = Node<'a, ExprData>;
 type Result<T> = std::result::Result<T, &'static str>;

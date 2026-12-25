@@ -3,8 +3,8 @@
 //! (x+s*y,0). Any pure consumer of cuts with the same s inherits that
 //! equality. The producer evaluates the original DAG on a single row.
 
-use super::{IndexExpr, O};
-use pixelflow_ir::{ExprData, Fold, KnownRange, LatticeShape, Lit, Term};
+use super::{IndexExpr, O, Term as Expr};
+use pixelflow_ir::{ExprData, Fold, KnownRange, LatticeShape, Lit, SideTable, Term};
 
 /// An overlapping row strip for one expression, extent and sample origin.
 /// Both dimensions use the lattice's pixel-index type. Row y starts at
@@ -43,6 +43,48 @@ impl JointKey {
         // Require one common cut, with the same syntax and coefficients
         // certified on both domains. Separate proofs could pick different cuts.
         (slope(term, [grid, strip])? == step).then_some(Self { shape, step, keys })
+    }
+
+    /// Find the outputs of closed joint regions anywhere in the DAG.
+    /// Every edge crossing to a different key or an open user counts,
+    /// as do producers shared by multiple users. A closed output
+    /// keeps the whole-row copy path. Each proposed producer still has
+    /// to pass `prove` on its extended row before admission.
+    pub(crate) fn boundaries(term: Term<'_>, shape: LatticeShape) -> Vec<(Expr<'_>, Sort)> {
+        let [width, height] = shape.extent();
+        let Some(grid) = Grid::new(shape, [0.5; 2]) else {
+            return Vec::new();
+        };
+        if width < 2 || height < 2 {
+            return Vec::new();
+        }
+        let root = term.node();
+        let facts = analyze(root, [grid, grid]);
+        let key = |n| {
+            facts[n].and_then(|f| match f.key {
+                Dependence::Strip(s) if s > 0 && s < width => Some(s),
+                _ => None,
+            })
+        };
+        if key(root).is_some() && Self::prove(term, shape, [0.5; 2]).is_some() {
+            return Vec::new();
+        }
+        let mut boundary = root.dag().side_table(false);
+        let mut reader = root.dag().side_table(None);
+        for n in root.descendants() {
+            let parent = key(n);
+            for c in n.children() {
+                if let Some(s) = key(c) {
+                    boundary[c] |= Some(s) != parent || reader[c].is_some_and(|r| r != n);
+                    reader[c] = Some(n);
+                }
+            }
+        }
+        root.dag()
+            .iter()
+            .filter(|&n| boundary[n])
+            .map(|n| (n, facts[n].expect("joint cut lost its proof").sort))
+            .collect()
     }
 
     /// Original consumer lattice.
@@ -156,7 +198,7 @@ enum Dependence {
 // particular, IAdd(X,Y) adds the representations of two reals. Treating
 // that circuit as a real addition would manufacture a false cut.
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Sort {
+pub(crate) enum Sort {
     Real,
     Word,
     Mask,
@@ -254,77 +296,83 @@ fn linear(op: O, inputs: &[Fact]) -> Option<Linear> {
     }
 }
 
-fn slope(term: Term<'_>, grids: [Grid; 2]) -> Option<u32> {
-    let root = term.node();
+// Failure belongs to a node and its users. An open parent does not
+// invalidate the closed fragments underneath it.
+fn analyze(root: Expr<'_>, grids: [Grid; 2]) -> SideTable<Option<Fact>> {
     let dag = root.dag();
     let mut live = dag.side_table(false);
     for n in root.descendants() {
         live[n] = true;
     }
-    let mut facts = dag.side_table(Fact {
-        form: None,
-        key: Dependence::Independent,
-        sort: Sort::Real,
-    });
+    let mut facts: SideTable<Option<Fact>> = dag.side_table(None);
     for n in dag.iter().filter(|&n| live[n]) {
-        let (form, inherited, sort) = match *n {
-            ExprData::Const(lit) => {
-                let (form, sort) = match lit {
-                    Lit::Real(x) if x.is_finite() => (Linear::literal(x), Sort::Real),
-                    Lit::Real(_) => return None,
-                    Lit::Int(x) if u64::from(x.unsigned_abs()) <= Fold::EXACT_BOUND => {
-                        (Linear::literal(x as f32), Sort::Word)
-                    }
-                    Lit::Int(_) => (None, Sort::Word),
-                    Lit::Mask(_) => (None, Sort::Mask),
-                };
-                (form, Dependence::Constant, sort)
-            }
-            ExprData::Var(i @ 0..=1) => {
-                let forms = grids.map(|g| g.0[usize::from(i)]);
-                let ([start, ..], _) = forms[0].coefficients();
-                (
-                    Some(Linear {
-                        forms,
-                        may_negative: start < 0,
-                        may_negative_zero: false,
-                    }),
-                    Dependence::Independent,
-                    Sort::Real,
-                )
-            }
-            ExprData::Op(op) => {
-                if n.child_count() != op.arity() {
-                    return None;
-                }
-                if matches!(op, O::Shl | O::Shr | O::Sar) {
-                    pixelflow_ir::ShiftCount::from_literal(n.kids()[1].as_f32()?)?;
-                }
-                let mut inputs = [Fact {
-                    form: None,
-                    key: Dependence::Constant,
-                    sort: Sort::Real,
-                }; 3];
-                for (arg, kid) in inputs.iter_mut().zip(n.children()) {
-                    *arg = facts[kid];
-                }
-                let sorts = inputs.map(|arg| arg.sort);
-                let args = inputs.get(..op.arity())?;
-                let sort = Sort::result(op, &sorts[..args.len()])?;
-                let key = args
-                    .iter()
-                    .fold(Dependence::Constant, |acc, arg| acc.join(arg.key));
-                (linear(op, args), key, sort)
-            }
-            _ => return None,
-        };
-        let key = match inherited {
-            Dependence::Independent => form.map_or(inherited, Linear::key),
-            _ => inherited,
-        };
-        facts[n] = Fact { form, key, sort };
+        facts[n] = node_fact(n, grids, &facts);
     }
-    match facts[root].key {
+    facts
+}
+
+fn node_fact(n: Expr<'_>, grids: [Grid; 2], facts: &SideTable<Option<Fact>>) -> Option<Fact> {
+    let (form, inherited, sort) = match *n {
+        ExprData::Const(lit) => {
+            let (form, sort) = match lit {
+                Lit::Real(x) if x.is_finite() => (Linear::literal(x), Sort::Real),
+                Lit::Real(_) => return None,
+                Lit::Int(x) if u64::from(x.unsigned_abs()) <= Fold::EXACT_BOUND => {
+                    (Linear::literal(x as f32), Sort::Word)
+                }
+                Lit::Int(_) => (None, Sort::Word),
+                Lit::Mask(_) => (None, Sort::Mask),
+            };
+            (form, Dependence::Constant, sort)
+        }
+        ExprData::Var(i @ 0..=1) => {
+            let forms = grids.map(|g| g.0[usize::from(i)]);
+            let ([start, ..], _) = forms[0].coefficients();
+            (
+                Some(Linear {
+                    forms,
+                    may_negative: start < 0,
+                    may_negative_zero: false,
+                }),
+                Dependence::Independent,
+                Sort::Real,
+            )
+        }
+        ExprData::Op(op) => {
+            if n.child_count() != op.arity() {
+                return None;
+            }
+            if matches!(op, O::Shl | O::Shr | O::Sar) {
+                pixelflow_ir::ShiftCount::from_literal(n.kids()[1].as_f32()?)?;
+            }
+            let mut inputs = [Fact {
+                form: None,
+                key: Dependence::Constant,
+                sort: Sort::Real,
+            }; 3];
+            for (arg, kid) in inputs.iter_mut().zip(n.children()) {
+                *arg = facts[kid]?;
+            }
+            let sorts = inputs.map(|arg| arg.sort);
+            let args = inputs.get(..op.arity())?;
+            let sort = Sort::result(op, &sorts[..args.len()])?;
+            let key = args
+                .iter()
+                .fold(Dependence::Constant, |acc, arg| acc.join(arg.key));
+            (linear(op, args), key, sort)
+        }
+        _ => return None,
+    };
+    let key = match inherited {
+        Dependence::Independent => form.map_or(inherited, Linear::key),
+        _ => inherited,
+    };
+    Some(Fact { form, key, sort })
+}
+
+fn slope(term: Term<'_>, grids: [Grid; 2]) -> Option<u32> {
+    let root = term.node();
+    match analyze(root, grids)[root]?.key {
         Dependence::Strip(step) => Some(step),
         _ => None,
     }
