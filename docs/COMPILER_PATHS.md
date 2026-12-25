@@ -13,10 +13,17 @@ row intervention through the remaining compiler stages. Its
 [held-out comparison](results/2026-12-24-joint-timing.md) separates search
 limits, expression selection, guard scheduling and register allocation.
 
+The [direct attention study](../pixelflow-pipeline/examples/joint/guide.md#train-direct-probes-for-the-decision-registry)
+uses [ordered subgraphs](../pixelflow-codegen/src/dag_attention/local.rs)
+available at each decision. It holds budget rows fixed. Count a changed
+price, a changed executable and an execution gain separately. An observed
+row can change its price without changing the program.
+
 ## Defaults and deployment
 
 - The native compiler uses the target costs, a single search model and the ordinary saturation limits. The packed proposal table and fitted wire and frame policies require explicit selection. Changing their scores cannot legalize a rewrite.
 - CPU frame placement considers exact spatial and index-domain reads in one extraction. Filtered reads require an explicit reconstruction contract. Metal and WebGPU keep spatial placement. A live CPU scene can compile new extents. A linked CPU scene requires a declared extent and the matching target image.
+- [Coordinate classes](compiler/2026-12-24-coordinate-classes.md) add optional CPU placement candidates in that same extraction. Set `PF_COORDINATE_CLASSES` when planning the frame. The default is `off`. The `update` setting admits guarded refreshes alongside persistent tables and closed captures. A cheaper fill and a cache hit are separate effects.
 - Band planning prices calls against retained text. Its default prices favor fewer calls. Only compatible scalar witnesses can share extraction. Each emitted entry keeps its own height and ABI.
 - A model with external callbacks bypasses model-blind caches. Frozen model data must match the schema, vocabulary, price mode and target that consume it. Missing inputs and incompatible checkpoints are errors.
 

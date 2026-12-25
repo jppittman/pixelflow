@@ -240,3 +240,19 @@ the proposed producer must therefore be defined over that whole support.
 The current proof accepts division by a nonzero literal and square roots
 of sums of squares. An unproved partial operation keeps its original
 demand. This affects admission of the new update only.
+
+### Distinguishing a cheaper fill from a hit
+
+Trace the producer at [binding](../../pixelflow-core/src/lattice/materialize/indices.rs).
+The key compares the bits of the remaining scalar arguments. A scalar that
+enters through a clamp can therefore change the key even if the clamp's
+output stays constant.
+
+In a 960×540 CPU frame replay, the selected update replaced two 33×48
+tables with 88 active cells. There were 50 demanded refreshes in the
+100 post-warmup samples and no hits on the new table. This saved
+50 × (2 × 33 × 48 − 88) = 154,000 evaluations. In a separate control,
+all six changes to the translation alone hit. In one 25-sample window,
+all 25 raw scalar values were distinct while the clamped result was
+always one. Keying on that result would require proving that every
+path from the scalar into the producer passes through the clamp.
