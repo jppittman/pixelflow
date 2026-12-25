@@ -77,4 +77,4 @@
 · [Inlining during extraction](../docs/MASTER_PLAN.md#inlining-during-extraction)
 · [Shared search and target decisions](../docs/MASTER_PLAN.md#shared-search-and-target-decisions)
 
-[Expression grouping](src/contraction.rs) prices legal expansions with the target opcode model. [Packed row schedules](src/contraction/rows.rs) price traversals and recursive splits separately, tracking peak temporary words for each legal plan. Neither picker runs candidates during compilation.
+[Expression grouping](src/contraction.rs) prices legal expansions with the target opcode model. [Packed row schedules](src/contraction/rows.rs) price traversals and recursive splits separately, tracking peak temporary words for each legal plan. Neither picker runs candidates during compilation. The [packed panel](src/contraction/rows/panel.rs) combines selected rows by XOR for parity and OR for demand.
