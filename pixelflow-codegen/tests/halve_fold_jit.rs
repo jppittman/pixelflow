@@ -39,8 +39,8 @@
 
 use pixelflow_codegen::emit::compile;
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, OpKind};
-use pixelflow_search::egraph::{
-    CostFunction, CostModel, ENode, RuleSet, Saturation, SaturationConfig, Vocabulary, extract,
+use pixelflow_search::egraph::native::{
+    CostFunction, CostModel, CostNode, RuleSet, Saturation, SaturationConfig, Vocabulary, extract,
     fold_rules, insert,
 };
 
@@ -53,11 +53,12 @@ const LOOP_PENALTY: usize = 1 << 24;
 struct LoopsCostMore(CostModel);
 
 impl CostFunction for LoopsCostMore {
-    fn node_cost(&self, node: &ENode, parent: Option<OpKind>) -> usize {
-        let own = self.0.node_cost(node, parent);
-        match node {
-            ENode::Reduce { .. } => own.saturating_add(LOOP_PENALTY),
-            _ => own,
+    fn node_cost(&self, node: CostNode<'_>) -> usize {
+        let own = self.0.node_cost(node);
+        if node.fold().is_some() {
+            own.saturating_add(LOOP_PENALTY)
+        } else {
+            own
         }
     }
 }

@@ -51,15 +51,25 @@ fn origin_slots(arena: &ExprArena) -> [UniformId; 2] {
 /// `legalize_front` is an arena pass (`pixelflow-ir` owns it), so the term is
 /// spliced into an arena of its own here, once, and every stage below
 /// works on that.
-struct Front<'a>(PhantomData<Term<'a>>);
+struct Front<'a, 'm>(PhantomData<Term<'a>>, Batches<'m>);
 
-impl<'a> Pass for Front<'a> {
+impl<'a> Pass for Front<'a, '_> {
     type Input = Term<'a>;
     type Output = (ExprArena, ExprId);
 
     fn run(self, term: Self::Input) -> Result<Self::Output, CompileError> {
         let mut arena = ExprArena::new();
         let root = arena.splice_term(term);
+        if matches!(self.1, Batches::Caller(_)) {
+            assert!(
+                !arena.at(root).descendants().any(|node| matches!(
+                    node.get(),
+                    ExprData::Apply(_) | ExprData::Op(OpKind::Dwrt)
+                )),
+                "open application in closed native caller"
+            );
+            return Ok((arena, root));
+        }
         pixelflow_ir::passes::legalize_front(&arena, root).map_err(CompileError::Legalize)
     }
 }
@@ -152,7 +162,7 @@ fn legalization_for<'a, 'm>(
         shape,
         origin: origin(),
     };
-    Front(PhantomData)
+    Front(PhantomData, batches)
         .then(Collapse {
             domain,
             lanes,
@@ -187,6 +197,25 @@ impl Pass for Lower {
     }
 }
 
+struct BindArguments<'m>(Batches<'m>);
+impl Pass for BindArguments<'_> {
+    type Input = Lowered;
+    type Output = Lowered;
+    fn run(self, mut program: Lowered) -> Result<Lowered, CompileError> {
+        use crate::program::ScheduledOp;
+        if matches!(self.0, Batches::Callee) {
+            for def in &mut program.schedule {
+                def.op = match def.op {
+                    ScheduledOp::Lanes => ScheduledOp::Argument(0),
+                    ScheduledOp::Var(b) if b == program.traversal.row => ScheduledOp::Argument(1),
+                    _ => continue,
+                };
+            }
+        }
+        Ok(program)
+    }
+}
+
 /// Every target enters selection with the same ownership and arm layout.
 /// `native` is as for [`legalization`].
 pub(crate) fn schedule<'a>(
@@ -211,6 +240,7 @@ pub(crate) fn schedule_for_batches<'a, 'm>(
     let native = native.into();
     legalization_for(shape, lanes, native, batches)
         .then(Lower(native.xor))
+        .then(BindArguments(batches))
         .then(Nest)
         .then(Own)
         .then(Layout)

@@ -10,9 +10,70 @@ use alloc::vec::Vec;
 use crate::emit::FileId;
 use pixelflow_ir::{FoldHeader, PlatformCostVector};
 
+/// Independent orders over candidates already filtered for legality.
+#[derive(Copy, Clone)]
+pub(crate) enum Order {
+    CarryTie,
+    CarryScope,
+    Read,
+    Flush,
+    Move,
+    Parameter,
+    Narrow,
+    Store,
+    Home,
+}
+
+/// The two independently priced spill slot pools.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(crate) enum SlotPool {
+    Narrow,
+    Vector,
+}
+
+/// Source of a register available for the current write.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(crate) enum Seat {
+    Free,
+    Dying,
+    Home,
+    Copy,
+}
+
+/// A register available for a destination and how it became available.
+pub(crate) struct Destination {
+    pub number: u8,
+    pub seat: Seat,
+    pub extended: bool,
+}
+/// A legal destructive encoding, including its input copy requirement.
+pub(crate) struct Tie {
+    pub port: usize,
+    pub changed: bool,
+    pub copy: bool,
+    pub update: bool,
+}
+/// Work that can be deferred from definition to use.
+pub(crate) struct Definition {
+    pub pool: bool,
+    pub idiom: bool,
+    pub dependent: bool,
+    pub reads: usize,
+}
+
 /// What the emitter's choices cost. The emitter measures and asks; whoever
 /// drives it answers, so no number here is the emitter's own.
-pub(crate) trait Prices {
+pub(crate) trait Prices: Clone {
+    /// Prices depend on local operands only when a caller explicitly asks.
+    fn has_focus(&self) -> bool;
+    /// Sparse edits can be shared across equal outputs of the policy.
+    type Edits: Ord;
+    fn edits(
+        &self,
+        scope: &'static str,
+        probe: &dyn Fn(&[u16]) -> Option<u64>,
+    ) -> Option<Self::Edits>;
+    fn apply_edits(&self, edits: &Self::Edits) -> Self;
     /// Cycles per operation and per branch.
     fn costs(&self) -> &PlatformCostVector;
     /// Times the body of a fold with a value bound is priced as running.
@@ -25,9 +86,19 @@ pub(crate) trait Prices {
     fn vector_reserve(&self, batches: u128) -> u128;
     /// General registers a loop's carries leave to the same body.
     fn general_reserve(&self, batches: u128) -> u128;
+    /// Mask registers to leave free in a bank of `available` registers.
+    fn opmask_reserve(&self, available: usize, batches: u128) -> u128;
     /// Cost of taking `value`'s register away, compared in order. The smallest
     /// is taken first.
-    fn eviction(&self, value: u64, given_up: Eviction) -> [u128; 2];
+    fn eviction(&self, value: u64, given_up: Eviction) -> [u128; 3];
+    fn ordered(&self, order: Order) -> bool;
+    fn rank(&self, order: Order, value: u64, position: u64) -> u128;
+    fn destination(&self, value: u64, observation: Destination) -> [u128; 2];
+    fn retie(&self, value: u64, observation: Tie) -> u128;
+    fn price_definitions(&self) -> bool;
+    fn defer(&self, value: u64, observation: Definition) -> bool;
+    fn price_slots(&self, pool: SlotPool) -> bool;
+    fn slot(&self, value: u64, offset: u64, previous: Option<(usize, usize)>) -> u128;
 }
 
 /// What a carry saves, each count multiplied by the trips it runs.
@@ -51,20 +122,25 @@ pub(crate) struct Eviction {
     pub(crate) stored: bool,
     /// The register holds the only copy.
     pub(crate) unstored: bool,
+    /// A read places the definition again, without a spill.
+    pub(crate) rematerialize: bool,
+    /// Repeating the definition reads the constant pool.
+    pub(crate) pool: bool,
     /// `u64::MAX` less the instructions to its next read, or 0 for none.
     pub(crate) nearness: u64,
 }
 
 /// The per-file budgets [`carried`] fills, indexed by `FileId as usize`. A
 /// carry holds one register of one file from before a loop to its latch;
-/// `Flags` is never carried, and the Opmask budget is zero: a predicate live
-/// into a loop head is stored there.
+/// `Flags` is never carried. The stock reserve leaves all mask registers
+/// available to the body, so an incoming predicate is stored by default.
 pub(super) type Budget = [usize; 4];
 
 /// A root that could be carried, and what it would cost the scopes it is
 /// live across.
 pub(super) struct Candidate<R> {
     pub(super) weight: u128,
+    pub(super) tie: u128,
     pub(super) class: FileId,
     /// The scopes the carry is live across, by index.
     pub(super) live_across: Vec<usize>,
@@ -82,7 +158,7 @@ pub(super) fn carried<R>(
     scopes: usize,
     above_floor: Budget,
 ) -> Vec<R> {
-    candidates.sort_by_key(|c| core::cmp::Reverse(c.weight));
+    candidates.sort_by_key(|c| (core::cmp::Reverse(c.weight), c.tie));
 
     let mut count: Vec<Budget> = vec![[0; 4]; scopes];
     let mut taken = Vec::new();

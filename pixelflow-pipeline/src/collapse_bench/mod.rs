@@ -310,11 +310,14 @@ const LITERAL_FOLDS: &str = "a collapse corpus kernel's folds have known ranges:
 #[must_use]
 pub fn features_of(result: &CompileResult) -> StaticFeatures {
     let t = &result.traffic;
+    assert_eq!(t.scopes.len(), t.trips.len(), "missing scope or trip count");
     let scope = |s: &pixelflow_codegen::emit::ScopeTraffic| ScopeRow {
         bytes: s.bytes,
         instructions: s.instructions,
         loads: s.loads,
         remats: s.remats,
+        rematerializations: s.rematerializations,
+        copies: s.copies,
         stores: s.stores,
     };
     let outer_loop = t.scopes.get(1).copied().unwrap_or_default();
@@ -323,8 +326,10 @@ pub fn features_of(result: &CompileResult) -> StaticFeatures {
         t.scopes
             .iter()
             .zip(&t.trips)
-            .map(|(s, trips)| pick(s) * trips.known().expect(LITERAL_FOLDS))
-            .sum()
+            .try_fold(0_u64, |total, (s, trips)| {
+                total.checked_add(pick(s).checked_mul(trips.known().expect(LITERAL_FOLDS))?)
+            })
+            .expect("trip-weighted traffic exceeds u64")
     };
     StaticFeatures {
         bytes_total: result.code.as_bytes().len() as u64,
@@ -337,6 +342,10 @@ pub fn features_of(result: &CompileResult) -> StaticFeatures {
             .expect("the frame is capped at 2 MiB, which a u32 holds"),
         hoisted: result.hoisted_values,
         carried: t.carried,
+        peak_vector: t.peak_vector,
+        peak_general: t.peak_general,
+        peak_opmask: t.peak_opmask,
+        peak_flags: t.peak_flags,
         pool: u32::from(t.pool),
         vector_bytes: t.vector_bytes,
         dyn_memory_ops: t.dynamic_memory_ops().expect(LITERAL_FOLDS),
@@ -354,11 +363,34 @@ fn sum_scope_traffic(
     scopes
         .iter()
         .fold(ScopeTraffic::default(), |acc, s| ScopeTraffic {
-            instructions: acc.instructions + s.instructions,
-            loads: acc.loads + s.loads,
-            remats: acc.remats + s.remats,
-            stores: acc.stores + s.stores,
-            bytes: acc.bytes + s.bytes,
+            instructions: acc
+                .instructions
+                .checked_add(s.instructions)
+                .expect("nested instructions exceed u64"),
+            loads: acc
+                .loads
+                .checked_add(s.loads)
+                .expect("nested loads exceed u64"),
+            remats: acc
+                .remats
+                .checked_add(s.remats)
+                .expect("nested remats exceed u64"),
+            stores: acc
+                .stores
+                .checked_add(s.stores)
+                .expect("nested stores exceed u64"),
+            bytes: acc
+                .bytes
+                .checked_add(s.bytes)
+                .expect("nested bytes exceed u64"),
+            copies: acc
+                .copies
+                .checked_add(s.copies)
+                .expect("nested copies exceed u64"),
+            rematerializations: acc
+                .rematerializations
+                .checked_add(s.rematerializations)
+                .expect("nested rematerializations exceed u64"),
         })
 }
 

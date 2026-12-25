@@ -16,25 +16,20 @@ uses [`Lattice::bake` or `Lattice::compile`](../pixelflow-core/README.md).
 
 ```rust
 use pixelflow_ir::{ExprArena, LatticeShape, OpKind};
-use pixelflow_search::egraph::{Optimizer, Vocabulary, insert};
+use pixelflow_search::{Saturate, egraph::CostModel};
 
 fn main() {
     let mut arena = ExprArena::new();
     let y = arena.push_var(1);
     let root = arena.push_unary(OpKind::Sqrt, y);
 
-    let mut optimizer = Optimizer::production();
-    let mut graph = optimizer.egraph();
-    let class = insert(&arena, root, &mut graph, Vocabulary::Runtime)
+    let alternatives = Saturate::runtime(LatticeShape::POINT)
+        .explore(arena.term(root))
         .expect("the runtime vocabulary supports square roots");
-    let stats = optimizer.saturate_term(&mut graph);
-
+    let costs = CostModel::latency_prior();
     let price = |extent| {
-        let selected = Optimizer::production()
-            .for_lattice(LatticeShape::new(extent))
-            .extract(&graph, class, stats.clone());
-        let (program, output) = selected.to_arena(&graph, class);
-        assert_eq!(program.kind(output), OpKind::Sqrt);
+        let selected = alternatives.extract(&costs, LatticeShape::new(extent));
+        assert_eq!(selected.arena.term(selected.root).node().kind(), OpKind::Sqrt);
         selected.cost.dag
     };
 
@@ -45,19 +40,21 @@ fn main() {
 
 On a row-major traversal `sqrt(Y)` depends only on the row. Making the row
 wider leaves the estimated work unchanged. Adding rows increases it.
-For a single extraction, `Optimizer::run` combines the two steps.
+For a single extraction, use [`Saturate`](src/saturate_pass.rs) as an
+`Optimize` pass. Use `with_cost` for a custom [`CostFunction`](src/egraph/cost.rs).
+The model prices one `CostNode` at a time. Extraction handles operands, sharing,
+and the lattice. No subsequent model can override the selected expression.
 
 ## Deterministic optimization path
 
-1. `Optimizer::production().egraph()` creates a graph with production rules.
-   A bare `EGraph::new()` starts without rules.
+1. `Saturate::runtime` and `Saturate::macro_tier` select the vocabulary and rules.
 2. The inserted term's size determines budgets for iterations, e-classes
    and rule applications. Saturation can stop before a fixpoint. A separate
    wall-clock safety ceiling panics if exceeded. It never picks the result.
 3. The [extractor](src/egraph/extract.rs) compares a tree candidate and a
    sharing-aware candidate under a common DAG cost. If the sharing pass
    exceeds its memory budget, the tree candidate remains available.
-4. `Optimized::to_arena` rebuilds the chosen program. The runtime links
+4. `Alternatives::extract` returns the chosen program and its costs. The runtime links
    it to the caller's buffers and uniforms before code generation.
 
 The [runtime cache](src/runtime.rs) keys a frozen graph by canonical
@@ -106,11 +103,17 @@ from the workspace root.
 cargo run --release -p pixelflow-search --example rule_report
 ```
 
-A [saturation guide](src/nnue/guide/mod.rs) studies which rewrites to admit.
-A `Reranker` instead scores candidate extractions. Both are research
-interfaces. The production optimizer uses the deterministic rule sweep and
-static prior. See the [research overview](../docs/MASTER_PLAN.md#three-different-jobs-for-learning)
-and [measurement tools](../pixelflow-pipeline/).
+A [policy](src/egraph/policy.rs) receives a batch of matched rewrite groups.
+It can prioritize or discard each group. `Candidate::applications` exposes
+the match and replacement through local bindings without extracting a term.
+The [neural guide](src/nnue/guide/mod.rs) is one adapter for this interface.
+
+A [backend](src/egraph/mod.rs) supplies equivalent expressions. Implement
+`Backend::explore` and pass it to `Saturate::using`. The adapter can supply
+canonical class keys through `Alternatives::from_classes`. Extraction is shared
+across backends. [The backend tests](tests/backend.rs) show both paths.
+Tools that manipulate the native graph directly must enable `native-api` and
+import `egraph::native`.
 
 ## Test
 

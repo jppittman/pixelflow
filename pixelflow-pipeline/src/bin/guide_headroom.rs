@@ -7,7 +7,7 @@
 //!
 //! For each corpus expression this runs the existing, unmodified pipeline
 //! (`EGraph::saturate` -> `extract_dag` with `CostModel::latency_prior()` ->
-//! `EpisodeLabels::compute`, exactly [`pixelflow_search::egraph::run_episode`])
+//! `EpisodeLabels::compute`, exactly [`pixelflow_search::egraph::native::run_episode`])
 //! and additionally computes a **strict lower bound**: the hindsight labeler
 //! (`derivation_ancestors`) is a deliberate, documented over-approximation
 //! (see `pixelflow-search/src/egraph/provenance.rs` lines ~214-239 — child
@@ -81,7 +81,7 @@ use clap::Parser;
 
 use pixelflow_ir::ExprArena;
 use pixelflow_pipeline::training::corpus::read_corpus;
-use pixelflow_search::egraph::{
+use pixelflow_search::egraph::native::{
     CostModel, EGraph, EpisodeLabels, Origin, RuleSet, Saturation, SaturationConfig, extract_dag,
 };
 use pixelflow_search::math::all_rules;
@@ -202,12 +202,12 @@ struct RuleAgg {
 /// winning extraction.
 fn chosen_node_tags(
     egraph: &EGraph,
-    root: pixelflow_search::egraph::EClassId,
+    root: pixelflow_search::egraph::native::EClassId,
     choices: &[Option<usize>],
-) -> Vec<pixelflow_search::egraph::ENodeId> {
+) -> Vec<pixelflow_search::egraph::native::ENodeId> {
     use std::collections::BTreeSet;
 
-    let mut visited: BTreeSet<pixelflow_search::egraph::EClassId> = BTreeSet::new();
+    let mut visited: BTreeSet<pixelflow_search::egraph::native::EClassId> = BTreeSet::new();
     let mut stack = vec![root];
     let mut result = Vec::new();
 
@@ -331,7 +331,7 @@ fn main() {
 
     for (i, (name, arena, root)) in entries.iter().enumerate() {
         let mut egraph = Saturation::over(RuleSet::new(all_rules()));
-        let root_class = pixelflow_search::egraph::insert(
+        let root_class = pixelflow_search::egraph::native::insert(
             arena.term(*root),
             &mut egraph,
             pixelflow_search::egraph::Vocabulary::Templates,
@@ -355,11 +355,12 @@ fn main() {
         let exceeded_production_deadline = saturate_elapsed >= PRODUCTION_DEADLINE_FOR_COMPARISON;
 
         let extraction = extract_dag(&egraph, root_class, &costs);
-        let labels = EpisodeLabels::compute(&egraph, extraction.root, &extraction.choices);
+        let labels = EpisodeLabels::compute(&egraph, extraction.root, extraction.choices());
 
-        let chosen_tags = chosen_node_tags(&egraph, extraction.root, &extraction.choices);
-        let mut strict_set: std::collections::BTreeSet<pixelflow_search::egraph::ApplicationId> =
-            std::collections::BTreeSet::new();
+        let chosen_tags = chosen_node_tags(&egraph, extraction.root, extraction.choices());
+        let mut strict_set: std::collections::BTreeSet<
+            pixelflow_search::egraph::native::ApplicationId,
+        > = std::collections::BTreeSet::new();
         for tag in &chosen_tags {
             if let Some(Origin::Rule(app_id)) = egraph.journal().origin(*tag) {
                 strict_set.insert(app_id);

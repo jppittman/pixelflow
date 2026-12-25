@@ -113,7 +113,13 @@ impl SearchModel {
             })
         };
         let inputs = Inputs::for_work(&work, w / lanes, h, span).row();
-        let score = |site, row: Weights| self.trace().price(site, COLUMNS, inputs, row.row());
+        let local = self.evaluator().local("traversal", &|path| {
+            crate::egraph::decision::focus::token(arena.term(root), path)
+        });
+        let score = |site, row: Weights| {
+            self.evaluator()
+                .price(site, COLUMNS, inputs, local.row(site, COLUMNS, row.row()))
+        };
         let rows = score(Site::SweepRows(extent, lanes), self.sweep.rows);
         let columns = score(Site::SweepColumns(extent, lanes), self.sweep.columns);
         if columns < rows {

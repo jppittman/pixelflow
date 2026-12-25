@@ -28,7 +28,9 @@
 //! - x/x → Canonicalize(MulRecip) → x * recip(x) → InverseAnnihilation → 1
 //! - x-x → Canonicalize(AddNeg) → x + neg(x) → InverseAnnihilation → 0
 
+use super::bindings::squares;
 use crate::arena_pat;
+use crate::egraph::decision::binding;
 use crate::egraph::{EClassId, EGraph, ENode, Rewrite, RewriteAction, RootShapes};
 use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::{ExprArena, ExprId};
@@ -274,7 +276,20 @@ impl Rewrite for LogPower {
         RootShapes::kind(self.log_op)
     }
 
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
+            graph,
+            binding::Member { class: site, node },
+            binding::Order::FIRST,
+        )
+    }
+
+    fn scheduled(
+        &self,
+        egraph: &EGraph,
+        binding::Member { class: _, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
         // Match: log(pow(x, n))
         let &ENode::Op { op, children } = node else {
             return None;
@@ -288,25 +303,20 @@ impl Rewrite for LogPower {
 
         let arg = children[0];
 
-        for arg_node in egraph.nodes(arg) {
-            if let &ENode::Op {
-                op: arg_op,
-                children: arg_children,
-            } = arg_node
-                && arg_op == OpKind::Pow
-                && arg_children.len() == 2
-            {
-                let x = arg_children[0];
-                let n = arg_children[1];
-                // log(pow(x, n)) → n * log(x)
-                return Some(RewriteAction::LogPower {
-                    log_op: self.log_op,
-                    base: x,
-                    exponent: n,
+        let choices =
+            binding::Operand::Left(arg)
+                .binary(egraph, OpKind::Pow)
+                .map(|(row, base, exponent)| {
+                    (
+                        row,
+                        RewriteAction::LogPower {
+                            log_op: self.log_op,
+                            base,
+                            exponent,
+                        },
+                    )
                 });
-            }
-        }
-        None
+        order.select(egraph, choices)
     }
 
     fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
@@ -347,7 +357,20 @@ impl Rewrite for ExpandSquare {
         RootShapes::kind(OpKind::Pow)
     }
 
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
+            graph,
+            binding::Member { class: site, node },
+            binding::Order::FIRST,
+        )
+    }
+
+    fn scheduled(
+        &self,
+        egraph: &EGraph,
+        binding::Member { class: _, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
         // Match: Pow(sum, 2) where sum = Add(a, b)
         let &ENode::Op { op, children } = node else {
             return None;
@@ -365,20 +388,10 @@ impl Rewrite for ExpandSquare {
         }
 
         let sum_id = children[0];
-        for sum_node in egraph.nodes(sum_id) {
-            if let &ENode::Op {
-                op: sum_op,
-                children: sum_children,
-            } = sum_node
-                && sum_op == OpKind::Add
-                && sum_children.len() == 2
-            {
-                let a = sum_children[0];
-                let b = sum_children[1];
-                return Some(RewriteAction::ExpandSquare { a, b });
-            }
-        }
-        None
+        let choices = binding::Operand::Left(sum_id)
+            .binary(egraph, OpKind::Add)
+            .map(|(row, a, b)| (row, RewriteAction::ExpandSquare { a, b }));
+        order.select(egraph, choices)
     }
 
     fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
@@ -392,8 +405,8 @@ impl Rewrite for ExpandSquare {
         let ab = arena_pat!(__a, bin OpKind::Mul, (var 0), (var 1));
         let two = __a.push_const(2.0);
         let two_ab = __a.push_binary(OpKind::Mul, two, ab);
-        let two_ab_plus_b2 = __a.push_binary(OpKind::Add, two_ab, b2);
-        Some(__a.push_binary(OpKind::Add, a2, two_ab_plus_b2))
+        let a2_plus_two_ab = __a.push_binary(OpKind::Add, a2, two_ab);
+        Some(__a.push_binary(OpKind::Add, a2_plus_two_ab, b2))
     }
 }
 
@@ -423,22 +436,34 @@ impl Rewrite for DiffOfSquares {
         RootShapes::kind(OpKind::Sub)
     }
 
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
-        // Match: Sub(X, Y) where X contains Mul(a,a) and Y contains Mul(b,b)
-        let &ENode::Op { op, children } = node else {
-            return None;
-        };
-        if op != OpKind::Sub {
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
+            graph,
+            binding::Member { class: site, node },
+            binding::Order::FIRST,
+        )
+    }
+
+    fn scheduled(
+        &self,
+        graph: &EGraph,
+        binding::Member { class: _, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
+        if node.op() != Some(OpKind::Sub) {
             return None;
         }
-        if children.len() != 2 {
-            return None;
-        }
-
-        let a = self.extract_self_mul(egraph, children[0])?;
-        let b = self.extract_self_mul(egraph, children[1])?;
-
-        Some(RewriteAction::DiffOfSquares { a, b })
+        let (left, right) = node.binary_operands()?;
+        let choices = squares(graph, binding::Operand::Left(left)).flat_map(|(left_row, a)| {
+            squares(graph, binding::Operand::Right(right)).map(move |(right_row, b)| {
+                let row = binding::Inputs {
+                    right_member: right_row.right_member,
+                    ..left_row
+                };
+                (row, RewriteAction::DiffOfSquares { a, b })
+            })
+        });
+        order.select(graph, choices)
     }
 
     fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
@@ -451,22 +476,6 @@ impl Rewrite for DiffOfSquares {
         Some(
             arena_pat!(__a, bin OpKind::Mul, (bin OpKind::Add, (var 0), (var 1)), (bin OpKind::Sub, (var 0), (var 1))),
         )
-    }
-}
-
-impl DiffOfSquares {
-    /// Check if an e-class contains Mul(x, x) for some x, and return x.
-    fn extract_self_mul(&self, egraph: &EGraph, id: EClassId) -> Option<EClassId> {
-        for node in egraph.nodes(id) {
-            if let &ENode::Op { op, children } = node
-                && op == OpKind::Mul
-                && children.len() == 2
-                && egraph.find(children[0]) == egraph.find(children[1])
-            {
-                return Some(children[0]);
-            }
-        }
-        None
     }
 }
 

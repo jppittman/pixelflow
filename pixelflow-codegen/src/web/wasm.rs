@@ -4,7 +4,7 @@ use crate::{
     CompileError,
     pass::Pass,
     program::{BinaryOp, CompareOp, IfArm, Scope, ShiftOp, UnaryOp},
-    schedule::schedule,
+    schedule::schedule_for_batches,
     selection::{Count, LaneOp, LoopScope, Select, Selection},
 };
 use pixelflow_ir::kind::{OpKind, OpSet};
@@ -674,6 +674,7 @@ pub(super) fn pixels(
     lattice: LatticeShape,
     tables: &[(u32, u32)],
     abi: Abi,
+    model: &pixelflow_search::egraph::decision::SearchModel,
 ) -> Result<Vec<u8>, Error> {
     let extent = lattice.extent();
     let [w, h] = extent;
@@ -706,9 +707,14 @@ pub(super) fn pixels(
         tables,
         width: w,
     };
-    schedule(LatticeShape::new(shape), LANES, Simd::NATIVE)
-        .then(Select(target))
-        .run(term)?;
+    schedule_for_batches(
+        LatticeShape::new(shape),
+        LANES,
+        Simd::NATIVE,
+        crate::program::Batches::Independent(model),
+    )
+    .then(Select(target))
+    .run(term)?;
     if let Abi::Linear { .. } = abi {
         code.instructions.extend([
             LocalGet(OUT),

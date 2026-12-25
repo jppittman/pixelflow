@@ -1710,6 +1710,8 @@ dependencies = [
  "libc",
  "pixelflow-ir",
  "pixelflow-search",
+ "serde",
+ "serde_json",
  "wasm-encoder",
 ]
 

@@ -1,17 +1,19 @@
 //! Discover reusable expressions on the final grid and on local sampling grids.
+use super::manifold::Reuse;
 use crate::{Kernel, Uniform};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::{vec, vec::Vec};
+pub use pixelflow_codegen::{configured_frame_model, platform_frame_model};
 pub use pixelflow_search::egraph::decision::SearchModel;
 
 pub use pixelflow_ir::operations::OperationMatrix;
 use pixelflow_ir::{ExprArena, ExprData, ExprId, KernelKey, KernelRef, Node, OpKind, Variance};
-use pixelflow_search::runtime::tiles::Frontier;
 pub use pixelflow_search::runtime::tiles::{
     BindingGuard, Candidate, Estimate, Order, Quote,
     cache_cost::{COLUMNS, CacheModel, DecisionMatrix, Inputs, Scores, Weights},
 };
+use pixelflow_search::runtime::tiles::{FrameInput, FramePrices, Frontier};
 pub use pixelflow_search::runtime::tiles::{Frequencies, operation_matrix};
 
 /// Bilinear reconstruction is permitted for continuous local applications on
@@ -26,6 +28,9 @@ pub struct Reconstruction {
 }
 
 pub(super) mod domain;
+mod indices;
+pub use indices::{TableLayout, Tables};
+pub use pixelflow_search::runtime::tiles::Domains;
 pub(super) mod window;
 
 /// Permission to filter bounded continuous applications at drawable density.
@@ -36,6 +41,7 @@ pub struct Automatic {
 }
 
 /// Reconstruction policy at a scene boundary.
+#[derive(Clone, Copy)]
 pub enum Sampling {
     /// Caller supplies a common native grid.
     Fixed(Reconstruction),
@@ -136,6 +142,36 @@ fn holds_a_word_read(callee: &KernelRef, known: &mut BTreeMap<KernelKey, bool>) 
     answer
 }
 
+/// Spatial and temporal domain, binding contract and costs for one frame.
+#[derive(Clone, Copy)]
+pub struct Frame<'a> {
+    /// Output extent.
+    pub extent: [u32; 2],
+    /// Uniforms that can change between calls.
+    pub varying: &'a [Uniform],
+    /// Authorized reconstruction, if any.
+    pub sampling: Option<Sampling>,
+    /// Expected uses of a prepared frame.
+    pub frames: core::num::NonZeroU32,
+    /// Physical domains available to this backend.
+    pub domains: Domains,
+    /// Prices and search policy shared by all candidates.
+    pub model: &'a SearchModel,
+}
+
+enum Placement {
+    Filtered,
+    Frame,
+    Guarded,
+}
+
+/// The selected frame and any cheaper guarded specialization.
+pub type FrameSelection = (
+    (Kernel, Decisions),
+    Option<(BindingGuard, Kernel, Decisions)>,
+);
+type PlacementResult = (Kernel, Decisions, u128, Vec<(BindingGuard, Kernel)>);
+
 /// Static sampling choices for a field on the pixel-center lattice.
 pub struct Plan<'a>(Frontier<'a>);
 
@@ -149,6 +185,14 @@ pub struct Decisions {
     /// Sites using a sampled implementation.
     pub sampled: usize,
     recipes: Vec<(super::manifold::DiscreteParam, Kernel, [u32; 2])>,
+    indices: Vec<(pixelflow_ir::arena::BufferDecl, Kernel)>,
+    baked: Vec<pixelflow_search::runtime::tiles::BakedCells>,
+    updates:
+        BTreeMap<pixelflow_ir::arena::BufferIdentity, pixelflow_search::runtime::tiles::CellUpdate>,
+    persistent:
+        BTreeMap<pixelflow_ir::arena::BufferIdentity, pixelflow_search::runtime::tiles::Persistent>,
+    // Only local reconstruction recipes extend the edge of the domain.
+    filtered_recipes: usize,
     model: Arc<SearchModel>,
     /// Distinct selected planes, in recipe order.
     pub planes: Vec<pixelflow_ir::KernelKey>,
@@ -158,6 +202,10 @@ impl Decisions {
     /// Transfer the selected producers into a build-local scene image.
     #[must_use]
     pub fn into_recipes(self) -> Vec<(super::manifold::DiscreteParam, Kernel, [u32; 2])> {
+        assert!(
+            self.indices.is_empty(),
+            "use the frame binder for indexed plans"
+        );
         self.recipes
     }
 
@@ -165,7 +213,7 @@ impl Decisions {
     /// preparation keeps independent instances cold even for the same plan.
     #[must_use]
     pub fn prepare(&self) -> super::manifold::PlaneCache {
-        super::manifold::PlaneCache::planned(&self.recipes, None)
+        self.prepare_with(None)
     }
 
     /// Prepare a scene, sharing compatible immutable storage that is still
@@ -173,7 +221,32 @@ impl Decisions {
     /// Actual sampling is always demand driven.
     #[must_use]
     pub fn prepare_shared(&self) -> super::manifold::PlaneCache {
-        super::manifold::PlaneCache::planned(&self.recipes, Some(&self.model))
+        self.prepare_with(Some(Reuse::Platform(&self.model)))
+    }
+
+    /// Compile spatial producers with the policy that priced this plan.
+    /// Reuse is local to the plan so another trial cannot supply its code
+    /// or start this trial with populated planes.
+    #[must_use]
+    pub fn prepare_shared_with_search(&self) -> super::manifold::PlaneCache {
+        self.prepare_with(Some(Reuse::Scheduled(&self.model)))
+    }
+
+    fn prepare_with(&self, model: Option<Reuse<'_>>) -> super::manifold::PlaneCache {
+        use super::manifold::{PlaneCache, Source};
+        let (exact, filtered) = self
+            .recipes
+            .split_at(self.recipes.len() - self.filtered_recipes);
+        let rows = PlaneCache::planned(exact, Source::Rows, model);
+        if filtered.is_empty() {
+            return rows;
+        }
+        let bounded = PlaneCache::planned(filtered, Source::Bounded, model);
+        if exact.is_empty() {
+            bounded
+        } else {
+            bounded.sharing(&rows)
+        }
     }
 
     /// The arguments the selected planes read when they bake, which the
@@ -181,7 +254,9 @@ impl Decisions {
     pub fn uniforms(&self) -> impl Iterator<Item = &pixelflow_ir::arena::UniformDecl> {
         self.recipes
             .iter()
-            .flat_map(|(_, body, _)| &body.link_signature().expanded.uniforms)
+            .map(|(_, body, _)| body)
+            .chain(self.indices.iter().map(|(_, body)| body))
+            .flat_map(|body| &body.link_signature().expanded.uniforms)
     }
 }
 
@@ -239,26 +314,90 @@ impl<'a> Plan<'a> {
         sampling: impl Into<Sampling>,
         model: &SearchModel,
     ) -> Result<(Kernel, Decisions), pixelflow_search::runtime::OptimizationError> {
-        use super::manifold::DiscreteParam;
-        use pixelflow_search::runtime::tiles::{
-            Bake, repeated_with_search, tabulation_cost_with_search,
+        let sampling = sampling.into();
+        let frames = match sampling {
+            Sampling::Fixed(r) => r.frames,
+            Sampling::Inferred(r) => r.frames,
         };
+        let (result, decisions, _, _) = Self::placement(
+            field,
+            crate::lattice::materialize::Frame {
+                extent,
+                varying,
+                sampling: Some(sampling),
+                frames,
+                model,
+                domains: Domains::Spatial,
+            },
+            Placement::Filtered,
+        )?;
+        Ok((result, decisions))
+    }
+
+    /// Extract on the storage domains supported by this binding contract.
+    /// An index-capable client must attach the tables to each frame.
+    ///
+    /// # Errors
+    /// Propagates admission and derivative lowering errors.
+    pub fn frame(
+        field: &Kernel,
+        frame: Frame<'_>,
+    ) -> Result<FrameSelection, pixelflow_search::runtime::OptimizationError> {
+        let (kernel, decisions, mut best, guards) =
+            Self::placement(field, frame, Placement::Frame)?;
+        let mut selected = None;
+        for (guard, body) in guards {
+            let (residual, choices, price, _) = Self::placement(&body, frame, Placement::Guarded)?;
+            if (!choices.planes.is_empty()
+                || !choices.indices.is_empty()
+                || !choices.baked.is_empty())
+                && price < best
+            {
+                let mut choices = choices;
+                choices.model = Arc::clone(&decisions.model);
+                selected = Some((guard, residual, choices));
+                best = price;
+            }
+        }
+        // Defer evaluation until both the general and guarded competitions
+        // have finished. Discarded variants must not compile producers.
+        Ok((
+            decisions.bake(kernel),
+            selected.map(|(guard, k, d)| {
+                let (k, d) = d.bake(k);
+                (guard, k, d)
+            }),
+        ))
+    }
+
+    fn placement(
+        field: &Kernel,
+        Frame {
+            extent,
+            varying,
+            sampling: contract,
+            frames,
+            model,
+            domains: storage,
+        }: Frame<'_>,
+        mode: Placement,
+    ) -> Result<PlacementResult, pixelflow_search::runtime::OptimizationError> {
+        let exact = !matches!(mode, Placement::Filtered);
+        let guards = matches!(mode, Placement::Frame);
+        use super::manifold::DiscreteParam;
+        use pixelflow_search::runtime::tiles::{Bake, LinkedCall, tabulation_cost_with_search};
         assert!(!extent.contains(&0), "empty drawable");
-        if varying.is_empty() || !field.root().names_a_kernel() {
-            return Ok((field.clone(), Decisions::default()));
-        }
-        if field
-            .root()
-            .descendants()
-            .any(|n| matches!(*n, ExprData::Apply(_)) && n.free_index().is_some())
-        {
-            return Ok((field.clone(), Decisions::default()));
-        }
         // Lower open `Dwrt` nodes (outside `Apply` boundaries) before planning
         // caches so sibling symbolic derivatives (`DX`/`DY`, `aa`, `curl`) do
         // not disable `include_svg!` / `Kernel::by_ref` caching for the scene.
+        let eligible = |linked: &Kernel| {
+            !linked
+                .root()
+                .descendants()
+                .any(|n| matches!(*n, ExprData::Op(OpKind::Dwrt | OpKind::RawGather)))
+        };
         let lowered_owner;
-        let field = if field
+        let (field, supported) = if field
             .root()
             .descendants()
             .any(|n| matches!(*n, ExprData::Op(OpKind::Dwrt)))
@@ -268,154 +407,214 @@ impl<'a> Plan<'a> {
             let r = pixelflow_ir::passes::link_derivative_operands(&mut arena, r);
             let new_root = pixelflow_ir::passes::lower_dwrt(&mut arena, r)
                 .map_err(pixelflow_search::runtime::OptimizationError::Derivative)?;
-            lowered_owner = Kernel::from_parts(arena, new_root).with_reachable_buffers_from(field);
-            &lowered_owner
+            let (owner, supported) =
+                Kernel::from_parts(arena, new_root).inspect_reachable_from(field, eligible);
+            lowered_owner = owner;
+            (&lowered_owner, supported)
         } else {
-            field
+            (field, true)
         };
-        if field
-            .linked()
-            .root()
-            .descendants()
-            .any(|n| matches!(*n, ExprData::Op(OpKind::Dwrt | OpKind::RawGather)))
-        {
-            return Ok((field.clone(), Decisions::default()));
-        }
-        let sampling = sampling.into();
-        let domains = match sampling {
-            Sampling::Inferred(_) => {
-                let inferred = domain::infer(field);
-                if inferred.is_empty() {
-                    return Ok((field.clone(), Decisions::default()));
-                }
-                inferred
-            }
-            Sampling::Fixed(_) => BTreeMap::new(),
-        };
+
         let mut planes = BTreeMap::new();
         let mut facts = BTreeMap::new();
-        let words = read_as_words(field);
-        let chosen = repeated_with_search(field.term(), extent, model, |callee, a, args| {
-            let key = callee.key();
-            if words.contains(&key) {
-                return None;
+        let allowed =
+            contract.is_some() && supported && !varying.is_empty() && field.root().names_a_kernel();
+        let mut collect = |a: &ExprArena, root: ExprId, sites: &[LinkedCall]| {
+            let sampling = contract.expect("sampling permission");
+            if a.at(root)
+                .descendants()
+                .any(|n| matches!(n.get(), ExprData::Op(OpKind::Dwrt | OpKind::RawGather)))
+            {
+                return vec![];
             }
-            // Tabulation legality belongs to a definition. The projection and
-            // the footprint below are evaluated separately for each site.
-            let (local, v) = facts
-                .entry(key)
-                .or_insert_with(|| {
-                    let local = callee.kernel().linked();
-                    let v = callee.variance();
-                    if !matches!(v, Variance::X | Variance::Y | Variance::COORDS)
-                        || local.uniforms().iter().any(|decl| {
-                            decl.default.is_none()
-                                || varying.iter().any(|u| u.identity() == decl.id)
-                        })
-                        || local
-                            .buffers()
-                            .iter()
-                            .any(|b| !field.buffer_data().any(|(id, _)| id == b.id))
-                        || local
-                            .root()
-                            .descendants()
-                            .any(|n| matches!(*n, ExprData::Param(_) | ExprData::Placeholder(_)))
-                    {
-                        return None;
-                    }
-                    let mut body = ExprArena::new();
-                    let r = body.splice_term(local.term());
-                    continuous(&body, r).then_some((local, v))
-                })
-                .as_ref()?;
-            let v = *v;
-            let used = v.project_coordinates(args.map(Some), None);
-            let moves = used.into_iter().flatten().any(|arg| {
-                a.at(arg).descendants().any(|n| match *n {
-                    ExprData::Uniform(id) => {
-                        varying.iter().any(|u| u.decl() == *a.uniform_decl(id))
-                    }
-                    _ => false,
-                })
-            });
-            if !moves {
-                return None;
-            }
-            let [w, h] = extent;
-            let area = u128::from(w) * u128::from(h);
-            let (grid, span, horizon, guards, demanded) = match sampling {
-                Sampling::Fixed(r) => {
-                    assert!(!r.grid.contains(&0), "empty sampling domain");
-                    let grid = v.project_coordinates(r.grid, 1);
-                    (grid, grid.map(|n| n as f32), r.frames, 0, area)
-                }
-                Sampling::Inferred(policy) => {
-                    let site = domains.get(&(key, args.map(|p| a.term(p).key())))?;
-                    let d = site.domain(v)?;
-                    (
-                        d.grid,
-                        d.span,
-                        policy.frames,
-                        d.uniform_guards,
-                        area.min(u128::from(d.grid[0]) * u128::from(d.grid[1])),
-                    )
-                }
+            let domains = match sampling {
+                Sampling::Inferred(_) => domain::infer(a, root, sites),
+                Sampling::Fixed(_) => BTreeMap::new(),
             };
-            let frames = model.plane_horizon(horizon, guards, grid, demanded)?.get();
-            let scale = |i: usize| grid[i] as f32 / span[i];
-            let scaled = |i: usize, factor: f32| {
-                let c = [Kernel::x(), Kernel::y()][i].clone();
-                if factor == 1. {
-                    c
-                } else {
-                    c.mul(&Kernel::constant(factor))
+            let words = read_as_words(field);
+            let mut offer = |callee: &KernelRef, args: [ExprId; 2]| {
+                let key = callee.key();
+                if words.contains(&key) {
+                    return None;
                 }
-            };
-            let (param, _, cost) = planes
-                .entry((key, grid, span.map(f32::to_bits)))
-                .or_insert_with(|| {
-                    let body = producer(local, grid, span);
-                    let stores = u128::from(grid[0]) * u128::from(grid[1]);
-                    let work = tabulation_cost_with_search(&body, grid, model);
-                    let cost = model.materialization_cost(Inputs::plane(work, stores));
-                    (DiscreteParam::new(grid), body, cost)
+                // Tabulation legality belongs to a definition. The projection and
+                // the footprint below are evaluated separately for each site.
+                let (local, v) = facts
+                    .entry(key)
+                    .or_insert_with(|| {
+                        let local = callee.kernel().linked();
+                        let v = callee.variance();
+                        if !matches!(v, Variance::X | Variance::Y | Variance::COORDS)
+                            || local.uniforms().iter().any(|decl| {
+                                decl.default.is_none()
+                                    || varying.iter().any(|u| u.identity() == decl.id)
+                            })
+                            || local
+                                .buffers()
+                                .iter()
+                                .any(|b| !field.buffer_data().any(|(id, _)| id == b.id))
+                            || local.root().descendants().any(|n| {
+                                matches!(*n, ExprData::Param(_) | ExprData::Placeholder(_))
+                            })
+                        {
+                            return None;
+                        }
+                        let mut body = ExprArena::new();
+                        let r = body.splice_term(local.term());
+                        continuous(&body, r).then_some((local, v))
+                    })
+                    .as_ref()?;
+                let v = *v;
+                let used = v.project_coordinates(args.map(Some), None);
+                let moves = used.into_iter().flatten().any(|arg| {
+                    a.at(arg).descendants().any(|n| match *n {
+                        ExprData::Uniform(id) => {
+                            varying.iter().any(|u| u.decl() == *a.uniform_decl(id))
+                        }
+                        _ => false,
+                    })
                 });
-            // Normalize the shared setup charge over the pixels that can
-            // actually demand this grid. Never wrap an oversized price.
-            let setup = cost
-                .checked_mul(area)
-                .expect("tabulation price exceeds u128")
-                .div_ceil(u128::from(frames) * demanded);
-            let half = Kernel::constant(0.5);
-            let [x, y] = v.project_coordinates(
-                [
-                    scaled(0, scale(0)).sub(&half),
-                    scaled(1, scale(1)).sub(&half),
-                ],
-                Kernel::constant(0.),
-            );
-            let read = param.bilinear().at(x, y).linked();
-            Some(Bake { read, setup })
-        })?;
-        let mut decisions = Decisions {
-            calls: chosen.calls,
-            retained: chosen.held,
-            sampled: chosen.sampled.len(),
-            model: Arc::new(model.clone()),
-            planes: vec![],
-            recipes: vec![],
+                if !moves {
+                    return None;
+                }
+                let [w, h] = extent;
+                let area = u128::from(w) * u128::from(h);
+                let (grid, span, horizon, guards, demanded) = match sampling {
+                    Sampling::Fixed(r) => {
+                        assert!(!r.grid.contains(&0), "empty sampling domain");
+                        let grid = v.project_coordinates(r.grid, 1);
+                        (grid, grid.map(|n| n as f32), r.frames, 0, area)
+                    }
+                    Sampling::Inferred(policy) => {
+                        let site = domains.get(&(key, args.map(|p| a.term(p).key())))?;
+                        let d = site.domain(v)?;
+                        (
+                            d.grid,
+                            d.span,
+                            policy.frames,
+                            d.uniform_guards,
+                            area.min(u128::from(d.grid[0]) * u128::from(d.grid[1])),
+                        )
+                    }
+                };
+                let placement = model.focused("placement", local.term());
+                let frames = placement
+                    .plane_horizon(horizon, guards, grid, demanded)?
+                    .get();
+                let scale = |i: usize| grid[i] as f32 / span[i];
+                let scaled = |i: usize, factor: f32| {
+                    let c = [Kernel::x(), Kernel::y()][i].clone();
+                    if factor == 1. {
+                        c
+                    } else {
+                        c.mul(&Kernel::constant(factor))
+                    }
+                };
+                let (param, _, cost) = planes
+                    .entry((key, grid, span.map(f32::to_bits)))
+                    .or_insert_with(|| {
+                        let body = producer(local, grid, span);
+                        let stores = u128::from(grid[0]) * u128::from(grid[1]);
+                        let work = tabulation_cost_with_search(&body, grid, &placement);
+                        let cost = placement.materialization_cost(Inputs::plane(work, stores));
+                        (DiscreteParam::new(grid), body, cost)
+                    });
+                // Normalize the shared setup charge over the pixels that can
+                // actually demand this grid. Never wrap an oversized price.
+                let setup = cost
+                    .checked_mul(area)
+                    .expect("tabulation price exceeds u128")
+                    .div_ceil(u128::from(frames) * demanded);
+                let half = Kernel::constant(0.5);
+                let [x, y] = v.project_coordinates(
+                    [
+                        scaled(0, scale(0)).sub(&half),
+                        scaled(1, scale(1)).sub(&half),
+                    ],
+                    Kernel::constant(0.),
+                );
+                let read = param.bilinear().at(x, y).linked();
+                Some(Bake { read, setup })
+            };
+            let mut seen = BTreeSet::new();
+            let mut out = Vec::new();
+            for site in sites {
+                if seen.contains(&site.result) {
+                    continue;
+                }
+                if let Some(bake) = offer(&site.callee, site.args) {
+                    let mut local = ExprArena::new();
+                    let args = site.args.map(|p| local.splice(a, p));
+                    let r = local.splice_term(bake.read.term());
+                    let r = local.warp(r, args);
+                    let (local, r) = local.compact(r);
+                    let read = Kernel::from_parts(local, r);
+                    seen.insert(site.result);
+                    out.push((
+                        site.result,
+                        Bake {
+                            read,
+                            setup: bake.setup,
+                        },
+                    ));
+                }
+            }
+            out
         };
-        let result = chosen.into_kernel(field);
+        let mut decisions = Decisions {
+            model: Arc::new(model.clone()),
+            ..Default::default()
+        };
+        let placement = Frontier::frame(
+            FrameInput {
+                field,
+                params: if guards { varying } else { &[] },
+                collect: if allowed { Some(&mut collect) } else { None },
+                exact_enabled: exact,
+                domains: storage,
+                varies: &|decl| {
+                    !exact || contract.is_none() || varying.iter().any(|u| u.identity() == decl.id)
+                },
+            },
+            FramePrices {
+                extent,
+                frames,
+                model,
+            },
+            |body, grid| {
+                let param = DiscreteParam::new(grid);
+                decisions.planes.push(body.term().key());
+                decisions.recipes.push((param, body, grid));
+                param.nearest()
+            },
+        )?;
+        decisions.indices = placement.indices;
+        decisions.baked = placement.baked;
+        decisions.updates = placement.updates;
+        decisions.persistent = placement.persistent;
+        decisions.calls = placement.calls;
+        decisions.sampled = placement.filtered;
+        decisions.retained = placement
+            .residual
+            .root()
+            .descendants()
+            .filter(|n| matches!(n.get(), ExprData::Ref(_) | ExprData::Apply(_)))
+            .count();
+        let result = placement.residual;
+        // A selected read can be under a surviving named call. Its plane
+        // belongs to the expanded ABI even when absent from the outer arena.
+        let bound = &result.link_signature().expanded.buffers;
         for ((key, grid, _), (param, body, _)) in planes {
-            if !result.buffers().iter().any(|d| param.matches(d)) {
+            if !bound.iter().any(|d| param.matches(d)) {
                 continue;
             }
             decisions
                 .recipes
                 .push((param, body.with_reachable_buffers_from(field), grid));
             decisions.planes.push(key);
+            decisions.filtered_recipes += 1;
         }
-        Ok((result, decisions))
+        Ok((result, decisions, placement.rank, placement.guards))
     }
 
     /// Static frontier, highest expected savings first.
@@ -647,7 +846,15 @@ mod tests {
         let (ordinary, _) = plan.deferred_pixels([5, 3]);
         assert_eq!(ordinary.linked().uniforms().len(), 2);
         let (frame, _) = plan.deferred_frame([5, 3], &[a]);
-        assert!(frame.root().names_a_kernel(), "lost an independent call");
+        assert_eq!(
+            frame
+                .root()
+                .descendants()
+                .filter(|n| matches!(n.get(), ExprData::Ref(_) | ExprData::Apply(_)))
+                .count(),
+            2,
+            "specialization must preserve the updated call and its independent sibling"
+        );
         assert_eq!(frame.linked().uniforms(), &[a.decl()]);
         let program = crate::Manifold::compile(&frame, [5, 3]);
         let mut args = program.block();
@@ -735,6 +942,48 @@ mod tests {
     }
 
     #[test]
+    fn frame_selects_exact_and_filtered_storage_from_one_model() {
+        let time = Uniform::new(0.);
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let grid = [64, 32];
+        let frames = 120.try_into().unwrap();
+        let moving = expensive(x.clone()).at(x.add(&time.kernel()), &y);
+        let field = moving.add(&expensive(y)).by_ref();
+        let choose = |model: &SearchModel, contract| {
+            let ((kernel, decisions), guard) = Plan::frame(
+                &field,
+                crate::lattice::materialize::Frame {
+                    extent: grid,
+                    varying: &[time],
+                    sampling: contract,
+                    frames,
+                    model,
+                    domains: Domains::Spatial,
+                },
+            )
+            .unwrap();
+            assert!(guard.is_none());
+            assert_eq!(
+                kernel.link_signature().expanded.buffers.len(),
+                decisions.planes.len()
+            );
+            (decisions.sampled, decisions.prepare().samples())
+        };
+        let model = SearchModel::default();
+        let contract = Some(Sampling::Fixed(Reconstruction { grid, frames }));
+        assert_eq!(choose(&model, contract), (1, (0, 96)));
+        assert_eq!(choose(&model, None), (0, (0, 32)));
+        let mut costly = model.clone();
+        costly.calls.materialize.read = 1_000_000;
+        assert_eq!(choose(&costly, contract), (0, (0, 32)));
+        costly.calls.materialize.y_reads = 1_000_000;
+        assert_eq!(choose(&costly, contract), (0, (0, 0)));
+        costly.calls.materialize.read = 1;
+        assert_eq!(choose(&costly, contract), (1, (0, 64)));
+    }
+
+    #[test]
     fn only_motion_in_a_used_argument_justifies_local_reconstruction() {
         let t = Uniform::new(0.);
         let size = [64, 32];
@@ -807,21 +1056,24 @@ mod tests {
         let art = expensive(x.mul(&y));
         let u = x.add(&motion.kernel());
         let crop = |p: &Kernel| p.sub(&Kernel::constant(8.)).abs().lt(&Kernel::constant(8.));
-        let guarded = |p: &Kernel| crop(p).and(&crop(&y)).select(art.at(p, &y), 0.);
-        let count = |field: &Kernel| {
-            Plan::repeated(
+        let bounded = |body: &Kernel, p: &Kernel| crop(p).and(&crop(&y)).select(body.at(p, &y), 0.);
+        let guarded = |p: &Kernel| bounded(&art, p);
+        let priced = |field: &Kernel, model: &SearchModel| {
+            Plan::repeated_with_search(
                 field,
                 [32; 2],
                 &[motion],
                 Automatic {
                     frames: 120.try_into().unwrap(),
                 },
+                model,
             )
-            .unwrap()
+            .expect("bounded application search")
             .1
             .planes
             .len()
         };
+        let count = |field: &Kernel| priced(field, SearchModel::production());
         assert_eq!(count(&guarded(&u)), 1);
         let cheap = crop(&u).and(&crop(&y)).select(x.add(&y).at(&u, &y), 0.);
         assert_eq!(count(&cheap), 0);
@@ -844,9 +1096,24 @@ mod tests {
         let with_sibling_dwrt = guarded(&u).add(&x.sin().dx());
         assert_eq!(count(&with_sibling_dwrt), 1);
 
-        // Only the copy in a derivative must expand. A separate reader
-        // of the same application remains eligible for a plane.
+        // The derivative needs the first eleven sines. Replacing the
+        // primal saves just the last one, less than a bilinear read.
         let primal = guarded(&u);
+        let derivative = primal.dx();
+        let mixed = primal.add(&derivative);
+        assert_eq!(count(&derivative), 0);
+        assert_eq!(count(&mixed), 0);
+
+        // Only the primal remains eligible. Change the read price alone
+        // and keep charging for producing the plane.
+        let free_read = SearchModel::production()
+            .reweighted([(("calls.materialize", "read"), 0)])
+            .expect("registered plane read coefficient");
+        assert_eq!(priced(&mixed, &free_read), 1);
+        assert_eq!(priced(&derivative, &free_read), 0);
+
+        // Two independent final sines make a plane pay at stock prices.
+        let primal = bounded(&art.add(&x.add(&y).sin()), &u);
         assert_eq!(count(&primal.dx()), 0);
         assert_eq!(count(&primal.add(&primal.dx())), 1);
     }

@@ -6,8 +6,19 @@ use crate::IndexRange;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use pixelflow_search::runtime::tiles::resident_step;
 
+mod layout;
+pub(crate) use layout::ProgramLayout;
 mod resident;
-use pixelflow_search::egraph::decision::SearchModel;
+
+/// A platform producer may share a physical plane with other platform
+/// schedules. An explicit policy shares only inside its own frame plan,
+/// including its guarded variant. Two equal tables can have different
+/// live scheduling callbacks, so their coefficients cannot key this cache.
+#[derive(Clone, Copy)]
+pub(crate) enum Reuse<'a> {
+    Platform(&'a SearchModel),
+    Scheduled(&'a Arc<SearchModel>),
+}
 
 const SIDE: usize = 16;
 
@@ -28,12 +39,13 @@ pub(super) struct Plane {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Source {
+pub(crate) enum Source {
+    Rows,
     Bounded,
     Extracted,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Edges {
     /// Each edge shape has its own entry.
     Partial,
@@ -62,30 +74,82 @@ pub fn producer_shapes(grid: [u32; 2]) -> Vec<[u32; 2]> {
     shapes
 }
 
+/// A producer and the physical grid required by its reader.
+struct Producer<'a> {
+    body: &'a Kernel,
+    grid: [u32; 2],
+    source: Source,
+}
+
 impl Plane {
     pub(super) fn step(grid: [u32; 2]) -> [u32; 2] {
         grid.map(|n| resident_step(n, SIDE as u32))
     }
 
+    #[cfg(test)]
     fn new(body: &Kernel, grid: [u32; 2], source: Source) -> Self {
-        let (compile, linked): (RegionCompiler, _) = match source {
-            Source::Bounded => (
-                jit_cache::compile,
-                jit_cache::linked_tile(body, [SIDE as u32; 2]),
+        Self::compile(
+            Producer { body, grid, source },
+            None,
+            &jit_cache::FrameImages::new(None),
+        )
+    }
+
+    fn compile(
+        Producer { body, grid, source }: Producer<'_>,
+        schedule: Option<&Arc<SearchModel>>,
+        images: &jit_cache::FrameImages<'_>,
+    ) -> Self {
+        let padded = match source {
+            Source::Bounded => images.padded(
+                body,
+                grid,
+                pixelflow_codegen::jit_cache::Padding {
+                    limit: [SIDE as u32; 2],
+                    step: Self::step(grid),
+                },
             ),
-            Source::Extracted => (jit_cache::compile_extracted, None),
+            Source::Rows | Source::Extracted => None,
         };
-        let (shapes, edges) = match linked {
-            Some(tile) => (alloc::vec![tile], Edges::Padded),
+        let (shapes, edges) = match &padded {
+            Some((tile, _)) => (alloc::vec![*tile], Edges::Padded),
             None => (producer_shapes(grid), Edges::Partial),
         };
         let mut shapes = shapes.into_iter();
         let step = shapes.next().expect("a plane has a whole tile");
+        let mut program =
+            Manifold::regions_with(body, step, shapes, |kernel, shape| match source {
+                Source::Extracted => {
+                    assert!(
+                        schedule.is_none(),
+                        "pre-extracted plane has no scheduling choice"
+                    );
+                    images.extracted(kernel, shape)
+                }
+                Source::Rows | Source::Bounded => {
+                    if let Some((tile, entry)) = &padded {
+                        assert_eq!(*tile, shape.extent(), "padded image extent");
+                        Ok(jit_cache::Linked {
+                            kernel: entry.kernel.clone(),
+                            buffers: entry.buffers.clone(),
+                            uniforms: entry.uniforms.clone(),
+                        })
+                    } else {
+                        images.rows(kernel, shape)
+                    }
+                }
+            });
+        Arc::get_mut(&mut program.codes)
+            .expect("fresh plane entries")
+            .retain_policy(schedule.cloned());
+        Self::reserved(program, grid, edges)
+    }
+    fn reserved(program: Manifold, grid: [u32; 2], edges: Edges) -> Self {
+        let [tw, th] = program.extent().map(|n| n as usize);
         let [w, h] = grid.map(|n| n as usize);
-        let [tw, th] = step.map(|n| n as usize);
         Self {
             extent: grid,
-            source: Manifold::regions_with(body, step, shapes, compile),
+            source: program,
             tile: [tw, th],
             edges,
             pixels: (0..w * h).map(|_| AtomicU32::new(0)).collect(),
@@ -202,9 +266,10 @@ impl PlaneCache {
     /// their domain and so can share a linked tile.
     pub(crate) fn planned(
         recipes: &[(DiscreteParam, Kernel, [u32; 2])],
-        reuse: Option<&SearchModel>,
+        source: Source,
+        reuse: Option<Reuse<'_>>,
     ) -> Self {
-        Self::build(recipes, Source::Bounded, reuse)
+        Self::build(recipes, source, reuse)
     }
 
     pub(super) fn extracted(recipes: &[(DiscreteParam, Kernel, [u32; 2])]) -> Self {
@@ -214,8 +279,12 @@ impl PlaneCache {
     fn build(
         recipes: &[(DiscreteParam, Kernel, [u32; 2])],
         source: Source,
-        reuse: Option<&SearchModel>,
+        reuse: Option<Reuse<'_>>,
     ) -> Self {
+        let images = jit_cache::FrameImages::new(match reuse {
+            Some(Reuse::Scheduled(owner)) => Some(owner.as_ref()),
+            None | Some(Reuse::Platform(_)) => None,
+        });
         Self(
             recipes
                 .iter()
@@ -232,8 +301,16 @@ impl PlaneCache {
                     Binding {
                         param: *p,
                         plane: match reuse {
-                            Some(model) => resident::obtain(k, *g, source, model),
-                            None => Arc::new(Plane::new(k, *g, source)),
+                            Some(model) => resident::obtain(k, *g, source, model, &images),
+                            None => Arc::new(Plane::compile(
+                                Producer {
+                                    body: k,
+                                    grid: *g,
+                                    source,
+                                },
+                                None,
+                                &images,
+                            )),
                         },
                     }
                 })
@@ -245,6 +322,13 @@ impl PlaneCache {
     #[must_use]
     pub fn sharing(self, common: &Self) -> Self {
         Self(common.0.iter().chain(self.0.iter()).cloned().collect())
+    }
+
+    /// Producer entries in plane order, including the shapes of edge tiles.
+    pub fn resident_entries(&self) -> impl Iterator<Item = &CompiledKernel> {
+        self.0
+            .iter()
+            .flat_map(|p| p.plane.source.resident_entries())
     }
 
     /// Planes with at least one published tile.
@@ -335,11 +419,20 @@ impl PlaneCache {
 
 pub(super) struct Resident {
     inputs: Vec<Input>,
-    bases: Vec<usize>,
+    // Cached and captured pointers. Only frame parameters have empty slots.
+    bases: Vec<Option<usize>>,
 }
 
 impl Resident {
-    pub(super) fn bases(&self, values: &[f32], region: PlaneRegion) -> *const *const f32 {
+    pub(super) fn fixed(&self) -> &[Option<usize>] {
+        &self.bases
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.inputs.len()
+    }
+
+    pub(super) fn prepare(&self, values: &[f32], region: PlaneRegion) {
         if let Some(first) = self
             .inputs
             .iter()
@@ -347,7 +440,6 @@ impl Resident {
         {
             self.populate(first, values, region);
         }
-        self.bases.as_ptr().cast()
     }
 
     #[inline(never)]
@@ -384,14 +476,35 @@ impl Resident {
 }
 
 impl Manifold {
+    /// Resident producer code in input slot order. This remains available
+    /// after the cache handle has been dropped.
+    pub fn plane_entries(&self) -> impl Iterator<Item = &CompiledKernel> {
+        self.cache
+            .iter()
+            .flat_map(|r| r.inputs.iter())
+            .flat_map(|p| p.plane.source.resident_entries())
+    }
+
     /// Attach selected producers before taking snapshots. Each worker asks
     /// for the image of its own region under the final program's reads.
     #[must_use]
-    pub fn with_cache(mut self, cache: &PlaneCache) -> Self {
-        if self.codes.parameters == 0 {
+    pub fn with_cache(self, cache: &PlaneCache) -> Self {
+        if self.codes.parameters == 0 || cache.0.is_empty() {
             return self;
         }
-        if cache.0.is_empty() {
+        self.with_cached_planes(cache, &[])
+    }
+
+    /// Attach static planes while reserving the named inputs for each
+    /// frame's snapshots. Only the cache owns the static backing stores.
+    ///
+    /// # Panics
+    /// Rejects a missing producer, an unknown or duplicate frame parameter,
+    /// or an already bound program.
+    #[must_use]
+    pub(crate) fn with_cached_planes(self, cache: &PlaneCache, frame: &[DiscreteParam]) -> Self {
+        if self.codes.parameters == 0 {
+            assert!(frame.is_empty(), "frame input on a closed program");
             return self;
         }
         assert!(
@@ -399,24 +512,55 @@ impl Manifold {
             "inputs already bound"
         );
         let keys: Vec<_> = cache.0.iter().map(|p| p.param.id).collect();
-        let mut demand = readers(&self.codes.kernel, self.uniforms(), &keys);
-        let mut inputs = Vec::new();
-        let mut bases: Vec<_> = self.codes.captured.iter().map(|p| p.unwrap_or(0)).collect();
-        for (slot, d) in self.codes.slots.iter().enumerate() {
-            if self.codes.captured[slot].is_some() {
-                continue;
-            }
+        let mut demand = readers(self.codes.source.kernel(), self.uniforms(), &keys);
+        self.install(frame, |d| {
             let plane = cache
                 .0
                 .iter()
                 .find(|p| p.param.matches(d))
                 .map(|binding| &binding.plane)
                 .expect("missing cache producer");
-            bases[slot] = plane.pixels.as_ptr().expose_provenance();
-            inputs.push(Input {
+            Input {
                 plane: plane.clone(),
                 reader: demand.remove(&d.id).expect("cache input has no reader"),
-            });
+            }
+        })
+    }
+
+    fn install(
+        mut self,
+        frame: &[DiscreteParam],
+        mut lookup: impl FnMut(&BufferDecl) -> Input,
+    ) -> Self {
+        let mut inputs = Vec::new();
+        let mut bases = self.codes.captured.clone();
+        for (slot, d) in self.codes.slots.iter().enumerate() {
+            if bases[slot].is_some() || frame.iter().any(|p| p.matches(d)) {
+                continue;
+            }
+            let input = lookup(d);
+            assert_eq!(
+                input.plane.extent,
+                [d.width, d.height],
+                "plane shape disagreement"
+            );
+            bases[slot] = Some(input.plane.pixels.as_ptr().expose_provenance());
+            inputs.push(input);
+        }
+        assert_eq!(
+            inputs.len() + frame.len(),
+            self.codes.parameters,
+            "unknown or duplicate frame input"
+        );
+        if frame.is_empty() {
+            // Reuse one directory for the entire lifetime of a static cache.
+            self.directory = Directory::Shared(Arc::new(Tables {
+                bases: core::mem::take(&mut bases)
+                    .into_iter()
+                    .map(|p| p.expect("unbound cached input"))
+                    .collect(),
+                owners: Vec::new(),
+            }));
         }
         self.cache = Some(Arc::new(Resident { inputs, bases }));
         self
@@ -426,6 +570,36 @@ impl Manifold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resident_planes_coexist_with_frame_arguments_and_survive_rebinding() {
+        let grid = [5, 3];
+        let [cached, live] = [(); 2].map(|_| DiscreteParam::new(grid));
+        let source = Kernel::constant(7.);
+        let cache = PlaneCache::new(&[(cached, source, grid)]);
+        let field = cached.nearest().add(&live.nearest());
+        let open = Manifold::compile(&field, grid).with_cached_planes(&cache, &[live]);
+        assert_eq!(cache.resident(), 0);
+        let first = open.with_inputs(&[live.snapshot(Arc::new(alloc::vec![2.;15]))]);
+        let second = open.with_inputs(&[live.snapshot(Arc::new(alloc::vec![8.;15]))]);
+        assert_eq!(cache.resident(), 0);
+        assert_eq!(second.eval_at(3., 1.), 15.);
+        assert_eq!(cache.resident(), 1);
+        drop(open);
+        drop(cache);
+        assert_eq!(first.eval_at(0., 0.), 9.);
+    }
+
+    #[test]
+    #[should_panic(expected = "missing discrete arguments")]
+    fn an_open_frame_slot_can_never_reach_the_jit() {
+        let grid = [4, 4];
+        let [cached, live] = [(); 2].map(|_| DiscreteParam::new(grid));
+        let cache = PlaneCache::new(&[(cached, Kernel::x(), grid)]);
+        let field = cached.nearest().add(&live.nearest());
+        let open = Manifold::compile(&field, grid).with_cached_planes(&cache, &[live]);
+        let _sample = open.eval_at(1., 1.);
+    }
 
     #[test]
     fn capture_fills_only_referenced_planes_and_preserves_their_slots() {
@@ -551,6 +725,36 @@ mod tests {
     }
 
     #[test]
+    fn explicit_planes_share_within_a_plan_and_isolate_competing_plans() {
+        let grid = [16, 16];
+        let slot = DiscreteParam::new(grid);
+        let recipe = [(slot, Kernel::x().add(&Kernel::y()), grid)];
+        let events = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&events);
+        let model = Arc::new(SearchModel::default().observe(move |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+        }));
+        let first = PlaneCache::planned(&recipe, Source::Bounded, Some(Reuse::Platform(&model)));
+        let second = PlaneCache::planned(&recipe, Source::Bounded, Some(Reuse::Scheduled(&model)));
+        assert!(!Arc::ptr_eq(&first.0[0].plane, &second.0[0].plane));
+        assert!(events.swap(0, Ordering::Relaxed) > 0);
+        let again = PlaneCache::planned(&recipe, Source::Bounded, Some(Reuse::Scheduled(&model)));
+        assert!(Arc::ptr_eq(&second.0[0].plane, &again.0[0].plane));
+        let other = Arc::new(model.as_ref().clone());
+        let last = PlaneCache::planned(&recipe, Source::Bounded, Some(Reuse::Scheduled(&other)));
+        assert!(!Arc::ptr_eq(&second.0[0].plane, &last.0[0].plane));
+        let program = Manifold::compile(&slot.nearest(), grid).with_cache(&second);
+        assert_eq!(program.plane_entries().count(), 1);
+        assert!(core::ptr::eq(
+            program.plane_entries().next().unwrap(),
+            second.resident_entries().next().unwrap(),
+        ));
+        assert_eq!(program.eval_at(0.5, 0.5), 1.);
+        assert_eq!(last.resident(), 0);
+        assert_eq!(again.resident(), 1);
+    }
+
+    #[test]
     fn reuse_validates_every_capture_bit_and_keeps_slots_local() {
         let grid = [8, 8];
         let input = DiscreteParam::new(grid);
@@ -565,11 +769,11 @@ mod tests {
         let make = |slot, word, model| {
             PlaneCache::build(
                 &[(slot, body(word), grid)],
-                Source::Bounded,
-                Some(&SearchModel {
+                Source::Rows,
+                Some(Reuse::Platform(&SearchModel {
                     calls: model,
                     ..SearchModel::default()
-                }),
+                })),
             )
         };
         let base = SearchModel::production().calls;
@@ -597,7 +801,11 @@ mod tests {
         let p = DiscreteParam::new(grid);
         let make = |default: f32, source| {
             let expr = Kernel::x().add(&crate::Uniform::new(default).kernel());
-            PlaneCache::build(&[(p, expr, grid)], source, Some(SearchModel::production()))
+            PlaneCache::build(
+                &[(p, expr, grid)],
+                source,
+                Some(Reuse::Platform(SearchModel::production())),
+            )
         };
         let prior = {
             let a = make(0., Source::Bounded);

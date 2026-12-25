@@ -144,9 +144,9 @@ mod static_text {
     #[doc(hidden)]
     #[macro_export]
     macro_rules! __static_text {
-        ($bytes:literal) => {{
+        ($bytes:expr) => {{
             #[unsafe(link_section = ".text")]
-            static CODE: $crate::emit::Page<{ $bytes.len() }> = $crate::emit::Page(*$bytes);
+            static CODE: $crate::emit::Page<{ ($bytes).len() }> = $crate::emit::Page(*($bytes));
             // SAFETY: `$bytes` is a whole kernel from `aot`, now in executable
             // text on a 4 KiB boundary (`Page`).
             unsafe { $crate::emit::StaticKernel::new(&CODE.0) }
@@ -167,9 +167,9 @@ mod static_text {
     #[doc(hidden)]
     #[macro_export]
     macro_rules! __static_text {
-        ($bytes:literal) => {{
+        ($bytes:expr) => {{
             #[unsafe(link_section = "__TEXT,__text,regular,pure_instructions")]
-            static CODE: $crate::emit::Page<{ $bytes.len() }> = $crate::emit::Page(*$bytes);
+            static CODE: $crate::emit::Page<{ ($bytes).len() }> = $crate::emit::Page(*($bytes));
             // SAFETY: `$bytes` is a whole kernel from `aot`, now in executable
             // text on a 4 KiB boundary (`Page`).
             unsafe { $crate::emit::StaticKernel::new(&CODE.0) }

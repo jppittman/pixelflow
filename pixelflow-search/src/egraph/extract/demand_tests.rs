@@ -193,3 +193,185 @@ fn interval_proof_changes_the_winner_without_deleting_either_arm() {
     let (arena, id) = answer.to_arena(g.as_frozen());
     assert_eq!(arena.at(id).kind(), OpKind::Abs);
 }
+
+/// Recording each rollback forces a full settlement, independently of the
+/// per-trial oracle that rebuilds and reprices the complete selected DAG.
+struct RecordReaders;
+impl StageRecorder for RecordReaders {
+    fn candidate(&mut self, _: EClassId, _: usize, _: &Priced) {}
+}
+
+#[derive(Default)]
+struct CheckEach(usize, usize);
+impl StageRecorder for CheckEach {
+    const READERS: bool = false;
+    fn candidate(&mut self, _: EClassId, _: usize, _: &Priced) {}
+    fn verify_increment(&mut self) -> bool {
+        self.0 += 1;
+        true
+    }
+
+    fn verify_rejection(&mut self) -> bool {
+        self.1 += 1;
+        true
+    }
+}
+
+fn compare_refinements(g: &EGraph, root: EClassId, prices: &CostModel) -> usize {
+    let frozen = Frozen::new(g.as_frozen(), g.find(root));
+    let problem = frozen.problem();
+    let shape = LatticeShape::new([127, 31]);
+    let mut dp = Dp::new(prices, shape, Insertion, CheckEach::default());
+    let packed = shared_dag_dp_pass(problem, &mut dp, usize::MAX)
+        .outcome
+        .unwrap();
+    let CheckEach(trials, reused) = dp.into_recorder();
+    assert!(trials > 0, "must exercise packed repricing");
+    let full = shared_dag_dp_pass(
+        problem,
+        &mut Dp::new(prices, shape, Insertion, RecordReaders),
+        usize::MAX,
+    )
+    .outcome
+    .unwrap();
+    assert_eq!(packed.choices, full.choices);
+    assert_eq!(packed.selection, full.selection);
+    assert_eq!(packed.root_cost, full.root_cost);
+    assert_eq!(packed.root_adjustment, full.root_adjustment);
+    assert_eq!(packed.root_critical_path, full.root_critical_path);
+    reused
+}
+
+#[test]
+fn a_shared_edit_reprices_the_longest_path_once() {
+    // The same producer appears in both arms of a diamond. One old
+    // input is still live on a third path even if its parent changes.
+    let mut graph = EGraph::new();
+    let x = graph.add(ENode::Var(0));
+    let y = graph.add(ENode::Var(1));
+    let neg = graph.add(ENode::apply(OpKind::Neg, &[x]));
+    let abs = graph.add(ENode::apply(OpKind::Abs, &[x]));
+    let max = graph.add(ENode::apply(OpKind::Max, &[x, neg]));
+    let site = graph.union(abs, max);
+    let left = graph.add(ENode::apply(OpKind::Add, &[site, neg]));
+    let right = graph.add(ENode::apply(OpKind::Add, &[site, y]));
+    let root = graph.add(ENode::apply(OpKind::Add, &[left, right]));
+    graph.rebuild();
+    let mut prices = costs();
+    for price in [1, 60, 100, usize::MAX] {
+        prices.set_cost(OpKind::Max, price);
+        compare_refinements(&graph, root, &prices);
+    }
+}
+
+#[test]
+fn packed_repricing_matches_full_across_panels_and_conditional_diamonds() {
+    use crate::runtime::interactions::encode;
+    let mut g = EGraph::new();
+    let x = g.add(ENode::Var(0));
+    let y = g.add(ENode::Var(1));
+    let mask = g.add(ENode::apply(OpKind::Lt, &[x, y]));
+    let mut root = x;
+    for i in 1..=132 {
+        let bias = g.add(ENode::constant(i as f32));
+        let v = g.add(ENode::apply(OpKind::Add, &[x, bias]));
+        let minus = g.add(ENode::apply(OpKind::Neg, &[v]));
+        let abs = g.add(ENode::apply(OpKind::Abs, &[v]));
+        let max = g.add(ENode::apply(OpKind::Max, &[minus, v]));
+        let site = g.union(abs, max);
+        let twice = g.add(ENode::apply(OpKind::Add, &[site, site]));
+        let branch = match i % 8 {
+            0 => g.add(ENode::apply(OpKind::If, &[mask, twice, minus])),
+            1 => g.add(ENode::apply(OpKind::Add, &[twice, minus])),
+            _ => twice,
+        };
+        root = g.add(ENode::apply(OpKind::Add, &[root, branch]));
+    }
+    g.rebuild();
+    let mut base = costs();
+    base.set_cost(OpKind::Max, 1);
+    compare_refinements(&g, root, &base);
+    let model = decision::SearchModel::from_cost_model(base).with_interactions(
+        [
+            (encode((OpKind::Max, OpKind::Add, 0)), -7),
+            (encode((OpKind::Max, OpKind::Add, 1)), 4),
+            (encode((OpKind::Neg, OpKind::Max, 0)), 5),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    compare_refinements(&g, root, &model.costs);
+}
+
+#[test]
+fn packed_fold_repricing_preserves_invariant_and_guarded_work() {
+    use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
+    let binder = Binder::from_slot(0).unwrap();
+    let mut g = EGraph::new();
+    let x = g.add(ENode::Var(0));
+    let j = g.add(ENode::Var(binder.var()));
+    let outside = g.add(ENode::apply(OpKind::Sin, &[x]));
+    let diff = g.add(ENode::apply(OpKind::Sub, &[outside, j]));
+    let neg = g.add(ENode::apply(OpKind::Neg, &[diff]));
+    let abs = g.add(ENode::apply(OpKind::Abs, &[diff]));
+    let max = g.add(ENode::apply(OpKind::Max, &[diff, neg]));
+    let choice = g.union(abs, max);
+    let cond = g.add(ENode::apply(OpKind::Lt, &[x, j]));
+    let arm = g.add(ENode::apply(OpKind::If, &[cond, choice, neg]));
+    let body = g.add(ENode::apply(OpKind::Add, &[choice, arm]));
+    let sum = g.add(ENode::reduce(
+        Fold::new(Monoid::SUM, binder),
+        Bound::Lit(0),
+        Bound::Lit(40),
+        body,
+    ));
+    let root = g.add(ENode::apply(OpKind::Add, &[sum, outside]));
+    g.rebuild();
+    let mut prices = costs();
+    prices.set_cost(OpKind::Max, 1);
+    compare_refinements(&g, root, &prices);
+}
+
+/// Every other guard already needs the negative operand. Those edits
+/// improve the whole root and force fresh sweeps over the others. A
+/// second reader outside the guard must prevent reuse for its site.
+#[test]
+fn guarded_rejections_survive_only_independent_edits() {
+    let mut graph = EGraph::new();
+    let x = graph.add(ENode::Var(0));
+    let y = graph.add(ENode::Var(1));
+    let mask = graph.add(ENode::apply(OpKind::Lt, &[x, y]));
+    let zero = graph.add(ENode::constant(0.0));
+    let mut branches = Vec::new();
+    let mut sites = Vec::new();
+    for i in 1..=12 {
+        let c = graph.add(ENode::constant(i as f32));
+        let v = graph.add(ENode::apply(OpKind::Add, &[x, c]));
+        let neg = graph.add(ENode::apply(OpKind::Neg, &[v]));
+        let abs = graph.add(ENode::apply(OpKind::Abs, &[v]));
+        let max = graph.add(ENode::apply(OpKind::Max, &[v, neg]));
+        let site = graph.union(abs, max);
+        sites.push(site);
+        let terms = if i % 2 == 0 {
+            graph.add(ENode::apply(OpKind::Add, &[site, neg]))
+        } else {
+            site
+        };
+        branches.push(graph.add(ENode::apply(OpKind::If, &[mask, terms, zero])));
+    }
+    let mut sum = |values: &[EClassId]| {
+        values
+            .iter()
+            .copied()
+            .reduce(|l, r| graph.add(ENode::apply(OpKind::Add, &[l, r])))
+            .unwrap()
+    };
+    let guarded = sum(&branches);
+    let outside = sum(&sites);
+    let shared = graph.add(ENode::apply(OpKind::Add, &[guarded, outside]));
+    graph.rebuild();
+    let mut prices = costs();
+    prices.set_cost(OpKind::Max, 1);
+    assert!(compare_refinements(&graph, guarded, &prices) > 0);
+    assert_eq!(compare_refinements(&graph, shared, &prices), 0);
+}

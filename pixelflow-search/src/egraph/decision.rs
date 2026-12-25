@@ -1,15 +1,22 @@
 //! Policy rows for legal e-graph alternatives.
 //!
 //! The same dot product prices calls, schedules, search effort and
-//! extraction. For a fixed input and rule set, only [Exploration] changes
+//! extraction. For a fixed input and rule set, [Exploration] and the scheduler change
 //! the saturated graph. Call and traversal policies can change the input
 //! or select a different rule set before entering the optimizer.
 //! Types, proven equality, dirty tracking, demand, acyclicity and hard
 //! limits constrain the alternatives a model can compare.
 
+mod action_key;
 pub mod allocation;
 mod coefficients;
-pub use coefficients::{CoefficientError, Coefficients};
+pub mod focus;
+pub mod image;
+pub mod interleave;
+pub mod peel;
+pub mod runs;
+pub mod visit;
+pub use coefficients::{CoefficientError, Coefficients, DecisionSchema, budget};
 
 use super::{CostModel, EClassId, ENode, RuleId};
 use crate::runtime::tiles::cache_cost::DecisionMatrix;
@@ -25,8 +32,16 @@ pub struct SearchModel {
     pub costs: CostModel,
     /// Calls, inlining and storage at a program boundary.
     pub calls: DecisionMatrix,
+    /// Exact worker coverage, separate from the admission of cached images.
+    pub bands: image::Bands,
+    /// Price closed calls and repeated implementations.
+    pub boundary: crate::runtime::tiles::invocation::Matrix,
     /// Whether to search column products or reuse an ordinary row program.
     pub columns: columns::Matrix,
+    /// Independent full vectors per native column trip.
+    pub interleave: interleave::Matrix,
+    /// Vertical samples per thread in a partitioned tile.
+    pub runs: runs::Matrix,
     /// Placement of equivalent tests in the native schedule.
     pub guards: guards::Matrix,
     /// Which spatial sweep should issue the inner stores.
@@ -39,28 +54,6 @@ pub struct SearchModel {
     pub temporal: crate::runtime::temporal::Matrix,
     /// The target's register allocator: loop carries and evictions.
     pub allocation: allocation::Matrix,
-}
-
-/// The exploration a run follows and the observer its prices are shown to.
-#[derive(Clone, Copy)]
-pub(crate) struct Policy<'a> {
-    pub(crate) exploration: &'a Exploration,
-    pub(crate) trace: &'a Trace,
-}
-
-impl Policy<'static> {
-    /// Production exploration, observed by nobody.
-    pub(crate) const DEFAULT: Self = Self {
-        exploration: &Exploration::DEFAULT,
-        trace: &Trace::OFF,
-    };
-}
-
-/// A rule at the class it would match in: what a member scan ranks within.
-#[derive(Clone, Copy)]
-pub(crate) struct MatchSite {
-    pub(crate) rule: RuleId,
-    pub(crate) class: EClassId,
 }
 
 impl SearchModel {
@@ -86,16 +79,8 @@ impl SearchModel {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn policy(&self) -> Policy<'_> {
-        Policy {
-            exploration: &self.exploration,
-            trace: self.trace(),
-        }
-    }
-
-    pub(crate) fn trace(&self) -> &Trace {
-        &self.costs.extraction.trace
+    pub(crate) fn evaluator(&self) -> &Evaluator {
+        &self.costs.extraction.evaluator
     }
 
     /// The same coefficients used by the DP and final term pricing.
@@ -103,12 +88,77 @@ impl SearchModel {
         &mut self.costs.extraction
     }
 
+    /// Supply priorities for a batch of legal scheduling alternatives.
+    /// Each row contains one input vector and its stock linear score.
+    /// Return one priority per row in input order. Lower priorities run
+    /// first except for temporal bindings and cuts, which maximize benefit.
+    /// Each site retains its normal tie rule. Return the row scores unchanged
+    /// for schedules that the model does not specialize. Each nonempty batch
+    /// has a single column layout. A mismatched output length panics at the site.
+    /// The scheduler never replaces the extraction cost function.
+    ///
+    /// A scheduler may be called concurrently. It has no graph access or
+    /// cache identity, so runtime saturation bypasses the graph cache.
+    ///
+    /// ```
+    /// use pixelflow_search::{Saturate, egraph::decision::{SearchModel, Site}};
+    ///
+    /// let model = SearchModel::default().with_scheduler(|rows| {
+    ///     if matches!(rows[0].site, Site::Rule(_)) {
+    ///         return (0..rows.len() as u128).rev().collect();
+    ///     }
+    ///     rows.iter().map(|row| row.score).collect()
+    /// });
+    /// let pass = Saturate::macro_tier().with_search(&model);
+    /// ```
+    #[must_use]
+    pub fn with_scheduler(
+        mut self,
+        f: impl Fn(&[Observation<'_>]) -> Vec<u128> + Send + Sync + 'static,
+    ) -> Self {
+        self.extraction_mut().evaluator.scheduler = Some(Arc::new(f));
+        self
+    }
+
+    /// Rank legal proposals across the dirty rules of one sweep, using a
+    /// table prepared once by the host. Requires an application budget.
+    /// Ties use the existing rule, class and member order. Bindings still
+    /// come from the matched rule. Like a callback, bypasses saturation caching.
+    #[must_use]
+    pub fn with_rewrite_ranks(mut self, table: Arc<super::RankTable>) -> Self {
+        self.extraction_mut().evaluator.rewrite_ranks = Some(table);
+        self
+    }
+
+    /// Override priorities among the legal bindings of one matched rule.
+    /// The callback cannot insert alternatives or change their implementation.
+    /// Like a traversal callback, this has no persistent cache identity.
+    #[must_use]
+    pub fn with_binding_rank(
+        mut self,
+        f: impl Fn(Observation<'_>, u64) -> u128 + Send + Sync + 'static,
+    ) -> Self {
+        self.extraction_mut().evaluator.binding_rank = Some(Arc::new(f));
+        self
+    }
+
     /// Observe e-graph scores, including on worker threads.
     /// The slices are borrowed for the duration of each call only.
     #[must_use]
     pub fn observe(mut self, f: impl Fn(Observation<'_>) + Send + Sync + 'static) -> Self {
-        self.extraction_mut().trace = Trace(Some(Arc::new(f)));
+        self.extraction_mut().evaluator.observer = Some(Arc::new(f));
         self
+    }
+}
+
+/// Correlates alternatives within one search trace. Only equality and
+/// hashing are meaningful. The token cannot be used to query a graph.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub struct Group(pub(super) usize);
+
+impl Group {
+    pub(super) fn of(class: EClassId) -> Self {
+        Self(class.index())
     }
 }
 
@@ -121,45 +171,64 @@ pub enum Site {
     /// Retain a repeated test and keep the shorter live ranges.
     SeparateGuards,
     /// Offer the exact combined guard for a chain of selections.
-    FactorGuard(EClassId),
+    FactorGuard(Group),
     /// Keep only the original chain.
-    KeepChain(EClassId),
+    KeepChain(Group),
+    /// Offer a back peel of a known range that also admits halving.
+    OfferPeel(Group),
+    /// Leave a splittable range to other rules.
+    SkipPeel(Group),
     /// A budget band. Minimum loss wins, ties in preset order.
     Band(&'static str),
     /// Proposed allowance before floor and hard ceiling.
     Growth(&'static str),
+    /// Minimum proposed class allowance for the chosen tier.
+    Floor(&'static str),
+    /// Rewrite sweep allowance for the chosen tier.
+    Iterations(&'static str),
     /// Applications available under the preset.
     Applications(&'static str),
+    /// Worklist allowance immediately after a productive rule scan.
+    PartialRebuild(RuleId),
     /// Rule scan order within a round.
     Rule(RuleId),
     /// One deduplicated candidate from the learned guide.
-    Guided(RuleId, EClassId),
+    Guided(RuleId, Group),
     /// Class order within one rule scan.
-    Class(RuleId, EClassId),
+    Class(RuleId, Group),
     /// Position of a matching class member within a rule's scan.
-    Match(RuleId, EClassId, usize),
+    Match(RuleId, Group, usize),
+    /// A legal operand binding at one matched node. The tag identifies
+    /// the node within the class, the ordinal the binding within this scan.
+    RewriteBinding(RuleId, Group, u64, usize),
     /// Rank of a member within a tree DP class.
-    TreeMember(EClassId, usize),
+    TreeMember(Group, usize),
     /// Rank of a member within a DAG DP class.
-    SharedMember(EClassId, usize),
+    SharedMember(Group, usize),
     /// Secondary score for a tree candidate at equal primary rank.
-    TreeMemberTie(EClassId, usize),
+    TreeMemberTie(Group, usize),
     /// Secondary score for a sharing-aware candidate at equal primary rank.
-    SharedMemberTie(EClassId, usize),
+    SharedMemberTie(Group, usize),
+    /// A class in component refinement, before testing its late members.
+    ComponentVisit(Group),
+    /// A class in the shared root projection.
+    RootVisit(Group),
+    /// A member in component refinement.
+    ComponentAlternative(Group, usize),
+    /// A member offered for repricing in root context.
+    RootAlternative(Group, usize),
+    /// Schedule a ready class in the current component.
+    Ready(Group),
+    /// Revisit a class within a component.
+    Component(Group),
+    /// Revisit a reachable class under the shared root.
+    Revisit(Group),
     /// A member's work excluding its operands, by op and dependency.
     Own(Option<OpKind>, Variance),
     /// A fold with at least one value bound. Exact ranges need no estimate.
     Trips,
     /// Unknown demand in an If. Known demand is a proof.
     Arms,
-    /// Inspect another round of swaps with the external reranker.
-    RefineRound,
-    /// Retain the current externally scored witness.
-    KeepWitness,
-    /// Alternatives to inspect under an explicit external reranker.
-    RefineLimit(EClassId),
-    /// Priority among those alternatives, before cycle checks.
-    Refine(EClassId, usize),
     /// Cost of doing a second extraction pass.
     RunShared,
     /// Cost of staying with tree extraction.
@@ -204,16 +273,66 @@ pub enum Site {
     OrdinaryRows,
     /// A legal product width in vectors.
     Product(u32),
+    /// A legal grouping of independent column vectors.
+    Interleave(u32),
+    /// A legal number of samples per thread on a tile.
+    RunHeight(u32),
     /// Holding a value in a register across a loop: the value, then the loop.
     Carry(u64, usize),
     /// Vector registers a loop's body keeps.
     VectorReserve,
     /// General registers a loop's body keeps.
     GeneralReserve,
+    /// Opmask registers a loop's body keeps.
+    OpmaskReserve,
     /// Giving up the register of one value.
     Evict(u64),
     /// Secondary score for an eviction at equal primary cost.
     EvictTie(u64),
+    /// Order of equally beneficial loop carries.
+    CarryTie(u64),
+    /// Overlapping loops competing for the same carry.
+    CarryScope(u64),
+    /// Final eviction order after cost and distance.
+    EvictOrder(u64),
+    /// Order of making pinned reads resident.
+    ReadOrder(u64),
+    /// Order of spilling uncarried residents at a loop head.
+    FlushOrder(u64),
+    /// Order of ready parallel moves at a latch.
+    MoveOrder(u64),
+    /// Order of binding incoming loop arguments.
+    ParameterOrder(u64),
+    /// Order of narrow values whose intervals begin together.
+    NarrowOrder(u64),
+    /// Order of dominating spill points, starting at the outermost completed loop exit.
+    StoreOrder(u64),
+    /// Order of carried parameters competing for the same update.
+    HomeOrder(u64),
+    /// Cost of taking a free register, a dying read or a loop home.
+    Reuse(u64, u8),
+    /// Physical register order at equal reuse cost.
+    Register(u64, u8),
+    /// Choice among equivalent destructive encodings.
+    Retie(u64, usize),
+    /// Reuse of a free narrow frame slot.
+    NarrowSlot(u64, u64),
+    /// Reuse of a disjoint vector slot.
+    VectorSlot(u64, u64),
+    /// Place a repeatable definition on demand.
+    Rematerialize(u64),
+    /// Place a repeatable definition once and allow spilling.
+    Materialize(u64),
+}
+
+/// Comparison key after applying a learned operand price. Preserve the
+/// independently replayable unsigned dot product in [Observation::score].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireRank {
+    /// Sum of signed prices in quarter units of the base score.
+    pub adjustment: i128,
+    /// Actual unsigned key, including the signed-order bias or saturation.
+    pub key: u128,
 }
 
 /// A borrowed row and the exact integer score before consumer bounds.
@@ -229,24 +348,217 @@ pub struct Observation<'a> {
     pub weights: &'a [u32],
     /// Checked dot product.
     pub score: u128,
+    /// Final priority for a scheduled row, available to the observer.
+    /// Absent for arithmetic prices and while requesting priorities.
+    pub priority: Option<u128>,
+    /// Present on the primary member and whole-root comparisons when a
+    /// checkpoint is active. Tie scores retain the ordinary linear units.
+    pub wire: Option<WireRank>,
 }
 
-type Observer = dyn Fn(Observation<'_>) + Send + Sync;
-#[derive(Clone, Default)]
-pub(crate) struct Trace(Option<Arc<Observer>>);
+/// A coefficient vector or matrix with the names of its columns.
+/// Both the observer and the scheduling policy use this order.
+pub(crate) struct Columns<T>(pub(crate) &'static [&'static str], pub(crate) T);
 
-impl fmt::Debug for Trace {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Trace").field(&self.enabled()).finish()
+impl<'a> Observation<'a> {
+    fn linear<const N: usize>(
+        site: Site,
+        inputs: &'a [u128; N],
+        Columns(columns, weights): Columns<&'a [u32; N]>,
+    ) -> Self {
+        assert_eq!(
+            columns.len(),
+            N,
+            "wrong decision vector width at {}",
+            site.row()
+        );
+        Self {
+            site,
+            columns,
+            inputs,
+            weights,
+            score: crate::decision::dot(*inputs, *weights),
+            priority: None,
+            wire: None,
+        }
     }
 }
 
-impl Trace {
-    pub(crate) const OFF: Self = Self(None);
+/// The same exploration prices and scheduling callbacks govern all
+/// proposals made during one saturation.
+#[derive(Clone, Copy)]
+pub(crate) struct ExplorationOrder<'a> {
+    pub(crate) policy: &'a Exploration,
+    pub(crate) evaluator: &'a Evaluator,
+}
+
+type Observer = dyn Fn(Observation<'_>) + Send + Sync;
+type BindingRank = dyn Fn(Observation<'_>, u64) -> u128 + Send + Sync;
+type Scheduler = dyn Fn(&[Observation<'_>]) -> Vec<u128> + Send + Sync;
+
+#[derive(Clone, Default)]
+pub(crate) struct Evaluator {
+    focus: Option<Arc<focus::Focus>>,
+    stable_focus: bool,
+    observer: Option<Arc<Observer>>,
+    scheduler: Option<Arc<Scheduler>>,
+    binding_rank: Option<Arc<BindingRank>>,
+    pub(crate) rewrite_ranks: Option<Arc<super::RankTable>>,
+}
+
+impl fmt::Debug for Evaluator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Evaluator")
+            .field("observer", &self.observer.is_some())
+            .field("scheduler", &self.has_scheduler())
+            .finish()
+    }
+}
+
+impl Evaluator {
+    pub(crate) const LINEAR: Self = Self {
+        focus: None,
+        stable_focus: false,
+        observer: None,
+        scheduler: None,
+        binding_rank: None,
+        rewrite_ranks: None,
+    };
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.observer.is_some() || self.has_scheduler()
+    }
+
+    pub(crate) fn has_binding_rank(&self) -> bool {
+        self.binding_rank.is_some()
+    }
+
+    pub(crate) fn has_scheduler(&self) -> bool {
+        self.focus.is_some()
+            || self.scheduler.is_some()
+            || self.binding_rank.is_some()
+            || self.rewrite_ranks.is_some()
+    }
+
+    /// Each row of the design matrix stays paired with its own weights.
+    /// An external scheduler sees the same batch as the linear model.
+    pub(crate) fn schedule<const N: usize>(
+        &self,
+        columns: &'static [&'static str],
+        rows: &[(Site, [u128; N], [u32; N])],
+    ) -> Vec<u128> {
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let projected = rows.iter().map(|(site, inputs, weights)| {
+            Observation::linear(*site, inputs, Columns(columns, weights))
+        });
+        if !self.enabled() {
+            return projected.map(|row| row.score).collect();
+        }
+        let batch: Vec<_> = projected.collect();
+        let scores = match &self.scheduler {
+            Some(schedule) => schedule(&batch),
+            None => batch.iter().map(|row| row.score).collect(),
+        };
+        assert_eq!(
+            scores.len(),
+            batch.len(),
+            "scheduler must return one priority per row at {}",
+            batch[0].site.row()
+        );
+        if let Some(observer) = &self.observer {
+            for (row, &priority) in batch.into_iter().zip(&scores) {
+                observer(Observation {
+                    priority: Some(priority),
+                    ..row
+                });
+            }
+        }
+        scores
+    }
+
+    /// Stable argsort over a batch with one common coefficient vector.
+    pub(crate) fn ordered<T, const N: usize>(
+        &self,
+        items: impl IntoIterator<Item = T>,
+        Columns(columns, weights): Columns<[u32; N]>,
+        mut measure: impl FnMut(&T) -> (Site, [u128; N], focus::Local),
+    ) -> Vec<T> {
+        let items: Vec<_> = items.into_iter().collect();
+        let rows: Vec<_> = items
+            .iter()
+            .map(|item| {
+                let (site, input, local) = measure(item);
+                (site, input, local.row(site, columns, weights))
+            })
+            .collect();
+        let mut ranked: Vec<_> = self
+            .schedule(columns, &rows)
+            .into_iter()
+            .zip(items)
+            .collect();
+        ranked.sort_by_key(|(priority, _)| *priority);
+        ranked.into_iter().map(|(_, item)| item).collect()
+    }
+
+    /// A zero row ties the entire scan. With neither callback installed,
+    /// stable ordering lets a bounded scan consume only the prefix it needs.
+    pub(crate) fn scan<T, const N: usize>(
+        &self,
+        items: impl Iterator<Item = T>,
+        Columns(columns, weights): Columns<[u32; N]>,
+        measure: impl FnMut(&T) -> (Site, [u128; N], focus::Local),
+    ) -> impl Iterator<Item = T> {
+        let (source, ranked) = if weights == [0; N] && !self.enabled() {
+            (Some(items), None)
+        } else {
+            (
+                None,
+                Some(self.ordered(items, Columns(columns, weights), measure)),
+            )
+        };
+        source
+            .into_iter()
+            .flatten()
+            .chain(ranked.into_iter().flatten())
+    }
+
+    /// Compare alternatives with the same input and distinct weights.
+    pub(crate) fn priorities<const R: usize, const N: usize>(
+        &self,
+        sites: [Site; R],
+        input: [u128; N],
+        Columns(columns, weights): Columns<[[u32; N]; R]>,
+    ) -> [u128; R] {
+        let rows: [_; R] = std::array::from_fn(|i| (sites[i], input, weights[i]));
+        self.schedule(columns, &rows)
+            .try_into()
+            .expect("validated priority count")
+    }
+
+    /// Arithmetic measurements, such as budgets and member prices, stay
+    /// in their original units. Only scheduling uses external priorities.
+    pub(crate) fn project<const R: usize, const N: usize>(
+        &self,
+        sites: [Site; R],
+        input: [u128; N],
+        Columns(columns, weights): Columns<[[u32; N]; R]>,
+    ) -> [u128; R] {
+        std::array::from_fn(|i| self.price(sites[i], columns, input, weights[i]))
+    }
 
     #[inline]
-    pub(crate) fn enabled(&self) -> bool {
-        self.0.is_some()
+    fn comparison(
+        &self,
+        mut row: Observation<'_>,
+        adjust: impl FnOnce(u128) -> Option<WireRank>,
+    ) -> u128 {
+        row.wire = adjust(row.score);
+        if let Some(observer) = &self.observer {
+            observer(row);
+        }
+        row.wire.map_or(row.score, |r| r.key)
     }
 
     #[inline]
@@ -257,18 +569,11 @@ impl Trace {
         inputs: [u128; N],
         weights: [u32; N],
     ) -> u128 {
-        let score = crate::decision::dot(inputs, weights);
-        if let Some(observer) = &self.0 {
-            assert_eq!(columns.len(), N, "decision observation has the wrong width");
-            observer(Observation {
-                site,
-                columns,
-                inputs: &inputs,
-                weights: &weights,
-                score,
-            });
+        let row = Observation::linear(site, &inputs, Columns(columns, &weights));
+        if let Some(observer) = &self.observer {
+            observer(row);
         }
-        score
+        row.score
     }
 }
 
@@ -294,6 +599,20 @@ pub mod allowance {
     }
 }
 
+/// Partial congruence maintenance between deterministic rule scans.
+pub mod rebuild {
+    crate::decision::features! {
+        /// One productive scan.
+        fixed,
+        /// Unions made by the rule.
+        changes,
+        /// Worklist length before this partial rebuild.
+        pending,
+        /// Classes allocated so far.
+        classes,
+    }
+}
+
 /// One search alternative. Iterations are a stop limit, never a clock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Tier {
@@ -302,9 +621,9 @@ pub struct Tier {
     /// Unclamped class budget.
     pub growth: size::Weights,
     /// Minimum class allowance.
-    pub floor: u32,
+    pub floor: size::Weights,
     /// Maximum complete sweeps.
-    pub iterations: u32,
+    pub iterations: size::Weights,
 }
 
 /// Opportunity to guard work shared by different arms of a conditional.
@@ -324,6 +643,8 @@ pub mod chain {
 /// Priority of offering a reachable alternative before the class cap.
 pub mod expansion {
     crate::decision::features! {
+        /// Advisory pressure to keep a named boundary.
+        deferred,
         /// Distinct candidate body nodes.
         nodes,
         /// References in this body.
@@ -346,7 +667,22 @@ pub mod rule {
         unrestricted,
         /// Number of indexed root shapes.
         kinds,
+        /// Graph mutations since this rule's last complete scan began.
+        mutations,
+        /// Classes already allocated at the start of this sweep.
+        classes,
+        /// Additional classes allowed by the current cap.
+        room,
+        /// Rule applications committed since the graph was built.
+        applications,
     }
+}
+
+impl rule::Weights {
+    pub(super) const BY_PRIOR: Self = Self {
+        prior: 1,
+        ..Self::ZERO
+    };
 }
 
 /// Class ordering among the possible matches of one rule.
@@ -394,29 +730,241 @@ impl scan::Inputs {
     }
 }
 
-/// Inspection allowance for a class in the external reranking search.
-pub mod refine {
-    crate::decision::features! {
-        /// Fixed inspection allowance.
-        fixed,
-        /// Number of members already available.
-        members,
-        /// Total operand edges in this class.
-        operands,
-    }
-}
+/// Rank bindings of the same rule at the same root. For factoring,
+/// the four port indicators are the one-hot coordinates in L Rᵀ.
+pub mod binding {
+    use super::{Evaluator, Group, RuleId, Site};
+    use crate::egraph::{EClassId, EGraph, RewriteAction};
+    use pixelflow_ir::OpKind;
 
-/// Work and recent progress under an external swap objective.
-pub mod round {
     crate::decision::features! {
-        /// Per-round setup.
-        fixed,
-        /// Reachable classes in the current witness.
-        active,
-        /// Completed refinement rounds after bootstrap.
-        completed,
-        /// Strict improvements in the last round, zero at bootstrap.
-        accepted,
+        /// Member positions of the two operands before matching.
+        left_member,
+        /// Right operand's member position.
+        right_member,
+        /// Declared port order. For factoring this is port zero on both sides.
+        ordered,
+        /// Common producer in port one on the right.
+        swap_right,
+        /// Common producer in port one on the left.
+        swap_left,
+        /// Common producer in port one on both sides.
+        swap_both,
+        /// The entire left and right operands were interchanged.
+        swap_root,
+        /// Fresh producers after hash-consing against the current graph.
+        minted,
+        /// Legal bindings remaining after this choice.
+        from_end,
+    }
+
+    /// The full choice at the scanned snapshot, retained only with
+    /// explicit training capture and attached only by the commit point.
+    #[cfg(feature = "provenance-journal")]
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Selection {
+        pub tag: u64,
+        pub alternatives: Vec<Inputs>,
+        pub weights: Weights,
+        pub chosen: usize,
+    }
+
+    /// A unary operand occupies port zero. In a commuted match, keep
+    /// positions relative to the original root.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Operand {
+        Left(EClassId),
+        Right(EClassId),
+        Swapped(EClassId),
+    }
+
+    impl Operand {
+        /// Lazily project all binary members satisfying this operator.
+        pub(crate) fn binary(
+            self,
+            graph: &EGraph,
+            op: OpKind,
+        ) -> impl Iterator<Item = (Inputs, EClassId, EClassId)> + '_ {
+            let class = match self {
+                Self::Left(id) | Self::Right(id) | Self::Swapped(id) => id,
+            };
+            graph
+                .nodes(class)
+                .enumerate()
+                .filter_map(move |(position, node)| {
+                    if node.op() != Some(op) {
+                        return None;
+                    }
+                    let (a, b) = node.binary_operands()?;
+                    let mut row = Inputs::default();
+                    match self {
+                        Self::Left(_) => row.left_member = position as u128,
+                        Self::Right(_) | Self::Swapped(_) => row.right_member = position as u128,
+                    }
+                    if matches!(self, Self::Swapped(_)) {
+                        row.swap_root = 1;
+                    } else {
+                        row.ordered = 1;
+                    }
+                    Some((row, a, b))
+                })
+        }
+    }
+
+    /// A candidate root in its owning equivalence class, before any rewrite.
+    #[derive(Clone, Copy)]
+    pub struct Member<'a> {
+        /// Class admitting this member.
+        pub class: EClassId,
+        /// Actual member selected for matching.
+        pub node: &'a super::ENode,
+    }
+
+    /// A rule supplies a lazy stream of legal edits. Only the runner
+    /// constructs the ordering context, and only the winner consumes budget.
+    #[derive(Clone, Copy)]
+    pub struct Order<'a> {
+        pub(crate) peel: super::peel::Admission<'a>,
+        pub(crate) weights: Weights,
+        pub(crate) trace: &'a Evaluator,
+        pub(crate) site: Option<(RuleId, Group, u64)>,
+        #[cfg(feature = "provenance-journal")]
+        pub(crate) capture: Option<&'a std::cell::Cell<Option<Box<Selection>>>>,
+    }
+
+    impl Order<'_> {
+        pub(crate) const FIRST: Self = Self {
+            peel: super::peel::Admission::DEFAULT,
+            weights: Weights::ZERO,
+            trace: &Evaluator::LINEAR,
+            site: None,
+            #[cfg(feature = "provenance-journal")]
+            capture: None,
+        };
+
+        /// Minimize the named row with stable ties. With no observer, a
+        /// zero score proves that no later nonnegative row can improve it.
+        pub fn select(
+            self,
+            graph: &EGraph,
+            choices: impl Iterator<Item = (Inputs, RewriteAction)>,
+        ) -> Option<RewriteAction> {
+            self.select_row(graph, choices).map(|(_, action)| action)
+        }
+
+        /// Keep the selected row for optional routing counters. A measured
+        /// selection must not run the matcher a second time.
+        pub(crate) fn select_row(
+            self,
+            graph: &EGraph,
+            mut choices: impl Iterator<Item = (Inputs, RewriteAction)>,
+        ) -> Option<(Inputs, RewriteAction)> {
+            #[cfg(feature = "provenance-journal")]
+            let record = self.capture.is_some();
+            #[cfg(not(feature = "provenance-journal"))]
+            let record = false;
+            let observe = self.trace.enabled() || record;
+            if self.weights == Weights::ZERO && !observe {
+                return choices.next();
+            }
+            let (rule, group, tag) = self.site.expect("ranked bindings need a matched site");
+            let mut best = None;
+            let mut pending = Default::default();
+            // A reverse ordinal requires the stream length. Retain the
+            // support only for that row or for complete offline observations.
+            let buffer = (observe || self.weights.from_end != 0)
+                .then(|| choices.by_ref().collect::<Vec<_>>());
+            let count = buffer.as_ref().map(Vec::len);
+            let remaining = if buffer.is_some() {
+                None
+            } else {
+                Some(choices)
+            };
+            #[cfg(feature = "provenance-journal")]
+            let mut inputs = Vec::new();
+            for (ordinal, (mut input, action)) in buffer
+                .into_iter()
+                .flatten()
+                .chain(remaining.into_iter().flatten())
+                .enumerate()
+            {
+                if let Some(n) = count {
+                    input.from_end = (n - 1 - ordinal) as u128;
+                }
+                if self.weights.minted != 0 || observe {
+                    input.minted = graph.predicted_growth(&action, &mut pending) as u128;
+                }
+                let site = Site::RewriteBinding(rule, group, tag, ordinal);
+                let local = self.trace.local("explore", &|path| {
+                    let g = graph.as_frozen();
+                    let class = EClassId::from_index(group.0);
+                    let node = g
+                        .node_for_tag(class, crate::egraph::provenance::ENodeId(tag))
+                        .expect("missing matched member");
+                    if let [port @ (0 | 1), tail @ ..] = path {
+                        let child = *node.children_slice().get(usize::from(*port))?;
+                        if tail.first() == Some(&u16::MAX) {
+                            return super::focus::class(g, child, tail);
+                        }
+                        let idx = [input.left_member, input.right_member][usize::from(*port)];
+                        let actual = g
+                            .nodes(child)
+                            .nth(usize::try_from(idx).expect("binding index overflow"))?;
+                        return super::focus::member(g, actual, tail);
+                    }
+                    super::focus::member(g, node, path)
+                });
+                let weights = local.row(site, COLUMNS, self.weights.row());
+                let score = if let Some(rank) = &self.trace.binding_rank {
+                    let inputs = input.row();
+                    let mut row = super::Observation::linear(
+                        site,
+                        &inputs,
+                        super::Columns(COLUMNS, &weights),
+                    );
+                    let key = rank(row, input.action_key(rule, graph, &action));
+                    if let Some(observer) = &self.trace.observer {
+                        row.priority = Some(key);
+                        observer(row);
+                    }
+                    key
+                } else {
+                    self.trace.price(site, COLUMNS, input.row(), weights)
+                };
+                #[cfg(feature = "provenance-journal")]
+                if record {
+                    inputs.push(input);
+                }
+                if best
+                    .as_ref()
+                    .is_none_or(|&(previous, _, _, _)| score < previous)
+                {
+                    best = Some((score, ordinal, (input, action), weights));
+                }
+                if score == 0 && !observe {
+                    break;
+                }
+            }
+            let (_, _chosen, action, _weights) = best?;
+            #[cfg(feature = "provenance-journal")]
+            if let Some(capture) = self.capture {
+                let mut weights = self.weights;
+                for ((_, slot), value) in weights.named_mut().into_iter().zip(_weights) {
+                    *slot = value;
+                }
+                let selection = Selection {
+                    tag,
+                    alternatives: inputs,
+                    weights,
+                    chosen: _chosen,
+                };
+                assert!(
+                    capture.replace(Some(Box::new(selection))).is_none(),
+                    "more than one binding decision at one rewrite"
+                );
+            }
+            Some(action)
+        }
     }
 }
 
@@ -453,10 +1001,14 @@ pub struct Exploration {
     pub classical: Tier,
     /// Preset application budget. Explicit budgets retain precedence.
     pub applications: allowance::Weights,
+    /// Items to process between productive rule scans. A sweep still ends with full closure.
+    pub rebuild: rebuild::Weights,
     /// Cost of proposing a combined guard, after checking speculation safety.
     pub factor_guard: chain::Weights,
     /// Cost of keeping the original conditional chain alone. Wins ties.
     pub keep_chain: chain::Weights,
+    /// Whether to explore peeling where halving can also shrink the range.
+    pub peel: peel::Matrix,
     /// Ordering of optional expansions under the insertion budget.
     pub expansion: expansion::Weights,
     /// Rule scan order for the deterministic sweep.
@@ -467,6 +1019,8 @@ pub struct Exploration {
     pub class: class::Weights,
     /// Member order within a class.
     pub scan: scan::Weights,
+    /// Legal bindings within a single rule and matching node.
+    pub binding: binding::Weights,
     /// Learned-guide ordering, used instead of the deterministic sweep.
     pub guided: guided::Weights,
 }
@@ -484,8 +1038,14 @@ impl Exploration {
                 fixed: 500,
                 classes: 0,
             },
-            floor: 1,
-            iterations: 20,
+            floor: size::Weights {
+                fixed: 1,
+                classes: 0,
+            },
+            iterations: size::Weights {
+                fixed: 20,
+                classes: 0,
+            },
         },
         rapid: Tier {
             loss: size::Weights {
@@ -496,8 +1056,14 @@ impl Exploration {
                 fixed: 2_000,
                 classes: 0,
             },
-            floor: 1,
-            iterations: 50,
+            floor: size::Weights {
+                fixed: 1,
+                classes: 0,
+            },
+            iterations: size::Weights {
+                fixed: 50,
+                classes: 0,
+            },
         },
         classical: Tier {
             loss: size::Weights {
@@ -508,39 +1074,41 @@ impl Exploration {
                 fixed: 0,
                 classes: super::saturate::CLASSICAL_CLASSES_PER_INSERTED_CLASS as u32,
             },
-            floor: super::saturate::CLASSICAL_CLASS_FLOOR as u32,
-            iterations: 100,
+            floor: size::Weights {
+                fixed: super::saturate::CLASSICAL_CLASS_FLOOR as u32,
+                classes: 0,
+            },
+            iterations: size::Weights {
+                fixed: 100,
+                classes: 0,
+            },
         },
         applications: allowance::Weights {
             minted: super::saturate::APPLICATIONS_PER_CLASS as u32,
             ..allowance::Weights::ZERO
+        },
+        rebuild: rebuild::Weights {
+            fixed: 256,
+            ..rebuild::Weights::ZERO
         },
         factor_guard: chain::Weights::ZERO,
         keep_chain: chain::Weights {
             shared: 1,
             ..chain::Weights::ZERO
         },
+        peel: peel::Matrix::DEFAULT,
         expansion: expansion::Weights {
+            deferred: 1,
             nodes: 1,
             ..expansion::Weights::ZERO
         },
-        rule: rule::Weights {
-            prior: 1,
-            ..rule::Weights::ZERO
-        },
+        rule: rule::Weights::BY_PRIOR,
         priorities: BTreeMap::new(),
         class: class::Weights::ZERO,
         scan: scan::Weights::ZERO,
+        binding: binding::Weights::ZERO,
         guided: guided::Weights::BY_SCORE,
     };
-
-    /// All rules tied is the streaming, registration-order sweep.
-    pub(crate) fn ranks_rules(&self) -> bool {
-        self.rule.position != 0
-            || self.rule.unrestricted != 0
-            || self.rule.kinds != 0
-            || (self.rule.prior != 0 && !self.priorities.is_empty())
-    }
 }
 
 impl Default for Exploration {
@@ -611,6 +1179,36 @@ impl member::Weights {
     };
     const BY_PATH: Self = Self {
         critical_path: 1,
+        ..Self::ZERO
+    };
+}
+
+/// Worklist scheduling. Lower scores run first. Position is measured in
+/// the input order of this queue, before scoring and stable tie-breaking.
+pub mod schedule {
+    crate::decision::features! {
+        /// Index in the current queue.
+        position,
+        /// Number of entries after this one.
+        remaining,
+        /// Members of this equivalence class.
+        alternatives,
+        /// Distinct inputs of its current representative.
+        dependencies,
+        /// Current estimated work.
+        work,
+        /// Current longest dependency path.
+        critical_path,
+    }
+}
+
+impl schedule::Weights {
+    pub(super) const FORWARD: Self = Self {
+        position: 1,
+        ..Self::ZERO
+    };
+    pub(super) const BACKWARD: Self = Self {
+        remaining: 1,
         ..Self::ZERO
     };
 }
@@ -697,14 +1295,14 @@ impl SearchModel {
     /// each legal pair, even when the current coefficients preclude a win.
     #[must_use]
     pub fn consider_guard_joins(&self) -> bool {
-        self.guards.together != self.guards.separate || self.trace().enabled()
+        self.guards.together != self.guards.separate || self.evaluator().enabled()
     }
 
     /// Prefer the earlier placement only on a strict reduction in cost.
     #[must_use]
     pub fn join_guards(&self, input: guards::Inputs) -> bool {
         let price = |site, row: guards::Weights| {
-            self.trace()
+            self.evaluator()
                 .price(site, guards::COLUMNS, input.row(), row.row())
         };
         price(Site::JoinGuards, self.guards.together)
@@ -754,12 +1352,15 @@ pub mod columns {
 
 impl SearchModel {
     pub(crate) fn search_columns(&self, inputs: columns::Inputs) -> bool {
-        let price = |site, row: columns::Weights| {
-            self.trace()
-                .price(site, columns::COLUMNS, inputs.row(), row.row())
-        };
-        price(Site::SearchColumns, self.columns.search)
-            < price(Site::OrdinaryRows, self.columns.ordinary)
+        let [search, ordinary] = self.evaluator().priorities(
+            [Site::SearchColumns, Site::OrdinaryRows],
+            inputs.row(),
+            Columns(
+                columns::COLUMNS,
+                [self.columns.search.row(), self.columns.ordinary.row()],
+            ),
+        );
+        search < ordinary
     }
 }
 
@@ -796,7 +1397,7 @@ impl SearchModel {
     #[must_use]
     pub fn index_counter(&self, inputs: induction::Inputs) -> bool {
         let price = |site, row: induction::Weights| {
-            self.trace()
+            self.evaluator()
                 .price(site, induction::COLUMNS, inputs.row(), row.row())
         };
         let sample = price(Site::SampleCounter, self.induction.sample);
@@ -828,6 +1429,20 @@ pub struct Extraction {
     pub member: member::Weights,
     /// Secondary member score, compared only at equal primary scores.
     pub member_tie: member::Weights,
+    /// Class priority within a cyclic component.
+    pub component_visit: visit::Weights,
+    /// Class priority in the shared pass's active projection.
+    pub root_visit: visit::Weights,
+    /// Priority of trying members in component refinement.
+    pub component_alternative: visit::alternative::Weights,
+    /// Priority of trying members against the shared root.
+    pub root_alternative: visit::alternative::Weights,
+    /// Ready classes, with the member score as the secondary order.
+    pub ready: schedule::Weights,
+    /// Order of retries within a cyclic component.
+    pub component: schedule::Weights,
+    /// Order of retries across the selected DAG.
+    pub revisit: schedule::Weights,
     /// Trip-count estimate for dynamic bounds only.
     pub trips: trips::Weights,
     /// Demand model for an unknown guard.
@@ -838,57 +1453,89 @@ pub struct Extraction {
     pub keep_tree: pass::Weights,
     /// Final choice between settled terms. Ties keep tree.
     pub choice: choice::Weights,
-    /// Cost of another external refinement round. Ties continue.
-    pub refine_round: round::Weights,
-    /// Cost of stopping with the current externally scored witness.
-    pub keep_witness: round::Weights,
-    /// Member budget for explicit swap reranking.
-    pub refine_limit: refine::Weights,
-    /// Inspection priority within that budget.
-    pub refine: scan::Weights,
     /// Legal column product selection. Ties keep smaller widths.
     pub product: product::Weights,
-    pub(crate) trace: Trace,
+    pub(crate) evaluator: Evaluator,
+    pub(crate) interactions: Option<crate::runtime::interactions::WirePrices>,
 }
 
-/// A projection and a general matrix share the same lexicographic key.
-#[derive(Copy, Clone)]
-pub(super) enum MemberOrder<'a> {
-    WorkThenPath,
-    Rows(&'a Extraction),
+/// The extraction prices at a particular member or complete witness. Primary
+/// and tie-break rows both use the same probe result.
+pub(super) struct LocalPricing<'a> {
+    policy: &'a Extraction,
+    local: focus::Local,
 }
 
-impl MemberOrder<'_> {
-    #[inline]
-    pub(super) fn key(self, [first, second]: [Site; 2], inputs: member::Inputs) -> member::Key {
-        let Self::Rows(policy) = self else {
-            return [inputs.work, inputs.critical_path];
-        };
-        let price = |site, row: member::Weights| {
-            policy
-                .trace
-                .price(site, member::COLUMNS, inputs.row(), row.row())
-        };
-        [
-            price(first, policy.member),
-            price(second, policy.member_tie),
-        ]
+impl Extraction {
+    pub(super) fn at(&self, local: focus::Local) -> LocalPricing<'_> {
+        LocalPricing {
+            policy: self,
+            local,
+        }
     }
 
-    /// An undiscounted parent pays at least its child's work and path.
-    /// All other inputs are nonnegative. Cost both lower bounds with the
-    /// same rows, without reporting the bound as a real candidate.
+    /// The stock member matrix projects two columns unchanged.
     #[inline]
-    pub(super) fn floor(self, work: usize, critical_path: usize) -> member::Key {
-        let Self::Rows(policy) = self else {
+    fn projects_work_path(&self) -> bool {
+        self.member == member::Weights::BY_WORK && self.member_tie == member::Weights::BY_PATH
+    }
+}
+
+impl LocalPricing<'_> {
+    #[inline]
+    pub(super) fn member_key(
+        self,
+        sites: [Site; 2],
+        input: member::Inputs,
+        adjust: impl FnOnce(u128) -> Option<WireRank>,
+    ) -> member::Key {
+        let Self { policy, local } = self;
+        if !policy.evaluator.enabled() && policy.projects_work_path() {
+            return [
+                adjust(input.work).map_or(input.work, |r| r.key),
+                input.critical_path,
+            ];
+        }
+        [
+            policy.evaluator.comparison(
+                Observation::linear(
+                    sites[0],
+                    &input.row(),
+                    Columns(
+                        member::COLUMNS,
+                        &local.row(sites[0], member::COLUMNS, policy.member.row()),
+                    ),
+                ),
+                adjust,
+            ),
+            policy.evaluator.price(
+                sites[1],
+                member::COLUMNS,
+                input.row(),
+                local.row(sites[1], member::COLUMNS, policy.member_tie.row()),
+            ),
+        ]
+    }
+}
+
+impl Extraction {
+    /// Only the work and longest path of an undiscounted child are lower
+    /// bounds on its parent. Use the same coefficients as a real quote.
+    pub(super) fn member_floor(&self, work: usize, critical_path: usize) -> member::Key {
+        // A different member can have a zero weight on any column,
+        // even if the incumbent has strictly positive weights.
+        if self.evaluator.has_local_focus() {
+            return [0, 0];
+        }
+        if self.projects_work_path() {
             return [work as u128, critical_path as u128];
-        };
-        let inputs = member::Inputs {
+        }
+        let input = member::Inputs {
             work: work as u128,
             critical_path: critical_path as u128,
             ..member::Inputs::default()
         };
-        [policy.member.dot(inputs), policy.member_tie.dot(inputs)]
+        input.project([self.member, self.member_tie])
     }
 }
 
@@ -905,6 +1552,13 @@ impl Extraction {
         node: node::Weights::IDENTITY,
         member: member::Weights::BY_WORK,
         member_tie: member::Weights::BY_PATH,
+        component_visit: visit::Weights::ZERO,
+        root_visit: visit::Weights::ZERO,
+        component_alternative: visit::alternative::Weights::ZERO,
+        root_alternative: visit::alternative::Weights::ZERO,
+        ready: schedule::Weights::ZERO,
+        component: schedule::Weights::FORWARD,
+        revisit: schedule::Weights::BACKWARD,
         trips: trips::Weights {
             prior: 1,
             ..trips::Weights::ZERO
@@ -919,22 +1573,13 @@ impl Extraction {
             dag: 1,
             ..choice::Weights::ZERO
         },
-        refine_round: round::Weights::ZERO,
-        keep_witness: round::Weights {
-            fixed: 1,
-            ..round::Weights::ZERO
-        },
-        refine_limit: refine::Weights {
-            fixed: 4,
-            ..refine::Weights::ZERO
-        },
-        refine: scan::Weights::ZERO,
         product: product::Weights {
             work: 1,
             startup: 1,
             ..product::Weights::ZERO
         },
-        trace: Trace::OFF,
+        evaluator: Evaluator::LINEAR,
+        interactions: None,
     };
 
     /// Costs within the DP saturate. A shared subexpression's tree price
@@ -942,17 +1587,11 @@ impl Extraction {
     #[inline]
     pub(crate) fn own(
         &self,
-        node: &ENode,
+        (graph, node): (&crate::egraph::FrozenGraph, &ENode),
         variance: Variance,
-        cost: usize,
-        evaluations: u64,
+        (cost, evaluations): (usize, u64),
     ) -> usize {
         let work = (cost as u64).saturating_mul(evaluations);
-        // The identity row partitions the same work into disjoint buckets
-        // with coefficient one. Constant-fold it when unobserved.
-        if self.node == node::Weights::IDENTITY && !self.trace.enabled() {
-            return usize::try_from(work).unwrap_or(usize::MAX);
-        }
         let mut inputs = node::Inputs {
             operands: node.children_slice().len() as u128 * u128::from(evaluations),
             calls: u128::from(matches!(node, ENode::Ref { .. })) * u128::from(evaluations),
@@ -970,25 +1609,16 @@ impl Extraction {
             &mut inputs.other
         };
         *slot = u128::from(work);
-        let score = self.trace.price(
-            Site::Own(node.shape(), variance),
+        let site = Site::Own(node.shape(), variance);
+        let score = self.evaluator.price(
+            site,
             node::COLUMNS,
             inputs.row(),
-            self.node.row(),
+            self.evaluator
+                .candidate(graph, node)
+                .row(site, node::COLUMNS, self.node.row()),
         );
         usize::try_from(score).unwrap_or(usize::MAX)
-    }
-
-    /// Resolve the projection once per pass. Observers always request
-    /// all five measurements and both row scores, including zero weights.
-    pub(super) fn member_order(&self) -> MemberOrder<'_> {
-        if self.member == member::Weights::BY_WORK
-            && self.member_tie == member::Weights::BY_PATH
-            && !self.trace.enabled()
-        {
-            return MemberOrder::WorkThenPath;
-        }
-        MemberOrder::Rows(self)
     }
 
     pub(crate) fn trips(&self, header: pixelflow_ir::FoldHeader, prior: u64) -> u64 {
@@ -1003,9 +1633,9 @@ impl Extraction {
             both_dynamic: u128::from(lo.is_none() && hi.is_none()),
             end: u128::from(hi.unwrap_or_default()),
         };
-        let score = self
-            .trace
-            .price(Site::Trips, trips::COLUMNS, inputs.row(), self.trips.row());
+        let score =
+            self.evaluator
+                .price(Site::Trips, trips::COLUMNS, inputs.row(), self.trips.row());
         u64::try_from(score).expect("estimated fold trip count exceeds u64")
     }
 
@@ -1016,93 +1646,108 @@ impl Extraction {
             one: one as u128,
             extra: (both - one) as u128,
         };
-        let score = self
-            .trace
-            .price(Site::Arms, guard::COLUMNS, inputs.row(), self.guard.row());
+        let score =
+            self.evaluator
+                .price(Site::Arms, guard::COLUMNS, inputs.row(), self.guard.row());
         usize::try_from(score).unwrap_or(usize::MAX)
     }
+}
 
-    pub(crate) fn try_shared(&self, inputs: pass::Inputs) -> bool {
-        let score = |site, weights: pass::Weights| {
-            self.trace
-                .price(site, pass::COLUMNS, inputs.row(), weights.row())
-        };
-        score(Site::RunShared, self.run_shared) <= score(Site::KeepTree, self.keep_tree)
-    }
-
-    pub(crate) fn try_refining(&self, inputs: round::Inputs) -> bool {
-        let score = |site, weights: round::Weights| {
-            self.trace
-                .price(site, round::COLUMNS, inputs.row(), weights.row())
-        };
-        score(Site::RefineRound, self.refine_round) <= score(Site::KeepWitness, self.keep_witness)
-    }
-
-    pub(crate) fn settled(&self, site: Site, inputs: choice::Inputs) -> u128 {
-        self.trace
-            .price(site, choice::COLUMNS, inputs.row(), self.choice.row())
-    }
-
-    pub(crate) fn product(&self, price: usize, extent: u32, width: u32, block: u32) -> u128 {
-        let inputs = product::Inputs {
-            work: price as u128 * u128::from(extent),
-            startup: price as u128 * u128::from(width),
-            groups: u128::from(extent / width),
-            vectors: u128::from(block),
-        };
-        self.trace.price(
-            Site::Product(block),
-            product::COLUMNS,
+impl LocalPricing<'_> {
+    pub(super) fn try_shared(self, inputs: pass::Inputs) -> bool {
+        let Self { policy, local } = self;
+        let [run, keep] = policy.evaluator.priorities(
+            [Site::RunShared, Site::KeepTree],
             inputs.row(),
-            self.product.row(),
+            Columns(
+                pass::COLUMNS,
+                [
+                    local.row(Site::RunShared, pass::COLUMNS, policy.run_shared.row()),
+                    local.row(Site::KeepTree, pass::COLUMNS, policy.keep_tree.row()),
+                ],
+            ),
+        );
+        run <= keep
+    }
+
+    pub(super) fn settled(
+        self,
+        site: Site,
+        inputs: choice::Inputs,
+        adjust: impl FnOnce(u128) -> Option<WireRank>,
+    ) -> u128 {
+        let Self { policy, local } = self;
+        policy.evaluator.comparison(
+            Observation::linear(
+                site,
+                &inputs.row(),
+                Columns(
+                    choice::COLUMNS,
+                    &local.row(site, choice::COLUMNS, policy.choice.row()),
+                ),
+            ),
+            adjust,
         )
     }
 }
 
-impl Policy<'_> {
-    pub(crate) fn offer_guard(self, root: EClassId, inputs: chain::Inputs) -> bool {
-        let price = |site, row: chain::Weights| {
-            self.trace
-                .price(site, chain::COLUMNS, inputs.row(), row.row())
-        };
-        price(Site::FactorGuard(root), self.exploration.factor_guard)
-            < price(Site::KeepChain(root), self.exploration.keep_chain)
-    }
-
-    pub(crate) fn rule_rank(self, rules: &super::RuleSet, idx: super::RuleIdx) -> u128 {
-        use super::RootShapes;
-        let id = rules.id(idx);
-        let (unrestricted, kinds) = match rules.rule(idx).root_shapes() {
-            RootShapes::Any => (1, 0),
-            RootShapes::Kinds(kinds) => (0, kinds.iter().count() as u128),
-        };
-        let input = rule::Inputs {
-            prior: u128::from(
-                self.exploration
-                    .priorities
-                    .get(&id)
-                    .copied()
-                    .unwrap_or_default(),
-            ),
-            position: idx.get() as u128,
-            unrestricted,
-            kinds,
-        };
-        self.trace.price(
-            Site::Rule(id),
-            rule::COLUMNS,
-            input.row(),
-            self.exploration.rule.row(),
-        )
-    }
-
-    pub(crate) fn class_rank<'a>(
+impl ExplorationOrder<'_> {
+    pub(crate) fn rebuild_items(
         self,
-        site: MatchSite,
+        rule: RuleId,
+        inputs: rebuild::Inputs,
+        local: focus::Local,
+    ) -> usize {
+        let items = self.evaluator.price(
+            Site::PartialRebuild(rule),
+            rebuild::COLUMNS,
+            inputs.row(),
+            local.row(
+                Site::PartialRebuild(rule),
+                rebuild::COLUMNS,
+                self.policy.rebuild.row(),
+            ),
+        );
+        usize::try_from(items).expect("partial rebuild allowance exceeds usize")
+    }
+
+    pub(crate) fn offer_guard(
+        self,
+        root: EClassId,
+        inputs: chain::Inputs,
+        local: focus::Local,
+    ) -> bool {
+        let group = Group::of(root);
+        let [factor, keep] = self.evaluator.priorities(
+            [Site::FactorGuard(group), Site::KeepChain(group)],
+            inputs.row(),
+            Columns(
+                chain::COLUMNS,
+                [
+                    local.row(
+                        Site::FactorGuard(group),
+                        chain::COLUMNS,
+                        self.policy.factor_guard.row(),
+                    ),
+                    local.row(
+                        Site::KeepChain(group),
+                        chain::COLUMNS,
+                        self.policy.keep_chain.row(),
+                    ),
+                ],
+            ),
+        );
+        factor < keep
+    }
+}
+
+impl Exploration {
+    pub(crate) fn class_input<'a>(
+        id: EClassId,
         nodes: impl Iterator<Item = &'a ENode>,
-    ) -> u128 {
+    ) -> class::Inputs {
         let mut input = class::Inputs {
-            index: site.class.index() as u128,
+            index: id.index() as u128,
             without_literal: 1,
             ..class::Inputs::default()
         };
@@ -1113,22 +1758,7 @@ impl Policy<'_> {
                 input.without_literal = 0;
             }
         }
-        self.trace.price(
-            Site::Class(site.rule, site.class),
-            class::COLUMNS,
-            input.row(),
-            self.exploration.class.row(),
-        )
-    }
-
-    pub(crate) fn scan_rank(self, site: MatchSite, index: usize, node: &ENode) -> u128 {
-        let input = scan::Inputs::observe(index, node);
-        self.trace.price(
-            Site::Match(site.rule, site.class, index),
-            scan::COLUMNS,
-            input.row(),
-            self.exploration.scan.row(),
-        )
+        input
     }
 }
 

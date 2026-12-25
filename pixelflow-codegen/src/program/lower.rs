@@ -517,19 +517,10 @@ pub(crate) fn arena_to_schedule(
                 ScheduledOp::If(map_child(a), map_child(b), map_child(c))
             }
             (ExprData::Op(op), &[_, _, _]) => not_legal(*op),
-            // Same unreachable precondition as `Dwrt` above: `passes::legalize_back`
-            // runs `expand_refs` first in every compile entry point, so a
-            // reference here means this schedule was built without the
-            // lowering pipeline. Refusing is not a limitation to lift — a
-            // surviving reference is a *call*, and codegen emits one flat
-            // function per kernel with no ABI for one
-            // (docs/language/2026-09-09-composition-is-linking.md §5.2).
-            (ExprData::Ref(key) | ExprData::Apply(key), _) => panic!(
-                "arena_to_schedule: {key:?} names a kernel whose body is not in \
-                 this arena. expand_refs runs first in every compile entry \
-                 point, so a survivor means this schedule was built without \
-                 the lowering pipeline."
-            ),
+            (ExprData::Apply(k), &[x, y]) => ScheduledOp::Call(k.key(), map_child(x), map_child(y)),
+            (ExprData::Ref(k) | ExprData::Apply(k), _) => {
+                panic!("unbound or malformed kernel call {:?}", k.key())
+            }
             (ExprData::Op(op), [] | [_, _, _, _, ..]) => panic!(
                 "arena_to_schedule: {op:?} has four or more operands, and no op the JIT \
                  emits takes that many"
@@ -641,12 +632,11 @@ mod tests {
         let _ = arena_to_schedule(&a, root, RAW_ORIGIN, None, crate::program::XorLayout::Rows);
     }
 
-    /// And the same for a `Ref`: its body is not in this arena at all, so a
-    /// survivor is a schedule built without `expand_refs`. `compile` runs
-    /// `legalize` first, so this too has to call the scheduler directly.
+    /// A raw reference has no bound coordinates. Only a two-argument
+    /// application may enter the schedule as a native call.
     #[test]
-    #[should_panic(expected = "names a kernel whose body is not in")]
-    fn a_surviving_reference_fails_loudly() {
+    #[should_panic(expected = "unbound or malformed kernel call")]
+    fn an_unbound_reference_fails_loudly() {
         let named = pixelflow_ir::Kernel::x()
             .mul(&pixelflow_ir::Kernel::constant(3.0))
             .by_ref();

@@ -20,81 +20,16 @@ use core::ops::{Deref, DerefMut};
 use rustc_hash::FxHashMap as HashMap;
 use std::time::{Duration, Instant};
 
-use super::EGraph;
-use crate::egraph::decision::{MatchSite, Policy, class, scan};
-use crate::egraph::node::{EClassId, ENode};
+use super::{EGraph, clock};
+use crate::egraph::decision::{
+    Evaluator, Exploration, Group, Site, binding, class, peel, rule, scan,
+};
+use crate::egraph::native::node::{EClassId, ENode};
 use crate::egraph::provenance::ENodeId;
 #[cfg(feature = "provenance-journal")]
 use crate::egraph::provenance::Opening;
 use crate::egraph::rewrite::RewriteAction;
 use crate::egraph::rules::{RuleId, RuleIdx, RuleSet};
-
-/// A zero row proves all candidates tie. Specialize the iterator once
-/// per sweep, preserving the same scan, budgets and commit for both orders.
-trait ScanOrder<T> {
-    const RANKED: bool;
-
-    fn ordered(
-        &mut self,
-        items: impl Iterator<Item = T>,
-        score: impl FnMut(Policy<'_>, T) -> u128,
-    ) -> impl Iterator<Item = T>;
-}
-
-struct SourceOrder;
-
-impl<T> ScanOrder<T> for SourceOrder {
-    const RANKED: bool = false;
-
-    fn ordered(
-        &mut self,
-        items: impl Iterator<Item = T>,
-        _score: impl FnMut(Policy<'_>, T) -> u128,
-    ) -> impl Iterator<Item = T> {
-        items
-    }
-}
-
-struct Ranked<'a, T> {
-    policy: Policy<'a>,
-    scores: Vec<(u128, T)>,
-}
-
-impl<'a, T> Ranked<'a, T> {
-    fn new(policy: Policy<'a>) -> Self {
-        Self {
-            policy,
-            scores: Vec::new(),
-        }
-    }
-}
-
-impl<T: Copy + Ord> Ranked<'_, T> {
-    fn rank(
-        &mut self,
-        items: impl Iterator<Item = T>,
-        mut score: impl FnMut(Policy<'_>, T) -> u128,
-    ) -> &[(u128, T)] {
-        self.scores.clear();
-        self.scores
-            .extend(items.map(|item| (score(self.policy, item), item)));
-        // Rule indices, canonical ids and member positions preserve source order on ties.
-        self.scores.sort_unstable();
-        &self.scores
-    }
-}
-
-impl<T: Copy + Ord> ScanOrder<T> for Ranked<'_, T> {
-    const RANKED: bool = true;
-
-    fn ordered(
-        &mut self,
-        items: impl Iterator<Item = T>,
-        score: impl FnMut(Policy<'_>, T) -> u128,
-    ) -> impl Iterator<Item = T> {
-        self.rank(items, score).iter().map(|&(_, item)| item)
-    }
-}
 
 /// A potential rewrite target: (rule, e-class, node within class).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -344,12 +279,6 @@ pub struct SaturationStats {
 /// against the match — asserting an equality that does not hold (#1105).
 pub const HARD_MINTED_LIMIT: usize = 100_000;
 
-/// How many worklist items to rebuild after a rule that merged something.
-///
-/// Higher = more deduplication, slower per rule. Lower = less deduplication,
-/// faster per rule but classes grow. 256 balances the two.
-const PARTIAL_REBUILD_ITEMS: usize = 256;
-
 /// The limits one run is held to, resolved against the runner's counters
 /// when the run starts. Passed down the scan rather than parked on the
 /// graph: it is a property of the run, not of the graph.
@@ -379,6 +308,54 @@ impl Ceilings {
     }
 }
 
+/// One ordering over a bounded run. The rank table has already been
+/// checked against this run's vocabulary and application budget.
+#[derive(Clone, Copy)]
+struct Round<'a> {
+    ceilings: &'a Ceilings,
+    policy: &'a Exploration,
+    evaluator: &'a Evaluator,
+    ranks: Option<clock::Checked<'a>>,
+}
+
+/// All scans in a batch share a polling counter, including short rules.
+struct Scan<'a> {
+    round: Round<'a>,
+    evals: usize,
+}
+
+/// Keep evidence in the same queue slot as its edit until the budget
+/// and replay mask actually permit it. A preview has no application ID.
+struct Proposal {
+    action: RewriteAction,
+    #[cfg(feature = "provenance-journal")]
+    binding: Option<Box<binding::Selection>>,
+}
+
+/// A legal, bound edit on the current immutable sweep snapshot. Its node
+/// tags and class IDs are valid only in this graph. The edit may still
+/// exceed the budget or become redundant when earlier matches commit.
+#[cfg(feature = "provenance-journal")]
+pub struct BoundEdit<'a> {
+    pub graph: &'a EGraph,
+    pub target: RewriteTarget,
+    pub member: &'a ENode,
+    pub action: &'a RewriteAction,
+    pub remaining: u64,
+}
+
+#[cfg(feature = "provenance-journal")]
+#[derive(Clone, Copy, Debug)]
+pub enum Disposition {
+    /// Smaller priorities are admitted first. Equal scores keep scan order.
+    Rank(u8),
+    /// Offline causal intervention only. Never produced by a learned policy.
+    Withhold,
+}
+
+#[cfg(feature = "provenance-journal")]
+type Intervention = std::sync::Arc<dyn Fn(BoundEdit<'_>) -> Disposition + Send + Sync>;
+
 /// An e-graph being saturated: the store, the rule set that sweeps it, and
 /// the runner state denominated in this graph's history.
 ///
@@ -391,6 +368,9 @@ impl Ceilings {
 pub struct Saturation {
     graph: EGraph,
     rules: RuleSet,
+    /// Also used by guided previews and revalidation of a saved node tag.
+    bindings: (binding::Weights, Evaluator),
+    peel: peel::Matrix,
     /// `swept[rule]` is the [`EGraph::mutation_counter`] value captured just
     /// BEFORE that rule's most recent *complete* scan of the live classes
     /// began. See [`EGraph::class_is_dirty`] for how it is used and why the
@@ -441,7 +421,11 @@ pub struct Saturation {
     predictor_pending: HashMap<ENode, EClassId>,
     /// The actions a scan has accepted and not yet committed. Emptied by
     /// the commit, so its allocation serves every sweep of the run.
-    updates: Vec<(EClassId, RewriteAction)>,
+    updates: Vec<(RuleIdx, EClassId, Proposal)>,
+    #[cfg(feature = "provenance-journal")]
+    record_bindings: bool,
+    #[cfg(feature = "provenance-journal")]
+    intervention: Option<Intervention>,
     /// Per-application growth telemetry (`docs/archive/plans/2026-08-31-guide-design-revision.md`
     /// §4.1): `None` until [`Self::enable_growth_telemetry`] turns it on.
     /// Compiled in only under `saturation-telemetry`, and checked with a bare
@@ -449,7 +433,7 @@ pub struct Saturation {
     /// [`crate::egraph::growth`]'s module doc for the "costs nothing when
     /// off" contract this field exists to keep.
     #[cfg(feature = "saturation-telemetry")]
-    growth: Option<crate::egraph::growth::GrowthTelemetry>,
+    growth: Option<crate::egraph::native::growth::GrowthTelemetry>,
 }
 
 impl Deref for Saturation {
@@ -476,6 +460,8 @@ impl Saturation {
     pub fn over(rules: RuleSet) -> Self {
         Self {
             graph: EGraph::new(),
+            bindings: (binding::Weights::ZERO, Evaluator::LINEAR),
+            peel: peel::Matrix::DEFAULT,
             swept: vec![0; rules.len()],
             rules,
             applications: 0,
@@ -485,6 +471,10 @@ impl Saturation {
             mask_skips: 0,
             predictor_pending: HashMap::default(),
             updates: Vec::new(),
+            #[cfg(feature = "provenance-journal")]
+            record_bindings: false,
+            #[cfg(feature = "provenance-journal")]
+            intervention: None,
             #[cfg(feature = "saturation-telemetry")]
             growth: None,
         }
@@ -557,7 +547,7 @@ impl Saturation {
 
     /// Install (or clear) the counterfactual-replay mask, resetting the skip
     /// counter. Crate-private on purpose: the mask is a *policy*, in exactly
-    /// the sense a `Reranker` and an `Observer` are, and it reaches the
+    /// the sense an `Observer` is, and it reaches the
     /// runner through [`Optimizer::mask`](super::super::optimizer::Optimizer::mask)
     /// rather than through a second public saturation entry point.
     pub(crate) fn set_replay_mask(&mut self, mask: Option<ApplicationMask>) {
@@ -571,14 +561,14 @@ impl Saturation {
     /// is the one call that starts paying for it.
     #[cfg(feature = "saturation-telemetry")]
     pub fn enable_growth_telemetry(&mut self) {
-        self.growth = Some(crate::egraph::growth::GrowthTelemetry::default());
+        self.growth = Some(crate::egraph::native::growth::GrowthTelemetry::default());
     }
 
     /// The growth telemetry collected so far, if
     /// [`Self::enable_growth_telemetry`] was called on this graph.
     #[cfg(feature = "saturation-telemetry")]
     #[must_use]
-    pub fn growth_telemetry(&self) -> Option<&crate::egraph::growth::GrowthTelemetry> {
+    pub fn growth_telemetry(&self) -> Option<&crate::egraph::native::growth::GrowthTelemetry> {
         self.growth.as_ref()
     }
 
@@ -600,6 +590,100 @@ impl Saturation {
         )
     }
 
+    pub(crate) fn set_binding_order(&mut self, policy: &Exploration, trace: &Evaluator) {
+        if self.bindings.0 != policy.binding
+            || self.peel != policy.peel
+            || self.bindings.1.has_binding_rank()
+            || trace.has_binding_rank()
+            || self.bindings.1.has_local_focus()
+            || trace.has_local_focus()
+        {
+            // A new ordering can expose another match at an unchanged node.
+            self.swept.fill(0);
+        }
+        self.bindings = (policy.binding, trace.clone());
+        self.peel = policy.peel;
+    }
+
+    fn peel_admission(&self) -> peel::Admission<'_> {
+        peel::Admission {
+            matrix: &self.peel,
+            trace: &self.bindings.1,
+        }
+    }
+
+    /// Match and select once, using the same row for batched sweeps,
+    /// policy inspection, single-step previews and commits.
+    pub(crate) fn resolve(&self, target: RewriteTarget, node: &ENode) -> Option<RewriteAction> {
+        self.propose(target, node).map(|p| p.action)
+    }
+
+    /// Opt in only for measured training episodes. No production journal
+    /// or alternative buffer is required for ordinary first-match scheduling.
+    #[cfg(feature = "provenance-journal")]
+    pub fn record_binding_choices(&mut self) {
+        assert!(
+            self.graph.provenance().is_some(),
+            "binding credit requires KeepJournal"
+        );
+        assert_eq!(
+            self.applications, 0,
+            "capture must start before the first commit"
+        );
+        self.record_bindings = true;
+    }
+
+    /// Rank a complete frontier before growth admission. The neutral
+    /// control returns the same rank for every match. Calls use the same
+    /// scanner, application accounting, rebuild and commit as packed ranks.
+    #[cfg(feature = "provenance-journal")]
+    pub fn rank_bound_edits(
+        &mut self,
+        f: impl Fn(BoundEdit<'_>) -> Disposition + Send + Sync + 'static,
+    ) {
+        assert_eq!(self.applications, 0, "late intervention");
+        assert!(
+            self.intervention.replace(std::sync::Arc::new(f)).is_none(),
+            "duplicate ranker"
+        );
+    }
+
+    fn batch_edits(&self) -> bool {
+        #[cfg(feature = "provenance-journal")]
+        {
+            self.intervention.is_some()
+        }
+        #[cfg(not(feature = "provenance-journal"))]
+        {
+            false
+        }
+    }
+
+    fn propose(&self, target: RewriteTarget, node: &ENode) -> Option<Proposal> {
+        let RewriteTarget {
+            rule_idx: idx,
+            class_id: class,
+            tag,
+        } = target;
+        let rule = self.rules.rule(idx);
+        #[cfg(feature = "provenance-journal")]
+        let evidence = std::cell::Cell::new(None);
+        let order = binding::Order {
+            peel: self.peel_admission(),
+            weights: self.bindings.0,
+            trace: &self.bindings.1,
+            site: Some((self.rules.id(idx), Group::of(class), tag.as_u64())),
+            #[cfg(feature = "provenance-journal")]
+            capture: self.record_bindings.then_some(&evidence),
+        };
+        let action = rule.scheduled(&self.graph, binding::Member { class, node }, order)?;
+        Some(Proposal {
+            action,
+            #[cfg(feature = "provenance-journal")]
+            binding: evidence.into_inner(),
+        })
+    }
+
     /// Find all actual rewrite matches in the E-graph.
     ///
     /// Returns only targets where the rule actually matches (produces an action).
@@ -607,13 +691,27 @@ impl Saturation {
     #[must_use]
     pub fn find_rewrite_matches(&self) -> Vec<RewriteTarget> {
         let mut matches = Vec::new();
-
+        // Match existence depends on admission. Keep the first binding
+        // here, leaving ranking and any commit evidence to revalidation.
+        let discovery = binding::Order {
+            peel: self.peel_admission(),
+            ..binding::Order::FIRST
+        };
         for rule_idx in self.rules.indices() {
             let rule = self.rules.rule(rule_idx);
             for class_id in self.graph.class_ids() {
                 for (node, tag) in self.graph.nodes(class_id).zip(self.graph.tags(class_id)) {
-                    // Check if rule matches this node
-                    if rule.apply(&self.graph, class_id, node).is_some() {
+                    if rule
+                        .scheduled(
+                            &self.graph,
+                            binding::Member {
+                                class: class_id,
+                                node,
+                            },
+                            discovery,
+                        )
+                        .is_some()
+                    {
                         matches.push(RewriteTarget {
                             rule_idx,
                             class_id,
@@ -657,12 +755,35 @@ impl Saturation {
     ) -> Option<super::PredictedRewrite> {
         let class_id = self.graph.find(target.class_id);
         let node = self.graph.node_for_tag(class_id, target.tag)?;
-        let action = self
-            .rules
-            .rule(target.rule_idx)
-            .apply(&self.graph, class_id, node)?;
+        let action = self.resolve(
+            RewriteTarget {
+                class_id,
+                ..*target
+            },
+            node,
+        )?;
         let mut pending = HashMap::default();
         Some(self.graph.predict_rewrite(&action, &mut pending))
+    }
+
+    /// Offline intervention on one legal target. Restore the normal continuation
+    /// policy immediately so a second decision cannot inherit the intervention.
+    /// The ordinary commit path rechecks the tag, the matcher and any replay mask.
+    #[cfg(feature = "provenance-journal")]
+    #[must_use]
+    pub fn apply_with_binding_prices(
+        &mut self,
+        target: &RewriteTarget,
+        prices: binding::Weights,
+    ) -> bool {
+        assert!(
+            self.record_bindings,
+            "intervention requires binding capture"
+        );
+        let saved = core::mem::replace(&mut self.bindings.0, prices);
+        let changed = self.apply_single_rule(target.rule_idx, target.class_id, target.tag);
+        self.bindings.0 = saved;
+        changed
     }
 
     pub fn apply_single_rule(
@@ -689,11 +810,14 @@ impl Saturation {
             return false;
         };
 
-        let Some(action) = self
-            .rules
-            .rule(rule_idx)
-            .apply(&self.graph, class_id, &node)
-        else {
+        let Some(action) = self.propose(
+            RewriteTarget {
+                rule_idx,
+                class_id,
+                tag,
+            },
+            &node,
+        ) else {
             return false;
         };
 
@@ -756,7 +880,14 @@ impl Saturation {
             minted: max_minted,
             applications: None,
         };
-        self.saturate(limits, Some(timeout), Policy::DEFAULT)
+        self.saturate(
+            limits,
+            Some(timeout),
+            crate::egraph::decision::ExplorationOrder {
+                policy: &Exploration::DEFAULT,
+                evaluator: &Evaluator::LINEAR,
+            },
+        )
     }
 
     /// Saturate under deterministic limits only — rounds, minted ids, and
@@ -774,15 +905,28 @@ impl Saturation {
     ///
     /// `SaturationStop::Timeout` is unreachable from here.
     pub fn saturate_budgeted(&mut self, limits: Limits) -> SaturationStats {
-        self.saturate(limits, None, Policy::DEFAULT)
+        self.saturate(
+            limits,
+            None,
+            crate::egraph::decision::ExplorationOrder {
+                policy: &Exploration::DEFAULT,
+                evaluator: &Evaluator::LINEAR,
+            },
+        )
     }
 
     pub(crate) fn saturate_ordered(
         &mut self,
         limits: Limits,
-        policy: Policy<'_>,
+        policy: &Exploration,
+        evaluator: &Evaluator,
     ) -> SaturationStats {
-        self.saturate(limits, None, policy)
+        self.set_binding_order(policy, evaluator);
+        self.saturate(
+            limits,
+            None,
+            crate::egraph::decision::ExplorationOrder { policy, evaluator },
+        )
     }
 
     /// The one rewrite-until-budget-exhausted loop. Every saturation entry
@@ -792,9 +936,10 @@ impl Saturation {
         &mut self,
         limits: Limits,
         timeout: Option<Duration>,
-        policy: Policy<'_>,
+        decisions: crate::egraph::decision::ExplorationOrder<'_>,
     ) -> SaturationStats {
-        // Growth is decided here and in `sweep_rule`, so the ceiling is
+        let crate::egraph::decision::ExplorationOrder { policy, evaluator } = decisions;
+        // Growth is decided here and in `sweep_batch`, so the ceiling is
         // applied here: a caller asking for `usize::MAX` ids gets
         // `HARD_MINTED_LIMIT` and a truthful `MintedCap` stop, not a graph
         // that grows until `add` starts refusing to insert. Applied in the
@@ -802,24 +947,6 @@ impl Saturation {
         // `saturate_budgeted` — and therefore every production tier — is held
         // to it too.
         let max_minted = limits.minted.min(HARD_MINTED_LIMIT);
-        // Rules have a fixed score for the run. Class and member scores
-        // depend on the live graph and reuse their buffers between scans.
-        let mut rule_order = Ranked::new(policy);
-        let rules = if policy.exploration.ranks_rules() || policy.trace.enabled() {
-            rule_order.rank(self.rules.indices(), |policy, idx| {
-                policy.rule_rank(&self.rules, idx)
-            })
-        } else {
-            &[]
-        };
-        // An observer needs the full score, even if we already know every
-        // candidate will tie. Rule priorities are independent of both rows.
-        let mut classes = (policy.exploration.class != class::Weights::ZERO
-            || policy.trace.enabled())
-        .then(|| Ranked::new(policy));
-        let mut members = (policy.exploration.scan != scan::Weights::ZERO
-            || policy.trace.enabled())
-        .then(|| Ranked::new(policy));
         let start = Instant::now();
         // The cap is enforced deep inside the scan, where an application is
         // about to commit — the only place that can stop mid-round without
@@ -833,6 +960,14 @@ impl Saturation {
             // rather than "infinitely far away".
             deadline: timeout.map(|t| start + t),
         };
+        let ranks = evaluator.rewrite_ranks.as_deref().map(|table| {
+            assert!(
+                limits.applications.is_some(),
+                "packed rewrite ranking requires an application budget"
+            );
+            clock::RankTable::checked(&self.rules, table)
+        });
+        let initial_applications = self.applications;
         let mut iterations = 0;
         let mut total_unions = 0;
         // Recorded at the point the loop decides to stop — never inferred
@@ -864,16 +999,14 @@ impl Saturation {
             // shares this step.
             self.graph.begin_step();
 
-            // Every rule once in the chosen order, then one rebuild. A rule's
-            // commit is followed by a partial rebuild of the unions it made
-            // (so classes stay approximately deduplicated for the next rule's
-            // scan), and the sweep ends with a full one.
-            let (unions, sweep) = match (&mut classes, &mut members) {
-                (None, None) => self.sweep(&ceilings, rules, &mut SourceOrder, &mut SourceOrder),
-                (Some(c), None) => self.sweep(&ceilings, rules, c, &mut SourceOrder),
-                (None, Some(m)) => self.sweep(&ceilings, rules, &mut SourceOrder, m),
-                (Some(c), Some(m)) => self.sweep(&ceilings, rules, c, m),
-            };
+            // Each batch sees a single graph snapshot, with partial
+            // rebuilds after commit and a full rebuild at the sweep boundary.
+            let (unions, sweep) = self.sweep(Round {
+                ceilings: &ceilings,
+                policy,
+                evaluator,
+                ranks,
+            });
             total_unions += unions;
             // The union count and the stop reason are independent facts: a
             // sweep that a budget cut short classifies as that budget whether
@@ -882,7 +1015,7 @@ impl Saturation {
             // sweep, and if that was the last allowed iteration the run fell
             // through to this loop's default `IterationCeiling`.
             //
-            // `sweep_rule` holds the minted count at or under `minted` by
+            // `sweep_batch` holds the minted count at or under `minted` by
             // truncating its own scan, so the cheap check at the top of this
             // loop almost never sees a capped run — the sweep's own report is
             // what makes `MintedCap` observable at all.
@@ -910,6 +1043,13 @@ impl Saturation {
             }
         }
 
+        if evaluator.has_local_focus() && std::env::var_os("PF_PATH_AUDIT").is_some() {
+            eprintln!(
+                "LOCAL_SEARCH {:?} {} {iterations} {stop:?}",
+                limits.applications,
+                self.applications - initial_applications
+            );
+        }
         SaturationStats {
             iterations,
             total_unions,
@@ -917,34 +1057,95 @@ impl Saturation {
         }
     }
 
-    /// One round: every rule scanned and committed in turn, rule-major.
-    fn sweep(
-        &mut self,
-        ceilings: &Ceilings,
-        rules: &[(u128, RuleIdx)],
-        classes: &mut impl ScanOrder<EClassId>,
-        members: &mut impl ScanOrder<(usize, ENodeId)>,
-    ) -> (usize, ScanStop) {
+    /// Recompute the rule matrix at the start of each sweep. Every row
+    /// sees the same graph and budget, with a watermark specific to its rule.
+    fn rule_order(
+        &self,
+        ceiling: usize,
+        policy: &Exploration,
+        evaluator: &Evaluator,
+    ) -> Vec<RuleIdx> {
+        use crate::egraph::RootShapes;
+        // The only nonzero stock coefficient selects the supplied prior.
+        // With no priors all rules tie, so stable sorting keeps registration order.
+        if !evaluator.enabled()
+            && policy.rule == rule::Weights::BY_PRIOR
+            && policy.priorities.is_empty()
+        {
+            return self.rules.indices().collect();
+        }
+        let classes = self.graph.num_classes();
+        evaluator.ordered(
+            self.rules.indices(),
+            crate::egraph::decision::Columns(rule::COLUMNS, policy.rule.row()),
+            |&idx| {
+                let id = self.rules.id(idx);
+                let (unrestricted, kinds) = match self.rules.rule(idx).root_shapes() {
+                    RootShapes::Any => (1, 0),
+                    RootShapes::Kinds(kinds) => (0, kinds.iter().count() as u128),
+                };
+                let changes = self
+                    .graph
+                    .mutation_counter
+                    .checked_sub(self.swept[idx.get()])
+                    .expect("rule watermark is ahead of the graph");
+                let input = rule::Inputs {
+                    prior: u128::from(policy.priorities.get(&id).copied().unwrap_or_default()),
+                    position: idx.get() as u128,
+                    unrestricted,
+                    kinds,
+                    mutations: u128::from(changes),
+                    classes: classes as u128,
+                    room: ceiling
+                        .checked_sub(classes)
+                        .expect("sweep exceeds class limit") as u128,
+                    applications: u128::from(self.applications),
+                };
+                // Rule dispatch precedes matching. The leftmost compatible
+                // dirty member supplies its query without running the matcher.
+                let seed = std::cell::OnceCell::new();
+                let local = evaluator.local("explore", &|path| {
+                    let node = (*seed.get_or_init(|| {
+                        let roots = self.rules.rule(idx).root_shapes();
+                        let class = self
+                            .graph
+                            .candidate_classes(roots)
+                            .find(|&c| self.graph.class_is_dirty(c, self.swept[idx.get()]))?;
+                        self.graph.nodes(class).find(|n| roots.admits(n))
+                    }))?;
+                    crate::egraph::decision::focus::member(self.graph.as_frozen(), node, path)
+                });
+                (Site::Rule(id), input.row(), local)
+            },
+        )
+    }
+
+    /// One round. A linear schedule streams rule-sized batches. Packed
+    /// scheduling compares all dirty matches on the same immutable snapshot.
+    /// In that mode newly enabled matches enter the next round.
+    fn sweep(&mut self, round: Round<'_>) -> (usize, ScanStop) {
+        let Round {
+            ceilings,
+            policy,
+            evaluator,
+            ranks,
+        } = round;
         let mut any_changes = false;
         let mut total = 0;
         let mut sweep = ScanStop::Completed;
-        let registered = rules.is_empty().then(|| self.rules.indices());
-        let indices = registered
-            .into_iter()
-            .flatten()
-            .chain(rules.iter().map(|&(_, idx)| idx));
-        for rule_idx in indices {
+        let order = self.rule_order(ceilings.minted, policy, evaluator);
+        let width = if ranks.is_some() || self.batch_edits() {
+            order.len().max(1)
+        } else {
+            1
+        };
+        for batch in order.chunks(width) {
             if self.graph.num_classes() > ceilings.minted {
                 sweep = ScanStop::MintedCap;
                 break;
             }
-            let result = self.sweep_rule(rule_idx, ceilings, classes, members);
-            if result.changes > 0 {
-                any_changes = true;
-                // Interleaved partial rebuild: process some worklist items to
-                // keep classes small. The chunk size bounds work per rule.
-                self.graph.rebuild_budgeted(PARTIAL_REBUILD_ITEMS);
-            }
+            let result = self.sweep_batch(batch, round);
+            any_changes |= result.changes > 0;
             total += result.changes;
             match result.scan {
                 ScanStop::Completed => {}
@@ -997,20 +1198,13 @@ impl Saturation {
         ScanStop::Completed
     }
 
-    /// Scan the live classes that can root one rule
-    /// ([`EGraph::candidate_classes`]), then commit what it found.
-    ///
-    /// Stops if the id budget, the application allowance or the deadline is
-    /// reached, and says which in [`ApplyResult::scan`].
-    fn sweep_rule<C: ScanOrder<EClassId>>(
-        &mut self,
+    /// Stream matches from one dirty rule without mutating the graph.
+    fn scan_rule(
+        &self,
         rule_idx: RuleIdx,
-        ceilings: &Ceilings,
-        class_order: &mut C,
-        member_order: &mut impl ScanOrder<(usize, ENodeId)>,
-    ) -> ApplyResult {
-        let max_nodes = ceilings.minted;
-
+        state: &mut Scan<'_>,
+        mut visit: impl FnMut(RewriteTarget, Proposal) -> ScanStop,
+    ) -> ScanStop {
         // `Instant::now()` costs tens of nanoseconds — the same order as the
         // cheapest rule's `apply` — so polling it once per node would be a
         // measurable tax on every scan. It is polled instead at the three
@@ -1025,13 +1219,13 @@ impl Saturation {
         // scheduling knob, so shrinking that bound further buys nothing worth
         // a clock read per node.
         const DEADLINE_POLL_NODES: usize = 256;
-
-        let mut unions = 0;
-        let mut evals = 0usize;
-        // Taken, not borrowed: the commit below needs `&mut self`.
-        let mut updates = std::mem::take(&mut self.updates);
-        let mut estimated_new_nodes: usize = 0;
-        let mut scan = self.scan_entry_stop(ceilings);
+        let Round {
+            ceilings,
+            policy,
+            evaluator,
+            ..
+        } = state.round;
+        let evals = &mut state.evals;
 
         // Captured before the scan touches anything: `class_is_dirty` below
         // compares every candidate class against `swept` (this rule's OWN
@@ -1066,31 +1260,25 @@ impl Saturation {
         // checks run once at entry (`scan_entry_stop`) and after each action
         // below, the only places their inputs change; the deadline can elapse
         // anywhere, so it is checked per visited class.
-        let classes = match scan {
-            ScanStop::Completed => Some(self.graph.candidate_classes(roots)),
-            _ => None,
-        };
         let id = self.rules.id(rule_idx);
-        let dirty = |class| self.graph.class_is_dirty(class, swept);
-        let classes = classes
-            .into_iter()
-            .flatten()
-            .filter(|&c| !C::RANKED || dirty(c));
-        let classes = class_order.ordered(classes, |policy, c| {
-            policy.class_rank(
-                MatchSite { rule: id, class: c },
-                self.graph.nodes_of_canonical(c),
-            )
-        });
-        'scan: for canonical in classes {
+        let dirty = self
+            .graph
+            .candidate_classes(roots)
+            .filter(|&c| self.graph.class_is_dirty(c, swept));
+        let classes = evaluator.scan(
+            dirty,
+            crate::egraph::decision::Columns(class::COLUMNS, policy.class.row()),
+            |&c| {
+                let input = Exploration::class_input(c, self.graph.nodes_of_canonical(c));
+                let local = evaluator.local("explore", &|path| {
+                    crate::egraph::decision::focus::class(self.graph.as_frozen(), c, path)
+                });
+                (Site::Class(id, Group::of(c)), input.row(), local)
+            },
+        );
+        for canonical in classes {
             if ceilings.expired() {
-                scan = ScanStop::Deadline;
-                break;
-            }
-            // Score only dirty classes. Streaming still polls the deadline
-            // on every visited class, including the clean ones.
-            if !C::RANKED && !dirty(canonical) {
-                continue;
+                return ScanStop::Deadline;
             }
             // The kind index is a superset. Filter once before pricing or
             // applying a member. All writes wait for the commit below.
@@ -1099,100 +1287,230 @@ impl Saturation {
                 .tags(canonical)
                 .enumerate()
                 .filter(|&(_, tag)| roots.admits(self.graph.as_frozen().node(tag)));
-            let site = MatchSite {
-                rule: id,
-                class: canonical,
-            };
-            let members = member_order.ordered(members, |policy, (position, tag)| {
-                let node = self.graph.as_frozen().node(tag);
-                policy.scan_rank(site, position, node)
-            });
+            let members = evaluator.scan(
+                members,
+                crate::egraph::decision::Columns(scan::COLUMNS, policy.scan.row()),
+                |&(position, tag)| {
+                    let input = scan::Inputs::observe(position, self.graph.as_frozen().node(tag));
+                    let graph = self.graph.as_frozen();
+                    let local = evaluator.local("explore", &|path| {
+                        crate::egraph::decision::focus::member(graph, graph.node(tag), path)
+                    });
+                    (
+                        Site::Match(id, Group::of(canonical), position),
+                        input.row(),
+                        local,
+                    )
+                },
+            );
             for (_, tag) in members {
                 let node = self.graph.as_frozen().node(tag);
-                evals += 1;
+                *evals += 1;
                 if evals.is_multiple_of(DEADLINE_POLL_NODES) && ceilings.expired() {
-                    scan = ScanStop::Deadline;
-                    break 'scan;
+                    return ScanStop::Deadline;
                 }
-                if let Some(action) = rule.apply(&self.graph, canonical, node) {
-                    // Exactly how many e-classes this action would add,
-                    // against the graph as it stands right now — see
-                    // `predicted_growth`, whose exactness is asserted on
-                    // every application under growth telemetry. This
-                    // replaced a flat 0/1/3 guess that was so conservative
-                    // saturation stopped ~40% short of its own class budget
-                    // (circle_sdf 1218 of 2000, redundant 428 of 500).
-                    //
-                    // Spending the whole budget moved extraction *both* ways
-                    // on the shipped corpus: four kernels better, four worse
-                    // (mandelbrot_distance +7.3%, smooth_min_scene +6.0%).
-                    // That is not a reason to saturate less. A richer
-                    // equivalence class cannot make the true optimum worse;
-                    // only an extractor that is not monotone in what it is
-                    // given can be led to a worse answer by more choices.
-                    // So the estimator tells the truth and the extractor
-                    // owns the regression — decision JP, 2026-09-09; see
-                    // docs/archive/plans/2026-08-31-guide-design-revision.md §4.2.
-                    //
-                    // Exact for this action against the graph as it stands.
-                    // The running sum is not a bound on the scan's real
-                    // growth in either direction (see `predicted_growth`), so
-                    // the cap check below holds the batch to the prediction's
-                    // slack, which is what `HARD_MINTED_LIMIT` allows.
-                    let action_cost = self
-                        .graph
-                        .predicted_growth(&action, &mut self.predictor_pending);
-                    estimated_new_nodes += action_cost;
-
-                    // If this action would push us over budget, stop scanning
-                    if self.graph.num_classes() + estimated_new_nodes > max_nodes {
-                        // Don't add this action — discard it and stop
-                        scan = ScanStop::MintedCap;
-                        break 'scan;
-                    }
-
-                    updates.push((canonical, action));
-                    if self.allowance_spent(ceilings, updates.len()) {
-                        scan = ScanStop::ApplicationBudget;
-                        break 'scan;
+                let target = RewriteTarget {
+                    rule_idx,
+                    class_id: canonical,
+                    tag,
+                };
+                if let Some(proposal) = self.propose(target, node) {
+                    let stop = visit(target, proposal);
+                    if stop != ScanStop::Completed {
+                        return stop;
                     }
                 }
             }
         }
+        ScanStop::Completed
+    }
 
-        // Only a scan that reached every canonical id without a budget/
-        // deadline break actually looked at everything — advancing the
-        // baseline after a cut-short scan would let a class this call never
-        // got to sit unswept-but-marked-swept, which is exactly the
-        // under-saturation `class_is_dirty` exists to never cause. A
-        // cut-short scan leaves `swept[rule_idx]` at its old value, so next
-        // call simply sees more as dirty than strictly necessary — safe, just
-        // less tight.
-        if scan == ScanStop::Completed {
-            self.swept[rule_idx.get()] = sweep_start;
-        }
-
-        // Every queued action is one match, so this scan's matches are
-        // `updates`' length — counted once, after the scan, which is what
-        // lets the scan borrow the graph rather than clone each class.
-        if !updates.is_empty() {
-            *self
-                .match_counts
-                .entry(self.rules.id(rule_idx))
-                .or_insert(0) += updates.len();
-        }
-
-        // Commit: all actions in the log are within budget.
-        // Do NOT rebuild here — the caller rebuilds after the rule (a partial
-        // one) and after the round (the full one).
-        for (class_id, action) in updates.drain(..) {
-            if self.allowance_spent(ceilings, 0) {
-                scan = ScanStop::ApplicationBudget;
+    /// Both schedules enter the same growth test and the same commit log.
+    /// The unscheduled path can stop the producer immediately. A packed
+    /// batch must see the entire candidate set *before* that cutoff.
+    fn sweep_batch(&mut self, rules: &[RuleIdx], round: Round<'_>) -> ApplyResult {
+        let Round {
+            ceilings,
+            policy,
+            evaluator,
+            ranks,
+        } = round;
+        let mut scan = self.scan_entry_stop(ceilings);
+        let sweep_start = self.graph.mutation_counter;
+        let mut state = Scan { round, evals: 0 };
+        let mut updates = std::mem::take(&mut self.updates);
+        let mut pending = std::mem::take(&mut self.predictor_pending);
+        let mut estimated = self.graph.num_classes();
+        // Exact growth per proposal on this snapshot. The sum remains an
+        // estimate when several edits share newly created classes.
+        let mut admit = |target: RewriteTarget, proposal: Proposal| {
+            estimated += self.graph.predicted_growth(&proposal.action, &mut pending);
+            if estimated > ceilings.minted {
+                return ScanStop::MintedCap;
+            }
+            updates.push((target.rule_idx, target.class_id, proposal));
+            if self.allowance_spent(ceilings, updates.len()) {
+                ScanStop::ApplicationBudget
+            } else {
+                ScanStop::Completed
+            }
+        };
+        let mut candidates = Vec::new();
+        #[cfg(feature = "provenance-journal")]
+        let mut ordered = Vec::new();
+        for &rule in rules {
+            if scan != ScanStop::Completed {
                 break;
             }
-            unions += self.commit(rule_idx, class_id, action);
+            scan = self.scan_rule(rule, &mut state, |target, proposal| {
+                #[cfg(feature = "provenance-journal")]
+                if let Some(callback) = &self.intervention {
+                    assert!(ranks.is_none(), "two active proposal rankers");
+                    let decision = callback(BoundEdit {
+                        graph: &self.graph,
+                        target,
+                        member: self.graph.as_frozen().node(target.tag),
+                        action: &proposal.action,
+                        remaining: ceilings
+                            .applications
+                            .expect("bounded intervention")
+                            .checked_sub(self.applications)
+                            .expect("spent budget"),
+                    });
+                    if let Disposition::Rank(priority) = decision {
+                        ordered.push((priority, target, proposal));
+                    }
+                    return ScanStop::Completed;
+                }
+                if ranks.is_some() {
+                    candidates.push(Some((target, proposal)));
+                    ScanStop::Completed
+                } else {
+                    admit(target, proposal)
+                }
+            });
+        }
+        #[cfg(feature = "provenance-journal")]
+        if self.intervention.is_some() && scan == ScanStop::Completed {
+            ordered.sort_by_key(|entry| entry.0);
+            for (_, target, proposal) in ordered {
+                if ceilings.expired() {
+                    scan = ScanStop::Deadline;
+                    break;
+                }
+                scan = admit(target, proposal);
+                if scan != ScanStop::Completed {
+                    break;
+                }
+            }
+        }
+        if let Some(table) = ranks
+            && scan == ScanStop::Completed
+            && !candidates.is_empty()
+        {
+            let cap = ceilings.applications.expect("checked packed budget");
+            // Each projection has sixteen possible scores. Queue a live
+            // proposal at most once for each distinct query in this batch.
+            let mut queues = HashMap::<usize, [Vec<u32>; 16]>::default();
+            for slot in 0..candidates.len() {
+                if ceilings.expired() {
+                    scan = ScanStop::Deadline;
+                    break;
+                }
+                let step = self.applications + slot as u64;
+                let q = table.project(
+                    step.try_into().expect("packed step overflow"),
+                    (cap - step - 1).try_into().expect("packed budget overflow"),
+                );
+                // Reverse insertion keeps equal scores in scan order.
+                // A proposal removed by a different query is skipped once.
+                let buckets = queues.entry(q).or_insert_with(|| {
+                    let mut buckets: [Vec<u32>; 16] = std::array::from_fn(|_| Vec::new());
+                    for (i, item) in candidates.iter().enumerate().rev() {
+                        if let Some((target, _)) = item {
+                            let score = table.rank(q, &self.graph, *target);
+                            buckets[score as usize]
+                                .push(i.try_into().expect("too many ranked proposals"));
+                        }
+                    }
+                    buckets
+                });
+                if ceilings.expired() {
+                    scan = ScanStop::Deadline;
+                    break;
+                }
+                let i = buckets
+                    .iter_mut()
+                    .find_map(|bucket| {
+                        while let Some(idx) = bucket.pop() {
+                            if candidates[idx as usize].is_some() {
+                                return Some(idx as usize);
+                            }
+                        }
+                        None
+                    })
+                    .expect("missing packed proposal");
+                let (target, proposal) = candidates[i].take().expect("duplicate packed proposal");
+                scan = admit(target, proposal);
+                if scan != ScanStop::Completed {
+                    break;
+                }
+            }
+        }
+        self.predictor_pending = pending;
+        // A truncated batch leaves every watermark intact for resumption.
+        if scan == ScanStop::Completed {
+            for rule in rules {
+                self.swept[rule.get()] = sweep_start;
+            }
+        }
+        let mut unions = 0;
+        let mut changes =
+            (ranks.is_some() || self.batch_edits()).then(|| vec![0; self.rules.len()]);
+        let mut changed = evaluator
+            .has_local_focus()
+            .then(|| vec![None; self.rules.len()]);
+        for (rule, class, proposal) in updates.drain(..) {
+            assert!(
+                !self.allowance_spent(ceilings, 0),
+                "proposal escaped the application cap"
+            );
+            *self.match_counts.entry(self.rules.id(rule)).or_insert(0) += 1;
+            let n = self.commit(rule, class, proposal);
+            if n > 0
+                && let Some(classes) = &mut changed
+            {
+                classes[rule.get()] = Some(class);
+            }
+            if let Some(per_rule) = &mut changes {
+                per_rule[rule.get()] += n;
+            }
+            unions += n;
         }
         self.updates = updates;
+        // Rebuild only after all proposals from this snapshot have committed.
+        for &rule in rules {
+            let n = changes.as_ref().map_or(unions, |counts| counts[rule.get()]);
+            if n > 0 {
+                let local = evaluator.local("explore", &|path| {
+                    let id = changed.as_ref().expect("missing changed classes")[rule.get()]
+                        .expect("no site for productive rule");
+                    crate::egraph::decision::focus::class(self.graph.as_frozen(), id, path)
+                });
+                let order = crate::egraph::decision::ExplorationOrder { policy, evaluator };
+                let items = order.rebuild_items(
+                    self.rules.id(rule),
+                    crate::egraph::decision::rebuild::Inputs {
+                        fixed: 1,
+                        changes: n as u128,
+                        pending: self.graph.pending_rebuilds() as u128,
+                        classes: self.graph.num_classes() as u128,
+                    },
+                    local,
+                );
+                self.graph.rebuild_budgeted(items);
+            }
+        }
 
         // A deadline that elapsed inside a rule's `apply` or inside the commit
         // above reached none of the checks in the walk. Left as `Completed`,
@@ -1201,7 +1519,7 @@ impl Saturation {
             scan = ScanStop::Deadline;
         }
 
-        self.total_evals += evals;
+        self.total_evals += state.evals;
         ApplyResult {
             changes: unions,
             scan,
@@ -1264,7 +1582,7 @@ impl Saturation {
     /// the graph keeps a journal.
     ///
     /// The sole entry point into `apply_action` from rule-driven call sites
-    /// ([`Self::apply_single_rule`], [`Self::sweep_rule`]) — it exists so
+    /// ([`Self::apply_single_rule`], [`Self::sweep_batch`]) — it exists so
     /// attribution can't drift out of sync with the actual rewrite dispatch:
     /// every caller that knows a rule funnels through here instead of calling
     /// `apply_action` directly.
@@ -1275,7 +1593,8 @@ impl Saturation {
     /// unconditionally keeps `step` bookkeeping simple. The match root is the
     /// class the rule matched against, i.e. `class_id` as passed in (cheap:
     /// already in hand at the call site).
-    fn commit(&mut self, rule_idx: RuleIdx, class_id: EClassId, action: RewriteAction) -> usize {
+    fn commit(&mut self, rule_idx: RuleIdx, class_id: EClassId, proposal: Proposal) -> usize {
+        let action = proposal.action;
         // Counterfactual replay (docs/archive/plans/2026-09-01-guide-return-to-go.md
         // §4.1): a masked application is not counted, not recorded and not
         // applied, so everything downstream — the rest of this scan, the
@@ -1322,6 +1641,7 @@ impl Saturation {
         {
             let minted_from = self.graph.num_classes() as u64;
             let opening = Opening {
+                binding: proposal.binding,
                 rule: self.rules.id(rule_idx),
                 rule_idx,
                 match_root: class_id,
@@ -1353,16 +1673,14 @@ impl Saturation {
     /// case — with `saturation-telemetry` off this compiles to exactly that
     /// call, and with it on but unused the only added cost is one
     /// `Option::is_some()` check. See `crate::egraph::growth`'s module doc.
-    #[cfg_attr(
-        not(feature = "saturation-telemetry"),
-        expect(unused_variables, reason = "only telemetry reads the rule")
-    )]
     fn apply_measured(
         &mut self,
         rule_idx: RuleIdx,
         class_id: EClassId,
         action: RewriteAction,
     ) -> usize {
+        #[cfg(not(feature = "saturation-telemetry"))]
+        let _ = rule_idx;
         #[cfg(feature = "saturation-telemetry")]
         if let Some(growth) = &mut self.growth {
             // The exactness oracle for `predicted_growth`: computed against
@@ -1393,7 +1711,7 @@ impl Saturation {
             );
             growth.record(
                 rule,
-                crate::egraph::growth::Growth {
+                super::super::growth::Growth {
                     nodes_added,
                     unions,
                 },
@@ -1410,6 +1728,213 @@ mod tests {
     use crate::egraph::cost::CostModel;
     use crate::egraph::extract::extract_dag;
     use crate::egraph::optimizer::{Budget, Optimizer};
+
+    #[cfg(feature = "provenance-journal")]
+    #[test]
+    fn ordering_a_bound_edit_changes_the_commit_before_the_cut() {
+        use pixelflow_ir::OpKind::Add;
+        let run = |first: Disposition| {
+            let mut g = Saturation::over(RuleSet::production());
+            let [x, y, z] = [0, 1, 2].map(|i| g.add(ENode::Var(i)));
+            let a = g.add(ENode::apply(Add, &[x, y]));
+            let b = g.add(ENode::apply(Add, &[x, z]));
+            let tag = g.tags(a).next().expect("sum site");
+            assert_eq!(g.find_rewrite_matches().len(), 2);
+            g.rank_bound_edits(move |pending| {
+                assert_eq!(pending.remaining, 1);
+                assert_eq!(
+                    pending.graph.num_classes(),
+                    5,
+                    "frontier changed before ranking"
+                );
+                if pending.target.tag == tag {
+                    first
+                } else {
+                    Disposition::Rank(1)
+                }
+            });
+            let stats = g.saturate_budgeted(Limits {
+                iterations: 1,
+                minted: 50,
+                applications: Some(1),
+            });
+            assert_eq!(stats.stop, SaturationStop::ApplicationBudget);
+            assert_eq!(g.application_count(), 1);
+            [(a, y), (b, z)].map(|(site, rhs)| {
+                g.nodes(g.find(site))
+                    .any(|n| *n == ENode::apply(Add, &[rhs, x]))
+            })
+        };
+        assert_eq!(run(Disposition::Rank(1)), [true, false]);
+        assert_eq!(run(Disposition::Rank(2)), [false, true]);
+        assert_eq!(run(Disposition::Withhold), [false, true]);
+    }
+
+    #[test]
+    fn packed_operand_priority_selects_the_committed_tag_before_the_application_cut() {
+        use crate::egraph::decision::SearchModel;
+        use pixelflow_ir::OpKind::Add;
+
+        let run = |table: clock::RankTable| {
+            let model = SearchModel::default().with_rewrite_ranks(table.into());
+            let mut g = Saturation::over(RuleSet::production());
+            let x = g.add(ENode::Var(0));
+            let y = g.add(ENode::Var(1));
+            let z = g.add(ENode::Var(2));
+            let a = g.add(ENode::apply(Add, &[x, y]));
+            let b = g.add(ENode::apply(Add, &[x, z]));
+            let sites = [(a, y), (b, z)].map(|(c, rhs)| (c, rhs, g.tags(c).next().unwrap()));
+            assert_eq!(g.find_rewrite_matches().len(), 2);
+            let limits = Limits {
+                iterations: 1,
+                minted: 50,
+                applications: Some(1),
+            };
+            let stats = g.saturate_ordered(limits, &model.exploration, model.evaluator());
+            assert_eq!(stats.stop, SaturationStop::ApplicationBudget);
+            assert_eq!(g.application_count(), 1);
+            assert!(g.swept.iter().all(|&watermark| watermark == 0));
+            let winners: Vec<_> = sites
+                .into_iter()
+                .filter(|&(c, rhs, _)| {
+                    g.nodes(g.find(c))
+                        .any(|n| *n == ENode::apply(Add, &[rhs, x]))
+                })
+                .map(|(_, _, tag)| tag)
+                .collect();
+            assert_eq!(winners.len(), 1);
+            (sites.map(|(_, _, tag)| tag), winners[0])
+        };
+        // Right port with Var(1). A larger rank defers x+y beyond the cut.
+        let penalize_y = clock::RankTable::test_column(3072 + 256 + 1);
+        let (tags, first) = run(penalize_y.neutral());
+        let (same_tags, second) = run(penalize_y);
+        assert_eq!(tags, same_tags);
+        assert_eq!([first, second], tags);
+        eprintln!(
+            "one application, two Add sites: neutral {first:?}, right-port penalty {second:?}"
+        );
+    }
+
+    #[cfg(feature = "provenance-journal")]
+    #[test]
+    fn packed_budget_replays_all_768_commits_against_direct_argmin() {
+        use crate::egraph::decision::SearchModel;
+        use pixelflow_ir::OpKind::{Add, Mul};
+        let table = clock::RankTable::portable();
+        let mut g = Saturation::over(RuleSet::production());
+        let x = g.add(ENode::Var(0));
+        for i in 10..410 {
+            let c = g.add(ENode::constant(i as f32 + 0.125));
+            for op in [Add, Mul] {
+                let _root = g.add(ENode::apply(op, &[x, c]));
+            }
+        }
+        let mut available = g.find_rewrite_matches();
+        assert!(available.len() > 768);
+        let count = available.len();
+        let direct = clock::RankTable::checked(g.rules(), &table);
+        let mut expected = vec![];
+        for step in 0..768 {
+            let q = direct.project(step, 767 - step);
+            let (i, _) = available
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, t)| direct.rank(q, &g.graph, **t))
+                .unwrap();
+            let t = available.remove(i);
+            expected.push((t.rule_idx, t.class_id));
+        }
+        let policy = SearchModel::default().with_rewrite_ranks(table.into());
+        let limits = Limits {
+            iterations: 1,
+            minted: 10_000,
+            applications: Some(768),
+        };
+        let result = g.saturate_ordered(limits, &policy.exploration, policy.evaluator());
+        assert_eq!(result.stop, SaturationStop::ApplicationBudget);
+        let actual: Vec<_> = g
+            .provenance()
+            .expect("journal required")
+            .applications()
+            .map(|(_, r)| (r.rule_idx, r.match_root))
+            .collect();
+        assert_eq!(actual.len(), 768);
+        for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(a, b, "rank choice at {i}");
+        }
+        eprintln!(
+            "all 768 committed rule and class pairs agree with direct argmin over {count} original matches"
+        );
+    }
+
+    #[test]
+    fn partial_rebuild_prices_change_work_seen_by_the_next_rule_but_keep_final_closure() {
+        use crate::egraph::decision::{SearchModel, Site};
+        use crate::egraph::{Rewrite, RootShapes};
+        use crate::math::algebra::Commutative;
+        use pixelflow_ir::OpKind;
+        use std::sync::{Arc, Mutex};
+
+        // A single untouched Neg lets the second rule read the worklist
+        // exactly once, between the partial and mandatory full rebuilds.
+        struct Probe(Arc<Mutex<Vec<usize>>>);
+        impl Rewrite for Probe {
+            fn name(&self) -> &str {
+                "read-worklist"
+            }
+            fn root_shapes(&self) -> RootShapes {
+                RootShapes::kind(OpKind::Neg)
+            }
+            fn apply(&self, g: &EGraph, _: EClassId, _: &ENode) -> Option<RewriteAction> {
+                self.0.lock().unwrap().push(g.pending_rebuilds());
+                None
+            }
+        }
+
+        let base = SearchModel::default();
+        let key = |m: &SearchModel| Optimizer::production().model(m).saturation_key().unwrap();
+        assert_eq!(base.coefficients()[&("exploration.rebuild", "fixed")], 256);
+        for (fixed, pending, expected) in [(256, 0, 4), (0, 0, 260), (3, 0, 257), (0, 1, 0)] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mut g = Saturation::over(RuleSet::new(vec![
+                Commutative::new(OpKind::Add),
+                Box::new(Probe(seen.clone())),
+            ]));
+            let x = g.add(ENode::Var(0));
+            let _neg = g.add(ENode::apply(OpKind::Neg, &[x]));
+            for i in 1..=260 {
+                let y = g.add(ENode::constant(i as f32));
+                let _sum = g.add(ENode::apply(OpKind::Add, &[x, y]));
+            }
+            let scores = Arc::new(Mutex::new(Vec::new()));
+            let log = scores.clone();
+            let model = base
+                .reweighted([
+                    (("exploration.rebuild", "fixed"), fixed),
+                    (("exploration.rebuild", "pending"), pending),
+                ])
+                .unwrap()
+                .observe(move |o| {
+                    if let Site::PartialRebuild(_) = o.site {
+                        assert_eq!(o.site.row(), "exploration.rebuild");
+                        assert_eq!(o.inputs, &[1, 260, 260, 782]);
+                        log.lock().unwrap().push(o.score);
+                    }
+                });
+            assert_eq!(key(&model) == key(&base), fixed == 256);
+            let limits = Limits {
+                iterations: 1,
+                minted: 1000,
+                applications: None,
+            };
+            let stats = g.saturate_ordered(limits, &model.exploration, model.evaluator());
+            assert_eq!(stats.total_unions, 260);
+            assert_eq!(*scores.lock().unwrap(), [u128::from(fixed + pending * 260)]);
+            assert_eq!(*seen.lock().unwrap(), [expected]);
+            assert_eq!(g.pending_rebuilds(), 0);
+        }
+    }
 
     /// Soundness regression for saturation's dirty-class tracking
     /// (`class_is_dirty`, `DIRTY_TRACKING_MAX_DEPTH`). `Pythagorean` is one
@@ -1447,11 +1972,14 @@ mod tests {
         let sum = egraph.add(ENode::apply(pixelflow_ir::OpKind::Add, &[p_sq, cos_sq]));
 
         // First scan: nothing to find (`p` isn't known to be `sin(x)`).
-        let result = egraph.sweep_rule(
-            rule,
-            &Ceilings::minted(10_000),
-            &mut SourceOrder,
-            &mut SourceOrder,
+        let result = egraph.sweep_batch(
+            &[rule],
+            super::Round {
+                ceilings: &Ceilings::minted(10_000),
+                policy: &Exploration::DEFAULT,
+                evaluator: &Evaluator::LINEAR,
+                ranks: None,
+            },
         );
         assert_eq!(
             result.changes, 0,
@@ -1468,11 +1996,14 @@ mod tests {
         // Second scan of the SAME rule must still see `sum` as worth
         // checking, even though neither `sum` nor `p_sq` (only their
         // grandchild `p`) changed.
-        let result = egraph.sweep_rule(
-            rule,
-            &Ceilings::minted(10_000),
-            &mut SourceOrder,
-            &mut SourceOrder,
+        let result = egraph.sweep_batch(
+            &[rule],
+            super::Round {
+                ceilings: &Ceilings::minted(10_000),
+                policy: &Exploration::DEFAULT,
+                evaluator: &Evaluator::LINEAR,
+                ranks: None,
+            },
         );
         assert_eq!(
             result.changes, 1,
@@ -1523,7 +2054,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_and_scoring_tied_candidates_stop_at_the_same_rewrite() {
+    fn replaying_tied_priorities_stops_at_the_same_rewrite() {
         use crate::egraph::decision::SearchModel;
 
         let run = |model: &SearchModel, budget| {
@@ -1547,16 +2078,18 @@ mod tests {
             )
         };
         let initial = fixture_under(Optimizer::production()).1.num_classes();
-        let mut streaming = SearchModel::default();
-        streaming.exploration.class = class::Weights::ZERO;
-        streaming.exploration.scan = scan::Weights::ZERO;
-        // Observing forces every row to be evaluated, even the all-zero ones.
-        let observed = streaming.clone().observe(|row| {
-            use crate::egraph::decision::Site;
-            if matches!(row.site, Site::Class(..) | Site::Match(..)) {
-                assert_eq!(row.score, 0);
-            }
-        });
+        let mut linear = SearchModel::default();
+        linear.exploration.class = class::Weights::ZERO;
+        linear.exploration.scan = scan::Weights::ZERO;
+        let replay = linear
+            .clone()
+            .with_scheduler(|batch| batch.iter().map(|row| row.score).collect())
+            .observe(|row| {
+                use crate::egraph::decision::Site;
+                if matches!(row.site, Site::Class(..) | Site::Match(..)) {
+                    assert_eq!(row.score, 0);
+                }
+            });
         for (budget, expected) in [
             (Budget::Applications(1), SaturationStop::ApplicationBudget),
             (Budget::Applications(20), SaturationStop::ApplicationBudget),
@@ -1578,9 +2111,9 @@ mod tests {
                 SaturationStop::MintedCap,
             ),
         ] {
-            let direct = run(&streaming, budget);
+            let direct = run(&linear, budget);
             assert_eq!(direct.0, expected, "{budget:?}");
-            assert_eq!(direct, run(&observed, budget), "{budget:?}");
+            assert_eq!(direct, run(&replay, budget), "{budget:?}");
         }
     }
 

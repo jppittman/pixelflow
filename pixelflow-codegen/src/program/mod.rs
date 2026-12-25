@@ -10,6 +10,7 @@
 
 mod counters;
 mod demand;
+mod focus;
 mod join;
 mod lattice;
 mod layout;
@@ -62,6 +63,10 @@ pub(crate) struct Def {
 /// Info about an operation in the schedule.
 #[derive(Debug, Clone)]
 pub(crate) enum ScheduledOp {
+    /// A selected closed implementation at the enclosing sample coordinates.
+    Call(pixelflow_ir::KernelKey, ValueId, ValueId),
+    /// One of the two vector parameters of a batch subroutine.
+    Argument(u8),
     /// A fold's binder, read as a value: the counter of the innermost
     /// enclosing loop that binds it.
     Var(Binder),
@@ -608,6 +613,7 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
     let (a, b, c) = match sop {
         ScheduledOp::Var(_)
         | ScheduledOp::Lanes
+        | ScheduledOp::Argument(_)
         | ScheduledOp::Const(_)
         | ScheduledOp::Table(_)
         | ScheduledOp::Context(_)
@@ -624,7 +630,8 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         | ScheduledOp::Broadcast(a, _)
         | ScheduledOp::TableRow(a, _) => (Some(*a), None, None),
         ScheduledOp::Write { value, .. } => (Some(*value), None, None),
-        ScheduledOp::Binary(_, a, b)
+        ScheduledOp::Call(_, a, b)
+        | ScheduledOp::Binary(_, a, b)
         | ScheduledOp::Compare(_, a, b)
         | ScheduledOp::Shuffle(a, b)
         | ScheduledOp::SaturatingAdd(a, b)

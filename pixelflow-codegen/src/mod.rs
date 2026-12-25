@@ -22,6 +22,61 @@ pub mod aot;
 #[path = "web/aot.rs"]
 pub mod aot;
 mod backend;
+#[cfg(feature = "dag-policy")]
+pub mod dag_attention;
+#[cfg(feature = "dag-policy")]
+pub mod dag_query;
+
+/// Optional policy for the authored CPU scene. Read once per process and
+/// project once per root, before placement. Never reload at frame binding.
+///
+/// # Panics
+/// An explicitly requested, unavailable or incompatible model is an error.
+#[must_use]
+pub fn configured_frame_model(
+    field: pixelflow_ir::Term<'_>,
+) -> Option<pixelflow_search::egraph::decision::SearchModel> {
+    #[cfg(feature = "dag-policy")]
+    {
+        enum Installed {
+            Global(dag_attention::Policy),
+            Local(Box<pixelflow_search::egraph::decision::SearchModel>),
+        }
+        static POLICY: std::sync::LazyLock<Option<Installed>> = std::sync::LazyLock::new(|| {
+            std::env::var_os("PF_FRAME_POLICY").map(|path| {
+                let raw = std::fs::read(path).expect("read frame policy");
+                let value: serde_json::Value =
+                    serde_json::from_slice(&raw).expect("frame checkpoint");
+                if value.get("local_revision").is_some() {
+                    let local: dag_attention::local::Local =
+                        serde_json::from_slice(&raw).expect("local checkpoint");
+                    return Installed::Local(Box::new(local.model()));
+                }
+                let head: dag_attention::Policy =
+                    serde_json::from_slice(&raw).expect("global checkpoint");
+                head.validate();
+                assert!(
+                    head.fixed_caps,
+                    "PF_FRAME_POLICY must preserve search limits"
+                );
+                Installed::Global(head)
+            })
+        });
+        POLICY.as_ref().map(|head| match head {
+            Installed::Global(head) => head.frame_model(field),
+            Installed::Local(model) => model.as_ref().clone(),
+        })
+    }
+    #[cfg(not(feature = "dag-policy"))]
+    {
+        let _ = field;
+        assert!(
+            std::env::var_os("PF_FRAME_POLICY").is_none(),
+            "PF_FRAME_POLICY requires pixelflow-codegen/dag-policy"
+        );
+        None
+    }
+}
 mod error;
 // Select native host services separately from the portable browser compiler.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -42,7 +97,10 @@ pub use isa::platform_cost_model;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use isa::platform_cost_vector;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub use isa::platform_search_model;
+mod host_policy {
+    pub(crate) use super::isa::named_rows::checkpoint;
+    pub use super::isa::{platform_frame_model, platform_search_model};
+}
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use pipeline::legalize;
 #[cfg(target_arch = "wasm32")]
@@ -50,9 +108,19 @@ pub use web::cost_model as platform_cost_model;
 #[cfg(target_arch = "wasm32")]
 pub use web::cost_vector as platform_cost_vector;
 #[cfg(target_arch = "wasm32")]
-pub use web::search_model as platform_search_model;
-#[cfg(target_arch = "wasm32")]
 pub use web::simd_bytes as jit_vector_bytes;
+#[cfg(target_arch = "wasm32")]
+mod host_policy {
+    pub use super::web::{
+        search_model as platform_search_model, search_model as platform_frame_model,
+    };
+
+    // The portable compiler has no native named-row checkpoint.
+    pub(crate) fn checkpoint(_: &pixelflow_ir::Kernel) -> Option<u64> {
+        None
+    }
+}
+pub use host_policy::{platform_frame_model, platform_search_model};
 
 /// Lazily resolved cost model for the active compilation platform.
 pub static PLATFORM_COST_MODEL: std::sync::LazyLock<&'static pixelflow_search::egraph::CostModel> =
@@ -85,18 +153,75 @@ pub mod webgpu;
 /// Device comparison entry point for the opt-in schedule benchmarks.
 #[cfg(all(feature = "metal", feature = "schedule-experiment"))]
 pub mod metal_bench {
-    #[cfg(target_os = "macos")] // cfg-encapsulation: native benchmark entry
-    pub use crate::metal::compare_pixels;
-
-    /// Report missing device support when a benchmark explicitly requests Metal.
-    #[cfg(not(target_os = "macos"))] // cfg-encapsulation: unsupported benchmark target
-    pub fn compare_pixels(
-        _name: &str,
-        _kernel: &pixelflow_ir::Kernel,
-        _shape: pixelflow_ir::LatticeShape,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        Err("the Metal schedule benchmark requires macOS".into())
+    /// Fixed workload and randomization shared by all arms in a comparison.
+    #[derive(Clone, Copy)]
+    pub struct Trial<'a> {
+        /// Expression compiled in each arm.
+        pub kernel: &'a pixelflow_ir::Kernel,
+        /// Common output domain.
+        pub shape: pixelflow_ir::LatticeShape,
+        /// Reproducible interleave order.
+        pub seed: u64,
+        /// Number of timed rounds.
+        pub rounds: usize,
     }
+
+    /// Timed GPU comparisons at fixed input, with the incumbent first.
+    pub struct RunPair {
+        /// GPU nanoseconds per output. Empty when both schedules coincide.
+        pub samples: [Vec<f64>; 2],
+        /// The same tile and run height on the same kernel.
+        pub identical: bool,
+        /// Number of unequal packed words across the full output grid.
+        pub changed_outputs: usize,
+    }
+
+    /// Programs compiled from a single Metal kernel and each trial's full model.
+    pub struct ScheduleBatch<const N: usize> {
+        /// First identical MSL program and dispatch on this input.
+        pub ids: [usize; N],
+        /// GPU nanoseconds per output, empty for a cancelled comparison.
+        pub samples: [Vec<f64>; N],
+        /// Number of unequal packed words relative to the first program.
+        pub changed: [usize; N],
+    }
+
+    #[cfg(target_os = "macos")] // cfg-encapsulation: native benchmark entry
+    use crate::metal as device;
+
+    #[cfg(not(target_os = "macos"))] // cfg-encapsulation: unsupported benchmark target
+    mod device {
+        use pixelflow_ir::{Kernel, LatticeShape};
+        use pixelflow_search::egraph::decision::SearchModel;
+
+        /// Report missing device support when a benchmark explicitly requests Metal.
+        pub fn compare_pixels(
+            _name: &str,
+            _kernel: &Kernel,
+            _shape: LatticeShape,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            Err("the Metal schedule benchmark requires macOS".into())
+        }
+
+        /// Report missing device support when a benchmark explicitly requests Metal.
+        pub fn profile_schedules<const N: usize>(
+            _trial: super::Trial<'_>,
+            _models: [&SearchModel; N],
+            _cancel: impl FnOnce([usize; N]) -> bool,
+        ) -> Result<super::ScheduleBatch<N>, Box<dyn std::error::Error>> {
+            Err("the Metal schedule benchmark requires macOS".into())
+        }
+
+        /// Report missing device support when a benchmark explicitly requests Metal.
+        pub fn profile_runs(
+            _trial: super::Trial<'_>,
+            _models: [&SearchModel; 2],
+        ) -> Result<super::RunPair, Box<dyn std::error::Error>> {
+            Err("the Metal schedule benchmark requires macOS".into())
+        }
+    }
+
+    pub use device::{compare_pixels, profile_runs, profile_schedules};
 }
 
 pub mod web;

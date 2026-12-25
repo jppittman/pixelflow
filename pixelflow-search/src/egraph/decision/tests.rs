@@ -185,7 +185,7 @@ fn graph_keys_include_exploration_and_exclude_extraction_and_observers() {
     model.traversal.frame.invocations = 7;
     model.columns.search.ready = 6;
     assert_eq!(key(&model), default);
-    for change in 0..9 {
+    for change in 0..10 {
         let mut m = model.clone();
         let e = &mut m.exploration;
         match change {
@@ -197,12 +197,45 @@ fn graph_keys_include_exploration_and_exclude_extraction_and_observers() {
             5 => e.expansion.calls += 1,
             6 => e.keep_chain.shared += 1,
             7 => e.factor_guard.arms += 1,
+            8 => e.binding.swap_right += 1,
             _ => {
                 e.priorities.insert(RuleSet::production().ids()[0], 1);
             }
         }
         assert_ne!(key(&m), default);
     }
+}
+
+#[test]
+fn zero_priority_streams_a_bounded_prefix_until_a_callback_requests_the_batch() {
+    let run = |model: &SearchModel, expected_reads| {
+        let reads = std::cell::Cell::new(0);
+        let inputs = (0..3).inspect(|_| reads.set(reads.get() + 1));
+        let first = model
+            .evaluator()
+            .scan(
+                inputs,
+                crate::egraph::decision::Columns(schedule::COLUMNS, schedule::Weights::ZERO.row()),
+                |&i| {
+                    (
+                        Site::Ready(Group(i)),
+                        schedule::Inputs::default().row(),
+                        Default::default(),
+                    )
+                },
+            )
+            .next();
+        assert_eq!(reads.get(), expected_reads);
+        first
+    };
+    assert_eq!(run(SearchModel::production(), 1), Some(0));
+    let observed = SearchModel::default().observe(|row| assert_eq!(row.priority, Some(0)));
+    assert_eq!(run(&observed, 3), Some(0));
+    let reverse = SearchModel::default().with_scheduler(|batch| {
+        assert_eq!(batch.len(), 3);
+        vec![2, 1, 0]
+    });
+    assert_eq!(run(&reverse, 3), Some(2));
 }
 
 #[test]
@@ -225,11 +258,30 @@ fn replay_of_stock_rows_leaves_the_sweep_and_extraction_unchanged() {
         )
     };
     let (model, sites) = observed();
+    let sweeps = Arc::new(Mutex::new(Vec::new()));
+    let seen = sweeps.clone();
+    let model = model.with_scheduler(move |rows| {
+        if matches!(rows[0].site, Site::Rule(_)) {
+            assert_eq!(rows.len(), 1);
+            let inputs = rule::Inputs::from_row(rows[0].inputs.try_into().expect("rule vector"));
+            seen.lock().unwrap().push(inputs);
+        }
+        rows.iter().map(|row| row.score).collect()
+    });
     assert_eq!(run(SearchModel::production()), run(&model));
+    let rounds = sweeps.lock().unwrap();
+    assert_eq!(rounds[0].applications, 0);
+    assert!(rounds[1].applications > 0);
+    assert_eq!(
+        rounds[0].classes + rounds[0].room,
+        rounds[1].classes + rounds[1].room
+    );
     let log = sites.lock().unwrap();
     for site in [
         Site::Band("blitz"),
         Site::Growth("blitz"),
+        Site::Floor("blitz"),
+        Site::Iterations("blitz"),
         Site::Applications("blitz"),
         Site::Own(Some(OpKind::Sin), Variance::X),
         Site::RunShared,
@@ -240,6 +292,7 @@ fn replay_of_stock_rows_leaves_the_sweep_and_extraction_unchanged() {
         assert!(log.contains(&site), "missing {site:?}");
     }
     assert!(log.iter().any(|s| matches!(s, Site::Rule(_))));
+    assert!(log.iter().any(|s| matches!(s, Site::PartialRebuild(_))));
     assert!(log.iter().any(|s| matches!(s, Site::Class(..))));
     assert!(log.iter().any(|s| matches!(s, Site::Match(..))));
     assert!(log.iter().any(|s| matches!(s, Site::TreeMember(..))));
@@ -333,6 +386,161 @@ fn priorities_reorder_real_matches_without_relaxing_one_application() {
     assert_eq!(run(&model), (1, 2));
     model.exploration.priorities.insert(rules.ids()[1], 8);
     assert_eq!(run(&model), (2, 1), "equal scores retain rule order");
+
+    // Supply just a numeric rule schedule. Other batches use their linear scores.
+    let model = model.with_scheduler(|batch| {
+        if matches!(batch[0].site, Site::Rule(_)) {
+            assert_eq!(batch.len(), 2);
+            assert_eq!(batch[0].columns, rule::COLUMNS);
+            return vec![1, 0];
+        }
+        batch.iter().map(|row| row.score).collect()
+    });
+    assert_eq!(run(&model), (1, 2));
+    assert!(
+        Optimizer::production()
+            .model(&model)
+            .saturation_key()
+            .is_none()
+    );
+}
+
+/// a*b + a*b*c has legal factorizations b*(a+a*c) and a*(b+b*c).
+/// The former uses a swapped port of the first product pair.
+fn two_factors(opt: &Optimizer) -> (crate::egraph::Saturation, EClassId, [EClassId; 2]) {
+    let mut g = opt.egraph();
+    let [a, b, c] = [0, 1, 2].map(|i| g.add(ENode::Var(i)));
+    let mul = |x, y| ENode::apply(OpKind::Mul, &[x, y]);
+    let ab = g.add(mul(a, b));
+    let ac = g.add(mul(a, c));
+    let bc = g.add(mul(b, c));
+    let first = g.add(mul(b, ac));
+    let second = g.add(mul(a, bc));
+    let rhs = g.union(first, second);
+    g.rebuild();
+    let root = g.add(ENode::apply(OpKind::Add, &[ab, rhs]));
+    (g, root, [b, a])
+}
+
+#[test]
+fn binding_matrix_changes_the_committed_factor_at_one_application() {
+    use crate::egraph::policy::{Candidate, Decision, Policy, SearchContext};
+    use crate::math::algebra::Factor;
+    struct Inspect;
+    impl Policy for Inspect {
+        fn evaluate(&self, _: SearchContext, candidates: &[Candidate<'_>]) -> Vec<Decision> {
+            assert_eq!(candidates.len(), 1);
+            let app = candidates[0].applications().next().expect("factor preview");
+            let crate::egraph::policy::Change::Delta { created, .. } = app.change else {
+                panic!("expected a concrete factor preview");
+            };
+            assert_eq!(created.last().expect("product").op, Some(OpKind::Mul));
+            vec![Decision::Explore(1.0)]
+        }
+    }
+    let rules = RuleSet::new(vec![Factor::new(OpKind::Add, OpKind::Mul)]);
+    let run = |model: &SearchModel, guide: Option<Box<dyn Policy>>, winner: usize| {
+        let mut opt = Optimizer::production()
+            .rules(rules.clone())
+            .model(model)
+            .guide(guide)
+            .budget(Budget::Applications(1));
+        let (mut g, root, common) = two_factors(&opt);
+        let stats = opt.saturate_term(&mut g);
+        assert_eq!(stats.applications, 1);
+        let factors: Vec<_> = g
+            .nodes(root)
+            .filter(|n| n.op() == Some(OpKind::Mul))
+            .map(|n| g.find(n.children_slice()[0]))
+            .collect();
+        assert_eq!(factors, [common[winner]]);
+    };
+    let rows = Arc::new(Mutex::new(Vec::new()));
+    let log = rows.clone();
+    let base = SearchModel::default().observe(move |row| {
+        if let Site::RewriteBinding(_, _, tag, ordinal) = row.site {
+            assert_eq!(row.site.row(), "exploration.binding");
+            assert_eq!(row.columns, binding::COLUMNS);
+            log.lock()
+                .unwrap()
+                .push((tag, ordinal, row.inputs.to_vec(), row.score));
+        }
+    });
+    let ordered = base
+        .reweighted([(("exploration.binding", "swap_left"), 3)])
+        .expect("registered binding row");
+    run(&ordered, None, 1);
+    {
+        let seen = rows.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let tag = seen[0].0;
+        assert_eq!(seen[0], (tag, 0, vec![0, 0, 0, 0, 1, 0, 0, 2, 1], 3));
+        assert_eq!(seen[1], (tag, 1, vec![0, 1, 1, 0, 0, 0, 0, 2, 0], 0));
+    }
+    run(&base, None, 0);
+    run(&ordered, Some(Box::new(Inspect)), 1);
+    // The learned binding hook chooses from actual matches, before commit.
+    // Replay the same two keys with a learned one-bit discriminator.
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let captured = keys.clone();
+    let probe = SearchModel::default().with_binding_rank(move |row, key| {
+        captured.lock().unwrap().push(key);
+        row.score
+    });
+    run(&probe, None, 0);
+    let [a, b]: [u64; 2] = keys.lock().unwrap().clone().try_into().unwrap();
+    assert_ne!(a, b);
+    let bit = (a ^ b).trailing_zeros();
+    let head =
+        SearchModel::default().with_binding_rank(move |_, key| u128::from(((key ^ b) >> bit) & 1));
+    run(&head, None, 1);
+    // No observer. Either coefficient can decide the trade-off. A tie
+    // at nonzero cost must still keep the first binding.
+    for (priority, winner) in [(1, 1), (3, 0), (4, 0)] {
+        let tuned = SearchModel::default()
+            .reweighted([
+                (("exploration.binding", "swap_left"), 3),
+                (("exploration.binding", "right_member"), priority),
+            ])
+            .expect("valid binding prices");
+        run(&tuned, None, winner);
+    }
+}
+
+#[cfg(feature = "native-api")]
+#[test]
+fn projected_factor_preview_and_manual_commit_use_the_same_schedule() {
+    let (rules, audit) = RuleSet::checked_runtime_matrices();
+    let mut model = SearchModel::default();
+    model.exploration.binding.swap_left = 1;
+    let opt = Optimizer::production().rules(rules).model(&model);
+    let (mut g, root, [_, ordered]) = two_factors(&opt);
+    let target = g
+        .find_rewrite_matches()
+        .into_iter()
+        .find(|t| t.class_id == root && g.rules().rule(t.rule_idx).name() == "factor")
+        .expect("factor target");
+    let preview = g
+        .preview_predicted_rewrite(&target)
+        .expect("factor preview");
+    assert_eq!(
+        preview.minted.last().expect("product").children_slice()[0],
+        ordered
+    );
+    assert!(g.apply_single_rule(target.rule_idx, target.class_id, target.tag));
+    assert_eq!(g.application_count(), 1);
+    assert!(
+        g.nodes(root)
+            .any(|n| n.op() == Some(OpKind::Mul) && n.children_slice()[0] == ordered)
+    );
+    let row = audit
+        .counts()
+        .find(|r| r.rule == "factor")
+        .expect("audited factor");
+    assert_eq!(
+        row.ordered, 2,
+        "both the preview and the commit must use the ordered binding"
+    );
 }
 
 // A read-only matcher makes the visitation order visible without touching
@@ -482,7 +690,7 @@ fn path_breaks_work_ties_only_when_the_matrix_requests_it() {
 fn both_member_bounds_use_the_configured_rows() {
     let mut m = SearchModel::default();
     let e = m.extraction_mut();
-    assert_eq!(e.member_order().floor(13, 9), [13, 9]);
+    assert_eq!(e.member_floor(13, 9), [13, 9]);
     e.member = member::Weights {
         critical_path: 3,
         local: 99,
@@ -494,7 +702,7 @@ fn both_member_bounds_use_the_configured_rows() {
         ..member::Weights::ZERO
     };
     // A child's local work and dependencies are not lower bounds for its parent.
-    assert_eq!(e.member_order().floor(13, 9), [27, 65]);
+    assert_eq!(e.member_floor(13, 9), [27, 65]);
 }
 
 #[test]
@@ -520,7 +728,7 @@ fn guards_and_variance_are_repriced_in_both_passes_and_on_output() {
         let dag = extract_dag_scoped(&g, root, &m.costs, shape);
         let price = dag.cost();
         assert_eq!(price.tree, price.dag);
-        assert_eq!(dag.report.audit.unwrap().claimed, price.tree);
+        assert_eq!(dag.report.audit.claimed, price.tree);
         price.dag
     };
     // This traversal walks X inside every row. X-only work runs 15
@@ -624,11 +832,15 @@ fn runtime_reuses_a_graph_on_repricing_and_resaturates_for_a_new_policy() {
 }
 
 #[test]
-fn cache_observations_include_setup_and_only_price_nontrivial_reuse() {
+fn cache_observations_include_setup_and_dominated_reuse() {
     use crate::runtime::tiles::cache_cost::Inputs;
     let (mut model, log) = observed();
-    assert!(model.prefers_reuse(4, 0, || panic!("strict dominance proves reuse")));
-    assert!(log.lock().unwrap().is_empty());
+    assert!(model.prefers_reuse(4, 0, || 6));
+    assert_eq!(
+        &*log.lock().unwrap(),
+        &[Site::Call("materialize"), Site::Call("reuse")]
+    );
+    log.lock().unwrap().clear();
     model.calls.materialize.setup = 3;
     let inputs = Inputs {
         setup: 5,
@@ -691,5 +903,607 @@ fn exact_induction_uses_replayable_prices_with_sample_ties() {
     assert_eq!(
         &*events.lock().unwrap(),
         &[Site::SampleCounter, Site::IndexCounter].repeat(3)
+    );
+}
+
+#[test]
+fn binding_row_can_prefer_a_reusable_fma_on_the_right() {
+    use crate::math::fusion::FmaFusion;
+    let run = |weights: binding::Weights, expected: usize| {
+        let mut model = SearchModel::default();
+        model.exploration.binding = weights;
+        let mut opt = Optimizer::production()
+            .rules(RuleSet::new(vec![FmaFusion::new()]))
+            .model(&model)
+            .budget(Budget::Applications(1));
+        let mut graph = opt.egraph();
+        let [a, b, c, d] = [0, 1, 2, 3].map(|i| graph.add(ENode::Var(i)));
+        let ab = graph.add(ENode::apply(OpKind::Mul, &[a, b]));
+        let cd = graph.add(ENode::apply(OpKind::Mul, &[c, d]));
+        let add = graph.add(ENode::apply(OpKind::Add, &[ab, cd]));
+        let fmas = [
+            ENode::apply(OpKind::MulAdd, &[a, b, cd]),
+            ENode::apply(OpKind::MulAdd, &[c, d, ab]),
+        ];
+        graph.add(fmas[1]);
+        let before = graph.num_classes();
+        let stats = opt.saturate_term(&mut graph);
+        assert_eq!(stats.applications, 1);
+        assert_eq!(graph.num_classes() - before, usize::from(expected == 0));
+        assert!(graph.nodes(add).any(|n| n == &fmas[expected]));
+        assert!(!graph.nodes(add).any(|n| n == &fmas[1 - expected]));
+    };
+    run(binding::Weights::ZERO, 0);
+    run(
+        binding::Weights {
+            ordered: 1,
+            ..binding::Weights::ZERO
+        },
+        1,
+    );
+    run(
+        binding::Weights {
+            minted: 1,
+            ..binding::Weights::ZERO
+        },
+        1,
+    );
+    run(
+        binding::Weights {
+            minted: 1,
+            swap_root: 2,
+            ..binding::Weights::ZERO
+        },
+        0,
+    );
+}
+
+#[test]
+fn shared_visit_order_selects_which_sine_to_reuse_without_buying_a_cycle() {
+    // a = sin(x), b = sin(-x). Each can use the other's negation,
+    // including subtraction from -0. Taking both rewrites would recurse.
+    let mut graph = EGraph::new();
+    let x = graph.add(ENode::Var(0));
+    let neg_x = graph.add(ENode::apply(OpKind::Neg, &[x]));
+    let a = graph.add(ENode::apply(OpKind::Sin, &[x]));
+    let b = graph.add(ENode::apply(OpKind::Sin, &[neg_x]));
+    let minus_b = graph.add(ENode::apply(OpKind::Neg, &[b]));
+    let minus_a = graph.add(ENode::apply(OpKind::Neg, &[a]));
+    let zero = graph.add(ENode::constant(-0.0));
+    let subtract_b = graph.add(ENode::apply(OpKind::Sub, &[zero, b]));
+    graph.union(a, minus_b);
+    graph.union(a, subtract_b);
+    graph.union(b, minus_a);
+    let root = graph.add(ENode::apply(OpKind::Mul, &[a, b]));
+    graph.rebuild();
+
+    let run = |mut model: SearchModel| {
+        for (op, cost) in [
+            (OpKind::Sin, 20),
+            (OpKind::Neg, 1),
+            (OpKind::Sub, 1),
+            (OpKind::Mul, 1),
+        ] {
+            model.costs.set_cost(op, cost);
+        }
+        let chosen = extract_dag(&graph, root, &model.costs);
+        assert_eq!(chosen.report.objective, ExtractionObjective::Shared);
+        let pick = |id| {
+            let class = graph.find(id);
+            let index = chosen.choices[class.index()].expect("both factors are used");
+            graph
+                .nodes(class)
+                .nth(index)
+                .expect("chosen factor")
+                .op()
+                .expect("operation")
+        };
+        (pick(a), pick(b), chosen.dag_cost)
+    };
+    let (stock, log) = observed();
+    let expected = (OpKind::Sin, OpKind::Neg, 22);
+    assert_eq!(run(SearchModel::default()), expected);
+    // The full priority batches must select the same member in each side
+    // of this cyclic component as the incremental heap and stock retries.
+    let replay =
+        SearchModel::default().with_scheduler(|rows| rows.iter().map(|row| row.score).collect());
+    assert_eq!(run(replay), expected);
+    assert_eq!(run(stock.clone()), expected);
+    let forward = stock
+        .reweighted([(("costs.extraction.root_visit", "remaining"), 1)])
+        .unwrap();
+    assert_eq!(run(forward.clone()), (OpKind::Neg, OpKind::Sin, 23));
+    let last = forward
+        .reweighted([(("costs.extraction.root_alternative", "remaining"), 1)])
+        .unwrap();
+    assert_eq!(run(last), (OpKind::Sub, OpKind::Sin, 23));
+
+    let log = log.lock().unwrap();
+    for site in [
+        Site::ComponentVisit(Group::of(a)),
+        Site::ComponentAlternative(Group::of(a), 1),
+        Site::RootVisit(Group::of(a)),
+        Site::RootAlternative(Group::of(a), 2),
+    ] {
+        assert!(log.contains(&site), "missing {site:?}");
+    }
+}
+
+#[test]
+fn component_order_reverses_which_late_guard_wins() {
+    // A = |x|, B = |-x|. Each guard can share the opposite magnitude,
+    // but only after the two (slightly dearer) maxima have settled.
+    let mut graph = EGraph::new();
+    let x = graph.add(ENode::Var(0));
+    let nx = graph.add(ENode::apply(OpKind::Neg, &[x]));
+    let zero = graph.add(ENode::constant(0.0));
+    let lt = graph.add(ENode::apply(OpKind::Lt, &[x, zero]));
+    let gt = graph.add(ENode::apply(OpKind::Gt, &[x, zero]));
+    let a = graph.add(ENode::apply(OpKind::Abs, &[x]));
+    let b = graph.add(ENode::apply(OpKind::Abs, &[nx]));
+    let c = graph.add(ENode::apply(OpKind::Max, &[b, zero]));
+    let d = graph.add(ENode::apply(OpKind::Max, &[a, zero]));
+    let via_b = graph.add(ENode::apply(OpKind::If, &[lt, c, x]));
+    let via_a = graph.add(ENode::apply(OpKind::If, &[gt, d, nx]));
+    let ge = graph.add(ENode::apply(OpKind::Ge, &[x, zero]));
+    let swapped = graph.add(ENode::apply(OpKind::If, &[ge, x, c]));
+    graph.union(a, via_b);
+    graph.union(a, swapped);
+    graph.union(b, via_a);
+    let root = graph.add(ENode::apply(OpKind::Add, &[a, b]));
+    graph.rebuild();
+
+    let (mut stock, _) = observed();
+    for (op, cost) in [
+        (OpKind::Abs, 60),
+        (OpKind::Max, 3),
+        (OpKind::Neg, 1),
+        (OpKind::Lt, 1),
+        (OpKind::Gt, 1),
+        (OpKind::Ge, 1),
+        (OpKind::If, 1),
+    ] {
+        stock.costs.set_cost(op, cost);
+    }
+    // Isolate component refinement from the later root sweep.
+    stock.extraction_mut().run_shared.fixed = 2;
+    let run = |model: &SearchModel| {
+        let chosen = extract_dag(&graph, root, &model.costs);
+        assert_eq!(chosen.report.objective, ExtractionObjective::TreeOnly);
+        [a, b].map(|class| chosen.choices[graph.find(class).index()].expect("chosen magnitude"))
+    };
+    assert_eq!(run(&stock), [1, 0]);
+    let reverse = stock
+        .reweighted([(("costs.extraction.component_visit", "remaining"), 1)])
+        .unwrap();
+    assert_eq!(run(&reverse), [0, 1]);
+    let swapped = stock
+        .reweighted([(("costs.extraction.component_alternative", "remaining"), 1)])
+        .unwrap();
+    assert_eq!(run(&swapped), [2, 0]);
+}
+
+#[test]
+fn ordered_probe_changes_the_committed_expression_with_equal_op_counts() {
+    let mut g = EGraph::new();
+    let x = g.add(ENode::Var(0));
+    let y = g.add(ENode::Var(1));
+    let a = g.add(ENode::apply(OpKind::Add, &[x, y]));
+    let b = g.add(ENode::apply(OpKind::Add, &[y, x]));
+    let root = g.union(a, b);
+    g.rebuild();
+    let first = |preferred| {
+        let mut m = SearchModel::default().with_focus(move |scope, at| {
+            if scope != "extract"
+                || at(&[]) != Some(0x100 + u64::from(OpKind::Add.marshal().to_bytes()[0]))
+            {
+                return vec![];
+            }
+            let cost = if at(&[0]) == Some(preferred) { 1 } else { 100 };
+            vec![(("costs.extraction.node", "xy"), cost)]
+        });
+        m.costs.set_cost(OpKind::Add, 1);
+        let dag = extract_dag(&g, root, &m.costs);
+        let (arena, id) = dag.to_arena(g.as_frozen());
+        focus::token(arena.term(id), &[0])
+    };
+    assert_eq!(first(0x300), Some(0x300));
+    assert_eq!(first(0x301), Some(0x301));
+}
+
+#[test]
+#[should_panic(expected = "cannot alter fixed budget row")]
+fn direct_attention_may_observe_but_never_change_the_application_budget() {
+    let model =
+        SearchModel::default().with_focus(|_, _| vec![(("exploration.applications", "fixed"), 0)]);
+    drop(model.focused("budget", Kernel::x().term()));
+}
+
+#[test]
+fn local_peel_prices_choose_between_ordered_bodies_with_one_application() {
+    use crate::egraph::PeelFold;
+    use pixelflow_ir::{Binder, Bound, Fold, Monoid};
+
+    // Both folds have identical operation counts, bounds, and static prices.
+    // Only the position of x in the body distinguishes the two candidates.
+    let run = |port: u16| {
+        let model = SearchModel::default().with_focus(move |scope, at| {
+            if scope != "peel" {
+                return vec![];
+            }
+            assert_eq!(
+                at(&[]),
+                Some(0x200 + u64::from(OpKind::Add.marshal().to_bytes()[0]))
+            );
+            assert_eq!(
+                at(&[0]),
+                Some(0x100 + u64::from(OpKind::Sub.marshal().to_bytes()[0]))
+            );
+            assert_eq!(at(&[1]), None, "literal bounds have no operand ports");
+            let selected = at(&[0, port]) == Some(0x300);
+            vec![(("exploration.peel.skip", "fixed"), u32::from(selected))]
+        });
+        let mut opt = Optimizer::production()
+            .rules(RuleSet::new(vec![Box::new(PeelFold)]))
+            .model(&model)
+            .budget(Budget::Applications(1));
+        assert!(opt.saturation_key().is_none());
+        let mut graph = opt.egraph();
+        let binder = Binder::from_slot(0).expect("binder");
+        let i = graph.add(ENode::Var(binder.var()));
+        let x = graph.add(ENode::Var(0));
+        let roots = [[x, i], [i, x]].map(|args| {
+            let body = graph.add(ENode::apply(OpKind::Sub, &args));
+            let fold = Fold::new(Monoid::SUM, binder);
+            graph.add(ENode::reduce(fold, Bound::Lit(0), Bound::Lit(8), body))
+        });
+        assert_eq!(opt.saturate_term(&mut graph).applications, 1);
+        roots.map(|root| {
+            graph
+                .nodes(graph.find(root))
+                .any(|node| node.shape() == Some(OpKind::Add))
+        })
+    };
+    assert_eq!(run(0), [true, false]);
+    assert_eq!(run(1), [false, true]);
+}
+
+#[test]
+fn even_peel_admission_changes_the_committed_fold_in_both_searches() {
+    use crate::egraph::policy::{Candidate, Change, Decision, Policy, SearchContext};
+    use crate::egraph::{HalveFold, PeelFold};
+    use pixelflow_ir::{Binder, Bound, Fold, Monoid};
+
+    struct Inspect(OpKind);
+    impl Policy for Inspect {
+        fn evaluate(&self, _: SearchContext, candidates: &[Candidate<'_>]) -> Vec<Decision> {
+            let first = candidates.first().expect("a fold decomposition");
+            let app = first.applications().next().expect("a fold preview");
+            let Change::Delta { created, .. } = app.change else {
+                panic!("expected a concrete fold plan");
+            };
+            assert_eq!(created.last().expect("plan root").op, Some(self.0));
+            vec![Decision::Explore(1.0); candidates.len()]
+        }
+    }
+
+    // Fix both searches at one application, in peel-before-halve order.
+    let rules = RuleSet::new(vec![Box::new(PeelFold), Box::new(HalveFold)]);
+    let run = |model: &SearchModel, guide: Option<Box<dyn Policy>>, expected: OpKind| {
+        let mut opt = Optimizer::production()
+            .rules(rules.clone())
+            .model(model)
+            .guide(guide)
+            .budget(Budget::Applications(1));
+        let mut graph = opt.egraph();
+        let binder = Binder::from_slot(0).expect("binder");
+        let body = graph.add(ENode::Var(binder.var()));
+        let fold = Fold::new(Monoid::SUM, binder);
+        let original = ENode::reduce(fold, Bound::Lit(0), Bound::Lit(8), body);
+        let root = graph.add(original);
+        let stats = opt.saturate_term(&mut graph);
+        assert_eq!(stats.applications, 1);
+        let node = graph
+            .nodes(graph.find(root))
+            .find(|n| **n != original)
+            .expect("committed decomposition");
+        assert_eq!(node.shape(), Some(expected));
+        if expected == OpKind::Reduce {
+            let range = node.known_range().expect("halved literal range");
+            assert_eq!((range.len(), range.stride()), (4, 2));
+        } else {
+            let [tail, last] = node.children_slice() else {
+                panic!("expected final combine")
+            };
+            assert_eq!(
+                graph
+                    .nodes(graph.find(*tail))
+                    .find_map(ENode::known_range)
+                    .expect("tail")
+                    .range(),
+                0..7
+            );
+            assert!(
+                graph
+                    .nodes(graph.find(*last))
+                    .any(|n| n == &ENode::constant(7.0))
+            );
+        }
+    };
+    let (stock, sites) = observed();
+    let tuned = stock
+        .reweighted([(("exploration.peel.skip", "fixed"), 1)])
+        .unwrap();
+    let tie = tuned
+        .reweighted([
+            (("exploration.peel.offer", "trips"), 1),
+            (("exploration.peel.skip", "fixed"), 8),
+        ])
+        .unwrap();
+    let key = |model: &SearchModel| {
+        Optimizer::production()
+            .model(model)
+            .saturation_key()
+            .unwrap()
+    };
+    assert_ne!(key(&stock), key(&tuned));
+
+    for (model, expected) in [
+        (&stock, OpKind::Reduce),
+        (&tuned, OpKind::Add),
+        (&tie, OpKind::Reduce),
+    ] {
+        run(model, None, expected);
+        run(model, Some(Box::new(Inspect(expected))), expected);
+    }
+    let sites = sites.lock().unwrap();
+    for row in ["exploration.peel.offer", "exploration.peel.skip"] {
+        assert!(sites.iter().any(|site| site.row() == row), "missing {row}");
+    }
+}
+
+#[cfg(feature = "provenance-journal")]
+#[test]
+fn only_a_committed_binding_receives_credit() {
+    use crate::egraph::native::{ApplicationMask, KeepJournal};
+    use crate::math::algebra::Factor;
+
+    let opt = Optimizer::production()
+        .rules(RuleSet::new(vec![Factor::new(OpKind::Add, OpKind::Mul)]))
+        .observe(Some(Box::new(KeepJournal)));
+    let (mut graph, root, _) = two_factors(&opt);
+    graph.record_binding_choices();
+    let target = graph
+        .find_rewrite_matches()
+        .into_iter()
+        .find(|t| t.class_id == root)
+        .expect("factor site");
+    graph.preview_predicted_rewrite(&target).expect("preview");
+    assert_eq!(graph.journal().recorded_count(), 0);
+    graph.set_replay_mask(Some(ApplicationMask::leave_one_out(0)));
+    let late = binding::Weights {
+        from_end: 1,
+        ..binding::Weights::ZERO
+    };
+    assert!(!graph.apply_with_binding_prices(&target, late));
+    assert_eq!(graph.journal().recorded_count(), 0);
+    assert_eq!(graph.application_count(), 0);
+    assert!(graph.apply_single_rule(target.rule_idx, target.class_id, target.tag));
+    assert_eq!(graph.journal().recorded_count(), 1);
+    let (_, record) = graph
+        .journal()
+        .applications()
+        .next()
+        .expect("committed factor");
+    let choice = record.binding.as_ref().expect("factor alternatives");
+    assert_eq!(choice.tag, target.tag.as_u64());
+    assert_eq!(choice.alternatives.len(), 2);
+    assert_eq!(choice.chosen, 0, "intervention leaked to continuation");
+    assert_eq!(choice.weights, binding::Weights::ZERO);
+}
+
+#[test]
+fn registered_schemas_are_strict_extensions_with_exact_labels() {
+    let all = SearchModel::default().coefficients();
+    assert_eq!(
+        DecisionSchema::identify(&all),
+        Some(DecisionSchema::current())
+    );
+    let mut previous = 0;
+    for &schema in DecisionSchema::ALL {
+        assert!(schema.version() > previous);
+        previous = schema.version();
+        assert_eq!(DecisionSchema::from_version(previous), Some(schema));
+        let mut table = schema.project(all.clone());
+        assert_eq!(DecisionSchema::identify(&table), Some(schema));
+        assert!(table.keys().all(|k| schema.includes(k.0)));
+        let (&(row, _), _) = table.first_key_value().unwrap();
+        table.pop_first();
+        table.insert((row, "unregistered_column"), 0);
+        assert_eq!(DecisionSchema::identify(&table), None);
+    }
+    assert_eq!(DecisionSchema::from_version(0), None);
+    assert!(budget(Site::Applications("blitz").row()));
+    assert!(!budget(Site::Call("band").row()));
+}
+
+#[test]
+fn dense_parameters_round_trip_and_control_the_real_schedule() {
+    let model = SearchModel::default();
+    let mut params = model.parameters();
+    let names = model.coefficients();
+    assert_eq!(
+        model.with_parameters(&params).unwrap().coefficients(),
+        names
+    );
+    let width = names.len();
+    assert_eq!(
+        model.with_parameters(&params[1..]).unwrap_err(),
+        CoefficientError::Width {
+            expected: width,
+            actual: width - 1
+        }
+    );
+    for (name, value) in [
+        (("exploration.blitz.iterations", "fixed"), 7),
+        (("exploration.blitz.iterations", "classes"), 2),
+        (("exploration.blitz.floor", "fixed"), 600),
+        (("exploration.rebuild", "fixed"), 0),
+    ] {
+        let index = names
+            .keys()
+            .position(|&key| key == name)
+            .expect("registered parameter");
+        params[index] = value;
+    }
+    let tuned = model.with_parameters(&params).unwrap();
+    let limits = Optimizer::production()
+        .model(&tuned)
+        .limits_for(InputSize { classes: 4 });
+    assert_eq!((limits.iterations, limits.minted), (15, 600));
+    assert_eq!(tuned.exploration.rebuild.fixed, 0);
+    assert_eq!(model.parameters(), names.into_values().collect::<Vec<_>>());
+    params.push(0);
+    assert!(matches!(
+        model.with_parameters(&params),
+        Err(CoefficientError::Width { .. })
+    ));
+    let inputs = size::Inputs::from_row([1, 4]);
+    assert_eq!(inputs.row(), [1, 4]);
+    let matrix = [[0, 2], [10, 1]].map(size::Weights::from_row);
+    assert_eq!(inputs.project(matrix), [8, 14]);
+}
+
+#[test]
+#[should_panic(expected = "scheduler must return one priority per row at exploration.blitz.loss")]
+fn missing_priorities_fail_at_the_producing_site() {
+    let model = SearchModel::default().with_scheduler(|_| Vec::new());
+    let _limits = Optimizer::production()
+        .model(&model)
+        .limits_for(InputSize { classes: 4 });
+}
+
+#[test]
+fn scheduler_and_observer_share_the_batch_and_recompute_on_every_run() {
+    use crate::runtime::optimize_runtime_with_search;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let model = SearchModel::default()
+        .with_scheduler(|batch| {
+            assert!(batch.iter().all(|row| row.columns == batch[0].columns));
+            assert!(batch.iter().all(|row| row.priority.is_none()));
+            if matches!(batch[0].site, Site::Band(_)) {
+                assert_eq!(batch.len(), 3);
+                return vec![9, 0, 8];
+            }
+            batch.iter().map(|row| row.score).collect()
+        })
+        .observe(move |row| {
+            log.lock()
+                .unwrap()
+                .push((row.site, row.score, row.priority))
+        });
+    let k = Kernel::x().sin().add(&Kernel::constant(17.25));
+    for _ in 0..2 {
+        seen.lock().unwrap().clear();
+        let _term = optimize_runtime_with_search(k.term(), LatticeShape::POINT, &model).unwrap();
+        let rows = seen.lock().unwrap();
+        assert!(
+            rows.iter()
+                .any(|&(s, _, p)| s == Site::Band("rapid") && p == Some(0))
+        );
+        assert!(rows.iter().any(|&(s, _, _)| s == Site::Iterations("rapid")));
+        assert!(
+            rows.iter()
+                .any(|&(s, _, p)| matches!(s, Site::Rule(_)) && p.is_some())
+        );
+        assert!(
+            rows.iter()
+                .any(|&(s, _, p)| matches!(s, Site::Ready(_)) && p.is_some())
+        );
+        assert!(
+            rows.iter()
+                .any(|&(s, _, p)| matches!(s, Site::Own(..)) && p.is_none())
+        );
+    }
+}
+
+#[test]
+fn retry_order_is_a_vector_independent_of_the_witness_price() {
+    use crate::egraph::{Alternatives, Member};
+    let alternatives = Alternatives::from_classes(0, |i| match i {
+        0 => vec![Member::Apply(OpKind::Add, vec![1, 2])],
+        1 => vec![
+            Member::Apply(OpKind::Add, vec![3, 4]),
+            Member::Apply(OpKind::Add, vec![4, 3]),
+        ],
+        2 => vec![
+            Member::Apply(OpKind::Mul, vec![3, 4]),
+            Member::Apply(OpKind::Mul, vec![4, 3]),
+        ],
+        3 => vec![Member::Var(0)],
+        4 => vec![Member::Var(1)],
+        _ => panic!("unknown class"),
+    });
+    let run = |weights| {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let log = observed.clone();
+        let mut model = SearchModel::default().observe(move |row| {
+            if matches!(row.site, Site::Revisit(_)) {
+                assert_eq!(row.columns, schedule::COLUMNS);
+                log.lock()
+                    .unwrap()
+                    .push((row.inputs[0], row.priority.expect("scheduled")));
+            }
+        });
+        model.extraction_mut().revisit = weights;
+        let result = alternatives.extract(&model.costs, LatticeShape::POINT);
+        let visits = observed.lock().unwrap().clone();
+        (result.cost, visits)
+    };
+    let (cost, backwards) = run(Extraction::DEFAULT.revisit);
+    let (other, forwards) = run(schedule::Weights {
+        position: 1,
+        ..schedule::Weights::ZERO
+    });
+    assert_eq!(cost, other);
+    assert_eq!(backwards, [(0, 1), (1, 0)]);
+    assert_eq!(forwards, [(0, 0), (1, 1)]);
+}
+
+#[test]
+fn scheduler_compares_current_ready_classes_together() {
+    use crate::egraph::{Alternatives, Member};
+    let alternatives = Alternatives::from_classes(0, |i| match i {
+        0 => vec![Member::Apply(OpKind::Add, vec![1, 2])],
+        1 => vec![Member::Var(0), Member::Apply(OpKind::Neg, vec![2])],
+        2 => vec![Member::Var(1), Member::Apply(OpKind::Neg, vec![1])],
+        _ => panic!("unknown class"),
+    });
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let log = batches.clone();
+    let model = SearchModel::default().with_scheduler(move |batch| {
+        if matches!(batch[0].site, Site::Ready(_)) {
+            log.lock()
+                .unwrap()
+                .push(batch.iter().map(|row| row.site).collect::<Vec<_>>());
+            return (0..batch.len() as u128).rev().collect();
+        }
+        batch.iter().map(|row| row.score).collect()
+    });
+    let result = alternatives.extract(&model.costs, LatticeShape::POINT);
+    let batches = batches.lock().unwrap();
+    assert_eq!(batches[0].len(), 2);
+    assert_ne!(batches[0][0], batches[0][1]);
+    assert_eq!(
+        batches[1],
+        [batches[0][0]],
+        "the second entry should have settled first"
+    );
+    assert_eq!(
+        result.cost,
+        alternatives
+            .extract(&SearchModel::production().costs, LatticeShape::POINT)
+            .cost
     );
 }

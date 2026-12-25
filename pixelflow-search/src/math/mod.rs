@@ -53,6 +53,7 @@
 //! IS the trig angle addition rule via Euler's identity.
 
 pub mod algebra;
+mod bindings;
 pub mod exp;
 pub mod fusion;
 pub mod inflate;
@@ -112,6 +113,10 @@ pub use trig::{
 /// use [`all_rules`] which returns 62 rules.
 #[must_use]
 pub fn all_math_rules() -> Vec<Box<dyn Rewrite>> {
+    crate::egraph::RuleSet::compiled_math()
+}
+
+fn math_declarations() -> Vec<Box<dyn Rewrite>> {
     let mut rules = Vec::new();
     rules.extend(algebra_rules());
     rules.extend(parity_rules());
@@ -129,10 +134,15 @@ pub fn all_math_rules() -> Vec<Box<dyn Rewrite>> {
 /// node, so it costs nothing for derivative-free kernels.
 #[must_use]
 pub fn all_rules() -> Vec<Box<dyn Rewrite>> {
-    let mut rules = all_math_rules();
+    crate::egraph::RuleSet::compiled_rules()
+}
+
+pub(crate) fn declarations() -> (usize, Vec<Box<dyn Rewrite>>) {
+    let mut rules = math_declarations();
+    let count = rules.len();
     rules.extend(fusion_rules());
     rules.extend(crate::egraph::derivative::derivative_rules());
-    rules
+    (count, rules)
 }
 
 #[cfg(test)]

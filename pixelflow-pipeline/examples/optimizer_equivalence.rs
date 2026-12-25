@@ -19,7 +19,7 @@
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{ExprArena, ExprId};
 use pixelflow_pipeline::shader_bench::{SHADERTOY_KERNEL_NAMES, named_shadertoy_kernel};
-use pixelflow_search::egraph::Optimizer;
+use pixelflow_search::egraph::native::Optimizer;
 use pixelflow_search::runtime::optimize_runtime;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -71,7 +71,7 @@ fn main() {
         // `Budget::Applications` against what the presets currently allow.
         let mut optimizer = Optimizer::production();
         let mut eg = optimizer.egraph();
-        let root_class = pixelflow_search::egraph::insert(
+        let root_class = pixelflow_search::egraph::native::insert(
             arena.term(root),
             &mut eg,
             pixelflow_search::egraph::Vocabulary::Templates,

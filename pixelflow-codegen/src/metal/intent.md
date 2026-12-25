@@ -13,8 +13,10 @@
 - `PixelCost` prices the frame and candidate tiles from [search](../../../pixelflow-search/src/runtime/tiles.rs).
   `TilePlan::work` supplies the live operation inventory. The target prices the visits
   for its schedule before the [traversal comparison](../../../pixelflow-search/src/runtime/tiles/traversal.rs).
-  A vertical run requires a Y partition with tile height divisible by four. The selected grid assigns
-  one sample or a run of four to each thread. `Program<u32>::tile` reports the chosen partition.
+  The [run-height row](../../../pixelflow-search/src/egraph/decision/runs.rs) prices four or eight
+  samples per thread only when the run divides a proved Y partition. The default keeps four.
+  The selected grid supplies the same height to the shader and dispatch. The frame stays at one
+  sample per thread. `Program<u32>::pixels_with_run_model` varies only this run preference.
 
 ## Never
 - [Lattice evaluation](../../../pixelflow-core/src/lattice/backend/intent.md) decides what planes are needed.
@@ -36,6 +38,13 @@
   and check mask and open-argument refusals. [Shared guard tests](../guard_tests.rs) exercise source generation.
 - [Foldlight measurements](../../../docs/results/2026-12-15-foldlight-metal.md) record device behavior
   for a specific workload. The `schedule-experiment` feature exposes frame-only comparison.
+- [The joint profiler](mod.rs) accepts two or four complete models. Each controls traversal,
+  run height and frame extraction for one arm. Only the ordinary frame and legal vertical runs
+  can compete. Two programs count as replicas on a fixed input when their Metal source and
+  complete grids coincide. The [training adapter](../../../pixelflow-pipeline/examples/joint/metal.rs)
+  checks whether two arms or the four-way contrast cancel before requesting GPU timestamps.
+  Distinct programs remain measurable when they return the same pixels. The live traversal
+  test verifies that a run-height change takes effect when a tile wins.
 
 ## Behind
 - Device comparisons require macOS with a Metal device. The run model estimates arithmetic from

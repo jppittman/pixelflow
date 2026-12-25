@@ -27,7 +27,7 @@ use pixelflow_ir::{ExprArena, ExprId};
 use pixelflow_pipeline::training::corpus::read_corpus;
 use pixelflow_pipeline::training::eval::{loss_pct, stop_name, tier_name};
 use pixelflow_pipeline::training::stats::percentile_sorted;
-use pixelflow_search::egraph::{
+use pixelflow_search::egraph::native::{
     APP_CHECKPOINT_GRID, AnytimeCurveOutput, Budget, CostModel, Limits, Optimizer, Rewrite,
     RuleSet, Saturation, SaturationStop, config_for_node_count, run_anytime_curve,
 };
@@ -47,7 +47,7 @@ fn apps_per_sweep_probe(
     max_minted: usize,
 ) -> usize {
     let mut egraph = Saturation::over(RuleSet::new(rules));
-    pixelflow_search::egraph::insert(
+    pixelflow_search::egraph::native::insert(
         arena.term(root),
         &mut egraph,
         pixelflow_search::egraph::Vocabulary::Templates,

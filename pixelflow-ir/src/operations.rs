@@ -635,9 +635,9 @@ pub fn visit_fold_work<'a>(
     .expect("operation count exceeds u128");
 }
 
-// Child-before-parent walk over the distinct operations discharged by
-// each binder. Outer invariants may be reached through a nested reduction.
-fn visit_fold_bodies<'a>(
+/// Child-before-parent walk over the distinct operations discharged by
+/// each binder. Outer invariants may be reached through a nested reduction.
+pub fn visit_fold_bodies<'a>(
     arena: &'a ExprArena,
     scopes: &SideTable<Variance>,
     mut visit: impl FnMut(Node<'a, ExprData>, FoldHeader, &[Node<'a, ExprData>]),

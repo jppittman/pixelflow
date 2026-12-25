@@ -41,6 +41,7 @@ extern crate std;
 
 mod cache;
 pub use cache::producer_shapes;
+pub mod archive;
 pub mod image;
 mod record;
 mod term;
@@ -50,6 +51,8 @@ pub use super::uniform::{ArityMismatch, OutOfRange, UniformBlock, UnknownUniform
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 pub use cache::PlaneCache;
+pub(super) use cache::{ProgramLayout, Reuse, Source};
+use pixelflow_search::egraph::decision::SearchModel;
 pub use record::RecordManifold;
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -70,6 +73,16 @@ pub struct DiscreteParam {
 }
 
 impl DiscreteParam {
+    /// Retain the identity assigned to a new input by schedule extraction.
+    pub(super) fn for_declaration(decl: BufferDecl) -> Self {
+        let extent = [decl.width, decl.height];
+        assert!(!extent.contains(&0), "empty discrete parameter");
+        Self {
+            id: decl.id,
+            extent,
+        }
+    }
+
     /// Declare a distinct parameter on a nonempty lattice.
     #[must_use]
     pub fn new(extent: [u32; 2]) -> Self {
@@ -379,11 +392,14 @@ impl Manifold {
         Self::regions_with(kernel, extent, regions, jit_cache::compile)
     }
 
-    fn regions_with(
+    pub(super) fn regions_with(
         kernel: &Kernel,
         extent: [u32; 2],
         regions: impl IntoIterator<Item = [u32; 2]>,
-        compile: RegionCompiler,
+        compile: impl Fn(
+            &Kernel,
+            LatticeShape,
+        ) -> Result<jit_cache::Linked, pixelflow_codegen::CompileError>,
     ) -> Self {
         assert!(!extent.contains(&0), "empty resident extent");
         let shape = LatticeShape::new(extent);
@@ -437,19 +453,73 @@ impl Manifold {
     /// Panics on an empty extent, zero band height or compilation failure.
     #[must_use]
     pub fn compile_pixel_bands(kernel: &Kernel, extent: [u32; 2], rows: u32) -> Self {
+        Self::scheduled_bands(
+            kernel,
+            crate::lattice::manifold::Bands { extent, rows },
+            None,
+        )
+    }
+
+    /// Compile the tile, complete bands and tails with a frame's explicit
+    /// policy. Later requests for a different shape retain that policy.
+    ///
+    /// # Panics
+    /// Panics on an empty extent, zero band height or compilation failure.
+    #[must_use]
+    pub fn compile_pixel_bands_with_search(
+        kernel: &Kernel,
+        bands: Bands,
+        model: &SearchModel,
+    ) -> Self {
+        Self::scheduled_bands(kernel, bands, Some(model))
+    }
+
+    fn scheduled_bands(
+        kernel: &Kernel,
+        Bands { extent, rows }: Bands,
+        model: Option<&SearchModel>,
+    ) -> Self {
         assert!(
             !extent.contains(&0) && rows > 0,
             "empty pixel band schedule"
         );
-        let linked = jit_cache::plan_pixels(kernel, LatticeShape::new(extent))
+        let shape = LatticeShape::new(extent);
+        let images = jit_cache::FrameImages::new(model);
+        let linked = images
+            .pixels(kernel, shape)
             .expect("plan CPU pixel traversal");
-        // Tile selection needs named applications. A physical row band has
-        // no remaining tile choices. Link once before optimizing its shapes
-        // so repeated calls share the same expanded expression graph.
-        let rows_kernel = kernel.linked();
-        Self::pixel_bands(kernel, extent, rows, linked, |shape| {
-            jit_cache::compile(&rows_kernel, shape).expect("compile pixel band")
-        })
+        let mut prepared = None;
+        let mut full = None;
+        let mut band = rows;
+        if linked.kernel.is_none()
+            && let Some((short, long)) = images
+                .band_cover(kernel, extent, rows)
+                .expect("prepare band cover")
+        {
+            if long.is_none() {
+                band = extent[1] % rows;
+            }
+            prepared = Some(short);
+            full = long;
+        }
+        let mut program = Self::pixel_bands(kernel, extent, band, linked, |shape| {
+            if shape.extent() == [extent[0], extent[1] % rows]
+                && let Some(entry) = prepared.take()
+            {
+                return entry;
+            }
+            if shape.extent() == [extent[0], rows]
+                && let Some(entry) = full.take()
+            {
+                return entry;
+            }
+            images.rows(kernel, shape).expect("compile pixel band")
+        });
+        assert!(prepared.is_none() && full.is_none(), "unused prepared band");
+        Arc::get_mut(&mut program.codes)
+            .expect("fresh band entries")
+            .retain_policy(model.map(|m| Arc::new(m.clone())));
+        program
     }
 
     fn pixel_bands(
@@ -457,7 +527,7 @@ impl Manifold {
         extent: [u32; 2],
         rows: u32,
         linked: jit_cache::Linked<Option<Arc<PixelTile>>>,
-        compile: impl Fn(LatticeShape) -> jit_cache::Linked,
+        mut compile: impl FnMut(LatticeShape) -> jit_cache::Linked,
     ) -> Self {
         let [width, height] = extent;
         let band = linked.kernel.as_ref().map_or(rows, |tile| {
@@ -509,13 +579,25 @@ impl Manifold {
         linked: jit_cache::Linked<Option<Arc<PixelTile>>>,
         compiled: Vec<(LatticeShape, Arc<CompiledKernel>)>,
     ) -> Self {
+        SourceProgram::Open(kernel.clone()).bind(extent, linked, compiled)
+    }
+}
+
+impl SourceProgram {
+    fn bind(
+        self,
+        extent: [u32; 2],
+        linked: jit_cache::Linked<Option<Arc<PixelTile>>>,
+        compiled: Vec<(LatticeShape, Arc<CompiledKernel>)>,
+    ) -> Manifold {
+        let source = self;
         let tile = linked.kernel;
         let band_rows = tile
             .as_ref()
             .map_or(jit_cache::DEFAULT_BAND_ROWS as usize, |t| t.extent[1]);
 
         let defaults = Bindings::new(&linked.uniforms);
-        let values: HashMap<_, _> = kernel.buffer_data().collect();
+        let values = source.captures();
         let mut captured = Vec::with_capacity(linked.buffers.len());
         for decl in &linked.buffers {
             assert!(decl.width > 0 && decl.height > 0, "empty discrete domain");
@@ -551,18 +633,25 @@ impl Manifold {
             Directory::Open
         };
         let slots: Arc<[BufferDecl]> = linked.buffers.into();
-        let link = Arc::new(Link::new(linked.uniforms, kernel.uniforms()));
-        Self {
+        let declared = match &source {
+            SourceProgram::Open(kernel) => kernel.uniforms(),
+            SourceProgram::Linked(_) => &linked.uniforms,
+        };
+        let link = Arc::new(Link::new(linked.uniforms.clone(), declared));
+        Manifold {
             codes: Arc::new(Codes {
                 tile,
                 band_rows,
-                kernel: kernel.clone(),
+                source,
                 slots,
                 captured,
                 parameters,
                 link: Arc::clone(&link),
                 resident: Vec::new(),
-                compiled: RwLock::new(compiled),
+                compiled: RwLock::new(ShapeCache {
+                    schedule: None,
+                    entries: compiled,
+                }),
             }),
             extent,
             directory,
@@ -571,7 +660,9 @@ impl Manifold {
             uniforms: Arc::new(defaults),
         }
     }
+}
 
+impl Manifold {
     /// The lattice extents this manifold was compiled for, `[x, y]`.
     #[must_use]
     pub fn extent(&self) -> [u32; crate::lattice::AXES] {
@@ -612,24 +703,23 @@ impl Manifold {
     /// # Panics
     /// Each open parameter must receive exactly one value of its declared shape.
     pub fn set_inputs(&mut self, values: &[DiscreteArgument]) {
-        if self.cache.is_some() {
-            assert!(values.is_empty(), "cached inputs already supplied");
-            return;
-        }
+        let cached = self.cache.as_deref();
+        let open = self.codes.parameters - cached.map_or(0, cache::Resident::count);
         if values.is_empty() {
-            assert_eq!(self.codes.parameters, 0, "missing discrete arguments");
+            assert_eq!(open, 0, "missing discrete arguments");
             return;
         }
         assert_eq!(
             values.len(),
-            self.codes.parameters,
+            open,
             "expected one value per discrete parameter"
         );
+        let fixed = cached.map_or(&self.codes.captured[..], cache::Resident::fixed);
         // On a caught panic a partially updated directory must never be callable.
         let mut directory = core::mem::replace(&mut self.directory, Directory::Open);
         let (bases, owners) = directory.writable(self.codes.slots.len());
         for (slot, decl) in self.codes.slots.iter().enumerate() {
-            if let Some(base) = self.codes.captured[slot] {
+            if let Some(base) = fixed[slot] {
                 bases[slot] = base;
                 continue;
             }
@@ -674,18 +764,51 @@ struct Codes {
     captured: Vec<Option<usize>>,
     parameters: usize,
     tile: Option<Arc<PixelTile>>,
-    kernel: Kernel,
+    source: SourceProgram,
     /// The link every shape's code binds against — the same for all of
     /// them, since the link is a function of the kernel's structure alone,
     /// and checked to be when a new shape is compiled.
     slots: Arc<[BufferDecl]>,
     link: Arc<Link>,
     resident: Vec<(LatticeShape, Arc<CompiledKernel>)>,
-    compiled: RwLock<Vec<(LatticeShape, Arc<CompiledKernel>)>>,
+    compiled: RwLock<ShapeCache>,
 }
 
-type RegionCompiler =
-    fn(&Kernel, LatticeShape) -> Result<jit_cache::Linked, pixelflow_codegen::CompileError>;
+/// The full extent and preferred height of each worker's row range.
+#[derive(Clone, Copy)]
+pub struct Bands {
+    /// Width and height of the output grid.
+    pub extent: [u32; 2],
+    /// Maximum rows per call.
+    pub rows: u32,
+}
+
+// Linked entries own their immutable source tables. A closed plan has no
+// fallback compiler and cannot turn a new extent into an implicit JIT.
+enum SourceProgram {
+    Open(Kernel),
+    Linked(Vec<(BufferIdentity, Arc<[f32]>)>),
+}
+impl SourceProgram {
+    fn kernel(&self) -> &Kernel {
+        match self {
+            Self::Open(k) => k,
+            Self::Linked(_) => panic!("closed scene has no source for a new compilation"),
+        }
+    }
+    fn captures(&self) -> HashMap<BufferIdentity, &Arc<[f32]>> {
+        match self {
+            Self::Open(k) => k.buffer_data().collect(),
+            Self::Linked(tables) => tables.iter().map(|(id, t)| (*id, t)).collect(),
+        }
+    }
+}
+struct ShapeCache {
+    // A new shape must use the same policy as the prepared bands. This
+    // ownership also distinguishes producer caches across model fits.
+    schedule: Option<Arc<SearchModel>>,
+    entries: Vec<(LatticeShape, Arc<CompiledKernel>)>,
+}
 
 impl Codes {
     fn check_link(&self, linked: &jit_cache::Linked) {
@@ -696,8 +819,22 @@ impl Codes {
     }
 
     fn make_resident(&mut self) {
-        self.resident =
-            core::mem::take(self.compiled.get_mut().expect("fresh shape cache poisoned"));
+        let shapes = self.compiled.get_mut().expect("fresh shape cache poisoned");
+        self.resident = core::mem::take(&mut shapes.entries);
+    }
+
+    fn retain_policy(&mut self, policy: Option<Arc<SearchModel>>) {
+        let shapes = self.compiled.get_mut().expect("fresh shape cache poisoned");
+        shapes.schedule = policy;
+    }
+
+    fn same_policy(&self, model: Option<&Arc<SearchModel>>) -> bool {
+        let cache = self.compiled.read().expect("shape cache poisoned");
+        match (&cache.schedule, model) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 
     /// Run `f` on the code for `shape`, compiling it first on the first
@@ -706,23 +843,25 @@ impl Codes {
         if let Some((_, code)) = self.resident.iter().find(|(s, _)| *s == shape) {
             return f(code);
         }
-        {
+        let policy = {
             let table = self.compiled.read().expect("Manifold: code table poisoned");
-            if let Some((_, code)) = table.iter().find(|(s, _)| *s == shape) {
+            if let Some((_, code)) = table.entries.iter().find(|(s, _)| *s == shape) {
                 return f(code);
             }
-        }
-        let linked = pixelflow_codegen::jit_cache::compile(&self.kernel, shape)
+            table.schedule.clone()
+        };
+        let linked = jit_cache::FrameImages::new(policy.as_deref())
+            .rows(self.source.kernel(), shape)
             .expect("Manifold: kernel failed to compile at a band's shape");
         self.check_link(&linked);
         let mut table = self
             .compiled
             .write()
             .expect("Manifold: code table poisoned");
-        // Another thread may have compiled the same shape meanwhile; the
-        // global cache handed both the same code, so keeping either is right.
-        if !table.iter().any(|(s, _)| *s == shape) {
-            table.push((shape, Arc::clone(&linked.kernel)));
+        // A concurrent compiler can have published this shape under the
+        // same policy. Keep a single entry in this manifold.
+        if !table.entries.iter().any(|(s, _)| *s == shape) {
+            table.entries.push((shape, Arc::clone(&linked.kernel)));
         }
         f(&linked.kernel)
     }
@@ -732,7 +871,11 @@ impl Manifold {
     /// Code for the shapes prepared up front. A second agent can link these
     /// entries before it takes ownership of a real-time device.
     pub fn resident_entries(&self) -> impl Iterator<Item = &CompiledKernel> {
-        self.codes.resident.iter().map(|(_, code)| code.as_ref())
+        self.codes
+            .tile
+            .iter()
+            .map(|tile| &tile.code)
+            .chain(self.codes.resident.iter().map(|(_, code)| code.as_ref()))
     }
 
     /// Group multiple cache lines per ticket to amortize dispatch and kernel setup.
@@ -898,10 +1041,10 @@ impl Manifold {
             .uniforms
             .values()
             .unwrap_or_else(|open| panic!("Manifold: {open}"));
-        let tables = self
-            .cache
-            .as_ref()
-            .map_or_else(|| self.directory.bases(), |c| c.bases(uniforms, region));
+        let tables = self.directory.bases();
+        if let Some(cache) = &self.cache {
+            cache.prepare(uniforms, region);
+        }
         if let Some((tile, y0)) = self.pixel_band(region) {
             let [w, h] = tile.extent;
             let prefix = tile.axes.len();
@@ -1008,6 +1151,109 @@ mod tests {
     }
 
     #[test]
+    fn explicit_bands_offer_the_original_call_and_preserve_its_argument_slots() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        let opens = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&opens);
+        let model = SearchModel::default().observe(move |event| {
+            if event.site.row() == "calls.open" {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let scale = Uniform::new(3.);
+        let add = Uniform::new(7.);
+        let input = Kernel::x().mul(&scale.kernel()).add(&Kernel::y());
+        let field = input
+            .by_ref()
+            .at(Kernel::y(), Kernel::x())
+            .add(&add.kernel());
+        // Tile planning can see the same names. Isolate the extra prices
+        // charged by row extraction after deciding against a tile.
+        let tile =
+            jit_cache::plan_pixels_with_schedule(&field, LatticeShape::new([17, 13]), &model)
+                .unwrap();
+        assert!(tile.kernel.is_none());
+        let tile_opens = opens.swap(0, Ordering::Relaxed);
+        let program = Manifold::compile_pixel_bands_with_search(
+            &field,
+            crate::lattice::manifold::Bands {
+                extent: [17, 13],
+                rows: 5,
+            },
+            &model,
+        );
+        assert!(
+            opens.load(Ordering::Relaxed) > tile_opens,
+            "row search did not receive a named call"
+        );
+        let mut block = program.block();
+        block.set(scale, 5.).unwrap();
+        block.set(add, 11.).unwrap();
+        let mut out = [0.; 17 * 3];
+        program
+            .with_uniforms(&block)
+            .collapse_rows(PlaneRegion::rows(17, 10, 3), &mut out, 17);
+        assert_eq!(out[16], 5. * 10.5 + 16.5 + 11.);
+    }
+
+    #[test]
+    fn explicit_bands_keep_the_schedule_for_a_new_shape() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        let events = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&events);
+        let model = SearchModel::default().observe(move |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+        });
+        let field = coordinate_kernel();
+        let program = Manifold::compile_pixel_bands_with_search(
+            &field,
+            crate::lattice::manifold::Bands {
+                extent: [17, 13],
+                rows: 5,
+            },
+            &model,
+        );
+        assert_eq!(program.resident_entries().count(), 2);
+        assert!(events.swap(0, Ordering::Relaxed) > 0);
+        let mut out = [0.; 5 * 17];
+        program.collapse_rows(PlaneRegion::rows(17, 0, 5), &mut out, 17);
+        assert_eq!(events.load(Ordering::Relaxed), 0);
+        program.collapse_rows(PlaneRegion::rows(17, 0, 4), &mut out, 17);
+        assert!(events.swap(0, Ordering::Relaxed) > 0);
+        program.collapse_rows(PlaneRegion::rows(17, 0, 4), &mut out, 17);
+        assert_eq!(events.load(Ordering::Relaxed), 0);
+        assert_eq!(out[0], 50.5);
+    }
+
+    #[test]
+    fn a_tail_can_cover_complete_bands_if_and_only_if_priced_to_win() {
+        let mut model = SearchModel::default();
+        let field = coordinate_kernel();
+        for (bytes, expected) in [(0, 8), (1, 4)] {
+            model.bands.cover.bytes = bytes;
+            let p = Manifold::compile_pixel_bands_with_search(
+                &field,
+                crate::lattice::manifold::Bands {
+                    extent: [17, 20],
+                    rows: 8,
+                },
+                &model,
+            );
+            assert_eq!(p.preferred_band_rows(), expected);
+            assert_eq!(p.resident_entries().count(), expected / 4);
+            let mut got = [0.; 17 * 20];
+            for y in (0..20).step_by(expected) {
+                let n = expected.min(20 - y);
+                p.collapse_rows(PlaneRegion::rows(17, y, n), &mut got[17 * y..], 17);
+            }
+            for (i, v) in got.iter().enumerate() {
+                let (x, y) = (i % 17, i / 17);
+                assert_eq!(*v, (x as f32 + 0.5) * 100. + (y as f32 + 0.5));
+            }
+        }
+    }
+
+    #[test]
     fn worker_shapes_are_resident_before_the_first_claim() {
         for (height, expected) in [(3, &[3][..]), (10, &[5][..]), (13, &[5, 3][..])] {
             let program = Manifold::compile_pixel_bands(&coordinate_kernel(), [17, height], 5);
@@ -1036,7 +1282,7 @@ mod tests {
                     assert_eq!(&row[17..], &[-1.; 2]);
                 }
             }
-            assert!(program.codes.compiled.read().unwrap().is_empty());
+            assert!(program.codes.compiled.read().unwrap().entries.is_empty());
         }
     }
 
@@ -1279,7 +1525,7 @@ mod tests {
                 );
             }
         }
-        let shapes = program.codes.compiled.read().unwrap().len();
+        let shapes = program.codes.compiled.read().unwrap().entries.len();
         assert_eq!(
             shapes, 2,
             "the frame's shape and the stripe's, and nothing else"

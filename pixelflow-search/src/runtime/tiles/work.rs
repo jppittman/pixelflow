@@ -5,7 +5,7 @@ use crate::egraph::{CostFunction, CostModel};
 use pixelflow_ir::operations::{MatrixError, OperationMatrix, ROWS, RowTotals, visit_fold_work};
 use pixelflow_ir::{ExprArena, ExprData, LatticeShape, Node, SideTable, Variance, variance};
 
-pub(super) struct Work<'a> {
+pub(crate) struct Work<'a> {
     shape: LatticeShape,
     costs: &'a CostModel,
     scopes: SideTable<Variance>,
@@ -13,7 +13,7 @@ pub(super) struct Work<'a> {
 }
 
 impl<'a> Work<'a> {
-    pub(super) fn new(arena: &ExprArena, shape: LatticeShape, costs: &'a CostModel) -> Self {
+    pub(crate) fn new(arena: &ExprArena, shape: LatticeShape, costs: &'a CostModel) -> Self {
         let scopes = variance::table(arena.dag());
         let loops = arena
             .dag()
@@ -28,7 +28,7 @@ impl<'a> Work<'a> {
         }
     }
 
-    pub(super) fn scope(&self, n: Node<'_, ExprData>) -> Variance {
+    pub(crate) fn scope(&self, n: Node<'_, ExprData>) -> Variance {
         self.scopes[n]
     }
 
@@ -38,12 +38,12 @@ impl<'a> Work<'a> {
             .expect("consumer work exceeds u128")
     }
 
-    pub(super) fn price(&self, n: Node<'_, ExprData>) -> u128 {
+    pub(crate) fn price(&self, n: Node<'_, ExprData>) -> u128 {
         self.on(self.shape, n)
     }
 
     // A projected producer has the same loop costs, on a smaller lattice.
-    pub(super) fn on(&self, shape: LatticeShape, n: Node<'_, ExprData>) -> u128 {
+    pub(crate) fn on(&self, shape: LatticeShape, n: Node<'_, ExprData>) -> u128 {
         let scope = self.scopes[n];
         if scope.depends_on_binder() {
             // Paid by the loop that discharges its last free index.

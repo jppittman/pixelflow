@@ -231,6 +231,26 @@ impl Lane {
 impl X86 for Avx512 {
     type Prefix = EvexPrefix;
     type Extra<S: Stage> = Extra<S>;
+    fn extra_token(inst: &Extra<Selected>) -> u64 {
+        match inst {
+            Extra::Blend { .. } => 0x501_0000_0000,
+            Extra::InsertHigh { .. } => 0x502_0000_0000,
+            Extra::CmpK { pred, .. } => 0x503_0000_0000 | *pred as u64,
+            Extra::Movm2d { .. } => 0x504_0000_0000,
+            Extra::Popcount { .. } => 0x505_0000_0000,
+            Extra::Ptestm { .. } => 0x506_0000_0000,
+            Extra::KorTest { .. } => 0x507_0000_0000,
+            Extra::KFromGpr { .. } => 0x508_0000_0000,
+            Extra::Gather { .. } => 0x509_0000_0000,
+            Extra::StoreMasked { .. } => 0x50a_0000_0000,
+            Extra::BlendK { .. } => 0x50b_0000_0000,
+            Extra::KLogic { op, .. } => 0x50c_0000_0000 | *op as u64,
+            Extra::KOnes { .. } => 0x50d_0000_0000,
+            Extra::KMov { .. } => 0x50e_0000_0000,
+            Extra::SpillMask { .. } => 0x50f_0000_0000,
+            Extra::ReloadMask { .. } => 0x510_0000_0000,
+        }
+    }
     type Held = Lane;
 
     // All thirty-two `zmm`. `k0` is not an opmask member: an EVEX `aaa` of 0
@@ -658,12 +678,12 @@ impl X86 for Avx512 {
 
 /// Fixed-shape platform cost vector for baseline AVX-512 (F+DQ+BW).
 ///
-/// Reflects native `vrcp14ps`/`vrsqrt14ps` estimates, 512-bit `vdivps`/`vsqrtps`
+/// Reflects 512-bit `vdivps`/`vsqrtps` including reciprocal arithmetic
 /// and `vgatherdps` latencies, native `vpshufb` lookup and `BitMatOr`, and
 /// software-emulated `Popcount`, `UAddSat`, and `BitMatXor` (optional CPU
 /// features such as GFNI and VPOPCNTDQ override individual entries in
 /// `emit::apply_feature_cost`).
-pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
+pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector = x86_64::with_reciprocals(
     pixelflow_ir::PlatformCostVector::NEUTRAL
         // A zmm spill is twice as wide as on AVX2. A vbroadcastss still
         // reads four bytes, so the carry prior favors avoiding stack traffic.
@@ -676,8 +696,6 @@ pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
         .with_op(pixelflow_ir::OpKind::Abs, 1)
         .with_op(pixelflow_ir::OpKind::Div, 13)
         .with_op(pixelflow_ir::OpKind::Sqrt, 15)
-        .with_op(pixelflow_ir::OpKind::Recip, 5)
-        .with_op(pixelflow_ir::OpKind::Rsqrt, 5)
         .with_op(pixelflow_ir::OpKind::Gather, 16)
         .with_op(pixelflow_ir::OpKind::RawGather, 16)
         .with_op(pixelflow_ir::OpKind::Lookup, 5)
@@ -687,7 +705,8 @@ pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
         .with_op(pixelflow_ir::OpKind::Popcount, 12)
         .with_op(pixelflow_ir::OpKind::UAddSat, 3)
         .with_branch_cycles(16)
-        .with_guard_edge_min_work(0);
+        .with_guard_edge_min_work(0),
+);
 
 #[cfg(test)]
 mod tests {

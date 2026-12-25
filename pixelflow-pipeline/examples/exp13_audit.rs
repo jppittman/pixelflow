@@ -22,7 +22,7 @@ use pixelflow_pipeline::factor_pgo::{CircuitMatrixEvaluator, KernelSummaryCache,
 use pixelflow_pipeline::global_refinement::ProductionBaseline;
 use pixelflow_pipeline::shader_bench::named_shadertoy_kernel;
 use pixelflow_pipeline::unified_optimizer::{UnifiedOptConfig, run_unified_circuit_optimizer};
-use pixelflow_search::egraph::{CostModel, EGraph};
+use pixelflow_search::egraph::native::{CostModel, EGraph};
 
 const LATTICE_W: u32 = 64;
 const LATTICE_H: u32 = 64;
@@ -151,7 +151,7 @@ fn arena_dag_fingerprint(arena: &ExprArena, root: ExprId) -> (usize, usize, u64)
 
 fn egraph_counters(
     g: &EGraph,
-    root: pixelflow_search::egraph::EClassId,
+    root: pixelflow_search::egraph::native::EClassId,
     prior: &CostModel,
 ) -> (usize, usize, usize) {
     let minted = g.num_classes();

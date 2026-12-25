@@ -31,10 +31,10 @@ use pixelflow_ir::optimize::{Optimize, Rewritten};
 use pixelflow_ir::passes::LowerDwrt;
 use pixelflow_ir::{ExprArena, ExprData, ExprId, LatticeShape};
 use pixelflow_pipeline::shader_bench::{SHADERTOY_KERNEL_NAMES, named_shadertoy_kernel};
-use pixelflow_search::egraph::optimizer::KeepJournal;
-use pixelflow_search::egraph::provenance::{ApplicationId, Origin};
-use pixelflow_search::egraph::witness::{self, Stage, Ties};
-use pixelflow_search::egraph::{
+use pixelflow_search::egraph::native::optimizer::KeepJournal;
+use pixelflow_search::egraph::native::provenance::{ApplicationId, Origin};
+use pixelflow_search::egraph::native::witness::{self, Stage, Ties};
+use pixelflow_search::egraph::native::{
     Budget, CostModel, EClassId, EGraph, ENode, Optimized, Optimizer, Vocabulary,
     config_for_node_count, insert, inserted_class_count,
 };
@@ -467,7 +467,7 @@ fn analyse(p: &Pair<'_>, distractors: &mut BTreeMap<String, usize>) -> Option<Wi
         case.name
     );
 
-    let c_g = &sat.optimized.choices;
+    let c_g = sat.optimized.choices();
     // `C_T` is total only on the classes the witness occupies; every class
     // it reaches is one of those, and everything else falls back to greedy's
     // pick so a swap map is always well defined.
@@ -527,7 +527,7 @@ fn analyse(p: &Pair<'_>, distractors: &mut BTreeMap<String, usize>) -> Option<Wi
     let mut best_single_class = None;
     let mut swap_delta: HashMap<EClassId, i64> = HashMap::new();
     for &c in &frontier {
-        let mut m = c_g.clone();
+        let mut m = c_g.to_vec();
         m[c.index()] = c_t[c.index()];
         let Some(cost) = witness::cost_if_well_founded(egraph, sat.root, &m, costs, shape) else {
             continue;
@@ -540,7 +540,7 @@ fn analyse(p: &Pair<'_>, distractors: &mut BTreeMap<String, usize>) -> Option<Wi
     }
     let _ = best_single_class;
     // Greedy: keep accepting the best improving frontier swap.
-    let mut cur = c_g.clone();
+    let mut cur = c_g.to_vec();
     let mut cur_cost = base;
     let mut accepted = 0usize;
     loop {
@@ -705,12 +705,12 @@ fn main() {
             let secs = t.elapsed().as_secs_f64();
             let (oa, orr) = sat.optimized.to_arena(&sat.egraph, sat.root);
             let live =
-                witness::reachable_under(&sat.egraph, sat.root, &sat.optimized.choices).len();
+                witness::reachable_under(&sat.egraph, sat.root, sat.optimized.choices()).len();
             let (canon_choices, canon) =
                 witness::extract_under(&sat.egraph, sat.root, &costs, shape, Ties::Canonical);
             let canon_arena = witness::arena_of(&sat.egraph, sat.root, &canon_choices);
             let trace = witness::trace(&sat.egraph, sat.root, &costs, shape);
-            let tied = witness::reachable_under(&sat.egraph, sat.root, &sat.optimized.choices)
+            let tied = witness::reachable_under(&sat.egraph, sat.root, sat.optimized.choices())
                 .iter()
                 .filter(|&&c| trace.winner().table.is_tie(c))
                 .count();

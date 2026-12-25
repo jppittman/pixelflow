@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::{ExprArena, ExprId};
-use pixelflow_search::egraph::{
+use pixelflow_search::egraph::native::{
     EClassId, EGraph, ENode, Rewrite, RewriteAction, RootShapes, RuleSet, Saturation,
     SaturationStop, all_rules, saturate_with_full_budget,
 };
@@ -36,7 +36,7 @@ fn busy_expression() -> (ExprArena, ExprId) {
 
 fn egraph_of(arena: &ExprArena, root: ExprId) -> Saturation {
     let mut eg = Saturation::over(RuleSet::new(all_rules()));
-    pixelflow_search::egraph::insert(
+    pixelflow_search::egraph::native::insert(
         arena.term(root),
         &mut eg,
         pixelflow_search::egraph::Vocabulary::Templates,
@@ -155,7 +155,7 @@ fn deadline_elapsing_inside_a_rule_apply_is_timeout() {
     let mut a = ExprArena::new();
     let root = a.push_var(0);
     let mut eg = Saturation::over(RuleSet::new(vec![Box::new(SleepyRule)]));
-    pixelflow_search::egraph::insert(
+    pixelflow_search::egraph::native::insert(
         a.term(root),
         &mut eg,
         pixelflow_search::egraph::Vocabulary::Templates,

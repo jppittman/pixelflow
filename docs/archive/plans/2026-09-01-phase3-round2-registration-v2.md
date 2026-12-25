@@ -685,3 +685,21 @@ results doc's per-point `:append` fingerprints (§2) and v1's own committed numb
 before/after comparison this document's §4/§6 draw on; a full second 8-set curve run under
 `:append` would reproduce v1's original run (already committed) rather than add new information,
 so it was not spent from this run's time budget.
+
+## December 24 addendum to §2
+
+The original table above documents the historical study. The generated
+production matcher now takes the same grouping for `expand-square` as
+the existing typed edit, `(a² + 2ab) + b²`. The previous template used
+`a² + (2ab + b²)`. That changes the paths at which other rules compose
+with this template, and therefore the seeded composition pool. The 62
+base rules and their order, duplicate experiments and new-rule arm are
+unchanged. The test still checks each ordered fingerprint exactly.
+Use the appropriate revision for historical replays.
+
+| Size | Before, interleaved | Before, append | Current, interleaved | Current, append |
+|---:|---|---|---|---|
+| 93 | `a175ce9ca554cc64` | `90fc9d0a8a425880` | `34be6906de101e47` | `60194a73015bce34` |
+| 124 | `4f979d023b7e8b7c` | `178b0fb7263c8921` | `6e505eed130f52be` | `d878e6e09d7d6028` |
+| 186 | `56c4bed1e6d431ca` | `a3b1a097f6890d3e` | `923eabb82eb1d407` | `9960408fb04efcbd` |
+| 248 | `2b3241f011e12ac8` | `a2376877fef0fce1` | `96c67f1e598e5820` | `bb28bf40eec5a5a2` |

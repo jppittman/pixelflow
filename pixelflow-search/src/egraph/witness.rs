@@ -126,7 +126,9 @@ impl StageRecorder for CandidateTable {
         row[idx] = own;
     }
 
-    fn settled(&mut self, class: EClassId, idx: usize) {
+    fn settled(&mut self, class: EClassId, idx: usize, price: &Priced) {
+        // Rollback restores an earlier quote without pricing the node again.
+        self.candidate(class, idx, price);
         self.settled[class.index()] = Some(idx);
     }
 }
@@ -673,7 +675,7 @@ mod tests {
     fn a_skipped_member_is_not_an_infinite_tie() {
         let mut table = CandidateTable::with_classes(1);
         let c = EClassId::from_index(0);
-        table.candidate(
+        table.settled(
             c,
             1,
             &Priced {
@@ -684,7 +686,6 @@ mod tests {
                 var: pixelflow_ir::Variance::CONST,
             },
         );
-        table.settled(c, 1);
         assert_eq!(table.cost_of(c, 0), None);
         assert_eq!(table.rank_of(c, 0), None);
         assert!(!table.is_tie(c));

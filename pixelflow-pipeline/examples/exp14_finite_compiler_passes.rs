@@ -22,7 +22,7 @@ use pixelflow_pipeline::finite_compiler_passes::{
 };
 use pixelflow_pipeline::global_refinement::{CompactGraphView, ProductionBaseline};
 use pixelflow_pipeline::shader_bench::named_shadertoy_kernel;
-use pixelflow_search::egraph::{CostModel, EGraph, ENode, Vocabulary, insert};
+use pixelflow_search::egraph::native::{CostModel, EGraph, ENode, Vocabulary, insert};
 
 kernel! {
     const SIXTH: f32 = 1.0471976;

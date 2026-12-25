@@ -2,6 +2,31 @@
 
 **Source audit, 2026-12-22.** Use the [module map](MODULES.md) to find owners, [Denotation](DENOTATION.md) to check obligations and [the matrix design](compiler/2026-12-22-expression-cost-is-a-matrix.md#what-runs-today) for the implemented pricing interfaces. [Search decisions](compiler/2026-12-22-search-decision-matrices.md) documents the current matrices. The audit distinguishes implemented choices from proposals. It makes no performance claim.
 
+The [declaration matcher](compiler/2026-12-23-rewrite-declarations-as-matrices.md#dispatch-after-the-extractor-refactor)
+supplies the default actions for all 59 paired declarations. Its [12-shader control](../pixelflow-pipeline/examples/integration_replay.rs)
+compares the live optimizer, benchmark baseline and explicit exploration
+through native emission. The same frozen graphs can be repriced separately
+to test extraction without changing which rewrites were reachable.
+
+[Joint timing credit](../pixelflow-pipeline/examples/joint/intent.md) follows a
+row intervention through the remaining compiler stages. Its
+[held-out comparison](results/2026-12-24-joint-timing.md) separates search
+limits, expression selection, guard scheduling and register allocation.
+
+The [direct attention study](../pixelflow-pipeline/examples/joint/guide.md#train-direct-probes-for-the-decision-registry)
+uses [ordered subgraphs](../pixelflow-codegen/src/dag_attention/local.rs)
+available at each decision. It holds budget rows fixed. Count a changed
+price, a changed executable and an execution gain separately. An observed
+row can change its price without changing the program.
+
+## Defaults and deployment
+
+- The native compiler uses the target costs, a single search model and the ordinary saturation limits. The packed proposal table and fitted wire and frame policies require explicit selection. Changing their scores cannot legalize a rewrite.
+- CPU frame placement considers exact spatial and index-domain reads in one extraction. Filtered reads require an explicit reconstruction contract. Metal and WebGPU keep spatial placement. A live CPU scene can compile new extents. A linked CPU scene requires a declared extent and the matching target image.
+- [Coordinate classes](compiler/2026-12-24-coordinate-classes.md) add optional CPU placement candidates in that same extraction. Set `PF_COORDINATE_CLASSES` when planning the frame. The default is `off`. The `update` setting admits guarded refreshes alongside persistent tables and closed captures. A cheaper fill and a cache hit are separate effects.
+- Band planning prices calls against retained text. Its default prices favor fewer calls. Only compatible scalar witnesses can share extraction. Each emitted entry keeps its own height and ABI.
+- A model with external callbacks bypasses model-blind caches. Frozen model data must match the schema, vocabulary, price mode and target that consume it. Missing inputs and incompatible checkpoints are errors.
+
 ## The distinction to preserve
 
 Some paths repeat an implementation. Others provide different ways to execute a legal expression. Share the computation that describes the request. Keep fast implementations when they earn their cost.
@@ -26,11 +51,81 @@ that execution reused prepared code.
 
 | Entry points | Common work | Why a distinction remains |
 | --- | --- | --- |
+| [Closed CPU scenes](compiler/2026-12-24-linked-cpu-scenes.md) and [live preparation](../pixelflow-graphics/src/render/contract.rs) | The build runs ordinary placement, image pricing, row search and emission. The [layout](../pixelflow-core/src/lattice/manifold/cache/layout/archive.rs) restores the same slot order, guard programs, plane ownership and cache inputs. | A linked scene has only declared extents. Resize selects an extent and allocates cold storage. Missing coverage has no compiler fallback. |
 | [Native JIT](../pixelflow-codegen/src/jit_cache.rs) and [AOT](../pixelflow-codegen/src/aot.rs) | [rows_machine](../pixelflow-codegen/src/pipeline.rs) uses [RowSearch](../pixelflow-search/src/runtime.rs), restores binding order and emits for the chosen target. | Ordinary extraction can be reused across tiers in a job. A product reduction can depend on the lane count. Machine code still depends on ISA and shape. |
-| [Exact application search](../pixelflow-search/src/runtime/tiles/applications.rs) and [repeated compilation](../pixelflow-core/src/lattice/materialize.rs) | Both enter `search_with`. A definition at a projected extent can be optimized once. The linked result is measured at actual arguments. | Reconstructing from a filtered plane needs authorization. Never union the sampled read with the source as an unconditional equality. A name surviving search still links before emission. |
+| [Host GF(2) products](../pixelflow-codegen/src/packed.rs) and [incremental root demand](../pixelflow-search/src/egraph/extract/incremental/product.rs) | One [packed row kernel](../pixelflow-search/src/contraction/rows/panel.rs) visits selected rows and accumulates whole words. | Parity uses XOR. Reachability uses OR so multiple uses stay live. A dependency frontier contributes at most 32 independent inputs to 64 trial bits per block. This admits one leaf traversal. |
+| [Packed scene preparation](../pixelflow-graphics/src/render/packed.rs) and [exact application search](../pixelflow-search/src/runtime/tiles/applications.rs) | Scene preparation extracts exact and authorized filtered storage once per frame root. The residual enters row search. | Placement uses exact expressions and opaque names. Only the sampling contract permits lowering a selected name to a filtered read. |
 | [Coordinate substitution](../pixelflow-ir/src/arena.rs) and [opening or expanding named calls](../pixelflow-ir/src/passes.rs) | One postorder rebuild handles both single substitutions and successive applications. Within a pass on an append-only caller, the scratch table grows with the arena and clears just the entries written by the previous substitution. | Coordinates belong to one application. Only the storage is reusable. A named call inherits coordinates through a substitution and keeps its own binders. |
 | [Site pricing](../pixelflow-search/src/runtime/tiles/work.rs) and [retained kernel summaries](../pixelflow-ir/src/operations.rs) | One binder walk and reduction expansion preserve local dependencies. A child depending on the outer index pays every outer trip. A closed child is billed independently. | Inline execution charges inner operations at the enclosing scope. Projected work is a different estimate with its own legality, storage and demand requirements. An X-only reprice of an inline fold cannot bound the value of further factoring. |
 | [One packed colour](../pixelflow-graphics/src/render/contract.rs), [a repeated scene](../pixelflow-graphics/src/render/packed.rs) and [an encoded image](../pixelflow-core/src/lattice/manifold/image.rs) | All converge on [manifold programs](../pixelflow-core/src/lattice/manifold.rs) and the CPU JIT. | A single pull may need full rows. A repeated scene can prepare aligned bands and a short tail without an unused full-frame entry. Encoded instructions and data still need binding to the target. |
+
+## Named NEON rows with learned prices
+
+Set `PF_PRICING=learned` when building Rust to opt into the
+[43 signed operand prices](../pixelflow-codegen/src/isa/named_rows.rs).
+The default is `target`. The source of the fitted table was the
+single-extraction experiment at `1f897bcc9`. These weights live outside
+the unsigned scheduling matrix. The [entry](../pixelflow-codegen/src/pipeline.rs)
+binds the overlay to a named NEON row before tree and shared extraction.
+Both use the same producer, consumer and input-position keys.
+For the primary comparison of members and the choice at the root,
+`Observation::score` reports the unsigned dot product. In a learned
+extraction, `Observation::wire` adds the signed adjustment in quarter units
+and the actual order-preserving comparison key. Physical work remains
+available separately for replay. Only the
+selected program goes to ordinary allocation and emission. Frame placement uses the same overlay for physical reads and direct work. Unnamed rows and the other tiers keep the target priors.
+
+The mode is fixed for the life of the process. The
+[cache key and linked digest](../pixelflow-codegen/src/jit_cache.rs)
+include a fingerprint of the ordered typed weights for named kernels in
+learned builds. AOT emits all native tiers, so its host and the linking
+build must agree on that option even on an x86 build host. A changed table
+or mode requires rebuilding the linked image.
+
+## Frame storage
+
+The CPU scene binder offers the [index domain](../pixelflow-search/src/runtime/tiles/indices.rs)
+alongside spatial planes through `Plan::frame_on`. Each closed, spatial
+zero-based unit-stride reduction with a known count can offer an additional
+implementation in the **same reduction class**. Project real-valued
+subexpressions that vary only with that binder. A frame argument can also
+vary between binds. The inverse substitution must restore the original
+specialized reduction and binder. Only arguments fixed by the binding
+contract can close a variable bound. The multi-root rebuild closes bound
+edges before insertion, so the direct member and the projected member
+pay for the same trip count. A mask with identical Boolean
+cofactors cannot add a spurious spatial dependency. The projection never
+moves work across an inner binder or uses an unrepresentable address.
+A backend with only static images advertises spatial domains.
+
+The storage matrix prices the actual residual loop, gathers, setup, stores
+and table bytes. A proposal owns a group of outputs. Sharing across selected
+reductions is by expression and exact index domain. Each proposal pays for
+its own producers in the estimate. This can overestimate setup cost when
+several reductions ultimately share one table. Only the selected, still-reachable inputs are allocated.
+
+[Producer binding](../pixelflow-core/src/lattice/materialize/indices.rs)
+emits the proved arithmetic through the extracted-row entry, samples integer
+indices and retains each snapshot through the last frame reader. Inputs
+without changing arguments fill once on first demand. The same
+[Boolean demand analysis](../pixelflow-search/src/runtime/tiles/cofactor.rs)
+guards both resident planes and index tables. It packs all completions of
+up to five predicate atoms, tests the XOR of paired cofactors and projects
+out insensitive inputs. Opaque predicates stay free. Wider slices retain
+demand. Reader alternatives combine by union. No floating-point operation
+is interpreted as a Boolean linear map.
+
+[Plan::frame](../pixelflow-core/src/lattice/materialize.rs) supplies the extent, reuse horizon, binding lifetimes and sampling permissions. [Applications::link](../pixelflow-search/src/runtime/tiles/frontier.rs) expands the source, names, nested call results and their coordinates with one multi-root substitution memo. [Demand](../pixelflow-core/src/lattice/materialize/domain.rs) intersects guards across consumers. Only an approved continuous call can offer a filtered read. A projected exact plane must have stable inputs and exactly representable indices.
+
+[Storage extraction](../pixelflow-search/src/egraph/extract/storage.rs) inserts the linked expression once. The source-to-class map attaches a name for each eligible expression to its own class. An extraction-local table gives that name a physical price and recipe. The ordinary extractor sees all the alternatives in the same frozen graph. It may run its tree and shared-DAG objectives internally. No storage gets allocated between objectives. No filtered expression is added as an arithmetic identity. Only a name reached by the winning selection lowers to a read.
+
+The direct path uses the same operation and operand prices as row search. Physical work already includes traversal frequency, storage traffic, setup and the projected producer. The extractor adds work pinned by other readers to the local comparison and accounts for it once through those readers in the settled program. [Frame lowering](../pixelflow-search/src/runtime/tiles/frontier.rs) restores surviving names and includes planes referenced through them in the expanded ABI. [PlaneCache](../pixelflow-core/src/lattice/manifold/cache.rs) prepares only selected recipes and fills tiles on demand.
+
+A guarded specialization is a distinct root. The schedule keeps its selected residual and recipes together. [Binding](../pixelflow-graphics/src/render/packed.rs) checks the guard once per frame. Independent producers and the residual still have separate executable row jobs. The explicit frontier quotation and low-level application APIs remain available to their callers. The packed scene path does not run them to revise the frame decision.
+
+The score is an estimate. A filtered read includes its own coordinate work and setup. Different coordinates reading the same plane can each be charged setup even though the runtime allocates one plane. Outside demand is measured on the original graph, so jointly dropping several outside readers can release more work than a local comparison predicts.
+
+Exact producers retain partial edge tiles. Only local reconstruction recipes can extend their grid at a tile boundary. When a single plan selects both, each recipe uses its own edge contract. The explicit temporal API still extracts temporal alternatives. The packed frame path evaluates guard candidates on the linked expression and compares complete plans.
 
 ## Highest-value checks before fitting weights
 
@@ -62,9 +157,16 @@ The [budgeted search experiment](../pixelflow-pipeline/src/action_value/episode.
 
 ### 4. Keep candidate discovery separate from the winning execution path
 
-The [search optimizer](../pixelflow-search/src/egraph/optimizer.rs) now takes one [SearchModel](../pixelflow-search/src/egraph/decision.rs). Exploration prices the tier, admissible expansions and sweep order. [Extraction](../pixelflow-search/src/egraph/extract.rs) ranks members, compares tree and sharing-aware selections and prices optional external refinement. A lower score cannot create an equality or permit an unsupported operation.
+The [search optimizer](../pixelflow-search/src/egraph/optimizer.rs) now takes one [SearchModel](../pixelflow-search/src/egraph/decision.rs). Exploration prices the tier, admissible expansions and sweep order. [Extraction](../pixelflow-search/src/egraph/extract.rs) ranks members, compares tree and sharing-aware selections and rechecks substitutions at the root through one cost function. A lower score cannot create an equality or permit an unsupported operation.
 
 [Alternating-price tests](../pixelflow-search/src/egraph/decision/tests.rs) verify that repricing can reuse a frozen graph. [Application tests](../pixelflow-search/src/runtime/tiles/applications.rs) check the other case. A new expansion changes the graph. The [trace example](../pixelflow-search/examples/decision_rows.rs) exports the inputs behind these scores and a [named table](../pixelflow-search/src/egraph/decision/coefficients.rs) to join them to the model. A remaining task for training is to pair each legal choice with its measured outcome under [reproducible budgets](../pixelflow-search/tests/production_budget_determinism.rs).
+
+[Rewrite rules are kernels](compiler/2026-12-23-rewrite-rules-are-kernels.md#what-already-exists)
+connects three existing experiments. Compare the cost of previewing a rule,
+updating an embedding and scoring a sparse edit at the same match. Measure
+discovery and selection separately. In the [proposed GF(2) search](compiler/2026-12-23-rewrite-rules-are-kernels.md#when-search-ends),
+the learner ranks matches. The driver runs until it spends the rewrite
+budget or exhausts applicable matches. Extraction can keep the incumbent.
 
 ## Keep fast paths and price their use
 
@@ -81,6 +183,40 @@ The [search optimizer](../pixelflow-search/src/egraph/optimizer.rs) now takes on
 
 [JoinGuards](../pixelflow-codegen/src/program/join.rs) compares two schedules for one selected expression. A second test of the same mask and polarity can be removed if its arm can move to the earlier test without crossing an input or effect. The [two loss rows](../pixelflow-search/src/egraph/decision.rs) see the repeated test, the gap, the moved definitions and their product as a bound on extra live ranges. The [native test](../pixelflow-codegen/src/emit/tests/guard_join.rs) forces both choices on all-true, mixed and all-false batches. This decision is distinct from deriving a new guard expression during exploration and from computing shared demand before scheduling.
 
+### What competes at a native boundary
+
+[Application planning](../pixelflow-search/src/runtime/tiles/applications.rs)
+has one caller graph for closed calls. Free-index applications and symbolic
+derivatives retain the unit walk. A bare identity alias can use its body
+directly. A body being present in memory says nothing about whether it will
+run as a separate function.
+
+1. Check vocabulary, captures and scope. For eligible native sites,
+   `calls.open` and `calls.hold` supply the `deferred` input to
+   `exploration.expansion`. [Insertion](../pixelflow-search/src/egraph/insert.rs)
+   charges the marginal class budget and unites each admitted body with its name.
+   Filtered reads remain subject to their separate sampling contract.
+2. For repeated identity applications, `boundary.template` competes with
+   `boundary.separate`. Only a complete set of closed repeated groups that
+   fits the budget can use shared templates. Each implementation has its own
+   root. Every binding keeps its own captures and two distinct alternatives.
+3. Extraction prices the inline DAG at its actual demand. A retained call
+   pays for the closed body and ABI work per invocation. The
+   [invocation profile](../pixelflow-search/src/runtime/tiles/invocation.rs)
+   provides a packed inventory of operations by dependency and seven
+   invocation inputs. The integer dot product uses `boundary.invoke`.
+   Its ten-instruction allowance for saves and restores is a prior.
+   Actual register traffic becomes known during allocation.
+4. The NEON row backend can emit an in-image direct call for a surviving
+   closed site in JIT and AOT. Other backends retain flat linking.
+   The flat work estimate must never replace a selected native residual.
+   [Native tests](../pixelflow-codegen/src/pipeline/tests/native_calls.rs)
+   change just the call coefficient, check both directions and exercise
+   repeated bindings and rebinding of captures.
+
+See [measured decision credit](compiler/2026-12-22-search-decision-matrices.md#measured-decision-credit)
+for the difference between a score, a committed edit and a terminal timing.
+
 ## Consolidate behind the existing owners
 
 | Repeated work | Boundary and specific check |
@@ -92,3 +228,67 @@ The [search optimizer](../pixelflow-search/src/egraph/optimizer.rs) now takes on
 | [Trajectories](../pixelflow-pipeline/src/bin/gen_r2g_trajectories.rs), [at-budget evaluation](../pixelflow-pipeline/src/bin/phase3_at_budget_eval.rs) and [bilinear evaluation](../pixelflow-pipeline/src/bin/phase3_bilinear_eval.rs) each reconstruct training overlap. | Share [split and holdout handling](../pixelflow-pipeline/src/training/split.rs) and deterministic sampling. Preserve the sealed holdout boundary. Make unlimited and zero samples explicit. Check absent training inputs, literal variants and duplicate expressions. |
 
 Use [the module map](MODULES.md) to route changes. A change to cost should be testable by varying a coefficient while holding the expression and legal candidates fixed. A change to correctness needs a proof or a failing contract test.
+
+## Attention training products
+
+[Training](../pixelflow-pipeline/examples/joint/guide.md#scheduled-training-products)
+and [batched trial binding](../pixelflow-codegen/src/dag_attention/batch.rs)
+use the [row scheduler](../pixelflow-search/src/contraction/rows/updates.rs).
+[Forward parity and backward signed projection](../pixelflow-codegen/src/packed/projection.rs)
+share the latency and scratch frontier. Only parity admits XOR cancellation.
+The signed reduction keeps the magnitude and multiplicity of timing evidence.
+
+## Ordered DAG policy and optional packed proposal ordering
+
+[Measured DAG policy](results/2026-12-24-dag-attention.md) · [Training and controls](../pixelflow-pipeline/examples/joint/intent.md) · [Proposal runner](../pixelflow-search/src/egraph/graph/runner.rs) · [Frozen rank product](../pixelflow-codegen/src/packed.rs)
+
+There are two distinct queries. The [trained head](../pixelflow-codegen/src/dag_attention.rs) asks which price vector a row should use for the source DAG. Its two live priority hooks are explained in the training note. The frozen side experiment at 1569e9be asks which legal proposal to spend the next application on. Its four score bits use application count and remaining budget, plus rule label, root and two levels of directed operand paths. It is a separate checkpoint. The reported twelve-shader measurements used the former only.
+
+The host opts in with `model.with_rewrite_ranks(pixelflow_codegen::packed::rewrite_ranks())`. The host prepares the table once and shares it by Arc. A model containing this table bypasses graph caching. The ordinary model leaves the table unset. Use `Arc::new(table.neutral())` in place of the host table to isolate the effect of its scores. The neutral control retains the packed batch width, clock, queue and rebuild schedule. Neither control installs a second search loop.
+
+- In both modes a dirty rule scans admissible root shapes and calls `propose`. The matched rule chooses the binding. Its evidence travels with the proposal to the growth check, allowance, replay mask and commit. An uncommitted match never acquires an application ID.
+- The ordinary schedule streams a rule at a time. The packed schedule compares matches across all dirty rules on one snapshot before the application cut. A new match enabled by a commit can first enter the next sweep. Comparing ordinary and packed therefore measures both batching and scoring.
+- Budget queries are projected per queued slot. The packed queue has sixteen stable buckets per encountered query. Reusing a query skips already selected entries. A replay mask can veto an admitted slot at commit, preserving the existing batch convention. A truncated scan leaves the dirty watermarks unchanged.
+- The [vocabulary](../pixelflow-search/src/egraph/graph/clock.rules) has 69 labels. This checkout uses 62 macro rules, 68 runtime rules and an optional product rule. The missing select implementation has no learned coefficient. Pair-folds contributes structural keys and has no fitted label coefficient. Binding checks the actual labels and rejects incompatible sets. A bounded application allowance is required.
+- The [host test](../pixelflow-codegen/tests/packed_rows.rs) changes the actual committed swap from Add to Mul with one application. A within-rule test switches between two Add sites by changing only a right-port rank bit. With provenance enabled a third test compares every committed rule and class with direct argmin at 768 steps over 800 initially legal proposals. These controls establish routing. They make no claim about faster shaders.
+
+Run the controls with `cargo test --locked -p pixelflow-codegen --test packed_rows` and `cargo test --locked -p pixelflow-search --lib --features provenance-journal,saturation-telemetry packed_`. Use `PF_PATH_AUDIT=1` with `-- --nocapture` for the chosen product and host binding. The host Bazel build declares both serialized inputs as compile data. The shared cache workflow is described in [BAZEL.md](../BAZEL.md).
+
+## One selected model per CPU frame compilation
+
+Build the host with the Cargo feature `pixelflow-codegen/dag-policy`. To use the NEON operand residuals as well, set `PF_PRICING=learned` during both training and the application build. To install a frozen head, start the process with `PF_FRAME_POLICY` set to the absolute path of its JSON checkpoint. A missing file, mismatched coefficient schema, unfixed limits, unsupported prior or missing feature fails explicitly. Restart to change checkpoints. With no configured checkpoint or explicit intervention, the ordinary application path retains its defaults and caches.
+
+[CpuScene](../pixelflow-graphics/src/render/contract.rs) passes the actual packed root to [the compiler](../pixelflow-codegen/src/mod.rs) before planning. Its [ordered source query](../pixelflow-codegen/src/dag_query.rs) selects the [registered rows for the checkpoint](../pixelflow-pipeline/examples/joint/guide.md#register-a-decision-once) once. Frame-trained heads preserve the frozen [packed proposal ranking](../pixelflow-codegen/src/packed.rs) and the build's named-row interactions. The ranker scores legal proposals inside the existing budgeted runner. Rule and binding hooks, where selected, still act at their own stages. Scalar-only checkpoints and the scalar evaluation harness do not opt into this frame prior.
+
+[The schedule](../pixelflow-graphics/src/render/packed.rs) uses the chosen model for direct, spatial and index alternatives, including guarded variants. The [storage extractor](../pixelflow-search/src/egraph/extract/storage.rs) reports actual direct work as well as the competing materialization inputs. The chosen plan supplies the model for producer compilation. It also reaches the residual's named calls, tiling, row selection, interleaving, guards and allocation. Demand proofs, fixed extents, exact reduction semantics, approved sampling domains and backend constraints remain legality checks.
+
+CPU frame planning uses [FrameImages](../pixelflow-codegen/src/jit_cache/images.rs) for both platform and explicit requests. The [image decision](../pixelflow-search/src/egraph/decision/image.rs) runs before opening a new row search. It compares legal implementations using the same scheduler and observations as the existing cache matrix. Named call sites survive until the chosen search. Compare policies with the same initial inventory and report which images won. A reuse win skips every later decision that fresh compilation would have made. See the [Rime search inventory](results/2026-12-24-rime-search-inventory.md). [The training entry](../pixelflow-pipeline/examples/joint/frames.rs) uses explicit models throughout. Its `verify-frame-policy` command compiles the same scenes once via the configured deployment entry and once with the supplied policy and checks the binding layouts, emitted entries and four rendered outputs. GPU scene storage remains spatial. Metal training compares the actual source and grid across interventions.
+
+The named NEON checkpoint applies at frame placement and on named row graphs. [The row entry](../pixelflow-codegen/src/pipeline.rs) narrows that overlay for anonymous producers while keeping their selected coefficients, proposal ranks and callbacks. A custom all-row table installed with `with_interactions` retains its scope. `PF_PATH_AUDIT=1` prints the 512-bit source query and selected rows alongside the physical offers and winners. The query is a lossy sketch and must never act as a cache identity.
+
+See the [frame policy experiment](results/2026-12-24-frame-policy.md) for the selector ablation, saturation of the source sketch and the separate shader controls.
+
+## Local policy on the CPU frame path
+
+The opt-in `PF_FRAME_POLICY` entry also accepts a
+[local checkpoint](../pixelflow-codegen/src/dag_attention/local.rs).
+The existing global format still works. A local checkpoint installs
+a sparse GF(2) selector on the same model. It reads ordered operand paths
+from [a borrowed probe](../pixelflow-search/src/egraph/decision/focus.rs).
+The caller supplies the node at the actual decision. Physical prices can
+differ for two [storage offers](../pixelflow-search/src/egraph/extract/storage.rs)
+in one root. A [matched reduction](../pixelflow-search/src/egraph/fold_rules.rs)
+and [allocated values](../pixelflow-codegen/src/emit/regalloc/local.rs)
+have their own probes. The allocator keeps a compact producer index for the
+selected machine instructions while focus is enabled. Its live prices still
+depend on the current register state.
+
+Other rows inherit a model from the enclosing frame, producer, tile, row,
+definition or emission root. This path leaves legal matches, the packed
+proposal rank table, the shared extractor and emission in place. Arbitrary
+focus callbacks bypass model-blind saturation caches. The application
+limit applies to each saturation. `PF_PATH_AUDIT=1` reports local search
+termination, observed gate evaluations for selected scopes, physical
+offers and tables. A checked gate can be false and an offered rewrite
+can lose at extraction. Compare actual bound work and runtime as described
+in the [Rime experiment](results/2026-12-24-local-attention.md).

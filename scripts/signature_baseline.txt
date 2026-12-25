@@ -151,7 +151,6 @@ pixelflow-graphics/src/render/color.rs new like
 pixelflow-graphics/src/render/color.rs new like
 pixelflow-graphics/src/render/frame.rs from_memory arguments
 pixelflow-graphics/src/render/frame.rs from_memory like
-pixelflow-graphics/src/render/packed.rs compile arguments
 pixelflow-graphics/src/render/pixel.rs from_rgba arguments
 pixelflow-graphics/src/render/pixel.rs from_rgba arguments
 pixelflow-graphics/src/render/pixel.rs from_rgba arguments
@@ -379,13 +378,10 @@ pixelflow-search/src/egraph/and_or/interval.rs assume arguments
 pixelflow-search/src/egraph/anytime.rs run_anytime_curve arguments
 pixelflow-search/src/egraph/decision.rs own arguments
 pixelflow-search/src/egraph/decision.rs price arguments
-pixelflow-search/src/egraph/decision.rs product arguments
-pixelflow-search/src/egraph/decision.rs product like
 pixelflow-search/src/egraph/extract.rs below arguments
 pixelflow-search/src/egraph/extract.rs choices_have_cycle_through arguments
 pixelflow-search/src/egraph/extract.rs commit arguments
 pixelflow-search/src/egraph/extract.rs costed arguments
-pixelflow-search/src/egraph/extract.rs dfs arguments
 pixelflow-search/src/egraph/extract.rs extract_dag_objectives arguments
 pixelflow-search/src/egraph/extract.rs extract_dag_scoped arguments
 pixelflow-search/src/egraph/extract.rs extract_dag_shared_arm arguments
@@ -415,15 +411,11 @@ pixelflow-search/src/egraph/graph.rs power_combine_shape like
 pixelflow-search/src/egraph/graph.rs reverse_angle_addition_shape arguments
 pixelflow-search/src/egraph/graph.rs reverse_associate_shape arguments
 pixelflow-search/src/egraph/graph.rs reverse_associate_shape like
-pixelflow-search/src/egraph/graph/runner.rs sweep arguments
-pixelflow-search/src/egraph/graph/runner.rs sweep_rule arguments
 pixelflow-search/src/egraph/guided.rs advance arguments
 pixelflow-search/src/egraph/insert.rs budget_expansions arguments
 pixelflow-search/src/egraph/insert.rs insert_root arguments
 pixelflow-search/src/egraph/node.rs reduce arguments
 pixelflow-search/src/egraph/optimizer.rs product_price arguments
-pixelflow-search/src/egraph/optimizer.rs reranked arguments
-pixelflow-search/src/egraph/optimizer.rs run_bounded arguments
 pixelflow-search/src/egraph/provenance.rs derivation_ancestors arguments
 pixelflow-search/src/egraph/quotient.rs select arguments
 pixelflow-search/src/egraph/quotient.rs select like
@@ -468,8 +460,6 @@ pixelflow-search/src/runtime/tiles/applications.rs measured arguments
 pixelflow-search/src/runtime/tiles/applications.rs repeated_with_model arguments
 pixelflow-search/src/runtime/tiles/applications.rs repeated_with_search arguments
 pixelflow-search/src/runtime/tiles/applications.rs search_with_model arguments
-pixelflow-search/src/runtime/tiles/applications.rs shared_reads arguments
-pixelflow-search/src/runtime/tiles/cache_cost.rs prefers_reuse_traced arguments
 pixelflow-search/src/runtime/tiles/frontier.rs frontiers arguments
 pixelflow-search/src/runtime/tiles/frontier.rs shared_factors arguments
 pixelflow-search/src/runtime/tiles/sweep.rs for_work arguments

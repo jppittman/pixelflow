@@ -1602,7 +1602,9 @@ pub fn scalar_tropical_slack(bs: &BitSlicedEGraph, node_costs: &[u32]) -> Tropic
 mod tests {
     use super::*;
     use pixelflow_ir::{ExprArena, LatticeShape};
-    use pixelflow_search::egraph::{CostModel, EGraph, Extraction, Optimizer, Vocabulary, insert};
+    use pixelflow_search::egraph::native::{
+        CostModel, EGraph, Extraction, Optimizer, Vocabulary, insert,
+    };
 
     #[test]
     fn gate2_bitmatrix_or_vs_xor_diamond_and_2048_cases() {
@@ -1767,7 +1769,7 @@ mod tests {
             let orig_c = bs.orig_class[cid];
             let node = g.nodes(orig_c).nth(local_idx).unwrap();
             let op_cost = match node {
-                pixelflow_search::egraph::ENode::Op { op, .. } => prior.cost(*op) as u32,
+                pixelflow_search::egraph::native::ENode::Op { op, .. } => prior.cost(*op) as u32,
                 _ => 0,
             };
             c_prior[n] = op_cost;
@@ -1806,14 +1808,14 @@ mod tests {
         fn tree_cost(
             g: &EGraph,
             ex: &Extraction<'_>,
-            c: pixelflow_search::egraph::EClassId,
+            c: pixelflow_search::egraph::native::EClassId,
             prior: &CostModel,
         ) -> u32 {
             let canon = g.find(c);
             let nidx = ex.choice(canon).unwrap();
             let node = g.nodes(canon).nth(nidx).unwrap();
             let mut cost = match node {
-                pixelflow_search::egraph::ENode::Op { op, .. } => prior.cost(*op) as u32,
+                pixelflow_search::egraph::native::ENode::Op { op, .. } => prior.cost(*op) as u32,
                 _ => 0,
             };
             for ch in node.children() {
@@ -1859,7 +1861,9 @@ mod tests {
                     let orig_c = bs.orig_class[cid];
                     let node = g.nodes(orig_c).nth(local_idx).unwrap();
                     match node {
-                        pixelflow_search::egraph::ENode::Op { op, .. } => prior.cost(*op) as u32,
+                        pixelflow_search::egraph::native::ENode::Op { op, .. } => {
+                            prior.cost(*op) as u32
+                        }
                         _ => 0,
                     }
                 })

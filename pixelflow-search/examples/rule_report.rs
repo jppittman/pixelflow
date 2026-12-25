@@ -5,7 +5,7 @@
 //! Run: `cargo run --release -p pixelflow-search --example rule_report`
 
 use pixelflow_ir::{ExprArena, ExprId, OpKind};
-use pixelflow_search::egraph::run_episode;
+use pixelflow_search::egraph::native::run_episode;
 use pixelflow_search::math::all_rules;
 use std::collections::BTreeMap;
 

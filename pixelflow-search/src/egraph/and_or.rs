@@ -367,7 +367,7 @@ impl AndOrGraph {
     }
 
     /// The candidates of live class `live`, in e-node order.
-    pub(crate) fn candidates(&self, live: Live) -> impl Iterator<Item = Candidate> + '_ {
+    pub(crate) fn candidates(&self, live: Live) -> impl ExactSizeIterator<Item = Candidate> + '_ {
         let count = self.first_candidate[live.0 + 1] - self.first_candidate[live.0];
         (0..count).map(move |idx| Candidate {
             class: self.classes[live.0],

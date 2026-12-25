@@ -4,7 +4,7 @@
 //! committed registration `docs/archive/plans/2026-09-01-phase3-registration.md`
 //! (nothing in that document is revised here). Every arm of the ablation
 //! ladder goes through the ONE anytime-curve definition
-//! ([`pixelflow_search::egraph::anytime`]); the arms differ only in how the
+//! ([`pixelflow_search::egraph::native::anytime`]); the arms differ only in how the
 //! e-graph is advanced between checkpoints:
 //!
 //! | arm | stepper |
@@ -101,7 +101,7 @@ use pixelflow_pipeline::training::guide_linear::{
 use pixelflow_pipeline::training::r2g::load_return_guide;
 use pixelflow_pipeline::training::split::{assert_train_fence, train_fence_keys};
 use pixelflow_pipeline::training::stats::{percentile_sorted, stride_sample};
-use pixelflow_search::egraph::{
+use pixelflow_search::egraph::native::{
     APP_CHECKPOINT_GRID, AnytimeCurveOutput, ApplicationId, Budget, CostModel, EClassId, EGraph,
     ENode, ENodeId, EpisodeLabels, KeepJournal, Optimizer, Origin, RuleId, RuleSet, ShiftDirection,
     config_for_node_count, run_anytime_curve,
@@ -818,13 +818,13 @@ fn rule_label_of(rules: &RuleSet, id: RuleId) -> String {
 }
 
 /// The [`RuleId`] a recorded application carries, or a loud failure.
-fn rule_of(rec: &pixelflow_search::egraph::ApplicationRecord) -> RuleId {
+fn rule_of(rec: &pixelflow_search::egraph::native::ApplicationRecord) -> RuleId {
     rec.rule
 }
 
 /// Strict hindsight labels for a finished curve (its own final extraction).
 fn strict_positives(out: &AnytimeCurveOutput) -> BTreeSet<ApplicationId> {
-    EpisodeLabels::compute_strict(&out.egraph, out.root, &out.extraction.choices).load_bearing
+    EpisodeLabels::compute_strict(&out.egraph, out.root, out.extraction.choices()).load_bearing
 }
 
 fn at_budget_diag(
@@ -1034,7 +1034,7 @@ fn enabler_diag(
 ) -> EnablerDiag {
     let eg = &unguided.egraph;
     let prov = eg.journal();
-    let choices = &unguided.extraction.choices;
+    let choices = unguided.extraction.choices();
 
     // Output nodes of every application (a rule RHS may create several),
     // each tag's class, and the set of tags the extraction chose. A strict
@@ -1222,7 +1222,7 @@ struct CurveInput<'a> {
 fn arm_optimizer(input: &CurveInput<'_>, guide: Option<Box<dyn SaturationGuide>>) -> Optimizer {
     Optimizer::production()
         .cost(input.costs.clone())
-        .guide(guide)
+        .guide(guide.map(pixelflow_search::nnue::guide::into_policy))
         // The enabler and strict-label diagnostics read the journal off the
         // graph after the run, so recording has to be asked for (#1118).
         .observe(Some(Box::new(KeepJournal)))
@@ -1256,13 +1256,13 @@ fn production_probe(arena: &ExprArena, root: ExprId, costs: &CostModel) -> Produ
     let node_count = arena.len();
     let mut optimizer = Optimizer::production().cost(costs.clone());
     let mut egraph = optimizer.egraph();
-    let root_class = pixelflow_search::egraph::insert(
+    let root_class = pixelflow_search::egraph::native::insert(
         arena.term(root),
         &mut egraph,
         pixelflow_search::egraph::Vocabulary::Templates,
     )
     .expect("insert into e-graph");
-    let limits = optimizer.limits_for(pixelflow_search::egraph::InputSize {
+    let limits = optimizer.limits_for(pixelflow_search::egraph::native::InputSize {
         classes: egraph.num_classes(),
     });
     let out = optimizer.run(&mut egraph, root_class);

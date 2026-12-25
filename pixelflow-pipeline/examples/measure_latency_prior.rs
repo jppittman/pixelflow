@@ -1,5 +1,5 @@
 //! Measure per-op costs through the JIT bench harness, to audit
-//! `pixelflow_search::egraph::cost::latency_prior_cycles()` against reality.
+//! `pixelflow_search::egraph::native::cost::latency_prior_cycles()` against reality.
 //!
 //! Two protocols, both on the exact code the JIT emits (so transcendentals are
 //! measured in their `expand_transcendentals` lowered form — the form the cost

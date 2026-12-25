@@ -12,15 +12,30 @@ use pixelflow_ir::fold::{Bound, BoundEnd, BoundRefusal, Fold};
 use pixelflow_ir::kind::OpKind;
 use pixelflow_ir::{KernelKey, Lit, Variance};
 
+mod clock;
+pub use clock::RankTable;
 mod columns;
+mod matrices;
+#[cfg(feature = "native-api")]
+pub use matrices::{MatrixAudit, MatrixCounts};
 mod runner;
+#[cfg(feature = "native-api")]
+pub use runner::MaskScope;
 pub use runner::{
-    ApplicationMask, HARD_MINTED_LIMIT, Limits, MaskScope, RewriteTarget, Saturation,
-    SaturationStats, SaturationStop,
+    ApplicationMask, HARD_MINTED_LIMIT, Limits, RewriteTarget, Saturation, SaturationStats,
+    SaturationStop,
 };
+#[cfg(feature = "provenance-journal")]
+pub use runner::{BoundEdit, Disposition};
+
+// The same literal agreement is required of native unions and imported
+// classes. Signed real zeros are interchangeable, distinct words are not.
+fn same_constant(a: Lit, b: Lit) -> bool {
+    a == b || matches!((a, b), (Lit::Real(x), Lit::Real(y)) if x == y)
+}
 
 /// The store: a `FrozenGraph` (classes, the union-find over them, the
-/// per-class facts, the units) and what only saturation reads beside it: the
+/// members and units) and what only saturation reads beside it: facts, the
 /// memo that hash-conses their nodes, the worklist, the graph's own mutation
 /// log and the columns the scan and rebuild keep.
 ///
@@ -31,7 +46,7 @@ pub use runner::{
 /// kept, the journal that attributes its mutations.
 #[derive(Clone)]
 pub struct EGraph {
-    /// The classes, their facts and the units: what freezing keeps
+    /// The classes and the units: what freezing keeps
     /// (`FrozenGraph`). Written only by this type.
     graph: FrozenGraph,
     /// The per-id columns only saturation reads, grown with `graph`'s by
@@ -67,7 +82,7 @@ pub struct EGraph {
 }
 
 /// An e-graph's classes once nothing will add to them: the node arena, the
-/// union-find, the member lists and the live set, the per-class facts, and the
+/// union-find, the member lists and the live set and the
 /// units the graph admitted. Everything extraction reads, and only that.
 ///
 /// It has no `add`, `union` or `rebuild`, and no method that takes `&mut self`.
@@ -95,6 +110,36 @@ pub(crate) struct FrozenGraph {
 }
 
 impl FrozenGraph {
+    /// Install canonical rows directly. Give the first member of each class
+    /// its row number before appending siblings so forward edges and cycles
+    /// need neither a second saturation nor a placeholder expression.
+    pub(crate) fn from_rows(rows: Vec<Vec<ENode>>) -> Self {
+        let mut columns = Columns::default();
+        for row in &rows {
+            let mut constants = row.iter().filter_map(ENode::literal);
+            if let Some(first) = constants.next() {
+                assert!(
+                    constants.all(|lit| same_constant(first, lit)),
+                    "conflicting constants in one equivalence class"
+                );
+            }
+            columns.push_member(*row.first().expect("empty equivalence class"));
+        }
+        for (index, row) in rows.into_iter().enumerate() {
+            let parent = columns.root(EClassId::from_index(index));
+            for node in row.into_iter().skip(1) {
+                let member = columns.push_member(node);
+                let child = columns.root(member);
+                columns.absorb(child, parent);
+                columns.link(child, parent);
+            }
+        }
+        Self {
+            columns,
+            units: BTreeMap::new(),
+        }
+    }
+
     /// Extraction-only view of named leaves under a local coordinate map.
     /// Keep the saturation facts unchanged for every other extraction.
     pub(crate) fn projected(&self, facts: impl IntoIterator<Item = (KernelKey, Variance)>) -> Self {
@@ -458,7 +503,7 @@ impl EGraph {
         // it is indexed by. Read before the graph changes.
         let variance = node.variance(
             |key| self.ref_variance(key),
-            |child| self.graph.columns.var_fact[self.graph.columns.root(child)],
+            |child| self.saturation.var_fact[self.graph.columns.root(child)],
         );
         self.mutation_counter += 1;
         let id = self.graph.columns.push(
@@ -508,7 +553,7 @@ impl EGraph {
     /// rather than of one representative.
     #[must_use]
     pub(crate) fn variance(&self, class: EClassId) -> Variance {
-        self.graph.columns.var_fact[self.graph.columns.root(class)]
+        self.saturation.var_fact[self.graph.columns.root(class)]
     }
 
     pub fn union(&mut self, a: EClassId, b: EClassId) -> EClassId {
@@ -545,35 +590,31 @@ impl EGraph {
         // Read the class-level fact, NOT the members: `rebuild` detaches a
         // class's members before performing congruence unions, so a
         // member-scanning guard is blind exactly when congruence closure runs.
-        let (fa, fb) = (
-            self.graph.columns.const_fact[a],
-            self.graph.columns.const_fact[b],
-        );
-        if let (Some(la), Some(lb)) = (fa, fb) {
-            let same_real = matches!((la, lb), (Lit::Real(x), Lit::Real(y)) if x == y);
-            if la != lb && !same_real {
-                let pair = (la, lb);
-                if !self.refused_const_unions.contains(&pair) {
-                    // Journal ALWAYS; print only on request. This fires
-                    // during ordinary kernel compilation — two computation
-                    // orders of one real quantity disagreeing by an ulp is
-                    // enough — so unconditional stderr would spam every
-                    // build. `refused_const_unions()` is the durable record.
-                    if std::env::var_os("PIXELFLOW_REPORT_CONST_REFUSALS").is_some() {
-                        std::eprintln!(
-                            "pixelflow e-graph: refusing a union that would assert \
+        let (fa, fb) = (self.saturation.const_fact[a], self.saturation.const_fact[b]);
+        if let (Some(la), Some(lb)) = (fa, fb)
+            && !same_constant(la, lb)
+        {
+            let pair = (la, lb);
+            if !self.refused_const_unions.contains(&pair) {
+                // Journal ALWAYS; print only on request. This fires
+                // during ordinary kernel compilation — two computation
+                // orders of one real quantity disagreeing by an ulp is
+                // enough — so unconditional stderr would spam every
+                // build. `refused_const_unions()` is the durable record.
+                if std::env::var_os("PIXELFLOW_REPORT_CONST_REFUSALS").is_some() {
+                    std::eprintln!(
+                        "pixelflow e-graph: refusing a union that would assert \
                              {la} = {lb} (lanes {:#010x} vs {:#010x}) — the rule set \
                              derived contradictory constants (f32 folding vs \
                              algebra at an ill-conditioned input); keeping the \
                              classes separate costs only missed CSE",
-                            la.bits(),
-                            lb.bits()
-                        );
-                    }
-                    self.refused_const_unions.push(pair);
+                        la.bits(),
+                        lb.bits()
+                    );
                 }
-                return a.min(b).id();
+                self.refused_const_unions.push(pair);
             }
+            return a.min(b).id();
         }
         let (parent, child) = if a < b { (a, b) } else { (b, a) };
         // Everything read at `child` happens before `link`, while it is still
@@ -582,12 +623,12 @@ impl EGraph {
         self.graph.columns.absorb(child, parent);
         // The guard above proved the two facts agree (or that at most one
         // exists), so `or` is a merge, not a choice.
-        if self.graph.columns.const_fact[parent].is_none() {
-            self.graph.columns.const_fact[parent] = self.graph.columns.const_fact[child];
+        if self.saturation.const_fact[parent].is_none() {
+            self.saturation.const_fact[parent] = self.saturation.const_fact[child];
         }
         // Intersection, not a choice: see `var_fact`'s law.
-        self.graph.columns.var_fact[parent] =
-            self.graph.columns.var_fact[parent].intersection(self.graph.columns.var_fact[child]);
+        self.saturation.var_fact[parent] =
+            self.saturation.var_fact[parent].intersection(self.saturation.var_fact[child]);
         self.graph.columns.link(child, parent);
         // `parent`'s own node list just changed (gained `child`'s nodes) —
         // see `class_is_dirty`/`DIRTY_TRACKING_MAX_DEPTH`.
@@ -1056,156 +1097,19 @@ impl EGraph {
         action: &RewriteAction,
         pending: &mut HashMap<ENode, EClassId>,
     ) -> PredictedRewrite {
-        match action {
-            RewriteAction::Union(target) => PredictedRewrite {
-                root: Some(self.find(*target)),
-                base_classes: self.num_classes(),
-                minted: Vec::new(),
-            },
-            RewriteAction::Create(node) => self.predict_nodes(pending, |s| Some(s.make(*node))),
-            RewriteAction::Instantiate {
-                template,
-                entry,
-                bindings,
-            } => self.predict_nodes(pending, |s| {
-                Some(instantiate_template(s, template.entry_at(*entry), bindings))
-            }),
-            RewriteAction::Distribute {
-                outer,
-                inner,
-                a,
-                b,
-                c,
-            } => self.predict_nodes(pending, |s| {
-                Some(distribute_shape(
-                    s,
-                    Distributive {
-                        outer: *outer,
-                        inner: *inner,
-                    },
-                    [*a, *b, *c],
-                ))
-            }),
-            RewriteAction::Factor {
-                outer,
-                inner,
-                common,
-                unique_l,
-                unique_r,
-            } => self.predict_nodes(pending, |s| {
-                Some(factor_shape(
-                    s,
-                    Distributive {
-                        outer: *outer,
-                        inner: *inner,
-                    },
-                    [*common, *unique_l, *unique_r],
-                ))
-            }),
-            RewriteAction::Canonicalize {
-                target,
-                inverse,
-                a,
-                b,
-            } => self.predict_nodes(pending, |s| {
-                Some(canonicalize_shape(s, *target, *inverse, *a, *b))
-            }),
-            RewriteAction::Associate { op, a, b, c } => {
-                self.predict_nodes(pending, |s| Some(associate_shape(s, *op, *a, *b, *c)))
-            }
-            RewriteAction::ReverseAssociate { op, a, b, c } => self.predict_nodes(pending, |s| {
-                Some(reverse_associate_shape(s, *op, *a, *b, *c))
-            }),
-            RewriteAction::OddParity { func, inner } => {
-                self.predict_nodes(pending, |s| Some(odd_parity_shape(s, *func, *inner)))
-            }
-            RewriteAction::AngleAddition {
-                term1_op1,
-                term1_op2,
-                term2_op1,
-                term2_op2,
-                term2_sign,
-                a,
-                b,
-            } => self.predict_nodes(pending, |s| {
-                Some(angle_addition_shape(
-                    s,
-                    AngleTerms {
-                        term1: Product {
-                            on_a: *term1_op1,
-                            on_b: *term1_op2,
-                        },
-                        term2: Product {
-                            on_a: *term2_op1,
-                            on_b: *term2_op2,
-                        },
-                        term2_sign: *term2_sign,
-                    },
-                    [*a, *b],
-                ))
-            }),
-            RewriteAction::Homomorphism {
-                func,
-                target_op,
-                a,
-                b,
-            } => self.predict_nodes(pending, |s| {
-                Some(homomorphism_shape(s, *func, *target_op, *a, *b))
-            }),
-            RewriteAction::PowerCombine { base, exp_a, exp_b } => self
-                .predict_nodes(pending, |s| {
-                    Some(power_combine_shape(s, *base, *exp_a, *exp_b))
-                }),
-            RewriteAction::ReverseAngleAddition { trig_op, a, b } => self
-                .predict_nodes(pending, |s| {
-                    Some(reverse_angle_addition_shape(s, *trig_op, *a, *b))
-                }),
-            RewriteAction::HalfAngleProduct { x } => {
-                self.predict_nodes(pending, |s| Some(half_angle_product_shape(s, *x)))
-            }
-            RewriteAction::Doubling { a } => {
-                self.predict_nodes(pending, |s| Some(doubling_shape(s, *a)))
-            }
-            RewriteAction::Halving { a } => {
-                self.predict_nodes(pending, |s| Some(halving_shape(s, *a)))
-            }
-            RewriteAction::PowerRecurrence { base, exponent } => self.predict_nodes(pending, |s| {
-                Some(power_recurrence_shape(s, *base, *exponent))
-            }),
-            RewriteAction::LogPower {
-                log_op,
-                base,
-                exponent,
-            } => self.predict_nodes(pending, |s| {
-                Some(log_power_shape(s, *log_op, *base, *exponent))
-            }),
-            RewriteAction::ExpandSquare { a, b } => {
-                self.predict_nodes(pending, |s| Some(expand_square_shape(s, *a, *b)))
-            }
-            RewriteAction::DiffOfSquares { a, b } => {
-                self.predict_nodes(pending, |s| Some(diff_of_squares_shape(s, *a, *b)))
-            }
-            RewriteAction::Differentiate { inner, var } => {
-                self.predict_nodes(pending, |s| Some(derivative_shape(s, inner, *var)))
-            }
-            RewriteAction::Plan(plan) => self.predict_nodes(pending, |s| plan_shape(s, plan)),
-        }
-    }
-
-    /// Run `build` against a [`GrowthPredictor`] over this graph, with
-    /// `pending` emptied first, returning the full hash-consed [`PredictedRewrite`].
-    fn predict_nodes(
-        &self,
-        pending: &mut HashMap<ENode, EClassId>,
-        build: impl FnOnce(&mut GrowthPredictor<'_>) -> Option<EClassId>,
-    ) -> PredictedRewrite {
         pending.clear();
         let base_classes = self.num_classes();
         let mut sink = GrowthPredictor {
             egraph: self,
             pending,
         };
-        let root = build(&mut sink);
+        let root = action.build(&mut sink).map(|id| {
+            if id.index() < base_classes {
+                self.find(id)
+            } else {
+                id
+            }
+        });
         let mut minted_pairs: Vec<(usize, ENode)> = sink
             .pending
             .iter()
@@ -1227,66 +1131,60 @@ impl EGraph {
     /// itself has no notion of "which rule" — it only knows how to execute
     /// the `RewriteAction` variants.
     fn apply_action(&mut self, class_id: EClassId, action: RewriteAction) -> usize {
-        match action {
-            RewriteAction::Union(target_id) => self.union_counted(class_id, target_id),
+        match action.build(self) {
+            Some(result) => self.union_counted(class_id, result),
+            None => 0, // A fold rejected its proposed bounds.
+        }
+    }
+}
+
+impl RewriteAction {
+    /// Prediction and execution interpret the same replacement in different sinks.
+    fn build(&self, sink: &mut impl NodeSink) -> Option<EClassId> {
+        match *self {
+            RewriteAction::Union(target_id) => Some(target_id),
             RewriteAction::Instantiate {
-                template,
+                ref template,
                 entry,
-                bindings,
+                ref bindings,
             } => {
                 let node = template.entry_at(entry);
-                let result_id = instantiate_template(self, node, &bindings);
-                self.union_counted(class_id, result_id)
+                Some(instantiate_template(sink, node, bindings))
             }
-            RewriteAction::Create(new_node) => {
-                let new_id = self.add(new_node);
-                self.union_counted(class_id, new_id)
-            }
+            RewriteAction::Create(new_node) => Some(sink.make(new_node)),
             RewriteAction::Distribute {
                 outer,
                 inner,
                 a,
                 b,
                 c,
-            } => {
-                let result_id = distribute_shape(self, Distributive { outer, inner }, [a, b, c]);
-                self.union_counted(class_id, result_id)
-            }
+            } => Some(distribute_shape(
+                sink,
+                Distributive { outer, inner },
+                [a, b, c],
+            )),
             RewriteAction::Factor {
                 outer,
                 inner,
                 common,
                 unique_l,
                 unique_r,
-            } => {
-                let result_id = factor_shape(
-                    self,
-                    Distributive { outer, inner },
-                    [common, unique_l, unique_r],
-                );
-                self.union_counted(class_id, result_id)
-            }
+            } => Some(factor_shape(
+                sink,
+                Distributive { outer, inner },
+                [common, unique_l, unique_r],
+            )),
             RewriteAction::Canonicalize {
                 target,
                 inverse,
                 a,
                 b,
-            } => {
-                let result_id = canonicalize_shape(self, target, inverse, a, b);
-                self.union_counted(class_id, result_id)
-            }
-            RewriteAction::Associate { op, a, b, c } => {
-                let result_id = associate_shape(self, op, a, b, c);
-                self.union_counted(class_id, result_id)
-            }
+            } => Some(canonicalize_shape(sink, target, inverse, a, b)),
+            RewriteAction::Associate { op, a, b, c } => Some(associate_shape(sink, op, a, b, c)),
             RewriteAction::ReverseAssociate { op, a, b, c } => {
-                let result_id = reverse_associate_shape(self, op, a, b, c);
-                self.union_counted(class_id, result_id)
+                Some(reverse_associate_shape(sink, op, a, b, c))
             }
-            RewriteAction::OddParity { func, inner } => {
-                let result_id = odd_parity_shape(self, func, inner);
-                self.union_counted(class_id, result_id)
-            }
+            RewriteAction::OddParity { func, inner } => Some(odd_parity_shape(sink, func, inner)),
             RewriteAction::AngleAddition {
                 term1_op1,
                 term1_op2,
@@ -1307,66 +1205,37 @@ impl EGraph {
                     },
                     term2_sign,
                 };
-                let result_id = angle_addition_shape(self, terms, [a, b]);
-                self.union_counted(class_id, result_id)
+                Some(angle_addition_shape(sink, terms, [a, b]))
             }
             RewriteAction::Homomorphism {
                 func,
                 target_op,
                 a,
                 b,
-            } => {
-                let result_id = homomorphism_shape(self, func, target_op, a, b);
-                self.union_counted(class_id, result_id)
-            }
+            } => Some(homomorphism_shape(sink, func, target_op, a, b)),
             RewriteAction::PowerCombine { base, exp_a, exp_b } => {
-                let result_id = power_combine_shape(self, base, exp_a, exp_b);
-                self.union_counted(class_id, result_id)
+                Some(power_combine_shape(sink, base, exp_a, exp_b))
             }
             RewriteAction::ReverseAngleAddition { trig_op, a, b } => {
-                let result_id = reverse_angle_addition_shape(self, trig_op, a, b);
-                self.union_counted(class_id, result_id)
+                Some(reverse_angle_addition_shape(sink, trig_op, a, b))
             }
-            RewriteAction::HalfAngleProduct { x } => {
-                let result_id = half_angle_product_shape(self, x);
-                self.union_counted(class_id, result_id)
-            }
-            RewriteAction::Doubling { a } => {
-                let result_id = doubling_shape(self, a);
-                self.union_counted(class_id, result_id)
-            }
-            RewriteAction::Halving { a } => {
-                let result_id = halving_shape(self, a);
-                self.union_counted(class_id, result_id)
-            }
+            RewriteAction::HalfAngleProduct { x } => Some(half_angle_product_shape(sink, x)),
+            RewriteAction::Doubling { a } => Some(doubling_shape(sink, a)),
+            RewriteAction::Halving { a } => Some(halving_shape(sink, a)),
             RewriteAction::PowerRecurrence { base, exponent } => {
-                let result_id = power_recurrence_shape(self, base, exponent);
-                self.union_counted(class_id, result_id)
+                Some(power_recurrence_shape(sink, base, exponent))
             }
             RewriteAction::LogPower {
                 log_op,
                 base,
                 exponent,
-            } => {
-                let result_id = log_power_shape(self, log_op, base, exponent);
-                self.union_counted(class_id, result_id)
-            }
-            RewriteAction::ExpandSquare { a, b } => {
-                let result_id = expand_square_shape(self, a, b);
-                self.union_counted(class_id, result_id)
-            }
-            RewriteAction::DiffOfSquares { a, b } => {
-                let result_id = diff_of_squares_shape(self, a, b);
-                self.union_counted(class_id, result_id)
-            }
+            } => Some(log_power_shape(sink, log_op, base, exponent)),
+            RewriteAction::ExpandSquare { a, b } => Some(expand_square_shape(sink, a, b)),
+            RewriteAction::DiffOfSquares { a, b } => Some(diff_of_squares_shape(sink, a, b)),
             RewriteAction::Differentiate { inner, var } => {
-                let deriv_id = derivative_shape(self, &inner, var);
-                self.union_counted(class_id, deriv_id)
+                Some(derivative_shape(sink, &inner, var))
             }
-            RewriteAction::Plan(plan) => match plan_shape(self, &plan) {
-                Some(built) => self.union_counted(class_id, built),
-                None => 0,
-            },
+            RewriteAction::Plan(ref plan) => plan_shape(sink, plan),
         }
     }
 }

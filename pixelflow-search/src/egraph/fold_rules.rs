@@ -28,7 +28,7 @@
 //! **Peeling is O(n) applications to unroll a length-n fold; halving is
 //! O(log n).** Each `HalveFold` firing doubles the body and halves the trip
 //! count, and [`KnownRange::halve`](pixelflow_ir::KnownRange::halve) declines
-//! on an odd count — `PeelFold` is that remainder's epilogue, run once per
+//! on an odd count. By default `PeelFold` handles the remainder once per
 //! odd level the recursion hits (`log n` of them at most), not a fallback
 //! that reverts to unrolling one term at a time. No lowering pass unrolls a
 //! fold outside the graph: codegen emits one that survives extraction as a
@@ -88,6 +88,7 @@ use alloc::vec::Vec;
 
 use pixelflow_ir::{Binder, Bound, Fold, KnownRange, Lit, Monoid, OpKind, ShiftCount, Variance};
 
+use super::decision::binding;
 use super::graph::EGraph;
 use super::node::{EClassId, ENode};
 use super::rewrite::{Rewrite, RewriteAction, RootShapes};
@@ -438,16 +439,10 @@ impl Memo {
 /// fusion rules were tuned on, and spends its class budget doing it. See
 /// docs/archive/plans/2026-09-09-a-fold-is-a-node.md §9.
 ///
-/// [`HalveFold`]'s epilogue for an odd trip count, at whatever level of the
-/// halving recursion it arises — declines outright on a fold
-/// [`KnownRange::halve`](pixelflow_ir::KnownRange::halve) can still shrink
-/// (see its `apply`). Saturation has no notion of "the cheaper rule tries
-/// first": every matching rule fires every round, so without that guard
-/// this rule would peel a fold one term per
-/// application in parallel with `HalveFold` halving the same fold — an `n`
-/// applications-worth of independent unrolling that the extractor's cost
-/// model would then have to notice and discard, right back to the O(n)
-/// application count `HalveFold` exists to avoid.
+/// Stock search reserves peeling for the odd remainder. When the range
+/// can also be halved, [the peel matrix](super::decision::peel) can offer
+/// both alternatives. Doing so may spend a linear number of applications
+/// unrolling a fold that halving alone would shrink logarithmically.
 pub struct PeelFold;
 
 /// `⊕_{[lo,hi) step s} f = ⊕_{[lo,hi) step 2s} (f ⊕ f[binder := binder+s])`.
@@ -604,6 +599,42 @@ pub struct FactorFold;
 /// iterations and the extraction are the same.
 pub struct KnownBound;
 
+/// Query the fold being considered, starting at the exact matched node.
+/// Follow the same ordered members as substitution, including nested bound
+/// restrictions. Only requested ports are visited, even in a cyclic class.
+fn peel_token<'a>(egraph: &'a EGraph, mut node: &'a ENode, path: &[u16]) -> Option<u64> {
+    let mut site = Site::Body;
+    for &port in path {
+        let position = usize::from(port);
+        let child = *node.children_slice().get(position)?;
+        site = site.of_child(node, position);
+        node = site.member(egraph, egraph.find(child))?;
+    }
+    // Use the same tokens as local IR queries. Graph-only nodes have
+    // distinct tags; neither class ids nor node insertion order are inputs.
+    Some(match node {
+        ENode::Op { op, .. } => 0x100 + u64::from(op.marshal().to_bytes()[0]),
+        ENode::Shift { direction, .. } => 0x100 + u64::from(direction.op().marshal().to_bytes()[0]),
+        ENode::Reduce { header, .. } => {
+            0x200 + u64::from(header.fold().combine_op().marshal().to_bytes()[0])
+        }
+        ENode::Var(i) => 0x300 + u64::from(*i),
+        ENode::Const(Lit::Real(_)) => 1,
+        ENode::Const(Lit::Int(_)) => 2,
+        ENode::Const(Lit::Mask(_)) => 3,
+        ENode::Uniform(_) => 4,
+        ENode::Buffer(_) => 5,
+        ENode::Ref { .. } => 6,
+        ENode::Param(_) => 8,
+        ENode::Partition { .. } => 9,
+        ENode::Extent(_) => 10,
+        ENode::Collect { .. } => 11,
+        ENode::At { .. } => 12,
+        ENode::Pair(_) => 13,
+        ENode::Lift { op, .. } => 0x400 + u64::from(op.marshal().to_bytes()[0]),
+    })
+}
+
 impl Rewrite for PeelFold {
     fn name(&self) -> &str {
         "peel-fold"
@@ -613,33 +644,46 @@ impl Rewrite for PeelFold {
         RootShapes::kind(OpKind::Reduce)
     }
 
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
-        let (fold, _, _, body) = node.as_reduce()?;
-        // A range that is not known cannot be peeled: decline.
-        let range = node.known_range()?;
-        // `HalveFold`'s epilogue only (see this rule's doc): while the fold
-        // can still be halved, this rule declines so the two do not
-        // independently unroll the same fold in parallel.
-        if range.halve().is_some() {
-            return None;
-        }
-        let (rest, last) = range.peel_back()?;
-        let mut plan = PlanBuilder::default();
-        let head = plan.substitute(
+    fn apply(&self, egraph: &EGraph, id: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
             egraph,
-            body,
-            Substitution {
-                binder: fold.binder(),
-                introduces: Variance::CONST,
-                leaf: |plan: &mut PlanBuilder, _class| plan.constant(last as f32),
+            binding::Member { class: id, node },
+            binding::Order::FIRST,
+        )
+    }
+
+    fn scheduled(
+        &self,
+        egraph: &EGraph,
+        binding::Member { class: id, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
+        let (fold, _, _, body) = node.as_reduce()?;
+        let range = node.known_range()?;
+        let (rest, last) = range.peel_back()?;
+        let probe = |path: &[u16]| peel_token(egraph, node, path);
+        order.peel.decide(
+            crate::egraph::decision::peel::Reduction { class: id, range },
+            probe,
+            || {
+                let mut plan = PlanBuilder::default();
+                let head = plan.substitute(
+                    egraph,
+                    body,
+                    Substitution {
+                        binder: fold.binder(),
+                        introduces: Variance::CONST,
+                        leaf: |plan: &mut PlanBuilder, _class| plan.constant(last as f32),
+                    },
+                )?;
+                let (rest_fold, lo, hi) = fold.over(rest);
+                let rest = plan.reduce(rest_fold, lo, hi, HeadRef::Class(body));
+                // `rest` first: the peel takes the *last* index, so the accumulator
+                // is on the left and the chain leans left.
+                let root = plan.op(fold.combine_op(), alloc::vec![rest, head]);
+                Some(RewriteAction::Plan(plan.finish(root)))
             },
-        )?;
-        let (rest_fold, lo, hi) = fold.over(rest);
-        let rest = plan.reduce(rest_fold, lo, hi, HeadRef::Class(body));
-        // `rest` first: the peel takes the *last* index, so the accumulator
-        // is on the left and the chain leans left.
-        let root = plan.op(fold.combine_op(), alloc::vec![rest, head]);
-        Some(RewriteAction::Plan(plan.finish(root)))
+        )
     }
 }
 
@@ -1021,7 +1065,7 @@ mod tests {
         }
     }
 
-    /// **`PeelFold` is the epilogue, not a competitor.** An e-graph applies
+    /// **Stock `PeelFold` handles the epilogue.** An e-graph applies
     /// every matching rule every round; without this decline, `PeelFold`
     /// would independently unroll an even fold one term per application in
     /// parallel with `HalveFold`'s halving, right back to the `n`
@@ -2817,7 +2861,7 @@ mod production_shape_tests {
     use super::*;
     use crate::egraph::extract::extract_dag;
     use crate::egraph::saturate::SaturationConfig;
-    use crate::egraph::{CostFunction, CostModel, ENode, Vocabulary, insert};
+    use crate::egraph::{CostFunction, CostModel, Vocabulary, insert};
     use crate::egraph::{RuleSet, Saturation};
     use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
     use pixelflow_ir::{ExprArena, ExprData, OpKind};
@@ -2846,11 +2890,12 @@ mod production_shape_tests {
     struct LoopsCostMore(CostModel);
 
     impl CostFunction for LoopsCostMore {
-        fn node_cost(&self, node: &ENode, parent: Option<OpKind>) -> usize {
-            let own = self.0.node_cost(node, parent);
-            match node {
-                ENode::Reduce { .. } => own.saturating_add(LOOP_PENALTY),
-                _ => own,
+        fn node_cost(&self, node: crate::egraph::CostNode<'_>) -> usize {
+            let own = self.0.node_cost(node);
+            if node.fold().is_some() {
+                own.saturating_add(LOOP_PENALTY)
+            } else {
+                own
             }
         }
     }

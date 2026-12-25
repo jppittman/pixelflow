@@ -425,6 +425,7 @@ pub(super) trait X86: Sized + 'static {
     type Prefix: Scheme;
     /// The vector instructions only this tier has.
     type Extra<S: Stage>;
+    fn extra_token(inst: &Self::Extra<Selected>) -> u64;
     /// One IR lane value as this tier holds it ([`IsaBackend::Lane`]).
     type Held: Copy;
     /// The allocatable vector registers, by number.
@@ -482,6 +483,56 @@ pub(super) trait X86: Sized + 'static {
 /// tier supplies the hooks.
 impl<B: X86> IsaBackend for B {
     type Inst<S: Stage> = Op<S, B>;
+    fn opcode_token(inst: &Op<Selected, B>) -> u64 {
+        match inst {
+            Op::General(gp) => match gp {
+                Gp::Mov { .. } => 0x301_0000_0000,
+                Gp::MovInt { .. } => 0x302_0000_0000,
+                Gp::MovImm32 { .. } => 0x303_0000_0000,
+                Gp::Movabs { .. } => 0x304_0000_0000,
+                Gp::Imul { .. } => 0x305_0000_0000,
+                Gp::Add { .. } => 0x306_0000_0000,
+                Gp::Lea4 { .. } => 0x307_0000_0000,
+                Gp::MovLoad { .. } => 0x308_0000_0000,
+                Gp::SpillPtr { .. } => 0x309_0000_0000,
+                Gp::ReloadPtr { .. } => 0x30a_0000_0000,
+                Gp::SpillInt { .. } => 0x30b_0000_0000,
+                Gp::ReloadInt { .. } => 0x30c_0000_0000,
+                Gp::Bump { .. } => 0x30d_0000_0000,
+                Gp::Advance { .. } => 0x30e_0000_0000,
+                Gp::CompareIndex { .. } => 0x30f_0000_0000,
+                Gp::Test { .. } => 0x310_0000_0000,
+                Gp::CmpByte { .. } => 0x311_0000_0000,
+                Gp::Jcc { .. } => 0x312_0000_0000,
+                Gp::Jmp { .. } => 0x313_0000_0000,
+                Gp::Fallthrough { .. } => 0x314_0000_0000,
+                Gp::Enter { .. } => 0x315_0000_0000,
+                Gp::Ret { .. } => 0x316_0000_0000,
+            },
+            Op::Vector(vector) => match vector {
+                Inst::Alu { op, .. } => 0x201_0000_0000 | *op as u64,
+                Inst::Unary { op, .. } => 0x202_0000_0000 | *op as u64,
+                Inst::Round { mode, .. } => 0x203_0000_0000 | *mode as u64,
+                Inst::Shift { direction, .. } => 0x204_0000_0000 | *direction as u64,
+                Inst::Fma { form, .. } => 0x205_0000_0000 | *form as u64,
+                Inst::Ones { .. } => 0x206_0000_0000,
+                Inst::Zero { .. } => 0x207_0000_0000,
+                Inst::Mov { .. } => 0x208_0000_0000,
+                Inst::LoadConst { .. } => 0x209_0000_0000,
+                Inst::SpillVector { .. } => 0x20a_0000_0000,
+                Inst::ReloadVector { .. } => 0x20b_0000_0000,
+                Inst::IndexScalar { .. } => 0x20c_0000_0000,
+                Inst::SplatScalar { .. } => 0x20d_0000_0000,
+                Inst::Cvtt { .. } => 0x20e_0000_0000,
+                Inst::Movq { .. } => 0x20f_0000_0000,
+                Inst::StoreBatch { .. } => 0x210_0000_0000,
+                Inst::Broadcast { .. } => 0x211_0000_0000,
+                Inst::BroadcastIndexed { .. } => 0x212_0000_0000,
+                Inst::BroadcastRow { .. } => 0x213_0000_0000,
+                Inst::Extra(extra) => B::extra_token(extra),
+            },
+        }
+    }
     type Constant = u32;
     type Anchors = ();
     type Lane = B::Held;
@@ -829,7 +880,20 @@ pub(super) fn iota<B: X86>(b: &mut Builder<B>, packed: Value<Vector>) -> Value<V
     })
 }
 
-/// The one instruction a unary op is.
+/// Price the dependent arithmetic emitted for a reciprocal. The shared
+/// numerator comes from the ordinary constant pool.
+pub(super) const fn with_reciprocals(
+    costs: pixelflow_ir::PlatformCostVector,
+) -> pixelflow_ir::PlatformCostVector {
+    use pixelflow_ir::OpKind;
+    let div = costs.op_cost(OpKind::Div);
+    let sqrt = costs.op_cost(OpKind::Sqrt);
+    costs
+        .with_op(OpKind::Recip, div)
+        .with_op(OpKind::Rsqrt, div + sqrt)
+}
+
+/// Lower each unary op at the tier's native vector width.
 pub(super) fn unary<B: X86>(
     b: &mut Builder<B>,
     op: UnaryOp,
@@ -842,8 +906,22 @@ pub(super) fn unary<B: X86>(
         UnaryOp::Ceil => return Ok(round(b, Rounding::Ceil, src)),
         UnaryOp::Round => return Ok(round(b, Rounding::Nearest, src)),
         UnaryOp::Sqrt => Lanewise::Sqrt,
-        UnaryOp::Rsqrt => Lanewise::Rsqrt,
-        UnaryOp::Recip => Lanewise::Recip,
+        // Extraction can share a reciprocal across several divisions.
+        // A raw estimate loses even exact powers of two on AVX2. Use the
+        // hardware quotient, including its signed zeros and infinities.
+        UnaryOp::Rsqrt | UnaryOp::Recip => {
+            let denominator = if matches!(op, UnaryOp::Rsqrt) {
+                emit(b, |dst| Inst::Unary {
+                    op: Lanewise::Sqrt,
+                    dst,
+                    src,
+                })
+            } else {
+                src
+            };
+            let one = constant(b, 1.0_f32.to_bits())?;
+            return Ok(arithmetic(b, BinaryOp::Div, one, denominator));
+        }
         // Int/float domain crossings, exactly the hardware's cvttps2dq /
         // cvtdq2ps — the primitives exp/log lower to.
         UnaryOp::TruncToInt => Lanewise::ToInt,
@@ -1433,8 +1511,6 @@ pub(super) enum Alu {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Lanewise {
     Sqrt,
-    Rsqrt,
-    Recip,
     /// `vcvttps2dq`
     ToInt,
     /// `vcvtdq2ps`
@@ -1584,11 +1660,6 @@ impl Ext {
 pub(super) trait Scheme: Copy {
     /// The prefix at the tier's full vector width.
     const FULL: Self;
-    /// `rsqrtps` and `rcpps` are VEX's, `vrsqrt14ps` and `vrcp14ps` EVEX's: EVEX
-    /// has no `0F 52`/`0F 53`, and ~2^-14 relative error matches `Recip`'s
-    /// "approximate reciprocal" contract on every other backend.
-    const RSQRT: Opcode<Self>;
-    const RECIP: Opcode<Self>;
     /// The 128-bit form: for the few `xmm`-only instructions (`vmovq`,
     /// `vextractps`, the `k` family), which `#UD` at the wider length.
     fn xmm(self) -> Self;
@@ -1610,8 +1681,6 @@ pub(super) struct VexPrefix {
 
 impl Scheme for VexPrefix {
     const FULL: Self = Self { l256: true };
-    const RSQRT: Opcode<Self> = Opcode::m0f(0x52);
-    const RECIP: Opcode<Self> = Opcode::m0f(0x53);
 
     fn xmm(self) -> Self {
         Self { l256: false }
@@ -1653,8 +1722,6 @@ impl Scheme for EvexPrefix {
         ll: 0b10,
         aaa: None,
     };
-    const RSQRT: Opcode<Self> = Opcode::m0f38_66(0x4E);
-    const RECIP: Opcode<Self> = Opcode::m0f38_66(0x4C);
 
     fn xmm(self) -> Self {
         Self { ll: 0, ..self }
@@ -1795,8 +1862,6 @@ impl<S: Scheme> Opcode<S> {
     pub(super) const fn lanewise(op: Lanewise) -> Self {
         match op {
             Lanewise::Sqrt => Self::m0f(0x51),
-            Lanewise::Rsqrt => S::RSQRT,
-            Lanewise::Recip => S::RECIP,
             Lanewise::ToInt => Self::m0f_f3(0x5B),
             Lanewise::FromInt => Self::m0f(0x5B),
             Lanewise::WidenBytes => Self::m0f38_66(0x31),

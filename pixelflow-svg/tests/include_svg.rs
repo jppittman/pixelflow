@@ -77,6 +77,35 @@ fn a_scaled_channel_reuses_the_linked_producer_when_its_tile_fits() {
         let rescaled = producer(&channels[entry.channel], grid, span);
         let shape = jit_cache::linked_tile(&rescaled, grid).expect("reuse the baked tile");
         assert!(shape[0] <= grid[0] && shape[1] <= grid[1]);
+        let mut policy = pixelflow_codegen::platform_search_model().clone();
+        let (tile, entry_link) = jit_cache::FrameImages::new(Some(&policy))
+            .padded(
+                &rescaled,
+                grid,
+                pixelflow_codegen::jit_cache::Padding {
+                    limit: [16, 16],
+                    step: [16, 16],
+                },
+            )
+            .expect("priced AOT tile");
+        assert_eq!(tile, shape);
+        assert_eq!(
+            entry_link.uniforms,
+            rescaled.link_signature().expanded.uniforms
+        );
+        policy.calls.reuse.bytes = u32::MAX;
+        assert!(
+            jit_cache::FrameImages::new(Some(&policy))
+                .padded(
+                    &rescaled,
+                    grid,
+                    jit_cache::Padding {
+                        limit: [16, 16],
+                        step: [16, 16]
+                    }
+                )
+                .is_none()
+        );
         let compiled = aot::compile(&rescaled, entry.shape).expect("rescaled entry");
         assert_eq!(compiled.digest, entry.digest);
         let native = isa::detect();

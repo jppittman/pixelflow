@@ -137,6 +137,16 @@ impl Lane {
 impl X86 for Avx2 {
     type Prefix = VexPrefix;
     type Extra<S: Stage> = Extra<S>;
+    fn extra_token(inst: &Extra<Selected>) -> u64 {
+        match inst {
+            Extra::Cmp { pred, .. } => 0x401_0000_0000 | *pred as u64,
+            Extra::BlendMask { .. } => 0x402_0000_0000,
+            Extra::Gather { .. } => 0x403_0000_0000,
+            Extra::MoveMask { .. } => 0x404_0000_0000,
+            Extra::ExtractHigh { .. } => 0x405_0000_0000,
+            Extra::ExtractLane { .. } => 0x406_0000_0000,
+        }
+    }
     type Held = Lane;
 
     // AVX2 has no extended file: `ymm0-15`.
@@ -460,20 +470,18 @@ impl X86 for Avx2 {
 
 /// Fixed-shape platform cost vector for baseline AVX2+FMA.
 ///
-/// Reflects native `vrcpps`/`vrsqrtps` single-instruction estimates, `vpshufb`
+/// Reflects `vdivps`/`vsqrtps` reciprocal arithmetic, `vpshufb`
 /// byte lookup (`Lookup`/`RawLookup`) and nibble-table `BitMatOr`, `vgatherdps`
 /// hardware gather, `vblendvps` mask blend, and software-emulated `Popcount`,
 /// `UAddSat`, and `BitMatXor` (optional CPU features such as GFNI override
 /// individual entries in `emit::apply_feature_cost`).
-pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
+pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector = x86_64::with_reciprocals(
     pixelflow_ir::PlatformCostVector::NEUTRAL
         // The neutral 2:1 carry ratio was fitted on frame_bake and constant_traffic.
         // At 8:1, packed_kernel_hot_loop regressed 12% despite fewer stack loads.
         .with_op(pixelflow_ir::OpKind::Neg, 1)
         .with_op(pixelflow_ir::OpKind::Abs, 1)
         .with_op(pixelflow_ir::OpKind::Sqrt, 14)
-        .with_op(pixelflow_ir::OpKind::Recip, 5)
-        .with_op(pixelflow_ir::OpKind::Rsqrt, 5)
         .with_op(pixelflow_ir::OpKind::Gather, 12)
         .with_op(pixelflow_ir::OpKind::RawGather, 12)
         .with_op(pixelflow_ir::OpKind::Lookup, 5)
@@ -483,7 +491,8 @@ pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
         .with_op(pixelflow_ir::OpKind::Popcount, 12)
         .with_op(pixelflow_ir::OpKind::UAddSat, 3)
         .with_branch_cycles(16)
-        .with_guard_edge_min_work(0);
+        .with_guard_edge_min_work(0),
+);
 
 #[cfg(test)]
 mod tests {

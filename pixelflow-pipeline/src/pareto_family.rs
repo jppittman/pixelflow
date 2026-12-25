@@ -463,7 +463,7 @@ pub fn nondominated_3d_speed_size_spills(impls: &[MeasuredImpl]) -> Vec<usize> {
 mod tests {
     use super::*;
     use pixelflow_ir::{ExprArena, LatticeShape};
-    use pixelflow_search::egraph::{Optimizer, Vocabulary, insert_with_witness};
+    use pixelflow_search::egraph::native::{Optimizer, Vocabulary, insert_with_witness};
 
     use crate::factor_pgo::{CircuitMatrixEvaluator, KernelSummaryCache, OpVocab};
     use crate::finite_compiler_passes::SlackCapacity;

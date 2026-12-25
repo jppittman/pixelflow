@@ -168,10 +168,9 @@ fn arithmetic_bound(size: usize, [i, j]: [usize; 2]) -> f64 {
 /// It pins the arena the choices materialize to, through the runtime tier's
 /// cache, rather than a choice vector: that is the path extraction's
 /// shared setup is read through, and an arena digest is order-sensitive where
-/// the canonical key is not. The digests were recorded at the commit before
-/// the setup was lifted off the e-graph and cached beside it; a settlement
-/// that reorders equal-cost classes picks another term, and another term is
-/// another kernel.
+/// the canonical key is not. Reordering equal-cost alternatives can
+/// select another term. The accompanying review records both selected
+/// programs and their rendered outputs.
 ///
 /// A small program and a large one: forty pieces saturates to a graph of
 /// ~10,000 live classes.
@@ -197,20 +196,17 @@ fn the_optimizer_selects_what_it_selected() {
     );
 }
 
-/// `(pieces, side, digest)`, recorded at the commit before extraction's
-/// setup was shared. The forty-piece rows at sides 2 and 16 were re-recorded
-/// when an `If` began paying half of what only one arm reads (JP-112): the
-/// 16 px program went from 4034 nodes / 61,764 bytes to 3953 / 57,664 (−6.6%),
-/// the 2 px one from 3874 / 57,152 to 3953 / 57,664 (+0.9%), and the two now
-/// agree, which past a side of four they already did.
-// Re-recorded for critical-path tie-breaking in extraction.
+/// `(pieces, side, digest)` for each requested shape. The forty-piece
+/// rows at sides 2 and 16 have selected the same program since JP-112.
+/// Whole-root pricing now selects 3,873 nodes for both, down from 3,953.
+// See docs/results/2026-12-24-shared-selection.md for the program and pixel comparison.
 const SELECTED_PROGRAM_DIGESTS: [(usize, u32, u64); 6] = [
-    (2, 1, 0xba5b_7682_93c8_6881),
+    (2, 1, 0xfcc8_84d9_7c17_ac19),
     (2, 2, 0x2c40_1d8f_04c5_b080),
     (2, 16, 0xf068_cbad_7993_5416),
-    (40, 1, 0x4383_ceb2_59da_7522),
-    (40, 2, 0x0e70_9070_2f14_ad58),
-    (40, 16, 0x0e70_9070_2f14_ad58),
+    (40, 1, 0x638c_e338_df3c_8f3e),
+    (40, 2, 0x5b86_855f_5305_3f57),
+    (40, 16, 0x5b86_855f_5305_3f57),
 ];
 
 #[test]

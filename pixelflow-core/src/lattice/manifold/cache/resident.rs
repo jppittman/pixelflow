@@ -1,7 +1,7 @@
 //! The same closed expression can fill different input slots in successive
 //! schedules. Keep the slot local. Share only a matching physical plane.
 //! Weak references let the last owner reclaim it without a global flush.
-use super::{Arc, Kernel, LatticeShape, Plane, Source, jit_cache, std};
+use super::{Arc, Kernel, LatticeShape, Plane, Reuse, Source, jit_cache, std};
 use alloc::{collections::VecDeque, sync::Weak, vec::Vec};
 use pixelflow_search::egraph::decision::SearchModel;
 
@@ -57,6 +57,8 @@ fn matches(prior: &Kernel, next: &Kernel, grid: [u32; 2], model: &SearchModel) -
         }
     }
     let stores = u128::from(grid[0]) * u128::from(grid[1]);
+    let local = model.focused("resident", next.term());
+    let model = local.as_ref();
     if !model.prefers_reuse(stores, bytes, || {
         pixelflow_search::runtime::tiles::tabulation_cost_with_search(next, grid, model)
     }) {
@@ -96,10 +98,22 @@ pub(super) fn obtain(
     body: &Kernel,
     grid: [u32; 2],
     source: Source,
-    model: &SearchModel,
+    reuse: Reuse<'_>,
+    images: &jit_cache::FrameImages<'_>,
 ) -> Arc<Plane> {
+    let (model, schedule) = match reuse {
+        Reuse::Platform(model) => (model, None),
+        Reuse::Scheduled(owner) => (owner.as_ref(), Some(owner)),
+    };
+    let create = || {
+        Arc::new(Plane::compile(
+            super::Producer { body, grid, source },
+            schedule,
+            images,
+        ))
+    };
     if body.root().names_a_kernel() || body.root().free_index().is_some() {
-        return Arc::new(Plane::new(body, grid, source));
+        return create();
     }
     let digest = bucket(body, grid);
     let hit = RECENT.with_borrow_mut(|recent| {
@@ -112,7 +126,10 @@ pub(super) fn obtain(
                 recent.remove(idx).expect("dead entry is in the index");
                 continue;
             };
-            if plane.extent == grid && matches(&plane.source.codes.kernel, body, grid, model) {
+            if plane.source.codes.same_policy(schedule)
+                && plane.extent == grid
+                && matches(plane.source.codes.source.kernel(), body, grid, model)
+            {
                 let found = recent.remove(idx).expect("matched entry is in the index");
                 recent.push_back(found);
                 return Some(plane);
@@ -123,7 +140,7 @@ pub(super) fn obtain(
     if let Some(plane) = hit {
         return plane;
     }
-    let plane = Arc::new(Plane::new(body, grid, source));
+    let plane = create();
     RECENT.with_borrow_mut(|recent| {
         if recent.len() == MAX_ENTRIES {
             recent.retain(|e| e.plane.strong_count() != 0);

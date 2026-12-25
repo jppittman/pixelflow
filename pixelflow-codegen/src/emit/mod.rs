@@ -72,9 +72,9 @@ mod x86_64;
 
 // The whole public surface: the driver (it lives in pipeline.rs, and keeps
 // this path), what it hands back, and the counts inside that.
-#[cfg(feature = "schedule-experiment")]
-pub use crate::pipeline::compile_term_with_schedule;
 pub use crate::pipeline::{compile, compile_term};
+#[cfg(feature = "schedule-model")]
+pub use crate::pipeline::{compile_rows_with_schedule, compile_term_with_schedule};
 pub use call::CallContext;
 pub use executable::{CompiledKernel, Page, StaticKernel};
 pub use traffic::{EmitTraffic, ScopeTraffic, Trips};
@@ -82,7 +82,26 @@ pub use traffic::{EmitTraffic, ScopeTraffic, Trips};
 use asm::{Encoding, Label, Labels, Patch};
 use encoded::EncodedInst;
 use regalloc::resource::{FrameBytes, FrameSlot, In, InOut, Lease, Lent, Out, SlotName};
-pub(crate) use regalloc::{Eviction, Prices, Saved};
+pub(crate) use regalloc::{
+    Definition, Destination, Eviction, Order, Prices, Saved, Seat, SlotPool, Tie,
+};
+
+/// Work in one body of the vector sweep, before interleaving.
+pub(crate) struct Column {
+    pub definitions: usize,
+    pub arms: usize,
+}
+
+/// A closed symbol and its caller's directory.
+struct Callee {
+    ctx: Value<Pointer>,
+    symbol: u64,
+}
+
+/// Prices for legal groupings of independent vectors before allocation.
+pub(crate) trait ColumnPrices {
+    fn column_cost(&self, vectors: u32, trips: u32, body: Column) -> u128;
+}
 use register_file::RegisterFile;
 
 use crate::pass::Pass;
@@ -622,12 +641,20 @@ enum Reread {
     Idiom,
 }
 
+/// One physical register bit per hardware register, indexed by FileId.
+type RegisterMask = [u64; 4];
+type Definitions = alloc::collections::BTreeMap<u64, Machine>;
+
 /// Everything about a target that selection needs. The driver and the
 /// allocator are generic over it, and neither names a register, an opcode or an
 /// encoding. The assembler is not generic over it: it imports nothing, and
 /// takes the program a backend's `encode` produces.
 trait IsaBackend: Sized + 'static {
     type Inst<S: Stage>;
+    /// Exact selected opcode token for an ordered local query. The instruction
+    /// family occupies the high word, its opcode field the low word. Neither
+    /// a virtual value number nor an allocated register enters the token.
+    fn opcode_token(inst: &Self::Inst<Selected>) -> u64;
     /// One pool entry: x86 `u32` (each load broadcasts a scalar), aarch64
     /// `[u32; 4]`. It occupies `size_of` bytes of the pool section.
     type Constant: Copy + Ord;
@@ -640,11 +667,28 @@ trait IsaBackend: Sized + 'static {
     /// The allocatable registers, by number, and where the ABI puts the
     /// arguments.
     const FILE: RegisterFile;
+    /// Maximum additional simultaneous general registers that this backend
+    /// needs to address a vector spill outside the immediate range.
+    const VECTOR_SPILL_GPRS: usize = 0;
+    /// An outer entry may borrow additional registers under its ABI prologue.
+    const CALLER_FILE: RegisterFile = Self::FILE;
+    fn call_live<'a, 'm>(
+        _inst: &'a mut Self::Inst<Bound<'m, Self>>,
+    ) -> Option<&'a mut Option<RegisterMask>> {
+        None
+    }
+    fn encode_caller(
+        _inst: &Self::Inst<Bound<'_, Self>>,
+        _out: &mut Encoding<'_>,
+        _defs: &Definitions,
+    ) {
+        panic!("ISA has no internal call convention")
+    }
     /// How many pool entries an instruction can reach. aarch64:
     /// `ldr q, [p, #imm12·16]`, so 4096. x86: `i32::MAX / 4`.
     const POOL_REACH: u64;
-    /// Number of independent full vectors to schedule in one column iteration.
-    const COLUMN_BATCHES: u32 = 1;
+    /// Implemented store group sizes, in increasing tie order.
+    const COLUMN_FACTORS: &'static [u32] = &[1];
     /// The optional ops (`Lookup`, `Popcount`, `UAddSat`, the bit matrix
     /// products) every machine of this tier has an instruction for. With what
     /// a target's features add ([`native_ops`]), these are what
@@ -662,6 +706,12 @@ trait IsaBackend: Sized + 'static {
     fn lane_name(lane: Self::Lane) -> ValueName;
     /// A block parameter, read back as a lane.
     fn param_lane(param: ValueName) -> Self::Lane;
+    fn call(_b: &mut build::Builder<Self>, _callee: Callee, _point: [Self::Lane; 2]) -> Self::Lane {
+        panic!("ISA has no batch call ABI")
+    }
+    fn argument(_b: &mut build::Builder<Self>, _out: Value<Pointer>, _axis: u8) -> Self::Lane {
+        panic!("ISA has no batch input ABI")
+    }
     fn context(
         b: &mut build::Builder<Self>,
         ctx: Value<Pointer>,
@@ -830,13 +880,48 @@ pub(crate) fn machine<P, F, M>(
 where
     P: Pass<Output = ScopedSchedule<Flow>>,
     F: FnOnce(u32, crate::schedule::Native) -> P,
-    M: Prices,
+    M: Prices + ColumnPrices,
 {
-    let front = |lanes| front(lanes, native_schedule(target));
-    match target.isa() {
-        Isa::Avx2 => compile_on::<avx2::Avx2, P, _, _>(front, input, prices),
-        Isa::Avx512 => compile_on::<avx512::Avx512, P, _, _>(front, input, prices),
-        Isa::Neon => compile_on::<aarch64::Neon, P, _, _>(front, input, prices),
+    Link::Entry(Default::default()).machine_linked(target, Lowering { front, input }, prices)
+}
+
+/// The front-end pass builder and the expression it will consume.
+pub(crate) struct Lowering<F, T> {
+    pub front: F,
+    pub input: T,
+}
+
+impl Link {
+    pub(crate) fn machine_linked<P, F, M>(
+        self,
+        target: isa::Target,
+        Lowering { front, input }: Lowering<F, P::Input>,
+        prices: &M,
+    ) -> Result<Machine, CompileError>
+    where
+        P: Pass<Output = ScopedSchedule<Flow>>,
+        F: FnOnce(u32, crate::schedule::Native) -> P,
+        M: Prices + ColumnPrices,
+    {
+        let link = self;
+        let front = |lanes| front(lanes, native_schedule(target));
+        match target.isa() {
+            Isa::Avx2 => compile_on::<avx2::Avx2, P, _, _>(
+                crate::emit::Lowering { front, input },
+                prices,
+                link,
+            ),
+            Isa::Avx512 => compile_on::<avx512::Avx512, P, _, _>(
+                crate::emit::Lowering { front, input },
+                prices,
+                link,
+            ),
+            Isa::Neon => compile_on::<aarch64::Neon, P, _, _>(
+                crate::emit::Lowering { front, input },
+                prices,
+                link,
+            ),
+        }
     }
 }
 
@@ -933,14 +1018,23 @@ fn lanes_of<B: IsaBackend>() -> u32 {
 
 /// `front` at `B`'s lane count, then select, allocate, assemble: the chain on
 /// one backend.
-fn compile_on<B, P, F, M>(front: F, input: P::Input, prices: &M) -> Result<Machine, CompileError>
+fn compile_on<B, P, F, M>(
+    Lowering { front, input }: Lowering<F, P::Input>,
+    prices: &M,
+    link: Link,
+) -> Result<Machine, CompileError>
 where
     B: IsaBackend,
     P: Pass<Output = ScopedSchedule<Flow>>,
     F: FnOnce(u32) -> P,
-    M: Prices,
+    M: Prices + ColumnPrices,
 {
-    let pool = regalloc::resource::Pool::<B>::mint();
+    let pool = match &link {
+        Link::Entry(defs) if !defs.is_empty() => {
+            regalloc::resource::Pool::<B>::with_file(B::CALLER_FILE)
+        }
+        _ => regalloc::resource::Pool::<B>::mint(),
+    };
     let mut frame = regalloc::resource::Frame::empty(B::FILE.vector_bytes());
     let frame_bytes = FrameBytes::pending();
     front(lanes_of::<B>())
@@ -953,12 +1047,17 @@ where
             frame_bytes: &frame_bytes,
             prices,
         })
-        .then(Assemble::<B>(PhantomData))
+        .then(Assemble::<B>(PhantomData, link))
         .run(input)
 }
 
 /// Lay the allocated blocks out and encode them: a [`Machine`].
-struct Assemble<'m, B: IsaBackend>(PhantomData<&'m fn() -> B>);
+struct Assemble<'m, B: IsaBackend>(PhantomData<&'m fn() -> B>, Link);
+
+pub(crate) enum Link {
+    Entry(Definitions),
+    Definition,
+}
 
 impl<'m, B: IsaBackend> Pass for Assemble<'m, B> {
     type Input = regalloc::Allocated<'m, B>;
@@ -966,10 +1065,20 @@ impl<'m, B: IsaBackend> Pass for Assemble<'m, B> {
 
     fn run(self, mut allocated: Self::Input) -> Result<Machine, CompileError> {
         let program = allocated.program();
-        let assembled = asm::assemble(&program, |emitted, out| B::encode(&emitted.inst, out));
+        let assembled = match &self.1 {
+            Link::Entry(definitions) if !definitions.is_empty() => asm::assemble_with(
+                &program,
+                |emitted, out| B::encode_caller(&emitted.inst, out, definitions),
+                definitions,
+            ),
+            Link::Definition | Link::Entry(_) => {
+                asm::assemble(&program, |emitted, out| B::encode(&emitted.inst, out))
+            }
+        };
         let traffic = EmitTraffic::of(&allocated, &assembled);
         Ok(Machine {
             code: assembled.code,
+            writes: allocated.writes,
             spill_count: allocated.slots,
             frame_bytes: allocated.frame_bytes,
             hoisted_values: allocated.hoisted,
@@ -986,11 +1095,18 @@ impl<'m, B: IsaBackend> Pass for Assemble<'m, B> {
 /// reaches the constant pool by page, computed from buffer offsets (see
 /// `aarch64::Inst::AdrpAdd`), so a base off a page boundary is off by a page.
 pub(crate) struct Machine {
+    writes: RegisterMask,
     pub(crate) code: Vec<u8>,
     spill_count: u64,
     frame_bytes: u64,
     hoisted_values: u64,
     traffic: EmitTraffic,
+}
+
+impl AsRef<[u8]> for Machine {
+    fn as_ref(&self) -> &[u8] {
+        &self.code
+    }
 }
 
 impl Machine {
@@ -1040,7 +1156,15 @@ mod tests {
             .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
             .run(term)
             .expect("legalize");
-        let mut result = compile_on::<B, _, _, _>(|_| scoped, lowered, model_for::<B>())?.load()?;
+        let mut result = compile_on::<B, _, _, _>(
+            crate::emit::Lowering {
+                front: |_| scoped,
+                input: lowered,
+            },
+            model_for::<B>(),
+            Link::Entry(Default::default()),
+        )?
+        .load()?;
         result.code.tables = term.env().buffers.len();
         Ok(result)
     }
@@ -2588,6 +2712,23 @@ mod tests {
         }
     }
 
+    /// Reciprocal prices follow the instructions on the critical path.
+    #[test]
+    fn reciprocal_cost_uses_each_x86_tiers_divide_and_sqrt() {
+        for tier in [Isa::Avx2, Isa::Avx512] {
+            let prices = cost_vector(tier.guaranteed());
+            let div = prices.op_cost(OpKind::Div);
+            assert_eq!(prices.op_cost(OpKind::Recip), div);
+            assert_eq!(
+                prices.op_cost(OpKind::Rsqrt),
+                div + prices.op_cost(OpKind::Sqrt)
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    mod reciprocal;
+
     /// Every x86-64 unary transcendental/round op must match its scalar
     /// reference across a range of inputs.
     #[test]
@@ -2860,11 +3001,8 @@ mod tests {
         #[test]
         fn inverse_trig_match_scalar() {
             // The atan polynomial is minimax: 8.7e-5 across the interval.
-            // What sets this bound is therefore not the polynomial but
-            // `Recip`, which is a hardware
-            // *estimate* — ~12 bits from `rcpps`, ~14 from `vrcp14ps` — so it
-            // injects ~1.2e-4 into the ratio and differs by ISA level. That is
-            // also why this bound is the polynomial's plus the estimate's.
+            // Include the target-dependent accuracy of Recip as well.
+            // NEON refines a hardware estimate, while x86 uses division.
             const ATAN_TOL: f32 = 1e-3;
 
             // atan over a wide range (exercises the |ratio|>1 swap branch).
@@ -3263,7 +3401,15 @@ mod tests {
     /// Run [`regalloc::LinearScan`] over a hand-built [`Function`] and inspect
     /// the allocated instructions directly.
     fn allocate_and_inspect<B: IsaBackend>(
+        function: Function<B>,
+        inspect: impl FnOnce(&regalloc::Allocated<'_, B>, &Machine),
+    ) {
+        allocate_with_prices(function, model_for::<B>(), inspect);
+    }
+
+    fn allocate_with_prices<B: IsaBackend>(
         mut function: Function<B>,
+        prices: &SearchModel,
         inspect: impl FnOnce(&regalloc::Allocated<'_, B>, &Machine),
     ) {
         if function.scheduled.is_empty() {
@@ -3276,7 +3422,7 @@ mod tests {
             pool: &pool,
             frame: &mut frame,
             frame_bytes: &frame_bytes,
-            prices: model_for::<B>(),
+            prices,
         }
         .run(function)
         .expect("allocate");
@@ -3285,6 +3431,7 @@ mod tests {
         let traffic = EmitTraffic::of(&allocated, &asm);
         let machine = Machine {
             code: asm.code,
+            writes: allocated.writes,
             spill_count: allocated.slots,
             frame_bytes: allocated.frame_bytes,
             hoisted_values: allocated.hoisted,
@@ -3304,7 +3451,14 @@ mod tests {
             .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
             .run(term)
             .expect("legalize");
-        compile_on::<B, _, _, _>(|_| scoped, lowered, model_for::<B>())
+        compile_on::<B, _, _, _>(
+            crate::emit::Lowering {
+                front: |_| scoped,
+                input: lowered,
+            },
+            model_for::<B>(),
+            Link::Entry(Default::default()),
+        )
     }
 
     /// Helper: check `LinearScan` FMA re-tying on any x86 tier (`Avx2` or
@@ -3522,6 +3676,57 @@ mod tests {
                 assert_eq!(copies, 1);
             });
         }
+    }
+
+    /// The same legal move wins only when the selected add is on port 1
+    /// of the FMA's ordered reads (addend, first factor, second factor).
+    #[test]
+    fn local_operand_path_changes_the_allocated_fma() {
+        use avx2::Avx2 as B;
+        use x86_64::{Alu, FmaForm, Inst, Op};
+        let run = |prices: &SearchModel, swap: bool| {
+            let (mut b, entry) = build::Builder::<B>::new();
+            B::enter(&mut b);
+            let [x, y] = [0, 1].map(|element| {
+                B::lane(
+                    &mut b,
+                    LaneOp::Uniform {
+                        base: entry.ctx,
+                        element,
+                    },
+                )
+                .expect("uniform")
+            });
+            let sum = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, x, y)).expect("sum");
+            let (left, right) = if swap { (y, sum) } else { (sum, y) };
+            let out = B::lane(&mut b, LaneOp::MulAdd(left, right, x)).expect("fma");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            B::ret(&mut b);
+            let mut result = None;
+            allocate_with_prices(b.finish(), prices, |allocated, _| {
+                for emitted in &allocated.blocks[0].insts {
+                    if let Op::Vector(Inst::Fma { form, .. }) = &emitted.inst {
+                        assert!(result.replace(*form).is_none());
+                    }
+                }
+            });
+            result.expect("one FMA")
+        };
+        let stock = model_for::<B>();
+        let focused = stock.clone().with_focus(|scope, probe| {
+            if scope == "retie" && probe(&[1]) == Some(0x201_0000_0000 | Alu::Add as u64) {
+                assert_eq!(probe(&[]), Some(0x205_0000_0000 | FmaForm::R231 as u64));
+                assert_eq!(probe(&[1, 0]), probe(&[0]));
+                assert!(probe(&[1, 1]).is_some());
+                assert!(probe(&[1, 2]).is_none());
+                assert!(probe(&[3]).is_none());
+                return alloc::vec![(("allocation.retie", "reverse"), 8)];
+            }
+            Vec::new()
+        });
+        assert_eq!(run(stock, false), FmaForm::R231);
+        assert_eq!(run(&focused, false), FmaForm::R213);
+        assert_eq!(run(&focused, true), FmaForm::R231);
     }
 
     #[test]

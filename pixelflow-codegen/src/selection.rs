@@ -144,7 +144,10 @@ pub(crate) trait Selection: Sized {
     type Pointer: Copy;
     type Arm;
     type Loop;
-    const COLUMN_BATCHES: u32 = 1;
+    /// Only a target supporting grouped stores can interleave independent batches.
+    fn column_batches(&self, _batches: u32, _definitions: usize, _arms: usize) -> u32 {
+        1
+    }
     /// The optional word ops (`Lookup`, `Popcount`, `UAddSat`, the bit matrix
     /// products) every machine this target names has an instruction for.
     /// [`Selection::lane`] is never handed one outside it, but for what a CPU's
@@ -158,6 +161,17 @@ pub(crate) trait Selection: Sized {
     fn context(&mut self, slot: u32) -> Result<Self::Pointer, CompileError>;
     fn table(&mut self, slot: u16) -> Result<Self::Pointer, CompileError>;
     fn lane(&mut self, op: LaneOp<Self::Lane, Self::Pointer>) -> Result<Self::Lane, CompileError>;
+    fn call(
+        &mut self,
+        _key: pixelflow_ir::KernelKey,
+        _x: Self::Lane,
+        _y: Self::Lane,
+    ) -> Self::Lane {
+        panic!("backend has no batch call ABI")
+    }
+    fn argument(&mut self, _axis: u8) -> Self::Lane {
+        panic!("backend has no batch argument ABI")
+    }
     fn constant_is_rematerializable(&self) -> bool;
     fn open_arm(&mut self, scope: Scope, cond: Self::Lane, arm: IfArm) -> Self::Arm;
     fn close_arm(&mut self, past: Self::Arm);
@@ -719,6 +733,11 @@ impl<B: Selection> Selector<'_, B> {
                     if_false,
                 })?
             }
+            ScheduledOp::Call(key, x, y) => {
+                let (x, y) = (self.lookup(*x), self.lookup(*y));
+                self.b.call(*key, x, y)
+            }
+            ScheduledOp::Argument(axis) => self.b.argument(*axis),
             ScheduledOp::Table(slot) => {
                 let pointer = self.b.table(*slot)?;
                 self.frame().pointers.insert(def.value, pointer);
@@ -850,15 +869,22 @@ impl<B: Selection> Selector<'_, B> {
                         // reductions single so their loops and feedback stay intact.
                         let factor = if let Some(product) = &self.scoped.product {
                             product.offsets().len() as u32
-                        } else if batches.is_multiple_of(B::COLUMN_BATCHES)
-                            && !self.scoped.folds[j]
-                                .schedule
-                                .iter()
-                                .any(|def| matches!(def.op, ScheduledOp::Reduce { .. }))
-                        {
-                            B::COLUMN_BATCHES
                         } else {
-                            1
+                            let fold = &self.scoped.folds[j];
+                            if batches == 1
+                                || fold
+                                    .schedule
+                                    .iter()
+                                    .any(|d| matches!(d.op, ScheduledOp::Reduce { .. }))
+                            {
+                                1
+                            } else {
+                                self.b.column_batches(
+                                    batches,
+                                    fold.schedule.len(),
+                                    fold.analysis.arms.len(),
+                                )
+                            }
                         };
                         let (head, index, cursor) = self.b.begin_columns(
                             scope(Count::Exact(u64::from(batches / factor))),
