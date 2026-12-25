@@ -254,7 +254,6 @@ impl Target {
             let mut model = pixelflow_search::egraph::decision::SearchModel::from_cost_model(
                 self.cost_model().clone(),
             );
-            model.allocation = crate::prices::allocation(self.isa());
             model.induction = match self.isa() {
                 Isa::Neon => NEON_COUNTERS,
                 Isa::Avx2 | Isa::Avx512 => induction::Matrix::default(),
@@ -591,6 +590,57 @@ mod tests {
             assert_eq!(isa.guaranteed().features().count(), 0);
         }
         assert_eq!(host().lacks(host().isa().guaranteed()), None);
+    }
+
+    #[test]
+    fn native_allocation_prices_follow_the_target_and_then_the_trial() {
+        use pixelflow_ir::PlatformCostVector;
+        use pixelflow_search::egraph::{
+            CostModel,
+            decision::{SearchModel, allocation::carry},
+        };
+
+        for tier in Isa::ALL {
+            for mask in 0..1_u64 << FEATURES.len() {
+                let target = tier.with_features(|row| mask & row.bit() != 0);
+                let vector = target.cost_vector();
+                let stock = target.search_model();
+                let stack = if tier == Isa::Avx512 { 3 } else { 2 };
+                assert_eq!(
+                    stock.allocation.carry.row(),
+                    [stack, 1, 0, stack],
+                    "{target}"
+                );
+                let mut flat = vector.to_array();
+                let names = PlatformCostVector::column_names();
+                for (i, column) in carry::COLUMNS.iter().enumerate() {
+                    let index = PlatformCostVector::LEGACY_LEN + i;
+                    assert_eq!(names[index], format!("allocation.carry.{column}"));
+                    assert_eq!(
+                        flat[index],
+                        stock.allocation.carry.row()[i] as usize,
+                        "{target}"
+                    );
+                    flat[index] = i + 7;
+                }
+                let imported = PlatformCostVector::from_array(flat);
+                let policy =
+                    SearchModel::from_cost_model(CostModel::from_platform_vector(imported));
+                assert_eq!(policy.allocation.carry.row(), [7, 8, 9, 10]);
+                let mut table = policy.coefficients();
+                let key = ("allocation.carry", "reloads");
+                assert_eq!(table.insert(key, 11), Some(7));
+                let trial = policy.reweighted(table.clone()).expect("allocator trial");
+                assert_eq!(trial.coefficients(), table);
+                let inputs = carry::Inputs {
+                    reloads: 2,
+                    ..Default::default()
+                };
+                assert_eq!(trial.carry_benefit(0, 0, inputs), 22);
+                assert_eq!(policy.carry_benefit(0, 0, inputs), 14);
+                assert_eq!(stock.carry_benefit(0, 0, inputs), 2 * u128::from(stack));
+            }
+        }
     }
 
     #[test]

@@ -665,6 +665,13 @@ impl X86 for Avx512 {
 /// `emit::apply_feature_cost`).
 pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
     pixelflow_ir::PlatformCostVector::NEUTRAL
+        // A zmm spill is twice as wide as on AVX2. A vbroadcastss still
+        // reads four bytes, so the carry prior favors avoiding stack traffic.
+        .with_carry(pixelflow_ir::cost::CarryPrices {
+            reloads: 3,
+            latch_stores: 3,
+            ..pixelflow_ir::PlatformCostVector::NEUTRAL.carry()
+        })
         .with_op(pixelflow_ir::OpKind::Neg, 1)
         .with_op(pixelflow_ir::OpKind::Abs, 1)
         .with_op(pixelflow_ir::OpKind::Div, 13)

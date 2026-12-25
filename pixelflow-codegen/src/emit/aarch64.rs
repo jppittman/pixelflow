@@ -1254,6 +1254,8 @@ fn reaches(offset: u64) -> bool {
 /// (`MUL .4S`), with word expansion for lane-varying matrices.
 pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
     pixelflow_ir::PlatformCostVector::NEUTRAL
+        // Keep the neutral 2:1 carry ratio. Stack and pool reloads both use
+        // ldr q, but the stack copy also needs a store.
         .with_op(pixelflow_ir::OpKind::IMul, 3)
         .with_op(pixelflow_ir::OpKind::Lookup, 4)
         .with_op(pixelflow_ir::OpKind::RawLookup, 4)
