@@ -131,6 +131,24 @@ mod fields {
             }
         }
 
+        // A reciprocal estimate can miss by several cells far from the
+        // origin. Recenter once in local units, then resolve the half-open
+        // boundary by comparing distances in the original coordinate system.
+        fn tile_index(x: f32, period: f32) -> f32 {
+            let coarse = (x / period).round();
+            let offset = ((x - coarse * period) / period).round();
+            let candidate = coarse + offset;
+            let distance = x - candidate * period;
+            let twice = distance + distance;
+            if twice >= period {
+                candidate + 1.0
+            } else if twice < -period {
+                candidate - 1.0
+            } else {
+                candidate
+            }
+        }
+
         /// Centered periodic tiling into `[-w/2, w/2) × [-h/2, h/2)` plus integer cell `(cx, cy)`.
         pub fn tile_map(
             w: impl Fn(f32, f32) -> f32,
@@ -138,8 +156,8 @@ mod fields {
         ) -> TileFrame {
             let ww = w(X, Y);
             let hh = h(X, Y);
-            let cx = (X / ww + 0.5).floor();
-            let cy = (Y / hh + 0.5).floor();
+            let cx = tile_index(X, ww);
+            let cy = tile_index(Y, hh);
             TileFrame {
                 u: X - cx * ww,
                 v: Y - cy * hh,
@@ -573,6 +591,24 @@ mod tests {
                 (iy - want_cy).abs() < 1e-5,
                 "cy({x},{y}) = {iy}, want {want_cy}"
             );
+        }
+    }
+
+    #[test]
+    fn tiles_resolve_both_sides_of_remote_and_signed_half_cells() {
+        for width in [3.0_f32, 6.0, 3.75] {
+            let (map, [cx, cy]) = Map::tile(width, width);
+            for index in [-100_000, -2, -1, 0, 1, 100_000] {
+                let edge = (index as f32 + 0.5) * width;
+                for x in [edge.next_down(), edge, edge.next_up()] {
+                    let want = (x as f64 / width as f64 + 0.5).floor();
+                    let local = (x as f64 - want * width as f64) as f32;
+                    for cell in [&cx, &cy] {
+                        assert_eq!(Lattice::eval_at(cell, x, x), want as f32, "{x}/{width}");
+                    }
+                    assert_eq!(eval_map(&map, x, x), (local, local), "{x}/{width}");
+                }
+            }
         }
     }
 
