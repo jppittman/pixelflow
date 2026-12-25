@@ -13,25 +13,30 @@ use super::*;
 mod dominance;
 mod guard;
 mod product;
+use crate::contraction::rows::{demand, updates::Traversal};
 use dominance::{Guards, Rejections};
 use guard::Changes;
+use product::{Contribution, Counts, Packed, Product};
 
-pub(super) struct Projection<W> {
+pub(super) struct Frontier {
     pub(super) history: Option<Rejections>,
     regions: Option<Guards>,
-    guards: Option<Changes<W>>,
-    order: Vec<Candidate>,
+    order: Vec<Live>,
     ends: Vec<usize>,
-    product: product::Product,
     scopes: Vec<Live>,
-    visible: LiveTable<u64>,
-    cut: LiveTable<u64>,
+    edges: usize,
 }
 
-impl<W: Work> Projection<W> {
-    pub(super) const SITES: usize = u64::BITS as usize - 1;
+pub(super) struct Projection<W> {
+    pub(super) frontier: Frontier,
+    guards: Option<Changes<W>>,
+    product: Product,
+    batch: usize,
+    cut: LiveTable<usize>,
+}
 
-    pub(super) fn new<C: CostFunction, T: TieBreak, R: StageRecorder>(
+impl Frontier {
+    pub(super) fn new<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>(
         pass: &Settlement<'_, SharedPricer<'_, '_, C, T, R, W>>,
         active: &[Live],
         history: Option<Rejections>,
@@ -62,6 +67,7 @@ impl<W: Work> Projection<W> {
             && !W::SIGNED
             && !pass.pricer.policy().evaluator.enabled())
         .then(|| Guards::new(graph));
+        let mut edges = 0;
         let mut ready = Vec::with_capacity(active.len());
         let mut order = Vec::with_capacity(active.len());
         let mut ends = Vec::new();
@@ -71,7 +77,7 @@ impl<W: Work> Projection<W> {
         while start < ready.len() {
             // Freeze the ready frontier before admitting successors. No
             // two sources of one product can depend on each other.
-            let end = ready.len().min(start + product::COLUMNS);
+            let end = ready.len();
             for i in start..end {
                 let choice = ready[i];
                 let node = pass.problem.egraph().node(graph.node_id(choice));
@@ -86,8 +92,10 @@ impl<W: Work> Projection<W> {
                 }
                 if scoped {
                     scopes.push(choice.live());
+                    edges += settled(&pass.pricer.sets.reach, choice.live()).len();
                 } else {
-                    order.push(choice);
+                    order.push(choice.live());
+                    edges += graph.children(choice).len();
                 }
                 for child in graph.children(choice) {
                     uses[child.live] -= 1;
@@ -100,20 +108,55 @@ impl<W: Work> Projection<W> {
             start = end;
         }
         assert_eq!(ready.len(), active.len(), "cyclic root projection");
+        scopes.reverse();
         Self {
             history: history.or_else(|| regions.as_ref().map(|_| Rejections::new(graph))),
             regions,
-            guards: None,
             order,
             ends,
-            product: product::Product::new(graph.len()),
+            edges,
             scopes,
-            visible: graph.table(0),
-            cut: graph.table(0u64),
         }
     }
 
-    pub(super) fn remaining<C: CostFunction, T: TieBreak, R: StageRecorder>(
+    // A guard proof can reject every alternative at a site. Choose a
+    // layout only after those proofs have reduced the actual trial set.
+    pub(super) fn schedule<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>(
+        self,
+        pass: &Settlement<'_, SharedPricer<'_, '_, C, T, R, W>>,
+        sites: &[(Live, Vec<Candidate>)],
+    ) -> Projection<W> {
+        let graph = pass.problem.graph();
+        let schedule = pass.pricer.policy().demand;
+        let shape = demand::Shape {
+            active: self.order.len() + self.scopes.len(),
+            slots: graph.len(),
+            edges: self.edges,
+            sites: sites.len(),
+            reachable: sites
+                .iter()
+                .map(|(id, _)| settled(&pass.pricer.sets.reach, *id).len() as u128)
+                .sum(),
+        };
+        let plan = schedule.plan(shape);
+        let product = match plan.traversal {
+            Traversal::Incremental => {
+                Product::Delta(Counts::new(graph, &self, |id, kind, visit| {
+                    pass.forward(id, kind, visit)
+                }))
+            }
+            _ => Product::Full(Packed::new(graph.len(), plan)),
+        };
+        Projection {
+            frontier: self,
+            guards: None,
+            product,
+            batch: plan.sites(),
+            cut: graph.table(0),
+        }
+    }
+
+    pub(super) fn remaining<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>(
         &mut self,
         pass: &mut Settlement<'_, SharedPricer<'_, '_, C, T, R, W>>,
         live: Live,
@@ -145,9 +188,11 @@ impl<W: Work> Projection<W> {
         }
         pending
     }
+}
 
-    fn lane(index: usize) -> u64 {
-        1u64 << (index + 1)
+impl<W: Work> Projection<W> {
+    pub(super) fn batch_size(&self) -> usize {
+        self.batch
     }
 
     pub(super) fn project<C: CostFunction, T: TieBreak, R: StageRecorder>(
@@ -158,46 +203,42 @@ impl<W: Work> Projection<W> {
         let graph = pass.problem.graph();
         // If the root is scoped, every non-root trial propagates its
         // own membership delta. No trial reads the plain cut product.
-        if self.scopes.first() == Some(&graph.root_live()) {
+        if self.frontier.scopes.last() == Some(&graph.root_live()) {
             return;
         }
-        for &choice in &self.order {
-            self.visible[choice.live()] = 0;
-        }
-        for &id in &self.scopes {
-            self.visible[id] = 0;
-        }
-        for (i, (id, _)) in batch.iter().enumerate() {
-            self.cut[*id] |= Self::lane(i);
-        }
-        self.visible[graph.root_live()] = u64::MAX >> (Self::SITES - batch.len());
-        let mut start = 0;
-        for &end in &self.ends {
-            for &choice in &self.order[start..end] {
-                let id = choice.live();
-                if let Some(bit) = self.product.column(self.visible[id] & !self.cut[id]) {
-                    for child in graph.children(choice) {
-                        self.product.edge(bit, child.live);
-                    }
+        assert!(!batch.is_empty() && batch.len() <= self.batch);
+        match &mut self.product {
+            Product::Delta(counts) => counts.cut(
+                batch[0].0,
+                |id| {
+                    let choice = pass.chosen(id);
+                    pass.pricer
+                        .scoped(choice, pass.problem.egraph().node(graph.node_id(choice)))
+                },
+                |id, kind, visit| pass.forward(id, kind, visit),
+            ),
+            Product::Full(product) => {
+                for (i, (id, _)) in batch.iter().enumerate() {
+                    assert_eq!(self.cut[*id], 0, "duplicate trial site");
+                    self.cut[*id] = i + 1;
                 }
-            }
-            self.product.accumulate(&mut self.visible);
-            start = end;
-        }
-        // Only the settled exports cross a scope. Consume inner scopes
-        // first so they cannot forward a member exported by an outer one.
-        for scopes in self.scopes.rchunks(product::COLUMNS) {
-            for &id in scopes {
-                if let Some(bit) = self.product.column(self.visible[id] & !self.cut[id]) {
-                    settled(&pass.pricer.sets.reach, id).for_each(|m| {
-                        self.product.edge(bit, Live::from_index(m as usize));
+                product.start(graph.root_live(), batch.len());
+                let mut start = 0;
+                for &end in &self.frontier.ends {
+                    product.push(&self.frontier.order[start..end], &self.cut, |id, visit| {
+                        pass.forward(id, Contribution::Reader, visit)
                     });
+                    start = end;
+                }
+                // A terminal export must not become a new source.
+                // Visit nested scope readers before their parents export.
+                product.push(&self.frontier.scopes, &self.cut, |id, visit| {
+                    pass.forward(id, Contribution::Export, visit)
+                });
+                for (id, _) in batch {
+                    self.cut[*id] = 0;
                 }
             }
-            self.product.accumulate(&mut self.visible);
-        }
-        for (id, _) in batch {
-            self.cut[*id] = 0;
         }
     }
 }
@@ -223,7 +264,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> SharedPricer<'_, '
 
     fn changes(&self, panel: &mut Projection<W>, lane: usize, choice: Candidate) -> (W, W, usize) {
         let sets = &self.sets;
-        let bit = Projection::<W>::lane(lane);
+
         let mut gained = W::default();
         let mut lost = W::default();
         let mut count = 0;
@@ -231,7 +272,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> SharedPricer<'_, '
             if panel.cut[live] == 0 {
                 panel.cut[live] = 1;
                 count += 1;
-                if panel.visible[live] & 1 == 0 {
+                if !panel.product.visible(live, 0) {
                     gained = gained.add(sets.own[live]);
                 }
             }
@@ -239,7 +280,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> SharedPricer<'_, '
 
         settled(&sets.reach, choice.live()).for_each(|m| {
             let live = Live::from_index(m as usize);
-            if panel.visible[live] & bit == 0 && panel.cut[live] == 0 {
+            if !panel.product.visible(live, lane + 1) && panel.cut[live] == 0 {
                 lost = lost.add(sets.own[live]);
             }
         });
@@ -251,6 +292,16 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> SharedPricer<'_, '
 impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
     Settlement<'_, SharedPricer<'_, '_, C, T, R, W>>
 {
+    fn forward(&self, id: Live, kind: Contribution, visit: &mut dyn FnMut(Live)) {
+        if matches!(kind, Contribution::Export) {
+            settled(&self.pricer.sets.reach, id).for_each(|m| visit(Live::from_index(m as usize)));
+        } else {
+            for child in self.problem.graph().children(self.chosen(id)) {
+                visit(child.live);
+            }
+        }
+    }
+
     /// Some(false) proves that settlement would roll the move back. A win
     /// still commits through the shared settlement, in the original order.
     pub(super) fn trial(
@@ -270,7 +321,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             return None;
         }
         let mut guarded = false;
-        if !panel.scopes.is_empty() {
+        if !panel.frontier.scopes.is_empty() {
             for &id in &readers[1..] {
                 let parent = self.chosen(id);
                 let node = self.problem.egraph().node(graph.node_id(parent));
@@ -342,6 +393,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
         let mut var = price.var;
         let mut complete = true;
         let boundary = panel
+            .frontier
             .regions
             .as_ref()
             .and_then(|r| r.boundary(choice.live()));
@@ -446,10 +498,15 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                 quote.key >= before.key,
                 "a dominated edit improved the root"
             );
-            panel.history.as_mut().expect("guard history").record(
-                graph.slot(choice),
-                boundary.expect("dominates through a guard"),
-            );
+            panel
+                .frontier
+                .history
+                .as_mut()
+                .expect("guard history")
+                .record(
+                    graph.slot(choice),
+                    boundary.expect("dominates through a guard"),
+                );
         }
         Some(quote.key < before.key)
     }

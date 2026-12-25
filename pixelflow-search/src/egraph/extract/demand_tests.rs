@@ -221,12 +221,6 @@ fn compare_refinements(g: &EGraph, root: EClassId, prices: &CostModel) -> usize 
     let frozen = Frozen::new(g.as_frozen(), g.find(root));
     let problem = frozen.problem();
     let shape = LatticeShape::new([127, 31]);
-    let mut dp = Dp::new(prices, shape, Insertion, CheckEach::default());
-    let packed = shared_dag_dp_pass(problem, &mut dp, usize::MAX)
-        .outcome
-        .unwrap();
-    let CheckEach(trials, reused) = dp.into_recorder();
-    assert!(trials > 0, "must exercise packed repricing");
     let full = shared_dag_dp_pass(
         problem,
         &mut Dp::new(prices, shape, Insertion, RecordReaders),
@@ -234,12 +228,26 @@ fn compare_refinements(g: &EGraph, root: EClassId, prices: &CostModel) -> usize 
     )
     .outcome
     .unwrap();
-    assert_eq!(packed.choices, full.choices);
-    assert_eq!(packed.selection, full.selection);
-    assert_eq!(packed.root_cost, full.root_cost);
-    assert_eq!(packed.root_adjustment, full.root_adjustment);
-    assert_eq!(packed.root_critical_path, full.root_critical_path);
-    reused
+    let mut reused_per_schedule = None;
+    // Reprice the same unmodified graph. Verify both every trial and
+    // the final selection against rollback through full settlement.
+    for schedule in crate::contraction::rows::demand::controls() {
+        let mut prices = prices.clone();
+        prices.extraction.demand = schedule;
+        let mut dp = Dp::new(&prices, shape, Insertion, CheckEach::default());
+        let packed = shared_dag_dp_pass(problem, &mut dp, usize::MAX)
+            .outcome
+            .unwrap();
+        let CheckEach(trials, reused) = dp.into_recorder();
+        assert_eq!(reused, *reused_per_schedule.get_or_insert(reused));
+        assert!(trials > 0, "must exercise packed repricing");
+        assert_eq!(packed.choices, full.choices);
+        assert_eq!(packed.selection, full.selection);
+        assert_eq!(packed.root_cost, full.root_cost);
+        assert_eq!(packed.root_adjustment, full.root_adjustment);
+        assert_eq!(packed.root_critical_path, full.root_critical_path);
+    }
+    reused_per_schedule.expect("tested a demand schedule")
 }
 
 #[test]

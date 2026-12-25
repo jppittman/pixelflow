@@ -93,7 +93,7 @@ impl Supports {
         }
         let bits: Vec<_> = unique.into_values().collect();
         assert!(!bits.is_empty(), "no distinguishing structural inputs");
-        let masks = Masks::new(bits.len(), q.cols(), |r, c| q.at(bits[r].0, c));
+        let masks = q.gather_rows(bits.iter().map(|&(bit, _)| bit));
         Self { masks, bits }
     }
 }

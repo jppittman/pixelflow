@@ -1500,6 +1500,8 @@ pub struct Extraction {
     pub choice: choice::Weights,
     /// Legal column product selection. Ties keep smaller widths.
     pub product: product::Weights,
+    /// Compiler work only. Does not alter the cost of the emitted expression.
+    pub demand: crate::contraction::rows::demand::Schedule,
     pub(crate) evaluator: Evaluator,
     pub(crate) interactions: Option<crate::runtime::interactions::WirePrices>,
 }
@@ -1634,6 +1636,7 @@ impl Extraction {
             dag: 1,
             ..choice::Weights::ZERO
         },
+        demand: crate::contraction::rows::demand::Schedule::DEFAULT,
         product: product::Weights {
             work: 1,
             startup: 1,

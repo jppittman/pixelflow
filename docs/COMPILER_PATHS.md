@@ -56,7 +56,7 @@ that execution reused prepared code.
 | [Certified choices before frame placement](../pixelflow-core/src/lattice/materialize.rs) | Frame placement prices one implementation per shared site at the actual extent, then plans storage for that implementation. [Static discovery](../pixelflow-search/src/runtime/tiles/frontier.rs) has no extent and uses a single sample. | Keep unrelated names available for placement. A linked copy serves only to price the candidate. Resolve any new choices introduced by a lookup before quoting it. Product discovery leaves unresolved fields to row selection. |
 | [Joint coordinate classes](compiler/2026-12-25-joint-coordinate-classes.md) | A closed grid can emit one immutable row over a joint integer key. The [CPU frame extractor](../pixelflow-search/src/egraph/extract/storage.rs) also prices closed subexpressions under [moving overlays](../pixelflow-graphics/src/render/contract/archive.rs) against direct work and spatial planes. | Prove every variable path, including intermediate values on the extended producer. Compare pitched output and change just the read price in [coverage tests](../pixelflow-graphics/tests/coverage_contract.rs). |
 | [Bounded entries](language/2026-12-22-the-program-states-its-requirement.md#8-when-the-target-chooses) and [NEON register maps](../pixelflow-codegen/src/packed/register_map.rs) | [Row search](../pixelflow-search/src/runtime/precision.rs) prices the settled consumer and legal widths. Revision 3 adds routing prices. JIT and AOT emit the chosen layout. | Keep the precision certificate separate from algebraic equality. Use a shape-local choice for precision rows. Test price reversal and Q14 packing over the full interval. |
-| [Host GF(2) products](../pixelflow-codegen/src/packed.rs) and [incremental root demand](../pixelflow-search/src/egraph/extract/incremental/product.rs) | One [packed row kernel](../pixelflow-search/src/contraction/rows/panel.rs) visits selected rows and accumulates whole words. | Parity uses XOR. Reachability uses OR so multiple uses stay live. A dependency frontier contributes at most 32 independent inputs to 64 trial bits per block. This admits one leaf traversal. |
+| [Host GF(2) products](../pixelflow-codegen/src/packed.rs) and [incremental root demand](../pixelflow-search/src/egraph/extract/incremental/product.rs) | One [packed row kernel](../pixelflow-search/src/contraction/rows/panel.rs) visits selected rows and accumulates whole words. | Parity uses XOR. Reachability uses OR so multiple uses stay live. The [demand scheduler](../pixelflow-search/src/contraction/rows/demand.rs) prices packed incidence panels, direct scatter and reversible reader counts. Workspace, prices and the number of trials determine the layout. |
 | [Packed scene preparation](../pixelflow-graphics/src/render/packed.rs) and [exact application search](../pixelflow-search/src/runtime/tiles/applications.rs) | Scene preparation extracts exact and authorized filtered storage once per frame root. The residual enters row search. | Placement uses exact expressions and opaque names. Only the sampling contract permits lowering a selected name to a filtered read. |
 | [Coordinate substitution](../pixelflow-ir/src/arena.rs) and [opening or expanding named calls](../pixelflow-ir/src/passes.rs) | One postorder rebuild handles both single substitutions and successive applications. Within a pass on an append-only caller, the scratch table grows with the arena and clears just the entries written by the previous substitution. | Coordinates belong to one application. Only the storage is reusable. A named call inherits coordinates through a substitution and keeps its own binders. |
 | [Site pricing](../pixelflow-search/src/runtime/tiles/work.rs) and [retained kernel summaries](../pixelflow-ir/src/operations.rs) | One binder walk and reduction expansion preserve local dependencies. A child depending on the outer index pays every outer trip. A closed child is billed independently. | Inline execution charges inner operations at the enclosing scope. Projected work is a different estimate with its own legality, storage and demand requirements. An X-only reprice of an inline fold cannot bound the value of further factoring. |
@@ -240,6 +240,20 @@ use the [row scheduler](../pixelflow-search/src/contraction/rows/updates.rs).
 [Forward parity and backward signed projection](../pixelflow-codegen/src/packed/projection.rs)
 share the latency and scratch frontier. Only parity admits XOR cancellation.
 The signed reduction keeps the magnitude and multiplicity of timing evidence.
+
+A single [policy query](../pixelflow-codegen/src/dag_attention.rs) arrives
+packed along the reduction. The planner prices dense and sparse visits once
+for all gates. There is no previous product to update. A batch keeps the
+previous gates and can also choose exact updates. Training reindexes the
+selected support words in their established tie order.
+
+[Root extraction](../pixelflow-search/src/egraph/extract/incremental.rs)
+uses the same traversal prices and scratch frontier with Boolean work
+estimates. Set `SearchModel::extraction_mut().demand` to change these
+compiler costs independently of operation prices for the generated program.
+The current OR and reader-count rates are priors. The parity latency fit
+does not predict either one. A schedule can batch independent trials,
+but it cannot reorder the visits. A commit invalidates all remaining lanes.
 
 ## Ordered DAG policy and optional packed proposal ordering
 
