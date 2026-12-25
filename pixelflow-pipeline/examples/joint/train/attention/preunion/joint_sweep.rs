@@ -3,6 +3,7 @@
 //! the crossed decisions in the same kernel, caller slots and graph.
 mod boxes;
 mod comparison;
+pub(super) mod direct;
 mod domain;
 mod factors;
 use super::*;
@@ -116,7 +117,7 @@ struct Graph {
     g: EGraph,
     root: EClassId,
     stats: OptimizerStats,
-    q: Query,
+    q: Option<Query>,
 }
 impl Graph {
     fn new(
@@ -136,16 +137,25 @@ impl Graph {
             assert!(report.applied() < CAP);
             opt = opt.budget(Budget::Applications(CAP - report.applied()));
         }
-        let (q, structured) = if let Some(d) = dict {
-            d.read(t)
-        } else {
-            let q = query(t);
-            (q, q)
+        let structured = match arm {
+            Arm::Direct(head) => {
+                assert!(dict.is_none(), "local policy cannot read the legacy sketch");
+                head.bind(&mut graph);
+                None
+            }
+            Arm::Stock => None,
+            _ => {
+                let (q, structured) = if let Some(d) = dict {
+                    d.read(t)
+                } else {
+                    let q = query(t);
+                    (q, q)
+                };
+                let ranker = arm.clone();
+                graph.rank_bound_edits(move |b| ranker.order(q, b));
+                Some(structured)
+            }
         };
-        if !matches!(arm, Arm::Stock) {
-            let ranker = arm.clone();
-            graph.rank_bound_edits(move |b| ranker.order(q, b));
-        }
         opt = opt.hard_ceiling(
             WALL.checked_sub(start.elapsed())
                 .expect("setup exhausted ceiling"),
@@ -253,7 +263,9 @@ fn timings(run: &LatticeRun) -> Value {
     json!(rows)
 }
 fn collect(dir: &Path) {
-    let arm = policy(dir, "head.json");
+    collect_under(dir, policy(dir, "head.json"));
+}
+fn collect_under(dir: &Path, arm: Arm) {
     let inputs = training();
     let mut clock = crate::joint::calibrated();
     let mut out = File::create_new(dir.join("corners.jsonl")).unwrap();
@@ -664,6 +676,7 @@ const ARMS: &[&str] = &[
 ];
 
 struct Experiment {
+    direct: Option<direct::Heads>,
     dictionary: Option<Dictionary>,
     rank: Arm,
     fixed: Arm,
@@ -682,6 +695,7 @@ impl Experiment {
         let models =
             serde_json::from_str(&read_to_string(dir.join("joint.json")).unwrap()).unwrap();
         Self {
+            direct: None,
             dictionary: (mode == SupportMode::Fingerprint).then(|| {
                 serde_json::from_str(&read_to_string(dir.join("dictionary.json")).unwrap()).unwrap()
             }),
@@ -704,35 +718,56 @@ impl Experiment {
         };
         let mut graph = Graph::new(src, rank, start, self.dictionary.as_ref(), scope);
         let search = start.elapsed();
-        let (expr, sweep) = match arm {
-            "stock" | "learned" | "static" => (None, None),
-            "rr" | "cr" | "rc" | "cc" => (Some(arm.starts_with('c')), Some(arm.ends_with('c'))),
-            a => {
-                let label = if matches!(a, "expression" | "schedule") {
-                    "joint"
-                } else {
-                    a
-                };
-                let model = self.models[label];
-                let pred = model.predict(graph.q, AXIS[usize::from(model.residual && prior(src))]);
-                (
-                    (a != "schedule").then_some(pred.price_columns),
-                    (a != "expression").then_some(pred.emit_columns),
-                )
+        let local = self.direct.as_ref();
+        let base = local.filter(|_| arm != "rank").map(|_| prior(src));
+        let (expr, mut sweep) = if let Some(heads) = local {
+            assert!(graph.q.is_none());
+            match arm {
+                "rank" => (None, None),
+                "prior" | "sweep" => (base, base),
+                "price" | "joint" => (Some(base.unwrap() ^ heads.price(&graph)), base),
+                _ => panic!("unknown direct experiment arm {arm}"),
+            }
+        } else {
+            match arm {
+                "stock" | "learned" | "static" => (None, None),
+                "rr" | "cr" | "rc" | "cc" => (Some(arm.starts_with('c')), Some(arm.ends_with('c'))),
+                a => {
+                    let label = if matches!(a, "expression" | "schedule") {
+                        "joint"
+                    } else {
+                        a
+                    };
+                    let model = self.models[label];
+                    let pred = model.predict(
+                        graph.q.expect("legacy query"),
+                        AXIS[usize::from(model.residual && prior(src))],
+                    );
+                    (
+                        (a != "schedule").then_some(pred.price_columns),
+                        (a != "expression").then_some(pred.emit_columns),
+                    )
+                }
             }
         };
         let decision = start.elapsed();
+        let term = graph.extract(src, expr, &platform_search_model().costs);
+        let extraction = start.elapsed();
+        if let Some(heads) = local
+            && matches!(arm, "joint" | "sweep")
+        {
+            sweep = Some(base.unwrap() ^ heads.sweep(&term));
+        }
         let model = match sweep {
             Some(col) => order(AXIS[usize::from(col)]),
             None => platform_search_model().clone(),
         };
-        let term = graph.extract(src, expr, &platform_search_model().costs);
-        let extraction = start.elapsed();
+        let scheduled = start.elapsed();
         let bytes = compile_term_with_schedule(term.a.term(term.r), SHAPE, &model)
             .expect("emit chosen program");
         let elapsed = start.elapsed();
         assert!(elapsed <= WALL, "{} {arm} exceeded {elapsed:?}", src.name);
-        let log = json!({"arm":arm,"scope":format!("{scope:?}"),"proof":graph.report,"charged":graph.stats.applications+graph.report.applied(),"ns":elapsed.as_nanos(),"search":search.as_nanos(),"inference":(decision-search).as_nanos(),"extract":(extraction-decision).as_nanos(),"emit":(elapsed-extraction).as_nanos(),
+        let log = json!({"arm":arm,"scope":format!("{scope:?}"),"proof":graph.report,"charged":graph.stats.applications+graph.report.applied(),"ns":elapsed.as_nanos(),"search":search.as_nanos(),"direct":local.is_some(),"prior":base,"inference":((decision-search)+(scheduled-extraction)).as_nanos(),"extract":(extraction-decision).as_nanos(),"emit":(elapsed-scheduled).as_nanos(),
         "applications":graph.stats.applications,"classes":graph.stats.classes,"unions":graph.stats.unions,"stop":format!("{:?}",graph.stats.stop),"expr":expr,"sweep":sweep,"cost":term.dag,"key":term.key(),"bytes":bytes.code.as_bytes().len()});
         Entry {
             t: term,
@@ -829,7 +864,9 @@ fn held(dir: &Path, mode: SupportMode) {
 }
 
 fn single_joint(dir: &Path, mode: SupportMode, scope: Scope) {
-    let ex = Experiment::open(dir, mode);
+    single_with(dir, Experiment::open(dir, mode), scope);
+}
+fn single_with(dir: &Path, ex: Experiment, scope: Scope) {
     let block: usize = std::env::var("PF_COMPARE_BLOCK").unwrap().parse().unwrap();
     let mut clock = BenchSession::new();
     let inputs = flat::fixtures::evaluation();

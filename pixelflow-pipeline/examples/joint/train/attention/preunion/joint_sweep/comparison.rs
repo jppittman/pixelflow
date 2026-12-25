@@ -52,7 +52,58 @@ fn policies(dir: &Path) -> Vec<Policy> {
     out
 }
 pub(super) fn run(dir: &Path) {
-    let arms = policies(dir);
+    compare(dir, policies(dir));
+}
+
+pub(super) fn run_direct(dir: &Path) {
+    let mut arms = vec![Policy {
+        label: "stock".into(),
+        ex: Experiment::open(&dir.join("raw"), SupportMode::Bucket),
+        mode: "stock",
+        scope: Scope::Unrestricted,
+    }];
+    for family in ["raw", "balanced"] {
+        let root = dir.join(family);
+        for name in [
+            "static",
+            "bucket",
+            "checked",
+            "oldfactored",
+            "rank",
+            "prior",
+            "price",
+            "sweep",
+            "joint",
+            "prior_factored",
+            "factored",
+        ] {
+            let (ex, mode) = match name {
+                "static" => (Experiment::open(&root, SupportMode::Bucket), "static"),
+                "bucket" => (Experiment::open(&root, SupportMode::Bucket), "joint"),
+                "checked" | "oldfactored" => {
+                    (Experiment::open(&root, SupportMode::Fingerprint), "joint")
+                }
+                "prior_factored" => (Experiment::direct(&root), "prior"),
+                "factored" => (Experiment::direct(&root), "joint"),
+                _ => (Experiment::direct(&root), name),
+            };
+            let scope = if name.ends_with("factored") {
+                Scope::Zero64
+            } else {
+                Scope::Unrestricted
+            };
+            arms.push(Policy {
+                label: format!("{family}.{name}"),
+                ex,
+                mode,
+                scope,
+            });
+        }
+    }
+    compare(dir, arms);
+}
+
+fn compare(dir: &Path, arms: Vec<Policy>) {
     let mut rng = super::super::super::super::Rng(0x77656967);
     let mut clock = crate::joint::calibrated();
     let data = flat::fixtures::evaluation().map(|(name, _, k)| Source::kernel(name.into(), k));
@@ -79,7 +130,11 @@ pub(super) fn run(dir: &Path) {
             cases.sort_by_key(|a| a.0);
             for (k, p) in &cases {
                 let name = labels[*k];
-                let (family, arm) = name.split_once('.').unwrap();
+                let (family, arm) = if name == "stock" {
+                    ("raw", "stock")
+                } else {
+                    name.split_once('.').unwrap()
+                };
                 let path = images.join(format!("{}.{name}.bin", src.name));
                 if block == 0 {
                     File::create_new(path).unwrap().write_all(&p.image).unwrap();
@@ -126,4 +181,25 @@ pub(super) fn run(dir: &Path) {
         }
         eprintln!("completed paired block {block}");
     }
+}
+
+pub(super) fn ablation(dir: &Path) {
+    let target = dir.join("ablation");
+    create_dir(&target).unwrap();
+    let mut arms = vec![];
+    for family in ["raw", "balanced"] {
+        for name in ["bias", "prior", "joint", "full"] {
+            arms.push(Policy {
+                label: format!("{family}.{name}"),
+                ex: direct::ablate(&dir.join(family), name),
+                mode: if matches!(name, "prior" | "bias") {
+                    "prior"
+                } else {
+                    "joint"
+                },
+                scope: Scope::Unrestricted,
+            });
+        }
+    }
+    compare(&target, arms);
 }

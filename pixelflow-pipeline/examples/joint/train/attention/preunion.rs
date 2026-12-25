@@ -144,11 +144,12 @@ enum Arm {
     Neutral,
     Intervention(RewriteTarget, Assignment, Arc<Mutex<Capture>>),
     Learned(Arc<Head>),
+    Direct(Arc<joint_sweep::direct::Rank>),
 }
 impl Arm {
     fn order(&self, src: Query, b: BoundEdit<'_>) -> Disposition {
         match self {
-            Self::Stock => unreachable!(),
+            Self::Stock | Self::Direct(_) => unreachable!("this policy has no sketch"),
             Self::Neutral => Disposition::Rank(1),
             Self::Intervention(t, arm, trace) => {
                 if t.rule_idx == b.target.rule_idx && t.tag == b.target.tag {
@@ -401,16 +402,22 @@ impl Collector {
     }
 }
 fn collect(dir: &Path) {
-    let (labels, paired) = roster();
+    let (labels, _) = roster();
     let mut lab = Collector {
         clock: crate::joint::calibrated(),
         out: File::create_new(dir.join("forks.jsonl")).unwrap(),
         n: 0,
         labels,
     };
+    training_targets(|src, t| lab.compare(src, t));
+    writeln!(File::create_new(dir.join("complete")).unwrap(), "{}", lab.n).unwrap();
+}
+
+fn training_targets(mut visit: impl FnMut(&Source, RewriteTarget)) {
+    let (_, paired) = roster();
     let controls = fixtures();
     for (src, target) in &controls {
-        lab.compare(src, *target)
+        visit(src, *target)
     }
     eprintln!("covered {} paired controls", controls.len());
     let mut inputs = flat::Suite::new().cases;
@@ -436,15 +443,15 @@ fn collect(dir: &Path) {
         eprintln!("training {}: {} eligible rules", src.name, by_rule.len());
         for ts in by_rule.values() {
             for k in 0..ts.len().min(6) {
-                lab.compare(&src, ts[k * ts.len() / ts.len().min(6)]);
+                visit(&src, ts[k * ts.len() / ts.len().min(6)]);
             }
         }
     }
-    writeln!(File::create_new(dir.join("complete")).unwrap(), "{}", lab.n).unwrap();
 }
 
 pub fn run(mode: &str, dir: &Path) {
     match mode {
+        mode if mode.starts_with("direct-") => joint_sweep::direct::run(mode, dir),
         mode if mode.starts_with("joint-") => joint_sweep::run(mode, dir),
         "force" | "confirm" | "sweeps" => force::run(dir, mode),
         "collect" => collect(dir),

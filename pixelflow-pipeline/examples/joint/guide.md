@@ -472,3 +472,65 @@ the proved relation. No proof uses pixel comparisons as labels.
 The full comparison checks the native code of each timed variant against
 its budgeted compilation. Keep single-program and full-portfolio timings
 separate. The latter shares a clock and interleaves the arms.
+
+### Ordered subgraph decisions on the corrected lattice
+
+The `direct-` modes are a native experiment in this example. The ranker
+observes a legal bound match before union. The price decision observes the
+settled e-graph at the request root. The physical sweep sees the actual
+term chosen by the one shared extraction. The platform sweep decision on
+the source is the prior for both gates. Search keeps its normal legality
+and application checks. Charges include discovery and native emission.
+
+A sparse GF(2) gate takes the parity of matches at ordered addresses,
+plus its bias. An address alternates e-class member slots and operand
+positions. A term has only slot zero. An edit first chooses the matched
+member or predicted replacement. Member slots depend on insertion order.
+Opcodes, axes and typed literal values have distinct tokens. Parameter
+and reference tokens describe a category. An absent path contributes no
+match. Only fitting discovers paths. The model reads its selected positions
+on demand and has no whole-kernel feature budget. Input, term and image
+identities check experiment replay only.
+
+Start in a new directory. Set `previous` to the pixel64-v2 run directory
+from the preceding example and `lab` to an absolute joint_credit executable.
+
+```bash
+set -eu
+cp "$previous"/forks/{forks.jsonl,complete} .
+"$lab" preunion direct-index .
+"$lab" preunion direct-replay .
+for family in raw balanced; do
+  mkdir "$family"
+  cp forks.jsonl complete observations.json "$family/"
+  cp -R "$previous/$family/$family"/{images,head.json,prior.json,held.jsonl,dictionary.json,joint.json} "$family/"
+  suffix=""
+  if [[ $family == balanced ]]; then suffix="-balanced"; fi
+  "$lab" preunion "direct-rank$suffix" "$family"
+  "$lab" preunion direct-collect "$family"
+  "$lab" preunion "direct-fit$suffix" "$family"
+done
+"$lab" preunion direct-compare .
+"$lab" preunion direct-trace .
+"$lab" preunion direct-ablation .
+```
+
+The first two passes check the source and edit for every saved paired
+measurement. Labels measure availability of a seed move with downstream
+work. They do not establish the value of the same move late in search.
+A rule with no measured preference stays neutral and available. A fitted
+rule may select a bias alone.
+
+The four measured prices and sweeps per input train the two gates together.
+The sweep has two possible observations, one for each pricing outcome.
+The trainer uses both conditional mixed differences and verifies each
+predicted gain against the full objective. Both gates may update together
+on a common key. A step is selected from positive training updates by
+leaving out each base family and its products. Compare to zero steps as
+a separate control. Raw and balanced fits have separate timing runs.
+The ablation compares the same per-rule biases with their keys removed,
+the original keys with platform pricing, the selected update, and the
+last improving training update. Only the first two differ in rewrite
+input. Trace counts report callbacks, callbacks with probes, priorities
+changed by probes, and high priorities among probed matches, respectively.
+They count proposals, including those that later fail admission.
