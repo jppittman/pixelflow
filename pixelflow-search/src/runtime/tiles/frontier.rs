@@ -2,6 +2,7 @@
 //! The caller supplies how to read a selected plane. The compiler alone
 //! chooses the cuts and constructs the residual.
 use super::cache_cost::{CacheModel, Inputs, Scores};
+use super::coordinates::Coordinates;
 use crate::egraph::decision::{SearchModel, Site};
 use crate::egraph::extract::storage::{Edges, Winner, ticks};
 use crate::runtime::temporal::{self, priority};
@@ -1204,12 +1205,14 @@ impl FrameInput<'_> {
         let trace = std::env::var_os("PF_PATH_AUDIT").is_some()
             || std::env::var_os("PF_COORDINATE_TRACE").is_some_and(|v| v == "1");
         let started = trace.then(std::time::Instant::now);
-        let domain = super::coordinates::Domain { extent, varies };
+        let domain = super::coordinates::Domain {
+            extent,
+            varies,
+            filtered: &|id| offers.get(&id).is_some_and(Option::is_some),
+        };
         let (mut cells, mut captures) = match (mode, exact_enabled, domains) {
             (Coordinates::Off, _, _) => Default::default(),
-            (_, true, super::Domains::WithIndices) => {
-                domain.options(&arena, root, matches!(mode, Coordinates::Bake))
-            }
+            (_, true, super::Domains::WithIndices) => domain.options(&arena, root, mode),
             _ => {
                 if trace {
                     eprintln!("COORDINATE_DECLINED requires exact frame and table bindings");
@@ -1413,14 +1416,6 @@ impl FrameInput<'_> {
             guards: view.guards(extent, params),
         })
     }
-}
-
-#[derive(Clone, Copy)]
-enum Coordinates {
-    Off,
-    On,
-    Persistent,
-    Bake,
 }
 
 /// Each storage protocol has its own binding identity even if its address

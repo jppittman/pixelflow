@@ -181,3 +181,15 @@ The archive interns the words, so loading restores data without a producer
 entry or a per-frame fill. Other dynamic tables can still run. With
 `PF_COORDINATE_TRACE=1`, compare `STORAGE_BAKE` offers and live captures,
 `AOT_CELLS` build evaluations and payload, and `TABLE_FILL` runtime work.
+
+### Combining interpolation with a cell proof
+
+The proof must remain true after the other selected storage reads replace
+their subexpressions. An interpolated floor may cease to be an integer.
+Interpolation below the floor can also change the span of its input. In
+either case the label cannot justify an exact lookup. If filtering can
+change a guard, the original guard no longer proves that a sparse disk
+contains every active label. Ordinary moving grids remain candidates
+when their own address proofs hold. Unrelated filtered reads leave the
+proof intact. The check considers all eligible filtered sites before
+extraction, so it can miss opportunities when a competing filter loses.

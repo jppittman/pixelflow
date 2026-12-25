@@ -18,6 +18,7 @@ pub struct BakedCells {
 }
 impl BakedCells {
     /// Number of producer evaluations, excluding storage padding.
+    #[must_use]
     pub fn samples(&self) -> u32 {
         samples(self.decl, &self.rows)
     }
@@ -271,16 +272,20 @@ impl Demand {
     }
 }
 
-fn demand(a: &ExprArena, root: ExprId) -> SideTable<Demand> {
+fn demand(a: &ExprArena, frame: &Readers) -> SideTable<Demand> {
     let mut need = a.dag().side_table(Demand::Dead);
     let mut protection = a.dag().side_table(Protection::None);
-    need[a.at(root)] = Demand::All;
+    need[a.at(frame.root)] = Demand::All;
     for n in a.dag().iter().rev() {
         if matches!(need[n], Demand::Dead) {
             continue;
         }
         let d = need[n];
+        // The disk is an implication about the original predicate. A second
+        // winner interpolating even one of its operands can make it true
+        // outside that support. Propagate ordinary demand through that branch.
         if n.kind() == OpKind::If
+            && !frame.interpolated[n.kids()[0]]
             && let Some(disk) = gate(a, n.kids()[0], &mut protection)
         {
             let k = n.kids();
@@ -339,10 +344,10 @@ impl Grid {
 
 pub(super) fn offers<'a>(
     a: &ExprArena,
-    root: ExprId,
+    frame: &Readers,
     sites: impl Iterator<Item = (&'a Site, &'a Projection)>,
 ) -> BTreeMap<ExprId, BakedOffer> {
-    let need = demand(a, root);
+    let need = demand(a, frame);
     let mut disks = BTreeMap::new();
     let mut shared = BTreeMap::new();
     let mut offers = BTreeMap::new();
@@ -422,11 +427,78 @@ mod tests {
         Domain {
             extent: [960, 540],
             varies: &|_| true,
+            filtered: &|_| false,
         }
-        .options(&a, root, true)
+        .options(&a, root, Coordinates::Bake)
         .1
         .remove(&id)
         .map(|o| o.split().1)
+    }
+
+    #[test]
+    fn a_filtered_distance_can_activate_a_cell_outside_the_proved_disk() {
+        let k = Kernel::constant;
+        let motion = Uniform::new(0.25).kernel();
+        let u = Kernel::x().sub(&motion);
+        let x = u.floor();
+        let y = Kernel::y().floor();
+        let distance = x.mul(&k(1.)).hypot(&y.mul(&k(1.)));
+        let shade = x.add(&y).sin();
+        let mask = k(5.).sub(&distance.div(&k(1.))).gt(&k(0.));
+        let unrelated = u.sin();
+        let field = mask.select(&shade, 0.).add(&unrelated);
+
+        // At (5.5, 0.5), the translated x is 5.25. The label 5 is
+        // outside the disk, but the interpolated distance 4.75 passes.
+        // Mark the linked distance site exactly as filtered placement does.
+        let mut a = ExprArena::new();
+        let id = a.splice_term(shade.term());
+        let d = a.splice_term(distance.term());
+        let other = a.splice_term(unrelated.term());
+        let root = a.splice_term(field.term());
+        let options = |site| {
+            Domain {
+                extent: [16, 16],
+                varies: &|_| true,
+                filtered: &|n| n == site,
+            }
+            .options(&a, root, Coordinates::Bake)
+        };
+
+        let (ordinary, captured) = options(d);
+        assert!(ordinary.contains_key(&id), "full moving grid stays legal");
+        assert!(
+            !captured.contains_key(&id),
+            "interpolation invalidates the disk"
+        );
+        assert_eq!(options(other).1[&id].samples(), 69, "unrelated filter");
+    }
+
+    #[test]
+    fn interpolating_a_label_or_its_operand_invalidates_only_dependent_addresses() {
+        let motion = Uniform::new(0.25).kernel();
+        let u = Kernel::x().sub(&motion);
+        let label = u.floor();
+        let shade = label.sin();
+        let independent = Kernel::y().floor().cos();
+        let field = shade.add(&independent);
+        let mut a = ExprArena::new();
+        let x = a.splice_term(shade.term());
+        let y = a.splice_term(independent.term());
+        let inputs = [&u, &label].map(|k| a.splice_term(k.term()));
+        let root = a.splice_term(field.term());
+        for site in inputs {
+            let (ordinary, baked) = Domain {
+                extent: [16, 16],
+                varies: &|_| true,
+                filtered: &|n| n == site,
+            }
+            .options(&a, root, Coordinates::Bake);
+            assert!(!ordinary.contains_key(&x));
+            assert!(!baked.contains_key(&x));
+            assert!(ordinary.contains_key(&y));
+            assert_eq!(baked[&y].samples(), 16);
+        }
     }
 
     #[test]

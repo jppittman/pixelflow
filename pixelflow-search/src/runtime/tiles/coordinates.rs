@@ -16,6 +16,14 @@ mod bake;
 pub use bake::BakedCells;
 pub(crate) use bake::BakedOffer;
 
+#[derive(Clone, Copy)]
+pub(super) enum Coordinates {
+    Off,
+    On,
+    Persistent,
+    Bake,
+}
+
 const CENTER_LIMIT: u32 = 1 << 23;
 const INDEX_LIMIT: u64 = 1 << 24;
 type Cut = [Option<ExprId>; 2];
@@ -239,11 +247,25 @@ struct Programs {
 pub(super) struct Domain<'a> {
     pub extent: [u32; 2],
     pub varies: &'a dyn Fn(&UniformDecl) -> bool,
+    /// Sites where the frame extractor can substitute an interpolated read.
+    pub filtered: &'a dyn Fn(ExprId) -> bool,
+}
+
+/// Readers of the linked frame and their exposure to a filtered substitution.
+/// We prove compatibility with every eligible combination before pricing.
+struct Readers {
+    root: ExprId,
+    interpolated: SideTable<bool>,
 }
 
 impl Domain<'_> {
-    fn discover(&self, a: &ExprArena, root: ExprId) -> (Vec<Site>, BTreeMap<ExprId, Axis>) {
-        let Self { extent, varies } = *self;
+    fn discover(&self, a: &ExprArena, frame: &mut Readers) -> (Vec<Site>, BTreeMap<ExprId, Axis>) {
+        let Self {
+            extent,
+            varies,
+            filtered,
+        } = *self;
+        let root = frame.root;
         let mut facts = a.dag().side_table(Fact::Unknown);
         let mut live = a.dag().side_table(false);
         let mut readers = a.dag().side_table(0usize);
@@ -256,8 +278,11 @@ impl Domain<'_> {
         let mut folds = 0usize;
         let mut rejected = 0usize;
         let mut overflow = 0usize;
+        let mut interpolated_labels = 0usize;
         for n in a.dag().iter().filter(|&n| live[n]) {
             folds += usize::from(n.kind() == OpKind::Floor);
+            frame.interpolated[n] =
+                filtered(a.id_of(n)) || n.children().any(|c| frame.interpolated[c]);
             facts[n] = match *n {
                 ExprData::Uniform(u) => {
                     let d = a.uniform_decl(u);
@@ -269,6 +294,13 @@ impl Domain<'_> {
                 }
                 ExprData::Const(Lit::Real(x)) => Fact::Scalar(Rate::literal(x)),
                 ExprData::Var(k @ 0..=1) => Fact::Affine(k, Rate::ONE),
+                // Lowering reapplies selected cuts inside lookup addresses.
+                // Interpolating a floor can give a fractional label. Interpolating
+                // its input can change the affine span or the endpoint origin.
+                ExprData::Op(OpKind::Floor) if frame.interpolated[n] => {
+                    interpolated_labels += 1;
+                    Fact::Unknown
+                }
                 ExprData::Op(OpKind::Floor) if let Fact::Affine(k, s) = facts[n.kids()[0]] => {
                     let i = usize::from(k);
                     let width = extent[i];
@@ -312,7 +344,7 @@ impl Domain<'_> {
         }
         if std::env::var_os("PF_COORDINATE_TRACE").is_some() {
             eprintln!(
-                "COORDINATE_CUT floors={folds} axes={} unsupported={} sparse_or_oversize={rejected} table_overflow={overflow} offers={} bounds=ceil_span_plus_one",
+                "COORDINATE_CUT floors={folds} axes={} unsupported={} sparse_or_oversize={rejected} table_overflow={overflow} offers={} bounds=ceil_span_plus_one interpolated_labels={interpolated_labels}",
                 axes.len(),
                 folds - axes.len() - rejected,
                 sites.len()
@@ -420,16 +452,20 @@ impl Domain<'_> {
 
     #[cfg(test)]
     fn offers(&self, a: &ExprArena, root: ExprId) -> BTreeMap<ExprId, Projection> {
-        self.options(a, root, false).0
+        self.options(a, root, Coordinates::On).0
     }
     pub(super) fn options(
         &self,
         a: &ExprArena,
         root: ExprId,
-        bake: bool,
+        mode: Coordinates,
     ) -> (BTreeMap<ExprId, Projection>, BTreeMap<ExprId, BakedOffer>) {
         assert!(!self.extent.contains(&0), "empty frame extent");
-        let (sites, axes) = self.discover(a, root);
+        let mut frame = Readers {
+            root,
+            interpolated: a.dag().side_table(false),
+        };
+        let (sites, axes) = self.discover(a, &mut frame);
         let mut shared = BTreeMap::new();
         let mut output = BTreeMap::new();
         for site in &sites {
@@ -469,8 +505,12 @@ impl Domain<'_> {
                 "duplicate coordinate offer"
             );
         }
-        let captures = if bake && !sites.is_empty() {
-            bake::offers(a, root, sites.iter().map(|site| (site, &output[&site.id])))
+        let captures = if matches!(mode, Coordinates::Bake) && !sites.is_empty() {
+            bake::offers(
+                a,
+                &frame,
+                sites.iter().map(|site| (site, &output[&site.id])),
+            )
         } else {
             BTreeMap::new()
         };
@@ -489,6 +529,7 @@ mod tests {
         Domain {
             extent: extent,
             varies: &|_| true,
+            filtered: &|_| false,
         }
         .offers(&a, r)
         .remove(&r)
@@ -536,6 +577,7 @@ mod tests {
             let fixed = Domain {
                 extent: [960, 540],
                 varies: &|_| false,
+                filtered: &|_| false,
             }
             .offers(&a, id);
             assert!(fixed[&id].producers[0].1.uniforms().is_empty());
@@ -580,6 +622,7 @@ mod tests {
         let choices = Domain {
             extent: [960, 540],
             varies: &|_| true,
+            filtered: &|_| false,
         }
         .offers(&a, root);
         assert_eq!(choices.len(), 1);
