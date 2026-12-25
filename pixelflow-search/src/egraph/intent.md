@@ -16,10 +16,13 @@
   The [scoring function](../decision.rs) pairs each named input with its weight.
   [Coefficient names](decision/coefficients.rs) join observations to the model for tuning.
   [Guard discovery](../runtime/alternatives.rs) checks later masks before pricing a combined guard.
+  Native [guard scheduling](../../../pixelflow-codegen/src/program/join.rs) prices placing blocks on the same edge.
   [Ordered products](quotient/pricing.rs) expose replayable quotes under backend prices.
   [Allocation rows](decision/allocation.rs) carry a target's register prices. The measuring is codegen's.
   Runtime adds [fold rules](fold_rules.rs) to the [base rules](../math/intent.md).
   [Column search](traversal.rs) can additionally derive paired reductions.
+- [Code generation](../../../pixelflow-codegen/src/selection.rs) prices legal reduction counters
+  with the same [scoring and observation API](decision.rs) without rerunning saturation.
 - [Occurrence matching](occurrences.rs) supports [order cells](quotient.rs), [singleton inverse images](fold_rules/fiber.rs)
   and [digit elimination](quotient/polynomial.rs). [Ordered products](traversal/products.rs) compose
   prime splits and extract a path under supplied prices.

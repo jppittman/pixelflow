@@ -132,6 +132,9 @@ pub(super) struct Builder<B: IsaBackend> {
     constants: Constants<B::Constant>,
     interned: BTreeMap<B::Constant, Constant>,
     anchors: B::Anchors,
+    // Only exact reduction parameters can be recovered from their
+    // coordinates. An SSA name is unique throughout this function.
+    coordinates: BTreeMap<ValueName, Value<super::Integer>>,
     /// Blocks minted and not yet entered.
     pending: usize,
 }
@@ -154,6 +157,7 @@ impl<B: IsaBackend> Builder<B> {
             constants,
             interned: BTreeMap::new(),
             anchors: B::Anchors::default(),
+            coordinates: BTreeMap::new(),
             pending: 0,
         };
         let params =
@@ -161,6 +165,16 @@ impl<B: IsaBackend> Builder<B> {
         builder.defined.fill(true);
         builder.open(head, params.to_vec(), Scope::Body);
         (builder, Entry::of(params))
+    }
+
+    pub(super) fn remember_coordinate(&mut self, lane: ValueName, index: Value<super::Integer>) {
+        assert!(
+            self.coordinates.insert(lane, index).is_none(),
+            "coordinate recorded twice"
+        );
+    }
+    pub(super) fn exact_index(&self, lane: ValueName) -> Option<Value<super::Integer>> {
+        self.coordinates.get(&lane).copied()
     }
 
     fn mint(&mut self, class: ClassId) -> ValueName {

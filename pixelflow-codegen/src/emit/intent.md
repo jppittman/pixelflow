@@ -11,6 +11,11 @@
 - [Native selection](select.rs) implements the [shared selector](../selection.rs) over machine values.
   [Allocation](regalloc/intent.md) binds these to locations. `Assemble` resolves
   [labels and displacements](asm.rs) and writes the instruction stream and pool.
+- [Scheduling](../program/counters.rs) checks the exact range before comparing the
+  [counter rows](../../../pixelflow-search/src/egraph/decision.rs). A counted reduction
+  carries the accumulator and index. Only [an unchanged sample](build.rs) can recover
+  that index for an address. A transformed sample still undergoes ordinary conversion.
+  [Differential tests](tests/induction.rs) check exact bits for both choices.
 - [AVX2](avx2.rs) and [AVX-512](avx512.rs) share [x86 encoding](x86_64.rs).
   [AArch64](aarch64.rs) supplies NEON. `IsaBackend::NATIVE` names the optional word
   operations a tier has instructions for: `Lookup` and `BitMatOr` (as two `vpshufb` on x86 and two `tbl` on NEON

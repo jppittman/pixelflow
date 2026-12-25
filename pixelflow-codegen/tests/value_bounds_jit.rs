@@ -924,10 +924,11 @@ fn the_wall_over(hi: Option<f32>) -> Kernel {
         let reversed: Vec<Kernel> = terms.iter().rev().cloned().collect();
         chain(&terms).add(&chain(&reversed))
     };
-    match hi {
-        Some(n) => Kernel::over_values(Monoid::SUM, &zero(), &count(n), body),
-        None => Kernel::sum_over(7, body),
-    }
+    // Keep both counters in the same register file. A dynamic start
+    // excludes integer induction even when the end is a literal, so the
+    // only change in the latch is whether its end must be reloaded.
+    let end = hi.map_or_else(|| Kernel::constant(7.0), count);
+    Kernel::over_values(Monoid::SUM, &count(0.0), &end, body)
 }
 
 /// A value `hi` that the allocator does not keep in a register across the
@@ -938,9 +939,9 @@ fn the_wall_over(hi: Option<f32>) -> Kernel {
 fn a_bound_that_is_not_carried_is_reloaded_at_every_latch() {
     let (value, _) = traffic_of(&the_wall_over(Some(7.0)));
     let (literal, _) = traffic_of(&the_wall_over(None));
-    // The store and reduction are now siblings. Identify the reduction
-    // by its literal trip count and verify that its twin has a value bound.
-    let reduction = scope_running(&literal, x_batches() * 7);
+    let mut dynamic = (0..literal.trips.len()).filter(|&i| literal.trips[i].known().is_none());
+    let reduction = dynamic.next().expect("a fold with a dynamic start");
+    assert_eq!(dynamic.next(), None, "exactly one fold has a value bound");
     let fold = |t: &EmitTraffic| t.scopes[reduction];
     assert_eq!(
         fold(&value).loads,

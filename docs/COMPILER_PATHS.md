@@ -13,6 +13,15 @@ Some paths repeat an implementation. Others provide different ways to execute a 
 
 An expression equality admits a candidate. The execution plan decides how often it runs. The same rank-two proof can pay for eight callers sharing one projection and lose with eight distinct argument maps. The [shared caller experiment](../pixelflow-pipeline/tests/separation/callers.rs) distinguishes those observations.
 
+## When the decision runs
+
+[Schedule parameters](language/2026-12-23-schedule-parameters.md) belong to the plan.
+Keep typed identities and cost expressions across call boundaries. At
+setup or resize, reprice the prepared entries for the supplied extent and
+counts. Bind ordinary arguments per frame. Count first-use compilation
+on each worker, even on a cache hit. An unchanged miss count cannot prove
+that execution reused prepared code.
+
 ## Where requests already meet
 
 | Entry points | Common work | Why a distinction remains |
@@ -62,11 +71,15 @@ The [search optimizer](../pixelflow-search/src/egraph/optimizer.rs) now takes on
 | Decision | Available inputs and remaining measurements | Constraints and regression |
 | --- | --- | --- |
 | [Row or column sweep](../pixelflow-search/src/runtime/tiles/sweep.rs) | [Price excess axis visits](compiler/2026-12-23-pricing-sweep-order.md) with the target operation matrix. `sweep.rows` and `sweep.columns` also price mixed issue work, dependency depth and strided stores. | [Collapse](../pixelflow-codegen/src/program/lattice.rs) keeps adjacent products and tails on the row path. Check mixed masks, pitch, origins and reduction order in [pipeline tests](../pixelflow-codegen/src/pipeline.rs). |
+| [Exact reduction counter](../pixelflow-codegen/src/program/counters.rs) | Compare setup, trips, projected samples and direct scalar addresses in the [shared model](../pixelflow-search/src/egraph/decision.rs). The [NEON prices](../pixelflow-codegen/src/isa/mod.rs) account for mask reduction and register transfers. | Only nonempty, known unit steps through 2²⁴ qualify. Check [both choices](../pixelflow-codegen/src/emit/tests/induction.rs), including transformed reads, outer binders and unchanged accumulator order. |
 | [CPU tile](../pixelflow-search/src/runtime/tiles.rs) or [Metal run](../pixelflow-codegen/src/metal/mod.rs) versus its frame | Both use one live operation inventory. [Traversal](../pixelflow-search/src/runtime/tiles/traversal.rs) combines target work, invocations and index inputs. Measure launch and memory traffic independently. | Metal's four-row run needs a proven Y partition with compatible height. Compare X-only, Y-only, mixed, scalar, dead nodes and non-divisible heights. |
+| [Shared demand](../pixelflow-codegen/src/program/demand.rs) | [Region paths](../pixelflow-codegen/src/guards/mod.rs) give the first arm that encloses each nested reader. Union those masks where the shared definition lives. | A reader in the same region can force unconditional work. Never lift a predicate out of its scope, read a masked-out input or price away a required memory guard. |
 | [Direct or product](../pixelflow-core/src/lattice/quotient.rs) for a first pull | [Backend rows](../pixelflow-search/src/egraph/quotient/pricing.rs) price discovery and the resulting alternatives. The stock rows intersect at 8,192 columns. Measure setup and reuse over subsequent requests. [Periodic actions](../pixelflow-core/src/lattice/quotient/action.rs) have distinct term and plane costs. | Preserve the identity-padding proof, action laws, index precision and independent prepared demand. Check 8,191, 8,192 and 8,193 and [ordered products](../pixelflow-core/tests/quotient.rs). |
 | [Specialize, sample or evaluate](../pixelflow-graphics/src/render/packed.rs) | Record the reuse horizon, demanded grid footprint, guard frequency, compile misses, comparisons, bytes and subsequent bindings. [Temporal prices](../pixelflow-search/src/runtime/temporal.rs) now control guard attenuation, expected repeats and the budget of eligible keys. Check those estimates against scene observations. | Sampling permission and exact argument bits remain fixed. Distinguish a real scene guard from the explicitly offered [two-entry fold example](../pixelflow-core/tests/uniform_strip.rs). |
 | [Fixed cell geometry or bound metrics](../pixelflow-graphics/src/render/cell_grid.rs) | Both already share channel construction. Price compile misses, rebinds, glyph atlas growth, covered cells and expected repeats during typing, zoom, scroll and DPI changes. | [Terminal construction](../core-term/src/terminal_app.rs#L512) already patches dirty rows with copy-on-write. Preserve atlas generation, retained frames and both byte orders. Check fixed versus bound packing under metric changes. |
 | [Serial or parallel raster](../pixelflow-core/src/raster/mod.rs) and [scene workers](../pixelflow-graphics/src/render/scene.rs) | Useful pixels, pitch, available workers, complete bands, partial tail and dispatch costs. | Preserve exact global origins, nonoverlap, worker ceilings, complete writes and inactive pitch. Use [raster tests](../pixelflow-core/src/raster/tests.rs). |
+
+[JoinGuards](../pixelflow-codegen/src/program/join.rs) compares two schedules for one selected expression. A second test of the same mask and polarity can be removed if its arm can move to the earlier test without crossing an input or effect. The [two loss rows](../pixelflow-search/src/egraph/decision.rs) see the repeated test, the gap, the moved definitions and their product as a bound on extra live ranges. The [native test](../pixelflow-codegen/src/emit/tests/guard_join.rs) forces both choices on all-true, mixed and all-false batches. This decision is distinct from deriving a new guard expression during exploration and from computing shared demand before scheduling.
 
 ## Consolidate behind the existing owners
 
