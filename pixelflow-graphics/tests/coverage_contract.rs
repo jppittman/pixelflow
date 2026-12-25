@@ -85,6 +85,11 @@ fn one_shared_obligation_reprices_the_packed_consumer() {
                     rows.push(o.score);
                 }
             });
+        // x86 prices can turn a - b into a + (-b). Charge both floating
+        // forms when testing the fixed-point alternative.
+        if banned == O::Sub {
+            model.costs.set_cost(O::Neg, 10_000);
+        }
         model.costs.set_cost(banned, 10_000);
         model.costs.set_cost(pack, 10_000);
         let result = RowPricing {
