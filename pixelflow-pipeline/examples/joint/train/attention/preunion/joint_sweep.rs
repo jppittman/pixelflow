@@ -315,7 +315,7 @@ fn collect_under(dir: &Path, arm: Arm) {
                 .expect("measure joint choice");
             blocks.push(timings(&run));
         }
-        writeln!(out,"{}",json!({"version":"pixel64-v2","source":src.name,"key":src.key(),"q":graph.q,"apps":graph.stats.applications,"search":search.as_nanos(),"terms":[a.key(),b.key()],"costs":[a.dag,b.dag],"blocks":blocks})).unwrap();
+        writeln!(out,"{}",json!({"version":study_version(),"source":src.name,"key":src.key(),"q":graph.q,"apps":graph.stats.applications,"search":search.as_nanos(),"terms":[a.key(),b.key()],"costs":[a.dag,b.dag],"blocks":blocks})).unwrap();
         cases += 1;
     }
     assert_eq!(keys.len(), cases);
@@ -529,7 +529,7 @@ fn fit(dir: &Path, weighting: Weighting) {
         .collect::<BTreeMap<_, _>>();
     let mut samples = Vec::new();
     for v in cases {
-        assert_eq!(v["version"], "pixel64-v2", "stale corner measurements");
+        assert_eq!(v["version"], study_version(), "stale corner measurements");
         let src = sources[&v["key"].as_u64().unwrap()];
         assert_eq!(src.name, v["source"]);
         let q = query(src.a.term(src.r));

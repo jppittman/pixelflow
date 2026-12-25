@@ -264,6 +264,13 @@ fn select(src: &Source, arm: Arm) -> Product {
         image: bytes.code.as_bytes().to_vec(),
     }
 }
+// The ordered rule IDs determine both the target of a training row and
+// the alternatives reachable in each of its measured continuations.
+fn study_version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| format!("pixel64-v2/{}", RuleSet::runtime().fingerprint()))
+}
+
 fn roster() -> (Vec<String>, BTreeSet<usize>) {
     let rules = RuleSet::runtime();
     let mut paired = BTreeSet::new();
@@ -302,6 +309,16 @@ fn fixtures() -> Vec<(Source, RewriteTarget)> {
                 let v = a.push_binary(OpKind::Mul, var, scale);
                 let bias = a.push_const(0.125 * (i as f32 + 1.0));
                 let value = a.push_binary(OpKind::Add, v, bias);
+                // Supply actual witnesses for the domain predicates. The
+                // normal matcher still checks every proposed seed below.
+                let value = match (name.as_str(), i) {
+                    ("square-sqrt" | "power-nested" | "power-of-sqrt", 0) => {
+                        a.push_unary(OpKind::Abs, value)
+                    }
+                    ("sqrt-power" | "power-even-root", 1) => a.push_const(4.),
+                    ("constant-divisor", 1) => a.push_const(3.),
+                    _ => value,
+                };
                 subs.push((i, value));
             }
             let r = a.substitute_vars_with(lhs, &subs);
@@ -394,7 +411,7 @@ impl Collector {
         );
         let pair = [without, with];
         let timing = time(&mut self.clock, &pair, 1300 + self.n as u64, 24);
-        let event = json!({"version":"pixel64-v2","source":src.name,"source_key":src.key(),"rule":self.labels[i],"i":i,"query":a.q,
+        let event = json!({"version":study_version(),"source":src.name,"source_key":src.key(),"rule":self.labels[i],"i":i,"query":a.q,
       "before":a.before,"after":a.after,"withheld":masked,"available":seen,
       "without":pair[0].log,"with":pair[1].log,"time":timing});
         writeln!(self.out, "{event}").expect("write trial");
@@ -542,7 +559,7 @@ fn fit(dir: &Path, weighting: Weighting) {
     let mut baseline = vec![0i64; labels.len()];
     let mut totals = BTreeMap::new();
     for e in &data {
-        assert_eq!(e["version"], "pixel64-v2", "stale training observations");
+        assert_eq!(e["version"], study_version(), "stale training observations");
         let v = totals.entry(group(e)).or_insert(0i64);
         *v = v.checked_add(preference(e).abs()).unwrap();
     }
