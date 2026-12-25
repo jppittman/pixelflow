@@ -315,3 +315,87 @@ pub(super) fn derive(
         .insert(recipe.clone(), Proof { function, bounds });
     Some((arg, recipe, bounds))
 }
+
+// A proper arithmetic sub-DAG can itself supply a coordinate. Walk
+// through the unique varying child (including repeated uses) until the
+// first arithmetic producer. Stop at a fork: replacing just one input
+// there would leave an unaccounted independent path to the axis.
+impl super::Derivatives {
+    pub(super) fn coordinate(
+        &mut self,
+        dst: &mut ExprArena,
+        original: &super::Transfer,
+        contract: &pixelflow_ir::requirement::Precision,
+    ) -> Option<super::Transfer> {
+        let super::Source::Smooth(recipe) = &original.source else {
+            return None;
+        };
+        let arg = original.arg;
+        let mut a = ExprArena::new();
+        let root = a.splice_term(self.smooth[recipe].function.term());
+        let mut varies = a.dag().side_table(false);
+        for n in a.dag().iter() {
+            let v = matches!(*n, ExprData::Var(0)) || n.children().any(|c| varies[c]);
+            varies[n] = v;
+        }
+        let mut n = a.at(root);
+        loop {
+            let mut live = n.children().filter(|c| varies[*c]);
+            let child = live.next()?;
+            if live.any(|other| a.id_of(other) != a.id_of(child)) {
+                return None;
+            }
+            n = child;
+            if matches!(n.kind(), O::Mul | O::Add | O::Sub) {
+                break;
+            }
+        }
+        let cut = a.id_of(n);
+        let range = analyze(&a, [cut; 3])?[0];
+        if range.lo < 0 || range.hi > 1 {
+            return None;
+        }
+        let mut local = ExprArena::new();
+        let x = local.push_var(0);
+        let zero = local.push_const(0.);
+        let one = local.push_const(1.);
+        let floor = local.push_binary(O::Max, x, zero);
+        let unit = local.push_binary(O::Min, floor, one);
+        let axis = a.push_var(0);
+        let producer = local.splice_replacing(&a, cut, &[(axis, unit)]);
+        let request = pixelflow_ir::requirement::Requirement {
+            inputs: vec![],
+            scheduled: 0,
+            abs_error: contract.abs_error,
+        };
+        // Reuse the existing direct arithmetic proof and its rounding barriers.
+        let address = crate::representation::native(&local, producer, &request)?;
+        let outer = local.splice_replacing(&a, root, &[(cut, unit)]);
+        let (_, key, mut bounds) = derive(&local, outer, self)?;
+        let (num, den) = address.error;
+        let propagated = (u128::from(bounds.twice_slope) * u128::from(num) * (1 << super::ADDRESS))
+            .div_ceil(u128::from(den));
+        bounds.generator = bounds
+            .generator
+            .checked_add(u64::try_from(propagated).ok()?)?;
+        // The address error is propagated in Q21. A loose input contract
+        // must still fit the largest denominator used by either certificate.
+        let max_den = 8 * u64::from(super::MAX_INTERVALS).pow(2);
+        let fixed = (2 << super::ADDRESS) / super::ONE;
+        bounds
+            .generator
+            .checked_add(bounds.twice_slope + fixed)?
+            .checked_mul(max_den)?
+            .checked_add(bounds.curvature.max(bounds.twice_slope) * (2 << super::ADDRESS))?;
+        let mapped = dst.splice_replacing(&address.arena, address.root, &[(unit, arg)]);
+        let zero = dst.push_const(0.);
+        let one = dst.push_const(1.);
+        let mapped = dst.push_binary(O::Max, mapped, zero);
+        let mapped = dst.push_binary(O::Min, mapped, one);
+        Some(super::Transfer {
+            arg: mapped,
+            source: super::Source::Smooth(key),
+            bounds,
+        })
+    }
+}

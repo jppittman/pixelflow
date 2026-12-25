@@ -120,15 +120,71 @@ The same bound and word-range checks as above determine each table size.
 
 For each candidate add L/2¹⁸ for the root chain and normalization.
 Reserve 2⁻²¹ for sample generation and 3·2⁻²¹ for rounding a ratio
-to Q24, using |ln t| < 9 on the upper branch. Directed integer products
-and square roots at Q52 enclose each winning sample before rounding
-to Q14. An enclosure outside the allowance stops compilation.
+to Q24, using |ln t| < 9 on the upper branch. The generator uses Q52.
+A native square root proposes the integer floor. Two exact integer
+inequalities certify it. The bound accounts for a directed evaluation
+through at most 26 roots and 29 factors before rounding to Q14.
+Tests also run the opposite rounding direction at the inverse endpoints.
 
 The ordinary frame matrix sees the residual expression including the
 guard and coordinate arithmetic. Its physical read, setup and byte rows
 price gathers and captures. Its opcode prices cover packed shuffles.
 Only selected tables receive storage. Unconstrained color arithmetic
 keeps its existing behavior.
+
+## Discovering coordinates from the DAG
+
+For a smooth transfer, follow the unique varying child through the DAG.
+Repeated edges to the same child count once. A fork ends the walk. The
+[first arithmetic producer](../../pixelflow-search/src/representation/transfer/symbolic.rs)
+can supply a coordinate when interval analysis proves its range is in
+[0,1] and the existing native proof bounds its arithmetic error. Replace
+that producer by a fresh coordinate and differentiate the residual.
+Add L times the producer error to the certificate. For exp(−t⁴) written
+with two multiplies this finds t⁴. The reader computes the producer and
+the table stores exp(−u). No inversion is needed. This pass makes one
+proposal from the original DAG and does not recurse through new tables.
+
+Try the two addresses independently. For example, at absolute error
+1/15500 neither table for t⁴ in t fits the available intervals. Using
+u = t² leaves u² to interpolate. After accounting for the product rounding,
+636 intervals suffice. This case is covered by the [transfer tests](../../pixelflow-search/src/representation/transfer.rs).
+
+For each guarded power coordinate v, inspect the reachable first and
+second derivative DAGs before pricing. The [coordinate fitter](../../pixelflow-search/src/representation/transfer/power/change.rs)
+admits two forms with proven inverses. A square v·v offers a quadratic.
+A nonzero constant over v offers a normalized rational function. Match
+the slopes at the endpoints of the new transfer. For L = F′(0) and
+R = F′(1) the solutions are
+
+    g(v) = v (1 + b − b v)     b = (L − R) / (L + R)
+    g(v) = v (1 + b)/(1 + b v) b = sqrt(L/R) − 1
+
+Round b to sixteenths. Reject identity duplicates and values outside the
+proved monotone ranges. The slope match proposes coefficients. It does
+not establish the error bound. With H(g(v)) = F(v), bound
+
+    H′  = F′ / g′
+    H″  = (F″ g′ − F′ g″) / (g′)³.
+
+Here x = l + (1−l)v, F = a x^q + c and g′ = P B^r for an affine B.
+Consequently H″ has the sign of the affine residual
+(q−1)(1−l)B − r B′ x. On each interval this identifies possible
+interior maxima of H′. Bound the remaining magnitudes by outward
+endpoint products. Refine to at most eight levels, keeping the wider
+bound whenever refinement ends. The fitted reader reserves L/2¹⁴
+for address arithmetic. Only a winning table needs the inverse.
+Use integer division for the rational map and 52 binary steps for
+the quadratic. No inverse runs at pixel frequency.
+
+The matrix sees the original proposals and all certified new readers,
+including arithmetic, demand, setup, bytes and actual physical loads.
+The [precision sweep](../../pixelflow-search/src/runtime/precision.rs)
+uses [selected splicing](../../pixelflow-ir/src/arena.rs) to traverse the
+chosen children for each trial. A shared site is visited once in that
+trial, original bindings retain their slots and rejected alternatives
+receive no bindings. The search compares the same assignments as before.
+This optimization changes the compiler's work for each trial.
 
 ## Packed endpoints
 
@@ -213,8 +269,9 @@ The [sRGB test](../../pixelflow-graphics/tests/symbolic_transfer/srgb.rs) applie
 [linear-light to sRGB curve](https://www.w3.org/TR/css-color-4/#color-conversion-code)
 to a radial input. It checks the scalar error against an independent
 reference and checks the archived tables and packed pixels of an ordinary
-CPU scene. The benchmark rotates direct, unwarped interpolation, automatic
-and two packed choices. Only the automatic arm uses unchanged prices during
+CPU scene. The benchmark rotates direct arithmetic, unwarped interpolation, the
+automatic choice, two packed controls, and three controls for rational
+and quadratic addresses. Only the automatic arm uses unchanged prices during
 selection. All arms use the same target for emission. The scene comparison
 uses default compilation in both cases, resolving the direct implementation
 before scene planning in its control. Its red channel varies while the
@@ -223,4 +280,16 @@ other channels are constant.
 ```sh
 PF_PATH_AUDIT=1 cargo test --locked --release -p pixelflow-graphics --test symbolic_transfer -- srgb:: --nocapture --test-threads=1
 cargo test --locked --release -p pixelflow-graphics --test symbolic_transfer -- --ignored srgb::srgb_bench --nocapture --test-threads=1
+```
+
+For cold timings run each control in its own process. The test reports
+scene construction, first render, 48 subsequent frames after warmup and
+the selected table lengths. The direct control includes direct resolution
+in setup. The automatic control uses ordinary frame planning. Use a
+separate build of the previous root-only compiler with the same cold
+test for the baseline. Disable path auditing for timed runs.
+
+```sh
+SRGB_BENCH_MODE=auto cargo test --locked --release -p pixelflow-graphics --test symbolic_transfer -- --ignored srgb::srgb_cold --exact --nocapture --test-threads=1
+SRGB_BENCH_MODE=direct cargo test --locked --release -p pixelflow-graphics --test symbolic_transfer -- --ignored srgb::srgb_cold --exact --nocapture --test-threads=1
 ```

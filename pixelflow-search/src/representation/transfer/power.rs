@@ -1,7 +1,9 @@
 //! A guarded, fractional power admits a family of coordinate changes.
 //! Keep the guard and low segment exact. Only resample the upper segment.
+mod change;
 use super::{Bounds, ExprArena, ExprData, ExprId, Lit, O, Term, derivative, unit_clamp};
 use crate::representation::{Encoding, Selection, bounded_axis};
+use change::Change;
 use pixelflow_ir::{dyadic::Dyadic, requirement::Requirement};
 
 // A power exponent has at most 26 fractional bits on [1/8,1).
@@ -66,6 +68,7 @@ fn affine(n: Term<'_>) -> Option<(i128, Term<'_>, i128)> {
 }
 pub(super) struct Segment {
     arg: ExprId,
+    power: ExprId,
     mask: ExprId,
     low: ExprId,
     low_first: bool,
@@ -116,6 +119,7 @@ impl Segment {
         }
         Some(Self {
             arg: a.id_of(t),
+            power: a.id_of(pow),
             mask: a.id_of(mask),
             low: a.id_of(low),
             low_first,
@@ -141,6 +145,7 @@ impl Segment {
             let grid = S >> 24;
             let lo = (start / grid * grid).min(S / 2);
             let curve = Curve {
+                change: Change::Identity,
                 roots,
                 q,
                 gain: self.gain,
@@ -148,7 +153,7 @@ impl Segment {
                 lo,
             };
             q *= 2;
-            start = (start * S).isqrt();
+            start = floor_root(start);
             roots += 1;
             Some(curve)
         })
@@ -184,6 +189,23 @@ enum Direction {
     Up,
 }
 
+// Exact Q52 floor root on [0,1]. The input has at most 53 bits.
+// A hardware square root gives a trial integer. Rounding up across
+// an integer boundary is possible. Correct it using the exact square
+// and verify both inequalities before admitting the result.
+fn floor_root(x: i128) -> i128 {
+    assert!((0..=S).contains(&x));
+    let guess = ((x as u64 as f64).sqrt() * f64::from(1u32 << 26)) as u64;
+    let guess = i128::from(guess);
+    let n = x * S;
+    let r = guess - i128::from(guess * guess > n);
+    assert!(
+        r * r <= n && (r + 1) * (r + 1) > n,
+        "uncertified Q52 square root"
+    );
+    r
+}
+
 // Positive directed products and roots. Repeated square roots evaluate
 // a dyadic power at compile time, without invoking the target's pow.
 fn up(n: i128, d: i128) -> i128 {
@@ -201,7 +223,7 @@ fn power(mut x: i128, q: i128, direction: Direction) -> i128 {
     let mut f = q % S;
     let mut bit = S / 2;
     while f != 0 {
-        let r = (x * S).isqrt();
+        let r = floor_root(x);
         x = r + i128::from(upper && r * r < x * S);
         if f & bit != 0 {
             z = mul(z, x);
@@ -214,6 +236,7 @@ fn power(mut x: i128, q: i128, direction: Direction) -> i128 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Curve {
+    change: Change,
     pub(super) roots: usize,
     q: i128,
     gain: i128,
@@ -250,11 +273,19 @@ fn coefficient(a: &ExprArena, id: ExprId) -> i128 {
     }
 }
 impl Curve {
-    pub(super) fn bounds(self) -> Bounds {
+    // A monotone change of address leaves the sample range unchanged.
+    fn packable(self) -> bool {
+        self.bias.abs().max((self.bias + self.gain).abs()) < 2 * S - (S >> super::FRAC)
+    }
+    pub(super) fn candidates(self, src: &ExprArena, segment: &Segment) -> Vec<(Self, Bounds)> {
+        // Rebase the source DAG at the coordinate cut. Keep the original
+        // expression outside this fragment, including the predicate.
+
         let mut a = ExprArena::new();
         let u = a.push_var(0);
         let q = a.push_const(self.q as f32 / S as f32);
-        let h = a.push_binary(O::Pow, u, q);
+        let exponent = src.id_of(src.at(segment.power).kids()[1]);
+        let h = a.splice_replacing(src, segment.power, &[(segment.arg, u), (exponent, q)]);
         let d = derivative(&mut a, h);
         let dd = derivative(&mut a, d);
         let bound = |id, order: i128| {
@@ -276,24 +307,44 @@ impl Curve {
         // and product. With width >=1/2 the normalized coordinate error
         // is <2^-18. Reserve one unit of 2^-21 for sample generation
         // and three for the exponent (see power_exponent).
-        Bounds {
+        let bound = Bounds {
             twice_slope,
             curvature,
             generator: 1 + 3 + 4 * twice_slope,
-            packable: self.bias.abs().max((self.bias + self.gain).abs())
-                < 2 * S - (S >> super::FRAC),
+            packable: self.packable(),
+        };
+        let mut fits = vec![(self, bound)];
+        let right = coefficient(&a, d);
+        let left = up(right * power(self.lo, self.q, Direction::Up), self.lo);
+        for change in change::discover(a.at(u), [a.at(d), a.at(dd)], [left, right]) {
+            let candidate = Self { change, ..self };
+            fits.push((candidate, change::bounds(candidate)));
         }
+        fits
+    }
+    pub(super) fn map(self) -> impl std::fmt::Debug {
+        self.change
     }
     pub(super) fn sample(self, p: i128, q: i128) -> f32 {
-        let offset = (S - self.lo) * p;
-        let lo = self.lo + offset / q;
-        let hi = self.lo + up(offset, q);
+        let (low, high) = self.change.inverse(p, q);
+        let lo = self.lo + (S - self.lo) * low / S;
+        assert!((low..=low + 1).contains(&high) && high <= S && lo >= S / 4096);
+        // One directed evaluation suffices. In units of 1/S, the input
+        // loses <3 absolute or <3*4096 relative. Each of <=26 square roots
+        // contracts relative error and adds <=64 units (root >=1/64).
+        // At most 29 factors in [0,1] add their relative errors, and each
+        // product loses <=1 absolute. Apply gain <=2 and its last rounding.
+        const { assert!(2 * (29 * (3 * 4096 + 26 * 64) + 29) + 1 < S >> 21) };
         let left = self.gain * power(lo, self.q, Direction::Down) / S;
-        let right = up(self.gain * power(hi, self.q, Direction::Up), S);
-        assert!(
-            right - left <= S >> 21,
-            "sample escaped its generator certificate"
-        );
+        #[cfg(test)]
+        {
+            let hi = self.lo + up((S - self.lo) * high, S);
+            let right = up(self.gain * power(hi, self.q, Direction::Up), S);
+            assert!(
+                right >= left && right - left <= S >> 21,
+                "generator proof mismatch"
+            );
+        }
         let step = S >> super::FRAC;
         (self.bias + left + step / 2).div_euclid(step) as f32
     }
@@ -316,7 +367,8 @@ impl Curve {
         let one = a.push_const(1.);
         let x = a.push_binary(O::Max, x, zero);
         let x = a.push_binary(O::Min, x, one);
-        let high = reader(a, x);
+        let address = self.change.address(a, x);
+        let high = reader(a, address);
         let (yes, no) = if s.low_first {
             (s.low, high)
         } else {
@@ -405,6 +457,101 @@ mod tests {
     }
 
     #[test]
+    fn root_estimates_are_certified_at_rounding_boundaries() {
+        for k in (0..=4096)
+            .map(|i| i * (S / 4096))
+            .chain([1, 3, 7, S - 1, S - 2, S / 4096 + 1])
+        {
+            let nearest = k * k / S;
+            for x in [nearest - 1, nearest, nearest + 1]
+                .into_iter()
+                .filter(|v| (0..=S).contains(v))
+            {
+                assert_eq!(floor_root(x), (x * S).isqrt());
+            }
+        }
+    }
+    #[test]
+    fn coordinate_evidence_must_be_live_and_use_the_right_axis() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let one = a.push_const(1.);
+        let square = a.push_binary(O::Mul, x, x);
+        let reciprocal = a.push_binary(O::Div, one, x);
+        assert!(change::discover(a.at(x), [a.at(x), a.at(one)], [S, 2 * S]).is_empty());
+        assert!(change::discover(a.at(y), [a.at(square), a.at(reciprocal)], [S, 2 * S]).is_empty());
+        assert!(matches!(
+            change::discover(a.at(x), [a.at(x), a.at(square)], [S, 2 * S])[..],
+            [Change::Square(_)]
+        ));
+        assert!(matches!(
+            change::discover(a.at(x), [a.at(x), a.at(reciprocal)], [S, 2 * S])[..],
+            [Change::Pole(_)]
+        ));
+    }
+
+    #[test]
+    fn fitted_certificates_bound_both_derivatives_and_the_inverse() {
+        for exponent in [0.125, 0.21, 0.41666666, 0.5, 0.72, 0.99999994] {
+            for cutoff in [1. / 4096., 0.0031308, 0.125, 0.25] {
+                let (a, id) = guarded(cutoff, exponent, Base::Clamped);
+                let s = Segment::parse(&a, id).unwrap();
+                for base in s.coordinates() {
+                    for (c, proof) in base.candidates(&a, &s).into_iter().skip(1) {
+                        let q = c.q as f64 / S as f64;
+                        let lo = c.lo as f64 / S as f64;
+                        for i in 0..=256 {
+                            let v = i as f64 / 256.;
+                            let x = lo + (1. - lo) * v;
+                            let (g, d, dd) = match c.change {
+                                Change::Square(b) => {
+                                    let b = b as f64 / 16.;
+                                    (v * (1. + b - b * v), 1. + b - 2. * b * v, -2. * b)
+                                }
+                                Change::Pole(b) => {
+                                    let b = b as f64 / 16.;
+                                    let z = 1. + b * v;
+                                    (
+                                        v * (1. + b) / z,
+                                        (1. + b) / z.powi(2),
+                                        -2. * b * (1. + b) / z.powi(3),
+                                    )
+                                }
+                                Change::Identity => panic!("duplicate identity"),
+                            };
+                            let first = 2. * q * (1. - lo) * x.powf(q - 1.);
+                            let second = first * (q - 1.) * (1. - lo) / x;
+                            assert!(d > 0. && (0. ..=1.).contains(&g));
+                            assert!(first * 2. / d <= proof.twice_slope as f64 + 1e-7);
+                            assert!(
+                                ((second * d - first * dd) / d.powi(3)).abs()
+                                    <= proof.curvature as f64 + 1e-7
+                            );
+                            let (lower, upper) = c.change.inverse(i, 256);
+                            assert!(lower >= 0 && upper <= S && upper - lower <= 1);
+                            let z = lower as f64 / S as f64;
+                            let t = lo + (1. - lo) * z;
+                            let sample = c.sample(i, 256) as f64 / 16384.;
+                            assert!(
+                                (sample - (2. * t.powf(q) - 0.25)).abs()
+                                    <= 0.5 / 16384. + 2f64.powi(-21)
+                            );
+                            let roundtrip = match c.change {
+                                Change::Square(k) => z * (1. + k as f64 / 16. * (1. - z)),
+                                Change::Pole(k) => {
+                                    z * (1. + k as f64 / 16.) / (1. + k as f64 / 16. * z)
+                                }
+                                Change::Identity => unreachable!(),
+                            };
+                            assert!((roundtrip - v).abs() < 4e-15);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
     fn proof_requires_a_common_clamp_and_positive_guard() {
         let mut req = Requirement {
             inputs: vec![],
@@ -437,7 +584,7 @@ mod tests {
                 let curves = s.coordinates().collect::<Vec<_>>();
                 assert!((2 * S..4 * S).contains(&curves.last().unwrap().q));
                 for curve in curves {
-                    let bounds = curve.bounds();
+                    let bounds = curve.candidates(&a, &s)[0].1;
                     let lo = curve.lo as f64 / S as f64;
                     let q = f64::from(p) * 2f64.powi(curve.roots as i32);
                     assert!(lo <= f64::from(c).powf(1. / 2f64.powi(curve.roots as i32)) + 1e-15);
