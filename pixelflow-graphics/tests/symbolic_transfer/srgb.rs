@@ -18,6 +18,11 @@ mod fields {
             let t = X.clamp(0,1);
             if t <= 0.0031308 { 12.92 * t } else { 1.055 * t.pow(1. / 2.4) - 0.125 }
         }
+        pub fn falloff() -> Real where abs_error <= 1 / 510 {
+            let t = X.clamp(0,1);
+            let square = t*t;
+            (-(square*square)).exp()
+        }
         pub fn discontinuous() -> Real where abs_error <= 1 / 510 {
             let t = X.clamp(0,1);
             if 0.125 <= t { t.pow(0.25) } else { t * 2. }
@@ -61,7 +66,10 @@ fn prices(arm: &str) -> SearchModel {
     let mut model = platform_frame_model().clone();
     let expensive: &[O] = match arm {
         "direct" => &[O::RawGather, O::Lookup],
-        "raw" => &[O::Pow, O::Sqrt],
+        "raw" => &[O::Pow, O::Sqrt, O::Div],
+        "pole" => &[O::Pow, O::Sqrt],
+        "rational" => &[O::Pow, O::Sqrt, O::Lookup],
+        "quadratic" => &[O::Pow, O::Lookup],
         "packed" | "compact" => &[O::Pow, O::RawGather],
         "auto" => &[],
         _ => panic!("unknown test arm {arm}"),
@@ -69,9 +77,16 @@ fn prices(arm: &str) -> SearchModel {
     for op in expensive {
         model.costs.set_cost(*op, 10_000);
     }
-    if arm == "compact" {
+    if matches!(arm, "compact" | "quadratic" | "rational") {
         model = model
-            .reweighted([(("calls.materialize", "bytes"), 1_200_000)])
+            .reweighted([(
+                ("calls.materialize", "bytes"),
+                if arm == "quadratic" {
+                    8_000_000
+                } else {
+                    1_200_000
+                },
+            )])
             .unwrap();
     }
     model
@@ -82,7 +97,16 @@ fn compare(trial: Trial) {
     let field = input();
     let mut programs = vec![];
     let mut out = vec![0.; 960 * 540];
-    for arm in ["direct", "raw", "auto", "packed", "compact"] {
+    for arm in [
+        "direct",
+        "raw",
+        "auto",
+        "packed",
+        "compact",
+        "pole",
+        "rational",
+        "quadratic",
+    ] {
         let selected = select(&field, &prices(arm));
         let roots = selected
             .root()
@@ -93,6 +117,12 @@ fn compare(trial: Trial) {
         eprintln!("ARM {name} {arm} {} {roots} {words:?}", strategy(&selected));
         match arm {
             "direct" => assert_eq!(strategy(&selected), "direct"),
+            "pole" | "rational" => assert!(
+                roots == 0
+                    && !words.is_empty()
+                    && selected.root().descendants().any(|n| n.kind() == O::Div)
+            ),
+            "quadratic" => assert_eq!((roots, words.as_slice()), (2, [10].as_slice())),
             "raw" => assert_eq!((strategy(&selected), roots), ("linear", 0)),
             "packed" | "compact" => assert_eq!(strategy(&selected), "packed"),
             "auto" => assert_eq!(
@@ -316,5 +346,94 @@ fn scenes(trial: Trial) {
         for (arm, block, ns) in times {
             eprintln!("TIME scene {arm} {block} {ns}");
         }
+    }
+}
+
+// One process per cold observation. Use the production scene entry point
+// and separate plan construction from first use and subsequent rendering.
+#[test]
+#[ignore = "use SRGB_BENCH_MODE=direct or auto in a fresh process"]
+fn srgb_cold() {
+    use pixelflow_core::lattice::manifold::archive::{Archive, Loader};
+    use pixelflow_graphics::{
+        colors::Rgba,
+        render::{Pixel, color::PlatformPixel, scene::SceneLattice},
+        unit::Unit,
+    };
+    let arm = std::env::var("SRGB_BENCH_MODE").expect("name cold control");
+    let field = input();
+    let m = platform_frame_model();
+    let mut out = vec![0u32; 960 * 540];
+    let start = Instant::now();
+    let source = match arm.as_str() {
+        "direct" => resolve_precision(&field, SIZE, m).unwrap(),
+        "auto" => field,
+        _ => panic!("unrecognized cold control {arm}"),
+    };
+    let color = Rgba::new(Unit::clamp(source), 0., 1., 1.);
+    let scene = Lattice::new(SIZE).compile_scene(&color, []).unwrap();
+    let program = scene.variants().next().unwrap().0;
+    let setup = start.elapsed().as_nanos();
+    let start = Instant::now();
+    render_color(program, &mut out);
+    let first = start.elapsed().as_nanos();
+    let mut times = vec![];
+    for i in 0..64 {
+        let t = Instant::now();
+        render_color(program, black_box(&mut out));
+        let ns = t.elapsed().as_nanos();
+        black_box(&out);
+        if i >= 16 {
+            times.push(ns);
+        }
+    }
+    let [r, _, b, a] = PlatformPixel::packed_shifts().unwrap();
+    for (i, &pixel) in out.iter().enumerate() {
+        assert_eq!(pixel & !(255 << r), (255 << b) | (255 << a));
+        let expected = (reference(i).0 * 255.) as u8;
+        let actual = (pixel >> r) as u8;
+        assert!(
+            actual.abs_diff(expected) <= 1,
+            "{i}: {expected} vs {actual}"
+        );
+    }
+    let mut archive = Archive::default();
+    let _layout = scene.archive(&mut archive);
+    let (data, code) = archive.finish();
+    assert!(!code.is_empty());
+    let tables: Vec<_> = Loader::tables(&data).iter().map(|x| x.len()).collect();
+    eprintln!("COLD {arm} {setup} {first} {tables:?}");
+    for t in times {
+        eprintln!("WARM {arm} {t}");
+    }
+}
+
+#[test]
+fn a_non_power_transfer_can_use_a_dag_coordinate() {
+    let ramp = kernel!(|| (X - 0.5) * (1. / 512.));
+    let field = fields::falloff().at(ramp, 0.);
+    // Penalize repeated projections in the direct fixed-point series.
+    // Reprice storage enough to distinguish the two interpolated tables.
+    let mut m = prices("quadratic")
+        .reweighted([(("calls.materialize", "bytes"), 400_000)])
+        .unwrap();
+    m.costs.set_cost(O::Sar, 500);
+    let selected = select(&field, &m);
+    assert_eq!(strategy(&selected), "linear");
+    let words: Vec<_> = selected.buffer_data().map(|(_, d)| d.len()).collect();
+    eprintln!("FALLOFF {words:?}");
+    assert_eq!(
+        words,
+        [10],
+        "expected interpolation in the fourth power of the argument"
+    );
+    let mut out = vec![0.; 960 * 540];
+    render(&Lattice::new(SIZE).compile_pixels(&selected), &mut out);
+    for (i, &actual) in out[..960].iter().enumerate() {
+        let t = (i as f64 / 512.).min(1.);
+        assert!(
+            (actual as f64 - (-t.powi(4)).exp()).abs() <= 1. / 510.,
+            "{i}: {actual}"
+        );
     }
 }

@@ -17,7 +17,7 @@ impl Bank {
             let ExprData::Precision(p) = data else {
                 return None;
             };
-            let Some((arg, options)) = self.derivatives.offers(a, kids[0], p) else {
+            let Some(options) = self.derivatives.addressed(a, kids[0], p) else {
                 if std::env::var_os("PF_PATH_AUDIT").is_some() {
                     eprintln!("TRANSFER_DECLINED source={id:?} no bounded smooth univariate proof");
                 }
@@ -33,7 +33,7 @@ impl Bank {
             }
             let mut proof = (**p).clone();
             let mut alternatives = kids.to_vec();
-            for (table, cert) in options {
+            for (arg, table, cert) in options {
                 let decl = *self
                     .tables
                     .entry(table.clone())
@@ -51,13 +51,14 @@ impl Bank {
                 alternatives.push(read);
                 if std::env::var_os("PF_PATH_AUDIT").is_some() {
                     eprintln!(
-                        "TRANSFER_OFFER {:?} entries={} error={}/{} packed={} roots={}",
+                        "TRANSFER_OFFER {:?} entries={} error={}/{} packed={} roots={} map={}",
                         table.strategy,
                         table.len(),
                         cert.error.0,
                         cert.error.1,
                         table.packed,
-                        table.roots()
+                        table.roots(),
+                        table.coordinate()
                     );
                 }
             }
@@ -70,12 +71,13 @@ impl Bank {
             if k.buffers().contains(decl) {
                 if std::env::var_os("PF_PATH_AUDIT").is_some() {
                     eprintln!(
-                        "TRANSFER_CAPTURE {:?} entries={} bytes={} packed={} roots={}",
+                        "TRANSFER_CAPTURE {:?} entries={} bytes={} packed={} roots={} map={}",
                         table.strategy,
                         table.len(),
                         decl.width * decl.height * 4,
                         table.packed,
-                        table.roots()
+                        table.roots(),
+                        table.coordinate()
                     );
                 }
                 k = k.with_buffer_data(decl.id, table.data(decl, &self.derivatives).into());
@@ -96,9 +98,13 @@ impl Bank {
             .tables
             .iter()
             .filter_map(|(t, d)| {
-                k.buffers()
-                    .contains(d)
-                    .then_some((t.strategy, t.len(), t.packed, t.roots()))
+                k.buffers().contains(d).then_some((
+                    t.strategy,
+                    t.len(),
+                    t.packed,
+                    t.roots(),
+                    t.coordinate(),
+                ))
             })
             .collect();
         eprintln!("TRANSFER_TRIAL {trial} rank={rank} tables={picked:?}");

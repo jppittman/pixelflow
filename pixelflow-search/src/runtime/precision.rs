@@ -345,29 +345,17 @@ impl Implementations {
             })
             .collect();
         let mut evaluate = |assignments: &BTreeMap<ExprId, usize>| {
-            let mut a = arena.clone();
-            let root = passes::rebuild_arena_from(&mut a, root, |_, id, data, kids| {
-                if let ExprData::Precision(proof) = data {
-                    proof.check(kids.len());
-                    Some(kids[1 + assignments[&id]])
-                } else {
-                    None
-                }
-            });
             let mut live = ExprArena::new();
-            let entry = if let Some(count) = original_buffers {
-                // Keep the original ABI. Extra tables only acquire a slot in
-                // trials which actually read them.
-                for &d in &a.buffers()[..count] {
-                    live.declare_buffer(d);
-                }
-                for &u in a.uniforms() {
-                    live.declare_uniform(u);
-                }
-                live.splice(&a, root)
-            } else {
-                live.splice_term(a.term(root))
-            };
+            // Keep the positional ABI. Newly offered capture slots are
+            // declared lazily, in first-use order, for the chosen path.
+            let count = original_buffers.unwrap_or(arena.buffers().len());
+            for &d in &arena.buffers()[..count] {
+                live.declare_buffer(d);
+            }
+            for &u in arena.uniforms() {
+                live.declare_uniform(u);
+            }
+            let entry = live.splice_precision(&arena, root, |site| assignments[&site]);
             price(live, entry)
         };
         let mut assignment: BTreeMap<_, _> = sites.keys().map(|&id| (id, 0)).collect();

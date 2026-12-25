@@ -226,48 +226,93 @@ impl Bounds {
 #[derive(Default)]
 pub(crate) struct Derivatives {
     smooth: std::collections::BTreeMap<symbolic::Recipe, symbolic::Proof>,
-    powers: std::collections::BTreeMap<power::Curve, Bounds>,
+    powers: std::collections::BTreeMap<power::Curve, Vec<(power::Curve, Bounds)>>,
+}
+
+/// A transfer h(t) before discretization. Bounds belong to the chosen
+/// coordinate. Only the recipe for h is shared across different arguments.
+struct Transfer {
+    arg: ExprId,
+    source: Source,
+    bounds: Bounds,
 }
 
 impl Derivatives {
-    pub(crate) fn offers(
+    pub(crate) fn addressed(
         &mut self,
-        a: &ExprArena,
+        a: &mut ExprArena,
         source: ExprId,
         contract: &Precision,
-    ) -> Option<(ExprId, Vec<(Table, Certificate)>)> {
+    ) -> Option<Vec<(ExprId, Table, Certificate)>> {
         let mut options = vec![];
         if let Some(segment) = power::Segment::parse(a, source) {
             for curve in segment.coordinates() {
-                let bound = self.powers.entry(curve).or_insert_with(|| curve.bounds());
-                bound.append(Source::Power(curve), contract, &mut options);
+                let fits = self
+                    .powers
+                    .entry(curve)
+                    .or_insert_with(|| curve.candidates(a, &segment));
+                for &(candidate, bound) in fits.iter() {
+                    Transfer {
+                        arg: source,
+                        source: Source::Power(candidate),
+                        bounds: bound,
+                    }
+                    .append(contract, &mut options);
+                }
             }
-            return Some((source, options));
-        }
-        let (arg, source, bounds) = if let Some((f, b)) =
+        } else if let Some((f, b)) =
             polynomial(a, source).and_then(|f| Some((f, Bounds::derive(f.c)?)))
         {
-            (f.arg?, Source::Cubic(f.c), b)
+            Transfer {
+                arg: f.arg?,
+                source: Source::Cubic(f.c),
+                bounds: b,
+            }
+            .append(contract, &mut options);
         } else {
-            let (arg, recipe, b) = symbolic::derive(a, source, self)?;
-            (arg, Source::Smooth(recipe), b)
-        };
-        bounds.append(source, contract, &mut options);
-        Some((arg, options))
+            let (arg, recipe, bounds) = symbolic::derive(a, source, self)?;
+            // Prove the alternate address independently. Its smoother
+            // residual can fit even when no table in the original axis does.
+            let original = Transfer {
+                arg,
+                source: Source::Smooth(recipe),
+                bounds,
+            };
+            let extra = self.coordinate(a, &original, contract);
+            original.append(contract, &mut options);
+            if let Some(transformed) = extra {
+                let previous = options.len();
+                let cut = transformed.arg;
+                transformed.append(contract, &mut options);
+                if std::env::var_os("PF_PATH_AUDIT").is_some() {
+                    eprintln!(
+                        "TRANSFER_DAG_CUT source={source:?} address={cut:?} offers={}",
+                        options.len() - previous
+                    );
+                }
+            }
+        }
+        Some(options)
     }
 }
-impl Bounds {
-    fn append(self, source: Source, contract: &Precision, options: &mut Vec<(Table, Certificate)>) {
+impl Transfer {
+    fn append(self, contract: &Precision, options: &mut Vec<(ExprId, Table, Certificate)>) {
+        let Self {
+            arg,
+            source,
+            bounds,
+        } = self;
         for strategy in [Strategy::Nearest, Strategy::Linear] {
-            if let Some((intervals, cert)) = self.choose(strategy, contract) {
+            if let Some((intervals, cert)) = bounds.choose(strategy, contract) {
                 let table = Table {
                     source: source.clone(),
                     intervals,
                     strategy,
                     packed: false,
                 };
-                if self.packable && strategy == Strategy::Linear && intervals <= PACKED_MAX {
+                if bounds.packable && strategy == Strategy::Linear && intervals <= PACKED_MAX {
                     options.push((
+                        arg,
                         Table {
                             packed: true,
                             ..table.clone()
@@ -275,13 +320,19 @@ impl Bounds {
                         cert,
                     ));
                 }
-                options.push((table, cert));
+                options.push((arg, table, cert));
             }
         }
     }
 }
 
 impl Table {
+    pub(crate) fn coordinate(&self) -> String {
+        match &self.source {
+            Source::Power(c) => format!("{:?}", c.map()),
+            _ => "Identity".into(),
+        }
+    }
     pub(crate) fn roots(&self) -> usize {
         match &self.source {
             Source::Power(c) => c.roots,
@@ -391,15 +442,16 @@ mod tests {
         };
         let (t, x) = curve(0);
         let (_, y) = curve(1);
-        let (arg, first) = cache.offers(&a, x, &proof(510)).unwrap();
-        assert_eq!(arg, t);
-        let (_, second) = cache.offers(&a, y, &proof(1020)).unwrap();
+        let first = cache.addressed(&mut a, x, &proof(510)).unwrap();
+        assert!(!first.is_empty());
+        assert!(first.iter().all(|(arg, _, _)| *arg == t));
+        let second = cache.addressed(&mut a, y, &proof(1020)).unwrap();
         assert_eq!(cache.smooth.len(), 1);
-        for (table, cert) in first {
+        for (_, table, cert) in first {
             assert!(
                 second
                     .iter()
-                    .any(|(other, _)| other.strategy == table.strategy
+                    .any(|(_, other, _)| other.strategy == table.strategy
                         && other.packed == table.packed
                         && other.intervals > table.intervals)
             );
@@ -415,17 +467,43 @@ mod tests {
             }
         }
         let mixed = a.push_binary(O::Add, x, y);
-        assert!(cache.offers(&a, mixed, &proof(510)).is_none());
+        assert!(cache.addressed(&mut a, mixed, &proof(510)).is_none());
         let wide = a.push_binary(O::Add, t, t);
         let cos = a.push_unary(O::Cos, wide);
-        assert!(cache.offers(&a, cos, &proof(510)).is_none());
+        assert!(cache.addressed(&mut a, cos, &proof(510)).is_none());
         let t2 = a.push_binary(O::Mul, t, t);
         let t4 = a.push_binary(O::Mul, t2, t2);
         let (_, _, b) = symbolic::derive(&a, t4, &mut cache).unwrap();
         assert_eq!((b.twice_slope, b.curvature), (8, 12));
         let cos = a.push_unary(O::Cos, t);
-        let (.., tables) = cache.offers(&a, cos, &proof(510)).unwrap();
+        let tables = cache.addressed(&mut a, cos, &proof(510)).unwrap();
         assert_eq!(tables.len(), 3);
+    }
+
+    #[test]
+    fn a_tight_requirement_can_admit_only_the_residual_table() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let zero = a.push_const(0.);
+        let one = a.push_const(1.);
+        let lo = a.push_binary(O::Max, x, zero);
+        let t = a.push_binary(O::Min, lo, one);
+        let u = a.push_binary(O::Mul, t, t);
+        let fourth = a.push_binary(O::Mul, u, u);
+        let mut cache = Derivatives::default();
+        let request = proof(15_500);
+        let (_, _, full) = symbolic::derive(&a, fourth, &mut cache).unwrap();
+        for strategy in [Strategy::Nearest, Strategy::Linear] {
+            assert!(full.choose(strategy, &request).is_none());
+        }
+        let offers = cache.addressed(&mut a, fourth, &request).unwrap();
+        let [(address, table, cert)] = &offers[..] else {
+            panic!("expected one interpolated square in the squared coordinate");
+        };
+        assert_ne!(*address, t);
+        assert_eq!(table.strategy, Strategy::Linear);
+        assert_eq!(table.len(), 637);
+        assert!(cert.error.0 * 15_500 <= cert.error.1);
     }
 
     #[test]

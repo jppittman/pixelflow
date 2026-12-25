@@ -527,6 +527,13 @@ impl Default for ExprArena {
     }
 }
 
+// A splice either substitutes existing values or follows one certified
+// implementation of each encountered precision obligation.
+enum Substitution<'a> {
+    Values(&'a [(ExprId, ExprId)]),
+    Precision(&'a dyn Fn(ExprId) -> usize),
+}
+
 impl ExprArena {
     /// Create an empty arena.
     #[must_use]
@@ -1319,7 +1326,31 @@ impl ExprArena {
         root: ExprId,
         replacements: &[(ExprId, ExprId)],
     ) -> ExprId {
-        self.splice_with(other, root, replacements, |arena, slot| {
+        self.splice_selecting(other, root, Substitution::Values(replacements))
+    }
+
+    /// Copy just the chosen implementation at every reachable precision site.
+    /// The callback is indexed by source identity and returns a zero-based
+    /// alternative. The mathematical source and unused captures stay behind.
+    /// This walk treats named bodies as opaque. Expose any precision sites
+    /// inside callees before selecting a program across that boundary.
+    /// Panics if any reachable choice is outside the certified alternatives.
+    pub fn splice_precision(
+        &mut self,
+        other: &ExprArena,
+        root: ExprId,
+        select: impl Fn(ExprId) -> usize,
+    ) -> ExprId {
+        self.splice_selecting(other, root, Substitution::Precision(&select))
+    }
+
+    fn splice_selecting(
+        &mut self,
+        other: &ExprArena,
+        root: ExprId,
+        substitution: Substitution<'_>,
+    ) -> ExprId {
+        self.splice_with(other, root, substitution, |arena, slot| {
             let found = arena.declare_uniform(other.env.uniforms[slot.0 as usize]);
             arena.push_uniform(found)
         })
@@ -1334,13 +1365,17 @@ impl ExprArena {
         &mut self,
         other: &ExprArena,
         root: ExprId,
-        replacements: &[(ExprId, ExprId)],
+        substitution: Substitution<'_>,
         mut input: F,
     ) -> (ExprId, crate::SideTable<Option<ExprId>>)
     where
         F: FnMut(&mut ExprArena, UniformId) -> ExprId,
     {
         let mut id_map = other.dag().side_table(None::<ExprId>);
+        let replacements = match &substitution {
+            Substitution::Values(pairs) => *pairs,
+            Substitution::Precision(_) => &[],
+        };
         for &(old, new) in replacements {
             assert!(
                 (new.0 as usize) < self.len(),
@@ -1359,6 +1394,7 @@ impl ExprArena {
         enum Task<'a> {
             Descend(Node<'a, ExprData>),
             Emit(Node<'a, ExprData>),
+            Selected(Node<'a, ExprData>, Node<'a, ExprData>),
         }
         let mut work: Vec<Task<'_>> = vec![Task::Descend(other.at(root))];
 
@@ -1368,11 +1404,25 @@ impl ExprArena {
                     if id_map[n].is_some() {
                         continue;
                     }
-                    work.push(Task::Emit(n));
-                    let children: Vec<Node<'_, ExprData>> = n.children().collect();
-                    for child in children.into_iter().rev() {
-                        work.push(Task::Descend(child));
+                    if let ExprData::Precision(p) = n.get()
+                        && let Substitution::Precision(select) = &substitution
+                    {
+                        p.check(n.child_count());
+                        let index = select(other.id_of(n));
+                        assert!(index < p.alternatives.len(), "uncertified precision choice");
+                        let chosen = n.kids()[1 + index];
+                        work.push(Task::Selected(n, chosen));
+                        work.push(Task::Descend(chosen));
+                        continue;
                     }
+                    work.push(Task::Emit(n));
+                    for child in n.kids().iter().rev() {
+                        work.push(Task::Descend(*child));
+                    }
+                }
+                Task::Selected(site, choice) => {
+                    id_map[site] =
+                        Some(id_map[choice].expect("selected child must have been visited"));
                 }
                 Task::Emit(n) => {
                     if id_map[n].is_some() {
@@ -1624,7 +1674,9 @@ impl ExprArena {
     ) -> (Self, ExprId, crate::SideTable<Option<ExprId>>) {
         let mut out = Self::new();
         out.env = self.env.clone();
-        let (root, map) = out.splice_with(self, root, &[], |a, id| a.push_uniform(id));
+        let (root, map) = out.splice_with(self, root, Substitution::Values(&[]), |a, id| {
+            a.push_uniform(id)
+        });
         (out, root, map)
     }
 
@@ -2927,6 +2979,51 @@ mod tests {
 #[cfg(test)]
 mod composition_tests {
     use super::*;
+    #[test]
+    fn precision_splice_only_visits_chosen_dag_once() {
+        use crate::requirement::{Certificate, Encoding, Precision};
+        use core::cell::Cell;
+        let mut src = ExprArena::new();
+        let spec = Precision {
+            inputs: vec![],
+            scheduled: 0,
+            abs_error: (1, core::num::NonZeroU64::MIN),
+            alternatives: vec![
+                Certificate {
+                    encoding: Encoding::Binary32,
+                    error: (0, 1)
+                };
+                2
+            ],
+        };
+        let zero = src.push_const(0.);
+        let x = src.push_var(0);
+        let decl = BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 16,
+            height: 1,
+        };
+        let slot = src.declare_buffer(decl);
+        let sample = src.push_gather(slot, x, zero);
+        let padding = src.push_binary(OpKind::Mul, sample, zero);
+        let unused = src.push_binary(OpKind::Add, x, padding);
+        let inner = src.push_precision(spec.clone().into(), &[x, unused, x]);
+        let unreachable = src.push_precision(spec.clone().into(), &[x, x, unused]);
+        let outer = src.push_precision(spec.into(), &[x, unreachable, inner]);
+        let root = src.push_binary(OpKind::Mul, outer, outer);
+        let visited = Cell::new(0);
+        let mut dst = ExprArena::new();
+        let target = dst.splice_precision(&src, root, |id| {
+            assert!(id == outer || id == inner, "visited a rejected alternative");
+            visited.set(visited.get() + 1);
+            1
+        });
+        assert_eq!(visited.get(), 2);
+        assert_eq!(dst.buffers().len(), 0);
+        let node = dst.at(target);
+        assert_eq!(node.kind(), OpKind::Mul);
+        assert!(node.children().all(|n| matches!(*n, ExprData::Var(0))));
+    }
 
     // ───────────────────────── uniforms ─────────────────────────
 
@@ -3019,13 +3116,18 @@ mod composition_tests {
         let shared = host.push_unary(OpKind::Sqrt, x);
         let mut built = 0;
         let copies = slots.map(|slot| {
-            host.splice_with(&template, body, &[], |arena, input| {
-                built += 1;
-                match input.0 {
-                    0 => arena.push_uniform(slot),
-                    _ => shared,
-                }
-            })
+            host.splice_with(
+                &template,
+                body,
+                Substitution::Values(&[]),
+                |arena, input| {
+                    built += 1;
+                    match input.0 {
+                        0 => arena.push_uniform(slot),
+                        _ => shared,
+                    }
+                },
+            )
             .0
         });
         assert_eq!(
