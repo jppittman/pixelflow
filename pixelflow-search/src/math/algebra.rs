@@ -1644,11 +1644,8 @@ mod platform_specific_fold_tests {
         );
     }
 
-    /// `Recip`/`Rsqrt` are estimate instructions, and each target estimates
-    /// differently: `rcpps` gives ~12 bits, `vrcp14ps` ~14, aarch64 runs
-    /// `FRECPE` plus a `FRECPS` Newton step. `recip(3.0)` executes as
-    /// `0.33325195` on SSE2 against the exact `0.33333334` the folder would
-    /// compute — so unlike the cases above there is no argument that is safe.
+    /// A build on x86 can still be targeting NEON. Refuse every
+    /// argument, including powers of two that x86 divides exactly.
     #[test]
     fn never_folds_reciprocal_estimates() {
         for x in [3.0f32, 2.0, 1.0, 0.5, 16.0] {

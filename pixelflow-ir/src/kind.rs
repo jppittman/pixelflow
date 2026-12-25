@@ -357,10 +357,9 @@ impl OpKind {
     ///   Not a tie, so it needs its own condition. `(x + 0.5).floor()` is not
     ///   any IEEE rounding mode — `round(-1.5)` is -1 there against -2
     ///   everywhere else — so the real repair is in that tier, not here.
-    /// - `Recip`/`Rsqrt` **always**: these are estimate instructions and the
-    ///   estimates differ — `rcpps` ~12 bits, `vrcp14ps` ~14, aarch64
-    ///   `FRECPE` + one `FRECPS` refinement. The exact `1.0 / x` the folder
-    ///   computes is not any of those answers.
+    /// - `Recip`/`Rsqrt` **always**. Both x86 tiers divide one by the operand
+    ///   or its square root. NEON refines a hardware estimate. Equality
+    ///   with the host folder is never guaranteed across targets.
     /// - `MulAdd` where one rounding differs from two: `vfmadd`/`FMLA` round
     ///   the product and sum together, a decomposed `mul`+`add` rounds twice.
     ///   `mul_add(1.0000001, 4097.0, 4097.0)` is `8194.001` fused, `8194.0`
@@ -397,12 +396,8 @@ impl OpKind {
             Self::Round => args.iter().any(|a| {
                 (a - libm::truncf(*a)).abs() == 0.5 || (a.is_sign_negative() && *a > -0.5)
             }),
-            // Reciprocal ESTIMATES, and every target estimates differently:
-            // AVX2 `vrcpps` gives ~12 bits, AVX-512 `vrcp14ps`
-            // ~14, and aarch64 emits `FRECPE` plus one `FRECPS` Newton step.
-            // `eval_unary`'s exact `1.0 / x` matches none of them, so there is
-            // no host whose answer is worth baking. Unconditional: an estimate
-            // is only guaranteed close, never equal, so no argument is safe.
+            // A build host cannot replace a target's estimate with an
+            // exact quotient even when the host emitter would divide.
             Self::Recip | Self::Rsqrt => true,
             // An invalid float->int conversion diverges in exactly two
             // places, and only two. x86 `cvttps2dq` yields the "integer

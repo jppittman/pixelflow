@@ -2712,6 +2712,23 @@ mod tests {
         }
     }
 
+    /// Reciprocal prices follow the instructions on the critical path.
+    #[test]
+    fn reciprocal_cost_uses_each_x86_tiers_divide_and_sqrt() {
+        for tier in [Isa::Avx2, Isa::Avx512] {
+            let prices = cost_vector(tier.guaranteed());
+            let div = prices.op_cost(OpKind::Div);
+            assert_eq!(prices.op_cost(OpKind::Recip), div);
+            assert_eq!(
+                prices.op_cost(OpKind::Rsqrt),
+                div + prices.op_cost(OpKind::Sqrt)
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    mod reciprocal;
+
     /// Every x86-64 unary transcendental/round op must match its scalar
     /// reference across a range of inputs.
     #[test]
@@ -2984,11 +3001,8 @@ mod tests {
         #[test]
         fn inverse_trig_match_scalar() {
             // The atan polynomial is minimax: 8.7e-5 across the interval.
-            // What sets this bound is therefore not the polynomial but
-            // `Recip`, which is a hardware
-            // *estimate* — ~12 bits from `rcpps`, ~14 from `vrcp14ps` — so it
-            // injects ~1.2e-4 into the ratio and differs by ISA level. That is
-            // also why this bound is the polynomial's plus the estimate's.
+            // Include the target-dependent accuracy of Recip as well.
+            // NEON refines a hardware estimate, while x86 uses division.
             const ATAN_TOL: f32 = 1e-3;
 
             // atan over a wide range (exercises the |ratio|>1 swap branch).
