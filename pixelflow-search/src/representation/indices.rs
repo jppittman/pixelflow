@@ -53,13 +53,19 @@ impl<const N: usize> IndexExpr<N> {
     /// # Panics
     /// If the requested axis does not fit this form.
     #[must_use]
-    pub fn index(axis: usize, range: KnownRange) -> Option<Self> {
+    pub fn index(axis: usize, range: impl Into<pixelflow_ir::fold::IndexDomain>) -> Option<Self> {
         assert!(axis < N.saturating_sub(1), "index axis outside affine form");
+        let indices = range.into();
+        let [_, last] = indices.bounds()?;
+        // Address width and the real lane's mantissa are independent.
+        if indices.significant_bits() > f32::MANTISSA_DIGITS || last > i32::MAX as u64 {
+            return None;
+        }
         let mut id = [0; N];
         id[axis + 1] = 1;
         Some(Self(Encoded {
             id,
-            mag: range.peel_back()?.1,
+            mag: last,
             err: 0,
             frac: 0,
         }))
@@ -71,6 +77,15 @@ impl<const N: usize> IndexExpr<N> {
         let x = self.0.combine(rhs.0, op, &mut Differences).ok()?;
         (x.mag <= pixelflow_ir::Fold::EXACT_BOUND && x.err == 0).then_some(Self(x))
     }
+    /// Upper bound after conversion toward zero, when the nonnegative
+    /// index axes and all affine coefficients prove an unsigned result.
+    #[must_use]
+    pub fn unsigned_max(self) -> Option<u32> {
+        self.0.id.iter().all(|&k| k >= 0).then(|| {
+            u32::try_from(self.0.mag >> self.0.frac).expect("index magnitude escaped word")
+        })
+    }
+
     /// Return coefficients in target units only when every value fits
     /// the unsigned lane, with no rounding or wrap before a clamp.
     #[must_use]

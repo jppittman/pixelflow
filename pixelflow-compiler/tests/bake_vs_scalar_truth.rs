@@ -8,7 +8,7 @@
 //! kernel becomes a number.
 //!
 //! Transcendentals are deliberately absent: their accuracy is pinned against
-//! libm per op in `pixelflow-codegen/tests/transcendental_jit.rs` and their
+//! libm per op in `pixelflow-codegen/src/pipeline/tests/transcendental_jit.rs` and their
 //! *range* in `pixelflow-codegen/tests/trig_range_jit.rs`. What these check is
 //! that the front end, the e-graph and the backend carry an expression's
 //! meaning from source to buffer.

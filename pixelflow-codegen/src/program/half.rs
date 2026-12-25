@@ -106,6 +106,7 @@ fn upper(ops: &Definitions<'_>, id: ValueId) -> Option<u32> {
 }
 
 struct Region<'a> {
+    coordinates: Option<&'a induction::Coordinates<'a>>,
     ops: Definitions<'a>,
     uses: BTreeMap<ValueId, usize>,
     bounds: BTreeMap<ValueId, Range>,
@@ -136,7 +137,7 @@ impl Region<'_> {
                 Enter,
                 Range {
                     lo: 0,
-                    hi: upper(&self.ops, x)?,
+                    hi: upper(&self.ops, x).or_else(|| self.coordinates?.upper(x))?,
                 },
                 None,
             ),
@@ -208,7 +209,11 @@ impl Region<'_> {
         range.narrow().then_some((action, range, absorbed))
     }
 
-    fn build(scoped: &ScopedSchedule<Flow>, j: usize) -> Option<(Plan<()>, OperationMatrix)> {
+    fn build(
+        scoped: &ScopedSchedule<Flow>,
+        j: usize,
+        coordinates: Option<&induction::Coordinates<'_>>,
+    ) -> Option<(Plan<()>, OperationMatrix)> {
         let fold = &scoped.folds[j];
         if !fold.analysis.arms.is_empty()
             || fold
@@ -234,6 +239,7 @@ impl Region<'_> {
             }
         }
         let mut region = Region {
+            coordinates,
             ops,
             uses,
             bounds: BTreeMap::new(),
@@ -601,16 +607,19 @@ pub(crate) fn layouts(
         {
             continue;
         }
-        let Some((base, removed)) = Region::build(scoped, j) else {
+        let coordinates = (j == 1
+            && fold
+                .schedule
+                .iter()
+                .any(|d| matches!(d.op, ScheduledOp::Unary(UnaryOp::TruncToInt, _))))
+        .then(|| Plan::coordinates(scoped, grid))
+        .flatten();
+        let Some((base, removed)) = Region::build(scoped, j, coordinates.as_ref()) else {
             continue;
         };
         // Price every provable single-stream plan beside the ordinary
         // computation. Register permutations reuse the same proofs.
-        let streams = if j == 1 && grid.origin.is_some() {
-            base.inductions(scoped, grid, &removed)
-        } else {
-            None
-        };
+        let streams = coordinates.and_then(|facts| base.inductions(scoped, facts, &removed));
         for (base, removed) in
             core::iter::once((base, removed)).chain(streams.into_iter().flatten())
         {
@@ -691,6 +700,7 @@ mod range_tests {
         let [a, b, p, y] = [1, 2, 3, 4].map(ValueId);
         let mul = ScheduledOp::Binary(BinaryOp::IMul, a, b);
         let mut region = Region {
+            coordinates: None,
             ops: BTreeMap::from([(p, &mul)]),
             uses: BTreeMap::from([(p, 1)]),
             bounds: BTreeMap::from([

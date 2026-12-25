@@ -134,7 +134,7 @@ fn read(input: &mut &[u8], recipes: &mut Vec<Recipe>) -> Kernel {
         .fold(field, |field, (p, data)| p.capture(field, data))
 }
 
-use pixelflow_codegen::jit_cache::{self, Linked, TileShader};
+use pixelflow_codegen::jit_cache::{self, archive::Shaders};
 use pixelflow_ir::{ExprId, LatticeShape};
 
 /// Build-local scene bytes and the extracted rows used by other targets.
@@ -177,82 +177,6 @@ pub fn encode_pixels(field: &Kernel, planes: &[Recipe], extent: [u32; 2]) -> Pix
     PixelImage {
         bytes: out,
         rows: (a, root),
-    }
-}
-
-struct Shaders {
-    extent: [u32; 2],
-    rows: (ExprArena, ExprId),
-    tile: Option<TileShader>,
-}
-
-impl Shaders {
-    fn read(input: &mut &[u8], field: &Kernel, extent: [u32; 2]) -> Self {
-        let link = &field.link_signature().expanded;
-        let read = |input: &mut &[u8], prefix: usize| {
-            let mut a = ExprArena::new();
-            for b in &link.buffers {
-                a.declare_buffer(*b);
-            }
-            for _ in 0..prefix {
-                a.declare_uniform(UniformDecl {
-                    id: UniformIdentity::mint(),
-                    default: None,
-                });
-            }
-            for u in &link.uniforms {
-                a.declare_uniform(*u);
-            }
-            super::term::read_arena(input, a)
-        };
-        let rows = read(input, 0);
-        let tile = match byte(input) {
-            0 => None,
-            1 => {
-                let size = [number(input), number(input)];
-                assert!(
-                    !size.contains(&0) && extent[0].is_multiple_of(size[0]) && size[1] <= extent[1],
-                    "invalid pixel tile"
-                );
-                let n = number(input);
-                assert!(n <= 2, "invalid tile rank");
-                let axes: Vec<_> = (0..n).map(|_| number(input) as usize).collect();
-                assert!(axes.iter().all(|&axis| axis < 2), "invalid tile axis");
-                let (arena, root) = read(input, axes.len());
-                Some(TileShader {
-                    arena,
-                    root,
-                    axes,
-                    extent: size,
-                })
-            }
-            _ => panic!("invalid pixel schedule"),
-        };
-        Self { extent, rows, tile }
-    }
-
-    fn compile(&self, field: &Kernel) -> Manifold {
-        let (arena, root) = &self.rows;
-        let tile = self
-            .tile
-            .as_ref()
-            .map(|tile| Arc::new(tile.emit().expect("emit pixel tile")));
-        let linked = Linked {
-            kernel: tile,
-            buffers: arena.buffers().to_vec(),
-            uniforms: arena.uniforms().to_vec(),
-        };
-        Manifold::pixel_bands(
-            field,
-            self.extent,
-            Manifold::DEFAULT_BAND_ROWS,
-            linked,
-            |shape| Linked {
-                kernel: jit_cache::emit_rows(arena, *root, shape).expect("emit pixel rows"),
-                buffers: arena.buffers().to_vec(),
-                uniforms: arena.uniforms().to_vec(),
-            },
-        )
     }
 }
 
@@ -299,9 +223,16 @@ impl Drawing {
     /// Panics when `args` is not one value per argument, or holds one its
     /// argument does not take.
     pub fn bind(&mut self, extent: [u32; 2], args: &[f32]) -> Manifold {
-        assert_eq!(self.shaders.extent, extent, "image extent changed");
+        assert_eq!(self.shaders.extent(), extent, "image extent changed");
         let (program, block) = self.simd.get_or_insert_with(|| {
-            let program = self.shaders.compile(&self.field).with_cache(&self.cache);
+            let program = Manifold::pixel_bands(
+                &self.field,
+                self.shaders.extent(),
+                Manifold::DEFAULT_BAND_ROWS,
+                self.shaders.tile().expect("emit archived tile"),
+                |shape| self.shaders.band(shape).expect("emit archived rows"),
+            )
+            .with_cache(&self.cache);
             let block = program.block();
             (program, block)
         });

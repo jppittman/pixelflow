@@ -6,6 +6,7 @@
 · [Optimizer policy](optimizer.rs) · [Runtime client](../runtime.rs)
 
 ## Owns
+- [Incremental settlement](../../../docs/compiler/2026-12-25-incremental-settlement.md) charges optional work across both extraction objectives. Local gates see immutable candidate ports. Position-dependent ranks still use the current order.
 - [Image pricing](decision/image.rs) ranks complete legal implementations against a new build before row saturation. [Codegen](../../../pixelflow-codegen/src/jit_cache/images.rs) validates the ABI, supplies the measured image properties and rebinds the current inputs. A machine image is a physical alternative. Its presence cannot establish a new algebraic equality.
 - [Insertion](insert.rs) checks the [vocabulary](ops.rs) and shares a node memo across the caller and exact expansions. Optional equalities spend the marginal insertion budget of reachable choices.
   The caller root is mandatory. [Alternative seeding](../runtime/alternatives.rs) presents the choices.
@@ -68,8 +69,7 @@
   [cost note](../../../docs/compiler/2026-12-22-expression-cost-is-a-matrix.md) distinguishes spatial support, paid visits and sharing.
 
 ## Behind
-- Both selection passes are heuristic. The shared pass caps reach sets at 256 MiB and reports `TreeOnly` on exhaustion. A policy skip also reports `TreeOnly` and has no shared-pass statistics.
-  Neither objective promises a globally minimal DAG or predicts native spills.
+- Both selection passes are heuristic. The shared pass caps reach sets at 256 MiB and reports `TreeOnly` on exhaustion. A policy skip also reports `TreeOnly` and has no shared-pass statistics. Neither objective promises a globally minimal DAG or predicts native spills.
 
 ## Decided in
 [Search decisions](../../../docs/compiler/2026-12-22-search-decision-matrices.md)

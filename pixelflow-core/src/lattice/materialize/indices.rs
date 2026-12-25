@@ -30,6 +30,7 @@ use pixelflow_search::runtime::tiles::CellSpans;
 
 /// Shape is independent of frame inputs. The last successful key belongs
 /// to this layout and follows its immutable snapshot through rebinding.
+#[derive(Clone)]
 struct Update {
     spans: CellSpans,
     last: Vec<u32>,
@@ -77,7 +78,17 @@ impl Update {
         self.last.extend(key);
     }
 }
+// The latest immutable snapshot belongs to the selected producer, not a
+// frame size. A different binding keeps the old allocation alive for readers.
+#[derive(Default)]
+struct Snapshot {
+    key: Vec<u32>,
+    words: Option<Arc<Vec<f32>>>,
+}
+
+#[derive(Clone)]
 struct Producer {
+    shared: Option<Arc<std::sync::Mutex<Snapshot>>>,
     update: Option<Update>,
     resident: Option<resident::Window>,
     code: Manifold,
@@ -90,7 +101,7 @@ struct Producer {
 }
 
 /// Immutable snapshots of the index tables are shared by all bands of a frame.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Tables(Vec<Producer>);
 
 /// Physical binding and demand layout for comparing compiled frame variants.
@@ -306,6 +317,7 @@ impl Decisions {
                     input,
                     gates: reader.gates,
                     ready: false,
+                    shared: None,
                     samples: storage(grid),
                 }
             })
@@ -353,6 +365,19 @@ impl Tables {
         (self.0.len(), self.0.iter().map(|p| p.samples.len()).sum())
     }
 
+    /// Keep the last value of each ordinary table across bindings and
+    /// across page schedules. Moving windows have their own origin key.
+    pub(crate) fn share_outputs(&mut self) {
+        for p in &mut self.0 {
+            if p.resident.is_none() {
+                p.shared = Some(Arc::default());
+            }
+        }
+    }
+    pub(crate) fn inputs(&self) -> Vec<DiscreteParam> {
+        self.0.iter().map(|p| p.input).collect()
+    }
+
     /// Fill each demanded table once. Earlier frames keep their snapshots.
     ///
     /// # Panics
@@ -385,6 +410,21 @@ impl Tables {
                         }
                         return p.input.snapshot(p.samples.clone());
                     }
+                    let share = p.shared.clone();
+                    let mut guard = share.as_ref().map(|s| s.lock().expect("poisoned producer"));
+                    if let Some(ref cached) = guard
+                        && let Some(words) = &cached.words
+                        && cached
+                            .key
+                            .iter()
+                            .copied()
+                            .eq(p.args.iter().map(|&(i, _)| values[i].to_bits()))
+                    {
+                        if trace {
+                            std::eprintln!("TABLE_HIT {i}");
+                        }
+                        return p.input.snapshot(words.clone());
+                    }
                     p.ready = false;
                     for &(slot, arg) in &p.args {
                         p.block.set(arg, values[slot]).expect("bind index input");
@@ -416,6 +456,13 @@ impl Tables {
                             height,
                             p.args.len()
                         );
+                    }
+                    if let Some(ref mut cached) = guard {
+                        cached.key.clear();
+                        cached
+                            .key
+                            .extend(p.args.iter().map(|&(i, _)| values[i].to_bits()));
+                        cached.words = Some(p.samples.clone());
                     }
                     p.ready = true;
                 }
@@ -619,12 +666,9 @@ mod tests {
         let (mut tables, _) = plan_for(&field, [960, 540], &[t]);
         assert_eq!(tables.size(), (1, 40));
         let mut expected = [0f32; 40];
-        let reference = Manifold::regions_with(
-            &hash(&Kernel::x()),
-            [40, 1],
-            [],
-            pixelflow_codegen::jit_cache::compile_extracted,
-        );
+        let reference = Manifold::regions_with(&hash(&Kernel::x()), [40, 1], [], |k, s| {
+            pixelflow_codegen::jit_cache::FrameImages::new(None).extracted(k, s)
+        });
         reference.collapse_rows(PlaneRegion::at_index(40, 1, 0, 0), &mut expected, 40);
         let first = tables.bind(&[98.27]);
         assert_eq!(first[0].binding().1, &expected);

@@ -59,7 +59,10 @@ pub fn legalize(term: Term<'_>, shape: LatticeShape) -> Result<(ExprArena, ExprI
 /// comparison, or a bitwise and/or/xor of two such: `ScheduledOp::is_mask`) is
 /// refused too, by name (`BoundSort`), at either end and on every tier alike: a
 /// mask names no count.
-pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult, CompileError> {
+pub(crate) fn compile_term(
+    term: Term<'_>,
+    shape: LatticeShape,
+) -> Result<CompileResult, CompileError> {
     compile_term_with_schedule(term, shape, isa::target().search_model())
 }
 
@@ -208,7 +211,7 @@ pub(crate) fn rows_machine(
         target,
         model: target.search_model(),
     }
-    .rows(search, link, RowScope::General)
+    .rows(search, link.into(), RowScope::General)
 }
 
 /// Compile one training variant through native row extraction and emission,
@@ -252,9 +255,30 @@ impl ScheduledRows<'_> {
         scope: RowScope<'_>,
     ) -> Result<CompileResult, CompileError> {
         let Self { kernel, model } = self;
-        let abi = &kernel.link_signature().expanded;
-        let search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape);
-        let local = model.focused("row", kernel.term());
+        LatticeEntry {
+            term: kernel.term(),
+            abi: (&kernel.link_signature().expanded).into(),
+        }
+        .compile(shape, model, scope)
+    }
+}
+
+// Both the cached row compiler and open arenas use the same search, target
+// legalization and emission. The caller owns the ABI, including unused slots.
+struct LatticeEntry<'a> {
+    term: Term<'a>,
+    abi: crate::backend::Slots<'a>,
+}
+impl LatticeEntry<'_> {
+    fn compile(
+        self,
+        shape: LatticeShape,
+        model: &pixelflow_search::egraph::decision::SearchModel,
+        scope: RowScope<'_>,
+    ) -> Result<CompileResult, CompileError> {
+        let Self { term, abi } = self;
+        let search = pixelflow_search::runtime::RowSearch::new(term, shape);
+        let local = model.focused("row", term);
         let model = local.as_ref();
         let rows = model.for_rows(search.row_kind());
         let mut search = search.with_search(&rows);
@@ -266,6 +290,55 @@ impl ScheduledRows<'_> {
         let mut result = machine.load()?;
         result.code.tables = tables;
         Ok(result)
+    }
+}
+
+/// Compile a lattice with the caller's input slots and retain emission
+/// traffic for diagnostics. All entries perform production row selection.
+pub mod lattice {
+    use super::{
+        CompileError, CompileResult, ExprArena, ExprId, LatticeEntry, LatticeShape, RowScope, Term,
+        isa,
+    };
+    use pixelflow_search::egraph::decision::SearchModel;
+
+    /// Compile an open arena with the host's lattice policy.
+    ///
+    /// # Errors
+    /// Propagates search, legalization and emission failures.
+    pub fn compile(
+        a: &ExprArena,
+        r: ExprId,
+        shape: LatticeShape,
+    ) -> Result<CompileResult, CompileError> {
+        compile_term(a.term(r), shape)
+    }
+
+    /// Compile a term with the host's lattice policy.
+    ///
+    /// # Errors
+    /// Propagates search, legalization and emission failures.
+    pub fn compile_term(
+        term: Term<'_>,
+        shape: LatticeShape,
+    ) -> Result<CompileResult, CompileError> {
+        compile_term_with_schedule(term, shape, isa::target().search_model())
+    }
+
+    /// Compile with an explicit price matrix, retaining the declared ABI.
+    ///
+    /// # Errors
+    /// Propagates search, legalization and emission failures.
+    pub fn compile_term_with_schedule(
+        term: Term<'_>,
+        shape: LatticeShape,
+        model: &SearchModel,
+    ) -> Result<CompileResult, CompileError> {
+        let abi = crate::backend::Slots {
+            buffers: &term.env().buffers,
+            uniforms: &term.env().uniforms,
+        };
+        LatticeEntry { term, abi }.compile(shape, model, RowScope::General)
     }
 }
 
@@ -330,7 +403,7 @@ impl crate::jit_cache::Cpu {
         }
         .rows(
             &mut search,
-            abi,
+            abi.into(),
             if share {
                 RowScope::Band(witness)
             } else {
@@ -384,7 +457,7 @@ impl<'m> RowEmitter<'m> {
     fn rows(
         self,
         search: &mut pixelflow_search::runtime::RowSearch<'_>,
-        link: &pixelflow_ir::key::Canonical,
+        link: crate::backend::Slots<'_>,
         scope: RowScope<'_>,
     ) -> Result<(emit::Machine, usize), CompileError> {
         let shape = search.shape();
@@ -448,7 +521,7 @@ impl<'m> RowEmitter<'m> {
         self,
         candidate: &pixelflow_search::runtime::ColumnProgram,
         grid: crate::program::half::Grid,
-        link: &pixelflow_ir::key::Canonical,
+        link: crate::backend::Slots<'_>,
     ) -> Result<Vec<pixelflow_search::runtime::LaneLayout<Narrow<'m>>>, CompileError> {
         use crate::program::half;
         use pixelflow_search::runtime::LaneLayout;
@@ -490,7 +563,7 @@ impl<'m> RowEmitter<'m> {
         self,
         program: &pixelflow_search::runtime::ColumnProgram,
         shape: LatticeShape,
-        link: &pixelflow_ir::key::Canonical,
+        link: crate::backend::Slots<'_>,
     ) -> Result<(emit::Machine, usize), CompileError> {
         let RowEmitter { target, model } = self;
         let term = crate::backend::linked(&program.term, link);
@@ -512,7 +585,7 @@ impl<'m> RowEmitter<'m> {
 ///
 /// # Panics
 /// The extent and coordinate preconditions of [compile_term] apply.
-pub fn compile_term_with_schedule(
+pub(crate) fn compile_term_with_schedule(
     term: Term<'_>,
     shape: LatticeShape,
     model: &pixelflow_search::egraph::decision::SearchModel,
@@ -647,7 +720,7 @@ impl<'m> RowEmitter<'m> {
 /// # Panics
 ///
 /// As [`compile_term`].
-pub fn compile(
+pub(crate) fn compile(
     arena: &ExprArena,
     root: ExprId,
     shape: LatticeShape,
@@ -657,6 +730,14 @@ pub fn compile(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    // Backend fixtures intentionally supply lowered nodes and inspect exact machine routes.
+    mod collapse_paths;
+    mod context_past_imm12;
+    mod empty_fold;
+    mod register_pressure;
+    mod transcendental_jit;
+    mod value_bounds_jit;
+
     mod interleave;
     mod native_calls;
     use super::*;
@@ -683,6 +764,47 @@ pub(crate) mod tests {
             pixelflow_search::runtime::RowSearch::new(a.term(root), LatticeShape::new([64, 8]));
         assert!(!job.can_share_bands(core::num::NonZeroU32::new(4)));
         assert!(job.can_share_bands(None));
+    }
+
+    #[test]
+    fn selected_measurements_preserve_the_first_search() {
+        use crate::jit_cache::FrameImages;
+        use pixelflow_ir::Kernel;
+        use pixelflow_search::egraph::decision::Site;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let field = Kernel::x().sin().add(&Kernel::y().cos());
+        let shape = LatticeShape::new([64, 8]);
+        let visits = Arc::new(AtomicUsize::new(0));
+        let count = visits.clone();
+        let model = crate::platform_search_model().clone().observe(move |obs| {
+            if matches!(obs.site, Site::Ready(_)) {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        lattice::compile_term_with_schedule(field.term(), shape, &model).expect("source");
+        assert!(
+            visits.swap(0, Ordering::Relaxed) > 0,
+            "source skipped search"
+        );
+        let selected = pixelflow_search::runtime::optimize_runtime(field.term(), shape)
+            .expect("production selection");
+        let (arena, root) = selected.as_ref();
+        let term = arena.term(*root);
+        let image = FrameImages::new(Some(&model))
+            .profile_extracted(term, shape)
+            .expect("profile selection");
+        assert_eq!(
+            visits.load(Ordering::Relaxed),
+            0,
+            "measurement repeated search"
+        );
+        let expected =
+            super::compile_term_with_schedule(term, shape, &model).expect("backend control");
+        assert!(expected.code.as_bytes() == image.code.as_bytes());
+        assert_eq!(expected.traffic, image.traffic);
     }
 
     #[test]

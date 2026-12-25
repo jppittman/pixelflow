@@ -2,6 +2,7 @@
 //! incidence vector (operand path, opcode) of a rooted subgraph. Probe only
 //! positions in the sparse fitted column. No global buckets or DAG expansion.
 use super::{Policy, budget, frame_prior, learned_frame_prior};
+mod members;
 use pixelflow_search::egraph::decision::{
     SearchModel,
     focus::{Edits, Probe},
@@ -192,7 +193,10 @@ impl Local {
         if audit {
             eprintln!("LOCAL_POLICY {} {}", self.applications, self.gates.len());
         }
-        prior.with_fixed_focus(move |scope, probe| {
+        let members = grouped
+            .get("extract")
+            .map(|rows| members::Program::new(rows.clone()));
+        let scalar = prior.with_fixed_focus(move |scope, probe| {
             let mut updates = Edits::new();
             if let Some(rows) = grouped.get(scope) {
                 for (gate, edits) in rows {
@@ -223,7 +227,11 @@ impl Local {
                 }
             }
             updates
-        })
+        });
+        match members {
+            Some(program) => scalar.with_member_program(move |n, probe| program.project(n, probe)),
+            None => scalar,
+        }
     }
 }
 

@@ -53,8 +53,9 @@ pub mod row;
 use std::path::Path;
 use std::sync::Arc;
 
+use pixelflow_codegen::emit::CompileResult;
 use pixelflow_codegen::emit::CompiledKernel;
-use pixelflow_codegen::emit::{CompileResult, compile};
+use pixelflow_codegen::jit_cache::FrameImages;
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{ExprArena, ExprId};
 
@@ -129,7 +130,9 @@ pub fn compile_as_baked(arena: &ExprArena, root: ExprId, extent: [u32; 2]) -> Co
             panic!("corpus kernel: the optimizer declined it: {declined:?}")
         });
     let (arena, root) = &*optimized;
-    compile(arena, *root, shape).expect("corpus kernel failed to compile")
+    FrameImages::new(None)
+        .profile_extracted(arena.term(*root), shape)
+        .expect("corpus kernel failed to compile")
 }
 
 /// A measurement run: owns the sentinel calibration and the output buffer.

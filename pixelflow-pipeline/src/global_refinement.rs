@@ -2521,8 +2521,11 @@ mod tests {
         let (actual, id) = runtime.as_ref();
         assert_eq!(actual.uniforms(), source.uniforms());
         assert_eq!(selected.arena.uniforms(), actual.uniforms());
-        let expected = pixelflow_codegen::emit::compile(actual, *id, shape).expect("runtime code");
-        let measured = pixelflow_codegen::emit::compile(&selected.arena, selected.root, shape)
+        let expected = pixelflow_codegen::jit_cache::FrameImages::new(None)
+            .profile_extracted(actual.term(*id), shape)
+            .expect("runtime code");
+        let measured = pixelflow_codegen::jit_cache::FrameImages::new(None)
+            .profile_extracted(selected.arena.term(selected.root), shape)
             .expect("baseline code");
         assert!(
             expected.code.as_bytes() == measured.code.as_bytes(),
@@ -3241,8 +3244,12 @@ mod tests {
         let (out_a, out_r) = r_inc.try_materialize_once().unwrap();
         assert_eq!(r_inc.counters.materializations, 1);
         let shape = LatticeShape::new([16, 16]);
-        let ck_src = pixelflow_codegen::emit::compile(&a, root, shape).unwrap();
-        let ck_opt = pixelflow_codegen::emit::compile(&out_a, out_r, shape).unwrap();
+        let ck_src = pixelflow_codegen::jit_cache::FrameImages::new(None)
+            .profile_extracted(a.term(root), shape)
+            .unwrap();
+        let ck_opt = pixelflow_codegen::jit_cache::FrameImages::new(None)
+            .profile_extracted(out_a.term(out_r), shape)
+            .unwrap();
         let origin = [0.0f32, 0.0f32];
         let mut buf_src = vec![0.0f32; 256];
         let mut buf_opt = vec![0.0f32; 256];

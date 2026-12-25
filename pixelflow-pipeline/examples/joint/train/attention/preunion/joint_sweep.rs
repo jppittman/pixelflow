@@ -7,7 +7,7 @@ pub(super) mod direct;
 mod domain;
 mod factors;
 use super::*;
-use pixelflow_codegen::{emit::compile_term_with_schedule, platform_search_model};
+use pixelflow_codegen::{jit_cache::FrameImages, platform_search_model};
 use pixelflow_ir::{LatticeShape, Variance};
 use pixelflow_pipeline::jit_bench::lattice::{LatticeRun, Trial};
 use pixelflow_search::{
@@ -130,9 +130,6 @@ impl Graph {
     ) -> Self {
         let t = src.a.term(src.r);
         let mut opt = optimizer();
-        if let Arm::Rows(_, model) = arm {
-            opt = opt.model(model);
-        }
         let (mut graph, seed) = seed_with_witness(t, &opt).unwrap();
         let mut report = factors::Report::default();
         if scope == Scope::Zero64 {
@@ -142,7 +139,7 @@ impl Graph {
             opt = opt.budget(Budget::Applications(CAP - report.applied()));
         }
         let structured = match arm {
-            Arm::Direct(head) | Arm::Rows(head, _) => {
+            Arm::Direct(head) => {
                 assert!(dict.is_none(), "local policy cannot read the legacy sketch");
                 head.bind(&mut graph);
                 None
@@ -770,7 +767,8 @@ impl Experiment {
             None => platform_search_model().clone(),
         };
         let scheduled = start.elapsed();
-        let bytes = compile_term_with_schedule(term.a.term(term.r), SHAPE, &model)
+        let bytes = FrameImages::new(Some(&model))
+            .profile_extracted(term.a.term(term.r), SHAPE)
             .expect("emit chosen program");
         let elapsed = start.elapsed();
         assert!(elapsed <= WALL, "{} {arm} exceeded {elapsed:?}", src.name);

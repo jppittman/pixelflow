@@ -1,7 +1,7 @@
 //! Profile JIT compilation with pprof.
 //! cargo run --release -p pixelflow-pipeline --features "training profiling" --bin bench_jit_profile
 
-use pixelflow_codegen::emit::compile;
+use pixelflow_codegen::lattice::compile;
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::ExprArena;
 use pixelflow_ir::kind::OpKind;

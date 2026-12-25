@@ -94,6 +94,8 @@ pub struct EGraph {
 /// there is no method to call.
 #[derive(Clone)]
 pub(crate) struct FrozenGraph {
+    /// Application allowance resolved by the last saturation call, including resumed work.
+    pub(super) allowance: Option<u64>,
     /// The per-id columns extraction reads. See the `columns` module.
     columns: Columns,
     /// The units this graph may hold as leaves, with the variance each
@@ -136,6 +138,7 @@ impl FrozenGraph {
         }
         Self {
             columns,
+            allowance: None,
             units: BTreeMap::new(),
         }
     }
@@ -296,6 +299,7 @@ impl EGraph {
         Self {
             graph: FrozenGraph {
                 columns: Columns::default(),
+                allowance: None,
                 units: BTreeMap::new(),
             },
             saturation: SaturationColumns::default(),

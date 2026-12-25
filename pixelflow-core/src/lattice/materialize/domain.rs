@@ -259,6 +259,7 @@ fn visit(
 use pixelflow_search::runtime::tiles::Arm;
 pub(crate) use pixelflow_search::runtime::tiles::Gate;
 
+#[derive(Clone)]
 pub(crate) struct Reader {
     pub gates: Vec<Gate>,
     pub window: super::window::Window,

@@ -2,8 +2,9 @@
 //! including private quotient arguments, global pixel origins and all calls.
 use super::Pair;
 use pixelflow_codegen::{
-    emit::{CompiledKernel, compile_rows_with_schedule, compile_term_with_schedule},
+    emit::{CompiledKernel, compile_rows_with_schedule},
     jit_cache::DEFAULT_BAND_ROWS,
+    jit_cache::FrameImages,
 };
 use pixelflow_ir::{Kernel, LatticeShape};
 use pixelflow_pipeline::jit_bench::lattice::Comparison;
@@ -67,10 +68,10 @@ impl Dispatch {
         assert!(
             !step.contains(&0) && WIDTH.is_multiple_of(step[0]) && HEIGHT.is_multiple_of(step[1])
         );
-        let code =
-            compile_term_with_schedule(plan.arena.term(plan.root), LatticeShape::new(tile), model)
-                .expect("native tile emission")
-                .code;
+        let code = FrameImages::new(Some(model))
+            .profile_extracted(plan.arena.term(plan.root), LatticeShape::new(tile))
+            .expect("native tile emission")
+            .code;
         Self {
             code,
             step,

@@ -21,11 +21,33 @@ row can change its price without changing the program.
 
 ## Defaults and deployment
 
+For CPU playback use [linked scenes](compiler/2026-12-24-linked-cpu-scenes.md).
+Bake a field once with `CpuField::bake` and an explicit viewport. Use
+`bake_with_search` to supply a model. Link the
+artifact and call `lattice.scene(&library)` at setup and resize. This path
+has no compiler fallback. Calling `compile_scene` on a raw field still
+requests compilation. An application must supply a built scene to avoid it.
+
 - The native compiler uses the target costs, a single search model and the ordinary saturation limits. The packed proposal table and fitted wire and frame policies require explicit selection. Changing their scores cannot legalize a rewrite.
-- CPU frame placement considers exact spatial and index-domain reads in one extraction. Filtered reads require an explicit reconstruction contract. Metal and WebGPU keep spatial placement. A live CPU scene can compile new extents. A linked CPU scene requires a declared extent and the matching target image.
+- [Bounded extraction](compiler/2026-12-25-incremental-settlement.md) runs by default. Tree and shared refinement spend one allowance per root. An installed local attention checkpoint can reuse its compiled GF(2) evaluator across graphs. Each extraction computes its own answers.
+- CPU frame placement considers exact spatial and index-domain reads in one extraction. Filtered reads require an explicit reconstruction contract. Metal and WebGPU keep spatial placement. A live CPU scene can compile new extents. A linked CPU scene uses a parametric plan or a fixed set of declared extents and requires the matching target image.
 - [Coordinate classes](compiler/2026-12-24-coordinate-classes.md) add optional CPU placement candidates in that same extraction. Set `PF_COORDINATE_CLASSES` when planning the frame. The default is `off`. The `update` setting admits guarded refreshes alongside persistent tables and closed captures. A cheaper fill and a cache hit are separate effects.
 - Band planning prices calls against retained text. Its default prices favor fewer calls. Only compatible scalar witnesses can share extraction. Each emitted entry keeps its own height and ABI.
 - A model with external callbacks bypasses model-blind caches. Frozen model data must match the schema, vocabulary, price mode and target that consume it. Missing inputs and incompatible checkpoints are errors.
+
+## Choosing the compilation entry
+
+For an arena of source expressions, use `pixelflow_codegen::lattice::compile`,
+`compile_term` or `compile_term_with_schedule`. These replace the old
+`emit` exports and run row selection with the caller's input slots.
+For ordinary kernels use `jit_cache::compile` or `FrameImages::rows`.
+
+Once extraction has selected a producer, use `FrameImages::extracted`
+with its kernel. A measurement of the fresh build can use
+`FrameImages::profile_extracted` with the linked term in caller slot order.
+The caller is responsible for completing selection and linking. Running a
+source search here could replace the program under measurement. Profiling
+retains the traffic counters and omits image reuse.
 
 ## The distinction to preserve
 
@@ -51,7 +73,7 @@ that execution reused prepared code.
 
 | Entry points | Common work | Why a distinction remains |
 | --- | --- | --- |
-| [Closed CPU scenes](compiler/2026-12-24-linked-cpu-scenes.md) and [live preparation](../pixelflow-graphics/src/render/contract.rs) | The build runs ordinary placement, image pricing, row search and emission. The [layout](../pixelflow-core/src/lattice/manifold/cache/layout/archive.rs) restores the same slot order, guard programs, plane ownership and cache inputs. | A linked scene has only declared extents. Resize selects an extent and allocates cold storage. Missing coverage has no compiler fallback. |
+| [Closed CPU scenes](compiler/2026-12-24-linked-cpu-scenes.md) and [live preparation](../pixelflow-graphics/src/render/contract.rs) | The build runs ordinary placement, image pricing, row search and emission. The [layout](../pixelflow-core/src/lattice/manifold/cache/layout/archive.rs) restores the same slot order, guard programs, plane ownership and cache inputs. | Resize schedules precompiled spans and reuses eligible cache pages for a parametric scene. Fixed libraries select a declared extent. Missing coverage is an error. |
 | [Native JIT](../pixelflow-codegen/src/jit_cache.rs) and [AOT](../pixelflow-codegen/src/aot.rs) | [rows_machine](../pixelflow-codegen/src/pipeline.rs) uses [RowSearch](../pixelflow-search/src/runtime.rs), restores binding order and emits for the chosen target. | Ordinary extraction can be reused across tiers in a job. A product reduction can depend on the lane count. Machine code still depends on ISA and shape. |
 | [Certified choices before frame placement](../pixelflow-core/src/lattice/materialize.rs) | Frame and row selection lower open derivatives before choosing a representation. Frame placement prices [direct and sampled implementations](compiler/2026-12-25-bounded-transfer-tables.md) per shared site at the actual extent, then plans storage for the winner. [Transfer coordinates](compiler/2026-12-25-bounded-transfer-tables.md#discovering-coordinates-from-the-dag) from the source and derivative DAGs enter that same comparison. Selected splicing skips rejected subgraphs within each trial. [Static discovery](../pixelflow-search/src/runtime/tiles/frontier.rs) has no extent and uses a single sample. | Keep unrelated names available for placement. A linked copy serves only to price the candidate. Resolve any new choices introduced by a lookup before quoting it. Product discovery leaves unresolved fields to row selection. |
 | [Joint coordinate classes](compiler/2026-12-25-joint-coordinate-classes.md) | A closed grid can emit one immutable row over a joint integer key. The [CPU frame extractor](../pixelflow-search/src/egraph/extract/storage.rs) also prices closed subexpressions under [moving overlays](../pixelflow-graphics/src/render/contract/archive.rs) against direct work and spatial planes. | Prove every variable path, including intermediate values on the extended producer. Compare pitched output and change just the read price in [coverage tests](../pixelflow-graphics/tests/coverage_contract.rs). |

@@ -164,6 +164,23 @@ impl<'m> FrameImages<'m> {
         Ok(Some((short, (!only_short).then_some(full))))
     }
 
+    /// Profile the fresh build of an already extracted producer in the
+    /// caller's slot order. The caller supplies the final linked expression,
+    /// including its schedule prices through this frame. This is the same
+    /// stage used by [`Self::extracted`] on a miss. It retains traffic and
+    /// avoids both image reuse and a second round of expression selection.
+    /// For source programs use [`Self::rows`] or [`crate::lattice::compile`].
+    ///
+    /// # Errors
+    /// Propagates legalization and emission failures.
+    pub fn profile_extracted(
+        &self,
+        selected: pixelflow_ir::Term<'_>,
+        shape: LatticeShape,
+    ) -> Result<emit::CompileResult, CompileError> {
+        Cpu.scheduled_emit(selected, shape, self.model())
+    }
+
     /// Reuse only code for an already selected expression. A miss emits
     /// the chosen witness directly, including for scheduled requests.
     ///

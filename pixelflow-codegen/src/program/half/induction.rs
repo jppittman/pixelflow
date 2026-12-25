@@ -29,6 +29,22 @@ impl Induction {
     }
 }
 
+type Form = IndexExpr<4>; // offset, row, batch, lane
+pub(super) struct Coordinates<'a> {
+    r: Binder,
+    c: Binder,
+    ops: Definitions<'a>,
+    definitions: BTreeMap<ValueId, &'a Def>,
+    readers: BTreeMap<ValueId, usize>,
+    forms: BTreeMap<ValueId, Form>,
+}
+
+impl Coordinates<'_> {
+    pub(super) fn upper(&self, id: ValueId) -> Option<u32> {
+        self.forms.get(&id)?.unsigned_max()
+    }
+}
+
 impl Plan<()> {
     // Scaled produces both words and a packed value. Induction produces
     // only the packed value, so ordinary readers need its inverse projection.
@@ -47,16 +63,11 @@ impl Plan<()> {
         ));
     }
 
-    pub(super) fn inductions(
-        &self,
-        nest: &ScopedSchedule<Flow>,
-        grid: Grid,
-        removed: &OperationMatrix,
-    ) -> Option<Vec<(Self, OperationMatrix)>> {
+    // Derive the domain before pricing either conversion or induction.
+    pub(super) fn coordinates(nest: &ScopedSchedule<Flow>, grid: Grid) -> Option<Coordinates<'_>> {
         use BinaryOp as B;
         use OpKind as O;
         use ScheduledOp::*;
-        type Form = IndexExpr<4>; // offset, row, batch, lane
         let [row, col] = nest.folds.as_slice() else {
             return None;
         };
@@ -88,7 +99,7 @@ impl Plan<()> {
             else {
                 panic!("fold missing reduction")
             };
-            let range = looping.range(lo, hi)?.exact?;
+            let range = looping.range(lo, hi)?.indices;
             if looping.binder() != axis
                 || !matches!(looping, Looping::Sweep { .. })
                 || range.range().start != 0
@@ -99,19 +110,8 @@ impl Plan<()> {
         };
         let rows = domain(row.reduce, r)?;
         let cols = domain(col.reduce, c)?;
-        let [width, height] = grid.shape.extent();
-        if rows.stride() != 1
-            || cols.stride() != u64::from(lanes)
-            || rows.range().end != u64::from(height)
-            || cols.range().end != u64::from(width)
-        {
-            return None;
-        }
-        if !self
-            .actions
-            .values()
-            .any(|a| matches!(a, Action::Scaled(..)))
-        {
+        let [x, y] = grid.shape.indices();
+        if rows != y || cols.stride() != u64::from(lanes) || cols.range() != x.range() {
             return None;
         }
         // Every possible stream reads the same affine forms and consumer counts.
@@ -142,15 +142,54 @@ impl Plan<()> {
                 forms.insert(d.value, value);
             }
         }
+        Some(Coordinates {
+            r,
+            c,
+            ops,
+            definitions,
+            readers,
+            forms,
+        })
+    }
+
+    pub(super) fn inductions(
+        &self,
+        nest: &ScopedSchedule<Flow>,
+        coordinates: Coordinates<'_>,
+        removed: &OperationMatrix,
+    ) -> Option<Vec<(Self, OperationMatrix)>> {
+        use BinaryOp as B;
+        use OpKind as O;
+        use ScheduledOp::*;
+        let Coordinates {
+            r,
+            c,
+            ops,
+            definitions,
+            readers,
+            forms,
+        } = coordinates;
+        let col = &nest.folds[1];
+        if !self
+            .actions
+            .values()
+            .any(|a| matches!(a, Action::Scaled(..)))
+        {
+            return None;
+        }
         let stream = |(&out, &action): (&ValueId, &Action)| {
             let Action::Scaled(input, n) = action else {
                 return None;
             };
-            let (expr, lo, hi) = clamp(&ops, input)?;
-            if lo != 0. || readers[&input] != 1 {
+            if readers[&input] != 1 {
                 return None;
             }
-            let [limit, ..] = Form::literal(hi)?.unsigned(n)?;
+            let (expr, limit) = match clamp(&ops, input) {
+                Some((expr, 0., hi)) => (expr, Form::literal(hi)?.unsigned(n)?[0]),
+                Some(_) => return None,
+                // unsigned(n) below proves the complete grid already fits.
+                None => (input, u16::MAX),
+            };
             let [base, dy, dx, lane] = forms.get(&expr)?.unsigned(n)?;
             if dx != lane {
                 return None;
@@ -323,6 +362,48 @@ mod tests {
             .map(|&b| usize::from(u16::from_le_bytes(b)))
             .collect();
         assert_eq!(labels, order);
+    }
+
+    #[test]
+    fn an_unclamped_coordinate_competes_on_its_actual_lattice() {
+        let mut nest = two_conversions();
+        // Remove both clamps. X is batch plus lane, 0..=7.
+        let column = &mut nest.folds[1].schedule;
+        column[6].op = Binary(B::Mul, V(6), V(3));
+        column[10].op = Binary(B::Mul, V(7), V(3));
+        column.retain(|d| ![V(8), V(9), V(12), V(13)].contains(&d.value));
+        let grid = Grid {
+            shape: LatticeShape::new([8, 2]),
+            origin: Some([0., 0.]),
+        };
+        let facts = Plan::coordinates(&nest, grid).expect("fixed grid");
+        assert_eq!(facts.upper(V(10)), Some(28));
+        assert_eq!(facts.upper(V(14)), Some(32));
+        let routes = [Route {
+            order: core::array::from_fn(|i| i),
+            enter: Op::Gather,
+            exit: [Op::Lower, Op::Upper],
+            with_constant: false,
+        }];
+        let plans = layouts(&nest, grid, &routes);
+        assert!(plans.iter().any(|p| {
+            p.layout
+                .1
+                .stream
+                .as_ref()
+                .is_some_and(|s| s.limit == u16::MAX)
+        }));
+        assert!(
+            layouts(
+                &nest,
+                Grid {
+                    origin: None,
+                    ..grid
+                },
+                &routes
+            )
+            .is_empty()
+        );
     }
 
     #[test]

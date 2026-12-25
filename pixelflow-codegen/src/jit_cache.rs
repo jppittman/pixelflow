@@ -62,6 +62,8 @@ use crate::error::CompileError;
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{BufferDecl, UniformDecl};
 
+/// Decoding build-local, already selected lattice programs.
+pub mod archive;
 mod images;
 // Linked code exists only where native tiers do (`crate::aot`).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -323,7 +325,7 @@ impl Backend for Cpu {
         root: ExprId,
         shape: LatticeShape,
     ) -> Result<Self::Program, CompileError> {
-        emit::compile(arena, root, shape)
+        crate::host_policy::compile(arena, root, shape)
     }
 }
 
@@ -359,7 +361,7 @@ pub(crate) fn plan(kernel: &Kernel, shape: LatticeShape) -> Plan {
 ///
 /// # Errors
 ///
-/// Whatever optimization or [`emit::compile`] reports.
+/// Whatever optimization or the lattice emitter reports.
 ///
 /// # Panics
 ///
@@ -370,7 +372,7 @@ pub(crate) fn plan(kernel: &Kernel, shape: LatticeShape) -> Plan {
 /// either end on every tier, since a mask names no count.
 /// `Kernel::over_values` takes no such bound, but a kernel adopted with
 /// `Kernel::from_parts` can carry one. The assertions live one layer down, in
-/// [`emit::compile`], because that is the boundary every route to machine code
+/// the lattice emitter, because that is the boundary every route to machine code
 /// passes through and this is only one of them.
 pub fn compile(kernel: &pixelflow_ir::Kernel, shape: LatticeShape) -> Result<Linked, CompileError> {
     rows(lookup(kernel, shape), kernel, shape)
@@ -571,7 +573,8 @@ pub mod grid {
 ///
 /// # Errors
 /// Returns the target emission error.
-pub fn compile_extracted_with_schedule(
+#[cfg(test)]
+fn compile_extracted_with_schedule(
     kernel: &Kernel,
     shape: LatticeShape,
     model: &SearchModel,
@@ -589,7 +592,9 @@ fn selected_rows(
     let root = arena.splice_term(kernel.linked().term());
     let (arena, root) = arena.relink(root, &abi.buffers, &abi.uniforms);
     Ok(Arc::new(
-        Cpu.scheduled_emit(arena.term(root), shape, model)?.code,
+        FrameImages::new(Some(model))
+            .profile_extracted(arena.term(root), shape)?
+            .code,
     ))
 }
 
@@ -597,7 +602,7 @@ fn selected_rows(
 ///
 /// # Errors
 /// Returns the target emitter's error.
-pub fn compile_extracted(kernel: &Kernel, shape: LatticeShape) -> Result<Linked, CompileError> {
+fn compile_extracted(kernel: &Kernel, shape: LatticeShape) -> Result<Linked, CompileError> {
     let Linked {
         kernel: entry,
         buffers,
@@ -753,7 +758,7 @@ pub struct TileShader {
 }
 impl TileShader {
     /// Compile the already selected traversal with its private uniform prefix.
-    pub fn emit(&self) -> Result<PixelTile, CompileError> {
+    fn emit(&self) -> Result<PixelTile, CompileError> {
         self.emit_with_schedule(Cpu.search_model())
     }
 
@@ -806,7 +811,7 @@ fn selected_tile(
 }
 
 /// Emit an extracted row expression in an already linked slot order.
-pub fn emit_rows(
+fn emit_rows(
     arena: &ExprArena,
     root: ExprId,
     shape: LatticeShape,

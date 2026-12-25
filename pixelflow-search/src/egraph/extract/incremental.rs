@@ -9,6 +9,7 @@
 //! exports. At an If we propagate changed memberships in packed words.
 //! Changing a fold bound or its variance still needs scoped settlement.
 use super::*;
+use crate::egraph::and_or::AndOrGraph;
 
 mod dominance;
 mod guard;
@@ -63,9 +64,8 @@ impl Frontier {
         let mut regions = (guarded
             && dense <= sets.budget
             && !reduction
-            && !R::READERS
             && !W::SIGNED
-            && !pass.pricer.policy().evaluator.enabled())
+            && pass.pricer.policy().evaluator.fixed_comparisons())
         .then(|| Guards::new(graph));
         let mut edges = 0;
         let mut ready = Vec::with_capacity(active.len());
@@ -110,7 +110,13 @@ impl Frontier {
         assert_eq!(ready.len(), active.len(), "cyclic root projection");
         scopes.reverse();
         Self {
-            history: history.or_else(|| regions.as_ref().map(|_| Rejections::new(graph))),
+            history: history.or_else(|| {
+                pass.pricer
+                    .policy()
+                    .evaluator
+                    .fixed_comparisons()
+                    .then(|| Rejections::new(graph))
+            }),
             regions,
             order,
             ends,
@@ -161,13 +167,14 @@ impl Frontier {
         pass: &mut Settlement<'_, SharedPricer<'_, '_, C, T, R, W>>,
         live: Live,
     ) -> Vec<Candidate> {
-        let Some(regions) = &self.regions else {
+        // A passive observer still gets the complete alternative batches.
+        if R::READERS || !pass.pricer.policy().evaluator.reusable() {
             return pass.alternatives(live);
-        };
-        let history = self.history.as_mut().expect("guard history");
+        }
+        let history = self.history.as_mut().expect("fixed comparison history");
         history.collect(pass.chosen(live), || pass.alternatives(live));
         let choices = history.alternatives(live);
-        let Some(guard) = regions.boundary(live) else {
+        let Some(guard) = self.regions.as_ref().and_then(|r| r.boundary(live)) else {
             return choices.to_vec();
         };
         let mut pending = Vec::new();
@@ -187,6 +194,20 @@ impl Frontier {
             }
         }
         pending
+    }
+
+    /// A passive observer requests the comparison even when the proof
+    /// removed it from the production trial set at the start of this sweep.
+    pub(super) fn replays(&self, graph: &AndOrGraph, choice: Candidate) -> bool {
+        self.regions
+            .as_ref()
+            .and_then(|regions| regions.boundary(choice.live()))
+            .is_some_and(|guard| {
+                self.history
+                    .as_ref()
+                    .expect("guard history")
+                    .excludes(graph, choice, guard)
+            })
     }
 }
 
@@ -317,7 +338,15 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
         let graph = self.problem.graph();
         let root = graph.root_live();
         let (before, _) = self.best[root].expect("settled root");
-        if R::READERS || before.cost.prior() == usize::MAX || choice.live() == root {
+        if before.cost.prior() == usize::MAX || choice.live() == root {
+            return None;
+        }
+        let boundary = panel
+            .frontier
+            .regions
+            .as_ref()
+            .and_then(|r| r.boundary(choice.live()));
+        if R::READERS && boundary.is_none() {
             return None;
         }
         let mut guarded = false;
@@ -364,8 +393,8 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
         // improvement at the edited site, even when several paths use it.
         let incumbent = self.best[choice.live()].expect("settled choice").0;
         let policy = self.pricer.policy();
-        let stable = !W::SIGNED && price.var == incumbent.var && !policy.evaluator.enabled();
-        if stable && !guarded {
+        let stable = !W::SIGNED && price.var == incumbent.var && policy.evaluator.reusable();
+        if stable && !guarded && !R::READERS {
             let work = before
                 .cost
                 .remove(lost.add(incumbent.own))
@@ -373,7 +402,32 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                 .add(price.own);
             let drop = incumbent.critical_path.saturating_sub(price.critical_path);
             let path_floor = before.critical_path.saturating_sub(drop);
-            if policy.member_floor(work.prior(), path_floor) >= before.key {
+            // Only this frozen root member's rows are relevant here.
+            // Nonnegative weights make omitted local terms lower bounds.
+            let floor = if policy.evaluator.has_local_focus() {
+                let focus = self.focus(self.chosen(root));
+                let group = decision::Group::of(graph.class(root));
+                let index = self.chosen(root).idx();
+                let weights = [
+                    (Site::SharedMember(group, index), policy.member),
+                    (Site::SharedMemberTie(group, index), policy.member_tie),
+                ];
+                decision::member::Inputs {
+                    work: work.prior() as u128,
+                    critical_path: path_floor as u128,
+                    ..Default::default()
+                }
+                .project(weights.map(|(site, w)| {
+                    decision::member::Weights::from_row(focus.row(
+                        site,
+                        decision::member::COLUMNS,
+                        w.row(),
+                    ))
+                }))
+            } else {
+                policy.member_floor(work.prior(), path_floor)
+            };
+            if floor >= before.key {
                 #[cfg(test)]
                 if self.pricer.dp.rec.verify_increment() {
                     let (actual, total) = self.replay(choice);
@@ -392,11 +446,6 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
         let mut cp = price.critical_path;
         let mut var = price.var;
         let mut complete = true;
-        let boundary = panel
-            .frontier
-            .regions
-            .as_ref()
-            .and_then(|r| r.boundary(choice.live()));
         let mut dominated = false;
         for &id in readers {
             if id != choice.live() {
@@ -444,7 +493,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                     // converged here. With the same exported set, unchanged
                     // variance, and no cheaper member or shorter path, every
                     // outer union, guard split and max-plus path is monotone.
-                    if stable
+                    if price.var == incumbent.var
                         && Some(id) == boundary
                         && cp >= original.critical_path
                         && delta.nondecreasing(id)
@@ -470,6 +519,22 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             kinds[choice.live()] = old_shape;
         }
         if !complete {
+            return None;
+        }
+        if dominated {
+            panel
+                .frontier
+                .history
+                .as_mut()
+                .expect("guard history")
+                .record(
+                    graph.slot(choice),
+                    boundary.expect("dominates through a guard"),
+                );
+        }
+        if R::READERS {
+            // The proof above determines the budget on subsequent sweeps.
+            // Only the full settlement writes to the witness.
             return None;
         }
         let cost = match overlay {
@@ -498,15 +563,6 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                 quote.key >= before.key,
                 "a dominated edit improved the root"
             );
-            panel
-                .frontier
-                .history
-                .as_mut()
-                .expect("guard history")
-                .record(
-                    graph.slot(choice),
-                    boundary.expect("dominates through a guard"),
-                );
         }
         Some(quote.key < before.key)
     }

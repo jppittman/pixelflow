@@ -63,8 +63,8 @@
 ## Enforced by
 - `ScopedSchedule::assert_closed` and [lowering refusal tests](lower.rs) check input and scope invariants.
   [Boundary checks](../../../scripts/check-emit-boundary.sh) protect the schedule from emitter dependencies.
-- [Shared values](../../tests/shared_arm_value.rs), [collapse paths](../../tests/collapse_paths.rs)
-  and [value bounds](../../tests/value_bounds_jit.rs) exercise the emitted result.
+- [Shared values](../../tests/shared_arm_value.rs), [collapse paths](../pipeline/tests/collapse_paths.rs)
+  and [value bounds](../pipeline/tests/value_bounds_jit.rs) exercise the emitted result.
 
 ## Behind
 - Lattice traversal still uses `Write`, `Reduce` and `Seq` definitions. The extra branch charge is fixed.

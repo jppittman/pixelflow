@@ -13,6 +13,40 @@ fn sum(end: Uniform, body: impl FnOnce(&Kernel) -> Kernel) -> Kernel {
 }
 
 #[test]
+fn linked_fold_prices_survive_rebinding_and_nested_empty_ranges() {
+    use pixelflow_ir::operations::LinkedRows;
+    let [n, m] = [Uniform::new(0.), Uniform::new(0.)];
+    let k = sum(n, |i| {
+        sum(m, |j| Kernel::x().mul(j).add(i).sin().add(&Kernel::y()))
+    });
+    let weights =
+        pixelflow_ir::kind::OpMap::from_fn(|op| usize::from(op.marshal().to_bytes()[0]) + 1);
+    for scope in [FoldSchedule::Inline, FoldSchedule::Projected] {
+        let s = k.operations().symbolic(scope).unwrap();
+        let rows = s.contract(&weights).unwrap();
+        let mut words = Vec::new();
+        rows.write(&[m, n], |w| words.push(w)).unwrap();
+        let slots = [Uniform::new(0.), Uniform::new(0.)];
+        let mut iter = words.into_iter();
+        let linked = LinkedRows::read(|| iter.next().unwrap(), &slots);
+        assert_eq!(iter.next(), None);
+        for a in [0., 1., 9., 17., 0.] {
+            for b in [4., 0., 1., 12.] {
+                let expected = rows
+                    .bind(|id| Some(if id == n.identity() { a } else { b }))
+                    .unwrap();
+                let actual = linked
+                    .bind(|id| Some(if id == slots[1].identity() { a } else { b }))
+                    .unwrap();
+                assert_eq!(actual, expected);
+            }
+        }
+        assert!(linked.bind(|_| None).is_err());
+        assert!(linked.bind(|_| Some(2.5)).is_err());
+    }
+}
+
+#[test]
 fn nested_folds_keep_products_and_per_index_support() {
     let n = Uniform::new(0.0);
     let m = Uniform::new(0.0);

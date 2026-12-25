@@ -12,7 +12,7 @@
 
 use std::time::Instant;
 
-use pixelflow_codegen::emit::compile as jit_compile;
+use pixelflow_codegen::jit_cache::FrameImages;
 use pixelflow_compiler::kernel;
 use pixelflow_core::{Kernel, Uniform};
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
@@ -178,7 +178,10 @@ fn time_interleaved(
     let compiled: Vec<CompiledVar> = variants
         .iter()
         .map(|(_, arena, root)| {
-            let ck = jit_compile(arena, *root, shape).unwrap().code;
+            let ck = FrameImages::new(None)
+                .profile_extracted(arena.term(*root), shape)
+                .unwrap()
+                .code;
             let bytes = ck.as_bytes();
             let bytes_len = bytes.len();
             let bytes_hash = pixelflow_ir::key::fnv1a64(bytes);

@@ -391,11 +391,7 @@ impl<'a> Plan<'a> {
         // implementation. Never add a precision choice to an exact class.
         let resolved;
         let field = if field.term().has_precision() {
-            resolved = if exact
-                && matches!(
-                    storage,
-                    pixelflow_search::runtime::tiles::Domains::WithIndices
-                ) {
+            resolved = if exact && matches!(storage, Domains::WithIndices | Domains::Paged(_)) {
                 pixelflow_search::runtime::resolve_frame_precision(
                     field,
                     FramePrices {
@@ -592,7 +588,18 @@ impl<'a> Plan<'a> {
         let placement = Frontier::frame(
             FrameInput {
                 field,
-                params: if guards { varying } else { &[] },
+                params: match (guards, storage) {
+                    (false, _) => &[],
+                    (true, Domains::Paged(ids)) => {
+                        let (args, camera) = varying.split_at(varying.len() - ids.len());
+                        assert!(
+                            camera.iter().map(|u| u.identity()).eq(ids),
+                            "wrong schedule ABI"
+                        );
+                        args
+                    }
+                    (true, _) => varying,
+                },
                 collect: if allowed { Some(&mut collect) } else { None },
                 exact_enabled: exact,
                 domains: storage,

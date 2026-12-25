@@ -1,4 +1,5 @@
-use pixelflow_codegen::emit::{CompileResult, compile_term_with_schedule};
+use pixelflow_codegen::emit::CompileResult;
+use pixelflow_codegen::jit_cache::FrameImages;
 use pixelflow_ir::{LatticeShape, Term};
 use pixelflow_pipeline::{dag_attention::Policy, global_refinement::ProductionBaseline};
 use pixelflow_search::egraph::decision::SearchModel;
@@ -25,7 +26,9 @@ pub fn select(source: Term<'_>, shape: LatticeShape, model: &SearchModel) -> Pro
     ProductionBaseline::measure_with_search(source, shape, model).expect("production selection")
 }
 pub fn emit(selected: Term<'_>, shape: LatticeShape, model: &SearchModel) -> CompileResult {
-    compile_term_with_schedule(selected, shape, model).expect("production emission")
+    FrameImages::new(Some(model))
+        .profile_extracted(selected, shape)
+        .expect("production emission")
 }
 
 #[cfg(test)]

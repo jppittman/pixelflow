@@ -41,6 +41,19 @@ pub use work::{
 };
 pub(crate) use work::{JointWork, joint_price};
 
+/// Count work with the same closed fold bounds as frame placement.
+/// Only caller-supplied inputs remain symbolic in the saved price.
+pub fn scheduled_operations(
+    term: Term<'_>,
+    varies: impl Fn(&UniformDecl) -> bool,
+) -> pixelflow_ir::operations::OperationSummary {
+    let mut a = ExprArena::new();
+    let id = a.splice_term(term);
+    let mut root = pixelflow_ir::passes::expand_refs(&mut a, id);
+    indices::close_bounds(&mut a, core::slice::from_mut(&mut root), varies);
+    pixelflow_ir::operations::OperationSummary::from_linked(&a, root)
+}
+
 /// A complete tiling. Invoke the inner program at each tile's global pixel
 /// center origin, supplying the integer tile indices in block order.
 pub struct TilePlan {

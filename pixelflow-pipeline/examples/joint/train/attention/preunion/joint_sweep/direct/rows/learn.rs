@@ -213,8 +213,7 @@ fn plans(inputs: &[Support], mode: Mode, seed: u64) -> Vec<Plan> {
 struct Lab<'a> {
     job: Job<'a>,
     sources: Vec<Source>,
-    aux: Corpus,
-    clock: BenchSession,
+    aux: Option<Corpus>,
 }
 const ROUNDS: usize = 24;
 #[derive(Serialize)]
@@ -230,45 +229,40 @@ impl Lab<'_> {
     fn trial(&mut self, case: &Case, policy: &[Local; 4], seed: u64) -> Outcome {
         let seen: [_; 4] = std::array::from_fn(|_| Arc::new(Mutex::new(census::Visit::default())));
         let i = case.index;
+        let mut extra = self.aux.as_mut();
         let models: [_; 4] = std::array::from_fn(|k| {
-            let p = policy[k].clone();
-            let m = if case.auxiliary {
-                census::at(p, self.aux.prior(i))
-            } else {
-                p
-            };
-            census::observe(m.model(), seen[k].clone())
+            if !case.auxiliary {
+                return policy[k].model();
+            }
+            let prior = extra.as_ref().expect("mixed inventory missing").prior(i);
+            let model = census::at(policy[k].clone(), prior).model();
+            census::observe(model, seen[k].clone())
         });
         let mut charged = vec![];
         let mut table = if case.auxiliary {
-            let (s, j) = self.aux.locate(i);
-            assert_eq!(case.name, self.aux.name(i));
-            self.aux.0[s].four(j, models.each_ref(), seed, ROUNDS)
+            let aux = extra.as_mut().expect("mixed inventory missing");
+            let (s, j) = aux.locate(i);
+            assert_eq!(case.name, aux.name(i));
+            aux.0[s].four(j, models.each_ref(), seed, ROUNDS)
         } else {
             let src = &self.sources[i];
             assert_eq!(src.name, case.name);
-            let corners = models.each_ref().map(|m| self.job.compile(src, m));
-            let ids = classes(&corners, |a, b| a.image == b.image);
+            let mut corners = models.each_ref().map(|m| self.job.compile(src, m));
+            let ids = classes(&corners, |a, b| a.image == b.image && a.changed(b) == 0);
             charged = corners.iter().map(|c| c.log.clone()).collect();
-            if ids == [0; 4] {
-                Table::cancelled(ids, [0; 4])
+            let changed = std::array::from_fn(|i| corners[0].changed(&corners[i]));
+            let measured = if ids == [0; 4] {
+                Table::cancelled(ids, changed)
             } else {
-                let run = self
-                    .clock
-                    .interleave_checked(
-                        corners.iter().map(|p| p.t.arm(&p.model)),
-                        &corners.each_ref().map(|p| p.image.as_slice()),
-                        Trial {
-                            seed,
-                            rounds: ROUNDS,
-                            shape: SHAPE,
-                        },
-                    )
-                    .expect("time full four-way programs");
-                let result = Table::lattice(run);
-                assert_eq!(result.ids, ids);
-                result
+                Table::measure(ids, changed, seed, ROUNDS, |k| corners[k].sample())
+            };
+            // Finish all four clocks before a coverage replay can warm caches
+            // or change the relative order of the timed compilations.
+            for k in 0..4 {
+                self.job
+                    .verify_coverage(src, &models[k], &corners[k], seen[k].clone());
             }
+            measured
         };
         let ids = table.ids;
         // The older factorial harness skips clocks on a cancelling mixed
@@ -280,7 +274,12 @@ impl Lab<'_> {
                 ids.iter().all(|&n| n == 0 || n == k),
                 "unexpected cancellation"
             );
-            let pair = self.aux.pair(i, [&models[0], &models[k]], seed, ROUNDS);
+            let pair = extra.expect("mixed inventory missing").pair(
+                i,
+                [&models[0], &models[k]],
+                seed,
+                ROUNDS,
+            );
             assert!(!pair.identical, "missing main contrast");
             // Store every actual timing only once, in the representative arm.
             let [a, b] = pair.samples;
@@ -407,6 +406,16 @@ fn cases(dir: &Path) -> Vec<Case> {
             .parse::<usize>()
             .unwrap()
     );
+    for case in &cases {
+        assert_eq!(
+            case.compiler_path,
+            if case.auxiliary {
+                "auxiliary"
+            } else {
+                "cpu-scene"
+            }
+        );
+    }
     cases
 }
 pub(super) fn fit(dir: &Path) {
@@ -441,15 +450,11 @@ pub(super) fn fit(dir: &Path) {
     );
     let rank = Rank::load(dir);
     let sources = training();
-    let aux = census::extra();
+    let aux = cases.iter().any(|c| c.auxiliary).then(census::extra);
     let lab = Lab {
-        job: Job {
-            rank: &rank,
-            scope: Scope::Unrestricted,
-        },
+        job: Job { rank: Some(&rank) },
         sources,
         aux,
-        clock: crate::joint::calibrated(),
     };
     let mut batch = Batch {
         lab,
@@ -498,6 +503,41 @@ pub(super) fn fit(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_cpu_corners_keep_four_compile_charges_and_four_coverage_replays() {
+        let case = Case {
+            name: "test/product".into(),
+            index: 0,
+            auxiliary: false,
+            compiler_path: "cpu-scene".into(),
+            visits: census::Visit::default(),
+            calls: BTreeMap::new(),
+            keys: BTreeMap::new(),
+        };
+        let field = Kernel::x().mul(&Kernel::y()).sin();
+        let mut lab = Lab {
+            job: Job { rank: None },
+            sources: vec![Source::kernel(case.name.clone(), field)],
+            aux: None,
+        };
+        let mut gate = blank();
+        gate.gates.push(Gate {
+            row: "costs.extraction.member".into(),
+            scope: "extract".into(),
+            bias: true,
+            keys: Vec::new(),
+        });
+        let result = lab.trial(&case, &std::array::from_fn(|_| gate.clone()), 0);
+        assert_eq!(result.ids, [0; 4]);
+        assert_eq!(result.charged.len(), 4);
+        assert!(result.clocks.iter().all(Vec::is_empty));
+        for visit in result.seen {
+            assert!(visit.counts["costs.extraction.allowance"] > 0);
+            assert!(visit.changed["costs.extraction.member"] > 0);
+        }
+    }
+
     #[test]
     fn complement_uses_misses_including_missing_ports_and_mixed_cases() {
         let row = "allocation.evict";
@@ -509,6 +549,7 @@ mod tests {
             index: 0,
             name: "toy".into(),
             auxiliary: false,
+            compiler_path: "cpu-scene".into(),
             visits: census::Visit {
                 counts: [(row.to_owned(), 1)].into(),
                 ..Default::default()
@@ -591,25 +632,24 @@ pub(super) fn contrast(dir: &Path) {
             }
         }
     }
+    // A CPU-only census can leave entire rows unexercised. Every supported
+    // row must still have a receipt, even if its gate never changed a price.
+    let supported: BTreeSet<_> = initial
+        .template
+        .columns
+        .keys()
+        .filter(|r| !budget(r) && !Support::new(r, &cases).keys.is_empty())
+        .cloned()
+        .collect();
     assert_eq!(
-        eligible.len(),
-        initial
-            .template
-            .columns
-            .keys()
-            .filter(|r| !budget(r))
-            .count(),
-        "missing training receipt"
+        eligible, supported,
+        "training receipts disagree with census"
     );
     let rank = Rank::load(dir);
     let mut lab = Lab {
-        job: Job {
-            rank: &rank,
-            scope: Scope::Unrestricted,
-        },
+        job: Job { rank: Some(&rank) },
         sources: training(),
-        aux: census::extra(),
-        clock: crate::joint::calibrated(),
+        aux: cases.iter().any(|c| c.auxiliary).then(census::extra),
     };
     let mut proposal = initial;
     let mut seed = 987012;

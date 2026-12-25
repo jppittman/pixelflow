@@ -14,6 +14,11 @@ and controls derive their sizes and ordering from these labels. The census fails
 with the names of any unexposed decisions. A new decision still needs a real
 training case if existing inputs never exercise it.
 
+Fixed-budget fits preserve every row marked `[budget]`. The unrestricted
+trainer can shorten refinement by halving the available credits or doubling
+the charge for each unit of extraction work. The latter keeps unit debits
+positive. Both decisions first appear in registry revision 4.
+
 [Python audits](decision_registry.py) read the [Rust export](../../../pixelflow-search/examples/decision_schema.rs)
 once per process. To archive the schema with a run or replay without Cargo, run
 the following in the checkout used for the experiment.
@@ -554,11 +559,9 @@ a bias. Its output switches between a target price row and one alternative.
 The template stores the named price endpoints. Its legacy sketch columns
 must stay empty. No digest is used to predict a price.
 
-For all hardware rows build the joint_credit example with features
-`training,metal-schedule-bench` on a Metal host. Start with a fresh directory
-and the balanced direct rank checkpoint from the previous section. Use
-the same rank file for all arms. Only the pre-union ranker is frozen.
-From the compiler workspace, for example,
+Build the `joint_credit` example with `training`. Start with a fresh directory
+and the balanced direct rank checkpoint from the previous section.
+Run the following from the compiler workspace.
 
 ```sh
 set -eu
@@ -567,10 +570,18 @@ cp "$previous/balanced/rank.json" "$rows/"
 "$lab" preunion rows-index "$rows"
 "$lab" preunion rows-fit "$rows"
 "$lab" preunion rows-audit "$rows"
-for policy in rows-base rows-static rows rows-factored; do
-    PF_COMPARE_BLOCK=0 "$lab" preunion "$policy-single" "$rows"
+for policy in rows-platform rows-base rows-static rows; do
+    PF_COMPARE_BLOCK=0 "$lab" preunion "${policy}-single" "$rows"
 done
 ```
+
+The four arms use the same CPU scene compiler and search allowances.
+`rows-platform` uses platform prices with no edit ranker. `rows-base`
+adds the frozen pre-union ranker. `rows-static` and `rows` keep that
+ranker and apply the fitted constant and subgraph gates respectively.
+The scene receives pixel centers shifted by half a pixel to recover the
+authored integer coordinates. The previous `rows-factored` experiment
+required a separately verified origin-zero proof domain.
 
 Run the inventory on training programs only. The inventory samples local
 operands through depth three to nominate directions. This bounds discovery
@@ -580,11 +591,16 @@ no token. The input dictionary retains frequent distinctions across the
 cases that executed each decision. The held-out shaders never nominate
 probes. Check `support.json` for absent evidence.
 
-The corpus appends `routing/coverage` when the registry includes
+`rows-index` collects complete CPU scenes. For auxiliary hardware probes
+use `rows-index-mixed` in a separate directory, adding the
+`metal-schedule-bench` feature on a Metal host for Metal scheduling.
+The mixed corpus includes `routing/coverage` for registries with
 `costs.extraction.routing`. This packed gradient has a precision requirement
-so legal lane layouts can compete on targets that offer them. Earlier
-schema revisions retain their case order. Rebuild the census and both
-fits after adding cases or changing the registry.
+so legal lane layouts can compete on targets that offer them. Unobserved
+rows retain platform prices. Revision 4 adds two fixed budget rows for
+extraction allowance and effort. Earlier checkpoints keep the platform
+defaults for later rows. Regenerate the inventory and both fits when
+changing registry, compiler path or training cases.
 
 The second local pass probes the complement of a path match. A case
 supports this direction when at least one sampled site in its scope
@@ -609,17 +625,21 @@ in measured regret. Apply the best strict improvement in the sampled batch.
 This is stochastic coordinate descent. A positive batch gain can regress
 another input. Record all clocks and attempted changes in `updates.jsonl`.
 
-The corrected shader path carries one optimizer through saturation and
-extraction. It passes the same model to native scheduling and allocation.
-The 768-application ceiling includes any admitted symbolic alternatives.
-The 150 ms per-shader limit includes inference, search, extraction and
-emission. The auxiliary corpus also exercises non-shader decisions through
-its own hardware harnesses and existing limits. Keep budget rows fixed.
+Each CPU scene uses a 768-application ceiling per search. A scene may
+perform multiple searches. The 150 ms wall target covers scene compilation,
+including inference, search, extraction and emission. `over_budget` flags
+every miss after compilation. The trainer keeps those measurements.
+All four CPU programs compile without decision observers. Their charges
+and bind-and-render samples come from those runs. A separate observed
+replay checks the complete archive and rendered words for each corner,
+even when all four programs coincide. A discrepancy stops the fit.
+The replay contributes coverage only. The auxiliary probes use their
+own hardware harnesses and limits. Keep budget rows fixed.
 Use separate observations for actual row visits, changes in weights, changed
 code, learned updates and held-out execution. A fitted column alone cannot
 demonstrate that a particular shader used it.
 
-After fitting, run `rows-contrast` in the same directory to probe rows
+After fitting, run `rows-contrast` in the same directory to probe supported rows
 whose conditional gates never changed an observed price. Compare both
 polarities of the original path and a constant intervention with the fitted
 policy in the same training cases. Use a fresh `contrast.jsonl` and

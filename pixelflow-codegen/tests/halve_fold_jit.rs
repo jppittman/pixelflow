@@ -37,7 +37,7 @@
 //! sum the terms actually have — a duplicated or dropped index would show up
 //! as a wrong total even though the monoid is commutative.
 
-use pixelflow_codegen::emit::compile;
+use pixelflow_codegen::lattice::compile;
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, OpKind};
 use pixelflow_search::egraph::native::{
     CostFunction, CostModel, CostNode, RuleSet, Saturation, SaturationConfig, Vocabulary, extract,

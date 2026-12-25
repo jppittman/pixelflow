@@ -9,6 +9,9 @@ use std::{borrow::Cow, sync::Arc};
 pub type Probe<'a> = dyn Fn(&[u16]) -> Option<u64> + 'a;
 /// Sparse edits to existing named coefficient rows.
 pub type Edits = Vec<((&'static str, &'static str), u32)>;
+/// Ordered member probes. The first index is local to this frozen problem.
+pub type MemberProbe<'a> = dyn Fn(usize, &[u16]) -> Option<u64> + 'a;
+pub(super) type Members = dyn Fn(usize, &MemberProbe<'_>) -> Vec<Edits> + Send + Sync;
 pub(super) type Focus = dyn Fn(&'static str, &Probe<'_>) -> Edits + Send + Sync;
 
 pub(crate) fn token(term: Term<'_>, path: &[u16]) -> Option<u64> {
@@ -88,7 +91,7 @@ pub(crate) fn class(graph: &FrozenGraph, id: EClassId, path: &[u16]) -> Option<u
 /// Apply only the queried rows. This avoids cloning the compiler policy
 /// or materializing a coefficient table per candidate.
 #[derive(Clone, Default)]
-pub(crate) struct Local(Edits);
+pub(crate) struct Local(Option<Arc<Edits>>);
 
 impl Local {
     pub(crate) fn row<const N: usize>(
@@ -97,12 +100,12 @@ impl Local {
         columns: &'static [&'static str],
         mut weights: [u32; N],
     ) -> [u32; N] {
-        if self.0.is_empty() {
+        let Some(changes) = &self.0 else {
             return weights;
-        }
+        };
         let row = site.row();
         let mut seen = [false; N];
-        for &((name, col), value) in &self.0 {
+        for &((name, col), value) in changes.iter() {
             if name == row {
                 let i = columns
                     .iter()
@@ -137,6 +140,7 @@ impl SearchModel {
         mut self,
         f: impl Fn(&'static str, &Probe<'_>) -> Edits + Send + Sync + 'static,
     ) -> Self {
+        self.extraction_mut().evaluator.members = None;
         self.extraction_mut().evaluator.stable_focus = false;
         self.extraction_mut().evaluator.focus = Some(Arc::new(f));
         self
@@ -155,6 +159,25 @@ impl SearchModel {
         model.extraction_mut().evaluator.stable_focus = true;
         model
     }
+    /// Install the batched form of the same fixed extraction policy.
+    /// The callback returns one coefficient patch per frozen member in order.
+    ///
+    /// # Panics
+    /// The scalar policy must be fixed and installed first.
+    #[must_use]
+    pub fn with_member_program(
+        mut self,
+        f: impl Fn(usize, &MemberProbe<'_>) -> Vec<Edits> + Send + Sync + 'static,
+    ) -> Self {
+        let evaluator = &mut self.extraction_mut().evaluator;
+        assert!(
+            evaluator.stable_focus && evaluator.focus.is_some(),
+            "missing fixed scalar policy"
+        );
+        evaluator.members = Some(Arc::new(f));
+        self
+    }
+
     /// Only deterministic policies can make a joint extraction decision.
     pub(crate) fn fixed_row_policy(&self) -> bool {
         let e = self.evaluator();
@@ -177,7 +200,11 @@ impl SearchModel {
     /// repeated edits without first copying and reweighting an entire model.
     #[must_use]
     pub fn focus_edits(&self, scope: &'static str, probe: &Probe<'_>) -> Edits {
-        self.evaluator().local(scope, probe).0
+        self.evaluator()
+            .local(scope, probe)
+            .0
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_default()
     }
 
     /// Use a native graph view where the input has already been lowered.
@@ -228,7 +255,42 @@ impl Evaluator {
                 "a subgraph gate cannot alter fixed budget row {row}"
             );
         }
-        Local(updates)
+        Local((!updates.is_empty()).then(|| Arc::new(updates)))
+    }
+
+    pub(crate) fn members(&self, p: super::super::and_or::Problem<'_>) -> Option<Vec<Local>> {
+        let batch = self.members.as_ref()?;
+        let graph = p.graph();
+        let get = |i| p.egraph().node(graph.member_id(i));
+        let rows = batch(graph.slot_count(), &|i, path| {
+            member(p.egraph(), get(i), path)
+        });
+        assert_eq!(
+            rows.len(),
+            graph.slot_count(),
+            "incomplete member projection"
+        );
+        let verify = std::env::var_os("PF_VERIFY_MEMBERS").is_some();
+        Some(
+            rows.into_iter()
+                .enumerate()
+                .map(|(i, edits)| {
+                    if verify {
+                        let oracle = self.candidate(p.egraph(), get(i));
+                        assert_eq!(
+                            edits.as_slice(),
+                            oracle.0.as_deref().map_or(&[][..], Vec::as_slice),
+                            "member {i} differs"
+                        );
+                    }
+                    assert!(
+                        edits.iter().all(|((row, _), _)| !super::budget(row)),
+                        "member program changed a budget"
+                    );
+                    Local((!edits.is_empty()).then(|| Arc::new(edits)))
+                })
+                .collect(),
+        )
     }
 
     pub(crate) fn candidate(&self, graph: &FrozenGraph, node: &ENode) -> Local {

@@ -17,13 +17,15 @@ enum Goal {
 }
 
 impl<S: Settling> Settlement<'_, S> {
-    fn focus(&self, choice: Candidate) -> super::decision::focus::Local {
-        let graph = self.problem.egraph();
+    pub(super) fn focus(&self, choice: Candidate) -> super::decision::focus::Local {
         self.pricer
-            .policy()
-            .evaluator
-            .candidate(graph, graph.node(self.problem.graph().node_id(choice)))
+            .progress()
+            .local(self.problem, self.pricer.policy(), choice)
     }
+    fn spend(&self, units: super::decision::effort::Inputs) -> bool {
+        self.pricer.progress().debit(self.pricer.policy(), units)
+    }
+
     fn visit_priorities(&self, sweep: Sweep, len: usize, at: impl Fn(usize) -> Live) -> Vec<u128> {
         let graph = self.problem.graph();
         sweep.classes(self.pricer.policy(), len, |i| {
@@ -149,7 +151,14 @@ impl<S: Settling> Settlement<'_, S> {
     ) -> Option<()> {
         let graph = self.problem.graph();
         let mut first = true;
+        // A failed comparison depends only on the incumbent and the
+        // candidate's operands. A failed reader check is never memoized.
+        let fixed = self.pricer.policy().evaluator.fixed_comparisons();
+        let reuse = self.pricer.policy().evaluator.reusable();
         'round: loop {
+            if !self.spend(super::decision::effort::Inputs::block(order.len())) {
+                return Some(());
+            }
             for live in self.visits(order, Sweep::Component) {
                 let (old, idx) = self.best[live].expect("component was seeded");
                 for member in self.trials(Sweep::Component, live) {
@@ -157,6 +166,21 @@ impl<S: Settling> Settlement<'_, S> {
                     if candidate.idx() == idx || (first && self.waiting[graph.slot(candidate)] == 0)
                     {
                         continue;
+                    }
+                    let slot = graph.slot(candidate);
+                    let rejected = fixed && self.waiting[slot] == usize::MAX;
+                    if rejected && reuse {
+                        let progress = self.pricer.progress();
+                        progress.skipped.set(progress.skipped.get() + 1);
+                        continue;
+                    }
+                    if !rejected
+                        && !self.spend(super::decision::effort::Inputs {
+                            trials: 1,
+                            ..Default::default()
+                        })
+                    {
+                        return Some(());
                     }
                     let node = self.problem.egraph().node(graph.node_id(candidate));
                     // Only guards and fold scopes can discount an operand.
@@ -175,7 +199,15 @@ impl<S: Settling> Settlement<'_, S> {
                         continue;
                     }
                     let price = self.pricer.price(candidate, node);
-                    if price.key < old.key && self.improve(candidate, price, order, affected)? {
+                    assert!(
+                        !rejected || price.key >= old.key,
+                        "stale component rejection"
+                    );
+                    if price.key >= old.key {
+                        if fixed {
+                            self.waiting[slot] = usize::MAX
+                        }
+                    } else if self.improve(candidate, price, order, affected)? {
                         first = false;
                         continue 'round;
                     }
@@ -216,6 +248,10 @@ impl<S: Settling> Settlement<'_, S> {
         }
         let cyclic = graph.children(candidate).iter().any(|c| affected[c.live]);
         let accepted = !cyclic
+            && self.spend(super::decision::effort::Inputs {
+                readers: readers.len() as u128,
+                ..Default::default()
+            })
             && self.reprice(
                 Edit {
                     choice: candidate,
@@ -225,6 +261,13 @@ impl<S: Settling> Settlement<'_, S> {
                 Goal::Component,
             )?;
         if accepted {
+            // A completed component no longer uses pending counts. A later
+            // component initializes them before its first relaxation.
+            for &id in &readers {
+                for c in graph.candidates(id).chain(graph.parents(id)) {
+                    self.waiting[graph.slot(c)] = 0;
+                }
+            }
             order.retain(|&live| !affected[live]);
             order.extend_from_slice(&readers);
         }
@@ -234,9 +277,9 @@ impl<S: Settling> Settlement<'_, S> {
         Some(accepted)
     }
 
-    /// Operand order cannot affect an ordinary operation's work, variance,
-    /// reach set or longest path. Keep the first such quote. Guards and
-    /// folds have ordered scopes and must be priced individually.
+    /// Merge operand permutations only when the price is independent of
+    /// ports. Even an unsigned local head can change the operation's own
+    /// work by probing its first operand. Guards and folds have ordered scopes.
     pub(super) fn alternatives(&self, live: Live) -> Vec<Candidate> {
         let graph = self.problem.graph();
         let original = self.chosen(live);
@@ -248,6 +291,7 @@ impl<S: Settling> Settlement<'_, S> {
         for candidate in core::iter::once(original).chain(trials) {
             if let ENode::Op { op, .. } = self.problem.egraph().node(graph.node_id(candidate))
                 && !S::Work::SIGNED
+                && !self.pricer.policy().evaluator.has_local_focus()
                 && *op != OpKind::If
             {
                 let mut inputs: Vec<_> = graph.children(candidate).iter().map(|c| c.live).collect();
@@ -280,14 +324,23 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
         let mut outside = Vec::new();
         let mut history = None;
         let mut first = true;
+        let mut cursor = 0;
+        let mut positions = graph.table(0usize);
+        let mut prefix = Vec::new();
+        todo.push(root);
+        active[root] = true;
+
         loop {
-            // Project the chosen edges onto the root. Only readers in this
-            // projection can affect the comparison. An accepted edit may
-            // change the projection, so rebuild it before the next edit.
-            todo.push(root);
-            active[root] = true;
-            let mut cursor = 0;
+            let previous = todo.len();
+            let state = self.pricer.progress();
+            if !self.spend(super::decision::effort::Inputs::block(todo.len())) {
+                return Some(());
+            }
+            state.reused.set(state.reused.get() + cursor);
             while cursor < todo.len() {
+                prefix.push(todo.len());
+                positions[todo[cursor]] = cursor;
+                state.projected.set(state.projected.get() + 1);
                 for child in graph.children(self.chosen(todo[cursor])) {
                     if !active[child.live] {
                         active[child.live] = true;
@@ -307,6 +360,12 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             if eligible.is_empty() {
                 return Some(());
             }
+            if !self.spend(super::decision::effort::Inputs {
+                classes: (todo.len() - previous) as u128,
+                ..Default::default()
+            }) {
+                return Some(());
+            }
             let mut changed = false;
             let mut frontier = Frontier::new(self, &todo, history);
             let sites: Vec<_> = self
@@ -322,6 +381,8 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             }
             let mut projection = frontier.schedule(self, &sites);
             'sweep: for batch in sites.chunks(projection.batch_size()) {
+                // Debit the logical projection once per sweep. An equivalent
+                // physical tile width must not alter the program we select.
                 projection.project(self, batch);
                 for (lane, &(live, ref alternatives)) in batch.iter().enumerate() {
                     // Reverse postorder of chosen use edges. Include off-root
@@ -351,6 +412,26 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                         if graph.children(candidate).iter().any(|c| affected[c.live]) {
                             continue;
                         }
+                        // Recording an already proved rejection must not take
+                        // budget from the next distinct comparison.
+                        let replay = (R::READERS || !self.pricer.policy().evaluator.reusable())
+                            && projection.frontier.replays(graph, candidate);
+                        if replay && changed {
+                            // The observer can no longer replay the original
+                            // comparison after a preceding edit changed its inputs.
+                            continue;
+                        }
+                        if !replay
+                            && !self.spend(super::decision::effort::Inputs {
+                                trials: 1,
+                                readers: (readers.len() + outside.len()) as u128,
+                                ..Default::default()
+                            })
+                        {
+                            break;
+                        }
+                        let state = self.pricer.progress();
+                        state.trials.set(state.trials.get() + 1);
                         let node = self.problem.egraph().node(graph.node_id(candidate));
                         let price = self.pricer.price(candidate, node);
                         // After one win the other lanes describe the old projection.
@@ -365,15 +446,24 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                         } else {
                             self.trial(&mut projection, lane, edit)
                         };
+                        if prediction.is_some() {
+                            let state = self.pricer.progress();
+                            state.deltas.set(state.deltas.get() + 1);
+                        }
                         if prediction == Some(false) {
                             continue;
                         }
                         let won = self.reprice(edit, Goal::Root(root))?;
+                        assert!(!replay || !won, "stale guard rejection");
                         assert!(
                             prediction.is_none_or(|expected| expected == won),
                             "incremental winner disagrees with settlement"
                         );
                         changed |= won;
+                        if won {
+                            let state = self.pricer.progress();
+                            state.wins.set(state.wins.get() + 1);
+                        }
                     }
                     if changed {
                         for &id in outside.iter().rev() {
@@ -393,7 +483,17 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                     for id in readers.drain(..).chain(outside.drain(..)) {
                         affected[id] = false;
                     }
+                    if self.pricer.progress().exhausted.get() {
+                        return Some(());
+                    }
                     if changed {
+                        // Exactly one outgoing edge list changed. Discovery and
+                        // order through its queue insertion are still valid.
+                        cursor = positions[live];
+                        for id in todo.drain(prefix[cursor]..) {
+                            active[id] = false;
+                        }
+                        prefix.truncate(cursor);
                         break 'sweep;
                     }
                 }
@@ -403,9 +503,6 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             }
             first = false;
             history = projection.frontier.history;
-            for id in todo.drain(..) {
-                active[id] = false;
-            }
         }
     }
 }

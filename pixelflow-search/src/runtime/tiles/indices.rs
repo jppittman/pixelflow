@@ -18,6 +18,15 @@ pub enum Domains {
     Spatial,
     /// Also accepts an immutable snapshot of each demanded index table.
     WithIndices,
+    /// Pixel inputs fixed for a particular page. The binder must give
+    /// every spatial producer the corresponding coordinate snapshot.
+    Paged([pixelflow_ir::arena::UniformIdentity; 3]),
+}
+
+impl Domains {
+    pub(crate) fn scheduled(self, id: pixelflow_ir::arena::UniformIdentity) -> bool {
+        matches!(self, Self::Paged(slots) if slots.contains(&id))
+    }
 }
 
 pub(crate) struct Projection {

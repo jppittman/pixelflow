@@ -518,6 +518,13 @@ impl LatticeShape {
         self.0
     }
 
+    /// One exact integer domain per lattice axis, before origin and warp.
+    #[must_use]
+    pub fn indices(self) -> [crate::fold::IndexDomain; crate::arena::COORD_AXES] {
+        self.0
+            .map(|n| crate::fold::IndexDomain::new(0..n.into(), 1))
+    }
+
     /// How many times this lattice evaluates a value whose dependencies are
     /// `deps` — the weight its cost carries in the whole program.
     ///

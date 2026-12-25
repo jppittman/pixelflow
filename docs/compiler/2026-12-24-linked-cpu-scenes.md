@@ -2,12 +2,85 @@
 
 [Compiler paths](../COMPILER_PATHS.md) · [Graphics](../../pixelflow-graphics/src/render/intent.md) · [Lattice](../../pixelflow-core/src/lattice/intent.md) · [Code generation](../../pixelflow-codegen/intent.md)
 
-For a fixed scene, target, set of immutable inputs and finite set of
-extents, the build can own all search and emission. Resize selects a
-schedule and allocates fresh state. Binding supplies actual frame
-arguments. A linked scene contains no rendered frames.
+A fixed field, target and set of immutable inputs let the build own search
+and emission. A linked scene stores programs, tables and scheduling data.
+Every frame still evaluates the field at its actual coordinates.
 
-## Build
+## Adaptive build
+
+Create one archive and choose a [viewport](../../pixelflow-graphics/src/render/contract/archive/resize.rs)
+with the authored lattice extent. Call `field.bake(viewport, &mut archive)`
+or `field.bake_with_search(viewport, &mut archive, model)` for an explicit
+policy. Each public argument must admit all finite values and have a
+default. A failed bake returns an error and leaves the archive ready for
+another attempt. Store the returned record under the reference extent and
+follow steps 3 and 4 below. A library accepts either one parametric root
+or a collection of fixed plans. Import `LinkedScene` and call
+`lattice.scene(&library)` with the actual extent.
+The older raw-field `compile_scene` APIs still invoke the compiler.
+
+Choose `Viewport::Pixels(reference.extent)` for absolute pixel coordinates
+or `Viewport::Fit(reference.extent)` for a centered reference rectangle at
+a uniform scale. Fit maps pixel
+centers back into the authored field and evaluates outside the rectangle
+if necessary. Neither contract can infer a Rust branch that constructed
+different art at a different size.
+
+The reference plan fixes which spatial and index producers are available
+at every size. A general entry evaluates the same field over precompiled
+64-pixel spans and points. Measure both sizes because page count and
+producer demand can change.
+
+### What changes on resize
+
+The [frame planner](../../pixelflow-graphics/src/render/packed.rs) sees
+the coordinate map before extraction. The reference extent fixes the
+local address space of a page. A larger viewport is covered by translated
+pages of the same program. A smaller viewport or a partial page samples
+only its visible rectangle. The viewport is always evaluated at its own
+pixel centers. The build never stores rendered frames.
+
+The [placement domain](../../pixelflow-search/src/runtime/tiles/indices.rs)
+marks the three private coordinate arguments as fixed during execution of
+each page. No shading input acquires that privilege. Spatial producers can
+therefore use those arguments. The residual and every selected producer
+use the same coordinate binding. The layout stores their common argument
+slots, the original demand windows and gates, the discrete producers,
+the selected native entries and any guarded variant.
+
+[PageCache](../../pixelflow-core/src/lattice/manifold/cache.rs) identifies
+a plane by the immutable producer and the bits of the coordinate arguments
+it actually reads. Equal projections share a plane. A different projection
+allocates cold storage and fills tiles on demand. The reference set and
+the current working set stay resident. Earlier submitted frames retain
+their own snapshots and may complete in any order. Each new physical
+plane reserves its full page shape, even for a narrow edge.
+[Ordinary index tables](../../pixelflow-core/src/lattice/materialize/indices.rs)
+share their latest demanded snapshot when the actual argument bits agree.
+Moving windows keep the origin-aware history protocol.
+
+The [compiled scheduling routine](../../pixelflow-core/src/lattice/manifold/spans.rs)
+uses the operation prices of the selected residual. The build resolves
+fixed bounds as in frame placement. Each unresolved loop starts at zero
+trips for the initial price. Pass every actual bound slot to
+`library.schedule_with(extent, &[(input_slot, value), ...])` before drawing.
+Bounds are pinned for the lifetime of that schedule. Missing slots and
+invalid ranges fail explicitly. Computed or index-dependent bounds require
+a different summary and are rejected. Ordinary shading inputs can change
+with every frame.
+
+The scheduler cancels the complete spans common to both tail covers.
+For page height H and width remainder r, compare H × r × point plus the
+price of the additional active point text against H × span. An overlapping
+last span must end inside the page and requires width at least 64. Exact
+multiples use no tail. Both entries are linked. The `bands.cover` row
+prices calls and text. Dimension changes update the score by differences
+in multiplicities. Changing a loop bound re-evaluates the saved fold
+contraction. Selection of spatial and index producers stays fixed across
+sizes. Reopening frame extraction or generating code is never part of
+this update.
+
+## Fixed build
 
 1. Create one [Archive](../../pixelflow-core/src/lattice/manifold/archive.rs)
    per family. For each supported extent, construct the authored scene
@@ -34,12 +107,12 @@ arguments. A linked scene contains no rendered frames.
 
 ## Resize and execute
 
-Use `library.schedule([w, h])` before replacing the current program. An
-unprepared size returns an error. A scene that computes scale from Rust
+Use `library.schedule([w, h])` before replacing the current program. For a
+fixed-only archive, an unprepared size returns an error. A scene that computes scale from Rust
 integers can have different constants and even different structure at the
 next extent. The shape alone cannot retarget that code.
 
-The program has fresh buffer identities, cache validity and argument
+Each fixed program has fresh buffer identities, cache validity and argument
 slots. Its projected demand windows and gates come from the build. Only
 immutable tables and executable text can be shared across the family.
 A missing worker shape in a linked plan is an error. Test with changing

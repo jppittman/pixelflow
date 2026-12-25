@@ -14,7 +14,7 @@
 //!
 //! Fixtures:
 //! - A guarded `If` kernel (mirrors
-//!   `pixelflow-codegen/tests/collapse_paths.rs`'s
+//!   `pixelflow-codegen/src/pipeline/tests/collapse_paths.rs`'s
 //!   `an_if_blends_and_branches`), at a shape wide enough for the guard
 //!   to actually fire.
 //! - The glyph `8` at 32px, composed with `.at(x+0.5, y+0.5)`, compiled

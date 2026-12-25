@@ -66,7 +66,9 @@ impl Space {
         let (a, r) = win.to_arena(&g, root);
         let (a, r) = a.relink(r, src.a.buffers(), src.a.uniforms());
         let (a, r) = pixelflow_ir::passes::lower_dwrt_owned(&a, r).expect("lower baseline");
-        let code = pixelflow_codegen::emit::compile(&a, r, SHAPE).expect("emit baseline");
+        let code = pixelflow_codegen::jit_cache::FrameImages::new(None)
+            .profile_extracted(a.term(r), SHAPE)
+            .expect("emit baseline");
         let elapsed = start.elapsed();
         assert!(
             elapsed <= WALL,
@@ -295,7 +297,9 @@ impl Catalog<'_> {
         };
         let (a, r) = pixelflow_ir::passes::lower_dwrt_owned(&a, r).expect("forced lowering");
         assert_eq!(a.uniforms(), self.src.a.uniforms(), "caller binding order");
-        let code = pixelflow_codegen::emit::compile(&a, r, SHAPE).expect("emit alternative");
+        let code = pixelflow_codegen::jit_cache::FrameImages::new(None)
+            .profile_extracted(a.term(r), SHAPE)
+            .expect("emit alternative");
         let image = code.code.as_bytes();
         let key = a.term(r).key().bits();
         let id = if let Some(&old) = self.images.get(image) {
@@ -479,7 +483,9 @@ fn reload(src: &Source, space: &Space, entry: &Value, out: &Path) -> Product {
     assert_eq!(a.term(r).key().bits(), p["term"]);
     let (a, r) = pixelflow_ir::passes::lower_dwrt_owned(&a, r).expect("lower frozen candidate");
     assert_eq!(a.term(r).key().bits(), p["key"]);
-    let code = pixelflow_codegen::emit::compile(&a, r, SHAPE).expect("recompile candidate");
+    let code = pixelflow_codegen::jit_cache::FrameImages::new(None)
+        .profile_extracted(a.term(r), SHAPE)
+        .expect("recompile candidate");
     let image = fs::read(out.join(format!("{}.bin", p["image"]))).unwrap();
     assert!(
         code.code.as_bytes() == image,
@@ -554,7 +560,7 @@ fn validate(out: &Path, src: &Source, learned: &Space, prior: &Space, clock: &mu
 // Cross each expression with both legal sweep orders. Only the sweep
 // weights change. Later code generation (e.g. grouping) follows normally.
 fn sweeps(out: &Path, src: &Source, learned: &Space, prior: &Space, clock: &mut BenchSession) {
-    use pixelflow_codegen::emit::compile_term_with_schedule;
+    use pixelflow_codegen::jit_cache::FrameImages;
     use pixelflow_pipeline::jit_bench::lattice::Trial;
     use pixelflow_search::{egraph::decision::Site, runtime::tiles::sweep::Weights};
     let window: u64 = std::env::var("PF_FORCE_WINDOW").unwrap().parse().unwrap();
@@ -593,10 +599,16 @@ fn sweeps(out: &Path, src: &Source, learned: &Space, prior: &Space, clock: &mut 
                 shared.lock().unwrap().push(json!({"site":obs.site.row(),"score":obs.score,"inputs":obs.inputs,"columns":obs.columns,"weights":obs.weights}));
             }
         });
-        let native = compile_term_with_schedule(t, SHAPE, &audit).unwrap();
+        let native = FrameImages::new(Some(&audit))
+            .profile_extracted(t, SHAPE)
+            .unwrap();
         assert!(native.code.as_bytes() == p.image);
-        let x = compile_term_with_schedule(t, SHAPE, &rows).unwrap();
-        let y = compile_term_with_schedule(t, SHAPE, &cols).unwrap();
+        let x = FrameImages::new(Some(&rows))
+            .profile_extracted(t, SHAPE)
+            .unwrap();
+        let y = FrameImages::new(Some(&cols))
+            .profile_extracted(t, SHAPE)
+            .unwrap();
         assert!(
             x.code.as_bytes() != y.code.as_bytes(),
             "sweep reversal failed"
