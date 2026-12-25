@@ -424,6 +424,8 @@ pub mod grid {
     use super::{
         CompileError, CompiledKernel, Kernel, LatticeShape, Linked, SearchModel, emit, explicit,
     };
+    use pixelflow_search::representation::JointKey;
+
     /// The shape and origin for a single bound row program.
     #[derive(Clone, Copy, Debug)]
     pub struct Grid {
@@ -446,11 +448,45 @@ pub mod grid {
     /// the executable prevents calling specialized rows at a different grid.
     pub struct GridRows {
         code: CompiledKernel,
-        origin: [f32; 2],
+        grid: Grid,
+        strip: Option<Strip>,
+    }
+
+    /// The immutable word for each reachable code, in increasing order.
+    struct Strip {
+        key: JointKey,
+        words: Box<[u32]>,
+    }
+
+    impl Strip {
+        fn fill(key: JointKey, producer: &CompiledKernel, grid: Grid) -> Self {
+            assert_eq!(producer.tables, 0, "a joint producer cannot read a table");
+            let count = key.keys() as usize;
+            let mut words = vec![0_u32; count].into_boxed_slice();
+            let ctx = emit::CallContext {
+                tables: core::ptr::null(),
+                uniforms: core::ptr::null(),
+                origin: grid.origin.as_ptr(),
+            };
+            // SAFETY: the selected field has no captures. The same bound
+            // origin is live here and the emitted producer writes count
+            // words in a single row, including any partial final vector.
+            unsafe { producer.call_tables(ctx, words.as_mut_ptr().cast(), count) }
+            Self { key, words }
+        }
     }
 
     impl GridRows {
+        /// The selected joint projection, or None for direct execution.
+        /// A projected entry has already computed one output word per key.
+        #[must_use]
+        pub fn joint_key(&self) -> Option<&JointKey> {
+            self.strip.as_ref().map(|s| &s.key)
+        }
+
         /// The selected implementation, including its constant pool.
+        /// For a materialized grid these are the one-row producer bytes.
+        /// Use [Self::call] to render the complete grid in either case.
         #[must_use]
         pub fn as_bytes(&self) -> &[u8] {
             self.code.as_bytes()
@@ -459,13 +495,31 @@ pub mod grid {
         /// Run on the bound region.
         ///
         /// # Safety
-        /// The same table, uniform and output requirements as
-        /// [CompiledKernel::call_tables] apply. The origin is supplied here.
+        /// The table and uniform requirements of [CompiledKernel::call_tables]
+        /// apply. The entry supplies its bound origin. For the original W by H
+        /// grid, `out` must be writable for (H − 1) × pitch + W aligned words.
+        /// Pitch is in f32 elements, including any row padding.
         pub unsafe fn call(&self, inputs: GridInputs, out: *mut f32, pitch: usize) {
+            if let Some(strip) = &self.strip {
+                let [width, height] = self.grid.shape.extent().map(|n| n as usize);
+                for y in 0..height {
+                    let offset = y * strip.key.step() as usize;
+                    let row = &strip.words[offset..offset + width];
+                    // SAFETY: the caller supplies each writable row. The
+                    // source belongs to this grid and cannot alias that
+                    // output. Only the active words are copied.
+                    unsafe {
+                        out.add(y * pitch)
+                            .cast::<u32>()
+                            .copy_from_nonoverlapping(row.as_ptr(), width);
+                    }
+                }
+                return;
+            }
             let ctx = emit::CallContext {
                 tables: inputs.tables,
                 uniforms: inputs.uniforms,
-                origin: self.origin.as_ptr(),
+                origin: self.grid.origin.as_ptr(),
             };
             // SAFETY: the origin lives through the synchronous call. The
             // remaining pointers are covered by the caller's contract.
@@ -492,13 +546,14 @@ pub mod grid {
             grid.origin.into_iter().all(f32::is_finite),
             "nonfinite sampling origin"
         );
-        let result = crate::pipeline::ScheduledRows { kernel, model }
-            .compile(grid.shape, Some(grid.origin))?;
+        let (result, key) = crate::pipeline::ScheduledRows { kernel, model }.grid(grid)?;
+        let strip = key.map(|key| Strip::fill(key, &result.code, grid));
         Ok(explicit(
             kernel,
             GridRows {
                 code: result.code,
-                origin: grid.origin,
+                grid,
+                strip,
             },
         ))
     }
@@ -859,6 +914,28 @@ mod tests {
                 crate::platform_search_model(),
             )
             .expect("expected a grid precondition failure");
+        }
+
+        #[test]
+        fn a_joint_coordinate_cannot_cover_a_second_reader_or_a_capture() {
+            let x = Kernel::x();
+            let y = Kernel::y();
+            let cut = x.add(&y.mul(&Kernel::constant(3.))).sin();
+            let model = crate::platform_search_model();
+            let grid = grid::Grid {
+                shape: TEST_SHAPE,
+                origin: [0.; 2],
+            };
+            let compile = |k: &Kernel| grid::compile_grid(k, grid, model).unwrap().kernel;
+            let shared = compile(&cut);
+            let key = shared
+                .joint_key()
+                .expect("one coordinate supplies the entire sine");
+            assert_eq!((key.step(), key.keys()), (3, 253));
+            let independent = cut.add(&x);
+            assert!(compile(&independent).joint_key().is_none());
+            let live = pixelflow_ir::Uniform::new(2.);
+            assert!(compile(&cut.add(&live.kernel())).joint_key().is_none());
         }
 
         #[test]

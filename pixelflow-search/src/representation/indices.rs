@@ -33,6 +33,11 @@ impl<const N: usize> Arithmetic<[i64; N]> for Differences {
 }
 
 impl<const N: usize> IndexExpr<N> {
+    /// Signed coefficients in units of 2^(-fractional bits).
+    pub(super) fn coefficients(self) -> ([i64; N], u32) {
+        (self.0.id, self.0.frac)
+    }
+
     /// A literal on the same dyadic grid used by kernel lowering.
     ///
     /// # Panics

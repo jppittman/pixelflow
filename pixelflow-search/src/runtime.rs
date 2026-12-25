@@ -393,6 +393,52 @@ pub struct ColumnProgram {
     pub product: Option<ProductFold>,
 }
 
+/// The selected row program together with the work its direct schedule
+/// will issue. Keep the price with its shape until placement is decided.
+pub struct RowSelection<L> {
+    program: ColumnProgram,
+    layout: Option<L>,
+    shape: LatticeShape,
+    lanes: NonZeroU32,
+    settled: Option<u128>,
+}
+
+impl<L> RowSelection<L> {
+    /// Offer a closed grid traversal if one shared key suffices for the
+    /// whole selected expression. The shape and the bound origin scope
+    /// this proof. A tie preserves the original layout.
+    #[must_use]
+    pub fn joint_key(
+        &self,
+        origin: [f32; 2],
+        model: &SearchModel,
+    ) -> Option<crate::representation::JointKey> {
+        if self.program.product.is_some() {
+            return None;
+        }
+        let (arena, root) = self.program.term.as_ref();
+        let term = arena.term(*root);
+        if !term.env().buffers.is_empty() || !term.env().uniforms.is_empty() {
+            return None;
+        }
+        let key = crate::representation::JointKey::prove(term, self.shape, origin)?;
+        let field = pixelflow_ir::Kernel::from_parts(arena.clone(), *root);
+        let work = tiles::JointWork {
+            kernel: &field,
+            lanes: self.lanes,
+            settled: self.settled,
+        };
+        let (direct, materialized) = tiles::joint_price(work, &key, model);
+        (materialized < direct).then_some(key)
+    }
+
+    /// Consume the selection for emission on its original grid.
+    #[must_use]
+    pub fn into_parts(self) -> (ColumnProgram, Option<L>) {
+        (self.program, self.layout)
+    }
+}
+
 /// One legal mixed-width schedule of a settled consumer. Both matrices
 /// count the same complete groups. Partial vectors retain their original price.
 pub struct LaneLayout<L> {
@@ -536,10 +582,30 @@ impl<'a> RowSearch<'a> {
         target: RowTarget,
         layouts: impl FnMut(&ColumnProgram, &SearchModel) -> Result<Vec<LaneLayout<L>>, E>,
     ) -> Result<(ColumnProgram, Option<L>), E> {
+        self.select_rows(target, layouts)
+            .map(RowSelection::into_parts)
+    }
+
+    /// Select the same row layouts and retain the direct schedule price
+    /// for a subsequent comparison on a bound grid.
+    ///
+    /// # Errors
+    /// Propagates extraction and target legalization failures.
+    pub fn select_rows<L, E: From<OptimizationError>>(
+        &mut self,
+        target: RowTarget,
+        layouts: impl FnMut(&ColumnProgram, &SearchModel) -> Result<Vec<LaneLayout<L>>, E>,
+    ) -> Result<RowSelection<L>, E> {
         if self.term.has_precision() {
             return self.extract_precision(target, layouts);
         }
-        Ok((self.extract_ordinary(target)?, None))
+        Ok(RowSelection {
+            program: self.extract_ordinary(target)?,
+            layout: None,
+            shape: self.shape,
+            lanes: target.lanes,
+            settled: None,
+        })
     }
 
     /// Request product reductions only on tiers that support them.

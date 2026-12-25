@@ -53,3 +53,10 @@
 [Shared search and target decisions](../../docs/MASTER_PLAN.md#shared-search-and-target-decisions)
 · [Factorization](../../docs/DENOTATION.md#7-variance-is-factorization-the-schedule-is-a-factorization-of-the-domain)
 · [Backend boundaries](../../docs/language/2026-10-15-kernels-evaluate-kernels.md)
+
+## Bound coordinate classes
+
+The [joint coordinate proof](../../docs/compiler/2026-12-25-joint-coordinate-classes.md)
+belongs to a single selected program, origin and extent. The row compiler
+emits the winning traversal once. A materialized grid owns the immutable
+values and copies only the active width on each call.

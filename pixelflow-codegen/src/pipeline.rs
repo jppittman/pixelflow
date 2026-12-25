@@ -3,12 +3,14 @@
 
 use crate::emit::{self, CompileResult};
 use crate::isa::{self, Isa, Target};
+use crate::jit_cache::grid::Grid;
 use crate::{
     error::CompileError,
     pass::Pass,
     schedule::{legalization, schedule_for_batches},
 };
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Term};
+use pixelflow_search::representation::JointKey;
 /// The term as the CPU compiles it for a lattice of `shape`, one
 /// step before scheduling: spelled through the traversal's binders at this
 /// host's lane width, every op legal. For tools that read the arena a compile would
@@ -224,7 +226,7 @@ pub fn compile_rows_with_schedule(
     shape: LatticeShape,
     model: &pixelflow_search::egraph::decision::SearchModel,
 ) -> Result<CompileResult, CompileError> {
-    ScheduledRows { kernel, model }.compile(shape, None)
+    ScheduledRows { kernel, model }.compile(shape, RowScope::General)
 }
 
 /// Explicit policies, with or without a certified sampling origin, use the
@@ -235,10 +237,19 @@ pub(crate) struct ScheduledRows<'a> {
 }
 
 impl ScheduledRows<'_> {
-    pub(crate) fn compile(
+    pub(crate) fn grid(
+        self,
+        grid: Grid,
+    ) -> Result<(CompileResult, Option<JointKey>), CompileError> {
+        let mut key = None;
+        let entry = self.compile(grid.shape, RowScope::Grid(grid, &mut key))?;
+        Ok((entry, key))
+    }
+
+    fn compile(
         self,
         shape: LatticeShape,
-        origin: Option<[f32; 2]>,
+        scope: RowScope<'_>,
     ) -> Result<CompileResult, CompileError> {
         let Self { kernel, model } = self;
         let abi = &kernel.link_signature().expanded;
@@ -247,7 +258,6 @@ impl ScheduledRows<'_> {
         let model = local.as_ref();
         let rows = model.for_rows(search.row_kind());
         let mut search = search.with_search(&rows);
-        let scope = origin.map_or(RowScope::General, RowScope::Grid);
         let (machine, tables) = RowEmitter {
             target: isa::target(),
             model: &rows,
@@ -271,7 +281,7 @@ struct RowEmitter<'m> {
 enum RowScope<'a> {
     General,
     Band(&'a mut Option<pixelflow_search::runtime::ColumnProgram>),
-    Grid([f32; 2]),
+    Grid(Grid, &'a mut Option<JointKey>),
 }
 
 fn row_target(target: Target, shape: LatticeShape) -> pixelflow_search::runtime::RowTarget {
@@ -378,11 +388,12 @@ impl<'m> RowEmitter<'m> {
         scope: RowScope<'_>,
     ) -> Result<(emit::Machine, usize), CompileError> {
         let shape = search.shape();
-        let (witness, origin) = match scope {
+        let (witness, bound) = match scope {
             RowScope::General => (None, None),
             RowScope::Band(witness) => (Some(witness), None),
-            RowScope::Grid(origin) => (None, Some(origin)),
+            RowScope::Grid(grid, storage) => (None, Some((grid, storage))),
         };
+        let origin = bound.as_ref().map(|(grid, _)| grid.origin);
         if let Some(program) = witness.as_deref().and_then(Option::as_ref) {
             assert!(
                 program.product.is_none(),
@@ -390,14 +401,28 @@ impl<'m> RowEmitter<'m> {
             );
             return self.emit_rows(program, shape, link);
         }
-        let (program, narrow) =
-            search.extract_layouts(row_target(self.target, shape), |candidate, _prices| {
+        let selection =
+            search.select_rows(row_target(self.target, shape), |candidate, _prices| {
                 self.layouts(
                     candidate,
                     crate::program::half::Grid { shape, origin },
                     link,
                 )
             })?;
+        // The selected scalar term is common to both traversals. Keep
+        // shape-specific fold products and the arbitrary-origin ABI out of
+        // this proof. A smaller traversal needs its own native schedule.
+        if let Some((grid, storage)) = bound
+            && link.uniforms.is_empty()
+            && link.buffers.is_empty()
+            && let Some(key) = selection.joint_key(grid.origin, self.model)
+        {
+            let producer = LatticeShape::new([key.keys(), 1]);
+            *storage = Some(key);
+            let (program, _) = selection.into_parts();
+            return self.emit_rows(&program, producer, link);
+        }
+        let (program, narrow) = selection.into_parts();
         if let Some(narrow) = narrow {
             assert!(
                 witness.is_none() && program.product.is_none(),

@@ -78,7 +78,7 @@ impl MemberRates {
 
 /// Charge a partial final vector as a full issue. Mixed layouts
 /// replace only complete groups of these ordinary vectors.
-fn batches(shape: LatticeShape, lanes: NonZeroU32) -> LatticeShape {
+pub(super) fn batches(shape: LatticeShape, lanes: NonZeroU32) -> LatticeShape {
     let [x, y] = shape.extent();
     LatticeShape::new([x.div_ceil(lanes.get()), y])
 }
@@ -124,7 +124,7 @@ impl Problem<'_> {
         &mut self,
         layouts: &mut impl FnMut(&ColumnProgram, &SearchModel) -> Result<Vec<LaneLayout<L>>, E>,
         term: Term<'_>,
-    ) -> Result<(u128, (ColumnProgram, Option<L>)), E> {
+    ) -> Result<(u128, RowSelection<L>), E> {
         let program = RowSearch::new(term, self.shape)
             .with_search(self.model)
             .extract_ordinary(self.target)?;
@@ -194,6 +194,7 @@ impl Problem<'_> {
         );
         self.trial += 1;
         let mut layout = None;
+        let mut dag = base.dag;
         for candidate in candidates {
             let visits = tiles::Frequencies::rows(candidate.groups);
             let arithmetic = |m: &OperationMatrix, weights: node::Weights| {
@@ -244,9 +245,19 @@ impl Problem<'_> {
             if quote < cost {
                 cost = quote;
                 layout = Some(candidate.layout);
+                dag = inputs.dag;
             }
         }
-        Ok((cost, (program, layout)))
+        Ok((
+            cost,
+            RowSelection {
+                program,
+                layout,
+                shape: self.shape,
+                lanes: self.target.lanes,
+                settled: Some(dag),
+            },
+        ))
     }
 }
 
@@ -255,7 +266,7 @@ impl RowSearch<'_> {
         &self,
         target: RowTarget,
         mut layouts: impl FnMut(&ColumnProgram, &SearchModel) -> Result<Vec<LaneLayout<L>>, E>,
-    ) -> Result<(ColumnProgram, Option<L>), E> {
+    ) -> Result<RowSelection<L>, E> {
         let mut problem = Problem {
             shape: self.shape,
             target,

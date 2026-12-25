@@ -39,6 +39,7 @@ use pixelflow_ir::{
 pub use work::{
     Frequencies, TileWork, operation_matrix, tabulation_cost, tabulation_cost_with_search,
 };
+pub(crate) use work::{JointWork, joint_price};
 
 /// A complete tiling. Invoke the inner program at each tile's global pixel
 /// center origin, supplying the integer tile indices in block order.
