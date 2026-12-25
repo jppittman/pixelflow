@@ -1,6 +1,9 @@
 //! A learned arm is (expression cost, physical sweep). One graph, one
 //! extraction and one emission at inference. During fitting only, evaluate
 //! the crossed decisions in the same kernel, caller slots and graph.
+mod boxes;
+mod domain;
+mod factors;
 use super::*;
 use pixelflow_codegen::{emit::compile_term_with_schedule, platform_search_model};
 use pixelflow_ir::{LatticeShape, Variance};
@@ -102,17 +105,36 @@ fn policy(dir: &Path, name: &str) -> Arm {
     assert_eq!(h.labels, roster().0);
     Arm::Learned(Arc::new(h))
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    Unrestricted,
+    Zero64,
+}
 struct Graph {
+    report: factors::Report,
     g: EGraph,
     root: EClassId,
     stats: OptimizerStats,
     q: Query,
 }
 impl Graph {
-    fn new(src: &Source, arm: &Arm, start: Instant, dict: Option<&Dictionary>) -> Self {
+    fn new(
+        src: &Source,
+        arm: &Arm,
+        start: Instant,
+        dict: Option<&Dictionary>,
+        scope: Scope,
+    ) -> Self {
         let t = src.a.term(src.r);
         let mut opt = optimizer();
         let (mut graph, seed) = seed_with_witness(t, &opt).unwrap();
+        let mut report = factors::Report::default();
+        if scope == Scope::Zero64 {
+            assert_eq!(SHAPE.extent(), [64, 64]);
+            report.specialize(&mut graph, &seed);
+            assert!(report.applied() < CAP);
+            opt = opt.budget(Budget::Applications(CAP - report.applied()));
+        }
         let (q, structured) = if let Some(d) = dict {
             d.read(t)
         } else {
@@ -126,7 +148,7 @@ impl Graph {
                 .expect("setup exhausted ceiling"),
         );
         let stats = opt.saturate_term(&mut graph);
-        assert!(stats.applications <= CAP);
+        assert!(stats.applications + report.applied() <= CAP);
         assert!(!matches!(
             stats.stop,
             pixelflow_search::egraph::native::SaturationStop::Timeout
@@ -138,11 +160,12 @@ impl Graph {
             root,
             stats,
             q: structured,
+            report,
         }
     }
     // All choices, including the shared pass and exact root replays,
     // see the same scope frequencies.
-    fn extract(&self, src: &Source, cols: Option<bool>, base: &CostModel) -> Term {
+    fn extract(&mut self, src: &Source, cols: Option<bool>, base: &CostModel) -> Term {
         let (choices, price) = if let Some(columns) = cols {
             let c = Tariff {
                 base,
@@ -153,6 +176,7 @@ impl Graph {
             let incumbent = optimizer().extract(&self.g, self.root, self.stats.clone());
             (incumbent.choices().to_vec(), incumbent.cost)
         };
+        self.report.selected(&self.g, self.root, &choices);
         let (a, r) = witness::arena_of(&self.g, self.root, &choices);
         let (a, r) = a.relink(r, src.a.buffers(), src.a.uniforms());
         let (a, r) = pixelflow_ir::passes::lower_dwrt_owned(&a, r).expect("legalize");
@@ -250,7 +274,7 @@ fn collect(dir: &Path) {
         }
         eprintln!("training {i}/{} {}", inputs.len(), src.name);
         let start = Instant::now();
-        let graph = Graph::new(src, &arm, start, None);
+        let mut graph = Graph::new(src, &arm, start, None, Scope::Unrestricted);
         let search = start.elapsed();
         let a = graph.extract(src, Some(false), &platform_search_model().costs);
         let b = graph.extract(src, Some(true), &platform_search_model().costs);
@@ -282,6 +306,8 @@ fn collect(dir: &Path) {
 
 pub(super) fn run(mode: &str, dir: &Path) {
     match mode {
+        "joint-domain" => domain::run(dir, 16),
+        "joint-smoke" => domain::run(dir, 1),
         "joint-collect" => collect(dir),
         "joint-fit" => fit(dir),
         "joint-keys" => tokens(dir),
@@ -646,13 +672,16 @@ impl Experiment {
         }
     }
     fn compile(&self, src: &Source, arm: &str) -> Entry {
+        self.compile_in(src, arm, Scope::Unrestricted)
+    }
+    fn compile_in(&self, src: &Source, arm: &str, scope: Scope) -> Entry {
         let start = Instant::now();
         let rank = if arm == "static" {
             &self.fixed
         } else {
             &self.rank
         };
-        let graph = Graph::new(src, rank, start, self.dictionary.as_ref());
+        let mut graph = Graph::new(src, rank, start, self.dictionary.as_ref(), scope);
         let search = start.elapsed();
         let (expr, sweep) = match arm {
             "learned" | "static" => (None, None),
@@ -682,7 +711,7 @@ impl Experiment {
             .expect("emit chosen program");
         let elapsed = start.elapsed();
         assert!(elapsed <= WALL, "{} {arm} exceeded {elapsed:?}", src.name);
-        let log = json!({"arm":arm,"ns":elapsed.as_nanos(),"search":search.as_nanos(),"inference":(decision-search).as_nanos(),"extract":(extraction-decision).as_nanos(),"emit":(elapsed-extraction).as_nanos(),
+        let log = json!({"arm":arm,"scope":format!("{scope:?}"),"proof":graph.report,"charged":graph.stats.applications+graph.report.applied(),"ns":elapsed.as_nanos(),"search":search.as_nanos(),"inference":(decision-search).as_nanos(),"extract":(extraction-decision).as_nanos(),"emit":(elapsed-extraction).as_nanos(),
         "applications":graph.stats.applications,"classes":graph.stats.classes,"unions":graph.stats.unions,"stop":format!("{:?}",graph.stats.stop),"expr":expr,"sweep":sweep,"cost":term.dag,"key":term.key(),"bytes":bytes.code.as_bytes().len()});
         Entry {
             t: term,
