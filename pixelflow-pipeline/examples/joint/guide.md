@@ -306,3 +306,45 @@ preference lowers priority and may still run. Compare `held.jsonl` and
 `images/` to distinguish a change in search from a change in executable
 code. A cross-revision baseline requires a separate build and matching
 input expression keys.
+
+### Force alternatives and test their schedules
+
+After `preunion eval`, the lab can replay a held-out shader with both
+frozen policies. It checks the original input, search counts, selected term
+and emitted bytes. Forced extraction is offline work on those final graphs.
+Its extra native emissions and timing are outside the compile budget.
+
+```sh
+export PF_FORCE_SHADER=vesper_fractal_tree
+cargo run --release --locked -p pixelflow-pipeline --example joint_credit -- preunion force "$out"
+```
+
+One forced witness means one complete acyclic rooted choice map containing
+the requested member. For each member outside the incumbent, prefer a path
+to it changing the fewest ancestor choices. Keep settled choices elsewhere.
+If a cycle prevents that, find a finite completion under the path pins,
+then try other paths if necessary. Report members that cannot appear.
+Several members can lead to the same program. The search covers individual
+members, without enumerating all joint choices.
+
+`members.jsonl` records each target, the full surviving map and whether the
+exact ordered expression can be reconstructed in the other graph. Matching
+uses canonical operands and tries alternate owners when saturation leaves
+more than one. Each class must have a consistent choice. Image numbers
+are local to the shader. `screen.jsonl` contains randomized execution
+samples for the distinct native images and the controls.
+
+For an independent check, put a JSON array of distinct image numbers
+starting with 0 in the shader directory as `finalists.json`. Run
+`preunion confirm` with `PF_FORCE_WINDOW` set to 0 and then 1. Freeze a
+second list as `validation.json` and use later window numbers to measure
+it independently. Each trial includes a second incumbent copy. Every
+reloaded map must reproduce the saved expression and machine bytes.
+
+`preunion sweeps` crosses each validation alternative and image 0 with
+both row and column-strip orders via the existing sweep matrix. Run with
+window 0 first to save the images. Later windows check them. The four
+arms are incumbent rows, incumbent columns, alternative rows and
+alternative columns. Record original prices before intervening. All other
+scheduling and allocation decisions follow the chosen order normally.
+An expression can earn a win by changing the schedule it induces.
