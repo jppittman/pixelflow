@@ -193,6 +193,14 @@ impl<'a> Pullback<'a> {
     }
 }
 
+fn apply_direction(forward: &mut Parity<'_>, (x, y): Direction, bit: usize) {
+    let edits = [(x, bit), (y.unwrap_or(x), bit)];
+    let schedule = forward.toggle(&edits[..1 + usize::from(y.is_some())]);
+    if std::env::var_os("PF_PATH_AUDIT").is_some() {
+        eprintln!("FIT_FORWARD {schedule:?}");
+    }
+}
+
 fn fit_columns(mut policy: Policy, q: &[Query], f: &[Factor], dir: &Path, label: &str) -> Policy {
     let rows: Vec<_> = policy.columns.keys().cloned().collect();
     let mut w = vec![Column::default(); rows.len()];
@@ -210,11 +218,7 @@ fn fit_columns(mut policy: Policy, q: &[Query], f: &[Factor], dir: &Path, label:
         if let Some(y) = y {
             w[y].flip(bit);
         }
-        let edits = [(x, bit), (y.unwrap_or(x), bit)];
-        let schedule = forward.toggle(&edits[..1 + usize::from(y.is_some())]);
-        if std::env::var_os("PF_PATH_AUDIT").is_some() {
-            eprintln!("FIT_FORWARD {schedule:?}");
-        }
+        apply_direction(&mut forward, (x, y), bit);
         let after = loss(f, forward.result());
         assert_eq!(before - after, gain, "incorrect Boolean pullback");
         assert!(changes < 4096, "excessive coordinate updates");

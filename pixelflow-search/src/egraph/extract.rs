@@ -765,7 +765,7 @@ impl Selection {
         problem: Problem<'_>,
         pricing: &Pricing<'_, C>,
     ) -> ChoiceCost {
-        self.price_evaluations(problem, pricing.costs, |v| pricing.shape.evals(v))
+        self.price_evaluations(problem, pricing.costs, |v| pricing.evals(v))
     }
 
     pub(super) fn price_evaluations<C: CostFunction>(
@@ -1418,6 +1418,13 @@ pub(crate) struct Pricing<'a, C> {
     pub(crate) shape: LatticeShape,
 }
 
+impl<C: CostFunction> Pricing<'_, C> {
+    #[inline]
+    fn evals(&self, variance: Variance) -> u64 {
+        self.costs.evaluations(self.shape, variance)
+    }
+}
+
 /// A settled term, the cost of it, and what the DP that produced it claimed
 /// it was worth.
 struct CostedChoices {
@@ -1529,7 +1536,7 @@ fn costed<C: CostFunction>(
     );
     let (cost, signed) = if pricing.costs.signed_work() {
         let (cost, tree, dag) =
-            selection.price_work::<Signed, _>(at, pricing.costs, |v| pricing.shape.evals(v));
+            selection.price_work::<Signed, _>(at, pricing.costs, |v| pricing.evals(v));
         let claimed = match scale {
             CostScale::Tree => tree,
             CostScale::Dag => dag,
@@ -2282,7 +2289,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
         let var = node_variance(egraph, node, &self.var, candidate.class());
         let twin = node.literal_twin(|class| self.chosen[egraph.find(class).index()]);
         let form = twin.as_ref().unwrap_or(node);
-        let evaluations = self.dp.shape.evals(var);
+        let evaluations = self.dp.costs.evaluations(self.dp.shape, var);
         let (prior, cp_own) = node_prices(self.dp.costs, form, var, evaluations);
         let own = W::charge(
             wires::Charge {
@@ -2746,7 +2753,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> SharedPricer<'_, '
     fn local(&self, candidate: Candidate, node: &ENode, form: &ENode) -> (W, usize, Variance, u64) {
         let egraph = self.problem.egraph();
         let var = node_variance(egraph, node, &self.var, candidate.class());
-        let evaluations = self.dp.shape.evals(var);
+        let evaluations = self.dp.costs.evaluations(self.dp.shape, var);
         let (prior, cp_own) = node_prices(self.dp.costs, form, var, evaluations);
         let own = W::charge(
             wires::Charge {

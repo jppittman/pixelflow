@@ -348,3 +348,65 @@ arms are incumbent rows, incumbent columns, alternative rows and
 alternative columns. Record original prices before intervening. All other
 scheduling and allocation decisions follow the chosen order normally.
 An expression can earn a win by changing the schedule it induces.
+
+### Joint expression pricing and sweep order
+
+Use the native joint_credit example on a 64×64 lattice. Set lab to the
+release executable, seed to the completed preunion evaluation directory
+and out to a fresh path. Preserve the prior learned and fixed rule heads
+and their original input, term and machine identities.
+
+```sh
+set -eu
+mkdir "$out"
+cp -R "$seed/head.json" "$seed/prior.json" "$seed/held.jsonl" "$seed/images" "$out/"
+"$lab" preunion joint-collect "$out"
+"$lab" preunion joint-fit "$out"
+"$lab" preunion joint-eval "$out"
+```
+
+Collection runs the frozen rewrite ranker once per training expression.
+From that same graph it extracts with two sets of variance frequencies
+and times each term in both sweep orders. In constant, X, Y, XY order,
+the row prices use [1,BH,H,BH] visits and column-strip prices use
+[1,B,BH,BH] where B is the number of vector groups in a row and H the
+height. Binder-dependent nodes use the XY bucket. These are price
+estimates. The ordinary cost function retains its original frequencies.
+
+Fit uses the four measured times as a joint loss after pooling identical
+machine images and converting to integer parts per million above the
+fastest choice. The GF(2) pullback can flip either output bit or both
+at the same query coordinate. Each accepted gain must agree with a
+full replay of the loss. To refit from existing observations, copy
+corners.jsonl and corners.complete along with the seed files and skip
+collection. The joint arm selects among positive update counts using
+leave-one-source-out validation. Always compare it with prior, the
+zero-update option, even if validation favors that option.
+
+In joint-eval the first bit sets the extraction frequencies and the second
+sets the physical sweep. Each arm has its own search, one extraction and
+one emission for the compile measurement. The timing harness separately
+rebuilds the selected terms for interleaving. The four forced controls
+check term keys and native images. In rr, cr, rc and cc the first letter
+is the price axis and the second the sweep axis. The learned control uses
+the frozen exploration head and the original extraction and sweep logic.
+The static control uses the fixed rule weights. The prior uses the platform
+sweep estimate on the source for both decisions.
+
+To audit bucket collisions, start another fresh output directory and use
+the same learned weights. The dictionary includes only fingerprints
+observed in training. The token log also includes test matches for review.
+The exploration query stays unchanged.
+
+```sh
+mkdir "$checked"
+cp -R "$out/head.json" "$out/prior.json" "$out/held.jsonl" "$out/images" \
+    "$out/joint.json" "$out/corners.jsonl" "$checked/"
+"$lab" preunion joint-keys "$checked"
+"$lab" preunion joint-filtered "$checked"
+```
+
+All modes reject invalid inputs and existing measurement outputs. A
+comparison with a prior run requires the same target and fixture keys.
+The shader budget is a ceiling of 768 rewrite applications and 150 ms
+including native emission. Quiescence can finish the search early.

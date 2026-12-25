@@ -3,6 +3,7 @@
 //! target and allowance. Only the chosen action changes availability.
 //! The query is ordered structure and budget. IDs are for replay only.
 mod force;
+mod joint_sweep;
 use super::*;
 use crate::joint::flat;
 use pixelflow_codegen::dag_query::query;
@@ -445,6 +446,7 @@ fn collect(dir: &Path) {
 
 pub fn run(mode: &str, dir: &Path) {
     match mode {
+        mode if mode.starts_with("joint-") => joint_sweep::run(mode, dir),
         "force" | "confirm" | "sweeps" => force::run(dir, mode),
         "collect" => collect(dir),
         "fit" => fit(dir),

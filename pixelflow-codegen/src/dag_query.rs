@@ -61,7 +61,11 @@ fn narrow(hash: u64) -> u64 {
 }
 
 impl Sketch {
-    fn encode(&mut self, term: Term<'_>) -> Code {
+    fn encode(
+        &mut self,
+        term: Term<'_>,
+        emit: &mut impl FnMut(usize, u64, pixelflow_ir::Node<'_, ExprData>),
+    ) -> Code {
         let root = term.node();
         let dag = root.dag();
         let mut uses = dag.side_table(0usize);
@@ -74,6 +78,7 @@ impl Sketch {
         let mut codes = dag.side_table(None);
         for node in dag.iter().filter(|&n| uses[n] != 0) {
             let label = atom(node.get());
+            emit(usize::from(bucket(label) % 128), label, node);
             self.atoms |= wide(label);
             let mut tree = match node.get() {
                 ExprData::Const(lit) => pair(label, u64::from(lit.bits())),
@@ -89,7 +94,7 @@ impl Sketch {
                     if let Some(&code) = self.bodies.get(&key) {
                         Some(code)
                     } else {
-                        let code = self.encode(r.kernel().term());
+                        let code = self.encode(r.kernel().term(), emit);
                         assert!(self.bodies.insert(key, code).is_none());
                         Some(code)
                     }
@@ -101,14 +106,19 @@ impl Sketch {
                 .map(|c| codes[c].expect("missing child code"));
             for (port, child) in args.chain(body).enumerate() {
                 let wire = pair(pair(label, port as u64), child.atom);
+                emit(128 + usize::from(bucket(wire) % 128), wire, node);
                 self.wires |= wide(wire);
                 local = pair(local, child.atom);
                 tree = pair(tree, child.tree);
             }
+            emit(256 + usize::from(bucket(local) % 64), local, node);
             self.neighbors |= narrow(local);
             if uses[node] > 1 {
-                self.shared |= narrow(pair(local, uses[node] as u64));
+                let key = pair(local, uses[node] as u64);
+                emit(320 + usize::from(bucket(key) % 64), key, node);
+                self.shared |= narrow(key);
             }
+            emit(384 + usize::from(bucket(tree) % 128), tree, node);
             self.trees |= wide(tree);
             codes[node] = Some(Code { atom: label, tree });
         }
@@ -123,9 +133,22 @@ impl Sketch {
 /// Buckets may collide. This sketch must never stand in for expression identity.
 #[must_use]
 pub fn query(term: Term<'_>) -> [u64; 8] {
+    query_with_tokens(term, |_, _, _| {})
+}
+
+/// Observe support before projection into small buckets. Each callback
+/// receives a bit coordinate, the 64-bit structural fingerprint, and its
+/// owner for diagnostics. Repeated occurrences use presence semantics.
+#[must_use]
+pub fn query_with_tokens(
+    term: Term<'_>,
+    mut emit: impl FnMut(usize, u64, pixelflow_ir::Node<'_, ExprData>),
+) -> [u64; 8] {
     let mut sketch = Sketch::default();
-    let root = sketch.encode(term);
-    sketch.trees |= wide(pair(fnv1a64(b"root"), root.tree));
+    let root = sketch.encode(term, &mut emit);
+    let key = pair(fnv1a64(b"root"), root.tree);
+    emit(384 + usize::from(bucket(key) % 128), key, term.node());
+    sketch.trees |= wide(key);
     [
         sketch.atoms as u64,
         (sketch.atoms >> 64) as u64,
