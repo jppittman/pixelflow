@@ -393,6 +393,102 @@ pub struct ColumnProgram {
     pub product: Option<ProductFold>,
 }
 
+/// The selected row program together with the work its direct schedule
+/// will issue. Keep the price with its shape until placement is decided.
+pub struct RowSelection<L> {
+    program: ColumnProgram,
+    layout: Option<L>,
+    shape: LatticeShape,
+    lanes: NonZeroU32,
+    settled: Option<u128>,
+}
+
+/// The first sample and extent of a bound lattice.
+#[derive(Clone, Copy, Debug)]
+pub struct SamplingGrid {
+    /// Number of samples along each axis.
+    pub shape: LatticeShape,
+    /// Cartesian coordinates of the first sample.
+    pub origin: [f32; 2],
+}
+
+impl RowPricing<'_> {
+    /// Reprice the closed expression selected by the frame placement pass.
+    /// No row layout has been scheduled at this point.
+    #[must_use]
+    pub fn placed_key(
+        self,
+        field: &pixelflow_ir::Kernel,
+        SamplingGrid { shape, origin }: SamplingGrid,
+    ) -> Option<crate::representation::JointKey> {
+        if !field.buffers().is_empty() || !field.uniforms().is_empty() {
+            return None;
+        }
+        let key = crate::representation::JointKey::prove(field.term(), shape, origin)?;
+        tiles::JointWork {
+            kernel: field,
+            lanes: self.lanes,
+            settled: None,
+        }
+        .choose(key, self.model)
+    }
+}
+
+impl tiles::JointWork<'_> {
+    fn choose(
+        self,
+        key: crate::representation::JointKey,
+        model: &SearchModel,
+    ) -> Option<crate::representation::JointKey> {
+        let (direct, materialized) = tiles::joint_price(self, &key, model);
+        if std::env::var_os("PF_PATH_AUDIT").is_some() {
+            eprintln!(
+                "PIXEL_STRIP {:?} {} {} {direct} {materialized} {}",
+                key.shape().extent(),
+                key.step(),
+                key.keys(),
+                materialized < direct
+            );
+        }
+        (materialized < direct).then_some(key)
+    }
+}
+
+impl<L> RowSelection<L> {
+    /// Offer a closed grid traversal if one shared key suffices for the
+    /// whole selected expression. The shape and the bound origin scope
+    /// this proof. A tie preserves the original layout.
+    #[must_use]
+    pub fn joint_key(
+        &self,
+        origin: [f32; 2],
+        model: &SearchModel,
+    ) -> Option<crate::representation::JointKey> {
+        if self.program.product.is_some() {
+            return None;
+        }
+        let (arena, root) = self.program.term.as_ref();
+        let term = arena.term(*root);
+        if !term.env().buffers.is_empty() || !term.env().uniforms.is_empty() {
+            return None;
+        }
+        let key = crate::representation::JointKey::prove(term, self.shape, origin)?;
+        let field = pixelflow_ir::Kernel::from_parts(arena.clone(), *root);
+        let work = tiles::JointWork {
+            kernel: &field,
+            lanes: self.lanes,
+            settled: self.settled,
+        };
+        work.choose(key, model)
+    }
+
+    /// Consume the selection for emission on its original grid.
+    #[must_use]
+    pub fn into_parts(self) -> (ColumnProgram, Option<L>) {
+        (self.program, self.layout)
+    }
+}
+
 /// One legal mixed-width schedule of a settled consumer. Both matrices
 /// count the same complete groups. Partial vectors retain their original price.
 pub struct LaneLayout<L> {
@@ -536,10 +632,30 @@ impl<'a> RowSearch<'a> {
         target: RowTarget,
         layouts: impl FnMut(&ColumnProgram, &SearchModel) -> Result<Vec<LaneLayout<L>>, E>,
     ) -> Result<(ColumnProgram, Option<L>), E> {
+        self.select_rows(target, layouts)
+            .map(RowSelection::into_parts)
+    }
+
+    /// Select the same row layouts and retain the direct schedule price
+    /// for a subsequent comparison on a bound grid.
+    ///
+    /// # Errors
+    /// Propagates extraction and target legalization failures.
+    pub fn select_rows<L, E: From<OptimizationError>>(
+        &mut self,
+        target: RowTarget,
+        layouts: impl FnMut(&ColumnProgram, &SearchModel) -> Result<Vec<LaneLayout<L>>, E>,
+    ) -> Result<RowSelection<L>, E> {
         if self.term.has_precision() {
             return self.extract_precision(target, layouts);
         }
-        Ok((self.extract_ordinary(target)?, None))
+        Ok(RowSelection {
+            program: self.extract_ordinary(target)?,
+            layout: None,
+            shape: self.shape,
+            lanes: target.lanes,
+            settled: None,
+        })
     }
 
     /// Request product reductions only on tiers that support them.

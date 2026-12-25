@@ -1,0 +1,498 @@
+//! Exact joint coordinate classes of a settled pointwise expression.
+//! A cut c + a*x + b*y with b = s*a has the same value at (x,y) and
+//! (x+s*y,0). Any pure consumer of cuts with the same s inherits that
+//! equality. The producer evaluates the original DAG on a single row.
+
+use super::{IndexExpr, O};
+use pixelflow_ir::{ExprData, Fold, KnownRange, LatticeShape, Lit, Term};
+
+/// An overlapping row strip for one expression, extent and sample origin.
+/// Both dimensions use the lattice's pixel-index type. Row y starts at
+/// offset `y * step`. Every offset in `0..keys` has at least one reader.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct JointKey {
+    shape: LatticeShape,
+    step: u32,
+    keys: u32,
+}
+
+impl JointKey {
+    /// Prove equality on both the requested grid and the extended producer
+    /// row. Returns `None` without a common exact cut or overlapping rows.
+    /// No equality is exported outside these two domains.
+    #[must_use]
+    pub fn prove(term: Term<'_>, shape: LatticeShape, origin: [f32; 2]) -> Option<Self> {
+        let [width, height] = shape.extent();
+        // The dyadic form has one zero. A negative-zero seed may expose
+        // different bits when a zero coordinate increment is elided.
+        if width < 2
+            || height < 2
+            || origin
+                .iter()
+                .any(|v| !v.is_finite() || v.to_bits() == (-0.0f32).to_bits())
+        {
+            return None;
+        }
+        let grid = Grid::new(shape, origin)?;
+        let step = slope(term, [grid, grid])?;
+        if step == 0 || step >= width {
+            return None;
+        }
+        let keys = width.checked_add(step.checked_mul(height - 1)?)?;
+        let strip = Grid::new(LatticeShape::new([keys, 1]), origin)?;
+        // Require one common cut, with the same syntax and coefficients
+        // certified on both domains. Separate proofs could pick different cuts.
+        (slope(term, [grid, strip])? == step).then_some(Self { shape, step, keys })
+    }
+
+    /// Original consumer lattice.
+    #[must_use]
+    pub fn shape(&self) -> LatticeShape {
+        self.shape
+    }
+
+    /// Distance in words between consecutive row starts.
+    #[must_use]
+    pub fn step(self) -> u32 {
+        self.step
+    }
+
+    /// Width of the single producer row, in words.
+    #[must_use]
+    pub fn keys(self) -> u32 {
+        self.keys
+    }
+}
+
+type Form = IndexExpr<3>;
+
+#[derive(Clone, Copy)]
+struct Grid([Form; 2]);
+
+impl Grid {
+    fn new(shape: LatticeShape, origin: [f32; 2]) -> Option<Self> {
+        let coord = |axis: usize| {
+            let extent = u64::from(shape.extent()[axis]);
+            if extent > Fold::EXACT_BOUND {
+                return None;
+            }
+            let index = Form::index(axis, KnownRange::new(0..extent, 1))?;
+            index.binary(O::Add, Form::literal(origin[axis])?)
+        };
+        Some(Self([coord(0)?, coord(1)?]))
+    }
+}
+
+/// Each form denotes the same affine expression, bounded on its own domain.
+#[derive(Clone, Copy)]
+struct Linear {
+    forms: [Form; 2],
+    // A mathematical zero alone cannot certify the bits of a signed zero.
+    may_negative: bool,
+    may_negative_zero: bool,
+}
+
+impl Linear {
+    fn literal(v: f32) -> Option<Self> {
+        Some(Self {
+            forms: [Form::literal(v)?; 2],
+            may_negative: v.is_sign_negative(),
+            may_negative_zero: v.to_bits() == (-0.0f32).to_bits(),
+        })
+    }
+
+    fn binary(self, op: O, rhs: Self) -> Option<Self> {
+        let pair = |i: usize| self.forms[i].binary(op, rhs.forms[i]);
+        let forms = [pair(0)?, pair(1)?];
+        let may_negative = self.may_negative || rhs.may_negative;
+        let may_negative_zero = match op {
+            O::Add => self.may_negative_zero && rhs.may_negative_zero,
+            O::Sub => self.may_negative_zero,
+            O::Mul => may_negative,
+            _ => unreachable!("only affine arithmetic participates in a cut"),
+        };
+        Some(Self {
+            forms,
+            may_negative: may_negative || op == O::Sub,
+            may_negative_zero,
+        })
+    }
+
+    fn integral(self) -> Option<Self> {
+        let (c, f) = self.forms[0].coefficients();
+        c.iter().all(|x| x % (1_i64 << f) == 0).then_some(Self {
+            may_negative_zero: false,
+            ..self
+        })
+    }
+
+    fn key(self) -> Dependence {
+        let ([_, x, y], _) = self.forms[0].coefficients();
+        if self.may_negative_zero {
+            return Dependence::Independent;
+        }
+        if x == 0 && y == 0 {
+            return Dependence::Constant;
+        }
+        if let Some(step) = y.checked_div(x)
+            && y.checked_rem(x) == Some(0)
+            && step > 0
+            && let Ok(step) = u32::try_from(step)
+        {
+            return Dependence::Strip(step);
+        }
+        Dependence::Independent
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Dependence {
+    Constant,
+    Strip(u32),
+    Independent,
+}
+
+// A raw arena can be built without the author's typed wrappers. In
+// particular, IAdd(X,Y) adds the representations of two reals. Treating
+// that circuit as a real addition would manufacture a false cut.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Sort {
+    Real,
+    Word,
+    Mask,
+}
+
+impl Sort {
+    fn result(op: O, inputs: &[Self]) -> Option<Self> {
+        use Sort::{Mask, Real, Word};
+        Some(match (op, inputs) {
+            (O::Bits | O::TruncToInt, [Real]) => Word,
+            (O::Float | O::IntToFloat, [Word]) => Real,
+            (O::Popcount, [Word]) => Word,
+            (
+                O::IAdd
+                | O::ISub
+                | O::IMul
+                | O::IMax
+                | O::IMin
+                | O::UAddSat
+                | O::UMin
+                | O::BitAnd
+                | O::BitOr
+                | O::BitXor,
+                [Word, Word],
+            ) => Word,
+            (O::BitAnd | O::BitOr, [Mask, Mask]) => Mask,
+            (O::Shl | O::Shr | O::Sar, [Word, Real]) => Word,
+            (O::BitMatXor | O::BitMatOr, [Word, Word, Word]) => Word,
+            (O::If, [Mask, a, b]) if a == b => *a,
+            (O::Lt | O::Le | O::Gt | O::Ge | O::Eq | O::Ne, [Real, Real]) => Mask,
+            (O::MulAdd, [Real, Real, Real]) => Real,
+            (
+                O::Add | O::Sub | O::Mul | O::Div | O::Min | O::Max | O::Pow | O::Atan2,
+                [Real, Real],
+            ) => Real,
+            (
+                O::Neg
+                | O::Sqrt
+                | O::Rsqrt
+                | O::Abs
+                | O::Recip
+                | O::Floor
+                | O::Ceil
+                | O::Round
+                | O::Sin
+                | O::Cos
+                | O::Tan
+                | O::Asin
+                | O::Acos
+                | O::Atan
+                | O::Exp
+                | O::Exp2
+                | O::Ln
+                | O::Log2
+                | O::Log10,
+                [Real],
+            ) => Real,
+            _ => return None,
+        })
+    }
+}
+
+impl Dependence {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Constant, x) | (x, Self::Constant) => x,
+            (a, b) if a == b => a,
+            _ => Self::Independent,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Fact {
+    form: Option<Linear>,
+    key: Dependence,
+    sort: Sort,
+}
+
+fn linear(op: O, inputs: &[Fact]) -> Option<Linear> {
+    match (op, inputs) {
+        (O::Add | O::Sub | O::Mul, [a, b]) => a.form?.binary(op, b.form?),
+        (O::MulAdd, [a, b, c]) => a.form?.binary(O::Mul, b.form?)?.binary(O::Add, c.form?),
+        (O::Neg, [a]) => a.form?.binary(O::Mul, Linear::literal(-1.)?),
+        (O::TruncToInt | O::IntToFloat, [a]) => a.form?.integral(),
+        (O::IAdd | O::ISub | O::IMul, [a, b]) => {
+            let real = match op {
+                O::IAdd => O::Add,
+                O::ISub => O::Sub,
+                _ => O::Mul,
+            };
+            a.form?.binary(real, b.form?)?.integral()
+        }
+        _ => None,
+    }
+}
+
+fn slope(term: Term<'_>, grids: [Grid; 2]) -> Option<u32> {
+    let root = term.node();
+    let dag = root.dag();
+    let mut live = dag.side_table(false);
+    for n in root.descendants() {
+        live[n] = true;
+    }
+    let mut facts = dag.side_table(Fact {
+        form: None,
+        key: Dependence::Independent,
+        sort: Sort::Real,
+    });
+    for n in dag.iter().filter(|&n| live[n]) {
+        let (form, inherited, sort) = match *n {
+            ExprData::Const(lit) => {
+                let (form, sort) = match lit {
+                    Lit::Real(x) if x.is_finite() => (Linear::literal(x), Sort::Real),
+                    Lit::Real(_) => return None,
+                    Lit::Int(x) if u64::from(x.unsigned_abs()) <= Fold::EXACT_BOUND => {
+                        (Linear::literal(x as f32), Sort::Word)
+                    }
+                    Lit::Int(_) => (None, Sort::Word),
+                    Lit::Mask(_) => (None, Sort::Mask),
+                };
+                (form, Dependence::Constant, sort)
+            }
+            ExprData::Var(i @ 0..=1) => {
+                let forms = grids.map(|g| g.0[usize::from(i)]);
+                let ([start, ..], _) = forms[0].coefficients();
+                (
+                    Some(Linear {
+                        forms,
+                        may_negative: start < 0,
+                        may_negative_zero: false,
+                    }),
+                    Dependence::Independent,
+                    Sort::Real,
+                )
+            }
+            ExprData::Op(op) => {
+                if n.child_count() != op.arity() {
+                    return None;
+                }
+                if matches!(op, O::Shl | O::Shr | O::Sar) {
+                    pixelflow_ir::ShiftCount::from_literal(n.kids()[1].as_f32()?)?;
+                }
+                let mut inputs = [Fact {
+                    form: None,
+                    key: Dependence::Constant,
+                    sort: Sort::Real,
+                }; 3];
+                for (arg, kid) in inputs.iter_mut().zip(n.children()) {
+                    *arg = facts[kid];
+                }
+                let sorts = inputs.map(|arg| arg.sort);
+                let args = inputs.get(..op.arity())?;
+                let sort = Sort::result(op, &sorts[..args.len()])?;
+                let key = args
+                    .iter()
+                    .fold(Dependence::Constant, |acc, arg| acc.join(arg.key));
+                (linear(op, args), key, sort)
+            }
+            _ => return None,
+        };
+        let key = match inherited {
+            Dependence::Independent => form.map_or(inherited, Linear::key),
+            _ => inherited,
+        };
+        facts[n] = Fact { form, key, sort };
+    }
+    match facts[root].key {
+        Dependence::Strip(step) => Some(step),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pixelflow_ir::{ExprArena, ExprId, Kernel, Uniform};
+
+    const SHAPE: LatticeShape = LatticeShape::new([8, 32]);
+
+    fn cut(a: &mut ExprArena, scale: [f32; 2]) -> ExprId {
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let [sx, sy] = scale.map(|v| a.push_const(v));
+        let u = a.push_binary(O::Mul, x, sx);
+        a.push_ternary(O::MulAdd, y, sy, u)
+    }
+
+    #[test]
+    fn reconstructs_every_packed_word_of_a_centered_gradient() {
+        let mut a = ExprArena::new();
+        let q = cut(&mut a, [1. / 2048., 1. / 1024.]);
+        let one = a.push_const(1.);
+        let clamped = a.push_binary(O::Min, q, one);
+        let scale = a.push_const(16384.);
+        let scaled = a.push_binary(O::Mul, clamped, scale);
+        let word = a.push_unary(O::TruncToInt, scaled);
+        let square = a.push_binary(O::IMul, word, word);
+        let count = a.push_const(14.);
+        let red = a.push_binary(O::Sar, square, count);
+        let mask = a.push_lit(Lit::Int(0xff00_0000_u32 as i32));
+        let packed = a.push_binary(O::BitOr, red, mask);
+        let out = a.push_unary(O::Float, packed);
+        let shape = LatticeShape::new([960, 540]);
+        let key = JointKey::prove(a.term(out), shape, [0.5, 0.5]).unwrap();
+        assert_eq!(key.shape(), shape);
+        assert_eq!(key.step(), 2);
+        assert_eq!(key.keys(), 2038);
+        let pixel = |x: u32, y: u32| {
+            let q = (12 + 8 * x + 16 * y).min(16384);
+            ((q * q) >> 14) | 0xff00_0000
+        };
+        let strip: Vec<_> = (0..key.keys()).map(|x| pixel(x, 0)).collect();
+        for y in 0..540 {
+            for x in 0..960 {
+                assert_eq!(strip[(x + key.step() * y) as usize], pixel(x, y));
+            }
+        }
+    }
+
+    #[test]
+    fn independent_cuts_must_agree_and_cover_every_varying_operand() {
+        let mut a = ExprArena::new();
+        let p = cut(&mut a, [2., 4.]);
+        let p = a.push_unary(O::Sin, p);
+        let q = cut(&mut a, [3., 6.]);
+        let q = a.push_unary(O::Cos, q);
+        let shared = a.push_binary(O::Mul, p, q);
+        let r = cut(&mut a, [1., 3.]);
+        let conflict = a.push_binary(O::Add, shared, r);
+        let x = a.push_var(0);
+        let varying = a.push_binary(O::Add, shared, x);
+        let condition = a.push_binary(O::Lt, x, r);
+        let branch = a.push_ternary(O::If, condition, p, q);
+        let proof = |id| JointKey::prove(a.term(id), SHAPE, [3.5, 1.25]);
+        assert_eq!(proof(shared).unwrap().step(), 2);
+        for root in [conflict, varying, branch] {
+            assert!(proof(root).is_none());
+        }
+    }
+
+    #[test]
+    fn original_bounds_alone_cannot_certify_a_longer_producer_row() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        // Both products are exact on 0..8. The second loses low bits
+        // toward the end of the longer strip even though the slopes cancel.
+        let large = a.push_const(524_288.);
+        let less = a.push_const(524_287.);
+        let wide = a.push_binary(O::Mul, x, large);
+        let near = a.push_binary(O::Mul, x, less);
+        let delta = a.push_binary(O::Sub, wide, near);
+        let two = a.push_const(2.);
+        let root = a.push_ternary(O::MulAdd, y, two, delta);
+        let g = Grid::new(SHAPE, [0.; 2]).unwrap();
+        assert_eq!(slope(a.term(root), [g, g]), Some(2));
+        assert!(JointKey::prove(a.term(root), SHAPE, [0.; 2]).is_none());
+    }
+
+    #[test]
+    fn requires_a_positive_integral_overlapping_step_and_exact_coordinates() {
+        let mut a = ExprArena::new();
+        for scale in [[0., 1.], [1., 0.], [1., -1.], [2., 3.], [1., 8.], [1., 0.1]] {
+            let q = cut(&mut a, scale);
+            assert!(
+                JointKey::prove(a.term(q), SHAPE, [0.; 2]).is_none(),
+                "{scale:?}"
+            );
+        }
+        let q = cut(&mut a, [1., 2.]);
+        for origin in [
+            [0.1, 0.],
+            [-0., 0.],
+            [0., -0.],
+            [0., f32::NAN],
+            [f32::INFINITY, 0.],
+        ] {
+            assert!(JointKey::prove(a.term(q), SHAPE, origin).is_none());
+        }
+        for extent in [[0, 2], [2, 1], [5, 0], [8, u32::MAX]] {
+            assert!(JointKey::prove(a.term(q), LatticeShape::new(extent), [0.; 2]).is_none());
+        }
+    }
+
+    #[test]
+    fn a_word_sum_requires_proven_integer_inputs() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let ix = a.push_unary(O::TruncToInt, x);
+        let iy = a.push_unary(O::TruncToInt, y);
+        let good = a.push_binary(O::IAdd, ix, iy);
+        let raw = a.push_binary(O::IAdd, x, y);
+        let mixed = a.push_binary(O::Add, x, iy);
+        let cast = a.push_unary(O::IntToFloat, x);
+        let invalid = a.push_binary(O::Add, cast, y);
+        let int = a.push_lit(Lit::Int(2));
+        let bad_fma = a.push_ternary(O::MulAdd, y, int, x);
+        let rounded = a.push_lit(Lit::Int(16_777_217));
+        let offset = a.push_binary(O::IAdd, ix, rounded);
+        let shifted = a.push_binary(O::ISub, offset, rounded);
+        let over = a.push_binary(O::IAdd, shifted, iy);
+        let prove = |id| JointKey::prove(a.term(id), SHAPE, [0.; 2]);
+        assert_eq!(prove(good).unwrap().step(), 1);
+        assert!(JointKey::prove(a.term(good), SHAPE, [0.5; 2]).is_none());
+        for bad in [raw, mixed, invalid, bad_fma, over] {
+            assert!(prove(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn opaque_consumers_cannot_ignore_the_sign_of_zero() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let d = a.push_binary(O::Sub, x, y);
+        let zero = a.push_const(0.);
+        let z = a.push_binary(O::Mul, d, zero);
+        let bits = a.push_unary(O::Bits, z);
+        let q = a.push_binary(O::Add, x, y);
+        let common = a.push_unary(O::Bits, q);
+        let out = a.push_binary(O::BitXor, bits, common);
+        assert!(JointKey::prove(a.term(out), SHAPE, [0.; 2]).is_none());
+    }
+
+    #[test]
+    fn refuses_names_unresolved_values_and_reductions() {
+        let cut = Kernel::x().add(&Kernel::y());
+        let uniform = Uniform::new(7.);
+        for field in [
+            cut.by_ref(),
+            cut.add(&uniform.kernel()),
+            Kernel::sum_over(2, |i| cut.add(i)),
+        ] {
+            assert!(JointKey::prove(field.term(), SHAPE, [0.; 2]).is_none());
+        }
+    }
+}

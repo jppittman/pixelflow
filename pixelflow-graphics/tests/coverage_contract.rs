@@ -301,10 +301,13 @@ mod neon {
             ([8000., 2000.], None, 1, false),
             ([0.5, 0.5], Some(128), 1, false),
         ] {
-            // The generic control must be freshly priced even when another
-            // call has already published an image with the same shape.
+            // Price both entries fresh. Hold placement direct here to
+            // isolate induction, since a table can win for either layout.
             let mut model = platform_search_model()
-                .reweighted([(("calls.reuse", "bytes"), 1)])
+                .reweighted([
+                    (("calls.reuse", "bytes"), 1),
+                    (("calls.materialize", "read"), 1_000_000),
+                ])
                 .expect("price a fresh control");
             if let Some(n) = price {
                 model.costs.set_cost(OpKind::IAdd, n);
@@ -313,6 +316,7 @@ mod neon {
             let plain = jit::compile_with_schedule(&k, shape, &model).unwrap();
             let grid =
                 jit::grid::compile_grid(&k, jit::grid::Grid { shape, origin }, &model).unwrap();
+            assert!(grid.kernel.joint_key().is_none());
             assert_eq!(
                 plain.kernel.as_bytes() != grid.kernel.as_bytes(),
                 induction,
@@ -342,6 +346,63 @@ mod neon {
             assert!(
                 a == b,
                 "induction or lane order changed output at {origin:?}"
+            );
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod bound_rows {
+    use super::*;
+    #[test]
+    fn projected_rows_and_direct_rows_agree_at_both_pitches() {
+        use pixelflow_codegen::{
+            jit_cache::grid::{Grid, GridInputs, compile_grid},
+            platform_search_model,
+        };
+        use pixelflow_ir::LatticeShape;
+        let shade = Unit::smooth_coverage(kernel!(|| X * (1.0 / 2048.0) + Y * (1.0 / 1024.0)));
+        let field = Rgba::new(shade, 0., 1., 1.).packed_for::<Rgba8>();
+        let grid = Grid {
+            shape: LatticeShape::new([960, 540]),
+            origin: [0.5; 2],
+        };
+        let model = platform_search_model();
+        let direct = model
+            .reweighted([(("calls.materialize", "read"), 1_000_000)])
+            .unwrap();
+        let strip = compile_grid(&field, grid, model).unwrap();
+        let full = compile_grid(&field, grid, &direct).unwrap();
+        assert!(full.kernel.joint_key().is_none());
+        let key = strip
+            .kernel
+            .joint_key()
+            .expect("the coverage cut has one joint coordinate");
+        assert_eq!((key.step(), key.keys()), (2, 2038));
+        assert!(strip.buffers.is_empty() && strip.uniforms.is_empty());
+        assert!(full.buffers.is_empty() && full.uniforms.is_empty());
+        for pitch in [960, 977] {
+            let mut expected = vec![0xaabbccddu32; pitch * 540];
+            let mut rows = expected.clone();
+            let inputs = GridInputs {
+                tables: core::ptr::null(),
+                uniforms: core::ptr::null(),
+            };
+            // SAFETY: both programs are closed and have 540 rows with 960
+            // active words. The two output buffers include all row padding.
+            unsafe {
+                full.kernel
+                    .call(inputs, expected.as_mut_ptr().cast(), pitch);
+                strip.kernel.call(inputs, rows.as_mut_ptr().cast(), pitch);
+            }
+            assert!(
+                rows == expected,
+                "first disagreement at {:?}",
+                rows.iter().zip(&expected).position(|(a, b)| a != b)
+            );
+            assert!(
+                rows.chunks_exact(pitch)
+                    .all(|row| row[960..].iter().all(|&v| v == 0xaabbccdd))
             );
         }
     }

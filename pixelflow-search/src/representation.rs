@@ -9,8 +9,10 @@ use pixelflow_ir::{
 use std::collections::BTreeMap;
 
 mod indices;
+mod joint;
 mod projection;
 pub use indices::IndexExpr;
+pub use joint::JointKey;
 
 type Term<'a> = Node<'a, ExprData>;
 type Result<T> = std::result::Result<T, &'static str>;

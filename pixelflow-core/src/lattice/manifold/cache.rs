@@ -210,7 +210,7 @@ impl Plane {
             width: rw,
             rows: rh,
             origin: [x as f32 + PIXEL_CENTER, y as f32 + PIXEL_CENTER],
-            pixel_row: None,
+            pixel_origin: None,
         };
         let mut scratch = [0.; SIDE * SIDE];
         self.source.collapse_rows(region, &mut scratch, rw);

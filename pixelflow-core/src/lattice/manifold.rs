@@ -26,7 +26,7 @@
 //! A band is written straight into the caller's plane, whose rows are however
 //! many elements apart the caller says: the code's stores address
 //! `row · pitch + col`, so a destination at any stride is filled in place —
-//! no staging plane, no per-row copy — and exactly `width` samples per row
+//! without a staging plane — and exactly `width` samples per row
 //! are written, a row's final partial batch through a masked or lane-wise
 //! store. The SIMD width is nowhere in this module.
 //!
@@ -44,6 +44,8 @@ pub use cache::producer_shapes;
 pub mod archive;
 pub mod image;
 mod record;
+mod strip;
+use strip::PixelStrip;
 mod term;
 use super::EXACT_F32_INDEX;
 use super::uniform::Link;
@@ -258,7 +260,7 @@ pub struct PlaneRegion {
     /// applies is the constructor's to decide, not the caller's to patch
     /// afterwards.
     origin: [f32; crate::lattice::AXES],
-    pixel_row: Option<usize>,
+    pixel_origin: Option<[usize; 2]>,
 }
 
 impl From<crate::IndexRange> for PlaneRegion {
@@ -322,7 +324,7 @@ impl PlaneRegion {
         Self {
             width,
             rows,
-            pixel_row: (x == 0).then_some(y),
+            pixel_origin: Some([x, y]),
             origin: [x as f32 + PIXEL_CENTER, y as f32 + PIXEL_CENTER],
         }
     }
@@ -336,7 +338,7 @@ impl PlaneRegion {
         Self {
             width,
             rows,
-            pixel_row: None,
+            pixel_origin: None,
             origin: [x0 as f32, y0 as f32],
         }
     }
@@ -350,7 +352,7 @@ impl PlaneRegion {
         Self {
             width: 1,
             rows: 1,
-            pixel_row: None,
+            pixel_origin: None,
             origin: [x, y],
         }
     }
@@ -468,6 +470,16 @@ impl Manifold {
     pub(super) fn compile_pixels(kernel: &Kernel, extent: [u32; 2]) -> Self {
         assert!(!extent.contains(&0), "empty pixel lattice");
         let shape = LatticeShape::new(extent);
+        if let Some(program) = Self::joint_bands(
+            kernel,
+            Bands {
+                extent,
+                rows: Self::DEFAULT_BAND_ROWS,
+            },
+            None,
+        ) {
+            return program;
+        }
         let (linked, tile) =
             jit_cache::compile_pixels(kernel, shape).expect("compile CPU pixel traversal");
         Self::from_link(kernel, shape, linked, tile)
@@ -515,6 +527,9 @@ impl Manifold {
             "empty pixel band schedule"
         );
         let shape = LatticeShape::new(extent);
+        if let Some(program) = Self::joint_bands(kernel, Bands { extent, rows }, model) {
+            return program;
+        }
         let images = jit_cache::FrameImages::new(model);
         let linked = images
             .pixels(kernel, shape)
@@ -671,6 +686,7 @@ impl SourceProgram {
         let link = Arc::new(Link::new(linked.uniforms.clone(), declared));
         Manifold {
             codes: Arc::new(Codes {
+                strip: None,
                 tile,
                 band_rows,
                 source,
@@ -791,6 +807,7 @@ fn buffer_len(decl: &BufferDecl) -> usize {
 /// nothing. Shared between a [`Manifold`] and every [`Manifold`] made
 /// from it, so a shape one frame compiled is the next frame's hit.
 struct Codes {
+    strip: Option<PixelStrip>,
     band_rows: usize,
     captured: Vec<Option<usize>>,
     parameters: usize,
@@ -940,7 +957,9 @@ impl Manifold {
     }
 
     fn pixel_band(&self, region: PlaneRegion) -> Option<(&PixelTile, usize)> {
-        let y = region.pixel_row?;
+        let [0, y] = region.pixel_origin? else {
+            return None;
+        };
         let tile = self.codes.tile.as_deref()?;
         let [w, h] = tile.extent;
         (region.width <= self.extent[0] as usize
@@ -1078,6 +1097,19 @@ impl Manifold {
         let tables = self.directory.bases();
         if let Some(cache) = &self.cache {
             cache.prepare(uniforms, region);
+        }
+        if let Some(strip) = &self.codes.strip
+            && let Some(rows) = strip.rows(region, self.extent)
+        {
+            for (y, row) in rows.enumerate() {
+                // SAFETY: check() established the output span. The source
+                // is held independently by this immutable program.
+                unsafe {
+                    out.add(y * stride)
+                        .copy_from_nonoverlapping(row.as_ptr(), row.len())
+                }
+            }
+            return;
         }
         if let Some((tile, y0)) = self.pixel_band(region) {
             let [w, h] = tile.extent;
