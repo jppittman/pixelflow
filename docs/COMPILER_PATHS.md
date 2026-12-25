@@ -35,6 +35,20 @@ requests compilation. An application must supply a built scene to avoid it.
 - Band planning prices calls against retained text. Its default prices favor fewer calls. Only compatible scalar witnesses can share extraction. Each emitted entry keeps its own height and ABI.
 - A model with external callbacks bypasses model-blind caches. Frozen model data must match the schema, vocabulary, price mode and target that consume it. Missing inputs and incompatible checkpoints are errors.
 
+## Choosing the compilation entry
+
+For an arena of source expressions, use `pixelflow_codegen::lattice::compile`,
+`compile_term` or `compile_term_with_schedule`. These replace the old
+`emit` exports and run row selection with the caller's input slots.
+For ordinary kernels use `jit_cache::compile` or `FrameImages::rows`.
+
+Once extraction has selected a producer, use `FrameImages::extracted`
+with its kernel. A measurement of the fresh build can use
+`FrameImages::profile_extracted` with the linked term in caller slot order.
+The caller is responsible for completing selection and linking. Running a
+source search here could replace the program under measurement. Profiling
+retains the traffic counters and omits image reuse.
+
 ## The distinction to preserve
 
 Some paths repeat an implementation. Others provide different ways to execute a legal expression. Share the computation that describes the request. Keep fast implementations when they earn their cost.
