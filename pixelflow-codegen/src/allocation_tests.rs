@@ -233,3 +233,29 @@ fn definition_priorities_and_named_coefficients_reach_the_same_emitter() {
     assert_eq!(b.traffic, c.traffic);
     assert_eq!(samples(&a), samples(&b));
 }
+
+#[test]
+fn local_allocation_prices_reach_register_selection() {
+    let stock = platform_search_model();
+    let neutral = stock.clone().with_fixed_focus(|_, _| vec![]);
+    let edits = [
+        (("allocation.register", "number"), 0),
+        (("allocation.register", "reverse"), 1),
+    ];
+    let trial = stock.clone().with_fixed_focus(move |scope, probe| {
+        if scope != "allocation" {
+            return vec![];
+        }
+        assert!(probe(&[]).is_some());
+        edits.to_vec()
+    });
+    let reference = compile(stock);
+    let local = compile(&trial);
+    assert_eq!(reference.code.as_bytes(), compile(&neutral).code.as_bytes());
+    assert_eq!(
+        local.code.as_bytes(),
+        compile(&stock.reweighted(edits).unwrap()).code.as_bytes()
+    );
+    assert_ne!(reference.code.as_bytes(), local.code.as_bytes());
+    assert_eq!(samples(&reference), samples(&local));
+}

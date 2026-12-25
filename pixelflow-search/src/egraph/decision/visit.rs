@@ -59,7 +59,7 @@ impl Sweep {
         self,
         policy: &Extraction,
         len: usize,
-        observe: impl Fn(usize) -> (Group, Inputs),
+        observe: impl Fn(usize) -> (Group, Inputs, super::focus::Local),
     ) -> Vec<u128> {
         let (weights, site): (_, fn(Group) -> Site) = match self {
             Self::Component => (policy.component_visit, Site::ComponentVisit),
@@ -70,8 +70,12 @@ impl Sweep {
         }
         let rows: Vec<_> = (0..len)
             .map(|i| {
-                let (class, input) = observe(i);
-                (site(class), input.row(), weights.row())
+                let (class, input, local) = observe(i);
+                (
+                    site(class),
+                    input.row(),
+                    local.row(site(class), COLUMNS, weights.row()),
+                )
             })
             .collect();
         policy.evaluator.schedule(COLUMNS, &rows)
@@ -81,7 +85,7 @@ impl Sweep {
         self,
         policy: &Extraction,
         class: Group,
-        observe: impl ExactSizeIterator<Item = alternative::Inputs>,
+        observe: impl ExactSizeIterator<Item = (alternative::Inputs, super::focus::Local)>,
     ) -> Order {
         let len = observe.len();
         let (weights, site): (_, fn(Group, usize) -> Site) = match self {
@@ -94,7 +98,7 @@ impl Sweep {
         let ranked = policy.evaluator.ordered(
             observe.enumerate(),
             crate::egraph::decision::Columns(alternative::COLUMNS, weights.row()),
-            |&(i, input)| (site(class, i), input.row()),
+            |(i, (input, local))| (site(class, *i), input.row(), local.clone()),
         );
         Order::Ranked(
             ranked

@@ -100,7 +100,15 @@ use super::rules::RuleId;
 fn guided_order(
     scores: &[f32],
     super::decision::ExplorationOrder { policy, evaluator }: super::decision::ExplorationOrder<'_>,
-    details: impl Fn(usize) -> (RuleId, EClassId, usize, usize),
+    details: impl Fn(
+        usize,
+    ) -> (
+        RuleId,
+        EClassId,
+        usize,
+        usize,
+        super::decision::focus::Local,
+    ),
 ) -> Vec<usize> {
     for &score in scores {
         assert!(
@@ -120,17 +128,18 @@ fn guided_order(
         if pos != 0 && scores[i] != scores[order[pos - 1]] {
             ahead = pos;
         }
-        let (rule, class, matches, members) = details(i);
+        let (rule, class, matches, members, local) = details(i);
         let inputs = guided::Inputs {
             ahead: ahead as u128,
             matches: matches as u128,
             prior: u128::from(policy.priorities.get(&rule).copied().unwrap_or_default()),
             members: members as u128,
         };
+        let site = Site::Guided(rule, super::decision::Group::of(class));
         rows.push((
-            Site::Guided(rule, super::decision::Group::of(class)),
+            site,
             inputs.row(),
-            policy.guided.row(),
+            local.row(site, guided::COLUMNS, policy.guided.row()),
         ));
     }
     // Rows are in guide order. Break equal priorities in enumeration order.
@@ -335,6 +344,10 @@ impl GuidedEpisode {
                         class,
                         targets.len(),
                         egraph.nodes(class).count(),
+                        evaluator.local("explore", &|path| {
+                            let graph = egraph.as_frozen();
+                            super::decision::focus::member(graph, graph.node(targets[0].tag), path)
+                        }),
                     )
                 },
             );
@@ -443,6 +456,7 @@ mod tests {
                 EClassId::from_index(i),
                 [1, 1, 1, 5][i],
                 7,
+                Default::default(),
             )
         };
         let scores = [-0.0, f32::from_bits(1), 0.0, f32::MAX];

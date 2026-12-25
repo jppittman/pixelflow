@@ -2,6 +2,7 @@
 //! The caller supplies how to read a selected plane. The compiler alone
 //! chooses the cuts and constructs the residual.
 use super::cache_cost::{CacheModel, Inputs, Scores};
+use super::coordinates::Coordinates;
 use crate::egraph::decision::{SearchModel, Site};
 use crate::egraph::extract::storage::{Edges, Winner, ticks};
 use crate::runtime::temporal::{self, priority};
@@ -145,8 +146,15 @@ pub struct LinkedCall {
 /// The extraction result. Each specialization has its own distinct rooted
 /// expression and may be evaluated under the same policy as the general one.
 pub struct FramePlacement {
+    /// Live tables with fixed, bounded support and changing scalar inputs.
+    pub updates: BTreeMap<pixelflow_ir::arena::BufferIdentity, super::CellUpdate>,
+    /// Immutable inputs to evaluate during preparation and carry in the scene.
+    pub baked: Vec<super::BakedCells>,
     /// Discrete inputs consumed by selected index projections.
     pub indices: Vec<(pixelflow_ir::arena::BufferDecl, Kernel)>,
+    /// Selected absolute-label tables, indexed by their residual binding.
+    /// The ordinary zero-based producer remains in `indices` for each entry.
+    pub persistent: BTreeMap<pixelflow_ir::arena::BufferIdentity, super::Persistent>,
     pub residual: Kernel,
     pub calls: usize,
     pub filtered: usize,
@@ -181,6 +189,7 @@ struct Cuts<'a> {
     extent: [u32; 2],
     chosen: &'a [(ExprId, Variance)],
     filtered: Vec<(ExprId, Kernel)>,
+    cells: Vec<(ExprId, Kernel)>,
 }
 
 type Collect<'a> = dyn FnMut(&ExprArena, ExprId, &[LinkedCall]) -> Vec<(ExprId, Bake)> + 'a;
@@ -557,7 +566,8 @@ impl<'a> Frontier<'a> {
                 ..Inputs::default()
             };
             upper.add_reads(v, 1);
-            let price = model.calls.score_with(upper, model.evaluator());
+            let local = model.focused("placement", arena.term(id));
+            let price = local.calls.score_with(upper, local.evaluator());
             rows.push((
                 Site::Cut(op, v),
                 priority::Inputs {
@@ -566,7 +576,7 @@ impl<'a> Frontier<'a> {
                     readers: readers[node] as u128,
                 }
                 .row(),
-                model.temporal.cut.row(),
+                local.temporal.cut.row(),
             ));
             frontier[node] = ticks(price.direct)
                 .checked_add(correction)
@@ -767,7 +777,8 @@ impl Frontier<'_> {
                 inputs.stores += u128::from(samples);
                 inputs.bytes += u128::from(samples) * size_of::<f32>() as u128;
                 inputs.planes += 1;
-                let scores = self.model.calls.score_with(inputs, self.model.evaluator());
+                let local = self.model.focused("placement", self.arena.term(c.id));
+                let scores = local.calls.score_with(inputs, local.evaluator());
                 let price = ticks(scores.materialize)
                     .checked_add(delta)
                     .expect("spatial storage score overflow");
@@ -882,11 +893,12 @@ impl Frontier<'_> {
             bindings: candidates.len() as u128,
             nodes: body.len() as u128,
         };
-        let limit = self.model.evaluator().price(
+        let local = self.model.focused("placement", body.term(root));
+        let limit = local.evaluator().price(
             Site::BindingBudget,
             temporal::budget::COLUMNS,
             inputs.row(),
-            self.model.temporal.budget.row(),
+            local.temporal.budget.row(),
         );
         let count = limit.min(inputs.bindings) as usize;
         for (key, position, resting) in candidates.into_iter().take(count) {
@@ -953,6 +965,7 @@ impl Frontier<'_> {
                 extent,
                 chosen: &sites,
                 filtered: Vec::new(),
+                cells: Vec::new(),
             },
             varies,
             read,
@@ -965,6 +978,7 @@ impl Frontier<'_> {
             extent,
             chosen,
             filtered,
+            cells,
         }: Cuts<'_>,
         varies: impl Fn(&pixelflow_ir::arena::UniformDecl) -> bool,
         mut read: impl FnMut(Kernel, [u32; 2]) -> Kernel,
@@ -973,9 +987,10 @@ impl Frontier<'_> {
         // argument check will report any unbound slot before execution.
         let keep = |decl: &pixelflow_ir::arena::UniformDecl| decl.default.is_none() || varies(decl);
         let specialize = !self.arena.uniforms().iter().all(keep);
+        let local = self.model.focused("placement", self.arena.term(self.root));
         let restore = self
             .boundary_inputs()
-            .is_none_or(|i| self.model.calls.restores_with(i, self.model.evaluator()));
+            .is_none_or(|i| local.calls.restores_with(i, local.evaluator()));
         if std::env::var_os("PF_PATH_AUDIT").is_some() {
             eprintln!(
                 "FRONTIER {} {} {} {} {} {}",
@@ -987,7 +1002,7 @@ impl Frontier<'_> {
                 restore
             );
         }
-        if chosen.is_empty() && filtered.is_empty() && !specialize {
+        if chosen.is_empty() && filtered.is_empty() && cells.is_empty() && !specialize {
             if !restore {
                 return Kernel::from_parts(self.arena.clone(), self.root)
                     .with_reachable_buffers_from(self.field);
@@ -1024,6 +1039,18 @@ impl Frontier<'_> {
                 spatial.project_coordinates([Kernel::x(), Kernel::y()], Kernel::constant(0.));
             let read = plane.at(x, y).linked();
             replacements.push((id, out.splice_term(read.term())));
+        }
+        // A cell lookup is an actual node in the selected graph, so any
+        // cuts or capture substitutions under its address must survive.
+        // Intern the maps beside the linked source to recover common nodes.
+        // Cells arrive in source (child before parent) order.
+        if !cells.is_empty() {
+            let mut source = self.arena.clone();
+            for (id, lookup) in cells {
+                let key = source.splice_term(lookup.term());
+                let read = out.splice_replacing(&source, key, &replacements);
+                replacements.push((id, read));
+            }
         }
         if restore {
             self.keep_applications(&mut out, &mut replacements);
@@ -1100,6 +1127,29 @@ impl<'a> Frontier<'a> {
         prices: FramePrices<'_>,
         read: impl FnMut(Kernel, [u32; 2]) -> Kernel,
     ) -> Result<FramePlacement, crate::runtime::OptimizationError> {
+        let mode = match std::env::var("PF_COORDINATE_CLASSES") {
+            Err(std::env::VarError::NotPresent) => Coordinates::Off,
+            Ok(s) if s == "off" => Coordinates::Off,
+            Ok(s) if s == "on" => Coordinates::On,
+            Ok(s) if s == "persistent" => Coordinates::Persistent,
+            Ok(s) if s == "bake" => Coordinates::Bake,
+            Ok(s) if s == "update" => Coordinates::Update,
+            value => {
+                panic!(
+                    "PF_COORDINATE_CLASSES must be off, on, persistent, bake or update, got {value:?}"
+                )
+            }
+        };
+        input.place(prices, read, mode)
+    }
+}
+impl FrameInput<'_> {
+    fn place(
+        self,
+        prices: FramePrices<'_>,
+        read: impl FnMut(Kernel, [u32; 2]) -> Kernel,
+        mode: Coordinates,
+    ) -> Result<FramePlacement, crate::runtime::OptimizationError> {
         let FrameInput {
             field,
             params,
@@ -1107,7 +1157,7 @@ impl<'a> Frontier<'a> {
             exact_enabled,
             domains,
             varies,
-        } = input;
+        } = self;
         let FramePrices {
             extent,
             frames,
@@ -1144,9 +1194,49 @@ impl<'a> Frontier<'a> {
                 offers.entry(arena.id_of(n)).or_insert(None);
             }
         }
+        // Storage alternatives compete under one shared price vector. Query
+        // the linked frame once so every marginal price has the same units.
+        let placement = model.focused("placement", arena.term(root));
+        let demand = placement.focused_demand(arena.term(root));
+        let model = demand.as_ref();
+        let prices = FramePrices {
+            extent,
+            frames,
+            model,
+        };
         let edges = Edges::new(&arena, model);
         use crate::egraph::extract::storage::{FrameOffers, LinkedFrame, Storage};
         let mut projected = domains.offers(&arena, &scopes, varies);
+        let trace = std::env::var_os("PF_PATH_AUDIT").is_some()
+            || std::env::var_os("PF_COORDINATE_TRACE").is_some_and(|v| v == "1");
+        let started = trace.then(std::time::Instant::now);
+        let domain = super::coordinates::Domain {
+            extent,
+            varies,
+            filtered: &|id| offers.get(&id).is_some_and(Option::is_some),
+        };
+        let (mut cells, mut captures, updates) = match (mode, exact_enabled, domains) {
+            (Coordinates::Off, _, _) => Default::default(),
+            (_, true, super::Domains::WithIndices) => domain.options(&arena, root, mode),
+            _ => {
+                if trace {
+                    eprintln!("COORDINATE_DECLINED requires exact frame and table bindings");
+                }
+                Default::default()
+            }
+        };
+        let bake_proposals = captures.len();
+        let mut retained = if matches!(
+            mode,
+            Coordinates::Persistent | Coordinates::Bake | Coordinates::Update
+        ) {
+            persistent_choices(&cells)
+        } else {
+            BTreeMap::new()
+        };
+        let alternatives = retained.len();
+        let proof_us = started.map(|t| t.elapsed().as_micros());
+        let proposals = cells.len();
         let (selected, rank) = crate::egraph::extract::storage::frame(
             LinkedFrame {
                 arena: &arena,
@@ -1157,6 +1247,10 @@ impl<'a> Frontier<'a> {
             FrameOffers {
                 offers: &offers,
                 projections: &projected,
+                cells: &cells,
+                persistent: &retained,
+                baked: &captures,
+                updates: &updates,
             },
         )
         .map_err(|reason| crate::runtime::OptimizationError::Admission { unit: None, reason })?;
@@ -1164,9 +1258,103 @@ impl<'a> Frontier<'a> {
         let mut filtered = Vec::new();
         let mut indices = BTreeMap::new();
         let mut indexed = Vec::new();
+        let mut lookups = Vec::new();
+        let mut tables = std::collections::BTreeSet::new();
+        let mut persistent = BTreeMap::new();
+        let mut baked = BTreeMap::new();
+        let update_proposals = updates.len();
+        let mut updates: Vec<_> = updates.into_iter().map(Some).collect();
+        let mut changing = BTreeMap::new();
+        let mut active = 0usize;
+        let mut baked_wins = 0usize;
         for site in selected {
             let id = match site {
                 Storage::Plane(id) => id,
+                Storage::Update(slot) => {
+                    let offer = updates[slot].take().expect("duplicate update selection");
+                    let d = offer.decl;
+                    assert!(
+                        indices.insert(d.id, (d, offer.producer)).is_none(),
+                        "update binding reused"
+                    );
+                    assert!(
+                        changing.insert(d.id, offer.update).is_none(),
+                        "duplicate update binding"
+                    );
+                    lookups.push((offer.site, offer.residual));
+                    continue;
+                }
+                Storage::Baked(id) => {
+                    baked_wins += 1;
+                    let offer = captures.remove(&id).expect("missing AOT cell proof");
+                    let (read, recipe) = offer.split();
+                    baked.entry(recipe.decl.id).or_insert(recipe);
+                    lookups.push((id, read));
+                    continue;
+                }
+                Storage::Cells(id) | Storage::Persistent(id) => {
+                    let p = match site {
+                        Storage::Persistent(_) => {
+                            active += 1;
+                            let p = retained.remove(&id).expect("missing persistent table");
+                            let decl = p.producers[0].0;
+                            let cue = p
+                                .persistent
+                                .as_ref()
+                                .expect("missing absolute label program");
+                            let shared = persistent.entry(decl.id).or_insert_with(|| cue.clone());
+                            assert_eq!(
+                                shared.body.term().canonical(),
+                                cue.body.term().canonical(),
+                                "shared persistent table has two absolute label programs"
+                            );
+                            for (bound, expected) in shared.origins.iter().zip(&cue.origins) {
+                                assert_eq!(
+                                    bound.term().canonical(),
+                                    expected.term().canonical(),
+                                    "shared persistent table has different origins"
+                                );
+                            }
+                            if trace {
+                                eprintln!(
+                                    "STORAGE_PERSIST {id:?} {:?} {} {} {}",
+                                    decl.id,
+                                    decl.width,
+                                    decl.height,
+                                    cue.body.uniforms().len()
+                                );
+                            }
+                            p
+                        }
+                        Storage::Cells(_) => {
+                            cells.remove(&id).expect("coordinate choice without recipe")
+                        }
+                        _ => unreachable!("unrecognized table choice"),
+                    };
+                    for (decl, body) in p.producers {
+                        if trace {
+                            eprintln!(
+                                "STORAGE_CELL {id:?} {:?} {} {} {}",
+                                decl.id,
+                                decl.width,
+                                decl.height,
+                                body.uniforms().len()
+                            );
+                        }
+                        tables.insert(decl);
+                        let (prev, prior) = indices
+                            .entry(decl.id)
+                            .or_insert_with(|| (decl, body.clone()));
+                        assert_eq!(*prev, decl, "shared table extent changed");
+                        assert_eq!(
+                            prior.term().canonical(),
+                            body.term().canonical(),
+                            "shared coordinate table has two producers"
+                        );
+                    }
+                    lookups.push((id, p.residual));
+                    continue;
+                }
                 Storage::Index(id) => {
                     let p = projected.remove(&id).expect("index choice without recipe");
                     for (decl, body) in p.producers {
@@ -1184,7 +1372,7 @@ impl<'a> Frontier<'a> {
             }
         }
         let calls = applications.as_ref().map_or(0, |a| a.sites.len());
-        let view = Self {
+        let view = Frontier {
             field,
             edges,
             arena,
@@ -1196,20 +1384,73 @@ impl<'a> Frontier<'a> {
             frames,
         };
         let count = filtered.len();
+        lookups.sort_unstable_by_key(|(id, _)| *id);
+        let winners = lookups.len() - baked_wins - changing.len();
         filtered.extend(indexed);
         let residual = view.lower(
             Cuts {
                 extent,
                 chosen: &exact,
                 filtered,
+                cells: lookups,
             },
             varies,
             read,
         );
         let live = &residual.link_signature().expanded.buffers;
         indices.retain(|_, (decl, _)| live.contains(decl));
+        persistent.retain(|id, _| indices.contains_key(id));
+        changing.retain(|id, _| indices.contains_key(id));
+        if trace && matches!(mode, Coordinates::Update) {
+            eprintln!(
+                "STORAGE_UPDATE offers={update_proposals} live={} samples={} captures={}",
+                changing.len(),
+                changing
+                    .values()
+                    .map(|u| u64::from(u.spans.samples()))
+                    .sum::<u64>(),
+                changing.values().map(|u| u.captures.len()).sum::<usize>()
+            );
+        }
+        baked.retain(|_, recipe| live.contains(&recipe.decl));
+        if trace && matches!(mode, Coordinates::Bake | Coordinates::Update) {
+            eprintln!(
+                "STORAGE_BAKE offers={bake_proposals} wins={baked_wins} live={} samples={}",
+                baked.len(),
+                baked.values().map(|r| u64::from(r.samples())).sum::<u64>()
+            );
+        }
+        if let Some(proof_us) = proof_us {
+            tables.retain(|d| live.contains(d));
+            let samples: u128 = tables
+                .iter()
+                .map(|d| u128::from(d.width) * u128::from(d.height))
+                .sum();
+            let bytes = samples * size_of::<f32>() as u128;
+            eprintln!(
+                "STORAGE_CELLS {proposals} {winners} {} {bytes} {samples} {proof_us}",
+                tables.len(),
+            );
+            if matches!(
+                mode,
+                Coordinates::Persistent | Coordinates::Bake | Coordinates::Update
+            ) {
+                let retained_cells = tables
+                    .iter()
+                    .filter(|d| persistent.contains_key(&d.id))
+                    .map(|d| u128::from(d.width) * u128::from(d.height))
+                    .sum::<u128>();
+                eprintln!(
+                    "STORAGE_PERSIST_TOTAL {alternatives} {active} {} {retained_cells}",
+                    persistent.len()
+                );
+            }
+        }
         Ok(FramePlacement {
+            updates: changing,
+            baked: baked.into_values().collect(),
             indices: indices.into_values().collect(),
+            persistent,
             residual,
             calls,
             filtered: count,
@@ -1217,4 +1458,260 @@ impl<'a> Frontier<'a> {
             guards: view.guards(extent, params),
         })
     }
+}
+
+/// Each storage protocol has its own binding identity even if its address
+/// expression is identical. A physical table shared by multiple readers
+/// keeps a single identity within that protocol.
+fn persistent_choices(
+    cells: &BTreeMap<ExprId, super::indices::Projection>,
+) -> BTreeMap<ExprId, super::indices::Projection> {
+    use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+    let mut inputs = BTreeMap::new();
+    let mut proposals = BTreeMap::new();
+    for (&id, p) in cells {
+        let Some(cue) = &p.persistent else { continue };
+        let [(old, fallback)] = p.producers.as_slice() else {
+            panic!("a coordinate projection requires exactly one table");
+        };
+        let key = (
+            old.id,
+            cue.body.term().key(),
+            cue.origins.each_ref().map(|k| k.term().key()),
+        );
+        let decl = *inputs.entry(key).or_insert_with(|| BufferDecl {
+            id: BufferIdentity::mint(),
+            ..*old
+        });
+        let mut source = ExprArena::new();
+        let root = source.splice_term(p.residual.term());
+        let old_slot = source.declare_buffer(*old);
+        let old_leaf = source.push_buffer(old_slot);
+        let mut read = ExprArena::new();
+        let slot = read.declare_buffer(decl);
+        let leaf = read.push_buffer(slot);
+        let root = read.splice_replacing(&source, root, &[(old_leaf, leaf)]);
+        assert!(
+            proposals
+                .insert(
+                    id,
+                    super::indices::Projection {
+                        residual: Kernel::from_parts(read, root),
+                        producers: vec![(decl, fallback.clone())],
+                        persistent: Some(cue.clone()),
+                    }
+                )
+                .is_none()
+        );
+    }
+    proposals
+}
+
+#[cfg(test)]
+mod coordinate_tests {
+    use super::*;
+    use crate::runtime::tiles::Domains;
+    use pixelflow_ir::Uniform;
+
+    #[test]
+    fn coordinate_read_competes_with_direct_in_the_frame_extractor() {
+        let offset = Uniform::new(0.);
+        let label = |axis: Kernel| {
+            axis.sub(&offset.kernel())
+                .mul(&Kernel::constant(0.125))
+                .floor()
+        };
+        let field = label(Kernel::x())
+            .add(&label(Kernel::y()))
+            .sin()
+            .sin()
+            .sin();
+        let plan = |mode, domains, read| {
+            let model = SearchModel::default()
+                .reweighted([(("calls.materialize", "read"), read)])
+                .unwrap();
+            FrameInput {
+                field: &field,
+                params: &[offset],
+                collect: None,
+                exact_enabled: true,
+                domains,
+                varies: &|_| true,
+            }
+            .place(
+                FramePrices {
+                    extent: [64, 32],
+                    frames: NonZeroU32::new(8).unwrap(),
+                    model: &model,
+                },
+                |_, _| panic!("a moving origin cannot be stored as a spatial plane"),
+                mode,
+            )
+            .unwrap()
+        };
+        let direct = plan(Coordinates::Off, Domains::WithIndices, 1);
+        assert!(direct.indices.is_empty());
+        let blocked = plan(Coordinates::On, Domains::Spatial, 1);
+        assert!(blocked.indices.is_empty());
+        assert_eq!(blocked.rank, direct.rank);
+        let dear = plan(Coordinates::On, Domains::WithIndices, 1_000_000);
+        assert!(dear.indices.is_empty());
+        assert_eq!(dear.rank, direct.rank);
+        let cheap = plan(Coordinates::On, Domains::WithIndices, 1);
+        assert!(cheap.persistent.is_empty());
+        assert!(cheap.rank < direct.rank);
+        let [(decl, producer)] = cheap.indices.as_slice() else {
+            panic!("expected a single two-dimensional table");
+        };
+        assert_eq!([decl.width, decl.height], [9, 5]);
+        assert_eq!(producer.uniforms().len(), 1);
+        assert_eq!(cheap.residual.buffers(), &[*decl]);
+        assert_eq!(cheap.residual.root().kind(), OpKind::Gather);
+        assert_eq!(producer.root().kind(), OpKind::Sin);
+        assert!(
+            cheap
+                .residual
+                .root()
+                .descendants()
+                .any(|n| n.kind() == OpKind::Floor)
+        );
+        let retained = plan(Coordinates::Persistent, Domains::WithIndices, 1);
+        assert!(retained.rank < cheap.rank);
+        let [(input, fallback)] = retained.indices.as_slice() else {
+            panic!("expected the persistent table's fallback producer");
+        };
+        assert_eq!(retained.residual.buffers(), &[*input]);
+        assert_eq!(retained.persistent.len(), 1);
+        let cue = &retained.persistent[&input.id];
+        assert!(cue.body.uniforms().is_empty());
+        assert!(cue.origins.iter().all(|k| k.uniforms().len() == 1));
+        assert_eq!(fallback.uniforms().len(), 1);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn build_work_price_alone_reverses_immutable_storage() {
+    use super::Domains;
+    use pixelflow_ir::Uniform;
+    let offset = Uniform::new(0.);
+    let k = Kernel::constant;
+    // A translating, one-label-per-pixel lattice. Evaluating the entire
+    // window is expensive, but the exact footprint has only 21 cells.
+    let x = Kernel::x().sub(&offset.kernel()).floor();
+    let y = Kernel::y().sub(&offset.kernel()).floor();
+    let d = x.mul(&k(8.)).hypot(&y.mul(&k(8.)));
+    let h = x.add(&y).sin().sin().sin();
+    let field = k(20.).sub(&d.div(&k(1.))).gt(&k(0.)).select(&h, 0.);
+    let plan = |price| {
+        let model = SearchModel::default()
+            .reweighted([(("calls.materialize", "body_work"), price)])
+            .unwrap();
+        FrameInput {
+            field: &field,
+            params: &[offset],
+            collect: None,
+            exact_enabled: true,
+            domains: Domains::WithIndices,
+            varies: &|_| true,
+        }
+        .place(
+            FramePrices {
+                extent: [128, 128],
+                frames: NonZeroU32::new(4).unwrap(),
+                model: &model,
+            },
+            |_, _| panic!("unexpected plane"),
+            Coordinates::Bake,
+        )
+        .unwrap()
+    };
+    let cheap = plan(0);
+    assert_eq!(cheap.baked.len(), 1);
+    assert_eq!(cheap.baked[0].samples(), 21);
+    // The guard can still have a live, moving table of its own.
+    let capture = cheap.baked[0].decl;
+    assert!(
+        cheap
+            .residual
+            .link_signature()
+            .expanded
+            .buffers
+            .contains(&capture)
+    );
+    assert!(cheap.indices.iter().all(|(d, _)| d.id != capture.id));
+    let expensive = plan(1_000_000);
+    assert!(expensive.baked.is_empty());
+    assert!(cheap.rank < expensive.rank);
+}
+
+#[cfg(test)]
+#[test]
+fn guarded_value_and_test_are_one_priced_choice() {
+    use super::Domains;
+    use pixelflow_ir::Uniform;
+    let [motion, g] = [Uniform::new(0.), Uniform::new(0.)];
+    let k = Kernel::constant;
+    let label = |a: Kernel| a.sub(&motion.kernel()).div(&k(8.)).floor();
+    let x = label(Kernel::x());
+    let y = label(Kernel::y());
+    let dist = x.mul(&k(8.)).hypot(&y.mul(&k(8.)));
+    let amount = g
+        .kernel()
+        .min(&k(1.))
+        .mul(&k(20.))
+        .sub(&dist.div(&k(1.)))
+        .max(&k(0.));
+    let scale = x
+        .add(&y)
+        .sin()
+        .sin()
+        .sin()
+        .add(&k(2.))
+        .mul(&amount)
+        .max(&k(0.5));
+    let field = amount
+        .gt(&k(0.))
+        .select(Kernel::x().div(&scale).add(&scale), 0.);
+    let plan = |build, refresh| {
+        let model = SearchModel::default().with_fixed_focus(move |scope, _| match scope {
+            "cell.update" => vec![(("calls.materialize", "producer"), refresh)],
+            "cell.bake" => vec![(("calls.materialize", "body_work"), build)],
+            _ => Vec::new(),
+        });
+        FrameInput {
+            field: &field,
+            params: &[motion, g],
+            collect: None,
+            exact_enabled: true,
+            domains: Domains::WithIndices,
+            varies: &|_| true,
+        }
+        .place(
+            FramePrices {
+                extent: [128, 128],
+                frames: NonZeroU32::new(30).unwrap(),
+                model: &model,
+            },
+            |_, _| panic!("unexpected plane"),
+            Coordinates::Update,
+        )
+        .unwrap()
+    };
+    let cheap = plan(0, 1);
+    assert_eq!(cheap.updates.len(), 1);
+    let update = cheap.updates.values().next().unwrap();
+    assert_eq!(update.spans.samples(), 21);
+    assert!(!update.captures.is_empty());
+    let [(decl, producer)] = cheap.indices.as_slice() else {
+        panic!("expected one scalar table")
+    };
+    assert_eq!(producer.uniforms(), &[g.decl()]);
+    assert_eq!([decl.width, decl.height], [7, 7]);
+    assert_eq!(cheap.residual.root().kind(), OpKind::If);
+    assert_eq!(cheap.residual.root().kids()[0].kind(), OpKind::Gt);
+    let direct = plan(1_000_000, 1);
+    assert_eq!(direct.updates.len(), 1);
+    assert!(direct.updates.values().next().unwrap().captures.is_empty());
+    assert!(plan(0, 1_000_000).updates.is_empty());
 }

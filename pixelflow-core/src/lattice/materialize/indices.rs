@@ -8,7 +8,78 @@ use crate::{
 };
 use alloc::{sync::Arc, vec, vec::Vec};
 
+fn storage([width, height]: [u32; 2]) -> Arc<Vec<f32>> {
+    assert!(width > 0 && height > 0, "empty table grid");
+    let count = (width as usize)
+        .checked_mul(height as usize)
+        .expect("table grid overflow");
+    Arc::new(vec![0.; count])
+}
+
+// Profiling reads this switch once per process, outside the table loop.
+extern crate std;
+static TRACE: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| match std::env::var("PF_COORDINATE_TRACE") {
+        Ok(v) if v == "1" => true,
+        Err(std::env::VarError::NotPresent) => false,
+        v => panic!("expected PF_COORDINATE_TRACE=1 or unset, got {v:?}"),
+    });
+
+mod resident;
+use pixelflow_search::runtime::tiles::CellSpans;
+
+/// Shape is independent of frame inputs. The last successful key belongs
+/// to this layout and follows its immutable snapshot through rebinding.
+struct Update {
+    spans: CellSpans,
+    last: Vec<u32>,
+}
+impl Update {
+    fn new(spans: CellSpans) -> Self {
+        Self {
+            spans,
+            last: Vec::new(),
+        }
+    }
+    fn changed(&self, args: &[(usize, Uniform)], values: &[f32]) -> bool {
+        !self
+            .last
+            .iter()
+            .copied()
+            .eq(args.iter().map(|&(i, _)| values[i].to_bits()))
+    }
+    fn fill(
+        &mut self,
+        code: &Manifold,
+        samples: &mut Arc<Vec<f32>>,
+        key: impl Iterator<Item = u32>,
+    ) {
+        let width = code.extent()[0] as usize;
+        assert_eq!(
+            samples.len(),
+            width * self.spans.rows().len(),
+            "update grid mismatch"
+        );
+        let data = Arc::make_mut(samples);
+        for (y, &(x, end)) in self.spans.rows().iter().enumerate() {
+            if x == end {
+                continue;
+            }
+            let start = y * width + x as usize;
+            let count = (end - x) as usize;
+            code.collapse_rows(
+                PlaneRegion::at_index(count, 1, x as usize, y),
+                &mut data[start..start + count],
+                count,
+            );
+        }
+        self.last.clear();
+        self.last.extend(key);
+    }
+}
 struct Producer {
+    update: Option<Update>,
+    resident: Option<resident::Window>,
     code: Manifold,
     block: UniformBlock,
     args: Vec<(usize, Uniform)>,
@@ -27,6 +98,8 @@ pub struct Tables(Vec<Producer>);
 /// and the scene's specialization guard separately.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TableLayout {
+    updates: Vec<Option<CellSpans>>,
+    windows: Vec<Option<resident::Layout>>,
     residual: ProgramLayout,
     producers: Vec<(ProgramLayout, Vec<domain::Gate>)>,
 }
@@ -58,6 +131,16 @@ impl Tables {
             })
             .collect();
         TableLayout {
+            updates: self
+                .0
+                .iter()
+                .map(|p| p.update.as_ref().map(|u| u.spans.clone()))
+                .collect(),
+            windows: self
+                .0
+                .iter()
+                .map(|p| p.resident.as_ref().map(|w| w.layout(params)))
+                .collect(),
             residual,
             producers,
         }
@@ -91,6 +174,67 @@ impl Tables {
 }
 
 impl Decisions {
+    // Evaluate only reachable, closed captures. The scalar producer is a
+    // build tool. The linked residual owns its bytes, never the producer.
+    pub(super) fn bake(mut self, mut residual: Kernel) -> (Kernel, Self) {
+        if self.baked.is_empty() && self.updates.is_empty() {
+            return (residual, self);
+        }
+        let images = pixelflow_codegen::jit_cache::FrameImages::new(Some(&self.model));
+        // SAFETY: match the arithmetic mode of the ordinary table binder.
+        let _guard = unsafe { crate::FastMathGuard::new() };
+        let capture = |kernel: &Kernel, recipe: pixelflow_search::runtime::tiles::BakedCells| {
+            let decl = recipe.decl;
+            let body = &recipe.producer;
+            assert!(
+                body.uniforms().is_empty() && body.buffers().is_empty(),
+                "open AOT cell capture"
+            );
+            let width = decl.width as usize;
+            let height = decl.height as usize;
+            let mut data = vec![
+                0.;
+                width
+                    .checked_mul(height)
+                    .expect("cell capture size overflow")
+            ];
+            let compile = |k: &Kernel, shape| images.extracted(k, shape);
+            if let Some(rows) = &recipe.rows {
+                assert_eq!(rows.len(), height, "cell support height mismatch");
+                let code = Manifold::regions_with(body, [1, 1], [], compile);
+                for (y, &(start, end)) in rows.iter().enumerate() {
+                    assert!(end <= decl.width && start <= end, "invalid cell support");
+                    for x in start..end {
+                        data[y * width + x as usize] = code.eval_at(x as f32, y as f32);
+                    }
+                }
+            } else {
+                let code = Manifold::regions_with(body, [decl.width, decl.height], [], compile);
+                code.collapse_rows(PlaneRegion::at_index(width, height, 0, 0), &mut data, width);
+            }
+            if *TRACE {
+                std::eprintln!(
+                    "AOT_CELLS {:?} grid={width}x{height} samples={} bytes={}",
+                    decl.id,
+                    recipe.samples(),
+                    size_of_val(data.as_slice())
+                );
+            }
+            kernel.with_buffer_data(decl.id, data.into())
+        };
+        for recipe in self.baked.drain(..) {
+            residual = capture(&residual, recipe);
+        }
+        for (decl, producer) in &mut self.indices {
+            if let Some(update) = self.updates.get_mut(&decl.id) {
+                for recipe in update.captures.drain(..) {
+                    *producer = capture(producer, recipe);
+                }
+            }
+        }
+        (residual, self)
+    }
+
     fn tables(
         &self,
         residual: &Kernel,
@@ -111,15 +255,39 @@ impl Decisions {
         let decls: Vec<_> = params.iter().map(|u| u.decl()).collect();
         let keys: Vec<_> = factors.iter().map(|(input, _)| input.id).collect();
         let mut readers = domain::readers(residual, &decls, &keys);
+        let mut families = resident::Families::default();
         let programs = factors
             .into_iter()
             .map(|(decl, body)| {
                 let input = DiscreteParam::for_declaration(decl);
-                let [n, _] = input.extent();
+                let grid = input.extent();
                 // This exact arithmetic is the term validated at the cut.
                 // Independently optimizing each port can give two readers
                 // different rounded values for the same hash or threshold.
-                let code = Manifold::regions_with(&body, input.extent(), [], &compile);
+                let resident = decisions.persistent.get(&decl.id).map(|h| {
+                    families.prepare(h, params, |k| {
+                        Manifold::regions_with(k, [1, 1], [], &compile)
+                    })
+                });
+                let edges = [[grid[0], 1], [1, 1]];
+                let update = decisions.updates.get(&decl.id).map(|u| {
+                    assert!(
+                        u.captures.is_empty() && resident.is_none(),
+                        "unfinished or conflicting update"
+                    );
+                    Update::new(u.spans.clone())
+                });
+                let regions = if resident.is_some() { &edges[..] } else { &[] };
+                let spans = update
+                    .iter()
+                    .flat_map(|u| u.spans.rows())
+                    .filter_map(|&(x, end)| (end > x).then_some([end - x, 1]));
+                let code = Manifold::regions_with(
+                    &body,
+                    grid,
+                    regions.iter().copied().chain(spans),
+                    &compile,
+                );
                 let args = params
                     .iter()
                     .copied()
@@ -130,13 +298,15 @@ impl Decisions {
                     .remove(&decl.id)
                     .expect("index factor has no reader");
                 Producer {
+                    resident,
+                    update,
                     block: code.block(),
                     code,
                     args,
                     input,
                     gates: reader.gates,
                     ready: false,
-                    samples: Arc::new(vec![0.; n as usize]),
+                    samples: storage(grid),
                 }
             })
             .collect();
@@ -145,11 +315,17 @@ impl Decisions {
 }
 
 impl Tables {
-    /// All prepared one-dimensional producer entries in table order.
+    /// All prepared producer entries in table order.
     pub fn resident_entries(
         &self,
     ) -> impl Iterator<Item = &pixelflow_codegen::emit::CompiledKernel> {
-        self.0.iter().flat_map(|p| p.code.resident_entries())
+        self.0.iter().flat_map(|p| {
+            p.code.resident_entries().chain(
+                p.resident
+                    .iter()
+                    .flat_map(|w| w.origins.iter().flat_map(|o| o.code.resident_entries())),
+            )
+        })
     }
 
     /// Attach this schedule's frame inputs alongside lazily cached planes.
@@ -190,19 +366,57 @@ impl Tables {
         // subnormal inputs as raster workers. Restore the binding thread's
         // floating-point mode before returning the immutable snapshot.
         let _guard = unsafe { crate::FastMathGuard::new() };
+        let trace = *TRACE;
+        if trace {
+            std::eprintln!("TABLE_BIND {}", self.0.len());
+        }
+        let mut history = resident::History::before(self);
         self.0
             .iter_mut()
-            .map(|p| {
+            .enumerate()
+            .map(|(i, p)| {
                 if (!p.ready || !p.args.is_empty()) && p.gates.iter().all(|g| g.admits(values)) {
+                    if p.ready
+                        && let Some(u) = &p.update
+                        && !u.changed(&p.args, values)
+                    {
+                        if trace {
+                            std::eprintln!("UPDATE_HIT {:?}", p.input.declaration().id);
+                        }
+                        return p.input.snapshot(p.samples.clone());
+                    }
+                    p.ready = false;
                     for &(slot, arg) in &p.args {
                         p.block.set(arg, values[slot]).expect("bind index input");
                     }
-                    let n = p.samples.len();
-                    p.code.with_uniforms(&p.block).collapse_rows(
-                        PlaneRegion::at_index(n, 1, 0, 0),
-                        Arc::make_mut(&mut p.samples).as_mut_slice(),
-                        n,
-                    );
+                    let [width, height] = p.input.extent().map(|v| v as usize);
+                    let refreshed = if let Some(u) = &mut p.update {
+                        u.fill(
+                            &p.code.with_uniforms(&p.block),
+                            &mut p.samples,
+                            p.args.iter().map(|&(slot, _)| values[slot].to_bits()),
+                        );
+                        if trace {
+                            std::eprintln!(
+                                "UPDATE_FILL {:?} samples={} inputs={}",
+                                p.input.declaration().id,
+                                u.spans.samples(),
+                                p.args.len()
+                            );
+                        }
+                        true
+                    } else {
+                        history.fill(i, p, values)
+                    };
+                    if refreshed && trace {
+                        std::eprintln!(
+                            "TABLE_FILL {:?} {} {} {}",
+                            p.input.declaration().id,
+                            width,
+                            height,
+                            p.args.len()
+                        );
+                    }
                     p.ready = true;
                 }
                 p.input.snapshot(p.samples.clone())
@@ -305,6 +519,29 @@ mod tests {
         assert_eq!(original, layout(3., 0.));
         assert_ne!(original, layout(2., 0.));
         assert_ne!(original, layout(3., 1.));
+    }
+
+    #[test]
+    fn rectangular_producer_rebinds_at_integer_lattice_points() {
+        let slot = DiscreteParam::new([7, 3]);
+        let arg = Uniform::new(0.);
+        let y = Kernel::y().mul(&Kernel::constant(10.));
+        let body = Kernel::x().add(&y).add(&arg.kernel());
+        let read = slot.nearest();
+        let choices = Decisions {
+            indices: vec![(slot.declaration(), body)],
+            ..Decisions::default()
+        };
+        let mut tables = Tables::compile_with_search(&read, &choices, &[arg]);
+        assert_eq!(tables.size(), (1, 21));
+        let first = tables.bind(&[-4.]);
+        let next = tables.bind(&[2.]);
+        for (buffer, offset) in [(&first, -4.), (&next, 2.)] {
+            let (_, values) = buffer[0].binding();
+            for (i, &value) in values.iter().enumerate() {
+                assert_eq!(value, offset + (i % 7 + 10 * (i / 7)) as f32);
+            }
+        }
     }
 
     #[test]
@@ -556,3 +793,147 @@ mod tests {
 }
 
 mod archive;
+
+#[cfg(test)]
+#[test]
+fn aot_cells_are_captures_without_runtime_producers() {
+    use crate::lattice::manifold::archive::{Archive, Loader};
+    use pixelflow_search::runtime::tiles::BakedCells;
+
+    let param = DiscreteParam::new([3, 2]);
+    let shift = Uniform::new(0.);
+    let value = param
+        .nearest()
+        .at(Kernel::x().add(&shift.kernel()), Kernel::y())
+        .linked();
+    let producer = Kernel::x()
+        .add(&Kernel::y().mul(&Kernel::constant(10.)))
+        .add(&Kernel::constant(1.));
+    for sparse in [false, true] {
+        let choices = Decisions {
+            baked: vec![BakedCells {
+                decl: param.declaration(),
+                producer: producer.clone(),
+                rows: sparse.then(|| Arc::from([(0, 2), (1, 3)])),
+            }],
+            ..Default::default()
+        };
+        let (field, d) = choices.bake(value.clone());
+        let mut tables = Tables::compile_with_search(&field, &d, &[shift]);
+        assert_eq!(tables.size(), (0, 0));
+        assert!(tables.bind(&[0.]).is_empty());
+        assert!(tables.bind(&[1.]).is_empty());
+        let program = tables.attach(
+            Manifold::compile_pixel_bands_with_search(
+                &field,
+                crate::lattice::manifold::Bands {
+                    extent: [3, 2],
+                    rows: 2,
+                },
+                &d.model,
+            ),
+            &d.prepare_shared_with_search(),
+        );
+        let mut archive = Archive::default();
+        tables.store(&program, &[shift], &mut archive);
+        let _layout = archive.take_layout();
+        let (data, text) = archive.finish();
+        assert_eq!(text.len(), 1, "only the reader belongs in the linked code");
+        let captures = Loader::tables(&data);
+        assert_eq!(captures.len(), 1);
+        let expected = if sparse {
+            [1., 2., 0., 0., 12., 13.]
+        } else {
+            [1., 2., 3., 11., 12., 13.]
+        };
+        assert_eq!(captures[0].as_ref(), expected);
+        for dx in [0usize, 1, 0] {
+            let mut block = program.block();
+            block.set(shift, dx as f32).unwrap();
+            let mut out = [0.; 6];
+            program
+                .with_uniforms(&block)
+                .collapse_rows(PlaneRegion::rows(3, 0, 2), &mut out, 3);
+            for (i, y) in out.iter().enumerate() {
+                assert_eq!(*y, expected[3 * (i / 3) + (i % 3 + dx).min(2)]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn updated_cells_keep_in_flight_frames_and_reuse_unchanged_growth() {
+    use pixelflow_search::runtime::tiles::{BakedCells, CellUpdate};
+    let shape = [5, 5];
+    let slot = DiscreteParam::new(shape);
+    let fixed = DiscreteParam::new(shape);
+    let motion = Uniform::new(0.);
+    let growth = Uniform::new(0.);
+    let params = [motion, growth];
+    let decl = slot.declaration();
+    let spans = CellSpans::new(shape, Arc::from([(0, 0), (2, 3), (1, 4), (2, 3), (0, 0)]));
+    let field = slot
+        .nearest()
+        .at(Kernel::x().add(&motion.kernel()), Kernel::y())
+        .linked();
+    let producer = fixed.nearest().add(&growth.kernel());
+    let choices = Decisions {
+        indices: vec![(decl, producer)],
+        updates: alloc::collections::BTreeMap::from([(
+            decl.id,
+            CellUpdate {
+                spans,
+                captures: vec![BakedCells {
+                    decl: fixed.declaration(),
+                    producer: Kernel::x().add(&Kernel::constant(10.)),
+                    rows: None,
+                }],
+            },
+        )]),
+        ..Default::default()
+    };
+    let (field, d) = choices.bake(field);
+    let mut tables = Tables::compile_with_search(&field, &d, &params);
+    let mut program = tables.attach(
+        Manifold::compile_pixel_bands_with_search(
+            &field,
+            crate::lattice::manifold::Bands {
+                extent: shape,
+                rows: 5,
+            },
+            &d.model,
+        ),
+        &d.prepare_shared_with_search(),
+    );
+    let mut bind = |motion_value: f32, g: f32| {
+        let input = tables.bind(&[motion_value, g]);
+        let ptr = input[0].binding().1.as_ptr();
+        program.set_inputs(&input);
+        let mut block = program.block();
+        block.set(motion, motion_value).unwrap();
+        (program.with_uniforms(&block), ptr)
+    };
+    let (front, first) = bind(0., 1.);
+    let (moved, same) = bind(1., 1.);
+    assert_eq!(first, same, "translation refreshed growth");
+    let (back, next) = bind(0., 2.);
+    assert_ne!(first, next, "live snapshot overwritten");
+    let (third, _) = bind(0., 3.);
+    let (outside, _) = bind(99., 3.);
+    // Read the older frames after subsequent bindings have dropped their
+    // argument objects and changed both the table and the origin.
+    for (frame, center) in [
+        (third, 15.),
+        (back, 14.),
+        (front, 13.),
+        (moved, 14.),
+        (outside, 0.),
+    ] {
+        let mut out = [0.; 25];
+        frame.collapse_rows(PlaneRegion::rows(5, 0, 5), &mut out, 5);
+        assert_eq!(out[12], center);
+        assert_eq!(out[0], 0.);
+        assert_eq!(out[24], 0.);
+    }
+}

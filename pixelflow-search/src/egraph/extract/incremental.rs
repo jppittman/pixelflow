@@ -434,7 +434,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                 critical_path: cp,
                 own,
                 var,
-                evaluations: self.pricer.dp.shape.evals(var),
+                evaluations: self.pricer.dp.costs.evaluations(self.pricer.dp.shape, var),
             },
         );
         #[cfg(test)]
@@ -478,8 +478,9 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             })
         });
         let dp = &self.pricer.dp;
-        let (actual, _, dag) =
-            picked.price_work::<W, _>(self.problem, dp.costs, |v| dp.shape.evals(v));
+        let (actual, _, dag) = picked.price_work::<W, _>(self.problem, dp.costs, |v| {
+            dp.costs.evaluations(dp.shape, v)
+        });
         (actual.critical_path, dag)
     }
 }

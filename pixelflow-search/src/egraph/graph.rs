@@ -25,6 +25,8 @@ pub use runner::{
     ApplicationMask, HARD_MINTED_LIMIT, Limits, RewriteTarget, Saturation, SaturationStats,
     SaturationStop,
 };
+#[cfg(feature = "provenance-journal")]
+pub use runner::{BoundEdit, Disposition};
 
 // The same literal agreement is required of native unions and imported
 // classes. Signed real zeros are interchangeable, distinct words are not.

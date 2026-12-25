@@ -71,8 +71,9 @@ use crate::emit::{
 use crate::error::CompileError;
 use crate::pass::Pass;
 use alloc::collections::{BTreeMap, BinaryHeap};
+use alloc::rc::Rc;
 use alloc::vec::Vec;
-use core::cell::OnceCell;
+use core::cell::{OnceCell, RefCell};
 use core::cmp::Reverse;
 use core::ops::Range;
 
@@ -162,7 +163,10 @@ struct Liveness {
 }
 
 impl Liveness {
-    fn of<B: IsaBackend>(function: &Function<B>, prices: &impl Prices) -> (Self, Budget) {
+    fn of<B: IsaBackend>(
+        function: &Function<B>,
+        prices: &Choices<'_, impl Prices>,
+    ) -> (Self, Budget) {
         let lives = function
             .classes
             .iter()
@@ -252,7 +256,7 @@ impl Liveness {
         // A trial compares placing each repeatable definition once against
         // placing it at its reads. Resolve this before computing dependencies,
         // carry costs and the mandatory narrow frame reserve.
-        let direct = prices.price_definitions().then(|| {
+        let direct = (prices.graph.is_some() || prices.base.price_definitions()).then(|| {
             let mut counts = alloc::vec![0usize; function.classes.len()];
             for operand in function
                 .blocks
@@ -290,7 +294,7 @@ impl Liveness {
                     let operand = reads.next();
                     if let Some(counts) = &direct
                         && counts[value.id as usize] != 0
-                        && !prices.defer(
+                        && !prices.at(value.id).defer(
                             value.id,
                             policy::Definition {
                                 pool: matches!(reread, Reread::Pool),
@@ -385,7 +389,11 @@ impl Liveness {
 
 /// Give every narrow value that is read a slot; lay the narrow region out for
 /// them. A vector value's slot is leased when it is first stored.
-fn layout(lives: &mut [Life], frame: &mut Frame, prices: &impl Prices) -> Result<(), CompileError> {
+fn layout(
+    lives: &mut [Life],
+    frame: &mut Frame,
+    prices: &Choices<'_, impl Prices>,
+) -> Result<(), CompileError> {
     let mut narrow: Vec<usize> = (0..lives.len())
         .filter(|&id| {
             lives[id].read
@@ -435,7 +443,7 @@ fn layout(lives: &mut [Life], frame: &mut Frame, prices: &impl Prices) -> Result
             active.pop();
             frame.release(leases.remove(&done).expect("an active value holds a slot"));
         }
-        let lease = frame.lease_narrow(id as u64, prices);
+        let lease = frame.lease_narrow(id as u64, prices.at(id as u64));
         lives[id].slot = Some(lease.name());
         leases.insert(id, lease);
         active.push(Reverse((lives[id].last, id)));
@@ -464,7 +472,7 @@ fn plan_carries(
     live: &Liveness,
     reads: &[usize],
     budget: Budget,
-    prices: &impl Prices,
+    prices: &Choices<'_, impl Prices>,
 ) -> Vec<Vec<u64>> {
     let loops = &live.loops;
 
@@ -509,6 +517,7 @@ fn plan_carries(
                 scopes.push((l, param, from, to));
             }
         }
+        let prices = prices.at(id as u64);
         if prices.ordered(Order::CarryScope) {
             scopes
                 .sort_by_cached_key(|&(l, ..)| prices.rank(Order::CarryScope, id as u64, l as u64));
@@ -598,10 +607,13 @@ impl<'m, B: IsaBackend, M: Prices> RegisterAllocator<'m, B> for LinearScan<'m, B
             frame_bytes,
             prices,
         } = self;
-        let focus = prices.has_focus().then(|| ValueGraph::of(&function));
-        let (mut live, floor) = Liveness::of(&function, prices);
+        let choices = Choices {
+            base: prices,
+            graph: prices.has_focus().then(|| ValueGraph::of(&function)),
+        };
+        let (mut live, floor) = Liveness::of(&function, &choices);
         let reads = live.index_reads();
-        layout(&mut live.lives, frame, prices)?;
+        layout(&mut live.lives, frame, &choices)?;
         let hoisted = live.lives.iter().filter(|life| life.hoisted).count() as u64;
         let batches = function.batches.into();
         let beyond = |file, reserve| {
@@ -616,7 +628,7 @@ impl<'m, B: IsaBackend, M: Prices> RegisterAllocator<'m, B> for LinearScan<'m, B
             ),
             0, // Flags cannot survive a block boundary.
         ];
-        let plan = plan_carries(&live, &reads, budget, prices);
+        let plan = plan_carries(&live, &reads, budget, &choices);
         let Liveness {
             mut lives, loops, ..
         } = live;
@@ -671,11 +683,10 @@ impl<'m, B: IsaBackend, M: Prices> RegisterAllocator<'m, B> for LinearScan<'m, B
             .map(|(i, l)| (l.head, i))
             .collect();
         let mut scan = Scan {
-            focus,
             pool,
             frame: &mut *frame,
             frame_bytes,
-            prices,
+            prices: choices,
             reads,
             lives,
             blocks_at,
@@ -859,51 +870,77 @@ struct Move {
 /// Ordered producer links before the scan consumes the selected instructions.
 /// Entry values and phi parameters are typed leaves, so queries cannot follow
 /// a loop backedge. Value numbers index this table but never become tokens.
-struct ValueGraph<R> {
-    nodes: Vec<Definition<R>>,
+struct ValueGraph<M: Prices> {
+    nodes: Vec<Definition<M>>,
     reads: Vec<usize>,
+    // At most one installed model per distinct edit vector in this scan.
+    models: RefCell<BTreeMap<M::Edits, Rc<M>>>,
 }
 
-struct Definition<R> {
+struct Definition<M> {
     token: u64,
     reads: Range<usize>,
-    eviction: OnceCell<R>,
+    allocation: OnceCell<Option<Rc<M>>>,
+    eviction: OnceCell<Option<Rc<M>>>,
+    retie: OnceCell<Option<Rc<M>>>,
 }
 
-impl<R> ValueGraph<R> {
+impl<M> Definition<M> {
+    fn leaf(token: u64) -> Self {
+        Self {
+            token,
+            reads: 0..0,
+            allocation: OnceCell::new(),
+            eviction: OnceCell::new(),
+            retie: OnceCell::new(),
+        }
+    }
+}
+
+impl<M: Prices> ValueGraph<M> {
     fn of<B: IsaBackend>(function: &Function<B>) -> Self {
-        let mut nodes: Vec<_> = function
-            .classes
-            .iter()
-            .map(|&class| Definition {
-                token: 1 + class as u64,
-                reads: 0..0,
-                eviction: OnceCell::new(),
-            })
-            .collect();
-        let mut reads = Vec::new();
-        for instruction in function.blocks.iter().flat_map(|block| &block.insts) {
-            let start = reads.len();
-            for operand in &instruction.operands {
-                if let Operand::Reg {
-                    value,
-                    access: Access::Read,
-                } = operand
-                {
-                    reads.push(value.id as usize);
-                }
-            }
-            for operand in &instruction.operands {
-                if let Operand::Reg { value, access } = operand
-                    && !access.reads()
-                {
-                    let node = &mut nodes[value.id as usize];
-                    node.token = B::opcode_token(&instruction.inst);
-                    node.reads = start..reads.len();
-                }
+        let mut graph = Self {
+            nodes: function
+                .classes
+                .iter()
+                .map(|&c| Definition::leaf(1 + c as u64))
+                .collect(),
+            reads: Vec::new(),
+            models: RefCell::default(),
+        };
+        for inst in function.blocks.iter().flat_map(|block| &block.insts) {
+            graph.record::<B>(inst);
+        }
+        graph
+    }
+
+    fn record<B: IsaBackend>(&mut self, instruction: &Pushed<B::Inst<Selected>>) {
+        let start = self.reads.len();
+        for operand in &instruction.operands {
+            if let Operand::Reg {
+                value,
+                access: Access::Read,
+            } = operand
+            {
+                self.reads.push(value.id as usize);
             }
         }
-        Self { nodes, reads }
+        for operand in &instruction.operands {
+            if let Operand::Reg { value, access } = operand
+                && !access.reads()
+            {
+                let id = value.id as usize;
+                // Spills and copies can mint new temporaries during the scan.
+                // A skipped id has no selected definition and cannot be read.
+                if id >= self.nodes.len() {
+                    self.nodes.resize_with(id + 1, || Definition::leaf(0));
+                }
+                let node = &mut self.nodes[id];
+                assert!(node.allocation.get().is_none(), "redefined a priced value");
+                node.token = B::opcode_token(&instruction.inst);
+                node.reads = start..self.reads.len();
+            }
+        }
     }
 
     fn probe(&self, id: u64, path: &[u16]) -> Option<u64> {
@@ -916,14 +953,56 @@ impl<R> ValueGraph<R> {
     }
 }
 
+/// Bind prices to a value once, even if it spills and reloads repeatedly.
+/// Live register constraints and order positions are always scored afresh.
+struct Choices<'m, M: Prices> {
+    base: &'m M,
+    graph: Option<ValueGraph<M>>,
+}
+
+impl<M: Prices> Choices<'_, M> {
+    fn for_site(&self, scope: &'static str, value: u64) -> &M {
+        let Some(graph) = &self.graph else {
+            return self.base;
+        };
+        let node = &graph.nodes[value as usize];
+        let cell = match scope {
+            "allocation" => &node.allocation,
+            "eviction" => &node.eviction,
+            "retie" => &node.retie,
+            _ => panic!("unregistered allocator scope"),
+        };
+        cell.get_or_init(|| {
+            let edits = self.base.edits(scope, &|path| graph.probe(value, path))?;
+            let mut table = graph.models.borrow_mut();
+            Some(Rc::clone(table.entry(edits).or_insert_with_key(|edits| {
+                Rc::new(self.base.apply_edits(edits))
+            })))
+        })
+        .as_deref()
+        .unwrap_or(self.base)
+    }
+
+    fn at(&self, id: u64) -> &M {
+        self.for_site("allocation", id)
+    }
+
+    fn ordered(&self, order: Order) -> bool {
+        self.graph.is_some() || self.base.ordered(order)
+    }
+
+    fn rank(&self, order: Order, value: u64, position: u64) -> u128 {
+        self.at(value).rank(order, value, position)
+    }
+}
+
 /// The scan's state: which registers are free, which values are in one, and
 /// the instructions placed so far.
 struct Scan<'f, 'm, B: IsaBackend, M: Prices> {
-    focus: Option<ValueGraph<M::EvictionRows>>,
     pool: &'m Pool<B>,
     frame: &'f mut Frame,
     frame_bytes: &'m FrameBytes,
-    prices: &'m M,
+    prices: Choices<'m, M>,
     lives: Vec<Life>,
     /// The position of every read, by value and then by position.
     reads: Vec<usize>,
@@ -1015,23 +1094,22 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
         for read in reads() {
             self.pin(read.id);
         }
-        let prices = self.prices;
-        let reload = |read: ValueName| {
-            if self.held.get(read.id).is_none() {
-                self.reload_into(read)?;
-            }
-            Ok::<_, CompileError>(())
-        };
-        if prices.ordered(Order::Read) {
+        if self.prices.ordered(Order::Read) {
             let mut pending: Vec<_> = reads().enumerate().collect();
-            pending
-                .sort_by_cached_key(|&(port, read)| prices.rank(Order::Read, read.id, port as u64));
-            pending
-                .into_iter()
-                .map(|(_, read)| read)
-                .try_for_each(reload)?;
+            pending.sort_by_cached_key(|&(port, read)| {
+                self.prices.rank(Order::Read, read.id, port as u64)
+            });
+            for (_, read) in pending {
+                if self.held.get(read.id).is_none() {
+                    self.reload_into(read)?;
+                }
+            }
         } else {
-            reads().try_for_each(reload)?;
+            for read in reads() {
+                if self.held.get(read.id).is_none() {
+                    self.reload_into(read)?;
+                }
+            }
         }
         for target in &targets {
             if let Some(l) = self.entered(target) {
@@ -1178,8 +1256,10 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
             .enumerate()
             .collect();
         if self.prices.ordered(Order::Home) {
-            homes.sort_by_cached_key(|&(port, (_, param))| {
-                self.prices.rank(Order::Home, param.id, port as u64)
+            homes.sort_by_cached_key(|&(port, (arg, param))| {
+                self.prices
+                    .at(arg.id)
+                    .rank(Order::Home, param.id, port as u64)
             });
         }
         for (_, (arg, param)) in homes {
@@ -1342,8 +1422,11 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
         let mut ports: Vec<_> = (0..params.len()).collect();
         if self.prices.ordered(Order::Parameter) {
             ports.sort_by_cached_key(|&port| {
-                self.prices
-                    .rank(Order::Parameter, params[port].id, port as u64)
+                self.prices.at(target.args[port].id).rank(
+                    Order::Parameter,
+                    params[port].id,
+                    port as u64,
+                )
             });
         }
         for port in ports {
@@ -1464,7 +1547,11 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
                 .iter()
                 .enumerate()
                 .filter(|(_, m)| !pending.iter().any(|other| other.arg.id == m.param.id))
-                .min_by_key(|&(port, m)| self.prices.rank(Order::Move, m.param.id, port as u64))
+                .min_by_key(|&(port, m)| {
+                    self.prices
+                        .at(m.arg.id)
+                        .rank(Order::Move, m.param.id, port as u64)
+                })
                 .map(|(port, _)| port);
             let free = free.unwrap_or_else(|| {
                 panic!(
@@ -1572,9 +1659,9 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
             life.from,
             life.last
         );
-        let slot = self
-            .frame
-            .lease_vector(value.id, life.from..=life.last, self.prices)?;
+        let slot =
+            self.frame
+                .lease_vector(value.id, life.from..=life.last, self.prices.at(value.id))?;
         life.slot = Some(slot);
         Ok(slot)
     }
@@ -1705,7 +1792,7 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
             .filter(|&number| free & 1 << number != 0)
             .min_by_key(|&number| {
                 let extended = !B::FILE.members(FileId::General).contains(&number);
-                self.prices.destination(value, policy::Destination{number,seat:Seat::Free,extended})
+                self.prices.at(value).destination(value, policy::Destination{number,seat:Seat::Free,extended})
             })
             .ok_or(CompileError::BudgetExceeded(
                 "a vector slot past the reach of one store, defined where every general register was lent",
@@ -1759,7 +1846,7 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
     fn destination(&self, value: u64, lent: &Lent<'m, B>, seat: Seat) -> ([u128; 2], u8) {
         let number = lent.number();
         (
-            self.prices.destination(
+            self.prices.at(value).destination(
                 value,
                 policy::Destination {
                     number,
@@ -1824,12 +1911,10 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
             };
             // The definition is immutable across spills. The live inputs
             // above still change at every decision.
-            let rows = self.focus.as_ref().map(|graph| {
-                graph.nodes[id as usize]
-                    .eviction
-                    .get_or_init(|| self.prices.eviction_rows(&|path| graph.probe(id, path)))
-            });
-            (self.prices.eviction(id, given_up, rows), id)
+            (
+                self.prices.for_site("eviction", id).eviction(id, given_up),
+                id,
+            )
         };
         let victim = self.evictable(file).map(rank).min();
         let Some((_, victim)) = victim else {
@@ -1862,6 +1947,11 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
         pushed: Pushed<B::Inst<Selected>>,
         origin: Origin,
     ) -> Result<(), CompileError> {
+        if origin != Origin::Selected
+            && let Some(graph) = &mut self.prices.graph
+        {
+            graph.record::<B>(&pushed);
+        }
         self.place(&pushed.inst, &pushed.operands, origin)
     }
 
@@ -2022,11 +2112,7 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
             let can_copy =
                 || !self.free[file as usize].is_empty() || self.evictable(file).next().is_some();
             // Compare every legal destructive encoding in the same context.
-            let focused = self.focus.as_ref().map(|graph| {
-                self.prices
-                    .retie_prices(&|path| graph.probe(value.id, path))
-            });
-            let prices = focused.as_deref().unwrap_or(self.prices);
+            let prices = self.prices.for_site("retie", value.id);
             let mut best = (!copy || can_copy()).then(|| {
                 prices.retie(
                     value.id,
@@ -2352,6 +2438,23 @@ mod tests {
             params,
             latch_args: Vec::new(),
         }
+    }
+
+    fn plan_carries(
+        live: &Liveness,
+        reads: &[usize],
+        budget: Budget,
+        prices: &impl Prices,
+    ) -> Vec<Vec<u64>> {
+        super::plan_carries(
+            live,
+            reads,
+            budget,
+            &Choices {
+                base: prices,
+                graph: None,
+            },
+        )
     }
 
     #[test]

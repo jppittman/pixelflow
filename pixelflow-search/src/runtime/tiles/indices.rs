@@ -23,6 +23,7 @@ pub enum Domains {
 pub(crate) struct Projection {
     pub(crate) residual: Kernel,
     pub(crate) producers: Vec<(BufferDecl, Kernel)>,
+    pub(crate) persistent: Option<super::Persistent>,
 }
 
 impl Projection {
@@ -257,6 +258,7 @@ impl Domains {
                 Projection {
                     residual: Kernel::from_parts(local, root),
                     producers,
+                    persistent: None,
                 },
             );
         }

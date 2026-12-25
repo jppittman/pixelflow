@@ -17,6 +17,13 @@ enum Goal {
 }
 
 impl<S: Settling> Settlement<'_, S> {
+    fn focus(&self, choice: Candidate) -> super::decision::focus::Local {
+        let graph = self.problem.egraph();
+        self.pricer
+            .policy()
+            .evaluator
+            .candidate(graph, graph.node(self.problem.graph().node_id(choice)))
+    }
     fn visit_priorities(&self, sweep: Sweep, len: usize, at: impl Fn(usize) -> Live) -> Vec<u128> {
         let graph = self.problem.graph();
         sweep.classes(self.pricer.policy(), len, |i| {
@@ -31,6 +38,7 @@ impl<S: Settling> Settlement<'_, S> {
                     work: price.cost.prior() as u128,
                     critical_path: price.critical_path as u128,
                 },
+                self.focus(self.chosen(live)),
             )
         })
     }
@@ -44,12 +52,15 @@ impl<S: Settling> Settlement<'_, S> {
             (0..len).map(|i| {
                 let candidate = graph.candidate(live, i).expect("member position");
                 let children = graph.children(candidate);
-                visit::alternative::Inputs {
-                    position: i as u128,
-                    remaining: (len - i - 1) as u128,
-                    operands: children.iter().map(|c| c.uses as u128).sum(),
-                    dependencies: children.len() as u128,
-                }
+                (
+                    visit::alternative::Inputs {
+                        position: i as u128,
+                        remaining: (len - i - 1) as u128,
+                        operands: children.iter().map(|c| c.uses as u128).sum(),
+                        dependencies: children.len() as u128,
+                    },
+                    self.focus(candidate),
+                )
             }),
         )
     }
@@ -74,10 +85,12 @@ impl<S: Settling> Settlement<'_, S> {
                     work: price.cost.prior() as u128,
                     critical_path: price.critical_path as u128,
                 };
+                let which = site(Group::of(graph.class(live)));
                 (
-                    site(Group::of(graph.class(live))),
+                    which,
                     input.row(),
-                    weights.row(),
+                    self.focus(self.chosen(live))
+                        .row(which, schedule::COLUMNS, weights.row()),
                 )
             })
             .collect();

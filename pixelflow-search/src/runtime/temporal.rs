@@ -256,11 +256,15 @@ impl CostFunction for Repeated<'_> {
             Support::One(_) => inputs.single = work,
             Support::Many => inputs.dynamic = work,
         }
+        let site = Site::Temporal(node.kind());
+        let local = self.model.evaluator().local("placement", &|path| {
+            crate::egraph::decision::focus::member(self.graph, node.0, path)
+        });
         let score = self.model.evaluator().price(
-            Site::Temporal(node.kind()),
+            site,
             repeat::COLUMNS,
             inputs.row(),
-            self.model.temporal.repeat.row(),
+            local.row(site, repeat::COLUMNS, self.model.temporal.repeat.row()),
         );
         // The DP represents a prohibitive cost by its largest word.
         score.min(usize::MAX as u128) as usize
@@ -310,10 +314,11 @@ pub fn extract_with_search(
     let obtained = saturated_for(&job, &canon, &mut runtime_optimizer(shape).model(model))
         .map_err(|reason| OptimizationError::Admission { unit: None, reason })?;
     let problem = obtained.saturated.frozen.problem();
+    let demand = model.focused_demand(job.term);
     let dag = extract_dag_over(
         problem,
         &Pricing {
-            costs: &Repeated::new(problem, model),
+            costs: &Repeated::new(problem, &demand),
             shape,
         },
     );
@@ -356,7 +361,12 @@ pub fn keys_with_search(arena: &ExprArena, model: &SearchModel) -> Vec<UniformId
             && spatial[node].depends_on_x()
             && spatial[node].depends_on_y()
         {
-            let entry = work.entry(key).or_insert_with(priority::Inputs::default);
+            // Use the last (outermost in topological order) matching node as
+            // the probe for this binding's aggregated work.
+            let (entry, at) = work
+                .entry(key)
+                .or_insert_with(|| (priority::Inputs::default(), arena.id_of(node)));
+            *at = arena.id_of(node);
             entry.work = entry
                 .work
                 .checked_add(model.costs.cost(node.kind()) as u128)
@@ -367,13 +377,20 @@ pub fn keys_with_search(arena: &ExprArena, model: &SearchModel) -> Vec<UniformId
     }
     let (keys, rows): (Vec<_>, Vec<_>) = work
         .into_iter()
-        .map(|(key, input)| {
+        .map(|(key, (input, id))| {
+            let local = model.evaluator().local("placement", &|path| {
+                crate::egraph::decision::focus::token(arena.term(id), path)
+            });
             (
                 key,
                 (
                     Site::Binding(key),
                     input.row(),
-                    model.temporal.binding.row(),
+                    local.row(
+                        Site::Binding(key),
+                        priority::COLUMNS,
+                        model.temporal.binding.row(),
+                    ),
                 ),
             )
         })

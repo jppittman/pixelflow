@@ -332,6 +332,30 @@ struct Proposal {
     binding: Option<Box<binding::Selection>>,
 }
 
+/// A legal, bound edit on the current immutable sweep snapshot. Its node
+/// tags and class IDs are valid only in this graph. The edit may still
+/// exceed the budget or become redundant when earlier matches commit.
+#[cfg(feature = "provenance-journal")]
+pub struct BoundEdit<'a> {
+    pub graph: &'a EGraph,
+    pub target: RewriteTarget,
+    pub member: &'a ENode,
+    pub action: &'a RewriteAction,
+    pub remaining: u64,
+}
+
+#[cfg(feature = "provenance-journal")]
+#[derive(Clone, Copy, Debug)]
+pub enum Disposition {
+    /// Smaller priorities are admitted first. Equal scores keep scan order.
+    Rank(u8),
+    /// Offline causal intervention only. Never produced by a learned policy.
+    Withhold,
+}
+
+#[cfg(feature = "provenance-journal")]
+type Intervention = std::sync::Arc<dyn Fn(BoundEdit<'_>) -> Disposition + Send + Sync>;
+
 /// An e-graph being saturated: the store, the rule set that sweeps it, and
 /// the runner state denominated in this graph's history.
 ///
@@ -400,6 +424,8 @@ pub struct Saturation {
     updates: Vec<(RuleIdx, EClassId, Proposal)>,
     #[cfg(feature = "provenance-journal")]
     record_bindings: bool,
+    #[cfg(feature = "provenance-journal")]
+    intervention: Option<Intervention>,
     /// Per-application growth telemetry (`docs/archive/plans/2026-08-31-guide-design-revision.md`
     /// §4.1): `None` until [`Self::enable_growth_telemetry`] turns it on.
     /// Compiled in only under `saturation-telemetry`, and checked with a bare
@@ -447,6 +473,8 @@ impl Saturation {
             updates: Vec::new(),
             #[cfg(feature = "provenance-journal")]
             record_bindings: false,
+            #[cfg(feature = "provenance-journal")]
+            intervention: None,
             #[cfg(feature = "saturation-telemetry")]
             growth: None,
         }
@@ -603,6 +631,32 @@ impl Saturation {
             "capture must start before the first commit"
         );
         self.record_bindings = true;
+    }
+
+    /// Rank a complete frontier before growth admission. The neutral
+    /// control returns the same rank for every match. Calls use the same
+    /// scanner, application accounting, rebuild and commit as packed ranks.
+    #[cfg(feature = "provenance-journal")]
+    pub fn rank_bound_edits(
+        &mut self,
+        f: impl Fn(BoundEdit<'_>) -> Disposition + Send + Sync + 'static,
+    ) {
+        assert_eq!(self.applications, 0, "late intervention");
+        assert!(
+            self.intervention.replace(std::sync::Arc::new(f)).is_none(),
+            "duplicate ranker"
+        );
+    }
+
+    fn batch_edits(&self) -> bool {
+        #[cfg(feature = "provenance-journal")]
+        {
+            self.intervention.is_some()
+        }
+        #[cfg(not(feature = "provenance-journal"))]
+        {
+            false
+        }
     }
 
     fn propose(&self, target: RewriteTarget, node: &ENode) -> Option<Proposal> {
@@ -1047,7 +1101,21 @@ impl Saturation {
                         .expect("sweep exceeds class limit") as u128,
                     applications: u128::from(self.applications),
                 };
-                (Site::Rule(id), input.row())
+                // Rule dispatch precedes matching. The leftmost compatible
+                // dirty member supplies its query without running the matcher.
+                let seed = std::cell::OnceCell::new();
+                let local = evaluator.local("explore", &|path| {
+                    let node = (*seed.get_or_init(|| {
+                        let roots = self.rules.rule(idx).root_shapes();
+                        let class = self
+                            .graph
+                            .candidate_classes(roots)
+                            .find(|&c| self.graph.class_is_dirty(c, self.swept[idx.get()]))?;
+                        self.graph.nodes(class).find(|n| roots.admits(n))
+                    }))?;
+                    crate::egraph::decision::focus::member(self.graph.as_frozen(), node, path)
+                });
+                (Site::Rule(id), input.row(), local)
             },
         )
     }
@@ -1066,7 +1134,7 @@ impl Saturation {
         let mut total = 0;
         let mut sweep = ScanStop::Completed;
         let order = self.rule_order(ceilings.minted, policy, evaluator);
-        let width = if ranks.is_some() {
+        let width = if ranks.is_some() || self.batch_edits() {
             order.len().max(1)
         } else {
             1
@@ -1202,7 +1270,10 @@ impl Saturation {
             crate::egraph::decision::Columns(class::COLUMNS, policy.class.row()),
             |&c| {
                 let input = Exploration::class_input(c, self.graph.nodes_of_canonical(c));
-                (Site::Class(id, Group::of(c)), input.row())
+                let local = evaluator.local("explore", &|path| {
+                    crate::egraph::decision::focus::class(self.graph.as_frozen(), c, path)
+                });
+                (Site::Class(id, Group::of(c)), input.row(), local)
             },
         );
         for canonical in classes {
@@ -1221,7 +1292,15 @@ impl Saturation {
                 crate::egraph::decision::Columns(scan::COLUMNS, policy.scan.row()),
                 |&(position, tag)| {
                     let input = scan::Inputs::observe(position, self.graph.as_frozen().node(tag));
-                    (Site::Match(id, Group::of(canonical), position), input.row())
+                    let graph = self.graph.as_frozen();
+                    let local = evaluator.local("explore", &|path| {
+                        crate::egraph::decision::focus::member(graph, graph.node(tag), path)
+                    });
+                    (
+                        Site::Match(id, Group::of(canonical), position),
+                        input.row(),
+                        local,
+                    )
                 },
             );
             for (_, tag) in members {
@@ -1277,11 +1356,32 @@ impl Saturation {
             }
         };
         let mut candidates = Vec::new();
+        #[cfg(feature = "provenance-journal")]
+        let mut ordered = Vec::new();
         for &rule in rules {
             if scan != ScanStop::Completed {
                 break;
             }
             scan = self.scan_rule(rule, &mut state, |target, proposal| {
+                #[cfg(feature = "provenance-journal")]
+                if let Some(callback) = &self.intervention {
+                    assert!(ranks.is_none(), "two active proposal rankers");
+                    let decision = callback(BoundEdit {
+                        graph: &self.graph,
+                        target,
+                        member: self.graph.as_frozen().node(target.tag),
+                        action: &proposal.action,
+                        remaining: ceilings
+                            .applications
+                            .expect("bounded intervention")
+                            .checked_sub(self.applications)
+                            .expect("spent budget"),
+                    });
+                    if let Disposition::Rank(priority) = decision {
+                        ordered.push((priority, target, proposal));
+                    }
+                    return ScanStop::Completed;
+                }
                 if ranks.is_some() {
                     candidates.push(Some((target, proposal)));
                     ScanStop::Completed
@@ -1289,6 +1389,20 @@ impl Saturation {
                     admit(target, proposal)
                 }
             });
+        }
+        #[cfg(feature = "provenance-journal")]
+        if self.intervention.is_some() && scan == ScanStop::Completed {
+            ordered.sort_by_key(|entry| entry.0);
+            for (_, target, proposal) in ordered {
+                if ceilings.expired() {
+                    scan = ScanStop::Deadline;
+                    break;
+                }
+                scan = admit(target, proposal);
+                if scan != ScanStop::Completed {
+                    break;
+                }
+            }
         }
         if let Some(table) = ranks
             && scan == ScanStop::Completed
@@ -1351,7 +1465,11 @@ impl Saturation {
             }
         }
         let mut unions = 0;
-        let mut changes = ranks.map(|_| vec![0; self.rules.len()]);
+        let mut changes =
+            (ranks.is_some() || self.batch_edits()).then(|| vec![0; self.rules.len()]);
+        let mut changed = evaluator
+            .has_local_focus()
+            .then(|| vec![None; self.rules.len()]);
         for (rule, class, proposal) in updates.drain(..) {
             assert!(
                 !self.allowance_spent(ceilings, 0),
@@ -1359,6 +1477,11 @@ impl Saturation {
             );
             *self.match_counts.entry(self.rules.id(rule)).or_insert(0) += 1;
             let n = self.commit(rule, class, proposal);
+            if n > 0
+                && let Some(classes) = &mut changed
+            {
+                classes[rule.get()] = Some(class);
+            }
             if let Some(per_rule) = &mut changes {
                 per_rule[rule.get()] += n;
             }
@@ -1369,7 +1492,13 @@ impl Saturation {
         for &rule in rules {
             let n = changes.as_ref().map_or(unions, |counts| counts[rule.get()]);
             if n > 0 {
-                let items = policy.rebuild_items(
+                let local = evaluator.local("explore", &|path| {
+                    let id = changed.as_ref().expect("missing changed classes")[rule.get()]
+                        .expect("no site for productive rule");
+                    crate::egraph::decision::focus::class(self.graph.as_frozen(), id, path)
+                });
+                let order = crate::egraph::decision::ExplorationOrder { policy, evaluator };
+                let items = order.rebuild_items(
                     self.rules.id(rule),
                     crate::egraph::decision::rebuild::Inputs {
                         fixed: 1,
@@ -1377,7 +1506,7 @@ impl Saturation {
                         pending: self.graph.pending_rebuilds() as u128,
                         classes: self.graph.num_classes() as u128,
                     },
-                    evaluator,
+                    local,
                 );
                 self.graph.rebuild_budgeted(items);
             }
@@ -1599,6 +1728,47 @@ mod tests {
     use crate::egraph::cost::CostModel;
     use crate::egraph::extract::extract_dag;
     use crate::egraph::optimizer::{Budget, Optimizer};
+
+    #[cfg(feature = "provenance-journal")]
+    #[test]
+    fn ordering_a_bound_edit_changes_the_commit_before_the_cut() {
+        use pixelflow_ir::OpKind::Add;
+        let run = |first: Disposition| {
+            let mut g = Saturation::over(RuleSet::production());
+            let [x, y, z] = [0, 1, 2].map(|i| g.add(ENode::Var(i)));
+            let a = g.add(ENode::apply(Add, &[x, y]));
+            let b = g.add(ENode::apply(Add, &[x, z]));
+            let tag = g.tags(a).next().expect("sum site");
+            assert_eq!(g.find_rewrite_matches().len(), 2);
+            g.rank_bound_edits(move |pending| {
+                assert_eq!(pending.remaining, 1);
+                assert_eq!(
+                    pending.graph.num_classes(),
+                    5,
+                    "frontier changed before ranking"
+                );
+                if pending.target.tag == tag {
+                    first
+                } else {
+                    Disposition::Rank(1)
+                }
+            });
+            let stats = g.saturate_budgeted(Limits {
+                iterations: 1,
+                minted: 50,
+                applications: Some(1),
+            });
+            assert_eq!(stats.stop, SaturationStop::ApplicationBudget);
+            assert_eq!(g.application_count(), 1);
+            [(a, y), (b, z)].map(|(site, rhs)| {
+                g.nodes(g.find(site))
+                    .any(|n| *n == ENode::apply(Add, &[rhs, x]))
+            })
+        };
+        assert_eq!(run(Disposition::Rank(1)), [true, false]);
+        assert_eq!(run(Disposition::Rank(2)), [false, true]);
+        assert_eq!(run(Disposition::Withhold), [false, true]);
+    }
 
     #[test]
     fn packed_operand_priority_selects_the_committed_tag_before_the_application_cut() {

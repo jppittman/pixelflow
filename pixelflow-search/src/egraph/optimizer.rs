@@ -689,6 +689,7 @@ impl Optimizer {
         root: EClassId,
         budget: RunBudget,
     ) -> Optimized {
+        self.observe_budget(egraph, root);
         let stats = self.saturate_bounded(egraph, budget);
         self.extract(egraph, root, stats)
     }
@@ -708,6 +709,23 @@ impl Optimizer {
     pub fn saturate_term(&mut self, egraph: &mut Saturation) -> OptimizerStats {
         let input = self.inserted_size(egraph);
         self.saturate_bounded(egraph, self.run_budget(input))
+    }
+
+    /// Budget rows describe constraints. Let the policy inspect the actual
+    /// inserted root for training, but keep limits fixed for all candidates.
+    fn observe_budget(&self, graph: &Saturation, root: EClassId) {
+        self.cost.extraction.evaluator.local("budget", &|path| {
+            crate::egraph::decision::focus::class(graph.as_frozen(), root, path)
+        });
+    }
+
+    pub(crate) fn saturate_root(
+        &mut self,
+        graph: &mut Saturation,
+        root: EClassId,
+    ) -> OptimizerStats {
+        self.observe_budget(graph, root);
+        self.saturate_term(graph)
     }
 
     /// Extract from a saturated `egraph` under this configuration's cost model
@@ -748,10 +766,13 @@ impl Optimizer {
     }
 
     fn settle_over(&self, problem: Problem<'_>) -> super::extract::ExtractedDAG {
+        let costs = self.cost.focused_demand(&|path| {
+            crate::egraph::decision::focus::class(problem.egraph(), problem.root(), path)
+        });
         super::extract::extract_dag_over(
             problem,
             &Pricing {
-                costs: &self.cost,
+                costs: costs.as_ref(),
                 shape: self.shape,
             },
         )

@@ -2,7 +2,9 @@
 //! sample stays attached to its own source query through the backward pass.
 use super::*;
 mod matched;
+mod preunion;
 use pixelflow_pipeline::dag_attention::{Column, Policy, Query, support};
+pub use preunion::run as preunion;
 use serde_json::Value;
 use std::cmp::Reverse;
 use std::fs::read_to_string;
@@ -67,6 +69,10 @@ struct Supports {
 }
 impl Supports {
     fn new(q: &Masks, objective: Objective) -> Self {
+        Self::with_intercept(q, objective, BIAS)
+    }
+    fn with_intercept(q: &Masks, objective: Objective, bias: usize) -> Self {
+        assert!(bias < q.rows());
         let mut unique = BTreeMap::new();
         for bit in 0..q.rows() {
             let mask = q.row(bit);
@@ -77,7 +83,7 @@ impl Supports {
             match objective {
                 Objective::Pullback => {
                     // Highest coordinate wins equal masks, including the intercept.
-                    unique.insert(mask, (bit, if bit == BIAS { 0 } else { n }));
+                    unique.insert(mask, (bit, if bit == bias { 0 } else { n }));
                 }
                 Objective::Nomination if n < q.cols() => {
                     unique.entry(mask).or_insert((bit, n));
@@ -191,6 +197,14 @@ impl<'a> Pullback<'a> {
     }
 }
 
+fn apply_direction(forward: &mut Parity<'_>, (x, y): Direction, bit: usize) {
+    let edits = [(x, bit), (y.unwrap_or(x), bit)];
+    let schedule = forward.toggle(&edits[..1 + usize::from(y.is_some())]);
+    if std::env::var_os("PF_PATH_AUDIT").is_some() {
+        eprintln!("FIT_FORWARD {schedule:?}");
+    }
+}
+
 fn fit_columns(mut policy: Policy, q: &[Query], f: &[Factor], dir: &Path, label: &str) -> Policy {
     let rows: Vec<_> = policy.columns.keys().cloned().collect();
     let mut w = vec![Column::default(); rows.len()];
@@ -208,11 +222,7 @@ fn fit_columns(mut policy: Policy, q: &[Query], f: &[Factor], dir: &Path, label:
         if let Some(y) = y {
             w[y].flip(bit);
         }
-        let edits = [(x, bit), (y.unwrap_or(x), bit)];
-        let schedule = forward.toggle(&edits[..1 + usize::from(y.is_some())]);
-        if std::env::var_os("PF_PATH_AUDIT").is_some() {
-            eprintln!("FIT_FORWARD {schedule:?}");
-        }
+        apply_direction(&mut forward, (x, y), bit);
         let after = loss(f, forward.result());
         assert_eq!(before - after, gain, "incorrect Boolean pullback");
         assert!(changes < 4096, "excessive coordinate updates");

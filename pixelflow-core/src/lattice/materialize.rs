@@ -186,6 +186,11 @@ pub struct Decisions {
     pub sampled: usize,
     recipes: Vec<(super::manifold::DiscreteParam, Kernel, [u32; 2])>,
     indices: Vec<(pixelflow_ir::arena::BufferDecl, Kernel)>,
+    baked: Vec<pixelflow_search::runtime::tiles::BakedCells>,
+    updates:
+        BTreeMap<pixelflow_ir::arena::BufferIdentity, pixelflow_search::runtime::tiles::CellUpdate>,
+    persistent:
+        BTreeMap<pixelflow_ir::arena::BufferIdentity, pixelflow_search::runtime::tiles::Persistent>,
     // Only local reconstruction recipes extend the edge of the domain.
     filtered_recipes: usize,
     model: Arc<SearchModel>,
@@ -343,14 +348,26 @@ impl<'a> Plan<'a> {
         let mut selected = None;
         for (guard, body) in guards {
             let (residual, choices, price, _) = Self::placement(&body, frame, Placement::Guarded)?;
-            if (!choices.planes.is_empty() || !choices.indices.is_empty()) && price < best {
+            if (!choices.planes.is_empty()
+                || !choices.indices.is_empty()
+                || !choices.baked.is_empty())
+                && price < best
+            {
                 let mut choices = choices;
                 choices.model = Arc::clone(&decisions.model);
                 selected = Some((guard, residual, choices));
                 best = price;
             }
         }
-        Ok(((kernel, decisions), selected))
+        // Defer evaluation until both the general and guarded competitions
+        // have finished. Discarded variants must not compile producers.
+        Ok((
+            decisions.bake(kernel),
+            selected.map(|(guard, k, d)| {
+                let (k, d) = d.bake(k);
+                (guard, k, d)
+            }),
+        ))
     }
 
     fn placement(
@@ -480,7 +497,10 @@ impl<'a> Plan<'a> {
                         )
                     }
                 };
-                let frames = model.plane_horizon(horizon, guards, grid, demanded)?.get();
+                let placement = model.focused("placement", local.term());
+                let frames = placement
+                    .plane_horizon(horizon, guards, grid, demanded)?
+                    .get();
                 let scale = |i: usize| grid[i] as f32 / span[i];
                 let scaled = |i: usize, factor: f32| {
                     let c = [Kernel::x(), Kernel::y()][i].clone();
@@ -495,8 +515,8 @@ impl<'a> Plan<'a> {
                     .or_insert_with(|| {
                         let body = producer(local, grid, span);
                         let stores = u128::from(grid[0]) * u128::from(grid[1]);
-                        let work = tabulation_cost_with_search(&body, grid, model);
-                        let cost = model.materialization_cost(Inputs::plane(work, stores));
+                        let work = tabulation_cost_with_search(&body, grid, &placement);
+                        let cost = placement.materialization_cost(Inputs::plane(work, stores));
                         (DiscreteParam::new(grid), body, cost)
                     });
                 // Normalize the shared setup charge over the pixels that can
@@ -569,6 +589,9 @@ impl<'a> Plan<'a> {
             },
         )?;
         decisions.indices = placement.indices;
+        decisions.baked = placement.baked;
+        decisions.updates = placement.updates;
+        decisions.persistent = placement.persistent;
         decisions.calls = placement.calls;
         decisions.sampled = placement.filtered;
         decisions.retained = placement

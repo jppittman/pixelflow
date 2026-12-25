@@ -196,12 +196,61 @@ impl BenchSession {
         variants: [(&ExprArena, ExprId, &SearchModel); N],
         trial: Trial,
     ) -> Result<LatticeRun, BenchError> {
-        use pixelflow_codegen::emit::compile_term_with_schedule;
+        let compiled = Self::prepare_portfolio(variants, trial.shape)?;
+        self.measure_lattice(compiled, trial, Replicas::SkipCancelled)
+    }
 
-        let shape = trial.shape;
-        let caller = variants[0].0;
-        let compiled = variants
-            .into_iter()
+    /// Time every expression and schedule, including replicas. A mixed
+    /// difference can vanish while one of the two main effects remains.
+    /// The first term fixes the input layout for all programs.
+    ///
+    /// # Errors
+    /// Fails on compilation or timing errors.
+    ///
+    /// # Panics
+    /// Requires a nonempty batch with a single caller ABI.
+    pub fn interleave_portfolio<'a>(
+        &mut self,
+        variants: impl IntoIterator<Item = (&'a ExprArena, ExprId, &'a SearchModel)>,
+        trial: Trial,
+    ) -> Result<LatticeRun, BenchError> {
+        let compiled = Self::prepare_portfolio(variants, trial.shape)?;
+        self.measure_lattice(compiled, trial, Replicas::TimeAll)
+    }
+
+    /// Verify every timed program against its compile-budget image.
+    ///
+    /// # Errors
+    /// Propagates emission and timing failures.
+    ///
+    /// # Panics
+    /// Rejects empty batches, mismatched inputs or changed machine code.
+    pub fn interleave_checked<'a>(
+        &mut self,
+        variants: impl IntoIterator<Item = (&'a ExprArena, ExprId, &'a SearchModel)>,
+        images: &[&[u8]],
+        trial: Trial,
+    ) -> Result<LatticeRun, BenchError> {
+        let compiled = Self::prepare_portfolio(variants, trial.shape)?;
+        assert_eq!(compiled.len(), images.len());
+        for (i, (code, expected)) in compiled.iter().zip(images).enumerate() {
+            assert!(
+                code.image.code.as_bytes() == *expected,
+                "timed code differs for arm {i}"
+            );
+        }
+
+        self.measure_lattice(compiled, trial, Replicas::TimeAll)
+    }
+
+    fn prepare_portfolio<'a>(
+        variants: impl IntoIterator<Item = (&'a ExprArena, ExprId, &'a SearchModel)>,
+        shape: LatticeShape,
+    ) -> Result<Vec<BenchProgram>, BenchError> {
+        use pixelflow_codegen::emit::compile_term_with_schedule;
+        let mut variants = variants.into_iter().peekable();
+        let caller = variants.peek().expect("nonempty timing batch").0;
+        variants
             .map(|(arena, root, model)| {
                 assert_eq!(
                     arena.uniforms(),
@@ -212,8 +261,7 @@ impl BenchSession {
                     compile_term_with_schedule(arena.term(root), shape, model)
                 })
             })
-            .collect::<Result<_, _>>()?;
-        self.measure_lattice(compiled, trial, Replicas::SkipCancelled)
+            .collect()
     }
 
     /// Compile both complete row pipelines with their own search models.

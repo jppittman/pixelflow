@@ -70,6 +70,17 @@ impl CostNode<'_> {
 
 /// Local price of an operation. Extraction accounts for children and sharing.
 pub trait CostFunction {
+    /// Number of visits to a node at this variance. The default keeps
+    /// the ordinary scalar row ordering. Scheduled prices can express
+    /// either sweep without changing the kernel's coordinate identities.
+    fn evaluations(
+        &self,
+        shape: pixelflow_ir::LatticeShape,
+        variance: pixelflow_ir::Variance,
+    ) -> u64 {
+        shape.evals(variance)
+    }
+
     /// Work and signed operand correction already integrated over the lattice.
     /// A physical read includes its amortized setup and all its visits.
     fn integrated(&self, _node: CostNode<'_>) -> Option<(usize, i128)> {

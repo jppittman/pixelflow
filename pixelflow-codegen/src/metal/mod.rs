@@ -589,11 +589,12 @@ impl Runs<'_> {
         if !tile.axes.contains(&1) {
             return None;
         }
+        let local = self.0.focused("runs", tile.arena.term(tile.root));
         [4, 8]
             .into_iter()
             .filter(|&rows| tile.tile[1].is_multiple_of(rows))
             .map(|rows| (rows, run_cost(tile, rows)))
-            .min_by_key(|&(rows, work)| self.0.run_cost(rows, WINDOW / rows, work))
+            .min_by_key(|&(rows, work)| local.run_cost(rows, WINDOW / rows, work))
     }
 }
 
@@ -1042,7 +1043,18 @@ fn run_height_reweights_only_complete_vertical_partitions() {
         .expect("vertical run");
     assert_eq!(Runs(base).best(&tile).unwrap().0, 4);
     assert_eq!(Runs(&trial).best(&tile).unwrap().0, 8);
+    let local = base.clone().with_fixed_focus(|scope, probe| {
+        if scope == "runs" && probe(&[0]).is_some() {
+            return vec![
+                (("runs.height", "rows"), 0),
+                (("runs.height", "threads"), 1),
+            ];
+        }
+        vec![]
+    });
+    assert_eq!(Runs(&local).best(&tile).unwrap().0, 8);
     tile.tile[1] = 12;
+    assert_eq!(Runs(&local).best(&tile).unwrap().0, 4);
     assert_eq!(Runs(&trial).best(&tile).unwrap().0, 4);
     tile.tile[1] = 6;
     assert!(Runs(&trial).best(&tile).is_none());

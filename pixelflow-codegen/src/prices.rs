@@ -31,17 +31,23 @@ impl crate::emit::ColumnPrices for SearchModel {
 }
 
 impl Prices for SearchModel {
-    type EvictionRows = eviction::Rows;
+    type Edits = pixelflow_search::egraph::decision::focus::Edits;
     fn has_focus(&self) -> bool {
         SearchModel::has_focus(self)
     }
 
-    fn eviction_rows(&self, probe: &dyn Fn(&[u16]) -> Option<u64>) -> Self::EvictionRows {
-        self.focused_query("eviction", probe).eviction_rows()
+    fn edits(
+        &self,
+        scope: &'static str,
+        probe: &dyn Fn(&[u16]) -> Option<u64>,
+    ) -> Option<Self::Edits> {
+        let edits = self.focus_edits(scope, probe);
+        (!edits.is_empty()).then_some(edits)
     }
 
-    fn retie_prices(&self, probe: &dyn Fn(&[u16]) -> Option<u64>) -> alloc::borrow::Cow<'_, Self> {
-        self.focused_query("retie", probe)
+    fn apply_edits(&self, edits: &Self::Edits) -> Self {
+        self.reweighted(edits.iter().copied())
+            .expect("invalid allocation edits")
     }
 
     fn costs(&self) -> &PlatformCostVector {
@@ -78,12 +84,7 @@ impl Prices for SearchModel {
         })
     }
 
-    fn eviction(
-        &self,
-        value: u64,
-        given_up: Eviction,
-        rows: Option<&Self::EvictionRows>,
-    ) -> [u128; 3] {
+    fn eviction(&self, value: u64, given_up: Eviction) -> [u128; 3] {
         let inputs = eviction::Inputs {
             stored: given_up.stored.into(),
             unstored: given_up.unstored.into(),
@@ -91,11 +92,7 @@ impl Prices for SearchModel {
             pool: given_up.pool.into(),
             nearness: given_up.nearness.into(),
         };
-        self.eviction_rank(
-            value,
-            inputs,
-            rows.copied().unwrap_or_else(|| self.eviction_rows()),
-        )
+        self.eviction_rank(value, inputs, self.eviction_rows())
     }
 
     fn ordered(&self, order: crate::emit::Order) -> bool {

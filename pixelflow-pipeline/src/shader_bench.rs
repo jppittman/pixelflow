@@ -1,8 +1,8 @@
 //! Withheld real-shader benchmark set — ShaderToy / iquilezles.org ports for
 //! the `FINAL` (publication-only) corpus tier.
 //!
-//! The twelve ports are reserved for final evaluation. Training and
-//! model selection use separate kernels. All fields use the public kernel
+//! The joint native study reserves five ports for evaluation and uses
+//! the other seven for training. Scalar consumers keep their authored coordinates. All fields use the public kernel
 //! API, with shared builder terms for the two fractal recurrences.
 //!
 //! # What "port" means here
@@ -70,6 +70,23 @@ fn norm_squared(x: &Kernel, y: &Kernel) -> Kernel {
     xx.add(&yy)
 }
 
+/// The scalar benchmark supplies authored coordinates. Native lattice
+/// fixtures supply pixel indices and own their extent and origin.
+#[derive(Clone, Copy)]
+enum Domain {
+    Authored,
+    Pixel64,
+}
+impl Domain {
+    fn viewport(self, coord: Kernel, half: f32) -> Kernel {
+        let value = match self {
+            Self::Authored => coord,
+            Self::Pixel64 => coord.sub(&k(32.0)).mul(&k(half / 32.0)),
+        };
+        viewport(value, half)
+    }
+}
+
 fn viewport(coord: Kernel, half: f32) -> Kernel {
     coord.min(&k(half)).max(&k(-half))
 }
@@ -99,7 +116,7 @@ fn k(value: f32) -> Kernel {
 ///   clamped) rather than a 1D gradient parameter; the three RGB channels
 ///   are summed into one scalar rather than returned as a vec3 — this
 ///   corpus's kernels are single-channel.
-fn cosine_palette() -> Kernel {
+fn cosine_palette(domain: Domain) -> Kernel {
     fn channel(t: &Kernel, d: f32) -> Kernel {
         let dk = k(d);
         let td = t.add(&dk);
@@ -110,8 +127,8 @@ fn cosine_palette() -> Kernel {
         let hc = c.mul(&half);
         hc.add(&half)
     }
-    let x = viewport(Kernel::x(), 2.0);
-    let y = viewport(Kernel::y(), 2.0);
+    let x = domain.viewport(Kernel::x(), 2.0);
+    let y = domain.viewport(Kernel::y(), 2.0);
     let t = length2(&x, &y).sqrt();
     let r = channel(&t, 0.0);
     let g = channel(&t, 0.33);
@@ -134,7 +151,7 @@ fn cosine_palette() -> Kernel {
 /// - Simplified: the two circle SDFs are this corpus's own primitive (same
 ///   form as the existing `circle_sdf` named kernel) rather than iq's own
 ///   demo shapes; only the `smin` formula itself is transcribed verbatim.
-fn smooth_min_scene() -> Kernel {
+fn smooth_min_scene(domain: Domain) -> Kernel {
     struct Circle {
         cx: f32,
         cy: f32,
@@ -165,8 +182,8 @@ fn smooth_min_scene() -> Kernel {
         let m = x.min(y);
         m.sub(&term)
     }
-    let x = viewport(Kernel::x(), 2.0);
-    let y = viewport(Kernel::y(), 2.0);
+    let x = domain.viewport(Kernel::x(), 2.0);
+    let y = domain.viewport(Kernel::y(), 2.0);
     let c1 = circle(
         &x,
         &y,
@@ -208,12 +225,12 @@ fn smooth_min_scene() -> Kernel {
 ///   iterate until escape or a few hundred steps); escape is an `If`
 ///   freeze rather than an early `break`; `c` is the pixel position clamped
 ///   into `[-2,2]^2` rather than driven by a pan/zoom camera transform.
-fn mandelbrot_distance() -> Kernel {
+fn mandelbrot_distance(domain: Domain) -> Kernel {
     const ITERS: usize = 5;
     const BAILOUT2: f32 = 100.0;
 
-    let cx = viewport(Kernel::x(), 2.0);
-    let cy = viewport(Kernel::y(), 2.0);
+    let cx = domain.viewport(Kernel::x(), 2.0);
+    let cy = domain.viewport(Kernel::y(), 2.0);
 
     let mut zx = Kernel::constant(0.0);
     let mut zy = Kernel::constant(0.0);
@@ -282,7 +299,7 @@ fn mandelbrot_distance() -> Kernel {
 ///   `Ge`+`If` producing +-1 — GLSL's `sign(0)==0` becomes `+1` here, a
 ///   difference only on the measure-zero set where the argument is exactly
 ///   zero.
-fn star_sdf() -> Kernel {
+fn star_sdf(domain: Domain) -> Kernel {
     // p -= 2*max(dot(v,p),0)*v.
     fn fold(px: &Kernel, py: &Kernel, vx: f32, vy: f32) -> (Kernel, Kernel) {
         let vxk = k(vx);
@@ -306,8 +323,8 @@ fn star_sdf() -> Kernel {
     const K1Z: f32 = 0.726_542_53;
     const R: f32 = 0.6;
 
-    let x0 = viewport(Kernel::x(), 2.0);
-    let y0 = viewport(Kernel::y(), 2.0);
+    let x0 = domain.viewport(Kernel::x(), 2.0);
+    let y0 = domain.viewport(Kernel::y(), 2.0);
     let px0 = x0.abs();
 
     let (px1, py1) = fold(&px0, &y0, K1X, -K1Y);
@@ -360,7 +377,7 @@ fn star_sdf() -> Kernel {
 ///   gyroid term is layered in as detail (a common technique in gyroid
 ///   infill shaders). The raw implicit value is returned rather than the
 ///   corrected pseudo-distance some implementations multiply in.
-fn gyroid_slice() -> Kernel {
+fn gyroid_slice(domain: Domain) -> Kernel {
     fn gyroid(x: &Kernel, y: &Kernel, z: &Kernel) -> Kernel {
         let sx = x.sin();
         let cy = y.cos();
@@ -374,8 +391,8 @@ fn gyroid_slice() -> Kernel {
         let s = t1.add(&t2);
         s.add(&t3)
     }
-    let x = viewport(Kernel::x(), 6.0);
-    let y = viewport(Kernel::y(), 6.0);
+    let x = domain.viewport(Kernel::x(), 6.0);
+    let y = domain.viewport(Kernel::y(), 6.0);
     let z = Uniform::new(0.0).kernel();
 
     let g1 = gyroid(&x, &y, &z);
@@ -407,9 +424,9 @@ fn gyroid_slice() -> Kernel {
 ///   its specific palette/post-processing. The kernel's clock — a uniform,
 ///   because it is one value for a whole frame — stands in for ShaderToy's
 ///   `iTime`.
-fn plasma() -> Kernel {
-    let x = viewport(Kernel::x(), 6.0);
-    let y = viewport(Kernel::y(), 6.0);
+fn plasma(domain: Domain) -> Kernel {
+    let x = domain.viewport(Kernel::x(), 6.0);
+    let y = domain.viewport(Kernel::y(), 6.0);
     let t = Uniform::new(0.0).kernel();
 
     let f1 = k(1.0);
@@ -477,7 +494,7 @@ fn plasma() -> Kernel {
 ///   module doc has the full bisection against an independent `f64`
 ///   reference, and which is the check to consult — or extend — before
 ///   treating a large `same_form`/`cross_form` number here as a miscompile).
-fn domain_warp_fbm() -> Kernel {
+fn domain_warp_fbm(domain: Domain) -> Kernel {
     fn hash(x: &Kernel, y: &Kernel) -> Kernel {
         let kx = k(127.1);
         let ky = k(311.7);
@@ -506,8 +523,8 @@ fn domain_warp_fbm() -> Kernel {
         let n1q = n1.mul(&quarter);
         n0h.add(&n1q)
     }
-    let x = viewport(Kernel::x(), 4.0);
-    let y = viewport(Kernel::y(), 4.0);
+    let x = domain.viewport(Kernel::x(), 4.0);
+    let y = domain.viewport(Kernel::y(), 4.0);
 
     let ox = k(5.2);
     let oy = k(1.3);
@@ -542,11 +559,11 @@ fn domain_warp_fbm() -> Kernel {
 ///   mod-folded into a wedge, then mirrored) the cited shader teaches, with
 ///   its own simple striped/thresholded pattern in place of a sampled
 ///   texture.
-fn kaleidoscope_fold() -> Kernel {
+fn kaleidoscope_fold(domain: Domain) -> Kernel {
     const SEGMENTS: f32 = 6.0;
 
-    let x = viewport(Kernel::x(), 4.0);
-    let y = viewport(Kernel::y(), 4.0);
+    let x = domain.viewport(Kernel::x(), 4.0);
+    let y = domain.viewport(Kernel::y(), 4.0);
 
     let r = length2(&x, &y).sqrt();
     let theta = y.atan2(&x);
@@ -606,7 +623,7 @@ fn kaleidoscope_fold() -> Kernel {
 ///   technique (which the cited shader is one of many modern examples of)
 ///   rather than transcribing the cited shader's exact GLSL (not
 ///   fetchable).
-fn metaballs() -> Kernel {
+fn metaballs(domain: Domain) -> Kernel {
     struct Ball {
         cx: f32,
         cy: f32,
@@ -623,8 +640,8 @@ fn metaballs() -> Kernel {
         let r2k = k(at.radius_squared);
         r2k.div(&d2s)
     }
-    let x = viewport(Kernel::x(), 3.0);
-    let y = viewport(Kernel::y(), 3.0);
+    let x = domain.viewport(Kernel::x(), 3.0);
+    let y = domain.viewport(Kernel::y(), 3.0);
 
     let e1 = ball(
         &x,
@@ -692,14 +709,14 @@ fn metaballs() -> Kernel {
 ///   kernel has no loop-carried iteration counter to make that exact).
 ///   Exact GLSL was not transcribed (ShaderToy fetch blocked) — this
 ///   reimplements the standard cubic-Julia escape-time algorithm.
-fn julia_set() -> Kernel {
+fn julia_set(domain: Domain) -> Kernel {
     const ITERS: usize = 5;
     const BAILOUT2: f32 = 100.0;
     const CX: f32 = -0.4;
     const CY: f32 = 0.6;
 
-    let mut zx = viewport(Kernel::x(), 1.6);
-    let mut zy = viewport(Kernel::y(), 1.6);
+    let mut zx = domain.viewport(Kernel::x(), 1.6);
+    let mut zy = domain.viewport(Kernel::y(), 1.6);
     let cx = Kernel::constant(CX);
     let cy = Kernel::constant(CY);
     let bail = Kernel::constant(BAILOUT2);
@@ -759,7 +776,7 @@ fn julia_set() -> Kernel {
 ///   as a radial falloff and a ring, not transcribed from any single
 ///   specific ShaderToy vignette shader — `smoothstep`-as-vignette is the
 ///   standard, widely-taught technique the glossary entry itself describes.
-fn smoothstep_vignette() -> Kernel {
+fn smoothstep_vignette(domain: Domain) -> Kernel {
     // smoothstep(e0, e1, x) = let t = clamp((x-e0)/(e1-e0), 0, 1) in
     // t*t*(3-2t), with (3-2t) computed as MulAdd(t, -2, 3).
     fn smoothstep(e0: f32, e1: f32, x: &Kernel) -> Kernel {
@@ -776,8 +793,8 @@ fn smoothstep_vignette() -> Kernel {
         t2.mul(&poly)
     }
 
-    let x = viewport(Kernel::x(), 3.0);
-    let y = viewport(Kernel::y(), 3.0);
+    let x = domain.viewport(Kernel::x(), 3.0);
+    let y = domain.viewport(Kernel::y(), 3.0);
     let r = length2(&x, &y).sqrt();
 
     let vig_ss = smoothstep(0.6, 1.8, &r);
@@ -813,7 +830,7 @@ fn smoothstep_vignette() -> Kernel {
 ///   (x, y, z) as a genuine 3-variable field, in place of stepping a ray
 ///   through it; the second torus (union) is this port's own addition for
 ///   scene composition, not part of the cited article.
-fn torus_slice() -> Kernel {
+fn torus_slice(domain: Domain, z: Kernel) -> Kernel {
     struct Torus {
         major: f32,
         minor: f32,
@@ -828,10 +845,8 @@ fn torus_slice() -> Kernel {
             d.sub(&minork)
         }
     }
-    let x = viewport(Kernel::x(), 3.0);
-    let y = viewport(Kernel::y(), 3.0);
-    let z = Uniform::new(0.0).kernel();
-
+    let x = domain.viewport(Kernel::x(), 3.0);
+    let y = domain.viewport(Kernel::y(), 3.0);
     let t1 = Torus {
         major: 1.0,
         minor: 0.35,
@@ -955,19 +970,57 @@ pub fn named_kernel(name: &str) -> Option<Kernel> {
 /// original production kernels.
 #[must_use]
 pub fn named_shadertoy_kernel(name: &str) -> Option<Kernel> {
+    named_in(name, Domain::Authored)
+}
+
+/// Every authored port for pixel samples in the 64×64 native benchmark.
+#[must_use]
+pub fn pixel_shader_64(name: &str) -> Option<Kernel> {
+    named_in(name, Domain::Pixel64)
+}
+
+/// The five authored shaders of the 64×64 native evaluation set.
+/// Map pixel 32 to the center. The positive endpoint is excluded.
+#[must_use]
+pub fn held_shader_64(name: &str) -> Option<Kernel> {
     match name {
-        "cosine_palette" => Some(cosine_palette()),
-        "smooth_min_scene" => Some(smooth_min_scene()),
-        "mandelbrot_distance" => Some(mandelbrot_distance()),
-        "star_sdf" => Some(star_sdf()),
-        "gyroid_slice" => Some(gyroid_slice()),
-        "plasma" => Some(plasma()),
-        "domain_warp_fbm" => Some(domain_warp_fbm()),
-        "kaleidoscope_fold" => Some(kaleidoscope_fold()),
-        "metaballs" => Some(metaballs()),
-        "julia_set" => Some(julia_set()),
-        "smoothstep_vignette" => Some(smoothstep_vignette()),
-        "torus_slice" => Some(torus_slice()),
+        "kaleidoscope_fold" | "metaballs" | "julia_set" | "smoothstep_vignette" | "torus_slice" => {
+            named_in(name, Domain::Pixel64)
+        }
+        _ => None,
+    }
+}
+
+/// Corrected and original viewport, sharing physical input declarations.
+#[must_use]
+pub fn held_pair_64(name: &str) -> Option<(Kernel, Kernel)> {
+    if name == "torus_slice" {
+        let z = Uniform::new(0.0).kernel();
+        return Some((
+            torus_slice(Domain::Pixel64, z.clone()),
+            torus_slice(Domain::Authored, z),
+        ));
+    }
+    Some((
+        held_shader_64(name)?,
+        named_shadertoy_kernel(name).expect("held shader"),
+    ))
+}
+
+fn named_in(name: &str, domain: Domain) -> Option<Kernel> {
+    match name {
+        "cosine_palette" => Some(cosine_palette(domain)),
+        "smooth_min_scene" => Some(smooth_min_scene(domain)),
+        "mandelbrot_distance" => Some(mandelbrot_distance(domain)),
+        "star_sdf" => Some(star_sdf(domain)),
+        "gyroid_slice" => Some(gyroid_slice(domain)),
+        "plasma" => Some(plasma(domain)),
+        "domain_warp_fbm" => Some(domain_warp_fbm(domain)),
+        "kaleidoscope_fold" => Some(kaleidoscope_fold(domain)),
+        "metaballs" => Some(metaballs(domain)),
+        "julia_set" => Some(julia_set(domain)),
+        "smoothstep_vignette" => Some(smoothstep_vignette(domain)),
+        "torus_slice" => Some(torus_slice(domain, Uniform::new(0.0).kernel())),
         _ => None,
     }
 }
@@ -977,8 +1030,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lattice_viewport_keeps_all_64_native_samples() {
+        use crate::jit_bench::{BenchMode, BenchProgram};
+        use std::collections::BTreeSet;
+        for half in [1.6, 2.0, 3.0, 4.0, 6.0] {
+            for (axis, kernel) in [Kernel::x(), Kernel::y()].into_iter().enumerate() {
+                let mut arena = pixelflow_ir::ExprArena::new();
+                let root = arena.splice_term(Domain::Pixel64.viewport(kernel, half).term());
+                let mode = BenchMode::Throughput;
+                let code = BenchProgram::prepare(&arena, root, mode).unwrap();
+                let mut out = vec![0.; mode.shape().extent()[0] as usize];
+                let mut samples = BTreeSet::new();
+                for i in 0..64 {
+                    let mut origin = [0.; 2];
+                    origin[axis] = i as f32;
+                    code.call_at(&origin, &mut out);
+                    let expected = (i as f32 - 32.) * (half / 32.);
+                    assert!((out[0] - expected).abs() < 1e-6);
+                    samples.insert(out[0].to_bits());
+                }
+                assert_eq!(samples.len(), 64);
+            }
+        }
+    }
+
+    #[test]
     fn every_declared_name_resolves() {
         for name in SHADERTOY_KERNEL_NAMES {
+            assert!(
+                pixel_shader_64(name).is_some(),
+                "{name} must have a native viewport"
+            );
             assert!(
                 named_shadertoy_kernel(name).is_some(),
                 "{name} must resolve to a builder"

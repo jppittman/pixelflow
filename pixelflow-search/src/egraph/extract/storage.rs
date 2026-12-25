@@ -34,7 +34,8 @@ impl CostFunction for Prices {
 }
 
 use crate::runtime::interactions::{SCALE, encode};
-use pixelflow_ir::{Node, SideTable, Variance};
+use crate::runtime::tiles::{Persistent, indices::Projection};
+use pixelflow_ir::{Node, OpKind, SideTable, Variance, arena::BufferDecl};
 
 pub(crate) fn ticks(prior: u128) -> i128 {
     i128::try_from(prior)
@@ -401,11 +402,19 @@ struct Physical<'a> {
     model: &'a SearchModel,
     reads: BTreeMap<KernelKey, (usize, i128, usize)>,
     pinned: BTreeMap<KernelKey, (usize, i128)>,
+    // Each buffer is one shared setup. A gather owns only its local read,
+    // leaving all its operand work visible to the ordinary DAG extractor.
+    tables: BTreeMap<BufferDecl, (usize, i128)>,
+    gathers: BTreeMap<ENode, usize>,
 }
 impl CostFunction for Physical<'_> {
     fn node_cost(&self, node: CostNode<'_>) -> usize {
         match node.0 {
             ENode::Ref { key } => self.reads[key].2,
+            ENode::Buffer(decl) if self.tables.contains_key(decl) => 0,
+            ENode::Op {
+                op: OpKind::Gather, ..
+            } if self.gathers.contains_key(node.0) => self.gathers[node.0],
             _ => usize::try_from(
                 self.model
                     .direct_residual_cost(self.model.costs.node_cost(node) as u128),
@@ -420,11 +429,13 @@ impl CostFunction for Physical<'_> {
         }
     }
     fn integrated(&self, node: CostNode<'_>) -> Option<(usize, i128)> {
-        if let ENode::Ref { key } = node.0 {
-            let (work, correction, _) = self.reads[key];
-            Some((work, correction))
-        } else {
-            None
+        match node.0 {
+            ENode::Ref { key } => {
+                let (work, correction, _) = self.reads[key];
+                Some((work, correction))
+            }
+            ENode::Buffer(decl) => self.tables.get(decl).copied(),
+            _ => None,
         }
     }
     fn signed_work(&self) -> bool {
@@ -445,6 +456,10 @@ impl CostFunction for Physical<'_> {
 pub(crate) enum Storage {
     Plane(ExprId),
     Index(ExprId),
+    Cells(ExprId),
+    Persistent(ExprId),
+    Baked(ExprId),
+    Update(usize),
 }
 
 pub(crate) struct LinkedFrame<'a> {
@@ -455,12 +470,239 @@ pub(crate) struct LinkedFrame<'a> {
 
 pub(crate) struct FrameOffers<'a> {
     pub offers: &'a BTreeMap<ExprId, Option<Bake>>,
-    pub projections: &'a BTreeMap<ExprId, crate::runtime::tiles::indices::Projection>,
+    pub projections: &'a BTreeMap<ExprId, Projection>,
+    pub cells: &'a BTreeMap<ExprId, Projection>,
+    pub persistent: &'a BTreeMap<ExprId, Projection>,
+    pub baked: &'a BTreeMap<ExprId, crate::runtime::tiles::BakedOffer>,
+    pub updates: &'a [crate::runtime::tiles::UpdateOffer],
 }
 
-/// One extraction for the whole linked frame. Each alternative is an opaque
-/// name for its exact source. Only the winning names carry a physical recipe
-/// into lowering. No approximate expression is introduced into the graph.
+#[derive(Default)]
+struct Refresh {
+    build: Inputs,
+    reuse: Inputs,
+    edges: i128,
+}
+
+impl Refresh {
+    fn charge(
+        &mut self,
+        body: &pixelflow_ir::Kernel,
+        model: &SearchModel,
+        regions: &[([u32; 2], u32)],
+    ) {
+        let mut a = ExprArena::new();
+        let root = a.splice_term(body.term());
+        let work = Work::new(&a, LatticeShape::POINT, &model.costs);
+        let edges = Edges::new(&a, model);
+        for &(grid, n) in regions {
+            if n == 0 || grid.contains(&0) {
+                continue;
+            }
+            let shape = LatticeShape::new(grid);
+            for node in a.at(root).descendants() {
+                self.build.producer = work
+                    .on(shape, node)
+                    .checked_mul(u128::from(n))
+                    .and_then(|v| self.build.producer.checked_add(v))
+                    .expect("coordinate producer work overflow");
+                self.edges = edges
+                    .on(shape, node)
+                    .checked_mul(i128::from(n))
+                    .and_then(|v| self.edges.checked_add(v))
+                    .expect("coordinate producer edges overflow");
+            }
+        }
+    }
+}
+
+impl crate::runtime::tiles::FramePrices<'_> {
+    // A guarded read is shared by the test and the value. Refresh only
+    // the proved support. Assume every binding changes until a fitted
+    // model prices reuse. Static captures are charged once per producer.
+    fn update_price(&self, offer: &crate::runtime::tiles::UpdateOffer) -> (usize, i128) {
+        let model = self.model.focused("cell.update", offer.producer.term());
+        let frames = self.frames.get();
+        let horizon = u128::from(frames);
+        let mut cost = Refresh::default();
+        let mut widths = BTreeMap::<u32, u32>::new();
+        for &(x, end) in offer.update.spans.rows() {
+            if end > x {
+                *widths.entry(end - x).or_default() += 1;
+            }
+        }
+        let regions: Vec<_> = widths.iter().map(|(&w, &n)| ([w, 1], n)).collect();
+        cost.charge(&offer.producer, &model, &regions);
+        let work = cost.build.producer;
+        cost.build.producer = work.checked_mul(horizon).expect("update work overflow");
+        cost.build.stores = u128::from(offer.update.spans.samples()) * horizon;
+        cost.build.bytes =
+            u128::from(offer.decl.width) * u128::from(offer.decl.height) * size_of::<f32>() as u128;
+        cost.build.compare_bytes =
+            offer.producer.uniforms().len() as u128 * size_of::<f32>() as u128 * horizon;
+        cost.build.planes = 1;
+        cost.build.programs = 1 + widths.len() as u128;
+        let total = model.materialization_cost(cost.build);
+        let prior = total.div_ceil(horizon);
+        let correction = ticks(prior.checked_mul(horizon).expect("update price overflow") - total);
+        let mut edges = cost
+            .edges
+            .checked_mul(i128::from(model.calls.materialize.producer))
+            .and_then(|e| e.checked_sub(correction / i128::from(frames)))
+            .expect("update edge price overflow");
+        let mut units = usize::try_from(prior).expect("update price exceeds usize");
+        for c in &offer.update.captures {
+            let (p, e) = self.baked_price(c.decl, &c.producer, c.samples());
+            units = units.checked_add(p).expect("capture price overflow");
+            edges = edges.checked_add(e).expect("capture edge overflow");
+        }
+        if std::env::var_os("PF_COORDINATE_TRACE").is_some() {
+            eprintln!(
+                "UPDATE_PRICE {:?} samples={} captures={} work={work} prior={units}",
+                offer.decl.id,
+                offer.update.spans.samples(),
+                offer.update.captures.len()
+            );
+        }
+        (units, edges)
+    }
+
+    // The artifact owns the bytes. Price the offline work independently of
+    // runtime producer work. Loading the immutable capture writes every slot,
+    // including any padding. A shared Buffer leaf incurs the charge once.
+    fn baked_price(
+        &self,
+        decl: BufferDecl,
+        producer: &pixelflow_ir::Kernel,
+        samples: u32,
+    ) -> (usize, i128) {
+        assert!(
+            producer.uniforms().is_empty() && producer.buffers().is_empty(),
+            "open AOT cell producer"
+        );
+        let model = self.model.focused("cell.bake", producer.term());
+        let slots = u128::from(decl.width) * u128::from(decl.height);
+        let mut cost = Refresh::default();
+        // The sparse producer is evaluated at individual points. Factor each
+        // point's work out of the horizon into the build-time column.
+        cost.charge(producer, &model, &[([1, 1], samples)]);
+        let inputs = Inputs {
+            body_work: cost.build.producer,
+            bytes: slots * size_of::<f32>() as u128,
+            stores: slots,
+            planes: 1,
+            programs: 1,
+            ..Inputs::default()
+        };
+        let total = model.materialization_cost(inputs);
+        let frames = u128::from(self.frames.get());
+        let prior = total.div_ceil(frames);
+        let rounding = ticks(prior.checked_mul(frames).expect("AOT price overflow") - total);
+        let edges = cost
+            .edges
+            .checked_mul(i128::from(model.calls.materialize.body_work))
+            .and_then(|v| v.checked_sub(rounding))
+            .expect("AOT edge price overflow");
+        (
+            usize::try_from(prior).expect("AOT table price exceeds usize"),
+            edges / i128::from(self.frames.get()),
+        )
+    }
+
+    /// One cold grid. For invariant H, estimate a one-cell shift per moving
+    /// axis per later bind. This is an occupancy prior only. The runtime checks
+    /// actual labels and captures, using fresh production for every miss.
+    /// Distinct windows of one H expose potential sharing in the reuse row.
+    /// Unknown overlap is never guaranteed. Equal tables share one buffer leaf.
+    fn table_price(
+        &self,
+        decl: BufferDecl,
+        producer: &pixelflow_ir::Kernel,
+        retention: Option<(&Persistent, usize)>,
+    ) -> (usize, i128) {
+        use crate::egraph::decision::Site;
+        let model = self.model.focused("cell.producer", producer.term());
+        let grid = [decl.width, decl.height];
+        let frames = self.frames.get();
+        let horizon = u128::from(frames);
+        let count = u128::from(decl.width) * u128::from(decl.height);
+        let builds = if producer.uniforms().is_empty() {
+            1
+        } else {
+            frames
+        };
+        let mut cost = Refresh::default();
+        cost.build.planes = 1;
+        cost.build.bytes = count * size_of::<f32>() as u128;
+        cost.build.stores = count * u128::from(builds);
+        let mut reuse = 0;
+        if let Some((cue, siblings)) = retention {
+            let [dx, dy] = cue
+                .origins
+                .each_ref()
+                .map(|v| u32::from(!v.uniforms().is_empty()));
+            let key_bytes = 2 * size_of::<i32>() + cue.body.uniforms().len() * size_of::<f32>();
+            cost.build.bytes += key_bytes as u128;
+            cost.reuse.compare_bytes = key_bytes as u128 * horizon;
+            cost.reuse.shared_factors = siblings as u128;
+            for origin in &cue.origins {
+                cost.charge(origin, &model, &[([1, 1], frames)]);
+            }
+            if cue.body.uniforms().is_empty() {
+                let later = builds - 1;
+                let [w, h] = grid;
+                let overlap = u128::from(w - dx) * u128::from(h - dy) * u128::from(later);
+                cost.reuse.read = overlap;
+                // Changed windows copy overlapping samples into the snapshot,
+                // so the store count still includes the entire new rectangle.
+                cost.charge(
+                    producer,
+                    &model,
+                    &[(grid, 1), ([dx, h], later), ([w - dx, dy], later)],
+                );
+            } else {
+                cost.charge(producer, &model, &[(grid, builds)]);
+            }
+            reuse = model.evaluator().price(
+                Site::Call("reuse"),
+                crate::runtime::tiles::cache_cost::COLUMNS,
+                cost.reuse.row(),
+                model.calls.reuse.row(),
+            );
+            if std::env::var_os("PF_COORDINATE_TRACE").is_some() {
+                eprintln!(
+                    "PERSIST_PRICE {:?} {frames} {} {} {} {siblings} {reuse}",
+                    decl.id, cost.build.stores, cost.reuse.read, cost.build.producer
+                );
+            }
+        } else {
+            cost.charge(producer, &model, &[(grid, builds)]);
+        }
+        let total = model
+            .materialization_cost(cost.build)
+            .checked_add(reuse)
+            .expect("coordinate retention charge overflow");
+        let prior = total.div_ceil(horizon);
+        let rounding = ticks(
+            prior
+                .checked_mul(horizon)
+                .expect("coordinate price overflow")
+                - total,
+        );
+        let correction = cost
+            .edges
+            .checked_sub(rounding)
+            .expect("coordinate correction overflow");
+        (
+            usize::try_from(prior).expect("coordinate table exceeds usize"),
+            correction / i128::from(self.frames.get()),
+        )
+    }
+}
+
+/// One extraction for the whole linked frame. Opaque names denote planes
+/// and index recipes. Exact coordinate tables enter as real gathers, only
+/// in this domain-scoped graph. No approximate read enters an equality.
 pub(crate) fn frame(
     LinkedFrame { arena, root, edges }: LinkedFrame<'_>,
     crate::runtime::tiles::FramePrices {
@@ -471,6 +713,10 @@ pub(crate) fn frame(
     FrameOffers {
         offers,
         projections,
+        cells,
+        persistent,
+        baked,
+        updates,
     }: FrameOffers<'_>,
 ) -> Result<(BTreeSet<Storage>, u128), Declined> {
     let mut graph = EGraph::new();
@@ -481,6 +727,8 @@ pub(crate) fn frame(
         model,
         reads: BTreeMap::new(),
         pinned: BTreeMap::new(),
+        tables: BTreeMap::new(),
+        gathers: BTreeMap::new(),
     };
     // Count the paths crossing the cut. An operand with an outside
     // reader (and everything it depends on) survives this substitution.
@@ -645,7 +893,138 @@ pub(crate) fn frame(
             "unadmitted frame alternative"
         );
     }
+    // No second search, and no persistent equation. The cut proof covers
+    // only this linked frame's origin, extent, bindings and address domain.
+    // A repeated table is one Buffer leaf even with different address maps.
+    let mut families = BTreeMap::<KernelKey, BTreeSet<BufferDecl>>::new();
+    for p in persistent.values() {
+        let cue = p
+            .persistent
+            .as_ref()
+            .expect("missing persistent coordinate program");
+        families
+            .entry(cue.body.term().key())
+            .or_default()
+            .insert(p.producers[0].0);
+    }
+    let fresh = cells
+        .iter()
+        .map(|(&id, p)| (id, Storage::Cells(id), p, None));
+    let retained = persistent.iter().map(|(&id, p)| {
+        let cue = p
+            .persistent
+            .as_ref()
+            .expect("missing persistent coordinate program");
+        let others = families[&cue.body.term().key()].len() - 1;
+        (id, Storage::Persistent(id), p, Some((cue, others)))
+    });
+    let captures = baked
+        .iter()
+        .map(|(&id, b)| (id, Storage::Baked(id), &b.projection, None));
+    let mut pending_cells = Vec::with_capacity(cells.len() + persistent.len() + baked.len());
+    for (id, choice, p, retention) in fresh.chain(retained).chain(captures) {
+        let [(decl, producer)] = p.producers.as_slice() else {
+            panic!("a coordinate cut requires a single table");
+        };
+        assert_eq!(
+            p.residual.buffers(),
+            &[*decl],
+            "coordinate reader table differs from producer"
+        );
+        assert_eq!(
+            p.residual.root().kind(),
+            OpKind::Gather,
+            "missing coordinate read"
+        );
+        let class = classes[arena.at(id)].expect("unreachable coordinate offer");
+        let (read, nodes) = crate::egraph::insert::storage_classes(p.residual.term(), &mut graph)?;
+        let operands: Vec<_> = p
+            .residual
+            .root()
+            .children()
+            .map(|child| nodes[child].expect("missing coordinate operand"))
+            .collect();
+        let node = ENode::apply(OpKind::Gather, &operands);
+        prices.tables.entry(*decl).or_insert_with(|| {
+            let prices = crate::runtime::tiles::FramePrices {
+                extent,
+                frames,
+                model,
+            };
+            if let Storage::Baked(site) = choice {
+                prices.baked_price(*decl, producer, baked[&site].samples())
+            } else {
+                prices.table_price(*decl, producer, retention)
+            }
+        });
+        graph.union(class, read);
+        assert_eq!(
+            graph.find(class),
+            graph.find(read),
+            "coordinate offer refused"
+        );
+        pending_cells.push((id, node, choice));
+    }
+    // A single implication proves the *whole* branch. Neither the guarded
+    // value nor its sentinel is globally interchangeable with the original
+    // scalar. Register the alternative at If and identify it by its private
+    // Gather, so no mixed selection can observe the sentinel.
+    for (slot, offer) in updates.iter().enumerate() {
+        let class = classes[arena.at(offer.site)].expect("unreachable guarded offer");
+        let (result, nodes) =
+            crate::egraph::insert::storage_classes(offer.residual.term(), &mut graph)?;
+        let branch = offer.residual.root();
+        assert_eq!(branch.kind(), OpKind::If);
+        let test = branch.kids()[0];
+        assert_eq!(test.kind(), OpKind::Gt);
+        let gather = test.kids()[0];
+        assert_eq!(gather.kind(), OpKind::Gather);
+        let operands: Vec<_> = gather
+            .children()
+            .map(|c| nodes[c].expect("missing guarded read operand"))
+            .collect();
+        let node = ENode::apply(OpKind::Gather, &operands);
+        let price = crate::runtime::tiles::FramePrices {
+            extent,
+            frames,
+            model,
+        }
+        .update_price(offer);
+        assert!(
+            prices.tables.insert(offer.decl, price).is_none(),
+            "duplicate update table"
+        );
+        graph.union(class, result);
+        assert_eq!(
+            graph.find(class),
+            graph.find(result),
+            "guarded alternative refused"
+        );
+        pending_cells.push((offer.site, node, Storage::Update(slot)));
+    }
     graph.rebuild();
+    let mut cell_sites = BTreeMap::<ENode, Vec<Storage>>::new();
+    for (id, node, choice) in pending_cells {
+        let node = graph.as_frozen().canonical_node(node);
+        let sites = cell_sites.entry(node).or_default();
+        if sites.is_empty() {
+            let local = model.focused("cell", arena.term(id));
+            let unit = local.materialization_cost(Inputs {
+                read: local.costs.cost(OpKind::Gather) as u128,
+                ..Inputs::default()
+            });
+            assert!(
+                prices
+                    .gathers
+                    .insert(
+                        node,
+                        usize::try_from(unit).expect("coordinate read cost exceeds usize")
+                    )
+                    .is_none()
+            );
+        }
+        sites.push(choice);
+    }
     let root = graph.find(entry);
     let frozen = Frozen::new(graph.freeze(), root);
     let problem = frozen.problem();
@@ -668,6 +1047,10 @@ pub(crate) fn frame(
                 sampled += usize::from(offers[&site].is_some());
             }
             assert!(chosen.insert(id), "duplicated storage selection");
+        } else if let Some(ids) = cell_sites.get(node) {
+            for &choice in ids {
+                assert!(chosen.insert(choice), "duplicated coordinate selection");
+            }
         }
     }
     let score = picked
@@ -686,7 +1069,7 @@ pub(crate) fn frame(
         eprintln!(
             "STORAGE_FRAME {} {} {} {} {} {} {}",
             arena.len(),
-            sites.len() - filtered,
+            sites.len() + cells.len() + persistent.len() + baked.len() + updates.len() - filtered,
             filtered,
             chosen.len() - sampled,
             sampled,
@@ -695,4 +1078,80 @@ pub(crate) fn frame(
         );
     }
     Ok((chosen, score))
+}
+#[cfg(test)]
+mod coordinate_storage_tests {
+    use super::*;
+    use crate::runtime::tiles::FramePrices;
+    use pixelflow_ir::{Kernel, arena::BufferIdentity};
+
+    /// Two consumers use different axes of the same 8-entry function.
+    /// The table setup must be paid once while both gathers remain live.
+    #[test]
+    fn coordinate_maps_pay_shared_bytes_once() {
+        let decl = BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 8,
+            height: 1,
+        };
+        let function = |u: Kernel| u.sin().sin().sin();
+        let producer = function(Kernel::x());
+        let mut arena = ExprArena::new();
+        let mut cells = BTreeMap::new();
+        let [x, y] = [Kernel::x(), Kernel::y()].map(|axis| {
+            let q = axis.mul(&Kernel::constant(0.125)).floor();
+            let id = arena.splice_term(function(q.clone()).term());
+            let mut read = ExprArena::new();
+            let slot = read.declare_buffer(decl);
+            let i = read.splice_term(q.term());
+            let z = read.push_const(0.);
+            let root = read.push_gather(slot, i, z);
+            assert!(
+                cells
+                    .insert(
+                        id,
+                        Projection {
+                            residual: Kernel::from_parts(read, root),
+                            producers: vec![(decl, producer.clone())],
+                            persistent: None,
+                        }
+                    )
+                    .is_none()
+            );
+            id
+        });
+        let root = arena.push_binary(OpKind::Add, x, y);
+        let rank = |bytes| {
+            let model = SearchModel::default()
+                .reweighted([(("calls.materialize", "bytes"), bytes)])
+                .unwrap();
+            let (selected, score) = frame(
+                LinkedFrame {
+                    arena: &arena,
+                    root,
+                    edges: &Edges::new(&arena, &model),
+                },
+                FramePrices {
+                    extent: [64, 64],
+                    frames: core::num::NonZeroU32::MIN,
+                    model: &model,
+                },
+                FrameOffers {
+                    offers: &BTreeMap::new(),
+                    projections: &BTreeMap::new(),
+                    cells: &cells,
+                    persistent: &BTreeMap::new(),
+                    baked: &BTreeMap::new(),
+                    updates: &[],
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                selected,
+                BTreeSet::from([Storage::Cells(x), Storage::Cells(y)])
+            );
+            score
+        };
+        assert_eq!(rank(2) - rank(1), u128::try_from(ticks(8 * 4)).unwrap());
+    }
 }

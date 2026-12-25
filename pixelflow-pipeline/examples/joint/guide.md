@@ -265,3 +265,340 @@ Freeze the outputs before executing the held-out producers. Check whether
 the static matrices coincide before assigning both models a shared baseline.
 Compare both total elapsed time and mean relative cost per producer.
 [Transfer study](../../../docs/results/2026-12-24-reuse-transfer.md)
+
+## Measure a rewrite before union
+
+The `preunion` lab asks how much native execution time changes if one legal,
+bound rewrite goes first. It observes the typed action in the saturation
+runner before any union. The intervention gives that binding first priority.
+The paired run withholds that binding at the same site on retries and can
+spend the saved allowance elsewhere. Other paths to the same result stay
+legal. Both runs use the regular extractor and native emitter after search.
+
+Run from the workspace root with a fresh output directory.
+
+```sh
+out=$(mktemp -d)
+cargo run --release --locked -p pixelflow-pipeline --example joint_credit -- preunion collect "$out"
+cargo run --release --locked -p pixelflow-pipeline --example joint_credit -- preunion fit "$out"
+cargo run --release --locked -p pixelflow-pipeline --example joint_credit -- preunion eval "$out"
+```
+
+Collection checks coverage of the paired templates from the rule registry
+and records both paths, binding, structural preview, query and timings in
+`forks.jsonl`. Each kernel has up to 768 applications and a 150 ms compile
+ceiling. The label is the median paired difference in execution time of
+the final native programs on a 64 × 64 lattice. Equal native images with
+equal inputs and exact timing ties carry zero weight. Pixel differences
+are recorded independently.
+
+The fit uses packed GF(2) parity and exact Boolean changes of weighted
+preference loss. Rule identity selects a column. The query summarizes
+the input DAG, ordered local operands, the change at the root, new nodes
+and remaining allowance. The summary can collide. The measured effect
+includes downstream choices and does not attribute it to an individual
+later step. All interventions begin at the initial graph.
+
+Evaluation compares ordinary search, a neutral batch, a fixed preference
+per rule and the frozen contextual head. The last three use the same
+batching and admission code. All rules remain available. A negative
+preference lowers priority and may still run. Compare `held.jsonl` and
+`images/` to distinguish a change in search from a change in executable
+code. A cross-revision baseline requires a separate build and matching
+input expression keys.
+
+### Force alternatives and test their schedules
+
+After `preunion eval`, the lab can replay a held-out shader with both
+frozen policies. It checks the original input, search counts, selected term
+and emitted bytes. Forced extraction is offline work on those final graphs.
+Its extra native emissions and timing are outside the compile budget.
+
+```sh
+export PF_FORCE_SHADER=vesper_fractal_tree
+cargo run --release --locked -p pixelflow-pipeline --example joint_credit -- preunion force "$out"
+```
+
+One forced witness means one complete acyclic rooted choice map containing
+the requested member. For each member outside the incumbent, prefer a path
+to it changing the fewest ancestor choices. Keep settled choices elsewhere.
+If a cycle prevents that, find a finite completion under the path pins,
+then try other paths if necessary. Report members that cannot appear.
+Several members can lead to the same program. The search covers individual
+members, without enumerating all joint choices.
+
+`members.jsonl` records each target, the full surviving map and whether the
+exact ordered expression can be reconstructed in the other graph. Matching
+uses canonical operands and tries alternate owners when saturation leaves
+more than one. Each class must have a consistent choice. Image numbers
+are local to the shader. `screen.jsonl` contains randomized execution
+samples for the distinct native images and the controls.
+
+For an independent check, put a JSON array of distinct image numbers
+starting with 0 in the shader directory as `finalists.json`. Run
+`preunion confirm` with `PF_FORCE_WINDOW` set to 0 and then 1. Freeze a
+second list as `validation.json` and use later window numbers to measure
+it independently. Each trial includes a second incumbent copy. Every
+reloaded map must reproduce the saved expression and machine bytes.
+
+`preunion sweeps` crosses each validation alternative and image 0 with
+both row and column-strip orders via the existing sweep matrix. Run with
+window 0 first to save the images. Later windows check them. The four
+arms are incumbent rows, incumbent columns, alternative rows and
+alternative columns. Record original prices before intervening. All other
+scheduling and allocation decisions follow the chosen order normally.
+An expression can earn a win by changing the schedule it induces.
+
+### Joint expression pricing and sweep order
+
+Use the native joint_credit example on a 64×64 lattice. Set lab to the
+release executable, seed to the completed preunion evaluation directory
+and out to a fresh path. Preserve the prior learned and fixed rule heads
+and their original input, term and machine identities.
+
+```sh
+set -eu
+mkdir "$out"
+cp -R "$seed/head.json" "$seed/prior.json" "$seed/held.jsonl" "$seed/images" "$out/"
+"$lab" preunion joint-collect "$out"
+"$lab" preunion joint-fit "$out"
+"$lab" preunion joint-eval "$out"
+```
+
+Collection runs the frozen rewrite ranker once per training expression.
+From that same graph it extracts with two sets of variance frequencies
+and times each term in both sweep orders. In constant, X, Y, XY order,
+the row prices use [1,BH,H,BH] visits and column-strip prices use
+[1,B,BH,BH] where B is the number of vector groups in a row and H the
+height. Binder-dependent nodes use the XY bucket. These are price
+estimates. The ordinary cost function retains its original frequencies.
+
+Fit uses the four measured times as a joint loss after pooling identical
+machine images and converting to integer parts per million above the
+fastest choice. The GF(2) pullback can flip either output bit or both
+at the same query coordinate. Each accepted gain must agree with a
+full replay of the loss. To refit from existing observations, copy
+corners.jsonl and corners.complete along with the seed files and skip
+collection. The joint arm selects among positive update counts using
+leave-one-source-out validation. Always compare it with prior, the
+zero-update option, even if validation favors that option.
+
+In joint-eval the first bit sets the extraction frequencies and the second
+sets the physical sweep. Each arm has its own search, one extraction and
+one emission for the compile measurement. The timing harness separately
+rebuilds the selected terms for interleaving. The four forced controls
+check term keys and native images. In rr, cr, rc and cc the first letter
+is the price axis and the second the sweep axis. The learned control uses
+the frozen exploration head and the original extraction and sweep logic.
+The static control uses the fixed rule weights. The prior uses the platform
+sweep estimate on the source for both decisions.
+
+To audit bucket collisions, start another fresh output directory and use
+the same learned weights. The dictionary includes only fingerprints
+observed in training. The token log also includes test matches for review.
+The exploration query stays unchanged.
+
+```sh
+mkdir "$checked"
+cp -R "$out/head.json" "$out/prior.json" "$out/held.jsonl" "$out/images" \
+    "$out/joint.json" "$out/corners.jsonl" "$checked/"
+"$lab" preunion joint-keys "$checked"
+"$lab" preunion joint-filtered "$checked"
+```
+
+All modes reject invalid inputs and existing measurement outputs. A
+comparison with a prior run requires the same target and fixture keys.
+The shader budget is a ceiling of 768 rewrite applications and 150 ms
+including native emission. Quiescence can finish the search early.
+
+### Corrected native viewport and kernel weighting
+
+The native 64×64 suite uses `pixel64-v2`. At origin zero each of the twelve
+authored ports receives (coordinate − 32) × half / 32 before its clamp.
+The five held-out ports use that adapter through the common evaluation
+fixtures. The other seven held-out kernels already use pixel coordinates.
+Keep scalar inputs on the authored interface. Fork and corner fits reject
+unversioned observations. Recollect both sets after changing coordinates.
+
+For a clean comparison, run the following with an absolute path in lab
+and an empty working directory. Each fit consumes the same measurements
+as its sibling. At a different exploration policy, collect fresh corners
+because the graph can differ.
+
+```bash
+set -eu
+mkdir forks
+"$lab" preunion collect forks
+for rank in raw balanced; do
+  mkdir "$rank"
+  cp forks/{forks.jsonl,complete} "$rank/"
+  suffix=""
+  if [[ $rank == balanced ]]; then suffix="-balanced"; fi
+  "$lab" preunion "fit$suffix" "$rank"
+  "$lab" preunion eval "$rank"
+  mkdir "$rank/measure"
+  cp -R "$rank"/{images,head.json,prior.json,held.jsonl} "$rank/measure/"
+  "$lab" preunion joint-collect "$rank/measure"
+  for prices in raw balanced; do
+    dir="$rank/$prices"
+    mkdir "$dir"
+    cp -R "$rank/measure"/{images,head.json,prior.json,held.jsonl,corners.jsonl,corners.complete} "$dir/"
+    suffix=""
+    if [[ $prices == balanced ]]; then suffix="-balanced"; fi
+    "$lab" preunion "joint-fit$suffix" "$dir"
+    "$lab" preunion joint-keys "$dir"
+  done
+done
+"$lab" preunion joint-compare "$PWD"
+```
+
+The raw ranker uses the signed time saved in a paired intervention.
+Balanced training assigns each nonzero kernel group approximately equal
+total absolute weight using integer rounding. All three synthetic contexts
+of one rule count together. Zero gains stay zero. The joint loss starts
+with relative regret in parts per million. Both orientations of a single
+kernel form one group. Both orientations of a product form their own
+group, and validation removes all products using its held-out base.
+
+The checked comparison admits a learned correction only for an observed
+structural fingerprint. It preserves the exploration query. The factored
+comparison additionally allows bounded specialization inside a fresh
+single-use graph for the zero-origin 64×64 benchmark. Each admitted union
+consumes one application before ordinary search. Do not use a specialized
+image for another extent or origin. Unknown intervals and exhausted proof
+budgets are recorded. A zero residual proves the factored guard represents
+the proved relation. No proof uses pixel comparisons as labels.
+
+The full comparison checks the native code of each timed variant against
+its budgeted compilation. Keep single-program and full-portfolio timings
+separate. The latter shares a clock and interleaves the arms.
+
+### Ordered subgraph decisions on the corrected lattice
+
+The `direct-` modes are a native experiment in this example. The ranker
+observes a legal bound match before union. The price decision observes the
+settled e-graph at the request root. The physical sweep sees the actual
+term chosen by the one shared extraction. The platform sweep decision on
+the source is the prior for both gates. Search keeps its normal legality
+and application checks. Charges include discovery and native emission.
+
+A sparse GF(2) gate takes the parity of matches at ordered addresses,
+plus its bias. An address alternates e-class member slots and operand
+positions. A term has only slot zero. An edit first chooses the matched
+member or predicted replacement. Member slots depend on insertion order.
+Opcodes, axes and typed literal values have distinct tokens. Parameter
+and reference tokens describe a category. An absent path contributes no
+match. Only fitting discovers paths. The model reads its selected positions
+on demand and has no whole-kernel feature budget. Input, term and image
+identities check experiment replay only.
+
+Start in a new directory. Set `previous` to the pixel64-v2 run directory
+from the preceding example and `lab` to an absolute joint_credit executable.
+
+```bash
+set -eu
+cp "$previous"/forks/{forks.jsonl,complete} .
+"$lab" preunion direct-index .
+"$lab" preunion direct-replay .
+for family in raw balanced; do
+  mkdir "$family"
+  cp forks.jsonl complete observations.json "$family/"
+  cp -R "$previous/$family/$family"/{images,head.json,prior.json,held.jsonl,dictionary.json,joint.json} "$family/"
+  suffix=""
+  if [[ $family == balanced ]]; then suffix="-balanced"; fi
+  "$lab" preunion "direct-rank$suffix" "$family"
+  "$lab" preunion direct-collect "$family"
+  "$lab" preunion "direct-fit$suffix" "$family"
+done
+"$lab" preunion direct-compare .
+"$lab" preunion direct-trace .
+"$lab" preunion direct-ablation .
+```
+
+The first two passes check the source and edit for every saved paired
+measurement. Labels measure availability of a seed move with downstream
+work. They do not establish the value of the same move late in search.
+A rule with no measured preference stays neutral and available. A fitted
+rule may select a bias alone.
+
+The four measured prices and sweeps per input train the two gates together.
+The sweep has two possible observations, one for each pricing outcome.
+The trainer uses both conditional mixed differences and verifies each
+predicted gain against the full objective. Both gates may update together
+on a common key. A step is selected from positive training updates by
+leaving out each base family and its products. Compare to zero steps as
+a separate control. Raw and balanced fits have separate timing runs.
+The ablation compares the same per-rule biases with their keys removed,
+the original keys with platform pricing, the selected update, and the
+last improving training update. Only the first two differ in rewrite
+input. Trace counts report callbacks, callbacks with probes, priorities
+changed by probes, and high priorities among probed matches, respectively.
+They count proposals, including those that later fail admission.
+
+### Train direct probes for the decision registry
+
+Use the same revision of the registry for collection, fitting and replay.
+The local compiler policy is in `pixelflow-codegen/src/dag_attention/local.rs`.
+`Local::scopes` maps each free row to the ordered subgraphs available when
+it runs. The policy can look at a binding, an e-graph member, a physical
+plan or a lowered value. Decisions over a complete program use the root.
+A sparse gate compares exact paths and tokens, then XORs its matches with
+a bias. Its output switches between a target price row and one alternative.
+The template stores the named price endpoints. Its legacy sketch columns
+must stay empty. No digest is used to predict a price.
+
+For all hardware rows build the joint_credit example with features
+`training,metal-schedule-bench` on a Metal host. Start with a fresh directory
+and the balanced direct rank checkpoint from the previous section. Use
+the same rank file for all arms. Only the pre-union ranker is frozen.
+From the compiler workspace, for example,
+
+```sh
+set -eu
+mkdir "$rows"
+cp "$previous/balanced/rank.json" "$rows/"
+"$lab" preunion rows-index "$rows"
+"$lab" preunion rows-fit "$rows"
+"$lab" preunion rows-audit "$rows"
+for policy in rows-base rows-static rows rows-factored; do
+    PF_COMPARE_BLOCK=0 "$lab" preunion "$policy-single" "$rows"
+done
+```
+
+Run the inventory on training programs only. The inventory samples local
+operands through depth three to nominate directions. This bounds discovery
+work during training. The inference API accepts variable ordered paths.
+There is no fixed-size vector representing the source. An absent path has
+no token. The input dictionary retains frequent distinctions across the
+cases that executed each decision. The held-out shaders never nominate
+probes. Check `support.json` for absent evidence.
+
+In each of two rounds, compare a constant gate and a path-dependent gate on
+the same row pairs, input cases and seeds. Interleave the two fits in ABBA
+order. Both start at platform prices and subsequently keep their own learned
+updates. Each intervention times four complete continuations in the order
+00, 10, 01 and 11. A common native image can share its clock samples.
+If a mixed contrast cancels but a main effect remains, recover it with the
+corresponding pair. Relative timing regret gives each measured input a vote
+in integer parts per million. The exact Boolean difference of each loss
+indicator includes the joint term. Its weighted gain must equal the change
+in measured regret. Apply the best strict improvement in the sampled batch.
+This is stochastic coordinate descent. A positive batch gain can regress
+another input. Record all clocks and attempted changes in `updates.jsonl`.
+
+The corrected shader path carries one optimizer through saturation and
+extraction. It passes the same model to native scheduling and allocation.
+The 768-application ceiling includes any admitted symbolic alternatives.
+The 150 ms per-shader limit includes inference, search, extraction and
+emission. The auxiliary corpus also exercises non-shader decisions through
+its own hardware harnesses and existing limits. Keep budget rows fixed.
+Use separate observations for actual row visits, changes in weights, changed
+code, learned updates and held-out execution. A fitted column alone cannot
+demonstrate that a particular shader used it.
+
+After fitting, run `rows-contrast` in the same directory to probe rows
+whose conditional gates never changed an observed price. Compare both
+polarities of the original path and a constant intervention with the fitted
+policy in the same training cases. Use a fresh `contrast.jsonl` and
+`contrast.json` for this diagnostic. Compare the resulting checkpoint
+with `rows.json` before attributing any change to the extra probes.
