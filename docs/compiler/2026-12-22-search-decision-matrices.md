@@ -132,8 +132,8 @@ different rows even if the underlying backend charges the same amount.
 
 A row's registry group records the first checkpoint revision that contains it.
 The optional `[budget]` tag keeps the row fixed in matched training. The
-[schema exporter](../../pixelflow-search/examples/decision_schema.rs)
-reads the same registry as checkpoint validation.
+[training guide](../../pixelflow-pipeline/examples/joint/guide.md#register-a-decision-once)
+describes the schema export, older checkpoints and coverage checks.
 
 ```rust
 use pixelflow_search::egraph::decision::SearchModel;

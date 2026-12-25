@@ -41,7 +41,8 @@
 - [The joint profiler](mod.rs) accepts two or four complete models. Each controls traversal,
   run height and frame extraction for one arm. Only the ordinary frame and legal vertical runs
   can compete. Two programs count as replicas on a fixed input when their Metal source and
-  complete grids coincide.
+  complete grids coincide. The [training adapter](../../../pixelflow-pipeline/examples/joint/metal.rs)
+  checks whether two arms or the four-way contrast cancel before requesting GPU timestamps.
   Distinct programs remain measurable when they return the same pixels. The live traversal
   test verifies that a run-height change takes effect when a tile wins.
 
