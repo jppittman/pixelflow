@@ -2,7 +2,9 @@
 //! sample stays attached to its own source query through the backward pass.
 use super::*;
 mod matched;
+mod preunion;
 use pixelflow_pipeline::dag_attention::{Column, Policy, Query, support};
+pub use preunion::run as preunion;
 use serde_json::Value;
 use std::cmp::Reverse;
 use std::fs::read_to_string;

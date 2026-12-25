@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 mod attention;
-pub use attention::learn;
+pub use attention::{learn, preunion};
 mod replay;
 mod second;
 pub use replay::resume;

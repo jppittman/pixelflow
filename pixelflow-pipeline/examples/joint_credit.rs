@@ -5,6 +5,11 @@
 mod joint;
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [cmd, mode, dir] = args.as_slice()
+        && cmd == "preunion"
+    {
+        return joint::preunion(mode, dir.as_ref());
+    }
     if let [cmd, path] = args.as_slice()
         && cmd == "local-trials"
     {

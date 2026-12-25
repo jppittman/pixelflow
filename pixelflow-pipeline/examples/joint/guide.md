@@ -265,3 +265,44 @@ Freeze the outputs before executing the held-out producers. Check whether
 the static matrices coincide before assigning both models a shared baseline.
 Compare both total elapsed time and mean relative cost per producer.
 [Transfer study](../../../docs/results/2026-12-24-reuse-transfer.md)
+
+## Measure a rewrite before union
+
+The `preunion` lab asks how much native execution time changes if one legal,
+bound rewrite goes first. It observes the typed action in the saturation
+runner before any union. The intervention gives that binding first priority.
+The paired run withholds that binding at the same site on retries and can
+spend the saved allowance elsewhere. Other paths to the same result stay
+legal. Both runs use the regular extractor and native emitter after search.
+
+Run from the workspace root with a fresh output directory.
+
+```sh
+out=$(mktemp -d)
+cargo run --release --locked -p pixelflow-pipeline --example joint_credit -- preunion collect "$out"
+cargo run --release --locked -p pixelflow-pipeline --example joint_credit -- preunion fit "$out"
+cargo run --release --locked -p pixelflow-pipeline --example joint_credit -- preunion eval "$out"
+```
+
+Collection checks coverage of the paired templates from the rule registry
+and records both paths, binding, structural preview, query and timings in
+`forks.jsonl`. Each kernel has up to 768 applications and a 150 ms compile
+ceiling. The label is the median paired difference in execution time of
+the final native programs on a 64 × 64 lattice. Equal native images with
+equal inputs and exact timing ties carry zero weight. Pixel differences
+are recorded independently.
+
+The fit uses packed GF(2) parity and exact Boolean changes of weighted
+preference loss. Rule identity selects a column. The query summarizes
+the input DAG, ordered local operands, the change at the root, new nodes
+and remaining allowance. The summary can collide. The measured effect
+includes downstream choices and does not attribute it to an individual
+later step. All interventions begin at the initial graph.
+
+Evaluation compares ordinary search, a neutral batch, a fixed preference
+per rule and the frozen contextual head. The last three use the same
+batching and admission code. All rules remain available. A negative
+preference lowers priority and may still run. Compare `held.jsonl` and
+`images/` to distinguish a change in search from a change in executable
+code. A cross-revision baseline requires a separate build and matching
+input expression keys.

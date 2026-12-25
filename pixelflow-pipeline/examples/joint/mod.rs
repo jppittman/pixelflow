@@ -15,7 +15,7 @@ mod tiled;
 mod train;
 use pixelflow_codegen::{dag_attention::learned_frame_prior, platform_search_model};
 use pixelflow_search::egraph::decision::{DecisionSchema, SearchModel, Site};
-pub use train::{Setup, learn, resume, run};
+pub use train::{Setup, learn, preunion, resume, run};
 
 pub struct Pair {
     pub samples: [Vec<f64>; 2],

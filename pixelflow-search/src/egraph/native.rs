@@ -132,3 +132,6 @@ pub fn collect_rule_templates() -> crate::nnue::RuleTemplates {
 
     templates
 }
+
+#[cfg(feature = "provenance-journal")]
+pub use graph::{BoundEdit, Disposition};

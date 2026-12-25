@@ -9,12 +9,8 @@ use pixelflow_pipeline::{
 };
 use pixelflow_search::egraph::decision::SearchModel;
 
-#[expect(
-    dead_code,
-    reason = "the shared fixture also defines evaluation-only shaders, which training must exclude"
-)]
 #[path = "../support/lattice_fixtures.rs"]
-mod fixtures;
+pub(super) mod fixtures;
 
 pub(super) const SHAPE: LatticeShape = LatticeShape::new([64, 64]);
 
@@ -66,7 +62,7 @@ fn row_chain() -> Kernel {
 }
 
 pub struct Suite {
-    cases: Vec<(String, Kernel)>,
+    pub(super) cases: Vec<(String, Kernel)>,
     clock: BenchSession,
 }
 
