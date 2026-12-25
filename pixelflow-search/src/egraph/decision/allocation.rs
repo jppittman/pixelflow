@@ -64,6 +64,27 @@ pub struct Matrix {
 }
 
 impl Matrix {
+    /// Initialize the tunable carry row from the supplied target's hardware prices.
+    #[must_use]
+    pub const fn from_platform(vector: &pixelflow_ir::PlatformCostVector) -> Self {
+        Self::with_carry(Self::carry_weights(vector.carry()))
+    }
+
+    const fn carry_weights(prices: pixelflow_ir::cost::CarryPrices) -> carry::Weights {
+        let pixelflow_ir::cost::CarryPrices {
+            reloads,
+            pool_reads,
+            idioms,
+            latch_stores,
+        } = prices;
+        carry::Weights {
+            reloads,
+            pool_reads,
+            idioms,
+            latch_stores,
+        }
+    }
+
     /// The carry row and nothing else is a target's own today: a wider
     /// register costs more to spill.
     #[must_use]
@@ -76,12 +97,7 @@ impl Matrix {
 
     /// The prior every target starts from.
     pub const DEFAULT: Self = Self {
-        carry: carry::Weights {
-            reloads: 2,
-            pool_reads: 1,
-            idioms: 0,
-            latch_stores: 2,
-        },
+        carry: Self::carry_weights(pixelflow_ir::PlatformCostVector::NEUTRAL.carry()),
         // Seven is the constant the carry pricing was fitted with
         // (docs/archive/plans/2026-09-01-register-allocation-escape-hatches.md,
         // the 2026-09-04 and 05 blocks, where three principled replacements

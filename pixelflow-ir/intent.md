@@ -12,6 +12,7 @@
 - [The algebra a word is read under](src/kernel.rs). `Bits` is bitwise, `Int` is signed and wraps, `Cost` is unsigned and saturates. A named crossing separates them. `BitMatrix` is an 8×8 matrix in two words, and each of its products names its rule.
 - [Binding](src/bindings.rs) admits only the values an argument's parameter takes (`Admits`). Open arguments stay distinguishable from zero until supplied. [Dyadic arithmetic](src/dyadic.rs) supplies the exact domain for folding.
 
+- The [platform cost vector](src/cost.rs) fixes the order of operation, guard and register carry prices. Import older arrays with `target.cost_vector().with_legacy_array(values)` to retain that target's carry prices. Both formats enforce their lengths in the array type.
 - [Operation summaries](src/operations.rs) retain arithmetic per dependency and binder. [Symbolic matrices](../docs/compiler/2026-12-22-expression-cost-is-a-matrix.md#bind-time-scope) keep rectangular ranges factored by uniform identity until binding. A caller may reprice a projection, but still has to resolve aliases at the substituted arguments. [Site pricing](../pixelflow-search/src/runtime/tiles/work.rs) uses the same fold expansion.
 
 ## Never

@@ -111,6 +111,15 @@ impl LibraryMethod {
     ];
 }
 
+// These methods cross the scalar/word boundary or compute in Z/(2^32).
+// Their spelling and arity also drive diagnostics and the surface test.
+const WORD_METHODS: &[(&str, OpKind)] = &[
+    ("trunc_to_int", OpKind::TruncToInt),
+    ("int_to_float", OpKind::IntToFloat),
+    ("wrapping_add", OpKind::IAdd),
+    ("wrapping_mul", OpKind::IMul),
+];
+
 impl Method {
     /// The method `name` denotes when called with `arity` arguments, not
     /// counting the receiver, or `None` if no method has that name at that
@@ -122,8 +131,11 @@ impl Method {
         if name == CLONE && arity == 0 {
             return Some(Self::Clone);
         }
-        if name == "trunc_to_int" && arity == 0 {
-            return Some(Self::Op(OpKind::TruncToInt));
+        if let Some(&(_, op)) = WORD_METHODS
+            .iter()
+            .find(|&&(spelling, op)| name == spelling && arity == op.arity() - 1)
+        {
+            return Some(Self::Op(op));
         }
         if name == "at" && arity == 2 {
             return Some(Self::At);
@@ -148,8 +160,11 @@ impl Method {
         let libraries = LibraryMethod::ALL
             .into_iter()
             .map(|(_, spelling, arguments)| (spelling, arguments));
-        ops.chain(libraries)
-            .chain([(CLONE, 0), ("at", 2), ("trunc_to_int", 0)])
+        ops.chain(libraries).chain([(CLONE, 0), ("at", 2)]).chain(
+            WORD_METHODS
+                .iter()
+                .map(|&(name, op)| (name, op.arity() - 1)),
+        )
     }
 }
 

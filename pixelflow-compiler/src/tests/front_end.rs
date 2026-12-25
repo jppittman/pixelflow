@@ -40,17 +40,18 @@ mod every_advertised_method_compiles {
     /// [`front_end`] `kernel!` and `kernel_raw!` run — and report whether it
     /// yields code.
     ///
-    /// With no knowledge of how the method types: the language has two value
-    /// types, so the receiver is tried as a number, `X`, and then as a mask,
-    /// `X.lt(X)`, every argument `X`, and the method passes iff one of the two
-    /// compiles. A method neither admits reports the number's refusal, the
-    /// plainer attempt.
+    /// Word methods need word arguments. For scalar and mask methods try both
+    /// receivers and report the scalar refusal if neither is accepted.
     fn expand(which: Macro, method: &str, arg_count: usize) -> Result<(), String> {
         let name = Ident::new(method, Span::call_site());
         let args = vec![quote!(X); arg_count];
         let on = |receiver: proc_macro2::TokenStream| {
             let body = match method {
                 "trunc_to_int" => quote! { pub fn Word() -> u32 { #receiver.#name(#(#args),*) } },
+                "int_to_float" => quote! { || #receiver.trunc_to_int().#name() },
+                "wrapping_add" | "wrapping_mul" => quote! {
+                    pub fn Word() -> u32 { #receiver.trunc_to_int().#name(Y.trunc_to_int()) }
+                },
                 _ => quote! { || #receiver.#name(#(#args),*) },
             };
             let mut kernel_optimizer;

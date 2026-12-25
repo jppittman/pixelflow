@@ -72,12 +72,14 @@ impl SearchModel {
         &MODEL
     }
 
-    /// Build a search model whose expression costs and cache/call matrix both
-    /// derive from the same platform [`CostModel`].
+    /// Initialize expression costs, call prices and allocator weights from
+    /// the same platform [`CostModel`]. A later reweight overrides the prior.
     #[must_use]
     pub fn from_cost_model(costs: CostModel) -> Self {
         let calls = DecisionMatrix::from_cost_model(&costs);
+        let allocation = allocation::Matrix::from_platform(costs.platform_vector());
         Self {
+            allocation,
             costs,
             calls,
             ..Self::default()

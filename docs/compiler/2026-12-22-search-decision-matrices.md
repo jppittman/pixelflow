@@ -290,8 +290,10 @@ the quote API, outside the `SearchModel::observe` stream.
 
 [The allocator](../../pixelflow-codegen/src/emit/regalloc/local.rs) measures
 and `model.allocation` prices, through the `Prices` trait that keeps the emitter
-free of the optimizer. [Each tier's own `carry` row](../../pixelflow-codegen/src/prices.rs)
-is written there. The other rows start from a shared prior.
+free of the optimizer. [Each tier's vector](../../pixelflow-codegen/src/isa/intent.md)
+seeds `allocation.carry` through `SearchModel::from_cost_model`. Other rows
+start from a shared prior. The [emitter adapter](../../pixelflow-codegen/src/prices.rs)
+reads the resulting model, including any later coefficient overrides.
 
 | Policy on `model.allocation` | Observation and decision | Stock outcome |
 |---|---|---|

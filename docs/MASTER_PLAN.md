@@ -536,6 +536,11 @@ each score against its recorded inputs and weights.
 | Which equivalent program should we emit? | The earlier [NNUE extraction head](../pixelflow-search/src/nnue/factored.rs) was removed. The [Reranker interface](../pixelflow-search/src/egraph/extract.rs) can score whole selections. There is no production learned reranker. | Holding the frozen graph fixed, does measured performance distinguish alternatives the analytical price ranks incorrectly? |
 | How should a backend execute that program? | **Local.** [The NEON experiment](../scripts/learn_schedule.py) fits relative timings for 4, 8 and 16 pixels per iteration using features from an eight-pixel JIT image. The [AArch64 emitter](../pixelflow-codegen/src/emit/aarch64.rs) exposes the experimental choices. | With the expression fixed, does a width policy beat the default on fresh timings and on shader families excluded from fitting? |
 
+[Rewrite rules are kernels](compiler/2026-12-23-rewrite-rules-are-kernels.md) proposes
+a shared experiment for the first two questions. Derive a cheap score
+from a matched edit, then test whether learning from later choices helps
+the search find useful intermediate steps.
+
 The [schedule cost proposal](compiler/2026-09-01-schedule-cost-model-denotation.md)
 preserves the idea of learning a residual over analytical cost. Its opening
 correction withdraws the earlier evidence for pursuing that model. Read the

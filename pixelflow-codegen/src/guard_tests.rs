@@ -102,6 +102,26 @@ pub(crate) fn check(source: impl Fn(&ExprArena, ExprId) -> String) {
 }
 
 #[test]
+fn portable_allocation_prices_preserve_the_neutral_prior() {
+    use pixelflow_ir::PlatformCostVector;
+    use pixelflow_search::egraph::decision::allocation::Matrix;
+
+    for model in [
+        crate::web::search_model(),
+        &pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+            crate::metal_cost::cost_model().clone(),
+        ),
+        &pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+            crate::wgsl_compute::cost_model().clone(),
+        ),
+    ] {
+        let vector = model.costs.platform_vector();
+        assert_eq!(vector.carry(), PlatformCostVector::NEUTRAL.carry());
+        assert_eq!(model.allocation, Matrix::from_platform(vector));
+    }
+}
+
+#[test]
 fn portable_platforms_share_identical_cost_vector_shape_and_invariants() {
     use pixelflow_ir::{OpKind, PLATFORM_COST_LEN, PlatformCostVector};
     use pixelflow_search::egraph::CostModel;

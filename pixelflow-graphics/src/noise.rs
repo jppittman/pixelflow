@@ -1,7 +1,7 @@
 //! Periodic, sine-free procedural noise fields centered at `(0, 0)`.
 //!
-//! Every noise primitive wraps its integer lattice modulo [`PERIOD`] (`256.0`),
-//! hashes lattice cells with Dave Hoskins's sine-free `hash13`, and interpolates
+//! Each axis wraps modulo [`PERIOD`] by keeping eight address bits. The
+//! resulting cells feed Dave Hoskins's sine-free `hash13` and are interpolated
 //! with Perlin's quintic fade `6t^5 - 15t^4 + 10t^3`. Scale, shift, or tile
 //! any field by contramap (`.at(...)`).
 
@@ -24,8 +24,31 @@ kernel! {
         y: f32,
     }
 
+    // Signed word range ends here. The same scale encodes a unit phase
+    // with 31 fractional bits and a clear sign bit.
+    const SIGNED_LIMIT: f32 = 2_147_483_648.0;
+
+    // A finite binary32 coordinate of magnitude >= 2^31 is already a multiple
+    // of 256. Project it to zero before signed conversion on every target.
+    fn cell(whole: f32) -> u32 {
+        let small = if whole.abs() < SIGNED_LIMIT { whole } else { 0.0 };
+        small.trunc_to_int() & 255
+    }
+
+    fn next_cell(i: u32) -> u32 {
+        i.wrapping_add(1) & 255
+    }
+
     fn wrap(n: f32) -> f32 {
-        n - (n / PERIOD).floor() * PERIOD
+        cell(n.floor()).int_to_float() + n.fract()
+    }
+
+    // The low 31 bits are the fractional part of the fixed-point product.
+    // round(2^31 * 1031/10000) introduces at most 255 / 2^32 phase error
+    // on the 256 cells. Only the final conversion rounds to a real lane.
+    fn phase(i: u32) -> f32 {
+        let low = i.wrapping_mul(221_405_564) & 0x7fffffff;
+        low.int_to_float() * (1.0 / SIGNED_LIMIT)
     }
 
     fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -40,9 +63,9 @@ kernel! {
         t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
     }
 
-    fn hash(ix: f32, iy: f32, seed: f32) -> f32 {
-        let px = (wrap(ix) * 0.1031).fract();
-        let py = (wrap(iy) * 0.1031).fract();
+    fn hash(ix: u32, iy: u32, seed: f32) -> f32 {
+        let px = phase(ix);
+        let py = phase(iy);
         let pz = (seed * 0.1031).fract();
         let d = (px * (pz + 33.33) + py * (py + 33.33) + pz * (px + 33.33)).fract();
         let qx = px + d;
@@ -54,19 +77,21 @@ kernel! {
     fn vnoise(x: f32, y: f32, seed: f32) -> f32 {
         let ix = x.floor();
         let iy = y.floor();
+        let cx = cell(ix);
+        let cy = cell(iy);
         let u = fade(x - ix);
         let v = fade(y - iy);
         bilerp(
-            hash(ix, iy, seed),
-            hash(ix + 1.0, iy, seed),
-            hash(ix, iy + 1.0, seed),
-            hash(ix + 1.0, iy + 1.0, seed),
+            hash(cx, cy, seed),
+            hash(next_cell(cx), cy, seed),
+            hash(cx, next_cell(cy), seed),
+            hash(next_cell(cx), next_cell(cy), seed),
             u,
             v,
         )
     }
 
-    fn grad(ix: f32, iy: f32, dx: f32, dy: f32, seed: f32) -> f32 {
+    fn grad(ix: u32, iy: u32, dx: f32, dy: f32, seed: f32) -> f32 {
         let angle = hash(ix, iy, seed) * TAU;
         dx * angle.cos() + dy * angle.sin()
     }
@@ -74,15 +99,17 @@ kernel! {
     fn gnoise(x: f32, y: f32, seed: f32) -> f32 {
         let ix = x.floor();
         let iy = y.floor();
+        let cx = cell(ix);
+        let cy = cell(iy);
         let fx = x - ix;
         let fy = y - iy;
         let u = fade(fx);
         let v = fade(fy);
         bilerp(
-            grad(ix, iy, fx, fy, seed),
-            grad(ix + 1.0, iy, fx - 1.0, fy, seed),
-            grad(ix, iy + 1.0, fx, fy - 1.0, seed),
-            grad(ix + 1.0, iy + 1.0, fx - 1.0, fy - 1.0, seed),
+            grad(cx, cy, fx, fy, seed),
+            grad(next_cell(cx), cy, fx - 1.0, fy, seed),
+            grad(cx, next_cell(cy), fx, fy - 1.0, seed),
+            grad(next_cell(cx), next_cell(cy), fx - 1.0, fy - 1.0, seed),
             u,
             v,
         ) * SQRT_2
@@ -130,7 +157,7 @@ kernel! {
 
     /// Periodic cell hash in `[0, 1)` constant on each unit square `[ix, ix+1) x [iy, iy+1)`.
     pub fn cell_hash(seed: f32) -> f32 {
-        hash(X.floor(), Y.floor(), seed)
+        hash(cell(X.floor()), cell(Y.floor()), seed)
     }
 
     /// Smooth periodic value noise in `[0, 1]`.
