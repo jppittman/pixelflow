@@ -403,8 +403,8 @@ terminal output when the UI or runtime behavior changed.
 
 ### Build Commands
 
-Use Bazel first for the default IR, search and codegen libraries, the JIT
-sharing test and the collapse benchmark. Direct Cargo builds reuse less work
+Use Bazel first for the compiler libraries, runtime, graphics, scheduler,
+threaded WASI applications, JIT sharing test and collapse benchmark. Direct Cargo builds reuse less work
 across worktrees. Share a local cache as described in [BAZEL.md](BAZEL.md).
 
 ```bash

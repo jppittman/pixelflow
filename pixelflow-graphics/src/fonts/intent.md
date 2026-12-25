@@ -4,6 +4,7 @@
 placement to [vector coverage](../vector/intent.md) and reusable coverage tables.
 
 ## Owns
+- [FALLBACK_MONO](mod.rs) provides the bundled monospaced face as bytes.
 - [TrueType](ttf.rs) reads cmap, glyf, loca, horizontal metrics and kerning.
   It resolves component placement, implied points, em scale and screen
   orientation on control points before coverage is compiled.

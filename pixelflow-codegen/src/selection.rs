@@ -181,6 +181,25 @@ pub(crate) trait Selection: Sized {
         end: Self::Index,
         cursor: Option<Self::Pointer>,
     );
+    fn begin_counted(
+        &mut self,
+        _scope: LoopScope,
+        _start: Self::Index,
+        _identity: Self::Lane,
+    ) -> (Self::Loop, Self::Index, Self::Lane) {
+        unreachable!("target has no counted reduction")
+    }
+    fn next_counted(
+        &mut self,
+        _head: Self::Loop,
+        _remaining: core::ops::Range<Self::Index>,
+        _sum: Self::Lane,
+    ) {
+        unreachable!("target has no counted reduction")
+    }
+    fn fold_coordinate(&mut self, _index: Self::Index) -> Self::Lane {
+        unreachable!("target has no counted reduction")
+    }
     fn begin_fold(
         &mut self,
         scope: LoopScope,
@@ -262,6 +281,8 @@ struct Selector<'s, B: Selection> {
 #[derive(Clone, Copy)]
 enum Binding<L, I> {
     Index(I),
+    /// Exact through the final trip. A sweep index has no such guarantee.
+    FoldIndex(I),
     Sample(L),
 }
 
@@ -656,6 +677,7 @@ impl<B: Selection> Selector<'_, B> {
             ScheduledOp::Var(binder) => match self.binder(*binder) {
                 Binding::Sample(value) => value,
                 Binding::Index(index) => self.b.coordinate(index),
+                Binding::FoldIndex(index) => self.b.fold_coordinate(index),
             },
             ScheduledOp::Const(value) => {
                 let lane = self.lane(LaneOp::Const(*value))?;
@@ -768,9 +790,9 @@ impl<B: Selection> Selector<'_, B> {
         Ok(())
     }
 
-    /// Lattice sweeps count exact indices. A kernel reduction still carries
-    /// its sample-domain binder and monoidal accumulator, including when
-    /// either bound comes from a lane of an enclosing scope.
+    /// Sweeps count exact indices. Each reduction carries its monoidal
+    /// accumulator and the counter specified by its schedule. A dynamic
+    /// endpoint always retains the sample-domain binder.
     fn fold(
         &mut self,
         parent: Scope,
@@ -878,35 +900,62 @@ impl<B: Selection> Selector<'_, B> {
                 None
             }
             Looping::Fold(fold) => {
-                let seed = self.bound(lo)?;
-                // A dynamic -0 lower bound must start at the same +0 as a literal.
-                let start = match lo {
-                    Bound::Lit(_) => seed,
-                    Bound::Value(_) => {
-                        let zero = self.constant(Lit::Real(0.0))?;
-                        self.binary(BinaryOp::Add, seed, zero)?
-                    }
+                let (head, sample, acc) = if self.scoped.folds[j].analysis.index_counter {
+                    let r = range.expect("only a literal range can carry an index");
+                    assert_eq!(r.stride, UNIT_STRIDE, "nonunit index reduction");
+                    let start =
+                        u32::try_from(lo.lit().expect("literal start")).expect("exact fold");
+                    let index = self.b.index(start);
+                    let identity = self.constant(fold.monoid().identity())?;
+                    let (head, i, acc) =
+                        self.b
+                            .begin_counted(scope(Count::Exact(r.trips)), index, identity);
+                    (head, Binding::FoldIndex(i), acc)
+                } else {
+                    let seed = self.bound(lo)?;
+                    // A dynamic -0 must start at the same +0 as a literal.
+                    let start = match lo {
+                        Bound::Lit(_) => seed,
+                        Bound::Value(_) => {
+                            let zero = self.constant(Lit::Real(0.0))?;
+                            self.binary(BinaryOp::Add, seed, zero)?
+                        }
+                    };
+                    let identity = self.constant(fold.monoid().identity())?;
+                    let count = match range {
+                        Some(range) => Count::Exact(range.trips),
+                        None => {
+                            Count::Unknown(FoldHeader::new(fold, lo.map(|_| ()), hi.map(|_| ())))
+                        }
+                    };
+                    let (head, i, acc) = self.b.begin_fold(scope(count), start, identity);
+                    (head, Binding::Sample(i), acc)
                 };
-                let identity = self.constant(fold.monoid().identity())?;
-                let count = match range {
-                    Some(range) => Count::Exact(range.trips),
-                    None => Count::Unknown(FoldHeader::new(fold, lo.map(|_| ()), hi.map(|_| ()))),
-                };
-                let (head, lane, acc) = self.b.begin_fold(scope(count), start, identity);
-                self.binders.push((fold.binder(), Binding::Sample(lane)));
+                self.binders.push((fold.binder(), sample));
                 let value = self
                     .scope(Scope::Fold(j), Some(body))?
                     .expect("reduction body");
                 self.binders.pop();
-
                 let sum = self.combine(fold, acc, value)?;
-                let stride = self.constant(Lit::Real(
-                    range.map_or(UNIT_STRIDE, |range| range.stride) as f32,
-                ))?;
-                let step = self.binary(BinaryOp::Add, lane, stride)?;
-                let end = self.bound(hi)?;
-                let done = self.lane(LaneOp::Compare(CompareOp::Ge, step, end))?;
-                self.b.next_fold(head, done, step, sum);
+                match sample {
+                    Binding::FoldIndex(i) => {
+                        let step = self.b.advance(i, 1);
+                        let end = self.b.index(
+                            u32::try_from(hi.lit().expect("literal end")).expect("exact fold"),
+                        );
+                        self.b.next_counted(head, step..end, sum);
+                    }
+                    Binding::Sample(lane) => {
+                        let stride = self.constant(Lit::Real(
+                            range.map_or(UNIT_STRIDE, |range| range.stride) as f32,
+                        ))?;
+                        let step = self.binary(BinaryOp::Add, lane, stride)?;
+                        let end = self.bound(hi)?;
+                        let done = self.lane(LaneOp::Compare(CompareOp::Ge, step, end))?;
+                        self.b.next_fold(head, done, step, sum);
+                    }
+                    Binding::Index(_) => unreachable!("sweep in a reduction"),
+                }
                 Some(sum)
             }
         };

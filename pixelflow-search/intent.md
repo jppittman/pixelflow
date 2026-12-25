@@ -29,6 +29,7 @@
   supplies the actual SIMD width and binding constraints before scheduling.
 
 - [Work](src/runtime/tiles/work.rs) and [retained summaries](../pixelflow-ir/src/operations.rs) share fold accounting.
+  [Contract columns once per target](tests/symbolic_prices.rs) and price the four bound rows per extent.
   The [coefficient table](src/egraph/decision/coefficients.rs) exports weights and accepts checked updates.
   The [decision matrix](src/runtime/tiles/cache_cost.rs) exposes the inputs behind call and storage choices.
   [Frontier](src/runtime/tiles/frontier.rs) accounts for last readers when choosing intermediate results.
@@ -76,4 +77,4 @@
 · [Inlining during extraction](../docs/MASTER_PLAN.md#inlining-during-extraction)
 · [Shared search and target decisions](../docs/MASTER_PLAN.md#shared-search-and-target-decisions)
 
-[Expression grouping](src/contraction.rs) prices legal expansions with the target opcode model. [Packed row schedules](src/contraction/rows.rs) price traversals and recursive splits separately, tracking peak temporary words for each legal plan. Neither picker runs candidates during compilation.
+[Expression grouping](src/contraction.rs) prices legal expansions with the target opcode model. [Packed row schedules](src/contraction/rows.rs) price traversals and recursive splits separately, tracking peak temporary words for each legal plan. Neither picker runs candidates during compilation. The [packed panel](src/contraction/rows/panel.rs) combines selected rows by XOR for parity and OR for demand.

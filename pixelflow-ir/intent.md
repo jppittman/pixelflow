@@ -12,7 +12,7 @@
 - [The algebra a word is read under](src/kernel.rs). `Bits` is bitwise, `Int` is signed and wraps, `Cost` is unsigned and saturates. A named crossing separates them. `BitMatrix` is an 8×8 matrix in two words, and each of its products names its rule.
 - [Binding](src/bindings.rs) admits only the values an argument's parameter takes (`Admits`). Open arguments stay distinguishable from zero until supplied. [Dyadic arithmetic](src/dyadic.rs) supplies the exact domain for folding.
 
-- [Operation summaries](src/operations.rs) retain arithmetic per dependency and binder. A caller may reprice a projection, but still has to resolve aliases at the substituted arguments. [Site pricing](../pixelflow-search/src/runtime/tiles/work.rs) uses the same fold expansion.
+- [Operation summaries](src/operations.rs) retain arithmetic per dependency and binder. [Symbolic matrices](../docs/compiler/2026-12-22-expression-cost-is-a-matrix.md#bind-time-scope) keep rectangular ranges factored by uniform identity until binding. A caller may reprice a projection, but still has to resolve aliases at the substituted arguments. [Site pricing](../pixelflow-search/src/runtime/tiles/work.rs) uses the same fold expansion.
 
 ## Never
 - A node index belongs to its own graph. Read with `Node` and keep analysis in a graph's `SideTable`. A push may return an existing handle. Counting source occurrences as distinct work loses sharing.
@@ -20,13 +20,13 @@
 - No device reads, materialization policy, SIMD width, register assignment or traversal choice. [Core](../pixelflow-core/src/lattice/intent.md) binds the lattice. [Codegen](../pixelflow-codegen/src/emit/intent.md) executes a chosen order.
 
 ## Contract
-- The [crate surface](src/lib.rs) exposes `Kernel::term`, `ExprArena`, `Dag` and `Rooted`. [Term](src/term.rs) pairs a node with its environment across open and finished phases. Rebuild through the destination arena to remap declarations.
+- The [crate surface](src/lib.rs) exposes `Kernel::term`, `ExprArena`, `Dag` and `Rooted`. [Term](src/term.rs) pairs a node with its environment across open and finished phases. Rebuild through the destination arena to remap declarations. [`rebuild_many`](src/passes.rs) maps a caller and all its sites through one substitution. [`inspect_reachable_from`](src/kernel.rs) shares the linked expression between inspection and capture transfer.
 - `Uniform` has a declared identity. `Bindings::set` can return `Inadmissible` and `values` can return `OpenArguments`. Preserve both errors across [program binding](../pixelflow-codegen/src/program/intent.md).
 - `KernelStore::intern` is available with `std`. `KernelKey` names the reachable definition. Reuse of artifacts also needs compatible inputs, target and shape.
 - [Optimization](src/optimize.rs) and [passes](src/passes.rs) give compiler stages a common transformation interface. Applications use the [core facade](../pixelflow-core/intent.md).
 
 ## Enforced by
-- [Node traversal](tests/node_kids.rs), [bounds](tests/value_bounds.rs), [empty folds](tests/variance_empty_fold.rs), [exact arithmetic](tests/dyadic_spec.rs) and the in-file binding and store tests.
+- [Node traversal](tests/node_kids.rs), [bounds](tests/value_bounds.rs), [operation matrices](tests/operations.rs), [empty folds](tests/variance_empty_fold.rs), [exact arithmetic](tests/dyadic_spec.rs) and the in-file binding and store tests.
 - [Derivative under a warp](../pixelflow-compiler/tests/derivative_under_warp.rs), [IR insertion](../pixelflow-search/tests/ir_insert.rs) and [literal separation](../pixelflow-search/tests/fold_exactness.rs) check the handoffs. Equal bits read as a real, a mask or a word stay distinct classes.
 - [Presubmit](../.github/workflows/rust.yaml) checks `cargo check -p pixelflow-ir --no-default-features`. Host-only memoization and the global store require `std`.
 

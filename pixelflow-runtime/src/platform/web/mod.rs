@@ -346,3 +346,10 @@ impl PlatformOps for WebOps {
 
 mod session;
 pub(crate) use session::start_session;
+
+pub(super) fn set_memory_limit(_: std::num::NonZeroU64) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Wasm memory already exists; send platformInit to the browser host before launch",
+    ))
+}

@@ -2,6 +2,7 @@
 
 **Status:** the denotation of record (JP, 2026-10-15: "denotation first").
 **Verified against:** `2a99d933594230a6d9cf94c21d78e5dd134b4785`.
+The [schedule parameter decision](language/2026-12-23-schedule-parameters.md) amends §§1–3, 5, 7 and 8. Its implementation audit is pinned separately.
 
 This page says what each thing in pixelflow *means*, as a mathematical
 object, and the laws that meaning obeys. It is short on purpose. Three other
@@ -62,8 +63,9 @@ T ::= R | D → T                      a kernel is a value of arrow type
   interchangeably." A "memory read" and "evaluating a discrete function" are
   one thing, so the first is not a concept.
 - **The extent is a value.** The sort of a domain (`R²`, `Z²`, `L`) is a
-  type; the extent of `L` travels with the kernel as a value and is part of
-  the compile key. Applying a discrete kernel over the wrong extent is
+  type. An output extent is a value supplied when scheduling. An extent
+  baked into a table or code entry remains part of its contract.
+  Applying a discrete kernel over the wrong extent is
   refused by name at bake. Rust can carry `w, h` in the type only with const
   generics, which would forbid runtime-sized frames.
 
@@ -77,16 +79,12 @@ default for want of an alternative
 
 **Totality is the root axiom.** The language is strongly normalizing: no
 `fix`, no `while`, no recursion, no `mut`, and no trip count or extent that is
-a function of a coordinate or of a lattice binder. A fold's bounds are values
-placed by their variance ([a bound is a
-value](language/2026-10-20-a-bound-is-a-value.md)), each fixed before the
-lattice is traversed. Every program's cost is a closed-form function of values
-known before the traversal, computable without running it; nothing evaluates it
-per call, and the static model prices a fold whose range is not a known
-constant at an estimate (`DEFAULT_UNKNOWN_TRIPS`). "Estimatable by the cost
-model", "a valid shader" and "`bake` terminates" are one property. Total is not
-cheap: totality gives a number, and a value-bounded program is priced at the
-estimate, never reported over budget.
+a function of a coordinate or of a lattice binder. A user fold takes
+static counts or schedule parameters. Its bounds are fixed before
+traversal. Every program retains a finite work bound in terms of the
+inputs available at scheduling. The scheduler can price rectangular
+loops from their factored visit counts without executing the body.
+Totality gives no guarantee about speed.
 
 **The program is a DAG with one binder.** Terms are hash-consed in an arena
 (`ExprArena`, the sole IR): two uses of one term are one node, and the graph
@@ -97,7 +95,7 @@ by the lattice (§5), not by the term.
 **Composition never evaluates.** Composition substitutes and links; it does
 not optimize, inline or compute. "A kernel is a function, and everything it
 does not contain is a parameter." It becomes numbers exactly once, when it
-is compiled at a lattice's shape and collapsed.
+is scheduled on a lattice and collapsed.
 
 Decided in: `language/2026-10-15-kernels-evaluate-kernels.md` §2,
 `language/2026-07-24-totality-and-the-cost-model.md`,
@@ -131,23 +129,22 @@ L_s(t) = link( Ô_s(t), r ↦ L_s(body r) )
 where `Ô_s = extract_s ∘ saturate ∘ insert ∘ canonical`. The linker only
 inlines; a call is not built.
 
-**Everything a kernel does not contain is a parameter, and parameters
-differ in binding time, not in kind.** A coordinate is bound per sample by
-the lattice; a fold's index per term by its binder; a `Uniform` per call; a
-reference at link. A `Uniform` is a parameter of base type; a kernel-typed
-parameter is a parameter of arrow type, `(L → Real) → R² → Real`, so a
-per-frame table is not a memory concept. "A scalar that is the same at every
-sample is an argument, not an axis."
+**A parameter has a binding stage.** Static values are available at the
+build. A schedule parameter is fixed when the domain and plan are chosen.
+A frame argument is supplied on each execution. The lattice supplies coordinates per
+sample and a fold supplies its index per term. A kernel-typed parameter
+has arrow type. A reference is resolved at link.
 
-**A uniform is a point in a product.** A kernel with parameters is
-`K : P × L → Real`, `P = ℝⁿ`; composition forms the product of parameter
-spaces, a uniform block is a point in the flattened product and a slot is a
-projection. A uniform is invariant on `L` (its variance is `CONST`) and
-unknown on `P` (it is never a `Const`, never folded). Its identity is the
-instance, not the name and not the index. A uniform may bound a fold, as a
-per-call count ([a bound is a
-value](language/2026-10-20-a-bound-is-a-value.md) §1.2); it is never an
-extent, and the lattice's extent stays in the program and the key (§5).
+**A kernel takes two kinds of scalar arguments.** For a fixed artifact,
+write `K : (s : S) → U → L(s) → Real`. A schedule argument `s` fixes the
+domain and the user fold ranges. A frame supplies a point of `U`. Both
+kinds of argument can be spatially invariant. Only schedule arguments
+may supply dynamic user fold bounds. Composition takes a product of the
+argument spaces and preserves instance identity. A frame block supplies
+a point in the flattened product of its arguments. After lowering, a
+uniform slot projects that point. Its default never makes it a compile-time constant.
+The [stage rules](language/2026-12-23-schedule-parameters.md#after-desugaring)
+apply across calls, including when the same bound also occurs in arithmetic.
 
 Decided in: `archive/plans/2026-09-06-lattice-is-the-index.md`,
 `language/2026-09-09-composition-is-linking.md`, `language/2026-09-10-one-name-bound-later.md`,
@@ -167,10 +164,10 @@ mod 2³², exclusive or and or on words, all from `0`; the or of words is `∨`
 itself, `ANY`'s bitwise or of lanes, whose identity is the same zero bits,
 and on words read as unsigned costs, `+` stopping at `2³² − 1`, from `0`, and
 `min`, from `2³² − 1`); each bound is a literal,
-which the node holds, or a term, a child after the body, fixed before the
-lattice is traversed and reading no coordinate and no lattice binder; the
-equation holds where every bound is a count, an integer in `0..=2²⁴`, and a
-fold over `+`, `×`, `min` or `max` with a bound that is none (a fraction, a
+which the node holds, or a child after the body. In a user fold that child
+must be a count supplied at scheduling. The current counter admits integers
+in `0..=2²⁴`. Scheduling must reject an invalid count. In the existing IR a
+fold over `+`, `×`, `min` or `max` with an invalid bound (a fraction, a
 negative, NaN, an infinity) is NaN, while a mask or a word fold, with no NaN
 to answer with, takes literal bounds only;
 the monoid, the binder and the literal bounds are the node's identity, so
@@ -277,21 +274,21 @@ Decided in: `language/2026-10-15-kernels-evaluate-kernels.md` §1,
 
 ## 5. The lattice and evaluation
 
-Three objects and one verb:
+A compiled artifact can serve many plans. A plan can serve many frames.
 
 ```
-Kernel ──compile(extent)──▶ Manifold ──collapse──▶ DiscreteManifold
+Kernel ──compile──▶ Artifact ──schedule(extent, counts)──▶ Plan
+Plan × frame arguments ──collapse──▶ DiscreteManifold
 ```
 
 **A lattice is an extent and nothing else.** Its points are the indices
-`[0, w) × [0, h)`. It is the representable functor's index: not a coordinate
-frame (a frame is a contramap, §2), not a runtime argument, not a home for
-uniforms, not a union of ranges. An axis that never varies is a `Uniform`,
-not an axis of extent 1. Its extent is part of the program and of the
-compile key, so a resize is a recompile. That stays so under [a bound is a
-value](language/2026-10-20-a-bound-is-a-value.md), which leaves the lattice's own
-folds constant (its §4: deferred, not argued). A sub-lattice is an index range,
-the one thing that lives on the domain side.
+`[0, w) × [0, h)`. A coordinate frame is a contramap (§2). A sub-lattice
+is an index range. **A resize reschedules the output lattice.** The new
+plan must cover the new extent with prepared entries, including its edges.
+An entry specialized for one rectangle keeps that shape in its key.
+Neither resize nor execution compiles another entry. The
+[migration notes](language/2026-12-23-schedule-parameters.md#migration) distinguish this
+contract from the existing shape-specialized `Manifold` path.
 
 **Collapse is tabulation, and the table is the function.**
 
@@ -399,6 +396,7 @@ otherwise; `Const ⊑ Uniform ⊑ Varying` is the order on the projections. An
 e-class's variance is the intersection over its nodes, `var(C) = ⋂_{n∈C}
 var(n)`, a greatest fixpoint. The analysis the compiler runs is this
 factorization, not a separate concept.
+Spatial invariance alone never grants an earlier binding stage (§2).
 
 **Every optimization is factoring.** CSE, loop-invariant code motion,
 broadcast, tiling and register allocation are one operation, "identify a
@@ -441,7 +439,12 @@ wrong about the mechanism), `archive/plans/2026-09-23-an-integral-is-a-fold.md` 
 
 ## 8. The optimizer and the as-if contract
 
-**The optimizer is a function.** `P : Kernel × LatticeShape × Isa → code`,
+**The optimizer is a function.** For one compiled entry let `s` be the
+physical shape the entry covers. A plan can use that entry at many
+origins and across many output sizes. Selecting and covering a domain
+with prepared entries never calls the optimizer.
+
+`P : Kernel × LatticeShape × Isa → code`,
 `P(k, s, t) = emit_t ∘ L_s(k)` with `L_s` from §2, run once, at compile:
 `Kernel → Kernel` by `at`, `select`, folds and arithmetic is open and never
 optimized; `Kernel → program` by `P` is closed and is the only place

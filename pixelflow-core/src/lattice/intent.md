@@ -51,7 +51,8 @@ on that domain, with `index(collapse(f)) = f` at each valid index.
   use `Manifold::pixel_bands` to choose the row shapes to prepare.
 - [One-dimensional sampling](manifold.rs) can bake a certified whole-sample cycle.
   `export_x` extracts the continuous field. `compile_x` checks a supplied image
-  and links it at the device rate, skipping search for those regions.
+  and links it at the device rate, skipping search for those regions. Without
+  one it extracts the line once for every region, as `compile_resampled` does.
 
 ## Enforced by
 [Law and binding tests](tests.rs) cover nonzero origins, tails and uniform identity.

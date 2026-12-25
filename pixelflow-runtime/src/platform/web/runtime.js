@@ -1,5 +1,5 @@
 import {installInput,replaceCanvas} from "./input.js";
-import {runShared} from "./shared.js";
+import {PlatformInitPort,runShared} from "./shared.js";
 
 async function asset(path) {
     const response = await fetch(path);
@@ -300,12 +300,15 @@ function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
 }
 
 // One page owns one reactor and one outstanding frame loan.
-export async function openRuntime({mount,signal,fail,browserInput=false,onRenderer=()=>{}}) {
+export async function openRuntime({mount,signal,fail,platformInit,browserInput=false,onRenderer=()=>{}}) {
     const manifest=asset("layout.json").then(r=>r.json());
     const [layout,module] = await Promise.all([
         manifest,
         WebAssembly.compileStreaming(asset("play.wasm")),
     ]);
+    const init = new PlatformInitPort();
+    if (layout.platformInit !== undefined) init.send(layout.platformInit);
+    if (platformInit !== undefined) init.send(platformInit);
     const {extent:[width,height]} = layout;
     const online = Promise.withResolvers();
     async function wait(promise) {
@@ -408,6 +411,7 @@ export async function openRuntime({mount,signal,fail,browserInput=false,onRender
     runShared(module,signal,{
         initial,
         growthPages,
+        init,
         principal:{display,kernel},
         bridge:{webgpu: webgpuHost.bridge},
         started(exports,heap) {
@@ -415,7 +419,10 @@ export async function openRuntime({mount,signal,fail,browserInput=false,onRender
             memory=heap;
             exports.start();
         },
-    }).then(()=>fail(Error("Engine exited")),fail);
+    }).then(()=>fail(Error("Engine exited")), error => {
+        online.reject(error);
+        fail(error);
+    });
     const startup=setTimeout(()=>fail(Error("Browser driver did not start")),15000);
     try { await wait(online.promise); }
     finally { clearTimeout(startup); }
@@ -540,5 +547,5 @@ export async function openRuntime({mount,signal,fail,browserInput=false,onRender
         schedule();
         return {input};
     }
-    return {play,draw,key,connect,wait};
+    return {play,draw,key,connect,wait,sendInit: message => init.send(message)};
 }

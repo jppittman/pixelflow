@@ -103,10 +103,14 @@ canonicalize each optimization unit
   prepares at the sample rate of the selected platform sink. The
   [browser worklet](../pixelflow-runtime/src/audio/backend/worklet.rs)
   pulls from its prepared mixer. See [audio ownership](../pixelflow-runtime/src/audio/backend/intent.md).
-- The [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) includes extent
+- [Schedule parameters](language/2026-12-23-schedule-parameters.md) separate compilation,
+  scheduling at setup or resize, and execution. The compiler must keep
+  counts symbolic until scheduling. Frame arguments cannot change the
+  selected plan or supply loop bounds.
+- The current [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) includes extent
   and optimization boundaries. A resize can reuse saturation if the structure
   survives. Baking new constants or changing a buffer declaration can change
-  that structure. Updating a bound uniform reuses the program.
+  that structure. Updating a frame uniform reuses the program.
 - A [named unit](../pixelflow-ir/src/passes/lift.rs) can be optimized once and
   linked at several sites. That saves search work and limits which rewrites
   can cross the boundary. [The unit tests](../pixelflow-core/tests/units_past_the_class_limit.rs)
@@ -663,7 +667,9 @@ and a consistent floating-point environment. Plane addresses stay fixed
 until the last reader drops its handle. Metal and export capture complete
 planes up front.
 A closed `Manifold` owns its table directory. Changing tables use shaped
-`DiscreteParam` snapshots. Resize recompiles at the new extent.
+`DiscreteParam` snapshots. This path currently recompiles at a new extent.
+The [resize contract](language/2026-12-23-schedule-parameters.md#compile-schedule-execute)
+requires prepared entries, including edges, and a new schedule only.
 
 Run `cargo run --release -p pixelflow-pipeline --example static_fields`
 for the 17 scalar benchmarks and the packed psychedelic field. The scores

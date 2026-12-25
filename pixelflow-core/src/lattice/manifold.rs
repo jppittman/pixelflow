@@ -404,6 +404,20 @@ impl Manifold {
         program
     }
 
+    /// [`Self::compile_regions`] for a line pulled in blocks of any size: one
+    /// term for every region. Searching per region would let the block size
+    /// pick the form, and equal forms round differently. `x / d` is a division
+    /// in a short block and a product with a reciprocal estimate in a long one.
+    fn compile_blocks(
+        field: &Kernel,
+        extent: [u32; 2],
+        regions: impl IntoIterator<Item = [u32; 2]>,
+    ) -> Self {
+        let (arena, root) = term::extract(field, extent);
+        let term = term::capture(field, Kernel::from_parts(arena, root));
+        Self::regions_with(&term, extent, regions, jit_cache::compile_extracted)
+    }
+
     pub(super) fn compile_pixels(kernel: &Kernel, extent: [u32; 2]) -> Self {
         assert!(!extent.contains(&0), "empty pixel lattice");
         let shape = LatticeShape::new(extent);
@@ -991,16 +1005,13 @@ impl crate::Lattice {
         let slots = &body.link_signature().expanded;
         term::word(out, slots.key.len());
         out.extend_from_slice(&slots.key);
-        let extracted =
-            pixelflow_search::runtime::optimize_runtime(body.term(), LatticeShape::new([width, 1]))
-                .expect("extract continuous field");
-        let (arena, root) = extracted.as_ref();
-        let (arena, root) = arena.relink(*root, &slots.buffers, &slots.uniforms);
+        let (arena, root) = term::extract(body, [width, 1]);
         term::write(out, &arena, root);
     }
 
     /// Bind an optional build image and specialize every resident region
-    /// for this clock. A mismatched image is a build error.
+    /// for this clock. A mismatched image is a build error. All regions share
+    /// one extraction, so a sample does not depend on the block it is pulled in.
     pub fn compile_x(
         field: &Kernel,
         rate: core::num::NonZeroU32,
@@ -1008,14 +1019,15 @@ impl crate::Lattice {
         regions: impl IntoIterator<Item = [u32; 2]>,
         image: Option<&mut &[u8]>,
     ) -> (Manifold, Option<usize>) {
-        let compile: RegionCompiler = if image.is_some() {
-            jit_cache::compile_extracted
-        } else {
-            jit_cache::compile
-        };
+        let extent = [width, 1];
+        if image.is_none() {
+            let (sampled, period) = Self::sample_x(field, rate);
+            return (Manifold::compile_blocks(&sampled, extent, regions), period);
+        }
+        let compile = jit_cache::compile_extracted;
         let (sampled, period) = Self::sample_with(field, rate, compile, image);
         (
-            Manifold::regions_with(&sampled, [width, 1], regions, compile),
+            Manifold::regions_with(&sampled, extent, regions, compile),
             period,
         )
     }
@@ -1040,9 +1052,10 @@ impl crate::Lattice {
                 .all(|v| (1..=EXACT_F32_INDEX).contains(&v)),
             "inexact resampling extent"
         );
-        let (source, compile): (_, RegionCompiler) = match image {
-            Some(bytes) => (term::bind(&field, bytes), jit_cache::compile_extracted),
-            None => (field, jit_cache::compile),
+        let extracted = image.is_some();
+        let source = match image {
+            Some(bytes) => term::bind(&field, bytes),
+            None => field,
         };
         let (x, f) = sample_phase(width, n);
         let y = Kernel::y();
@@ -1055,10 +1068,13 @@ impl crate::Lattice {
         let a = source.at(&x, &y);
         let b = source.at(edge.select(&zero, &next), edge.select(&wrap, &y));
         let sampled = a.add(&f.mul(&b.sub(&a))).linked();
-        (
-            Manifold::regions_with(&sampled, [block, 1], regions, compile),
-            crate::IndexRange::new(0, 0, n, rows),
-        )
+        let extent = [block, 1];
+        let program = if extracted {
+            Manifold::regions_with(&sampled, extent, regions, jit_cache::compile_extracted)
+        } else {
+            Manifold::compile_blocks(&sampled, extent, regions)
+        };
+        (program, crate::IndexRange::new(0, 0, n, rows))
     }
 
     /// Sample a line at its exact period when available.

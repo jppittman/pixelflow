@@ -107,6 +107,29 @@ fn normal_bake_on_an_embedded_table() {
         assert_eq!(x, expected);
     }
 }
+/// A name denotes its referent, so a fold keeps its products under one, and a
+/// name for something else is a field with none rather than a panic.
+#[test]
+fn a_named_field_factors_as_its_referent() {
+    const WIDTH: u32 = 4096;
+    let (x, y) = (K::x(), K::y());
+    let z = K::constant(0.);
+    let fold = K::sum_over(WIDTH, |i| i.lt(&x).select(K::constant(1.), &z)).by_ref();
+    for field in [fold.clone(), fold.at(&x, &y)] {
+        let plan = Quotient::compile(&field, WIDTH as usize).expect("named order cells");
+        for (i, &v) in plan.collapse(&[]).buffer().iter().enumerate() {
+            assert_eq!(v, i as f32);
+        }
+    }
+    let half = K::constant(0.5);
+    let other = x.lt(&half).select(&z, &x).by_ref();
+    for field in [other.clone(), other.at(x.mul(&half), &z)] {
+        assert!(Quotient::compile(&field, WIDTH as usize).is_none());
+    }
+    let table = Lattice::index(WIDTH as usize).bake(&other.at(x.add(&half), &z));
+    assert_eq!(table.buffer()[7], 7.5);
+}
+
 #[test]
 fn rejects_unproved_sharing() {
     let x = K::x();

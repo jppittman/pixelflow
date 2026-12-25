@@ -1,16 +1,49 @@
 import {startActor} from "./callback.js";
 import {reactorImports,linkModules} from "./wasi.js";
 
+// The browser receives PlatformInit before there is a Rust heap or actor.
+export class PlatformInitPort {
+    #closed = false;
+    #maximum;
+
+    send(message) {
+        if (this.#closed || this.#maximum !== undefined) {
+            throw Error("Platform initialization closed; restart to configure memory");
+        }
+        const limit = message?.setMemoryLimit;
+        if (!limit || Object.keys(message).length !== 1 ||
+            Object.keys(limit).length !== 1 || !Object.hasOwn(limit, "bytes")) {
+            throw TypeError("Unsupported PlatformInit message");
+        }
+        const {bytes} = limit;
+        if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > 2 ** 32 || bytes % 65536 !== 0) {
+            throw RangeError("Memory limit must be a positive whole number of Wasm pages, at most 4 GiB");
+        }
+        this.#maximum = bytes / 65536;
+    }
+
+    start(initial, growthPages) {
+        if (this.#closed) throw Error("Platform already started");
+        if (!Number.isSafeInteger(initial) || initial < 1 ||
+            !Number.isSafeInteger(growthPages) || growthPages < 0) {
+            throw RangeError("Invalid initial memory or growth allowance");
+        }
+        const maximum = this.#maximum ?? Math.min(65536, initial + growthPages);
+        if (maximum < initial) throw RangeError("Memory limit below initial image and runtime");
+        this.#closed = true;
+        return new WebAssembly.Memory({initial, maximum, shared: true});
+    }
+}
+
 // Each WASI thread spawn starts one dedicated worker. All workers use the
 // same Rust heap, with distinct stacks and TLS established by wasi-libc.
 export async function runShared(module, signal, {
-    initial=128, growthPages=1024, modules={}, principal={}, bridge={}, started,
+    initial=128, growthPages=1024, init=new PlatformInitPort(), modules={}, principal={}, bridge={}, started,
 } = {}) {
     if (!crossOriginIsolated) throw new Error("Shared Wasm needs cross-origin isolation");
     // Reserve growth for WASI thread stacks and the heap independently of
     // the application's static tables. Only initial pages are committed here.
-    const maximum = Math.min(65536, initial + growthPages);
-    const memory = new WebAssembly.Memory({initial, maximum, shared: true});
+    const memory = init.start(initial, growthPages);
     const workers = [];
     const reserved = Object.fromEntries(Object.entries(principal).map(([name,obj])=>[name,Object.keys(obj)]));
     const bridgeSpec = Object.fromEntries(Object.entries(bridge).map(([name,obj])=>[name,Object.keys(obj)]));

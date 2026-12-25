@@ -222,10 +222,14 @@ impl Family {
     /// than the graph budget leaves the direct traversal available.
     #[must_use]
     pub fn derive(k: &Kernel, width: usize) -> Option<Self> {
-        if !(2..=Fold::EXACT_BOUND as usize).contains(&width) || k.root().kind() != OpKind::Reduce {
+        if !(2..=Fold::EXACT_BOUND as usize).contains(&width) {
             return None;
         }
+        // A name at the root has no kind. The fold it may stand for does.
         let linked = k.linked();
+        if linked.root().kind() != OpKind::Reduce {
+            return None;
+        }
         let mut arena = ExprArena::new();
         let root = arena.splice_term(linked.term());
         let ExprData::Reduce(header) = *arena.at(root) else {

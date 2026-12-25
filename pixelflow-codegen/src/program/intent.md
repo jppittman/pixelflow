@@ -20,7 +20,16 @@
   [Own](ownership.rs) finds the deepest [guard region](../guards/intent.md) enclosing the reads.
   A nested loop reads its inputs at its reduction.
 - [Demand](demand.rs) combines sibling requests whose predicates are available and whose other readers permit it.
+  A nested use contributes the first mask below its owner. Deeper predicates can depend on
+  skipped work. A direct use or opposing arms of the same predicate require the value.
+- [Counter pricing](counters.rs) runs after product selection on native schedules.
+  It compares exact index and sample counters for nonempty unit-step reductions
+  with literal bounds. The [selector](../selection.rs) consumes that choice.
   [Layout](layout.rs) groups work before each select, true arm first, preserving blend and fold order.
+- [JoinGuards](join.rs) can append a later sibling on the same edge to an earlier one.
+  Predicate inputs, nested reads and effects constrain placement before the
+  [two schedule prices](../../../pixelflow-search/src/egraph/decision.rs) compare the saved test
+  and possible lifetime extension. Ties retain the original placement.
 
 ## Never
 - No physical registers, instruction encodings or device commands enter this schedule.

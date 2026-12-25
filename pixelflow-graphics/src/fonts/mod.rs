@@ -133,3 +133,6 @@ pub use text::text;
 
 // Re-export atlas
 pub use atlas::GlyphAtlas;
+
+/// Embedded monospaced fallback face for applications that need predictable metrics.
+pub const FALLBACK_MONO: &[u8] = include_bytes!("../../assets/DejaVuSansMono-Fallback.ttf");
