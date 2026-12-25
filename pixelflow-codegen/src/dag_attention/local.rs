@@ -77,6 +77,7 @@ impl Local {
                 "filtered",
                 "cell",
                 "cell.producer",
+                "cell.bake",
                 "resident",
                 "producer",
                 "row",
@@ -198,7 +199,13 @@ impl Local {
                     if audit
                         && matches!(
                             scope,
-                            "index" | "cell" | "cell.producer" | "caller" | "tile" | "peel"
+                            "index"
+                                | "cell"
+                                | "cell.producer"
+                                | "cell.bake"
+                                | "caller"
+                                | "tile"
+                                | "peel"
                         )
                     {
                         eprintln!(

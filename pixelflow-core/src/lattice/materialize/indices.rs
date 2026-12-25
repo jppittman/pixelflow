@@ -116,6 +116,57 @@ impl Tables {
 }
 
 impl Decisions {
+    // Evaluate only reachable, closed captures. The scalar producer is a
+    // build tool. The linked residual owns its bytes, never the producer.
+    pub(super) fn bake(mut self, mut residual: Kernel) -> (Kernel, Self) {
+        if self.baked.is_empty() {
+            return (residual, self);
+        }
+        let images = pixelflow_codegen::jit_cache::FrameImages::new(Some(&self.model));
+        // SAFETY: match the arithmetic mode of the ordinary table binder.
+        let _guard = unsafe { crate::FastMathGuard::new() };
+        for recipe in self.baked.drain(..) {
+            let decl = recipe.decl;
+            let body = &recipe.producer;
+            assert!(
+                body.uniforms().is_empty() && body.buffers().is_empty(),
+                "open AOT cell capture"
+            );
+            let width = decl.width as usize;
+            let height = decl.height as usize;
+            let mut data = vec![
+                0.;
+                width
+                    .checked_mul(height)
+                    .expect("cell capture size overflow")
+            ];
+            let compile = |k: &Kernel, shape| images.extracted(k, shape);
+            if let Some(rows) = &recipe.rows {
+                assert_eq!(rows.len(), height, "cell support height mismatch");
+                let code = Manifold::regions_with(body, [1, 1], [], compile);
+                for (y, &(start, end)) in rows.iter().enumerate() {
+                    assert!(end <= decl.width && start <= end, "invalid cell support");
+                    for x in start..end {
+                        data[y * width + x as usize] = code.eval_at(x as f32, y as f32);
+                    }
+                }
+            } else {
+                let code = Manifold::regions_with(body, [decl.width, decl.height], [], compile);
+                code.collapse_rows(PlaneRegion::at_index(width, height, 0, 0), &mut data, width);
+            }
+            if *TRACE {
+                std::eprintln!(
+                    "AOT_CELLS {:?} grid={width}x{height} samples={} bytes={}",
+                    decl.id,
+                    recipe.samples(),
+                    size_of_val(data.as_slice())
+                );
+            }
+            residual = residual.with_buffer_data(decl.id, data.into());
+        }
+        (residual, self)
+    }
+
     fn tables(
         &self,
         residual: &Kernel,
@@ -629,3 +680,70 @@ mod tests {
 }
 
 mod archive;
+
+#[cfg(test)]
+#[test]
+fn aot_cells_are_captures_without_runtime_producers() {
+    use crate::lattice::manifold::archive::{Archive, Loader};
+    use pixelflow_search::runtime::tiles::BakedCells;
+
+    let param = DiscreteParam::new([3, 2]);
+    let shift = Uniform::new(0.);
+    let value = param
+        .nearest()
+        .at(Kernel::x().add(&shift.kernel()), Kernel::y())
+        .linked();
+    let producer = Kernel::x()
+        .add(&Kernel::y().mul(&Kernel::constant(10.)))
+        .add(&Kernel::constant(1.));
+    for sparse in [false, true] {
+        let choices = Decisions {
+            baked: vec![BakedCells {
+                decl: param.declaration(),
+                producer: producer.clone(),
+                rows: sparse.then(|| Arc::from([(0, 2), (1, 3)])),
+            }],
+            ..Default::default()
+        };
+        let (field, d) = choices.bake(value.clone());
+        let mut tables = Tables::compile_with_search(&field, &d, &[shift]);
+        assert_eq!(tables.size(), (0, 0));
+        assert!(tables.bind(&[0.]).is_empty());
+        assert!(tables.bind(&[1.]).is_empty());
+        let program = tables.attach(
+            Manifold::compile_pixel_bands_with_search(
+                &field,
+                crate::lattice::manifold::Bands {
+                    extent: [3, 2],
+                    rows: 2,
+                },
+                &d.model,
+            ),
+            &d.prepare_shared_with_search(),
+        );
+        let mut archive = Archive::default();
+        tables.store(&program, &[shift], &mut archive);
+        let _layout = archive.take_layout();
+        let (data, text) = archive.finish();
+        assert_eq!(text.len(), 1, "only the reader belongs in the linked code");
+        let captures = Loader::tables(&data);
+        assert_eq!(captures.len(), 1);
+        let expected = if sparse {
+            [1., 2., 0., 0., 12., 13.]
+        } else {
+            [1., 2., 3., 11., 12., 13.]
+        };
+        assert_eq!(captures[0].as_ref(), expected);
+        for dx in [0usize, 1, 0] {
+            let mut block = program.block();
+            block.set(shift, dx as f32).unwrap();
+            let mut out = [0.; 6];
+            program
+                .with_uniforms(&block)
+                .collapse_rows(PlaneRegion::rows(3, 0, 2), &mut out, 3);
+            for (i, y) in out.iter().enumerate() {
+                assert_eq!(*y, expected[3 * (i / 3) + (i % 3 + dx).min(2)]);
+            }
+        }
+    }
+}

@@ -49,7 +49,15 @@ impl Tables {
             writer.word(WITH_WINDOWS);
         }
         writer.word(self.0.len());
-        for ((entry, gates), producer) in layout.producers.iter().zip(&self.0) {
+        assert_eq!(
+            layout.producers.len(),
+            self.0.len(),
+            "index producer count changed during archive"
+        );
+        for (slot, ((entry, gates), producer)) in layout.producers.iter().zip(&self.0).enumerate() {
+            if *TRACE {
+                std::eprintln!("TABLE_ARCHIVE {slot} {:?}", producer.input.declaration().id);
+            }
             entry.store(&producer.code, writer);
             writer.gates(gates);
             writer.slots(
@@ -80,10 +88,13 @@ impl Tables {
         let count = if extended { reader.word() } else { header };
         assert!(count < WITH_WINDOWS, "invalid index producer count");
         let producers = (0..count)
-            .map(|_| {
+            .map(|slot| {
                 let code = ProgramLayout::load(reader, params, &[]);
                 let grid = code.extent();
                 let input = DiscreteParam::new(grid);
+                if *TRACE {
+                    std::eprintln!("TABLE_RESTORE {slot} {:?}", input.declaration().id);
+                }
                 inputs.push(input);
                 let gates = reader.gates();
                 let args = reader.slots().into_iter().map(|i| (i, params[i])).collect();

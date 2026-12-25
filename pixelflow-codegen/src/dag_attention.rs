@@ -440,7 +440,11 @@ mod tests {
             price
         );
         assert_eq!(outer.exploration.applications.fixed, 768);
-        for (scope, other) in [("cell", "cell.producer"), ("cell.producer", "cell")] {
+        for (scope, other) in [
+            ("cell", "cell.producer"),
+            ("cell.producer", "cell.bake"),
+            ("cell.bake", "cell.producer"),
+        ] {
             policy.gates[0].scope = scope.into();
             let model = policy.model();
             assert_eq!(

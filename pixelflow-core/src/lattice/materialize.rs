@@ -186,6 +186,7 @@ pub struct Decisions {
     pub sampled: usize,
     recipes: Vec<(super::manifold::DiscreteParam, Kernel, [u32; 2])>,
     indices: Vec<(pixelflow_ir::arena::BufferDecl, Kernel)>,
+    baked: Vec<pixelflow_search::runtime::tiles::BakedCells>,
     persistent:
         BTreeMap<pixelflow_ir::arena::BufferIdentity, pixelflow_search::runtime::tiles::Persistent>,
     // Only local reconstruction recipes extend the edge of the domain.
@@ -345,14 +346,26 @@ impl<'a> Plan<'a> {
         let mut selected = None;
         for (guard, body) in guards {
             let (residual, choices, price, _) = Self::placement(&body, frame, Placement::Guarded)?;
-            if (!choices.planes.is_empty() || !choices.indices.is_empty()) && price < best {
+            if (!choices.planes.is_empty()
+                || !choices.indices.is_empty()
+                || !choices.baked.is_empty())
+                && price < best
+            {
                 let mut choices = choices;
                 choices.model = Arc::clone(&decisions.model);
                 selected = Some((guard, residual, choices));
                 best = price;
             }
         }
-        Ok(((kernel, decisions), selected))
+        // Defer evaluation until both the general and guarded competitions
+        // have finished. Discarded variants must not compile producers.
+        Ok((
+            decisions.bake(kernel),
+            selected.map(|(guard, k, d)| {
+                let (k, d) = d.bake(k);
+                (guard, k, d)
+            }),
+        ))
     }
 
     fn placement(
@@ -574,6 +587,7 @@ impl<'a> Plan<'a> {
             },
         )?;
         decisions.indices = placement.indices;
+        decisions.baked = placement.baked;
         decisions.persistent = placement.persistent;
         decisions.calls = placement.calls;
         decisions.sampled = placement.filtered;

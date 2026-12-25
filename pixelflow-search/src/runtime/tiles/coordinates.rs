@@ -12,6 +12,10 @@ use pixelflow_ir::arena::{BufferDecl, BufferIdentity, UniformDecl};
 use pixelflow_ir::{ExprArena, ExprData, ExprId, Kernel, Lit, Node, OpKind, SideTable};
 use std::collections::BTreeMap;
 
+mod bake;
+pub use bake::BakedCells;
+pub(crate) use bake::BakedOffer;
+
 const CENTER_LIMIT: u32 = 1 << 23;
 const INDEX_LIMIT: u64 = 1 << 24;
 type Cut = [Option<ExprId>; 2];
@@ -414,18 +418,27 @@ impl Domain<'_> {
         Kernel::from_parts(body, table)
     }
 
-    pub(super) fn offers(&self, a: &ExprArena, root: ExprId) -> BTreeMap<ExprId, Projection> {
+    #[cfg(test)]
+    fn offers(&self, a: &ExprArena, root: ExprId) -> BTreeMap<ExprId, Projection> {
+        self.options(a, root, false).0
+    }
+    pub(super) fn options(
+        &self,
+        a: &ExprArena,
+        root: ExprId,
+        bake: bool,
+    ) -> (BTreeMap<ExprId, Projection>, BTreeMap<ExprId, BakedOffer>) {
         assert!(!self.extent.contains(&0), "empty frame extent");
         let (sites, axes) = self.discover(a, root);
         let mut shared = BTreeMap::new();
         let mut output = BTreeMap::new();
-        for site in sites {
+        for site in &sites {
             let Programs {
                 table,
                 mut read,
                 addresses: [x, y],
                 persistent,
-            } = self.programs(a, &site, &axes);
+            } = self.programs(a, site, &axes);
             let (decl, producer) = shared
                 .entry((table.term().key(), site.shape))
                 .or_insert_with(|| {
@@ -456,7 +469,12 @@ impl Domain<'_> {
                 "duplicate coordinate offer"
             );
         }
-        output
+        let captures = if bake && !sites.is_empty() {
+            bake::offers(a, root, sites.iter().map(|site| (site, &output[&site.id])))
+        } else {
+            BTreeMap::new()
+        };
+        (output, captures)
     }
 }
 

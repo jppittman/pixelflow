@@ -458,6 +458,7 @@ pub(crate) enum Storage {
     Index(ExprId),
     Cells(ExprId),
     Persistent(ExprId),
+    Baked(ExprId),
 }
 
 pub(crate) struct LinkedFrame<'a> {
@@ -471,6 +472,7 @@ pub(crate) struct FrameOffers<'a> {
     pub projections: &'a BTreeMap<ExprId, Projection>,
     pub cells: &'a BTreeMap<ExprId, Projection>,
     pub persistent: &'a BTreeMap<ExprId, Projection>,
+    pub baked: &'a BTreeMap<ExprId, crate::runtime::tiles::BakedOffer>,
 }
 
 #[derive(Default)]
@@ -513,6 +515,48 @@ impl Refresh {
 }
 
 impl crate::runtime::tiles::FramePrices<'_> {
+    // The artifact owns the bytes. Price the offline work independently of
+    // runtime producer work. Loading the immutable capture writes every slot,
+    // including any padding. A shared Buffer leaf incurs the charge once.
+    fn baked_price(
+        &self,
+        decl: BufferDecl,
+        producer: &pixelflow_ir::Kernel,
+        samples: u32,
+    ) -> (usize, i128) {
+        assert!(
+            producer.uniforms().is_empty() && producer.buffers().is_empty(),
+            "open AOT cell producer"
+        );
+        let model = self.model.focused("cell.bake", producer.term());
+        let slots = u128::from(decl.width) * u128::from(decl.height);
+        let mut cost = Refresh::default();
+        // The sparse producer is evaluated at individual points. Factor each
+        // point's work out of the horizon into the build-time column.
+        cost.charge(producer, &model, &[([1, 1], samples)]);
+        let inputs = Inputs {
+            body_work: cost.build.producer,
+            bytes: slots * size_of::<f32>() as u128,
+            stores: slots,
+            planes: 1,
+            programs: 1,
+            ..Inputs::default()
+        };
+        let total = model.materialization_cost(inputs);
+        let frames = u128::from(self.frames.get());
+        let prior = total.div_ceil(frames);
+        let rounding = ticks(prior.checked_mul(frames).expect("AOT price overflow") - total);
+        let edges = cost
+            .edges
+            .checked_mul(i128::from(model.calls.materialize.body_work))
+            .and_then(|v| v.checked_sub(rounding))
+            .expect("AOT edge price overflow");
+        (
+            usize::try_from(prior).expect("AOT table price exceeds usize"),
+            edges / i128::from(self.frames.get()),
+        )
+    }
+
     /// One cold grid. For invariant H, estimate a one-cell shift per moving
     /// axis per later bind. This is an occupancy prior only. The runtime checks
     /// actual labels and captures, using fresh production for every miss.
@@ -619,6 +663,7 @@ pub(crate) fn frame(
         projections,
         cells,
         persistent,
+        baked,
     }: FrameOffers<'_>,
 ) -> Result<(BTreeSet<Storage>, u128), Declined> {
     let mut graph = EGraph::new();
@@ -820,8 +865,11 @@ pub(crate) fn frame(
         let others = families[&cue.body.term().key()].len() - 1;
         (id, Storage::Persistent(id), p, Some((cue, others)))
     });
-    let mut pending_cells = Vec::with_capacity(cells.len() + persistent.len());
-    for (id, choice, p, retention) in fresh.chain(retained) {
+    let captures = baked
+        .iter()
+        .map(|(&id, b)| (id, Storage::Baked(id), &b.projection, None));
+    let mut pending_cells = Vec::with_capacity(cells.len() + persistent.len() + baked.len());
+    for (id, choice, p, retention) in fresh.chain(retained).chain(captures) {
         let [(decl, producer)] = p.producers.as_slice() else {
             panic!("a coordinate cut requires a single table");
         };
@@ -845,12 +893,16 @@ pub(crate) fn frame(
             .collect();
         let node = ENode::apply(OpKind::Gather, &operands);
         prices.tables.entry(*decl).or_insert_with(|| {
-            crate::runtime::tiles::FramePrices {
+            let prices = crate::runtime::tiles::FramePrices {
                 extent,
                 frames,
                 model,
+            };
+            if let Storage::Baked(site) = choice {
+                prices.baked_price(*decl, producer, baked[&site].samples())
+            } else {
+                prices.table_price(*decl, producer, retention)
             }
-            .table_price(*decl, producer, retention)
         });
         graph.union(class, read);
         assert_eq!(
@@ -927,7 +979,7 @@ pub(crate) fn frame(
         eprintln!(
             "STORAGE_FRAME {} {} {} {} {} {} {}",
             arena.len(),
-            sites.len() + cells.len() + persistent.len() - filtered,
+            sites.len() + cells.len() + persistent.len() + baked.len() - filtered,
             filtered,
             chosen.len() - sampled,
             sampled,
@@ -999,6 +1051,7 @@ mod coordinate_storage_tests {
                     projections: &BTreeMap::new(),
                     cells: &cells,
                     persistent: &BTreeMap::new(),
+                    baked: &BTreeMap::new(),
                 },
             )
             .unwrap();

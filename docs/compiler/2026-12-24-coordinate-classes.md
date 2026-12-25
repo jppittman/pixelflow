@@ -125,3 +125,59 @@ capacity. Each `RESIDENT` record gives a requested window, hits from the
 same reader and hits from another reader, then fresh evaluations and a
 fallback flag. Their three sample counts must sum to width times height.
 A `TABLE_FILL` record describes capacity even when the refresh was partial.
+
+## Build-time captures
+
+For a native CPU scene builder, set `PF_COORDINATE_CLASSES=bake` before
+`Plan::frame`. This adds a fourth storage option to the same frame
+extraction. The switch enables offers. A high price can still leave every
+producer live. The other modes retain their original meaning. Enabling
+this during ordinary preparation incurs the work in that process. To
+move it out of the application, archive and link the selected scene as
+described in [linked CPU scenes](2026-12-24-linked-cpu-scenes.md).
+
+A closed table on the ordinary rectangular grid qualifies directly. For
+a moving grid, the [support proof](../../pixelflow-search/src/runtime/tiles/coordinates/bake.rs)
+works on absolute labels. It recognizes positive guards bounded by
+
+\[
+  0 < U - \lVert (s_x i+b_x,s_y j+b_y)\rVert / D - P,
+  \quad U \le M,\quad D>0,\quad P\ge0.
+\]
+
+A literal ceiling or a clamp supplies the bound. Positive scaling, a
+clamp at zero, additional conjunctions, and scaled fractional penalties
+are supported. Integer centers give an exact integer test against
+\(\lceil(MD)^2\rceil-1\). Integer square roots determine each live row
+span. No pixels, example bindings or animation frames enter that proof.
+The implementation recognizes a subset of equivalent expressions.
+
+The condition must stay false outside the disk after every selected
+substitution. Distance, bound and sign proofs keep their original
+operands. A lookup of a whole nonnegative penalty preserves its sign,
+including when clamped or padded. A use in the other arm or outside the
+guard defeats that restriction. Conflicting disks require unrestricted
+demand. Every remaining input of the absolute producer must be fixed.
+A varying translation may remain in the reader. A default value for
+a changing input proves nothing about its future values.
+
+For example, centers at \((60i+30,60j+30)\) and a maximum reach of
+approximately 320 give 88 live labels on a 10 by 10 grid. The producer
+evaluates 88 points. Twelve padding words keep the ordinary constant-time
+address calculation. One scalar table occupies 400 payload bytes.
+
+The buffer leaf pays once per shared producer, shape and support. The
+`cell.bake` scope prices its `calls.materialize` row. The `body_work`
+column prices offline producer work, `bytes` counts stored payload,
+`stores` counts decoded slots, and `planes` and `programs` each count one.
+The prior gives offline work zero weight. These charges amortize over
+the frame horizon. Addressing and `cell` reads are still paid on demand.
+These are estimates, with no learned calibration of build costs or code size.
+
+[Preparation](../../pixelflow-core/src/lattice/materialize/indices.rs)
+runs only the reachable winning producers using the target's ordinary
+extracted-code path. It attaches the results as immutable kernel inputs.
+The archive interns the words, so loading restores data without a producer
+entry or a per-frame fill. Other dynamic tables can still run. With
+`PF_COORDINATE_TRACE=1`, compare `STORAGE_BAKE` offers and live captures,
+`AOT_CELLS` build evaluations and payload, and `TABLE_FILL` runtime work.
