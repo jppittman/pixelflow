@@ -1,6 +1,7 @@
 //! Seed equalities once under the exploration policy. The same frozen
 //! problem serves all extraction prices, tiles and targets.
 mod fixed;
+mod indices;
 use super::Job;
 use crate::egraph::decision::{ExplorationOrder, chain};
 use crate::egraph::{Declined, EClassId, EGraph, ENode, insert::with_expansions};
@@ -31,7 +32,8 @@ pub(super) fn seed_consumers(
     // Snapshot chain heads before adding any synthetic selects. A suffix
     // used only as the next miss belongs to its enclosing chain.
     let (heads, conversions) = chain_heads(graph, root);
-    let mut changed = fixed::seed(graph, &conversions);
+    let mut changed = indices::seed(graph);
+    changed |= fixed::seed(graph, &conversions);
     for head in heads {
         if let Some(other) = factor_demand(graph, head, policy) {
             graph.union(head, other);

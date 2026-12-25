@@ -161,3 +161,77 @@ fn halving_matches_peeling_odd_trip_count() {
     // epilogue repeatedly, not just once at the top.
     assert_halving_matches_peeling(37);
 }
+
+#[test]
+fn price_exact_index_forms_without_changing_the_reduction_value() {
+    use pixelflow_ir::{Binder, Bound, ExprData, Fold, Monoid};
+    use pixelflow_search::runtime::{runtime_optimizer, seed_with_witness};
+    let binder = Binder::from_slot(0).unwrap();
+    for (monoid, op, lo, hi, step) in [
+        (Monoid::SUM, OpKind::Mul, 1, 17, 4),
+        (Monoid::MIN, OpKind::Mul, 1, 17, 4),
+        (Monoid::MAX, OpKind::Mul, 1, 17, 4),
+        (Monoid::PRODUCT, OpKind::Mul, 1, 17, 4),
+        (Monoid::MAX, OpKind::Exp2, 125, 130, 1),
+        (Monoid::MIN, OpKind::Neg, 125, 130, 1),
+    ] {
+        let mut a = ExprArena::new();
+        let i = a.push_var(binder.var());
+        let body = match op {
+            OpKind::Mul => {
+                let k = a.push_const(0.5);
+                let t = a.push_binary(OpKind::Mul, i, k);
+                a.push_binary(OpKind::Mul, t, t)
+            }
+            OpKind::Exp2 => a.push_unary(OpKind::Exp2, i),
+            OpKind::Neg => {
+                let negative = a.push_unary(OpKind::Neg, i);
+                a.push_unary(OpKind::Exp2, negative)
+            }
+            _ => unreachable!(),
+        };
+        let r = a.push_reduce(
+            Fold::strided(monoid, binder, step),
+            Bound::Lit(lo),
+            Bound::Lit(hi),
+            body,
+        );
+        let (g, w) = seed_with_witness(a.term(r), &runtime_optimizer(LatticeShape::POINT)).unwrap();
+        let mut costs = CostModel::latency_prior();
+        costs.set_cost(OpKind::Exp2, 1000);
+        costs.set_cost(OpKind::Mul, 1000);
+        let (b, s, _) = extract(&g, w.root, &costs);
+        assert!(!b.at(s).descendants().any(|n| n.kind() == OpKind::Exp2));
+        if op == OpKind::Mul {
+            assert!(b.at(s).descendants().any(|n| n.kind() == OpKind::IMul));
+            let combiner = b.at(s).descendants().find_map(|n| match n.get() {
+                ExprData::Reduce(h) => Some(h.fold().combine_op()),
+                _ => None,
+            });
+            assert_eq!(
+                combiner,
+                Some(if monoid == Monoid::SUM {
+                    OpKind::IAdd
+                } else {
+                    Fold::new(monoid, binder).combine_op()
+                })
+            );
+        }
+        // All these mathematical results are exactly representable.
+        // Check each implementation against the formula on the visited
+        // indices, including the specified saturation of the exponent.
+        let squares = [1., 5., 9., 13.].map(|i: f64| (i * 0.5).powi(2));
+        let expected = match (op, monoid) {
+            (OpKind::Mul, Monoid::SUM) => squares.iter().sum(),
+            (OpKind::Mul, Monoid::MIN) => squares[0],
+            (OpKind::Mul, Monoid::MAX) => squares[3],
+            (OpKind::Mul, Monoid::PRODUCT) => squares.iter().product(),
+            (OpKind::Exp2, Monoid::MAX) => 2f64.powi(126),
+            (OpKind::Neg, Monoid::MIN) => 2f64.powi(-126),
+            _ => unreachable!(),
+        };
+        for actual in [eval_point(&a, r), eval_point(&b, s)] {
+            assert_eq!(f64::from(actual), expected, "{monoid:?} {op:?}");
+        }
+    }
+}

@@ -101,6 +101,28 @@ cofactors cannot add a spurious spatial dependency. The projection never
 moves work across an inner binder or uses an unrepresentable address.
 A backend with only static images advertises spatial domains.
 
+[Index alternatives](../pixelflow-search/src/runtime/alternatives/indices.rs)
+use the same [fixed-point arithmetic](../pixelflow-search/src/representation/indices.rs)
+as bounded kernels and grid induction. Reserved indices are integral under
+every combiner. The integer exponent construction for `exp2(±i)` retains the
+existing clamp, even when two loops share an index slot. A narrower range
+can justify a different complete fold only within its own lexical scope.
+The known, nonempty range includes its stride. Affine sums and extrema can
+become literals. A sum of N terms of magnitude at most M needs room for
+N × M in the accumulator regardless of grouping. Both the e-graph and
+[precision selection](../pixelflow-search/src/representation.rs) use that
+bound, accumulate the term errors and charge for decoding to a real.
+Only zero certified error admits an equality. An explicit precision
+requirement can pay for nonzero error during representation selection.
+Real zero has one value regardless of sign. Other real combiners keep
+their operation and decode the exact word term before combining.
+[Symbolic differentiation](../pixelflow-ir/src/passes.rs) can treat a
+word-encoded real coefficient as constant along an axis when its word
+construction is discrete and its inputs are invariant along that axis.
+For example, in the derivative of `x × exp2(i)` with respect to `x`, the
+encoded power remains the coefficient. [Native tests](../pixelflow-codegen/tests/halve_fold_jit.rs)
+compare both representations, including long exponents and strided loops.
+
 The storage matrix prices the actual residual loop, gathers, setup, stores
 and table bytes. A proposal owns a group of outputs. Sharing across selected
 reductions is by expression and exact index domain. Each proposal pays for
