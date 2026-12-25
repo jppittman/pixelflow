@@ -11,6 +11,7 @@
 mod counters;
 mod demand;
 mod focus;
+pub(crate) mod half;
 mod join;
 mod lattice;
 mod layout;
@@ -18,6 +19,8 @@ mod lower;
 mod ownership;
 mod scopes;
 pub(crate) use counters::PriceCounters;
+/// Halfword operations handed to a target after layout selection.
+pub(crate) use half::Op as HalfOp;
 pub(crate) use join::JoinGuards;
 pub(crate) use lattice::{Batches, Collapse, Domain, Factored};
 pub(crate) use layout::Layout;
@@ -536,6 +539,8 @@ pub(crate) enum IfArm {
 /// before the blend. Later selects can reuse values from that path.
 #[derive(Debug, Default)]
 pub(crate) struct Flow {
+    /// The priced instruction schedule for this column group, when selected.
+    pub(super) narrow: Option<Box<half::Plan>>,
     /// For a reduction only, carry its exact index instead of a sample.
     /// Sweeps have their own fixed counter and ignore this flag.
     pub(super) index_counter: bool,

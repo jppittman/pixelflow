@@ -646,7 +646,7 @@ fn emit_const(item: &ConstItem, value: ConstValue) -> TokenStream {
     }
 }
 
-/// Select before ordinary float rewrites. The template's first slots become
+/// Certify before ordinary float rewrites. Defer the choice to extraction. The template's first slots become
 /// constants at outer application, so rebinding a frame cannot change them.
 fn contracted(
     entry: &FnItem,
@@ -658,8 +658,8 @@ fn contracted(
     let Value::Term(root) = lowered.root else {
         return Err(syn::Error::new(entry.name.span(), "expected a Real result"));
     };
-    let selected =
-        pixelflow_search::representation::select(&lowered.arena, root, req).map_err(|why| {
+    let (options, choice) = pixelflow_search::representation::defer(&lowered.arena, root, req)
+        .map_err(|why| {
             syn::Error::new(
                 entry.name.span(),
                 format!("cannot certify the requested abs_error: {why}"),
@@ -695,7 +695,7 @@ fn contracted(
         arguments: args,
         parameters: parameter_list(&entry.name, &frame),
     };
-    let body = arena_to_tokens(&selected.arena, Value::Term(selected.root), &context);
+    let body = arena_to_tokens(&options, Value::Term(choice), &context);
     let (outer_checks, checks) = guards.split_at(req.scheduled);
     let attrs = &entry.attrs;
     let vis = &entry.vis;

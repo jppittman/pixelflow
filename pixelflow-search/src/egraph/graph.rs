@@ -1670,6 +1670,7 @@ fn instantiate_template<S: NodeSink>(
         ExprData::Placeholder(identity) => {
             panic!("instantiate_template: open fold index scope {identity} in a rewrite template")
         }
+        ExprData::Precision(_) => panic!("precision is not an equality template"),
         ExprData::Var(mv) => {
             let mv = *mv as usize;
             assert!(

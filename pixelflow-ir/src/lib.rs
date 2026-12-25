@@ -90,6 +90,12 @@ pub struct KernelRef {
 
 #[cfg(not(feature = "std"))]
 impl KernelRef {
+    /// No named references are constructible without std.
+    #[must_use]
+    pub fn has_precision(&self) -> bool {
+        unreachable!("no_std cannot construct a KernelRef")
+    }
+
     pub(crate) fn variance(&self) -> Variance {
         unreachable!("no_std cannot construct a KernelRef")
     }

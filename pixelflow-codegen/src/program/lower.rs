@@ -353,6 +353,7 @@ pub(crate) fn arena_to_schedule(
         };
 
         let sched_op = match (n.get(), &*kids) {
+            (ExprData::Precision(_), _) => panic!("unresolved precision reached native emission"),
             (ExprData::Placeholder(identity), _) => {
                 panic!("arena_to_schedule: fold index scope {identity} escaped without its binder")
             }

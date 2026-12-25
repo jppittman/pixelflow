@@ -281,6 +281,9 @@ fn insert_root(
                     continue;
                 }
                 let class = match n.get() {
+                    ExprData::Precision(_) => {
+                        panic!("resolve precision before exact e-graph insertion")
+                    }
                     ExprData::Var(i) => add_node_maybe_record(egraph, ENode::Var(*i), &mut witness),
                     ExprData::Placeholder(identity) => {
                         panic!("insert: fold index scope {identity} escaped without its binder")

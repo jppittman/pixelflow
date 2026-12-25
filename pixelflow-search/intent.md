@@ -7,7 +7,9 @@
 
 ## Owns
 
-- Prove scalar representation candidates meet the entry requirements before comparing operation costs.
+- [Certify scalar representations](src/representation.rs) against the declared
+  output error before pricing. [Bit projections](src/representation/projection.rs)
+  compose only GF(2)-linear maps on an already certified fixed-point word.
 - [Mathematical rewrites](src/math/intent.md), [e-graph saturation and extraction](src/egraph/intent.md)
   and [research features](src/nnue/intent.md). The [production optimizer](src/egraph/optimizer.rs)
   uses deterministic exploration and the latency prior by default.

@@ -269,7 +269,7 @@ pub struct Linked<T = Arc<CompiledKernel>> {
 use pixelflow_ir::{ExprArena, ExprId, Kernel};
 
 use pixelflow_search::egraph::decision::SearchModel;
-use pixelflow_search::runtime::tiles::{PixelCost, TilePlan, pixel_tile_with_search};
+use pixelflow_search::runtime::tiles::{PixelCost, TilePlan};
 
 use crate::backend::Backend;
 pub(crate) trait Schedule: PixelCost {
@@ -279,12 +279,13 @@ pub(crate) trait Schedule: PixelCost {
         &self,
         kernel: &Kernel,
         shape: LatticeShape,
-        model: &SearchModel,
+        pricing: pixelflow_search::runtime::RowPricing<'_>,
     ) -> Result<Option<TilePlan>, CompileError>
     where
         Self: Sized,
     {
-        let Some(mut plan) = pixel_tile_with_search(self, kernel.term(), shape.extent(), model)
+        let Some(mut plan) = pricing
+            .pixel_tile(self, kernel.term(), shape.extent())
             .map_err(CompileError::Optimization)?
         else {
             return Ok(None);
@@ -309,6 +310,10 @@ impl PixelCost for Cpu {
 impl Backend for Cpu {
     type Program = emit::CompileResult;
     type Error = CompileError;
+    fn row_lanes(&self) -> core::num::NonZeroU32 {
+        core::num::NonZeroU32::new((crate::jit_vector_bytes() / size_of::<u32>()) as u32)
+            .expect("SIMD lanes")
+    }
     fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel {
         crate::platform_search_model()
     }
@@ -632,7 +637,11 @@ fn selected_tile(
     shape: LatticeShape,
     model: &SearchModel,
 ) -> Result<Option<TileShader>, CompileError> {
-    Ok(Cpu.schedule_with_search(kernel, shape, model)?.map(|p| {
+    let pricing = pixelflow_search::runtime::RowPricing {
+        lanes: Cpu.row_lanes(),
+        model,
+    };
+    Ok(Cpu.schedule_with_search(kernel, shape, pricing)?.map(|p| {
         let mut extent = p.tile;
         // A vertical strip has no Y quotient. Split it into worker claims.
         if !p.axes.contains(&1) {

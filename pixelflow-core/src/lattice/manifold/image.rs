@@ -157,8 +157,7 @@ pub fn encode_pixels(field: &Kernel, planes: &[Recipe], extent: [u32; 2]) -> Pix
     }
     write(&mut out, field, planes);
     let link = &field.link_signature().expanded;
-    let extracted = pixelflow_search::runtime::optimize_runtime(field.term(), shape)
-        .expect("extract pixel rows");
+    let extracted = super::term::rows(field, shape);
     let (a, root) = extracted.as_ref();
     let (a, root) = a.relink(*root, &link.buffers, &link.uniforms);
     super::term::write(&mut out, &a, root);

@@ -131,6 +131,9 @@ impl Backend for WebGpuCompiler<'_> {
     type Program = u32;
     type Error = Error;
 
+    fn row_lanes(&self) -> core::num::NonZeroU32 {
+        core::num::NonZeroU32::MIN
+    }
     fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel {
         static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
             std::sync::LazyLock::new(|| {

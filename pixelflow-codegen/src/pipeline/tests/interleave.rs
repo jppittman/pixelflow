@@ -1,4 +1,4 @@
-use super::super::{Isa, compile_term_with_schedule, isa, machine_with_product};
+use super::super::{Isa, RowEmitter, compile_term_with_schedule, isa};
 use pixelflow_ir::{Kernel, LatticeShape, Monoid};
 use pixelflow_search::egraph::decision::{SearchModel, Site};
 use std::sync::{Arc, Mutex};
@@ -24,7 +24,8 @@ fn interleave_reprices_real_machine_code_only_at_supported_widths() {
         let target = tier.guaranteed();
         let model = target.search_model();
         let compile = |m: &SearchModel| {
-            machine_with_product(target, field.term(), shape, None, m)
+            RowEmitter { target, model: m }
+                .machine(field.term(), shape, None)
                 .unwrap()
                 .0
                 .code
@@ -107,12 +108,21 @@ fn interleave_excludes_reductions_and_incomplete_groups() {
             }
         });
         let shape = LatticeShape::new([width, 3]);
-        let (image, _) = machine_with_product(target, field.term(), shape, None, &trial).unwrap();
+        let (image, _) = RowEmitter {
+            target,
+            model: &trial,
+        }
+        .machine(field.term(), shape, None)
+        .unwrap();
         assert_eq!(*seen.lock().unwrap(), expected);
         // A tie after excluding the requested group must preserve the single loop.
         let single = favor(target.search_model(), 1);
-        let (baseline, _) =
-            machine_with_product(target, field.term(), shape, None, &single).unwrap();
+        let (baseline, _) = RowEmitter {
+            target,
+            model: &single,
+        }
+        .machine(field.term(), shape, None)
+        .unwrap();
         assert_eq!(image.code, baseline.code);
     }
 }

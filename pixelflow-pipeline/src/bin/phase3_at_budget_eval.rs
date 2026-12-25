@@ -440,6 +440,7 @@ fn non_leaf_op(node: &ExprData) -> Option<OpKind> {
         | ExprData::Uniform(_)
         | ExprData::Ref(_)
         | ExprData::Apply(..) => None,
+        ExprData::Precision(_) => panic!("stratify a selected implementation"),
         ExprData::Op(op) => Some(*op),
         ExprData::Reduce(_) => Some(OpKind::Reduce),
     }

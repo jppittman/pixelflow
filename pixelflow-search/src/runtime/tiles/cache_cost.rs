@@ -41,6 +41,8 @@ features! {
     parent_work,
     /// Of remaining body work, the part exposed to simplify a named coordinate.
     coordinate_work,
+    /// Conversion work exposed at the result of an ordinary word producer.
+    result_conversion,
     /// Number of sites offered to the inliner.
     calls,
     /// Sites with at least one literal argument.
@@ -131,7 +133,7 @@ impl DecisionMatrix {
             materialize: Weights { residual:1, producer:1, duplicated:1, read:1, x_reads:read, y_reads:read, xy_reads:read, stores:1, bytes:1, setup:1, ..Weights::ZERO },
             reuse:       Weights { residual:1, read:1, x_reads:read, y_reads:read, xy_reads:read, compare_bytes:1, ..Weights::ZERO },
             open:        Weights { body_work:1, ..Weights::ZERO },
-            hold:        Weights { calls:call_guard, literals:call_guard, parent_work:1, coordinate_work:1, ..Weights::ZERO },
+            hold:        Weights { calls:call_guard, literals:call_guard, parent_work:1, coordinate_work:1, result_conversion:1, ..Weights::ZERO },
             restore:     Weights { linked_nodes:1, ..Weights::ZERO },
             linked:      Weights { programs:2048, repeated_nodes:1, ..Weights::ZERO },
         }

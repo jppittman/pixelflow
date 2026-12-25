@@ -22,6 +22,12 @@
 - [Demand](demand.rs) combines sibling requests whose predicates are available and whose other readers permit it.
   A nested use contributes the first mask below its owner. Deeper predicates can depend on
   skipped work. A direct use or opposing arms of the same predicate require the value.
+- [Mixed-width columns](half.rs) prove integer bounds and enumerate layouts for
+  complete groups. [Projection composition](half/route.rs) uses the [packed
+  matrix compiler](../packed.rs) to verify order and high bits, including
+  constant output bits. The [precision extractor](../../../pixelflow-search/src/runtime/precision.rs)
+  prices every legal layout and keeps its actual schedule. Narrow products
+  retain all carries up to the proven shift. Partial output uses the original store.
 - [Counter pricing](counters.rs) runs after product selection on native schedules.
   It compares exact index and sample counters for nonempty unit-step reductions
   with literal bounds. The [selector](../selection.rs) consumes that choice.

@@ -56,6 +56,13 @@ pub(super) fn write(out: &mut Vec<u8>, a: &ExprArena, root: ExprId) {
                     word(out, position[child]);
                 }
             }
+            Precision(proof) => {
+                out.push(11);
+                proof.write(out);
+                for child in node.children() {
+                    word(out, position[child]);
+                }
+            }
             Reduce(header) => {
                 let fold = header.fold();
                 let mut children = node.children();
@@ -141,6 +148,11 @@ pub(super) fn read_arena(input: &mut &[u8], mut a: ExprArena) -> (ExprArena, Exp
                 )
             }
             10 => a.push_lit(Lit::Int(number(input) as i32)),
+            11 => {
+                let proof = pixelflow_ir::requirement::Precision::read(input);
+                let kids: Vec<_> = (0..=proof.alternatives.len()).map(|_| id(input)).collect();
+                a.push_precision(proof.into(), &kids)
+            }
             other => panic!("invalid scene record {other}"),
         };
         ids.push(x);
@@ -168,12 +180,28 @@ pub(super) fn bind(body: &Kernel, input: &mut &[u8]) -> Kernel {
     capture(body, read(input, a))
 }
 
+// Use the same target as native row compilation for obligations stored
+// in a build-local image. Preserve existing policy on unconstrained fields.
+pub(super) fn rows(body: &Kernel, shape: LatticeShape) -> Arc<(ExprArena, ExprId)> {
+    if body.term().has_precision() {
+        let lanes = core::num::NonZeroU32::new((pixelflow_codegen::jit_vector_bytes() / 4) as u32)
+            .expect("SIMD lanes");
+        pixelflow_search::runtime::RowPricing {
+            lanes,
+            model: pixelflow_codegen::platform_search_model(),
+        }
+        .optimize(body.term(), shape)
+        .expect("extract constrained field")
+    } else {
+        pixelflow_search::runtime::optimize_runtime(body.term(), shape)
+            .expect("extract continuous field")
+    }
+}
+
 /// `body` extracted at `extent`, reading the slots `body` declares.
 pub(super) fn extract(body: &Kernel, extent: [u32; 2]) -> (ExprArena, ExprId) {
     let slots = &body.link_signature().expanded;
-    let extracted =
-        pixelflow_search::runtime::optimize_runtime(body.term(), LatticeShape::new(extent))
-            .expect("extract continuous field");
+    let extracted = rows(body, LatticeShape::new(extent));
     let (arena, root) = extracted.as_ref();
     arena.relink(*root, &slots.buffers, &slots.uniforms)
 }

@@ -25,6 +25,16 @@ pub struct Term<'a> {
 }
 
 impl<'a> Term<'a> {
+    /// An obligation reachable directly or via a named application.
+    #[must_use]
+    pub fn has_precision(self) -> bool {
+        self.node.descendants().any(|n| match n.get() {
+            ExprData::Precision(_) => true,
+            ExprData::Ref(k) | ExprData::Apply(k) => k.has_precision(),
+            _ => false,
+        })
+    }
+
     /// The term rooted at `node`, its leaves naming `env`'s declarations.
     /// Crate-private: nothing here can check that `node` and `env` belong
     /// together, and a node paired with another graph's declarations reads

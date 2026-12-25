@@ -76,6 +76,8 @@ pub enum ExprData {
     /// A named kernel evaluated at warped coordinates: `⟦k⟧[X := cx, Y := cy]`.
     /// Two children, the warp. Holds an owning [`KernelRef`].
     Apply(KernelRef),
+    /// A choice among certified implementations. Resolve before equality saturation.
+    Precision(alloc::sync::Arc<crate::requirement::Precision>),
 }
 
 impl ExprData {
@@ -125,6 +127,9 @@ impl ExprData {
                 "ExprData::kind: {referent:?} applied to a warp is a reference to a kernel, \
                  not an operation; run passes::expand_refs before asking for a kind"
             ),
+            Self::Precision(_) => {
+                panic!("resolve precision alternatives before asking for an operation")
+            }
             Self::Reduce(_) => OpKind::Reduce,
         }
     }
@@ -414,6 +419,9 @@ pub(crate) fn layout_of(
                     ExprData::Apply(referent) => {
                         b.push_apply(referent.clone(), child_ids[0], child_ids[1])
                     }
+                    ExprData::Precision(c) => {
+                        b.push_unique(ExprData::Precision(c.clone()), &child_ids)
+                    }
                     ExprData::Reduce(header) => b.push_reduce(*header, &child_ids),
                     ExprData::Op(op) => b.push_nary(*op, &child_ids),
                 };
@@ -466,6 +474,7 @@ pub(crate) fn arena_of(
             ExprData::Apply(referent) => {
                 arena.push_apply(referent.clone(), child_ids[0], child_ids[1])
             }
+            ExprData::Precision(c) => arena.push_precision(c.clone(), &child_ids),
             ExprData::Reduce(header) => {
                 let (lo, hi) = header.attach(child_ids[1..].iter().copied());
                 arena.push_reduce(header.fold(), lo, hi, child_ids[0])

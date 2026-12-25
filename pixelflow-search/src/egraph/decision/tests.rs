@@ -1328,6 +1328,92 @@ fn registered_schemas_are_strict_extensions_with_exact_labels() {
 }
 
 #[test]
+fn routing_extends_the_band_schema_by_named_prices_only() {
+    let row = Site::Routing(0).row();
+    assert_eq!(row, "costs.extraction.routing");
+    assert!(!budget(row));
+    assert_eq!(
+        Site::Precision { trial: 0, lanes: 4 }.row(),
+        Site::Tree.row()
+    );
+    let old = DecisionSchema::from_version(2).unwrap();
+    let current = DecisionSchema::from_version(3).unwrap();
+    let prices = current.project(SearchModel::default().coefficients());
+    let mut prior = old.project(prices.clone());
+    assert!(!old.includes(row));
+    assert!(current.includes(row));
+    for col in [
+        "gather",
+        "transpose",
+        "extend",
+        "split",
+        "interleave",
+        "broadcast",
+    ] {
+        assert!(prior.insert((row, col), 1).is_none());
+    }
+    assert_eq!(prior, prices);
+    prior.remove(&(row, "split"));
+    assert_eq!(DecisionSchema::identify(&prior), None);
+}
+
+#[test]
+fn mixed_width_trials_probe_the_ordered_consumer_once() {
+    let (model, sites) = observed();
+    let routing = Site::Routing(1);
+    let precision = Site::Precision { trial: 1, lanes: 8 };
+    let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = Arc::clone(&probes);
+    let model = model
+        .reweighted([((routing.row(), "split"), 3)])
+        .unwrap()
+        .with_focus(move |scope, probe| {
+            assert_eq!(scope, "extract");
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if probe(&[0]) == Some(0x300) {
+                return vec![
+                    ((routing.row(), "gather"), 7),
+                    ((precision.row(), "dag"), 2),
+                    (("costs.extraction.node", "xy"), 5),
+                ];
+            }
+            vec![]
+        });
+    let quote = |consumer: Kernel| {
+        let policy = model.costs.extraction.at_term(consumer.term());
+        let arithmetic = policy.node().dot(node::Inputs {
+            xy: 2,
+            ..Default::default()
+        });
+        let moves = policy.routing(
+            1,
+            routing::Inputs {
+                gather: 2,
+                split: 1,
+                ..Default::default()
+            },
+        );
+        policy.settled(
+            precision,
+            choice::Inputs {
+                dag: arithmetic + moves,
+                ..Default::default()
+            },
+            |_| None,
+        )
+    };
+    let x = Kernel::x();
+    let y = Kernel::y();
+    assert_eq!(quote(x.sub(&y)), (5 * 2 + 7 * 2 + 3) * 2);
+    assert_eq!(quote(y.sub(&x)), 2 + 2 + 3);
+    assert_eq!(
+        sites.lock().unwrap().as_slice(),
+        &[routing, precision, routing, precision]
+    );
+    assert_eq!(probes.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+#[test]
 fn dense_parameters_round_trip_and_control_the_real_schedule() {
     let model = SearchModel::default();
     let mut params = model.parameters();

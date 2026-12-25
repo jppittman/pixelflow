@@ -20,6 +20,7 @@ fn atom(data: &ExprData) -> u64 {
     match data {
         ExprData::Op(op) => fnv1a64(op.variant_name().as_bytes()),
         ExprData::Var(index) => pair(fnv1a64(b"axis"), u64::from(*index)),
+        ExprData::Precision(_) => fnv1a64(b"precision"),
         ExprData::Param(index) => pair(fnv1a64(b"parameter"), u64::from(*index)),
         ExprData::Const(Lit::Real(_)) => fnv1a64(b"real"),
         ExprData::Const(Lit::Int(_)) => fnv1a64(b"int"),

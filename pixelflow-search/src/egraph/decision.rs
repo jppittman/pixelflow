@@ -149,6 +149,21 @@ impl SearchModel {
         self.extraction_mut().evaluator.observer = Some(Arc::new(f));
         self
     }
+
+    /// Collect local pricing evidence without intercepting the caller's trace.
+    #[must_use]
+    pub(crate) fn also_observe(
+        mut self,
+        f: impl Fn(Observation<'_>) + Send + Sync + 'static,
+    ) -> Self {
+        let prior = self.extraction_mut().evaluator.observer.take();
+        self.observe(move |row| {
+            if let Some(trace) = &prior {
+                trace(row);
+            }
+            f(row);
+        })
+    }
 }
 
 /// Correlates alternatives within one search trace. Only equality and
@@ -233,6 +248,15 @@ pub enum Site {
     RunShared,
     /// Cost of staying with tree extraction.
     KeepTree,
+    /// Routing work of a mixed-width implementation, indexed by the same trial.
+    Routing(usize),
+    /// One complete implementation of a constrained consumer, in trial order.
+    Precision {
+        /// Zero-based trial in this extraction.
+        trial: usize,
+        /// Elements per vector issued by the backend.
+        lanes: u32,
+    },
     /// The settled tree candidate.
     Tree,
     /// The settled sharing-aware candidate.
@@ -1254,7 +1278,25 @@ pub mod pass {
     }
 }
 
-/// Compare complete choices in identical units after both DP passes.
+/// Native routing work at the frequencies of the proposed schedule.
+pub mod routing {
+    crate::decision::features! {
+        /// Merge adjacent groups keeping each contiguous.
+        gather,
+        /// Merge adjacent groups by alternating samples.
+        transpose,
+        /// Restore the output lanes by zero extension.
+        extend,
+        /// Restore a group using a mask or shift.
+        split,
+        /// Restore lanes while inserting a second source.
+        interleave,
+        /// Broadcast a constant in the selected representation.
+        broadcast,
+    }
+}
+
+/// Compare settled programs, including mixed-width schedules.
 pub mod choice {
     crate::decision::features! {
         /// Work with shared dependencies paid once.
@@ -1451,6 +1493,9 @@ pub struct Extraction {
     pub run_shared: pass::Weights,
     /// Predicted cost of stopping at the tree pass.
     pub keep_tree: pass::Weights,
+    /// Register routing instructions in a proposed mixed-width schedule.
+    /// The source operations retain their ordinary hardware prices.
+    pub routing: routing::Weights,
     /// Final choice between settled terms. Ties keep tree.
     pub choice: choice::Weights,
     /// Legal column product selection. Ties keep smaller widths.
@@ -1461,7 +1506,7 @@ pub struct Extraction {
 
 /// The extraction prices at a particular member or complete witness. Primary
 /// and tie-break rows both use the same probe result.
-pub(super) struct LocalPricing<'a> {
+pub(crate) struct LocalPricing<'a> {
     policy: &'a Extraction,
     local: focus::Local,
 }
@@ -1472,6 +1517,14 @@ impl Extraction {
             policy: self,
             local,
         }
+    }
+
+    /// The complete consumer supplies one ordered query shared by its
+    /// arithmetic, routing and final comparison.
+    pub(crate) fn at_term(&self, term: pixelflow_ir::Term<'_>) -> LocalPricing<'_> {
+        self.at(self
+            .evaluator
+            .local("extract", &|path| focus::token(term, path)))
     }
 
     /// The stock member matrix projects two columns unchanged.
@@ -1568,6 +1621,14 @@ impl Extraction {
         keep_tree: pass::Weights {
             fixed: 1,
             ..pass::Weights::ZERO
+        },
+        routing: routing::Weights {
+            gather: 1,
+            transpose: 1,
+            extend: 1,
+            split: 1,
+            interleave: 1,
+            broadcast: 1,
         },
         choice: choice::Weights {
             dag: 1,
@@ -1670,8 +1731,29 @@ impl LocalPricing<'_> {
         run <= keep
     }
 
-    pub(super) fn settled(
-        self,
+    /// Layout deltas combine the operations of a whole group. There is
+    /// no single opcode for this projection of the node row.
+    pub(crate) fn node(&self) -> node::Weights {
+        node::Weights::from_row(self.local.row(
+            Site::Own(None, Variance::COORDS),
+            node::COLUMNS,
+            self.policy.node.row(),
+        ))
+    }
+
+    pub(crate) fn routing(&self, trial: usize, inputs: routing::Inputs) -> u128 {
+        let site = Site::Routing(trial);
+        self.policy.evaluator.price(
+            site,
+            routing::COLUMNS,
+            inputs.row(),
+            self.local
+                .row(site, routing::COLUMNS, self.policy.routing.row()),
+        )
+    }
+
+    pub(crate) fn settled(
+        &self,
         site: Site,
         inputs: choice::Inputs,
         adjust: impl FnOnce(u128) -> Option<WireRank>,

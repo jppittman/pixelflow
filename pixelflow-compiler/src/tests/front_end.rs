@@ -285,6 +285,17 @@ fn an_optimizer_is_offered_only_entries_it_can_read() {
 fn contracted_entries_fail_closed() {
     for (tokens, why) in [
         (
+            quote!(pub fn bad() -> Real where abs_error <= 1 / 255 { X * Y }),
+            "unbounded coordinate",
+        ),
+        (
+            quote!(pub fn bad() -> Real where abs_error <= 0 {
+                let t = X.clamp(0,1);
+                t * t * (3 - 2 * t)
+            }),
+            "cannot certify",
+        ),
+        (
             quote!(pub fn bad(x:{v in Real | 2 <= v and v <= 1})->Real where abs_error <= 1 {x}),
             "empty input",
         ),

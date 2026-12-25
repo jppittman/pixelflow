@@ -238,6 +238,7 @@ pub fn substitute_template_arena(
     for &n in &order {
         let kids = n.kids();
         let mapped = match (n.get(), &*kids) {
+            (ExprData::Precision(_), _) => panic!("precision is not an equality template"),
             (ExprData::Placeholder(_), _) => return None,
             (ExprData::Var(v), _) => {
                 // Fail if the variable has no binding.

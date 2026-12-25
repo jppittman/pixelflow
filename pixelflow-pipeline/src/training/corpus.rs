@@ -273,6 +273,9 @@ pub fn reachable_subtree(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId)
                          the corpus format does not serialize",
                         u.0
                     ),
+                    (ExprData::Precision(_), _) => {
+                        panic!("extract precision before exporting an exact corpus expression")
+                    }
                     (ExprData::Ref(k) | ExprData::Apply(k), _) => panic!(
                         "reachable_subtree: expression references Ref({k:?}), which names a \
                          kernel interned in this process — a corpus outlives the process, so \
@@ -453,6 +456,12 @@ fn write_node(
         // A key names an entry in *this* process's `KernelStore`, and a
         // corpus outlives the process — encoding one would store a name
         // nothing can resolve on the way back in. Expand refs before writing.
+        (ExprData::Precision(_), _) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "exact corpus requires a selected representation",
+            ));
+        }
         (ExprData::Ref(k) | ExprData::Apply(k), _) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

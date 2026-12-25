@@ -99,7 +99,7 @@ impl Profile {
             .collect()
     }
 
-    pub(super) fn price(&self, abi: Protocol, model: &SearchModel) -> usize {
+    pub(in crate::runtime) fn price(&self, abi: Protocol, model: &SearchModel) -> usize {
         let inputs = self.inputs(abi, &model.costs);
         let score = model.evaluator().price(
             Site::Call("invoke"),

@@ -1251,6 +1251,16 @@ pub struct ChoiceCost {
     pub critical_path: usize,
 }
 
+impl ChoiceCost {
+    pub(crate) fn inputs(self, nodes: usize) -> decision::choice::Inputs {
+        decision::choice::Inputs {
+            tree: self.tree as u128,
+            dag: self.dag as u128,
+            nodes: nodes as u128,
+        }
+    }
+}
+
 /// The production extraction of `root`, priced at [`LatticeShape::POINT`].
 pub fn extract_dag<C: CostFunction>(egraph: &EGraph, root: EClassId, costs: &C) -> ExtractedDAG {
     extract_dag_scoped(egraph, root, costs, LatticeShape::POINT)
@@ -1389,11 +1399,7 @@ pub(crate) fn extract_recorded<C: CostFunction, T: TieBreak + Copy, R: StageReco
     let score = |site, term: &CostedChoices| {
         policy.at(selected(&term.selection)).settled(
             site,
-            decision::choice::Inputs {
-                tree: term.cost.tree as u128,
-                dag: term.cost.dag as u128,
-                nodes: term.selection.len() as u128,
-            },
+            term.cost.inputs(term.selection.len()),
             |base| term.signed.and_then(|quote| quote.wire_rank(base)),
         )
     };
@@ -1436,6 +1442,49 @@ impl<C: CostFunction> Pricing<'_, C> {
     #[inline]
     fn evals(&self, variance: Variance) -> u64 {
         self.costs.evaluations(self.shape, variance)
+    }
+}
+
+/// Whole-program price for a fixed implementation. Keep the wire adjustment
+/// separate so each physical layout applies it to its own execution cost.
+pub(crate) struct Quote {
+    pub(crate) inputs: decision::choice::Inputs,
+    signed: Option<Signed>,
+}
+
+impl Quote {
+    pub(crate) fn wire_rank(&self, base: u128) -> Option<decision::WireRank> {
+        self.signed.and_then(|work| work.wire_rank(base))
+    }
+}
+
+/// A precision trial interns an already chosen program. Reuse settlement's
+/// sharing and demand accounting without choosing another implementation.
+pub(crate) fn quote<C: CostFunction>(
+    graph: &EGraph,
+    root: EClassId,
+    prices: &Pricing<'_, C>,
+) -> Quote {
+    let frozen = Frozen::new(graph.as_frozen(), root);
+    let at = frozen.problem();
+    let selection = Selection::settled(at, |live| {
+        assert_eq!(
+            at.graph().candidates(live).len(),
+            1,
+            "ambiguous implementation in a precision quote"
+        );
+        Some(0)
+    });
+    let (cost, signed) = if prices.costs.signed_work() {
+        let (cost, _, dag) =
+            selection.price_work::<Signed, _>(at, prices.costs, |v| prices.evals(v));
+        (cost, Some(dag))
+    } else {
+        (selection.price_over(at, prices), None)
+    };
+    Quote {
+        inputs: cost.inputs(selection.len()),
+        signed,
     }
 }
 

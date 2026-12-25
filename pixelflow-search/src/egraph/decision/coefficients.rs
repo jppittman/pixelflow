@@ -267,7 +267,7 @@ registry! {
     Site::Arms => costs.extraction.guard,
     Site::RunShared => costs.extraction.run_shared,
     Site::KeepTree => costs.extraction.keep_tree,
-    Site::Tree | Site::Shared => costs.extraction.choice,
+    Site::Tree | Site::Shared | Site::Precision { .. } => costs.extraction.choice,
     Site::Product(_) => costs.extraction.product,
     Site::Call("invoke") => boundary.invoke,
     Site::Call("template") => boundary.template,
@@ -326,5 +326,8 @@ registry! {
 }
 2 {
     Site::Call("band") => bands.cover,
+}
+3 {
+    Site::Routing(_) => costs.extraction.routing,
 }
 }

@@ -7,6 +7,7 @@
 //! [`Neon`] is the machine the compiler targets: it selects [`Inst`]s over
 //! values and leaves the registers to the allocator.
 
+pub(super) mod projections;
 use super::asm::Encoding;
 use super::build::{Builder, Def, Spiller};
 use super::regalloc::resource::{FrameSlot, Reg};
@@ -154,6 +155,23 @@ pub(super) enum Inst<S: Stage> {
     /// `ushr dst.4s, src.4s, #amount`: logical, 1 to 32.
     Ushr {
         dst: S::Write<Vector>,
+        src: S::Read<Vector>,
+        amount: u8,
+    },
+    /// Convert a real to a fixed-point word with an exact binary scale.
+    FcvtzsScaled {
+        dst: S::Write<Vector>,
+        src: S::Read<Vector>,
+        amount: u8,
+    },
+    /// Narrow after shifting the full product. The second write keeps the low lanes.
+    Shrn {
+        dst: S::Write<Vector>,
+        src: S::Read<Vector>,
+        amount: u8,
+    },
+    Shrn2 {
+        dst: S::Tie<Vector>,
         src: S::Read<Vector>,
         amount: u8,
     },
@@ -453,6 +471,21 @@ impl Inst<Selected> {
                 src: f.read(*src),
                 amount: *amount,
             },
+            Inst::FcvtzsScaled { dst, src, amount } => Inst::FcvtzsScaled {
+                dst: f.write(dst),
+                src: f.read(*src),
+                amount: *amount,
+            },
+            Inst::Shrn { dst, src, amount } => Inst::Shrn {
+                dst: f.write(dst),
+                src: f.read(*src),
+                amount: *amount,
+            },
+            Inst::Shrn2 { dst, src, amount } => Inst::Shrn2 {
+                dst: f.tie(dst),
+                src: f.read(*src),
+                amount: *amount,
+            },
             Inst::Sshr { dst, src, amount } => Inst::Sshr {
                 dst: f.write(dst),
                 src: f.read(*src),
@@ -706,6 +739,15 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             // `USHR` and `SSHR`: one word but for the `U` bit.
             Inst::Ushr { dst, src, amount } => {
                 0x6F00_0400 | rd(dst) | rn(src) | right_shift_immediate(*amount)
+            }
+            Inst::FcvtzsScaled { dst, src, amount } => {
+                0x4f00_fc00 | rd(dst) | rn(src) | right_shift_immediate(*amount)
+            }
+            Inst::Shrn { dst, src, amount } => {
+                0x0f00_8400 | rd(dst) | rn(src) | half_shift(*amount)
+            }
+            Inst::Shrn2 { dst, src, amount } => {
+                0x4f00_8400 | rd(dst) | rn(src) | half_shift(*amount)
             }
             Inst::Sshr { dst, src, amount } => {
                 0x4F00_0400 | rd(dst) | rn(src) | right_shift_immediate(*amount)
@@ -1305,7 +1347,7 @@ fn splat(b: &mut Builder<Neon>, bits: u32) -> Result<Value<Vector>, CompileError
 }
 
 /// The [`Alu::Tbl`] index that picks no byte: the result is zero.
-const NO_BYTE: u8 = 0x80;
+const NO_BYTE: u8 = crate::packed::register_map::ZERO_BYTE;
 /// The low half of every byte of a word.
 const NIBBLES: u32 = 0x0f0f_0f0f;
 /// Bits in half a byte.
@@ -1466,6 +1508,11 @@ fn scalar_index(b: &mut Builder<Neon>, index: Value<Vector>) -> Value<Integer> {
         .unwrap_or_else(|| define(b, |dst| Inst::FcvtzsX { dst, src: index }))
 }
 
+fn half_shift(amount: u8) -> u32 {
+    assert!((1..=16).contains(&amount));
+    (32 - u32::from(amount)) << 16
+}
+
 impl IsaBackend for Neon {
     // A deep vector spill forms its address in a separate register.
     const VECTOR_SPILL_GPRS: usize = 1;
@@ -1523,6 +1570,9 @@ impl IsaBackend for Neon {
             Inst::Enter { .. } => 0x131_0000_0000,
             Inst::Ret { .. } => 0x132_0000_0000,
             Inst::Fallthrough { .. } => 0x133_0000_0000,
+            Inst::FcvtzsScaled { .. } => 0x134_0000_0000,
+            Inst::Shrn { .. } => 0x135_0000_0000,
+            Inst::Shrn2 { .. } => 0x136_0000_0000,
         }
     }
     type Constant = PoolEntry;
@@ -1604,6 +1654,72 @@ impl IsaBackend for Neon {
         define(b, |dst| Inst::Argument { dst, base, axis })
     }
 
+    fn byte_indices(
+        b: &mut Builder<Self>,
+        bytes: crate::packed::register_map::Mask,
+    ) -> Result<Value<Vector>, CompileError> {
+        pooled(
+            b,
+            core::array::from_fn(|i| {
+                u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().expect("word"))
+            }),
+        )
+    }
+    fn half(
+        b: &mut Builder<Self>,
+        op: crate::program::HalfOp,
+        operands: [Value<Vector>; 2],
+    ) -> Result<Value<Vector>, CompileError> {
+        use crate::program::HalfOp as Op;
+        let [x, y] = operands;
+        Ok(match op {
+            Op::Tables(_) => unreachable!("matrix lookups use the common shuffle selector"),
+            Op::ZipLow => alu(b, Alu::ZipLow, x, y),
+            Op::ZipHigh => alu(b, Alu::ZipHigh, x, y),
+            Op::Gather => alu(b, Alu::UzpH, x, y),
+            Op::Transpose => alu(b, Alu::TrnH, x, y),
+            Op::Lower => lanewise(b, Lanewise::Extend, x),
+            Op::Upper => lanewise(b, Lanewise::Extend2, x),
+            Op::Even => {
+                let mask = splat(b, u32::from(u16::MAX))?;
+                alu(b, Alu::And, x, mask)
+            }
+            Op::Odd => define(b, |dst| Inst::Ushr {
+                dst,
+                src: x,
+                amount: 16,
+            }),
+            Op::Broadcast => lanewise(b, Lanewise::DupH, x),
+            Op::Add => alu(b, Alu::AddH, x, y),
+            Op::Sub => alu(b, Alu::SubH, x, y),
+            Op::Min => alu(b, Alu::MinH, x, y),
+            Op::Max => alu(b, Alu::MaxH, x, y),
+            Op::High => alu(b, Alu::Sqdmulh, x, y),
+            Op::Copy => x,
+            Op::Quantize(amount) => define(b, |dst| Inst::FcvtzsScaled {
+                dst,
+                src: x,
+                amount,
+            }),
+            Op::Product(amount) => {
+                let lo = alu(b, Alu::Umull, x, y);
+                let hi = alu(b, Alu::Umull2, x, y);
+                let low = define(b, |dst| Inst::Shrn {
+                    dst,
+                    src: lo,
+                    amount,
+                });
+                let dst = b.tie(low);
+                let result = dst.write();
+                b.push(Inst::Shrn2 {
+                    dst,
+                    src: hi,
+                    amount,
+                });
+                result
+            }
+        })
+    }
     fn lane(
         b: &mut Builder<Self>,
         op: LaneOp<Value<Vector>>,

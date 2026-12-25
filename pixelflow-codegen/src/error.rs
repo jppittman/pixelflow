@@ -50,3 +50,9 @@ impl fmt::Display for CompileError {
 }
 
 impl core::error::Error for CompileError {}
+
+impl From<pixelflow_search::runtime::OptimizationError> for CompileError {
+    fn from(e: pixelflow_search::runtime::OptimizationError) -> Self {
+        Self::Optimization(e)
+    }
+}

@@ -372,6 +372,22 @@ fn prices_expansion(
         literals: u128::from(literal),
         ..Inputs::default()
     };
+    // Opening lets a consumer absorb a result conversion. Include
+    // its price before prefix pruning, or raising the conversion price
+    // could hide the very alternative that would eliminate it.
+    if crossing == Crossing::Ordinary {
+        let root = body.root();
+        let converts = |n: Node<'_, ExprData>| n.op() == Some(OpKind::IntToFloat);
+        let scaled = root.op() == Some(OpKind::Mul)
+            && root.children().any(converts)
+            && root.children().any(|n| n.as_f32().is_some());
+        if converts(root) || scaled {
+            inputs.result_conversion = costs.cost(OpKind::IntToFloat) as u128;
+            if scaled {
+                inputs.result_conversion += costs.cost(OpKind::Mul) as u128;
+            }
+        }
+    }
     let evaluator = &costs.extraction.evaluator;
     let can_prune = crossing == Crossing::Ordinary
         && !evaluator.enabled()

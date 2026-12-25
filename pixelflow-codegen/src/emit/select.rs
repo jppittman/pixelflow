@@ -307,6 +307,20 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B,
         self.b.enter(past);
     }
 
+    fn byte_indices(
+        &mut self,
+        bytes: crate::packed::register_map::Mask,
+    ) -> Result<B::Lane, CompileError> {
+        B::byte_indices(&mut self.b, bytes)
+    }
+    fn half(
+        &mut self,
+        op: crate::program::HalfOp,
+        x: B::Lane,
+        y: B::Lane,
+    ) -> Result<B::Lane, CompileError> {
+        B::half(&mut self.b, op, [x, y])
+    }
     fn lane(&mut self, op: LaneOp<B::Lane>) -> Result<B::Lane, CompileError> {
         B::lane(&mut self.b, op)
     }

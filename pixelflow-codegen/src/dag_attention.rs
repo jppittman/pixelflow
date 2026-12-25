@@ -402,6 +402,50 @@ mod tests {
     }
 
     #[test]
+    fn routing_gates_leave_older_checkpoints_on_the_supplied_prior() {
+        use super::local::{Gate, Local};
+        let key = ("costs.extraction.routing", "split");
+        let prior = platform_search_model().reweighted([(key, 17)]).unwrap();
+        let template = frame_policy();
+        for version in [1, 2] {
+            let schema = DecisionSchema::from_version(version).unwrap();
+            let mut old = template.clone();
+            old.version = version;
+            old.values.retain(|v| schema.includes(&v.0));
+            old.columns.retain(|r, _| schema.includes(r));
+            let restored: Policy =
+                serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
+            restored.validate();
+            assert!(!restored.columns.contains_key(key.0));
+            assert_eq!(restored.bind_on([0; 8], &prior).coefficients()[&key], 17);
+        }
+        assert_eq!(Local::scopes(key.0), &["extract"]);
+        let model = Local {
+            local_revision: 1,
+            applications: 768.try_into().unwrap(),
+            template,
+            gates: vec![Gate {
+                scope: "extract".into(),
+                row: key.0.into(),
+                bias: true,
+                keys: vec![],
+            }],
+        }
+        .model();
+        let x = Kernel::x();
+        let stock = model.coefficients()[&key];
+        assert_eq!(
+            model.focused("extract", x.term()).coefficients()[&key],
+            stock ^ 1
+        );
+        assert_eq!(
+            model.focused("allocation", x.term()).coefficients()[&key],
+            stock
+        );
+        assert_eq!(model.exploration.applications.fixed, 768);
+    }
+
+    #[test]
     fn siblings_can_choose_different_local_index_prices_without_changing_the_frame() {
         use super::local::{Gate, Key, Local};
         let x = Kernel::x();

@@ -394,6 +394,7 @@ fn hash_cons(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
             (&ExprData::Param(i), _) => (Key::Param(i), Box::new(move |a| a.push_param(i))),
             (&ExprData::Buffer(b), _) => (Key::Buffer(b.0), Box::new(move |a| a.push_buffer(b))),
             (&ExprData::Uniform(u), _) => (Key::Uniform(u.0), Box::new(move |a| a.push_uniform(u))),
+            (ExprData::Precision(_), _) => panic!("hash_cons requires an extracted corpus"),
             (ExprData::Ref(k) | ExprData::Apply(k), _) => panic!(
                 "hash_cons: Ref({k:?}) names a kernel interned in this process; \
                  corpus arenas are self-contained, so expand_refs first"

@@ -31,6 +31,16 @@ pub(super) fn starts(s: ParseStream) -> syn::Result<bool> {
     }
     let args;
     parenthesized!(args in s);
+    // A coordinate-only shader may have no host arguments. Only the
+    // explicit contract distinguishes it from an ordinary named result.
+    if args.is_empty() && s.peek(Token![->]) {
+        s.parse::<Token![->]>()?;
+        if !s.peek(kw::Real) {
+            return Ok(false);
+        }
+        s.parse::<kw::Real>()?;
+        return Ok(s.peek(Token![where]));
+    }
     Ok(s.peek(syn::token::Paren)
         || args
             .parse::<TokenStream>()?
