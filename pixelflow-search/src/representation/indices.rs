@@ -1,7 +1,8 @@
 //! Interpret the front end's fixed-point program on an affine form.
 //! Entry zero is the constant. Each remaining entry is the exact
 //! difference for one increment of an independent fold index.
-use super::{Arithmetic, Encoded, KnownRange, O, Result};
+use super::{Arithmetic, Encoded, KnownRange, O, Result, decode, decoding_error};
+use pixelflow_ir::{ExprArena, ExprId, Fold, Monoid};
 
 #[derive(Clone, Copy)]
 /// Exact affine expression of any number of known fold indices.
@@ -86,6 +87,91 @@ impl<const N: usize> IndexExpr<N> {
             *dst = u16::try_from(src).ok()?;
         }
         Some(out)
+    }
+}
+
+// Interpret the front end's arithmetic once. Every node builds a word
+// expression. When affine, it also carries its first difference, so the
+// same proof can offer a closed reduction without walking the DAG again.
+type Word = (ExprId, Option<[i64; 2]>);
+struct Words<'a>(&'a mut ExprArena);
+impl Arithmetic<Word> for Words<'_> {
+    fn integer(&mut self, k: i32) -> Word {
+        (self.0.integer(k), Some(Differences.integer(k)))
+    }
+    fn apply(&mut self, op: O, x: Word, y: Word) -> Result<Word> {
+        let id = Arithmetic::apply(self.0, op, x.0, y.0)?;
+        let form =
+            x.1.zip(y.1)
+                .and_then(|(a, b)| Differences.apply(op, a, b).ok());
+        Ok((id, form))
+    }
+}
+
+/// A closed reduction may enter the e-graph only with zero error.
+/// The algebra identifies both signs of real zero. Integer and mask
+/// constants are never interpreted as real literals here.
+#[derive(Clone, Copy)]
+pub(crate) struct Exact(Encoded<Word>);
+impl Exact {
+    pub(crate) fn literal(x: f32, a: &mut ExprArena) -> Option<Self> {
+        Encoded::literal(x, &mut Words(a)).ok().map(Self)
+    }
+    pub(crate) fn index(axis: u8, r: KnownRange, a: &mut ExprArena) -> Option<Self> {
+        let v = a.push_var(axis);
+        let id = a.push_unary(O::TruncToInt, v);
+        let index = IndexExpr::<2>::index(0, r)?.0;
+        Some(Self(Encoded {
+            id: (id, Some(index.id)),
+            mag: index.mag,
+            err: 0,
+            frac: 0,
+        }))
+    }
+    pub(crate) fn binary(self, op: O, y: Self, a: &mut ExprArena) -> Option<Self> {
+        let value = self.0.combine(y.0, op, &mut Words(a)).ok()?;
+        (decoding_error(value.mag, value.err) == Ok(0)).then_some(Self(value))
+    }
+
+    /// All partial sums must be exact even if terms are regrouped.
+    /// For extrema only the visited endpoints of an affine form matter.
+    pub(crate) fn closed(self, fold: Fold, r: KnownRange) -> Option<f32> {
+        let x = self.0;
+        let [a, b] = x.id.1?.map(i128::from);
+        let n = i128::from(r.len());
+        let first = i128::from(r.range().start);
+        let last = i128::from(r.peel_back()?.1);
+        let total = match fold.monoid() {
+            Monoid::SUM if self.fits_sum(r) => n * a + (n * (first + last) / 2) * b,
+            Monoid::MIN => (a + b * first).min(a + b * last),
+            Monoid::MAX => (a + b * first).max(a + b * last),
+            _ => return None,
+        };
+        Some(total as f32 / (1u32 << x.frac) as f32)
+    }
+    fn fits_sum(self, r: KnownRange) -> bool {
+        // A nonzero error can only be spent by a precision obligation.
+        self.0
+            .sum_bound(r.len())
+            .and_then(|sum| decoding_error(sum.mag, sum.err))
+            == Ok(0)
+    }
+    pub(crate) fn reduction(self, fold: Fold, r: KnownRange, a: &mut ExprArena) -> Option<ExprId> {
+        let value = self.0;
+        let word = value.id.0;
+        if let Some(integer) = fold.integer_sum() {
+            if !self.fits_sum(r) {
+                return None;
+            }
+            let (int, lo, hi) = integer.over::<ExprId>(r);
+            let total = a.push_reduce(int, lo, hi, word);
+            return Some(decode(a, total, value.frac));
+        }
+        // Other real combiners retain their own algebra and identity.
+        // Only the exact index calculation changes representation.
+        let (real, lo, hi) = fold.over::<ExprId>(r);
+        let term = decode(a, word, value.frac);
+        Some(a.push_reduce(real, lo, hi, term))
     }
 }
 

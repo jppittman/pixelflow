@@ -12,6 +12,7 @@ mod indices;
 mod joint;
 mod projection;
 pub(crate) mod transfer;
+pub(crate) use indices::Exact;
 pub use indices::IndexExpr;
 pub use joint::JointKey;
 pub(crate) use joint::Sort as JointSort;
@@ -62,7 +63,47 @@ impl Arithmetic<ExprId> for ExprArena {
         Ok(self.push_binary(op, x, y))
     }
 }
+// Bound every partial sum, independently of the order chosen by extraction.
+// As for an encoded term, magnitude counts units and error counts half-units.
+struct SumBound {
+    mag: u64,
+    err: u64,
+}
+
+// Converting a word to a real is exact through 2^24. Beyond it charge
+// one ulp in the largest binade the result can reach.
+fn decoding_error(mag: u64, err: u64) -> Result<u64> {
+    let conversion = if mag <= pixelflow_ir::Fold::EXACT_BOUND {
+        0
+    } else {
+        1u64 << (mag.ilog2() - 23)
+    };
+    err.checked_add(2 * conversion)
+        .ok_or("error bound overflow")
+}
+
+fn decode(a: &mut ExprArena, word: ExprId, frac: u32) -> ExprId {
+    let real = a.push_unary(O::IntToFloat, word);
+    if frac == 0 {
+        real
+    } else {
+        let scale = a.push_const(1.0 / (1u32 << frac) as f32);
+        a.push_binary(O::Mul, real, scale)
+    }
+}
+
 impl<T: Copy> Encoded<T> {
+    fn sum_bound(self, trips: u64) -> Result<SumBound> {
+        Ok(SumBound {
+            mag: fits(
+                self.mag
+                    .checked_mul(trips)
+                    .ok_or("sum magnitude overflow")?,
+            )?,
+            err: self.err.checked_mul(trips).ok_or("error bound overflow")?,
+        })
+    }
+
     fn literal(v: f32, a: &mut impl Arithmetic<T>) -> Result<Self> {
         let (units, frac) = Dyadic::from_f32(v)
             .ok_or("nonfinite fixed-point literal")?
@@ -365,7 +406,7 @@ fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Sele
                     .ok_or("only sums have a certified reduction")?;
                 let trips = range(n, req)?.len();
                 let body = term(0);
-                let mag = fits(body.mag * trips)?;
+                let SumBound { mag, err } = body.sum_bound(trips)?;
                 let (lo, hi) = h.attach(
                     n.children()
                         .skip(1)
@@ -386,7 +427,7 @@ fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Sele
                 Encoded {
                     id,
                     mag,
-                    err: body.err.checked_mul(trips).ok_or("error bound overflow")?,
+                    err,
                     frac: body.frac,
                 }
             }
@@ -395,25 +436,12 @@ fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Sele
         terms.insert(src.id_of(n), x);
     }
     let x = terms[&root];
-    // Integer -> binary32 is exact through 2^24. Above it, charge a full ulp.
-    let conversion = if x.mag <= 1 << 24 {
-        0
-    } else {
-        1u64 << (x.mag.ilog2() - 23)
-    };
-    let err = x
-        .err
-        .checked_add(2 * conversion)
-        .ok_or("error bound overflow")?;
+    let err = decoding_error(x.mag, x.err)?;
     let (num, den) = req.abs_error;
     if u128::from(err) * u128::from(den.get()) > u128::from(num) << (x.frac + 1) {
         return Err("absolute error bound exceeded");
     }
-    let mut root = a.push_unary(O::IntToFloat, x.id);
-    if x.frac != 0 {
-        let k = a.push_const(1.0 / (1u32 << x.frac) as f32);
-        root = a.push_binary(O::Mul, root, k);
-    }
+    let root = decode(&mut a, x.id, x.frac);
     Ok(Selection {
         arena: a,
         root,
@@ -696,6 +724,34 @@ mod tests {
                 select_with(&a, root, &req, |op| if op == expensive { 1000 } else { 1 }).unwrap();
             assert_eq!(s.error.0, 0);
         }
+    }
+
+    #[test]
+    fn fold_decoding_spends_only_the_declared_error_budget() {
+        use pixelflow_ir::{Binder, Bound, Fold, Monoid};
+        let mut a = ExprArena::new();
+        let binder = Binder::from_slot(0).unwrap();
+        let i = a.push_var(binder.var());
+        let k = a.push_const(8_388_609.);
+        let term = a.push_binary(O::Mul, i, k);
+        let sum = a.push_reduce(
+            Fold::new(Monoid::SUM, binder),
+            Bound::Lit(0),
+            Bound::Lit(3),
+            term,
+        );
+        // Exact sum 25,165,827. The order-independent bound for the word
+        // accumulator is 3 × 16,777,218. Its largest decode ulp is four.
+        let mut req = Requirement {
+            inputs: vec![],
+            scheduled: 0,
+            abs_error: (4, 1.try_into().unwrap()),
+        };
+        let chosen = select(&a, sum, &req).unwrap();
+        assert_eq!(chosen.encoding, Encoding::Fixed { fractional_bits: 0 });
+        assert_eq!(chosen.error.0, 4 * chosen.error.1);
+        req.abs_error.0 = 3;
+        assert!(select(&a, sum, &req).is_err());
     }
 
     #[test]
