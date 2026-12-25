@@ -38,7 +38,7 @@ impl Implementations {
     fn runtime() -> Self {
         let generated = RuleSet::runtime();
         let reference = RuleSet::reference_runtime();
-        assert_eq!(reference.len(), 68);
+        assert_eq!(reference.len(), 68 + crate::math::laws::LAWS.len());
         assert_eq!(generated.ids(), reference.ids());
         for at in reference.indices() {
             assert_eq!(
@@ -94,20 +94,22 @@ enum Leaves {
 
 /// Walk the handwritten LHS directly, independent of column lowering and
 /// producer routing. Bits exchange commutative ports in postorder.
-struct Spelling {
+struct Spelling<'a> {
     leaves: Leaves,
     swaps: usize,
     next_bit: usize,
     occurrence: u8,
+    rule: &'a str,
 }
 
-impl Spelling {
-    fn new(leaves: Leaves, swaps: usize) -> Self {
+impl<'a> Spelling<'a> {
+    fn new(leaves: Leaves, swaps: usize, rule: &'a str) -> Self {
         Self {
             leaves,
             swaps,
             next_bit: 1,
             occurrence: 0,
+            rule,
         }
     }
 
@@ -116,6 +118,14 @@ impl Spelling {
             ExprData::Var(i) => {
                 let ordinal = self.occurrence;
                 self.occurrence += 1;
+                if matches!(self.leaves, Leaves::Declared) {
+                    match (self.rule, i) {
+                        ("square-sqrt" | "power-of-sqrt" | "power-nested", 0)
+                        | ("constant-divisor", 1) => return ENode::constant(2.),
+                        ("power-even-root" | "sqrt-power", 1) => return ENode::constant(4.),
+                        _ => {}
+                    }
+                }
                 ENode::Var(match self.leaves {
                     Leaves::Declared | Leaves::WrongLiteral => i,
                     Leaves::Coincident => 0,
@@ -171,7 +181,7 @@ fn all_paired_matchers_preserve_admission_and_ordered_edits() {
                 Leaves::WrongLiteral,
             ] {
                 let mut graph = EGraph::new();
-                let mut spelling = Spelling::new(leaves, swaps);
+                let mut spelling = Spelling::new(leaves, swaps, rule.name());
                 let node = spelling.fixture(&mut graph, arena.at(lhs));
                 permutations = spelling.next_bit;
                 let root = graph.add(node);
@@ -189,25 +199,26 @@ fn all_paired_matchers_preserve_admission_and_ordered_edits() {
             swaps += 1;
         }
     }
-    assert_eq!(pairs, 59);
+    assert_eq!(pairs, 59 + crate::math::laws::LAWS.len());
     assert!(rejected > 0, "no negative controls reached the matchers");
     std::println!("{pairs} paired rules, {cases} inputs, {rejected} rejections");
 }
 
 #[test]
-fn power_guards_preserve_literal_tolerance_and_recurrence_limits() {
+fn power_guards_require_exact_exponents_and_preserve_recurrence_limits() {
     let rules = Implementations::runtime();
     let mut graph = EGraph::new();
     let args = [0, 1].map(|i| graph.add(ENode::Var(i)));
     let sum = graph.add(ENode::apply(OpKind::Add, &args));
     // Same producer and opcode throughout. Two neighboring representable
-    // exponents distinguish the existing tolerance from exact equality.
+    // exponents separate true integer identities from nearby powers.
     for (exponent, special, recurrence) in [
         (2.0, true, false),
-        (f32::from_bits(2.0f32.to_bits() + 1), true, false),
+        (f32::from_bits(2.0f32.to_bits() + 1), false, false),
         (f32::from_bits(2.0f32.to_bits() + 5), false, false),
         (2.5, false, false),
         (3.0, false, true),
+        (f32::from_bits(3.0f32.to_bits() + 1), false, false),
         (8.0, false, true),
         (9.0, false, false),
     ] {

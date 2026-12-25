@@ -57,6 +57,7 @@ mod bindings;
 pub mod exp;
 pub mod fusion;
 pub mod inflate;
+pub(crate) mod laws;
 pub mod parity;
 pub mod power;
 pub mod trig;
@@ -107,10 +108,9 @@ pub use trig::{
 /// - Power (11 rules): special values×6, recurrence, log-power×2, expand-square,
 ///   diff-of-squares
 ///
-/// Total: 59 math rules
+/// - Paired cancellation, residual, and coefficient laws
 ///
-/// For the full set including fusion (FMA, rsqrt) and differentiation rules,
-/// use [`all_rules`] which returns 62 rules.
+/// See [`all_rules`] for the full set including fusion and differentiation.
 #[must_use]
 pub fn all_math_rules() -> Vec<Box<dyn Rewrite>> {
     crate::egraph::RuleSet::compiled_math()
@@ -123,10 +123,11 @@ fn math_declarations() -> Vec<Box<dyn Rewrite>> {
     rules.extend(trig_rules());
     rules.extend(exp_rules());
     rules.extend(power_rules());
+    rules.extend(laws::LAWS.iter().map(laws::Law::compile));
     rules
 }
 
-/// All rewrite rules: math (59) + fusion (2) + differentiation (1) = 62 total.
+/// All mathematical rules, fusion and differentiation.
 ///
 /// This is the complete rule set for optimization. Use this for training
 /// and production optimization where all rules should be available. The
@@ -184,13 +185,7 @@ mod tests {
 
     #[test]
     fn all_rules_count() {
-        // Verify we have the expected number of rules after removal.
-        let rules = all_rules();
-        assert_eq!(
-            rules.len(),
-            62,
-            "Expected 62 rules (59 math + 2 fusion + 1 differentiation), got {}",
-            rules.len()
-        );
+        assert_eq!(all_math_rules().len(), 59 + laws::LAWS.len());
+        assert_eq!(all_rules().len(), all_math_rules().len() + 3);
     }
 }

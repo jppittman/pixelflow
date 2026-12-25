@@ -7,7 +7,7 @@
 
 ## Owns
 - `all_math_rules` assembles [algebra](algebra.rs), [parity](parity.rs), [trigonometry](trig.rs),
-  [exponentials](exp.rs) and [powers](power.rs). `all_rules` appends [fusion](fusion.rs)
+  [exponentials](exp.rs), [powers](power.rs) and [guarded matrix declarations](laws.rs). `all_rules` appends [fusion](fusion.rs)
   and the [chain rule](../egraph/derivative.rs). Their order is part of the [rule fingerprint](../egraph/rules.rs).
 - When several operand bindings produce different edits, expose them to
   [binding selection](../../../docs/compiler/2026-12-22-search-decision-matrices.md#scheduling-legal-bindings)
@@ -34,7 +34,10 @@
 ## Contract
 - A [Rewrite](../egraph/rewrite.rs) declares its possible root shapes and proposes actions on matches.
   The [saturation engine](../egraph/graph.rs) checks and commits unions.
-- The ordered base collection has 59 math rules, two fusion rules and one derivative rule.
+- Integer and even exponent guards require exact integer values. Taking the square root of a square
+  returns the magnitude. Quotient cancellation assumes the original denominator is defined and nonzero.
+  A bound inferred from a particular tile belongs only to the specialized graph for that tile.
+- The ordered base collection includes the math declarations, two fusion rules and one derivative rule.
   `RuleSet::runtime` adds [finite-fold rewrites](../egraph/fold_rules.rs) separately.
   A model using the base vocabulary must verify its rule identities before scoring.
 

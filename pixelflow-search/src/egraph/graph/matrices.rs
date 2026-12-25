@@ -133,6 +133,7 @@ struct Schema {
     lhs: Side,
     rhs: Option<Side>,
     ports: Projection,
+    declaration: Option<(crate::egraph::template::TemplateRewrite, Vec<usize>)>,
 }
 impl Schema {
     fn derive(rule: &dyn Rewrite) -> Option<Self> {
@@ -150,7 +151,26 @@ impl Schema {
             &lhs.variables,
             rhs.as_ref().map_or(&[], |s| s.variables.as_slice()),
         );
-        Some(Self { lhs, rhs, ports })
+        // A template consumes one canonical producer per metavariable. Compile
+        // the projection once, including repeated and out-of-order uses.
+        let declaration = rule.declaration().map(|template| {
+            let last = *lhs.variables.iter().max().expect("template has no inputs");
+            let indices = (0..=last)
+                .map(|v| {
+                    lhs.variables
+                        .iter()
+                        .position(|&x| x == v)
+                        .expect("template skips a metavariable")
+                })
+                .collect();
+            (template.clone(), indices)
+        });
+        Some(Self {
+            lhs,
+            rhs,
+            ports,
+            declaration,
+        })
     }
 }
 

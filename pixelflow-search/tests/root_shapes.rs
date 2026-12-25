@@ -26,7 +26,7 @@ const GENEROUS: Duration = Duration::from_secs(120);
 const CLASS_CAP: usize = 6_000;
 const ITERATIONS: usize = 5;
 
-/// Every rule the workspace can put in a graph: the 62, the fold rules, the
+/// Every rule the workspace can put in a graph: the base, the fold rules, the
 /// chain rule, and the harness-only experimental set.
 fn every_rule() -> Vec<Box<dyn Rewrite>> {
     let mut rules = all_rules();
@@ -158,6 +158,27 @@ fn terms(a: &mut ExprArena) -> Vec<ExprId> {
     let xx = bin(a, OpKind::Mul, x, x);
     let yy = bin(a, OpKind::Mul, y, y);
     roots.push(bin(a, OpKind::Sub, xx, yy));
+
+    let root_xx = un(a, OpKind::Sqrt, xx);
+    roots.push(root_xx);
+    roots.push(bin(a, OpKind::Mul, root_xx, root_xx));
+    let pow_two = bin(a, OpKind::Pow, x, two);
+    // x also has exp(ln(x)) above. Use a base with no positivity proof.
+    let signed = bin(a, OpKind::Sub, z, y);
+    let fourth = a.push_const(4.0);
+    let magnitude = bin(a, OpKind::Pow, signed, fourth);
+    roots.push(bin(a, OpKind::Pow, magnitude, half));
+    roots.push(bin(a, OpKind::Pow, pow_two, three));
+    roots.push(bin(a, OpKind::Pow, root_xx, three));
+    roots.push(bin(a, OpKind::Pow, xx, y));
+    roots.push(un(a, OpKind::Sqrt, pow_two));
+    roots.push(bin(a, OpKind::Div, pow_xy, pow_xz));
+    roots.push(bin(a, OpKind::Div, pow_xy, x));
+    roots.push(bin(a, OpKind::Div, x, pow_xy));
+    roots.push(bin(a, OpKind::Div, x, two));
+    let low = bin(a, OpKind::Min, x, y);
+    roots.push(bin(a, OpKind::Sub, x, low));
+    roots.push(bin(a, OpKind::Sub, z, xy));
 
     // Fusion and the harness-only shapes.
     roots.push(bin(a, OpKind::Add, xy, z));

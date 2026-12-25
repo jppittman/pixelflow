@@ -3,7 +3,7 @@
 **Source audit, 2026-12-22.** Use the [module map](MODULES.md) to find owners, [Denotation](DENOTATION.md) to check obligations and [the matrix design](compiler/2026-12-22-expression-cost-is-a-matrix.md#what-runs-today) for the implemented pricing interfaces. [Search decisions](compiler/2026-12-22-search-decision-matrices.md) documents the current matrices. The audit distinguishes implemented choices from proposals. It makes no performance claim.
 
 The [declaration matcher](compiler/2026-12-23-rewrite-declarations-as-matrices.md#dispatch-after-the-extractor-refactor)
-supplies the default actions for all 59 paired declarations. Its [12-shader control](../pixelflow-pipeline/examples/integration_replay.rs)
+supplies the default actions for all paired declarations, including [guarded powers and residuals](../pixelflow-search/src/math/laws.rs). Its [12-shader control](../pixelflow-pipeline/examples/integration_replay.rs)
 compares the live optimizer, benchmark baseline and explicit exploration
 through native emission. The same frozen graphs can be repriced separately
 to test extraction without changing which rewrites were reachable.
