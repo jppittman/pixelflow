@@ -10,6 +10,9 @@ use pixelflow_search::{
 };
 use std::{hint::black_box, time::Instant};
 const SIZE: [u32; 2] = [960, 540];
+#[path = "symbolic_transfer/srgb.rs"]
+mod srgb;
+
 mod fields {
     use pixelflow_compiler::kernel;
     kernel! {

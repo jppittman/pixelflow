@@ -1,15 +1,11 @@
 //! Bounded univariate transfers. Differentiate once in the coordinate
 //! supplied by the clamp, before any conversion to integer coordinates.
 //! Only the selected sample generator runs, never at pixel frequency.
+use super::derivative;
 use super::{Bounds, ExprArena, ExprData, ExprId, Lit, O};
 use crate::representation::{Encoded, Result};
-use pixelflow_ir::{dyadic::Dyadic, passes::lower_dwrt};
+use pixelflow_ir::dyadic::Dyadic;
 use std::sync::Arc;
-
-fn derivative(a: &mut ExprArena, h: ExprId) -> ExprId {
-    let request = pixelflow_ir::library::derivative(a, h, pixelflow_ir::arena::Axis::X);
-    lower_dwrt(a, request).expect("validated smooth transfer must differentiate")
-}
 
 // Tabulate D^k f(0) once per primitive through the same symbolic path
 // as DX and DXX. Both the direct and sampled implementations consume it.
@@ -120,7 +116,6 @@ pub(super) type Recipe = Arc<[u8]>;
 pub(super) struct Proof {
     pub(super) function: pixelflow_ir::Kernel,
     bounds: Bounds,
-    packable: bool,
 }
 
 fn literal(v: f32) -> Option<i128> {
@@ -272,7 +267,7 @@ pub(super) fn derive(
     src: &ExprArena,
     root: ExprId,
     cache: &mut super::Derivatives,
-) -> Option<(ExprId, Recipe, Bounds, bool)> {
+) -> Option<(ExprId, Recipe, Bounds)> {
     let mut pending = vec![root];
     let mut seen = std::collections::BTreeSet::new();
     let mut arg = None;
@@ -299,8 +294,8 @@ pub(super) fn derive(
     let t = a.push_var(0);
     let h = a.splice_replacing(src, root, &[(arg, t)]);
     let recipe: Recipe = a.term(h).canonical().key.into();
-    if let Some(proof) = cache.0.get(&recipe) {
-        return Some((arg, recipe, proof.bounds, proof.packable));
+    if let Some(proof) = cache.smooth.get(&recipe) {
+        return Some((arg, recipe, proof.bounds));
     }
     let first = derivative(&mut a, h);
     let second = derivative(&mut a, first);
@@ -312,16 +307,11 @@ pub(super) fn derive(
         twice_slope: 2 * slope.mag() as u64,
         curvature: curvature.mag() as u64,
         generator: 1,
+        packable: value.mag() <= 1,
     };
-    let packable = value.mag() <= 1;
     let function = pixelflow_ir::Kernel::from_parts(a, h);
-    cache.0.insert(
-        recipe.clone(),
-        Proof {
-            function,
-            bounds,
-            packable,
-        },
-    );
-    Some((arg, recipe, bounds, packable))
+    cache
+        .smooth
+        .insert(recipe.clone(), Proof { function, bounds });
+    Some((arg, recipe, bounds))
 }

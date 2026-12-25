@@ -1,12 +1,20 @@
 //! Certified sampled representations for a function of a clamped scalar.
 //! Work in the transfer's argument, independently of the expression that
 //! produced it. Keep the tighter exact Bernstein proof for low degrees.
+mod power;
 pub(super) mod symbolic;
 use super::{ExprArena, ExprData, ExprId, O, Term};
 use pixelflow_ir::{
     Lit,
     requirement::{Certificate, Encoding, Precision},
 };
+pub(super) use power::direct as guarded_power;
+
+fn derivative(a: &mut ExprArena, h: ExprId) -> ExprId {
+    let request = pixelflow_ir::library::derivative(a, h, pixelflow_ir::arena::Axis::X);
+    pixelflow_ir::passes::lower_dwrt(a, request)
+        .expect("validated smooth transfer must differentiate")
+}
 
 // An address has twenty fractional bits before multiplying by the number
 // of intervals. Table entries and the rounded result are in Q14.
@@ -112,6 +120,7 @@ pub(crate) enum Strategy {
 enum Source {
     Cubic([i32; 4]),
     Smooth(symbolic::Recipe),
+    Power(power::Curve),
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Table {
@@ -125,7 +134,11 @@ pub(crate) struct Table {
 struct Bounds {
     twice_slope: u64,
     curvature: u64,
+    // In units of 2^-(ADDRESS+1). Includes coordinate formation.
+    // Sample generation itself must fit one such unit for every recipe.
     generator: u64,
+    // The proved output range fits two signed Q14 samples per word.
+    packable: bool,
 }
 
 impl Bounds {
@@ -153,6 +166,7 @@ impl Bounds {
             twice_slope: u64::try_from(slope).ok()?,
             curvature: u64::try_from(left.abs().max(right.abs())).ok()?,
             generator: 0,
+            packable: true,
         })
     }
 
@@ -188,7 +202,8 @@ impl Bounds {
             // The largest adjacent Q14 difference times the Q20
             // remainder, plus half a rounding unit, must fit a signed word.
             strategy == Strategy::Nearest
-                || (self.twice_slope * ONE).div_ceil(2 * u64::from(n)) + self.generator
+                || (self.twice_slope * ONE).div_ceil(2 * u64::from(n))
+                    + u64::from(self.generator != 0)
                     < u64::from(MAX_INTERVALS)
         };
         let (mut lo, mut hi) = (1, MAX_INTERVALS);
@@ -209,7 +224,10 @@ impl Bounds {
 
 /// One normalized transfer may occur at multiple warps and tolerances.
 #[derive(Default)]
-pub(crate) struct Derivatives(std::collections::BTreeMap<symbolic::Recipe, symbolic::Proof>);
+pub(crate) struct Derivatives {
+    smooth: std::collections::BTreeMap<symbolic::Recipe, symbolic::Proof>,
+    powers: std::collections::BTreeMap<power::Curve, Bounds>,
+}
 
 impl Derivatives {
     pub(crate) fn offers(
@@ -218,24 +236,37 @@ impl Derivatives {
         source: ExprId,
         contract: &Precision,
     ) -> Option<(ExprId, Vec<(Table, Certificate)>)> {
-        let (arg, source, bounds, packable) = if let Some((f, b)) =
+        let mut options = vec![];
+        if let Some(segment) = power::Segment::parse(a, source) {
+            for curve in segment.coordinates() {
+                let bound = self.powers.entry(curve).or_insert_with(|| curve.bounds());
+                bound.append(Source::Power(curve), contract, &mut options);
+            }
+            return Some((source, options));
+        }
+        let (arg, source, bounds) = if let Some((f, b)) =
             polynomial(a, source).and_then(|f| Some((f, Bounds::derive(f.c)?)))
         {
-            (f.arg?, Source::Cubic(f.c), b, true)
+            (f.arg?, Source::Cubic(f.c), b)
         } else {
-            let (arg, recipe, b, small) = symbolic::derive(a, source, self)?;
-            (arg, Source::Smooth(recipe), b, small)
+            let (arg, recipe, b) = symbolic::derive(a, source, self)?;
+            (arg, Source::Smooth(recipe), b)
         };
-        let mut options = vec![];
+        bounds.append(source, contract, &mut options);
+        Some((arg, options))
+    }
+}
+impl Bounds {
+    fn append(self, source: Source, contract: &Precision, options: &mut Vec<(Table, Certificate)>) {
         for strategy in [Strategy::Nearest, Strategy::Linear] {
-            if let Some((intervals, cert)) = bounds.choose(strategy, contract) {
+            if let Some((intervals, cert)) = self.choose(strategy, contract) {
                 let table = Table {
                     source: source.clone(),
                     intervals,
                     strategy,
                     packed: false,
                 };
-                if packable && strategy == Strategy::Linear && intervals <= PACKED_MAX {
+                if self.packable && strategy == Strategy::Linear && intervals <= PACKED_MAX {
                     options.push((
                         Table {
                             packed: true,
@@ -247,11 +278,28 @@ impl Derivatives {
                 options.push((table, cert));
             }
         }
-        Some((arg, options))
     }
 }
 
 impl Table {
+    pub(crate) fn roots(&self) -> usize {
+        match &self.source {
+            Source::Power(c) => c.roots,
+            _ => 0,
+        }
+    }
+    pub(crate) fn read_at(
+        &self,
+        a: &mut ExprArena,
+        arg: ExprId,
+        reader: impl FnOnce(&mut ExprArena, ExprId) -> ExprId,
+    ) -> ExprId {
+        if let Source::Power(curve) = &self.source {
+            curve.read(a, arg, reader)
+        } else {
+            reader(a, arg)
+        }
+    }
     pub(crate) fn len(&self) -> u32 {
         self.intervals + u32::from(self.strategy == Strategy::Linear)
     }
@@ -267,7 +315,8 @@ impl Table {
         });
         let c = match &self.source {
             Source::Cubic(c) => *c,
-            Source::Smooth(recipe) => return derivatives.0[recipe].samples(positions),
+            Source::Power(curve) => return positions.map(|(p, q)| curve.sample(p, q)).collect(),
+            Source::Smooth(recipe) => return derivatives.smooth[recipe].samples(positions),
         };
         positions
             .map(|(p, q)| {
@@ -345,7 +394,7 @@ mod tests {
         let (arg, first) = cache.offers(&a, x, &proof(510)).unwrap();
         assert_eq!(arg, t);
         let (_, second) = cache.offers(&a, y, &proof(1020)).unwrap();
-        assert_eq!(cache.0.len(), 1);
+        assert_eq!(cache.smooth.len(), 1);
         for (table, cert) in first {
             assert!(
                 second
@@ -372,7 +421,7 @@ mod tests {
         assert!(cache.offers(&a, cos, &proof(510)).is_none());
         let t2 = a.push_binary(O::Mul, t, t);
         let t4 = a.push_binary(O::Mul, t2, t2);
-        let (_, _, b, _) = symbolic::derive(&a, t4, &mut cache).unwrap();
+        let (_, _, b) = symbolic::derive(&a, t4, &mut cache).unwrap();
         assert_eq!((b.twice_slope, b.curvature), (8, 12));
         let cos = a.push_unary(O::Cos, t);
         let (.., tables) = cache.offers(&a, cos, &proof(510)).unwrap();
