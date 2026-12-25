@@ -1,8 +1,8 @@
-//! Sweep order for the base-62 production rule set
+//! Sweep order for production and the historical 62-rule comparison
 //! (docs/results/2026-09-01-rule-order-real-kernels.md).
 //!
 //! `all_rules()` is a `Vec`, and a `Saturation` sweeps it in order —
-//! every saturation round applies rule 0, then rule 1, ..., then rule 61.
+//! each saturation round visits the rules in sequence.
 //! Which rule fires *first* inside a round, when several match the same
 //! e-class, changes what an early-terminated sweep (an iteration cap, a
 //! class cap, a wall-clock deadline) has done by the time it stops. Round 2
@@ -19,9 +19,32 @@
 //! returns `all_rules()` verbatim, and every other variant is reached only
 //! by a caller that explicitly asks for it.
 
-use super::rewrite::Rewrite;
+use super::{rewrite::Rewrite, rules::rule_label};
 
-/// Which order to sweep the base-62 rule set in.
+pub(crate) const FITTED_LABELS: &str = include_str!("graph/clock.rules");
+
+type Sweep = Vec<Box<dyn Rewrite>>;
+
+// Round 2 and NumericFirst apply positional indices to the same historical
+// macro vocabulary. Validate names in order before using those indices.
+pub(crate) fn registered(rules: Sweep) -> (Sweep, Sweep) {
+    let (extras, base): (Sweep, Sweep) = rules.into_iter().partition(|r| {
+        crate::math::laws::LAWS
+            .iter()
+            .any(|law| law.name == r.name())
+    });
+    assert_eq!(base.len(), NUMERIC_FIRST_ORDER.len());
+    for (r, label) in base.iter().zip(FITTED_LABELS.lines()) {
+        assert_eq!(
+            rule_label(r.as_ref()),
+            label,
+            "registered rule order changed"
+        );
+    }
+    (base, extras)
+}
+
+/// Which order to sweep the supplied rule set in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleOrder {
     /// `all_rules()` verbatim — what ships today.
@@ -29,7 +52,7 @@ pub enum RuleOrder {
     /// [`NUMERIC_FIRST_ORDER`]: descending TRAIN strict-positive rate, ties
     /// broken by ascending production index.
     NumericFirst,
-    /// A Fisher-Yates shuffle of the base-62, seeded.
+    /// A seeded Fisher-Yates shuffle.
     Shuffled(u64),
 }
 
@@ -43,17 +66,21 @@ impl core::fmt::Display for RuleOrder {
     }
 }
 
-/// Build the base-62 rule set in `order`. Always the same 62 rules
-/// (`super::all_rules()`'s multiset) — only the sequence changes, so a
-/// caller comparing arms never has to worry about a rule being present in
-/// one arm and absent in another.
+/// Build the full production rule set in `order`. Only the sequence changes.
+#[cfg(any(feature = "native-api", test))]
 #[must_use]
 pub fn build_rule_set(order: RuleOrder) -> Vec<Box<dyn Rewrite>> {
+    ordered(super::all_rules(), order)
+}
+
+pub(crate) fn ordered(rules: Vec<Box<dyn Rewrite>>, order: RuleOrder) -> Vec<Box<dyn Rewrite>> {
     match order {
-        RuleOrder::Production => super::all_rules(),
+        RuleOrder::Production => rules,
         RuleOrder::NumericFirst => {
-            let mut base: Vec<Option<Box<dyn Rewrite>>> =
-                super::all_rules().into_iter().map(Some).collect();
+            // The report only priced the registered vocabulary. Preserve its
+            // exact ordering, then append unfitted rules in declaration order.
+            let (base, extra) = registered(rules);
+            let mut base: Vec<_> = base.into_iter().map(Some).collect();
             NUMERIC_FIRST_ORDER
                 .iter()
                 .map(|&i| {
@@ -61,10 +88,11 @@ pub fn build_rule_set(order: RuleOrder) -> Vec<Box<dyn Rewrite>> {
                         panic!("build_rule_set: NumericFirst index {i} visited twice")
                     })
                 })
+                .chain(extra)
                 .collect()
         }
         RuleOrder::Shuffled(seed) => {
-            let mut rules = super::all_rules();
+            let mut rules = rules;
             fisher_yates(&mut rules, seed);
             rules
         }
@@ -228,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn numeric_first_is_a_reordering_of_the_same_62_rules() {
+    fn numeric_first_is_a_reordering_of_the_same_rules() {
         let numeric = build_rule_set(RuleOrder::NumericFirst);
         let mut numeric_names: Vec<String> = numeric.iter().map(|r| r.name().to_string()).collect();
         let mut all_names: Vec<String> = super::super::all_rules()
@@ -245,7 +273,7 @@ mod tests {
         let s1 = build_rule_set(RuleOrder::Shuffled(1));
         let s2 = build_rule_set(RuleOrder::Shuffled(2));
         let s3 = build_rule_set(RuleOrder::Shuffled(3));
-        assert_eq!(s1.len(), 62);
+        assert_eq!(s1.len(), super::super::all_rules().len());
         let names = |rules: &[Box<dyn Rewrite>]| -> Vec<String> {
             rules.iter().map(|r| r.name().to_string()).collect()
         };

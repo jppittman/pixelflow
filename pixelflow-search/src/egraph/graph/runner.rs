@@ -2036,7 +2036,9 @@ mod tests {
         let sum = arena.push_binary(pixelflow_ir::OpKind::Add, xx, yy);
         let dist = arena.push_unary(pixelflow_ir::OpKind::Sqrt, sum);
         let doubled = arena.push_binary(pixelflow_ir::OpKind::Add, dist, dist);
-        let root = arena.push_binary(pixelflow_ir::OpKind::Sub, doubled, doubled);
+        // A product on the right would let subtract-product change this
+        // class before the masked canonicalization can match it again.
+        let root = arena.push_binary(pixelflow_ir::OpKind::Sub, doubled, x);
         (arena, root)
     }
 

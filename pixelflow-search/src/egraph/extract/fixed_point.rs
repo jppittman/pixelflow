@@ -7,7 +7,7 @@ use super::decision::{
 };
 use super::{
     Candidate, CostFunction, ENode, Edit, Live, LiveTable, OpKind, Priced, Settlement, Settling,
-    SharedPricer, StageRecorder, TieBreak, Work, incremental::Projection,
+    SharedPricer, StageRecorder, TieBreak, Work, incremental::Frontier,
 };
 use alloc::vec::Vec;
 
@@ -308,19 +308,20 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                 return Some(());
             }
             let mut changed = false;
-            let mut projection = Projection::new(self, &todo, history);
+            let mut frontier = Frontier::new(self, &todo, history);
             let sites: Vec<_> = self
                 .visits(&eligible, Sweep::Root)
                 .into_iter()
                 .filter_map(|live| {
-                    let alternatives = projection.remaining(self, live);
+                    let alternatives = frontier.remaining(self, live);
                     (!alternatives.is_empty()).then_some((live, alternatives))
                 })
                 .collect();
             if sites.is_empty() {
                 return Some(());
             }
-            'sweep: for batch in sites.chunks(Projection::<W>::SITES) {
+            let mut projection = frontier.schedule(self, &sites);
+            'sweep: for batch in sites.chunks(projection.batch_size()) {
                 projection.project(self, batch);
                 for (lane, &(live, ref alternatives)) in batch.iter().enumerate() {
                     // Reverse postorder of chosen use edges. Include off-root
@@ -386,7 +387,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                             self.best[id] = Some((price, chosen.idx()));
                         }
                     }
-                    if changed && let Some(history) = &mut projection.history {
+                    if changed && let Some(history) = &mut projection.frontier.history {
                         history.invalidate(readers.iter().chain(&outside).copied());
                     }
                     for id in readers.drain(..).chain(outside.drain(..)) {
@@ -401,7 +402,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                 return Some(());
             }
             first = false;
-            history = projection.history;
+            history = projection.frontier.history;
             for id in todo.drain(..) {
                 active[id] = false;
             }

@@ -1,7 +1,7 @@
 # Rewrite declarations as sparse GF(2) matrices
 
-**Status** The ordinary optimizer compiles the 59 paired declarations once.
-The other nine runtime rules retain their computed actions. All 68 use
+**Status** The ordinary optimizer compiles the paired declarations once.
+The nine computed runtime rules retain their actions. All rules use
 the same proposal, legality, budget and commit path.
 
 [Factoring as a port projection](2026-12-23-factoring-as-a-port-projection.md)
@@ -81,8 +81,21 @@ fails explicitly. The graph owns hash-consing, legality and provenance.
 
 ## Dispatch after the extractor refactor
 
-The [runtime roster](../../pixelflow-search/src/egraph/rules.rs) has 68
-instances. The ordinary math and runtime rule sets share compiled programs.
+The [runtime roster](../../pixelflow-search/src/egraph/rules.rs) includes
+[guarded declarations](../../pixelflow-search/src/math/laws.rs) for powers,
+roots, cancellation and residuals. Repeated variables must agree before a
+predicate checks the canonical bindings. For example, raising an even power
+to a fractional exponent needs the magnitude of the base. Only exact integer
+literals prove exponent parity. Composition declines a predicate it cannot
+transport through substitution.
+
+The [fitted clock](../../pixelflow-search/src/egraph/graph/clock.rs) binds
+its original columns by rule identity. The additional declarations have no
+rule-specific coefficient in that fit. Their ordered operand paths still
+contribute. The training harness checks the ordered vocabulary and collects
+new measurements when that vocabulary changes.
+
+The ordinary math and runtime rule sets share compiled programs.
 Power recurrence computes a literal. Constant folding, differentiation
 and six fold rules also require computed actions. These nine retain their
 implementations. Losing a template on a paired rule is an error.

@@ -50,27 +50,54 @@ pub struct Prices {
 
 impl Default for Prices {
     fn default() -> Self {
-        Self {
-            dense: Weights {
-                lanes: 1,
-                calibrated_ns: 1,
-                output: 1,
-                ..Weights::ZERO
-            },
-            sparse: Weights {
-                active: 4,
-                output: 1,
-                ..Weights::ZERO
-            },
-            incremental: Weights {
-                changed: 5,
-                ..Weights::ZERO
-            },
-        }
+        Self::DEFAULT
     }
 }
 
 impl Prices {
+    /// Stock traversal prices for fixed-operand products.
+    pub const DEFAULT: Self = Self {
+        dense: Weights {
+            lanes: 1,
+            calibrated_ns: 1,
+            output: 1,
+            ..Weights::ZERO
+        },
+        sparse: Weights {
+            active: 4,
+            output: 1,
+            ..Weights::ZERO
+        },
+        incremental: Weights {
+            changed: 5,
+            ..Weights::ZERO
+        },
+    };
+    /// One legal product with its actual storage footprint. A richer
+    /// schedule can price several operand layouts on the same frontier.
+    pub(super) fn point<P: Copy + Into<Traversal>>(
+        self,
+        plan: P,
+        work: Inputs,
+        scratch_bytes: usize,
+    ) -> Point<P> {
+        let weights = match plan.into() {
+            Traversal::Dense => self.dense,
+            Traversal::Sparse => self.sparse,
+            Traversal::Incremental => self.incremental,
+        };
+        Point {
+            plan,
+            scratch_bytes,
+            latency: Duration::from_nanos(
+                weights
+                    .dot(work)
+                    .try_into()
+                    .expect("projection price overflow"),
+            ),
+        }
+    }
+
     /// Project all legal traversals onto the same latency and scratch
     /// frontier as panel and split plans. An absent footprint rules out
     /// the regular product. A first projection has no reusable state.
@@ -81,24 +108,16 @@ impl Prices {
         dense_bytes: Option<usize>,
         delta: Delta,
     ) -> Frontier<Traversal> {
-        let [d, s, i] = work.project([self.dense, self.sparse, self.incremental]);
         let points = [
-            (Traversal::Dense, d, dense_bytes),
-            (Traversal::Sparse, s, Some(0)),
+            (Traversal::Dense, dense_bytes),
+            (Traversal::Sparse, Some(0)),
             (
                 Traversal::Incremental,
-                i,
                 (delta == Delta::Available).then_some(0),
             ),
         ]
         .into_iter()
-        .filter_map(|(plan, score, bytes)| {
-            Some(Point {
-                plan,
-                scratch_bytes: bytes?,
-                latency: Duration::from_nanos(score.try_into().expect("projection price overflow")),
-            })
-        })
+        .filter_map(|(kind, bytes)| Some(self.point(kind, work, bytes?)))
         .collect();
         Frontier::from_points(points)
     }

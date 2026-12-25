@@ -35,12 +35,6 @@ use crate::egraph::{EClassId, EGraph, ENode, Rewrite, RewriteAction, RootShapes}
 use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::{ExprArena, ExprId};
 
-const EPSILON: f32 = 1e-6;
-
-fn const_eq(val: f32, target: f32) -> bool {
-    (val - target).abs() < EPSILON
-}
-
 /// Extract the constant value from an e-class, if any node is a constant.
 fn eclass_const(egraph: &EGraph, id: EClassId) -> Option<f32> {
     for node in egraph.nodes(id) {
@@ -98,7 +92,7 @@ impl Rewrite for PowSpecialValue {
         }
 
         let exp_val = eclass_const(egraph, children[1])?;
-        if !const_eq(exp_val, self.target_exponent) {
+        if exp_val != self.target_exponent {
             return None;
         }
 
@@ -214,13 +208,11 @@ impl Rewrite for PowerRecurrence {
 
         let n = eclass_const(egraph, children[1])?;
         // Only for integer n ≥ 3 (n=2 handled by PowSpecialValue, n=1 likewise)
-        if n < 2.5 || (n - n.round()).abs() > EPSILON {
+        // A nearby fractional exponent does not have the same real domain.
+        if !(3.0..=8.0).contains(&n) || n.fract() != 0.0 {
             return None;
         }
-        let n_int = n.round() as i32;
-        if n_int > 8 {
-            return None;
-        } // Don't explode large powers
+        let n_int = n as i32;
 
         let x = children[0];
         Some(RewriteAction::PowerRecurrence {
@@ -383,7 +375,7 @@ impl Rewrite for ExpandSquare {
         }
 
         let exp_val = eclass_const(egraph, children[1])?;
-        if !const_eq(exp_val, 2.0) {
+        if exp_val != 2.0 {
             return None;
         }
 

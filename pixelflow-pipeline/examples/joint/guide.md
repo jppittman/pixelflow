@@ -413,7 +413,14 @@ including native emission. Quiescence can finish the search early.
 
 ### Corrected native viewport and kernel weighting
 
-The native 64×64 suite uses `pixel64-v2`. At origin zero each of the twelve
+The native 64×64 suite records `pixel64-v2/<rule fingerprint>` using the
+ordered runtime vocabulary. Recollect forks and corners whenever it changes.
+Keep earlier data and gates with the compiler revision that produced them.
+The direct model format carries that fingerprint, alongside the explicit
+ordered labels on rewrite gates. The separately shipped clock binds by
+rule identity and has no fitted coefficient for newly added laws.
+
+At origin zero each of the twelve
 authored ports receives (coordinate − 32) × half / 32 before its clamp.
 The five held-out ports use that adapter through the common evaluation
 fixtures. The other seven held-out kernels already use pixel coordinates.
@@ -492,7 +499,7 @@ match. Only fitting discovers paths. The model reads its selected positions
 on demand and has no whole-kernel feature budget. Input, term and image
 identities check experiment replay only.
 
-Start in a new directory. Set `previous` to the pixel64-v2 run directory
+Start in a new directory. Set `previous` to the matching pixel64-v2 run directory
 from the preceding example and `lab` to an absolute joint_credit executable.
 
 ```bash
@@ -572,6 +579,22 @@ There is no fixed-size vector representing the source. An absent path has
 no token. The input dictionary retains frequent distinctions across the
 cases that executed each decision. The held-out shaders never nominate
 probes. Check `support.json` for absent evidence.
+
+The corpus appends `routing/coverage` when the registry includes
+`costs.extraction.routing`. This packed gradient has a precision requirement
+so legal lane layouts can compete on targets that offer them. Earlier
+schema revisions retain their case order. Rebuild the census and both
+fits after adding cases or changing the registry.
+
+The second local pass probes the complement of a path match. A case
+supports this direction when at least one sampled site in its scope
+misses the token, including when the port is absent. A mixed case can
+support both directions. The count of sampled sites follows the same
+first-sixteen and power-of-two schedule as the collector. Each paired
+static trial uses the same inputs. A scope hit alone gives no evidence
+that the target row changed. See the observed weights in `updates.jsonl`.
+A row with only positive evidence runs in the first pass and reports
+missing complement support in the second.
 
 In each of two rounds, compare a constant gate and a path-dependent gate on
 the same row pairs, input cases and seeds. Interleave the two fits in ABBA

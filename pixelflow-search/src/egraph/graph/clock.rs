@@ -7,6 +7,7 @@ use super::{EGraph, ENode};
 #[cfg(test)]
 use crate::contraction::rows;
 use crate::contraction::rows::Plan;
+use crate::math::laws::LAWS;
 use pixelflow_ir::{
     arena::{BufferDecl, BufferIdentity},
     contraction::PackedRows,
@@ -165,9 +166,10 @@ impl RankTable {
         let columns = bind(rules);
         if std::env::var_os("PF_PATH_AUDIT").is_some() {
             eprintln!(
-                "CLOCK_USE host {} {}",
+                "CLOCK_USE host {} {} unfitted_rules={}",
                 table.query_stride,
-                table.scores.len()
+                table.scores.len(),
+                columns.iter().filter(|&&c| usize::from(c) > FULL).count()
             );
         }
         Checked { table, columns }
@@ -211,36 +213,44 @@ impl RankTable {
     }
 }
 
-// The 69-column checkpoint includes an optional select implementation after
-// the six runtime fold rules. This compiler registers 62 macro rules and 68
-// runtime rules. A product grammar adds pair-folds, which never aliases the
-// checkpoint's select column. Its ordered paths still score normally.
-const MACRO: usize = 62;
+// The checkpoint's macro, fold, optional select and product columns retain
+// their labels. Additional laws have unfitted columns and still score through
+// the shared ordered operand paths.
+const MACRO: usize = super::super::rule_order::NUMERIC_FIRST_ORDER.len();
 const RUNTIME: usize = 68;
 const FULL: usize = 69;
 const PRODUCT: usize = FULL + 1;
-const LABELS: &str = include_str!("clock.rules");
+const COLUMNS: usize = PRODUCT + LAWS.len();
+
+fn names() -> impl Iterator<Item = &'static str> {
+    LABELS
+        .lines()
+        .chain(["pair-folds"])
+        .chain(LAWS.iter().map(|law| law.name))
+}
+const LABELS: &str = super::super::rule_order::FITTED_LABELS;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Checked<'a> {
     table: &'a RankTable,
-    columns: [u8; PRODUCT],
+    columns: [u8; COLUMNS],
 }
 
-fn bind(rules: &RuleSet) -> [u8; PRODUCT] {
-    static COLUMNS: OnceLock<BTreeMap<RuleId, u8>> = OnceLock::new();
-    let registry = COLUMNS.get_or_init(|| {
+fn bind(rules: &RuleSet) -> [u8; COLUMNS] {
+    static REGISTRY: OnceLock<BTreeMap<RuleId, u8>> = OnceLock::new();
+    let registry = REGISTRY.get_or_init(|| {
         assert_eq!(LABELS.lines().count(), FULL, "truncated clock vocabulary");
         assert_eq!(LABELS.lines().last(), Some("select-implementation"));
         let mut slots = BTreeMap::new();
-        for (i, name) in LABELS.lines().chain(["pair-folds"]).enumerate() {
-            let old = slots.insert(RuleId::from_label(name), (i + 1) as u8);
+        for (i, name) in names().enumerate() {
+            let slot = u8::try_from(i + 1).expect("clock rule column overflow");
+            let old = slots.insert(RuleId::from_label(name), slot);
             assert!(old.is_none(), "duplicate clock rule {name}");
         }
         slots
     });
-    let mut columns = [0; PRODUCT];
-    let mut seen = [false; PRODUCT];
+    let mut columns = [0; COLUMNS];
+    let mut seen = [false; COLUMNS];
     for (i, id) in rules.ids().iter().enumerate() {
         let &column = registry
             .get(id)
@@ -254,10 +264,14 @@ fn bind(rules: &RuleSet) -> [u8; PRODUCT] {
         seen[slot] = true;
         columns[i] = column;
     }
-    let count = rules.len() - usize::from(seen[FULL]);
+    let count = seen[..FULL].iter().filter(|&&present| present).count();
+    // A historical grammar has no appended laws. A partially installed
+    // extension would make an old experiment silently use a different grammar.
+    let added = seen[PRODUCT..].iter().filter(|&&present| present).count();
     assert!(
         (matches!(count, RUNTIME | FULL) || count == MACRO && !seen[FULL])
-            && seen[..count].iter().all(|&found| found),
+            && seen[..count].iter().all(|&found| found)
+            && (added == 0 || added == LAWS.len()),
         "unsupported clock vocabulary: {columns:?}"
     );
     columns
@@ -370,7 +384,7 @@ mod tests {
                 if label == "pair-folds" {
                     assert_eq!(c, PRODUCT);
                 } else {
-                    assert_eq!(LABELS.lines().nth(c - 1), Some(label.as_str()));
+                    assert_eq!(names().nth(c - 1), Some(label.as_str()));
                 }
             }
         }
@@ -378,7 +392,34 @@ mod tests {
         rules.reverse();
         let binding = bind(&RuleSet::new(rules));
         assert_eq!(binding[0] as usize, MACRO);
-        assert_eq!(binding[MACRO - 1], 1);
+        assert_eq!(binding[MACRO + LAWS.len() - 1], 1);
+    }
+
+    #[test]
+    fn registered_macro_columns_survive_new_laws_without_aliasing() {
+        let (base, _) = super::super::super::rule_order::registered(crate::math::all_rules());
+        let historical = bind(&RuleSet::new(base));
+        assert!(
+            historical[..MACRO]
+                .iter()
+                .copied()
+                .map(usize::from)
+                .eq(1..=MACRO)
+        );
+        let table = packed(0);
+        for key in PRODUCT..=COLUMNS {
+            for q in 0..PATTERNS {
+                assert_eq!(table.column(q * table.query_stride, key as u64), 0);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported clock vocabulary")]
+    fn missing_only_one_new_law_is_rejected() {
+        let mut rules = crate::math::all_rules();
+        rules.retain(|r| r.name() != LAWS[0].name);
+        bind(&RuleSet::new(rules));
     }
 
     #[test]

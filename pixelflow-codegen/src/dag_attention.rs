@@ -4,9 +4,10 @@
 //! onto candidate keys in the live graph. No table keyed by source identity.
 pub mod batch;
 pub mod local;
-use crate::dag_query::query;
+use crate::{dag_query::query, packed::projection::Vector};
 use crate::{platform_frame_model, platform_search_model};
 use pixelflow_ir::Term;
+use pixelflow_search::contraction::rows::updates::Prices;
 use pixelflow_search::egraph::decision::{
     Coefficients, DecisionSchema, Observation, SearchModel, Site,
 };
@@ -24,8 +25,7 @@ pub struct Column {
 impl Column {
     #[must_use]
     pub fn score(&self, q: Query) -> bool {
-        let word = self.bits.iter().zip(q).fold(0, |a, (w, x)| a ^ (w & x));
-        self.bias ^ (word.count_ones() & 1 != 0)
+        self.bias ^ Vector::new(q, 1, Prices::default()).parity(&self.bits)
     }
     pub fn flip(&mut self, d: usize) {
         if d == batch::BIAS {
@@ -188,9 +188,15 @@ impl Policy {
         f.sync_all().unwrap();
     }
     fn project(&self, q: Query) -> BTreeMap<&str, bool> {
+        let vector = Vector::new(q, self.columns.len(), Prices::default());
         self.columns
             .iter()
-            .map(|(r, c)| (r.as_str(), (!self.fixed_caps || !budget(r)) && c.score(q)))
+            .map(|(r, c)| {
+                (
+                    r.as_str(),
+                    (!self.fixed_caps || !budget(r)) && (c.bias ^ vector.parity(&c.bits)),
+                )
+            })
             .collect()
     }
     #[must_use]

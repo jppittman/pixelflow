@@ -45,57 +45,103 @@ enum Mode {
     Static(usize),
     Local(usize),
 }
+struct Coordinate {
+    scope: String,
+    key: Key,
+    present: BTreeSet<usize>,
+    absent: BTreeSet<usize>,
+}
+
 struct Support {
     row: String,
-    // Gate candidates use structural variation only. No timings or validation
-    // programs enter the dictionary or the selection of training contexts.
-    keys: Vec<(String, Key, BTreeSet<usize>)>,
+    // A case can contain both polarities at different decision sites.
+    // Use sampled scope probes only, with no timings or held-out inputs.
+    keys: Vec<Coordinate>,
 }
 impl Support {
     fn new(row: &str, cases: &[Case]) -> Self {
-        let mut counts = BTreeMap::<(String, Key), BTreeSet<usize>>::new();
+        let mut counts = BTreeMap::<(String, Key), BTreeMap<usize, usize>>::new();
         for (i, c) in cases.iter().enumerate() {
             if !c.visits.counts.contains_key(row) {
                 continue;
             }
             for &scope in Local::scopes(row) {
                 if let Some(keys) = c.keys.get(scope) {
-                    for (k, _) in keys {
-                        counts
-                            .entry((scope.into(), k.clone()))
-                            .or_default()
-                            .insert(i);
+                    for (k, n) in keys {
+                        assert!(
+                            *n > 0 && *n <= census::samples(c.calls[scope]),
+                            "invalid sample count"
+                        );
+                        let column = counts.entry((scope.into(), k.clone())).or_default();
+                        assert!(column.insert(i, *n).is_none(), "duplicate scope probe");
                     }
                 }
             }
         }
-        let mut keys: Vec<_> = counts.into_iter().map(|((s, k), v)| (s, k, v)).collect();
+        let mut keys: Vec<_> = counts
+            .into_iter()
+            .map(|((scope, key), hits)| {
+                let absent = cases
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, case)| {
+                        let total = census::samples(*case.calls.get(&scope)?);
+                        (case.visits.counts.contains_key(row)
+                            && hits.get(&i).copied().unwrap_or(0) < total)
+                            .then_some(i)
+                    })
+                    .collect();
+                Coordinate {
+                    scope,
+                    key,
+                    present: hits.into_keys().collect(),
+                    absent,
+                }
+            })
+            .collect();
         let touched = cases
             .iter()
             .filter(|c| c.visits.counts.contains_key(row))
             .count();
-        keys.sort_by_key(|(_, k, v)| (Reverse(v.len() * (touched - v.len() + 1)), k.path.len()));
+        keys.sort_by_key(|c| {
+            (
+                Reverse(c.present.len() * (touched - c.present.len() + 1)),
+                c.key.path.len(),
+            )
+        });
         Self {
             row: row.to_owned(),
             keys,
         }
     }
-    fn pick(&self, mode: Mode) -> (Direction, BTreeSet<usize>) {
+    fn pick(&self, mode: Mode) -> Option<(Direction, BTreeSet<usize>)> {
         let n = match mode {
             Mode::Static(pass) | Mode::Local(pass) => pass,
         };
-        let (scope, key, cases) = &self.keys[n % self.keys.len()];
-        let selected = cases.clone();
+        // Match the static intervention to the exact contexts in which its
+        // conditional counterpart can fire, including complemented probes.
+        let flipped = n == 1;
+        let coord = self
+            .keys
+            .iter()
+            .cycle()
+            .skip(n)
+            .take(self.keys.len())
+            .find(|k| !flipped || !k.absent.is_empty())?;
         let conditional = matches!(mode, Mode::Local(_));
-        (
+        Some((
             Direction {
                 row: self.row.clone(),
-                scope: scope.clone(),
-                key: conditional.then(|| key.clone()),
-                complement: matches!(mode, Mode::Local(1)),
+                scope: coord.scope.clone(),
+                key: conditional.then(|| coord.key.clone()),
+                complement: conditional && flipped,
             },
-            selected,
-        )
+            if flipped {
+                coord.absent.clone()
+            } else {
+                coord.present.clone()
+            },
+        ))
     }
 }
 
@@ -109,7 +155,13 @@ fn plans(inputs: &[Support], mode: Mode, seed: u64) -> Vec<Plan> {
     let mut todo: Vec<_> = inputs
         .iter()
         .filter(|k| !k.keys.is_empty())
-        .map(|k| k.pick(mode))
+        .filter_map(|k| {
+            let pair = k.pick(mode);
+            if pair.is_none() {
+                eprintln!("no sampled complemented probe for {}", k.row);
+            }
+            pair
+        })
         .collect();
     rng.shuffle(&mut todo);
     todo.sort_by_key(|(_, set)| Reverse(set.len()));
@@ -126,7 +178,7 @@ fn plans(inputs: &[Support], mode: Mode, seed: u64) -> Vec<Plan> {
             inputs
                 .iter()
                 .filter(|s| s.row != x.row && !s.keys.is_empty())
-                .map(|s| s.pick(mode))
+                .filter_map(|s| s.pick(mode))
                 .max_by_key(|(_, b)| a.intersection(b).count())
                 .expect("no second row")
         } else {
@@ -136,6 +188,16 @@ fn plans(inputs: &[Support], mode: Mode, seed: u64) -> Vec<Plan> {
         rng.shuffle(&mut common);
         let mut rest: Vec<_> = a.symmetric_difference(&b).copied().collect();
         rng.shuffle(&mut rest);
+        // Even disjoint directions need one observed case each. They cannot
+        // demonstrate an interaction without both firing in one continuation.
+        if common.is_empty() {
+            let matches = |i: &usize| a.contains(i) != a.contains(&rest[0]);
+            let other = rest
+                .iter()
+                .position(matches)
+                .expect("empty contrast direction");
+            rest.swap(1, other);
+        }
         let mut chosen = common;
         chosen.extend(rest);
         chosen.truncate(5);
@@ -437,6 +499,43 @@ pub(super) fn fit(dir: &Path) {
 mod tests {
     use super::*;
     #[test]
+    fn complement_uses_misses_including_missing_ports_and_mixed_cases() {
+        let row = "allocation.evict";
+        let key = Key {
+            path: vec![1],
+            token: 31,
+        };
+        let case = |n| Case {
+            index: 0,
+            name: "toy".into(),
+            auxiliary: false,
+            visits: census::Visit {
+                counts: [(row.to_owned(), 1)].into(),
+                ..Default::default()
+            },
+            calls: [("eviction".into(), 33)].into(),
+            keys: [(
+                "eviction".into(),
+                if n == 0 {
+                    vec![]
+                } else {
+                    vec![(key.clone(), n)]
+                },
+            )]
+            .into(),
+        };
+        let support = Support::new(row, &[case(0), case(16), case(17)]);
+        assert_eq!(support.pick(Mode::Local(0)).unwrap().1, [1, 2].into());
+        for mode in [Mode::Static(1), Mode::Local(1)] {
+            assert_eq!(support.pick(mode).unwrap().1, [0, 1].into());
+        }
+        assert!(
+            Support::new(row, &[case(17)])
+                .pick(Mode::Local(1))
+                .is_none()
+        );
+    }
+    #[test]
     fn two_decisions_can_win_after_both_single_edits_lose() {
         assert_eq!(gains([40, 60, 55, 10]), [0, -20, -15, 30]);
         assert_eq!(gains([17; 4]), [0; 4]);
@@ -517,7 +616,7 @@ pub(super) fn contrast(dir: &Path) {
     let mut out = File::create_new(dir.join("contrast.jsonl")).expect("fresh contrast log");
     for row in eligible.difference(&changed) {
         let s = Support::new(row, &cases);
-        let (d, _) = s.pick(Mode::Local(0));
+        let (d, _) = s.pick(Mode::Local(0)).expect("missing original probe");
         let mut bias = d.clone();
         bias.key = None;
         let mut alternatives = std::array::from_fn(|_| proposal.clone());

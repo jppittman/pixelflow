@@ -204,5 +204,7 @@ pub use predictor::LatencyModel;
 mod panel;
 pub use panel::Panel;
 
+/// Plan Boolean demand under the same prices as parity and signed updates.
+pub mod demand;
 /// Price replacement and exact delta products with the same operands.
 pub mod updates;

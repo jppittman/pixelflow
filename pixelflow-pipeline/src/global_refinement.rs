@@ -2530,13 +2530,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn production_baseline_and_warm_start_preserve_the_lattice_selection() {
-        use pixelflow_search::egraph::native::Extraction;
-
-        let kernel = crate::shader_bench::named_shadertoy_kernel("kaleidoscope_fold")
-            .expect("missing shape-sensitive shader");
-        let shape = LatticeShape::new([64, 64]);
+    fn checked_baseline(kernel: &pixelflow_ir::Kernel, shape: LatticeShape) -> ProductionBaseline {
         let source = kernel.term();
         let baseline = ProductionBaseline::measure(source, shape).unwrap();
         let mut opt = ProductionBaseline::optimizer(shape);
@@ -2549,23 +2543,6 @@ mod tests {
 
         let g = &baseline.graph;
         let root = baseline.witness.root;
-        // Target-specific latencies can legitimately select the same witness
-        // at both extents. Isolate the extent by fixing the op prices as well
-        // as the saturated graph. Production equivalence above uses the host.
-        let fixed = pixelflow_search::egraph::decision::SearchModel::from_cost_model(
-            pixelflow_search::egraph::CostModel::latency_prior(),
-        );
-        let lattice = pixelflow_search::runtime::runtime_optimizer(shape)
-            .model(&fixed)
-            .extract(g, root, baseline.selected.stats.clone());
-        let (la, lr) = lattice.to_arena(g, root);
-        let point = Extraction::from_dp(g, root, &fixed.costs);
-        let (pa, pr) = point.to_arena();
-        assert!(
-            !la.subtree_eq(lr, &pa, pr),
-            "fixed-price control no longer distinguishes point pricing"
-        );
-
         let view =
             CompactGraphView::try_from_egraph(g, root, baseline.arena.uniforms().to_vec()).unwrap();
         let completion = view.deterministic_acyclic_completion();
@@ -2583,6 +2560,45 @@ mod tests {
                 assert_eq!(sigma[cid], completion[cid]);
             }
         }
+        baseline
+    }
+
+    #[test]
+    fn production_baseline_and_warm_start_preserve_the_lattice_selection() {
+        use pixelflow_ir::Kernel;
+        use pixelflow_search::egraph::native::Extraction;
+
+        let kernel = crate::shader_bench::named_shadertoy_kernel("kaleidoscope_fold")
+            .expect("missing shader");
+        let shape = LatticeShape::new([64, 64]);
+        checked_baseline(&kernel, shape);
+
+        // X + 2Y can fuse at a point. At frame extent the two Y terms
+        // can instead be added once per row. Keep the extent control
+        // independent of which legal spelling wins on the full shader.
+        let y = Kernel::y();
+        let control = Kernel::x().add(&y.add(&y));
+        let baseline = checked_baseline(&control, shape);
+        let g = &baseline.graph;
+        let root = baseline.witness.root;
+        // Target-specific latencies can legitimately select the same witness
+        // at both extents. Isolate the extent by fixing the op prices as well
+        // as the saturated graph. Production equivalence above uses the host.
+        let fixed = pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+            pixelflow_search::egraph::CostModel::latency_prior(),
+        );
+        let lattice = pixelflow_search::runtime::runtime_optimizer(shape)
+            .model(&fixed)
+            .extract(g, root, baseline.selected.stats.clone());
+        let (la, lr) = lattice.to_arena(g, root);
+        let point = Extraction::from_dp(g, root, &fixed.costs);
+        let (pa, pr) = point.to_arena();
+        assert_eq!(pa.at(pr).kind(), OpKind::MulAdd);
+        assert_eq!(la.at(lr).kind(), OpKind::Add);
+        assert!(
+            !la.subtree_eq(lr, &pa, pr),
+            "fixed-price control no longer distinguishes point pricing"
+        );
     }
 
     fn eval_fixture() -> (OpVocab, CircuitMatrixEvaluator, KernelSummaryCache) {

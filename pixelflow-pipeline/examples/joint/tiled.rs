@@ -116,6 +116,19 @@ pub struct Suite {
 }
 
 impl Suite {
+    // Compile a packed consumer with certified alternatives through the
+    // ordinary row entry. Scalar-only training inputs never price lane routing.
+    pub fn routing() -> Self {
+        use pixelflow_graphics::{Rgba8, colors::Rgba, unit::Unit};
+        let x = Kernel::x().mul(&Kernel::constant(1. / 128.));
+        let y = Kernel::y().mul(&Kernel::constant(1. / 256.));
+        let ramp = Unit::smooth_coverage(x.add(&y));
+        let pixels = Rgba::new(ramp, 0., 0., 1.).packed_for::<Rgba8>();
+        Self {
+            cases: vec![("routing/coverage", pixels)],
+        }
+    }
+
     pub fn new() -> Self {
         let (x, y) = (Kernel::x(), Kernel::y());
         let c = Kernel::constant;

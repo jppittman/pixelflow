@@ -13,6 +13,9 @@ impl Schema {
         use OpKind::{Add, Div, Ln, Log2, Mul, Neg, Pow, Recip, Sin, Sub};
         use RewriteAction as A;
 
+        if let Some((template, indices)) = &self.declaration {
+            return template.instantiate(indices.iter().map(|&i| wiring[i]).collect());
+        }
         let rhs = self
             .rhs
             .as_ref()
@@ -209,6 +212,6 @@ mod tests {
                 assert_eq!(actual.minted, reference.minted, "{}", rule.name());
             }
         }
-        assert_eq!(paired, 59);
+        assert_eq!(paired, 59 + crate::math::laws::LAWS.len());
     }
 }
