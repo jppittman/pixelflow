@@ -2,6 +2,7 @@
 //! A key picks a column of A. Project the authored query once and reuse it
 //! through selection and emission. Rule and binding columns also project
 //! onto candidate keys in the live graph. No table keyed by source identity.
+pub mod batch;
 pub mod local;
 use crate::dag_query::query;
 use crate::{platform_frame_model, platform_search_model};
@@ -27,7 +28,7 @@ impl Column {
         self.bias ^ (word.count_ones() & 1 != 0)
     }
     pub fn flip(&mut self, d: usize) {
-        if d == 512 {
+        if d == batch::BIAS {
             self.bias ^= true
         } else {
             self.bits[d / 64] ^= 1 << (d % 64)
@@ -38,7 +39,7 @@ impl Column {
 /// The constant column is available during fitting just like a structural bit.
 #[must_use]
 pub fn support(q: Query, d: usize) -> bool {
-    d == 512 || (q[d / 64] >> (d % 64)) & 1 != 0
+    d == batch::BIAS || (q[d / 64] >> (d % 64)) & 1 != 0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -236,7 +237,10 @@ impl Policy {
 
     #[must_use]
     pub fn bind_on(&self, q: Query, prior: &SearchModel) -> SearchModel {
-        let p = self.project(q);
+        self.install(q, prior, self.project(q))
+    }
+
+    fn install(&self, q: Query, prior: &SearchModel, p: BTreeMap<&str, bool>) -> SearchModel {
         if self.frame.is_some() && std::env::var_os("PF_PATH_AUDIT").is_some() {
             let active: Vec<_> = p.iter().filter_map(|(&r, &on)| on.then_some(r)).collect();
             eprintln!("DAG_POLICY {q:016x?} {active:?}");

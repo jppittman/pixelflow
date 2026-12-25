@@ -42,6 +42,7 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | [Guide](../pixelflow-search/src/nnue/guide/intent.md) | Ranking rule applications within an already legal search space |
 | [pixelflow-pipeline](../pixelflow-pipeline/intent.md) | Measurement tools, datasets and experiments |
 | [Collapse benchmark](../pixelflow-pipeline/src/collapse_bench/intent.md) | Kernel fixtures, compilation, execution and observations per run |
+| [Joint timing credit](../pixelflow-pipeline/examples/joint/intent.md) | Paired execution, sparse local queries, budget controls and training evidence |
 | [Training](../pixelflow-pipeline/src/training/intent.md) | Fitting and validating model parameters offline |
 | [pixelflow-ml](../pixelflow-ml/intent.md) | Harmonic feature maps and attention experiments sharing the graphics basis |
 

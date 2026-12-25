@@ -125,15 +125,15 @@ use core::time::Duration;
 /// A measured or predicted implementation. Bytes count temporary words only, excluding
 /// the caller's two inputs and the one output common to every schedule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Point {
-    pub plan: Plan,
+pub struct Point<P = Plan> {
+    pub plan: P,
     pub latency: Duration,
     pub scratch_bytes: usize,
 }
 
 /// Nondominated plans for a single product, ordered by increasing
 /// temporary storage and strictly decreasing latency.
-pub struct Frontier(Vec<Point>);
+pub struct Frontier<P = Plan>(Vec<Point<P>>);
 
 impl Frontier {
     /// Visit every legal plan fitting the profiling budget once. The caller
@@ -145,7 +145,7 @@ impl Frontier {
         max_bytes: usize,
         mut latency: impl FnMut(Plan) -> Duration,
     ) -> Self {
-        let mut points: Vec<_> = candidates(product)
+        let points: Vec<_> = candidates(product)
             .filter_map(|plan| {
                 let scratch_bytes = plan.work().scratch_words * size_of::<u32>();
                 (scratch_bytes <= max_bytes).then(|| Point {
@@ -155,6 +155,13 @@ impl Frontier {
                 })
             })
             .collect();
+        Self::from_points(points)
+    }
+}
+
+impl<P: Copy> Frontier<P> {
+    // The same dominance and tie rules apply to full plans and exact updates.
+    fn from_points(mut points: Vec<Point<P>>) -> Self {
         points.sort_by_key(|p| (p.scratch_bytes, p.latency));
         let mut fastest = None;
         points.retain(|p| {
@@ -170,7 +177,7 @@ impl Frontier {
     /// Includes the zero-scratch plan and any unsupported Pareto points
     /// that cannot win a linear scalarization.
     #[must_use]
-    pub fn points(&self) -> &[Point] {
+    pub fn points(&self) -> &[Point<P>] {
         &self.0
     }
 
@@ -178,8 +185,8 @@ impl Frontier {
     /// to a hard scratch limit. Equal costs favor the smaller workspace.
     /// A zero penalty selects the fastest feasible point.
     #[must_use]
-    pub fn pick(&self, max_bytes: usize, penalty_per_mib: Duration) -> Point {
-        let score = |p: &Point| {
+    pub fn pick(&self, max_bytes: usize, penalty_per_mib: Duration) -> Point<P> {
+        let score = |p: &Point<P>| {
             p.latency.as_nanos() * (1 << 20) + penalty_per_mib.as_nanos() * p.scratch_bytes as u128
         };
         self.0
@@ -187,7 +194,7 @@ impl Frontier {
             .take_while(|p| p.scratch_bytes <= max_bytes)
             .copied()
             .min_by_key(score)
-            .expect("flat traversal always uses zero scratch")
+            .expect("expected a feasible zero-scratch traversal")
     }
 }
 
@@ -196,3 +203,6 @@ pub use predictor::LatencyModel;
 
 mod panel;
 pub use panel::Panel;
+
+/// Price replacement and exact delta products with the same operands.
+pub mod updates;
