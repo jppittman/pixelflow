@@ -1,7 +1,8 @@
 # Rewrite declarations as sparse GF(2) matrices
 
-**Status** Experimental, in PixelFlow search. This records what the existing
-declarations can express. The production legality check remains in place.
+**Status** The ordinary optimizer compiles the 59 paired declarations once.
+The other nine runtime rules retain their computed actions. All 68 use
+the same proposal, legality, budget and commit path.
 
 [Factoring as a port projection](2026-12-23-factoring-as-a-port-projection.md)
 generalizes to every rule with a pair of templates. A template tells us
@@ -57,71 +58,79 @@ numeric transformations.
 
 ## Implementation
 
-The [generator](../../pixelflow-search/src/egraph/graph/matrices.rs) reads
-the same [Rewrite](../../pixelflow-search/src/egraph/rewrite.rs) declarations
-as the compiler. It retains first-occurrence pivots, sparse port rows, literals
-and operator labels. Replacement construction uses the declared arena's
-allocation order and the existing [Plan](../../pixelflow-search/src/egraph/fold_rules.rs)
-interface. The compiler still owns hash-consing, legality and provenance.
-Only gate templates over declared operators, literals and metavariables are
-supported. A new unsupported declaration fails explicitly.
+The [generator](../../pixelflow-search/src/egraph/graph/matrices.rs)
+reads both sides of a [Rewrite](../../pixelflow-search/src/egraph/rewrite.rs)
+in independent arenas. It resolves every input and output use directly
+to the first left-hand occurrence. The factors $S$, $D$ and $R$ explain
+the derivation. Only the test that checks the inventory constructs them.
+
+The [matcher](../../pixelflow-search/src/egraph/graph/matrices/production.rs)
+compiles the left side into operator tests and joins on canonical producers.
+Guards and admissible permutations are part of the contract. For example,
+commutativity skips equal ports, reciprocal square root admits a division
+spelling, and power rules retain their literal predicates. For reverse
+angle addition, the [product join](../../pixelflow-search/src/egraph/graph/matrices/production/products.rs)
+indexes compatible angles before enumerating bindings. It preserves their
+multiplicity and order for the learner. A constant Pythagorean replacement
+needs only proof that a shared angle exists.
+
+The [replacement](../../pixelflow-search/src/egraph/graph/matrices/output.rs)
+maps supported right-hand shapes to typed edits. Preview and commit see
+the same producers in the same allocation order. An unsupported shape
+fails explicitly. The graph owns hash-consing, legality and provenance.
 
 ## Dispatch after the extractor refactor
 
-The [64×64 replay](../../pixelflow-pipeline/examples/integration_replay.rs)
-opts into `RuleSet::checked_runtime_matrices()` through the optimizer's
-existing rule-set parameter. The refactored search supplies the same ordered
-sites and the same budget to this rule set. Each call first asks the
-ordinary rule whether the site is admissible. On success the matrix
-matcher looks for an ordered binding, then permits commutative port swaps
-if necessary. It constructs a plan from the right side and previews both
-edits in the current graph. The matrix plan goes to the caller only if
-the predicted root and fresh nodes agree in allocation order.
-
 The [runtime roster](../../pixelflow-search/src/egraph/rules.rs) has 68
-instances in this integration. 59 have both templates. Power recurrence
-has only the left side because the exponent and new literal require
-computation. Constant folding, differentiation and six fold rules supply
-root filters alone. The historical 69-rule experiment also included a
-guarded select implementation. That separate rule is absent here.
+instances. The ordinary math and runtime rule sets share compiled programs.
+Power recurrence computes a literal. Constant folding, differentiation
+and six fold rules also require computed actions. These nine retain their
+implementations. Losing a template on a paired rule is an error.
 
-`MatrixAudit` counts successful matcher returns, including previews, repeats
-and candidates the caller may later decline. It records ordered plans, plans
-requiring a transpose and three reasons for retaining the original action
-(missing template pair, missing binding or different edit). A disagreement
-can be a choice between valid factorizations. The [binding row](2026-12-22-search-decision-matrices.md#scheduling-legal-bindings)
-schedules the legal products and shared ports. Its default takes the first
-product pair with any shared port. A declaration probe may prefer a later
-ordered pair with a different common producer. The audit preserves the
-scheduled edit on disagreement. Changing the binding weights changes the
-actual search, including in the ordinary runner with the audit disabled.
+The [binding row](2026-12-22-search-decision-matrices.md#scheduling-legal-bindings)
+ranks each eligible product pair and port orientation. The default selects
+the first pair with a shared operand. A different ranking can select a
+different factor. Discovery, proposal budgeting, extraction and emission
+are shared by the ordinary optimizer and the instrumented replay.
 
-Both paths use ordinary saturation and the sharing-aware extractor. The
-checked profile deliberately pays for both matchers. It measures wiring
-coverage and verifies dispatch. Timing it would include the reference
-work. The older incremental index, declaration-only traversal, and the
-[learned ordering proposal](2026-12-23-rewrite-rules-are-kernels.md)
-are separate experiments. Only the four-bit factor projection runs by
-default in this integration.
+The [64×64 replay](../../pixelflow-pipeline/examples/integration_replay.rs)
+attaches counters to the same programs via `RuleSet::checked_runtime_matrices()`.
+Counts include previews, repeated matches and proposals subsequently declined.
+The old second matcher and fallback comparison are gone. Their two audit
+columns remain zero for compatibility. The independent [differential tests](../../pixelflow-search/src/egraph/graph/matrices/differential.rs)
+exercise the original handwritten callbacks, compare guards and ordered
+edits for every paired rule, and compare competing binding keys. They also
+cover stale class IDs and multiple witnesses. The historical subscription
+index and a learned traversal are separate choices.
 
-Even a pair does not describe every guard. The commutativity matcher skips
-equal ports. Reciprocal square root admits a division spelling outside its
-template. A power law can use the compiler's existing constant predicate.
-An ordered declaration is therefore a structural law, with empirical
-coverage measured separately from the full match contract.
+## Boolean difference of a bound rule
+
+Use one switch for a complete legal edit. Hold the incoming graph, policy
+and budget fixed. For an observable word $C$, use the [exact change through
+nonlinear gates](2026-12-23-rewrite-rules-are-kernels.md#exact-changes-through-nonlinear-gates)
+
+$$
+D_u C=C(0)\oplus C(1).
+$$
+
+Propagate the original value and its change together. A shared producer
+changes on both incoming edges of a gate. For example, at $a=b=0$, changing
+both bits to one changes $ab$ by one. The two first-order terms vanish.
+The interaction $\Delta a\,\Delta b$ supplies the entire answer. The factored
+computation already describes these uses. No separate derivative matrix
+or expansion into algebraic normal form is required.
+
+Equivalent expressions preserve the value in the declared algebra. A useful
+optimization signal comes from changes to the implementation or its cost.
+Compare the reconstructed cost words to determine direction. Actual runtime
+credit still requires matched downstream measurements. A matching count
+alone gives no timing information.
 
 ## Composition as a test
 
-The generated fixtures instantiate distinct inputs and coincident inputs
-under every binary commutative port mask. The independent template evaluator
-checks the resulting ordered graph up to a bijection on newly allocated IDs.
-Handwritten edits are also compared with exact ID order. If they differ,
-the test tries one existing law at the replacement root using
-[template composition](../../pixelflow-search/src/egraph/template.rs).
-
-For all four expand-square fixtures the search finds
-**expand-square followed by reverse-associative(Add)**. This recovers
-$(a^2+2ab)+b^2$ from $a^2+(2ab+b^2)$ while keeping the frozen template grid
-and the executable rule unchanged. That diagnostic proves this particular
-composition on these fixtures. It does not authorize additional rewrites
-in the emitting path.
+The original expand-square template grouped the last two terms. The graph
+built $(a^2+2ab)+b^2$. A composition probe explained the difference by a
+reverse associativity step. The declaration now agrees directly with the
+typed edit. The [composition inventory](../archive/plans/2026-09-01-phase3-round2-registration-v2.md)
+records the resulting fingerprint changes. Independent tests check the
+replacement DAG as well as the creation order seen by the compiler.

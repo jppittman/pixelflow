@@ -1156,8 +1156,8 @@ mod tests {
     /// `docs/archive/plans/2026-09-01-phase3-round2-registration-v2.md` §2; a change
     /// here (a rule added/removed/reordered upstream, a shuffle change) must
     /// change this test AND that table together, never silently drift apart.
-    /// `_app` reproduces v1's committed fingerprints exactly (the append
-    /// order is unchanged code); `_int` is v2's new default order.
+    /// The appendix keeps the original registration separate from the
+    /// current composition pool after the ExpandSquare declaration change.
     #[test]
     fn v2_grid_fingerprints_are_pinned() {
         fn fp(mode: InflationMode, total: usize, order: RuleOrder) -> RuleSetFingerprint {
@@ -1182,14 +1182,14 @@ mod tests {
         assert_eq!(fp(dup, 248, interleave).0, 0x43c4_3d76_4ef7_f76b);
         assert_eq!(fp(dup, 248, RuleOrder::Append).0, 0x809a_0f52_b61f_e6c0);
 
-        assert_eq!(fp(comp, 93, interleave).0, 0xa175_ce9c_a554_cc64);
-        assert_eq!(fp(comp, 93, RuleOrder::Append).0, 0x90fc_9d0a_8a42_5880);
-        assert_eq!(fp(comp, 124, interleave).0, 0x4f97_9d02_3b7e_8b7c);
-        assert_eq!(fp(comp, 124, RuleOrder::Append).0, 0x178b_0fb7_263c_8921);
-        assert_eq!(fp(comp, 186, interleave).0, 0x56c4_bed1_e6d4_31ca);
-        assert_eq!(fp(comp, 186, RuleOrder::Append).0, 0xa3b1_a097_f689_0d3e);
-        assert_eq!(fp(comp, 248, interleave).0, 0x2b32_41f0_11e1_2ac8);
-        assert_eq!(fp(comp, 248, RuleOrder::Append).0, 0xa237_6877_fef0_fce1);
+        assert_eq!(fp(comp, 93, interleave).0, 0x34be_6906_de10_1e47);
+        assert_eq!(fp(comp, 93, RuleOrder::Append).0, 0x6019_4a73_015b_ce34);
+        assert_eq!(fp(comp, 124, interleave).0, 0x6e50_5eed_130f_52be);
+        assert_eq!(fp(comp, 124, RuleOrder::Append).0, 0xd878_e6e0_9d7d_6028);
+        assert_eq!(fp(comp, 186, interleave).0, 0x923e_abb8_2eb1_d407);
+        assert_eq!(fp(comp, 186, RuleOrder::Append).0, 0x9960_408f_b04e_fcbd);
+        assert_eq!(fp(comp, 248, interleave).0, 0x96c6_7f1e_598e_5820);
+        assert_eq!(fp(comp, 248, RuleOrder::Append).0, 0xbb28_bf40_eec5_a5a2);
 
         let new_rules = InflationMode::NewRules;
         assert_eq!(fp(new_rules, 95, interleave).0, 0x113c_ca49_c99c_c850);
