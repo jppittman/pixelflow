@@ -233,3 +233,10 @@ address leaves that key unchanged. A live prior frame retains its original
 table through copy-on-write. The mutable table owner still binds serially.
 With `PF_COORDINATE_TRACE=1`, inspect `UPDATE_PRICE`, `STORAGE_UPDATE`,
 `UPDATE_FILL` and `UPDATE_HIT` separately from the timing run.
+
+A changing producer evaluates the complete support even when the current
+viewport or a nested guard requests only part of it. Every operation in
+the proposed producer must therefore be defined over that whole support.
+The current proof accepts division by a nonzero literal and square roots
+of sums of squares. An unproved partial operation keeps its original
+demand. This affects admission of the new update only.

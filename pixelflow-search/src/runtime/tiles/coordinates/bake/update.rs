@@ -82,6 +82,37 @@ impl Grid {
     }
 }
 
+// The update traverses the entire proved support. That can include cells
+// outside the current viewport and values beneath an inactive inner guard.
+// Require every operation in the proposed producer to be defined there,
+// independently of the current inputs and the source's narrower demand.
+fn total_arithmetic(n: Term<'_>) -> bool {
+    use OpKind::*;
+    match n.kind() {
+        Add | Sub | Mul | Neg | Abs | Min | Max | Floor | Ceil | MulAdd | Sin | Cos => true,
+        Div => literal(n.kids()[1]).is_some_and(|r| r.0 != 0),
+        Sqrt => {
+            let v = n.kids()[0];
+            v.kind() == Add
+                && v.children()
+                    .all(|c| c.kind() == Mul && c.kids()[0] == c.kids()[1])
+        }
+        _ => false,
+    }
+}
+
+fn total_update(k: &Kernel) -> bool {
+    use OpKind::*;
+    k.root().descendants().all(|n| match *n {
+        ExprData::Var(0..=1)
+        | ExprData::Uniform(_)
+        | ExprData::Const(Lit::Real(_) | Lit::Mask(_)) => true,
+        ExprData::Op(If | Gt | Ge | Lt | Le | BitAnd | BitOr | BitXor) => true,
+        ExprData::Op(_) => total_arithmetic(n),
+        _ => false,
+    })
+}
+
 // The second schedule factors at the boundary between label-only and
 // binding-dependent work. Keep masks typed. In particular a comparison
 // consumes a captured real value rather than storing mask bits as reals.
@@ -95,22 +126,7 @@ fn factor(k: &Kernel, grid: &Grid) -> Option<(Kernel, Vec<BakedCells>)> {
         // Restrict partial operations to provably defined cases.
         closed[n] = match *n {
             ExprData::Const(Lit::Real(_)) | ExprData::Var(0..=1) => true,
-            ExprData::Op(op) if n.children().all(|c| closed[c]) => {
-                use OpKind::*;
-                match op {
-                    Add | Sub | Mul | Neg | Abs | Min | Max | Floor | Ceil | MulAdd | Sin | Cos => {
-                        true
-                    }
-                    Div => literal(n.kids()[1]).is_some_and(|r| r.0 != 0),
-                    Sqrt => {
-                        let v = n.kids()[0];
-                        v.kind() == Add
-                            && v.children()
-                                .all(|c| c.kind() == Mul && c.kids()[0] == c.kids()[1])
-                    }
-                    _ => false,
-                }
-            }
+            ExprData::Op(_) if n.children().all(|c| closed[c]) => total_arithmetic(n),
             _ => false,
         };
         if !closed[n] {
@@ -213,7 +229,7 @@ impl CellField<'_> {
                     .expect("missing closed cell body")
                     .body;
                 let gated = mask.select(body, 0.);
-                if gated.uniforms().is_empty() {
+                if gated.uniforms().is_empty() || !total_update(&gated) {
                     continue;
                 }
                 let (direct, address, [x, y]) = grid.absolute(a, site, &gated);
@@ -279,6 +295,11 @@ fn update_requires_a_closed_guard_and_strictly_positive_scalar() {
     };
     assert!(count(&gate, &positive, false) > 0);
     assert_eq!(count(&gate, &positive, true), 0);
+    // The disk includes negative labels even if this frame never visits them.
+    let partial = x.sqrt().add(&y).add(&g).max(&k(0.25));
+    assert_eq!(count(&gate, &partial, false), 0);
+    let nested = x.gt(&k(0.)).select(&partial, 17.);
+    assert_eq!(count(&gate, &nested, false), 0);
     assert_eq!(count(&gate, &raw.max(&k(0.)), false), 0);
     assert_eq!(count(&bound(&g), &positive, false), 0);
     assert_eq!(
