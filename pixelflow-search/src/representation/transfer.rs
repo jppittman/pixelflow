@@ -1,6 +1,7 @@
 //! Certified sampled representations for a function of a clamped scalar.
 //! Work in the transfer's argument, independently of the expression that
-//! produced it. The coefficient array has fixed degree, never pixel extent.
+//! produced it. Keep the tighter exact Bernstein proof for low degrees.
+pub(super) mod symbolic;
 use super::{ExprArena, ExprData, ExprId, O, Term};
 use pixelflow_ir::{
     Lit,
@@ -11,6 +12,8 @@ use pixelflow_ir::{
 // of intervals. Table entries and the rounded result are in Q14.
 pub(crate) const ADDRESS: u32 = 20;
 pub(crate) const FRAC: u32 = 14;
+// The packed selector 2*(N-1)+3 must remain one byte.
+pub(crate) const PACKED_MAX: u32 = (u8::MAX as u32 - 1) / 2;
 const ONE: u64 = 1 << FRAC;
 const MAX_INTERVALS: u32 = (i32::MAX as u32) >> ADDRESS;
 
@@ -49,10 +52,17 @@ impl Poly {
 
 // Visit just the transfer. Stop on the clamp, so a large or time-varying
 // radial/warped argument never needs a polynomial representation.
+fn unit_clamp(n: Term<'_>) -> bool {
+    let k = n.kids();
+    let literal = |n: Term<'_>, x| matches!(*n,ExprData::Const(Lit::Real(v)) if v == x);
+    matches!(*n, ExprData::Op(O::Min))
+        && literal(k[1], 1.)
+        && matches!(*k[0], ExprData::Op(O::Max))
+        && literal(k[0].kids()[1], 0.)
+}
 fn polynomial(a: &ExprArena, root: ExprId) -> Option<Poly> {
     let mut stack = vec![(root, false)];
     let mut values = std::collections::BTreeMap::<ExprId, Poly>::new();
-    let literal = |n: Term<'_>, x| matches!(*n,ExprData::Const(Lit::Real(v)) if v == x);
     while let Some((id, finish)) = stack.pop() {
         if values.contains_key(&id) {
             continue;
@@ -68,16 +78,10 @@ fn polynomial(a: &ExprArena, root: ExprId) -> Option<Poly> {
                     c: [x as i32, 0, 0, 0],
                 }
             }
-            ExprData::Op(O::Min)
-                if literal(k[1], 1.)
-                    && matches!(*k[0], ExprData::Op(O::Max))
-                    && literal(k[0].kids()[1], 0.) =>
-            {
-                Poly {
-                    arg: Some(id),
-                    c: [0, 1, 0, 0],
-                }
-            }
+            ExprData::Op(O::Min) if unit_clamp(n) => Poly {
+                arg: Some(id),
+                c: [0, 1, 0, 0],
+            },
             ExprData::Op(op @ (O::Add | O::Sub | O::Mul | O::MulAdd)) => {
                 if !finish {
                     stack.push((id, true));
@@ -104,9 +108,15 @@ pub(crate) enum Strategy {
     Linear,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    Cubic([i32; 4]),
+    Smooth(symbolic::Recipe),
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Table {
-    c: [i32; 4],
+    source: Source,
+    pub(crate) packed: bool,
     pub(crate) intervals: u32,
     pub(crate) strategy: Strategy,
 }
@@ -115,6 +125,7 @@ pub(crate) struct Table {
 struct Bounds {
     twice_slope: u64,
     curvature: u64,
+    generator: u64,
 }
 
 impl Bounds {
@@ -141,6 +152,7 @@ impl Bounds {
         Some(Self {
             twice_slope: u64::try_from(slope).ok()?,
             curvature: u64::try_from(left.abs().max(right.abs())).ok()?,
+            generator: 0,
         })
     }
 
@@ -160,7 +172,7 @@ impl Bounds {
                 fractional_bits: FRAC,
             },
             error: (
-                (self.twice_slope + rounding) * den + num * scale,
+                (self.twice_slope + rounding + self.generator) * den + num * scale,
                 scale * den,
             ),
         }
@@ -176,7 +188,8 @@ impl Bounds {
             // The largest adjacent Q14 difference times the Q20
             // remainder, plus half a rounding unit, must fit a signed word.
             strategy == Strategy::Nearest
-                || (self.twice_slope * ONE).div_ceil(2 * u64::from(n)) < u64::from(MAX_INTERVALS)
+                || (self.twice_slope * ONE).div_ceil(2 * u64::from(n)) + self.generator
+                    < u64::from(MAX_INTERVALS)
         };
         let (mut lo, mut hi) = (1, MAX_INTERVALS);
         if !legal(hi) {
@@ -194,48 +207,71 @@ impl Bounds {
     }
 }
 
-pub(crate) fn offers(
-    a: &ExprArena,
-    source: ExprId,
-    contract: &Precision,
-) -> Option<(ExprId, Vec<(Table, Certificate)>)> {
-    let f = polynomial(a, source)?;
-    let arg = f.arg?;
-    let bounds = Bounds::derive(f.c)?;
-    let options = [Strategy::Nearest, Strategy::Linear]
-        .into_iter()
-        .filter_map(|strategy| {
-            let (intervals, cert) = bounds.choose(strategy, contract)?;
-            Some((
-                Table {
-                    c: f.c,
+/// One normalized transfer may occur at multiple warps and tolerances.
+#[derive(Default)]
+pub(crate) struct Derivatives(std::collections::BTreeMap<symbolic::Recipe, symbolic::Proof>);
+
+impl Derivatives {
+    pub(crate) fn offers(
+        &mut self,
+        a: &ExprArena,
+        source: ExprId,
+        contract: &Precision,
+    ) -> Option<(ExprId, Vec<(Table, Certificate)>)> {
+        let (arg, source, bounds, packable) = if let Some((f, b)) =
+            polynomial(a, source).and_then(|f| Some((f, Bounds::derive(f.c)?)))
+        {
+            (f.arg?, Source::Cubic(f.c), b, true)
+        } else {
+            let (arg, recipe, b, small) = symbolic::derive(a, source, self)?;
+            (arg, Source::Smooth(recipe), b, small)
+        };
+        let mut options = vec![];
+        for strategy in [Strategy::Nearest, Strategy::Linear] {
+            if let Some((intervals, cert)) = bounds.choose(strategy, contract) {
+                let table = Table {
+                    source: source.clone(),
                     intervals,
                     strategy,
-                },
-                cert,
-            ))
-        })
-        .collect();
-    Some((arg, options))
+                    packed: false,
+                };
+                if packable && strategy == Strategy::Linear && intervals <= PACKED_MAX {
+                    options.push((
+                        Table {
+                            packed: true,
+                            ..table.clone()
+                        },
+                        cert,
+                    ));
+                }
+                options.push((table, cert));
+            }
+        }
+        Some((arg, options))
+    }
 }
 
 impl Table {
-    pub(crate) fn len(self) -> u32 {
+    pub(crate) fn len(&self) -> u32 {
         self.intervals + u32::from(self.strategy == Strategy::Linear)
     }
 
-    // Evaluate h(p/q) as a rational and round only once. The ABI holds
-    // the integer Q14 code as an exactly representable f32, one word each.
-    pub(crate) fn samples(self) -> Vec<f32> {
+    pub(crate) fn samples(&self, derivatives: &Derivatives) -> Vec<f32> {
         let n = i128::from(self.intervals);
-        let [a, b, c, d] = self.c.map(i128::from);
-        (0..self.len())
-            .map(|i| {
-                let j = i128::from(i);
-                let (p, q) = match self.strategy {
-                    Strategy::Nearest => (2 * j + 1, 2 * n),
-                    Strategy::Linear => (j, n),
-                };
+        let positions = (0..self.len()).map(|i| {
+            let j = i128::from(i);
+            match self.strategy {
+                Strategy::Nearest => (2 * j + 1, 2 * n),
+                Strategy::Linear => (j, n),
+            }
+        });
+        let c = match &self.source {
+            Source::Cubic(c) => *c,
+            Source::Smooth(recipe) => return derivatives.0[recipe].samples(positions),
+        };
+        positions
+            .map(|(p, q)| {
+                let [a, b, c, d] = c.map(i128::from);
                 let numerator = ((d * p + c * q) * p + b * q * q) * p + a * q * q * q;
                 let denominator = q * q * q;
                 let code = (numerator * i128::from(ONE) + denominator / 2) / denominator;
@@ -292,16 +328,69 @@ mod tests {
     }
 
     #[test]
+    fn derivatives_follow_the_transfer_across_warps_and_requirements() {
+        let mut a = ExprArena::new();
+        let mut cache = Derivatives::default();
+        let zero = a.push_const(0.);
+        let one = a.push_const(1.);
+        let mut curve = |i| {
+            let x = a.push_var(i);
+            let x = a.push_binary(O::Max, x, zero);
+            let t = a.push_binary(O::Min, x, one);
+            let wave = a.push_unary(O::Sin, t);
+            (t, a.push_unary(O::Neg, wave))
+        };
+        let (t, x) = curve(0);
+        let (_, y) = curve(1);
+        let (arg, first) = cache.offers(&a, x, &proof(510)).unwrap();
+        assert_eq!(arg, t);
+        let (_, second) = cache.offers(&a, y, &proof(1020)).unwrap();
+        assert_eq!(cache.0.len(), 1);
+        for (table, cert) in first {
+            assert!(
+                second
+                    .iter()
+                    .any(|(other, _)| other.strategy == table.strategy
+                        && other.packed == table.packed
+                        && other.intervals > table.intervals)
+            );
+            for (i, code) in table.samples(&cache).into_iter().enumerate() {
+                let offset = if table.strategy == Strategy::Nearest {
+                    0.5
+                } else {
+                    0.
+                };
+                let point = (i as f64 + offset) / f64::from(table.intervals);
+                let error = (f64::from(code) / ONE as f64 + point.sin()).abs();
+                assert!(error <= cert.error.0 as f64 / cert.error.1 as f64);
+            }
+        }
+        let mixed = a.push_binary(O::Add, x, y);
+        assert!(cache.offers(&a, mixed, &proof(510)).is_none());
+        let wide = a.push_binary(O::Add, t, t);
+        let cos = a.push_unary(O::Cos, wide);
+        assert!(cache.offers(&a, cos, &proof(510)).is_none());
+        let t2 = a.push_binary(O::Mul, t, t);
+        let t4 = a.push_binary(O::Mul, t2, t2);
+        let (_, _, b, _) = symbolic::derive(&a, t4, &mut cache).unwrap();
+        assert_eq!((b.twice_slope, b.curvature), (8, 12));
+        let cos = a.push_unary(O::Cos, t);
+        let (.., tables) = cache.offers(&a, cos, &proof(510)).unwrap();
+        assert_eq!(tables.len(), 3);
+    }
+
+    #[test]
     fn signed_interpolation_stays_inside_the_certificate() {
         for c in [[0, 0, 3, -2], [1, 0, -3, 2]] {
             let f = Bounds::derive(c).unwrap();
             let (intervals, cert) = f.choose(Strategy::Linear, &proof(510)).unwrap();
             let t = Table {
-                c,
+                source: Source::Cubic(c),
+                packed: false,
                 intervals,
                 strategy: Strategy::Linear,
             };
-            let table = t.samples();
+            let table = t.samples(&Derivatives::default());
             let m = 1_i64 << ADDRESS;
             for k in (0..m).step_by(127).chain([m]) {
                 let u = k * i64::from(intervals);

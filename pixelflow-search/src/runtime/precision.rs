@@ -275,7 +275,7 @@ impl RowSearch<'_> {
             settled: EGraph::new(),
             trial: 0,
         };
-        Implementations::new(self.term, None)
+        Implementations::new(self.term, None)?
             .sweep(|live, root| problem.evaluate(&mut layouts, live.term(root)))
     }
 }
@@ -289,18 +289,36 @@ struct Implementations {
 }
 
 impl Implementations {
-    fn new(term: Term<'_>, bank: Option<&mut lookup::Bank>) -> Self {
+    fn new(term: Term<'_>, bank: Option<&mut lookup::Bank>) -> Result<Self, OptimizationError> {
         let (mut arena, mut root) = expose(term);
+        assert!(
+            arena
+                .at(root)
+                .descendants()
+                .any(|n| matches!(*n, ExprData::Precision(_))),
+            "precision obligation lost during linking"
+        );
+        // A value certificate cannot justify differentiating a rounded word
+        // or a table read. Let the IR decide which operands need derivatives
+        // while it can still see those obligations. A step may consume none.
+        if arena
+            .at(root)
+            .descendants()
+            .any(|n| matches!(*n, ExprData::Op(OpKind::Dwrt)))
+        {
+            root = passes::link_derivative_operands(&mut arena, root);
+            root = passes::lower_dwrt(&mut arena, root).map_err(OptimizationError::Derivative)?;
+        }
         let original = arena.buffers().len();
         if let Some(bank) = bank {
             root = bank.extend(&mut arena, root);
         }
         let original_buffers = (arena.buffers().len() > original).then_some(original);
-        Self {
+        Ok(Self {
             arena,
             root,
             original_buffers,
-        }
+        })
     }
 
     // Both frame planning and native layout selection visit the same assignments.
@@ -326,10 +344,6 @@ impl Implementations {
                 }
             })
             .collect();
-        assert!(
-            !sites.is_empty(),
-            "precision obligation lost during linking"
-        );
         let mut evaluate = |assignments: &BTreeMap<ExprId, usize>| {
             let mut a = arena.clone();
             let root = passes::rebuild_arena_from(&mut a, root, |_, id, data, kids| {
@@ -381,7 +395,7 @@ impl Implementations {
 /// Preserve the source's captured data and the names outside constrained calls.
 ///
 /// # Errors
-/// Reports an unsupported operation in a concrete implementation.
+/// Reports unsupported operations and derivatives without a sufficient contract.
 pub fn resolve_precision(
     field: &Kernel,
     extent: [u32; 2],
@@ -406,7 +420,7 @@ pub(super) fn resolve_term(
 /// tables. The same precision sweep also prices the complete direct DAG.
 ///
 /// # Errors
-/// Propagates a concrete implementation's graph admission failure.
+/// Reports graph admission errors and derivatives without a sufficient contract.
 pub fn resolve_frame_precision(
     field: &Kernel,
     prices: tiles::FramePrices<'_>,
@@ -430,7 +444,7 @@ impl SearchModel {
         frames: Option<NonZeroU32>,
     ) -> Result<Kernel, OptimizationError> {
         let mut bank = lookup::Bank::default();
-        let candidates = Implementations::new(term, frames.map(|_| &mut bank));
+        let candidates = Implementations::new(term, frames.map(|_| &mut bank))?;
         let tables = bank.declarations();
         let mut settled = EGraph::new();
         let mut trial = 0;

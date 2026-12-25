@@ -335,6 +335,9 @@ fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Sele
                 )?
             }
             ExprData::Const(Lit::Real(v)) => Encoded::literal(v, &mut a)?,
+            ExprData::Op(op @ (O::Sin | O::Cos | O::Exp)) if src.uniforms().is_empty() => {
+                transfer::symbolic::direct(&mut a, term(0), op)?
+            }
             ExprData::Op(O::Neg) => {
                 let x = term(0);
                 let zero = a.push_lit(Lit::Int(0));
@@ -613,8 +616,11 @@ fn candidates(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<Vec<Se
             .at(root)
             .descendants()
             .any(|n| bounded_axis(n).is_some());
-    let project_products =
-        has_fractional_inputs && src.at(root).descendants().any(|n| n.kind() == O::Mul);
+    let project_products = has_fractional_inputs
+        && src
+            .at(root)
+            .descendants()
+            .any(|n| matches!(n.kind(), O::Mul | O::Sin | O::Cos | O::Exp));
     let modes = (0..=24)
         .flat_map(|p| [Quantize::Truncate(p), Quantize::Nearest(p)])
         .take(if has_fractional_inputs { 50 } else { 1 });
