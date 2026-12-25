@@ -477,7 +477,7 @@ impl crate::runtime::tiles::FramePrices<'_> {
         let (entry, nodes) = crate::egraph::insert::storage_classes(term, graph)?;
         let mut prices = Physical::new(model, shape);
         for n in term.node().descendants() {
-            if !matches!(*n, ExprData::Op(OpKind::Gather)) {
+            if !matches!(*n, ExprData::Op(OpKind::Gather | OpKind::Lookup)) {
                 continue;
             }
             let ExprData::Buffer(slot) = *n.kids()[0] else {
@@ -493,7 +493,7 @@ impl crate::runtime::tiles::FramePrices<'_> {
             }
             prices.tables.entry(decl).or_insert_with(|| {
                 let local = model.focused("cell.bake", term.at(n));
-                let stores = u128::from(decl.width);
+                let stores = u128::from(decl.width) * u128::from(decl.height);
                 let setup = local.materialization_cost(Inputs {
                     stores,
                     bytes: stores * size_of::<f32>() as u128,
@@ -506,6 +506,11 @@ impl crate::runtime::tiles::FramePrices<'_> {
                     0,
                 )
             });
+            // The target's Lookup opcode already prices the shuffle.
+            // Only a Gather has extra, lane-varying address arithmetic.
+            if n.kind() == OpKind::Lookup {
+                continue;
+            }
             let operands: Vec<_> = n
                 .children()
                 .map(|c| nodes[c].expect("missing precision read operand"))
