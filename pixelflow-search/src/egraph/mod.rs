@@ -68,7 +68,7 @@ impl Backend for native::Optimizer {
         let root = insert(term, &mut graph, vocabulary)?;
         #[cfg(feature = "saturation-telemetry")]
         let initial = (graph.num_classes(), std::time::Instant::now());
-        let _stats = self.saturate_term(&mut graph);
+        let _stats = self.saturate_root(&mut graph, root);
         Ok(Alternatives {
             frozen: Frozen::new(graph.into_graph().freeze(), root),
             #[cfg(feature = "saturation-telemetry")]

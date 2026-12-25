@@ -548,7 +548,15 @@ impl<'a> Expansions<'a, '_> {
                 input.operands += n.child_count() as u128;
             });
             input.nodes = added.len() as u128;
-            rows.push((Site::Expansion(i), input.row(), weights.row()));
+            let site = Site::Expansion(i);
+            let local = model.evaluator().local("explore", &|path| {
+                crate::egraph::decision::focus::token(term.at(body), path)
+            });
+            rows.push((
+                site,
+                input.row(),
+                local.row(site, expansion::COLUMNS, weights.row()),
+            ));
             for n in added.drain(..) {
                 seen[n] = false;
             }

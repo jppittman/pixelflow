@@ -17,6 +17,7 @@ impl Pass for PriceCounters<'_> {
         if nest.product.is_some() {
             return Ok(nest);
         }
+        let decisions = super::focus::Decisions::new(self.0, &nest);
         for j in 0..nest.folds.len() {
             let body = &nest.folds[j];
             let (parent, _, _) = nest.at(body.parent);
@@ -41,7 +42,8 @@ impl Pass for PriceCounters<'_> {
             };
             if range.stride == 1 && !range.empty {
                 let inputs = induction_inputs(&body.schedule, fold.binder(), range.trips);
-                nest.folds[j].analysis.index_counter = self.0.index_counter(inputs);
+                let index = decisions.at("counter", body.reduce).index_counter(inputs);
+                nest.folds[j].analysis.index_counter = index;
             }
         }
         Ok(nest)

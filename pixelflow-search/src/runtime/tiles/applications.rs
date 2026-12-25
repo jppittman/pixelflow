@@ -632,6 +632,7 @@ fn search_with(
     // Suppress even this census when its coefficient cancels. Pricing
     // the emitted DAG always counts shared arithmetic exactly once.
     let sharing = (search.evaluator().enabled()
+        || search.has_focus()
         || model.hold.shared_factors != model.open.shared_factors)
         .then(|| {
             let ids = a
@@ -743,8 +744,14 @@ fn search_with(
             };
             let exposure = (shared, crossing);
             let open = *decisions
-                .entry((callee.key(), literal, exposure))
+                .entry((
+                    callee.key(),
+                    literal,
+                    exposure,
+                    search.has_focus().then_some(id),
+                ))
                 .or_insert_with(|| {
+                    let local_model = search.focused("placement", a.term(id));
                     prices_expansion(
                         Expansion {
                             body: &local,
@@ -753,7 +760,7 @@ fn search_with(
                             crossing,
                         },
                         costs,
-                        &model,
+                        &local_model.calls,
                     )
                 });
             // Native bodies were already validated. Price affects priority
@@ -827,18 +834,20 @@ fn search_with(
             .minted;
         if groups.values().all(|keys| keys.len() > 1)
             && bound <= cap
-            && search.share_definitions(super::invocation::family::Inputs {
-                expanded: groups
-                    .values()
-                    .map(|keys| {
-                        keys.len() as u128
-                            * calls[&keys[0]].local.root().descendants().count() as u128
-                    })
-                    .sum(),
-                unique: nodes as u128,
-                sites: calls.len() as u128,
-                preferred: (calls.len() - deferred.len()) as u128,
-            })
+            && search
+                .focused("placement", caller.term(outer))
+                .share_definitions(super::invocation::family::Inputs {
+                    expanded: groups
+                        .values()
+                        .map(|keys| {
+                            keys.len() as u128
+                                * calls[&keys[0]].local.root().descendants().count() as u128
+                        })
+                        .sum(),
+                    unique: nodes as u128,
+                    sites: calls.len() as u128,
+                    preferred: (calls.len() - deferred.len()) as u128,
+                })
         {
             for (leaf, expansion) in &mut alternatives {
                 let ExprData::Ref(name) = caller.at(*leaf).get() else {
@@ -973,7 +982,11 @@ fn search_with(
             let tile = [w, h];
             let shape = LatticeShape::new(tile);
             let mut prices = Prices {
-                base: costs.clone(),
+                base: costs
+                    .focused_demand(&|path| {
+                        crate::egraph::decision::focus::token(caller.term(outer), path)
+                    })
+                    .into_owned(),
                 calls: BTreeMap::new(),
             };
             let mut implementations = BTreeMap::new();
@@ -983,6 +996,10 @@ fn search_with(
                 assert_eq!(groups.len(), frozen.definitions.len());
                 for (keys, &root) in groups.iter().zip(&frozen.definitions) {
                     let problem = Frozen::new(graph, root);
+                    let per_definition = costs.focused_demand(&|path| {
+                        crate::egraph::decision::focus::class(graph, root, path)
+                    });
+                    let costs = per_definition.as_ref();
                     let dag = extract_dag_over(problem.problem(), &Pricing { costs, shape });
                     let (arena, r) = dag.to_arena(graph);
                     let source = calls[&keys[0]].local.term().canonical();
@@ -1068,7 +1085,8 @@ fn search_with(
                     // in the caller. Only the expanded alternative can share.
                     for (&key, (body, root)) in &links {
                         let profile = super::invocation::Profile::at(body, *root, costs);
-                        let price = profile.price(abi, search);
+                        let local = search.focused("placement", body.term(*root));
+                        let price = profile.price(abi, &local);
                         *prices.calls.get_mut(&key).expect("unpriced application") = price;
                     }
                 } else {

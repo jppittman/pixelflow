@@ -561,7 +561,8 @@ impl<'a> Frontier<'a> {
                 ..Inputs::default()
             };
             upper.add_reads(v, 1);
-            let price = model.calls.score_with(upper, model.evaluator());
+            let local = model.focused("placement", arena.term(id));
+            let price = local.calls.score_with(upper, local.evaluator());
             rows.push((
                 Site::Cut(op, v),
                 priority::Inputs {
@@ -570,7 +571,7 @@ impl<'a> Frontier<'a> {
                     readers: readers[node] as u128,
                 }
                 .row(),
-                model.temporal.cut.row(),
+                local.temporal.cut.row(),
             ));
             frontier[node] = ticks(price.direct)
                 .checked_add(correction)
@@ -771,7 +772,8 @@ impl Frontier<'_> {
                 inputs.stores += u128::from(samples);
                 inputs.bytes += u128::from(samples) * size_of::<f32>() as u128;
                 inputs.planes += 1;
-                let scores = self.model.calls.score_with(inputs, self.model.evaluator());
+                let local = self.model.focused("placement", self.arena.term(c.id));
+                let scores = local.calls.score_with(inputs, local.evaluator());
                 let price = ticks(scores.materialize)
                     .checked_add(delta)
                     .expect("spatial storage score overflow");
@@ -886,11 +888,12 @@ impl Frontier<'_> {
             bindings: candidates.len() as u128,
             nodes: body.len() as u128,
         };
-        let limit = self.model.evaluator().price(
+        let local = self.model.focused("placement", body.term(root));
+        let limit = local.evaluator().price(
             Site::BindingBudget,
             temporal::budget::COLUMNS,
             inputs.row(),
-            self.model.temporal.budget.row(),
+            local.temporal.budget.row(),
         );
         let count = limit.min(inputs.bindings) as usize;
         for (key, position, resting) in candidates.into_iter().take(count) {
@@ -979,9 +982,10 @@ impl Frontier<'_> {
         // argument check will report any unbound slot before execution.
         let keep = |decl: &pixelflow_ir::arena::UniformDecl| decl.default.is_none() || varies(decl);
         let specialize = !self.arena.uniforms().iter().all(keep);
+        let local = self.model.focused("placement", self.arena.term(self.root));
         let restore = self
             .boundary_inputs()
-            .is_none_or(|i| self.model.calls.restores_with(i, self.model.evaluator()));
+            .is_none_or(|i| local.calls.restores_with(i, local.evaluator()));
         if std::env::var_os("PF_PATH_AUDIT").is_some() {
             eprintln!(
                 "FRONTIER {} {} {} {} {} {}",
@@ -1179,6 +1183,16 @@ impl FrameInput<'_> {
                 offers.entry(arena.id_of(n)).or_insert(None);
             }
         }
+        // Storage alternatives compete under one shared price vector. Query
+        // the linked frame once so every marginal price has the same units.
+        let placement = model.focused("placement", arena.term(root));
+        let demand = placement.focused_demand(arena.term(root));
+        let model = demand.as_ref();
+        let prices = FramePrices {
+            extent,
+            frames,
+            model,
+        };
         let edges = Edges::new(&arena, model);
         use crate::egraph::extract::storage::{FrameOffers, LinkedFrame, Storage};
         let mut projected = domains.offers(&arena, &scopes, varies);

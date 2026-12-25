@@ -167,7 +167,14 @@ pub fn pixel_tile_with_search(
             (Site::Tile(plan.tile), price, model.traversal.tile)
         };
         let input = traversal::Inputs::new(&plan, extent, backend);
-        rows.push((site, input.row(), weights.row()));
+        let local = model.evaluator().local("traversal", &|path| {
+            crate::egraph::decision::focus::token(plan.arena.term(plan.root), path)
+        });
+        rows.push((
+            site,
+            input.row(),
+            local.row(site, traversal::COLUMNS, weights.row()),
+        ));
         legal.push((i != 0).then_some(plan));
     }
     let ranks = model.evaluator().schedule(traversal::COLUMNS, &rows);

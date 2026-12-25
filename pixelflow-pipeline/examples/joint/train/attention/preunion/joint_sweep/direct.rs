@@ -7,6 +7,7 @@ use pixelflow_ir::Lit;
 use view::View;
 mod fit;
 mod ranking;
+mod rows;
 mod term;
 mod view;
 
@@ -44,6 +45,7 @@ fn present(paths: &Paths, read: impl Fn(&[u16]) -> Option<u64>) -> Vec<Key> {
 }
 pub(in crate::joint::train::attention::preunion) fn run(mode: &str, dir: &Path) {
     match mode {
+        m if m.starts_with("rows-") => rows::run(m, dir),
         "direct-fit" => train(dir, Weighting::Raw),
         "direct-fit-balanced" => train(dir, Weighting::PerKernel),
         "direct-trace" => trace(dir),

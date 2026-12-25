@@ -10,6 +10,7 @@
 
 mod counters;
 mod demand;
+mod focus;
 mod join;
 mod lattice;
 mod layout;

@@ -57,6 +57,8 @@ fn matches(prior: &Kernel, next: &Kernel, grid: [u32; 2], model: &SearchModel) -
         }
     }
     let stores = u128::from(grid[0]) * u128::from(grid[1]);
+    let local = model.focused("resident", next.term());
+    let model = local.as_ref();
     if !model.prefers_reuse(stores, bytes, || {
         pixelflow_search::runtime::tiles::tabulation_cost_with_search(next, grid, model)
     }) {

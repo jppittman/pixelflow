@@ -51,6 +51,60 @@ pub struct Local {
 }
 
 impl Local {
+    /// Ordered scopes for fitting a decision. The first scope is the most
+    /// local available view. Fixed ceilings deliberately have no gates.
+    ///
+    /// # Panics
+    /// An unknown or unrouted decision requires an explicit registration.
+    #[must_use]
+    pub fn scopes(row: &str) -> &'static [&'static str] {
+        if budget(row) {
+            return &[];
+        }
+        match row {
+            "exploration.peel.offer" | "exploration.peel.skip" => &["peel"],
+            "allocation.evict" | "allocation.evict_tie" | "allocation.evict_order" => &["eviction"],
+            "allocation.retie" => &["retie"],
+            "allocation.vector_reserve"
+            | "allocation.general_reserve"
+            | "allocation.opmask_reserve" => &["emit", "definition", "caller"],
+            "bands.cover" => &["band"],
+            "runs.height" => &["runs"],
+            "calls.materialize" => &[
+                "placement",
+                "index",
+                "plane",
+                "filtered",
+                "cell",
+                "cell.producer",
+                "resident",
+                "producer",
+                "row",
+                "tile",
+            ],
+            "calls.reuse" => &[
+                "placement",
+                "cell.producer",
+                "resident",
+                "producer",
+                "row",
+                "tile",
+            ],
+            _ => match row.split_once('.').expect("missing decision family").0 {
+                "allocation" => &["allocation"],
+                "guards" => &["guard"],
+                "induction" => &["counter"],
+                "interleave" => &["emit", "caller", "definition"],
+                "columns" => &["row"],
+                "sweep" | "traversal" => &["traversal"],
+                "exploration" => &["explore"],
+                "costs" => &["extract"],
+                "calls" | "boundary" | "temporal" => &["placement"],
+                _ => panic!("missing attention scope for {row}"),
+            },
+        }
+    }
+
     /// Install the immutable query program. Codegen, training and the
     /// configured scene entry all use this exact evaluator.
     ///
@@ -61,11 +115,13 @@ impl Local {
     pub fn model(&self) -> SearchModel {
         assert_eq!(self.local_revision, 1, "unsupported local policy");
         self.template.validate();
-        assert_eq!(
-            self.template.frame,
-            Some(frame_prior()),
-            "wrong frame prior"
-        );
+        let base = match self.template.frame {
+            Some(version) => {
+                assert_eq!(version, frame_prior(), "wrong frame prior");
+                learned_frame_prior()
+            }
+            None => crate::platform_search_model(),
+        };
         assert!(
             self.template.fixed_caps,
             "local policy requires fixed limits"
@@ -77,7 +133,7 @@ impl Local {
                 .all(|c| !c.bias && c.bits == [0; 8]),
             "legacy global gates in local template"
         );
-        let mut prior = learned_frame_prior().clone();
+        let mut prior = base.clone();
         prior.exploration.applications = pixelflow_search::egraph::decision::allowance::Weights {
             fixed: self.applications.get(),
             classes: 0,
@@ -101,29 +157,22 @@ impl Local {
                 g.keys.iter().all(|k| k.path.len() <= 64),
                 "probe exceeds depth limit"
             );
-            let legal = match g.scope.as_str() {
-                "index" | "plane" | "filtered" | "cell" | "cell.producer" => {
-                    row == "calls.materialize"
-                }
-                "eviction" => matches!(
-                    row,
-                    "allocation.evict" | "allocation.evict_tie" | "allocation.evict_order"
-                ),
-                "retie" => row == "allocation.retie",
-                "peel" => matches!(row, "exploration.peel.offer" | "exploration.peel.skip"),
-                "emit" | "definition" | "caller" => [
-                    "allocation.",
-                    "guards.",
-                    "sweep.",
-                    "induction.",
-                    "interleave.",
-                ]
-                .iter()
-                .any(|p| row.starts_with(p)),
-                "band" => row == "bands.cover",
-                "row" | "tile" | "producer" | "frame" => true,
-                _ => false,
-            };
+            // Retain root scopes in earlier checkpoints. New fitting uses
+            // only the decision-specific views in scopes().
+            let legal = Self::scopes(row).contains(&g.scope.as_str())
+                || match g.scope.as_str() {
+                    "emit" | "definition" | "caller" => [
+                        "allocation.",
+                        "guards.",
+                        "sweep.",
+                        "induction.",
+                        "interleave.",
+                    ]
+                    .iter()
+                    .any(|p| row.starts_with(p)),
+                    "row" | "tile" | "producer" | "frame" => true,
+                    _ => false,
+                };
             assert!(legal, "unregistered local decision {g:?}");
             let edits: Edits = schema
                 .keys()
@@ -166,5 +215,61 @@ impl Local {
             }
             updates
         })
+    }
+}
+
+#[test]
+fn platform_prior_binds_every_free_local_row_and_leaves_caps_fixed() {
+    let stock = crate::platform_search_model().coefficients();
+    let mut alt = stock.clone();
+    for ((row, _), w) in &mut alt {
+        if !budget(row) {
+            *w ^= 1;
+        }
+    }
+    let template = Policy::new(&stock, &alt);
+    let mut gates = Vec::new();
+    for row in template.columns.keys() {
+        let scopes = Local::scopes(row);
+        assert_eq!(scopes.is_empty(), budget(row));
+        for scope in scopes {
+            gates.push(Gate {
+                row: row.clone(),
+                scope: (*scope).into(),
+                bias: false,
+                keys: vec![Key {
+                    path: vec![1, 0],
+                    token: 77,
+                }],
+            });
+        }
+    }
+    let local = Local {
+        local_revision: 1,
+        applications: 768.try_into().unwrap(),
+        template,
+        gates,
+    };
+    let model = local.model();
+    assert_eq!(model.exploration.applications.fixed, 768);
+    let baseline = model.coefficients();
+    let scopes = local
+        .template
+        .columns
+        .keys()
+        .flat_map(|row| Local::scopes(row).iter().copied())
+        .collect::<BTreeSet<_>>();
+    for scope in scopes {
+        let a = model.focused_query(scope, &|p| (p == [1, 0]).then_some(77));
+        let b = model.focused_query(scope, &|p| (p == [0, 1]).then_some(77));
+        assert_eq!(b.coefficients(), baseline);
+        for (k, w) in a.coefficients() {
+            let expected = if Local::scopes(k.0).contains(&scope) {
+                alt[&k]
+            } else {
+                baseline[&k]
+            };
+            assert_eq!(w, expected, "{scope} {k:?}");
+        }
     }
 }

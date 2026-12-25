@@ -534,3 +534,71 @@ last improving training update. Only the first two differ in rewrite
 input. Trace counts report callbacks, callbacks with probes, priorities
 changed by probes, and high priorities among probed matches, respectively.
 They count proposals, including those that later fail admission.
+
+### Train direct probes for the decision registry
+
+Use the same revision of the registry for collection, fitting and replay.
+The local compiler policy is in `pixelflow-codegen/src/dag_attention/local.rs`.
+`Local::scopes` maps each free row to the ordered subgraphs available when
+it runs. The policy can look at a binding, an e-graph member, a physical
+plan or a lowered value. Decisions over a complete program use the root.
+A sparse gate compares exact paths and tokens, then XORs its matches with
+a bias. Its output switches between a target price row and one alternative.
+The template stores the named price endpoints. Its legacy sketch columns
+must stay empty. No digest is used to predict a price.
+
+For all hardware rows build the joint_credit example with features
+`training,metal-schedule-bench` on a Metal host. Start with a fresh directory
+and the balanced direct rank checkpoint from the previous section. Use
+the same rank file for all arms. Only the pre-union ranker is frozen.
+From the compiler workspace, for example,
+
+```sh
+set -eu
+mkdir "$rows"
+cp "$previous/balanced/rank.json" "$rows/"
+"$lab" preunion rows-index "$rows"
+"$lab" preunion rows-fit "$rows"
+"$lab" preunion rows-audit "$rows"
+for policy in rows-base rows-static rows rows-factored; do
+    PF_COMPARE_BLOCK=0 "$lab" preunion "$policy-single" "$rows"
+done
+```
+
+Run the inventory on training programs only. The inventory samples local
+operands through depth three to nominate directions. This bounds discovery
+work during training. The inference API accepts variable ordered paths.
+There is no fixed-size vector representing the source. An absent path has
+no token. The input dictionary retains frequent distinctions across the
+cases that executed each decision. The held-out shaders never nominate
+probes. Check `support.json` for absent evidence.
+
+In each of two rounds, compare a constant gate and a path-dependent gate on
+the same row pairs, input cases and seeds. Interleave the two fits in ABBA
+order. Both start at platform prices and subsequently keep their own learned
+updates. Each intervention times four complete continuations in the order
+00, 10, 01 and 11. A common native image can share its clock samples.
+If a mixed contrast cancels but a main effect remains, recover it with the
+corresponding pair. Relative timing regret gives each measured input a vote
+in integer parts per million. The exact Boolean difference of each loss
+indicator includes the joint term. Its weighted gain must equal the change
+in measured regret. Apply the best strict improvement in the sampled batch.
+This is stochastic coordinate descent. A positive batch gain can regress
+another input. Record all clocks and attempted changes in `updates.jsonl`.
+
+The corrected shader path carries one optimizer through saturation and
+extraction. It passes the same model to native scheduling and allocation.
+The 768-application ceiling includes any admitted symbolic alternatives.
+The 150 ms per-shader limit includes inference, search, extraction and
+emission. The auxiliary corpus also exercises non-shader decisions through
+its own hardware harnesses and existing limits. Keep budget rows fixed.
+Use separate observations for actual row visits, changes in weights, changed
+code, learned updates and held-out execution. A fitted column alone cannot
+demonstrate that a particular shader used it.
+
+After fitting, run `rows-contrast` in the same directory to probe rows
+whose conditional gates never changed an observed price. Compare both
+polarities of the original path and a constant intervention with the fitted
+policy in the same training cases. Use a fresh `contrast.jsonl` and
+`contrast.json` for this diagnostic. Compare the resulting checkpoint
+with `rows.json` before attributing any change to the extra probes.

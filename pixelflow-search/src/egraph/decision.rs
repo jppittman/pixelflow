@@ -483,14 +483,14 @@ impl Evaluator {
         &self,
         items: impl IntoIterator<Item = T>,
         Columns(columns, weights): Columns<[u32; N]>,
-        mut measure: impl FnMut(&T) -> (Site, [u128; N]),
+        mut measure: impl FnMut(&T) -> (Site, [u128; N], focus::Local),
     ) -> Vec<T> {
         let items: Vec<_> = items.into_iter().collect();
         let rows: Vec<_> = items
             .iter()
             .map(|item| {
-                let (site, input) = measure(item);
-                (site, input, weights)
+                let (site, input, local) = measure(item);
+                (site, input, local.row(site, columns, weights))
             })
             .collect();
         let mut ranked: Vec<_> = self
@@ -508,7 +508,7 @@ impl Evaluator {
         &self,
         items: impl Iterator<Item = T>,
         Columns(columns, weights): Columns<[u32; N]>,
-        measure: impl FnMut(&T) -> (Site, [u128; N]),
+        measure: impl FnMut(&T) -> (Site, [u128; N], focus::Local),
     ) -> impl Iterator<Item = T> {
         let (source, ranked) = if weights == [0; N] && !self.enabled() {
             (Some(items), None)
@@ -895,9 +895,28 @@ pub mod binding {
                     input.minted = graph.predicted_growth(&action, &mut pending) as u128;
                 }
                 let site = Site::RewriteBinding(rule, group, tag, ordinal);
+                let local = self.trace.local("explore", &|path| {
+                    let g = graph.as_frozen();
+                    let class = EClassId::from_index(group.0);
+                    let node = g
+                        .node_for_tag(class, crate::egraph::provenance::ENodeId(tag))
+                        .expect("missing matched member");
+                    if let [port @ (0 | 1), tail @ ..] = path {
+                        let child = *node.children_slice().get(usize::from(*port))?;
+                        if tail.first() == Some(&u16::MAX) {
+                            return super::focus::class(g, child, tail);
+                        }
+                        let idx = [input.left_member, input.right_member][usize::from(*port)];
+                        let actual = g
+                            .nodes(child)
+                            .nth(usize::try_from(idx).expect("binding index overflow"))?;
+                        return super::focus::member(g, actual, tail);
+                    }
+                    super::focus::member(g, node, path)
+                });
+                let weights = local.row(site, COLUMNS, self.weights.row());
                 let score = if let Some(rank) = &self.trace.binding_rank {
                     let inputs = input.row();
-                    let weights = self.weights.row();
                     let mut row = super::Observation::linear(
                         site,
                         &inputs,
@@ -910,8 +929,7 @@ pub mod binding {
                     }
                     key
                 } else {
-                    self.trace
-                        .price(site, COLUMNS, input.row(), self.weights.row())
+                    self.trace.price(site, COLUMNS, input.row(), weights)
                 };
                 #[cfg(feature = "provenance-journal")]
                 if record {
@@ -919,21 +937,25 @@ pub mod binding {
                 }
                 if best
                     .as_ref()
-                    .is_none_or(|&(previous, _, _)| score < previous)
+                    .is_none_or(|&(previous, _, _, _)| score < previous)
                 {
-                    best = Some((score, ordinal, (input, action)));
+                    best = Some((score, ordinal, (input, action), weights));
                 }
                 if score == 0 && !observe {
                     break;
                 }
             }
-            let (_, _chosen, action) = best?;
+            let (_, _chosen, action, _weights) = best?;
             #[cfg(feature = "provenance-journal")]
             if let Some(capture) = self.capture {
+                let mut weights = self.weights;
+                for ((_, slot), value) in weights.named_mut().into_iter().zip(_weights) {
+                    *slot = value;
+                }
                 let selection = Selection {
                     tag,
                     alternatives: inputs,
-                    weights: self.weights,
+                    weights,
                     chosen: _chosen,
                 };
                 assert!(
@@ -1437,47 +1459,74 @@ pub struct Extraction {
     pub(crate) interactions: Option<crate::runtime::interactions::WirePrices>,
 }
 
+/// The extraction prices at a particular member or complete witness. Primary
+/// and tie-break rows both use the same probe result.
+pub(super) struct LocalPricing<'a> {
+    policy: &'a Extraction,
+    local: focus::Local,
+}
+
 impl Extraction {
+    pub(super) fn at(&self, local: focus::Local) -> LocalPricing<'_> {
+        LocalPricing {
+            policy: self,
+            local,
+        }
+    }
+
     /// The stock member matrix projects two columns unchanged.
     #[inline]
     fn projects_work_path(&self) -> bool {
         self.member == member::Weights::BY_WORK && self.member_tie == member::Weights::BY_PATH
     }
+}
 
+impl LocalPricing<'_> {
     #[inline]
     pub(super) fn member_key(
-        &self,
+        self,
         sites: [Site; 2],
         input: member::Inputs,
         adjust: impl FnOnce(u128) -> Option<WireRank>,
     ) -> member::Key {
-        if !self.evaluator.enabled() && self.projects_work_path() {
+        let Self { policy, local } = self;
+        if !policy.evaluator.enabled() && policy.projects_work_path() {
             return [
                 adjust(input.work).map_or(input.work, |r| r.key),
                 input.critical_path,
             ];
         }
         [
-            self.evaluator.comparison(
+            policy.evaluator.comparison(
                 Observation::linear(
                     sites[0],
                     &input.row(),
-                    Columns(member::COLUMNS, &self.member.row()),
+                    Columns(
+                        member::COLUMNS,
+                        &local.row(sites[0], member::COLUMNS, policy.member.row()),
+                    ),
                 ),
                 adjust,
             ),
-            self.evaluator.price(
+            policy.evaluator.price(
                 sites[1],
                 member::COLUMNS,
                 input.row(),
-                self.member_tie.row(),
+                local.row(sites[1], member::COLUMNS, policy.member_tie.row()),
             ),
         ]
     }
+}
 
+impl Extraction {
     /// Only the work and longest path of an undiscounted child are lower
     /// bounds on its parent. Use the same coefficients as a real quote.
     pub(super) fn member_floor(&self, work: usize, critical_path: usize) -> member::Key {
+        // A different member can have a zero weight on any column,
+        // even if the incumbent has strictly positive weights.
+        if self.evaluator.has_local_focus() {
+            return [0, 0];
+        }
         if self.projects_work_path() {
             return [work as u128, critical_path as u128];
         }
@@ -1538,10 +1587,9 @@ impl Extraction {
     #[inline]
     pub(crate) fn own(
         &self,
-        node: &ENode,
+        (graph, node): (&crate::egraph::FrozenGraph, &ENode),
         variance: Variance,
-        cost: usize,
-        evaluations: u64,
+        (cost, evaluations): (usize, u64),
     ) -> usize {
         let work = (cost as u64).saturating_mul(evaluations);
         let mut inputs = node::Inputs {
@@ -1561,11 +1609,14 @@ impl Extraction {
             &mut inputs.other
         };
         *slot = u128::from(work);
+        let site = Site::Own(node.shape(), variance);
         let score = self.evaluator.price(
-            Site::Own(node.shape(), variance),
+            site,
             node::COLUMNS,
             inputs.row(),
-            self.node.row(),
+            self.evaluator
+                .candidate(graph, node)
+                .row(site, node::COLUMNS, self.node.row()),
         );
         usize::try_from(score).unwrap_or(usize::MAX)
     }
@@ -1600,67 +1651,97 @@ impl Extraction {
                 .price(Site::Arms, guard::COLUMNS, inputs.row(), self.guard.row());
         usize::try_from(score).unwrap_or(usize::MAX)
     }
+}
 
-    pub(crate) fn try_shared(&self, inputs: pass::Inputs) -> bool {
-        let [run, keep] = self.evaluator.priorities(
+impl LocalPricing<'_> {
+    pub(super) fn try_shared(self, inputs: pass::Inputs) -> bool {
+        let Self { policy, local } = self;
+        let [run, keep] = policy.evaluator.priorities(
             [Site::RunShared, Site::KeepTree],
             inputs.row(),
-            Columns(pass::COLUMNS, [self.run_shared.row(), self.keep_tree.row()]),
+            Columns(
+                pass::COLUMNS,
+                [
+                    local.row(Site::RunShared, pass::COLUMNS, policy.run_shared.row()),
+                    local.row(Site::KeepTree, pass::COLUMNS, policy.keep_tree.row()),
+                ],
+            ),
         );
         run <= keep
     }
 
-    pub(crate) fn settled(
-        &self,
+    pub(super) fn settled(
+        self,
         site: Site,
         inputs: choice::Inputs,
         adjust: impl FnOnce(u128) -> Option<WireRank>,
     ) -> u128 {
-        self.evaluator.comparison(
+        let Self { policy, local } = self;
+        policy.evaluator.comparison(
             Observation::linear(
                 site,
                 &inputs.row(),
-                Columns(choice::COLUMNS, &self.choice.row()),
+                Columns(
+                    choice::COLUMNS,
+                    &local.row(site, choice::COLUMNS, policy.choice.row()),
+                ),
             ),
             adjust,
         )
     }
 }
 
-impl Exploration {
+impl ExplorationOrder<'_> {
     pub(crate) fn rebuild_items(
-        &self,
+        self,
         rule: RuleId,
         inputs: rebuild::Inputs,
-        trace: &Evaluator,
+        local: focus::Local,
     ) -> usize {
-        let items = trace.price(
+        let items = self.evaluator.price(
             Site::PartialRebuild(rule),
             rebuild::COLUMNS,
             inputs.row(),
-            self.rebuild.row(),
+            local.row(
+                Site::PartialRebuild(rule),
+                rebuild::COLUMNS,
+                self.policy.rebuild.row(),
+            ),
         );
         usize::try_from(items).expect("partial rebuild allowance exceeds usize")
     }
 
     pub(crate) fn offer_guard(
-        &self,
+        self,
         root: EClassId,
         inputs: chain::Inputs,
-        evaluator: &Evaluator,
+        local: focus::Local,
     ) -> bool {
         let group = Group::of(root);
-        let [factor, keep] = evaluator.priorities(
+        let [factor, keep] = self.evaluator.priorities(
             [Site::FactorGuard(group), Site::KeepChain(group)],
             inputs.row(),
             Columns(
                 chain::COLUMNS,
-                [self.factor_guard.row(), self.keep_chain.row()],
+                [
+                    local.row(
+                        Site::FactorGuard(group),
+                        chain::COLUMNS,
+                        self.policy.factor_guard.row(),
+                    ),
+                    local.row(
+                        Site::KeepChain(group),
+                        chain::COLUMNS,
+                        self.policy.keep_chain.row(),
+                    ),
+                ],
             ),
         );
         factor < keep
     }
+}
 
+impl Exploration {
     pub(crate) fn class_input<'a>(
         id: EClassId,
         nodes: impl Iterator<Item = &'a ENode>,

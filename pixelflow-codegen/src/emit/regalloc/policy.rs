@@ -66,9 +66,14 @@ pub(crate) struct Definition {
 pub(crate) trait Prices: Clone {
     /// Prices depend on local operands only when a caller explicitly asks.
     fn has_focus(&self) -> bool;
-    type EvictionRows;
-    fn eviction_rows(&self, probe: &dyn Fn(&[u16]) -> Option<u64>) -> Self::EvictionRows;
-    fn retie_prices(&self, probe: &dyn Fn(&[u16]) -> Option<u64>) -> alloc::borrow::Cow<'_, Self>;
+    /// Sparse edits can be shared across equal outputs of the policy.
+    type Edits: Ord;
+    fn edits(
+        &self,
+        scope: &'static str,
+        probe: &dyn Fn(&[u16]) -> Option<u64>,
+    ) -> Option<Self::Edits>;
+    fn apply_edits(&self, edits: &Self::Edits) -> Self;
     /// Cycles per operation and per branch.
     fn costs(&self) -> &PlatformCostVector;
     /// Times the body of a fold with a value bound is priced as running.
@@ -85,12 +90,7 @@ pub(crate) trait Prices: Clone {
     fn opmask_reserve(&self, available: usize, batches: u128) -> u128;
     /// Cost of taking `value`'s register away, compared in order. The smallest
     /// is taken first.
-    fn eviction(
-        &self,
-        value: u64,
-        given_up: Eviction,
-        rows: Option<&Self::EvictionRows>,
-    ) -> [u128; 3];
+    fn eviction(&self, value: u64, given_up: Eviction) -> [u128; 3];
     fn ordered(&self, order: Order) -> bool;
     fn rank(&self, order: Order, value: u64, position: u64) -> u128;
     fn destination(&self, value: u64, observation: Destination) -> [u128; 2];

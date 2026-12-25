@@ -113,6 +113,7 @@ enum Scope {
     Zero64,
 }
 struct Graph {
+    optimizer: pixelflow_search::egraph::native::Optimizer,
     report: factors::Report,
     g: EGraph,
     root: EClassId,
@@ -129,6 +130,9 @@ impl Graph {
     ) -> Self {
         let t = src.a.term(src.r);
         let mut opt = optimizer();
+        if let Arm::Rows(_, model) = arm {
+            opt = opt.model(model);
+        }
         let (mut graph, seed) = seed_with_witness(t, &opt).unwrap();
         let mut report = factors::Report::default();
         if scope == Scope::Zero64 {
@@ -138,7 +142,7 @@ impl Graph {
             opt = opt.budget(Budget::Applications(CAP - report.applied()));
         }
         let structured = match arm {
-            Arm::Direct(head) => {
+            Arm::Direct(head) | Arm::Rows(head, _) => {
                 assert!(dict.is_none(), "local policy cannot read the legacy sketch");
                 head.bind(&mut graph);
                 None
@@ -169,6 +173,7 @@ impl Graph {
         let g = graph.into_graph();
         let root = g.find(seed.root);
         Self {
+            optimizer: opt,
             g,
             root,
             stats,
@@ -186,7 +191,9 @@ impl Graph {
             };
             witness::extract_under(&self.g, self.root, &c, SHAPE, witness::Ties::Insertion)
         } else {
-            let incumbent = optimizer().extract(&self.g, self.root, self.stats.clone());
+            let incumbent = self
+                .optimizer
+                .extract(&self.g, self.root, self.stats.clone());
             (incumbent.choices().to_vec(), incumbent.cost)
         };
         self.report.selected(&self.g, self.root, &choices);

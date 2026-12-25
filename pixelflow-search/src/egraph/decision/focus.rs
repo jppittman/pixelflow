@@ -1,6 +1,7 @@
 //! A caller lends only the decision's local subgraph. Positions are
 //! ordered operand paths. Absence denotes a missing operand, never zero.
-use super::{Evaluator, SearchModel};
+use super::{Evaluator, SearchModel, Site};
+use crate::egraph::{EClassId, ENode, FrozenGraph};
 use pixelflow_ir::{ExprData, Lit, Term};
 use std::{borrow::Cow, sync::Arc};
 
@@ -10,7 +11,7 @@ pub type Probe<'a> = dyn Fn(&[u16]) -> Option<u64> + 'a;
 pub type Edits = Vec<((&'static str, &'static str), u32)>;
 pub(super) type Focus = dyn Fn(&'static str, &Probe<'_>) -> Edits + Send + Sync;
 
-fn token(term: Term<'_>, path: &[u16]) -> Option<u64> {
+pub(crate) fn token(term: Term<'_>, path: &[u16]) -> Option<u64> {
     let n = term.node();
     if let Some((&port, next)) = path.split_first() {
         let child = match n.get() {
@@ -35,7 +36,99 @@ fn token(term: Term<'_>, path: &[u16]) -> Option<u64> {
     })
 }
 
+/// Read one exact member, then its ordered operand ports. After a port,
+/// [MAX, i] picks the ith alternative instead of its first representative.
+/// Path length, not graph depth, bounds work even on a cyclic e-class.
+pub(crate) fn member<'a>(
+    graph: &'a FrozenGraph,
+    mut node: &'a ENode,
+    mut path: &[u16],
+) -> Option<u64> {
+    while let Some((&port, tail)) = path.split_first() {
+        let class = *node.children_slice().get(usize::from(port))?;
+        let index;
+        (index, path) = match tail {
+            [u16::MAX, i, rest @ ..] => (usize::from(*i), rest),
+            _ => (0, tail),
+        };
+        node = graph.nodes(class).nth(index)?;
+    }
+    Some(match node {
+        ENode::Op { op, .. } => 0x100 + u64::from(op.marshal().to_bytes()[0]),
+        ENode::Shift { direction, .. } => 0x100 + u64::from(direction.op().marshal().to_bytes()[0]),
+        ENode::Reduce { header, .. } => {
+            0x200 + u64::from(header.fold().combine_op().marshal().to_bytes()[0])
+        }
+        ENode::Var(i) => 0x300 + u64::from(*i),
+        ENode::Const(Lit::Real(_)) => 1,
+        ENode::Const(Lit::Int(_)) => 2,
+        ENode::Const(Lit::Mask(_)) => 3,
+        ENode::Uniform(_) => 4,
+        ENode::Buffer(_) => 5,
+        ENode::Ref { .. } => 6,
+        ENode::Param(_) => 8,
+        ENode::Partition { .. } => 9,
+        ENode::Extent(_) => 10,
+        ENode::Collect { .. } => 11,
+        ENode::At { .. } => 12,
+        ENode::Pair(_) => 13,
+        ENode::Lift { op, .. } => 0x400 + u64::from(op.marshal().to_bytes()[0]),
+    })
+}
+
+pub(crate) fn class(graph: &FrozenGraph, id: EClassId, path: &[u16]) -> Option<u64> {
+    let (i, path) = match path {
+        [u16::MAX, i, rest @ ..] => (usize::from(*i), rest),
+        _ => (0, path),
+    };
+    member(graph, graph.nodes(id).nth(i)?, path)
+}
+
+/// Apply only the queried rows. This avoids cloning the compiler policy
+/// or materializing a coefficient table per candidate.
+#[derive(Clone, Default)]
+pub(crate) struct Local(Edits);
+
+impl Local {
+    pub(crate) fn row<const N: usize>(
+        &self,
+        site: Site,
+        columns: &'static [&'static str],
+        mut weights: [u32; N],
+    ) -> [u32; N] {
+        if self.0.is_empty() {
+            return weights;
+        }
+        let row = site.row();
+        let mut seen = [false; N];
+        for &((name, col), value) in &self.0 {
+            if name == row {
+                let i = columns
+                    .iter()
+                    .position(|&k| k == col)
+                    .expect("unknown local coefficient");
+                assert!(!seen[i], "duplicate local coefficient");
+                weights[i] = value;
+                seen[i] = true;
+            }
+        }
+        weights
+    }
+}
+
 impl SearchModel {
+    /// Demand is repriced identically for all versions of one root. The
+    /// projected prices must also be used for incremental validation and replay.
+    pub(crate) fn focused_demand(&self, term: Term<'_>) -> Cow<'_, Self> {
+        match self.costs.focused_demand(&|path| token(term, path)) {
+            Cow::Borrowed(_) => Cow::Borrowed(self),
+            Cow::Owned(costs) => Cow::Owned(Self {
+                costs,
+                ..self.clone()
+            }),
+        }
+    }
+
     /// Bind a sparse local policy. Graph-capturing policies must never use
     /// saturated graphs obtained for a different set of choices.
     #[must_use]
@@ -79,14 +172,21 @@ impl SearchModel {
         self.focused_query(scope, &|path| token(term, path))
     }
 
+    /// Return the sparse local edits for a native probe. A caller can intern
+    /// repeated edits without first copying and reweighting an entire model.
+    #[must_use]
+    pub fn focus_edits(&self, scope: &'static str, probe: &Probe<'_>) -> Edits {
+        self.evaluator().local(scope, probe).0
+    }
+
     /// Use a native graph view where the input has already been lowered.
     ///
     /// # Panics
     /// Rejects missing or duplicate coefficient names.
     #[must_use]
     pub fn focused_query(&self, scope: &'static str, probe: &Probe<'_>) -> Cow<'_, Self> {
-        if let Some(ref f) = self.evaluator().focus {
-            let updates = f(scope, probe);
+        if self.has_focus() {
+            let updates = self.focus_edits(scope, probe);
             if !updates.is_empty() {
                 return Cow::Owned(
                     self.reweighted(updates)
@@ -98,7 +198,42 @@ impl SearchModel {
     }
 }
 
+impl super::CostModel {
+    pub(crate) fn focused_demand(&self, probe: &Probe<'_>) -> Cow<'_, Self> {
+        use super::{guard, trips};
+        let policy = &self.extraction;
+        let local = policy.evaluator.local("extract", probe);
+        let guard = local.row(Site::Arms, guard::COLUMNS, policy.guard.row());
+        let trips = local.row(Site::Trips, trips::COLUMNS, policy.trips.row());
+        if guard == policy.guard.row() && trips == policy.trips.row() {
+            return Cow::Borrowed(self);
+        }
+        let mut model = self.clone();
+        model.extraction.guard = guard::Weights::from_row(guard);
+        model.extraction.trips = trips::Weights::from_row(trips);
+        Cow::Owned(model)
+    }
+}
+
 impl Evaluator {
+    pub(crate) fn local(&self, scope: &'static str, probe: &Probe<'_>) -> Local {
+        let Some(f) = self.focus.as_ref() else {
+            return Local::default();
+        };
+        let updates = f(scope, probe);
+        for &((row, _), _) in &updates {
+            assert!(
+                !super::budget(row),
+                "a subgraph gate cannot alter fixed budget row {row}"
+            );
+        }
+        Local(updates)
+    }
+
+    pub(crate) fn candidate(&self, graph: &FrozenGraph, node: &ENode) -> Local {
+        self.local("extract", &|path| member(graph, node, path))
+    }
+
     pub(crate) fn has_local_focus(&self) -> bool {
         self.focus.is_some()
     }
@@ -114,22 +249,10 @@ impl Evaluator {
             ..
         }: super::Observation<'_>,
     ) -> [u32; N] {
-        let row = site.row();
-        let mut weights: [u32; N] = prior.try_into().expect("coefficient row length");
-        let mut seen = [false; N];
-        if let Some(ref f) = self.focus {
-            for ((name, column), value) in f(scope, probe) {
-                if name == row {
-                    let at = columns
-                        .iter()
-                        .position(|&c| c == column)
-                        .expect("unknown local column");
-                    assert!(!seen[at], "duplicate local column");
-                    seen[at] = true;
-                    weights[at] = value;
-                }
-            }
-        }
-        weights
+        self.local(scope, probe).row(
+            site,
+            columns,
+            prior.try_into().expect("coefficient row length"),
+        )
     }
 }

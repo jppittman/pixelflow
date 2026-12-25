@@ -170,10 +170,6 @@ fn factor_demand(
     root: EClassId,
     policy: ExplorationOrder<'_>,
 ) -> Option<EClassId> {
-    let ExplorationOrder {
-        policy: exploration,
-        evaluator,
-    } = policy;
     let mut arms = Vec::new();
     let mut fallback = root;
     while let Some([mask, hit, miss]) = conditional(graph, fallback) {
@@ -187,7 +183,10 @@ fn factor_demand(
         return None;
     }
     let inputs = opportunity(graph, &arms, fallback)?;
-    if !exploration.offer_guard(root, inputs, evaluator) {
+    let local = policy.evaluator.local("explore", &|path| {
+        crate::egraph::decision::focus::class(graph.as_frozen(), root, path)
+    });
+    if !policy.offer_guard(root, inputs, local) {
         return None;
     }
     let (mut guard, mut body) = arms.pop().expect("at least two arms");

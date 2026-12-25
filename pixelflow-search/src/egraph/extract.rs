@@ -811,7 +811,7 @@ impl Selection {
             let twin = node.literal_twin(|class| self.node(egraph, pick_of(class)).literal());
             let form = twin.as_ref().unwrap_or(node);
             let visits = evals(node_variance);
-            let (prior, cp_own) = node_prices(costs, form, node_variance, visits);
+            let (prior, cp_own) = node_prices(costs, (egraph, form), (node_variance, visits));
             let own = W::charge(
                 wires::Charge {
                     prior,
@@ -1352,12 +1352,26 @@ pub(crate) fn extract_recorded<C: CostFunction, T: TieBreak + Copy, R: StageReco
     let tree = costed(at, tree_dp_pass(problem, &mut dp), CostScale::Tree, pricing);
     finished(dp.into_recorder(), &tree.choices, tree.cost);
     let policy = costs.extraction();
-    if !policy.try_shared(decision::pass::Inputs {
-        fixed: 1,
-        classes: at.graph().len() as u128,
-        nodes: tree.selection.len() as u128,
-        repeated: tree.cost.tree.saturating_sub(tree.cost.dag) as u128,
-    }) {
+    // Traverse the settled witness, so the two final alternatives can
+    // receive different prices even when their root class is identical.
+    let selected = |picks: &Selection| {
+        policy.evaluator.local("extract", &|path| {
+            let mut position = picks.len().checked_sub(1)?;
+            for &port in path {
+                position = *picks.operands_of(position).get(usize::from(port))?;
+            }
+            decision::focus::member(at.egraph(), picks.node(at.egraph(), position), &[])
+        })
+    };
+    if !policy
+        .at(selected(&tree.selection))
+        .try_shared(decision::pass::Inputs {
+            fixed: 1,
+            classes: at.graph().len() as u128,
+            nodes: tree.selection.len() as u128,
+            repeated: tree.cost.tree.saturating_sub(tree.cost.dag) as u128,
+        })
+    {
         return assemble(tree, ExtractionObjective::TreeOnly, None);
     }
     let mut run = Dp::new(costs, shape, ties, record());
@@ -1373,7 +1387,7 @@ pub(crate) fn extract_recorded<C: CostFunction, T: TieBreak + Copy, R: StageReco
     // here are `Selection::price` of a settled term under the same `costs`
     // and the same `shape`, so the min is like against like.
     let score = |site, term: &CostedChoices| {
-        policy.settled(
+        policy.at(selected(&term.selection)).settled(
             site,
             decision::choice::Inputs {
                 tree: term.cost.tree as u128,
@@ -1627,15 +1641,16 @@ fn both_arms(costs: &impl CostFunction, demand: Demand) -> bool {
 /// with at least two trips, so merely splitting a loop cannot halve it.
 fn node_prices(
     costs: &impl CostFunction,
-    node: &ENode,
-    variance: Variance,
-    weight: u64,
+    (graph, node): (&FrozenGraph, &ENode),
+    (variance, weight): (Variance, u64),
 ) -> (usize, usize) {
     let unit = costs.node_cost(CostNode(node));
     if let Some((work, _)) = costs.integrated(CostNode(node)) {
         return (work, unit);
     }
-    let work = costs.extraction().own(node, variance, unit, weight);
+    let work = costs
+        .extraction()
+        .own((graph, node), variance, (unit, weight));
     let latency = match node {
         ENode::Reduce { header, .. } => {
             let combines =
@@ -1837,17 +1852,21 @@ impl<C: CostFunction, T, R: StageRecorder> Dp<'_, C, T, R> {
             problem.egraph().node(problem.graph().node_id(candidate)),
         ));
         let comparison = cost.with_retained(retained);
-        let key = self.costs.extraction().member_key(
-            sites,
-            decision::member::Inputs {
-                work: comparison.prior() as u128,
-                critical_path: critical_path as u128,
-                local: own.prior() as u128,
-                dependencies: problem.graph().children(candidate).len() as u128,
-                evaluations: u128::from(evaluations),
-            },
-            |base| comparison.wire_rank(base),
-        );
+        let policy = self.costs.extraction();
+        let node = problem.egraph().node(problem.graph().node_id(candidate));
+        let key = policy
+            .at(policy.evaluator.candidate(problem.egraph(), node))
+            .member_key(
+                sites,
+                decision::member::Inputs {
+                    work: comparison.prior() as u128,
+                    critical_path: critical_path as u128,
+                    local: own.prior() as u128,
+                    dependencies: problem.graph().children(candidate).len() as u128,
+                    evaluations: u128::from(evaluations),
+                },
+                |base| comparison.wire_rank(base),
+            );
         let priced = Priced {
             key,
             cost,
@@ -2290,7 +2309,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
         let twin = node.literal_twin(|class| self.chosen[egraph.find(class).index()]);
         let form = twin.as_ref().unwrap_or(node);
         let evaluations = self.dp.costs.evaluations(self.dp.shape, var);
-        let (prior, cp_own) = node_prices(self.dp.costs, form, var, evaluations);
+        let (prior, cp_own) = node_prices(self.dp.costs, (egraph, form), (var, evaluations));
         let own = W::charge(
             wires::Charge {
                 prior,
@@ -2754,7 +2773,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> SharedPricer<'_, '
         let egraph = self.problem.egraph();
         let var = node_variance(egraph, node, &self.var, candidate.class());
         let evaluations = self.dp.costs.evaluations(self.dp.shape, var);
-        let (prior, cp_own) = node_prices(self.dp.costs, form, var, evaluations);
+        let (prior, cp_own) = node_prices(self.dp.costs, (egraph, form), (var, evaluations));
         let own = W::charge(
             wires::Charge {
                 prior,
@@ -3298,7 +3317,11 @@ mod tests {
             let mut min_own = 0usize;
             for (idx, node) in nodes.iter().enumerate() {
                 let node_var = node_variance(egraph.as_frozen(), node, &best_var, canonical);
-                let (own, _) = node_prices(costs, node, node_var, shape.evals(node_var));
+                let (own, _) = node_prices(
+                    costs,
+                    (egraph.as_frozen(), node),
+                    (node_var, shape.evals(node_var)),
+                );
                 let this_node_cost = match node {
                     ENode::Partition { .. }
                     | ENode::Collect { .. }
@@ -5151,9 +5174,8 @@ mod tests {
             let pick = dp.choices[c.index()].unwrap();
             node_prices(
                 &costs,
-                egraph.nodes(c).nth(pick).unwrap(),
-                Variance::CONST,
-                1,
+                (egraph.as_frozen(), egraph.nodes(c).nth(pick).unwrap()),
+                (Variance::CONST, 1),
             )
             .0
         };

@@ -1101,7 +1101,21 @@ impl Saturation {
                         .expect("sweep exceeds class limit") as u128,
                     applications: u128::from(self.applications),
                 };
-                (Site::Rule(id), input.row())
+                // Rule dispatch precedes matching. The leftmost compatible
+                // dirty member supplies its query without running the matcher.
+                let seed = std::cell::OnceCell::new();
+                let local = evaluator.local("explore", &|path| {
+                    let node = (*seed.get_or_init(|| {
+                        let roots = self.rules.rule(idx).root_shapes();
+                        let class = self
+                            .graph
+                            .candidate_classes(roots)
+                            .find(|&c| self.graph.class_is_dirty(c, self.swept[idx.get()]))?;
+                        self.graph.nodes(class).find(|n| roots.admits(n))
+                    }))?;
+                    crate::egraph::decision::focus::member(self.graph.as_frozen(), node, path)
+                });
+                (Site::Rule(id), input.row(), local)
             },
         )
     }
@@ -1256,7 +1270,10 @@ impl Saturation {
             crate::egraph::decision::Columns(class::COLUMNS, policy.class.row()),
             |&c| {
                 let input = Exploration::class_input(c, self.graph.nodes_of_canonical(c));
-                (Site::Class(id, Group::of(c)), input.row())
+                let local = evaluator.local("explore", &|path| {
+                    crate::egraph::decision::focus::class(self.graph.as_frozen(), c, path)
+                });
+                (Site::Class(id, Group::of(c)), input.row(), local)
             },
         );
         for canonical in classes {
@@ -1275,7 +1292,15 @@ impl Saturation {
                 crate::egraph::decision::Columns(scan::COLUMNS, policy.scan.row()),
                 |&(position, tag)| {
                     let input = scan::Inputs::observe(position, self.graph.as_frozen().node(tag));
-                    (Site::Match(id, Group::of(canonical), position), input.row())
+                    let graph = self.graph.as_frozen();
+                    let local = evaluator.local("explore", &|path| {
+                        crate::egraph::decision::focus::member(graph, graph.node(tag), path)
+                    });
+                    (
+                        Site::Match(id, Group::of(canonical), position),
+                        input.row(),
+                        local,
+                    )
                 },
             );
             for (_, tag) in members {
@@ -1442,6 +1467,9 @@ impl Saturation {
         let mut unions = 0;
         let mut changes =
             (ranks.is_some() || self.batch_edits()).then(|| vec![0; self.rules.len()]);
+        let mut changed = evaluator
+            .has_local_focus()
+            .then(|| vec![None; self.rules.len()]);
         for (rule, class, proposal) in updates.drain(..) {
             assert!(
                 !self.allowance_spent(ceilings, 0),
@@ -1449,6 +1477,11 @@ impl Saturation {
             );
             *self.match_counts.entry(self.rules.id(rule)).or_insert(0) += 1;
             let n = self.commit(rule, class, proposal);
+            if n > 0
+                && let Some(classes) = &mut changed
+            {
+                classes[rule.get()] = Some(class);
+            }
             if let Some(per_rule) = &mut changes {
                 per_rule[rule.get()] += n;
             }
@@ -1459,7 +1492,13 @@ impl Saturation {
         for &rule in rules {
             let n = changes.as_ref().map_or(unions, |counts| counts[rule.get()]);
             if n > 0 {
-                let items = policy.rebuild_items(
+                let local = evaluator.local("explore", &|path| {
+                    let id = changed.as_ref().expect("missing changed classes")[rule.get()]
+                        .expect("no site for productive rule");
+                    crate::egraph::decision::focus::class(self.graph.as_frozen(), id, path)
+                });
+                let order = crate::egraph::decision::ExplorationOrder { policy, evaluator };
+                let items = order.rebuild_items(
                     self.rules.id(rule),
                     crate::egraph::decision::rebuild::Inputs {
                         fixed: 1,
@@ -1467,7 +1506,7 @@ impl Saturation {
                         pending: self.graph.pending_rebuilds() as u128,
                         classes: self.graph.num_classes() as u128,
                     },
-                    evaluator,
+                    local,
                 );
                 self.graph.rebuild_budgeted(items);
             }

@@ -5,6 +5,7 @@
 //! crossed. The original order witnesses availability. Moving a producer
 //! earlier cannot invalidate that witness. No path condition changes.
 
+use super::focus::Decisions;
 use super::ownership::{FoldReads, Positions, reads};
 use super::{
     ArmBlock, Def, Flow, Guard, Item, Looping, ScheduledOp, Scope, ScopedSchedule, ValueId,
@@ -22,9 +23,10 @@ impl Pass for JoinGuards<'_> {
     type Output = Self::Input;
 
     fn run(self, mut nest: Self::Input) -> Result<Self::Output, CompileError> {
-        if !self.0.consider_guard_joins() {
+        if !self.0.has_focus() && !self.0.consider_guard_joins() {
             return Ok(nest);
         }
+        let decisions = Decisions::new(self.0, &nest);
         for scope in core::iter::once(Scope::Body).chain((0..nest.folds.len()).map(Scope::Fold)) {
             let (_, _, flow) = nest.at(scope);
             if !repeated(flow) {
@@ -38,7 +40,7 @@ impl Pass for JoinGuards<'_> {
                     (&mut fold.analysis, &fold.schedule)
                 }
             };
-            self.join(flow, defs, &opened);
+            decisions.join(flow, defs, &opened);
         }
         Ok(nest)
     }
@@ -135,7 +137,7 @@ fn spans(flow: &Flow, defs: &[Def], folds: &FoldReads) -> Vec<Span> {
 struct Layout<'a> {
     output: &'a mut Vec<ArmBlock>,
     spans: Vec<Span>,
-    model: &'a SearchModel,
+    model: &'a Decisions<'a>,
 }
 
 impl Layout<'_> {
@@ -153,7 +155,7 @@ impl Layout<'_> {
                     if end >= later.ready {
                         let gap = (later.start - end) as u128;
                         let definitions = (later.end - later.start) as u128;
-                        if self.model.join_guards(guards::Inputs {
+                        if self.model.at("guard", mask).join_guards(guards::Inputs {
                             tests: 1,
                             gap,
                             definitions,
@@ -173,7 +175,14 @@ impl Layout<'_> {
     }
 }
 
+#[cfg(test)]
 impl JoinGuards<'_> {
+    fn join(&self, flow: &mut Flow, defs: &[Def], folds: &FoldReads) {
+        Decisions::isolated(self.0, defs).join(flow, defs, folds);
+    }
+}
+
+impl Decisions<'_> {
     fn join(&self, flow: &mut Flow, defs: &[Def], folds: &FoldReads) {
         let spans = spans(flow, defs, folds);
         // Layout flushes children before parents. Rebuild that compact order
@@ -182,7 +191,7 @@ impl JoinGuards<'_> {
         let mut layout = Layout {
             output: &mut flow.arms,
             spans,
-            model: self.0,
+            model: self,
         };
         for i in 0..arms.len() {
             let (children, parent) = arms.split_at_mut(i);
@@ -229,6 +238,28 @@ mod tests {
         SearchModel::default()
             .reweighted([(("guards.separate", "tests"), 1)])
             .unwrap()
+    }
+
+    #[test]
+    fn mask_operand_order_controls_the_guard_join() {
+        use crate::program::CompareOp;
+        use pixelflow_ir::Lit;
+        let model = SearchModel::default().with_fixed_focus(|scope, probe| {
+            if scope == "guard" && probe(&[0]) == Some(1) && probe(&[1]) == Some(0x50b) {
+                return vec![(("guards.separate", "tests"), 1)];
+            }
+            vec![]
+        });
+        let defs = [value(0), value(1), value(2)];
+        for (a, b, count) in [(V(3), V(4), 1), (V(4), V(3), 2)] {
+            let mut flow = pair();
+            let mut graph = [value(3), value(4), value(20)];
+            graph[0].op = ScheduledOp::Const(Lit::Real(1.));
+            graph[1].op = ScheduledOp::Lanes;
+            graph[2].op = ScheduledOp::Compare(CompareOp::Lt, a, b);
+            Decisions::isolated(&model, &graph).join(&mut flow, &defs, &FoldReads::new());
+            assert_eq!(flow.arms.len(), count);
+        }
     }
 
     #[test]

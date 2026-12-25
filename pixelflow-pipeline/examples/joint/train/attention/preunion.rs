@@ -145,11 +145,14 @@ enum Arm {
     Intervention(RewriteTarget, Assignment, Arc<Mutex<Capture>>),
     Learned(Arc<Head>),
     Direct(Arc<joint_sweep::direct::Rank>),
+    Rows(Arc<joint_sweep::direct::Rank>, Arc<SearchModel>),
 }
 impl Arm {
     fn order(&self, src: Query, b: BoundEdit<'_>) -> Disposition {
         match self {
-            Self::Stock | Self::Direct(_) => unreachable!("this policy has no sketch"),
+            Self::Stock | Self::Direct(_) | Self::Rows(..) => {
+                unreachable!("this policy has no sketch")
+            }
             Self::Neutral => Disposition::Rank(1),
             Self::Intervention(t, arm, trace) => {
                 if t.rule_idx == b.target.rule_idx && t.tag == b.target.tag {
@@ -451,7 +454,9 @@ fn training_targets(mut visit: impl FnMut(&Source, RewriteTarget)) {
 
 pub fn run(mode: &str, dir: &Path) {
     match mode {
-        mode if mode.starts_with("direct-") => joint_sweep::direct::run(mode, dir),
+        mode if mode.starts_with("direct-") || mode.starts_with("rows-") => {
+            joint_sweep::direct::run(mode, dir)
+        }
         mode if mode.starts_with("joint-") => joint_sweep::run(mode, dir),
         "force" | "confirm" | "sweeps" => force::run(dir, mode),
         "collect" => collect(dir),

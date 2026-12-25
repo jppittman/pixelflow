@@ -287,8 +287,14 @@ impl Walk {
                     groups: u128::from(extent / width),
                     vectors: u128::from(block),
                 };
+                let site = Site::Product(block);
+                let local = policy.evaluator.candidate(g, n);
                 Some((
-                    (Site::Product(block), input.row(), policy.product.row()),
+                    (
+                        site,
+                        input.row(),
+                        local.row(site, product::COLUMNS, policy.product.row()),
+                    ),
                     (block, reduction),
                 ))
             })

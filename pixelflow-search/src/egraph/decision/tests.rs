@@ -216,7 +216,13 @@ fn zero_priority_streams_a_bounded_prefix_until_a_callback_requests_the_batch() 
             .scan(
                 inputs,
                 crate::egraph::decision::Columns(schedule::COLUMNS, schedule::Weights::ZERO.row()),
-                |&i| (Site::Ready(Group(i)), schedule::Inputs::default().row()),
+                |&i| {
+                    (
+                        Site::Ready(Group(i)),
+                        schedule::Inputs::default().row(),
+                        Default::default(),
+                    )
+                },
             )
             .next();
         assert_eq!(reads.get(), expected_reads);
@@ -1075,6 +1081,42 @@ fn component_order_reverses_which_late_guard_wins() {
         .reweighted([(("costs.extraction.component_alternative", "remaining"), 1)])
         .unwrap();
     assert_eq!(run(&swapped), [2, 0]);
+}
+
+#[test]
+fn ordered_probe_changes_the_committed_expression_with_equal_op_counts() {
+    let mut g = EGraph::new();
+    let x = g.add(ENode::Var(0));
+    let y = g.add(ENode::Var(1));
+    let a = g.add(ENode::apply(OpKind::Add, &[x, y]));
+    let b = g.add(ENode::apply(OpKind::Add, &[y, x]));
+    let root = g.union(a, b);
+    g.rebuild();
+    let first = |preferred| {
+        let mut m = SearchModel::default().with_focus(move |scope, at| {
+            if scope != "extract"
+                || at(&[]) != Some(0x100 + u64::from(OpKind::Add.marshal().to_bytes()[0]))
+            {
+                return vec![];
+            }
+            let cost = if at(&[0]) == Some(preferred) { 1 } else { 100 };
+            vec![(("costs.extraction.node", "xy"), cost)]
+        });
+        m.costs.set_cost(OpKind::Add, 1);
+        let dag = extract_dag(&g, root, &m.costs);
+        let (arena, id) = dag.to_arena(g.as_frozen());
+        focus::token(arena.term(id), &[0])
+    };
+    assert_eq!(first(0x300), Some(0x300));
+    assert_eq!(first(0x301), Some(0x301));
+}
+
+#[test]
+#[should_panic(expected = "cannot alter fixed budget row")]
+fn direct_attention_may_observe_but_never_change_the_application_budget() {
+    let model =
+        SearchModel::default().with_focus(|_, _| vec![(("exploration.applications", "fixed"), 0)]);
+    let _ = model.focused("budget", Kernel::x().term());
 }
 
 #[test]

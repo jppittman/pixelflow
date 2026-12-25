@@ -482,7 +482,10 @@ impl<'a> Plan<'a> {
                         )
                     }
                 };
-                let frames = model.plane_horizon(horizon, guards, grid, demanded)?.get();
+                let placement = model.focused("placement", local.term());
+                let frames = placement
+                    .plane_horizon(horizon, guards, grid, demanded)?
+                    .get();
                 let scale = |i: usize| grid[i] as f32 / span[i];
                 let scaled = |i: usize, factor: f32| {
                     let c = [Kernel::x(), Kernel::y()][i].clone();
@@ -497,8 +500,8 @@ impl<'a> Plan<'a> {
                     .or_insert_with(|| {
                         let body = producer(local, grid, span);
                         let stores = u128::from(grid[0]) * u128::from(grid[1]);
-                        let work = tabulation_cost_with_search(&body, grid, model);
-                        let cost = model.materialization_cost(Inputs::plane(work, stores));
+                        let work = tabulation_cost_with_search(&body, grid, &placement);
+                        let cost = placement.materialization_cost(Inputs::plane(work, stores));
                         (DiscreteParam::new(grid), body, cost)
                     });
                 // Normalize the shared setup charge over the pixels that can
