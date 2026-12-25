@@ -237,6 +237,24 @@ impl<W: Work> Changes<W> {
         Some(own)
     }
 
+    /// Only changed contributions need comparison. A private saving
+    /// below this guard has already been charged to its own row.
+    pub(super) fn nondecreasing(&self, site: Live) -> bool {
+        let exposed = self.projected[site].expect("projected boundary");
+        if exposed.old != exposed.new {
+            return false;
+        }
+        let mut bits = exposed.old;
+        while bits != 0 {
+            let (_, old, new) = self.rows[bits.trailing_zeros() as usize];
+            if old.prior() > new.prior() {
+                return false;
+            }
+            bits &= bits - 1;
+        }
+        true
+    }
+
     pub(super) fn total(&self, root: Live, before: W) -> W {
         self.adjust(before, self.projected[root].expect("root must be repriced"))
     }

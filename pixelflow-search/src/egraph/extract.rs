@@ -1933,6 +1933,10 @@ pub(crate) trait StageRecorder {
     fn verify_increment(&mut self) -> bool {
         false
     }
+    #[cfg(test)]
+    fn verify_rejection(&mut self) -> bool {
+        false
+    }
     /// Physical work and the ordered pair of member scores.
     fn candidate(&mut self, class: EClassId, idx: usize, price: &Priced);
     /// The winning quote, including a saved quote restored on rollback.

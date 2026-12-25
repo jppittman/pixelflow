@@ -202,7 +202,7 @@ impl StageRecorder for RecordReaders {
 }
 
 #[derive(Default)]
-struct CheckEach(usize);
+struct CheckEach(usize, usize);
 impl StageRecorder for CheckEach {
     const READERS: bool = false;
     fn candidate(&mut self, _: EClassId, _: usize, _: &Priced) {}
@@ -210,9 +210,14 @@ impl StageRecorder for CheckEach {
         self.0 += 1;
         true
     }
+
+    fn verify_rejection(&mut self) -> bool {
+        self.1 += 1;
+        true
+    }
 }
 
-fn compare_refinements(g: &EGraph, root: EClassId, prices: &CostModel) {
+fn compare_refinements(g: &EGraph, root: EClassId, prices: &CostModel) -> usize {
     let frozen = Frozen::new(g.as_frozen(), g.find(root));
     let problem = frozen.problem();
     let shape = LatticeShape::new([127, 31]);
@@ -220,7 +225,8 @@ fn compare_refinements(g: &EGraph, root: EClassId, prices: &CostModel) {
     let packed = shared_dag_dp_pass(problem, &mut dp, usize::MAX)
         .outcome
         .unwrap();
-    assert!(dp.into_recorder().0 > 0, "must exercise packed repricing");
+    let CheckEach(trials, reused) = dp.into_recorder();
+    assert!(trials > 0, "must exercise packed repricing");
     let full = shared_dag_dp_pass(
         problem,
         &mut Dp::new(prices, shape, Insertion, RecordReaders),
@@ -233,6 +239,7 @@ fn compare_refinements(g: &EGraph, root: EClassId, prices: &CostModel) {
     assert_eq!(packed.root_cost, full.root_cost);
     assert_eq!(packed.root_adjustment, full.root_adjustment);
     assert_eq!(packed.root_critical_path, full.root_critical_path);
+    reused
 }
 
 #[test]
@@ -323,4 +330,48 @@ fn packed_fold_repricing_preserves_invariant_and_guarded_work() {
     let mut prices = costs();
     prices.set_cost(OpKind::Max, 1);
     compare_refinements(&g, root, &prices);
+}
+
+/// Every other guard already needs the negative operand. Those edits
+/// improve the whole root and force fresh sweeps over the others. A
+/// second reader outside the guard must prevent reuse for its site.
+#[test]
+fn guarded_rejections_survive_only_independent_edits() {
+    let mut graph = EGraph::new();
+    let x = graph.add(ENode::Var(0));
+    let y = graph.add(ENode::Var(1));
+    let mask = graph.add(ENode::apply(OpKind::Lt, &[x, y]));
+    let zero = graph.add(ENode::constant(0.0));
+    let mut branches = Vec::new();
+    let mut sites = Vec::new();
+    for i in 1..=12 {
+        let c = graph.add(ENode::constant(i as f32));
+        let v = graph.add(ENode::apply(OpKind::Add, &[x, c]));
+        let neg = graph.add(ENode::apply(OpKind::Neg, &[v]));
+        let abs = graph.add(ENode::apply(OpKind::Abs, &[v]));
+        let max = graph.add(ENode::apply(OpKind::Max, &[v, neg]));
+        let site = graph.union(abs, max);
+        sites.push(site);
+        let terms = if i % 2 == 0 {
+            graph.add(ENode::apply(OpKind::Add, &[site, neg]))
+        } else {
+            site
+        };
+        branches.push(graph.add(ENode::apply(OpKind::If, &[mask, terms, zero])));
+    }
+    let mut sum = |values: &[EClassId]| {
+        values
+            .iter()
+            .copied()
+            .reduce(|l, r| graph.add(ENode::apply(OpKind::Add, &[l, r])))
+            .unwrap()
+    };
+    let guarded = sum(&branches);
+    let outside = sum(&sites);
+    let shared = graph.add(ENode::apply(OpKind::Add, &[guarded, outside]));
+    graph.rebuild();
+    let mut prices = costs();
+    prices.set_cost(OpKind::Max, 1);
+    assert!(compare_refinements(&graph, guarded, &prices) > 0);
+    assert_eq!(compare_refinements(&graph, shared, &prices), 0);
 }
