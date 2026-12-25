@@ -115,7 +115,12 @@ bound, accumulate the term errors and charge for decoding to a real.
 Only zero certified error admits an equality. An explicit precision
 requirement can pay for nonzero error during representation selection.
 Real zero has one value regardless of sign. Other real combiners keep
-their operation and decode the exact word term before combining. [Native tests](../pixelflow-codegen/tests/halve_fold_jit.rs)
+their operation and decode the exact word term before combining.
+[Symbolic differentiation](../pixelflow-ir/src/passes.rs) can treat a
+word-encoded real coefficient as constant along an axis when its word
+construction is discrete and its inputs are invariant along that axis.
+For example, in the derivative of `x × exp2(i)` with respect to `x`, the
+encoded power remains the coefficient. [Native tests](../pixelflow-codegen/tests/halve_fold_jit.rs)
 compare both representations, including long exponents and strided loops.
 
 The storage matrix prices the actual residual loop, gathers, setup, stores
