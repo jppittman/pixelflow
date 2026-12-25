@@ -48,3 +48,27 @@ the Q14 input is `12 + 8x + 16y`. This gives `s = 2` and 2,038 values
 for 960 by 540, or 8,152 bytes of word data. There are still 518,400
 destination writes. Savings depend on the price of that traffic relative
 to the displaced computation.
+
+## CPU scenes and pixel bands
+
+[Pixel compilation](../../pixelflow-core/src/lattice/manifold/strip.rs)
+offers the same projection for the closed expression chosen by frame
+placement. This happens before splitting the full extent into worker bands.
+The price uses the target's arithmetic width. A bound row selection with
+a settled schedule passes its direct price to the same comparison.
+With `PF_PATH_AUDIT=1`, `PIXEL_STRIP` records the extent, row shift, key
+count, direct and materialized scores and whether materialization won.
+
+For a winner the compiler emits the extended row at pixel centers and
+captures the final packed bits. Worker band starting rows are global,
+including for a short last band and out-of-order requests. Only active
+words are copied. The [archive](../../pixelflow-core/src/lattice/manifold/cache/layout/archive.rs)
+retains the shift and interns the immutable words. The loader validates
+the overlap and the length before making any row available. A closed
+strip needs no executable entries. An ordinary live manifold still uses
+its general compiler for an origin outside the proof. A linked scene
+requires its declared pixel grid.
+
+This offer requires a closed output. For example, a live tint added to
+a static gradient prevents this full-output copy. Intermediate storage
+is a separate choice in [frame extraction](2026-12-24-coordinate-classes.md).

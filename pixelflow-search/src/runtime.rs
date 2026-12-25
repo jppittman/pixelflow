@@ -403,6 +403,57 @@ pub struct RowSelection<L> {
     settled: Option<u128>,
 }
 
+/// The first sample and extent of a bound lattice.
+#[derive(Clone, Copy, Debug)]
+pub struct SamplingGrid {
+    /// Number of samples along each axis.
+    pub shape: LatticeShape,
+    /// Cartesian coordinates of the first sample.
+    pub origin: [f32; 2],
+}
+
+impl RowPricing<'_> {
+    /// Reprice the closed expression selected by the frame placement pass.
+    /// No row layout has been scheduled at this point.
+    #[must_use]
+    pub fn placed_key(
+        self,
+        field: &pixelflow_ir::Kernel,
+        SamplingGrid { shape, origin }: SamplingGrid,
+    ) -> Option<crate::representation::JointKey> {
+        if !field.buffers().is_empty() || !field.uniforms().is_empty() {
+            return None;
+        }
+        let key = crate::representation::JointKey::prove(field.term(), shape, origin)?;
+        tiles::JointWork {
+            kernel: field,
+            lanes: self.lanes,
+            settled: None,
+        }
+        .choose(key, self.model)
+    }
+}
+
+impl tiles::JointWork<'_> {
+    fn choose(
+        self,
+        key: crate::representation::JointKey,
+        model: &SearchModel,
+    ) -> Option<crate::representation::JointKey> {
+        let (direct, materialized) = tiles::joint_price(self, &key, model);
+        if std::env::var_os("PF_PATH_AUDIT").is_some() {
+            eprintln!(
+                "PIXEL_STRIP {:?} {} {} {direct} {materialized} {}",
+                key.shape().extent(),
+                key.step(),
+                key.keys(),
+                materialized < direct
+            );
+        }
+        (materialized < direct).then_some(key)
+    }
+}
+
 impl<L> RowSelection<L> {
     /// Offer a closed grid traversal if one shared key suffices for the
     /// whole selected expression. The shape and the bound origin scope
@@ -428,8 +479,7 @@ impl<L> RowSelection<L> {
             lanes: self.lanes,
             settled: self.settled,
         };
-        let (direct, materialized) = tiles::joint_price(work, &key, model);
-        (materialized < direct).then_some(key)
+        work.choose(key, model)
     }
 
     /// Consume the selection for emission on its original grid.

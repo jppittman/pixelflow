@@ -418,22 +418,30 @@ pub fn compile_with_schedule(
     FrameImages::new(Some(model)).rows(kernel, shape)
 }
 
+pub use pixelflow_search::runtime::SamplingGrid as Grid;
+
+/// Price a shared strip before splitting an already selected pixel field
+/// into worker bands. The backend supplies the width for this target.
+#[must_use]
+pub fn placed_key(
+    field: &Kernel,
+    grid: Grid,
+    model: &SearchModel,
+) -> Option<pixelflow_search::representation::JointKey> {
+    pixelflow_search::runtime::RowPricing {
+        lanes: Cpu.row_lanes(),
+        model,
+    }
+    .placed_key(field, grid)
+}
+
 /// Native row programs specialized to an exact sampling grid.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod grid {
-    use super::{
-        CompileError, CompiledKernel, Kernel, LatticeShape, Linked, SearchModel, emit, explicit,
-    };
+    use super::{CompileError, CompiledKernel, Kernel, Linked, SearchModel, emit, explicit};
     use pixelflow_search::representation::JointKey;
 
-    /// The shape and origin for a single bound row program.
-    #[derive(Clone, Copy, Debug)]
-    pub struct Grid {
-        /// Extent of the two-dimensional sampling lattice.
-        pub shape: LatticeShape,
-        /// Coordinates of the first sample.
-        pub origin: [f32; 2],
-    }
+    pub use super::Grid;
 
     /// Dynamic inputs of a grid entry. The origin is fixed by compilation.
     #[derive(Clone, Copy, Debug)]

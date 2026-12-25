@@ -1,6 +1,6 @@
 //! Build-local, closed execution plans. Instructions are linked by the
 //! target loader. This stream describes only slots, tables and demand.
-//! Equal code can serve many distinct captures. No sampled pixels cross.
+//! Equal code can serve many distinct captures, including closed strips.
 use super::{Vec, term};
 use crate::lattice::materialize::domain::Gate;
 use alloc::{collections::BTreeMap, sync::Arc};

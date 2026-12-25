@@ -70,6 +70,19 @@ impl ProgramLayout {
             }
             w.entry(code);
         }
+        if let Some((step, words)) = &self.strip {
+            assert!(
+                self.shapes.is_empty()
+                    && self.tile.is_none()
+                    && self.buffers.is_empty()
+                    && self.uniforms.is_empty(),
+                "a closed strip cannot carry other entries"
+            );
+            w.word(2);
+            w.bits(*step);
+            w.capture(words);
+            return;
+        }
         w.word(self.tile.is_some().into());
         if let Some((size, axes)) = &self.tile {
             for &n in size {
@@ -92,7 +105,7 @@ impl ProgramLayout {
         let extent = [r.bits(), r.bits()];
         let band_rows = r.word();
         assert!(band_rows > 0 && !extent.contains(&0));
-        let uniforms = (0..r.word())
+        let uniforms: Vec<_> = (0..r.word())
             .map(|_| {
                 let slot = r.word().checked_sub(1);
                 let default = match r.word() {
@@ -157,12 +170,13 @@ impl ProgramLayout {
             assert_eq!(slot.extent(), grid);
             buffers.push(slot.declaration());
         }
-        let rows = (0..r.word())
+        let rows: Vec<_> = (0..r.word())
             .map(|_| {
                 let shape = LatticeShape::new([r.bits(), r.bits()]);
                 (shape, Arc::new(r.entry(buffers.len())))
             })
             .collect();
+        let mut strip = None;
         let kernel = match r.word() {
             0 => None,
             1 => Some(Arc::new(PixelTile {
@@ -170,6 +184,19 @@ impl ProgramLayout {
                 axes: r.slots(),
                 code: r.entry(buffers.len()),
             })),
+            2 => {
+                assert!(
+                    rows.is_empty() && buffers.is_empty() && uniforms.is_empty(),
+                    "invalid closed strip layout"
+                );
+                let step = r.bits();
+                let n = PixelStrip::length(extent, step);
+                strip = Some(PixelStrip {
+                    step,
+                    words: r.capture(n),
+                });
+                None
+            }
             v => panic!("invalid traversal {v}"),
         };
         let mut program = SourceProgram::Linked(captured).bind(
@@ -184,6 +211,7 @@ impl ProgramLayout {
         let codes = Arc::get_mut(&mut program.codes).expect("new program");
         codes.make_resident();
         codes.band_rows = band_rows;
+        codes.strip = strip;
         if codes.parameters == 0 {
             assert!(inputs.is_empty() && indices.is_empty());
             return program;

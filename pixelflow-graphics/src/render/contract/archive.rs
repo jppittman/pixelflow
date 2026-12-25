@@ -23,7 +23,8 @@ pub struct SceneLibrary<const N: usize> {
 
 impl<const N: usize> CpuScene<N> {
     /// Capture this scene for the build's CPU target. Store both sides
-    /// of any specialization, without running a frame or baking a plane.
+    /// of any specialization, including any closed shared row. Binding
+    /// inputs and rendering a frame are deferred until the schedule runs.
     /// Inputs must have finite defaults. Constrained inputs are rejected.
     pub fn archive(&self, w: &mut Archive) -> Vec<u8> {
         w.word(FORMAT);
@@ -120,5 +121,91 @@ impl<const N: usize> SceneLibrary<N> {
             schedule: Schedule { general, temporal },
             params,
         })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn packed_gradient_is_one_closed_capture_across_worker_bands() {
+    use crate::unit::Unit;
+    use pixelflow_compiler::kernel;
+    use pixelflow_core::{Lattice, PlaneRegion};
+    const SHAPE: [u32; 2] = [960, 540];
+    let lattice = Lattice::new(SHAPE);
+    let shade = Unit::smooth_coverage(kernel!(|| X * (1.0 / 2048.0) + Y * (1.0 / 1024.0)));
+    let color = Rgba::new(shade, 0., 1., 1.);
+    let scene = lattice.compile_scene(&color, []).unwrap();
+    let costly = pixelflow_core::lattice::materialize::platform_frame_model()
+        .reweighted([(("calls.materialize", "read"), 1_000_000)])
+        .unwrap();
+    let direct = CpuScene::compile_with_search(
+        &lattice,
+        CpuField {
+            color: &color,
+            params: [],
+            sampling: None,
+        },
+        &costly,
+    )
+    .unwrap();
+    assert!(
+        direct
+            .variants()
+            .next()
+            .unwrap()
+            .0
+            .resident_entries()
+            .next()
+            .is_some()
+    );
+    let mut archive = Archive::default();
+    let layout = scene.archive(&mut archive);
+    let (data, code) = archive.finish();
+    let words = Loader::tables(&data);
+    assert_eq!(words.iter().map(|a| a.len()).collect::<Vec<_>>(), [2038]);
+    assert!(code.is_empty(), "closed rows do not need worker code");
+    // SAFETY: the only entry is the original manifest for this CPU and
+    // capture. An unexpected text reference fails immediately.
+    let library = unsafe {
+        SceneLibrary::<0>::link(
+            [(SHAPE, Box::leak(layout.into_boxed_slice()) as &'static [u8])],
+            &data,
+            |_, _| panic!("worker entry requested for captured rows"),
+        )
+    };
+    let linked = library.schedule(SHAPE).unwrap();
+    for pitch in [960, 977] {
+        let render = |scene: &CpuScene<0>| {
+            let p = scene.variants().next().unwrap().0;
+            let mut out = vec![0xdead_beef; pitch * 540];
+            let rows = p.preferred_band_rows();
+            for y in (0..540).step_by(rows).rev() {
+                p.collapse_int_rows(
+                    PlaneRegion::rows(960, y, rows.min(540 - y)),
+                    &mut out[y * pitch..],
+                    pitch,
+                );
+            }
+            out
+        };
+        let reference = render(&direct);
+        let cached = render(&scene);
+        let replay = render(&linked);
+        assert!(cached == replay);
+        for (y, row) in cached.chunks_exact(pitch).enumerate() {
+            assert!(row[960..].iter().all(|&v| v == 0xdead_beef));
+            assert!(
+                row[..960]
+                    .iter()
+                    .copied()
+                    .eq(words[0][2 * y..2 * y + 960].iter().map(|x| x.to_bits()))
+            );
+        }
+        assert!(cached.iter().zip(reference).all(|(a, b)| {
+            a.to_le_bytes()
+                .into_iter()
+                .zip(b.to_le_bytes())
+                .all(|(v, w)| v.abs_diff(w) <= 1)
+        }));
     }
 }
