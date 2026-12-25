@@ -167,6 +167,9 @@ use proc_macro::TokenStream;
 /// `(x * 255.0).clamp(0.0, 255.0).trunc_to_int()`. Truncation uses the IR's
 /// signed conversion and returns its bit pattern. Combine words with `&` and
 /// `|`, or shift left by an integer literal in `0..32`.
+/// Word methods `wrapping_add` and `wrapping_mul` compute modulo 2³².
+/// `int_to_float` reads the word as a signed two's complement integer.
+/// Every integer from −2²⁴ through 2²⁴ converts exactly.
 /// A comparison (`<`, `<=`, `>`,
 /// `>=`, `==`, `!=`) gives a `bool`; `&` and `|` combine two `bool`s; an
 /// `if c { a } else { b }` chooses by one, and both arms have the same type.

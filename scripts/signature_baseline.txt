@@ -143,7 +143,6 @@ pixelflow-graphics/src/noise.rs fbm_coarse like
 pixelflow-graphics/src/noise.rs gnoise like
 pixelflow-graphics/src/noise.rs grad arguments
 pixelflow-graphics/src/noise.rs grad like
-pixelflow-graphics/src/noise.rs hash like
 pixelflow-graphics/src/noise.rs lerp like
 pixelflow-graphics/src/noise.rs octave arguments
 pixelflow-graphics/src/noise.rs octave like

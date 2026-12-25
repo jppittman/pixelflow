@@ -146,6 +146,8 @@ pub(super) enum MethodTyping {
     /// Every operand an `f32`, and an `f32` out.
     Arithmetic,
     Truncate,
+    SignedValue,
+    Wrapping,
     /// Two `f32`s in, a `bool` out.
     Comparison,
     /// A `bool` receiver chooses between two operands of one type.
@@ -166,6 +168,8 @@ pub(super) fn method_typing(op: OpKind) -> MethodTyping {
             MethodTyping::Comparison
         }
         OpKind::TruncToInt => MethodTyping::Truncate,
+        OpKind::IntToFloat => MethodTyping::SignedValue,
+        OpKind::IAdd | OpKind::IMul => MethodTyping::Wrapping,
         OpKind::If => MethodTyping::Choice,
         op if !op.is_bitwise_domain() => MethodTyping::Arithmetic,
         op => unreachable!("`{op:?}` yields a bit pattern and has no `MethodTyping`: give it one"),
