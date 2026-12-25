@@ -92,6 +92,34 @@ In attention mode, [the encoder](../../../pixelflow-codegen/src/dag_query.rs) ta
 
 In two rows the selected program can also rank live alternatives. The extra high bit is (qᵀAeᵣ) parity(k), a rank-one bilinear score, with the linear score settling ties. Rule keys use the stable rule label digest. [Binding keys](../../../pixelflow-search/src/egraph/decision/action_key.rs) include ordered port roles and the producer operator sets for the matched action. Plans expose the port record only. The fresh graph supplies bindings and the legal value. The head never constructs a fractional rewrite. The key direction is fixed in this pilot. It does not have a freely trainable matrix per rule, an updated whole-graph query on every step, a learned stop decision or a learned history of earlier matches.
 
+### Scheduled training products
+
+For a fixed corpus let M have one row per query bit and one column per case.
+The last row is the constant intercept. The [forward projection](../../../pixelflow-codegen/src/packed/projection.rs)
+is W M over GF(2). Changing one coefficient toggles a packed mask of
+cases in the affected decision row. A [batched policy](../../../pixelflow-codegen/src/dag_attention/batch.rs)
+uses the same projection across repeated matched comparisons. Binding still
+installs the selected endpoints and live hooks on each case's own prior.
+
+For the backward pass let G hold signed case credits for single flips and
+mixed residuals. The gains are G Mᵀ with support bits interpreted as zero or
+one. The Boolean derivative determines the sign. Repeated timing gains add
+with multiplicity. On an update, change the cached projection by
+(G′ − G) Mᵀ. A pair's total gain includes both singles and its mixed residual.
+Matched nominations instead use a row per observed intervention and retain
+their separate bias arm. Identical query supports are projected once per
+step, with the original tie order for each objective.
+
+The [work matrix](../../../pixelflow-search/src/contraction/rows/updates.rs)
+prices a dense product, a sparse rebuild and an exact incremental update.
+They compete on the [packed product frontier](../../../pixelflow-search/src/contraction/rows.rs).
+Dense parity uses the platform prediction when available. The sparse,
+delta and signed prices are initial estimates. Changing them must preserve
+the update log and checkpoint. An unavailable previous result rules out
+an incremental step. A fixed zero head has a known zero product.
+`PF_PATH_AUDIT=1` reports the chosen training traversals. The data
+collection protocol and live single-query compiler path are unchanged.
+
 ### What is fitted
 
 One round collects the two- and four-way interventions, including the live key directions. The measurements force each endpoint. The output table from the earlier projection is retained for diagnosis. [The attention fit](train/attention.rs) consumes the individual measurement records before pooling, including cases where a global row update would be rejected. It does not consume that output table, the validation measurements, or the twelve evaluation shaders. Do not apply attention training to records collected with different key semantics.

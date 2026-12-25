@@ -222,6 +222,15 @@ for the difference between a score, a committed edit and a terminal timing.
 
 Use [the module map](MODULES.md) to route changes. A change to cost should be testable by varying a coefficient while holding the expression and legal candidates fixed. A change to correctness needs a proof or a failing contract test.
 
+## Attention training products
+
+[Training](../pixelflow-pipeline/examples/joint/guide.md#scheduled-training-products)
+and [batched trial binding](../pixelflow-codegen/src/dag_attention/batch.rs)
+use the [row scheduler](../pixelflow-search/src/contraction/rows/updates.rs).
+[Forward parity and backward signed projection](../pixelflow-codegen/src/packed/projection.rs)
+share the latency and scratch frontier. Only parity admits XOR cancellation.
+The signed reduction keeps the magnitude and multiplicity of timing evidence.
+
 ## Ordered DAG policy and optional packed proposal ordering
 
 [Measured DAG policy](results/2026-12-24-dag-attention.md) · [Training and controls](../pixelflow-pipeline/examples/joint/intent.md) · [Proposal runner](../pixelflow-search/src/egraph/graph/runner.rs) · [Frozen rank product](../pixelflow-codegen/src/packed.rs)

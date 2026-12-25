@@ -7,6 +7,8 @@ which legal compiler decisions improve execution time under a search budget.
 
 ## Owns
 - [The entry point](../joint_credit.rs) dispatches measurement, fitting and replay.
+- [Attention training](guide.md#scheduled-training-products) supplies legal
+  update directions and signed credit to the shared matrix scheduler.
 - [Frame trials](frames/local.rs) move one row or a pair at a time while
   reusing the same inputs and already-compiled plans.
 - [The fitter](frames/fit.py) chooses sparse ordered paths from training

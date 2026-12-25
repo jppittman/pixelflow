@@ -20,9 +20,9 @@ impl Factor {
     fn at(self, i: usize) -> bool {
         self.bad & (1 << i) != 0
     }
-    fn index(self, prediction: &Predictions) -> usize {
-        usize::from(prediction.at(self.case, self.x))
-            + 2 * usize::from(self.y.is_some_and(|y| prediction.at(self.case, y)))
+    fn index(self, prediction: &Masks) -> usize {
+        usize::from(prediction.at(self.x, self.case))
+            + 2 * usize::from(self.y.is_some_and(|y| prediction.at(y, self.case)))
     }
     // Delta through both score paths. The mixed term is independent of
     // the point at which the two-variable truth table is differentiated.
@@ -42,126 +42,178 @@ impl Factor {
     }
 }
 
-const WORD: usize = u64::BITS as usize;
+use pixelflow_codegen::dag_attention::batch::{BIAS, Batch, masks as queries};
+use pixelflow_codegen::packed::projection::{Masks, Parity, Signed};
+use pixelflow_search::contraction::rows::updates::Prices;
+type Direction = (usize, Option<usize>);
 
-fn pack(len: usize, bit: impl Fn(usize) -> bool) -> Vec<u64> {
-    let mut words = vec![0; len.div_ceil(WORD)];
-    for i in 0..len {
-        words[i / WORD] |= u64::from(bit(i)) << (i % WORD);
-    }
-    words
-}
-
-// Store a dense case × decision matrix, with no padding between cases.
-struct Predictions {
-    cases: usize,
-    rows: usize,
-    bits: Vec<u64>,
-}
-impl Predictions {
-    fn at(&self, case: usize, row: usize) -> bool {
-        assert!(
-            case < self.cases && row < self.rows,
-            "invalid prediction coordinate"
-        );
-        let i = case * self.rows + row;
-        self.bits[i / WORD] >> (i % WORD) & 1 != 0
-    }
-}
-
-fn predict(q: &[Query], w: &[Column]) -> Predictions {
-    let rows = w.len();
-    let cases = q.len();
-    let len = cases
-        .checked_mul(rows)
-        .expect("prediction matrix too large");
-    Predictions {
-        cases,
-        rows,
-        bits: pack(len, |i| w[i % rows].score(q[i / rows])),
-    }
-}
-fn loss(f: &[Factor], p: &Predictions) -> i64 {
+fn loss(f: &[Factor], p: &Masks) -> i64 {
     f.iter()
         .filter(|a| a.at(a.index(p)))
         .map(|a| a.weight)
-        .sum()
+        .try_fold(0i64, i64::checked_add)
+        .expect("loss overflow")
 }
-type Direction = (usize, Option<usize>);
 
-// Contract sparse factors into row gains. The interaction residual for a
-// simultaneous update is the joint gain less both single gains. Only try
-// directions supported by an observed interaction. No per-weight execution.
-fn step(f: &[Factor], p: &Predictions, q: &[Query]) -> Option<(Direction, usize, i64)> {
-    assert_eq!(p.cases, q.len());
-    let mut single = vec![vec![0i64; q.len()]; p.rows];
-    let mut mixed = BTreeMap::new();
-    for &a in f {
-        let i = a.case;
-        let at = a.index(p);
-        let gx = a.gain(at, [true, false]);
-        single[a.x][i] += gx;
-        if let Some(y) = a.y {
-            let gy = a.gain(at, [false, true]);
-            single[y][i] += gy;
-            let r = a.gain(at, [true, true]) - gx - gy;
-            if r != 0 {
-                mixed.entry((a.x, y)).or_insert_with(|| vec![0i64; q.len()])[i] += r;
+/// Both objectives share a query basis. Equal supports have the same
+/// gain. The two historical protocols break those ties differently.
+enum Objective {
+    Pullback,
+    Nomination,
+}
+struct Supports {
+    masks: Masks,
+    bits: Vec<(usize, usize)>,
+}
+impl Supports {
+    fn new(q: &Masks, objective: Objective) -> Self {
+        let mut unique = BTreeMap::new();
+        for bit in 0..q.rows() {
+            let mask = q.row(bit);
+            let n = mask.iter().map(|x| x.count_ones() as usize).sum::<usize>();
+            if n == 0 {
+                continue;
+            }
+            match objective {
+                Objective::Pullback => {
+                    // Highest coordinate wins equal masks, including the intercept.
+                    unique.insert(mask, (bit, if bit == BIAS { 0 } else { n }));
+                }
+                Objective::Nomination if n < q.cols() => {
+                    unique.entry(mask).or_insert((bit, n));
+                }
+                Objective::Nomination => {}
             }
         }
+        let bits: Vec<_> = unique.into_values().collect();
+        assert!(!bits.is_empty(), "no distinguishing structural inputs");
+        let masks = Masks::new(bits.len(), q.cols(), |r, c| q.at(bits[r].0, c));
+        Self { masks, bits }
     }
-    // Equal query support implies identical gain for this training split.
-    // Prefer the intercept on a complete tie, then the sparsest support.
-    let mut masks = BTreeMap::new();
-    for bit in (0..=512).rev() {
-        let cases = pack(q.len(), |i| support(q[i], bit));
-        if cases.iter().any(|&word| word != 0) {
-            masks.entry(cases).or_insert(bit);
+}
+
+/// The pair rows hold the mixed residual. Their indices stay stable
+/// across flips, including when a previously active residual goes to zero.
+struct Pullback<'a> {
+    supports: &'a Supports,
+    single: usize,
+    pairs: BTreeMap<(usize, usize), usize>,
+    live: Vec<bool>,
+    credit: Vec<i64>,
+    product: Signed<'a>,
+}
+
+impl<'a> Pullback<'a> {
+    fn new(supports: &'a Supports, rows: usize, f: &[Factor], prices: Prices) -> Self {
+        let pairs: BTreeMap<_, _> = f
+            .iter()
+            .filter_map(|a| a.y.map(|y| (a.x, y)))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| (p, rows + i))
+            .collect();
+        let total = rows + pairs.len();
+        let len = total
+            .checked_mul(supports.masks.cols())
+            .expect("credit shape");
+        Self {
+            supports,
+            single: rows,
+            pairs,
+            live: vec![false; total],
+            credit: vec![0; len],
+            product: Signed::new(total, &supports.masks, prices),
         }
     }
-    let mut best = None;
-    for (cases, bit) in masks {
-        let mut idx = vec![];
-        for (i, mut word) in cases.into_iter().enumerate() {
-            while word != 0 {
-                idx.push(i * WORD + word.trailing_zeros() as usize);
-                word &= word - 1;
+    fn step(&mut self, f: &[Factor], p: &Masks) -> Option<(Direction, usize, i64)> {
+        let cases = p.cols();
+        assert_eq!(cases, self.supports.masks.cols());
+        assert_eq!(p.rows(), self.single);
+        self.credit.fill(0);
+        self.live.fill(false);
+        let mut add = |row: usize, case: usize, value: i64| {
+            let cell = &mut self.credit[row * cases + case];
+            *cell = cell.checked_add(value).expect("case credit overflow");
+            self.live[row] |= value != 0;
+        };
+        for &a in f {
+            let at = a.index(p);
+            let gx = a.gain(at, [true, false]);
+            add(a.x, a.case, gx);
+            if let Some(y) = a.y {
+                let gy = a.gain(at, [false, true]);
+                add(y, a.case, gy);
+                let mixed = a
+                    .gain(at, [true, true])
+                    .checked_sub(gx)
+                    .and_then(|x| x.checked_sub(gy))
+                    .expect("mixed credit overflow");
+                add(self.pairs[&(a.x, y)], a.case, mixed);
             }
         }
-        let priority = if bit == 512 { 0 } else { idx.len() };
-        let dot = |v: &[i64]| idx.iter().map(|&i| v[i]).sum::<i64>();
-        let gains: Vec<_> = single.iter().map(|v| dot(v)).collect();
-        let mut consider = |x: usize, y: Option<usize>, gain: i64| {
+        let schedule = self.product.replace(&self.credit);
+        if std::env::var_os("PF_PATH_AUDIT").is_some() {
+            eprintln!("FIT_BACKWARD {schedule:?}");
+        }
+        let mut best = None;
+        let mut consider = |x: usize, y: Option<usize>, j: usize, gain: i64| {
+            if gain <= 0 {
+                return;
+            }
+            let (bit, priority) = self.supports.bits[j];
             let score = (gain, Reverse((y.is_some(), priority, bit, x, y)));
-            if gain > 0 && best.is_none_or(|b| b < score) {
+            if best.is_none_or(|b| b < score) {
                 best = Some(score);
             }
         };
-        for (x, &gain) in gains.iter().enumerate() {
-            consider(x, None, gain);
+        for x in 0..self.single {
+            if self.live[x] {
+                for (j, &gain) in self.product.row(x).iter().enumerate() {
+                    consider(x, None, j, gain);
+                }
+            }
         }
-        for (&(x, y), r) in &mixed {
-            consider(x, Some(y), gains[x] + gains[y] + dot(r));
+        for (&(x, y), &r) in &self.pairs {
+            if !self.live[r] {
+                continue;
+            }
+            let (a, b) = (self.product.row(x), self.product.row(y));
+            for (j, &residual) in self.product.row(r).iter().enumerate() {
+                let gain = a[j]
+                    .checked_add(b[j])
+                    .and_then(|v| v.checked_add(residual))
+                    .expect("pair gain overflow");
+                consider(x, Some(y), j, gain);
+            }
         }
+        best.map(|(gain, Reverse((_, _, bit, x, y)))| ((x, y), bit, gain))
     }
-    best.map(|(gain, Reverse((_, _, bit, x, y)))| ((x, y), bit, gain))
 }
 
 fn fit_columns(mut policy: Policy, q: &[Query], f: &[Factor], dir: &Path, label: &str) -> Policy {
     let rows: Vec<_> = policy.columns.keys().cloned().collect();
     let mut w = vec![Column::default(); rows.len()];
     let mut log = File::create_new(dir.join(format!("{label}.jsonl"))).unwrap();
-    let mut p = predict(q, &w);
-    let start = loss(f, &p);
+    let basis = queries(q);
+    let supports = Supports::new(&basis, Objective::Pullback);
+    let prices = Prices::default();
+    let mut forward = Parity::zero(rows.len(), &basis, prices);
+    let mut backward = Pullback::new(&supports, rows.len(), f, prices);
+    let start = loss(f, forward.result());
     let mut changes = 0;
-    while let Some(((x, y), bit, gain)) = step(f, &p, q) {
-        let before = loss(f, &p);
+    while let Some(((x, y), bit, gain)) = backward.step(f, forward.result()) {
+        let before = loss(f, forward.result());
         w[x].flip(bit);
         if let Some(y) = y {
             w[y].flip(bit);
         }
-        p = predict(q, &w);
-        let after = loss(f, &p);
+        let edits = [(x, bit), (y.unwrap_or(x), bit)];
+        let schedule = forward.toggle(&edits[..1 + usize::from(y.is_some())]);
+        if std::env::var_os("PF_PATH_AUDIT").is_some() {
+            eprintln!("FIT_FORWARD {schedule:?}");
+        }
+        let after = loss(f, forward.result());
         assert_eq!(before - after, gain, "incorrect Boolean pullback");
         assert!(changes < 4096, "excessive coordinate updates");
         changes += 1;
@@ -172,7 +224,7 @@ fn fit_columns(mut policy: Policy, q: &[Query], f: &[Factor], dir: &Path, label:
         f.len(),
         changes,
         start,
-        loss(f, &p)
+        loss(f, forward.result())
     );
     for (dst, c) in policy.columns.values_mut().zip(w) {
         *dst = c;
@@ -469,10 +521,14 @@ pub fn learn(src: &Path, dir: &Path) {
     plain.live_keys = false;
     plain.save(&dir.join("without-live.json"));
     let mut check = File::create_new(dir.join("validation.jsonl")).unwrap();
+    let vq: Vec<_> = valid.iter().map(|&i| suite.query(i)).collect();
+    let validation = Batch::new(&vq);
+    let mut projection = validation.projector(first.columns.len(), Prices::default());
     for (label, candidate) in [("marginal", first), ("dag", second), ("blind", blind)] {
         let mut sum = 0i128;
-        for &i in &valid {
-            let model = candidate.bind(suite.query(i));
+        let bind = projection.project(&candidate);
+        for (case, &i) in valid.iter().enumerate() {
+            let model = bind(case, platform_search_model());
             let cmp = suite.pair(
                 i,
                 [platform_search_model(), &model],
@@ -523,10 +579,11 @@ mod tests {
     }
     #[test]
     fn packed_pullback_crosses_decision_and_case_word_boundaries() {
+        const WORD: usize = u64::BITS as usize;
         let last = 2 * WORD;
         let mut q = vec![[0; 8]; WORD + 1];
         q[WORD][0] = 1;
-        let mut w = vec![Column::default(); last + 1];
+
         let a = Factor {
             case: WORD,
             x: 0,
@@ -540,14 +597,20 @@ mod tests {
             weight: 9,
             ..a
         };
-        let p = predict(&q, &w);
-        assert_eq!(step(&[a, b], &p, &q), Some(((0, Some(last)), 0, 5)));
-        w[last].flip(0);
-        let next = predict(&q, &w);
-        assert_eq!(a.index(&next), 2);
-        assert_eq!(b.index(&next), 0);
-        w[0].flip(0);
-        assert_eq!(loss(&[a, b], &p) - loss(&[a, b], &predict(&q, &w)), 5);
+        let basis = queries(&q);
+        let supports = Supports::new(&basis, Objective::Pullback);
+        let mut forward = Parity::zero(last + 1, &basis, Prices::default());
+        let mut backward = Pullback::new(&supports, last + 1, &[a, b], Prices::default());
+        let initial = loss(&[a, b], forward.result());
+        assert_eq!(
+            backward.step(&[a, b], forward.result()),
+            Some(((0, Some(last)), 0, 5))
+        );
+        forward.toggle(&[(last, 0)]);
+        assert_eq!(a.index(forward.result()), 2);
+        assert_eq!(b.index(forward.result()), 0);
+        forward.toggle(&[(0, 0)]);
+        assert_eq!(initial - loss(&[a, b], forward.result()), 5);
     }
 
     #[test]
@@ -567,9 +630,12 @@ mod tests {
             weight: 9,
             ..a
         };
-        let w = [Column::default(); 2];
+        let basis = queries(&q);
+        let supports = Supports::new(&basis, Objective::Pullback);
+        let forward = Parity::zero(2, &basis, Prices::default());
+        let mut backward = Pullback::new(&supports, 2, &[a, b], Prices::default());
         assert_eq!(
-            step(&[a, b], &predict(&q, &w), &q),
+            backward.step(&[a, b], forward.result()),
             Some(((0, Some(1)), 131, 5))
         );
     }
