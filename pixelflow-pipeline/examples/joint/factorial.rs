@@ -46,11 +46,21 @@ impl Table {
         changed: [usize; 4],
         seed: u64,
         n: usize,
-        mut sample: impl FnMut(usize) -> f64,
+        sample: impl FnMut(usize) -> f64,
     ) -> Self {
         if mixed_cancels(ids) {
             return Self::cancelled(ids, changed);
         }
+        Self::measure(ids, changed, seed, n, sample)
+    }
+    // A cancelling mixed effect may have a nonzero first derivative.
+    pub(super) fn measure(
+        ids: [usize; 4],
+        changed: [usize; 4],
+        seed: u64,
+        n: usize,
+        mut sample: impl FnMut(usize) -> f64,
+    ) -> Self {
         let mut samples: [Vec<f64>; 4] = Default::default();
         for r in 0..n {
             for pos in 0..4 {

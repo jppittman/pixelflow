@@ -61,6 +61,7 @@ pub(super) struct Case {
     pub name: String,
     pub index: usize,
     pub auxiliary: bool,
+    pub compiler_path: String,
     pub visits: Visit,
     pub keys: BTreeMap<String, Vec<(Key, usize)>>,
     pub calls: BTreeMap<String, usize>,
@@ -116,18 +117,20 @@ fn profile(case: (usize, &str), input: (&Local, bool), call: impl FnOnce(&Search
         name: name.into(),
         index: i,
         auxiliary,
+        compiler_path: if auxiliary { "auxiliary" } else { "cpu-scene" }.into(),
         visits,
         keys,
         calls,
     }
 }
-pub(super) fn inventory(dir: &Path) {
+pub(super) enum TrainingSet {
+    Cpu,
+    Mixed,
+}
+pub(super) fn inventory(dir: &Path, corpus: TrainingSet) {
     let root = blank();
     let rank = Rank::load(dir);
-    let job = Job {
-        rank: &rank,
-        scope: Scope::Unrestricted,
-    };
+    let job = Job { rank: Some(&rank) };
     let held = evaluation()
         .iter()
         .map(Source::key)
@@ -142,10 +145,16 @@ pub(super) fn inventory(dir: &Path) {
             s.name
         );
         let record = profile((i, &s.name), (&root, false), |m| {
-            job.compile(s, m);
+            job.build(s, m);
         });
         writeln!(out, "{}", serde_json::to_string(&record).unwrap()).unwrap();
         total += 1;
+    }
+    // Keep component microbenchmarks out of the end-to-end CPU fit.
+    if matches!(corpus, TrainingSet::Cpu) {
+        eprintln!("training on {total} complete CPU scenes");
+        save(dir, "index.complete", &total);
+        return;
     }
     let mut more = extra();
     for i in 0..more.len() {

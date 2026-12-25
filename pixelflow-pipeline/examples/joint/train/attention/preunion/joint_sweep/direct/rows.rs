@@ -33,40 +33,142 @@ fn blank() -> Local {
         gates: vec![],
     }
 }
+use pixelflow_core::{
+    Lattice,
+    lattice::{PIXEL_CENTER, manifold::archive::Archive},
+};
+use pixelflow_graphics::{
+    PlatformPixel,
+    render::{
+        Frame,
+        scene::{CpuScene, SceneProgram},
+    },
+};
+
 struct Job<'a> {
-    rank: &'a Arc<Rank>,
-    scope: Scope,
+    rank: Option<&'a Arc<Rank>>,
 }
+
+struct Program {
+    scene: CpuScene<0>,
+    frame: Frame<PlatformPixel>,
+    image: Vec<u8>,
+    log: Value,
+}
+
+impl Program {
+    fn sample(&mut self) -> f64 {
+        let t = Instant::now();
+        self.scene.bind([]).render(&mut self.frame, 1);
+        std::hint::black_box(&self.frame.data);
+        let ns = t.elapsed().as_nanos();
+        assert!(ns > 0, "empty scene clock");
+        ns as f64 / self.frame.data.len() as f64
+    }
+
+    fn changed(&self, rhs: &Self) -> usize {
+        assert_eq!(self.frame.data.len(), rhs.frame.data.len());
+        self.frame
+            .data
+            .iter()
+            .zip(&rhs.frame.data)
+            .filter(|(a, b)| a.0 != b.0)
+            .count()
+    }
+}
+
 impl Job<'_> {
-    fn compile(&self, src: &Source, policy: &SearchModel) -> Entry {
-        let start = Instant::now();
-        let _fixed = policy.focused("budget", src.a.term(src.r));
-        let model = policy.focused("row", src.a.term(src.r)).into_owned();
-        let arm = Arm::Rows(self.rank.clone(), Arc::new(model.clone()));
-        let mut graph = Graph::new(src, &arm, start, None, self.scope);
-        assert!(graph.q.is_none());
-        let searched = start.elapsed();
-        let t = graph.extract(src, None, &model.costs);
-        let extracted = start.elapsed();
-        let binary =
-            compile_term_with_schedule(t.a.term(t.r), SHAPE, &model).expect("emit selected term");
-        let elapsed = start.elapsed();
+    // Observation requires the full decision stream, so it runs separately
+    // from the immutable member program used for deployment and timing.
+    fn verify_coverage(
+        &self,
+        src: &Source,
+        model: &SearchModel,
+        deployed: &Program,
+        sink: Arc<Mutex<census::Visit>>,
+    ) {
+        let (replay, _) = self.build(src, &census::observe(model.clone(), sink));
         assert!(
-            elapsed <= WALL,
-            "{} exceeded {:?} ({elapsed:?})",
-            src.name,
-            WALL
+            deployed.image == replay.image,
+            "instrumentation changed the scene archive for {}",
+            src.name
         );
-        let image = binary.code.as_bytes().to_vec();
-        let log = json!({"key":t.key(),"ns":elapsed.as_nanos(),"charged":graph.stats.applications+graph.report.applied(),
-            "search":searched.as_nanos(),"extract":(extracted-searched).as_nanos(),"emit":(elapsed-extracted).as_nanos(),
-            "stop":format!("{:?}",graph.stats.stop),"classes":graph.stats.classes,"bytes":image.len(),"cost":t.dag,"proof":graph.report});
-        Entry {
-            t,
-            model,
+        assert_eq!(
+            deployed.changed(&replay),
+            0,
+            "inconsistent scene replay for {}",
+            src.name
+        );
+    }
+
+    fn compile(&self, src: &Source, policy: &SearchModel) -> Program {
+        let (program, elapsed) = self.build(src, policy);
+        // Report every deployment miss without censoring slow shaders.
+        // Coverage replay has its own overhead and no wall target.
+        if elapsed > WALL {
+            eprintln!("{} missed compile limit {WALL:?} ({elapsed:?})", src.name);
+        }
+        program
+    }
+
+    fn build(&self, src: &Source, policy: &SearchModel) -> (Program, Duration) {
+        let start = Instant::now();
+        let mut model = policy.clone();
+        let ranked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        if let Some(rank) = self.rank {
+            let rank = Arc::clone(rank);
+            let seen = Arc::clone(&ranked);
+            model = model.with_edit_priority(move |edit| {
+                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Disposition::Rank(score) = rank.order(edit) else {
+                    panic!("scorer suppressed a legal edit")
+                };
+                score
+            });
+        }
+        let limits = model.exploration.applications;
+        assert_eq!(
+            (u64::from(limits.fixed), limits.classes, limits.minted),
+            (CAP, 0, 0)
+        );
+        // The authored 64x64 suite samples integer indices. A pixel band
+        // supplies centers, so translate exactly once at the input boundary.
+        let mut a = ExprArena::new();
+        let r = a.splice_term(src.a.term(src.r));
+        let delta = Kernel::constant(PIXEL_CENTER);
+        let input = Kernel::from_parts(a, r).at(Kernel::x().sub(&delta), Kernel::y().sub(&delta));
+        let shape = SHAPE.extent();
+        let scene = CpuScene::compile_plane_with_search(&Lattice::new(shape), &input, &model)
+            .unwrap_or_else(|e| panic!("{}: {e}", src.name));
+        let elapsed = start.elapsed();
+        // Account for layouts, producer code, captures and the residual. A
+        // shared band image alone cannot identify an execution plan.
+        let mut archive = Archive::default();
+        let layout = scene.archive(&mut archive);
+        let (tables, code) = archive.finish();
+        // A closed strip is a complete execution plan with no text.
+        assert!(
+            !layout.is_empty() && (!code.is_empty() || tables.len() > 8),
+            "missing executable plan for {}",
+            src.name
+        );
+        let bytes: usize = code.iter().map(Vec::len).sum();
+        let mut image = Vec::new();
+        for part in [&layout, &tables].into_iter().chain(&code) {
+            image.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            image.extend_from_slice(part);
+        }
+        let log = json!({"key":src.key(),"ns":elapsed.as_nanos(),"cap_per_search":CAP,"wall_ns":WALL.as_nanos(),"over_budget":elapsed>WALL,"bytes":bytes,
+            "ranked":ranked.load(std::sync::atomic::Ordering::Relaxed),"sections":code.len(),"layout_bytes":layout.len(),"table_bytes":tables.len(),"path":"cpu-scene"});
+        let mut p = Program {
+            scene,
+            frame: Frame::new(shape[0], shape[1]),
             image,
             log,
-        }
+        };
+        let first = ticks(p.sample());
+        p.log["first_fs_pixel"] = json!(first);
+        (p, elapsed)
     }
 }
 
@@ -83,83 +185,73 @@ fn load(d: &Path, name: &str) -> Local {
     assert_eq!(u64::from(p.applications.get()), CAP);
     p
 }
-fn mode(d: &Path, label: &str) -> (Local, Scope) {
+fn mode(d: &Path, label: &str) -> Local {
     match label {
-        "rows-base" => (blank(), Scope::Unrestricted),
-        "rows-static" => (load(d, "rows-static.json"), Scope::Unrestricted),
-        "rows" => (load(d, "rows.json"), Scope::Unrestricted),
-        "rows-factored" => (load(d, "rows.json"), Scope::Zero64),
+        "rows-platform" | "rows-base" => blank(),
+        "rows-static" => load(d, "rows-static.json"),
+        "rows" => load(d, "rows.json"),
+        "rows-factored" => panic!("origin-zero proofs require a verified frame domain"),
         _ => panic!("bad policy {label}"),
     }
 }
 fn single(d: &Path, label: &str) {
-    let (p, scope) = mode(d, label);
-    let model = p.model();
+    let model = mode(d, label).model();
     let rank = Rank::load(d);
-    let job = Job { rank: &rank, scope };
+    let job = Job {
+        rank: (label != "rows-platform").then_some(&rank),
+    };
     let block: usize = std::env::var("PF_COMPARE_BLOCK").unwrap().parse().unwrap();
-    let mut clock = BenchSession::new();
     let inputs = evaluation();
-    for shift in 0..=inputs.len() {
-        let i = (shift + inputs.len() - 1 + block * 5) % inputs.len();
+    for shift in 0..inputs.len() {
+        let i = (shift + block * 5) % inputs.len();
         let src = &inputs[i];
-        let p = job.compile(src, &model);
-        if shift == 0 {
-            continue;
-        }
+        let mut p = job.compile(src, &model);
         let file = d.join(format!("images/{}.{label}.bin", src.name));
-        assert_eq!(
-            p.image,
-            std::fs::read(file).expect("missing benchmark image"),
-            "unstable {}",
+        assert!(
+            p.image == std::fs::read(file).expect("missing scene archive"),
+            "unstable scene {}",
             src.name
         );
-        let run = clock
-            .interleave_checked(
-                [p.t.arm(&p.model)],
-                &[p.image.as_slice()],
-                Trial {
-                    shape: SHAPE,
-                    seed: 9200 + (block * 12 + i) as u64,
-                    rounds: 32,
-                },
-            )
-            .expect("timed image mismatch");
-        let drift = run.sentinel.normalization().get();
-        let samples = run.timings[0]
-            .samples
+        let initial = p.frame.data.iter().map(|v| v.0).collect::<Vec<_>>();
+        for _ in 0..8 {
+            p.sample();
+        }
+        let samples = (0..32).map(|_| ticks(p.sample())).collect::<Vec<_>>();
+        assert!(
+            p.frame.data.iter().map(|v| v.0).eq(initial),
+            "unstable frame {}",
+            src.name
+        );
+        let distinct = p
+            .frame
+            .data
             .iter()
-            .map(|x| ticks(x.get() / drift))
-            .collect::<Vec<_>>();
+            .map(|v| v.0)
+            .collect::<BTreeSet<_>>()
+            .len();
         println!(
             "{}",
-            json!({"source":src.name,"key":src.key(),"selected":p.t.key(),"ns":p.log["ns"],
-            "applications":p.log["charged"],"stop":p.log["stop"],"samples":samples})
+            json!({"source":src.name,"key":src.key(),"compile":p.log,"samples":samples,"distinct":distinct})
         );
     }
 }
 fn audit(d: &Path) {
     let rank = Rank::load(d);
-    // Construct and compile the controls in the same host environment as
-    // single(). Its benchmark prelude runs before creating the fixtures.
-    let _clock = BenchSession::new();
     let inputs = evaluation();
     create_dir(d.join("images")).unwrap();
     let mut log = File::create_new(d.join("coverage.jsonl")).unwrap();
-    for label in ["rows-base", "rows-static", "rows", "rows-factored"] {
-        let (p, scope) = mode(d, label);
+    for label in ["rows-platform", "rows-base", "rows-static", "rows"] {
+        let p = mode(d, label);
         let m = p.model();
-        let job = Job { rank: &rank, scope };
+        let job = Job {
+            rank: (label != "rows-platform").then_some(&rank),
+        };
+        let mut ranked = 0;
         for src in &inputs {
             let entry = job.compile(src, &m);
+            ranked += entry.log["ranked"].as_u64().unwrap();
             let sink = Arc::new(Mutex::new(census::Visit::default()));
-            let checked = job.compile(src, &census::observe(m.clone(), sink.clone()));
-            assert!(
-                entry.image == checked.image,
-                "instrumentation changed {}",
-                src.name
-            );
-            assert_eq!(entry.t.key(), checked.t.key());
+            job.verify_coverage(src, &m, &entry, sink.clone());
             std::fs::write(
                 d.join(format!("images/{}.{label}.bin", src.name)),
                 entry.image,
@@ -173,11 +265,17 @@ fn audit(d: &Path) {
             )
             .unwrap();
         }
+        assert_eq!(
+            ranked > 0,
+            job.rank.is_some(),
+            "unexpected rank activity on {label}"
+        );
     }
 }
 pub(super) fn run(mode: &str, d: &Path) {
     match mode {
-        "rows-index" => census::inventory(d),
+        "rows-index" => census::inventory(d, census::TrainingSet::Cpu),
+        "rows-index-mixed" => census::inventory(d, census::TrainingSet::Mixed),
         "rows-fit" => learn::fit(d),
         "rows-contrast" => learn::contrast(d),
         "rows-audit" => audit(d),
