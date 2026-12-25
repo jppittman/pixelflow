@@ -2,25 +2,20 @@
 //! the declared domains, never a particular invocation's defaults.
 //! Magnitudes count units of 2^-frac. Errors count half-units to price rounding.
 use pixelflow_ir::{
-    Bound, ExprArena, ExprData, ExprId, Lit, Node, OpKind as O,
+    Binder, Bound, ExprArena, ExprData, ExprId, KnownRange, Lit, Node, OpKind as O,
+    dyadic::Dyadic,
     requirement::{Domain, Requirement},
 };
 use std::collections::BTreeMap;
 
+mod indices;
+mod projection;
+pub use indices::IndexExpr;
+
 type Term<'a> = Node<'a, ExprData>;
 type Result<T> = std::result::Result<T, &'static str>;
 
-/// Representation at the numeric result, before conversion to the field ABI.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum Encoding {
-    /// A directly representable leaf or one checked scalar instruction.
-    Binary32,
-    /// A signed word with a binary point.
-    Fixed {
-        /// Bits below the binary point (zero for integers).
-        fractional_bits: u32,
-    },
-}
+pub use pixelflow_ir::requirement::Encoding;
 
 /// The selected implementation uses the original declaration order.
 pub struct Selection {
@@ -35,8 +30,8 @@ pub struct Selection {
 }
 
 #[derive(Clone, Copy)]
-struct Encoded {
-    id: ExprId,
+struct Encoded<T = ExprId> {
+    id: T,
     mag: u64,
     err: u64,
     frac: u32,
@@ -49,22 +44,52 @@ fn fits(x: u64) -> Result<u64> {
         Err("signed word range exceeded")
     }
 }
-impl Encoded {
-    fn align(self, a: &mut ExprArena, frac: u32) -> Result<Self> {
+// The same fixed-point transfer functions can build IR or evaluate
+// exact differences of a folded expression during schedule selection.
+trait Arithmetic<T> {
+    fn integer(&mut self, k: i32) -> T;
+    fn apply(&mut self, op: O, x: T, y: T) -> Result<T>;
+}
+impl Arithmetic<ExprId> for ExprArena {
+    fn integer(&mut self, k: i32) -> ExprId {
+        self.push_lit(Lit::Int(k))
+    }
+    fn apply(&mut self, op: O, x: ExprId, y: ExprId) -> Result<ExprId> {
+        Ok(self.push_binary(op, x, y))
+    }
+}
+impl<T: Copy> Encoded<T> {
+    fn literal(v: f32, a: &mut impl Arithmetic<T>) -> Result<Self> {
+        let (units, frac) = Dyadic::from_f32(v)
+            .ok_or("nonfinite fixed-point literal")?
+            .to_fixed_i32()
+            .ok_or("signed word range exceeded")?;
+        if frac > 30 {
+            return Err("literal needs more than 30 fractional bits");
+        }
+        let mag = fits(u64::from(units.unsigned_abs()))?;
+        Ok(Self {
+            id: a.integer(units),
+            mag,
+            err: 0,
+            frac,
+        })
+    }
+    fn align(self, a: &mut impl Arithmetic<T>, frac: u32) -> Result<Self> {
         if frac == self.frac {
             return Ok(self);
         }
         let scale = 1u64 << (frac - self.frac);
         let mag = fits(self.mag * scale)?;
-        let k = a.push_lit(Lit::Int(scale as i32));
+        let k = a.integer(scale as i32);
         Ok(Self {
-            id: a.push_binary(O::IMul, self.id, k),
+            id: a.apply(O::IMul, self.id, k)?,
             mag,
             err: self.err.checked_mul(scale).ok_or("error bound overflow")?,
             frac,
         })
     }
-    fn combine(self, rhs: Self, op: O, a: &mut ExprArena) -> Result<Self> {
+    fn combine(self, rhs: Self, op: O, a: &mut impl Arithmetic<T>) -> Result<Self> {
         if op == O::Mul {
             let frac = self.frac + rhs.frac;
             if frac > 30 {
@@ -78,7 +103,7 @@ impl Encoded {
                 .and_then(|x| x.checked_add(rhs.mag.checked_mul(self.err)?))
                 .ok_or("error bound overflow")?;
             return Ok(Self {
-                id: a.push_binary(O::IMul, self.id, rhs.id),
+                id: a.apply(O::IMul, self.id, rhs.id)?,
                 mag,
                 err,
                 frac,
@@ -101,9 +126,34 @@ impl Encoded {
             _ => return Err("no certified representation for this operation"),
         };
         Ok(Self {
-            id: a.push_binary(int, x.id, y.id),
+            id: a.apply(int, x.id, y.id)?,
             mag,
             err,
+            frac,
+        })
+    }
+}
+
+impl Encoded {
+    // Keeping every product bit doubles the scale at each multiply.
+    // Project a still-representable signed product onto a coarser grid.
+    // Sar implements floor even for negatives. If the discarded remainder
+    // is r, the old half-unit bound grows by 2r before changing units.
+    fn project(self, frac: u32, a: &mut ExprArena) -> Result<Self> {
+        if frac >= self.frac {
+            return Ok(self);
+        }
+        let drop = self.frac - frac;
+        let step = 1u64 << drop;
+        let total = self
+            .err
+            .checked_add(2 * (step - 1))
+            .ok_or("projection error overflow")?;
+        let count = a.push_const(drop as f32);
+        Ok(Self {
+            id: a.push_binary(O::Sar, self.id, count),
+            mag: self.mag.div_ceil(step),
+            err: total.div_ceil(step),
             frac,
         })
     }
@@ -130,14 +180,21 @@ fn endpoint(bound: Bound<Term<'_>>, req: &Requirement) -> Result<[u32; 2]> {
     }
 }
 
-fn range(n: Term<'_>, req: &Requirement) -> Result<(u32, u32)> {
+fn range(n: Term<'_>, req: &Requirement) -> Result<KnownRange> {
     let ExprData::Reduce(h) = *n else {
         unreachable!()
     };
+    if let Some(range) = n.known_range() {
+        return Ok(range);
+    }
     let (lo, hi) = h.attach(n.children().skip(1));
     let low = endpoint(lo, req)?[0];
     let high = endpoint(hi, req)?[1];
-    Ok((high.saturating_sub(low), high.saturating_sub(1)))
+    // Value bounds have unit stride. The declared envelope can be empty.
+    Ok(KnownRange::new(
+        u64::from(low.min(high))..u64::from(high),
+        1,
+    ))
 }
 
 // Only a direct clamp of a lattice coordinate establishes a finite interval.
@@ -206,14 +263,18 @@ struct Source<'a> {
 struct Trial {
     /// Of the inputs that are not integers.
     precision: Quantize,
-    /// The largest index any of its folds reaches.
-    index_max: u32,
+    /// Optional fractional width after products. Each trial has its own
+    /// error certificate. Rounding never creates a graph equality.
+    product_frac: Option<u32>,
+    /// One bound per binder. Reused names get the union of their uses.
+    index_max: [Option<u64>; Binder::COUNT],
 }
 
 fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Selection> {
     let Source { arena: src, root } = source;
     let Trial {
         precision,
+        product_frac,
         index_max,
     } = trial;
     let mut a = ExprArena::new();
@@ -262,24 +323,14 @@ fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Sele
                     &mut a,
                     Bounded {
                         id: raw,
-                        limit: index_max as f32,
+                        limit: index_max
+                            [Binder::from_var(axis).ok_or("invalid index")?.slot() as usize]
+                            .ok_or("unbound index")? as f32,
                     },
                     Quantize::Integral,
                 )?
             }
-            ExprData::Const(Lit::Real(v)) => {
-                let frac = (0..=30)
-                    .find(|p| (v * (1u32 << p) as f32).fract() == 0.)
-                    .ok_or("literal needs more than 30 fractional bits")?;
-                let scaled = f64::from(v) * f64::from(1u32 << frac);
-                let mag = fits(scaled.abs() as u64)?;
-                Encoded {
-                    id: a.push_lit(Lit::Int(scaled as i32)),
-                    mag,
-                    err: 0,
-                    frac,
-                }
-            }
+            ExprData::Const(Lit::Real(v)) => Encoded::literal(v, &mut a)?,
             ExprData::Op(O::Neg) => {
                 let x = term(0);
                 let zero = a.push_lit(Lit::Int(0));
@@ -293,7 +344,11 @@ fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Sele
                     let raw = a.splice(src, src.id_of(n));
                     encode(&mut a, Bounded { id: raw, limit }, precision)?
                 } else {
-                    term(0).combine(term(1), op, &mut a)?
+                    let value = term(0).combine(term(1), op, &mut a)?;
+                    match (op, product_frac) {
+                        (O::Mul, Some(frac)) => value.project(frac, &mut a)?,
+                        _ => value,
+                    }
                 }
             }
             ExprData::Reduce(h) => {
@@ -301,7 +356,7 @@ fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Sele
                     .fold()
                     .integer_sum()
                     .ok_or("only sums have a certified reduction")?;
-                let trips = u64::from(range(n, req)?.0);
+                let trips = range(n, req)?.len();
                 let body = term(0);
                 let mag = fits(body.mag * trips)?;
                 let (lo, hi) = h.attach(
@@ -362,50 +417,94 @@ fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Sele
     })
 }
 
-// Direct arithmetic is safe here because there is no chain to reassociate.
-// Bound one rounding by a full ulp, using at least unit magnitude for tiny values.
+// An integral enclosure holds both the real and rounded values. Every
+// endpoint through 2^24 is exactly representable, so monotone rounding
+// cannot move a result outside that enclosure. Errors use units of 2^-23.
+#[derive(Clone, Copy)]
+struct Float {
+    id: ExprId,
+    mag: u64,
+    err: u64,
+    integral: bool,
+}
+
 fn native(src: &ExprArena, root: ExprId, req: &Requirement) -> Option<Selection> {
-    let leaf = |n: Term<'_>| match *n {
-        ExprData::Uniform(u) => Some(match req.inputs[u.0 as usize] {
-            Domain::Real([l, h]) => (l.abs().max(h.abs()), false),
-            Domain::Count([_, h]) => (h as f32, true),
-        }),
-        ExprData::Const(Lit::Real(x)) if x.is_finite() => Some((x.abs(), x.fract() == 0.)),
-        _ => None,
-    };
-    let n = src.at(root);
-    let mag = if leaf(n).is_some() || bounded_axis(n).is_some() {
-        0
-    } else if n.child_count() == 2 {
-        let (l, li) = leaf(n.kids()[0])?;
-        let (r, ri) = leaf(n.kids()[1])?;
-        if l.max(r) > 16_777_216. {
-            return None;
+    let mut a = src.clone();
+    let mut bounds = src.dag().side_table(None::<Float>);
+    let mut live = src.dag().side_table(false);
+    let mut stack = vec![src.at(root)];
+    while let Some(n) = stack.pop() {
+        if std::mem::replace(&mut live[n], true) || bounded_axis(n).is_some() {
+            continue;
         }
-        let (x, y) = (l.ceil() as u64, r.ceil() as u64);
-        let bound = match n.kind() {
-            O::Add | O::Sub => x + y,
-            O::Mul => x * y,
-            O::Min | O::Max => 0,
+        stack.extend(n.children());
+    }
+    for n in src.dag().iter().filter(|n| live[*n]) {
+        let leaf = |limit: f32, integral| Float {
+            id: src.id_of(n),
+            mag: limit.ceil() as u64,
+            err: 0,
+            integral,
+        };
+        let result = match *n {
+            ExprData::Uniform(u) => match req.inputs[u.0 as usize] {
+                Domain::Count([_, hi]) => leaf(hi as f32, true),
+                Domain::Real([lo, hi]) => leaf(lo.abs().max(hi.abs()), false),
+            },
+            ExprData::Const(Lit::Real(v)) if v.is_finite() => leaf(v.abs(), v.fract() == 0.),
+            _ if bounded_axis(n).is_some() => leaf(bounded_axis(n)?, false),
+            ExprData::Op(op @ (O::Add | O::Sub | O::Mul | O::Min | O::Max)) => {
+                let [l, r] = *n.kids() else { return None };
+                let (x, y) = (bounds[l]?, bounds[r]?);
+                let integral = x.integral && y.integral;
+                // For a product use |x'| |y'-y| + |y| |x'-x|, where
+                // each magnitude already includes the rounded operand.
+                let (mag, inherited) = match op {
+                    O::Mul => (
+                        x.mag.checked_mul(y.mag)?,
+                        x.mag
+                            .checked_mul(y.err)?
+                            .checked_add(y.mag.checked_mul(x.err)?)?,
+                    ),
+                    O::Add | O::Sub => (x.mag.checked_add(y.mag)?, x.err.checked_add(y.err)?),
+                    O::Min | O::Max => (x.mag.max(y.mag), x.err.max(y.err)),
+                    _ => unreachable!(),
+                };
+                if mag > 1 << 24 {
+                    return None;
+                }
+                let round = if integral || matches!(op, O::Min | O::Max) {
+                    0
+                } else {
+                    mag.max(1)
+                };
+                let raw = a.push_binary(op, x.id, y.id);
+                // Observe the bits at each rounding boundary. The emitter
+                // erases both reinterpretations, and the algebra cannot
+                // reassociate an operation through its integer observation.
+                let bits = a.push_unary(O::Bits, raw);
+                let id = a.push_unary(O::Float, bits);
+                Float {
+                    id,
+                    mag,
+                    err: inherited.checked_add(round)?,
+                    integral,
+                }
+            }
             _ => return None,
         };
-        if li && ri && bound <= 1 << 24 {
-            0
-        } else {
-            bound
-        }
-    } else {
-        return None;
-    };
+        bounds[n] = Some(result);
+    }
+    let result = bounds[src.at(root)]?;
     let (num, den) = req.abs_error;
-    if u128::from(mag) * u128::from(den.get()) > u128::from(num) << 23 {
+    if u128::from(result.err) * u128::from(den.get()) > u128::from(num) << 23 {
         return None;
     }
     Some(Selection {
-        arena: src.clone(),
-        root,
+        arena: a,
+        root: result.id,
         encoding: Encoding::Binary32,
-        error: (mag, 1 << 23),
+        error: (result.err, 1 << 23),
     })
 }
 
@@ -430,13 +529,53 @@ pub fn select_with(
     req: &Requirement,
     price_of: impl Fn(O) -> usize,
 ) -> Result<Selection> {
-    let price = |c: &Selection| {
-        c.arena
-            .at(c.root)
+    let price = |a: &ExprArena, root| {
+        a.at(root)
             .descendants()
             .map(|n| price_of(n.kind()) as u128)
             .sum::<u128>()
     };
+    Ok(candidates(src, root, req)?
+        .into_iter()
+        .min_by_key(|c| price(&c.arena, c.root))
+        .expect("missing certified representation"))
+}
+
+/// Build an obligation without making a machine-dependent decision.
+/// Identical terms have one edge even if several trials discovered them.
+///
+/// # Errors
+/// Propagates invalid domains and unsatisfied precision requirements.
+pub fn defer(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<(ExprArena, ExprId)> {
+    use pixelflow_ir::requirement::{Certificate, Precision};
+    let mut arena = ExprArena::new();
+    for &u in src.uniforms() {
+        arena.declare_uniform(u);
+    }
+    let mut kids = vec![arena.splice_term(src.term(root))];
+    let mut alternatives = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for c in candidates(src, root, req)? {
+        let id = arena.splice_term(c.arena.term(c.root));
+        if seen.insert(id) {
+            kids.push(id);
+            alternatives.push(Certificate {
+                encoding: c.encoding,
+                error: c.error,
+            });
+        }
+    }
+    let proof = Precision {
+        inputs: req.inputs.iter().copied().map(Into::into).collect(),
+        scheduled: req.scheduled,
+        abs_error: req.abs_error,
+        alternatives,
+    };
+    let result = arena.push_precision(proof.into(), &kids);
+    Ok((arena, result))
+}
+
+fn candidates(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<Vec<Selection>> {
     for d in &req.inputs {
         let valid = match *d {
             Domain::Count([l, h]) => l <= h && u64::from(h) <= pixelflow_ir::Fold::EXACT_BOUND,
@@ -449,44 +588,103 @@ pub fn select_with(
     if req.inputs.len() != src.uniforms().len() || req.scheduled > req.inputs.len() {
         return Err("contract and argument layout disagree");
     }
-    let mut index_max = 0;
-    for n in src.at(root).descendants().filter(|n| n.kind() == O::Reduce) {
-        index_max = index_max.max(range(n, req)?.1);
+    // An index can be shared by a fold and a sibling outside that fold.
+    // Check scope before collecting the union of bounds by binder slot.
+    if src.at(root).free_index().is_some() {
+        return Err("unbound index");
     }
-    let mut best = native(src, root, req).map(|c| (price(&c), c));
-    let mut failure = "no legal representation";
+    let mut index_max = [None; Binder::COUNT];
+    for n in src.at(root).descendants().filter(|n| n.kind() == O::Reduce) {
+        let ExprData::Reduce(h) = *n else {
+            unreachable!()
+        };
+        let slot = &mut index_max[h.fold().binder().slot() as usize];
+        let last = range(n, req)?.peel_back().map_or(0, |(_, i)| i);
+        *slot = Some(slot.unwrap_or(0).max(last));
+    }
+    let mut legal: Vec<_> = native(src, root, req).into_iter().collect();
+    let mut failure = None;
     let has_fractional_inputs = req.inputs.iter().any(|d| matches!(d, Domain::Real(_)))
         || src
             .at(root)
             .descendants()
             .any(|n| bounded_axis(n).is_some());
-    let trials = if has_fractional_inputs { 50 } else { 1 };
-    for mode in (0..=24)
+    let project_products =
+        has_fractional_inputs && src.at(root).descendants().any(|n| n.kind() == O::Mul);
+    let modes = (0..=24)
         .flat_map(|p| [Quantize::Truncate(p), Quantize::Nearest(p)])
-        .take(trials)
-    {
+        .take(if has_fractional_inputs { 50 } else { 1 });
+    // Visit full-precision trials first so existing equal-price choices stand.
+    let full = modes.clone().map(|m| (m, None));
+    let projected = modes.filter(|_| project_products).map(|m| {
+        let p = match m {
+            Quantize::Truncate(p) | Quantize::Nearest(p) => p,
+            Quantize::Integral => unreachable!(),
+        };
+        (m, Some(p))
+    });
+    for (mode, product_frac) in full.chain(projected) {
         let trial = Trial {
             precision: mode,
+            product_frac,
             index_max,
         };
         match candidate(Source { arena: src, root }, req, trial) {
-            Ok(c) => {
-                let cost = price(&c);
-                if best.as_ref().is_none_or(|(old, _)| cost < *old) {
-                    best = Some((cost, c));
+            Ok(mut c) => {
+                let routed = projection::alternative(&mut c.arena, c.root);
+                if routed != c.root {
+                    legal.push(Selection {
+                        arena: c.arena.clone(),
+                        root: c.root,
+                        encoding: c.encoding,
+                        error: c.error,
+                    });
+                    c.root = routed;
                 }
+                legal.push(c);
             }
-            Err(e) if matches!(mode, Quantize::Truncate(0)) => failure = e,
-            Err(_) => {}
+            Err(reason) => {
+                // Rejection is local to this candidate. Preserve the first
+                // diagnostic if the entire set of representations is illegal.
+                failure.get_or_insert(reason);
+            }
         }
     }
-    best.map(|(_, c)| c).ok_or(failure)
+    if legal.is_empty() {
+        Err(failure.expect("empty representation search"))
+    } else {
+        Ok(legal)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use pixelflow_ir::arena::{UniformDecl, UniformIdentity};
+
+    #[test]
+    fn repricing_bit_routing_preserves_the_exact_error_contract() {
+        let mut a = ExprArena::new();
+        let slot = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let n = a.push_uniform(slot);
+        let value = a.push_binary(O::Add, n, n);
+        let two = a.push_const(2.);
+        let root = a.push_binary(O::Mul, value, two);
+        let req = Requirement {
+            inputs: vec![Domain::Count([0, 255])],
+            scheduled: 0,
+            abs_error: (0, 1.try_into().unwrap()),
+        };
+        for expensive in [O::IMul, O::Shl] {
+            let s =
+                select_with(&a, root, &req, |op| if op == expensive { 1000 } else { 1 }).unwrap();
+            assert_eq!(s.error.0, 0);
+        }
+    }
+
     #[test]
     fn price_cannot_buy_an_illegal_implementation() {
         let mut a = ExprArena::new();

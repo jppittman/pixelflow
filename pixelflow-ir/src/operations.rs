@@ -42,6 +42,17 @@ impl OperationMatrix {
         &self.rows[row(axes)]
     }
 
+    /// Add a scheduled instruction to its dependency row.
+    ///
+    /// # Errors
+    /// Reports overflow before changing the matrix.
+    ///
+    /// # Panics
+    /// Axes must be spatial.
+    pub fn record(&mut self, axes: Variance, op: OpKind, count: u128) -> Result<(), MatrixError> {
+        self.add(row(axes), op, count)
+    }
+
     fn add(&mut self, i: usize, op: OpKind, n: u128) -> Result<(), MatrixError> {
         let cell = &mut self.rows[i][op];
         *cell = cell.checked_add(n).ok_or(MatrixError::Overflow)?;

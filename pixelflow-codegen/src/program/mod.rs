@@ -11,6 +11,7 @@
 mod counters;
 mod demand;
 mod focus;
+pub(crate) mod half;
 mod join;
 mod lattice;
 mod layout;
@@ -18,6 +19,8 @@ mod lower;
 mod ownership;
 mod scopes;
 pub(crate) use counters::PriceCounters;
+/// Halfword operations handed to a target after layout selection.
+pub(crate) use half::Op as HalfOp;
 pub(crate) use join::JoinGuards;
 pub(crate) use lattice::{Batches, Collapse, Domain, Factored};
 pub(crate) use layout::Layout;
@@ -250,27 +253,39 @@ impl Looping {
     /// The trips of the loop over `[lo, hi)`, or `None` when a bound is a
     /// value.
     pub(crate) fn range(self, lo: Bound<ValueId>, hi: Bound<ValueId>) -> Option<Counted> {
-        match self {
-            Self::Fold(fold) => KnownRange::of(fold, lo, hi).map(|range| Counted {
-                trips: range.len(),
-                stride: range.stride(),
-                empty: range.is_empty(),
-            }),
+        let exact = match self {
+            Self::Fold(fold) => KnownRange::of(fold, lo, hi)?,
             Self::Sweep { stride, .. } => {
-                let (lo, hi) = (lo.lit()?, hi.lit()?);
-                Some(Counted {
-                    trips: (hi - lo) / stride,
-                    stride,
-                    empty: hi <= lo,
-                })
+                let span = lo.lit()?..hi.lit()?;
+                // Addresses can be wider than exact sample values. Preserve
+                // the integer sweep but never certify it as a real index.
+                if span.end > Fold::EXACT_BOUND {
+                    let n = span.end.checked_sub(span.start).expect("reversed sweep");
+                    assert!(n.is_multiple_of(stride), "partial sweep stride");
+                    return Some(Counted {
+                        trips: n / stride,
+                        stride,
+                        empty: n == 0,
+                        exact: None,
+                    });
+                }
+                KnownRange::new(span, stride)
             }
-        }
+        };
+        Some(Counted {
+            trips: exact.len(),
+            stride: exact.stride(),
+            empty: exact.is_empty(),
+            exact: Some(exact),
+        })
     }
 }
 
 /// A loop whose bounds are literals, as selection reads it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Counted {
+    /// Every visited value has an exact real representation.
+    pub(crate) exact: Option<KnownRange>,
     /// How many times the body runs.
     pub(crate) trips: u64,
     /// The step between indices.
@@ -536,6 +551,8 @@ pub(crate) enum IfArm {
 /// before the blend. Later selects can reuse values from that path.
 #[derive(Debug, Default)]
 pub(crate) struct Flow {
+    /// The priced instruction schedule for this column group, when selected.
+    pub(super) narrow: Option<Box<half::Plan>>,
     /// For a reduction only, carry its exact index instead of a sample.
     /// Sweeps have their own fixed counter and ignore this flag.
     pub(super) index_counter: bool,

@@ -1196,7 +1196,7 @@ impl KnownRange {
     /// exactly — the invariant [`KnownRange::len`] and
     /// [`FoldHeader::from_bits`] both rely on.
     #[must_use]
-    pub(crate) fn new(range: Range<u64>, stride: u64) -> Self {
+    pub fn new(range: Range<u64>, stride: u64) -> Self {
         assert!(
             range.start <= range.end,
             "a fold's range runs forwards: {range:?}"

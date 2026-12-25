@@ -387,6 +387,15 @@ impl<'a> Plan<'a> {
         use super::manifold::DiscreteParam;
         use pixelflow_search::runtime::tiles::{Bake, LinkedCall, tabulation_cost_with_search};
         assert!(!extent.contains(&0), "empty drawable");
+        // Physical offers and their guards must refer to one certified
+        // implementation. Never add a precision choice to an exact class.
+        let resolved;
+        let field = if field.term().has_precision() {
+            resolved = pixelflow_search::runtime::resolve_precision(field, extent, model)?;
+            &resolved
+        } else {
+            field
+        };
         // Lower open `Dwrt` nodes (outside `Apply` boundaries) before planning
         // caches so sibling symbolic derivatives (`DX`/`DY`, `aa`, `curl`) do
         // not disable `include_svg!` / `Kernel::by_ref` caching for the scene.

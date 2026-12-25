@@ -10,6 +10,8 @@ pub(crate) trait Backend {
     /// Platform search model (op/branch cost vector + derived cache/call
     /// matrix) governing e-graph extraction before emitting for this backend.
     fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel;
+    /// Samples per row instruction. A scalar shader invocation handles one.
+    fn row_lanes(&self) -> core::num::NonZeroU32;
     fn emit(
         &self,
         arena: &ExprArena,
@@ -28,9 +30,12 @@ pub(crate) trait Backend {
         shape: LatticeShape,
         model: &pixelflow_search::egraph::decision::SearchModel,
     ) -> Result<Self::Program, Self::Error> {
-        let optimized =
-            pixelflow_search::runtime::optimize_runtime_with_search(kernel.term(), shape, model)
-                .map_err(CompileError::Optimization)?;
+        let optimized = pixelflow_search::runtime::RowPricing {
+            lanes: self.row_lanes(),
+            model,
+        }
+        .optimize(kernel.term(), shape)
+        .map_err(CompileError::Optimization)?;
         let term = linked(&optimized, &kernel.link_signature().expanded);
         self.emit(&term.0, term.1, shape)
     }

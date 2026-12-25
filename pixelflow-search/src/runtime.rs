@@ -116,6 +116,8 @@
 
 mod alternatives;
 pub mod interactions;
+mod precision;
+pub use precision::resolve_precision;
 pub mod temporal;
 pub mod tiles;
 use crate::egraph::and_or::Frozen;
@@ -280,7 +282,52 @@ pub fn optimize_runtime_with_search(
     shape: LatticeShape,
     model: &SearchModel,
 ) -> Result<Arc<(ExprArena, ExprId)>, OptimizationError> {
-    Callees::new(model).optimize(term, shape).map(Arc::new)
+    RowPricing {
+        lanes: NonZeroU32::MIN,
+        model,
+    }
+    .optimize(term, shape)
+}
+
+/// Target prices and width used to value a row of ordinary words.
+#[derive(Clone, Copy)]
+pub struct RowPricing<'a> {
+    /// Number of 32-bit SIMD lanes.
+    pub lanes: NonZeroU32,
+    /// Search, extraction, and storage policy for the target.
+    pub model: &'a SearchModel,
+}
+
+impl RowPricing<'_> {
+    /// Extract one complete consumer at this target's vector width.
+    ///
+    /// # Errors
+    /// Propagates admission and differentiation failures for each candidate.
+    pub fn optimize(
+        self,
+        term: Term<'_>,
+        shape: LatticeShape,
+    ) -> Result<Arc<(ExprArena, ExprId)>, OptimizationError> {
+        RowSearch::new(term, shape)
+            .with_search(self.model)
+            .extract_for_target(RowTarget {
+                lanes: self.lanes,
+                product: false,
+                calls: None,
+            })
+            .map(|p| p.term)
+    }
+}
+
+/// Legal row mechanisms on this target for the requested shape.
+#[derive(Clone, Copy)]
+pub struct RowTarget {
+    /// Number of 32-bit SIMD lanes, including on targets without product folds.
+    pub lanes: NonZeroU32,
+    /// Whether the backend can issue product folds at this width and shape.
+    pub product: bool,
+    /// Calling convention for retained definitions, when supported.
+    pub calls: Option<tiles::invocation::Protocol>,
 }
 
 // The caller owns one extraction. Callee bodies are candidates in that job.
@@ -344,6 +391,23 @@ pub struct ColumnProgram {
     pub term: Arc<(ExprArena, ExprId)>,
     /// Static reduction carried across a group of adjacent vectors.
     pub product: Option<ProductFold>,
+}
+
+/// One legal mixed-width schedule of a settled consumer. Both matrices
+/// count the same complete groups. Partial vectors retain their original price.
+pub struct LaneLayout<L> {
+    /// Number of narrow elements per register.
+    pub lanes: NonZeroU32,
+    /// Number of complete groups along each axis.
+    pub groups: LatticeShape,
+    /// Original work displaced by the mixed-width schedule.
+    pub removed: pixelflow_ir::operations::OperationMatrix,
+    /// Work including all conversions and widening instructions.
+    pub issued: pixelflow_ir::operations::OperationMatrix,
+    /// Counts of physical layout conversions at their scheduled frequencies.
+    pub routing: crate::egraph::decision::routing::Inputs,
+    /// Exact lowering to use if selected.
+    pub layout: L,
 }
 
 /// Extract one expression and price column products on the same frozen graph.
@@ -413,13 +477,21 @@ impl<'a> RowSearch<'a> {
     /// domain in its witness, so let each shape choose that path separately.
     #[must_use]
     pub fn can_share_bands(&self, lanes: Option<NonZeroU32>) -> bool {
-        self.model.fixed_row_policy() && (lanes.is_none() || product_trips(self.term).is_none())
+        !self.term.has_precision()
+            && self.model.fixed_row_policy()
+            && (lanes.is_none() || product_trips(self.term).is_none())
     }
 
     /// The shape used for extraction and emission.
     #[must_use]
     pub fn shape(&self) -> LatticeShape {
         self.shape
+    }
+
+    /// Policy used by both extraction and target legalization.
+    #[must_use]
+    pub fn model(&self) -> &'a SearchModel {
+        self.model
     }
 
     /// A target with a native batch-call ABI can keep the named leaves
@@ -432,18 +504,42 @@ impl<'a> RowSearch<'a> {
         abi: tiles::invocation::Protocol,
         lanes: Option<NonZeroU32>,
     ) -> Result<ColumnProgram, OptimizationError> {
-        if self.row_kind() == interactions::RowKind::Anonymous {
-            return self.extract(lanes);
-        }
-        let mut callees = Callees {
-            model: self.model,
-            linkage: Linkage::Calls(abi),
-        };
-        let term = callees.optimize(self.term, self.shape)?;
-        Ok(ColumnProgram {
-            term: Arc::new(term),
-            product: None,
+        self.extract_for_target(RowTarget {
+            lanes: lanes.unwrap_or(NonZeroU32::MIN),
+            product: lanes.is_some(),
+            calls: Some(abi),
         })
+    }
+
+    /// A target can issue vectors even if it does not support product reductions.
+    /// AOT tiers may share ordinary work, but never an unpriced precision choice.
+    ///
+    /// # Errors
+    /// Propagates errors from ordinary and precision extraction.
+    pub fn extract_for_target(
+        &mut self,
+        target: RowTarget,
+    ) -> Result<ColumnProgram, OptimizationError> {
+        self.extract_layouts(target, |_, _| {
+            Ok::<_, OptimizationError>(Vec::<LaneLayout<()>>::new())
+        })
+        .map(|v| v.0)
+    }
+
+    /// Price each target-supplied layout on the very same settled expression.
+    /// Ordinary word layout comes first so exact ties preserve it.
+    ///
+    /// # Errors
+    /// Propagates both extraction errors and layout legalization failures.
+    pub fn extract_layouts<L, E: From<OptimizationError>>(
+        &mut self,
+        target: RowTarget,
+        layouts: impl FnMut(&ColumnProgram, &SearchModel) -> Result<Vec<LaneLayout<L>>, E>,
+    ) -> Result<(ColumnProgram, Option<L>), E> {
+        if self.term.has_precision() {
+            return self.extract_precision(target, layouts);
+        }
+        Ok((self.extract_ordinary(target)?, None))
     }
 
     /// Request product reductions only on tiers that support them.
@@ -454,28 +550,48 @@ impl<'a> RowSearch<'a> {
         &mut self,
         lanes: Option<NonZeroU32>,
     ) -> Result<ColumnProgram, OptimizationError> {
-        if let Some(lanes) = lanes
+        self.extract_for_target(RowTarget {
+            lanes: lanes.unwrap_or(NonZeroU32::MIN),
+            product: lanes.is_some(),
+            calls: None,
+        })
+    }
+
+    fn extract_ordinary(&mut self, target: RowTarget) -> Result<ColumnProgram, OptimizationError> {
+        let model = self.model;
+        if let Some(abi) = target.calls
+            && self.row_kind() == interactions::RowKind::Named
+        {
+            let mut callees = Callees {
+                model,
+                linkage: Linkage::Calls(abi),
+            };
+            let term = callees.optimize(self.term, self.shape)?;
+            return Ok(ColumnProgram {
+                term: Arc::new(term),
+                product: None,
+            });
+        }
+        let lanes = target.lanes;
+        if target.product
             && let Some(trips) = product_trips(self.term)
         {
             let [width, height] = self.shape.extent();
-            if self
-                .model
-                .search_columns(crate::egraph::decision::columns::Inputs {
-                    fixed: 1,
-                    width: width.into(),
-                    height: height.into(),
-                    lanes: lanes.get().into(),
-                    trips: trips.into(),
-                    ready: self.ordinary.is_some().into(),
-                })
-            {
-                return products(self.term, self.shape, lanes, self.model);
+            if model.search_columns(crate::egraph::decision::columns::Inputs {
+                fixed: 1,
+                width: width.into(),
+                height: height.into(),
+                lanes: lanes.get().into(),
+                trips: trips.into(),
+                ready: self.ordinary.is_some().into(),
+            }) {
+                return products(self.term, self.shape, lanes, model);
             }
         }
         let term = match &self.ordinary {
             Some(term) => Arc::clone(term),
             None => {
-                let term = optimize_runtime_with_search(self.term, self.shape, self.model)?;
+                let term = Arc::new(Callees::new(model).optimize(self.term, self.shape)?);
                 // Model changes clear this slot. A callback has no stable
                 // identity, so it must never populate the slot or mark it ready.
                 if !self.model.evaluator().has_scheduler() {
@@ -1156,7 +1272,7 @@ pub fn seed_with_witness(
     let mut graph = optimizer.egraph();
     let mut witness = insert_with_witness(term, &mut graph, Vocabulary::Runtime)?;
     witness.root =
-        alternatives::seed_chains(&mut graph, witness.root, optimizer.exploration_policy());
+        alternatives::seed_consumers(&mut graph, witness.root, optimizer.exploration_policy());
     Ok((graph, witness))
 }
 

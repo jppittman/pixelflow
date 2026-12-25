@@ -171,9 +171,34 @@ impl TileWork {
 
 /// Reuse the kernel's structural summary with the current trip policy.
 /// After resolving uncertain loop bounds, the matrix has no price data.
+/// A standalone summary has no extent. Select certified alternatives at
+/// one point, using the supplied operation prices. Plane pricing instead
+/// uses its actual grid and full policy.
+///
+/// # Panics
+/// A constrained implementation must be admitted for extraction.
 #[must_use]
 pub fn operation_matrix(k: &pixelflow_ir::Kernel, model: &CostModel) -> OperationMatrix {
+    if k.term().has_precision() {
+        return producer_matrix(
+            k,
+            LatticeShape::POINT.extent(),
+            &super::SearchModel::from_cost_model(model.clone()),
+        );
+    }
     k.operations().matrix(|header| model.trips(header))
+}
+
+fn producer_matrix(
+    k: &pixelflow_ir::Kernel,
+    extent: [u32; 2],
+    model: &super::SearchModel,
+) -> OperationMatrix {
+    let selected = crate::runtime::resolve_precision(k, extent, model)
+        .expect("precision selection failed while pricing a producer");
+    selected
+        .operations()
+        .matrix(|header| model.costs.trips(header))
 }
 
 /// Price the actual linked plane producer over its grid, including a
@@ -199,7 +224,7 @@ pub fn tabulation_cost_with_search(
 ) -> u128 {
     assert!(!grid.contains(&0), "empty tabulation grid");
     let stores = u128::from(grid[0]) * u128::from(grid[1]);
-    let operations = operation_matrix(producer, &model.costs);
+    let operations = producer_matrix(producer, grid, model);
     Frequencies::rows(LatticeShape::new(grid))
         .price(&operations, &model.costs)
         .checked_add(stores)

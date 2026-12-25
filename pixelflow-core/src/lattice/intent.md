@@ -10,6 +10,10 @@
   distinction between equal code and equal samples. Missing code in a
   linked program is a broken plan and must fail before any compilation.
 - [`Lattice<B>`](mod.rs) carries counts `[X, Y]` and a [backend](backend/intent.md). A unit extent fixes an axis. X runs fastest. [`IndexRange`](union.rs) restricts the absolute indices. Changing a coordinate frame belongs in `Kernel::at`.
+- [`PlaneRegion::compile`](manifold.rs) binds the extent and first sample to
+  [a native grid entry](../../../pixelflow-codegen/src/jit_cache.rs). Only a caller
+  keeping that [same grid](../../../docs/language/2026-12-22-the-program-states-its-requirement.md#9-a-fixed-sampling-grid-can-remove-coordinate-conversions)
+  may reuse its code. The unrestricted image cache accepts arbitrary origins.
 - [`Manifold`](manifold.rs) holds a compiled program and the shapes it can run. `compile_regions` prepares known shapes. A new band may compile on first use. [Uniforms](uniform.rs) and table declarations identify inputs across rebinding.
 - [Materialization](materialize.rs) selects producer grids and guarded reuse. `Plan::frame` supplies both projected and authorized filtered recipes to one [storage extraction](../../../pixelflow-search/src/egraph/extract/storage.rs).
   A selected lookup may live beneath a named call. Inspect the expanded ABI. The quotation and repeated-call interfaces carry the same [model](../../../pixelflow-search/src/egraph/decision.rs) into estimates and the resident index.

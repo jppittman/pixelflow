@@ -21,3 +21,247 @@ pub struct Requirement {
     /// Maximum absolute output error as an exact rational.
     pub abs_error: (u64, NonZeroU64),
 }
+
+/// Representation of a certified scalar before its boundary conversion.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum Encoding {
+    /// Bounded, rounded binary32 arithmetic.
+    Binary32,
+    /// Signed word with a binary point.
+    Fixed {
+        /// Bits below the binary point.
+        fractional_bits: u32,
+    },
+}
+
+/// One proof per implementation, in operand order. Each returns the field ABI.
+/// The error bound belongs to this expression only. Its alternatives are
+/// never an assertion of exact equality, even when a parent consumes both.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Certificate {
+    /// Internal arithmetic.
+    pub encoding: Encoding,
+    /// Absolute error as a rational.
+    pub error: (u64, u64),
+}
+
+/// Input intervals, stored bit-exactly to keep the proof hashable.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum Interval {
+    /// Inclusive integer endpoints.
+    Count([u32; 2]),
+    /// Finite IEEE endpoints encoded by their bits.
+    Real([u32; 2]),
+}
+impl From<Domain> for Interval {
+    fn from(value: Domain) -> Self {
+        match value {
+            Domain::Count(bounds) => Self::Count(bounds),
+            Domain::Real(bounds) => Self::Real(bounds.map(f32::to_bits)),
+        }
+    }
+}
+
+/// The first child is the mathematical source. Each subsequent child is
+/// an implementation. The source is never an implicit fallback.
+
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Precision {
+    /// Domains in declaration order, including specialized operands.
+    pub inputs: Vec<Interval>,
+    /// Number of leading specialized operands.
+    pub scheduled: usize,
+    /// Maximum absolute error at this boundary.
+    pub abs_error: (u64, NonZeroU64),
+    /// In the order of the DAG edges.
+    pub alternatives: Vec<Certificate>,
+}
+
+impl Precision {
+    /// Canonical bytes shared by identity, the macro and build-local images.
+    pub fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.inputs.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(self.scheduled as u64).to_le_bytes());
+        for input in &self.inputs {
+            let (tag, [lo, hi]) = match *input {
+                Interval::Count(b) => (0, b),
+                Interval::Real(b) => (1, b),
+            };
+            out.push(tag);
+            out.extend_from_slice(&lo.to_le_bytes());
+            out.extend_from_slice(&hi.to_le_bytes());
+        }
+        let (n, d) = self.abs_error;
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&d.get().to_le_bytes());
+        out.extend_from_slice(&(self.alternatives.len() as u64).to_le_bytes());
+        for c in &self.alternatives {
+            match c.encoding {
+                Encoding::Binary32 => out.push(0),
+                Encoding::Fixed { fractional_bits } => {
+                    out.push(1);
+                    out.extend_from_slice(&fractional_bits.to_le_bytes());
+                }
+            }
+            out.extend_from_slice(&c.error.0.to_le_bytes());
+            out.extend_from_slice(&c.error.1.to_le_bytes());
+        }
+    }
+
+    /// Read a proof from a trusted build-local stream.
+    ///
+    /// # Panics
+    /// Malformed or truncated input and invalid certificates are errors.
+    pub fn read(input: &mut &[u8]) -> Self {
+        fn take<const N: usize>(input: &mut &[u8]) -> [u8; N] {
+            input
+                .split_off(..N)
+                .expect("truncated precision record")
+                .try_into()
+                .expect("precision length")
+        }
+        let number = |b: &mut &[u8]| u64::from_le_bytes(take(b));
+        let size = |b: &mut &[u8]| usize::try_from(number(b)).expect("oversized precision record");
+        let count = size(input);
+        let scheduled = size(input);
+        assert!(count <= input.len() / 9, "truncated precision inputs");
+        let inputs = (0..count)
+            .map(|_| {
+                let [tag] = take(input);
+                let pair = [
+                    u32::from_le_bytes(take(input)),
+                    u32::from_le_bytes(take(input)),
+                ];
+                match tag {
+                    0 => Interval::Count(pair),
+                    1 => Interval::Real(pair),
+                    _ => panic!("unknown input interval"),
+                }
+            })
+            .collect();
+        let abs_error = (
+            number(input),
+            NonZeroU64::new(number(input)).expect("zero error denominator"),
+        );
+        let arms = size(input);
+        assert!(arms <= input.len() / 17, "truncated precision alternatives");
+        let alternatives = (0..arms)
+            .map(|_| {
+                let encoding = match take(input) {
+                    [0] => Encoding::Binary32,
+                    [1] => Encoding::Fixed {
+                        fractional_bits: u32::from_le_bytes(take(input)),
+                    },
+                    _ => panic!("unknown precision encoding"),
+                };
+                Certificate {
+                    encoding,
+                    error: (number(input), number(input)),
+                }
+            })
+            .collect();
+        let proof = Self {
+            inputs,
+            scheduled,
+            abs_error,
+            alternatives,
+        };
+        proof.check(arms + 1);
+        proof
+    }
+
+    /// Validate the evidence carried by the expression.
+    ///
+    /// # Panics
+    /// Reject missing alternatives, invalid rationals and over-budget arms.
+    pub fn check(&self, count: usize) {
+        assert!(count > 1, "empty precision choice");
+        assert!(
+            self.scheduled <= self.inputs.len(),
+            "invalid specialized argument group"
+        );
+        assert_eq!(
+            count - 1,
+            self.alternatives.len(),
+            "missing precision certificate"
+        );
+        for interval in &self.inputs {
+            match *interval {
+                Interval::Count([lo, hi]) => assert!(
+                    lo <= hi && u64::from(hi) <= crate::Fold::EXACT_BOUND,
+                    "invalid count domain"
+                ),
+                Interval::Real(bounds) => {
+                    let [lo, hi] = bounds.map(f32::from_bits);
+                    assert!(
+                        lo.is_finite() && hi.is_finite() && lo <= hi,
+                        "invalid real domain"
+                    );
+                }
+            }
+        }
+        let (n, d) = self.abs_error;
+        for c in &self.alternatives {
+            let (p, q) = c.error;
+            assert!(
+                q != 0 && u128::from(p) * u128::from(d.get()) <= u128::from(n) * u128::from(q),
+                "candidate exceeds the declared precision"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn proof() -> Precision {
+        Precision {
+            inputs: alloc::vec![
+                Interval::Count([0, 7]),
+                Interval::Real([-1f32, 2.0].map(f32::to_bits))
+            ],
+            scheduled: 1,
+            abs_error: (1, NonZeroU64::new(512).unwrap()),
+            alternatives: alloc::vec![Certificate {
+                encoding: Encoding::Fixed {
+                    fractional_bits: 14
+                },
+                error: (1, 512)
+            }],
+        }
+    }
+    #[test]
+    fn precision_is_delimited_and_part_of_the_key() {
+        let p = proof();
+        let mut bytes = Vec::new();
+        p.write(&mut bytes);
+        bytes.push(42);
+        let mut rest = bytes.as_slice();
+        assert_eq!(Precision::read(&mut rest), p);
+        assert_eq!(rest, &[42]);
+        let mut a = crate::ExprArena::new();
+        let x = a.push_const(1.);
+        let first = a.push_precision(p.clone().into(), &[x, x]);
+        let mut q = p.clone();
+        q.abs_error.0 = 2;
+        let second = a.push_precision(q.into(), &[x, x]);
+        let mut q = p;
+        q.inputs[0] = Interval::Count([0, 8]);
+        let third = a.push_precision(q.into(), &[x, x]);
+        for key in [second, third] {
+            assert_ne!(a.term(first).canonical().key, a.term(key).canonical().key);
+        }
+    }
+    #[test]
+    #[should_panic(expected = "exceeds the declared precision")]
+    fn no_prices_can_admit_an_over_budget_arm() {
+        let mut p = proof();
+        p.alternatives[0].error = (1, 511);
+        p.check(2);
+    }
+    #[test]
+    #[should_panic(expected = "missing precision certificate")]
+    fn refuses_partial_certificates() {
+        proof().check(3);
+    }
+}

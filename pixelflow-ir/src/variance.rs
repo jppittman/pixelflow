@@ -392,7 +392,7 @@ fn transfer<'a>(
             // all-varying, the conservative choice.
             Variance::ALL
         }
-        ExprData::Op(_) => node
+        ExprData::Op(_) | ExprData::Precision(_) => node
             .children()
             .fold(Variance::CONST, |v, c| v.union(child(c))),
         // A fold over nothing is its monoid's identity, whatever its body

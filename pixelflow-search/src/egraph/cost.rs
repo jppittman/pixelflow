@@ -540,6 +540,9 @@ impl CostModel {
                 continue;
             }
             let cp = match node.get() {
+                pixelflow_ir::ExprData::Precision(_) => {
+                    panic!("price only resolved precision alternatives")
+                }
                 pixelflow_ir::ExprData::Var(_)
                 | pixelflow_ir::ExprData::Placeholder(_)
                 | pixelflow_ir::ExprData::Const(_)

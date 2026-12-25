@@ -135,6 +135,13 @@ The optional `[budget]` tag keeps the row fixed in matched training. The
 [training guide](../../pixelflow-pipeline/examples/joint/guide.md#register-a-decision-once)
 describes the schema export, older checkpoints and coverage checks.
 
+Revision 3 adds `costs.extraction.routing`. The [mixed-width row planner](../../pixelflow-codegen/src/program/half.rs)
+counts gather, transpose, extend, split, interleave and broadcast work at
+the proposed schedule's frequencies. Loop-invariant constants pay once.
+[Earlier checkpoints](../../pixelflow-codegen/src/dag_attention.rs) leave this row
+at its supplied prior. This row prices a [legal layout](../language/2026-12-22-the-program-states-its-requirement.md#8-when-the-target-chooses).
+Its weights cannot authorize a wider error bound.
+
 ```rust
 use pixelflow_search::egraph::decision::SearchModel;
 

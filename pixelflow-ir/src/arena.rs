@@ -667,6 +667,7 @@ impl ExprArena {
                 ExprData::Apply(referent) => {
                     self.push_apply(referent.clone(), children[0], children[1])
                 }
+                ExprData::Precision(c) => self.push_precision(c.clone(), &children),
                 ExprData::Reduce(header) => {
                     let (lo, hi) = header.attach(children[1..].iter().copied());
                     self.push_reduce(header.fold(), lo, hi, children[0])
@@ -859,6 +860,19 @@ impl ExprArena {
     /// spliced in, owning its interned referent directly.
     pub fn push_ref(&mut self, referent: KernelRef) -> ExprId {
         self.intern(ExprData::Ref(referent), &[])
+    }
+
+    /// Preserve all legal representations across application and splicing.
+    ///
+    /// # Panics
+    /// Refuses invalid or over-budget certificates.
+    pub fn push_precision(
+        &mut self,
+        proof: alloc::sync::Arc<crate::requirement::Precision>,
+        children: &[ExprId],
+    ) -> ExprId {
+        proof.check(children.len());
+        self.intern(ExprData::Precision(proof), children)
     }
 
     /// Push an `Apply(referent, cx, cy)` — the kernel `referent` names,
@@ -1096,7 +1110,7 @@ impl ExprArena {
                         }
                     }
                 }
-                (ExprData::Reduce(_), kids) => {
+                (ExprData::Reduce(_) | ExprData::Precision(_), kids) => {
                     for child in kids {
                         stack.push((*child, d + 1));
                     }
@@ -1152,7 +1166,9 @@ impl ExprArena {
                         stack.push(*child);
                     }
                 }
-                (ExprData::Reduce(_), kids) => stack.extend(kids.iter().copied()),
+                (ExprData::Reduce(_) | ExprData::Precision(_), kids) => {
+                    stack.extend(kids.iter().copied())
+                }
                 (data, kids) => panic!(
                     "ExprArena::has_var: {data:?} has {} children, which no node of its kind has",
                     kids.len()
@@ -1213,7 +1229,9 @@ impl ExprArena {
                         stack.push(*child);
                     }
                 }
-                (ExprData::Reduce(_), kids) => stack.extend(kids.iter().copied()),
+                (ExprData::Reduce(_) | ExprData::Precision(_), kids) => {
+                    stack.extend(kids.iter().copied())
+                }
                 (data, kids) => panic!(
                     "ExprArena::has_degenerate: {data:?} has {} children, which no node of its kind has",
                     kids.len()
@@ -1262,7 +1280,9 @@ impl ExprArena {
                         stack.push(*child);
                     }
                 }
-                (ExprData::Reduce(_), kids) => stack.extend(kids.iter().copied()),
+                (ExprData::Reduce(_) | ExprData::Precision(_), kids) => {
+                    stack.extend(kids.iter().copied())
+                }
                 (data, kids) => panic!(
                     "ExprArena::node_count_subtree: {data:?} has {} children, which no node of its kind has",
                     kids.len()
@@ -1404,6 +1424,10 @@ impl ExprArena {
                         (ExprData::Op(op), kids @ ([] | [_, _, _, _, ..])) => {
                             let mapped: Vec<ExprId> = kids.iter().map(|c| m(*c)).collect();
                             self.push_nary(*op, &mapped)
+                        }
+                        (ExprData::Precision(p), kids) => {
+                            let mapped: Vec<_> = kids.iter().copied().map(m).collect();
+                            self.push_precision(p.clone(), &mapped)
                         }
                         (ExprData::Reduce(header), &[body, ref values @ ..]) => {
                             let (lo, hi) = header.attach(values.iter().copied());
@@ -1831,6 +1855,10 @@ impl ExprArena {
                     let mapped: Vec<ExprId> = kids.iter().map(|c| m(*c)).collect();
                     out.push_nary(*op, &mapped)
                 }
+                (ExprData::Precision(p), kids) => {
+                    let mapped: Vec<_> = kids.iter().copied().map(m).collect();
+                    out.push_precision(p.clone(), &mapped)
+                }
                 (ExprData::Reduce(header), &[body, ref values @ ..]) => {
                     let (lo, hi) = header.attach(values.iter().copied());
                     let (lo, hi, body) = (lo.map(m), hi.map(m), m(body));
@@ -1900,6 +1928,11 @@ impl ExprArena {
                         stack.push(Task::Visit(a));
                         f.write_str(op.name())?;
                         f.write_str("(")?;
+                    }
+                    (ExprData::Precision(p), kids) => {
+                        write!(f, "abs_error({}/{}, ", p.abs_error.0, p.abs_error.1)?;
+                        stack.push(Task::WriteStr(")"));
+                        stack.push(Task::Visit(kids[0]));
                     }
                     (ExprData::Op(op), kids @ ([] | [_, _, _, _, ..])) => {
                         stack.push(Task::WriteStr(")"));
@@ -2025,6 +2058,12 @@ impl ExprArena {
                     stack.push((s_a, o_a));
                     stack.push((s_b, o_b));
                     stack.push((s_c, o_c));
+                }
+                ((ExprData::Precision(p), x), (ExprData::Precision(q), y)) => {
+                    if p != q || x.len() != y.len() {
+                        return false;
+                    }
+                    stack.extend(x.iter().copied().zip(y.iter().copied()));
                 }
                 (
                     (ExprData::Reduce(s_header), &[s_body, ref s_values @ ..]),

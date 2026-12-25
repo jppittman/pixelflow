@@ -696,6 +696,19 @@ trait IsaBackend: Sized + 'static {
     /// arithmetic, so [`IsaBackend::lane`] is never handed one.
     const NATIVE: OpSet;
 
+    fn byte_indices(
+        _b: &mut build::Builder<Self>,
+        _bytes: crate::packed::register_map::Mask,
+    ) -> Result<Self::Lane, CompileError> {
+        panic!("target has no register selector constants")
+    }
+    fn half(
+        _b: &mut build::Builder<Self>,
+        _op: crate::program::HalfOp,
+        _operands: [Self::Lane; 2],
+    ) -> Result<Self::Lane, CompileError> {
+        panic!("target did not advertise halfword arithmetic")
+    }
     // Selection. Operands are values; the driver resolved them.
     fn lane(
         b: &mut build::Builder<Self>,
@@ -842,6 +855,17 @@ pub struct CompileResult {
 // =============================================================================
 // The one place a target decides anything
 // =============================================================================
+
+/// The target advertises physical projections. Deriving legal schedules
+/// from these matrices belongs to the program builder.
+pub(crate) fn half_dictionary()
+-> impl IntoIterator<Item = (crate::program::HalfOp, crate::packed::register_map::Matrix)> {
+    aarch64::projections::dictionary()
+}
+
+pub(crate) fn supports_half(target: isa::Target, batches: u32) -> bool {
+    target.isa() == Isa::Neon && aarch64::Neon::COLUMN_FACTORS.contains(&batches)
+}
 
 /// Run `front`, the stages that make a scoped schedule, and then the emitter
 /// on it, for `target`, on its tier's backend, stopping at the bytes

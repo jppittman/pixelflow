@@ -624,6 +624,9 @@ pub fn arena_to_kernel_code(arena: &ExprArena, root: ExprId) -> String {
                          no block to read it from",
                         u.0
                     ),
+                    (ExprData::Precision(_), _) => {
+                        panic!("extract precision before exporting an exact corpus expression")
+                    }
                     (ExprData::Ref(k) | ExprData::Apply(k), _) => panic!(
                         "ExprData::Ref({k:?}) reached arena_to_kernel_code — kernel code has \
                          no syntax for a reference; expand_refs first"

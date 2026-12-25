@@ -207,7 +207,10 @@ where
 /// [`rebuild_arena`], with the hook also told which node of the input it is
 /// rebuilding: for a pass whose decision was taken on the input arena, before
 /// anything was rebuilt.
-fn rebuild_arena_from<F>(arena: &mut ExprArena, mut root: ExprId, mut lower: F) -> ExprId
+///
+/// # Panics
+/// Same substitution and arity requirements as [`rebuild_arena`].
+pub fn rebuild_arena_from<F>(arena: &mut ExprArena, mut root: ExprId, mut lower: F) -> ExprId
 where
     F: FnMut(&mut ExprArena, ExprId, &ExprData, &[ExprId]) -> Option<ExprId>,
 {
@@ -449,6 +452,7 @@ fn copy_node(arena: &mut ExprArena, data: ExprData, kids: &[ExprId]) -> ExprId {
         (ExprData::Uniform(u), _) => arena.push_uniform(u),
         (ExprData::Ref(k), _) => arena.push_ref(k),
         (ExprData::Apply(k), &[cx, cy]) => arena.push_apply(k, cx, cy),
+        (ExprData::Precision(c), kids) => arena.push_precision(c, kids),
         (ExprData::Op(op), &[a]) => arena.push_unary(op, a),
         (ExprData::Op(op), &[a, b]) => arena.push_binary(op, a, b),
         (ExprData::Op(op), &[a, b, c]) => arena.push_ternary(op, a, b, c),
@@ -1073,6 +1077,7 @@ fn push_deriv_children(arena: &ExprArena, id: ExprId, var: u8, stack: &mut Vec<E
             | ExprData::Buffer(_)
             | ExprData::Uniform(_)
             | ExprData::Ref(_)
+            | ExprData::Precision(_)
             | ExprData::Apply(_),
             _,
         ) => {}
@@ -1146,6 +1151,7 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
     };
     match (data, &kids[..]) {
         (ExprData::Var(i), _) => Ok(arena.push_const(if i == var { 1.0 } else { 0.0 })),
+        (ExprData::Precision(_), _) => Err("a value error contract does not bound its derivative"),
         (ExprData::Placeholder(_), _) => Err("lower_dwrt: an open fold index has no derivative"),
         // Constants, scalar params (baked before evaluation) and uniforms
         // (invariant across the lattice) are coordinate-independent.

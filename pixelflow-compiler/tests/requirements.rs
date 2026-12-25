@@ -12,6 +12,30 @@ kernel! {
     pub fn pixel(x:{v in Real | 0 <= v and v <= 3}) -> Real where abs_error <= 1 / 255 { X.clamp(0, 1) * x }
     pub fn exact(n:{k in Count | 1 <= k and k <= 255}) -> Real where abs_error <= 0 { (n as Real) * (n as Real) }
 }
+// Reproduce the old fixed-point controls independently of which legal
+// representation has the best platform price.
+fn first_fixed(k: &Kernel) -> Kernel {
+    let mut arena = pixelflow_ir::ExprArena::new();
+    let root = arena.splice_term(k.term());
+    let selected = pixelflow_ir::passes::rebuild_arena(&mut arena, root, |_, data, kids| {
+        if let pixelflow_ir::ExprData::Precision(proof) = data {
+            let index = proof
+                .alternatives
+                .iter()
+                .position(|c| {
+                    matches!(
+                        c.encoding,
+                        pixelflow_ir::requirement::Encoding::Fixed { .. }
+                    )
+                })
+                .expect("missing fixed candidate");
+            Some(kids[index + 1])
+        } else {
+            None
+        }
+    });
+    Kernel::from_parts(arena, selected)
+}
 fn eval(k: &Kernel) -> f32 {
     Manifold::compile(k, [1, 1]).eval_at(0., 0.)
 }
@@ -19,9 +43,15 @@ fn eval(k: &Kernel) -> f32 {
 fn precision() {
     let a = coarse(0.75);
     let b = fine(0.75);
-    assert_eq!(eval(&a), 4.);
+    assert_eq!(eval(&first_fixed(&a)), 4.);
+    assert!((eval(&a) - 3.5).abs() <= 1.);
     assert_eq!(eval(&b), 3.5);
-    assert!(b.root().descendants().any(|n| n.kind() == OpKind::IAdd));
+    assert!(
+        first_fixed(&b)
+            .root()
+            .descendants()
+            .any(|n| n.kind() == OpKind::IAdd)
+    );
     let point = Manifold::compile(&pixel(2.11), [1, 1]);
     for i in 0..=256 {
         let x = i as f32 / 256.;
@@ -62,13 +92,19 @@ fn the_declared_domain_controls_selection_even_at_the_same_binding() {
     let x = 0.01171875;
     let low = low_scale(2)(x);
     let high = high_scale(2)(x);
-    assert_ne!(eval(&low), eval(&high));
+    assert_ne!(eval(&first_fixed(&low)), eval(&first_fixed(&high)));
+    assert_ne!(low.term().canonical().key, high.term().canonical().key);
     for value in [eval(&low), eval(&high)] {
         assert!((value - (x + 1.) * 2.).abs() <= 1. / 16.);
     }
     let f = direct(1.25);
+    let result =
+        pixelflow_search::runtime::optimize_runtime(f.term(), pixelflow_ir::LatticeShape::POINT)
+            .unwrap();
     assert!(
-        f.root()
+        result
+            .0
+            .at(result.1)
             .descendants()
             .all(|n| n.kind() != OpKind::TruncToInt)
     );
@@ -143,5 +179,44 @@ fn final_budget_includes_coordinates_and_repetition() {
                 f64::from(2.93f32) * n as f64 * f64::from(x.clamp(0., 1.)) + f64::from(0.456f32);
             assert!((f64::from(actual) - reference).abs() <= 1. / 255.);
         }
+    }
+}
+
+kernel! {
+    pub fn half_tone() -> Real where abs_error <= 1 / 2048 {
+        let t = Y.clamp(0, 1);
+        0.5 * (t * t * (3 - 2 * t))
+    }
+    pub fn signed_cubic(x: { v in Real | -1 <= v and v <= 1 })
+        -> Real where abs_error <= 1 / 2048 {
+        x * x * x
+    }
+}
+
+#[test]
+fn intermediate_precision_covers_negative_products_and_rebinding() {
+    let m = Manifold::compile(&signed_cubic(0.), [1, 1]);
+    let mut block = m.block();
+    for i in -129..=129 {
+        let x = i as f32 / 129.;
+        block.set_declared([x]).unwrap();
+        let value = m.with_uniforms(&block).eval_at(0., 0.);
+        assert!((f64::from(value) - f64::from(x).powi(3)).abs() <= 1. / 2048.);
+    }
+}
+
+#[test]
+fn coordinate_only_entry_projects_a_half_intensity_curve() {
+    let k = half_tone();
+    let m = Manifold::compile(&k, [1, 1]);
+    for i in -1..=4097 {
+        let y = i as f32 / 4096.;
+        let t = f64::from(y).clamp(0., 1.);
+        let want = 0.5 * t * t * (3. - 2. * t);
+        let got = m.eval_at(0., y);
+        assert!(
+            (f64::from(got) - want).abs() <= 1. / 2048.,
+            "{y} {got} {want}"
+        );
     }
 }

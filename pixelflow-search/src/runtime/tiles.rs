@@ -114,77 +114,107 @@ pub fn pixel_tile_with_search(
     extent: [u32; 2],
     model: &SearchModel,
 ) -> Result<Option<TilePlan>, super::OptimizationError> {
-    if !extent.iter().all(|n| (1..=1 << 23).contains(n))
-        || !term
-            .node()
-            .descendants()
-            .any(|n| matches!(*n.get(), ExprData::Op(OpKind::Floor)))
-    {
-        return Ok(None);
+    super::RowPricing {
+        lanes: core::num::NonZeroU32::MIN,
+        model,
     }
-    if !pointwise(term) {
-        return Ok(None);
-    }
-    let plans = if term.node().names_a_kernel() {
-        let table = variance::table(term.node().dag());
-        let candidate = term.node().descendants().any(|n| {
-            let ExprData::Apply(_) = *n.get() else {
-                return false;
-            };
-            n.children()
-                .any(|arg| applications::partition(arg, table[arg], extent).is_some())
-        });
-        if !candidate {
+    .pixel_tile(target, term, extent)
+}
+
+impl super::RowPricing<'_> {
+    /// Select pixel tilings on a target with a known row width.
+    ///
+    /// # Errors
+    /// Propagates precision and ordinary extraction errors.
+    pub fn pixel_tile(
+        self,
+        target: &impl PixelCost,
+        term: Term<'_>,
+        extent: [u32; 2],
+    ) -> Result<Option<TilePlan>, super::OptimizationError> {
+        let model = self.model;
+        if !extent.iter().all(|n| (1..=1 << 23).contains(n))
+            || !term
+                .node()
+                .descendants()
+                .any(|n| matches!(*n.get(), ExprData::Op(OpKind::Floor)))
+        {
             return Ok(None);
         }
-        applications::search_with_model(term, extent, applications::partition, model)?
-            .into_iter()
-            .map(|c| c.plan)
-            .collect()
-    } else {
-        flat(term, extent, model)?
-    };
-    if plans.len() == 1 {
-        return Ok(None);
-    }
-    // The original frame is first and wins ties. Only supported plans enter
-    // the matrix, so a learned traversal cannot select an illegal tile.
-    let mut legal = Vec::new();
-    let mut rows = Vec::new();
-    for (i, plan) in plans.into_iter().enumerate() {
-        let (site, backend, weights) = if i == 0 {
-            (
-                Site::Frame(plan.tile),
-                target.frame_cost(&plan),
-                model.traversal.frame,
-            )
-        } else {
-            if plan.axes.is_empty() {
-                continue;
+        // Preserve the fast negative floor check. An admitted tile job must
+        // never offer approximate branches as ordinary exact alternatives.
+        let selected = term
+            .has_precision()
+            .then(|| self.optimize(term, LatticeShape::new(extent)))
+            .transpose()?;
+        let source = selected
+            .as_deref()
+            .map_or(Frame::Source(term), Frame::Selected);
+        let term = source.term();
+        if !pointwise(term) {
+            return Ok(None);
+        }
+        let plans = if term.node().names_a_kernel() {
+            let table = variance::table(term.node().dag());
+            let candidate = term.node().descendants().any(|n| {
+                let ExprData::Apply(_) = *n.get() else {
+                    return false;
+                };
+                n.children()
+                    .any(|arg| applications::partition(arg, table[arg], extent).is_some())
+            });
+            if !candidate {
+                return Ok(None);
             }
-            let Some(price) = target.tile_cost(&plan) else {
-                continue;
-            };
-            (Site::Tile(plan.tile), price, model.traversal.tile)
+            applications::search_with_model(term, extent, applications::partition, model)?
+                .into_iter()
+                .map(|c| c.plan)
+                .collect()
+        } else {
+            flat(source, extent, model)?
         };
-        let input = traversal::Inputs::new(&plan, extent, backend);
-        let local = model.evaluator().local("traversal", &|path| {
-            crate::egraph::decision::focus::token(plan.arena.term(plan.root), path)
-        });
-        rows.push((
-            site,
-            input.row(),
-            local.row(site, traversal::COLUMNS, weights.row()),
-        ));
-        legal.push((i != 0).then_some(plan));
+        if plans.len() == 1 {
+            return Ok(None);
+        }
+        // The original frame is first and wins ties. Only supported plans enter
+        // the matrix, so a learned traversal cannot select an illegal tile.
+        let mut legal = Vec::new();
+        let mut rows = Vec::new();
+        for (i, plan) in plans.into_iter().enumerate() {
+            let (site, backend, weights) = if i == 0 {
+                (
+                    Site::Frame(plan.tile),
+                    target.frame_cost(&plan),
+                    model.traversal.frame,
+                )
+            } else {
+                if plan.axes.is_empty() {
+                    continue;
+                }
+                let Some(price) = target.tile_cost(&plan) else {
+                    continue;
+                };
+                (Site::Tile(plan.tile), price, model.traversal.tile)
+            };
+            let input = traversal::Inputs::new(&plan, extent, backend);
+            let local = model.evaluator().local("traversal", &|path| {
+                crate::egraph::decision::focus::token(plan.arena.term(plan.root), path)
+            });
+            rows.push((
+                site,
+                input.row(),
+                local.row(site, traversal::COLUMNS, weights.row()),
+            ));
+            legal.push((i != 0).then_some(plan));
+        }
+        let ranks = model.evaluator().schedule(traversal::COLUMNS, &rows);
+        let (_, winner) = ranks
+            .into_iter()
+            .zip(legal)
+            .min_by_key(|(rank, _)| *rank)
+            .expect("the original frame is always legal");
+        Ok(winner)
     }
-    let ranks = model.evaluator().schedule(traversal::COLUMNS, &rows);
-    let (_, winner) = ranks
-        .into_iter()
-        .zip(legal)
-        .min_by_key(|(rank, _)| *rank)
-        .expect("the original frame is always legal");
-    Ok(winner)
 }
 
 /// Recognize floor(axis * scale). Verify every coordinate instead of
@@ -327,15 +357,39 @@ pub fn discover_with_search(
         )),
         "requires a flat pointwise program"
     );
-    flat(a.term(root), extent, model).expect("flat tile search admission")
+    let t = a.term(root);
+    let selected = t.has_precision().then(|| {
+        super::optimize_runtime_with_search(t, LatticeShape::new(extent), model)
+            .expect("tile precision extraction")
+    });
+    let source = selected
+        .as_deref()
+        .map_or(Frame::Source(t), Frame::Selected);
+    flat(source, extent, model).expect("flat tile search admission")
+}
+
+#[derive(Clone, Copy)]
+enum Frame<'a> {
+    Source(Term<'a>),
+    Selected(&'a (ExprArena, ExprId)),
+}
+
+impl<'a> Frame<'a> {
+    fn term(self) -> Term<'a> {
+        match self {
+            Self::Source(term) => term,
+            Self::Selected((a, root)) => a.term(*root),
+        }
+    }
 }
 
 fn flat(
-    term: Term<'_>,
+    frame: Frame<'_>,
     extent: [u32; 2],
     model: &SearchModel,
 ) -> Result<Vec<TilePlan>, super::OptimizationError> {
     // Use the same frozen graph and slot remapping as ordinary extraction.
+    let term = frame.term();
     let job = Job {
         term,
         leaves: &std::collections::BTreeMap::new(),
@@ -347,7 +401,15 @@ fn flat(
             None,
         )
     };
-    let (frame, output) = extract(extent)?;
+    // Precision has already selected and extracted the complete consumer.
+    // Keep it for the full frame. Other shapes still require repricing.
+    let fresh;
+    let (frame, output) = if let Frame::Selected(program) = frame {
+        program
+    } else {
+        fresh = extract(extent)?;
+        &fresh
+    };
     let mut widths = [vec![extent[0]], vec![extent[1]]];
     for n in frame.dag().iter() {
         if let Some((axis, step)) = quotient(n, extent)
@@ -361,8 +423,8 @@ fn flat(
         costs: &model.costs,
     };
     let mut plans = vec![lowering.plan(
-        &frame,
-        output,
+        frame,
+        *output,
         Tiling {
             extent,
             tile: extent,

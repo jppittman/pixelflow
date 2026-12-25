@@ -28,8 +28,7 @@ fn write(out: &mut Vec<u8>, field: &Kernel, planes: &[Recipe]) {
             // A tile and its clipped edges sample the same field. Search
             // once at the normal tile cost, then specialize only the loops.
             let shape = pixelflow_ir::LatticeShape::new(super::cache::Plane::step(*grid));
-            let extracted = pixelflow_search::runtime::optimize_runtime(body.term(), shape)
-                .expect("extract materialization kernel");
+            let extracted = super::term::rows(body, shape);
             let (arena, root) = extracted.as_ref();
             let mut optimized = Kernel::from_parts(arena.clone(), *root);
             for (id, data) in body.buffer_data() {
@@ -157,8 +156,7 @@ pub fn encode_pixels(field: &Kernel, planes: &[Recipe], extent: [u32; 2]) -> Pix
     }
     write(&mut out, field, planes);
     let link = &field.link_signature().expanded;
-    let extracted = pixelflow_search::runtime::optimize_runtime(field.term(), shape)
-        .expect("extract pixel rows");
+    let extracted = super::term::rows(field, shape);
     let (a, root) = extracted.as_ref();
     let (a, root) = a.relink(*root, &link.buffers, &link.uniforms);
     super::term::write(&mut out, &a, root);
@@ -313,4 +311,44 @@ impl Drawing {
         }
         program.with_uniforms(block)
     }
+}
+
+#[test]
+fn constrained_plane_archive_stores_only_the_selected_row_program() {
+    use pixelflow_ir::{
+        OpKind, Uniform,
+        requirement::{Domain, Requirement},
+    };
+    let mut source = ExprArena::new();
+    let input = Uniform::new(7.);
+    let slot = source.declare_uniform(input.decl());
+    let x = source.push_uniform(slot);
+    let sum = source.push_binary(OpKind::Add, x, x);
+    let req = Requirement {
+        inputs: alloc::vec![Domain::Count([0, 255])],
+        scheduled: 0,
+        abs_error: (0, 1.try_into().unwrap()),
+    };
+    let (a, r) = pixelflow_search::representation::defer(&source, sum, &req).unwrap();
+    let body = Kernel::from_parts(a, r).by_ref().add(&Kernel::x());
+    let grid = [37, 5];
+    let slot = DiscreteParam::new(grid);
+    let shape = LatticeShape::new(super::cache::Plane::step(grid));
+    assert!(body.term().has_precision());
+    let expected = super::term::rows(&body, shape);
+    let mut bytes = Vec::new();
+    write(&mut bytes, &slot.nearest(), &[(slot, body, grid)]);
+    let mut recipes = Vec::new();
+    let mut bytes = bytes.as_slice();
+    let _field = read(&mut bytes, &mut recipes);
+    assert!(bytes.is_empty());
+    let [(_, program, extent)] = recipes.as_slice() else {
+        panic!("missing producer")
+    };
+    assert_eq!(*extent, grid);
+    assert!(!program.term().has_precision());
+    assert_eq!(
+        program.term().canonical().key,
+        expected.0.term(expected.1).canonical().key
+    );
 }

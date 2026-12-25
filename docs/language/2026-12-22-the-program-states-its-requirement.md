@@ -1,9 +1,8 @@
 # The program states its requirement, and each target chooses the representation
 
-**Status:** `Plan of record` for §0 (JP, 2026-12-22). The rest is a design that follows
-from it and is unbuilt.
+**Status:** `Plan of record` for §0 (JP, 2026-12-22). Sections 5 through 9 describe bounded entries and target pricing.
+Propagating a requirement through arbitrary consumers remains open.
 **Created:** 2026-12-22.
-**Verified against:** `3d3774394a328c4707a0b41acd40ac8d9eedf228`.
 **Builds on:** [arithmetic is finite](2026-12-22-arithmetic-is-finite.md) and
 [expression cost is a matrix](../compiler/2026-12-22-expression-cost-is-a-matrix.md).
 
@@ -98,29 +97,122 @@ To price a representation, the matrix has to count:
 Packing pays differently by platform. AVX-512 has byte lanes. WGSL's basic numbers are
 32-bit, and it offers only a few packed-byte operations.
 
-## 5. What exists today
+## 5. Bounded shader entries
 
-- `OpKind::IAdd` is in the shared IR, and the word operations in
-  [arithmetic is finite, §4](2026-12-22-arithmetic-is-finite.md#4-the-primitives) join it.
-  That is higher than ruling 2 wants. No exact `+` exists above them yet. When one does,
-  they become the choices beneath it. Their encodings and tests carry over.
-- A kernel's `+` means `f32` addition, so `f32` is the meaning and not yet a choice.
-- Extraction prices operations with one table, `CostModel::latency_prior()`, measured on
-  one NEON machine. No table is per target and none has a lane width.
-- The [decision matrix](../../pixelflow-search/src/runtime/tiles/cache_cost.rs) already
-  has named, ordered `COLUMNS`, with weights in the same order. It covers caching
-  decisions, not representations. It is the pattern to extend.
+The [front end](../../pixelflow-compiler/src/parser/requirement.rs) accepts
+input intervals and a rational upper bound on absolute error. A shader
+can declare the bound even when the coordinates supply all its inputs.
 
-**Migration can be gradual.** An existing kernel's requirement is "what `f32` gives". It is
-loosened one kernel at a time, as someone states what that kernel really needs.
+```rust
+kernel! {
+    pub fn coverage() -> Real where abs_error <= 1 / 510 {
+        let t = X.clamp(0, 1);
+        t * t * (3 - 2 * t)
+    }
+}
+```
+
+[Unit::smooth_coverage](../../pixelflow-graphics/src/unit.rs) exposes this
+transfer for display coverage. The contract grants half an eight-bit step
+at the scalar result. Truncation can move a packed byte by one at a threshold.
+A subsequent gain can amplify the error. Differentiate before the transfer.
+Use the existing `Unit::smooth` for a continuous intermediate. Unannotated
+shaders retain their original arithmetic.
+
+The [selector](../../pixelflow-search/src/representation.rs) certifies
+direct binary32 leaves and simple operations, and signed fixed-point
+candidates with and without intermediate rescaling. It bounds magnitudes
+before multiplying. A narrower result cannot rescue an overflowing product.
+If a product has half-unit error bound E, discarding d fractional bits
+by an arithmetic right shift gives the new half-unit bound
+
+```text
+ceil((E + 2 × (2^d − 1)) / 2^d)
+```
+
+This accounts for negative values rounding toward minus infinity. After
+propagating every bound, including conversion back to the field ABI,
+the selector rejects candidates that exceed the entry budget. It reports
+a compile error if none survive. [Binding checks](../../pixelflow-compiler/tests/requirements.rs)
+apply to both initial values and later updates.
+
+[Word projections](../../pixelflow-search/src/representation/projection.rs)
+compose linear maps on bits by the [packed GF(2) product](../../pixelflow-search/src/contraction/rows/panel.rs)
+at compile time. A column is the image of one input bit. Equality on all
+32 columns proves equality for these linear maps. Shifts, constant masks
+and multiplication by a power of two qualify. General products still use
+integer arithmetic with carries. The projected DAG competes with the
+original under the same prices and the same error certificate. No matrix
+is allocated per pixel.
 
 ## 6. Open
 
-- Where the representation is chosen. §3 is a proposal.
-- How a program writes a range and an allowed error.
-- Whether allowed error is a limit on each output, or a budget the scheduler divides among
-  steps. [Arithmetic is finite, §3](2026-12-22-arithmetic-is-finite.md#3-rounding-is-a-step-not-a-property-of-equality)
-  leaves this open too.
-- How ranges are found for intermediate values, and how tight they must be to be useful.
-- What happens at run time when an input breaks its contract.
-- The exact list of columns.
+- The scalar contract ends at the entry result. Propagating a display
+  budget through several fields, packing and named calls remains open.
+- The narrow NEON implementation covers lane-local unsigned regions. Nested
+  reductions and layouts with a column as the outer loop need separate proofs.
+- A direct clamp supplies coordinate bounds. A general range analysis
+  would admit more functions and prove tighter error intervals.
+
+## 7. A conversion the consumer can absorb
+
+A bounded field can cross an ordinary call as `IntToFloat(z) * 2^-p`.
+For positive integer maximum M, a quantizing reader truncates after scaling
+by M and clamping to [0,M]. The [runtime graph](../../pixelflow-search/src/runtime/alternatives/fixed.rs)
+also admits
+`(clamp(z, 0, 2^p) * M) >> p` when M × 2^p ≤ 2²⁴.
+In range, every product is an exactly representable integer and the
+power-of-two scale is exact. Outside the range monotonic conversion
+saturates to the same endpoint. A reader using the original value still
+has that value. This equality costs no additional error.
+
+The [call matrix](../../pixelflow-search/src/runtime/tiles/cache_cost.rs)
+includes `result_conversion`. Charging the price of a visible conversion
+to both sides of admission prevents an expensive conversion alone from
+hiding its own elimination. This estimates an opportunity. Only extraction
+can decide whether the consumer actually benefits, including the price of
+other readers. The proof is local to the conversion. It does not certify
+other floating-point evaluations of the bounded field.
+
+## 8. When the target chooses
+
+[Macro expansion](../../pixelflow-compiler/src/emit/host.rs) calls
+`representation::defer` to record certified alternatives in a precision node.
+An error certificate can authorize two distinct answers. It cannot justify
+an e-class union between them. [Row search](../../pixelflow-search/src/runtime/precision.rs)
+prices each legal implementation in its consumer, including work shared
+with other readers, retained calls and any conversions still needed.
+
+For eligible NEON rows the [layout search](../../pixelflow-codegen/src/program/half.rs)
+also prices eight halfwords against two groups of four words. A
+[register map](../../pixelflow-codegen/src/packed/register_map.rs) specifies
+which input bit supplies each output bit, or zero. The packed GF(2) program
+computes selectors once. Native shuffles and byte lookups compete under
+[the routing row](../compiler/2026-12-22-search-decision-matrices.md#tune-by-row-and-column).
+Changing that row can change the emitted instructions without changing the
+selected arithmetic. The [coverage tests](../../pixelflow-graphics/tests/coverage_contract.rs)
+exercise price reversal and every Q14 input from zero through one.
+
+## 9. A fixed sampling grid can remove coordinate conversions
+
+A kernel can describe the same coverage curve at many origins.
+[PlaneRegion::compile](../../pixelflow-core/src/lattice/manifold.rs)
+binds one extent and origin to a native entry. For example, on a grid of
+pixel centers the expression `X / 2048 + Y / 1024` in Q14 units has
+initial value 12, horizontal increment 8 and vertical increment 16.
+Moving across a group of eight pixels adds 64. The same entry would
+start at zero on an integer grid, so the origin travels with the code.
+
+The [index interpreter](../../pixelflow-search/src/representation/indices.rs)
+propagates exact affine coefficients on each binder's range. Intermediate
+rounding, overflow or nonlinear terms prevent this proof. A certificate
+for the coverage function alone cannot justify rounding the coordinates.
+The [induction planner](../../pixelflow-codegen/src/program/half/induction.rs)
+uses the register map's sample order and the existing extraction prices.
+A consumer that still needs a word must have its value restored.
+
+This choice is limited to complete NEON groups in a two-sweep plane.
+The ordinary implementation remains available for every origin. A
+[bound grid entry](../../pixelflow-codegen/src/jit_cache.rs) supplies its
+own origin to both implementations and stays out of the general image
+cache. Callers may keep that entry while its grid is unchanged.

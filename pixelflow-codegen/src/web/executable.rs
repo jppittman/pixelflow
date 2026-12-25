@@ -44,9 +44,13 @@ impl crate::jit_cache::Cpu {
         model: &SearchModel,
     ) -> Result<CompileResult, CompileError> {
         let abi = &kernel.link_signature().expanded;
-        let optimized =
-            pixelflow_search::runtime::optimize_runtime_with_search(kernel.term(), shape, model)
-                .map_err(CompileError::Optimization)?;
+        use crate::backend::Backend;
+        let optimized = pixelflow_search::runtime::RowPricing {
+            lanes: self.row_lanes(),
+            model,
+        }
+        .optimize(kernel.term(), shape)
+        .map_err(CompileError::Optimization)?;
         let linked = crate::backend::linked(&optimized, abi);
         self.scheduled_emit(linked.0.term(linked.1), shape, model)
     }

@@ -310,7 +310,7 @@ struct Field {
 fn indexed(k: &Kernel) -> bool {
     use pixelflow_ir::{ExprData, OpKind};
     let root = k.root();
-    if root.kind() != OpKind::Gather {
+    if !matches!(root.get(), ExprData::Op(OpKind::Gather)) {
         return false;
     }
     let [buffer, x, y] = *root.kids() else {
