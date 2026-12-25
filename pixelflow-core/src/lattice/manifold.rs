@@ -275,6 +275,37 @@ impl From<crate::IndexRange> for PlaneRegion {
     }
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod grid {
+    use super::{Kernel, LatticeShape, PlaneRegion, jit_cache};
+    use jit_cache::grid::{Grid, GridRows, compile_grid};
+
+    impl PlaneRegion {
+        /// Price the kernel on this region's sampling lattice. A general
+        /// [super::Manifold] still accepts arbitrary origins at each collapse.
+        ///
+        /// # Errors
+        /// Reports native search and emission errors.
+        ///
+        /// # Panics
+        /// A zero or unrepresentable extent is a malformed grid.
+        pub fn compile(
+            self,
+            kernel: &Kernel,
+        ) -> Result<jit_cache::Linked<GridRows>, pixelflow_codegen::CompileError> {
+            let extent =
+                [self.width, self.rows].map(|n| u32::try_from(n).expect("grid extent exceeds u32"));
+            compile_grid(
+                kernel,
+                Grid {
+                    shape: LatticeShape::new(extent),
+                    origin: self.origin,
+                },
+                pixelflow_codegen::platform_search_model(),
+            )
+        }
+    }
+}
 impl PlaneRegion {
     pub(super) fn origin(self) -> [f32; 2] {
         self.origin

@@ -1,6 +1,6 @@
 # The program states its requirement, and each target chooses the representation
 
-**Status:** `Plan of record` for §0 (JP, 2026-12-22). Sections 5 through 8 describe bounded entries and target pricing.
+**Status:** `Plan of record` for §0 (JP, 2026-12-22). Sections 5 through 9 describe bounded entries and target pricing.
 Propagating a requirement through arbitrary consumers remains open.
 **Created:** 2026-12-22.
 **Builds on:** [arithmetic is finite](2026-12-22-arithmetic-is-finite.md) and
@@ -192,3 +192,27 @@ computes selectors once. Native shuffles and byte lookups compete under
 Changing that row can change the emitted instructions without changing the
 selected arithmetic. The [coverage tests](../../pixelflow-graphics/tests/coverage_contract.rs)
 exercise price reversal and every Q14 input from zero through one.
+
+## 9. A fixed sampling grid can remove coordinate conversions
+
+A kernel can describe the same coverage curve at many origins.
+[PlaneRegion::compile](../../pixelflow-core/src/lattice/manifold.rs)
+binds one extent and origin to a native entry. For example, on a grid of
+pixel centers the expression `X / 2048 + Y / 1024` in Q14 units has
+initial value 12, horizontal increment 8 and vertical increment 16.
+Moving across a group of eight pixels adds 64. The same entry would
+start at zero on an integer grid, so the origin travels with the code.
+
+The [index interpreter](../../pixelflow-search/src/representation/indices.rs)
+propagates exact affine coefficients on each binder's range. Intermediate
+rounding, overflow or nonlinear terms prevent this proof. A certificate
+for the coverage function alone cannot justify rounding the coordinates.
+The [induction planner](../../pixelflow-codegen/src/program/half/induction.rs)
+uses the register map's sample order and the existing extraction prices.
+A consumer that still needs a word must have its value restored.
+
+This choice is limited to complete NEON groups in a two-sweep plane.
+The ordinary implementation remains available for every origin. A
+[bound grid entry](../../pixelflow-codegen/src/jit_cache.rs) supplies its
+own origin to both implementations and stays out of the general image
+cache. Callers may keep that entry while its grid is unchanged.

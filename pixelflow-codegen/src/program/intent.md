@@ -22,6 +22,10 @@
 - [Demand](demand.rs) combines sibling requests whose predicates are available and whose other readers permit it.
   A nested use contributes the first mask below its owner. Deeper predicates can depend on
   skipped work. A direct use or opposing arms of the same predicate require the value.
+- [Coordinate induction](half/induction.rs) requires a bound origin and
+  [exact index differences](../../../pixelflow-search/src/representation/indices.rs).
+  Keep the original layout eligible. Charge every step and restore any ordinary
+  readers before crediting removed conversion work.
 - [Mixed-width columns](half.rs) prove integer bounds and enumerate layouts for
   complete groups. [Projection composition](half/route.rs) uses the [packed
   matrix compiler](../packed.rs) to verify order and high bits, including

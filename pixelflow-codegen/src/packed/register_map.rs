@@ -115,7 +115,7 @@ impl<T: Copy> Compiler<T> {
         projection: &Matrix,
         element: usize,
         table: fn(Tables) -> T,
-    ) -> Vec<(T, [T; 2], bool)> {
+    ) -> Vec<(T, [T; 2], bool, Vec<usize>)> {
         assert!(element >= 8 && element.is_power_of_two() && element <= BITS);
         let wanted = self.image(projection);
         let mut chosen = [false; INPUTS];
@@ -141,6 +141,17 @@ impl<T: Copy> Compiler<T> {
         }
         let mut plans = Vec::new();
         for order in orders {
+            // The seed of a generated stream must have the same physical
+            // placement as an actual compressed vector.
+            let permutation: Vec<_> = order
+                .chunks_exact(element)
+                .map(|bits| {
+                    wanted
+                        .chunks_exact(element)
+                        .position(|v| v == bits)
+                        .expect("element is in the canonical projection")
+                })
+                .collect();
             let enter = self.lower(&Matrix::new(|i| order[i]), None, table);
             let mut inverse = [None; INPUTS];
             for (physical, source) in order.iter().enumerate() {
@@ -157,7 +168,7 @@ impl<T: Copy> Compiler<T> {
                 for &before in &enter {
                     for &lo in &exits[0] {
                         for &hi in &exits[1] {
-                            plans.push((before, [lo, hi], fill));
+                            plans.push((before, [lo, hi], fill, permutation.clone()));
                         }
                     }
                 }
@@ -231,7 +242,8 @@ mod tests {
         let mut compiler = Compiler::<Tables>::new([]);
         let plans = compiler.factor(&matrix, 16, core::convert::identity);
         assert_eq!(plans.len(), 2);
-        for (enter, exit, fill) in plans {
+        for (enter, exit, fill, perm) in plans {
+            assert_eq!(perm, (0..8).collect::<Vec<_>>());
             assert_eq!(enter.count(), 2);
             for bit in 0..INPUTS {
                 let mut data = [0u8; 32];

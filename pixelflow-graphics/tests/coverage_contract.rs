@@ -286,4 +286,63 @@ mod neon {
             "test must reach SQDMULH"
         );
     }
+
+    #[test]
+    fn a_bound_lattice_may_replace_quantization_under_the_same_prices() {
+        use pixelflow_codegen::{jit_cache as jit, platform_search_model};
+        use pixelflow_ir::{LatticeShape, OpKind};
+        let shade = Unit::smooth_coverage(kernel!(|| X * (1.0 / 2048.0) + Y * (1.0 / 1024.0)));
+        let k = Rgba::new(shade, 0., 1., 1.).packed_for::<Rgba8>();
+        let shape = LatticeShape::new([960, 540]);
+        for (origin, price, interleave, induction) in [
+            ([0.5, 0.5], None, 1, true),
+            ([3.5, 71.5], None, 100, true),
+            ([0.1, 0.5], None, 1, false),
+            ([8000., 2000.], None, 1, false),
+            ([0.5, 0.5], Some(128), 1, false),
+        ] {
+            // The generic control must be freshly priced even when another
+            // call has already published an image with the same shape.
+            let mut model = platform_search_model()
+                .reweighted([(("calls.reuse", "bytes"), 1)])
+                .expect("price a fresh control");
+            if let Some(n) = price {
+                model.costs.set_cost(OpKind::IAdd, n);
+            }
+            model.costs.extraction.routing.interleave = interleave;
+            let plain = jit::compile_with_schedule(&k, shape, &model).unwrap();
+            let grid =
+                jit::grid::compile_grid(&k, jit::grid::Grid { shape, origin }, &model).unwrap();
+            assert_eq!(
+                plain.kernel.as_bytes() != grid.kernel.as_bytes(),
+                induction,
+                "{origin:?}"
+            );
+            assert!(
+                grid.uniforms.is_empty()
+                    && grid.buffers.is_empty()
+                    && plain.uniforms.is_empty()
+                    && plain.buffers.is_empty()
+            );
+            let ctx = [core::ptr::null(), origin.as_ptr()];
+            let mut a = vec![0xabaddeedu32; 967 * 540];
+            let mut b = a.clone();
+            // SAFETY: No captures, one full pitched plane each, live origin.
+            unsafe {
+                plain.kernel.call(ctx.as_ptr(), a.as_mut_ptr().cast(), 967);
+                grid.kernel.call(
+                    jit::grid::GridInputs {
+                        tables: core::ptr::null(),
+                        uniforms: core::ptr::null(),
+                    },
+                    b.as_mut_ptr().cast(),
+                    967,
+                );
+            }
+            assert!(
+                a == b,
+                "induction or lane order changed output at {origin:?}"
+            );
+        }
+    }
 }

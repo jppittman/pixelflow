@@ -2,12 +2,15 @@
 //! the declared domains, never a particular invocation's defaults.
 //! Magnitudes count units of 2^-frac. Errors count half-units to price rounding.
 use pixelflow_ir::{
-    Bound, ExprArena, ExprData, ExprId, Lit, Node, OpKind as O,
+    Binder, Bound, ExprArena, ExprData, ExprId, KnownRange, Lit, Node, OpKind as O,
+    dyadic::Dyadic,
     requirement::{Domain, Requirement},
 };
 use std::collections::BTreeMap;
 
+mod indices;
 mod projection;
+pub use indices::IndexExpr;
 
 type Term<'a> = Node<'a, ExprData>;
 type Result<T> = std::result::Result<T, &'static str>;
@@ -27,8 +30,8 @@ pub struct Selection {
 }
 
 #[derive(Clone, Copy)]
-struct Encoded {
-    id: ExprId,
+struct Encoded<T = ExprId> {
+    id: T,
     mag: u64,
     err: u64,
     frac: u32,
@@ -41,45 +44,52 @@ fn fits(x: u64) -> Result<u64> {
         Err("signed word range exceeded")
     }
 }
-impl Encoded {
-    fn align(self, a: &mut ExprArena, frac: u32) -> Result<Self> {
+// The same fixed-point transfer functions can build IR or evaluate
+// exact differences of a folded expression during schedule selection.
+trait Arithmetic<T> {
+    fn integer(&mut self, k: i32) -> T;
+    fn apply(&mut self, op: O, x: T, y: T) -> Result<T>;
+}
+impl Arithmetic<ExprId> for ExprArena {
+    fn integer(&mut self, k: i32) -> ExprId {
+        self.push_lit(Lit::Int(k))
+    }
+    fn apply(&mut self, op: O, x: ExprId, y: ExprId) -> Result<ExprId> {
+        Ok(self.push_binary(op, x, y))
+    }
+}
+impl<T: Copy> Encoded<T> {
+    fn literal(v: f32, a: &mut impl Arithmetic<T>) -> Result<Self> {
+        let (units, frac) = Dyadic::from_f32(v)
+            .ok_or("nonfinite fixed-point literal")?
+            .to_fixed_i32()
+            .ok_or("signed word range exceeded")?;
+        if frac > 30 {
+            return Err("literal needs more than 30 fractional bits");
+        }
+        let mag = fits(u64::from(units.unsigned_abs()))?;
+        Ok(Self {
+            id: a.integer(units),
+            mag,
+            err: 0,
+            frac,
+        })
+    }
+    fn align(self, a: &mut impl Arithmetic<T>, frac: u32) -> Result<Self> {
         if frac == self.frac {
             return Ok(self);
         }
         let scale = 1u64 << (frac - self.frac);
         let mag = fits(self.mag * scale)?;
-        let k = a.push_lit(Lit::Int(scale as i32));
+        let k = a.integer(scale as i32);
         Ok(Self {
-            id: a.push_binary(O::IMul, self.id, k),
+            id: a.apply(O::IMul, self.id, k)?,
             mag,
             err: self.err.checked_mul(scale).ok_or("error bound overflow")?,
             frac,
         })
     }
-    // Keeping every product bit doubles the scale at each multiply.
-    // Project a still-representable signed product onto a coarser grid.
-    // Sar implements floor even for negatives. If the discarded remainder
-    // is r, the old half-unit bound grows by 2r before changing units.
-    fn project(self, frac: u32, a: &mut ExprArena) -> Result<Self> {
-        if frac >= self.frac {
-            return Ok(self);
-        }
-        let drop = self.frac - frac;
-        let step = 1u64 << drop;
-        let total = self
-            .err
-            .checked_add(2 * (step - 1))
-            .ok_or("projection error overflow")?;
-        let count = a.push_const(drop as f32);
-        Ok(Self {
-            id: a.push_binary(O::Sar, self.id, count),
-            mag: self.mag.div_ceil(step),
-            err: total.div_ceil(step),
-            frac,
-        })
-    }
-
-    fn combine(self, rhs: Self, op: O, a: &mut ExprArena) -> Result<Self> {
+    fn combine(self, rhs: Self, op: O, a: &mut impl Arithmetic<T>) -> Result<Self> {
         if op == O::Mul {
             let frac = self.frac + rhs.frac;
             if frac > 30 {
@@ -93,7 +103,7 @@ impl Encoded {
                 .and_then(|x| x.checked_add(rhs.mag.checked_mul(self.err)?))
                 .ok_or("error bound overflow")?;
             return Ok(Self {
-                id: a.push_binary(O::IMul, self.id, rhs.id),
+                id: a.apply(O::IMul, self.id, rhs.id)?,
                 mag,
                 err,
                 frac,
@@ -116,9 +126,34 @@ impl Encoded {
             _ => return Err("no certified representation for this operation"),
         };
         Ok(Self {
-            id: a.push_binary(int, x.id, y.id),
+            id: a.apply(int, x.id, y.id)?,
             mag,
             err,
+            frac,
+        })
+    }
+}
+
+impl Encoded {
+    // Keeping every product bit doubles the scale at each multiply.
+    // Project a still-representable signed product onto a coarser grid.
+    // Sar implements floor even for negatives. If the discarded remainder
+    // is r, the old half-unit bound grows by 2r before changing units.
+    fn project(self, frac: u32, a: &mut ExprArena) -> Result<Self> {
+        if frac >= self.frac {
+            return Ok(self);
+        }
+        let drop = self.frac - frac;
+        let step = 1u64 << drop;
+        let total = self
+            .err
+            .checked_add(2 * (step - 1))
+            .ok_or("projection error overflow")?;
+        let count = a.push_const(drop as f32);
+        Ok(Self {
+            id: a.push_binary(O::Sar, self.id, count),
+            mag: self.mag.div_ceil(step),
+            err: total.div_ceil(step),
             frac,
         })
     }
@@ -145,14 +180,21 @@ fn endpoint(bound: Bound<Term<'_>>, req: &Requirement) -> Result<[u32; 2]> {
     }
 }
 
-fn range(n: Term<'_>, req: &Requirement) -> Result<(u32, u32)> {
+fn range(n: Term<'_>, req: &Requirement) -> Result<KnownRange> {
     let ExprData::Reduce(h) = *n else {
         unreachable!()
     };
+    if let Some(range) = n.known_range() {
+        return Ok(range);
+    }
     let (lo, hi) = h.attach(n.children().skip(1));
     let low = endpoint(lo, req)?[0];
     let high = endpoint(hi, req)?[1];
-    Ok((high.saturating_sub(low), high.saturating_sub(1)))
+    // Value bounds have unit stride. The declared envelope can be empty.
+    Ok(KnownRange::new(
+        u64::from(low.min(high))..u64::from(high),
+        1,
+    ))
 }
 
 // Only a direct clamp of a lattice coordinate establishes a finite interval.
@@ -224,8 +266,8 @@ struct Trial {
     /// Optional fractional width after products. Each trial has its own
     /// error certificate. Rounding never creates a graph equality.
     product_frac: Option<u32>,
-    /// The largest index any of its folds reaches.
-    index_max: u32,
+    /// One bound per binder. Reused names get the union of their uses.
+    index_max: [Option<u64>; Binder::COUNT],
 }
 
 fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Selection> {
@@ -281,24 +323,14 @@ fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Sele
                     &mut a,
                     Bounded {
                         id: raw,
-                        limit: index_max as f32,
+                        limit: index_max
+                            [Binder::from_var(axis).ok_or("invalid index")?.slot() as usize]
+                            .ok_or("unbound index")? as f32,
                     },
                     Quantize::Integral,
                 )?
             }
-            ExprData::Const(Lit::Real(v)) => {
-                let frac = (0..=30)
-                    .find(|p| (v * (1u32 << p) as f32).fract() == 0.)
-                    .ok_or("literal needs more than 30 fractional bits")?;
-                let scaled = f64::from(v) * f64::from(1u32 << frac);
-                let mag = fits(scaled.abs() as u64)?;
-                Encoded {
-                    id: a.push_lit(Lit::Int(scaled as i32)),
-                    mag,
-                    err: 0,
-                    frac,
-                }
-            }
+            ExprData::Const(Lit::Real(v)) => Encoded::literal(v, &mut a)?,
             ExprData::Op(O::Neg) => {
                 let x = term(0);
                 let zero = a.push_lit(Lit::Int(0));
@@ -324,7 +356,7 @@ fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Sele
                     .fold()
                     .integer_sum()
                     .ok_or("only sums have a certified reduction")?;
-                let trips = u64::from(range(n, req)?.0);
+                let trips = range(n, req)?.len();
                 let body = term(0);
                 let mag = fits(body.mag * trips)?;
                 let (lo, hi) = h.attach(
@@ -556,9 +588,19 @@ fn candidates(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<Vec<Se
     if req.inputs.len() != src.uniforms().len() || req.scheduled > req.inputs.len() {
         return Err("contract and argument layout disagree");
     }
-    let mut index_max = 0;
+    // An index can be shared by a fold and a sibling outside that fold.
+    // Check scope before collecting the union of bounds by binder slot.
+    if src.at(root).free_index().is_some() {
+        return Err("unbound index");
+    }
+    let mut index_max = [None; Binder::COUNT];
     for n in src.at(root).descendants().filter(|n| n.kind() == O::Reduce) {
-        index_max = index_max.max(range(n, req)?.1);
+        let ExprData::Reduce(h) = *n else {
+            unreachable!()
+        };
+        let slot = &mut index_max[h.fold().binder().slot() as usize];
+        let last = range(n, req)?.peel_back().map_or(0, |(_, i)| i);
+        *slot = Some(slot.unwrap_or(0).max(last));
     }
     let mut legal: Vec<_> = native(src, root, req).into_iter().collect();
     let mut failure = None;

@@ -159,6 +159,14 @@ pub(crate) trait Selection: Sized {
     fn advance(&mut self, index: Self::Index, stride: u32) -> Self::Index;
     fn context(&mut self, slot: u32) -> Result<Self::Pointer, CompileError>;
     fn table(&mut self, slot: u16) -> Result<Self::Pointer, CompileError>;
+    /// Extra loop-carried vector on a scheduled sweep. Only needed by
+    /// selectors that advertise mixed-width induction.
+    fn carry_lane(&mut self, _lane: Self::Lane) {
+        panic!("selector has no vector induction")
+    }
+    fn take_lane(&mut self) -> Self::Lane {
+        panic!("selector has no vector induction")
+    }
     fn byte_indices(
         &mut self,
         _bytes: crate::packed::register_map::Mask,
@@ -271,7 +279,18 @@ impl<B: Selection> Pass for Select<B> {
     ///
     /// [`CompileError::BudgetExceeded`] when the backend refuses a constant.
     fn run(self, scoped: ScopedSchedule<Flow>) -> Result<B::Output, CompileError> {
+        let mut streams = scoped
+            .folds
+            .iter()
+            .filter_map(|f| f.analysis.narrow.as_ref()?.stream.as_ref());
+        let stream = streams.next();
+        assert!(
+            streams.next().is_none(),
+            "a plane can carry only one induction stream"
+        );
         let mut selector = Selector {
+            stream,
+            current: None,
             scoped: &scoped,
             splats: BTreeMap::new(),
             indices: BTreeMap::new(),
@@ -312,6 +331,8 @@ type BoundValue<B> = Binding<<B as Selection>::Lane, <B as Selection>::Index>;
 /// The loop nest as it is entered: one binding frame per open scope, and the
 /// binders and loops the code being selected is inside.
 struct Selector<'s, B: Selection> {
+    stream: Option<&'s crate::program::half::Induction>,
+    current: Option<B::Lane>,
     splats: BTreeMap<u16, B::Lane>,
     indices: BTreeMap<crate::packed::register_map::Mask, B::Lane>,
     scoped: &'s ScopedSchedule<Flow>,
@@ -504,7 +525,7 @@ impl<B: Selection> Selector<'_, B> {
         } = group;
         let mut batches: Vec<_> = (0..factor)
             .map(|i| {
-                let column = if i == 0 {
+                let column = if i == 0 || self.stream.is_some_and(|s| !s.needs_batch_index) {
                     index
                 } else {
                     let offset = self
@@ -557,6 +578,11 @@ impl<B: Selection> Selector<'_, B> {
                         Input::Constant(k) => self.splats[&k],
                     };
                     let (op, x, y) = match act {
+                        Action::Induction => (
+                            Op::Min,
+                            self.current.expect("missing induction parameter"),
+                            self.splats[&plan.stream.as_ref().expect("induction plan").limit],
+                        ),
                         Action::Fused => continue,
                         Action::Enter => (
                             plan.route.enter,
@@ -742,6 +768,9 @@ impl<B: Selection> Selector<'_, B> {
     /// Select `def`, a def of `scope`'s schedule, and bind the value it
     /// defines.
     fn definition(&mut self, scope: Scope, def: &Def) -> Result<(), CompileError> {
+        if self.stream.is_some_and(|s| s.skip.contains(&def.value)) {
+            return Ok(());
+        }
         let scoped = self.scoped;
         // A sequence and a binder's alias select nothing; a `Reduce`
         // counts once it is known to open a loop; a constant counts only
@@ -960,6 +989,11 @@ impl<B: Selection> Selector<'_, B> {
                         }
                         _ => None,
                     });
+                let outer = self.current;
+                if let Some(s) = self.stream {
+                    self.b
+                        .carry_lane(outer.unwrap_or_else(|| self.indices[&s.seed]));
+                }
                 let (head, step, args) =
                     if let Some((row, _, lanes)) = store.filter(|(_, col, _)| *col == binder) {
                         let row = self.binder(row).index();
@@ -996,6 +1030,9 @@ impl<B: Selection> Selector<'_, B> {
                             row,
                             seed,
                         );
+                        if self.stream.is_some() {
+                            self.current = Some(self.b.take_lane());
+                        }
                         let values = self.columns(
                             j,
                             body,
@@ -1012,6 +1049,9 @@ impl<B: Selection> Selector<'_, B> {
                     } else {
                         let trips = range.expect("literal sweep bounds").trips;
                         let (head, index) = self.b.begin_sweep(scope(Count::Exact(trips)), seed);
+                        if self.stream.is_some() {
+                            self.current = Some(self.b.take_lane());
+                        }
                         self.binders.push((binder, Binding::Index(index)));
                         let value = self.scope(Scope::Fold(j), store.map(|_| body))?;
                         self.binders.pop();
@@ -1027,6 +1067,14 @@ impl<B: Selection> Selector<'_, B> {
                         let step = self.b.advance(index, stride);
                         (head, step, None)
                     };
+                if let Some(s) = self.stream {
+                    let k = self.splats[&s.step[j]];
+                    let v = self.current.expect("sweep parameter");
+                    let next = self.b.half(crate::program::half::Op::Add, v, k)?;
+                    self.scheduled[scope_ix(Scope::Fold(j))] += 1;
+                    self.b.carry_lane(next);
+                    self.current = outer;
+                }
                 self.b.repeat(head, step, limit, args);
                 None
             }

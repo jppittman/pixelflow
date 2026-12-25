@@ -202,14 +202,11 @@ pub(crate) fn rows_machine(
     link: &pixelflow_ir::key::Canonical,
 ) -> Result<(emit::Machine, usize), CompileError> {
     search.bind_model(target.row_model(search.row_kind()));
-    bound_rows_machine(
-        RowEmitter {
-            target,
-            model: target.search_model(),
-        },
-        search,
-        link,
-    )
+    RowEmitter {
+        target,
+        model: target.search_model(),
+    }
+    .rows(search, link, RowScope::General)
 }
 
 /// Compile one training variant through native row extraction and emission,
@@ -227,23 +224,39 @@ pub fn compile_rows_with_schedule(
     shape: LatticeShape,
     model: &pixelflow_search::egraph::decision::SearchModel,
 ) -> Result<CompileResult, CompileError> {
-    let abi = &kernel.link_signature().expanded;
-    let search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape);
-    let local = model.focused("row", kernel.term());
-    let model = local.as_ref();
-    let rows = model.for_rows(search.row_kind());
-    let mut search = search.with_search(&rows);
-    let (machine, tables) = bound_rows_machine(
-        RowEmitter {
+    ScheduledRows { kernel, model }.compile(shape, None)
+}
+
+/// Explicit policies, with or without a certified sampling origin, use the
+/// same per-caller pricing, extraction and target entry generation.
+pub(crate) struct ScheduledRows<'a> {
+    pub kernel: &'a pixelflow_ir::Kernel,
+    pub model: &'a pixelflow_search::egraph::decision::SearchModel,
+}
+
+impl ScheduledRows<'_> {
+    pub(crate) fn compile(
+        self,
+        shape: LatticeShape,
+        origin: Option<[f32; 2]>,
+    ) -> Result<CompileResult, CompileError> {
+        let Self { kernel, model } = self;
+        let abi = &kernel.link_signature().expanded;
+        let search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape);
+        let local = model.focused("row", kernel.term());
+        let model = local.as_ref();
+        let rows = model.for_rows(search.row_kind());
+        let mut search = search.with_search(&rows);
+        let scope = origin.map_or(RowScope::General, RowScope::Grid);
+        let (machine, tables) = RowEmitter {
             target: isa::target(),
             model: &rows,
-        },
-        &mut search,
-        abi,
-    )?;
-    let mut result = machine.load()?;
-    result.code.tables = tables;
-    Ok(result)
+        }
+        .rows(&mut search, abi, scope)?;
+        let mut result = machine.load()?;
+        result.code.tables = tables;
+        Ok(result)
+    }
 }
 
 /// The target and its effective row emission prices after selection.
@@ -253,12 +266,12 @@ struct RowEmitter<'m> {
     model: &'m pixelflow_search::egraph::decision::SearchModel,
 }
 
-fn bound_rows_machine(
-    emitter: RowEmitter<'_>,
-    search: &mut pixelflow_search::runtime::RowSearch<'_>,
-    link: &pixelflow_ir::key::Canonical,
-) -> Result<(emit::Machine, usize), CompileError> {
-    emitter.rows(search, link, None)
+/// Only arbitrary-origin rows can share a witness across band extents.
+/// A fixed origin always prices and emits a single exact grid.
+enum RowScope<'a> {
+    General,
+    Band(&'a mut Option<pixelflow_search::runtime::ColumnProgram>),
+    Grid([f32; 2]),
 }
 
 fn row_target(target: Target, shape: LatticeShape) -> pixelflow_search::runtime::RowTarget {
@@ -305,7 +318,15 @@ impl crate::jit_cache::Cpu {
             target,
             model: emission,
         }
-        .rows(&mut search, abi, share.then_some(witness))?;
+        .rows(
+            &mut search,
+            abi,
+            if share {
+                RowScope::Band(witness)
+            } else {
+                RowScope::General
+            },
+        )?;
         if std::env::var_os("PF_PATH_AUDIT").is_some() {
             eprintln!(
                 "BAND_EMIT {:?} shared={hit} bytes={}",
@@ -354,9 +375,14 @@ impl<'m> RowEmitter<'m> {
         self,
         search: &mut pixelflow_search::runtime::RowSearch<'_>,
         link: &pixelflow_ir::key::Canonical,
-        witness: Option<&mut Option<pixelflow_search::runtime::ColumnProgram>>,
+        scope: RowScope<'_>,
     ) -> Result<(emit::Machine, usize), CompileError> {
         let shape = search.shape();
+        let (witness, origin) = match scope {
+            RowScope::General => (None, None),
+            RowScope::Band(witness) => (Some(witness), None),
+            RowScope::Grid(origin) => (None, Some(origin)),
+        };
         if let Some(program) = witness.as_deref().and_then(Option::as_ref) {
             assert!(
                 program.product.is_none(),
@@ -364,9 +390,13 @@ impl<'m> RowEmitter<'m> {
             );
             return self.emit_rows(program, shape, link);
         }
-        let (program, narrow) = search
-            .extract_layouts(row_target(self.target, shape), |candidate, _prices| {
-                self.layouts(candidate, shape, link)
+        let (program, narrow) =
+            search.extract_layouts(row_target(self.target, shape), |candidate, _prices| {
+                self.layouts(
+                    candidate,
+                    crate::program::half::Grid { shape, origin },
+                    link,
+                )
             })?;
         if let Some(narrow) = narrow {
             assert!(
@@ -392,7 +422,7 @@ impl<'m> RowEmitter<'m> {
     fn layouts(
         self,
         candidate: &pixelflow_search::runtime::ColumnProgram,
-        shape: LatticeShape,
+        grid: crate::program::half::Grid,
         link: &pixelflow_ir::key::Canonical,
     ) -> Result<Vec<pixelflow_search::runtime::LaneLayout<Narrow<'m>>>, CompileError> {
         use crate::program::half;
@@ -412,8 +442,8 @@ impl<'m> RowEmitter<'m> {
             return Ok(Vec::new());
         }
         let term = crate::backend::linked(&candidate.term, link);
-        let prepared = std::rc::Rc::new(self.prepare(term.0.term(term.1), shape, None)?);
-        let layouts = half::layouts(&prepared.schedule, shape, &NEON_ROUTES);
+        let prepared = std::rc::Rc::new(self.prepare(term.0.term(term.1), grid.shape, None)?);
+        let layouts = half::layouts(&prepared.schedule, grid, &NEON_ROUTES);
         Ok(layouts
             .into_iter()
             .map(|l| LaneLayout {

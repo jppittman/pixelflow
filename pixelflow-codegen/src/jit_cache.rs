@@ -418,6 +418,92 @@ pub fn compile_with_schedule(
     FrameImages::new(Some(model)).rows(kernel, shape)
 }
 
+/// Native row programs specialized to an exact sampling grid.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub mod grid {
+    use super::{
+        CompileError, CompiledKernel, Kernel, LatticeShape, Linked, SearchModel, emit, explicit,
+    };
+    /// The shape and origin for a single bound row program.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Grid {
+        /// Extent of the two-dimensional sampling lattice.
+        pub shape: LatticeShape,
+        /// Coordinates of the first sample.
+        pub origin: [f32; 2],
+    }
+
+    /// Dynamic inputs of a grid entry. The origin is fixed by compilation.
+    #[derive(Clone, Copy, Debug)]
+    pub struct GridInputs {
+        /// One base pointer per buffer slot, in slot order.
+        pub tables: *const *const f32,
+        /// Pointer to the uniform block in declaration order.
+        pub uniforms: *const f32,
+    }
+
+    /// Native rows bound to one lattice region. Keeping the origin with
+    /// the executable prevents calling specialized rows at a different grid.
+    pub struct GridRows {
+        code: CompiledKernel,
+        origin: [f32; 2],
+    }
+
+    impl GridRows {
+        /// The selected implementation, including its constant pool.
+        #[must_use]
+        pub fn as_bytes(&self) -> &[u8] {
+            self.code.as_bytes()
+        }
+
+        /// Run on the bound region.
+        ///
+        /// # Safety
+        /// The same table, uniform and output requirements as
+        /// [CompiledKernel::call_tables] apply. The origin is supplied here.
+        pub unsafe fn call(&self, inputs: GridInputs, out: *mut f32, pitch: usize) {
+            let ctx = emit::CallContext {
+                tables: inputs.tables,
+                uniforms: inputs.uniforms,
+                origin: self.origin.as_ptr(),
+            };
+            // SAFETY: the origin lives through the synchronous call. The
+            // remaining pointers are covered by the caller's contract.
+            unsafe { self.code.call_tables(ctx, out, pitch) }
+        }
+    }
+
+    /// Price a row implementation on one sampling grid. The same model and
+    /// extraction as unrestricted rows apply. A constant induction seed would
+    /// be invalid at another origin, so this entry stays out of the general cache.
+    ///
+    /// # Errors
+    /// Reports the same failures as [super::compile].
+    ///
+    /// # Panics
+    /// Panics if either extent is zero or either origin coordinate is nonfinite.
+    pub fn compile_grid(
+        kernel: &Kernel,
+        grid: Grid,
+        model: &SearchModel,
+    ) -> Result<Linked<GridRows>, CompileError> {
+        assert!(!grid.shape.extent().contains(&0), "empty sampling grid");
+        assert!(
+            grid.origin.into_iter().all(f32::is_finite),
+            "nonfinite sampling origin"
+        );
+        let result = crate::pipeline::ScheduledRows { kernel, model }
+            .compile(grid.shape, Some(grid.origin))?;
+        Ok(explicit(
+            kernel,
+            GridRows {
+                code: result.code,
+                origin: grid.origin,
+            },
+        ))
+    }
+}
+
 /// Price selected code and fresh emission without reopening search.
 ///
 /// # Errors
@@ -746,6 +832,34 @@ mod tests {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     mod native {
         use super::*;
+
+        #[test]
+        #[should_panic(expected = "nonfinite sampling origin")]
+        fn reject_nonfinite_grid_before_selection() {
+            grid::compile_grid(
+                &Kernel::x(),
+                grid::Grid {
+                    shape: TEST_SHAPE,
+                    origin: [0., f32::NAN],
+                },
+                crate::platform_search_model(),
+            )
+            .expect("expected a grid precondition failure");
+        }
+
+        #[test]
+        #[should_panic(expected = "empty sampling grid")]
+        fn reject_empty_grid_before_selection() {
+            grid::compile_grid(
+                &Kernel::x(),
+                grid::Grid {
+                    shape: LatticeShape::new([0, 4]),
+                    origin: [0.; 2],
+                },
+                crate::platform_search_model(),
+            )
+            .expect("expected a grid precondition failure");
+        }
 
         #[test]
         fn named_row_policy_separates_resident_keys_and_linked_digests() {

@@ -253,27 +253,39 @@ impl Looping {
     /// The trips of the loop over `[lo, hi)`, or `None` when a bound is a
     /// value.
     pub(crate) fn range(self, lo: Bound<ValueId>, hi: Bound<ValueId>) -> Option<Counted> {
-        match self {
-            Self::Fold(fold) => KnownRange::of(fold, lo, hi).map(|range| Counted {
-                trips: range.len(),
-                stride: range.stride(),
-                empty: range.is_empty(),
-            }),
+        let exact = match self {
+            Self::Fold(fold) => KnownRange::of(fold, lo, hi)?,
             Self::Sweep { stride, .. } => {
-                let (lo, hi) = (lo.lit()?, hi.lit()?);
-                Some(Counted {
-                    trips: (hi - lo) / stride,
-                    stride,
-                    empty: hi <= lo,
-                })
+                let span = lo.lit()?..hi.lit()?;
+                // Addresses can be wider than exact sample values. Preserve
+                // the integer sweep but never certify it as a real index.
+                if span.end > Fold::EXACT_BOUND {
+                    let n = span.end.checked_sub(span.start).expect("reversed sweep");
+                    assert!(n.is_multiple_of(stride), "partial sweep stride");
+                    return Some(Counted {
+                        trips: n / stride,
+                        stride,
+                        empty: n == 0,
+                        exact: None,
+                    });
+                }
+                KnownRange::new(span, stride)
             }
-        }
+        };
+        Some(Counted {
+            trips: exact.len(),
+            stride: exact.stride(),
+            empty: exact.is_empty(),
+            exact: Some(exact),
+        })
     }
 }
 
 /// A loop whose bounds are literals, as selection reads it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Counted {
+    /// Every visited value has an exact real representation.
+    pub(crate) exact: Option<KnownRange>,
     /// How many times the body runs.
     pub(crate) trips: u64,
     /// The step between indices.

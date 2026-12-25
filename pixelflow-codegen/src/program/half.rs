@@ -29,6 +29,8 @@ pub(crate) enum Op {
     Quantize(u8),
 }
 
+mod induction;
+pub(crate) use induction::Induction;
 pub(crate) mod route;
 use crate::packed::register_map::{Mask, Tables};
 use route::{HALF, Route, SAMPLES};
@@ -45,12 +47,14 @@ pub(crate) enum Input {
 pub(crate) enum Action {
     Enter,
     Scaled(ValueId, u8),
+    Induction,
     /// This definition is emitted with its only consumer.
     Fused,
     Compute(Op, Input, Input),
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Plan<R = Route> {
+    pub stream: Option<Induction>,
     xy: BTreeSet<ValueId>,
     pub route: R,
     pub actions: BTreeMap<ValueId, Action>,
@@ -71,42 +75,34 @@ impl Range {
 
 type Definitions<'a> = BTreeMap<ValueId, &'a ScheduledOp>;
 
-// Only ordered min/max and multiplication by a nonnegative finite
-// constant. NaN also reaches zero on FCVTZS. Use the same f32 endpoints
-// as the machine. No approximate bound may justify truncation.
-fn upper(ops: &Definitions<'_>, id: ValueId) -> Option<u32> {
-    use BinaryOp as B;
-    use ScheduledOp::*;
-    let literal = |v: ValueId| match *ops.get(&v)? {
-        Const(Lit::Real(x)) if x.is_finite() && *x >= 0. => Some(*x),
-        _ => None,
+// An operand paired with a finite nonnegative real, in either order.
+// Used by the interval proof, fused scale and induction candidate.
+fn with_literal(ops: &Definitions<'_>, id: ValueId, op: BinaryOp) -> Option<(ValueId, f32)> {
+    let ScheduledOp::Binary(b, x, y) = **ops.get(&id)? else {
+        return None;
     };
-    let (&clamped, scale) = match ops.get(&id)? {
-        Binary(B::Mul, x, y) => {
-            if let Some(k) = literal(*x) {
-                (y, k)
-            } else {
-                (x, literal(*y)?)
-            }
-        }
-        _ => (&id, 1.),
-    };
-    let (&lower, max) = match ops.get(&clamped)? {
-        Binary(B::Min, x, y) => {
-            if let Some(k) = literal(*x) {
-                (y, k)
-            } else {
-                (x, literal(*y)?)
-            }
-        }
-        _ => return None,
-    };
-    match ops.get(&lower)? {
-        Binary(B::Max, x, y) if literal(*x).is_some() || literal(*y).is_some() => {
-            Some((max * scale) as u32)
-        }
-        _ => None,
+    if b != op {
+        return None;
     }
+    [(y, x), (x, y)]
+        .into_iter()
+        .find_map(|(v, k)| match **ops.get(&k)? {
+            ScheduledOp::Const(Lit::Real(t)) if t.is_finite() && t >= 0. => Some((v, t)),
+            _ => None,
+        })
+}
+
+fn clamp(ops: &Definitions<'_>, id: ValueId) -> Option<(ValueId, f32, f32)> {
+    let (lower, hi) = with_literal(ops, id, BinaryOp::Min)?;
+    let (value, lo) = with_literal(ops, lower, BinaryOp::Max)?;
+    Some((value, lo, hi))
+}
+
+// NaN also reaches zero on FCVTZS. Use the machine's f32 endpoints.
+fn upper(ops: &Definitions<'_>, id: ValueId) -> Option<u32> {
+    let (input, scale) = with_literal(ops, id, BinaryOp::Mul).unwrap_or((id, 1.));
+    let (_, _, max) = clamp(ops, input)?;
+    Some((max * scale) as u32)
 }
 
 struct Region<'a> {
@@ -326,18 +322,13 @@ impl Region<'_> {
             if region.uses[&scaled] != 1 {
                 continue;
             }
-            if let ScheduledOp::Binary(BinaryOp::Mul, x, y) = *region.ops[&scaled] {
-                for (input, k) in [(x, y), (y, x)] {
-                    if let ScheduledOp::Const(Lit::Real(scale)) = *region.ops[&k]
-                        && let Some(n) = (1u8..=32).find(|&n| scale == (1u64 << n) as f32)
-                        && fold.schedule.iter().any(|d| d.value == scaled)
-                    {
-                        region.actions.insert(d.value, Action::Scaled(input, n));
-                        assert!(region.actions.insert(scaled, Action::Fused).is_none());
-                        replace_batches(&mut removed, axes(&xy, scaled), OpKind::Mul);
-                        break;
-                    }
-                }
+            if let Some((input, scale)) = with_literal(&region.ops, scaled, BinaryOp::Mul)
+                && let Some(n) = (1u8..=32).find(|&n| scale == (1u64 << n) as f32)
+                && fold.schedule.iter().any(|d| d.value == scaled)
+            {
+                region.actions.insert(d.value, Action::Scaled(input, n));
+                assert!(region.actions.insert(scaled, Action::Fused).is_none());
+                replace_batches(&mut removed, axes(&xy, scaled), OpKind::Mul);
             }
         }
         Some((
@@ -346,6 +337,7 @@ impl Region<'_> {
                 actions: region.actions,
                 exports,
                 route: (),
+                stream: None,
                 fill: BTreeMap::new(),
             },
             removed,
@@ -484,6 +476,10 @@ impl Plan {
 
     pub(crate) fn constants(&self) -> BTreeSet<u16> {
         let mut splats: BTreeSet<_> = self.fill.values().copied().collect();
+        if let Some(s) = &self.stream {
+            splats.extend(s.step);
+            splats.insert(s.limit);
+        }
         for &act in self.actions.values() {
             if let Action::Compute(_, a, b) = act {
                 for arg in [a, b] {
@@ -497,7 +493,19 @@ impl Plan {
     }
     pub(crate) fn selectors(&self) -> BTreeSet<Mask> {
         let mut masks = BTreeSet::new();
-        for op in [self.route.enter, self.route.exit[0], self.route.exit[1]] {
+        if let Some(s) = &self.stream {
+            masks.insert(s.seed);
+        }
+        let enter = self
+            .actions
+            .values()
+            .any(|a| matches!(a, Action::Enter | Action::Scaled(..)));
+        for op in self
+            .route
+            .exit
+            .into_iter()
+            .chain(enter.then_some(self.route.enter))
+        {
             if let Op::Tables(t) = op {
                 masks.extend(t.masks().into_iter().flatten());
             }
@@ -512,6 +520,11 @@ impl Plan {
             match act {
                 Action::Enter | Action::Scaled(_, _) => {
                     self.route.enter.charge(&mut out, axes, &mut route)
+                }
+                Action::Induction => {
+                    Op::Add.charge(&mut out, Variance::Y, &mut route);
+                    Op::Add.charge(&mut out, Variance::COORDS, &mut route);
+                    Op::Min.charge(&mut out, Variance::COORDS, &mut route);
                 }
                 Action::Fused => {}
                 Action::Compute(op, ..) => op.charge(&mut out, axes, &mut route),
@@ -533,14 +546,27 @@ impl Plan {
     }
 }
 
+/// Sampling domain. A bound origin is part of the compiled entry's contract.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Grid {
+    pub shape: LatticeShape,
+    pub origin: Option<[f32; 2]>,
+}
+
 pub(crate) fn layouts(
     scoped: &ScopedSchedule<Flow>,
-    shape: LatticeShape,
+    grid: Grid,
     routes: &[Route],
 ) -> Vec<LaneLayout<(usize, Plan)>> {
     assert!(!routes.is_empty(), "empty matrix compilation");
     let mut layouts = Vec::new();
-    let [width, height] = shape.extent();
+    if let Some(origin) = grid.origin {
+        assert!(
+            origin.into_iter().all(f32::is_finite),
+            "nonfinite grid origin"
+        );
+    }
+    let [width, height] = grid.shape.extent();
     let narrow =
         NonZeroU32::try_from(u32::try_from(SAMPLES).expect("register sample count overflow"))
             .expect("empty register map");
@@ -575,7 +601,19 @@ pub(crate) fn layouts(
         {
             continue;
         }
-        if let Some((base, removed)) = Region::build(scoped, j) {
+        let Some((base, removed)) = Region::build(scoped, j) else {
+            continue;
+        };
+        // Price every provable single-stream plan beside the ordinary
+        // computation. Register permutations reuse the same proofs.
+        let streams = if j == 1 && grid.origin.is_some() {
+            base.inductions(scoped, grid, &removed)
+        } else {
+            None
+        };
+        for (base, removed) in
+            core::iter::once((base, removed)).chain(streams.into_iter().flatten())
+        {
             for &route in routes {
                 if !route.with_constant
                     && base
@@ -586,6 +624,7 @@ pub(crate) fn layouts(
                     continue;
                 }
                 let mut plan = Plan {
+                    stream: base.stream.as_ref().map(|s| s.placed(route)),
                     xy: base.xy.clone(),
                     route,
                     actions: base.actions.clone(),
@@ -620,8 +659,10 @@ mod range_tests {
     fn routing_repeats_for_every_group_but_hoisted_constants_do_not() {
         let [a, sum] = [1, 2].map(ValueId);
         let plan = Plan {
+            stream: None,
             xy: BTreeSet::from([a, sum]),
             route: Route {
+                order: core::array::from_fn(|i| i),
                 enter: Op::Gather,
                 exit: [Op::Lower, Op::Upper],
                 with_constant: false,

@@ -10,6 +10,7 @@ pub(super) const SAMPLES: usize = BITS / HALF;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Route {
+    pub order: [usize; SAMPLES],
     pub enter: Op,
     pub exit: [Op; 2],
     pub with_constant: bool,
@@ -20,7 +21,8 @@ pub(crate) fn compile(dictionary: impl IntoIterator<Item = (Op, Matrix)>) -> Vec
     Compiler::new(dictionary)
         .factor(&compress, HALF, Op::Tables)
         .into_iter()
-        .map(|(enter, exit, with_constant)| Route {
+        .map(|(enter, exit, with_constant, order)| Route {
+            order: order.try_into().expect("one slot per sample"),
             enter,
             exit,
             with_constant,
