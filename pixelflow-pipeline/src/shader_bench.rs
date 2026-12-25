@@ -1,8 +1,8 @@
 //! Withheld real-shader benchmark set — ShaderToy / iquilezles.org ports for
 //! the `FINAL` (publication-only) corpus tier.
 //!
-//! The twelve ports are reserved for final evaluation. Training and
-//! model selection use separate kernels. All fields use the public kernel
+//! The joint native study reserves five ports for evaluation and uses
+//! the other seven for training. Scalar consumers keep their authored coordinates. All fields use the public kernel
 //! API, with shared builder terms for the two fractal recurrences.
 //!
 //! # What "port" means here
@@ -116,7 +116,7 @@ fn k(value: f32) -> Kernel {
 ///   clamped) rather than a 1D gradient parameter; the three RGB channels
 ///   are summed into one scalar rather than returned as a vec3 — this
 ///   corpus's kernels are single-channel.
-fn cosine_palette() -> Kernel {
+fn cosine_palette(domain: Domain) -> Kernel {
     fn channel(t: &Kernel, d: f32) -> Kernel {
         let dk = k(d);
         let td = t.add(&dk);
@@ -127,8 +127,8 @@ fn cosine_palette() -> Kernel {
         let hc = c.mul(&half);
         hc.add(&half)
     }
-    let x = viewport(Kernel::x(), 2.0);
-    let y = viewport(Kernel::y(), 2.0);
+    let x = domain.viewport(Kernel::x(), 2.0);
+    let y = domain.viewport(Kernel::y(), 2.0);
     let t = length2(&x, &y).sqrt();
     let r = channel(&t, 0.0);
     let g = channel(&t, 0.33);
@@ -151,7 +151,7 @@ fn cosine_palette() -> Kernel {
 /// - Simplified: the two circle SDFs are this corpus's own primitive (same
 ///   form as the existing `circle_sdf` named kernel) rather than iq's own
 ///   demo shapes; only the `smin` formula itself is transcribed verbatim.
-fn smooth_min_scene() -> Kernel {
+fn smooth_min_scene(domain: Domain) -> Kernel {
     struct Circle {
         cx: f32,
         cy: f32,
@@ -182,8 +182,8 @@ fn smooth_min_scene() -> Kernel {
         let m = x.min(y);
         m.sub(&term)
     }
-    let x = viewport(Kernel::x(), 2.0);
-    let y = viewport(Kernel::y(), 2.0);
+    let x = domain.viewport(Kernel::x(), 2.0);
+    let y = domain.viewport(Kernel::y(), 2.0);
     let c1 = circle(
         &x,
         &y,
@@ -225,12 +225,12 @@ fn smooth_min_scene() -> Kernel {
 ///   iterate until escape or a few hundred steps); escape is an `If`
 ///   freeze rather than an early `break`; `c` is the pixel position clamped
 ///   into `[-2,2]^2` rather than driven by a pan/zoom camera transform.
-fn mandelbrot_distance() -> Kernel {
+fn mandelbrot_distance(domain: Domain) -> Kernel {
     const ITERS: usize = 5;
     const BAILOUT2: f32 = 100.0;
 
-    let cx = viewport(Kernel::x(), 2.0);
-    let cy = viewport(Kernel::y(), 2.0);
+    let cx = domain.viewport(Kernel::x(), 2.0);
+    let cy = domain.viewport(Kernel::y(), 2.0);
 
     let mut zx = Kernel::constant(0.0);
     let mut zy = Kernel::constant(0.0);
@@ -299,7 +299,7 @@ fn mandelbrot_distance() -> Kernel {
 ///   `Ge`+`If` producing +-1 — GLSL's `sign(0)==0` becomes `+1` here, a
 ///   difference only on the measure-zero set where the argument is exactly
 ///   zero.
-fn star_sdf() -> Kernel {
+fn star_sdf(domain: Domain) -> Kernel {
     // p -= 2*max(dot(v,p),0)*v.
     fn fold(px: &Kernel, py: &Kernel, vx: f32, vy: f32) -> (Kernel, Kernel) {
         let vxk = k(vx);
@@ -323,8 +323,8 @@ fn star_sdf() -> Kernel {
     const K1Z: f32 = 0.726_542_53;
     const R: f32 = 0.6;
 
-    let x0 = viewport(Kernel::x(), 2.0);
-    let y0 = viewport(Kernel::y(), 2.0);
+    let x0 = domain.viewport(Kernel::x(), 2.0);
+    let y0 = domain.viewport(Kernel::y(), 2.0);
     let px0 = x0.abs();
 
     let (px1, py1) = fold(&px0, &y0, K1X, -K1Y);
@@ -377,7 +377,7 @@ fn star_sdf() -> Kernel {
 ///   gyroid term is layered in as detail (a common technique in gyroid
 ///   infill shaders). The raw implicit value is returned rather than the
 ///   corrected pseudo-distance some implementations multiply in.
-fn gyroid_slice() -> Kernel {
+fn gyroid_slice(domain: Domain) -> Kernel {
     fn gyroid(x: &Kernel, y: &Kernel, z: &Kernel) -> Kernel {
         let sx = x.sin();
         let cy = y.cos();
@@ -391,8 +391,8 @@ fn gyroid_slice() -> Kernel {
         let s = t1.add(&t2);
         s.add(&t3)
     }
-    let x = viewport(Kernel::x(), 6.0);
-    let y = viewport(Kernel::y(), 6.0);
+    let x = domain.viewport(Kernel::x(), 6.0);
+    let y = domain.viewport(Kernel::y(), 6.0);
     let z = Uniform::new(0.0).kernel();
 
     let g1 = gyroid(&x, &y, &z);
@@ -424,9 +424,9 @@ fn gyroid_slice() -> Kernel {
 ///   its specific palette/post-processing. The kernel's clock — a uniform,
 ///   because it is one value for a whole frame — stands in for ShaderToy's
 ///   `iTime`.
-fn plasma() -> Kernel {
-    let x = viewport(Kernel::x(), 6.0);
-    let y = viewport(Kernel::y(), 6.0);
+fn plasma(domain: Domain) -> Kernel {
+    let x = domain.viewport(Kernel::x(), 6.0);
+    let y = domain.viewport(Kernel::y(), 6.0);
     let t = Uniform::new(0.0).kernel();
 
     let f1 = k(1.0);
@@ -494,7 +494,7 @@ fn plasma() -> Kernel {
 ///   module doc has the full bisection against an independent `f64`
 ///   reference, and which is the check to consult — or extend — before
 ///   treating a large `same_form`/`cross_form` number here as a miscompile).
-fn domain_warp_fbm() -> Kernel {
+fn domain_warp_fbm(domain: Domain) -> Kernel {
     fn hash(x: &Kernel, y: &Kernel) -> Kernel {
         let kx = k(127.1);
         let ky = k(311.7);
@@ -523,8 +523,8 @@ fn domain_warp_fbm() -> Kernel {
         let n1q = n1.mul(&quarter);
         n0h.add(&n1q)
     }
-    let x = viewport(Kernel::x(), 4.0);
-    let y = viewport(Kernel::y(), 4.0);
+    let x = domain.viewport(Kernel::x(), 4.0);
+    let y = domain.viewport(Kernel::y(), 4.0);
 
     let ox = k(5.2);
     let oy = k(1.3);
@@ -973,6 +973,12 @@ pub fn named_shadertoy_kernel(name: &str) -> Option<Kernel> {
     named_in(name, Domain::Authored)
 }
 
+/// Every authored port for pixel samples in the 64×64 native benchmark.
+#[must_use]
+pub fn pixel_shader_64(name: &str) -> Option<Kernel> {
+    named_in(name, Domain::Pixel64)
+}
+
 /// The five authored shaders of the 64×64 native evaluation set.
 /// Map pixel 32 to the center. The positive endpoint is excluded.
 #[must_use]
@@ -1003,13 +1009,13 @@ pub fn held_pair_64(name: &str) -> Option<(Kernel, Kernel)> {
 
 fn named_in(name: &str, domain: Domain) -> Option<Kernel> {
     match name {
-        "cosine_palette" => Some(cosine_palette()),
-        "smooth_min_scene" => Some(smooth_min_scene()),
-        "mandelbrot_distance" => Some(mandelbrot_distance()),
-        "star_sdf" => Some(star_sdf()),
-        "gyroid_slice" => Some(gyroid_slice()),
-        "plasma" => Some(plasma()),
-        "domain_warp_fbm" => Some(domain_warp_fbm()),
+        "cosine_palette" => Some(cosine_palette(domain)),
+        "smooth_min_scene" => Some(smooth_min_scene(domain)),
+        "mandelbrot_distance" => Some(mandelbrot_distance(domain)),
+        "star_sdf" => Some(star_sdf(domain)),
+        "gyroid_slice" => Some(gyroid_slice(domain)),
+        "plasma" => Some(plasma(domain)),
+        "domain_warp_fbm" => Some(domain_warp_fbm(domain)),
         "kaleidoscope_fold" => Some(kaleidoscope_fold(domain)),
         "metaballs" => Some(metaballs(domain)),
         "julia_set" => Some(julia_set(domain)),
@@ -1027,7 +1033,7 @@ mod tests {
     fn lattice_viewport_keeps_all_64_native_samples() {
         use crate::jit_bench::{BenchMode, BenchProgram};
         use std::collections::BTreeSet;
-        for half in [1.6, 3.0, 4.0] {
+        for half in [1.6, 2.0, 3.0, 4.0, 6.0] {
             for (axis, kernel) in [Kernel::x(), Kernel::y()].into_iter().enumerate() {
                 let mut arena = pixelflow_ir::ExprArena::new();
                 let root = arena.splice_term(Domain::Pixel64.viewport(kernel, half).term());
@@ -1051,6 +1057,10 @@ mod tests {
     #[test]
     fn every_declared_name_resolves() {
         for name in SHADERTOY_KERNEL_NAMES {
+            assert!(
+                pixel_shader_64(name).is_some(),
+                "{name} must have a native viewport"
+            );
             assert!(
                 named_shadertoy_kernel(name).is_some(),
                 "{name} must resolve to a builder"

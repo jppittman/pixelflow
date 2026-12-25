@@ -2,6 +2,7 @@
 //! extraction and one emission at inference. During fitting only, evaluate
 //! the crossed decisions in the same kernel, caller slots and graph.
 mod boxes;
+mod comparison;
 mod domain;
 mod factors;
 use super::*;
@@ -141,8 +142,10 @@ impl Graph {
             let q = query(t);
             (q, q)
         };
-        let ranker = arm.clone();
-        graph.rank_bound_edits(move |b| ranker.order(q, b));
+        if !matches!(arm, Arm::Stock) {
+            let ranker = arm.clone();
+            graph.rank_bound_edits(move |b| ranker.order(q, b));
+        }
         opt = opt.hard_ceiling(
             WALL.checked_sub(start.elapsed())
                 .expect("setup exhausted ceiling"),
@@ -203,7 +206,7 @@ impl Term {
 }
 
 fn training() -> Vec<Source> {
-    use pixelflow_pipeline::shader_bench::named_shadertoy_kernel;
+    use pixelflow_pipeline::shader_bench::pixel_shader_64;
     let mut train = flat::Suite::new().cases;
     for name in [
         "cosine_palette",
@@ -216,7 +219,7 @@ fn training() -> Vec<Source> {
     ] {
         train.push((
             name.into(),
-            named_shadertoy_kernel(name).expect("training fixture"),
+            pixel_shader_64(name).expect("training fixture"),
         ));
     }
     let mut result = Vec::new();
@@ -293,7 +296,7 @@ fn collect(dir: &Path) {
                 .expect("measure joint choice");
             blocks.push(timings(&run));
         }
-        writeln!(out,"{}",json!({"source":src.name,"key":src.key(),"q":graph.q,"apps":graph.stats.applications,"search":search.as_nanos(),"terms":[a.key(),b.key()],"costs":[a.dag,b.dag],"blocks":blocks})).unwrap();
+        writeln!(out,"{}",json!({"version":"pixel64-v2","source":src.name,"key":src.key(),"q":graph.q,"apps":graph.stats.applications,"search":search.as_nanos(),"terms":[a.key(),b.key()],"costs":[a.dag,b.dag],"blocks":blocks})).unwrap();
         cases += 1;
     }
     assert_eq!(keys.len(), cases);
@@ -306,15 +309,18 @@ fn collect(dir: &Path) {
 
 pub(super) fn run(mode: &str, dir: &Path) {
     match mode {
+        "joint-compare" => comparison::run(dir),
         "joint-domain" => domain::run(dir, 16),
         "joint-smoke" => domain::run(dir, 1),
         "joint-collect" => collect(dir),
-        "joint-fit" => fit(dir),
+        "joint-fit" => fit(dir, Weighting::Raw),
+        "joint-fit-balanced" => fit(dir, Weighting::PerKernel),
         "joint-keys" => tokens(dir),
         "joint-filtered" => held(dir, SupportMode::Fingerprint),
-        "joint-filtered-single" => single_joint(dir, SupportMode::Fingerprint),
+        "joint-filtered-single" => single_joint(dir, SupportMode::Fingerprint, Scope::Unrestricted),
+        "joint-factored-single" => single_joint(dir, SupportMode::Fingerprint, Scope::Zero64),
         "joint-eval" => held(dir, SupportMode::Bucket),
-        "joint-single" => single_joint(dir, SupportMode::Bucket),
+        "joint-single" => single_joint(dir, SupportMode::Bucket, Scope::Unrestricted),
         _ => panic!("unknown joint mode {mode}"),
     }
 }
@@ -486,7 +492,7 @@ fn save(dir: &Path, name: &str, value: &impl Serialize) {
     serde_json::to_writer(&mut f, value).unwrap();
     writeln!(f).unwrap();
 }
-fn fit(dir: &Path) {
+fn fit(dir: &Path, weighting: Weighting) {
     let _ranker = policy(dir, "head.json");
     let cases = values(&dir.join("corners.jsonl"));
     assert_eq!(
@@ -504,6 +510,7 @@ fn fit(dir: &Path) {
         .collect::<BTreeMap<_, _>>();
     let mut samples = Vec::new();
     for v in cases {
+        assert_eq!(v["version"], "pixel64-v2", "stale corner measurements");
         let src = sources[&v["key"].as_u64().unwrap()];
         assert_eq!(src.name, v["source"]);
         let q = query(src.a.term(src.r));
@@ -518,6 +525,18 @@ fn fit(dir: &Path) {
             periods: [regret(&blocks[..1]), regret(&blocks[1..])],
         });
     }
+    save(dir, "raw-labels.json", &samples);
+    let mut totals = BTreeMap::new();
+    for s in &samples {
+        let family = s.name.rsplit_once('/').expect("orientation").0.to_owned();
+        let v = totals.entry(family).or_insert(0i64);
+        *v = v.checked_add(s.loss.iter().sum()).unwrap();
+    }
+    for s in &mut samples {
+        let family = s.name.rsplit_once('/').unwrap().0;
+        s.loss = s.loss.map(|x| weighting.weight(x, totals[family]));
+    }
+    save(dir, "mass.json", &totals);
     save(dir, "labels.json", &samples);
     // Leave one source and all composites containing it out of each fit.
     // Validation uses only its stand-alone XY and YX variants. Never choose
@@ -676,7 +695,9 @@ impl Experiment {
     }
     fn compile_in(&self, src: &Source, arm: &str, scope: Scope) -> Entry {
         let start = Instant::now();
-        let rank = if arm == "static" {
+        let rank = if arm == "stock" {
+            &Arm::Stock
+        } else if arm == "static" {
             &self.fixed
         } else {
             &self.rank
@@ -684,7 +705,7 @@ impl Experiment {
         let mut graph = Graph::new(src, rank, start, self.dictionary.as_ref(), scope);
         let search = start.elapsed();
         let (expr, sweep) = match arm {
-            "learned" | "static" => (None, None),
+            "stock" | "learned" | "static" => (None, None),
             "rr" | "cr" | "rc" | "cc" => (Some(arm.starts_with('c')), Some(arm.ends_with('c'))),
             a => {
                 let label = if matches!(a, "expression" | "schedule") {
@@ -807,7 +828,7 @@ fn held(dir: &Path, mode: SupportMode) {
     }
 }
 
-fn single_joint(dir: &Path, mode: SupportMode) {
+fn single_joint(dir: &Path, mode: SupportMode, scope: Scope) {
     let ex = Experiment::open(dir, mode);
     let block: usize = std::env::var("PF_COMPARE_BLOCK").unwrap().parse().unwrap();
     let mut clock = BenchSession::new();
@@ -816,15 +837,16 @@ fn single_joint(dir: &Path, mode: SupportMode) {
         let i = (shift + inputs.len() - 1 + block * 5) % inputs.len();
         let (name, _, k) = &inputs[i];
         let src = Source::kernel(name.to_string(), k.clone());
-        let p = ex.compile(&src, "joint");
+        let p = ex.compile_in(&src, "joint", scope);
         if shift == 0 {
             continue;
         }
         let path = dir.join(format!("selected/{name}.joint.bin"));
         assert!(p.image == std::fs::read(path).unwrap());
         let run = clock
-            .interleave_portfolio(
+            .interleave_checked(
                 [p.t.arm(&p.model)],
+                &[p.image.as_slice()],
                 Trial {
                     shape: SHAPE,
                     seed: 9200 + (block * 12 + i) as u64,
@@ -840,7 +862,7 @@ fn single_joint(dir: &Path, mode: SupportMode) {
             .collect::<Vec<_>>();
         println!(
             "{}",
-            json!({"source":name,"key":src.key(),"selected":p.t.key(),"ns":p.log["ns"],"applications":p.log["applications"],"stop":p.log["stop"],"samples":samples})
+            json!({"source":name,"key":src.key(),"selected":p.t.key(),"ns":p.log["ns"],"applications":p.log["charged"],"stop":p.log["stop"],"samples":samples})
         );
     }
 }

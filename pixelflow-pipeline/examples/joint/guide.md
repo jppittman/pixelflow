@@ -410,3 +410,65 @@ All modes reject invalid inputs and existing measurement outputs. A
 comparison with a prior run requires the same target and fixture keys.
 The shader budget is a ceiling of 768 rewrite applications and 150 ms
 including native emission. Quiescence can finish the search early.
+
+### Corrected native viewport and kernel weighting
+
+The native 64×64 suite uses `pixel64-v2`. At origin zero each of the twelve
+authored ports receives (coordinate − 32) × half / 32 before its clamp.
+The five held-out ports use that adapter through the common evaluation
+fixtures. The other seven held-out kernels already use pixel coordinates.
+Keep scalar inputs on the authored interface. Fork and corner fits reject
+unversioned observations. Recollect both sets after changing coordinates.
+
+For a clean comparison, run the following with an absolute path in lab
+and an empty working directory. Each fit consumes the same measurements
+as its sibling. At a different exploration policy, collect fresh corners
+because the graph can differ.
+
+```bash
+set -eu
+mkdir forks
+"$lab" preunion collect forks
+for rank in raw balanced; do
+  mkdir "$rank"
+  cp forks/{forks.jsonl,complete} "$rank/"
+  suffix=""
+  if [[ $rank == balanced ]]; then suffix="-balanced"; fi
+  "$lab" preunion "fit$suffix" "$rank"
+  "$lab" preunion eval "$rank"
+  mkdir "$rank/measure"
+  cp -R "$rank"/{images,head.json,prior.json,held.jsonl} "$rank/measure/"
+  "$lab" preunion joint-collect "$rank/measure"
+  for prices in raw balanced; do
+    dir="$rank/$prices"
+    mkdir "$dir"
+    cp -R "$rank/measure"/{images,head.json,prior.json,held.jsonl,corners.jsonl,corners.complete} "$dir/"
+    suffix=""
+    if [[ $prices == balanced ]]; then suffix="-balanced"; fi
+    "$lab" preunion "joint-fit$suffix" "$dir"
+    "$lab" preunion joint-keys "$dir"
+  done
+done
+"$lab" preunion joint-compare "$PWD"
+```
+
+The raw ranker uses the signed time saved in a paired intervention.
+Balanced training assigns each nonzero kernel group approximately equal
+total absolute weight using integer rounding. All three synthetic contexts
+of one rule count together. Zero gains stay zero. The joint loss starts
+with relative regret in parts per million. Both orientations of a single
+kernel form one group. Both orientations of a product form their own
+group, and validation removes all products using its held-out base.
+
+The checked comparison admits a learned correction only for an observed
+structural fingerprint. It preserves the exploration query. The factored
+comparison additionally allows bounded specialization inside a fresh
+single-use graph for the zero-origin 64×64 benchmark. Each admitted union
+consumes one application before ordinary search. Do not use a specialized
+image for another extent or origin. Unknown intervals and exhausted proof
+budgets are recorded. A zero residual proves the factored guard represents
+the proved relation. No proof uses pixel comparisons as labels.
+
+The full comparison checks the native code of each timed variant against
+its budgeted compilation. Keep single-program and full-portfolio timings
+separate. The latter shares a clock and interleaves the arms.

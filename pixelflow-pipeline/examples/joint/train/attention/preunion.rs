@@ -390,7 +390,7 @@ impl Collector {
         );
         let pair = [without, with];
         let timing = time(&mut self.clock, &pair, 1300 + self.n as u64, 24);
-        let event = json!({"source":src.name,"source_key":src.key(),"rule":self.labels[i],"i":i,"query":a.q,
+        let event = json!({"version":"pixel64-v2","source":src.name,"source_key":src.key(),"rule":self.labels[i],"i":i,"query":a.q,
       "before":a.before,"after":a.after,"withheld":masked,"available":seen,
       "without":pair[0].log,"with":pair[1].log,"time":timing});
         writeln!(self.out, "{event}").expect("write trial");
@@ -420,8 +420,7 @@ fn collect(dir: &Path) {
         "mandelbrot_distance",
         "star_sdf",
     ] {
-        let k = pixelflow_pipeline::shader_bench::named_shadertoy_kernel(name)
-            .expect("training fixture");
+        let k = pixelflow_pipeline::shader_bench::pixel_shader_64(name).expect("training fixture");
         inputs.push((name.into(), k));
     }
     for (name, k) in inputs {
@@ -449,7 +448,8 @@ pub fn run(mode: &str, dir: &Path) {
         mode if mode.starts_with("joint-") => joint_sweep::run(mode, dir),
         "force" | "confirm" | "sweeps" => force::run(dir, mode),
         "collect" => collect(dir),
-        "fit" => fit(dir),
+        "fit" => fit(dir, Weighting::Raw),
+        "fit-balanced" => fit(dir, Weighting::PerKernel),
         "eval" => eval(dir),
         "single" => single(dir),
         "probe" => {
@@ -485,7 +485,34 @@ fn preference(event: &Value) -> i64 {
     diff.sort_unstable();
     diff[11].midpoint(diff[12])
 }
-fn fit(dir: &Path) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Weighting {
+    Raw,
+    PerKernel,
+}
+impl Weighting {
+    // One billion integer units of mass per nonzero group. Keep every
+    // distinguishable pair, including observations below half a unit.
+    fn weight(self, gain: i64, total: i64) -> i64 {
+        if gain == 0 || self == Self::Raw {
+            return gain;
+        }
+        assert!(total >= gain.abs());
+        let mass =
+            (i128::from(gain.abs()) * 1_000_000_000 + i128::from(total) / 2) / i128::from(total);
+        gain.signum() * i64::try_from(mass.max(1)).unwrap()
+    }
+}
+fn group(event: &Value) -> &str {
+    let name = event["source"].as_str().unwrap();
+    if name.starts_with("pattern/") {
+        name.splitn(3, '/').nth(2).expect("rule pattern")
+    } else {
+        name
+    }
+}
+
+fn fit(dir: &Path, weighting: Weighting) {
     let data = values(&dir.join("forks.jsonl"));
     assert_eq!(
         data.len(),
@@ -501,12 +528,22 @@ fn fit(dir: &Path) {
     let mut covered = BTreeSet::new();
     let mut live = vec![false; labels.len()];
     let mut baseline = vec![0i64; labels.len()];
+    let mut totals = BTreeMap::new();
+    for e in &data {
+        assert_eq!(e["version"], "pixel64-v2", "stale training observations");
+        let v = totals.entry(group(e)).or_insert(0i64);
+        *v = v.checked_add(preference(e).abs()).unwrap();
+    }
+    let mut weights = File::create_new(dir.join("weights.jsonl")).unwrap();
     for event in &data {
         let i = event["i"].as_u64().unwrap() as usize;
         assert_eq!(event["rule"], labels[i]);
         assert!(paired.contains(&i));
         covered.insert(i);
-        let gain = preference(event);
+        let raw = preference(event);
+        let name = group(event);
+        let gain = weighting.weight(raw, totals[name]);
+        writeln!(weights,"{}",json!({"source":event["source"],"rule":labels[i],"group":name,"raw":raw,"mass":totals[name],"weight":gain})).unwrap();
         if gain == 0 {
             continue;
         }
@@ -687,6 +724,17 @@ fn single(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn per_kernel_weight_preserves_direction_and_excludes_ties() {
+        let w = Weighting::PerKernel;
+        assert_eq!(w.weight(0, 0), 0);
+        assert_eq!(w.weight(2, 8), 250_000_000);
+        assert_eq!(w.weight(-6, 8), -750_000_000);
+        assert_eq!(w.weight(-1, i64::MAX), -1);
+        assert_eq!(Weighting::Raw.weight(-123, 999), -123);
+        assert_eq!(group(&json!({"source":"pattern/1/rule/a"})), "rule/a");
+    }
 
     #[test]
     fn timing_sign_is_independent_of_pixel_identity() {
