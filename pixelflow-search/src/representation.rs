@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 mod indices;
 mod joint;
 mod projection;
+pub(crate) mod transfer;
 pub use indices::IndexExpr;
 pub use joint::JointKey;
 pub(crate) use joint::Sort as JointSort;

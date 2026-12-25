@@ -430,6 +430,7 @@ fn physical_read(read: Term<'_>, shape: LatticeShape, model: &SearchModel) -> us
 /// its frequency and amortized setup. Reapplying the lattice would square
 /// the number of reads.
 struct Physical<'a> {
+    shape: LatticeShape,
     model: &'a SearchModel,
     reads: BTreeMap<KernelKey, (usize, i128, usize)>,
     pinned: BTreeMap<KernelKey, (usize, i128)>,
@@ -438,6 +439,91 @@ struct Physical<'a> {
     tables: BTreeMap<BufferDecl, (usize, i128)>,
     gathers: BTreeMap<ENode, usize>,
 }
+impl<'a> Physical<'a> {
+    fn new(model: &'a SearchModel, shape: LatticeShape) -> Self {
+        Self {
+            shape,
+            model,
+            reads: BTreeMap::new(),
+            pinned: BTreeMap::new(),
+            tables: BTreeMap::new(),
+            gathers: BTreeMap::new(),
+        }
+    }
+
+    fn gather(&mut self, node: ENode, source: Term<'_>, read: Term<'_>) {
+        let local = self.model.focused("cell", source);
+        let unit = physical_read(read, self.shape, &local);
+        assert!(
+            self.gathers.insert(node, unit).is_none(),
+            "duplicate physical read price"
+        );
+    }
+}
+
+impl crate::runtime::tiles::FramePrices<'_> {
+    // A certified implementation is a single settled expression. Price it
+    // with the same physical coefficients as a frame, without creating an
+    // equality between implementations with different error certificates.
+    pub(crate) fn capture_quote(
+        &self,
+        graph: &mut EGraph,
+        term: Term<'_>,
+        tables: &BTreeSet<BufferDecl>,
+    ) -> Result<super::Quote, Declined> {
+        let model = self.model;
+        let shape = LatticeShape::new(self.extent);
+        let frames = self.frames;
+        let (entry, nodes) = crate::egraph::insert::storage_classes(term, graph)?;
+        let mut prices = Physical::new(model, shape);
+        for n in term.node().descendants() {
+            if !matches!(*n, ExprData::Op(OpKind::Gather)) {
+                continue;
+            }
+            let ExprData::Buffer(slot) = *n.kids()[0] else {
+                continue;
+            };
+            let decl = *term
+                .env()
+                .buffers
+                .get(usize::from(slot.0))
+                .expect("gather without declaration");
+            if !tables.contains(&decl) {
+                continue;
+            }
+            prices.tables.entry(decl).or_insert_with(|| {
+                let local = model.focused("cell.bake", term.at(n));
+                let stores = u128::from(decl.width);
+                let setup = local.materialization_cost(Inputs {
+                    stores,
+                    bytes: stores * size_of::<f32>() as u128,
+                    planes: 1,
+                    ..Inputs::default()
+                });
+                (
+                    usize::try_from(setup.div_ceil(u128::from(frames.get())))
+                        .expect("precision table price overflow"),
+                    0,
+                )
+            });
+            let operands: Vec<_> = n
+                .children()
+                .map(|c| nodes[c].expect("missing precision read operand"))
+                .collect();
+            let node = ENode::apply(OpKind::Gather, &operands);
+            prices.gather(node, term.at(n), term.at(n));
+        }
+        Ok(super::quote(
+            graph,
+            entry,
+            &Pricing {
+                costs: &prices,
+                shape,
+            },
+        ))
+    }
+}
+
 impl CostFunction for Physical<'_> {
     fn node_cost(&self, node: CostNode<'_>) -> usize {
         match node.0 {
@@ -755,13 +841,7 @@ pub(crate) fn frame(
     let (entry, classes) = crate::egraph::insert::storage_classes(arena.term(root), &mut graph)?;
     let shape = LatticeShape::new(extent);
     let work = Work::new(arena, shape, &model.costs);
-    let mut prices = Physical {
-        model,
-        reads: BTreeMap::new(),
-        pinned: BTreeMap::new(),
-        tables: BTreeMap::new(),
-        gathers: BTreeMap::new(),
-    };
+    let mut prices = Physical::new(model, shape);
     // Count the paths crossing the cut. An operand with an outside
     // reader (and everything it depends on) survives this substitution.
     let mut readers = arena.dag().side_table(0usize);
@@ -1047,9 +1127,7 @@ pub(crate) fn frame(
         let node = graph.as_frozen().canonical_node(node);
         let sites = cell_sites.entry(node).or_default();
         if sites.is_empty() {
-            let local = model.focused("cell", arena.term(id));
-            let unit = physical_read(gather, shape, &local);
-            assert!(prices.gathers.insert(node, unit).is_none());
+            prices.gather(node, arena.term(id), gather);
         }
         sites.push(choice);
     }
