@@ -1116,7 +1116,7 @@ fn ordered_probe_changes_the_committed_expression_with_equal_op_counts() {
 fn direct_attention_may_observe_but_never_change_the_application_budget() {
     let model =
         SearchModel::default().with_focus(|_, _| vec![(("exploration.applications", "fixed"), 0)]);
-    let _ = model.focused("budget", Kernel::x().term());
+    drop(model.focused("budget", Kernel::x().term()));
 }
 
 #[test]

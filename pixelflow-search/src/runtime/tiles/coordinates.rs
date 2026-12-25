@@ -535,7 +535,7 @@ mod tests {
         let mut a = ExprArena::new();
         let r = a.splice_term(field.term());
         Domain {
-            extent: extent,
+            extent,
             varies: &|_| true,
             filtered: &|_| false,
         }
