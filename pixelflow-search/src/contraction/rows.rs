@@ -193,3 +193,6 @@ impl Frontier {
 
 mod predictor;
 pub use predictor::LatencyModel;
+
+mod panel;
+pub use panel::Panel;

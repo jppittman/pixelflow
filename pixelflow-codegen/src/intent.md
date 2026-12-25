@@ -11,6 +11,8 @@
   [RowSearch](../../pixelflow-search/src/runtime.rs) and the same `linked` step.
   AOT reuses the ordinary extraction across tiers. NEON can request a product for a width divisible
   by two vectors. The native pipeline checks the selected reduction and memory guards before use.
+- [Packed host execution](packed.rs) owns the plan and scratch storage.
+  The [packed panel](../../pixelflow-search/src/contraction/rows/panel.rs) evaluates the row product.
 - [Scheduling](schedule.rs) legalizes the term, chooses a collapse, legalizes reads and guards,
   then runs `Lower → Nest → Own → Layout`. The [program](program/intent.md) records scopes and
   uses [guard paths](guards/intent.md) to place computations demanded by conditional arms.

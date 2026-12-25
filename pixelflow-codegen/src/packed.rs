@@ -198,59 +198,15 @@ impl Product<'_> {
         out.fill(0);
         for first in (0..self.a.width).step_by(words) {
             let end = (first + words).min(self.a.width);
-            let rhs = View {
-                data: &self.b.data[first * 32 * self.b.stride..],
-                ..self.b
-            };
-            for (i, dst) in out.chunks_exact_mut(rhs.width).enumerate() {
-                let bits = &self.a.row(i)[first..end];
-                match dst.len() {
-                    4 => rhs.accumulate::<4>(bits, dst, 0),
-                    8 => rhs.accumulate::<8>(bits, dst, 0),
-                    16 => rhs.accumulate::<16>(bits, dst, 0),
-                    32 => rhs.accumulate::<32>(bits, dst, 0),
-                    64 => rhs.accumulate::<64>(bits, dst, 0),
-                    _ => {
-                        for (j, chunk) in dst.chunks_mut(64).enumerate() {
-                            if chunk.len() == 64 {
-                                rhs.accumulate::<64>(bits, chunk, j * 64);
-                            } else {
-                                rhs.visit(bits, |row| {
-                                    for (d, x) in chunk.iter_mut().zip(&row[j * 64..]) {
-                                        *d ^= x;
-                                    }
-                                });
-                            }
-                        }
-                    }
-                }
+            let rhs = rows::Panel::new(
+                &self.b.data[first * 32 * self.b.stride..],
+                self.b.stride,
+                self.b.width,
+            );
+            for (i, dst) in out.chunks_exact_mut(self.b.width).enumerate() {
+                rhs.parity(&self.a.row(i)[first..end], dst);
             }
         }
-    }
-}
-impl View<'_> {
-    #[inline(always)]
-    fn visit(self, bits: &[u32], mut f: impl FnMut(&[u32])) {
-        for (k, &mask) in bits.iter().enumerate() {
-            let mut live = mask;
-            while live != 0 {
-                let index = 32 * k + live.trailing_zeros() as usize;
-                live &= live - 1;
-                f(self.row(index));
-            }
-        }
-    }
-    #[inline(always)]
-    fn accumulate<const W: usize>(self, bits: &[u32], dst: &mut [u32], offset: usize) {
-        let mut acc = [0; W];
-        acc.copy_from_slice(dst);
-        self.visit(bits, |row| {
-            let src = &row[offset..offset + W];
-            for i in 0..W {
-                acc[i] ^= src[i];
-            }
-        });
-        dst.copy_from_slice(&acc);
     }
 }
 
