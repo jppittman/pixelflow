@@ -1638,9 +1638,31 @@ impl Kernel {
         if source.inner.buffers.is_empty() || Arc::ptr_eq(&self.inner, &source.inner) {
             return self;
         }
-        // The layout of a finished kernel can be large. Transfer all live
-        // bindings in one operation so it is copied at most once.
         let linked = self.linked();
+        self.transfer_reachable(source, &linked)
+    }
+
+    /// Inspect the same expansion that determines which captures survive.
+    /// The returned kernel preserves its original reference boundaries.
+    /// The inspector sees the linked expression before buffer transfer.
+    ///
+    /// # Panics
+    /// Conflicting tabulations of a binding identity are an error, as in
+    /// [`Self::with_reachable_buffers_from`].
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn inspect_reachable_from<T>(
+        self,
+        source: &Self,
+        inspect: impl FnOnce(&Self) -> T,
+    ) -> (Self, T) {
+        let linked = self.linked();
+        let facts = inspect(&linked);
+        (self.transfer_reachable(source, &linked), facts)
+    }
+
+    #[cfg(feature = "std")]
+    fn transfer_reachable(self, source: &Self, linked: &Self) -> Self {
         let bindings: BTreeMap<_, _> = linked
             .buffers()
             .iter()
@@ -2528,6 +2550,25 @@ mod tests {
         assert!(Arc::ptr_eq(&result.inner.buffers[&x], &a));
         assert!(Arc::ptr_eq(&result.inner.buffers[&y], &b));
         assert!(result.linked().buffers().iter().any(|d| d.id == input));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn inspect_and_transfer_share_the_expansion_but_preserve_the_reference() {
+        let [used, unused] = core::array::from_fn(|_| BufferIdentity::mint());
+        let data = Arc::<[f32]>::from([3.]);
+        let source = Kernel::x()
+            .with_buffer_data(used, Arc::clone(&data))
+            .with_buffer_data(unused, Arc::from([5.]));
+        let field = read_buffer(used).by_ref();
+        let (result, captures) = field.inspect_reachable_from(&source, |linked| {
+            assert!(!linked.term().node().names_a_kernel());
+            linked.buffers().iter().map(|d| d.id).collect::<Vec<_>>()
+        });
+        assert_eq!(captures, [used]);
+        assert!(result.term().node().names_a_kernel());
+        assert_eq!(result.buffer_data().count(), 1);
+        assert!(Arc::ptr_eq(&result.inner.buffers[&used], &data));
     }
 
     #[cfg(feature = "std")]
