@@ -418,6 +418,17 @@ bazel build "${shared[@]}" --config=dist //:pfbench
 Use Cargo for remaining targets, feature combinations, linting and the
 pre-push workspace suite. Report Bazel failures before trying another tool.
 
+Cargo keeps a separate copy of every affected crate for each combination of
+features, profile settings and `RUSTFLAGS`, and never deletes the old ones.
+
+- Do not set `RUSTFLAGS` or `CARGO_PROFILE_*` for routine builds. The dev
+  profile already keeps debuginfo small.
+- Use the default features or `--all-features`. Name individual features only
+  when the change is about them.
+- If you point `CARGO_TARGET_DIR` at a scratch directory, delete it when the
+  task ends. Keep results outside it. If you will not edit and rebuild there,
+  set `CARGO_INCREMENTAL=0` too: incremental state is most of the directory.
+
 ```bash
 cargo build                       # Auto-detects display driver
 cargo build --release             # opt-level=3
