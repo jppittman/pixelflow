@@ -227,7 +227,10 @@ impl Family {
         }
         // A name at the root has no kind. The fold it may stand for does.
         let linked = k.linked();
-        if linked.root().kind() != OpKind::Reduce {
+        // Product discovery has only traversal prices. Leave an unresolved
+        // field intact for the row selector, including obligations nested in
+        // the predicate or either arm. Exact insertion requires a settled DAG.
+        if !matches!(linked.root().get(), ExprData::Reduce(_)) || linked.term().has_precision() {
             return None;
         }
         let mut arena = ExprArena::new();
@@ -394,6 +397,34 @@ impl Family {
 #[cfg(test)]
 mod plans {
     use super::*;
+    #[test]
+    fn product_discovery_leaves_precision_to_the_row_selector() {
+        use pixelflow_ir::{
+            Uniform,
+            requirement::{Domain, Requirement},
+        };
+        let mut a = ExprArena::new();
+        let input = Uniform::new(7.);
+        let slot = a.declare_uniform(input.decl());
+        let x = a.push_uniform(slot);
+        let sum = a.push_binary(OpKind::Add, x, x);
+        let req = Requirement {
+            inputs: vec![Domain::Count([0, 255])],
+            scheduled: 0,
+            abs_error: (0, 1.try_into().unwrap()),
+        };
+        let (arena, id) = crate::representation::defer(&a, sum, &req).unwrap();
+        let field = Kernel::from_parts(arena, id);
+        assert!(field.term().has_precision());
+        assert!(Family::derive(&field, 8).is_none());
+        let masked = Kernel::sum_over(8, |i| {
+            i.lt(&Kernel::x())
+                .select(field.by_ref(), Kernel::constant(0.))
+        });
+        assert!(masked.term().has_precision());
+        assert!(Family::derive(&masked, 8).is_none());
+    }
+
     fn family(n: u32, d: u32) -> Family {
         let k = Kernel::sum_over(n, |i| i.lt(&Kernel::x()).select(i, Kernel::constant(0.)));
         Family::derive(&k, d as usize).unwrap()

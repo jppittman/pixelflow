@@ -272,7 +272,7 @@ pub(in crate::runtime) fn frame(
     // nested calls, have exactly one caller job. No per-child optimization or
     // second whole-program competition after the caller settles.
     Some(
-        exact(term, shape.extent(), |_, _, _| None, callees).map(|mut plans| {
+        exact(Sites::nested(term), shape.extent(), |_, _, _| None, callees).map(|mut plans| {
             assert_eq!(plans.len(), 1);
             let result = plans.pop().expect("frame traversal");
             match callees.linkage {
@@ -308,17 +308,22 @@ pub(super) fn search_with_model(
     factor: impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
     model: &SearchModel,
 ) -> Result<Vec<ApplicationPlan>, OptimizationError> {
-    exact(term, extent, factor, &mut Callees::new(model))
+    exact(
+        Sites::for_placement(term, extent, model)?,
+        extent,
+        factor,
+        &mut Callees::new(model),
+    )
 }
 
 fn exact(
-    term: Term<'_>,
+    sites: Sites,
     extent: [u32; 2],
     factor: impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
     callees: &mut Callees<'_>,
 ) -> Result<Vec<ApplicationPlan>, OptimizationError> {
     search_with(
-        Sites::nested(term),
+        sites,
         extent,
         Hooks {
             factor,
@@ -472,7 +477,8 @@ pub fn repeated_sites(
         closed_calls(term),
         "reconstruction requires closed calls after differentiation"
     );
-    Sites::nested(term).repeated(extent, offer)
+    let model = SearchModel::production();
+    Sites::for_placement(term, extent, model)?.with_search(extent, model, offer)
 }
 
 /// Use a custom decision matrix to price repeated applications.
@@ -516,7 +522,7 @@ pub fn repeated_with_search(
         closed_calls(term),
         "reconstruction requires closed calls after differentiation"
     );
-    Sites::nested(term).with_search(extent, model, |site| {
+    Sites::for_placement(term, extent, model)?.with_search(extent, model, |site| {
         offer(&site.call.callee, site.caller, site.args)
     })
 }
@@ -530,6 +536,22 @@ pub(super) struct Sites {
 }
 
 impl Sites {
+    // Public placement queries can receive a constrained call or argument.
+    // Resolve the complete caller before inspecting any body or exposing
+    // nested sites. Ordinary row extraction already made this choice.
+    fn for_placement(
+        term: Term<'_>,
+        extent: [u32; 2],
+        model: &SearchModel,
+    ) -> Result<Self, OptimizationError> {
+        if !term.has_precision() {
+            return Ok(Self::nested(term));
+        }
+        let selected =
+            crate::runtime::precision::resolve_term(term, LatticeShape::new(extent), model)?;
+        Ok(Self::nested(selected.term()))
+    }
+
     fn nested(term: Term<'_>) -> Self {
         let mut source = ExprArena::new();
         let root = source.splice_term(term);
@@ -570,30 +592,6 @@ impl Sites {
             root,
             exposed,
         }
-    }
-
-    pub(super) fn repeated(
-        self,
-        extent: [u32; 2],
-        offer: impl FnMut(Application<'_>) -> Option<Bake>,
-    ) -> Result<ApplicationPlan, OptimizationError> {
-        self.with_model(extent, CacheModel::default(), offer)
-    }
-
-    pub(super) fn with_model(
-        self,
-        extent: [u32; 2],
-        model: CacheModel,
-        offer: impl FnMut(Application<'_>) -> Option<Bake>,
-    ) -> Result<ApplicationPlan, OptimizationError> {
-        self.with_search(
-            extent,
-            &SearchModel {
-                calls: model,
-                ..SearchModel::default()
-            },
-            offer,
-        )
     }
 
     pub(super) fn with_search(
@@ -1061,11 +1059,17 @@ fn search_with(
                 let result = body.warp(r, args);
                 let (work, scope) = measured(&body, result, shape, &prices.base);
                 facts.push((key, scope));
-                if let Some(bake) = offer(Application {
+                if let Some(mut bake) = offer(Application {
                     call,
                     caller: &body,
                     args,
                 }) {
+                    // The callback can introduce a new constrained lookup
+                    // after the caller was resolved. Price only its selected,
+                    // linked implementation on this traversal.
+                    bake.read =
+                        crate::runtime::resolve_precision(&bake.read, shape.extent(), search)?
+                            .linked();
                     let r = body.splice_term(bake.read.term());
                     let read = body.warp(r, args);
                     assert!(matches!(opening, Opening::Storage));
@@ -1305,6 +1309,89 @@ mod tests {
     use super::*;
     use crate::runtime::{Program, Run, optimize_runtime, saturated_for};
     use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+
+    #[test]
+    fn public_placement_and_tabulation_select_a_certified_named_term() {
+        use crate::egraph::decision::Site;
+        use crate::runtime::{resolve_precision, tiles};
+        use pixelflow_ir::{
+            Uniform,
+            requirement::{Domain, Requirement},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let input = Uniform::new(7.);
+        let mut source = ExprArena::new();
+        let slot = source.declare_uniform(input.decl());
+        let x = source.push_uniform(slot);
+        let sum = source.push_binary(OpKind::Add, x, x);
+        let req = Requirement {
+            inputs: vec![Domain::Count([0, 255])],
+            scheduled: 0,
+            abs_error: (0, 1.try_into().unwrap()),
+        };
+        let (a, r) = crate::representation::defer(&source, sum, &req).unwrap();
+        let constrained = Kernel::from_parts(a, r).by_ref();
+        // The other call still gets its own placement decision.
+        let field = Kernel::x().sin().by_ref().at(&constrained, Kernel::y());
+        assert!(field.term().has_precision());
+        let extent = [32, 8];
+        let trials = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&trials);
+        let model = SearchModel::default().observe(move |event| {
+            if matches!(event.site, Site::Precision { .. }) {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let mut a = ExprArena::new();
+        let r = a.splice_term(field.term());
+        let plans = applications_with_search(&a, r, extent, &model);
+        assert!(!plans.is_empty());
+        let alternatives = trials.swap(0, Ordering::Relaxed);
+        assert!(alternatives >= 2);
+        let check = |plan: ApplicationPlan| {
+            let actual = plan.into_kernel(&field);
+            assert!(!actual.term().has_precision());
+            assert_eq!(actual.link_signature().expanded.uniforms, [input.decl()]);
+        };
+        for plan in plans {
+            check(plan);
+        }
+        let mut offers = 0;
+        let repeated = repeated_with_search(field.term(), extent, &model, |_, source, inputs| {
+            offers += 1;
+            assert!(inputs.iter().all(|&arg| !source.term(arg).has_precision()));
+            None
+        })
+        .unwrap();
+        check(repeated);
+        assert!(offers > 0);
+        assert_eq!(trials.swap(0, Ordering::Relaxed), alternatives);
+        check(
+            repeated_sites(field.term(), extent, |_| {
+                Some(Bake {
+                    read: constrained.sin(),
+                    setup: 1,
+                })
+            })
+            .unwrap(),
+        );
+        let selected = resolve_precision(&field, extent, &model).unwrap();
+        let point = resolve_precision(&field, LatticeShape::POINT.extent(), &model).unwrap();
+        trials.store(0, Ordering::Relaxed);
+        assert_eq!(
+            tiles::tabulation_cost_with_search(&field, extent, &model),
+            tiles::tabulation_cost_with_search(&selected, extent, &model)
+        );
+        assert_eq!(trials.swap(0, Ordering::Relaxed), alternatives);
+        assert_eq!(
+            tiles::operation_matrix(&field, &model.costs),
+            tiles::operation_matrix(&point, &model.costs)
+        );
+    }
 
     #[test]
     fn the_caller_prices_two_warps_and_a_transpose_in_their_actual_coordinates() {
