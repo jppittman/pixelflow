@@ -631,6 +631,134 @@ mod tests {
     }
 
     #[test]
+    fn joint_cut_uses_one_centered_strip_or_a_live_rebind() {
+        let t = Uniform::new(0.);
+        let shape = [64, 32];
+        let model = SearchModel::default();
+        let mut costly = model.clone();
+        costly.calls.materialize.read = 1_000_000;
+        let input = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(2.)));
+        // Keep a nonprojectable reader beyond the cut in both programs.
+        // The expensive part is a pure function of the same joint key.
+        for live in [false, true] {
+            let mut p = if live {
+                input.add(&t.kernel())
+            } else {
+                input.clone()
+            };
+            for _ in 0..4 {
+                p = p.sin();
+            }
+            let field = p.add(&Kernel::y().mul(&t.kernel()));
+            let (k, d) = schedule(&field, shape, &[t], &model);
+            let (direct, other) = schedule(&field, shape, &[t], &costly);
+            assert!(other.indices.is_empty() && direct.buffer_data().next().is_none());
+            let mut tables = Tables::compile(&k, &d, &[t]);
+            if live {
+                assert_eq!(tables.size(), (1, 126));
+                for arg in [0., 0.25] {
+                    let first = tables.bind(&[arg]);
+                    let values = first[0].binding().1;
+                    for i in [0, 1, 63, 64, 125] {
+                        let expected = (i as f32 + 1.5 + arg).sin().sin().sin().sin();
+                        assert!(
+                            (values[i] - expected).abs() < 0.0001,
+                            "{i} {} {expected}",
+                            values[i]
+                        );
+                    }
+                }
+            } else {
+                assert_eq!(tables.size(), (0, 0));
+                let buffers = k.buffer_data().collect::<Vec<_>>();
+                assert_eq!(buffers.len(), 1);
+                assert_eq!(buffers[0].1.len(), 126);
+            }
+        }
+    }
+
+    #[test]
+    fn static_strip_is_archived_once_before_a_same_key_tint() {
+        use crate::lattice::manifold::{
+            Bands,
+            archive::{Archive, Loader},
+        };
+        let t = Uniform::new(0.);
+        let shape = [64, 32];
+        let key = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(2.)));
+        let mut p = key;
+        for _ in 0..4 {
+            p = p.sin();
+        }
+        let field = p.add(&t.kernel());
+        let (k, d) = schedule(&field, shape, &[t], &SearchModel::default());
+        let tables = Tables::compile_with_search(&k, &d, &[t]);
+        assert_eq!(tables.size(), (0, 0));
+        let code = tables.attach(
+            Manifold::compile_pixel_bands_with_search(
+                &k,
+                Bands {
+                    extent: shape,
+                    rows: 8,
+                },
+                &d.model,
+            ),
+            &d.prepare_shared_with_search(),
+        );
+        let mut archive = Archive::default();
+        tables.store(&code, &[t], &mut archive);
+        let _layout = archive.take_layout();
+        let (data, text) = archive.finish();
+        let strips = Loader::tables(&data);
+        assert_eq!(strips.len(), 1);
+        assert_eq!(strips[0].len(), 126);
+        assert_eq!(text.len(), 1, "static producer leaked into the runtime");
+        for tint in [0., 0.25] {
+            let mut block = code.block();
+            block.set(t, tint).unwrap();
+            let frame = code.with_uniforms(&block);
+            for y in [24, 0, 8, 16] {
+                let mut out = [0.; 64 * 8];
+                frame.collapse_rows(PlaneRegion::rows(64, y, 8), &mut out, 64);
+                for (i, pixel) in out.iter().enumerate() {
+                    let j = i % 64 + 2 * (y + i / 64);
+                    assert_eq!(*pixel, strips[0][j] + tint);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn number_strided_fold_terms_densely_without_changing_their_values() {
+        use pixelflow_ir::{Binder, Bound, ExprArena, Fold, Monoid, OpKind};
+        let binder = Binder::from_slot(0).unwrap();
+        for operator in [Monoid::SUM, Monoid::MIN, Monoid::MAX, Monoid::PRODUCT] {
+            let mut a = ExprArena::new();
+            let i = a.push_var(binder.var());
+            let mut v = i;
+            for _ in 0..3 {
+                v = a.push_binary(OpKind::Mul, v, i);
+            }
+            let x = a.push_var(0);
+            let y = a.push_var(1);
+            let u = a.push_binary(OpKind::Sub, x, v);
+            let body = a.push_binary(OpKind::Add, u, y);
+            let r = a.push_reduce(
+                Fold::strided(operator, binder, 3),
+                Bound::Lit(2),
+                Bound::Lit(14),
+                body,
+            );
+            let field = Kernel::from_parts(a, r);
+            let mut prices = SearchModel::default();
+            prices.calls.materialize.read = 1;
+            let (k, d) = schedule(&field, [64, 32], &[], &prices);
+            let mut tables = Tables::compile(&k, &d, &[]);
+            assert_eq!(tables.size(), (1, 4), "{operator:?}");
+            assert_eq!(tables.bind(&[])[0].binding().1, &[16., 625., 4096., 14641.]);
+        }
+    }
+    #[test]
     fn matrix_controls_the_index_cut_and_preserves_spatial_inputs() {
         let field = Kernel::min_over(5, |i| distance(i, &Kernel::y()));
         assert_eq!(plan_for(&field, [32, 4], &[]).0.size(), (0, 0));

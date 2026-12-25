@@ -1,5 +1,5 @@
-//! Restrict a closed sub-DAG to the representatives of its joint key.
-//! Its readers may depend on arbitrary frame state. The table never does.
+//! Restrict a sub-DAG to one representative per joint coordinate.
+//! Its live scalar inputs determine the table's lifetime.
 use super::*;
 use crate::representation::{JointKey, JointSort};
 use pixelflow_ir::LatticeShape;
@@ -9,13 +9,16 @@ impl Domain<'_> {
         &self,
         a: &ExprArena,
         root: ExprId,
-    ) -> BTreeMap<ExprId, BakedOffer> {
+    ) -> (BTreeMap<ExprId, BakedOffer>, BTreeMap<ExprId, Projection>) {
         let shape = LatticeShape::new(self.extent);
-        let cuts = JointKey::boundaries(a.term(root), shape);
-        let mut offers = BTreeMap::new();
+        let cuts = JointKey::boundaries(a.term(root), shape, self.varies);
         if cuts.is_empty() {
-            return offers;
+            return Default::default();
         }
+        let trace = std::env::var_os("PF_PATH_AUDIT").is_some()
+            || std::env::var_os("PF_COORDINATE_TRACE").is_some_and(|v| v == "1");
+        let mut closed = BTreeMap::new();
+        let mut changing = BTreeMap::new();
 
         // Making a table can force a previously guarded expression. A
         // mandatory reader suffices, otherwise require total arithmetic.
@@ -41,19 +44,16 @@ impl Domain<'_> {
                 }
             }
         }
-        for (node, sort) in cuts {
-            if differentiated[node] || (!needed[node] && !node.descendants().all(total)) {
+        for (node, sort, key) in cuts {
+            let id = a.id_of(node);
+            if key.keys() > CENTER_LIMIT
+                || differentiated[node]
+                || (!needed[node] && !node.descendants().all(total))
+            {
                 continue;
             }
-            let id = a.id_of(node);
             let mut body = ExprArena::new();
             let base = body.splice(a, id);
-            let Some(key) = JointKey::prove(body.term(base), shape, [0.5; 2]) else {
-                continue;
-            };
-            if key.keys() > CENTER_LIMIT {
-                continue;
-            }
             let decl = BufferDecl {
                 id: BufferIdentity::mint(),
                 width: key.keys(),
@@ -74,11 +74,8 @@ impl Domain<'_> {
                     body.push_ternary(OpKind::If, value, one, zero)
                 }
             };
-            let producer = Kernel::from_parts(body, stored);
-            assert!(
-                producer.uniforms().is_empty() && producer.buffers().is_empty(),
-                "joint coordinate producer has live captures"
-            );
+            let producer = self.close(body, stored);
+            let fixed = producer.uniforms().is_empty();
             let mut read = ExprArena::new();
             let half = read.push_const(0.5);
             let [x, y] = [0, 1].map(|i| {
@@ -100,20 +97,31 @@ impl Domain<'_> {
                 producers: vec![(decl, producer)],
                 persistent: None,
             };
-            assert!(
-                offers
-                    .insert(
-                        id,
-                        BakedOffer {
-                            projection,
-                            rows: None
-                        }
-                    )
-                    .is_none(),
-                "duplicate joint coordinate offer"
-            );
+            if trace {
+                eprintln!(
+                    "JOINT_OFFER {id:?} {:?} step={} keys={} closed={fixed}",
+                    decl.id,
+                    key.step(),
+                    key.keys()
+                );
+            }
+            if fixed {
+                let offer = BakedOffer {
+                    projection,
+                    rows: None,
+                };
+                assert!(
+                    closed.insert(id, offer).is_none(),
+                    "duplicate joint capture"
+                );
+            } else {
+                assert!(
+                    changing.insert(id, projection).is_none(),
+                    "duplicate joint refresh"
+                );
+            }
         }
-        offers
+        (closed, changing)
     }
 }
 
@@ -148,7 +156,7 @@ mod tests {
             varies: &|_| true,
             filtered: &|_| false,
         };
-        domain.joint(&a, root).into_values().collect()
+        domain.joint(&a, root).0.into_values().collect()
     }
 
     #[test]
@@ -174,6 +182,81 @@ mod tests {
         );
         let dynamic = Kernel::x().add(&Kernel::y().mul(&clock)).sin();
         assert!(cuts(&dynamic).is_empty(), "a varying slope cannot be baked");
+    }
+
+    #[test]
+    fn lifetime_changes_keep_both_the_prefix_and_the_live_reader() {
+        let t = Uniform::new(0.);
+        let prefix = base(2.).cos();
+        let live = prefix.add(&t.kernel()).sin();
+        let field = live.add(&Kernel::x());
+        let mut a = ExprArena::new();
+        let root = a.splice_term(field.term());
+        let prefix = a.splice_term(prefix.term());
+        let live = a.splice_term(live.term());
+        let domain = Domain {
+            extent: [64, 32],
+            varies: &|_| true,
+            filtered: &|_| false,
+        };
+        let (closed, changing) = domain.joint(&a, root);
+        assert_eq!((closed.len(), changing.len()), (1, 1));
+        assert_eq!(closed[&prefix].samples(), 126);
+        let (decl, body) = &changing[&live].producers[0];
+        assert_eq!([decl.width, decl.height], [126, 1]);
+        assert_eq!(body.uniforms(), t.kernel().uniforms());
+        let fixed = Domain {
+            varies: &|_| false,
+            ..domain
+        };
+        let (closed, changing) = fixed.joint(&a, root);
+        assert!(changing.is_empty());
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[&live].samples(), 126);
+    }
+
+    #[test]
+    fn keep_the_word_and_mask_decoders_for_changing_inputs() {
+        let t = Uniform::new(0.);
+        let mut a = ExprArena::new();
+        let q = a.splice_term(base(2.).add(&t.kernel()).term());
+        let x = a.push_var(0);
+        let zero = a.push_const(0.);
+        let word = a.push_unary(OpKind::Bits, q);
+        let xword = a.push_unary(OpKind::Bits, x);
+        let both = a.push_binary(OpKind::BitXor, word, xword);
+        let mask = a.push_binary(OpKind::Gt, q, zero);
+        let selected = a.push_ternary(OpKind::If, mask, both, xword);
+        let root = a.push_binary(OpKind::BitOr, selected, both);
+        let domain = Domain {
+            extent: [64, 32],
+            varies: &|_| true,
+            filtered: &|_| false,
+        };
+        let (_, changing) = domain.joint(&a, root);
+        for (id, decoder) in [(word, OpKind::Bits), (mask, OpKind::Gt)] {
+            let read = changing[&id].residual.root();
+            assert_eq!(read.kind(), decoder);
+            assert_eq!(read.kids()[0].kind(), OpKind::Gather);
+        }
+    }
+
+    #[test]
+    fn live_cuts_respect_derivatives_and_do_not_force_a_guarded_reciprocal() {
+        let t = Uniform::new(0.).kernel();
+        let q = base(2.).add(&t);
+        let gate = t.gt(&Kernel::constant(0.));
+        for field in [q.dx().add(&q), gate.select(q.recip(), Kernel::x())] {
+            let mut a = ExprArena::new();
+            let root = a.splice_term(field.term());
+            let domain = Domain {
+                extent: [64, 32],
+                varies: &|_| true,
+                filtered: &|_| false,
+            };
+            let (_, changing) = domain.joint(&a, root);
+            assert!(changing.is_empty());
+        }
     }
 
     #[test]

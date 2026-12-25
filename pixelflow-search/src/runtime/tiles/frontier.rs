@@ -1239,15 +1239,28 @@ impl FrameInput<'_> {
                 Default::default()
             }
         };
-        // Closed joint cuts use the ordinary CPU capture ABI. They do
-        // not require the opt-in moving-label or persistence schedules.
+        // Joint cuts use ordinary CPU captures or per-binding tables.
+        // Their proofs are independent of moving-label schedules.
         let mut captures: Vec<_> = captures.into_iter().collect();
         if exact_enabled && matches!(domains, super::Domains::WithIndices) {
-            let joint = domain.joint(&arena, root);
+            let (joint, refreshed) = domain.joint(&arena, root);
             if trace {
-                eprintln!("STORAGE_JOINT offers={}", joint.len());
+                eprintln!(
+                    "STORAGE_JOINT offers={} closed={} changing={}",
+                    joint.len() + refreshed.len(),
+                    joint.len(),
+                    refreshed.len()
+                );
             }
             captures.extend(joint);
+            // A rectangular table requires separate per-axis floors.
+            // Those cannot also prove a single, exact mixed-axis strip.
+            for (id, projection) in refreshed {
+                assert!(
+                    cells.insert(id, projection).is_none(),
+                    "two refresh recipes at joint site {id:?}"
+                );
+            }
         }
         let bake_proposals = captures.len();
         let mut retained = if matches!(
@@ -1313,6 +1326,13 @@ impl FrameInput<'_> {
                     baked_wins += 1;
                     let (id, offer) = captures[slot].take().expect("duplicate AOT cell selection");
                     let (read, recipe) = offer.split();
+                    if trace {
+                        eprintln!(
+                            "STORAGE_BAKED {id:?} {:?} samples={}",
+                            recipe.decl.id,
+                            recipe.samples()
+                        );
+                    }
                     baked.entry(recipe.decl.id).or_insert(recipe);
                     lookups.push((id, read));
                     continue;

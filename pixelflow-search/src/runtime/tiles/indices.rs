@@ -7,7 +7,7 @@ use crate::egraph::decision::SearchModel;
 use crate::egraph::extract::storage::Edges;
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
 use pixelflow_ir::{
-    ExprArena, ExprData, ExprId, Kernel, LatticeShape, OpKind, SideTable, Variance,
+    Bound, ExprArena, ExprData, ExprId, Fold, Kernel, LatticeShape, OpKind, SideTable, Variance,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -106,6 +106,43 @@ pub(super) fn close_bounds(
     });
 }
 
+// Number the visited terms, not the ambient integer interval. Both
+// products and sums are exact: 0 <= j*stride <= lo+j*stride < hi <= 2^24.
+// The gather consumes j directly, so even odd strides need no division.
+fn ordinal(a: &mut ExprArena, root: ExprId) -> Option<ExprId> {
+    let ExprData::Reduce(header) = *a.at(root) else {
+        panic!("ordinal projection requires a reduction");
+    };
+    let range = header
+        .known_range()
+        .expect("ordinal projection requires fixed bounds");
+    let fold = header.fold();
+    if range.range().start == 0 && range.stride() == 1 {
+        return Some(root);
+    }
+    let axis = fold.binder();
+    let body = a.at(root).kids()[0];
+    if body
+        .descendants()
+        .any(|n| matches!(n.get(), ExprData::Reduce(h) if h.fold().binder() == axis))
+    {
+        return None;
+    }
+    let body = a.id_of(body);
+    let j = a.push_var(axis.var());
+    let stride = a.push_const(range.stride() as f32);
+    let offset = a.push_const(range.range().start as f32);
+    let distance = a.push_binary(OpKind::Mul, j, stride);
+    let i = a.push_binary(OpKind::Add, offset, distance);
+    let mapped = a.substitute_vars_with(body, &[(axis.var(), i)]);
+    Some(a.push_reduce(
+        Fold::new(fold.monoid(), axis),
+        Bound::Lit(0),
+        Bound::Lit(range.len()),
+        mapped,
+    ))
+}
+
 impl Domains {
     pub(crate) fn offers(
         self,
@@ -127,9 +164,7 @@ impl Domains {
                 continue;
             };
             // The identity address i must be exact in an f32 gather.
-            if range.range().start != 0
-                || range.stride() != 1
-                || !(2..=1 << 24).contains(&range.len())
+            if !(2..=pixelflow_ir::Fold::EXACT_BOUND).contains(&range.len())
                 || node.free_index().is_some()
                 || !matches!(scopes[node], Variance::COORDS | Variance::X | Variance::Y)
             {
@@ -140,6 +175,9 @@ impl Domains {
             let site = a.id_of(node);
             let mut source = ExprArena::new();
             let raw = source.splice(a, site);
+            let Some(raw) = ordinal(&mut source, raw) else {
+                continue;
+            };
             // Apply the caller's fixed captures before computing support.
             let raw = pixelflow_ir::passes::rebuild_arena(&mut source, raw, |a, data, _| {
                 let ExprData::Uniform(u) = *data else {

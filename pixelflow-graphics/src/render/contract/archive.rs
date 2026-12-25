@@ -223,18 +223,20 @@ fn moving_overlay_keeps_one_closed_gradient_in_the_frame() {
     let distance = Kernel::x().sub(&center.kernel()).abs();
     let fade = Unit::ramp(8., 24., distance);
     let color = Rgba::new(shade.mul(&fade), fade.invert(), 1., 1.);
-    let scene = lattice.compile_scene(&color, [center]).unwrap();
-    let costly = pixelflow_core::lattice::materialize::platform_frame_model()
-        .reweighted([(("calls.materialize", "read"), 1_000_000)])
+    // The cubic is cheaper than an indexed load plus its address on the
+    // platform model. Admit both alternatives and vary just the read price.
+    let direct = lattice.compile_scene(&color, [center]).unwrap();
+    let free = pixelflow_core::lattice::materialize::platform_frame_model()
+        .reweighted([(("calls.materialize", "read"), 0)])
         .unwrap();
-    let direct = CpuScene::compile_with_search(
+    let scene = CpuScene::compile_with_search(
         &lattice,
         CpuField {
             color: &color,
             params: [center],
             sampling: None,
         },
-        &costly,
+        &free,
     )
     .unwrap();
     let captures = |scene: &CpuScene<1>| {
