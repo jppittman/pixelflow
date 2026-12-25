@@ -261,7 +261,7 @@ impl Lab<'_> {
 // Differentiate the one-hot loss table in GF(2), then contract with
 // measured integer regret. Product response includes simultaneous flips.
 fn gains(cost: [i64; 4]) -> [i64; 4] {
-    let out = std::array::from_fn(|i| {
+    std::array::from_fn(|i| {
         let mut gain = 0;
         for (j, &weight) in cost.iter().enumerate() {
             let f = Factor {
@@ -275,16 +275,15 @@ fn gains(cost: [i64; 4]) -> [i64; 4] {
         }
         assert_eq!(gain, cost[0] - cost[i], "incorrect Boolean pullback");
         gain
-    });
-    out
+    })
 }
 impl Plan {
     fn train(&self, p: &mut Local, bank: &mut Batch<'_>) {
         let alternatives = std::array::from_fn(|k| {
             let mut trial = p.clone();
-            for j in 0..2 {
+            for (j, axis) in self.axes.iter().enumerate() {
                 if k & (1 << j) != 0 {
-                    self.axes[j].toggle(&mut trial);
+                    axis.toggle(&mut trial);
                 }
             }
             trial
@@ -300,10 +299,10 @@ impl Plan {
             for j in 0..4 {
                 scores[j] = scores[j].checked_add(change[j]).unwrap();
             }
-            for j in 0..2 {
-                let row = self.axes[j].row.as_str();
+            for (axis, count) in self.axes.iter().zip(&mut visited) {
+                let row = axis.row.as_str();
                 if result.seen.iter().any(|v| v.changed.contains_key(row)) {
-                    visited[j] += 1;
+                    *count += 1;
                 }
             }
             writeln!(
