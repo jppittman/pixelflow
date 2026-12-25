@@ -79,3 +79,49 @@ specialization. Separate proposed sites, extraction wins, live tables,
 actual fills and demand. Filled elements include any unused edge slots.
 Never count offers as work eliminated. Use identical model, binding
 sequence, target, application limits and time ceiling in both arms.
+
+## Across bindings and callers
+
+Set `PF_COORDINATE_CLASSES=persistent` to offer a third alternative alongside
+direct evaluation and a fresh table. For each proved cut the compiler also
+constructs the expression on absolute integer labels. Substituting those
+labels must recover the original producer. Substituting each window origin
+plus its local coordinates must recover the ordinary table producer.
+These are the same two proofs regardless of whether the table gets kept.
+
+The [frame extractor](../../pixelflow-search/src/egraph/extract/storage.rs)
+prices retention through `calls.materialize` and `calls.reuse` with the same
+horizon and target prices as the rest of the frame. The retained table has
+its own buffer identity. The estimate includes the origin programs, key
+comparison, payload, producer, stores, reads and potential sibling windows.
+For an invariant body the prior is one cold grid and a shift by one cell
+per moving axis on subsequent bindings. If the body still has changing
+captures the estimate is a full refresh. Actual occupancy depends on
+movement and demand. These priors are tunable through the existing rows.
+The shift assumption itself is fixed. No new weights were trained.
+
+The [CPU binder](../../pixelflow-core/src/lattice/materialize/indices/resident.rs)
+groups equal producers by their full canonical expression and fixed
+captures. Each group sees one previous immutable snapshot per reader,
+plus new samples already computed in the current binding. Compare all
+remaining dynamic capture values in canonical order before intersecting
+rectangles in absolute label space. Equal windows share an allocation.
+Partial overlaps copy the hits and fill the missing rows or individual
+cells using the original arithmetic. An undemanded reader can keep its
+last window, so a later hit need not refer to the immediately preceding
+frame. Movement beyond the representable integer domain reports the
+fallback and invalidates that window. No table resource may escape the key.
+
+The residual always pays its address and read costs. The spatial and
+persistent arms both cover the full rectangular producer when its gate
+admits it. No pixel mask or range bound is inferred from a recorded play
+session. Retention is local to one prepared scene. Older snapshots held by
+clients stay immutable. The [archive](../../pixelflow-core/src/lattice/materialize/indices/archive.rs)
+stores the origin programs, family and input slots, and starts cold when
+linked. The original layout stays valid for schedules without retention.
+
+For tracing, `STORAGE_PERSIST_TOTAL` gives offers, wins, live tables and
+capacity. Each `RESIDENT` record gives a requested window, hits from the
+same reader and hits from another reader, then fresh evaluations and a
+fallback flag. Their three sample counts must sum to width times height.
+A `TABLE_FILL` record describes capacity even when the refresh was partial.

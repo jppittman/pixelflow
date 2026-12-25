@@ -34,7 +34,7 @@ impl CostFunction for Prices {
 }
 
 use crate::runtime::interactions::{SCALE, encode};
-use crate::runtime::tiles::indices::Projection;
+use crate::runtime::tiles::{Persistent, indices::Projection};
 use pixelflow_ir::{Node, OpKind, SideTable, Variance, arena::BufferDecl};
 
 pub(crate) fn ticks(prior: u128) -> i128 {
@@ -457,6 +457,7 @@ pub(crate) enum Storage {
     Plane(ExprId),
     Index(ExprId),
     Cells(ExprId),
+    Persistent(ExprId),
 }
 
 pub(crate) struct LinkedFrame<'a> {
@@ -469,65 +470,138 @@ pub(crate) struct FrameOffers<'a> {
     pub offers: &'a BTreeMap<ExprId, Option<Bake>>,
     pub projections: &'a BTreeMap<ExprId, Projection>,
     pub cells: &'a BTreeMap<ExprId, Projection>,
+    pub persistent: &'a BTreeMap<ExprId, Projection>,
 }
 
-/// Price a coordinate-class table on its own integer lattice. Production
-/// and stores recur at each dynamic bind, storage once per prepared plan.
-/// A closed table is generated only once even on a multi-frame horizon.
-fn table_price(
-    decl: BufferDecl,
-    producer: &pixelflow_ir::Kernel,
-    prices: crate::runtime::tiles::FramePrices<'_>,
-) -> (usize, i128) {
-    let model = prices.model.focused("cell.producer", producer.term());
-    let mut a = ExprArena::new();
-    let root = a.splice_term(producer.term());
-    let shape = LatticeShape::new([decl.width, decl.height]);
-    let work = Work::new(&a, shape, &model.costs);
-    let edges = Edges::new(&a, &model);
-    let horizon = u128::from(prices.frames.get());
-    let builds = if producer.uniforms().is_empty() {
-        1
-    } else {
-        horizon
-    };
-    let count = u128::from(decl.width) * u128::from(decl.height);
-    let mut input = Inputs {
-        planes: 1,
-        stores: count * builds,
-        bytes: count * size_of::<f32>() as u128,
-        ..Inputs::default()
-    };
-    let mut correction = 0i128;
-    for node in a.at(root).descendants() {
-        input.producer = input
-            .producer
-            .checked_add(work.price(node))
-            .expect("coordinate producer work overflow");
-        correction = correction
-            .checked_add(edges.on(shape, node))
-            .expect("coordinate producer edges overflow");
+#[derive(Default)]
+struct Refresh {
+    build: Inputs,
+    reuse: Inputs,
+    edges: i128,
+}
+
+impl Refresh {
+    fn charge(
+        &mut self,
+        body: &pixelflow_ir::Kernel,
+        model: &SearchModel,
+        regions: &[([u32; 2], u32)],
+    ) {
+        let mut a = ExprArena::new();
+        let root = a.splice_term(body.term());
+        let work = Work::new(&a, LatticeShape::POINT, &model.costs);
+        let edges = Edges::new(&a, model);
+        for &(grid, n) in regions {
+            if n == 0 || grid.contains(&0) {
+                continue;
+            }
+            let shape = LatticeShape::new(grid);
+            for node in a.at(root).descendants() {
+                self.build.producer = work
+                    .on(shape, node)
+                    .checked_mul(u128::from(n))
+                    .and_then(|v| self.build.producer.checked_add(v))
+                    .expect("coordinate producer work overflow");
+                self.edges = edges
+                    .on(shape, node)
+                    .checked_mul(i128::from(n))
+                    .and_then(|v| self.edges.checked_add(v))
+                    .expect("coordinate producer edges overflow");
+            }
+        }
     }
-    input.producer = input
-        .producer
-        .checked_mul(builds)
-        .expect("coordinate refresh work overflow");
-    let total = model.materialization_cost(input);
-    let prior = total.div_ceil(horizon);
-    let rounding = ticks(
-        prior
-            .checked_mul(horizon)
-            .expect("coordinate price overflow")
-            - total,
-    );
-    let correction = correction
-        .checked_mul(i128::try_from(builds).expect("build count overflow"))
-        .and_then(|v| v.checked_sub(rounding))
-        .expect("coordinate correction overflow");
-    (
-        usize::try_from(prior).expect("coordinate table exceeds usize"),
-        correction / i128::from(prices.frames.get()),
-    )
+}
+
+impl crate::runtime::tiles::FramePrices<'_> {
+    /// One cold grid. For invariant H, estimate a one-cell shift per moving
+    /// axis per later bind. This is an occupancy prior only. The runtime checks
+    /// actual labels and captures, using fresh production for every miss.
+    /// Distinct windows of one H expose potential sharing in the reuse row.
+    /// Unknown overlap is never guaranteed. Equal tables share one buffer leaf.
+    fn table_price(
+        &self,
+        decl: BufferDecl,
+        producer: &pixelflow_ir::Kernel,
+        retention: Option<(&Persistent, usize)>,
+    ) -> (usize, i128) {
+        use crate::egraph::decision::Site;
+        let model = self.model.focused("cell.producer", producer.term());
+        let grid = [decl.width, decl.height];
+        let frames = self.frames.get();
+        let horizon = u128::from(frames);
+        let count = u128::from(decl.width) * u128::from(decl.height);
+        let builds = if producer.uniforms().is_empty() {
+            1
+        } else {
+            frames
+        };
+        let mut cost = Refresh::default();
+        cost.build.planes = 1;
+        cost.build.bytes = count * size_of::<f32>() as u128;
+        cost.build.stores = count * u128::from(builds);
+        let mut reuse = 0;
+        if let Some((cue, siblings)) = retention {
+            let [dx, dy] = cue
+                .origins
+                .each_ref()
+                .map(|v| u32::from(!v.uniforms().is_empty()));
+            let key_bytes = 2 * size_of::<i32>() + cue.body.uniforms().len() * size_of::<f32>();
+            cost.build.bytes += key_bytes as u128;
+            cost.reuse.compare_bytes = key_bytes as u128 * horizon;
+            cost.reuse.shared_factors = siblings as u128;
+            for origin in &cue.origins {
+                cost.charge(origin, &model, &[([1, 1], frames)]);
+            }
+            if cue.body.uniforms().is_empty() {
+                let later = builds - 1;
+                let [w, h] = grid;
+                let overlap = u128::from(w - dx) * u128::from(h - dy) * u128::from(later);
+                cost.reuse.read = overlap;
+                // Changed windows copy overlapping samples into the snapshot,
+                // so the store count still includes the entire new rectangle.
+                cost.charge(
+                    producer,
+                    &model,
+                    &[(grid, 1), ([dx, h], later), ([w - dx, dy], later)],
+                );
+            } else {
+                cost.charge(producer, &model, &[(grid, builds)]);
+            }
+            reuse = model.evaluator().price(
+                Site::Call("reuse"),
+                crate::runtime::tiles::cache_cost::COLUMNS,
+                cost.reuse.row(),
+                model.calls.reuse.row(),
+            );
+            if std::env::var_os("PF_COORDINATE_TRACE").is_some() {
+                eprintln!(
+                    "PERSIST_PRICE {:?} {frames} {} {} {} {siblings} {reuse}",
+                    decl.id, cost.build.stores, cost.reuse.read, cost.build.producer
+                );
+            }
+        } else {
+            cost.charge(producer, &model, &[(grid, builds)]);
+        }
+        let total = model
+            .materialization_cost(cost.build)
+            .checked_add(reuse)
+            .expect("coordinate retention charge overflow");
+        let prior = total.div_ceil(horizon);
+        let rounding = ticks(
+            prior
+                .checked_mul(horizon)
+                .expect("coordinate price overflow")
+                - total,
+        );
+        let correction = cost
+            .edges
+            .checked_sub(rounding)
+            .expect("coordinate correction overflow");
+        (
+            usize::try_from(prior).expect("coordinate table exceeds usize"),
+            correction / i128::from(self.frames.get()),
+        )
+    }
 }
 
 /// One extraction for the whole linked frame. Opaque names denote planes
@@ -544,6 +618,7 @@ pub(crate) fn frame(
         offers,
         projections,
         cells,
+        persistent,
     }: FrameOffers<'_>,
 ) -> Result<(BTreeSet<Storage>, u128), Declined> {
     let mut graph = EGraph::new();
@@ -723,8 +798,30 @@ pub(crate) fn frame(
     // No second search, and no persistent equation. The cut proof covers
     // only this linked frame's origin, extent, bindings and address domain.
     // A repeated table is one Buffer leaf even with different address maps.
-    let mut pending_cells = Vec::with_capacity(cells.len());
-    for (&id, p) in cells {
+    let mut families = BTreeMap::<KernelKey, BTreeSet<BufferDecl>>::new();
+    for p in persistent.values() {
+        let cue = p
+            .persistent
+            .as_ref()
+            .expect("missing persistent coordinate program");
+        families
+            .entry(cue.body.term().key())
+            .or_default()
+            .insert(p.producers[0].0);
+    }
+    let fresh = cells
+        .iter()
+        .map(|(&id, p)| (id, Storage::Cells(id), p, None));
+    let retained = persistent.iter().map(|(&id, p)| {
+        let cue = p
+            .persistent
+            .as_ref()
+            .expect("missing persistent coordinate program");
+        let others = families[&cue.body.term().key()].len() - 1;
+        (id, Storage::Persistent(id), p, Some((cue, others)))
+    });
+    let mut pending_cells = Vec::with_capacity(cells.len() + persistent.len());
+    for (id, choice, p, retention) in fresh.chain(retained) {
         let [(decl, producer)] = p.producers.as_slice() else {
             panic!("a coordinate cut requires a single table");
         };
@@ -748,15 +845,12 @@ pub(crate) fn frame(
             .collect();
         let node = ENode::apply(OpKind::Gather, &operands);
         prices.tables.entry(*decl).or_insert_with(|| {
-            table_price(
-                *decl,
-                producer,
-                crate::runtime::tiles::FramePrices {
-                    extent,
-                    frames,
-                    model,
-                },
-            )
+            crate::runtime::tiles::FramePrices {
+                extent,
+                frames,
+                model,
+            }
+            .table_price(*decl, producer, retention)
         });
         graph.union(class, read);
         assert_eq!(
@@ -764,11 +858,11 @@ pub(crate) fn frame(
             graph.find(read),
             "coordinate offer refused"
         );
-        pending_cells.push((id, node));
+        pending_cells.push((id, node, choice));
     }
     graph.rebuild();
-    let mut cell_sites = BTreeMap::<ENode, Vec<ExprId>>::new();
-    for (id, node) in pending_cells {
+    let mut cell_sites = BTreeMap::<ENode, Vec<Storage>>::new();
+    for (id, node, choice) in pending_cells {
         let node = graph.as_frozen().canonical_node(node);
         let sites = cell_sites.entry(node).or_default();
         if sites.is_empty() {
@@ -787,7 +881,7 @@ pub(crate) fn frame(
                     .is_none()
             );
         }
-        sites.push(id);
+        sites.push(choice);
     }
     let root = graph.find(entry);
     let frozen = Frozen::new(graph.freeze(), root);
@@ -812,11 +906,8 @@ pub(crate) fn frame(
             }
             assert!(chosen.insert(id), "duplicated storage selection");
         } else if let Some(ids) = cell_sites.get(node) {
-            for &id in ids {
-                assert!(
-                    chosen.insert(Storage::Cells(id)),
-                    "duplicated coordinate selection"
-                );
+            for &choice in ids {
+                assert!(chosen.insert(choice), "duplicated coordinate selection");
             }
         }
     }
@@ -836,7 +927,7 @@ pub(crate) fn frame(
         eprintln!(
             "STORAGE_FRAME {} {} {} {} {} {} {}",
             arena.len(),
-            sites.len() + cells.len() - filtered,
+            sites.len() + cells.len() + persistent.len() - filtered,
             filtered,
             chosen.len() - sampled,
             sampled,
@@ -880,6 +971,7 @@ mod coordinate_storage_tests {
                         Projection {
                             residual: Kernel::from_parts(read, root),
                             producers: vec![(decl, producer.clone())],
+                            persistent: None,
                         }
                     )
                     .is_none()
@@ -906,6 +998,7 @@ mod coordinate_storage_tests {
                     offers: &BTreeMap::new(),
                     projections: &BTreeMap::new(),
                     cells: &cells,
+                    persistent: &BTreeMap::new(),
                 },
             )
             .unwrap();

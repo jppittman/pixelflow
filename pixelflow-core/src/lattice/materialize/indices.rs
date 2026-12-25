@@ -25,7 +25,9 @@ static TRACE: std::sync::LazyLock<bool> =
         v => panic!("expected PF_COORDINATE_TRACE=1 or unset, got {v:?}"),
     });
 
+mod resident;
 struct Producer {
+    resident: Option<resident::Window>,
     code: Manifold,
     block: UniformBlock,
     args: Vec<(usize, Uniform)>,
@@ -44,6 +46,7 @@ pub struct Tables(Vec<Producer>);
 /// and the scene's specialization guard separately.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TableLayout {
+    windows: Vec<Option<resident::Layout>>,
     residual: ProgramLayout,
     producers: Vec<(ProgramLayout, Vec<domain::Gate>)>,
 }
@@ -75,6 +78,11 @@ impl Tables {
             })
             .collect();
         TableLayout {
+            windows: self
+                .0
+                .iter()
+                .map(|p| p.resident.as_ref().map(|w| w.layout(params)))
+                .collect(),
             residual,
             producers,
         }
@@ -128,6 +136,7 @@ impl Decisions {
         let decls: Vec<_> = params.iter().map(|u| u.decl()).collect();
         let keys: Vec<_> = factors.iter().map(|(input, _)| input.id).collect();
         let mut readers = domain::readers(residual, &decls, &keys);
+        let mut families = resident::Families::default();
         let programs = factors
             .into_iter()
             .map(|(decl, body)| {
@@ -136,7 +145,14 @@ impl Decisions {
                 // This exact arithmetic is the term validated at the cut.
                 // Independently optimizing each port can give two readers
                 // different rounded values for the same hash or threshold.
-                let code = Manifold::regions_with(&body, input.extent(), [], &compile);
+                let resident = decisions.persistent.get(&decl.id).map(|h| {
+                    families.prepare(h, params, |k| {
+                        Manifold::regions_with(k, [1, 1], [], &compile)
+                    })
+                });
+                let edges = [[grid[0], 1], [1, 1]];
+                let regions = if resident.is_some() { &edges[..] } else { &[] };
+                let code = Manifold::regions_with(&body, grid, regions.iter().copied(), &compile);
                 let args = params
                     .iter()
                     .copied()
@@ -147,6 +163,7 @@ impl Decisions {
                     .remove(&decl.id)
                     .expect("index factor has no reader");
                 Producer {
+                    resident,
                     block: code.block(),
                     code,
                     args,
@@ -166,7 +183,13 @@ impl Tables {
     pub fn resident_entries(
         &self,
     ) -> impl Iterator<Item = &pixelflow_codegen::emit::CompiledKernel> {
-        self.0.iter().flat_map(|p| p.code.resident_entries())
+        self.0.iter().flat_map(|p| {
+            p.code.resident_entries().chain(
+                p.resident
+                    .iter()
+                    .flat_map(|w| w.origins.iter().flat_map(|o| o.code.resident_entries())),
+            )
+        })
     }
 
     /// Attach this schedule's frame inputs alongside lazily cached planes.
@@ -211,20 +234,17 @@ impl Tables {
         if trace {
             std::eprintln!("TABLE_BIND {}", self.0.len());
         }
+        let mut history = resident::History::before(self);
         self.0
             .iter_mut()
-            .map(|p| {
+            .enumerate()
+            .map(|(i, p)| {
                 if (!p.ready || !p.args.is_empty()) && p.gates.iter().all(|g| g.admits(values)) {
                     for &(slot, arg) in &p.args {
                         p.block.set(arg, values[slot]).expect("bind index input");
                     }
                     let [width, height] = p.input.extent().map(|v| v as usize);
-                    p.code.with_uniforms(&p.block).collapse_rows(
-                        PlaneRegion::at_index(width, height, 0, 0),
-                        Arc::make_mut(&mut p.samples).as_mut_slice(),
-                        width,
-                    );
-                    if trace {
+                    if history.fill(i, p, values) && trace {
                         std::eprintln!(
                             "TABLE_FILL {:?} {} {} {}",
                             p.input.declaration().id,

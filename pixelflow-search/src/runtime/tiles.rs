@@ -7,6 +7,7 @@ pub mod cache_cost;
 mod cofactor;
 mod coordinates;
 pub use cofactor::{Arm, Gate};
+pub use coordinates::Persistent;
 mod frontier;
 pub(crate) mod indices;
 pub use indices::Domains;

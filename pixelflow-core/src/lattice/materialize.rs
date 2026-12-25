@@ -186,6 +186,8 @@ pub struct Decisions {
     pub sampled: usize,
     recipes: Vec<(super::manifold::DiscreteParam, Kernel, [u32; 2])>,
     indices: Vec<(pixelflow_ir::arena::BufferDecl, Kernel)>,
+    persistent:
+        BTreeMap<pixelflow_ir::arena::BufferIdentity, pixelflow_search::runtime::tiles::Persistent>,
     // Only local reconstruction recipes extend the edge of the domain.
     filtered_recipes: usize,
     model: Arc<SearchModel>,
@@ -569,6 +571,7 @@ impl<'a> Plan<'a> {
             },
         )?;
         decisions.indices = placement.indices;
+        decisions.persistent = placement.persistent;
         decisions.calls = placement.calls;
         decisions.sampled = placement.filtered;
         decisions.retained = placement

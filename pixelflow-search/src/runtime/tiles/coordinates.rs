@@ -212,6 +212,24 @@ struct Site {
     shape: [u32; 2],
 }
 
+/// A pure cell function independent of the caller's coordinate map.
+/// A table at (i, j) stores body(origins[0] + i, origins[1] + j).
+#[derive(Clone)]
+pub struct Persistent {
+    /// Evaluate on absolute signed integer labels. Reuse requires the same
+    /// labels and the same values for all of this kernel's live captures.
+    pub body: Kernel,
+    /// Scalar integer minima for this caller, zero on an unused axis.
+    pub origins: [Kernel; 2],
+}
+
+struct Programs {
+    table: Kernel,
+    read: ExprArena,
+    addresses: [ExprId; 2],
+    persistent: Persistent,
+}
+
 /// The grid and fixed declarations for which the label bound is proved.
 /// Both endpoints and the producer must use this same specialization.
 pub(super) struct Domain<'a> {
@@ -301,18 +319,15 @@ impl Domain<'_> {
 
     // Construct the gather and its inverse together. Specializing the *whole*
     // floor operand at the endpoint preserves scaled warps and all captures.
-    fn programs(
-        &self,
-        a: &ExprArena,
-        site: &Site,
-        axes: &BTreeMap<ExprId, Axis>,
-    ) -> (Kernel, ExprArena, [ExprId; 2]) {
-        let varies = self.varies;
+    fn programs(&self, a: &ExprArena, site: &Site, axes: &BTreeMap<ExprId, Axis>) -> Programs {
         let mut read = ExprArena::new();
         let mut body = ExprArena::new();
+        let mut grid = ExprArena::new();
         let mut check = ExprArena::new();
         let mut addresses = [read.push_const(0.); 2];
+        let mut origins = addresses;
         let mut labels = vec![];
+        let mut local = vec![];
         let mut inverse = vec![];
         for (axis, &cut) in site.labels.iter().enumerate() {
             let Some(cut) = cut else { continue };
@@ -325,19 +340,58 @@ impl Domain<'_> {
                 "unaccounted coordinate at a cell origin"
             );
             addresses[axis] = read.push_binary(OpKind::Sub, cell, low);
-            let origin = body.splice(&read, low);
-            let index = body.push_var(k);
-            let recovered = body.push_binary(OpKind::Add, origin, index);
-            labels.push((cut, recovered));
-            inverse.push((recovered, check.splice(a, cut)));
+            origins[axis] = low;
+            let label = body.push_var(k);
+            labels.push((cut, label));
+            inverse.push((label, check.splice(a, cut)));
+            let origin = grid.splice(&read, low);
+            let index = grid.push_var(k);
+            let recovered = grid.push_binary(OpKind::Add, origin, index);
+            local.push((label, recovered));
         }
-        let table = body.splice_replacing(a, site.id, &labels);
-        assert!(body.free_index(table).is_none(), "open coordinate producer");
+        // H(Lx, Ly) must reproduce the open source, including every capture.
+        // Constructing H in its own arena excludes even unused warp arguments.
+        let h = body.splice_replacing(a, site.id, &labels);
         assert_eq!(
-            check.splice_replacing(&body, table, &inverse),
+            check.splice_replacing(&body, h, &inverse),
             check.splice(a, site.id),
             "cell substitution lost a varying input"
         );
+        // The ordinary table and persistent reads use the same H. Relabeling
+        // local indices by the two origins inverts the gather subtraction.
+        let table = grid.splice_replacing(&body, h, &local);
+        for ((label, _), &(expected, recovered)) in inverse.iter_mut().zip(&local) {
+            assert_eq!(*label, expected, "incorrect coordinate axis");
+            *label = recovered;
+        }
+        assert_eq!(
+            check.splice_replacing(&grid, table, &inverse),
+            check.splice(a, site.id),
+            "rebased cell producer changed the expression"
+        );
+        let origins = origins.map(|low| {
+            let mut scalar = ExprArena::new();
+            let root = scalar.splice(&read, low);
+            self.close(scalar, root)
+        });
+        Programs {
+            table: self.close(grid, table),
+            read,
+            addresses,
+            persistent: Persistent {
+                body: self.close(body, h),
+                origins,
+            },
+        }
+    }
+
+    fn close(&self, mut body: ExprArena, table: ExprId) -> Kernel {
+        let varies = self.varies;
+        assert!(
+            body.buffers().is_empty(),
+            "coordinate producer reads storage"
+        );
+        assert!(body.free_index(table).is_none(), "open coordinate producer");
         // Close only declared constants, after proving the open expression.
         // Splicing the live fragment drops now unused argument declarations.
         if body
@@ -355,9 +409,9 @@ impl Domain<'_> {
             });
             let mut closed = ExprArena::new();
             let id = closed.splice(&body, table);
-            return (Kernel::from_parts(closed, id), read, addresses);
+            return Kernel::from_parts(closed, id);
         }
-        (Kernel::from_parts(body, table), read, addresses)
+        Kernel::from_parts(body, table)
     }
 
     pub(super) fn offers(&self, a: &ExprArena, root: ExprId) -> BTreeMap<ExprId, Projection> {
@@ -366,7 +420,12 @@ impl Domain<'_> {
         let mut shared = BTreeMap::new();
         let mut output = BTreeMap::new();
         for site in sites {
-            let (table, mut read, [x, y]) = self.programs(a, &site, &axes);
+            let Programs {
+                table,
+                mut read,
+                addresses: [x, y],
+                persistent,
+            } = self.programs(a, &site, &axes);
             let (decl, producer) = shared
                 .entry((table.term().key(), site.shape))
                 .or_insert_with(|| {
@@ -390,6 +449,7 @@ impl Domain<'_> {
             let projection = Projection {
                 residual: Kernel::from_parts(read, r),
                 producers: vec![(*decl, producer.clone())],
+                persistent: Some(persistent),
             };
             assert!(
                 output.insert(site.id, projection).is_none(),
@@ -442,6 +502,12 @@ mod tests {
             let p = lookup(&field, [960, 540]).expect("missing scaled cell");
             let (decl, g) = &p.producers[0];
             assert_eq!([decl.width, decl.height], shape);
+            let h = p.persistent.as_ref().expect("missing hash decomposition");
+            assert!(h.body.uniforms().is_empty());
+            assert_eq!(h.origins[0].uniforms(), &[kick.decl()]);
+            assert_eq!(h.origins[1].uniforms(), &[bob.decl()]);
+            let unwarped = lookup(&hash, [960, 540]).unwrap().persistent.unwrap();
+            assert_eq!(h.body.term().canonical(), unwarped.body.term().canonical());
             for leaf in [g, &p.residual] {
                 assert!(leaf.uniforms().contains(&kick.decl()));
                 assert!(leaf.uniforms().contains(&bob.decl()));
@@ -455,7 +521,33 @@ mod tests {
             }
             .offers(&a, id);
             assert!(fixed[&id].producers[0].1.uniforms().is_empty());
+            let h = fixed[&id].persistent.as_ref().unwrap();
+            assert!(h.origins.iter().all(|o| o.uniforms().is_empty()));
         }
+    }
+
+    #[test]
+    fn separate_body_captures_from_the_moving_window() {
+        let offset = Uniform::new(-21.);
+        let phase = Uniform::new(0.25);
+        let col = Kernel::x().add(&offset.kernel()).floor();
+        let field = col.add(&phase.kernel()).sin();
+        let p = lookup(&field, [48, 32]).unwrap();
+        let h = p.persistent.unwrap();
+        assert_eq!(h.body.uniforms(), &[phase.decl()]);
+        assert_eq!(h.origins[0].uniforms(), &[offset.decl()]);
+        assert_eq!(
+            h.origins[1].term().canonical(),
+            Kernel::constant(0.).term().canonical()
+        );
+        let local = h.origins[0].add(&Kernel::x());
+        let table = h.body.at(local, Kernel::y()).linked();
+        assert_eq!(
+            table.term().canonical(),
+            p.producers[0].1.term().canonical()
+        );
+        let restored = h.body.at(&col, Kernel::y()).linked();
+        assert_eq!(restored.term().canonical(), field.term().canonical());
     }
 
     #[test]

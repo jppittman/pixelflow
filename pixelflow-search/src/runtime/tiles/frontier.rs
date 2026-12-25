@@ -147,6 +147,9 @@ pub struct LinkedCall {
 pub struct FramePlacement {
     /// Discrete inputs consumed by selected index projections.
     pub indices: Vec<(pixelflow_ir::arena::BufferDecl, Kernel)>,
+    /// Selected absolute-label tables, indexed by their residual binding.
+    /// The ordinary zero-based producer remains in `indices` for each entry.
+    pub persistent: BTreeMap<pixelflow_ir::arena::BufferIdentity, super::Persistent>,
     pub residual: Kernel,
     pub calls: usize,
     pub filtered: usize,
@@ -1119,7 +1122,8 @@ impl<'a> Frontier<'a> {
             Err(std::env::VarError::NotPresent) => Coordinates::Off,
             Ok(s) if s == "off" => Coordinates::Off,
             Ok(s) if s == "on" => Coordinates::On,
-            value => panic!("PF_COORDINATE_CLASSES must be on or off, got {value:?}"),
+            Ok(s) if s == "persistent" => Coordinates::Persistent,
+            value => panic!("PF_COORDINATE_CLASSES must be off, on or persistent, got {value:?}"),
         };
         input.place(prices, read, mode)
     }
@@ -1182,10 +1186,10 @@ impl FrameInput<'_> {
             || std::env::var_os("PF_COORDINATE_TRACE").is_some_and(|v| v == "1");
         let started = trace.then(std::time::Instant::now);
         let mut cells = match (mode, exact_enabled, domains) {
-            (Coordinates::On, true, super::Domains::WithIndices) => {
+            (Coordinates::On | Coordinates::Persistent, true, super::Domains::WithIndices) => {
                 super::coordinates::Domain { extent, varies }.offers(&arena, root)
             }
-            (Coordinates::On, _, _) => {
+            (Coordinates::On | Coordinates::Persistent, _, _) => {
                 if trace {
                     eprintln!("COORDINATE_DECLINED requires exact frame and table bindings");
                 }
@@ -1193,6 +1197,12 @@ impl FrameInput<'_> {
             }
             (Coordinates::Off, _, _) => BTreeMap::new(),
         };
+        let mut retained = if matches!(mode, Coordinates::Persistent) {
+            persistent_choices(&cells)
+        } else {
+            BTreeMap::new()
+        };
+        let alternatives = retained.len();
         let proof_us = started.map(|t| t.elapsed().as_micros());
         let proposals = cells.len();
         let (selected, rank) = crate::egraph::extract::storage::frame(
@@ -1206,6 +1216,7 @@ impl FrameInput<'_> {
                 offers: &offers,
                 projections: &projected,
                 cells: &cells,
+                persistent: &retained,
             },
         )
         .map_err(|reason| crate::runtime::OptimizationError::Admission { unit: None, reason })?;
@@ -1215,11 +1226,50 @@ impl FrameInput<'_> {
         let mut indexed = Vec::new();
         let mut lookups = Vec::new();
         let mut tables = std::collections::BTreeSet::new();
+        let mut persistent = BTreeMap::new();
+        let mut active = 0usize;
         for site in selected {
             let id = match site {
                 Storage::Plane(id) => id,
-                Storage::Cells(id) => {
-                    let p = cells.remove(&id).expect("coordinate choice without recipe");
+                Storage::Cells(id) | Storage::Persistent(id) => {
+                    let p = match site {
+                        Storage::Persistent(_) => {
+                            active += 1;
+                            let p = retained.remove(&id).expect("missing persistent table");
+                            let decl = p.producers[0].0;
+                            let cue = p
+                                .persistent
+                                .as_ref()
+                                .expect("missing absolute label program");
+                            let shared = persistent.entry(decl.id).or_insert_with(|| cue.clone());
+                            assert_eq!(
+                                shared.body.term().canonical(),
+                                cue.body.term().canonical(),
+                                "shared persistent table has two absolute label programs"
+                            );
+                            for (bound, expected) in shared.origins.iter().zip(&cue.origins) {
+                                assert_eq!(
+                                    bound.term().canonical(),
+                                    expected.term().canonical(),
+                                    "shared persistent table has different origins"
+                                );
+                            }
+                            if trace {
+                                eprintln!(
+                                    "STORAGE_PERSIST {id:?} {:?} {} {} {}",
+                                    decl.id,
+                                    decl.width,
+                                    decl.height,
+                                    cue.body.uniforms().len()
+                                );
+                            }
+                            p
+                        }
+                        Storage::Cells(_) => {
+                            cells.remove(&id).expect("coordinate choice without recipe")
+                        }
+                        _ => unreachable!("unrecognized table choice"),
+                    };
                     for (decl, body) in p.producers {
                         if trace {
                             eprintln!(
@@ -1273,6 +1323,7 @@ impl FrameInput<'_> {
             frames,
         };
         let count = filtered.len();
+        lookups.sort_unstable_by_key(|(id, _)| *id);
         let winners = lookups.len();
         filtered.extend(indexed);
         let residual = view.lower(
@@ -1287,6 +1338,7 @@ impl FrameInput<'_> {
         );
         let live = &residual.link_signature().expanded.buffers;
         indices.retain(|_, (decl, _)| live.contains(decl));
+        persistent.retain(|id, _| indices.contains_key(id));
         if let Some(proof_us) = proof_us {
             tables.retain(|d| live.contains(d));
             let samples: u128 = tables
@@ -1298,9 +1350,21 @@ impl FrameInput<'_> {
                 "STORAGE_CELLS {proposals} {winners} {} {bytes} {samples} {proof_us}",
                 tables.len(),
             );
+            if matches!(mode, Coordinates::Persistent) {
+                let retained_cells = tables
+                    .iter()
+                    .filter(|d| persistent.contains_key(&d.id))
+                    .map(|d| u128::from(d.width) * u128::from(d.height))
+                    .sum::<u128>();
+                eprintln!(
+                    "STORAGE_PERSIST_TOTAL {alternatives} {active} {} {retained_cells}",
+                    persistent.len()
+                );
+            }
         }
         Ok(FramePlacement {
             indices: indices.into_values().collect(),
+            persistent,
             residual,
             calls,
             filtered: count,
@@ -1314,6 +1378,54 @@ impl FrameInput<'_> {
 enum Coordinates {
     Off,
     On,
+    Persistent,
+}
+
+/// Each storage protocol has its own binding identity even if its address
+/// expression is identical. A physical table shared by multiple readers
+/// keeps a single identity within that protocol.
+fn persistent_choices(
+    cells: &BTreeMap<ExprId, super::indices::Projection>,
+) -> BTreeMap<ExprId, super::indices::Projection> {
+    use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+    let mut inputs = BTreeMap::new();
+    let mut proposals = BTreeMap::new();
+    for (&id, p) in cells {
+        let Some(cue) = &p.persistent else { continue };
+        let [(old, fallback)] = p.producers.as_slice() else {
+            panic!("a coordinate projection requires exactly one table");
+        };
+        let key = (
+            old.id,
+            cue.body.term().key(),
+            cue.origins.each_ref().map(|k| k.term().key()),
+        );
+        let decl = *inputs.entry(key).or_insert_with(|| BufferDecl {
+            id: BufferIdentity::mint(),
+            ..*old
+        });
+        let mut source = ExprArena::new();
+        let root = source.splice_term(p.residual.term());
+        let old_slot = source.declare_buffer(*old);
+        let old_leaf = source.push_buffer(old_slot);
+        let mut read = ExprArena::new();
+        let slot = read.declare_buffer(decl);
+        let leaf = read.push_buffer(slot);
+        let root = read.splice_replacing(&source, root, &[(old_leaf, leaf)]);
+        assert!(
+            proposals
+                .insert(
+                    id,
+                    super::indices::Projection {
+                        residual: Kernel::from_parts(read, root),
+                        producers: vec![(decl, fallback.clone())],
+                        persistent: Some(cue.clone()),
+                    }
+                )
+                .is_none()
+        );
+    }
+    proposals
 }
 
 #[cfg(test)]
@@ -1367,6 +1479,7 @@ mod coordinate_tests {
         assert!(dear.indices.is_empty());
         assert_eq!(dear.rank, direct.rank);
         let cheap = plan(Coordinates::On, Domains::WithIndices, 1);
+        assert!(cheap.persistent.is_empty());
         assert!(cheap.rank < direct.rank);
         let [(decl, producer)] = cheap.indices.as_slice() else {
             panic!("expected a single two-dimensional table");
@@ -1383,5 +1496,16 @@ mod coordinate_tests {
                 .descendants()
                 .any(|n| n.kind() == OpKind::Floor)
         );
+        let retained = plan(Coordinates::Persistent, Domains::WithIndices, 1);
+        assert!(retained.rank < cheap.rank);
+        let [(input, fallback)] = retained.indices.as_slice() else {
+            panic!("expected the persistent table's fallback producer");
+        };
+        assert_eq!(retained.residual.buffers(), &[*input]);
+        assert_eq!(retained.persistent.len(), 1);
+        let cue = &retained.persistent[&input.id];
+        assert!(cue.body.uniforms().is_empty());
+        assert!(cue.origins.iter().all(|k| k.uniforms().len() == 1));
+        assert_eq!(fallback.uniforms().len(), 1);
     }
 }
