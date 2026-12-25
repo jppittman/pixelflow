@@ -459,6 +459,7 @@ pub(crate) enum Storage {
     Cells(ExprId),
     Persistent(ExprId),
     Baked(ExprId),
+    Update(usize),
 }
 
 pub(crate) struct LinkedFrame<'a> {
@@ -473,6 +474,7 @@ pub(crate) struct FrameOffers<'a> {
     pub cells: &'a BTreeMap<ExprId, Projection>,
     pub persistent: &'a BTreeMap<ExprId, Projection>,
     pub baked: &'a BTreeMap<ExprId, crate::runtime::tiles::BakedOffer>,
+    pub updates: &'a [crate::runtime::tiles::UpdateOffer],
 }
 
 #[derive(Default)]
@@ -515,6 +517,56 @@ impl Refresh {
 }
 
 impl crate::runtime::tiles::FramePrices<'_> {
+    // A guarded read is shared by the test and the value. Refresh only
+    // the proved support. Assume every binding changes until a fitted
+    // model prices reuse. Static captures are charged once per producer.
+    fn update_price(&self, offer: &crate::runtime::tiles::UpdateOffer) -> (usize, i128) {
+        let model = self.model.focused("cell.update", offer.producer.term());
+        let frames = self.frames.get();
+        let horizon = u128::from(frames);
+        let mut cost = Refresh::default();
+        let mut widths = BTreeMap::<u32, u32>::new();
+        for &(x, end) in offer.update.spans.rows() {
+            if end > x {
+                *widths.entry(end - x).or_default() += 1;
+            }
+        }
+        let regions: Vec<_> = widths.iter().map(|(&w, &n)| ([w, 1], n)).collect();
+        cost.charge(&offer.producer, &model, &regions);
+        let work = cost.build.producer;
+        cost.build.producer = work.checked_mul(horizon).expect("update work overflow");
+        cost.build.stores = u128::from(offer.update.spans.samples()) * horizon;
+        cost.build.bytes =
+            u128::from(offer.decl.width) * u128::from(offer.decl.height) * size_of::<f32>() as u128;
+        cost.build.compare_bytes =
+            offer.producer.uniforms().len() as u128 * size_of::<f32>() as u128 * horizon;
+        cost.build.planes = 1;
+        cost.build.programs = 1 + widths.len() as u128;
+        let total = model.materialization_cost(cost.build);
+        let prior = total.div_ceil(horizon);
+        let correction = ticks(prior.checked_mul(horizon).expect("update price overflow") - total);
+        let mut edges = cost
+            .edges
+            .checked_mul(i128::from(model.calls.materialize.producer))
+            .and_then(|e| e.checked_sub(correction / i128::from(frames)))
+            .expect("update edge price overflow");
+        let mut units = usize::try_from(prior).expect("update price exceeds usize");
+        for c in &offer.update.captures {
+            let (p, e) = self.baked_price(c.decl, &c.producer, c.samples());
+            units = units.checked_add(p).expect("capture price overflow");
+            edges = edges.checked_add(e).expect("capture edge overflow");
+        }
+        if std::env::var_os("PF_COORDINATE_TRACE").is_some() {
+            eprintln!(
+                "UPDATE_PRICE {:?} samples={} captures={} work={work} prior={units}",
+                offer.decl.id,
+                offer.update.spans.samples(),
+                offer.update.captures.len()
+            );
+        }
+        (units, edges)
+    }
+
     // The artifact owns the bytes. Price the offline work independently of
     // runtime producer work. Loading the immutable capture writes every slot,
     // including any padding. A shared Buffer leaf incurs the charge once.
@@ -664,6 +716,7 @@ pub(crate) fn frame(
         cells,
         persistent,
         baked,
+        updates,
     }: FrameOffers<'_>,
 ) -> Result<(BTreeSet<Storage>, u128), Declined> {
     let mut graph = EGraph::new();
@@ -912,6 +965,43 @@ pub(crate) fn frame(
         );
         pending_cells.push((id, node, choice));
     }
+    // A single implication proves the *whole* branch. Neither the guarded
+    // value nor its sentinel is globally interchangeable with the original
+    // scalar. Register the alternative at If and identify it by its private
+    // Gather, so no mixed selection can observe the sentinel.
+    for (slot, offer) in updates.iter().enumerate() {
+        let class = classes[arena.at(offer.site)].expect("unreachable guarded offer");
+        let (result, nodes) =
+            crate::egraph::insert::storage_classes(offer.residual.term(), &mut graph)?;
+        let branch = offer.residual.root();
+        assert_eq!(branch.kind(), OpKind::If);
+        let test = branch.kids()[0];
+        assert_eq!(test.kind(), OpKind::Gt);
+        let gather = test.kids()[0];
+        assert_eq!(gather.kind(), OpKind::Gather);
+        let operands: Vec<_> = gather
+            .children()
+            .map(|c| nodes[c].expect("missing guarded read operand"))
+            .collect();
+        let node = ENode::apply(OpKind::Gather, &operands);
+        let price = crate::runtime::tiles::FramePrices {
+            extent,
+            frames,
+            model,
+        }
+        .update_price(offer);
+        assert!(
+            prices.tables.insert(offer.decl, price).is_none(),
+            "duplicate update table"
+        );
+        graph.union(class, result);
+        assert_eq!(
+            graph.find(class),
+            graph.find(result),
+            "guarded alternative refused"
+        );
+        pending_cells.push((offer.site, node, Storage::Update(slot)));
+    }
     graph.rebuild();
     let mut cell_sites = BTreeMap::<ENode, Vec<Storage>>::new();
     for (id, node, choice) in pending_cells {
@@ -979,7 +1069,7 @@ pub(crate) fn frame(
         eprintln!(
             "STORAGE_FRAME {} {} {} {} {} {} {}",
             arena.len(),
-            sites.len() + cells.len() + persistent.len() + baked.len() - filtered,
+            sites.len() + cells.len() + persistent.len() + baked.len() + updates.len() - filtered,
             filtered,
             chosen.len() - sampled,
             sampled,
@@ -1052,6 +1142,7 @@ mod coordinate_storage_tests {
                     cells: &cells,
                     persistent: &BTreeMap::new(),
                     baked: &BTreeMap::new(),
+                    updates: &[],
                 },
             )
             .unwrap();

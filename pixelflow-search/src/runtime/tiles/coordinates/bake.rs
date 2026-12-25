@@ -5,6 +5,9 @@
 use super::*;
 use std::sync::Arc;
 
+mod update;
+pub(crate) use update::UpdateOffer;
+pub use update::{CellSpans, CellUpdate};
 type Rows = Arc<[(u32, u32)]>;
 
 /// A selected closed table. The loader receives only its ordinary buffer.
@@ -272,7 +275,8 @@ impl Demand {
     }
 }
 
-fn demand(a: &ExprArena, frame: &Readers) -> SideTable<Demand> {
+fn demand(a: &ExprArena, frame: &Readers) -> (SideTable<Demand>, Vec<(ExprId, Disk)>) {
+    let mut gates = Vec::new();
     let mut need = a.dag().side_table(Demand::Dead);
     let mut protection = a.dag().side_table(Protection::None);
     need[a.at(frame.root)] = Demand::All;
@@ -289,6 +293,7 @@ fn demand(a: &ExprArena, frame: &Readers) -> SideTable<Demand> {
             && let Some(disk) = gate(a, n.kids()[0], &mut protection)
         {
             let k = n.kids();
+            gates.push((a.id_of(n), disk));
             need[k[0]].include(Demand::Inside(disk));
             need[k[1]].include(Demand::Inside(disk));
             need[k[2]].include(d);
@@ -310,7 +315,7 @@ fn demand(a: &ExprArena, frame: &Readers) -> SideTable<Demand> {
             }
         }
     }
-    need
+    (need, gates)
 }
 
 #[derive(Clone)]
@@ -342,77 +347,96 @@ impl Grid {
     }
 }
 
-pub(super) fn offers<'a>(
-    a: &ExprArena,
-    frame: &Readers,
-    sites: impl Iterator<Item = (&'a Site, &'a Projection)>,
-) -> BTreeMap<ExprId, BakedOffer> {
-    let need = demand(a, frame);
-    let mut disks = BTreeMap::new();
-    let mut shared = BTreeMap::new();
-    let mut offers = BTreeMap::new();
-    for (site, p) in sites {
-        let cue = p.persistent.as_ref().expect("missing absolute cell body");
-        if !cue.body.uniforms().is_empty() {
-            continue;
-        }
-        let [(old, table)] = p.producers.as_slice() else {
-            panic!("expected one cell producer")
-        };
-        let supported = match need[a.at(site.id)] {
-            Demand::Inside(disk) if disk.labels.map(Some) == site.labels => {
-                disks.entry(disk).or_insert_with(|| disk.grid()).clone()
-            }
-            _ => None,
-        };
-        let (producer, mut read, [x, y], shape, rows) = if let Some(grid) = supported {
-            let (k, r, addr) = grid.absolute(a, site, &cue.body);
-            (k, r, addr, grid.shape, grid.rows)
-        } else if table.uniforms().is_empty() {
-            let mut r = ExprArena::new();
-            let mut original = ExprArena::new();
-            let root = original.splice_term(p.residual.term());
-            let addr =
-                [1, 2].map(|i| r.splice(&original, original.id_of(original.at(root).kids()[i])));
-            (table.clone(), r, addr, [old.width, old.height], None)
+/// The coordinate cuts of a linked field, before any table wins.
+/// Both immutable captures and varying updates use these exact labels.
+pub(super) struct CellField<'a> {
+    pub(super) domain: &'a Domain<'a>,
+    pub(super) arena: &'a ExprArena,
+    pub(super) sites: &'a [Site],
+    pub(super) cells: &'a BTreeMap<ExprId, Projection>,
+}
+impl CellField<'_> {
+    pub(super) fn offers(
+        &self,
+        frame: &Readers,
+        mode: Coordinates,
+    ) -> (BTreeMap<ExprId, BakedOffer>, Vec<UpdateOffer>) {
+        let a = self.arena;
+        let sites = self.sites;
+        let cells = self.cells;
+        let (need, gates) = demand(a, frame);
+        let updates = if matches!(mode, Coordinates::Update) {
+            self.updates(gates)
         } else {
-            continue;
+            Vec::new()
         };
-        assert!(
-            producer.uniforms().is_empty() && producer.buffers().is_empty(),
-            "AOT producer not closed"
-        );
-        let key = (producer.term().key(), shape, rows.clone());
-        let (decl, prior) = shared.entry(key).or_insert_with(|| {
-            (
-                BufferDecl {
-                    id: BufferIdentity::mint(),
-                    width: shape[0],
-                    height: shape[1],
-                },
-                producer.clone(),
-            )
-        });
-        assert_eq!(
-            prior.term().canonical(),
-            producer.term().canonical(),
-            "AOT producer key collision"
-        );
-        let buf = read.declare_buffer(*decl);
-        let r = read.push_gather(buf, x, y);
-        let projection = Projection {
-            residual: Kernel::from_parts(read, r),
-            producers: vec![(*decl, producer)],
-            persistent: None,
-        };
-        assert!(
-            offers
-                .insert(site.id, BakedOffer { projection, rows })
-                .is_none(),
-            "duplicate AOT offer"
-        );
+        let mut disks = BTreeMap::new();
+        let mut shared = BTreeMap::new();
+        let mut offers = BTreeMap::new();
+        for site in sites {
+            let p = &cells[&site.id];
+            let cue = p.persistent.as_ref().expect("missing absolute cell body");
+            if !cue.body.uniforms().is_empty() {
+                continue;
+            }
+            let [(old, table)] = p.producers.as_slice() else {
+                panic!("expected one cell producer")
+            };
+            let supported = match need[a.at(site.id)] {
+                Demand::Inside(disk) if disk.labels.map(Some) == site.labels => {
+                    disks.entry(disk).or_insert_with(|| disk.grid()).clone()
+                }
+                _ => None,
+            };
+            let (producer, mut read, [x, y], shape, rows) = if let Some(grid) = supported {
+                let (k, r, addr) = grid.absolute(a, site, &cue.body);
+                (k, r, addr, grid.shape, grid.rows)
+            } else if table.uniforms().is_empty() {
+                let mut r = ExprArena::new();
+                let mut original = ExprArena::new();
+                let root = original.splice_term(p.residual.term());
+                let addr = [1, 2]
+                    .map(|i| r.splice(&original, original.id_of(original.at(root).kids()[i])));
+                (table.clone(), r, addr, [old.width, old.height], None)
+            } else {
+                continue;
+            };
+            assert!(
+                producer.uniforms().is_empty() && producer.buffers().is_empty(),
+                "AOT producer not closed"
+            );
+            let key = (producer.term().key(), shape, rows.clone());
+            let (decl, prior) = shared.entry(key).or_insert_with(|| {
+                (
+                    BufferDecl {
+                        id: BufferIdentity::mint(),
+                        width: shape[0],
+                        height: shape[1],
+                    },
+                    producer.clone(),
+                )
+            });
+            assert_eq!(
+                prior.term().canonical(),
+                producer.term().canonical(),
+                "AOT producer key collision"
+            );
+            let buf = read.declare_buffer(*decl);
+            let r = read.push_gather(buf, x, y);
+            let projection = Projection {
+                residual: Kernel::from_parts(read, r),
+                producers: vec![(*decl, producer)],
+                persistent: None,
+            };
+            assert!(
+                offers
+                    .insert(site.id, BakedOffer { projection, rows })
+                    .is_none(),
+                "duplicate AOT offer"
+            );
+        }
+        (offers, updates)
     }
-    offers
 }
 
 #[cfg(test)]
@@ -465,7 +489,7 @@ mod tests {
             .options(&a, root, Coordinates::Bake)
         };
 
-        let (ordinary, captured) = options(d);
+        let (ordinary, captured, _) = options(d);
         assert!(ordinary.contains_key(&id), "full moving grid stays legal");
         assert!(
             !captured.contains_key(&id),
@@ -488,7 +512,7 @@ mod tests {
         let inputs = [&u, &label].map(|k| a.splice_term(k.term()));
         let root = a.splice_term(field.term());
         for site in inputs {
-            let (ordinary, baked) = Domain {
+            let (ordinary, baked, _) = Domain {
                 extent: [16, 16],
                 varies: &|_| true,
                 filtered: &|n| n == site,

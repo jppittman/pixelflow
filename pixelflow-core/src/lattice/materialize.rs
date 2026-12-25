@@ -187,6 +187,8 @@ pub struct Decisions {
     recipes: Vec<(super::manifold::DiscreteParam, Kernel, [u32; 2])>,
     indices: Vec<(pixelflow_ir::arena::BufferDecl, Kernel)>,
     baked: Vec<pixelflow_search::runtime::tiles::BakedCells>,
+    updates:
+        BTreeMap<pixelflow_ir::arena::BufferIdentity, pixelflow_search::runtime::tiles::CellUpdate>,
     persistent:
         BTreeMap<pixelflow_ir::arena::BufferIdentity, pixelflow_search::runtime::tiles::Persistent>,
     // Only local reconstruction recipes extend the edge of the domain.
@@ -588,6 +590,7 @@ impl<'a> Plan<'a> {
         )?;
         decisions.indices = placement.indices;
         decisions.baked = placement.baked;
+        decisions.updates = placement.updates;
         decisions.persistent = placement.persistent;
         decisions.calls = placement.calls;
         decisions.sampled = placement.filtered;

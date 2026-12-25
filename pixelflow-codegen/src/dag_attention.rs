@@ -444,6 +444,7 @@ mod tests {
             ("cell", "cell.producer"),
             ("cell.producer", "cell.bake"),
             ("cell.bake", "cell.producer"),
+            ("cell.update", "cell.bake"),
         ] {
             policy.gates[0].scope = scope.into();
             let model = policy.model();

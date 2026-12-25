@@ -193,3 +193,43 @@ contains every active label. Ordinary moving grids remain candidates
 when their own address proofs hold. Unrelated filtered reads leave the
 proof intact. The check considers all eligible filtered sites before
 extraction, so it can miss opportunities when a competing filter loses.
+
+### Refreshing a bounded set when a scalar changes
+
+Set `PF_COORDINATE_CLASSES=update` during CPU frame planning to include the
+`bake` candidates and [guarded updates](../../pixelflow-search/src/runtime/tiles/coordinates/bake/update.rs).
+Let \(L\) be the two absolute integer labels, \(u\) the changing scalars,
+and \(P(L,u)\) a guard whose true set lies in a proved disk for every
+binding. If the true branch uses a scalar \(R(L,u)>0\), define
+
+\[
+ S(L,u) = \operatorname{if}(P(L,u), R(L,u), 0).
+\]
+
+The entire expression `if P then F(R) else B` can use
+`if S > 0 then F(S) else B`. Other uses of R keep their original meaning.
+Only the whole conditional enters the same equivalence class. A single
+private gather supplies both the test and the value. The current proof
+requires a positive literal lower bound via Max, a closed guard after
+cutting the labels and the same interpolation checks as the disk proof.
+
+The [frame extractor](../../pixelflow-search/src/egraph/extract/storage.rs)
+can choose the original schedule, a direct evaluation of S on the
+support, or a version with closed label expressions lifted as one group.
+The `cell.bake` scope prices each immutable capture. The `cell.update`
+scope uses the same `calls.materialize` row for the remaining producer,
+stores, key comparison, allocated bytes and programs. Work is priced at
+each actual row width, assuming one update per frame. This conservative
+estimate omits savings from repeated keys and the cost of copying a
+still-live snapshot. The ordinary `cell` scope prices the shared read.
+
+A zero border makes a clamped read outside the support inactive. For
+example, 88 live cells in a 10 by 10 square occupy 12 by 12 slots after
+padding. An update runs only the 88 cell computations. The archived
+producer retains immutable inputs and row spans. Its first demanded bind
+fills the table. Later binds compare only the producer's remaining scalar
+arguments with the last successful key. A translation used solely in the
+address leaves that key unchanged. A live prior frame retains its original
+table through copy-on-write. The mutable table owner still binds serially.
+With `PF_COORDINATE_TRACE=1`, inspect `UPDATE_PRICE`, `STORAGE_UPDATE`,
+`UPDATE_FILL` and `UPDATE_HIT` separately from the timing run.

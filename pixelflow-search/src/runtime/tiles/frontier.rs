@@ -146,6 +146,8 @@ pub struct LinkedCall {
 /// The extraction result. Each specialization has its own distinct rooted
 /// expression and may be evaluated under the same policy as the general one.
 pub struct FramePlacement {
+    /// Live tables with fixed, bounded support and changing scalar inputs.
+    pub updates: BTreeMap<pixelflow_ir::arena::BufferIdentity, super::CellUpdate>,
     /// Immutable inputs to evaluate during preparation and carry in the scene.
     pub baked: Vec<super::BakedCells>,
     /// Discrete inputs consumed by selected index projections.
@@ -1131,8 +1133,11 @@ impl<'a> Frontier<'a> {
             Ok(s) if s == "on" => Coordinates::On,
             Ok(s) if s == "persistent" => Coordinates::Persistent,
             Ok(s) if s == "bake" => Coordinates::Bake,
+            Ok(s) if s == "update" => Coordinates::Update,
             value => {
-                panic!("PF_COORDINATE_CLASSES must be off, on, persistent or bake, got {value:?}")
+                panic!(
+                    "PF_COORDINATE_CLASSES must be off, on, persistent, bake or update, got {value:?}"
+                )
             }
         };
         input.place(prices, read, mode)
@@ -1210,7 +1215,7 @@ impl FrameInput<'_> {
             varies,
             filtered: &|id| offers.get(&id).is_some_and(Option::is_some),
         };
-        let (mut cells, mut captures) = match (mode, exact_enabled, domains) {
+        let (mut cells, mut captures, updates) = match (mode, exact_enabled, domains) {
             (Coordinates::Off, _, _) => Default::default(),
             (_, true, super::Domains::WithIndices) => domain.options(&arena, root, mode),
             _ => {
@@ -1221,7 +1226,10 @@ impl FrameInput<'_> {
             }
         };
         let bake_proposals = captures.len();
-        let mut retained = if matches!(mode, Coordinates::Persistent | Coordinates::Bake) {
+        let mut retained = if matches!(
+            mode,
+            Coordinates::Persistent | Coordinates::Bake | Coordinates::Update
+        ) {
             persistent_choices(&cells)
         } else {
             BTreeMap::new()
@@ -1242,6 +1250,7 @@ impl FrameInput<'_> {
                 cells: &cells,
                 persistent: &retained,
                 baked: &captures,
+                updates: &updates,
             },
         )
         .map_err(|reason| crate::runtime::OptimizationError::Admission { unit: None, reason })?;
@@ -1253,11 +1262,28 @@ impl FrameInput<'_> {
         let mut tables = std::collections::BTreeSet::new();
         let mut persistent = BTreeMap::new();
         let mut baked = BTreeMap::new();
+        let update_proposals = updates.len();
+        let mut updates: Vec<_> = updates.into_iter().map(Some).collect();
+        let mut changing = BTreeMap::new();
         let mut active = 0usize;
         let mut baked_wins = 0usize;
         for site in selected {
             let id = match site {
                 Storage::Plane(id) => id,
+                Storage::Update(slot) => {
+                    let offer = updates[slot].take().expect("duplicate update selection");
+                    let d = offer.decl;
+                    assert!(
+                        indices.insert(d.id, (d, offer.producer)).is_none(),
+                        "update binding reused"
+                    );
+                    assert!(
+                        changing.insert(d.id, offer.update).is_none(),
+                        "duplicate update binding"
+                    );
+                    lookups.push((offer.site, offer.residual));
+                    continue;
+                }
                 Storage::Baked(id) => {
                     baked_wins += 1;
                     let offer = captures.remove(&id).expect("missing AOT cell proof");
@@ -1359,7 +1385,7 @@ impl FrameInput<'_> {
         };
         let count = filtered.len();
         lookups.sort_unstable_by_key(|(id, _)| *id);
-        let winners = lookups.len() - baked_wins;
+        let winners = lookups.len() - baked_wins - changing.len();
         filtered.extend(indexed);
         let residual = view.lower(
             Cuts {
@@ -1374,8 +1400,20 @@ impl FrameInput<'_> {
         let live = &residual.link_signature().expanded.buffers;
         indices.retain(|_, (decl, _)| live.contains(decl));
         persistent.retain(|id, _| indices.contains_key(id));
+        changing.retain(|id, _| indices.contains_key(id));
+        if trace && matches!(mode, Coordinates::Update) {
+            eprintln!(
+                "STORAGE_UPDATE offers={update_proposals} live={} samples={} captures={}",
+                changing.len(),
+                changing
+                    .values()
+                    .map(|u| u64::from(u.spans.samples()))
+                    .sum::<u64>(),
+                changing.values().map(|u| u.captures.len()).sum::<usize>()
+            );
+        }
         baked.retain(|_, recipe| live.contains(&recipe.decl));
-        if trace && matches!(mode, Coordinates::Bake) {
+        if trace && matches!(mode, Coordinates::Bake | Coordinates::Update) {
             eprintln!(
                 "STORAGE_BAKE offers={bake_proposals} wins={baked_wins} live={} samples={}",
                 baked.len(),
@@ -1393,7 +1431,10 @@ impl FrameInput<'_> {
                 "STORAGE_CELLS {proposals} {winners} {} {bytes} {samples} {proof_us}",
                 tables.len(),
             );
-            if matches!(mode, Coordinates::Persistent | Coordinates::Bake) {
+            if matches!(
+                mode,
+                Coordinates::Persistent | Coordinates::Bake | Coordinates::Update
+            ) {
                 let retained_cells = tables
                     .iter()
                     .filter(|d| persistent.contains_key(&d.id))
@@ -1406,6 +1447,7 @@ impl FrameInput<'_> {
             }
         }
         Ok(FramePlacement {
+            updates: changing,
             baked: baked.into_values().collect(),
             indices: indices.into_values().collect(),
             persistent,
@@ -1601,4 +1643,75 @@ fn build_work_price_alone_reverses_immutable_storage() {
     let expensive = plan(1_000_000);
     assert!(expensive.baked.is_empty());
     assert!(cheap.rank < expensive.rank);
+}
+
+#[cfg(test)]
+#[test]
+fn guarded_value_and_test_are_one_priced_choice() {
+    use super::Domains;
+    use pixelflow_ir::Uniform;
+    let [motion, g] = [Uniform::new(0.), Uniform::new(0.)];
+    let k = Kernel::constant;
+    let label = |a: Kernel| a.sub(&motion.kernel()).div(&k(8.)).floor();
+    let x = label(Kernel::x());
+    let y = label(Kernel::y());
+    let dist = x.mul(&k(8.)).hypot(&y.mul(&k(8.)));
+    let amount = g
+        .kernel()
+        .min(&k(1.))
+        .mul(&k(20.))
+        .sub(&dist.div(&k(1.)))
+        .max(&k(0.));
+    let scale = x
+        .add(&y)
+        .sin()
+        .sin()
+        .sin()
+        .add(&k(2.))
+        .mul(&amount)
+        .max(&k(0.5));
+    let field = amount
+        .gt(&k(0.))
+        .select(Kernel::x().div(&scale).add(&scale), 0.);
+    let plan = |build, refresh| {
+        let model = SearchModel::default().with_fixed_focus(move |scope, _| match scope {
+            "cell.update" => vec![(("calls.materialize", "producer"), refresh)],
+            "cell.bake" => vec![(("calls.materialize", "body_work"), build)],
+            _ => Vec::new(),
+        });
+        FrameInput {
+            field: &field,
+            params: &[motion, g],
+            collect: None,
+            exact_enabled: true,
+            domains: Domains::WithIndices,
+            varies: &|_| true,
+        }
+        .place(
+            FramePrices {
+                extent: [128, 128],
+                frames: NonZeroU32::new(30).unwrap(),
+                model: &model,
+            },
+            |_, _| panic!("unexpected plane"),
+            Coordinates::Update,
+        )
+        .unwrap()
+    };
+    let cheap = plan(0, 1);
+    assert_eq!(cheap.updates.len(), 1);
+    let update = cheap.updates.values().next().unwrap();
+    assert_eq!(update.spans.samples(), 21);
+    assert!(!update.captures.is_empty());
+    let [(decl, producer)] = cheap.indices.as_slice() else {
+        panic!("expected one scalar table")
+    };
+    assert_eq!(producer.uniforms(), &[g.decl()]);
+    assert_eq!([decl.width, decl.height], [7, 7]);
+    assert_eq!(cheap.residual.root().kind(), OpKind::If);
+    assert_eq!(cheap.residual.root().kids()[0].kind(), OpKind::Gt);
+    let direct = plan(1_000_000, 1);
+    assert_eq!(direct.updates.len(), 1);
+    assert!(direct.updates.values().next().unwrap().captures.is_empty());
+    assert!(plan(0, 1_000_000).updates.is_empty());
 }

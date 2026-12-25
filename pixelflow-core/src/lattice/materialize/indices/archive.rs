@@ -44,7 +44,10 @@ impl Tables {
     pub fn store(&self, program: &Manifold, params: &[Uniform], writer: &mut Archive) {
         let layout = self.layout(program, params);
         assert!(self.0.len() < WITH_WINDOWS, "too many index producers");
-        let extended = self.0.iter().any(|p| p.resident.is_some());
+        let extended = self
+            .0
+            .iter()
+            .any(|p| p.resident.is_some() || p.update.is_some());
         if extended {
             writer.word(WITH_WINDOWS);
         }
@@ -68,9 +71,20 @@ impl Tables {
                     .collect::<Vec<_>>(),
             );
             if extended {
-                writer.word(producer.resident.is_some().into());
-                if let Some(window) = &producer.resident {
-                    window.store(writer, params);
+                match (&producer.resident, &producer.update) {
+                    (None, None) => writer.word(0),
+                    (Some(window), None) => {
+                        writer.word(1);
+                        window.store(writer, params);
+                    }
+                    (None, Some(u)) => {
+                        writer.word(2);
+                        for &(x, end) in u.spans.rows() {
+                            writer.bits(x);
+                            writer.bits(end);
+                        }
+                    }
+                    _ => panic!("conflicting cell protocols"),
                 }
             }
         }
@@ -98,12 +112,19 @@ impl Tables {
                 inputs.push(input);
                 let gates = reader.gates();
                 let args = reader.slots().into_iter().map(|i| (i, params[i])).collect();
-                let resident = match extended.then(|| reader.word()) {
-                    None | Some(0) => None,
-                    Some(1) => Some(resident::Window::load(reader, params)),
+                let (resident, update) = match extended.then(|| reader.word()) {
+                    None | Some(0) => (None, None),
+                    Some(1) => (Some(resident::Window::load(reader, params)), None),
+                    Some(2) => {
+                        let rows = (0..grid[1])
+                            .map(|_| (reader.bits(), reader.bits()))
+                            .collect();
+                        (None, Some(Update::new(CellSpans::new(grid, rows))))
+                    }
                     Some(tag) => panic!("invalid cell window tag {tag}"),
                 };
                 Producer {
+                    update,
                     block: code.block(),
                     code,
                     args,

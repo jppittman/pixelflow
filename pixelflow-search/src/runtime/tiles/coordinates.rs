@@ -13,8 +13,8 @@ use pixelflow_ir::{ExprArena, ExprData, ExprId, Kernel, Lit, Node, OpKind, SideT
 use std::collections::BTreeMap;
 
 mod bake;
-pub use bake::BakedCells;
-pub(crate) use bake::BakedOffer;
+pub use bake::{BakedCells, CellSpans, CellUpdate};
+pub(crate) use bake::{BakedOffer, UpdateOffer};
 
 #[derive(Clone, Copy)]
 pub(super) enum Coordinates {
@@ -22,6 +22,7 @@ pub(super) enum Coordinates {
     On,
     Persistent,
     Bake,
+    Update,
 }
 
 const CENTER_LIMIT: u32 = 1 << 23;
@@ -459,7 +460,11 @@ impl Domain<'_> {
         a: &ExprArena,
         root: ExprId,
         mode: Coordinates,
-    ) -> (BTreeMap<ExprId, Projection>, BTreeMap<ExprId, BakedOffer>) {
+    ) -> (
+        BTreeMap<ExprId, Projection>,
+        BTreeMap<ExprId, BakedOffer>,
+        Vec<UpdateOffer>,
+    ) {
         assert!(!self.extent.contains(&0), "empty frame extent");
         let mut frame = Readers {
             root,
@@ -505,16 +510,19 @@ impl Domain<'_> {
                 "duplicate coordinate offer"
             );
         }
-        let captures = if matches!(mode, Coordinates::Bake) && !sites.is_empty() {
-            bake::offers(
-                a,
-                &frame,
-                sites.iter().map(|site| (site, &output[&site.id])),
-            )
-        } else {
-            BTreeMap::new()
-        };
-        (output, captures)
+        let (captures, updates) =
+            if matches!(mode, Coordinates::Bake | Coordinates::Update) && !sites.is_empty() {
+                bake::CellField {
+                    domain: self,
+                    arena: a,
+                    sites: &sites,
+                    cells: &output,
+                }
+                .offers(&frame, mode)
+            } else {
+                Default::default()
+            };
+        (output, captures, updates)
     }
 }
 

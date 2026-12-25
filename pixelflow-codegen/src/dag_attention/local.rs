@@ -78,6 +78,7 @@ impl Local {
                 "cell",
                 "cell.producer",
                 "cell.bake",
+                "cell.update",
                 "resident",
                 "producer",
                 "row",
@@ -203,6 +204,7 @@ impl Local {
                                 | "cell"
                                 | "cell.producer"
                                 | "cell.bake"
+                                | "cell.update"
                                 | "caller"
                                 | "tile"
                                 | "peel"
