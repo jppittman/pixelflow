@@ -8,6 +8,23 @@ use crate::{
 };
 use alloc::{sync::Arc, vec, vec::Vec};
 
+fn storage([width, height]: [u32; 2]) -> Arc<Vec<f32>> {
+    assert!(width > 0 && height > 0, "empty table grid");
+    let count = (width as usize)
+        .checked_mul(height as usize)
+        .expect("table grid overflow");
+    Arc::new(vec![0.; count])
+}
+
+// Profiling reads this switch once per process, outside the table loop.
+extern crate std;
+static TRACE: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| match std::env::var("PF_COORDINATE_TRACE") {
+        Ok(v) if v == "1" => true,
+        Err(std::env::VarError::NotPresent) => false,
+        v => panic!("expected PF_COORDINATE_TRACE=1 or unset, got {v:?}"),
+    });
+
 struct Producer {
     code: Manifold,
     block: UniformBlock,
@@ -115,7 +132,7 @@ impl Decisions {
             .into_iter()
             .map(|(decl, body)| {
                 let input = DiscreteParam::for_declaration(decl);
-                let [n, _] = input.extent();
+                let grid = input.extent();
                 // This exact arithmetic is the term validated at the cut.
                 // Independently optimizing each port can give two readers
                 // different rounded values for the same hash or threshold.
@@ -136,7 +153,7 @@ impl Decisions {
                     input,
                     gates: reader.gates,
                     ready: false,
-                    samples: Arc::new(vec![0.; n as usize]),
+                    samples: storage(grid),
                 }
             })
             .collect();
@@ -145,7 +162,7 @@ impl Decisions {
 }
 
 impl Tables {
-    /// All prepared one-dimensional producer entries in table order.
+    /// All prepared producer entries in table order.
     pub fn resident_entries(
         &self,
     ) -> impl Iterator<Item = &pixelflow_codegen::emit::CompiledKernel> {
@@ -190,6 +207,10 @@ impl Tables {
         // subnormal inputs as raster workers. Restore the binding thread's
         // floating-point mode before returning the immutable snapshot.
         let _guard = unsafe { crate::FastMathGuard::new() };
+        let trace = *TRACE;
+        if trace {
+            std::eprintln!("TABLE_BIND {}", self.0.len());
+        }
         self.0
             .iter_mut()
             .map(|p| {
@@ -197,12 +218,21 @@ impl Tables {
                     for &(slot, arg) in &p.args {
                         p.block.set(arg, values[slot]).expect("bind index input");
                     }
-                    let n = p.samples.len();
+                    let [width, height] = p.input.extent().map(|v| v as usize);
                     p.code.with_uniforms(&p.block).collapse_rows(
-                        PlaneRegion::at_index(n, 1, 0, 0),
+                        PlaneRegion::at_index(width, height, 0, 0),
                         Arc::make_mut(&mut p.samples).as_mut_slice(),
-                        n,
+                        width,
                     );
+                    if trace {
+                        std::eprintln!(
+                            "TABLE_FILL {:?} {} {} {}",
+                            p.input.declaration().id,
+                            width,
+                            height,
+                            p.args.len()
+                        );
+                    }
                     p.ready = true;
                 }
                 p.input.snapshot(p.samples.clone())
@@ -305,6 +335,29 @@ mod tests {
         assert_eq!(original, layout(3., 0.));
         assert_ne!(original, layout(2., 0.));
         assert_ne!(original, layout(3., 1.));
+    }
+
+    #[test]
+    fn rectangular_producer_rebinds_at_integer_lattice_points() {
+        let slot = DiscreteParam::new([7, 3]);
+        let arg = Uniform::new(0.);
+        let y = Kernel::y().mul(&Kernel::constant(10.));
+        let body = Kernel::x().add(&y).add(&arg.kernel());
+        let read = slot.nearest();
+        let choices = Decisions {
+            indices: vec![(slot.declaration(), body)],
+            ..Decisions::default()
+        };
+        let mut tables = Tables::compile_with_search(&read, &choices, &[arg]);
+        assert_eq!(tables.size(), (1, 21));
+        let first = tables.bind(&[-4.]);
+        let next = tables.bind(&[2.]);
+        for (buffer, offset) in [(&first, -4.), (&next, 2.)] {
+            let (_, values) = buffer[0].binding();
+            for (i, &value) in values.iter().enumerate() {
+                assert_eq!(value, offset + (i % 7 + 10 * (i / 7)) as f32);
+            }
+        }
     }
 
     #[test]

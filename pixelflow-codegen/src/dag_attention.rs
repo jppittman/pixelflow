@@ -440,6 +440,23 @@ mod tests {
             price
         );
         assert_eq!(outer.exploration.applications.fixed, 768);
+        for (scope, other) in [("cell", "cell.producer"), ("cell.producer", "cell")] {
+            policy.gates[0].scope = scope.into();
+            let model = policy.model();
+            assert_eq!(
+                model.focused(scope, left.term()).calls.materialize.read,
+                price ^ 1
+            );
+            assert_eq!(
+                model.focused(scope, right.term()).calls.materialize.read,
+                price
+            );
+            assert_eq!(
+                model.focused(other, left.term()).calls.materialize.read,
+                price
+            );
+        }
+        policy.gates[0].scope = "index".into();
         policy.gates[0].keys.push(Key {
             path: vec![1],
             token: 0x301,

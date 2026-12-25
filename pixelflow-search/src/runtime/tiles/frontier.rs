@@ -181,6 +181,7 @@ struct Cuts<'a> {
     extent: [u32; 2],
     chosen: &'a [(ExprId, Variance)],
     filtered: Vec<(ExprId, Kernel)>,
+    cells: Vec<(ExprId, Kernel)>,
 }
 
 type Collect<'a> = dyn FnMut(&ExprArena, ExprId, &[LinkedCall]) -> Vec<(ExprId, Bake)> + 'a;
@@ -953,6 +954,7 @@ impl Frontier<'_> {
                 extent,
                 chosen: &sites,
                 filtered: Vec::new(),
+                cells: Vec::new(),
             },
             varies,
             read,
@@ -965,6 +967,7 @@ impl Frontier<'_> {
             extent,
             chosen,
             filtered,
+            cells,
         }: Cuts<'_>,
         varies: impl Fn(&pixelflow_ir::arena::UniformDecl) -> bool,
         mut read: impl FnMut(Kernel, [u32; 2]) -> Kernel,
@@ -987,7 +990,7 @@ impl Frontier<'_> {
                 restore
             );
         }
-        if chosen.is_empty() && filtered.is_empty() && !specialize {
+        if chosen.is_empty() && filtered.is_empty() && cells.is_empty() && !specialize {
             if !restore {
                 return Kernel::from_parts(self.arena.clone(), self.root)
                     .with_reachable_buffers_from(self.field);
@@ -1024,6 +1027,18 @@ impl Frontier<'_> {
                 spatial.project_coordinates([Kernel::x(), Kernel::y()], Kernel::constant(0.));
             let read = plane.at(x, y).linked();
             replacements.push((id, out.splice_term(read.term())));
+        }
+        // A cell lookup is an actual node in the selected graph, so any
+        // cuts or capture substitutions under its address must survive.
+        // Intern the maps beside the linked source to recover common nodes.
+        // Cells arrive in source (child before parent) order.
+        if !cells.is_empty() {
+            let mut source = self.arena.clone();
+            for (id, lookup) in cells {
+                let key = source.splice_term(lookup.term());
+                let read = out.splice_replacing(&source, key, &replacements);
+                replacements.push((id, read));
+            }
         }
         if restore {
             self.keep_applications(&mut out, &mut replacements);
@@ -1100,6 +1115,22 @@ impl<'a> Frontier<'a> {
         prices: FramePrices<'_>,
         read: impl FnMut(Kernel, [u32; 2]) -> Kernel,
     ) -> Result<FramePlacement, crate::runtime::OptimizationError> {
+        let mode = match std::env::var("PF_COORDINATE_CLASSES") {
+            Err(std::env::VarError::NotPresent) => Coordinates::Off,
+            Ok(s) if s == "off" => Coordinates::Off,
+            Ok(s) if s == "on" => Coordinates::On,
+            value => panic!("PF_COORDINATE_CLASSES must be on or off, got {value:?}"),
+        };
+        input.place(prices, read, mode)
+    }
+}
+impl FrameInput<'_> {
+    fn place(
+        self,
+        prices: FramePrices<'_>,
+        read: impl FnMut(Kernel, [u32; 2]) -> Kernel,
+        mode: Coordinates,
+    ) -> Result<FramePlacement, crate::runtime::OptimizationError> {
         let FrameInput {
             field,
             params,
@@ -1107,7 +1138,7 @@ impl<'a> Frontier<'a> {
             exact_enabled,
             domains,
             varies,
-        } = input;
+        } = self;
         let FramePrices {
             extent,
             frames,
@@ -1147,6 +1178,23 @@ impl<'a> Frontier<'a> {
         let edges = Edges::new(&arena, model);
         use crate::egraph::extract::storage::{FrameOffers, LinkedFrame, Storage};
         let mut projected = domains.offers(&arena, &scopes, varies);
+        let trace = std::env::var_os("PF_PATH_AUDIT").is_some()
+            || std::env::var_os("PF_COORDINATE_TRACE").is_some_and(|v| v == "1");
+        let started = trace.then(std::time::Instant::now);
+        let mut cells = match (mode, exact_enabled, domains) {
+            (Coordinates::On, true, super::Domains::WithIndices) => {
+                super::coordinates::Domain { extent, varies }.offers(&arena, root)
+            }
+            (Coordinates::On, _, _) => {
+                if trace {
+                    eprintln!("COORDINATE_DECLINED requires exact frame and table bindings");
+                }
+                BTreeMap::new()
+            }
+            (Coordinates::Off, _, _) => BTreeMap::new(),
+        };
+        let proof_us = started.map(|t| t.elapsed().as_micros());
+        let proposals = cells.len();
         let (selected, rank) = crate::egraph::extract::storage::frame(
             LinkedFrame {
                 arena: &arena,
@@ -1157,6 +1205,7 @@ impl<'a> Frontier<'a> {
             FrameOffers {
                 offers: &offers,
                 projections: &projected,
+                cells: &cells,
             },
         )
         .map_err(|reason| crate::runtime::OptimizationError::Admission { unit: None, reason })?;
@@ -1164,9 +1213,37 @@ impl<'a> Frontier<'a> {
         let mut filtered = Vec::new();
         let mut indices = BTreeMap::new();
         let mut indexed = Vec::new();
+        let mut lookups = Vec::new();
+        let mut tables = std::collections::BTreeSet::new();
         for site in selected {
             let id = match site {
                 Storage::Plane(id) => id,
+                Storage::Cells(id) => {
+                    let p = cells.remove(&id).expect("coordinate choice without recipe");
+                    for (decl, body) in p.producers {
+                        if trace {
+                            eprintln!(
+                                "STORAGE_CELL {id:?} {:?} {} {} {}",
+                                decl.id,
+                                decl.width,
+                                decl.height,
+                                body.uniforms().len()
+                            );
+                        }
+                        tables.insert(decl);
+                        let (prev, prior) = indices
+                            .entry(decl.id)
+                            .or_insert_with(|| (decl, body.clone()));
+                        assert_eq!(*prev, decl, "shared table extent changed");
+                        assert_eq!(
+                            prior.term().canonical(),
+                            body.term().canonical(),
+                            "shared coordinate table has two producers"
+                        );
+                    }
+                    lookups.push((id, p.residual));
+                    continue;
+                }
                 Storage::Index(id) => {
                     let p = projected.remove(&id).expect("index choice without recipe");
                     for (decl, body) in p.producers {
@@ -1184,7 +1261,7 @@ impl<'a> Frontier<'a> {
             }
         }
         let calls = applications.as_ref().map_or(0, |a| a.sites.len());
-        let view = Self {
+        let view = Frontier {
             field,
             edges,
             arena,
@@ -1196,18 +1273,32 @@ impl<'a> Frontier<'a> {
             frames,
         };
         let count = filtered.len();
+        let winners = lookups.len();
         filtered.extend(indexed);
         let residual = view.lower(
             Cuts {
                 extent,
                 chosen: &exact,
                 filtered,
+                cells: lookups,
             },
             varies,
             read,
         );
         let live = &residual.link_signature().expanded.buffers;
         indices.retain(|_, (decl, _)| live.contains(decl));
+        if let Some(proof_us) = proof_us {
+            tables.retain(|d| live.contains(d));
+            let samples: u128 = tables
+                .iter()
+                .map(|d| u128::from(d.width) * u128::from(d.height))
+                .sum();
+            let bytes = samples * size_of::<f32>() as u128;
+            eprintln!(
+                "STORAGE_CELLS {proposals} {winners} {} {bytes} {samples} {proof_us}",
+                tables.len(),
+            );
+        }
         Ok(FramePlacement {
             indices: indices.into_values().collect(),
             residual,
@@ -1216,5 +1307,81 @@ impl<'a> Frontier<'a> {
             rank,
             guards: view.guards(extent, params),
         })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Coordinates {
+    Off,
+    On,
+}
+
+#[cfg(test)]
+mod coordinate_tests {
+    use super::*;
+    use crate::runtime::tiles::Domains;
+    use pixelflow_ir::Uniform;
+
+    #[test]
+    fn coordinate_read_competes_with_direct_in_the_frame_extractor() {
+        let offset = Uniform::new(0.);
+        let label = |axis: Kernel| {
+            axis.sub(&offset.kernel())
+                .mul(&Kernel::constant(0.125))
+                .floor()
+        };
+        let field = label(Kernel::x())
+            .add(&label(Kernel::y()))
+            .sin()
+            .sin()
+            .sin();
+        let plan = |mode, domains, read| {
+            let model = SearchModel::default()
+                .reweighted([(("calls.materialize", "read"), read)])
+                .unwrap();
+            FrameInput {
+                field: &field,
+                params: &[offset],
+                collect: None,
+                exact_enabled: true,
+                domains,
+                varies: &|_| true,
+            }
+            .place(
+                FramePrices {
+                    extent: [64, 32],
+                    frames: NonZeroU32::new(8).unwrap(),
+                    model: &model,
+                },
+                |_, _| panic!("a moving origin cannot be stored as a spatial plane"),
+                mode,
+            )
+            .unwrap()
+        };
+        let direct = plan(Coordinates::Off, Domains::WithIndices, 1);
+        assert!(direct.indices.is_empty());
+        let blocked = plan(Coordinates::On, Domains::Spatial, 1);
+        assert!(blocked.indices.is_empty());
+        assert_eq!(blocked.rank, direct.rank);
+        let dear = plan(Coordinates::On, Domains::WithIndices, 1_000_000);
+        assert!(dear.indices.is_empty());
+        assert_eq!(dear.rank, direct.rank);
+        let cheap = plan(Coordinates::On, Domains::WithIndices, 1);
+        assert!(cheap.rank < direct.rank);
+        let [(decl, producer)] = cheap.indices.as_slice() else {
+            panic!("expected a single two-dimensional table");
+        };
+        assert_eq!([decl.width, decl.height], [9, 5]);
+        assert_eq!(producer.uniforms().len(), 1);
+        assert_eq!(cheap.residual.buffers(), &[*decl]);
+        assert_eq!(cheap.residual.root().kind(), OpKind::Gather);
+        assert_eq!(producer.root().kind(), OpKind::Sin);
+        assert!(
+            cheap
+                .residual
+                .root()
+                .descendants()
+                .any(|n| n.kind() == OpKind::Floor)
+        );
     }
 }

@@ -31,7 +31,6 @@ impl Tables {
             .map(|_| {
                 let code = ProgramLayout::load(reader, params, &[]);
                 let grid = code.extent();
-                assert_eq!(grid[1], 1, "invalid index grid");
                 let input = DiscreteParam::new(grid);
                 inputs.push(input);
                 let gates = reader.gates();
@@ -42,7 +41,7 @@ impl Tables {
                     args,
                     input,
                     gates,
-                    samples: Arc::new(vec![0.; grid[0] as usize]),
+                    samples: storage(grid),
                     ready: false,
                 }
             })

@@ -102,7 +102,9 @@ impl Local {
                 "probe exceeds depth limit"
             );
             let legal = match g.scope.as_str() {
-                "index" | "plane" | "filtered" => row == "calls.materialize",
+                "index" | "plane" | "filtered" | "cell" | "cell.producer" => {
+                    row == "calls.materialize"
+                }
                 "eviction" => matches!(
                     row,
                     "allocation.evict" | "allocation.evict_tie" | "allocation.evict_order"
@@ -144,7 +146,12 @@ impl Local {
             if let Some(rows) = grouped.get(scope) {
                 for (gate, edits) in rows {
                     let on = gate.selects(probe);
-                    if audit && matches!(scope, "index" | "caller" | "tile" | "peel") {
+                    if audit
+                        && matches!(
+                            scope,
+                            "index" | "cell" | "cell.producer" | "caller" | "tile" | "peel"
+                        )
+                    {
                         eprintln!(
                             "LOCAL_GATE {scope} {} {} {:?}",
                             gate.row,

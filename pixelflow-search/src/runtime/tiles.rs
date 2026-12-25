@@ -5,6 +5,7 @@
 mod applications;
 pub mod cache_cost;
 mod cofactor;
+mod coordinates;
 pub use cofactor::{Arm, Gate};
 mod frontier;
 pub(crate) mod indices;
