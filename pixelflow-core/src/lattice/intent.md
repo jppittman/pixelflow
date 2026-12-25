@@ -43,16 +43,16 @@ on that domain, with `index(collapse(f)) = f` at each valid index.
 - [Domain and table](mod.rs) expose `frame`, `index`, `index2`, `on`, `coord`,
   `DiscreteManifold::kernel` and `bilinear`. The table shares immutable samples.
 - [CPU demands](backend/cpu.rs) include `scanline`, `from_buffer`, `collapse`
-  and `collapse_periodic`. `collapse_rows` writes floats and `collapse_int_rows`
+  and `collapse_row`. `collapse_rows` writes floats and `collapse_int_rows`
   preserves packed bits at the supplied stride.
 - [Encoded pixel images](manifold/image.rs) carry extracted rows, producer
   recipes and an optional tile. The first `Drawing::bind` emits machine code
   for the stored extent. Later binds reuse it. Both live scenes and images
   use `Manifold::pixel_bands` to choose the row shapes to prepare.
-- [One-dimensional sampling](manifold.rs) can bake a certified whole-sample cycle.
-  `export_x` extracts the continuous field. `compile_x` checks a supplied image
-  and links it at the device rate, skipping search for those regions. Without
-  one it extracts the line once for every region, as `compile_resampled` does.
+- [Rows](manifold.rs) are pulled in blocks of any length on the calling thread.
+  `export_row` extracts a field once and `compile_row` links it, or extracts it
+  itself. Every region shares that extraction, so a sample does not depend on
+  its block.
 
 ## Enforced by
 [Law and binding tests](tests.rs) cover nonzero origins, tails and uniform identity.

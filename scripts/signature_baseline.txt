@@ -80,13 +80,10 @@ pixelflow-codegen/src/wgsl_compute.rs compute arguments
 pixelflow-compiler/src/emit/host.rs entry_arena arguments
 pixelflow-compiler/src/lower/walk.rs lower_with arguments
 pixelflow-core/src/harmonics.rs project like
-pixelflow-core/src/lattice/backend/cpu.rs collapse_periodic arguments
 pixelflow-core/src/lattice/cell_grid.rs collapse_channel_rows arguments
 pixelflow-core/src/lattice/manifold.rs at_index arguments
 pixelflow-core/src/lattice/manifold.rs at_index like
 pixelflow-core/src/lattice/manifold.rs check arguments
-pixelflow-core/src/lattice/manifold.rs compile_resampled arguments
-pixelflow-core/src/lattice/manifold.rs compile_x arguments
 pixelflow-core/src/lattice/manifold.rs from_entries arguments
 pixelflow-core/src/lattice/manifold.rs from_link arguments
 pixelflow-core/src/lattice/manifold.rs pixel_bands arguments
@@ -94,7 +91,6 @@ pixelflow-core/src/lattice/manifold.rs pixels arguments
 pixelflow-core/src/lattice/manifold.rs pixels like
 pixelflow-core/src/lattice/manifold.rs regions_with arguments
 pixelflow-core/src/lattice/manifold.rs rows like
-pixelflow-core/src/lattice/manifold.rs sample_with arguments
 pixelflow-core/src/lattice/manifold/cache/resident.rs matches arguments
 pixelflow-core/src/lattice/manifold/cache/resident.rs obtain arguments
 pixelflow-core/src/lattice/materialize.rs repeated arguments
@@ -114,7 +110,6 @@ pixelflow-core/src/lattice/union.rs new like
 pixelflow-core/src/lattice/union.rs paint_complement arguments
 pixelflow-core/src/raster/mod.rs new arguments
 pixelflow-core/src/raster/mod.rs new like
-pixelflow-core/src/raster/mod.rs periodic arguments
 pixelflow-core/src/raster/mod.rs pixel_claims arguments
 pixelflow-core/src/raster/mod.rs pixel_claims like
 pixelflow-core/src/raster/mod.rs pixels arguments

@@ -16,7 +16,6 @@ use game::PARAMETERS;
 use pixelflow_core::{Lattice, Uniform};
 use pixelflow_graphics::render::scene::{SceneLattice, SceneProgram};
 use pixelflow_graphics::scene3d::Rgba;
-use pixelflow_runtime::audio::AudioScene;
 use pixelflow_runtime::{EngineConfig, EngineTroupe, WindowConfig, WindowDescriptor};
 
 const SIZE: [u32; 2] = [960, 540];
@@ -53,8 +52,7 @@ fn compile(extent: [u32; 2]) -> Shader<impl SceneProgram<PARAMETERS>> {
 #[unsafe(no_mangle)]
 pub extern "C" fn start() {
     let [width, height] = SIZE;
-    let mut audio = AudioScene::default();
-    let playback = sound::tracks(&mut audio);
+    let (audio, playback) = sound::mix();
     let audio = audio.with_image(include_bytes!(concat!(
         env!("PIXELFLOW_BUILD"),
         "/audio.pfl"

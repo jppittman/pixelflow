@@ -2,14 +2,10 @@
 use pixelflow_compiler::kernel;
 use pixelflow_core::Kernel;
 use pixelflow_runtime::api::public::{AppManagement, SinkDescriptor, WindowId};
-use pixelflow_runtime::audio::AudioScene;
-use std::time::Duration;
+use pixelflow_runtime::audio::{AudioScene, Start};
 
-pub(super) const TAKEOFF: std::ops::RangeTo<Duration> = ..Duration::from_millis(160);
-
-pub(super) fn jump_field() -> Kernel {
-    takeoff(TAKEOFF.end.as_secs_f32())
-}
+const TAKEOFF_SECONDS: f32 = 0.16;
+const TUNE_SECONDS: f32 = 16.;
 
 kernel! {
     pub fn takeoff(seconds: f32) -> f32 {
@@ -22,10 +18,26 @@ kernel! {
     }
 }
 
-pub fn tracks(scene: &mut AudioScene) -> super::simulation::Audio {
-    let jump = scene.bind(jump_field(), TAKEOFF);
-    let music = scene.bind(tune(), ..);
-    super::simulation::Audio::new(scene, jump, music)
+/// The tune under a takeoff, and the starts that play them.
+#[must_use]
+pub fn mix() -> (AudioScene, super::simulation::Audio) {
+    let [jump, music] = [Start::whole(), Start::in_phase()];
+    let silence = Kernel::constant(0.);
+
+    let time = music.time();
+    let theme = tune().at(time.clone() % TUNE_SECONDS, 0.);
+    let theme = time.started().select(theme, &silence);
+
+    let time = jump.time();
+    let airborne = time
+        .seconds()
+        .lt(&TAKEOFF_SECONDS.into())
+        .and(&time.started());
+    let hop = takeoff(TAKEOFF_SECONDS).at(time.seconds(), 0.);
+    let hop = airborne.select(hop, &silence);
+
+    let scene = AudioScene::new(theme.add(&hop), [&jump, &music]);
+    (scene, super::simulation::Audio::new(jump, music))
 }
 
 /// The message that opens the default device and plays `scene` on it.
@@ -105,38 +117,38 @@ fn phrase(notes: &[(u8, u8)]) -> Kernel {
         .select(field, Kernel::constant(0.))
 }
 
-pub(super) fn tune() -> Kernel {
+/// One cycle: the phrases A A B A, for X in `[0, TUNE_SECONDS)`.
+fn tune() -> Kernel {
     let x = Kernel::x();
     let a = phrase(A).periodic_x(4.);
     let b = phrase(B).periodic_x(4.);
     let reprise = x.lt(&Kernel::constant(12.)).select(b, a.clone());
-    let tune = x.lt(&Kernel::constant(8.)).select(a, reprise);
-    tune.periodic_x(16.)
+    x.lt(&Kernel::constant(8.)).select(a, reprise)
 }
 
 #[cfg(test)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[test]
 fn music_wraps_across_device_blocks_and_mixes_with_jump() {
-    let mut scene = AudioScene::default();
-    let music = scene.track();
-    let theme = scene.bind(tune(), ..);
+    const RATE: usize = 44_100;
+    let (scene, audio) = mix();
     let start = Instant::now();
-    music.play_at(theme, start);
-    let effects = scene.track();
-    let hop = scene.bind(jump_field(), TAKEOFF);
-    let mut target = scene.prepare(44100.try_into().unwrap());
-    let mut samples = vec![0.; 16 * 44100 + 8192];
+    audio.music.play_at(start);
+    let mut target = scene.prepare((RATE as u32).try_into().unwrap());
+    let mut samples = vec![0.; 16 * RATE + 8192];
     for (n, part) in samples.chunks_mut(127).enumerate() {
-        target.render(start + Duration::from_secs(127 * n as u64) / 44100, part);
+        target.render(
+            start + Duration::from_secs(127 * n as u64) / RATE as u32,
+            part,
+        );
     }
-    let (cycle, next) = samples.split_at(16 * 44100);
+    let (cycle, next) = samples.split_at(16 * RATE);
     assert_eq!(&cycle[..next.len()], next);
     assert!(cycle.iter().any(|s| s.abs() > 0.05));
     assert!(cycle.iter().all(|s| s.abs() < 0.13));
-    let next = start + Duration::from_secs(samples.len() as u64) / 44100;
-    effects.play_at(hop, next);
+    let next = start + Duration::from_secs(samples.len() as u64) / RATE as u32;
+    audio.jump.play_at(next);
     let mut mixed = [0.; 4096];
     target.render(next, &mut mixed);
     assert!(mixed.iter().any(|s| s.abs() > 0.2));
@@ -147,8 +159,8 @@ fn only_accepted_hops_emit_a_complete_jump() {
     use super::{native::KeySymbol, simulation::Simulation};
 
     for rate in [44_100u32, 48_000] {
-        let mut scene = AudioScene::default();
-        let mut sim = Simulation::new(Some(tracks(&mut scene)));
+        let (scene, audio) = mix();
+        let mut sim = Simulation::new(Some(audio));
         sim.key(KeySymbol::Char('m'));
         let mut target = scene.prepare(rate.try_into().unwrap());
         let mut silence = [1.; 128];

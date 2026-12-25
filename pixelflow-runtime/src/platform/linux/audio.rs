@@ -224,8 +224,7 @@ pub use imp::LinuxAudioSink;
 mod tests {
     use super::*;
     use crate::api::public::{SinkDescriptor, WindowId};
-    use crate::audio::AudioScene;
-    use pixelflow_core::Kernel;
+    use crate::audio::{AudioScene, Start};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -286,11 +285,10 @@ mod tests {
 
     #[test]
     fn one_scene_plays_on_two_devices_and_outlives_one_of_them() {
-        let mut scene = AudioScene::default();
-        let track = scene.track();
-        let ramp = scene.bind(Kernel::x().periodic_x(1.), ..);
-        track.play(ramp);
-        let scene = Arc::new(scene);
+        let start = Start::in_phase();
+        start.play();
+        let ramp = start.time().started().select(start.time() % 1., 0.);
+        let scene = Arc::new(AudioScene::new(ramp, [&start]));
         let [speakers, headphones] = ["speakers", "headphones"].map(Recording::new);
         let first = speakers.sink(1, &scene);
         let second = headphones.sink(2, &scene);

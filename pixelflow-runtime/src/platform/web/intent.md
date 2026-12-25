@@ -17,7 +17,7 @@ callbacks and WASI workers sharing one memory.
 - [PlatformMemory](mod.rs) carries CPU pixels, a persistent [raster team](../../../../pixelflow-core/src/raster/intent.md)
   and a WebGPU surface. The driver uses one frame and returns it after
   presentation. [The audio worklet](worklet.js) pulls an independent
-  [prepared mixer](../../audio/backend/intent.md) at the context’s rate.
+  [prepared scene](../../audio/backend/intent.md) at the context’s rate.
 
 ## Never
 - Never wait for a worker handshake on the browser principal. Prepare

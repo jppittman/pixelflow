@@ -1,22 +1,25 @@
-//! What a track is playing and what it plays next: one value, replaced by its
+//! What a start is doing and what it does next: one value, replaced by its
 //! writer and copied by any number of readers. Neither side ever waits.
 use super::timeline::Moment;
 use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering, fence};
 
-/// The index [`StoredStart::sound`] holds for silence.
-const SILENT: usize = usize::MAX;
+/// What a start was asked to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum State {
+    Playing,
+    Stopped,
+}
 
 /// One `play` or `stop`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Start {
-    /// Which request this is. The same sound asked for twice restarts, so the
-    /// sound alone does not say whether a reader has begun it.
+    /// Which request this is. Playing twice restarts, so the state
+    /// alone does not say whether a reader has begun it.
     pub(super) serial: u64,
     pub(super) at: Moment,
-    /// The sound to play, or none to be silent.
-    pub(super) sound: Option<usize>,
+    pub(super) state: State,
 }
 
 /// The latest two starts, in time order. A start stamped ahead leaves the one
@@ -34,7 +37,7 @@ impl Request {
         let silence = Start {
             serial: 0,
             at: Moment::from_nanos(i64::MIN),
-            sound: None,
+            state: State::Stopped,
         };
         Self {
             before: silence,
@@ -60,7 +63,7 @@ impl Request {
 struct StoredStart {
     serial: AtomicU64,
     at: AtomicI64,
-    sound: AtomicUsize,
+    playing: AtomicBool,
 }
 
 impl StoredStart {
@@ -68,23 +71,27 @@ impl StoredStart {
         Self {
             serial: AtomicU64::new(start.serial),
             at: AtomicI64::new(start.at.nanos()),
-            sound: AtomicUsize::new(start.sound.unwrap_or(SILENT)),
+            playing: AtomicBool::new(start.state == State::Playing),
         }
     }
 
     fn store(&self, start: Start) {
         self.serial.store(start.serial, Ordering::Relaxed);
         self.at.store(start.at.nanos(), Ordering::Relaxed);
-        self.sound
-            .store(start.sound.unwrap_or(SILENT), Ordering::Relaxed);
+        self.playing
+            .store(start.state == State::Playing, Ordering::Relaxed);
     }
 
     fn load(&self) -> Start {
-        let sound = self.sound.load(Ordering::Relaxed);
+        let playing = self.playing.load(Ordering::Relaxed);
         Start {
             serial: self.serial.load(Ordering::Relaxed),
             at: Moment::from_nanos(self.at.load(Ordering::Relaxed)),
-            sound: (sound != SILENT).then_some(sound),
+            state: if playing {
+                State::Playing
+            } else {
+                State::Stopped
+            },
         }
     }
 }
@@ -122,11 +129,11 @@ pub(super) fn slot() -> (Writer, Reader) {
 }
 
 impl Writer {
-    /// Play `sound` from `at`, read or not what was asked before.
-    pub(super) fn start(&self, sound: Option<usize>, at: Moment) {
+    /// Be `state` from `at`, whether or not the last request was read.
+    pub(super) fn request(&self, state: State, at: Moment) {
         let last = self.last.get();
         let serial = last.latest.serial + 1;
-        let next = last.then(Start { serial, at, sound });
+        let next = last.then(Start { serial, at, state });
         self.last.set(next);
 
         let shared = &self.shared;
@@ -160,11 +167,19 @@ impl Reader {
 mod tests {
     use super::*;
 
+    fn state(serial: u64) -> State {
+        if serial.is_multiple_of(3) {
+            State::Stopped
+        } else {
+            State::Playing
+        }
+    }
+
     fn start(serial: u64, at: i64) -> Start {
         Start {
             serial,
             at: Moment::from_nanos(at),
-            sound: Some(serial as usize),
+            state: state(serial),
         }
     }
 
@@ -173,7 +188,7 @@ mod tests {
         let (writer, reader) = slot();
         assert_eq!(reader.latest(), Some(Request::NONE));
         for (serial, at) in [(1, 10), (2, 20), (3, 30)] {
-            writer.start(Some(serial), Moment::from_nanos(at));
+            writer.request(state(serial), Moment::from_nanos(at));
         }
         let expected = Request {
             before: start(2, 20),
@@ -199,7 +214,7 @@ mod tests {
         std::thread::scope(|s| {
             s.spawn(move || {
                 for serial in 1..=REQUESTS {
-                    writer.start(Some(serial as usize), Moment::from_nanos(serial as i64));
+                    writer.request(state(serial), Moment::from_nanos(serial as i64));
                 }
             });
             let mut seen = 0;

@@ -203,8 +203,8 @@ kernel! {
 
 ## 4. Audio Synthesis (`pixelflow_runtime::audio::AudioScene`)
 
-Audio uses the **exact same `kernel!` language**, with `X` = elapsed time in
-seconds and `Y = 0.0` (or `Y` = local normalized phase/noise passed via `.at`):
+Audio uses the **exact same `kernel!` language**. Write a sound with `X` = seconds
+since it began and `Y = 0.0` (or `Y` = local normalized phase/noise passed via `.at`):
 
 ```rust
 use pixelflow_compiler::kernel;
@@ -220,13 +220,16 @@ kernel! {
 }
 ```
 
-- **Finite cues:** `let cue = scene.bind(field, ..Duration::from_millis(160));`
-- **Looping music:** Wrap with `field.periodic_x(seconds)` and bind with `..`:
-  `scene.bind(tune.periodic_x(16.0), ..)`.
-  - Requires a provable whole-sample period `<= 2²⁴` samples at the device rate.
-  - Wraps the **integer sample offset** before converting to `f32`, keeping full
-    phase precision forever and keeping `sin`/`cos` safely inside `TRIG_DOMAIN`.
-  - Short cycles (≤ 4 MiB) bake automatically; larger cycles run live.
+- **Time** comes from a `Start`, set by the application with `play()` and
+  `stop()`. `Start::whole()` is for sounds that end, `Start::in_phase()` for
+  loops. X counts samples within one pull, so never read it directly.
+- **Finite cues:** `let t = hop.time().seconds();` then
+  `hop.time().started().and(&t.lt(&0.16.into())).select(field.at(&t, 0.), 0.)`.
+- **Looping music:** `music.time().started().select(tune.at(music.time() % 16., 0.), 0.)`.
+  `%` reduces exact whole seconds first, so phase stays precise forever and
+  `sin`/`cos` stay inside `TRIG_DOMAIN`.
+- **Mixing and ducking** are arithmetic: `theme.mul(&gain).add(&jump)`. Then
+  `AudioScene::new(mix, [&music, &hop])` names every start the kernel reads.
 - **Note sequences:** Build balanced binary trees of `X < seam` selections
   rather than linear `else if` chains so every sample traverses `O(log N)`
   guards instead of `O(N)`.

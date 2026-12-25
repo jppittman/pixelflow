@@ -1,5 +1,5 @@
 //! Device adapter for AudioWorkletProcessors on the shared WASI heap.
-use super::super::{AudioTarget, MIX_SAMPLES, timeline::Moment};
+use super::super::{AudioTarget, BLOCK_SAMPLES, timeline::Moment};
 use crate::api::public::WindowId;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
@@ -19,29 +19,23 @@ pub(crate) struct Device {
     /// The timeline's nanoseconds when the context's time was zero.
     zero: AtomicI64,
     target: AudioTarget,
-    output: [f32; MIX_SAMPLES],
+    output: [f32; BLOCK_SAMPLES],
 }
 
 impl Device {
     /// Publish the resident modules on the principal, then hand the device over.
     pub(crate) fn publish(sink: WindowId, target: AudioTarget) {
-        for signal in target
-            .sounds
-            .iter()
-            .flat_map(|s| std::iter::once(&s.signal).chain(&s.gain))
-        {
-            for entry in signal.field.resident_entries() {
-                let (id, bytes) = entry.module();
-                // SAFETY: the browser copies the module before returning.
-                unsafe { prepare(id, bytes.as_ptr(), bytes.len()) };
-            }
+        for entry in target.signal.resident_entries() {
+            let (id, bytes) = entry.module();
+            // SAFETY: the browser copies the module before returning.
+            unsafe { prepare(id, bytes.as_ptr(), bytes.len()) };
         }
         ready(
             sink.0,
             Box::into_raw(Box::new(Self {
                 zero: AtomicI64::new(Moment::from(Instant::now()).nanos()),
                 target,
-                output: [0.; MIX_SAMPLES],
+                output: [0.; BLOCK_SAMPLES],
             })),
         );
     }

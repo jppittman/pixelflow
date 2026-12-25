@@ -46,32 +46,20 @@ same build. The driver imports for linking and submitting have changed.
 
 ## Play sounds
 
-Create tracks and bind their possible sounds before launch. Play a sound
-on a track to start it now. Each track contributes
-one field to the mix. Playing another sound replaces the previous one.
-Bind kernels with `AudioScene::bind`. Pass `..end` for a finite
-duration or `..` for a proven whole-sample period of at most 2²⁴ samples.
-The device prepares the same sampled manifolds on native and WASI.
-For fixed scenes, call `audio.export()` in the host exporter and write the
-bytes to `audio.pfl`. Build the same bindings in the app and pass
+Build the scene's kernel and its starts before launch, as on Linux and macOS
+([runtime audio](../../../README.md#audio)). Keep the starts in the application,
+and call `play` and `stop` on them.
+
+For a fixed scene, call `audio.export()` in the host exporter and write the
+bytes to `audio.pfl`. Build the same kernel in the app and pass
 `audio.with_image(include_bytes!(concat!(env!("PIXELFLOW_BUILD"), "/audio.pfl")))`
-before opening a sink. Search runs once per continuous field during export. Device
-preparation verifies the source expressions and binds local tables and
-uniforms before specializing the sample clock and block widths. The image
-is specific to this build. Dynamic scenes can still prepare directly.
+before opening a sink. Search runs once, during export. Preparing the device
+verifies the source expression, then binds local tables and uniforms. The image
+is specific to this build and serves every sample rate. Dynamic scenes can
+still prepare directly.
 A short-lived Rust worker prepares the browser device while rendering continues.
 The worklet links the resident modules once and reads captured tables
 from the shared heap.
-
-```rust
-let music = audio.track();
-let theme = audio.bind(tune(), ..);
-music.play(theme);
-```
-
-Keep the track and sound in the application. Use `music.stop()`
-to silence that track and `music.play(theme)` to restart it. A dropped track
-leaves its last sound playing until it ends.
 
 Send `AppManagement::CreateSink` to play the scene, as on Linux and macOS.
 Each sink has its own `AudioContext`, which the page opens after the first

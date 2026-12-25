@@ -22,7 +22,7 @@ triggers a jump during the first cycle, checks for exact repetition outside
 the jump and compares the difference to the takeoff formula.
 Use [44.1 kHz](http://127.0.0.1:8770/?test&rate=44100) to
 exercise a cycle boundary inside a worklet block. It also silences and
-restarts the music track and checks the samples after each command.
+restarts the music and checks the samples after each command.
 The test compares both renderers to three native RGBA frames including two moving poses and independent lighting
 changes. Any channel difference over one fails. Readback is test-only.
 
@@ -86,14 +86,14 @@ The application opens its speakers with a `CreateSink` message. On first
 input, the principal opens Web Audio for it. A short-lived Rust worker
 prepares the scene at the context sample rate and wakes the principal
 through the scheduler. The principal transfers the resident JIT modules and the
-shared Rust mixer to the worklet. The music uses the traditional
+scene to the worklet. The music uses the traditional
 *Au clair de la lune* melody from Widor’s 1883 collection. The processor
 instantiates the same runtime with shared memory and a private linear stack.
 It never starts WASI or enters the actor scheduler. Each pull calls the same
-`AudioTarget::render` as the offline path. It reads the music and effect
-tracks’ latest sounds and mixes active fields independently of display refresh.
+`AudioTarget::render` as the offline path. It reads when the music and the
+jump last started and samples one kernel, independently of display refresh.
 The stack has page lifetime. The music continues independently
-of animation. The mixer wraps at the exact sample count for the device rate.
+of animation, and repeats exactly at any device rate.
 
 The graphics compiler runs at build time. One fixed-resolution surface scales
 with CSS. The emitters cover pointwise packed pixels with indexed tables,

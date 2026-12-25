@@ -203,7 +203,7 @@ let refl_k: Unit = scene3d::fresnel(0.02, &ray, &n);     // Schlick Fresnel in [
 2. **Check [references/graphics-index.md](./references/graphics-index.md)** first,
    then compose canonical primitives with `with`, `Map`, `Unit`, `Outline`, and `scene3d`.
 3. **Keep host wiring thin** (compile once per extent, rebind `Args`).
-4. **Respect the numeric contract** (`|x| < 2²⁰` for trig — use `periodic_x` for
+4. **Respect the numeric contract** (`|x| < 2²⁰` for trig — use `time % period` for
    looping audio; counts `≤ 2²⁴`; no NaN-order or `.5`-round-tie assumptions).
 5. **Verify against an external scalar oracle:** non-power-of-two extents (`19×7`),
    `[0, 1]` & finiteness invariants, `Args::write_into`, guard continuity, CPU/Metal parity.

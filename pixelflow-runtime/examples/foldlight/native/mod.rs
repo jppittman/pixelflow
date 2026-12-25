@@ -21,9 +21,9 @@ mod cpu;
 
 pub(super) fn play(mut troupe: EngineTroupe, [width, height]: [u32; 2]) -> anyhow::Result<()> {
     #[cfg(feature = "audio")]
-    let mut audio = pixelflow_runtime::audio::AudioScene::default();
+    let (audio, playback) = sound::mix();
     #[cfg(feature = "audio")]
-    let playback = Some(sound::tracks(&mut audio));
+    let playback = Some(playback);
     #[cfg(not(feature = "audio"))]
     let playback = None;
     let window = WindowDescriptor {

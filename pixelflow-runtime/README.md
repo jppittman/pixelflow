@@ -110,12 +110,22 @@ generations even if their dimensions match.
 
 ## Audio
 
-An [`AudioScene`](src/audio.rs) holds finite and repeating mono fields. Each field
-uses X for elapsed seconds and Y = 0. Bind a field with `scene.bind` and
-open a track with `scene.track()`. `track.play(sound)` replaces or restarts
-the sound now, and `track.stop()` silences the track. `play_at` and `stop_at`
-take an `Instant`. A track plays in absolute time whether or not a device is
-open, so neither call can fail.
+An [`AudioScene`](src/audio.rs) is one mono kernel. Mix by adding and duck by
+multiplying: there is no mixer. What the kernel reads from the runtime is the
+time since a `Start`, which the application sets with `play` and `stop`.
+
+```rust
+let (music, hop) = (Start::in_phase(), Start::whole());
+let theme = music.time().started().select(tune().at(music.time() % 16., 0.), 0.);
+let t = hop.time().seconds();
+let sounding = hop.time().started().and(&t.lt(&0.16.into()));
+let jump = sounding.select(takeoff(0.16).at(&t, 0.), 0.);
+let scene = AudioScene::new(theme.add(&jump), [&music, &hop]);
+```
+
+`time % period` repeats a field and stays exact however long it plays.
+`play_at` and `stop_at` take an `Instant`. A start is a point in absolute time
+whether or not a device is open, so setting it cannot fail.
 
 Open speakers or headphones by sending the engine a message, as for a window.
 `device` is `None` for the system default. Send it again with another id to play
@@ -131,20 +141,13 @@ engine.send(Message::Management(AppManagement::CreateSink(SinkDescriptor {
 
 A driver asks its device when each block will be heard, and each start lands
 on the sample heard at that time. If a sink has already drawn past a start,
-it plays a finite sound whole from its next sample and joins a loop in phase.
-See [the design](../docs/runtime/2026-12-24-a-scene-plays-on-many-sinks.md).
+`Start::whole` plays the sound late from its beginning and `Start::in_phase`
+joins it where it should be by now. See
+[the design](../docs/runtime/2026-12-24-a-scene-plays-on-many-sinks.md).
 
-`prepare(sample_rate)` compiles each field at the requested rate.
-For a loop, use `scene.bind(field.periodic_x(seconds), ..)`. Preparation
-requires a provable whole-sample period of at most 2²⁴ samples for
-unlimited playback. A cycle that fits in 4 MiB is baked once. Larger
-cycles run live. Both wrap the integer sample offset before converting
-to floating point, so playback retains sample precision across cycles.
-
-`AudioTarget::render(heard, output)` evaluates active intervals on demand with
-bounded scratch space, mixes overlapping voices and clips the mono sum to
-`[-1, 1]`. `heard` is when the first sample is heard. Only a voice's local time
-enters its field. This path also works offline without the `audio` feature.
+`AudioTarget::render(heard, output)` fills mono samples, the first heard at
+`heard`, and clips them to `[-1, 1]`. Get one from `scene.prepare(rate)`. This
+path also works offline without the `audio` feature.
 
 On Linux the `audio` feature links ALSA, and without it `CreateSink` is an
 error. Each sink runs on its own thread or callback and copies the mono mix to

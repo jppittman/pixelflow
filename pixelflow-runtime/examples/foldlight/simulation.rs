@@ -2,35 +2,30 @@
 use super::game::{Bend, Game, LIT, Lighting, STEP};
 use actor_scheduler::{HandlerError, mealy::Transducer};
 use pixelflow_runtime::api::public::{EngineEvent, EngineEventData, EngineEventManagement};
-use pixelflow_runtime::audio::{AudioScene, Sound, Track};
+use pixelflow_runtime::audio::Start;
 use pixelflow_runtime::display::messages::Generation;
 use pixelflow_runtime::input::KeySymbol;
 use std::time::Instant;
 
 pub struct Audio {
-    effects: Track,
-    jump: Sound,
-    music: Track,
-    theme: Sound,
+    pub(super) jump: Start,
+    pub(super) music: Start,
     muted: bool,
 }
 
 impl Audio {
-    pub(super) fn new(scene: &mut AudioScene, jump: Sound, theme: Sound) -> Self {
-        let music = scene.track();
-        music.play(theme);
+    pub(super) fn new(jump: Start, music: Start) -> Self {
+        music.play();
         Self {
-            effects: scene.track(),
             jump,
             music,
-            theme,
             muted: false,
         }
     }
 
     fn toggle_music(&mut self) {
         if self.muted {
-            self.music.play(self.theme);
+            self.music.play();
         } else {
             self.music.stop();
         }
@@ -88,7 +83,7 @@ impl Simulation {
             return;
         }
         if let Some(audio) = &self.audio {
-            audio.effects.play(audio.jump);
+            audio.jump.play();
         }
     }
     fn advance(&mut self, time: Instant) {
