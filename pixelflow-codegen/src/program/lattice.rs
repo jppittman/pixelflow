@@ -142,9 +142,8 @@ pub(crate) enum Batches<'m> {
     Callee,
 }
 
-/// [`collapse`] as a stage: choose the traversal's binders and spell the
-/// kernel's coordinates through them. `lanes` is the width of the tier the
-/// process chose.
+/// Choose a traversal and use [`bind`] to express the kernel's coordinates
+/// through its binders. `lanes` is the width of the selected tier.
 pub(crate) struct Collapse<'m> {
     pub(crate) batches: Batches<'m>,
     /// The extent and the origin.
@@ -338,11 +337,9 @@ fn origin_slot(arena: &mut ExprArena, decl: UniformDecl) -> UniformId {
 const PASS_ORDER: &str = "expand_refs -> lower_dwrt -> collapse -> expand_gather \
      -> expand_transcendentals -> guard";
 
-/// Which binder slots [`collapse`] must not choose — bound by a reachable
-/// `Reduce`, or read by a reachable `Var` in the binder range — found in one
-/// walk of `root`'s reachable subgraph that also refuses, by panicking and
-/// naming [`PASS_ORDER`], any reachable `Ref` or `Dwrt` (see
-/// [`collapse`]'s own doc for why each is refused).
+/// Mark the slots [`bind`] must leave to reachable `Reduce` binders and
+/// `Var` reads. This walk also checks the [`PASS_ORDER`] preconditions
+/// documented on [`bind`]. Only caller coordinates may retain references.
 fn reachable_taken_binders(
     arena: &ExprArena,
     root: ExprId,

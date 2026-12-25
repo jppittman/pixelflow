@@ -880,7 +880,20 @@ pub(super) fn iota<B: X86>(b: &mut Builder<B>, packed: Value<Vector>) -> Value<V
     })
 }
 
-/// The one instruction a unary op is.
+/// Price the dependent arithmetic emitted for a reciprocal. The shared
+/// numerator comes from the ordinary constant pool.
+pub(super) const fn with_reciprocals(
+    costs: pixelflow_ir::PlatformCostVector,
+) -> pixelflow_ir::PlatformCostVector {
+    use pixelflow_ir::OpKind;
+    let div = costs.op_cost(OpKind::Div);
+    let sqrt = costs.op_cost(OpKind::Sqrt);
+    costs
+        .with_op(OpKind::Recip, div)
+        .with_op(OpKind::Rsqrt, div + sqrt)
+}
+
+/// Lower each unary op at the tier's native vector width.
 pub(super) fn unary<B: X86>(
     b: &mut Builder<B>,
     op: UnaryOp,
@@ -893,8 +906,22 @@ pub(super) fn unary<B: X86>(
         UnaryOp::Ceil => return Ok(round(b, Rounding::Ceil, src)),
         UnaryOp::Round => return Ok(round(b, Rounding::Nearest, src)),
         UnaryOp::Sqrt => Lanewise::Sqrt,
-        UnaryOp::Rsqrt => Lanewise::Rsqrt,
-        UnaryOp::Recip => Lanewise::Recip,
+        // Extraction can share a reciprocal across several divisions.
+        // A raw estimate loses even exact powers of two on AVX2. Use the
+        // hardware quotient, including its signed zeros and infinities.
+        UnaryOp::Rsqrt | UnaryOp::Recip => {
+            let denominator = if matches!(op, UnaryOp::Rsqrt) {
+                emit(b, |dst| Inst::Unary {
+                    op: Lanewise::Sqrt,
+                    dst,
+                    src,
+                })
+            } else {
+                src
+            };
+            let one = constant(b, 1.0_f32.to_bits())?;
+            return Ok(arithmetic(b, BinaryOp::Div, one, denominator));
+        }
         // Int/float domain crossings, exactly the hardware's cvttps2dq /
         // cvtdq2ps — the primitives exp/log lower to.
         UnaryOp::TruncToInt => Lanewise::ToInt,
@@ -1484,8 +1511,6 @@ pub(super) enum Alu {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Lanewise {
     Sqrt,
-    Rsqrt,
-    Recip,
     /// `vcvttps2dq`
     ToInt,
     /// `vcvtdq2ps`
@@ -1635,11 +1660,6 @@ impl Ext {
 pub(super) trait Scheme: Copy {
     /// The prefix at the tier's full vector width.
     const FULL: Self;
-    /// `rsqrtps` and `rcpps` are VEX's, `vrsqrt14ps` and `vrcp14ps` EVEX's: EVEX
-    /// has no `0F 52`/`0F 53`, and ~2^-14 relative error matches `Recip`'s
-    /// "approximate reciprocal" contract on every other backend.
-    const RSQRT: Opcode<Self>;
-    const RECIP: Opcode<Self>;
     /// The 128-bit form: for the few `xmm`-only instructions (`vmovq`,
     /// `vextractps`, the `k` family), which `#UD` at the wider length.
     fn xmm(self) -> Self;
@@ -1661,8 +1681,6 @@ pub(super) struct VexPrefix {
 
 impl Scheme for VexPrefix {
     const FULL: Self = Self { l256: true };
-    const RSQRT: Opcode<Self> = Opcode::m0f(0x52);
-    const RECIP: Opcode<Self> = Opcode::m0f(0x53);
 
     fn xmm(self) -> Self {
         Self { l256: false }
@@ -1704,8 +1722,6 @@ impl Scheme for EvexPrefix {
         ll: 0b10,
         aaa: None,
     };
-    const RSQRT: Opcode<Self> = Opcode::m0f38_66(0x4E);
-    const RECIP: Opcode<Self> = Opcode::m0f38_66(0x4C);
 
     fn xmm(self) -> Self {
         Self { ll: 0, ..self }
@@ -1846,8 +1862,6 @@ impl<S: Scheme> Opcode<S> {
     pub(super) const fn lanewise(op: Lanewise) -> Self {
         match op {
             Lanewise::Sqrt => Self::m0f(0x51),
-            Lanewise::Rsqrt => S::RSQRT,
-            Lanewise::Recip => S::RECIP,
             Lanewise::ToInt => Self::m0f_f3(0x5B),
             Lanewise::FromInt => Self::m0f(0x5B),
             Lanewise::WidenBytes => Self::m0f38_66(0x31),

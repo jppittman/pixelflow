@@ -10,11 +10,15 @@
 //! Changing a fold bound or its variance still needs scoped settlement.
 use super::*;
 
+mod dominance;
 mod guard;
 mod product;
+use dominance::{Guards, Rejections};
 use guard::Changes;
 
 pub(super) struct Projection<W> {
+    pub(super) history: Option<Rejections>,
+    regions: Option<Guards>,
     guards: Option<Changes<W>>,
     order: Vec<Candidate>,
     ends: Vec<usize>,
@@ -30,14 +34,34 @@ impl<W: Work> Projection<W> {
     pub(super) fn new<C: CostFunction, T: TieBreak, R: StageRecorder>(
         pass: &Settlement<'_, SharedPricer<'_, '_, C, T, R, W>>,
         active: &[Live],
+        history: Option<Rejections>,
     ) -> Self {
         let graph = pass.problem.graph();
         let mut uses = graph.table(0usize);
+        let mut guarded = false;
+        let mut reduction = false;
         for &id in active {
-            for child in graph.children(pass.chosen(id)) {
+            let choice = pass.chosen(id);
+            let node = pass.problem.egraph().node(graph.node_id(choice));
+            reduction |= matches!(node, ENode::Reduce { .. });
+            guarded |= node.op() == Some(OpKind::If);
+            for child in graph.children(choice) {
                 uses[child.live] += 1;
             }
         }
+        // Only static, nonnegative pricing is monotone in every
+        // exported member. Folds may reclassify work with their binder.
+        // Keep every trial on the normal path if the dense reach
+        // bound can exceed the budget, even during a rejected edit.
+        let sets = &pass.pricer.sets;
+        let dense = graph.len().saturating_mul(sets.words * size_of::<u64>());
+        let mut regions = (guarded
+            && dense <= sets.budget
+            && !reduction
+            && !R::READERS
+            && !W::SIGNED
+            && !pass.pricer.policy().evaluator.enabled())
+        .then(|| Guards::new(graph));
         let mut ready = Vec::with_capacity(active.len());
         let mut order = Vec::with_capacity(active.len());
         let mut ends = Vec::new();
@@ -51,7 +75,16 @@ impl<W: Work> Projection<W> {
             for i in start..end {
                 let choice = ready[i];
                 let node = pass.problem.egraph().node(graph.node_id(choice));
-                if pass.pricer.scoped(choice, node) {
+                let scoped = pass.pricer.scoped(choice, node);
+                if let Some(regions) = &mut regions {
+                    let guard = if scoped {
+                        regions.enclose(choice.live())
+                    } else {
+                        regions.parent(choice.live())
+                    };
+                    regions.visit(guard, graph.children(choice));
+                }
+                if scoped {
                     scopes.push(choice.live());
                 } else {
                     order.push(choice);
@@ -68,6 +101,8 @@ impl<W: Work> Projection<W> {
         }
         assert_eq!(ready.len(), active.len(), "cyclic root projection");
         Self {
+            history: history.or_else(|| regions.as_ref().map(|_| Rejections::new(graph))),
+            regions,
             guards: None,
             order,
             ends,
@@ -76,6 +111,39 @@ impl<W: Work> Projection<W> {
             visible: graph.table(0),
             cut: graph.table(0u64),
         }
+    }
+
+    pub(super) fn remaining<C: CostFunction, T: TieBreak, R: StageRecorder>(
+        &mut self,
+        pass: &mut Settlement<'_, SharedPricer<'_, '_, C, T, R, W>>,
+        live: Live,
+    ) -> Vec<Candidate> {
+        let Some(regions) = &self.regions else {
+            return pass.alternatives(live);
+        };
+        let history = self.history.as_mut().expect("guard history");
+        history.collect(pass.chosen(live), || pass.alternatives(live));
+        let choices = history.alternatives(live);
+        let Some(guard) = regions.boundary(live) else {
+            return choices.to_vec();
+        };
+        let mut pending = Vec::new();
+        for &choice in choices {
+            if !history.excludes(pass.problem.graph(), choice, guard) {
+                pending.push(choice);
+            } else {
+                #[cfg(test)]
+                if pass.pricer.dp.rec.verify_rejection() {
+                    let (path, work) = pass.replay(choice);
+                    let old = pass.best[pass.problem.graph().root_live()].expect("root").0;
+                    assert!(
+                        path >= old.critical_path && work.prior() >= old.cost.prior(),
+                        "cached guard rejection improved a complete replay"
+                    );
+                }
+            }
+        }
+        pending
     }
 
     fn lane(index: usize) -> u64 {
@@ -88,6 +156,11 @@ impl<W: Work> Projection<W> {
         batch: &[(Live, Vec<Candidate>)],
     ) {
         let graph = pass.problem.graph();
+        // If the root is scoped, every non-root trial propagates its
+        // own membership delta. No trial reads the plain cut product.
+        if self.scopes.first() == Some(&graph.root_live()) {
+            return;
+        }
         for &choice in &self.order {
             self.visible[choice.live()] = 0;
         }
@@ -268,6 +341,11 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
         let mut cp = price.critical_path;
         let mut var = price.var;
         let mut complete = true;
+        let boundary = panel
+            .regions
+            .as_ref()
+            .and_then(|r| r.boundary(choice.live()));
+        let mut dominated = false;
         for &id in readers {
             if id != choice.live() {
                 let parent = self.chosen(id);
@@ -310,6 +388,17 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                         complete = false;
                         break;
                     };
+                    // All selected paths through the edited site have
+                    // converged here. With the same exported set, unchanged
+                    // variance, and no cheaper member or shorter path, every
+                    // outer union, guard split and max-plus path is monotone.
+                    if stable
+                        && Some(id) == boundary
+                        && cp >= original.critical_path
+                        && delta.nondecreasing(id)
+                    {
+                        dominated = true;
+                    }
                     own = updated;
                 }
             }
@@ -351,6 +440,16 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
         #[cfg(test)]
         if self.pricer.dp.rec.verify_increment() {
             self.verify_trial(choice, quote);
+        }
+        if dominated {
+            assert!(
+                quote.key >= before.key,
+                "a dominated edit improved the root"
+            );
+            panel.history.as_mut().expect("guard history").record(
+                graph.slot(choice),
+                boundary.expect("dominates through a guard"),
+            );
         }
         Some(quote.key < before.key)
     }

@@ -72,11 +72,10 @@ pub const FEATURE_TESTS: (&str, TierTests) = (
 /// `pixelflow-compiler` is here for the same reason: `kernel!`'s tests
 /// bake what the macro expands to and pin the values, so its suite is
 /// the one that runs the front end's programs through every tier's
-/// emitter. A value the optimizer may compute through an estimate is the
-/// tier's: `Recip`'s accuracy is `rcpps`'s at AVX2 and `vrcp14ps`'s at
-/// AVX-512, and a test that pinned a quotient bit for bit passed at
-/// AVX-512, where it was written, and failed at AVX2 — which presubmit's
-/// plain `cargo test` sees only on a runner whose widest tier is AVX2.
+/// emitter. Before both x86 tiers used hardware division, one test
+/// pinned a quotient that `vrcp14ps` on AVX-512 got exactly and
+/// `rcpps` on AVX2 missed. A plain `cargo test` on an AVX-512 runner
+/// could only see one of the two results.
 ///
 /// `pixelflow-pipeline` is here for a narrower reason: it does not emit
 /// machine code, but it *reads the vector width*. Its lane count is

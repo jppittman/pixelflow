@@ -847,15 +847,25 @@ pub mod binding {
         pub fn select(
             self,
             graph: &EGraph,
-            mut choices: impl Iterator<Item = (Inputs, RewriteAction)>,
+            choices: impl Iterator<Item = (Inputs, RewriteAction)>,
         ) -> Option<RewriteAction> {
+            self.select_row(graph, choices).map(|(_, action)| action)
+        }
+
+        /// Keep the selected row for optional routing counters. A measured
+        /// selection must not run the matcher a second time.
+        pub(crate) fn select_row(
+            self,
+            graph: &EGraph,
+            mut choices: impl Iterator<Item = (Inputs, RewriteAction)>,
+        ) -> Option<(Inputs, RewriteAction)> {
             #[cfg(feature = "provenance-journal")]
             let record = self.capture.is_some();
             #[cfg(not(feature = "provenance-journal"))]
             let record = false;
             let observe = self.trace.enabled() || record;
             if self.weights == Weights::ZERO && !observe {
-                return choices.next().map(|(_, action)| action);
+                return choices.next();
             }
             let (rule, group, tag) = self.site.expect("ranked bindings need a matched site");
             let mut best = None;
@@ -911,7 +921,7 @@ pub mod binding {
                     .as_ref()
                     .is_none_or(|&(previous, _, _)| score < previous)
                 {
-                    best = Some((score, ordinal, action));
+                    best = Some((score, ordinal, (input, action)));
                 }
                 if score == 0 && !observe {
                     break;

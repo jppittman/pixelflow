@@ -1052,14 +1052,68 @@ impl Rewrite for Halving {
 /// holds it to that.
 const MAX_FOLD_ARGUMENTS: usize = 3;
 
-/// Constant folding: op(const, ...) → const
-///
-/// Evaluates operations on constant arguments at compile time.
-/// This is essential for rules like Canonicalize to work fully:
-/// - `X / 2` → `X * recip(2)` → `X * 0.5` (requires folding recip(2))
+/// Evaluate literal operations and exact integer coefficients at compile
+/// time. A direct reciprocal estimate remains target dependent.
 pub struct ConstantFold;
 
 impl ConstantFold {
+    /// A sum of the bound index is an arithmetic progression. All terms
+    /// are nonnegative, so the total also bounds every partial sum. Each
+    /// bound and the trip count are at most 2^24. Twice the sum fits u64.
+    fn index_sum(graph: &EGraph, node: &ENode) -> Option<RewriteAction> {
+        let (fold, _, _, body) = node.as_reduce()?;
+        let range = node.known_range()?;
+        if fold.monoid() != pixelflow_ir::Monoid::SUM || range.is_empty() {
+            return None;
+        }
+        let bounds = range.range();
+        let last = bounds.end - range.stride();
+        let total = range.len() * (bounds.start + last) / 2;
+        if total > pixelflow_ir::Fold::EXACT_BOUND {
+            return None;
+        }
+        let index = ENode::Var(fold.binder().var());
+        graph
+            .nodes(body)
+            .any(|n| *n == index)
+            .then(|| RewriteAction::Create(ENode::constant(total as f32)))
+    }
+
+    /// FactorFold can expose (x * n) / d with integral weights. Offer
+    /// x * (n / d) only for an exact integer quotient. Keep both the source
+    /// division and the ordinary canonicalization, including its estimate.
+    fn integer_ratio(
+        graph: &EGraph,
+        product: EClassId,
+        divisor: EClassId,
+    ) -> Option<RewriteAction> {
+        use crate::egraph::fold_rules::{HeadRef, PlanBuilder};
+        let integer = |class| {
+            let v = constant_of(graph, class)?.real()?;
+            let i = v as i32;
+            (i != 0 && i.unsigned_abs() as u64 <= pixelflow_ir::Fold::EXACT_BOUND && i as f32 == v)
+                .then_some(i)
+        };
+        let d = integer(divisor)?;
+        if !graph.may_hold(product, OpKind::Mul) {
+            return None;
+        }
+        let (x, q) = graph.nodes(product).find_map(|node| {
+            if node.op() != Some(OpKind::Mul) {
+                return None;
+            }
+            let (a, b) = node.binary_operands()?;
+            [(a, b), (b, a)].into_iter().find_map(|(x, coefficient)| {
+                let n = integer(coefficient)?;
+                (n % d == 0).then(|| (x, n / d))
+            })
+        })?;
+        let mut plan = PlanBuilder::default();
+        let coefficient = plan.constant(q as f32);
+        let root = plan.op(OpKind::Mul, vec![HeadRef::Class(x), coefficient]);
+        Some(RewriteAction::Plan(plan.finish(root)))
+    }
+
     /// Propagate fixed inputs through a DAG before it consumes any e-graph
     /// budget. Use the rule's literal semantics. Only a proven mask can
     /// discard an arm, including when the surviving arm is still symbolic.
@@ -1165,6 +1219,13 @@ impl Rewrite for ConstantFold {
         // takes more than `MAX_FOLD_ARGUMENTS`, so the prefix always fits.
         let mut buffer = [Lit::Real(0.0); MAX_FOLD_ARGUMENTS];
         let (op, arity) = match node {
+            ENode::Reduce { .. } => return Self::index_sum(egraph, node),
+            ENode::Op {
+                op: OpKind::Div,
+                children,
+            } if constant_of(egraph, children[0]).is_none() => {
+                return Self::integer_ratio(egraph, children[0], children[1]);
+            }
             ENode::Op { op, children } => {
                 for (slot, &child_id) in buffer.iter_mut().zip(children.iter()) {
                     *slot = constant_of(egraph, child_id)?;
@@ -1275,6 +1336,108 @@ mod platform_specific_fold_tests {
     use super::*;
     use crate::egraph::rewrite::{Rewrite, RewriteAction};
     use crate::egraph::{EGraph, ENode};
+
+    #[test]
+    fn exact_index_sums_respect_bounds_stride_and_binder() {
+        use pixelflow_ir::{Binder, Bound, Fold, Monoid};
+        let mut g = EGraph::new();
+        let binder = Binder::from_slot(0).unwrap();
+        let i = g.add(ENode::Var(binder.var()));
+        let x = g.add(ENode::Var(0));
+        let negative = g.add(ENode::constant(-3.0));
+        let sum = |lo, hi, step, body| {
+            let node = ENode::reduce(Fold::strided(Monoid::SUM, binder, step), lo, hi, body);
+            assert!(ConstantFold.root_shapes().admits(&node));
+            match ConstantFold.apply(&g, i, &node) {
+                None => None,
+                Some(RewriteAction::Create(ENode::Const(Lit::Real(n)))) => Some(n),
+                other => panic!("unexpected sum rewrite {other:?}"),
+            }
+        };
+        use Bound::{Lit as Fixed, Value};
+        for step in [1, 2, 3, 7] {
+            for lo in [0, 1, 17] {
+                let hi = lo + 9 * step;
+                let want: u64 = (lo..hi).step_by(step as usize).sum();
+                assert_eq!(sum(Fixed(lo), Fixed(hi), step, i), Some(want as f32));
+            }
+        }
+        let m = Fold::EXACT_BOUND / 2;
+        assert_eq!(
+            sum(Fixed(m - 1), Fixed(m + 3), 2, i),
+            Some(Fold::EXACT_BOUND as f32)
+        );
+        assert_eq!(sum(Fixed(m), Fixed(m + 2), 1, i), None);
+        assert_eq!(sum(Fixed(0), Fixed(Fold::EXACT_BOUND), 1, i), None);
+        assert_eq!(sum(Fixed(6), Fixed(6), 1, i), None);
+        assert_eq!(sum(Value(negative), Fixed(6), 1, i), None);
+        assert_eq!(sum(Fixed(1), Value(x), 1, i), None);
+        assert_eq!(sum(Fixed(1), Fixed(6), 1, x), None);
+        let product = ENode::reduce(Fold::new(Monoid::PRODUCT, binder), Fixed(1), Fixed(5), i);
+        assert!(ConstantFold.apply(&g, i, &product).is_none());
+    }
+
+    #[test]
+    fn exact_coefficient_division_preserves_other_readers() {
+        use crate::egraph::{Budget, Optimizer, RuleSet};
+        let limit = pixelflow_ir::Fold::EXACT_BOUND as f32;
+        for (n, d, q) in [
+            (42., 7., 6.),
+            (-42., 7., -6.),
+            (limit, -2., -limit / 2.),
+            (-limit, -limit, 1.),
+        ] {
+            for swap in [false, true] {
+                let mut opt = Optimizer::production()
+                    .rules(RuleSet::new(vec![ConstantFold::new()]))
+                    .budget(Budget::Applications(1));
+                let mut g = opt.egraph();
+                let x = g.add(ENode::Var(0));
+                let a = g.add(ENode::constant(n));
+                let b = g.add(ENode::constant(d));
+                let factors = if swap { [a, x] } else { [x, a] };
+                let product = g.add(ENode::apply(OpKind::Mul, &factors));
+                let quotient = g.add(ENode::apply(OpKind::Div, &[product, b]));
+                let reader = g.add(ENode::apply(OpKind::Add, &[product, quotient]));
+                assert_eq!(opt.saturate_term(&mut g).applications, 1);
+                let k = g.add(ENode::constant(q));
+                let reduced = g.add(ENode::apply(OpKind::Mul, &[x, k]));
+                assert_eq!(g.find(quotient), g.find(reduced));
+                assert_ne!(g.find(product), g.find(reduced));
+                assert!(
+                    g.nodes(product)
+                        .any(|n| *n == ENode::apply(OpKind::Mul, &factors))
+                );
+                assert!(g.nodes(reader).any(|n| n.binary_operands().is_some_and(
+                    |(p, r)| g.find(p) == g.find(product) && g.find(r) == g.find(reduced)
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn inexact_or_undefined_coefficients_stay_in_the_graph() {
+        let limit = pixelflow_ir::Fold::EXACT_BOUND as f32;
+        for (n, d) in [
+            (13., 3.),
+            (0., 3.),
+            (3., 0.),
+            (3., -0.),
+            (1.5, 0.5),
+            (limit + 2., 2.),
+            (-limit - 2., 2.),
+            (f32::INFINITY, 1.),
+        ] {
+            let mut g = EGraph::new();
+            let x = g.add(ENode::Var(0));
+            let a = g.add(ENode::constant(n));
+            let b = g.add(ENode::constant(d));
+            let product = g.add(ENode::apply(OpKind::Mul, &[x, a]));
+            let op = ENode::apply(OpKind::Div, &[product, b]);
+            let id = g.add(op);
+            assert!(ConstantFold.apply(&g, id, &op).is_none(), "{n} / {d}");
+        }
+    }
 
     #[test]
     fn fixed_predicates_keep_only_the_reachable_symbolic_arm() {
@@ -1481,11 +1644,8 @@ mod platform_specific_fold_tests {
         );
     }
 
-    /// `Recip`/`Rsqrt` are estimate instructions, and each target estimates
-    /// differently: `rcpps` gives ~12 bits, `vrcp14ps` ~14, aarch64 runs
-    /// `FRECPE` plus a `FRECPS` Newton step. `recip(3.0)` executes as
-    /// `0.33325195` on SSE2 against the exact `0.33333334` the folder would
-    /// compute — so unlike the cases above there is no argument that is safe.
+    /// A build on x86 can still be targeting NEON. Refuse every
+    /// argument, including powers of two that x86 divides exactly.
     #[test]
     fn never_folds_reciprocal_estimates() {
         for x in [3.0f32, 2.0, 1.0, 0.5, 16.0] {

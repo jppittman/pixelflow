@@ -224,7 +224,7 @@ impl<S: Settling> Settlement<'_, S> {
     /// Operand order cannot affect an ordinary operation's work, variance,
     /// reach set or longest path. Keep the first such quote. Guards and
     /// folds have ordered scopes and must be priced individually.
-    fn alternatives(&self, live: Live) -> Vec<Candidate> {
+    pub(super) fn alternatives(&self, live: Live) -> Vec<Candidate> {
         let graph = self.problem.graph();
         let original = self.chosen(live);
         let mut seen = alloc::collections::BTreeSet::new();
@@ -265,6 +265,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
         let mut stack = Vec::new();
         let mut readers = Vec::new();
         let mut outside = Vec::new();
+        let mut history = None;
         let mut first = true;
         loop {
             // Project the chosen edges onto the root. Only readers in this
@@ -290,19 +291,22 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                 .skip(usize::from(first))
                 .filter(|&live| graph.candidate(live, 1).is_some())
                 .collect();
+            if eligible.is_empty() {
+                return Some(());
+            }
             let mut changed = false;
+            let mut projection = Projection::new(self, &todo, history);
             let sites: Vec<_> = self
                 .visits(&eligible, Sweep::Root)
                 .into_iter()
                 .filter_map(|live| {
-                    let alternatives = self.alternatives(live);
+                    let alternatives = projection.remaining(self, live);
                     (!alternatives.is_empty()).then_some((live, alternatives))
                 })
                 .collect();
             if sites.is_empty() {
                 return Some(());
             }
-            let mut projection = Projection::new(self, &todo);
             'sweep: for batch in sites.chunks(Projection::<W>::SITES) {
                 projection.project(self, batch);
                 for (lane, &(live, ref alternatives)) in batch.iter().enumerate() {
@@ -369,6 +373,9 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                             self.best[id] = Some((price, chosen.idx()));
                         }
                     }
+                    if changed && let Some(history) = &mut projection.history {
+                        history.invalidate(readers.iter().chain(&outside).copied());
+                    }
                     for id in readers.drain(..).chain(outside.drain(..)) {
                         affected[id] = false;
                     }
@@ -381,6 +388,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                 return Some(());
             }
             first = false;
+            history = projection.history;
             for id in todo.drain(..) {
                 active[id] = false;
             }

@@ -1,16 +1,14 @@
 //! Rule declarations as sparse Boolean matrices. Each ordered port stores
 //! the column of its single one. Rows for different uses never cancel.
 use super::{EClassId, EGraph, ENode, Lit, OpKind, RewriteAction, RootShapes};
-use crate::egraph::{
-    Rewrite, RuleSet,
-    fold_rules::{HeadNode, HeadRef, Plan},
-};
+#[cfg(test)]
+use crate::egraph::fold_rules::{HeadNode, HeadRef, Plan};
+use crate::egraph::{Rewrite, RuleSet};
 use pixelflow_ir::{
     Node,
     arena::{ExprArena, ExprId},
     expr::ExprData,
 };
-use std::collections::BTreeMap;
 
 /// Columns are either occurrences of variables, literal producers, or
 /// operations. The operands of each operation index earlier columns.
@@ -73,6 +71,7 @@ impl Side {
     }
     /// The RHS is the same incidence matrix read in the other direction.
     /// Bind external columns, route internal wires into the existing Plan.
+    #[cfg(test)]
     fn emit(&self, bindings: &[EClassId]) -> RewriteAction {
         assert_eq!(bindings.len(), self.variables.len());
         let mut nodes = Vec::new();
@@ -107,49 +106,25 @@ impl Side {
     }
 }
 
-/// S gathers one occurrence for each variable. D and R fan out bindings
-/// to LHS and RHS use sites. S D = I, so P = D S is a projection. The
-/// sparse P and R S are precomposed to one column lookup per row.
+/// Index the first occurrence of each pattern variable directly. Equality
+/// guards and RHS uses borrow those occurrences. No intermediate routing
+/// table or Jacobian is needed, even for a producer used multiple times.
 #[derive(Debug)]
 struct Projection {
-    #[cfg(test)]
-    select: Vec<usize>,
-    #[cfg(test)]
-    duplicate: Vec<usize>,
-    #[cfg(test)]
-    route: Vec<usize>,
     fixed: Vec<usize>,
     output: Vec<usize>,
 }
+
 impl Projection {
     fn from_variables(lhs: &[u8], rhs: &[u8]) -> Self {
-        let mut vars = BTreeMap::new();
-        let mut select = vec![];
-        let duplicate: Vec<_> = lhs
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| {
-                *vars.entry(v).or_insert_with(|| {
-                    select.push(i);
-                    select.len() - 1
-                })
-            })
-            .collect();
-        let route: Vec<_> = rhs
-            .iter()
-            .map(|v| *vars.get(v).expect("unbound RHS variable"))
-            .collect();
-        let fixed: Vec<usize> = duplicate.iter().map(|&i| select[i]).collect();
-        let output: Vec<usize> = route.iter().map(|&i| select[i]).collect();
+        let first = |v: &u8| {
+            lhs.iter()
+                .position(|x| x == v)
+                .expect("unbound RHS variable")
+        };
         Self {
-            #[cfg(test)]
-            select,
-            #[cfg(test)]
-            duplicate,
-            #[cfg(test)]
-            route,
-            fixed,
-            output,
+            fixed: lhs.iter().map(first).collect(),
+            output: rhs.iter().map(first).collect(),
         }
     }
 }
@@ -163,13 +138,14 @@ impl Schema {
     fn derive(rule: &dyn Rewrite) -> Option<Self> {
         let mut arena = ExprArena::new();
         let left = rule.lhs_template(&mut arena);
-        let right = rule.rhs_template(&mut arena);
+        let mut replacement = ExprArena::new();
+        let right = rule.rhs_template(&mut replacement);
         let Some(left) = left else {
             assert!(right.is_none(), "RHS-only declaration {}", rule.name());
             return None;
         };
         let lhs = Side::lower(&arena, left);
-        let rhs = right.map(|id| Side::lower(&arena, id));
+        let rhs = right.map(|id| Side::lower(&replacement, id));
         let ports = Projection::from_variables(
             &lhs.variables,
             rhs.as_ref().map_or(&[], |s| s.variables.as_slice()),
@@ -199,9 +175,38 @@ mod tests {
                 s.rhs.as_ref().map_or(&[][..], |x| &x.order[..])
             );
             let p = &s.ports;
-            for (i, &j) in p.select.iter().enumerate() {
-                assert_eq!(p.duplicate[j], i);
+            // Reconstruct S, D and R independently for the published
+            // declaration inventory. Only this diagnostic needs the factors.
+            let select: Vec<_> = s
+                .lhs
+                .variables
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| (!s.lhs.variables[..i].contains(v)).then_some(i))
+                .collect();
+            let index = |v: &u8| {
+                select
+                    .iter()
+                    .position(|&i| s.lhs.variables[i] == *v)
+                    .expect("unknown variable")
+            };
+            let duplicate: Vec<_> = s.lhs.variables.iter().map(index).collect();
+            let route: Vec<_> = s.rhs.iter().flat_map(|s| &s.variables).map(index).collect();
+            for (i, &j) in select.iter().enumerate() {
+                assert_eq!(duplicate[j], i);
             }
+            assert!(
+                duplicate
+                    .iter()
+                    .map(|&i| select[i])
+                    .eq(p.fixed.iter().copied())
+            );
+            assert!(
+                route
+                    .iter()
+                    .map(|&i| select[i])
+                    .eq(p.output.iter().copied())
+            );
             for (i, &j) in p.fixed.iter().enumerate() {
                 assert_eq!(p.fixed[j], j);
                 assert_eq!(s.lhs.variables[i], s.lhs.variables[j]);
@@ -211,9 +216,9 @@ mod tests {
                 "{header}\t{status}\t{}\t{}\t{:?}\t{:?}\t{:?}\t{:?}\t{:?}",
                 s.lhs.display(),
                 s.rhs.as_ref().map_or(String::new(), Side::display),
-                p.select,
-                p.duplicate,
-                p.route,
+                select,
+                duplicate,
+                route,
                 p.fixed,
                 p.output
             );
@@ -221,6 +226,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Orientation {
     Ordered,
@@ -230,12 +236,14 @@ pub(super) enum Orientation {
 /// Evaluate the class equalities one row at a time. Work is in pattern
 /// order, so the pivot of a repeated variable has already been visited.
 /// Backtracking revisits all later rows and overwrites their bindings.
+#[cfg(test)]
 struct Contraction<'a> {
     g: &'a EGraph,
     schema: &'a Schema,
     orientation: Orientation,
     wiring: Vec<EClassId>,
 }
+#[cfg(test)]
 impl Contraction<'_> {
     fn gate(&mut self, slot: usize, n: &ENode, todo: &[(usize, EClassId)]) -> bool {
         let Column::Gate(op, ports) = &self.schema.lhs.cols[slot] else {
@@ -288,6 +296,7 @@ impl Contraction<'_> {
         }
     }
 }
+#[cfg(test)]
 impl Schema {
     fn bind(
         &self,
@@ -339,7 +348,7 @@ mod controls {
     /// Compare the ordered DAG modulo a bijection on fresh IDs. The
     /// independent template walker allocates in DFS order. The diagnostic
     /// commit check below is stronger and requires identical allocation.
-    fn same_wiring(
+    pub(super) fn same_wiring(
         plan: &super::super::PredictedRewrite,
         expected: &super::super::PredictedRewrite,
     ) -> bool {
@@ -526,21 +535,19 @@ mod controls {
     }
 }
 
-use crate::egraph::native::RuleIdx;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
+#[cfg(feature = "native-api")]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "native-api")]
 #[derive(Default)]
 struct Counters {
     ordered: AtomicUsize,
     transposed: AtomicUsize,
     unpaired: AtomicUsize,
-    other_binding: AtomicUsize,
-    other_edit: AtomicUsize,
 }
 
+#[cfg(feature = "native-api")]
 /// Successful matcher returns, including previews. A returned edit may
 /// still miss the caller's budget or discover an already-known equality.
 #[derive(Clone, Debug)]
@@ -550,12 +557,16 @@ pub struct MatrixCounts {
     pub ordered: usize,
     pub transposed: usize,
     pub unpaired: usize,
+    /// Legacy double-dispatch counter. Always zero since dispatch is single.
     pub other_binding: usize,
+    /// Legacy double-dispatch counter. Always zero since dispatch is single.
     pub other_edit: usize,
 }
 
+#[cfg(feature = "native-api")]
 #[must_use = "inspect the per-rule routing counters after the search"]
 pub struct MatrixAudit(Vec<(String, bool, Arc<Counters>)>);
+#[cfg(feature = "native-api")]
 impl MatrixAudit {
     pub fn counts(&self) -> impl Iterator<Item = MatrixCounts> + '_ {
         self.0.iter().map(|(rule, paired, c)| MatrixCounts {
@@ -564,129 +575,13 @@ impl MatrixAudit {
             ordered: c.ordered.load(Ordering::Relaxed),
             transposed: c.transposed.load(Ordering::Relaxed),
             unpaired: c.unpaired.load(Ordering::Relaxed),
-            other_binding: c.other_binding.load(Ordering::Relaxed),
-            other_edit: c.other_edit.load(Ordering::Relaxed),
+            other_binding: 0,
+            other_edit: 0,
         })
     }
 }
 
-/// A pair of templates describes wiring. It need not express a guard or
-/// the same choice among several possible matches in a class. The checked
-/// profile keeps all instances and returns the projected plan only on
-/// agreement about the root and every fresh producer in allocation order.
-struct Checked {
-    original: RuleSet,
-    at: RuleIdx,
-    pair: Option<Schema>,
-    c: Arc<Counters>,
-}
-impl Checked {
-    fn rule(&self) -> &dyn Rewrite {
-        self.original.rule(self.at)
-    }
-}
-impl Rewrite for Checked {
-    fn name(&self) -> &str {
-        self.rule().name()
-    }
-    fn instance_name(&self) -> &str {
-        self.rule().instance_name()
-    }
-    fn specialization(&self) -> Option<OpKind> {
-        self.rule().specialization()
-    }
-    fn root_shapes(&self) -> RootShapes {
-        self.rule().root_shapes()
-    }
-    fn lhs_template(&self, a: &mut ExprArena) -> Option<ExprId> {
-        self.rule().lhs_template(a)
-    }
-    fn rhs_template(&self, a: &mut ExprArena) -> Option<ExprId> {
-        self.rule().rhs_template(a)
-    }
-    fn apply(&self, g: &EGraph, site: EClassId, n: &ENode) -> Option<RewriteAction> {
-        self.scheduled(
-            g,
-            crate::egraph::decision::binding::Member {
-                class: site,
-                node: n,
-            },
-            crate::egraph::decision::binding::Order::FIRST,
-        )
-    }
-    fn scheduled(
-        &self,
-        g: &EGraph,
-        crate::egraph::decision::binding::Member {
-            class: site,
-            node: n,
-        }: crate::egraph::decision::binding::Member<'_>,
-        order: crate::egraph::decision::binding::Order<'_>,
-    ) -> Option<RewriteAction> {
-        let reference = self.rule().scheduled(
-            g,
-            crate::egraph::decision::binding::Member {
-                class: site,
-                node: n,
-            },
-            order,
-        )?;
-        let Some(schema) = &self.pair else {
-            self.c.unpaired.fetch_add(1, Ordering::Relaxed);
-            return Some(reference);
-        };
-        let Some((orientation, w)) = schema.bind(g, site, n) else {
-            self.c.other_binding.fetch_add(1, Ordering::Relaxed);
-            return Some(reference);
-        };
-        let projected = schema.instantiate(&w);
-        let mut pending = Default::default();
-        let reference_edit = g.predict_rewrite(&reference, &mut pending);
-        let projected_edit = g.predict_rewrite(&projected, &mut pending);
-        if reference_edit.root.is_none()
-            || reference_edit.root != projected_edit.root
-            || reference_edit.minted != projected_edit.minted
-        {
-            self.c.other_edit.fetch_add(1, Ordering::Relaxed);
-            return Some(reference);
-        }
-        let counter = match orientation {
-            Orientation::Ordered => &self.c.ordered,
-            Orientation::Commutative => &self.c.transposed,
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
-        Some(projected)
-    }
-}
-
-impl RuleSet {
-    /// Instrument the entire runtime vocabulary at the native rewrite boundary.
-    /// Commit, provenance, budget, policy and extraction remain the caller's.
-    pub fn checked_runtime_matrices() -> (Self, MatrixAudit) {
-        let original = Self::runtime();
-        let mut rows = Vec::new();
-        let mut checked: Vec<Box<dyn Rewrite>> = Vec::new();
-        for at in original.indices() {
-            let pair = Schema::derive(original.rule(at)).filter(|p| p.rhs.is_some());
-            let c = Arc::new(Counters::default());
-            rows.push((
-                original.label_of(at.get()).expect("rule instance"),
-                pair.is_some(),
-                c.clone(),
-            ));
-            checked.push(Box::new(Checked {
-                original: original.clone(),
-                at,
-                pair,
-                c,
-            }));
-        }
-        let result = Self::new(checked);
-        assert_eq!(
-            result.ids(),
-            original.ids(),
-            "matrix adaptation changed rule identity or order"
-        );
-        (result, MatrixAudit(rows))
-    }
-}
+#[cfg(test)]
+mod differential;
+mod output;
+mod production;

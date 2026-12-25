@@ -678,12 +678,12 @@ impl X86 for Avx512 {
 
 /// Fixed-shape platform cost vector for baseline AVX-512 (F+DQ+BW).
 ///
-/// Reflects native `vrcp14ps`/`vrsqrt14ps` estimates, 512-bit `vdivps`/`vsqrtps`
+/// Reflects 512-bit `vdivps`/`vsqrtps` including reciprocal arithmetic
 /// and `vgatherdps` latencies, native `vpshufb` lookup and `BitMatOr`, and
 /// software-emulated `Popcount`, `UAddSat`, and `BitMatXor` (optional CPU
 /// features such as GFNI and VPOPCNTDQ override individual entries in
 /// `emit::apply_feature_cost`).
-pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
+pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector = x86_64::with_reciprocals(
     pixelflow_ir::PlatformCostVector::NEUTRAL
         // A zmm spill is twice as wide as on AVX2. A vbroadcastss still
         // reads four bytes, so the carry prior favors avoiding stack traffic.
@@ -696,8 +696,6 @@ pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
         .with_op(pixelflow_ir::OpKind::Abs, 1)
         .with_op(pixelflow_ir::OpKind::Div, 13)
         .with_op(pixelflow_ir::OpKind::Sqrt, 15)
-        .with_op(pixelflow_ir::OpKind::Recip, 5)
-        .with_op(pixelflow_ir::OpKind::Rsqrt, 5)
         .with_op(pixelflow_ir::OpKind::Gather, 16)
         .with_op(pixelflow_ir::OpKind::RawGather, 16)
         .with_op(pixelflow_ir::OpKind::Lookup, 5)
@@ -707,7 +705,8 @@ pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
         .with_op(pixelflow_ir::OpKind::Popcount, 12)
         .with_op(pixelflow_ir::OpKind::UAddSat, 3)
         .with_branch_cycles(16)
-        .with_guard_edge_min_work(0);
+        .with_guard_edge_min_work(0),
+);
 
 #[cfg(test)]
 mod tests {

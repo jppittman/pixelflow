@@ -1080,7 +1080,15 @@ impl Obtained {
         extracted_root: ExprId,
     ) {
         if let Some(facts) = &self.ran_here {
-            crate::telemetry::record(crate::telemetry::SaturationInvocation {
+            let caller = self.saturated.frozen.problem().root();
+            let definitions = self
+                .saturated
+                .definitions
+                .iter()
+                .copied()
+                .filter(|root| *root != caller)
+                .collect::<std::collections::BTreeSet<_>>();
+            let invocation = crate::telemetry::SaturationInvocation {
                 tier: crate::tier::Tier::Runtime,
                 inserted_classes: facts.inserted_classes,
                 extraction,
@@ -1090,7 +1098,8 @@ impl Obtained {
                 extracted_root,
                 wall_clock: facts.started.elapsed(),
                 kernel_label: None,
-            });
+            };
+            crate::telemetry::record_with_definitions(invocation, definitions.len());
         }
     }
 

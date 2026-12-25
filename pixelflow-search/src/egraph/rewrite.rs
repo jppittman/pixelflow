@@ -302,15 +302,14 @@ impl RootShapes {
         Self::Kinds(kinds.iter().fold(OpSet::EMPTY, |set, &kind| set.with(kind)))
     }
 
-    /// Every operation node, [`ENode::Op`] whatever its op or [`ENode::Shift`]
-    /// by its direction's op: the kinds a runtime-tier graph can hold as an
-    /// operation, which [`Vocabulary::Runtime`] already states.
+    /// Every runtime operation, including shifts and the separately stored
+    /// [`ENode::Reduce`] header. A reduction has a binder and no op template.
     #[must_use]
     pub fn every_op() -> Self {
         Self::Kinds(
             OpKind::all()
                 .filter(|&kind| Vocabulary::Runtime.admits(kind))
-                .fold(OpSet::EMPTY, OpSet::with),
+                .fold(OpSet::EMPTY.with(OpKind::Reduce), OpSet::with),
         )
     }
 

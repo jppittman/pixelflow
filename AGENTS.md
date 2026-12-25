@@ -113,14 +113,14 @@ Behavior that differs by target, because the instructions do:
 | `Gt`, `Ge` (NaN operand) | unordered (imm8 6/5) — **true** | `FCMGT`/`FCMGE` ordered — **false** |
 | `Round` (exact tie) | nearest-**even** (imm 0x00) → `round(2.5) == 2` | `FRINTA` ties-**away** → `3` |
 | `Round` (`-0.5 ≤ x ≤ -0.0`) | `-0.0` (sign preserved) | `-0.0` |
-| `Recip`, `Rsqrt` | `rcpps` ~12 bits; `vrcp14ps` ~14 | `FRECPE` + one `FRECPS` step |
+| `Recip`, `Rsqrt` | `vdivps` with numerator one, after `vsqrtps` for `Rsqrt` | `FRECPE` + one `FRECPS` step |
 | `MulAdd` | **one** rounding (`vfmadd231ps`; every selectable tier has FMA3), under any register pressure | one (`FMLA`) |
 | `TruncToInt` (NaN, or `x >= 2^31`) | `cvttps2dq` → **`i32::MIN`** (integer indefinite) | `FCVTZS` **saturates**; NaN → 0 |
 | `Shl`, `Shr` (count outside `0..32`) | count > 31 zeroes the **whole** destination | immediate carries into `immh` → decodes as **`.2D`**, crossing lanes |
 
-The `Recip` row is the reminder that "target" is finer than "architecture": it
-differs between *ISA tiers of the same machine*, which is what
-`cargo xtask isa-matrix` exists to keep honest. `Recip`/`Rsqrt` are
+The x86 tiers use hardware division here because a shared reciprocal can
+feed a cell boundary or a glyph area. A raw `rcpps` changes even `1 / 4`.
+NEON retains its refinement step. Across targets `Recip`/`Rsqrt` remain
 estimates — only ever guaranteed close, never equal — so no argument to them is
 ever foldable. `MulAdd` is the opposite case and is *not* fold-refused: an FMA
 instruction is on every selectable tier (the x86-64 floor requires FMA3),

@@ -91,16 +91,18 @@ uses GF(2).
 
 ## Implementation and scope
 
-[Factor](../../pixelflow-search/src/math/algebra.rs) computes the four bits,
+The reference [Factor](../../pixelflow-search/src/math/algebra.rs) computes the four bits,
 selects the matched ports and toggles each port index to select the other
 operand. Its unit test covers all 256 assignments of four ordered ports to
 four classes, comparing against explicit one-hot products and the prior
 orientation order. [The graph](../../pixelflow-search/src/egraph/graph.rs)
 uses the same factor shape for preview and commit. A non-product member
 rejects that member alone. In particular, a leaf before an equivalent
-product must leave the product visible to the matcher. The
-[declaration replay](2026-12-23-rewrite-declarations-as-matrices.md#dispatch-after-the-extractor-refactor)
-compares this selection with a general projection. The historical
+product must leave the product visible to the matcher. The ordinary
+[declaration matcher](2026-12-23-rewrite-declarations-as-matrices.md#dispatch-after-the-extractor-refactor)
+tests the four orientations against the repeated-variable constraint and
+passes each successful binding to the scheduler. The reference supplies
+an independent check in tests. The historical
 incremental index subscribed to failed probes as well as successes. That
 index has yet to be ported to this search lifecycle.
 

@@ -15,7 +15,6 @@ use pixelflow_ir::{KernelKey, Lit, Variance};
 mod clock;
 pub use clock::RankTable;
 mod columns;
-#[cfg(feature = "native-api")]
 mod matrices;
 #[cfg(feature = "native-api")]
 pub use matrices::{MatrixAudit, MatrixCounts};

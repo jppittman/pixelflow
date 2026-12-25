@@ -405,8 +405,8 @@ impl Rewrite for ExpandSquare {
         let ab = arena_pat!(__a, bin OpKind::Mul, (var 0), (var 1));
         let two = __a.push_const(2.0);
         let two_ab = __a.push_binary(OpKind::Mul, two, ab);
-        let two_ab_plus_b2 = __a.push_binary(OpKind::Add, two_ab, b2);
-        Some(__a.push_binary(OpKind::Add, a2, two_ab_plus_b2))
+        let a2_plus_two_ab = __a.push_binary(OpKind::Add, a2, two_ab);
+        Some(__a.push_binary(OpKind::Add, a2_plus_two_ab, b2))
     }
 }
 
