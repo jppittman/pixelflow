@@ -38,6 +38,9 @@ pixelflow-search = { path = "../pixelflow-search" }
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", default-features = false }
 
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+object = { version = "0.37", default-features = false, features = ["write_core", "elf", "macho"] }
+
 [dev-dependencies]
 # Direct native rewrite fixtures live only in integration tests.
 pixelflow-search = { path = "../pixelflow-search", features = ["native-api"] }

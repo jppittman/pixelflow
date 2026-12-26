@@ -1,0 +1,27 @@
+[package]
+name = "pixelflow-frontend"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Standalone PixelFlow (.pf) language frontend: parse, type-check, lower to IR, and expand macros"
+license = "Apache-2.0"
+
+[lib]
+# libtest harness rejects Criterion's bencher flags under `cargo bench --benches`.
+bench = false
+
+[lints]
+workspace = true
+
+[features]
+# Forwards to `pixelflow-search/saturation-telemetry`: the macro tier's
+# `Saturate` pass emits one JSONL saturation record per e-graph run when this
+# is on. See `pixelflow-search/src/telemetry.rs` for the record shape and sink.
+saturation-telemetry = ["pixelflow-search/saturation-telemetry"]
+
+[dependencies]
+syn = { version = "2", features = ["full", "extra-traits", "parsing"] }
+quote = "1"
+proc-macro2 = "1"
+pixelflow-ir = { path = "../pixelflow-ir" }
+pixelflow-search = { path = "../pixelflow-search" }

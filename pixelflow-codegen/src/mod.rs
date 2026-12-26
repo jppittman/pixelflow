@@ -95,6 +95,8 @@ mod guards;
 pub mod isa;
 pub mod jit_cache;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub mod linker;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use isa::Target;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use isa::jit_vector_bytes;
@@ -146,6 +148,53 @@ mod neon_rows;
 const ROW_MODEL: Option<&LatencyModel> = Some(&neon_rows::MODEL);
 #[cfg(not(target_arch = "aarch64"))]
 const ROW_MODEL: Option<&LatencyModel> = None;
+
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    target_os = "macos"
+))]
+const HOST_OBJECT_FORMAT: linker::ObjectFormat = linker::ObjectFormat::MachO;
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(target_os = "macos")
+))]
+const HOST_OBJECT_FORMAT: linker::ObjectFormat = linker::ObjectFormat::Elf;
+#[cfg(target_arch = "aarch64")]
+const HOST_OBJECT_ARCH: linker::ObjectArch = linker::ObjectArch::AArch64;
+#[cfg(target_arch = "x86_64")]
+const HOST_OBJECT_ARCH: linker::ObjectArch = linker::ObjectArch::X86_64;
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod host_object_target {
+    use super::{HOST_OBJECT_ARCH, HOST_OBJECT_FORMAT, linker};
+
+    impl linker::ObjectFormat {
+        /// Default native object container format for the host OS.
+        #[must_use]
+        pub const fn host() -> Self {
+            HOST_OBJECT_FORMAT
+        }
+    }
+
+    impl linker::ObjectArch {
+        /// Default native 64-bit CPU architecture for the host target.
+        #[must_use]
+        pub const fn host() -> Self {
+            HOST_OBJECT_ARCH
+        }
+    }
+
+    impl linker::ObjectTarget {
+        /// Default native object container target (format + architecture) for the host.
+        #[must_use]
+        pub const fn host() -> Self {
+            Self {
+                format: HOST_OBJECT_FORMAT,
+                arch: HOST_OBJECT_ARCH,
+            }
+        }
+    }
+}
 
 pub mod packed;
 mod pass;

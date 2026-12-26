@@ -201,12 +201,14 @@ copy is a future divergence.
 
 ## Workspace Structure
 
-Cargo workspace with 15 member crates:
+Cargo workspace with 17 member crates:
 
 | Crate | Purpose |
 |-------|---------|
 | `pixelflow-core` | Lattices, the compiled `Manifold`, `collapse`, and the cell grid. Targets x86-64 and aarch64 only — no portable/scalar fallback — and holds no vector code of its own: the ISA tier is the JIT's, decided at startup. `no_std`. Edition 2024. |
-| `pixelflow-compiler` | Proc-macro front end: `kernel!` and `kernel_raw!`, parser, sema, arena lowering, then optimization as an `Optimize` value over the arena. Edition 2024. |
+| `pixelflow-frontend` | Standalone PixelFlow (`.pf`) language front end: parser, sema, arena lowering, macro-tier optimization, Rust token emission, and direct `.pf` AOT compilation (`compile_pf_source`). Edition 2024. |
+| `pixelflow-compiler` | Thin `proc-macro = true` crate exposing `kernel!` and `kernel_raw!` by delegating to `pixelflow-frontend`. Edition 2024. |
+| `pfc` | Standalone ahead-of-time compiler CLI wiring `pixelflow-frontend` into `pixelflow-codegen::linker` to emit `.o`, `.dylib`, and `.so` artifacts. Edition 2024. |
 | `pixelflow-ir` | Shared IR. `ExprArena` (sole IR), OpKind enum, the `Kernel` value/AST. |
 | `pixelflow-codegen` | Expression graphs to machine code: per-ISA emitters (x86-64 AVX2 and AVX-512, aarch64 NEON), the startup ISA decision (`isa`), register allocation, executable memory, the JIT compile cache (`jit_cache`, `CompiledKernel`). Runs the optimizer itself, so a compiled kernel is never obtained unoptimized. |
 | `pixelflow-graphics` | Font loading (TTF, SDF), colors (`Rgba8`, `Color`), the packed frame program, analytic 3-D scenes. |

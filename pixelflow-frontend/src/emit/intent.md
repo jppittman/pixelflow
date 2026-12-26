@@ -1,4 +1,4 @@
-# pixelflow-compiler/src/emit
+# pixelflow-frontend/src/emit
 
 **Is.** The [macro stage](../../intent.md) that emits Rust constructors for kernels, records, numbers and library values.
 
@@ -32,8 +32,8 @@
 
 ## Enforced by
 - [Front-end tests](../tests/front_end.rs) observe optimizer calls and generated shapes.
-  [Binding times](../../tests/binding_times.rs), [word results](../../tests/word_entry.rs),
-  [number declarations](../../tests/number_types.rs) and [library fields](../../tests/library_field.rs)
+  [Binding times](../../../pixelflow-compiler/tests/binding_times.rs), [word results](../../../pixelflow-compiler/tests/word_entry.rs),
+  [number declarations](../../../pixelflow-compiler/tests/number_types.rs) and [library fields](../../../pixelflow-compiler/tests/library_field.rs)
   compile and exercise the resulting API.
 
 ## Behind

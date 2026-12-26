@@ -10,6 +10,7 @@
 //! return or the pipeline's refusal text
 //! (docs/compiler/2026-10-22-the-front-ends-stages-are-its-modules.md §1.5).
 
+mod aot;
 mod ast;
 mod front_end;
 mod lower;

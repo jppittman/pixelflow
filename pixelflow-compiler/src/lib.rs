@@ -1,65 +1,10 @@
-//! # PixelFlow Kernel Compiler Frontend
+//! # PixelFlow Kernel Proc-Macro Crate
 //!
-//! A compiler frontend for the PixelFlow DSL, implemented as Rust proc-macros.
-//!
-//! ## Architecture
-//!
-//! ```text
-//! Source (macro input)
-//!     │
-//!     ▼ Parser (parser/)
-//! AST (ast/)
-//!     │
-//!     ▼ Semantic Analysis (sema/)
-//! Analyzed AST
-//!     │
-//!     ▼ Arena lowering (lower/)
-//! ExprArena
-//!     │
-//!     ▼ `impl Optimize`  — `kernel!` saturates, `kernel_raw!` is `Identity`
-//! ExprArena
-//!     │
-//!     ▼ Emission (emit/)
-//! Rust TokenStream that rebuilds a `Kernel` at load time
-//! ```
-//!
-//! An entry that takes a kernel-typed parameter leaves the diagram at
-//! lowering: its argument exists only when its host function is called, so
-//! lowering's steps are emitted as the statements that take them, and run
-//! then (`emit::Staged`, Phase D-a of
-//! docs/language/2026-09-25-the-language-is-kernel.md).
-//!
-//! Two representations, the surface AST and the IR, and optimization runs on
-//! the IR. Every further representation is a boundary where two stages can
-//! disagree about what the language is, each disagreement a stage accepting
-//! what a later one refuses; so no stage re-synthesizes an AST from an
-//! optimized term. See docs/archive/plans/2026-09-08-macro-tier-is-arena-native.md.
-//!
-//! There is **one backend**, and it produces a `pixelflow_core::Kernel` — an
-//! arena fragment, the language's own value. Nothing is compiled at
-//! macro-expansion time and nothing is compiled at construction: a `Kernel`
-//! becomes machine code when a consumer compiles it at a lattice's shape and
-//! collapses it (`Lattice::bake`), which is the only way a kernel turns into
-//! numbers.
-//!
-//! So there are two macros, and the only difference between them is the
-//! [`Optimize`] value they hand the same `expand`:
-//! [`kernel!`](macro@kernel) saturates, [`kernel_raw!`](macro@kernel_raw)
-//! passes [`Identity`]. Not optimizing is a value here, not a branch that
-//! declines to call a function, which is what that type exists to say.
+//! Thin `proc-macro = true` wrapper over [`pixelflow_frontend`]. All parsing,
+//! semantic analysis, IR lowering, optimization, and token emission live in
+//! `pixelflow-frontend` so both proc-macros and standalone AOT tools share the
+//! exact same front end.
 
-mod ast;
-mod emit;
-mod lower;
-mod parser;
-mod sema;
-#[cfg(test)]
-mod tests;
-
-use pixelflow_ir::arena::{ExprArena, ExprId};
-use pixelflow_ir::optimize::{Identity, Optimize, Rewritten};
-use pixelflow_ir::{ExprData, OpKind};
-use pixelflow_search::Saturate;
 use proc_macro::TokenStream;
 
 /// The `kernel!` macro: the language, as a block of items or as a closure. An
@@ -411,7 +356,7 @@ use proc_macro::TokenStream;
 /// ```
 #[proc_macro]
 pub fn kernel(input: TokenStream) -> TokenStream {
-    expand(input, &mut macro_tier())
+    pixelflow_frontend::expand_kernel(input.into()).into()
 }
 
 /// The `kernel_raw!` macro: like [`kernel!`](macro@kernel) but **without**
@@ -434,65 +379,5 @@ pub fn kernel(input: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro]
 pub fn kernel_raw(input: TokenStream) -> TokenStream {
-    expand(input, &mut Identity)
-}
-
-/// The macro tier's optimizer: equality saturation over the template
-/// vocabulary, under the same production policy the runtime tier uses.
-///
-/// It deliberately does **not** include `LowerDwrt`. A `Dwrt` node left
-/// intact is what makes the chain rule work under composition — `Kernel::at`
-/// warps by substituting into `Var` leaves, so the warp reaches a surviving
-/// `Dwrt`'s operand and differentiates the warped function. Resolving
-/// derivatives here would be a miscompilation under composition, and
-/// `tests/derivative_under_warp.rs` pins that. The runtime tier lowers them at
-/// bake time, after composition, in `legalize`'s order.
-fn macro_tier() -> impl Optimize {
-    DwrtFree(Saturate::macro_tier())
-}
-
-/// Run `inner`, unless the term carries a `Dwrt`.
-///
-/// Saturation would resolve one — the chain rule is in the rule set, and a
-/// `Dwrt` node is priced so the extractor never keeps it — which at expansion
-/// time is the miscompilation `macro_tier` describes. It declines the *whole*
-/// kernel rather than the `Dwrt` subterm, so a kernel carrying one reaches the
-/// runtime tier unfused and is saturated once, there. Saturation with the
-/// derivative rules withheld would fuse it without resolving anything; the
-/// search crate exposes no such rule set.
-struct DwrtFree<P>(P);
-
-impl<P: Optimize> Optimize for DwrtFree<P> {
-    fn optimize(&mut self, arena: &ExprArena, root: ExprId) -> Rewritten {
-        // A derivative in a discarded field must not veto the selected program.
-        let carries_dwrt = arena
-            .at(root)
-            .descendants()
-            .any(|node| matches!(*node, ExprData::Op(OpKind::Dwrt)));
-        if carries_dwrt {
-            return Rewritten::Declined;
-        }
-        self.0.optimize(arena, root)
-    }
-}
-
-/// Parse, analyze, lower, optimize, emit — the whole front end, over
-/// `proc_macro2` tokens so that a test can run the pipeline the macros run.
-/// The macros differ only in the optimizer they hand it.
-///
-/// A refusal is a span and a claim, whichever stage makes it.
-fn front_end(
-    input: proc_macro2::TokenStream,
-    optimizer: &mut dyn Optimize,
-) -> syn::Result<proc_macro2::TokenStream> {
-    let analyzed = parser::parse(input).and_then(sema::analyze)?;
-    emit::emit_kernel(&analyzed, optimizer)
-}
-
-/// [`front_end`] as a procedural macro: a refusal is the `compile_error!`
-/// at its span.
-fn expand(input: TokenStream, optimizer: &mut dyn Optimize) -> TokenStream {
-    front_end(input.into(), optimizer)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
+    pixelflow_frontend::expand_kernel_raw(input.into()).into()
 }

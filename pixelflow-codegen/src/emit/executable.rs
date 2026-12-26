@@ -4,6 +4,7 @@
 
 use super::call::CallContext;
 use crate::error::CompileError;
+use crate::linker::{AbiKind, ExtentSpec, ImplTarget, IsaTag, KernelFn, LinkerError, NativeImpl};
 
 /// One kernel's emitted code, at one lattice shape, held as executable memory.
 ///
@@ -107,7 +108,7 @@ impl CompiledKernel {
         // SAFETY: the code is a `KernelFn` — every compile emits one — and the
         // caller upholds its contract, above.
         let func: KernelFn = unsafe { core::mem::transmute_copy(&self.ptr) };
-        func(ctx, out, pitch)
+        unsafe { func(ctx, out, pitch) }
     }
 }
 
@@ -141,6 +142,30 @@ impl StaticKernel {
     #[must_use]
     pub fn as_bytes(self) -> &'static [u8] {
         self.0
+    }
+
+    /// Expose this build-time linked tier as a validated [`NativeImpl`] for
+    /// [`crate::linker`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinkerError::InvalidNativeImpl`] if the linked bytes are empty
+    /// or violate [`crate::linker::KERNEL_CODE_ALIGN`].
+    pub fn to_native_impl(
+        self,
+        isa: crate::isa::Isa,
+        extent: ExtentSpec,
+    ) -> Result<NativeImpl, LinkerError> {
+        let ptr = self.0.as_ptr();
+        // SAFETY: `StaticKernel` is only constructed from whole `KernelFn`
+        // bytes placed in executable `.text` on a 4 KiB boundary.
+        let entry: KernelFn = unsafe { core::mem::transmute_copy(&ptr) };
+        let target = ImplTarget {
+            isa: IsaTag::from(isa),
+            abi: AbiKind::Collapse,
+            extent,
+        };
+        NativeImpl::new(target, entry, self.0.len())
     }
 
     /// The code as a compiled kernel reading `tables` tables, without a copy.
@@ -216,24 +241,10 @@ type NativeCodePage = unix::UnixCodePage;
 // =============================================================================
 // The one kernel ABI
 // =============================================================================
-
-/// A JIT-compiled collapse: `fn(ctx, out, pitch)`.
-///
-/// One signature on every target, because the loop nest, the coordinates and
-/// the lane width are all inside the emitted code — the lattice's folds wrap
-/// the kernel before it is scheduled (docs/archive/plans/2026-09-16-collapse-is-a-fold.md
-/// §2.1), so nothing about the batch reaches the boundary. What does:
-///
-/// - `ctx`: one base pointer per declared buffer, in slot order; then the
-///   uniform block's base (`f32`s in the link's order); then the origin
-///   block's base — `[x0, y0]`, where the lattice's sample `(0, 0)` lies.
-///   `rdi` under SysV, `x0` under AAPCS64; read-only for the whole call.
-/// - `out`: the plane the samples land in. `rsi` / `x1`.
-/// - `pitch`: elements between the starts of two rows of `out`. `rdx` / `x2`.
-///
-/// Every lane of every batch the code computes is stored: the width is the
-/// extent's, and a row's final partial batch stores exactly its remainder.
-type KernelFn = extern "C" fn(*const *const f32, *mut f32, usize);
+//
+// `KernelFn` lives in `crate::linker::v1alpha1` (imported above) so the JIT,
+// AOT static text, and external `.o`/`.a`/`.so`/`.dylib` descriptors share one
+// exact C-ABI function pointer type.
 
 // =============================================================================
 // Tests

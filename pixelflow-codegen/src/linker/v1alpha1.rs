@@ -1,0 +1,1510 @@
+//! Pre-release `v1alpha1` KernelRef ABI and host discovery types.
+//!
+//! This module defines the explicit, versioned binary and semantic interface
+//! between PixelFlow's IR, static/dynamic linkers, AOT `.o`/`.a`/`.so`/`.dylib`
+//! artifacts, and host FFI callers (`docs/compiler/2026-12-26-kernel-ref-abi.md`).
+//!
+//! ## Release-switch versioning
+//!
+//! [`ABI_VERSION`] is currently `AbiVersion { major: 1, stage: AbiStage::Alpha(1) }`
+//! (`v1alpha1`). Exact version equality is enforced at every wire and C-ABI
+//! boundary:
+//! - During `Alpha(n)`, breaking schema changes bump `n` and reject older alpha
+//!   artifacts loudly with [`LinkerError::VersionMismatch`].
+//! - Flipping [`ABI_VERSION`] to `AbiStage::Stable` changes its encoded
+//!   [`ABI_VERSION_TAG`] automatically, invalidating all pre-release artifacts
+//!   and freezing the `v1` binary layout.
+//!
+//! Pure data: zero `target_arch`/`target_os` checks.
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+use core::fmt;
+use core::hash::{Hash, Hasher};
+
+use pixelflow_ir::arena::{BufferDecl, UniformDecl};
+use pixelflow_ir::expr::ExprData;
+use pixelflow_ir::kernel::Kernel;
+use pixelflow_ir::key::fnv1a64;
+use pixelflow_ir::kind::OpKind;
+use pixelflow_ir::lit::Lit;
+use pixelflow_ir::term::Term;
+use pixelflow_ir::variance::Variance;
+
+/// 4-byte magic prefix for PixelFlow linker wire envelopes (`"PFLK"`).
+pub const ABI_MAGIC: [u8; 4] = *b"PFLK";
+
+/// Exported C symbol name for the `v1alpha1` [`CManifest`] in `.o`/`.so`/`.dylib` artifacts.
+///
+/// On Mach-O, object writers prepend `_` automatically so `dlsym(handle, MANIFEST_SYMBOL)`
+/// resolves directly to this symbol.
+pub const MANIFEST_SYMBOL: &str = "pixelflow_manifest_v1alpha1";
+
+/// Required byte alignment for every emitted native [`KernelFn`] code blob
+/// (4 KiB, required by AArch64 `AdrpAdd` constant-pool page-delta patching).
+pub const KERNEL_CODE_ALIGN: usize = 4096;
+
+/// Bit 0 of [`ExternalKernelDesc::flags`]: `.pixelflow` payload carries a
+/// Static-Link wire IR body.
+pub const FLAG_HAS_IR_BODY: u32 = 1 << 0;
+
+/// Bit 1 of [`ExternalKernelDesc::flags`]: `.pixelflow` payload carries a
+/// sparse [`CostMatrix`].
+pub const FLAG_HAS_COST_MATRIX: u32 = 1 << 1;
+
+/// Bit distinguishing pre-release alpha tags from stable tags in the compact
+/// `u32` ABI version encoding.
+const ALPHA_STAGE_BIT: u32 = 0x8000;
+
+/// SplitMix64 finalizer constants for avalanching 64-bit FNV-1a digests.
+const MIX_ODD_A: u64 = 0xbf58_476d_1ce4_e5b9;
+const MIX_ODD_B: u64 = 0x94d0_49bb_1331_11eb;
+const MIX_SHIFT_A: u32 = 30;
+const MIX_SHIFT_B: u32 = 27;
+const MIX_SHIFT_C: u32 = 31;
+
+/// SplitMix64 finalizer used to avalanche 64-bit FNV-1a digests.
+#[must_use]
+const fn mix64(mut h: u64) -> u64 {
+    h ^= h >> MIX_SHIFT_A;
+    h = h.wrapping_mul(MIX_ODD_A);
+    h ^= h >> MIX_SHIFT_B;
+    h = h.wrapping_mul(MIX_ODD_B);
+    h ^= h >> MIX_SHIFT_C;
+    h
+}
+
+/// Pre-release vs. frozen release stage of the KernelRef ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AbiStage {
+    /// Pre-release alpha iteration `n` (`1..=0x7FFF`). Breaking changes are
+    /// allowed by bumping `n`; exact match is enforced.
+    Alpha(u16),
+    /// Frozen stable release for the major version.
+    Stable,
+}
+
+/// Version identifier for the PixelFlow KernelRef ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AbiVersion {
+    /// Major ABI version (e.g. `1`).
+    pub major: u16,
+    /// Release stage (`Alpha(1)` for `v1alpha1`, `Stable` for `v1`).
+    pub stage: AbiStage,
+}
+
+impl AbiVersion {
+    /// Encode this version into a compact `u32` tag for `#[repr(C)]` headers
+    /// and wire envelopes.
+    ///
+    /// Layout: `(major << 16) | stage_bits`, where `Stable` uses `0x0000` and
+    /// `Alpha(n)` uses `0x8000 | (n & 0x7FFF)`. Flipping `Alpha(1)` to
+    /// `Stable` changes the tag from `0x0001_8001` to `0x0001_0000`.
+    #[must_use]
+    pub const fn to_u32(self) -> u32 {
+        let low = match self.stage {
+            AbiStage::Stable => 0,
+            AbiStage::Alpha(n) => ALPHA_STAGE_BIT | ((n as u32) & 0x7FFF),
+        };
+        ((self.major as u32) << 16) | low
+    }
+
+    /// Decode a compact `u32` tag back into an [`AbiVersion`], or `None` if
+    /// reserved stage bits are set or `Alpha(0)` is encoded.
+    #[must_use]
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        let major = (raw >> 16) as u16;
+        let low = raw & 0xFFFF;
+        if low == 0 {
+            return Some(Self {
+                major,
+                stage: AbiStage::Stable,
+            });
+        }
+        if (low & ALPHA_STAGE_BIT) != 0 {
+            let alpha = (low & 0x7FFF) as u16;
+            if alpha == 0 {
+                return None;
+            }
+            return Some(Self {
+                major,
+                stage: AbiStage::Alpha(alpha),
+            });
+        }
+        None
+    }
+
+    /// Verify that `found` matches `self` exactly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinkerError::VersionMismatch`] if `found != self`.
+    pub const fn check(self, found: Self) -> Result<(), LinkerError> {
+        if self.to_u32() == found.to_u32() {
+            Ok(())
+        } else {
+            Err(LinkerError::VersionMismatch {
+                expected: self,
+                found_raw: found.to_u32(),
+            })
+        }
+    }
+
+    /// Verify that a raw wire or C-ABI `u32` version tag matches `self`
+    /// exactly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinkerError::VersionMismatch`] if `found_raw != self.to_u32()`.
+    pub const fn check_u32(self, found_raw: u32) -> Result<(), LinkerError> {
+        if self.to_u32() == found_raw {
+            Ok(())
+        } else {
+            Err(LinkerError::VersionMismatch {
+                expected: self,
+                found_raw,
+            })
+        }
+    }
+}
+
+impl fmt::Display for AbiVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.stage {
+            AbiStage::Alpha(n) => write!(f, "v{}alpha{n}", self.major),
+            AbiStage::Stable => write!(f, "v{}", self.major),
+        }
+    }
+}
+
+/// Active ABI version: `v1alpha1`.
+///
+/// Flipping `stage` to [`AbiStage::Stable`] is the single release switch that
+/// promotes the ABI to frozen `v1` and rejects all pre-release artifacts.
+pub const ABI_VERSION: AbiVersion = AbiVersion {
+    major: 1,
+    stage: AbiStage::Alpha(1),
+};
+
+/// Compact `u32` representation of [`ABI_VERSION`] for `#[repr(C)]` descriptors.
+pub const ABI_VERSION_TAG: u32 = ABI_VERSION.to_u32();
+
+/// External C-ABI calling convention for a collapsed native kernel.
+///
+/// One signature on every target, because the loop nest, the coordinates, and
+/// the lane width are all inside the emitted code:
+///
+/// - `ctx`: a valid read-only pointer table (`[uniforms, origin]` or
+///   `[uniforms, origin, tables_dir]`) live for the duration of the call
+///   (`rdi` under SysV, `x0` under AAPCS64).
+/// - `out`: a writable output plane of at least `(height - 1) * pitch + width`
+///   `f32` elements (`rsi` / `x1`).
+/// - `pitch`: row stride of `out` in `f32` elements (`pitch >= width`,
+///   `rdx` / `x2`).
+///
+/// # Safety
+///
+/// Callers must uphold the pointer validity, alignment, and extent bounds above.
+pub type KernelFn = unsafe extern "C" fn(ctx: *const *const f32, out: *mut f32, pitch: usize);
+
+/// Target CPU ISA tag carried by native realizations and C descriptors.
+///
+/// Pure data: host ISA detection lives in `crate::isa`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IsaTag {
+    /// x86-64 AVX2 + FMA.
+    Avx2 = 1,
+    /// x86-64 AVX-512F.
+    Avx512 = 2,
+    /// AArch64 NEON.
+    Neon = 3,
+}
+
+impl IsaTag {
+    /// Decode from its C-ABI byte representation.
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Avx2),
+            2 => Some(Self::Avx512),
+            3 => Some(Self::Neon),
+            _ => None,
+        }
+    }
+
+    /// Whether a host running `self` can execute machine code emitted for `code_isa`.
+    #[must_use]
+    pub const fn can_execute(self, code_isa: Self) -> bool {
+        matches!(
+            (self, code_isa),
+            (Self::Avx2, Self::Avx2)
+                | (Self::Avx512, Self::Avx512 | Self::Avx2)
+                | (Self::Neon, Self::Neon)
+        )
+    }
+}
+
+/// Calling-convention kind for a native realization.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AbiKind {
+    /// Whole-lattice C ABI: `KernelFn(ctx, out, pitch)`.
+    Collapse = 1,
+    /// Reserved (L5): internal SIMD-batch kernel-to-kernel call ABI.
+    BatchCall = 2,
+}
+
+impl AbiKind {
+    /// Decode from its C-ABI byte representation.
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Collapse),
+            2 => Some(Self::BatchCall),
+            _ => None,
+        }
+    }
+}
+
+/// Lattice extent specialization for a native realization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExtentSpec {
+    /// Specialized for a fixed `[width, height]` lattice extent.
+    Fixed([u32; 2]),
+    /// Runtime-dynamic extent passed via `ctx` (reserved).
+    Dynamic,
+}
+
+impl ExtentSpec {
+    /// C-ABI discriminant for [`Self::Fixed`].
+    pub const KIND_FIXED: u8 = 0;
+    /// C-ABI discriminant for [`Self::Dynamic`].
+    pub const KIND_DYNAMIC: u8 = 1;
+
+    /// Convert to `(extent_kind, extent)` for [`CEntryPoint`].
+    #[must_use]
+    pub const fn to_c(self) -> (u8, [u32; 2]) {
+        match self {
+            Self::Fixed(ext) => (Self::KIND_FIXED, ext),
+            Self::Dynamic => (Self::KIND_DYNAMIC, [0, 0]),
+        }
+    }
+
+    /// Decode from [`CEntryPoint`]'s `(extent_kind, extent)` fields.
+    #[must_use]
+    pub const fn from_c(kind: u8, extent: [u32; 2]) -> Option<Self> {
+        match kind {
+            Self::KIND_FIXED => Some(Self::Fixed(extent)),
+            Self::KIND_DYNAMIC if extent[0] == 0 && extent[1] == 0 => Some(Self::Dynamic),
+            _ => None,
+        }
+    }
+}
+
+/// Portable 64-bit structural + ABI identity of a kernel unit.
+///
+/// Unlike [`pixelflow_ir::KernelKey`], `PortableKey` never hashes
+/// process-local minted [`BufferIdentity`](pixelflow_ir::arena::BufferIdentity)
+/// or [`UniformIdentity`](pixelflow_ir::arena::UniformIdentity) values: it
+/// digests the ABI version, typed signature, canonical node stream (with
+/// callees named by their own `PortableKey`), buffer extents, and uniform
+/// defaults/sorts.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct PortableKey(u64);
+
+impl PortableKey {
+    /// Construct from raw digest bits.
+    #[must_use]
+    pub const fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+
+    /// Return the underlying 64-bit digest.
+    #[must_use]
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    /// Derive a stable portable key from the ABI version, typed signature, and
+    /// canonical node stream (where `Ref`/`Apply` carry callee `PortableKey`s).
+    #[must_use]
+    pub fn derive(abi_version: AbiVersion, signature: &KernelSignature, nodes: &[u8]) -> Self {
+        let mut buf = Vec::with_capacity(64 + nodes.len());
+        buf.extend_from_slice(&ABI_MAGIC);
+        buf.extend_from_slice(&abi_version.to_u32().to_le_bytes());
+        signature.encode_for_digest(&mut buf);
+        buf.extend_from_slice(&(nodes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(nodes);
+        Self(mix64(fnv1a64(&buf)))
+    }
+}
+
+impl fmt::Debug for PortableKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PortableKey({:#018x})", self.0)
+    }
+}
+
+impl fmt::Display for PortableKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:016x}", self.0)
+    }
+}
+
+/// Domain sort of a kernel's input coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DomainSort {
+    /// Continuous 2D real plane `R²`.
+    R2,
+    /// Discrete 2D integer grid `Z²`.
+    Z2,
+    /// Bounded 2D lattice of `[width, height]` samples.
+    Lattice([u32; 2]),
+}
+
+/// Scalar field sort used in record ranges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FieldSort {
+    /// Floating-point real lane (`f32`).
+    Real,
+    /// Signed 32-bit integer lane (`i32`).
+    Int,
+    /// Boolean mask lane.
+    Mask,
+}
+
+/// Output range sort of a kernel.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RangeSort {
+    /// Single real scalar field.
+    Real,
+    /// Single integer scalar field.
+    Int,
+    /// Single mask field.
+    Mask,
+    /// Fixed-arity tuple/record of fields.
+    Record(Vec<FieldSort>),
+}
+
+/// Sort of a declared uniform slot.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UniformSort {
+    /// Arbitrary `f32` scalar parameter.
+    Real = 0,
+    /// Non-negative integer count parameter (`0..=2²⁴`), usable as a fold bound.
+    Count = 1,
+}
+
+impl UniformSort {
+    /// Decode from wire byte.
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Real),
+            1 => Some(Self::Count),
+            _ => None,
+        }
+    }
+}
+
+/// Portable schema for one uniform slot (no process-local minted identity).
+#[derive(Clone, Copy, Debug)]
+pub struct UniformSchema {
+    /// Semantic sort of the uniform slot.
+    pub sort: UniformSort,
+    /// Optional default value bound when no caller block supplies one; `None`
+    /// when a caller block must provide a value.
+    pub default: Option<f32>,
+}
+
+impl UniformSchema {
+    /// Construct a real-sorted uniform schema with `default`.
+    #[must_use]
+    pub const fn real(default: Option<f32>) -> Self {
+        Self {
+            sort: UniformSort::Real,
+            default,
+        }
+    }
+
+    /// Construct a count-sorted uniform schema with `default`.
+    #[must_use]
+    pub const fn count(default: Option<f32>) -> Self {
+        Self {
+            sort: UniformSort::Count,
+            default,
+        }
+    }
+
+    /// Project a process-local [`UniformDecl`] into a portable schema.
+    #[must_use]
+    pub const fn from_decl(decl: UniformDecl) -> Self {
+        Self::real(decl.default)
+    }
+
+    const fn default_bits(self) -> Option<u32> {
+        match self.default {
+            Some(v) => Some(v.to_bits()),
+            None => None,
+        }
+    }
+}
+
+impl PartialEq for UniformSchema {
+    fn eq(&self, other: &Self) -> bool {
+        self.sort == other.sort && self.default_bits() == other.default_bits()
+    }
+}
+
+impl Eq for UniformSchema {}
+
+impl PartialOrd for UniformSchema {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for UniformSchema {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.sort
+            .cmp(&other.sort)
+            .then_with(|| self.default_bits().cmp(&other.default_bits()))
+    }
+}
+
+impl Hash for UniformSchema {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.sort.hash(state);
+        self.default_bits().hash(state);
+    }
+}
+
+/// Portable schema for one bound buffer slot (extents only, no minted identity).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BufferSchema {
+    /// X extent (samples per row).
+    pub width: u32,
+    /// Y extent (number of rows).
+    pub height: u32,
+}
+
+impl BufferSchema {
+    /// Project a process-local [`BufferDecl`] into a portable schema.
+    #[must_use]
+    pub const fn from_decl(decl: BufferDecl) -> Self {
+        Self {
+            width: decl.width,
+            height: decl.height,
+        }
+    }
+}
+
+/// Typed I/O and slot schema carried on a [`Contract`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KernelSignature {
+    /// Input coordinate domain sort.
+    pub domain: DomainSort,
+    /// Output value sort.
+    pub range: RangeSort,
+    /// Uniform slots in dense ABI order.
+    pub uniforms: Vec<UniformSchema>,
+    /// Buffer slots in dense ABI order.
+    pub buffers: Vec<BufferSchema>,
+}
+
+impl KernelSignature {
+    /// Append a deterministic byte encoding of this signature for digesting.
+    pub(crate) fn encode_for_digest(&self, out: &mut Vec<u8>) {
+        match self.domain {
+            DomainSort::R2 => out.push(0),
+            DomainSort::Z2 => out.push(1),
+            DomainSort::Lattice([w, h]) => {
+                out.push(2);
+                out.extend_from_slice(&w.to_le_bytes());
+                out.extend_from_slice(&h.to_le_bytes());
+            }
+        }
+        match &self.range {
+            RangeSort::Real => out.push(0),
+            RangeSort::Int => out.push(1),
+            RangeSort::Mask => out.push(2),
+            RangeSort::Record(fields) => {
+                out.push(3);
+                out.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+                for field in fields {
+                    out.push(match field {
+                        FieldSort::Real => 0,
+                        FieldSort::Int => 1,
+                        FieldSort::Mask => 2,
+                    });
+                }
+            }
+        }
+        out.extend_from_slice(&(self.uniforms.len() as u32).to_le_bytes());
+        for u in &self.uniforms {
+            out.push(u.sort as u8);
+            match u.default {
+                Some(v) => {
+                    out.push(1);
+                    out.extend_from_slice(&v.to_bits().to_le_bytes());
+                }
+                None => out.push(0),
+            }
+        }
+        out.extend_from_slice(&(self.buffers.len() as u32).to_le_bytes());
+        for b in &self.buffers {
+            out.extend_from_slice(&b.width.to_le_bytes());
+            out.extend_from_slice(&b.height.to_le_bytes());
+        }
+    }
+}
+
+/// Output variance and formal-coordinate pullback summary for a kernel unit.
+///
+/// Allows downstream analysis and extraction to compute exact dependencies for
+/// `Ref` and `Apply` nodes in O(1) — including opaque native units whose IR
+/// body is absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DependencySummary {
+    /// Free variable dependencies of the kernel's output.
+    pub variance: Variance,
+    /// Per-axis cofactor masks (`[X_cofactor, Y_cofactor]`): the variables
+    /// whose presence in a caller's warp argument flows into the output.
+    pub cofactors: [Variance; 2],
+}
+
+impl DependencySummary {
+    /// Derive a dependency summary directly from a kernel's output [`Variance`].
+    #[must_use]
+    pub const fn from_variance(variance: Variance) -> Self {
+        let cx = if variance.depends_on_x() {
+            Variance::X
+        } else {
+            Variance::CONST
+        };
+        let cy = if variance.depends_on_y() {
+            Variance::Y
+        } else {
+            Variance::CONST
+        };
+        Self {
+            variance,
+            cofactors: [cx, cy],
+        }
+    }
+
+    /// Pull back this kernel's dependencies through a coordinate warp `[cx, cy]`.
+    ///
+    /// Computes `(variance \ {X, Y}) ∪ (cx if reads X) ∪ (cy if reads Y)`.
+    #[must_use]
+    pub const fn pullback(self, warp: [Variance; 2]) -> Variance {
+        let mut pulled = self.variance.without(Variance::COORDS);
+        if !self.cofactors[0].is_const() {
+            pulled = pulled.union(warp[0]);
+        }
+        if !self.cofactors[1].is_const() {
+            pulled = pulled.union(warp[1]);
+        }
+        pulled
+    }
+}
+
+/// One non-zero entry `M[projection, op] = count` in a sparse [`CostMatrix`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CostMatrixEntry {
+    /// Variance projection `S` (which loop level executes this op).
+    pub projection: Variance,
+    /// Operation kind counted at `projection`.
+    pub op: OpKind,
+    /// Number of occurrences of `op` at `projection`.
+    pub count: u32,
+}
+
+/// Sparse expression cost matrix `M[S, op]` plus native call overhead.
+///
+/// Mirrors `docs/compiler/2026-12-22-expression-cost-is-a-matrix.md`: lets
+/// extraction price a `Ref` as `vᵀ M w` (or native call overhead) for any
+/// lattice shape or target without re-walking the referent's IR DAG.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CostMatrix {
+    /// Non-zero `(projection, op) -> count` entries, sorted by `(projection, op)`.
+    pub entries: Vec<CostMatrixEntry>,
+    /// Fixed per-call overhead (in abstract cost units) when invoked as a call.
+    pub call_overhead: u32,
+}
+
+impl CostMatrix {
+    /// Build a sparse cost matrix over the reachable DAG of `term`.
+    #[must_use]
+    pub fn from_term(term: Term<'_>) -> Self {
+        let dag = term.node().dag();
+        let variances = pixelflow_ir::variance::table(dag);
+        let mut counts: BTreeMap<(u64, OpKind), u32> = BTreeMap::new();
+        let mut visited = dag.side_table(false);
+        let mut stack = alloc::vec![term.node()];
+        while let Some(node) = stack.pop() {
+            if visited[node] {
+                continue;
+            }
+            visited[node] = true;
+            if let ExprData::Op(op) = *node.get() {
+                let proj = variances[node].bits();
+                let entry = counts.entry((proj, op)).or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
+            stack.extend(node.children());
+        }
+        let entries = counts
+            .into_iter()
+            .map(|((proj_bits, op), count)| CostMatrixEntry {
+                projection: variance_from_raw_bits(proj_bits),
+                op,
+                count,
+            })
+            .collect();
+        Self {
+            entries,
+            call_overhead: 0,
+        }
+    }
+}
+
+/// Reconstruct a [`Variance`] from raw bitmask bits without exposing an
+/// unchecked constructor on `Variance`.
+pub(crate) fn variance_from_raw_bits(bits: u64) -> Variance {
+    let mut v = Variance::CONST;
+    let mut rem = bits;
+    while rem != 0 {
+        let bit = rem.trailing_zeros() as u8;
+        v = v.union(Variance::from_var(bit));
+        rem &= rem - 1;
+    }
+    v
+}
+
+/// Algebraic and domain assumptions promised by a [`Contract`].
+///
+/// Typed bitset rather than loose booleans.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct AlgebraicAssumptions(u32);
+
+impl AlgebraicAssumptions {
+    /// No assumptions declared.
+    pub const EMPTY: Self = Self(0);
+    /// Function is total over its declared domain (no traps/UB).
+    pub const TOTAL: Self = Self(1 << 0);
+    /// Function is referentially transparent / side-effect free.
+    pub const PURE: Self = Self(1 << 1);
+    /// No symbolic derivative (`Dwrt`) is required across this boundary.
+    pub const NO_DWRT_REQUIRED: Self = Self(1 << 2);
+    /// Value-bounded folds inside this unit already carry domain guards.
+    pub const DOMAIN_GUARDS: Self = Self(1 << 3);
+    /// Standard assumptions for a pure, total PixelFlow kernel.
+    pub const STANDARD: Self = Self(Self::TOTAL.0 | Self::PURE.0);
+
+    /// Construct from raw flag bits.
+    #[must_use]
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    /// Return the underlying flag bits.
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Union of two assumption sets.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether every flag in `other` is present in `self`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+/// Sentinel value for [`CParamDesc::slot`] indicating that a declared
+/// parameter was unused/dropped by the compiled kernel and occupies no slot
+/// in `ctx[0]`.
+pub const PARAM_SLOT_DROPPED: u32 = u32::MAX;
+
+/// One declared parameter binding on an [`ExportBinding`], in declaration order.
+///
+/// Maps a declared parameter (or flattened record field `param.field`) to its
+/// runtime slot index in `ctx[0]` (`Contract::signature.uniforms`), or `None`
+/// if the parameter was unused and dropped by compilation.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ParamBinding {
+    /// Declared parameter name (or `param.field` for flattened record fields).
+    pub name: String,
+    /// Semantic sort (`UniformSort::Real` or `UniformSort::Count`).
+    pub sort: UniformSort,
+    /// Runtime uniform slot index in `ctx[0]`, or `None` if dropped.
+    pub slot: Option<u32>,
+}
+
+/// How a specific artifact exports a kernel: its entry name and its
+/// declaration-order mapping from declared parameters to runtime `ctx[0]` slots.
+///
+/// Kept distinct from [`Contract`] because a [`Contract`] describes *what* a
+/// kernel computes (and governs [`PortableKey`] identity and
+/// [`crate::linker::LinkRegistry`] collision checks), whereas an
+/// [`ExportBinding`] describes *how* one library names and binds that
+/// computation. Two exports with identical maths (such as `left(k) = X * k`
+/// and `right(m) = X * m`, or two record fields with equal bodies) share one
+/// [`Contract`] and [`PortableKey`] without colliding, while each export keeps
+/// its own name and parameter-to-slot table.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ExportBinding {
+    /// Optional exported entry name (e.g. `"ring"` or `"bounds.lo"` for `.pf` entries).
+    pub entry_name: Option<String>,
+    /// Declared parameter bindings in declaration order, mapping each parameter
+    /// to its runtime `ctx[0]` slot (or `None` if dropped).
+    pub parameters: Vec<ParamBinding>,
+}
+
+impl ExportBinding {
+    /// Create an unnamed export binding with no declared parameters.
+    #[must_use]
+    pub const fn anonymous() -> Self {
+        Self {
+            entry_name: None,
+            parameters: Vec::new(),
+        }
+    }
+
+    /// Attach an exported entry name to this binding.
+    #[must_use]
+    pub fn with_entry_name(mut self, name: impl Into<String>) -> Self {
+        self.entry_name = Some(name.into());
+        self
+    }
+
+    /// Attach declaration-order parameter-to-slot bindings.
+    #[must_use]
+    pub fn with_parameters(mut self, parameters: Vec<ParamBinding>) -> Self {
+        self.parameters = parameters;
+        self
+    }
+
+    /// Look up the runtime `ctx[0]` slot for a declared parameter by `name`.
+    ///
+    /// Returns:
+    /// - `None` if `name` is not declared on this export.
+    /// - `Some(None)` if `name` was declared but dropped (unused) by compilation.
+    /// - `Some(Some(slot))` if `name` is bound to `ctx[0][slot]`.
+    #[must_use]
+    pub fn param_slot(&self, name: &str) -> Option<Option<u32>> {
+        self.parameters
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| p.slot)
+    }
+}
+
+/// Compute declaration-order [`ParamBinding`]s mapping each declared uniform
+/// of `kernel` (paired with its `(name, sort)` in declaration order) to its
+/// runtime `ctx[0]` slot in `kernel.link_signature().expanded.uniforms`, or
+/// `None` if dropped by compilation.
+///
+/// # Errors
+///
+/// Returns [`LinkerError::InvalidNativeImpl`] if `declared.len()` disagrees
+/// with `kernel.uniforms().len()` or a runtime slot index overflows `u32`.
+pub fn param_bindings_for_kernel(
+    kernel: &Kernel,
+    declared: &[(String, UniformSort)],
+) -> Result<Vec<ParamBinding>, LinkerError> {
+    let decls = kernel.uniforms();
+    if decls.len() != declared.len() {
+        return Err(LinkerError::InvalidNativeImpl(
+            "declared parameter count disagrees with kernel.uniforms()",
+        ));
+    }
+    let runtime = &kernel.link_signature().expanded.uniforms;
+    let mut bindings = Vec::with_capacity(decls.len());
+    for (decl, (name, sort)) in decls.iter().zip(declared) {
+        let slot = match runtime.iter().position(|u| u.id == decl.id) {
+            Some(idx) => {
+                let slot = u32::try_from(idx)
+                    .map_err(|_| LinkerError::InvalidNativeImpl("uniform slot overflows u32"))?;
+                if slot == PARAM_SLOT_DROPPED {
+                    return Err(LinkerError::InvalidNativeImpl(
+                        "uniform slot collides with PARAM_SLOT_DROPPED sentinel",
+                    ));
+                }
+                Some(slot)
+            }
+            None => None,
+        };
+        bindings.push(ParamBinding {
+            name: name.clone(),
+            sort: *sort,
+            slot,
+        });
+    }
+    Ok(bindings)
+}
+
+/// Portable semantic contract carried by every linked kernel unit.
+///
+/// Describes *what* a kernel computes (structural identity, I/O signature,
+/// variance dependencies, cost matrix, and assumptions) — never how a
+/// particular library names its exports or parameters (see [`ExportBinding`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Contract {
+    /// Stable 64-bit structural + ABI digest.
+    pub portable_key: PortableKey,
+    /// Typed I/O and slot schema.
+    pub signature: KernelSignature,
+    /// Output variance and coordinate pullback map.
+    pub dependencies: DependencySummary,
+    /// Optional sparse cost matrix `M[S, op]` for extraction pricing.
+    pub cost_matrix: Option<CostMatrix>,
+    /// Algebraic and domain assumptions promised by this kernel.
+    pub assumptions: AlgebraicAssumptions,
+}
+
+impl Contract {
+    /// Derive a complete [`Contract`] from a live [`Kernel`].
+    #[must_use]
+    pub fn from_kernel(kernel: &Kernel) -> Self {
+        Self::from_term(kernel.term())
+    }
+
+    /// Derive a complete [`Contract`] from a [`Term`], computing each nested
+    /// `Ref`/`Apply` callee's [`PortableKey`] recursively from its kernel body.
+    #[must_use]
+    pub fn from_term(term: Term<'_>) -> Self {
+        Self::from_term_with_ref_key(term, |r| Self::from_kernel(r.kernel()).portable_key)
+    }
+
+    /// Derive a complete [`Contract`] from a [`Term`] using `ref_key` to map
+    /// each referenced [`pixelflow_ir::KernelRef`] to its [`PortableKey`].
+    #[must_use]
+    pub fn from_term_with_ref_key(
+        term: Term<'_>,
+        mut ref_key: impl FnMut(&pixelflow_ir::KernelRef) -> PortableKey,
+    ) -> Self {
+        let canonical = term.canonical_with_ref_ids(|r| ref_key(r).bits());
+        let range = infer_range_sort(term);
+        let signature = KernelSignature {
+            domain: DomainSort::R2,
+            range,
+            uniforms: canonical
+                .uniforms
+                .iter()
+                .copied()
+                .map(UniformSchema::from_decl)
+                .collect(),
+            buffers: canonical
+                .buffers
+                .iter()
+                .copied()
+                .map(BufferSchema::from_decl)
+                .collect(),
+        };
+        let portable_key = PortableKey::derive(ABI_VERSION, &signature, &canonical.key);
+        let dependencies = DependencySummary::from_variance(term.node().variance());
+        let cost_matrix = Some(CostMatrix::from_term(term));
+        Self {
+            portable_key,
+            signature,
+            dependencies,
+            cost_matrix,
+            assumptions: AlgebraicAssumptions::STANDARD,
+        }
+    }
+}
+
+/// Infer a conservative [`RangeSort`] from the root node of `term`.
+fn infer_range_sort(term: Term<'_>) -> RangeSort {
+    let root = term.node();
+    match root.get() {
+        ExprData::Const(Lit::Mask(_)) => RangeSort::Mask,
+        ExprData::Op(
+            OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge | OpKind::Eq | OpKind::Ne,
+        ) => RangeSort::Mask,
+        ExprData::Op(
+            OpKind::TruncToInt | OpKind::IAdd | OpKind::Shl | OpKind::Shr | OpKind::Bits,
+        ) => RangeSort::Int,
+        ExprData::Op(OpKind::Tuple) => {
+            let fields = root
+                .children()
+                .map(|c| match c.get() {
+                    ExprData::Const(Lit::Mask(_))
+                    | ExprData::Op(
+                        OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge | OpKind::Eq | OpKind::Ne,
+                    ) => FieldSort::Mask,
+                    ExprData::Op(
+                        OpKind::TruncToInt
+                        | OpKind::IAdd
+                        | OpKind::Shl
+                        | OpKind::Shr
+                        | OpKind::Bits,
+                    ) => FieldSort::Int,
+                    _ => FieldSort::Real,
+                })
+                .collect();
+            RangeSort::Record(fields)
+        }
+        _ => RangeSort::Real,
+    }
+}
+
+/// A native machine-code realization attached to a linked kernel unit.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeImpl {
+    /// Target ISA this machine code was emitted for.
+    pub isa: IsaTag,
+    /// Calling convention of `entry`.
+    pub abi: AbiKind,
+    /// Extent specialization of `entry`.
+    pub extent: ExtentSpec,
+    /// 4 KiB-aligned native entrypoint symbol.
+    pub entry: KernelFn,
+    /// Byte length of the emitted machine code blob.
+    pub code_len: usize,
+    /// Declared alignment of `entry` in bytes (at least [`KERNEL_CODE_ALIGN`]).
+    pub code_align: usize,
+}
+
+impl PartialEq for NativeImpl {
+    fn eq(&self, other: &Self) -> bool {
+        self.isa == other.isa
+            && self.abi == other.abi
+            && self.extent == other.extent
+            && core::ptr::fn_addr_eq(self.entry, other.entry)
+            && self.code_len == other.code_len
+            && self.code_align == other.code_align
+    }
+}
+
+impl Eq for NativeImpl {}
+
+/// Execution target key for a [`NativeImpl`] realization: ISA, calling
+/// convention, and lattice extent specialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ImplTarget {
+    /// Target CPU ISA.
+    pub isa: IsaTag,
+    /// Calling convention of the entrypoint.
+    pub abi: AbiKind,
+    /// Extent specialization of the entrypoint.
+    pub extent: ExtentSpec,
+}
+
+impl NativeImpl {
+    /// Construct a validated [`NativeImpl`] with the required 4 KiB
+    /// [`KERNEL_CODE_ALIGN`] alignment and non-zero `code_len`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinkerError::InvalidNativeImpl`] if `code_len == 0` or
+    /// `entry` is not aligned to [`KERNEL_CODE_ALIGN`].
+    pub fn new(target: ImplTarget, entry: KernelFn, code_len: usize) -> Result<Self, LinkerError> {
+        Self {
+            isa: target.isa,
+            abi: target.abi,
+            extent: target.extent,
+            entry,
+            code_len,
+            code_align: KERNEL_CODE_ALIGN,
+        }
+        .validate()
+    }
+
+    /// Override `code_align` and re-validate alignment invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinkerError::InvalidNativeImpl`] if `code_align < KERNEL_CODE_ALIGN`,
+    /// is not a power of two, or `self.entry` is not aligned to `code_align`.
+    pub fn with_code_align(mut self, code_align: usize) -> Result<Self, LinkerError> {
+        self.code_align = code_align;
+        self.validate()
+    }
+
+    /// Validate `code_len`, `code_align`, and `entry` alignment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinkerError::InvalidNativeImpl`] if any invariant is violated.
+    pub fn validate(self) -> Result<Self, LinkerError> {
+        if self.code_len == 0 {
+            return Err(LinkerError::InvalidNativeImpl("code_len must be non-zero"));
+        }
+        if self.code_align < KERNEL_CODE_ALIGN || !self.code_align.is_power_of_two() {
+            return Err(LinkerError::InvalidNativeImpl(
+                "code_align must be a power of two >= 4096",
+            ));
+        }
+        if !(self.entry as usize).is_multiple_of(self.code_align) {
+            return Err(LinkerError::InvalidNativeImpl(
+                "entry address violates required code alignment",
+            ));
+        }
+        Ok(self)
+    }
+
+    /// Validate and convert a `#[repr(C)]` [`CEntryPoint`] into a [`NativeImpl`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinkerError::InvalidNativeImpl`] if any field is invalid or
+    /// `entry` violates the 4 KiB alignment invariant.
+    pub fn try_from_c(raw: &CEntryPoint) -> Result<Self, LinkerError> {
+        let extent = ExtentSpec::from_c(raw.extent_kind, raw.extent)
+            .ok_or(LinkerError::InvalidNativeImpl("invalid CEntryPoint extent"))?;
+        let target = ImplTarget {
+            isa: raw.isa,
+            abi: raw.abi,
+            extent,
+        };
+        Self::new(target, raw.entry, raw.code_len)
+    }
+}
+
+/// `#[repr(C)]` entrypoint descriptor exported in `.rodata` / `__DATA_CONST`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CEntryPoint {
+    /// Target CPU ISA.
+    pub isa: IsaTag,
+    /// Calling convention kind.
+    pub abi: AbiKind,
+    /// `0` = `Fixed([w, h])`, `1` = `Dynamic` (reserved).
+    pub extent_kind: u8,
+    /// Reserved padding byte; must be `0`.
+    pub _reserved: u8,
+    /// `[width, height]` when `extent_kind == 0`; `[0, 0]` when `Dynamic`.
+    pub extent: [u32; 2],
+    /// 4 KiB-aligned native symbol address.
+    pub entry: KernelFn,
+    /// Byte length of emitted machine code.
+    pub code_len: usize,
+}
+
+/// `#[repr(C)]` declared parameter binding descriptor exported in `.rodata` /
+/// `__DATA_CONST`.
+///
+/// Maps a declared parameter (or flattened record field `param.field`) in
+/// declaration order to its runtime index in `ctx[0]`, or
+/// [`PARAM_SLOT_DROPPED`] (`u32::MAX`) if dropped by compilation.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CParamDesc {
+    /// Pointer to NUL-terminated UTF-8 parameter name bytes.
+    pub name_ptr: *const u8,
+    /// Byte length of the parameter name, excluding the trailing NUL terminator.
+    pub name_len: usize,
+    /// Semantic sort (`UniformSort::Real = 0`, `UniformSort::Count = 1`).
+    pub sort: UniformSort,
+    /// Reserved padding bytes; must be `0`.
+    pub _reserved: [u8; 3],
+    /// Index in `ctx[0]` (`0..uniforms`), or [`PARAM_SLOT_DROPPED`] if dropped.
+    pub slot: u32,
+}
+
+// SAFETY: `CParamDesc` is an immutable read-only descriptor pointing to static
+// NUL-terminated UTF-8 name bytes.
+unsafe impl Sync for CParamDesc {}
+
+/// `#[repr(C)]` per-kernel discovery descriptor exported by `.o`/`.a`/`.so`/`.dylib`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ExternalKernelDesc {
+    /// Must equal [`ABI_MAGIC`] (`*b"PFLK"`).
+    pub magic: [u8; 4],
+    /// Must equal [`ABI_VERSION_TAG`] (`0x0001_8001` for `v1alpha1`).
+    pub abi_version: u32,
+    /// Feature bits ([`FLAG_HAS_IR_BODY`], [`FLAG_HAS_COST_MATRIX`]).
+    pub flags: u32,
+    /// Declared buffer/table slot count (`ctx[2]` length).
+    pub tables: u32,
+    /// Runtime uniform slot count (`ctx[0]` length).
+    pub uniforms: u32,
+    /// Reserved padding; must be `0`.
+    pub _reserved: u32,
+    /// Stable 64-bit [`PortableKey`] digest.
+    pub portable_key: u64,
+    /// Primary `Collapse` compile-cache digest (`jit_cache::key_digest`).
+    pub cache_digest: u64,
+    /// Pointer to NUL-terminated UTF-8 entry name, or null if anonymous.
+    pub name_ptr: *const u8,
+    /// Byte length of the entry name excluding NUL (`0` if `name_ptr` is null).
+    pub name_len: usize,
+    /// Pointer to `params_len` [`CParamDesc`] records in declaration order.
+    pub params_ptr: *const CParamDesc,
+    /// Number of declared parameter bindings at `params_ptr`.
+    pub params_len: usize,
+    /// Pointer to `entries_len` [`CEntryPoint`] records.
+    pub entries_ptr: *const CEntryPoint,
+    /// Number of entries at `entries_ptr`.
+    pub entries_len: usize,
+    /// Pointer to `.pixelflow` encoded contract / optional wire IR bytes.
+    pub meta_ptr: *const u8,
+    /// Byte length of `.pixelflow` payload at `meta_ptr`.
+    pub meta_len: usize,
+}
+
+// SAFETY: `ExternalKernelDesc` is an immutable read-only metadata descriptor
+// pointing to static `.rodata`/`.pixelflow` symbols in an object or shared library.
+unsafe impl Sync for ExternalKernelDesc {}
+
+/// `#[repr(C)]` bulk manifest exported as the static data symbol
+/// [`MANIFEST_SYMBOL`] (`pixelflow_manifest_v1alpha1`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CManifest {
+    /// Pointer to `len` pointers to [`ExternalKernelDesc`].
+    pub ptr: *const *const ExternalKernelDesc,
+    /// Number of descriptors in the manifest.
+    pub len: usize,
+}
+
+// SAFETY: `CManifest` is an immutable read-only table of static descriptors.
+unsafe impl Sync for CManifest {}
+
+/// Specific reason a wire IR stream failed validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireErrorKind {
+    /// Stream ended before the current field or node completed.
+    UnexpectedEof,
+    /// Trailing unconsumed bytes after the final node.
+    TrailingBytes,
+    /// Node stream was empty (no root node).
+    EmptyNodeStream,
+    /// Declared buffer count exceeds `u16::MAX` (the `BufferId` address space).
+    TooManyBuffers(usize),
+    /// Retired canonical tag (`11` or `12`).
+    RetiredTag(u8),
+    /// Unrecognized canonical node tag (`>= 17`).
+    UnknownTag(u8),
+    /// Invalid `Var` index (retired `2..=3` or `>= 64`).
+    InvalidVar(u8),
+    /// Invalid `Lit::Mask` byte (neither `0` nor `1`).
+    InvalidMaskLit(u8),
+    /// Unknown `OpCode` byte.
+    UnknownOpCode(u8),
+    /// `OpKind` cannot appear as an `ExprData::Op` node or child count disagrees with arity.
+    InvalidOpArity {
+        /// Decoded operation.
+        op: OpKind,
+        /// Child count encoded in the wire stream.
+        count: usize,
+    },
+    /// Child canonical ID `child >= current_node_id` (violates post-order acyclicity).
+    ChildOutOfBounds {
+        /// Encoded child canonical ID.
+        child: u32,
+        /// Current node's canonical ID.
+        current: u32,
+    },
+    /// Buffer slot out of bounds or extents disagree with the wire header table.
+    InvalidBufferSlot(u16),
+    /// Uniform slot out of bounds of the wire header table.
+    InvalidUniformSlot(u64),
+    /// Uniform sort byte not recognized.
+    InvalidUniformSort(u8),
+    /// Uniform default presence byte not recognized (expected `0` or `1`).
+    InvalidUniformDefault(u8),
+    /// `FoldHeader::from_bits` rejected the encoded header or fold bounds violated L3.
+    InvalidFoldHeader,
+    /// `Precision` proof record failed structural or error-budget validation.
+    InvalidPrecision,
+    /// Entry or parameter name is not valid UTF-8 or contains an interior NUL byte.
+    InvalidUtf8,
+}
+
+impl fmt::Display for WireErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::UnexpectedEof => f.write_str("unexpected end of wire stream"),
+            Self::TrailingBytes => f.write_str("trailing bytes after wire payload"),
+            Self::EmptyNodeStream => f.write_str("wire node stream is empty"),
+            Self::TooManyBuffers(n) => {
+                write!(f, "buffer table length {n} exceeds maximum {}", u16::MAX)
+            }
+            Self::RetiredTag(tag) => write!(f, "retired canonical node tag {tag}"),
+            Self::UnknownTag(tag) => write!(f, "unknown canonical node tag {tag}"),
+            Self::InvalidVar(v) => write!(f, "invalid Var index {v} (allowed: 0, 1, 4..=63)"),
+            Self::InvalidMaskLit(b) => write!(f, "invalid mask literal byte {b} (expected 0 or 1)"),
+            Self::UnknownOpCode(c) => write!(f, "unknown OpCode byte {c}"),
+            Self::InvalidOpArity { op, count } => {
+                write!(f, "op {op:?} does not accept {count} children")
+            }
+            Self::ChildOutOfBounds { child, current } => {
+                write!(f, "child canonical id {child} >= current node id {current}")
+            }
+            Self::InvalidBufferSlot(s) => write!(f, "invalid buffer slot {s}"),
+            Self::InvalidUniformSlot(s) => write!(f, "invalid uniform slot {s}"),
+            Self::InvalidUniformSort(s) => write!(f, "invalid uniform sort byte {s}"),
+            Self::InvalidUniformDefault(b) => {
+                write!(f, "invalid uniform default flag byte {b} (expected 0 or 1)")
+            }
+            Self::InvalidFoldHeader => f.write_str("invalid FoldHeader or fold bound"),
+            Self::InvalidPrecision => f.write_str("invalid Precision proof or certificate"),
+            Self::InvalidUtf8 => f.write_str("invalid UTF-8 or interior NUL in metadata string"),
+        }
+    }
+}
+
+/// Errors returned by static linking, dynamic linking, object emission, and wire IR validation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkerError {
+    /// Wire envelope magic did not match [`ABI_MAGIC`].
+    InvalidMagic {
+        /// Actual 4 bytes found.
+        found: [u8; 4],
+    },
+    /// ABI version tag did not match [`ABI_VERSION`] exactly.
+    VersionMismatch {
+        /// Version expected by this build.
+        expected: AbiVersion,
+        /// Raw `u32` version tag found in the artifact.
+        found_raw: u32,
+    },
+    /// Canonical wire IR stream failed validation.
+    InvalidWireIr {
+        /// Byte offset within the stream where validation failed.
+        offset: usize,
+        /// Specific validation failure.
+        reason: WireErrorKind,
+    },
+    /// Static linking attempted to inline an opaque kernel unit that has no IR body.
+    OpaqueRefCannotInline {
+        /// Portable identity of the opaque referent.
+        key: PortableKey,
+    },
+    /// A `Ref` or `Apply` referenced a [`PortableKey`] not present in the
+    /// resolver or registry.
+    UnresolvedRef {
+        /// Missing portable identity.
+        key: PortableKey,
+    },
+    /// Native realization metadata failed validation (alignment, size, etc.).
+    InvalidNativeImpl(&'static str),
+    /// A different contract is already registered under this portable identity.
+    Collision {
+        /// Colliding portable identity.
+        key: PortableKey,
+    },
+    /// Emitting a native relocatable object file failed.
+    ObjectEmit(alloc::string::String),
+    /// Filesystem I/O or system linker (`cc`) invocation failed.
+    Io(alloc::string::String),
+    /// Dynamic shared-object loading (`dlopen`/`dlsym`) or manifest registration failed.
+    DynamicLoad(alloc::string::String),
+}
+
+impl fmt::Display for LinkerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidMagic { found } => {
+                write!(
+                    f,
+                    "invalid ABI magic {found:02x?}, expected {ABI_MAGIC:02x?}"
+                )
+            }
+            Self::VersionMismatch {
+                expected,
+                found_raw,
+            } => match AbiVersion::from_u32(*found_raw) {
+                Some(found) => write!(
+                    f,
+                    "ABI version mismatch: expected {expected}, found {found}"
+                ),
+                None => write!(
+                    f,
+                    "ABI version mismatch: expected {expected}, found raw tag {found_raw:#010x}"
+                ),
+            },
+            Self::InvalidWireIr { offset, reason } => {
+                write!(f, "invalid wire IR at byte {offset}: {reason}")
+            }
+            Self::OpaqueRefCannotInline { key } => {
+                write!(f, "cannot inline opaque KernelRef {key} without an IR body")
+            }
+            Self::UnresolvedRef { key } => {
+                write!(f, "unresolved KernelRef portable key {key}")
+            }
+            Self::InvalidNativeImpl(msg) => write!(f, "invalid native impl: {msg}"),
+            Self::Collision { key } => {
+                write!(f, "portable key collision for {key}")
+            }
+            Self::ObjectEmit(msg) => write!(f, "object emission failed: {msg}"),
+            Self::Io(msg) => write!(f, "linker I/O failed: {msg}"),
+            Self::DynamicLoad(msg) => write!(f, "dynamic load failed: {msg}"),
+        }
+    }
+}
+
+impl core::error::Error for LinkerError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pixelflow_ir::arena::{
+        BufferDecl, BufferIdentity, ExprArena, UniformDecl, UniformIdentity,
+    };
+    use pixelflow_ir::kind::OpKind;
+
+    fn dummy_aligned_fn(pages: usize) -> KernelFn {
+        // SAFETY: Never invoked; tests only inspect address alignment and identity.
+        unsafe { core::mem::transmute::<usize, KernelFn>(pages * KERNEL_CODE_ALIGN) }
+    }
+
+    #[test]
+    fn abi_version_release_switch_enforces_exact_match() {
+        assert_eq!(ABI_VERSION.major, 1);
+        assert_eq!(ABI_VERSION.stage, AbiStage::Alpha(1));
+        assert_eq!(ABI_VERSION.to_u32(), 0x0001_8001);
+        assert_eq!(AbiVersion::from_u32(ABI_VERSION_TAG), Some(ABI_VERSION));
+        assert!(ABI_VERSION.check(ABI_VERSION).is_ok());
+
+        let v1_stable = AbiVersion {
+            major: 1,
+            stage: AbiStage::Stable,
+        };
+        assert_eq!(v1_stable.to_u32(), 0x0001_0000);
+        assert_eq!(AbiVersion::from_u32(0x0001_0000), Some(v1_stable));
+        assert_eq!(
+            ABI_VERSION.check(v1_stable),
+            Err(LinkerError::VersionMismatch {
+                expected: ABI_VERSION,
+                found_raw: v1_stable.to_u32(),
+            })
+        );
+
+        let v1_alpha2 = AbiVersion {
+            major: 1,
+            stage: AbiStage::Alpha(2),
+        };
+        assert_eq!(
+            ABI_VERSION.check(v1_alpha2),
+            Err(LinkerError::VersionMismatch {
+                expected: ABI_VERSION,
+                found_raw: v1_alpha2.to_u32(),
+            })
+        );
+
+        assert_eq!(AbiVersion::from_u32(0x0001_8000), None);
+        assert_eq!(AbiVersion::from_u32(0x0001_0001), None);
+    }
+
+    #[test]
+    fn portable_key_ignores_process_local_minted_identities() {
+        let build = || {
+            let mut a = ExprArena::new();
+            let b = a.declare_buffer(BufferDecl {
+                id: BufferIdentity::mint(),
+                width: 16,
+                height: 8,
+            });
+            let u = a.declare_uniform(UniformDecl {
+                id: UniformIdentity::mint(),
+                default: Some(2.5),
+            });
+            let buf = a.push_buffer(b);
+            let x = a.push_var(0);
+            let y = a.push_var(1);
+            let g = a.push_ternary(OpKind::Gather, buf, x, y);
+            let ul = a.push_uniform(u);
+            let root = a.push_binary(OpKind::Add, g, ul);
+            (a, root)
+        };
+
+        let (a1, r1) = build();
+        let (a2, r2) = build();
+        assert_ne!(
+            a1.term(r1).key(),
+            a2.term(r2).key(),
+            "process-local KernelKey distinguishes distinct minted identities"
+        );
+        let c1 = Contract::from_term(a1.term(r1));
+        let c2 = Contract::from_term(a2.term(r2));
+        assert_eq!(
+            c1.portable_key, c2.portable_key,
+            "PortableKey is invariant to process-local minted buffer/uniform IDs"
+        );
+        assert_eq!(c1.signature, c2.signature);
+    }
+
+    #[test]
+    fn native_impl_enforces_alignment_and_nonzero_length() {
+        let aligned = dummy_aligned_fn(4);
+        let neon_64 = ImplTarget {
+            isa: IsaTag::Neon,
+            abi: AbiKind::Collapse,
+            extent: ExtentSpec::Fixed([64, 64]),
+        };
+        let ok = NativeImpl::new(neon_64, aligned, 256);
+        assert!(ok.is_ok());
+
+        assert!(matches!(
+            NativeImpl::new(neon_64, aligned, 0),
+            Err(LinkerError::InvalidNativeImpl(_))
+        ));
+
+        let avx2_64 = ImplTarget {
+            isa: IsaTag::Avx2,
+            abi: AbiKind::Collapse,
+            extent: ExtentSpec::Fixed([64, 64]),
+        };
+        assert!(matches!(
+            NativeImpl::new(avx2_64, aligned, 256).and_then(|n| n.with_code_align(2048)),
+            Err(LinkerError::InvalidNativeImpl(_))
+        ));
+
+        // SAFETY: Never invoked; only address alignment is checked.
+        let misaligned: KernelFn = unsafe { core::mem::transmute::<usize, KernelFn>(4096 + 16) };
+        let avx512_dyn = ImplTarget {
+            isa: IsaTag::Avx512,
+            abi: AbiKind::Collapse,
+            extent: ExtentSpec::Dynamic,
+        };
+        assert!(matches!(
+            NativeImpl::new(avx512_dyn, misaligned, 256),
+            Err(LinkerError::InvalidNativeImpl(_))
+        ));
+    }
+
+    #[test]
+    fn cost_matrix_counts_ops_by_variance_projection() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let c = a.push_const(3.0);
+        let y_sq = a.push_binary(OpKind::Mul, y, y);
+        let sum = a.push_binary(OpKind::Add, x, y_sq);
+        let root = a.push_binary(OpKind::Mul, sum, c);
+
+        let cm = CostMatrix::from_term(a.term(root));
+        assert!(cm.entries.contains(&CostMatrixEntry {
+            projection: Variance::Y,
+            op: OpKind::Mul,
+            count: 1,
+        }));
+        assert!(cm.entries.contains(&CostMatrixEntry {
+            projection: Variance::COORDS,
+            op: OpKind::Add,
+            count: 1,
+        }));
+        assert!(cm.entries.contains(&CostMatrixEntry {
+            projection: Variance::COORDS,
+            op: OpKind::Mul,
+            count: 1,
+        }));
+    }
+}
