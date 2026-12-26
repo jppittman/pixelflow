@@ -137,6 +137,36 @@ impl SearchModel {
         self
     }
 
+    /// Bound admissions from one immutable ranked frontier. A refresh is an
+    /// ordinary rebuild and sweep, charged against the same run limits.
+    /// Requires a ranker (a constant priority gives a neutral control).
+    #[must_use]
+    pub fn with_refresh_interval(mut self, interval: core::num::NonZeroU64) -> Self {
+        let trace = &mut self.extraction_mut().evaluator;
+        assert!(
+            trace.refresh_interval.replace(interval).is_none(),
+            "duplicate refresh interval"
+        );
+        self
+    }
+
+    /// Observe actual applications after replay masks and admission. The
+    /// target names the proposal on the pre-commit frontier. Ordinals are
+    /// one-based within this saturation and include no-op applications.
+    #[cfg(feature = "provenance-journal")]
+    #[must_use]
+    pub fn observe_edit_commits(
+        mut self,
+        observe: impl Fn(super::RewriteTarget, u64) + Send + Sync + 'static,
+    ) -> Self {
+        let trace = &mut self.extraction_mut().evaluator;
+        assert!(
+            trace.commits.replace(Arc::new(observe)).is_none(),
+            "duplicate commit observer"
+        );
+        self
+    }
+
     /// Rank legal proposals across the dirty rules of one sweep, using a
     /// table prepared once by the host. Requires an application budget.
     /// Ties use the existing rule, class and member order. Bindings still
@@ -456,6 +486,9 @@ pub(crate) struct Evaluator {
     binding_rank: Option<Arc<BindingRank>>,
     #[cfg(feature = "provenance-journal")]
     pub(crate) edits: Option<Arc<EditPriority>>,
+    #[cfg(feature = "provenance-journal")]
+    pub(crate) commits: Option<Arc<dyn Fn(super::RewriteTarget, u64) + Send + Sync>>,
+    pub(crate) refresh_interval: Option<core::num::NonZeroU64>,
     pub(crate) rewrite_ranks: Option<Arc<super::RankTable>>,
 }
 
@@ -480,6 +513,9 @@ impl Evaluator {
         binding_rank: None,
         #[cfg(feature = "provenance-journal")]
         edits: None,
+        #[cfg(feature = "provenance-journal")]
+        commits: None,
+        refresh_interval: None,
         rewrite_ranks: None,
     };
 
@@ -504,12 +540,13 @@ impl Evaluator {
 
     pub(crate) fn has_scheduler(&self) -> bool {
         #[cfg(feature = "provenance-journal")]
-        if self.edits.is_some() {
+        if self.edits.is_some() || self.commits.is_some() {
             return true;
         }
         self.focus.is_some()
             || self.scheduler.is_some()
             || self.binding_rank.is_some()
+            || self.refresh_interval.is_some()
             || self.rewrite_ranks.is_some()
     }
 

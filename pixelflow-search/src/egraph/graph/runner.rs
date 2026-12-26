@@ -175,11 +175,13 @@ pub(crate) struct ApplyResult {
 /// How a single rule's scan over the e-graph ended.
 ///
 /// Two budgets can cut a scan short and they are *different facts*, so this
-/// is a three-valued type rather than a `truncated: bool` the caller has to
+/// is an explicit enumeration rather than a `truncated: bool` the caller has to
 /// disambiguate afterwards by asking which budget looks closer — that
 /// inference is exactly what a stop reason exists to replace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScanStop {
+    /// Deferred proposals need a fresh scan. Leave watermarks untouched.
+    Refresh,
     /// Every e-class was visited and every match committed.
     Completed,
     /// The minted-id budget stopped the scan: the ids the graph has minted
@@ -337,6 +339,8 @@ struct Proposal {
 /// exceed the budget or become redundant when earlier matches commit.
 #[cfg(feature = "provenance-journal")]
 pub struct BoundEdit<'a> {
+    /// Declaration vocabulary that owns target.rule_idx on this snapshot.
+    pub rules: &'a RuleSet,
     pub graph: &'a EGraph,
     pub target: RewriteTarget,
     pub member: &'a ENode,
@@ -421,7 +425,10 @@ pub struct Saturation {
     predictor_pending: HashMap<ENode, EClassId>,
     /// The actions a scan has accepted and not yet committed. Emptied by
     /// the commit, so its allocation serves every sweep of the run.
-    updates: Vec<(RuleIdx, EClassId, Proposal)>,
+    updates: Vec<(RewriteTarget, Proposal)>,
+    /// The visited prefix of a partially drained, unchanged frontier.
+    /// A graph mutation invalidates all visits, including those for no-ops.
+    drained: HashMap<RewriteTarget, u64>,
     #[cfg(feature = "provenance-journal")]
     record_bindings: bool,
     #[cfg(feature = "provenance-journal")]
@@ -471,6 +478,7 @@ impl Saturation {
             mask_skips: 0,
             predictor_pending: HashMap::default(),
             updates: Vec::new(),
+            drained: HashMap::default(),
             #[cfg(feature = "provenance-journal")]
             record_bindings: false,
             #[cfg(feature = "provenance-journal")]
@@ -828,7 +836,14 @@ impl Saturation {
 
         // The batched path already knows how to execute every action; reuse
         // it so the single-step path can't drift out of sync.
-        let changed = self.commit(rule_idx, class_id, action) > 0;
+        let changed = self.commit(
+            RewriteTarget {
+                rule_idx,
+                class_id,
+                tag,
+            },
+            action,
+        ) > 0;
 
         if changed {
             self.graph.rebuild();
@@ -968,6 +983,17 @@ impl Saturation {
             );
             clock::RankTable::checked(&self.rules, table)
         });
+        self.drained.clear();
+        if evaluator.refresh_interval.is_some() {
+            assert!(
+                ranks.is_some() || self.batch_edits(),
+                "frontier refresh requires ranked proposals"
+            );
+            assert!(
+                limits.applications.is_some(),
+                "frontier refresh requires bounded applications"
+            );
+        }
         self.graph.graph.allowance = ceilings.applications;
         let initial_applications = self.applications;
         let mut iterations = 0;
@@ -1034,6 +1060,7 @@ impl Saturation {
                     stop = SaturationStop::ApplicationBudget;
                     break;
                 }
+                ScanStop::Refresh => continue,
                 // A full sweep that changed nothing is the one diagnostic
                 // fixed point this loop can report.
                 ScanStop::Completed => {
@@ -1150,6 +1177,10 @@ impl Saturation {
             any_changes |= result.changes > 0;
             total += result.changes;
             match result.scan {
+                ScanStop::Refresh => {
+                    sweep = ScanStop::Refresh;
+                    break;
+                }
                 ScanStop::Completed => {}
                 // The id budget cut this rule short. A later rule may still
                 // fit inside the cap, so the sweep goes on — but it is no
@@ -1346,11 +1377,17 @@ impl Saturation {
         // Exact growth per proposal on this snapshot. The sum remains an
         // estimate when several edits share newly created classes.
         let mut admit = |target: RewriteTarget, proposal: Proposal| {
+            if evaluator
+                .refresh_interval
+                .is_some_and(|n| updates.len() as u64 >= n.get())
+            {
+                return ScanStop::Refresh;
+            }
             estimated += self.graph.predicted_growth(&proposal.action, &mut pending);
             if estimated > ceilings.minted {
                 return ScanStop::MintedCap;
             }
-            updates.push((target.rule_idx, target.class_id, proposal));
+            updates.push((target, proposal));
             if self.allowance_spent(ceilings, updates.len()) {
                 ScanStop::ApplicationBudget
             } else {
@@ -1365,10 +1402,16 @@ impl Saturation {
                 break;
             }
             scan = self.scan_rule(rule, &mut state, |target, proposal| {
+                if evaluator.refresh_interval.is_some()
+                    && self.drained.get(&target) == Some(&sweep_start)
+                {
+                    return ScanStop::Completed;
+                }
                 #[cfg(feature = "provenance-journal")]
                 if self.batch_edits() {
                     assert!(ranks.is_none(), "two active proposal rankers");
                     let edit = BoundEdit {
+                        rules: &self.rules,
                         graph: &self.graph,
                         target,
                         member: self.graph.as_frozen().node(target.tag),
@@ -1477,13 +1520,21 @@ impl Saturation {
         let mut changed = evaluator
             .has_local_focus()
             .then(|| vec![None; self.rules.len()]);
-        for (rule, class, proposal) in updates.drain(..) {
+        for (target, proposal) in updates.drain(..) {
+            let RewriteTarget {
+                rule_idx: rule,
+                class_id: class,
+                ..
+            } = target;
+            if evaluator.refresh_interval.is_some() {
+                self.drained.insert(target, sweep_start);
+            }
             assert!(
                 !self.allowance_spent(ceilings, 0),
                 "proposal escaped the application cap"
             );
             *self.match_counts.entry(self.rules.id(rule)).or_insert(0) += 1;
-            let n = self.commit(rule, class, proposal);
+            let n = self.commit(target, proposal);
             if n > 0
                 && let Some(classes) = &mut changed
             {
@@ -1522,7 +1573,7 @@ impl Saturation {
         // A deadline that elapsed inside a rule's `apply` or inside the commit
         // above reached none of the checks in the walk. Left as `Completed`,
         // a sweep that blew the hard ceiling would be recorded as quiescence.
-        if scan == ScanStop::Completed && ceilings.expired() {
+        if matches!(scan, ScanStop::Completed | ScanStop::Refresh) && ceilings.expired() {
             scan = ScanStop::Deadline;
         }
 
@@ -1600,7 +1651,10 @@ impl Saturation {
     /// unconditionally keeps `step` bookkeeping simple. The match root is the
     /// class the rule matched against, i.e. `class_id` as passed in (cheap:
     /// already in hand at the call site).
-    fn commit(&mut self, rule_idx: RuleIdx, class_id: EClassId, proposal: Proposal) -> usize {
+    fn commit(&mut self, target: RewriteTarget, proposal: Proposal) -> usize {
+        let RewriteTarget {
+            rule_idx, class_id, ..
+        } = target;
         let action = proposal.action;
         // Counterfactual replay (docs/archive/plans/2026-09-01-guide-return-to-go.md
         // §4.1): a masked application is not counted, not recorded and not
@@ -1646,6 +1700,9 @@ impl Saturation {
 
         #[cfg(feature = "provenance-journal")]
         {
+            if let Some(observe) = &self.bindings.1.commits {
+                observe(target, self.applications);
+            }
             let minted_from = self.graph.num_classes() as u64;
             let opening = Opening {
                 binding: proposal.binding,
@@ -1735,6 +1792,85 @@ mod tests {
     use crate::egraph::cost::CostModel;
     use crate::egraph::extract::extract_dag;
     use crate::egraph::optimizer::{Budget, Optimizer};
+
+    #[cfg(feature = "provenance-journal")]
+    #[test]
+    fn refresh_exposes_a_new_rule_before_the_second_admission() {
+        use crate::egraph::decision::SearchModel;
+        use pixelflow_ir::OpKind::Sub;
+        use std::sync::{Arc, Mutex};
+        let run = |interval: u64, rhs: u8| {
+            let mut g = Saturation::over(RuleSet::runtime());
+            let [x, y] = [0, 1].map(|i| g.add(ENode::Var(i)));
+            let a = g.add(ENode::apply(Sub, &[x, if rhs == 0 { x } else { y }]));
+            let b = g.add(ENode::apply(Sub, &[y, x]));
+            let tagged = g.tags(a).next().expect("first subtraction");
+            let initial = g.find_rewrite_matches();
+            assert!(initial.iter().any(|t| t.class_id == b));
+            assert!(
+                initial
+                    .iter()
+                    .all(|t| g.rules().rule(t.rule_idx).name() != "inverse-annihilation")
+            );
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let record = log.clone();
+            let model = SearchModel::default()
+                .with_edit_priority(move |e| match e.rules.rule(e.target.rule_idx).name() {
+                    "inverse-annihilation" => 0,
+                    "canonicalize" if e.target.tag == tagged => 1,
+                    _ => 2,
+                })
+                .with_refresh_interval(interval.try_into().unwrap())
+                .observe_edit_commits(move |t, n| record.lock().unwrap().push((t, n)));
+            let limits = Limits {
+                iterations: 5,
+                minted: 100,
+                applications: Some(2),
+            };
+            let stats = g.saturate_ordered(limits, &model.exploration, model.evaluator());
+            assert_eq!(stats.stop, SaturationStop::ApplicationBudget);
+            assert_eq!(g.application_count(), 2);
+            let log = log.lock().unwrap();
+            assert_eq!(log.len(), 2);
+            assert_eq!((log[0].0.tag, log[0].1, log[1].1), (tagged, 1, 2));
+            let enabled = g.rules().rule(log[1].0.rule_idx).name() == "inverse-annihilation";
+            assert_eq!(
+                enabled,
+                g.nodes(g.find(a)).any(|node| node.as_f32() == Some(0.0))
+            );
+            enabled
+        };
+        assert!(!run(2, 0));
+        assert!(run(1, 0));
+        assert!(!run(1, 1));
+    }
+
+    #[cfg(feature = "provenance-journal")]
+    #[test]
+    fn refreshing_a_noop_prefix_still_drains_the_frontier() {
+        use crate::egraph::decision::SearchModel;
+        use pixelflow_ir::OpKind::Add;
+        let mut g = Saturation::over(RuleSet::runtime());
+        let [x, y] = [0, 1].map(|i| g.add(ENode::Var(i)));
+        let a = g.add(ENode::apply(Add, &[x, y]));
+        let b = g.add(ENode::apply(Add, &[y, x]));
+        g.union(a, b);
+        g.rebuild();
+        let model = SearchModel::default()
+            .with_edit_priority(|_| 0)
+            .with_refresh_interval(1.try_into().unwrap());
+        let stats = g.saturate_ordered(
+            Limits {
+                iterations: 8,
+                minted: 50,
+                applications: Some(8),
+            },
+            &model.exploration,
+            model.evaluator(),
+        );
+        assert_eq!(stats.stop, SaturationStop::Quiesced);
+        assert_eq!(g.application_count(), 2);
+    }
 
     #[cfg(feature = "provenance-journal")]
     #[test]
