@@ -6,6 +6,7 @@ use super::*;
 use std::sync::Arc;
 
 mod joint;
+mod nonlinear;
 mod update;
 pub(crate) use update::UpdateOffer;
 pub use update::{CellSpans, CellUpdate};
@@ -349,7 +350,11 @@ impl Grid {
         let mut body = ExprArena::new();
         let mut offsets = vec![];
         let addresses = core::array::from_fn(|i| {
-            let label = read.splice(a, site.labels[i].expect("missing disk label"));
+            let Some(id) = site.labels[i] else {
+                assert_eq!(self.shape[i], 1, "non-unit extent without a label");
+                return read.push_const(0.);
+            };
+            let label = read.splice(a, id);
             let base = read.push_const(self.origin[i] as f32);
             let origin = body.push_const(self.origin[i] as f32);
             let axis = u8::try_from(i).expect("invalid cell axis");

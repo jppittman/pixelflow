@@ -2,10 +2,10 @@
 
 **Is.** The [optimizer's](../../intent.md) equality store, bounded rewrite engine and cost-based expression extractor.
 
-[Module map](../../../docs/MODULES.md) · [Exports](mod.rs)
-· [Optimizer policy](optimizer.rs) · [Runtime client](../runtime.rs)
+[Module map](../../../docs/MODULES.md) · [Exports](mod.rs) · [Optimizer policy](optimizer.rs) · [Runtime client](../runtime.rs)
 
 ## Owns
+- [Grouped table reads](extract/grouped.rs) can expose a common [label function](../../../docs/compiler/2026-12-26-bounded-labels.md) that single edits miss. Charge the same effort row and require a strict whole-root improvement. Include inactive users in cycle checks and restore settled costs on rejection.
 - [Incremental settlement](../../../docs/compiler/2026-12-25-incremental-settlement.md) charges optional work across both extraction objectives. Local gates see immutable candidate ports. Position-dependent ranks still use the current order.
 - [Image pricing](decision/image.rs) ranks complete legal implementations against a new build before row saturation. [Codegen](../../../pixelflow-codegen/src/jit_cache/images.rs) validates the ABI, supplies the measured image properties and rebinds the current inputs. A machine image is a physical alternative. Its presence cannot establish a new algebraic equality.
 - [Insertion](insert.rs) checks the [vocabulary](ops.rs) and shares a node memo across the caller and exact expansions. Optional equalities spend the marginal insertion budget of reachable choices.

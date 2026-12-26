@@ -11,7 +11,7 @@ use super::{
 };
 use alloc::vec::Vec;
 
-enum Goal {
+pub(super) enum Goal {
     Component,
     Root(Live),
 }
@@ -22,7 +22,7 @@ impl<S: Settling> Settlement<'_, S> {
             .progress()
             .local(self.problem, self.pricer.policy(), choice)
     }
-    fn spend(&self, units: super::decision::effort::Inputs) -> bool {
+    pub(super) fn spend(&self, units: super::decision::effort::Inputs) -> bool {
         self.pricer.progress().debit(self.pricer.policy(), units)
     }
 
@@ -366,6 +366,20 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             }) {
                 return Some(());
             }
+            if first && self.coalesce_reads(&eligible, affected)? {
+                // The entire witness was repriced. Rebuild reachability before
+                // projecting single-site cuts of this winner.
+                for live in todo.drain(..) {
+                    active[live] = false;
+                }
+                active[root] = true;
+                todo.push(root);
+                prefix.clear();
+                cursor = 0;
+                // Another address may now be able to share the same table.
+                // Each accepted group strictly lowers the complete root key.
+                continue;
+            }
             let mut changed = false;
             let mut frontier = Frontier::new(self, &todo, history);
             let sites: Vec<_> = self
@@ -521,20 +535,32 @@ impl<S: Settling> Settlement<'_, S> {
         }: Edit<'_, S::Work>,
         goal: Goal,
     ) -> Option<bool> {
-        let graph = self.problem.graph();
+        self.reprice_set(readers, goal, |s, live| {
+            if live == candidate.live() {
+                (candidate, price)
+            } else {
+                let old = s.chosen(live);
+                let graph = s.problem.graph();
+                (
+                    old,
+                    s.pricer
+                        .price(old, s.problem.egraph().node(graph.node_id(old))),
+                )
+            }
+        })
+    }
+
+    pub(super) fn reprice_set(
+        &mut self,
+        readers: &[Live],
+        goal: Goal,
+        mut proposal: impl FnMut(&mut Self, Live) -> (Candidate, Priced<S::Work>),
+    ) -> Option<bool> {
         let mut changes = Vec::with_capacity(readers.len());
         for &live in readers {
             let old = self.chosen(live);
             let before = self.best[live].expect("priced class").0;
-            let (next, after) = if live == candidate.live() {
-                (candidate, price)
-            } else {
-                (
-                    old,
-                    self.pricer
-                        .price(old, self.problem.egraph().node(graph.node_id(old))),
-                )
-            };
+            let (next, after) = proposal(self, live);
             changes.push((old, next, after));
             let reject = match goal {
                 Goal::Component => after.key > before.key,
