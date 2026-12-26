@@ -165,7 +165,7 @@ let scene = floor.select(&wet_floor, &sky(&ray));
 
 **Read before choosing a shape:**
 - `paint(material, &d, &back)` and `crisp(&d)` are `(0.5 - d).clamp(0, 1)`: a one-pixel edge **only** when `d` is a pixel-space Euclidean distance. `aa(&d)` divides by the gradient length first; use it for any scaled, squashed or warped distance.
-- `circle`, `capsule` are true distances. `ellipse(radius, y_scale)` is a circle with `Y` scaled (`hypot(x, y·y_scale) − radius`): its edge ramp and its `glow` radius are stretched by `1/y_scale` along `Y`. `rectangle` and `diamond` are max-norm / L1 fields: exact on their edges, not Euclidean outside the corners.
+- `circle`, `capsule` are true distances. `ellipse(radius, y_scale)` is a circle with `Y` scaled (`hypot(x, y·y_scale) − radius`): its edge ramp and its `glow` radius are stretched by `1/y_scale` along `Y`. `rectangle` is a max-norm field: gradient length 1 along its edges, not Euclidean outside the corners. `diamond` is an L1 field (`|x| + |y|·y_scale − r`): its gradient length is at least √2 everywhere, so `paint` gives an edge narrower than a pixel; use `aa`.
 - There is no rounded rectangle. `rectangle(..).expand(r)` grows the box and leaves the corners square. Write the closed form in `kernel!` ([recipes.md](./recipes.md) recipe 3) or union a `rectangle` with two `capsule`s.
 - `Point::surface` bounds come only from `Shape`s. A `kernel!` distance or an `Outline` coverage cannot be passed to `p.hit` and does not widen the box.
 - `union` is `min` of distances: a glow around a union shows a crease where the two shapes meet.

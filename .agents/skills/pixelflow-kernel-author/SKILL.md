@@ -39,9 +39,10 @@ stroke, a fold, and what a frame should cost.
    What to avoid is arithmetic spelled `Kernel::x().sub(...).mul(...)`: it
    hides equations in borrow noise and bypasses mask type checking. For a
    coordinate or a uniform on the host, `Map::translate(cx, cy).u()` and
-   `uniform.kernel()` give you the kernel without it. (Older examples in this
-   repository, `chrome_sphere.rs` and parts of `foldlight/`, predate this rule
-   and use the builder for math; do not copy that.)
+   `uniform.kernel()` give you the kernel without it. (Parts of the `foldlight/` example
+   predate this rule and use the builder for math; do not copy that.
+   `chrome_sphere.rs` is the scene exemplar: library values composed on the
+   host, with `Kernel::constant` as its only builder call.)
 2. **Never write imperative pixel/sample loops or hand-rolled SIMD.**
    Evaluate fields via `Lattice` / `SceneLattice` / `AudioScene`, never scalar
    `for y .. for x ..` loops or platform `#[cfg]` SIMD intrinsics.
@@ -204,13 +205,16 @@ let refl_k: Unit = scene3d::fresnel(0.02, &ray, &n);     // Schlick Fresnel in [
     returning `f32`/record/`bool` takes it as `t: impl Fn(f32, f32) -> f32`
     (read `t(X, Y)`); an entry returning `Rgba` takes it as plain `t: f32`.
   - **Scalar field (`Lattice::compile`):** plain `f32` entry parameters and
-    `<Entry>Args::write_into(&mut program.block())`.
+    `let mut block = program.block();` then
+    `<Entry>Args::write_into(&mut block)` (the block is a value you keep, not
+    a temporary).
   - These do not mix: `compile_scene` has no block, and an entry uniform it
     was not told about silently keeps its default. A frozen animation is this.
   - A value that never changes is a `const` in the block, not a parameter.
 - **Guard every figure with a whole-colour choice, and guard last.** It is
-  worth 1.4–2.3× per frame, and any blend applied after it removes it. See
-  recipe 2.
+  worth 1.4–2.3× per frame. A blend applied after it turns the one choice into
+  a select per channel, which today measures up to 1.7× slower (an engine
+  limitation, not a language rule). See recipe 2.
 - **Variance hoisting:** uniforms hoist per call; `Y`-only per row. Baking
   static layers in `compile_scene` is a priced decision, not a promise; bake an
   expensive static layer yourself (`lattice.bake_pixels(&k).kernel()`).
@@ -222,7 +226,9 @@ let refl_k: Unit = scene3d::fresnel(0.02, &ray, &n);     // Schlick Fresnel in [
   `(lo..hi).map(|i| e).sum()` / `.product()` / `.fold(±INF, f32::min|max)` and
   `.any`/`.all`. Bounds: `usize` const or unchanged `n: usize` param (`≤ 2²⁴`).
   Prefer the `const`: a run-time bound recomputes index-only terms (per-copy
-  `sin`/`cos`) at every pixel, about 2× slower. See recipe 4.
+  `sin`/`cos`) at every pixel, about 2× slower. An `n: usize` count is a
+  setting chosen at setup, not a per-frame value, and reaching it from a
+  colour scene is a workaround with limits. See recipe 4.
 - **Product records & library fields:** return `struct` of `f32`s (`RecordKernel<R>`;
   dead fields vanish on `.project(R::FIELD)`), or `Rgba` / `ui::Surface` directly.
 

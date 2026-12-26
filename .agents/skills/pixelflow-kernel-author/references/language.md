@@ -64,7 +64,7 @@ let unit = disc(1.0);                                      // -> Kernel
 | Type | Meaning | Allowed In |
 |---|---|---|
 | `f32` | Continuous real scalar field | Params, locals, records, returns |
-| `bool` | Lane mask (all-ones / all-zeros; **not** a number) | Helper params, locals, helper **and entry** returns (`pub fn inside() -> bool` gives the host a mask `Kernel` for `Rgba::select`), `if`/`.select` conditions |
+| `bool` | Lane mask (all-ones / all-zeros; **not** a number) | Helper params, locals, helper **and entry** returns (`pub fn inside() -> bool` gives the host a mask `Kernel`: pass it to `select` only, never to arithmetic. It is a bit pattern, not `0.0`/`1.0`, and the host does not yet refuse the misuse), `if`/`.select` conditions |
 | `u32` | 32-bit lane word (exact 32-bit literals, shifts, bitwise ops) | Word entry (`pub fn Pack(...) -> u32`) helpers/bodies |
 | `usize` | Count: fold index, `usize` const, or entry count param (`pub fn f(n: usize)`) | Range bounds, `i as f32` cast only (no `usize` arithmetic on variables) |
 | Number type | Block-declared `struct P(f32 in lo..=hi);`. Reads as `f32`; made from one by `P::clamp(e)`, or `H(e)` when it has no range. Literals and `f32` consts are checked at expansion | Params, locals, records, returns |
@@ -146,9 +146,10 @@ kernel! {
   `u` and `v`, and so does every `pub fn` entry called there. `u` and `v` are
   written in the enclosing frame. `with rec { .. }` takes a two-`f32` record.
 - It is lexical: a `let` bound outside the block keeps its outer meaning when
-  named inside. So does a **parameter**: an `Rgba` or `impl Fn` parameter named
-  inside `with` is not moved. Place a parameter with `.at(u, v)`, or apply the
-  kernel parameter at the coordinates you want (`f(X, Y)` inside the block).
+  named inside. So does a **parameter**: an `Rgba` parameter named inside
+  `with` is not moved; place it with `.at(u, v)`. A kernel (`impl Fn`)
+  parameter is applied where you say, so `f(X, Y)` inside the block reads it
+  at the block's coordinates.
 - `.at(u, v)` is the other tool: it substitutes into the whole expression it
   is called on, outer `let`s included. Use `with` to draw a local-frame piece
   inside a screen-frame entry; use `.at` to move a finished value.
@@ -337,7 +338,8 @@ kernel! {
   (their uniform list concatenates the entry's own uniforms followed by each
   kernel argument's uniforms in parameter order).
 - `Args` and a block exist on the scalar path (`Lattice::compile`) and on
-  `compile_platform_packed`. `SceneLattice::compile_scene` binds by `Uniform`
+  the packed compiles. `write_into` refuses a block whose program declares
+  any uniform other than the entry's own. `SceneLattice::compile_scene` binds by `Uniform`
   handle instead and cannot see an entry's own uniforms: one left unlisted
   keeps its default on every frame, silently. For a colour scene pass host
   `Uniform`s in as `impl Fn` or field-function parameters.

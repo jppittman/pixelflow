@@ -116,10 +116,12 @@ let reused = table.kernel();                  // reapply whole record as discret
      `kernel!`) keeps a single choice tree through packing (`ColorCube`).
    - Packing emits **one** word-level conditional so CPU SIMD batches skip the
      entire shaded material outside the mask.
-   - The choice survives only while it is the outermost operation. A `mix`,
-     `tint`, `paint` or `over` applied to a selected colour reads its channels
-     and turns the choice back into arithmetic over the whole frame: the guard
-     is gone and nothing says so. Blend inside, select last.
+   - The whole-colour choice survives only while it is the outermost
+     operation. A `mix`, `tint`, `paint` or `over` applied to a selected
+     colour reads its channels, and each becomes its own select on the same
+     mask. The arms stay guarded and the pixels are the same, but it measured
+     up to 1.7× slower (recipe 2). This is a current engine limitation;
+     until it is lifted, blend inside and select last.
 
 ### Conservative Bounding Guards with `sdf::Point::surface`
 
@@ -172,9 +174,11 @@ program.bind([0.75]).render(&mut frame, num_threads);
   listed keeps its default forever, with no error.
 - **Use `compile_scene` for anything drawn more than once.** It plans static
   layers and index tables and compiles the band shapes up front.
-  `render::scene::compile_platform_packed` (= `compile_packed_for::<PlatformPixel>`)
-  skips that planning; reach for it only for a non-platform pixel format or a
-  run-time fold count (recipe 4).
+  The packed compiles skip that planning: `render::scene::compile_platform_packed`
+  packs for the platform's pixel format, and `compile_packed_for::<P>` for
+  another one (`Rgba8` for an image file, say). Reach for them only for a
+  non-platform format, or as the workaround for a fold count set at setup
+  (recipe 4).
 - `compile_scene` **may** bake uniform-independent work (skies, static
   scenery) into a float atlas. It is a priced decision: cheap layers are left
   live, a scene with an empty parameter list is priced as drawn once and bakes
