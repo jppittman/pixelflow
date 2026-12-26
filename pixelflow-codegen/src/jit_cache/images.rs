@@ -68,21 +68,8 @@ impl<'m> FrameImages<'m> {
         grid: [u32; 2],
         Padding { limit, step }: Padding,
     ) -> Option<([u32; 2], Linked)> {
-        let sig = k.link_signature();
-        let checkpoint = crate::host_policy::checkpoint(k);
-        let mut candidates: Vec<_> = cache()
-            .linked
-            .iter()
-            .filter_map(|(key, code)| {
-                let [w, h] = key.shape.extent();
-                (w <= limit[0]
-                    && h <= limit[1]
-                    && key.expanded == sig.expanded.key
-                    && key.as_written == sig.composition
-                    && key.row_checkpoint == checkpoint)
-                    .then(|| ([w, h], Arc::clone(code)))
-            })
-            .collect();
+        let mut candidates =
+            crate::linker::LinkRegistry::global().matching_compiled_tiles(k, limit);
         if candidates.is_empty() {
             return None;
         }
@@ -202,15 +189,11 @@ impl<'m> FrameImages<'m> {
         };
         let id = (stage, plan(k, shape).key);
         let local = self.built.borrow().get(&id).cloned();
-        let (aot, slot) = {
-            let c = cache();
-            let key = &id.1;
-            let linked = match stage {
-                Stage::Rows => c.linked.get(key).cloned(),
-                Stage::Extracted => None,
-            };
-            (linked, c.entries.get(key).map(|e| Arc::clone(&e.entry)))
+        let aot = match stage {
+            Stage::Rows => crate::linker::LinkRegistry::global().lookup_compiled(&id.1),
+            Stage::Extracted => None,
         };
+        let slot = cache().entries.get(&id.1).map(|e| Arc::clone(&e.entry));
         let jit = slot.and_then(|e| {
             let slot = match stage {
                 Stage::Rows => &e.rows,

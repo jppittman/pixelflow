@@ -114,9 +114,27 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
     write_object(&obj_path, target, &[unit_spec]).expect("write .o");
     link_shared_object(target, &obj_path, &dylib_path).expect("link shared object");
 
-    let registry = LinkRegistry::new();
+    // Loading into an isolated `LinkRegistry::new()` populates only that registry
+    // (never leaking into `LinkRegistry::global()`).
+    let isolated = LinkRegistry::new();
     // SAFETY: `dylib_path` was just emitted and linked by this test from trusted AOT code.
-    let loaded = unsafe { load_shared_object(&dylib_path, &registry) }.expect("load shared object");
+    let isolated_loaded =
+        unsafe { load_shared_object(&dylib_path, &isolated) }.expect("load into isolated registry");
+    assert_eq!(isolated_loaded.len(), 1);
+    assert!(isolated.lookup_compiled_kernel(&kernel, shape).is_some());
+    assert!(
+        LinkRegistry::global()
+            .lookup_compiled_kernel(&kernel, shape)
+            .is_none(),
+        "isolated LinkRegistry::new() must not pollute LinkRegistry::global()"
+    );
+
+    // Loading into `LinkRegistry::global()` makes the shared object visible to
+    // both `LinkRegistry::global()` and `jit_cache::compile`.
+    let registry = LinkRegistry::global();
+    // SAFETY: `dylib_path` was just emitted and linked by this test from trusted AOT code.
+    let loaded =
+        unsafe { load_shared_object(&dylib_path, registry) }.expect("load shared object globally");
     assert_eq!(loaded.len(), 1);
     let unit = &loaded[0].unit;
     assert_eq!(
@@ -126,7 +144,7 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
     assert!(unit.body.is_some());
     assert!(unit.kernel_ref.is_some());
 
-    // (a) Dynamic link test: direct KernelFn + jit_cache::linked / CompiledKernel::call
+    // (a) Dynamic link test: direct KernelFn + LinkRegistry::global() / CompiledKernel::call
     // vs JIT execution — must be bit-exact.
     let native = registry
         .select_impl(
@@ -154,7 +172,7 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
         (native.entry)(ctx.as_ptr(), out_direct.as_mut_ptr(), pitch);
     }
 
-    // `load_shared_object` installed the loaded `.dylib`/`.so` entry into `jit_cache::linked`.
+    // `load_shared_object_global` installed the loaded `.dylib`/`.so` entry into `LinkRegistry::global()`.
     let linked_cached = jit_cache::compile(&kernel, shape).expect("jit_cache::compile");
     assert_eq!(
         linked_cached.kernel.as_bytes().as_ptr(),
@@ -198,7 +216,7 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
         assert_eq!(
             out_cached[i].to_bits(),
             out_jit[i].to_bits(),
-            "jit_cache::linked mismatch at pixel {i}: {} vs {}",
+            "LinkRegistry::global() linked mismatch at pixel {i}: {} vs {}",
             out_cached[i],
             out_jit[i]
         );
@@ -218,7 +236,7 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
     let composed_root = composed_arena.push_binary(OpKind::Add, scaled, applied);
     assert!(composed_arena.names_a_kernel());
 
-    let linker = InliningLinker::for_registry(&registry);
+    let linker = InliningLinker::new();
     let inlined_root = linker
         .link(&mut composed_arena, composed_root, StaticLinkScope::All)
         .expect("InliningLinker expands loaded WireIr");
@@ -296,10 +314,10 @@ fn version_mismatch_and_opaque_unit_behavior() {
 
     let dir = TempDir::new("version_opaque");
 
-    // 1. Tampered ABI version (`v1alpha2`) must be rejected with `LinkerError::VersionMismatch`.
+    // 1. Legacy ABI version (`v1alpha1`) must be rejected with `LinkerError::VersionMismatch`.
     let bad_version = AbiVersion {
         major: 1,
-        stage: AbiStage::Alpha(2),
+        stage: AbiStage::Alpha(1),
     };
     let tampered_unit = ObjectUnit::from_static_artifact(
         static_artifact.clone(),

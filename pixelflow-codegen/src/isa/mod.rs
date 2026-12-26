@@ -516,6 +516,36 @@ pub const NEON_BATCH: pixelflow_search::runtime::tiles::invocation::Protocol = {
     }
 };
 
+/// Literal ABI work for a linked native `KernelFn(ctx, out, pitch)` call.
+pub const COLLAPSE_CALL: pixelflow_search::runtime::tiles::invocation::Protocol = {
+    use pixelflow_search::runtime::tiles::invocation::{Inputs, Protocol};
+    Protocol {
+        fixed: Inputs {
+            body: 0,
+            branches: 2,
+            moves: 3,
+            stack: 2,
+            loads: 1,
+            stores: 2,
+            calls: 1,
+        },
+        coordinate_loads: 1,
+    }
+};
+
+/// Return the static [`Protocol`](pixelflow_search::runtime::tiles::invocation::Protocol)
+/// for a native realization matching `(isa, abi)`.
+#[must_use]
+pub const fn call_protocol(
+    isa: crate::linker::IsaTag,
+    abi: crate::linker::AbiKind,
+) -> pixelflow_search::runtime::tiles::invocation::Protocol {
+    match (isa, abi) {
+        (crate::linker::IsaTag::Neon, crate::linker::AbiKind::BatchCall) => NEON_BATCH,
+        _ => COLLAPSE_CALL,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

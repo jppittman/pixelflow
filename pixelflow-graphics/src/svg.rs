@@ -26,18 +26,21 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use pixelflow_codegen::aot::LinkedTier;
+use pixelflow_codegen::linker::{
+    self, InliningLinker, StaticLinkScope, StaticLinker, StaticUnitDesc,
+};
 use pixelflow_core::Kernel;
 use pixelflow_core::lattice::manifold::producer_shapes;
 use pixelflow_core::lattice::materialize::producer;
-use pixelflow_ir::LatticeShape;
+use pixelflow_ir::arena::{BufferIdentity, ExprArena, ExprId};
+use pixelflow_ir::{ExprData, OpKind};
 use usvg::tiny_skia_path::{self, PathSegment, Transform};
 
 use crate::colors::Rgba;
 use crate::vector::loop_blinn::glyph;
-use crate::vector::{Contour, FillRule, Outline, Segment};
+use crate::vector::{FillRule, Outline};
 
 pixelflow_compiler::kernel! {
     /// A gradient's frame: where a pixel lands in it, `(u, v) = M · (x, y, 1)`.
@@ -364,17 +367,21 @@ impl Drawing {
 /// documentation](self).
 ///
 /// **It is a kernel.** [`Svg::at`] is the drawing placed in a scene, a field
-/// like any other; the scene's compile decides how to run it. What the build
-/// added is the compile itself: each channel's plane producer at every tile
-/// shape, for every tier, linked into the binary's text. On first use those
-/// become the compile of the kernels they were emitted from, in the one cache
-/// every compile goes through, so a scene that caches the drawing at its own
-/// density (`compile_scene_with` with `Automatic`) fills its planes with code
-/// that was in the binary at load.
+/// like any other; the scene's compile decides how to run it. At build time
+/// the 4-channel painting is serialized as a `v1alpha2` `.pixelflow` payload
+/// (`Contract` + `WireIr` + carried piece-row tables), and each channel's
+/// plane producer is compiled for every tier at every tile shape into
+/// `v1alpha2` linker descriptors + linked executable text. On first use
+/// [`Svg::painting`] registers those units through
+/// [`pixelflow_codegen::linker::register_static_units`] into
+/// [`pixelflow_codegen::linker::LinkRegistry::global`] and decodes the
+/// 4-channel painting directly from its `v1alpha2` wire IR, so a scene that
+/// caches the drawing at its own density (`compile_scene_with` with
+/// `Automatic`) fills its planes with code that was in the binary at load.
 pub struct Svg {
     frame: Frame,
-    layers: &'static [FrozenLayer],
-    producers: &'static [Producer],
+    painting: LinkedPainting,
+    units: &'static [LinkedUnitDesc],
     channels: OnceLock<[Kernel; 4]>,
 }
 
@@ -385,13 +392,13 @@ impl Svg {
     #[must_use]
     pub const fn __new(
         frame: Frame,
-        layers: &'static [FrozenLayer],
-        producers: &'static [Producer],
+        painting: LinkedPainting,
+        units: &'static [LinkedUnitDesc],
     ) -> Self {
         Self {
             frame,
-            layers,
-            producers,
+            painting,
+            units,
             channels: OnceLock::new(),
         }
     }
@@ -408,71 +415,54 @@ impl Svg {
         self.frame
     }
 
-    /// The linked producers. Not public API: the macro's tests read it.
+    /// The linked `v1alpha2` producer units. Not public API: the macro's tests read it.
     #[doc(hidden)]
     #[must_use]
-    pub const fn __producers(&self) -> &'static [Producer] {
-        self.producers
+    pub const fn __units(&self) -> &'static [LinkedUnitDesc] {
+        self.units
     }
 
-    /// The drawing, rebuilt from the build's layers.
-    ///
-    /// # Panics
-    ///
-    /// If a frozen contour no longer closes, which the build checked.
+    /// The `v1alpha2` serialized painting payload. Not public API: the macro's tests read it.
+    #[doc(hidden)]
     #[must_use]
-    pub fn drawing(&self) -> Drawing {
-        let layers = self
-            .layers
-            .iter()
-            .map(|frozen| Layer {
-                outline: Outline {
-                    contours: frozen
-                        .contours
-                        .iter()
-                        .map(|segments| {
-                            Contour::new(segments.to_vec())
-                                .expect("a frozen contour closes, as it did when it was frozen")
-                        })
-                        .collect(),
-                },
-                rule: frozen.rule,
-                brush: frozen.brush.clone(),
-                opacity: frozen.opacity,
-            })
-            .collect();
-        Drawing {
-            frame: self.frame,
-            layers,
-        }
+    pub const fn __painting(&self) -> LinkedPainting {
+        self.painting
     }
 
     /// The painting over transparency, premultiplied, each channel a named
     /// kernel, in the drawing's pixel frame.
     ///
-    /// The first call links the build's code: each channel's producer becomes
-    /// the compile of that channel at its tile shapes.
+    /// The first call registers every build-time compiled producer unit through
+    /// [`pixelflow_codegen::linker::register_static_units`] and decodes the
+    /// 4-channel painting from its `v1alpha2` wire IR and carried piece-row
+    /// tables.
     ///
     /// # Panics
     ///
-    /// If the linked code was compiled for different kernels than these
-    /// channels — a build out of step with the library it links against.
+    /// If the build-time `v1alpha2` metadata, wire IR, or linked native code
+    /// fails validation or registration into
+    /// [`pixelflow_codegen::linker::LinkRegistry::global`].
     #[must_use]
     pub fn painting(&self) -> Rgba {
         let channels = self.channels.get_or_init(|| {
-            let drawing = self.drawing();
-            let producers = drawing.producers();
-            for linked in self.producers {
-                pixelflow_codegen::aot::link(
-                    &producers[linked.channel],
-                    LatticeShape::new(linked.shape),
-                    linked.digest,
-                    linked.tiers,
-                );
-            }
-            drawing.channels()
+            self.register_producers();
+            decode_painting(self.painting)
         });
         Rgba::from(channels.each_ref().map(Kernel::by_ref))
+    }
+
+    fn register_producers(&self) {
+        if self.units.is_empty() {
+            return;
+        }
+        let units: Vec<StaticUnitDesc> = self.units.iter().map(|desc| desc.unit).collect();
+        // SAFETY: `include_svg!` emits each `StaticUnitDesc` from a single
+        // `aot::compile` + `encode_metadata` pair with `'static` 4 KiB-aligned
+        // executable text from `__static_tiers!`.
+        unsafe {
+            linker::register_static_units(&units)
+                .expect("include_svg! v1alpha2 units register into LinkRegistry::global()");
+        }
     }
 
     /// The painting placed in a scene: the drawing's pixel `(u, v)` at each
@@ -510,41 +500,185 @@ impl fmt::Debug for Svg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Svg")
             .field("frame", &self.frame)
-            .field("layers", &self.layers.len())
-            .field("producers", &self.producers.len())
+            .field("tables", &self.painting.tables.len())
+            .field("units", &self.units.len())
             .finish_non_exhaustive()
     }
 }
 
-/// A [`Layer`] as the build froze it: contours as segment slices.
+/// A build-time serialized 4-channel SVG painting in `v1alpha2` format:
+/// `.pixelflow` metadata (`Contract` + `WireIr` for the `[R, G, B, A]` tuple)
+/// paired with the little-endian `f32` bytes of each carried piece-row table.
 #[doc(hidden)]
-#[derive(Debug)]
-pub struct FrozenLayer {
-    pub contours: &'static [&'static [Segment]],
-    pub rule: FillRule,
-    pub brush: Brush,
-    pub opacity: f32,
+#[derive(Clone, Copy, Debug)]
+pub struct LinkedPainting {
+    /// Serialized `v1alpha2` `.pixelflow` metadata (`Contract` + `WireIr`).
+    pub metadata: &'static [u8],
+    /// Raw little-endian `f32` bytes for each buffer slot declared in
+    /// `metadata`, in dense slot order.
+    pub tables: &'static [&'static [u8]],
 }
 
-/// One channel's producer at one tile shape, compiled at build time.
+/// Owned build-time output of [`encode_painting`], emitted into static bytes
+/// by `include_svg!`.
 #[doc(hidden)]
 #[derive(Debug)]
-pub struct Producer {
+pub struct EncodedPainting {
+    /// Serialized `v1alpha2` `.pixelflow` metadata (`Contract` + `WireIr`).
+    pub metadata: Vec<u8>,
+    /// Raw little-endian `f32` bytes for each carried buffer slot, in dense
+    /// slot order.
+    pub tables: Vec<Vec<u8>>,
+}
+
+/// Serialize the four channel kernels (`[R, G, B, A]`) into one `v1alpha2`
+/// metadata payload (`OpKind::Tuple` root so shared coverage DAGs, buffers,
+/// and uniforms are deduplicated once) plus the carried table bytes in dense
+/// buffer-slot order.
+///
+/// # Panics
+///
+/// Panics if a declared buffer has no carried table data or its element count
+/// disagrees with `width * height`.
+#[doc(hidden)]
+#[must_use]
+pub fn encode_painting(channels: &[Kernel; 4]) -> EncodedPainting {
+    let mut arena = ExprArena::new();
+    let roots: [ExprId; 4] = channels.each_ref().map(|c| arena.splice_term(c.term()));
+    let tuple_root = arena.push_nary(OpKind::Tuple, &roots);
+    let tuple_root = InliningLinker::new()
+        .link(&mut arena, tuple_root, StaticLinkScope::All)
+        .expect("SVG painting contains only inlineable references");
+    let (arena, tuple_root) = arena.compact(tuple_root);
+    let term = arena.term(tuple_root);
+    let canonical = term.canonical_with_ref_ids(|r| {
+        linker::Contract::from_kernel(r.kernel())
+            .portable_key
+            .bits()
+    });
+    let tables: Vec<Vec<u8>> = canonical
+        .buffers
+        .iter()
+        .map(|decl| {
+            let data = channels
+                .iter()
+                .find_map(|c| {
+                    c.buffer_data()
+                        .find(|(id, _)| *id == decl.id)
+                        .map(|(_, data)| data)
+                })
+                .expect("every SVG buffer carries its piece-row table");
+            assert_eq!(
+                data.len(),
+                decl.width as usize * decl.height as usize,
+                "SVG buffer data length matches declared extent"
+            );
+            let mut bytes = Vec::with_capacity(data.len() * size_of::<f32>());
+            for &v in data.iter() {
+                bytes.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+            bytes
+        })
+        .collect();
+    let contract = linker::Contract::from_term(term);
+    let wire = linker::encode_term(term);
+    let metadata = linker::encode_metadata(&linker::UnitMetadata {
+        contract,
+        export: linker::ExportBinding::anonymous(),
+        body: Some(wire),
+    });
+    EncodedPainting { metadata, tables }
+}
+
+fn decode_painting(painting: LinkedPainting) -> [Kernel; 4] {
+    let linker::UnitMetadata {
+        contract,
+        export: _,
+        body: wire,
+    } = linker::decode_metadata(painting.metadata)
+        .expect("include_svg! emitted valid v1alpha2 painting metadata");
+    let wire = wire.expect("include_svg! painting carries v1alpha2 WireIr");
+    let (arena, tuple_root) =
+        linker::decode_term(&wire, |pk| linker::LinkRegistry::global().resolve_ref(pk))
+            .expect("include_svg! painting WireIr decodes");
+    assert_eq!(
+        arena.buffers().len(),
+        painting.tables.len(),
+        "include_svg! painting buffer count matches carried static tables"
+    );
+    assert_eq!(
+        contract.signature.buffers.len(),
+        painting.tables.len(),
+        "include_svg! painting contract buffer count matches carried static tables"
+    );
+
+    let tables: Vec<(BufferIdentity, Arc<[f32]>)> = arena
+        .buffers()
+        .iter()
+        .zip(painting.tables)
+        .map(|(decl, &raw)| {
+            let (chunks, remainder) = raw.as_chunks::<{ size_of::<f32>() }>();
+            assert!(
+                remainder.is_empty(),
+                "include_svg! table byte length is a multiple of 4"
+            );
+            let data: Arc<[f32]> = chunks
+                .iter()
+                .map(|&chunk| f32::from_bits(u32::from_le_bytes(chunk)))
+                .collect();
+            assert_eq!(
+                data.len(),
+                decl.width as usize * decl.height as usize,
+                "include_svg! table element count matches declared buffer extent"
+            );
+            (decl.id, data)
+        })
+        .collect();
+
+    let node = arena.at(tuple_root);
+    assert!(
+        matches!(node.get(), ExprData::Op(OpKind::Tuple)),
+        "include_svg! painting root is a 4-channel tuple"
+    );
+    let child_ids: [ExprId; 4] = node
+        .children()
+        .map(|child| arena.id_of(child))
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("include_svg! painting tuple has 4 channels");
+
+    child_ids.map(|child_id| {
+        let canonical = arena.term(child_id).canonical();
+        let (ch_arena, ch_root) = arena.relink(child_id, &canonical.buffers, &canonical.uniforms);
+        let mut kernel = Kernel::from_parts(ch_arena, ch_root);
+        for decl in &canonical.buffers {
+            let data = tables
+                .iter()
+                .find_map(|(id, data)| (*id == decl.id).then(|| Arc::clone(data)))
+                .expect("every decoded SVG buffer has static table data");
+            kernel = kernel.with_buffer_data(decl.id, data);
+        }
+        kernel
+    })
+}
+
+/// One channel's producer unit at one tile shape, compiled at build time into
+/// `v1alpha2` linker metadata and static native code tiers.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct LinkedUnitDesc {
     /// Which of the four channels, red first.
     pub channel: usize,
-    /// The tile shape the code's loops run over.
-    pub shape: [u32; 2],
-    /// The compile cache's key for that producer at that shape.
-    pub digest: u64,
-    /// The code, for each tier this target links.
-    pub tiers: &'static [LinkedTier],
+    /// Portable `v1alpha2` static linker descriptor and native code tiers.
+    pub unit: StaticUnitDesc,
 }
 
 /// What an `include_svg!` expansion names. Not public API.
 #[doc(hidden)]
 pub mod __macro {
-    pub use super::{FrozenLayer, Producer, Svg};
+    pub use super::{EncodedPainting, LinkedPainting, LinkedUnitDesc, Svg, encode_painting};
     pub use pixelflow_codegen::__static_tiers as static_tiers;
+    pub use pixelflow_codegen::linker::StaticUnitDesc;
     pub use pixelflow_core::lattice::manifold::producer_shapes;
 }
 
@@ -1013,7 +1147,7 @@ fn rgb(c: usvg::Color, alpha: f32) -> Color {
 ///
 /// Every subpath is closed, as filling one closes it. Each segment starts at
 /// the exact point the last one ended — one value, shared — so the contour
-/// closes exactly ([`Contour::new`]'s condition); a cubic's pieces end at its
+/// closes exactly ([`Contour::new`](crate::vector::Contour::new)'s condition); a cubic's pieces end at its
 /// own end point, never at a recomputed one.
 fn outline(
     path: tiny_skia_path::Path,
@@ -1044,4 +1178,73 @@ fn outline(
         }
     }
     Ok(builder.build())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Rgba8;
+    use pixelflow_core::Lattice;
+
+    const SAMPLE_SVG: &[u8] = br##"
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="12" viewBox="0 0 16 12">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1d3557"/>
+      <stop offset="1" stop-color="#e63946"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="14" height="10" rx="2" fill="url(#g)"/>
+  <circle cx="8" cy="6" r="3" fill="#f1faee" opacity="0.8"/>
+</svg>
+"##;
+
+    #[test]
+    fn painting_v1alpha2_wire_round_trip_preserves_channels_tables_and_pixels() {
+        let drawing = Drawing::parse(SAMPLE_SVG, 1.0).expect("parses").tiled();
+        let original = drawing.channels();
+        let encoded = encode_painting(&original);
+
+        let metadata: &'static [u8] = Box::leak(encoded.metadata.into_boxed_slice());
+        let tables: &'static [&'static [u8]] = Box::leak(
+            encoded
+                .tables
+                .into_iter()
+                .map(|t| -> &'static [u8] { Box::leak(t.into_boxed_slice()) })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        // Two layers share two distinct piece-row tables across all four channels.
+        assert_eq!(tables.len(), drawing.layers().len());
+
+        let decoded = decode_painting(LinkedPainting { metadata, tables });
+        for (a, b) in original.iter().zip(&decoded) {
+            assert_eq!(
+                linker::Contract::from_kernel(&a.linked()).portable_key,
+                linker::Contract::from_kernel(b).portable_key,
+                "decoded channel preserves portable contract identity"
+            );
+            assert_eq!(
+                a.link_signature().expanded.key,
+                b.link_signature().expanded.key,
+                "decoded channel preserves canonical key"
+            );
+        }
+
+        // All four decoded channels share the exact same BufferIdentity per layer.
+        assert_eq!(decoded[0].buffers(), decoded[3].buffers());
+
+        let extent = drawing.extent();
+        let orig_packed = Rgba::from(original)
+            .over(&Rgba::clear())
+            .packed_for::<Rgba8>();
+        let dec_packed = Rgba::from(decoded)
+            .over(&Rgba::clear())
+            .packed_for::<Rgba8>();
+        let orig_px = Lattice::new(extent).bake(&orig_packed);
+        let dec_px = Lattice::new(extent).bake(&dec_packed);
+        let orig_bits: Vec<u32> = orig_px.buffer().iter().map(|w| w.to_bits()).collect();
+        let dec_bits: Vec<u32> = dec_px.buffer().iter().map(|w| w.to_bits()).collect();
+        assert_eq!(orig_bits, dec_bits);
+    }
 }
