@@ -51,3 +51,27 @@ Only live winners become [plane recipes](../../pixelflow-core/src/lattice/materi
 The existing tiled cache, binding API, and immutable ownership rules apply.
 A multi-output surface can share coordinates and interpolation weights,
 while each distinct sampled scalar still needs its own memory.
+
+## Axis profiles within a surface
+
+A continuous interior fragment can depend on just one argument before it
+joins the other argument, a time-varying term, or a discrete operation. The
+compiler can offer that fragment on its own, leaving its consumer live. The
+profile proof treats the two arguments as independent leaves and accepts
+constant arithmetic, polynomials and sine or cosine compositions. A floor,
+comparison, address, word reinterpretation or derivative elsewhere on a
+reader path protects its inputs. In particular a shared angle that feeds a
+floor must stay direct even if another reader could filter it.
+
+An axis profile uses the full signed range of its one input across all maps
+plus a one-cell halo. Its other dimension has size one. Linear interpolation
+requires two taps. The consumer still covers the drawable even though the
+stored field has only one row or column. The physical extractor retains both
+that read graph and any competing two-dimensional body. Its `filtered` query
+sees the actual ordered operand paths of the proposed fragment. Setup and
+read costs use `calls.materialize`. Only selected planes need storage.
+
+This is still a filtered sample under the caller's reconstruction permission.
+A continuous but rapidly oscillating profile can have substantial error
+between grid points. No derivative certificate or higher sampling density
+is inferred from continuity by this proposal.

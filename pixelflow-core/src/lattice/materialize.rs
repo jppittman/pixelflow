@@ -551,7 +551,12 @@ impl<'a> Plan<'a> {
                             d.span,
                             policy.frames,
                             d.uniform_guards,
-                            area.min(u128::from(d.grid[0]) * u128::from(d.grid[1])),
+                            if signed.is_some() && v != Variance::COORDS {
+                                // A single row still supplies every pixel through the moving map.
+                                area
+                            } else {
+                                area.min(u128::from(d.grid[0]) * u128::from(d.grid[1]))
+                            },
                         )
                     }
                 };
@@ -599,7 +604,36 @@ impl<'a> Plan<'a> {
                     ],
                     Kernel::constant(0.),
                 );
-                let read = param.bilinear().at(x, y).linked();
+                let read = if signed.is_some() && v != Variance::COORDS {
+                    // A degenerate axis has no second neighbor or interpolation.
+                    let mut a = ExprArena::new();
+                    let buf = a.declare_buffer(param.declaration());
+                    let q = if v == Variance::X {
+                        a.splice_term(x.term())
+                    } else {
+                        a.splice_term(y.term())
+                    };
+                    let i = a.push_unary(OpKind::Floor, q);
+                    let one = a.push_const(1.);
+                    let zero = a.push_const(0.);
+                    let j = a.push_binary(OpKind::Add, i, one);
+                    let frac = a.push_binary(OpKind::Sub, q, i);
+                    let mut read = |i| {
+                        if v == Variance::X {
+                            a.push_gather(buf, i, zero)
+                        } else {
+                            a.push_gather(buf, zero, i)
+                        }
+                    };
+                    let l = read(i);
+                    let r = read(j);
+                    let delta = a.push_binary(OpKind::Sub, r, l);
+                    let correction = a.push_binary(OpKind::Mul, delta, frac);
+                    let r = a.push_binary(OpKind::Add, l, correction);
+                    Kernel::from_parts(a, r)
+                } else {
+                    param.bilinear().at(x, y).linked()
+                };
                 Some(Bake { read, setup })
             };
             let mut seen = BTreeSet::new();
@@ -876,6 +910,95 @@ mod tests {
 
     fn expensive(input: Kernel) -> Kernel {
         (0..12).fold(input, |v, _| v.sin())
+    }
+
+    #[test]
+    fn an_ordered_local_query_can_select_just_one_smooth_axis() {
+        let t = Uniform::new(0.);
+        let size = [32, 24];
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let u = x.sub(&Kernel::constant(16.)).add(&t.kernel().sin());
+        let v = y
+            .sub(&Kernel::constant(12.))
+            .add(&u.mul(&Kernel::constant(0.2)).add(&t.kernel()).cos());
+        let profile = expensive(x.mul(&Kernel::constant(0.01)));
+        let label = expensive(y.mul(&Kernel::constant(0.01))).floor();
+        let body = profile.add(&label);
+        let field = body.at(&u, &v);
+        let policy = |accept| {
+            let model = SearchModel::default().with_fixed_focus(move |scope, probe| {
+                if scope != "filtered" {
+                    return Vec::new();
+                }
+                // The two candidates are the mixed addition and the smooth
+                // branch. The floor's real inputs are ineligible even though
+                // those inputs have the same depth and opcode as the profile.
+                assert!(probe(&[0]).is_some());
+                if probe(&[1]).is_none() {
+                    assert!(probe(&[0; 12]).is_some());
+                    // The first input of Mul is the moving argument, whose
+                    // two ordered children survived application linking.
+                    let mut input = [0; 14];
+                    let first = probe(&input).expect("left operand");
+                    input[13] = 1;
+                    let second = probe(&input).expect("right operand");
+                    assert_ne!(first, second, "lost the axis input ports");
+                    return alloc::vec![(
+                        ("calls.materialize", "read"),
+                        if accept { 1 } else { 1_000_000 }
+                    )];
+                }
+                alloc::vec![(("calls.materialize", "setup"), 1_000_000)]
+            });
+            let sampling = Automatic {
+                frames: 120.try_into().unwrap(),
+            };
+            Plan::repeated_with_search(&field, size, &[t], sampling, &model).unwrap()
+        };
+        let (lowered, chosen) = policy(true);
+        assert_eq!(chosen.filtered_recipes, 1);
+        assert_eq!(chosen.sampled, 1);
+        assert_eq!(chosen.recipes[0].2[1], 1);
+        assert_eq!(policy(false).1.sampled, 0);
+        let linked = lowered.linked();
+        for label in linked
+            .root()
+            .descendants()
+            .filter(|n| n.kind() == OpKind::Floor)
+        {
+            assert!(
+                !label.descendants().any(|c| c.kind() == OpKind::Gather),
+                "filtered result fed a label"
+            );
+        }
+        assert_eq!(
+            linked
+                .root()
+                .descendants()
+                .filter(|n| n.kind() == OpKind::Gather)
+                .count(),
+            2
+        );
+        let cache = chosen.prepare();
+        let lattice = Lattice::new(size);
+        let programs = [
+            lattice.compile(&field),
+            lattice.compile(&lowered).with_cache(&cache),
+        ];
+        for value in [-3.25, 0., 2.1] {
+            let [direct, sampled] = programs.each_ref().map(|p| {
+                let mut block = p.block();
+                block.set(t, value).unwrap();
+                let mut out = vec![0.; 32 * 24];
+                p.with_uniforms(&block)
+                    .collapse_rows(PlaneRegion::rows(32, 0, 24), &mut out, 32);
+                out
+            });
+            for (a, b) in direct.iter().zip(sampled) {
+                assert!((a - b).abs() < 0.001, "profile and live floor {a} vs {b}");
+            }
+        }
     }
 
     #[test]

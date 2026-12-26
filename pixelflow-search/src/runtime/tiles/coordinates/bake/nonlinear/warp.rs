@@ -54,6 +54,55 @@ fn boundaries(a: &ExprArena, roots: &[ExprId], args: [ExprId; 2]) -> Vec<ExprId>
     out
 }
 
+// A useful cut may lie inside a two-coordinate surface. Split the
+// disconnected single-coordinate fragments wherever they join the other
+// coordinate, a changing value, or a discrete operation. A projected
+// sample may never become a selector, label or address.
+fn profiles(a: &ExprArena, roots: &[ExprId], args: [ExprId; 2]) -> BTreeSet<ExprId> {
+    let mut used = a.dag().side_table(0);
+    let mut eligible = a.dag().side_table(false);
+    for n in a.dag().iter() {
+        let id = a.id_of(n);
+        if args.contains(&id) {
+            used[n] = if id == args[0] { X } else { Y };
+            eligible[n] = true;
+        } else {
+            used[n] = inputs(n, &used);
+            eligible[n] = match *n {
+                ExprData::Const(_) => true,
+                ExprData::Op(
+                    OpKind::Add
+                    | OpKind::Mul
+                    | OpKind::Sub
+                    | OpKind::Neg
+                    | OpKind::MulAdd
+                    | OpKind::Sin
+                    | OpKind::Cos,
+                ) => n.children().all(|c| eligible[c]),
+                _ => false,
+            };
+        }
+    }
+    let mut marked = a.dag().side_table(false);
+    for &r in roots {
+        marked[a.at(r)] = true;
+    }
+    let mut out = BTreeSet::new();
+    for n in a.dag().iter().rev() {
+        if !marked[n] || args.contains(&a.id_of(n)) {
+            continue;
+        }
+        if matches!(used[n], X | Y) && eligible[n] {
+            out.insert(a.id_of(n));
+        } else {
+            for c in n.children() {
+                marked[c] = true;
+            }
+        }
+    }
+    out
+}
+
 impl crate::runtime::tiles::FramePrices<'_> {
     /// Reconstruct a shared two-coordinate producer and its signed support
     /// for *authorized* filtering. Every preimage is checked by substitution.
@@ -89,6 +138,12 @@ impl crate::runtime::tiles::FramePrices<'_> {
                     *n,
                     ExprData::Op(
                         OpKind::Floor
+                            | OpKind::Gt
+                            | OpKind::Lt
+                            | OpKind::Ge
+                            | OpKind::Le
+                            | OpKind::Eq
+                            | OpKind::Ne
                             | OpKind::Ceil
                             | OpKind::Round
                             | OpKind::IntToFloat
@@ -123,6 +178,32 @@ impl crate::runtime::tiles::FramePrices<'_> {
                     .any(|n| matches!(*n, ExprData::Uniform(_)))
             }) {
                 continue;
+            }
+            for result in profiles(a, &roots, args)
+                .into_iter()
+                .filter(|&id| !protected[a.at(id)])
+            {
+                let local = abstract_body(a, result, args.map(Some));
+                let callee = pixelflow_ir::KernelStore::intern(&local);
+                let axes = callee.variance();
+                assert!(
+                    matches!(axes, pixelflow_ir::Variance::X | pixelflow_ir::Variance::Y),
+                    "profile lost its one varying input"
+                );
+                let intervals = args.map(|id| {
+                    let [lo, hi] = bounds.support(id).expect("missing finite profile bound");
+                    [lo - 1, hi + 1]
+                });
+                let hull = Box2(axes.project_coordinates(intervals, [0, 0]));
+                hulls
+                    .entry(callee.key())
+                    .and_modify(|v| v.include(hull))
+                    .or_insert(hull);
+                out.push(LinkedCall {
+                    callee,
+                    args,
+                    result,
+                });
             }
             let sites: BTreeSet<_> = boundaries(a, &roots, args)
                 .into_iter()
