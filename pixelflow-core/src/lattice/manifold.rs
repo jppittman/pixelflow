@@ -870,9 +870,6 @@ struct ShapeCache {
     entries: Vec<(LatticeShape, Arc<CompiledKernel>)>,
 }
 
-type RegionCompiler =
-    fn(&Kernel, LatticeShape) -> Result<jit_cache::Linked, pixelflow_codegen::CompileError>;
-
 impl Codes {
     fn check_link(&self, linked: &jit_cache::Linked) {
         assert!(
@@ -1234,161 +1231,37 @@ impl Manifold {
     }
 }
 
-/// Express X * numerator / denominator as two fields, an integer tap
-/// and a fraction. Build the product one bit at a time so a fractional
-/// tap never shares a float with a large integer, even at coprime rates.
-fn sample_phase(numerator: usize, denominator: usize) -> (Kernel, Kernel) {
-    let modulus = Kernel::constant(denominator as f32);
-    let zero = Kernel::constant(0.);
-    let one = Kernel::constant(1.);
-    let add = |whole: Kernel, rem: &Kernel, rhs: &Kernel| {
-        let gap = modulus.sub(rhs);
-        let carry = rem.ge(&gap);
-        (
-            whole.add(&carry.select(&one, &zero)),
-            carry.select(rem.sub(&gap), rem.add(rhs)),
-        )
-    };
-    let x = Kernel::x();
-    let (whole, rem) =
-        (0..numerator.ilog2())
-            .rev()
-            .fold((zero.clone(), x.clone()), |(whole, rem), bit| {
-                let (whole, rem) = add(whole.add(&whole), &rem, &rem);
-                if numerator & (1 << bit) == 0 {
-                    return (whole, rem);
-                }
-                add(whole, &rem, &x)
-            });
-    // The denominator is fixed at specialization. Round its reciprocal once
-    // here instead of asking a target to approximate a varying division.
-    (
-        whole,
-        rem.mul(&Kernel::constant((denominator as f32).recip())),
-    )
-}
-
 impl crate::Lattice {
-    /// Extract one continuous field for a family of index regions. The
-    /// sampling clock and captured data are supplied when linking the image.
-    pub fn export_x(field: &Kernel, width: u32, out: &mut Vec<u8>) {
-        let cycle = field.x_cycle();
-        let body = cycle.as_ref().map_or(field, |(_, b)| b);
-        let slots = &body.link_signature().expanded;
+    /// Extract `field` over a row of `width` samples, for a program on another
+    /// host to link with [`compile_row`](Self::compile_row).
+    pub fn export_row(field: &Kernel, width: u32, out: &mut Vec<u8>) {
+        let slots = &field.link_signature().expanded;
         term::word(out, slots.key.len());
         out.extend_from_slice(&slots.key);
-        let (arena, root) = term::extract(body, [width, 1]);
+        let (arena, root) = term::extract(field, [width, 1]);
         term::write(out, &arena, root);
     }
 
-    /// Bind an optional build image and specialize every resident region
-    /// for this clock. A mismatched image is a build error. All regions share
-    /// one extraction, so a sample does not depend on the block it is pulled in.
-    pub fn compile_x(
-        field: &Kernel,
-        rate: core::num::NonZeroU32,
-        width: u32,
-        regions: impl IntoIterator<Item = [u32; 2]>,
-        image: Option<&mut &[u8]>,
-    ) -> (Manifold, Option<usize>) {
-        let extent = [width, 1];
-        if image.is_none() {
-            let (sampled, period) = Self::sample_x(field, rate);
-            return (Manifold::compile_blocks(&sampled, extent, regions), period);
-        }
-        let compile: RegionCompiler = |k, s| jit_cache::FrameImages::new(None).extracted(k, s);
-        let (sampled, period) = Self::sample_with(field, rate, compile, image);
-        (
-            Manifold::regions_with(&sampled, extent, regions, compile),
-            period,
-        )
-    }
-
-    /// Resample a cyclic, row-major table to a different number of samples
-    /// per row. The output uses the ordinary two-dimensional index lattice.
-    /// Keep the integer tap and its fractional weight separate so the latter
-    /// never loses precision to the magnitude of an absolute sample index.
-    pub fn compile_resampled(
-        samples: &crate::DiscreteManifold,
-        density: core::num::NonZeroU32,
-        block: u32,
-        regions: impl IntoIterator<Item = [u32; 2]>,
-        image: Option<&mut &[u8]>,
-    ) -> (Manifold, crate::IndexRange) {
-        let field = samples.kernel();
-        let (width, rows) = (samples.width(), samples.height());
-        let n = density.get() as usize;
-        assert!(
-            [width, rows, n]
-                .into_iter()
-                .all(|v| (1..=EXACT_F32_INDEX).contains(&v)),
-            "inexact resampling extent"
-        );
-        let extracted = image.is_some();
-        let source = match image {
-            Some(bytes) => term::bind(&field, bytes),
-            None => field,
-        };
-        let (x, f) = sample_phase(width, n);
-        let y = Kernel::y();
-        let one = Kernel::constant(1.);
-        let zero = Kernel::constant(0.);
-        let next = x.add(&one);
-        let edge = next.ge(&Kernel::constant(width as f32));
-        let row = y.add(&one);
-        let wrap = row.ge(&Kernel::constant(rows as f32)).select(&zero, &row);
-        let a = source.at(&x, &y);
-        let b = source.at(edge.select(&zero, &next), edge.select(&wrap, &y));
-        let sampled = a.add(&f.mul(&b.sub(&a))).linked();
-        let extent = [block, 1];
-        let program = if extracted {
-            Manifold::regions_with(&sampled, extent, regions, |k, s| {
-                jit_cache::FrameImages::new(None).extracted(k, s)
-            })
-        } else {
-            Manifold::compile_blocks(&sampled, extent, regions)
-        };
-        (program, crate::IndexRange::new(0, 0, n, rows))
-    }
-
-    /// Sample a line at its exact period when available.
+    /// Compile a row of `width` samples for
+    /// [`collapse_row`](Self::collapse_row). The powers of two below `width`
+    /// stay resident and cover any shorter block. All of them share one
+    /// extraction, the exported one if there is an `image`, so a sample does
+    /// not depend on the block it is pulled in.
+    ///
+    /// # Panics
+    /// Panics if `image` was exported from another field.
     #[must_use]
-    pub fn sample_x(field: &Kernel, rate: core::num::NonZeroU32) -> (Kernel, Option<usize>) {
-        Self::sample_with(field, rate, jit_cache::compile, None)
-    }
-
-    fn sample_with(
-        field: &Kernel,
-        rate: core::num::NonZeroU32,
-        compile: RegionCompiler,
-        image: Option<&mut &[u8]>,
-    ) -> (Kernel, Option<usize>) {
-        const TABLE_BYTES: usize = 4 * 1024 * 1024;
-        let cycle = field.x_cycle();
-        let period = cycle.as_ref().and_then(|(p, _)| Self::cycle_len(*p, rate));
-        let body = cycle.as_ref().map_or(field, |(_, b)| b);
-        // Keep the proof from the source even when extraction folds away X.
-        let restored;
-        let body = if let Some(input) = image {
-            let linked = term::bind(body, input);
-            restored = match (&cycle, period) {
-                (Some((p, _)), None) => linked.periodic_x(*p),
-                _ => linked,
-            };
-            &restored
-        } else if period.is_some() {
-            body
-        } else {
-            field
+    pub fn compile_row(field: &Kernel, width: u32, image: Option<&[u8]>) -> Manifold {
+        let extent = [width, 1];
+        let regions = (0..width.ilog2()).map(|shift| [1 << shift, 1]);
+        let Some(mut bytes) = image else {
+            return Manifold::compile_blocks(field, extent, regions);
         };
-        let x = Kernel::x().mul(&Kernel::constant(1. / rate.get() as f32));
-        let sampled = body.at(x, Kernel::constant(0.));
-        if let Some(n) = period.filter(|&n| n <= TABLE_BYTES / size_of::<f32>()) {
-            let lattice = Self::index(n);
-            let program = Manifold::regions_with(&sampled, lattice.extent, [], compile);
-            return (lattice.collapse(&program).kernel(), period);
-        }
-        (sampled, period)
+        let linked = term::bind(field, &mut bytes);
+        assert!(bytes.is_empty(), "trailing bytes in a row image");
+        Manifold::regions_with(&linked, extent, regions, |k, s| {
+            jit_cache::FrameImages::new(None).extracted(k, s)
+        })
     }
 }
 
@@ -1572,30 +1445,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn only_exact_periods_can_use_a_discrete_manifold() {
-        let ramp = Kernel::x().periodic_x(0.375);
-        assert_eq!(ramp.x_period(), Some(0.375));
-        let (_, body) = ramp.x_cycle().expect("known period");
-        assert_eq!(body.x_period(), None);
-        assert_eq!(crate::Lattice::index(2).bake(&body).buffer(), &[0., 1.]);
-        assert_eq!(ramp.add(&Kernel::x()).x_period(), None);
-        let (table, period) = crate::Lattice::sample_x(&ramp, 8.try_into().unwrap());
-        assert_eq!(period, Some(3));
-        assert_eq!(
-            table.buffer_data().next().unwrap().1.as_ref(),
-            &[0., 0.125, 0.25]
-        );
-        assert_eq!(
-            crate::Lattice::sample_x(&ramp, 9.try_into().unwrap()).1,
-            None
-        );
-        let (live, period) =
-            crate::Lattice::sample_x(&Kernel::x().periodic_x(120.), 48_000.try_into().unwrap());
-        assert_eq!(period, Some(5_760_000));
-        assert!(live.buffer_data().next().is_none());
     }
 
     fn expected(col: usize, row: usize) -> f32 {

@@ -56,7 +56,6 @@ struct Raster<'a> {
     width: usize,
     pitch: usize,
     chunk: usize,
-    period: Option<usize>,
 }
 
 impl<'a> Raster<'a> {
@@ -79,7 +78,6 @@ impl<'a> Raster<'a> {
             width,
             pitch,
             chunk,
-            period: None,
         }
     }
 
@@ -107,13 +105,7 @@ impl<'a> Raster<'a> {
         while !out.is_empty() {
             let x = start % self.pitch;
             let y = start / self.pitch;
-            // Periodic demands may span the end of the plane. Keep their
-            // claims within a single row for resident row specializations.
-            let complete = if self.period.is_none() && x == 0 {
-                out.len() / self.pitch
-            } else {
-                0
-            };
+            let complete = if x == 0 { out.len() / self.pitch } else { 0 };
             let count = if complete > 0 {
                 complete * self.pitch
             } else {
@@ -136,28 +128,17 @@ impl<'a> Raster<'a> {
                 region,
                 self.pitch,
             );
-            // A periodic claim ends no later than its row. Reduce at the
-            // seam before the next claim, even when the period is usize::MAX.
             start += count;
-            if self.period == Some(start) {
-                start = 0;
-            }
             out = rest;
         }
     }
 }
 
-pub(crate) fn periodic(program: &Manifold, range: IndexRange, offset: u64, out: &mut [f32]) {
-    let width = range.width();
-    let rows = range.rows();
-    let len = width.checked_mul(rows).expect("periodic raster overflow");
-    assert!(len > 0, "empty periodic raster");
-    let raster = Raster {
-        origin: [range.x0(), range.y0()],
-        period: Some(len),
-        ..Raster::new(program, width, width, rows)
-    };
-    raster.fill((offset % len as u64) as usize, out);
+/// Collapse one row from X = `start` on the calling thread, which need not
+/// have a raster pool.
+pub(crate) fn row(program: &Manifold, start: usize, out: &mut [f32]) {
+    let width = start.checked_add(out.len()).expect("raster X overflow");
+    Raster::new(program, width, width, 1).fill(start, out);
 }
 
 pub(crate) fn rasterize(program: &Manifold, range: IndexRange, out: &mut [f32]) {

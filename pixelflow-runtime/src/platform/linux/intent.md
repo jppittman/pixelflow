@@ -18,7 +18,8 @@ events and lends buffers that the X server can show.
 - [Refresh](refresh.rs) tracks XPresent counters while mapped and logs a
   60 Hz deadline when Present is unavailable. [Events](events.rs) translate
   keys, modifiers, buttons, scrolling and resize. The window owns CLIPBOARD
-  and PRIMARY selection handling. [Audio](audio.rs) hosts ALSA with `audio`.
+  and PRIMARY selection handling. [Audio](audio.rs) opens one ALSA device
+  per sink with `audio`.
 
 ## Never
 - Do not infer buffer release from a refresh. A shared frame remains in

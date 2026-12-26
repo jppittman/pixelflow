@@ -1,9 +1,8 @@
 # Running a PixelFlow application in the browser
 
 The [browser session](session.rs) drives the same `EngineTroupe` API
-(`EngineTroupe::with_config`, `register_transducer`, `play`, and
-`play_with_audio`) as Linux and macOS. Keep the application constructor in
-shared Rust. Compile scenes with `SceneLattice` using `Lattice::new(extent)`
+(`EngineTroupe::with_config`, `register_transducer` and `play`) and the same
+messages as Linux and macOS. Keep the application constructor in shared Rust. Compile scenes with `SceneLattice` using `Lattice::new(extent)`
 for Wasm SIMD or `Lattice::new(extent).on(pixelflow_core::WebGpu)` for WebGPU.
 
 ## Build an example
@@ -13,7 +12,7 @@ for Wasm SIMD or `Lattice::new(extent).on(pixelflow_core::WebGpu)` for WebGPU.
 2. Add a WASI `cdylib` example named `<example>-web`. In its
    [entry point](../../../examples/foldlight/web/mod.rs), compile the scene through
    `Lattice` (`Cpu` or `WebGpu`), export `start` with the C ABI, and launch via
-   `EngineTroupe::with_config`, `register_transducer`, and `play` / `play_with_audio`.
+   `EngineTroupe::with_config`, `register_transducer` and `play`.
 3. Install `wasm32-wasip1-threads` with rustup. From the workspace root run
    `bash pixelflow-runtime/src/platform/web/build.sh <package> <example>`. The script
    packages the runtime in `target.noindex/<example>-web`. Add your HTML and
@@ -45,42 +44,29 @@ Missing or duplicate inputs, invalid grids, shader errors and device
 limits are reported. Deploy the WASI module and runtime files from the
 same build. The driver imports for linking and submitting have changed.
 
-## Present sounds
+## Play sounds
 
-Create windows and bind their possible sounds before launch. Send a sound
-to a window to start it at the next device pull. Each window contributes
-one field to the mix. Presenting another sound replaces the previous one.
-Bind kernels with `AudioScene::bind`. Pass `..end` for a finite
-duration or `..` for a proven whole-sample period of at most 2²⁴ samples.
-The device prepares the same sampled manifolds on native and WASI.
-For fixed scenes, call `audio.export()` in the host exporter and write the
-bytes to `audio.pfl`. Build the same bindings in the app and pass
+Build the scene's kernel and its starts before launch, as on Linux and macOS
+([runtime audio](../../../README.md#audio)). Keep the starts in the application,
+and call `play` and `stop` on them.
+
+For a fixed scene, call `audio.export()` in the host exporter and write the
+bytes to `audio.pfl`. Build the same kernel in the app and pass
 `audio.with_image(include_bytes!(concat!(env!("PIXELFLOW_BUILD"), "/audio.pfl")))`
-to launch. Search runs once per continuous field during export. Device
-preparation verifies the source expressions and binds local tables and
-uniforms before specializing the sample clock and block widths. The image
-is specific to this build. Dynamic scenes can still prepare directly.
+before opening a sink. Search runs once, during export. Preparing the device
+verifies the source expression, then binds local tables and uniforms. The image
+is specific to this build and serves every sample rate. Dynamic scenes can
+still prepare directly.
 A short-lived Rust worker prepares the browser device while rendering continues.
-Presentations queued before the first pull follow the usual last-write rule.
 The worklet links the resident modules once and reads captured tables
-from the shared heap. Silent scenes do not open an audio context.
+from the shared heap.
 
-```rust
-let music = audio.window();
-let theme = audio.bind(tune(), ..);
-music.present(theme)?;
-```
-
-Keep the window and sound in the application. Send `music.present(Sound::ZERO)?`
-to silence that window and `music.present(theme)?` to restart it. Both messages
-use the same queue. If several arrive before the next pull, the last wins.
-A full queue reports an error. A dropped static sender leaves its last presentation
-in place until it expires or the device closes.
-
-For audio sinks, send `DisplayMgmt::CreateSink { surface }` (with `width_px` = frames
-per block, `height_px` = channels, `scale` = sample rate) and submit blocks with
-`DisplayData::PresentAudio { sink }`, reusing the same `Surface` shape as display
-windows.
+Send `AppManagement::CreateSink` to play the scene, as on Linux and macOS.
+Each sink has its own `AudioContext`, which the page opens after the first
+gesture. The tune has been playing since `play`, so it joins part way through.
+`device` is a `deviceId` from `enumerateDevices` and needs `setSinkId`. The
+page measures each context with `getOutputTimestamp` once a second, because the
+audio thread has no system clock.
 
 ## Mount the page
 

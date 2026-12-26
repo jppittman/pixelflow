@@ -63,7 +63,7 @@ true, some false):
 - Do not manually write FMA chains unless benchmarking with `kernel_raw!` —
   `kernel!`'s e-graph fuses `a * b + c` automatically.
 - Keep trig arguments bounded: for continuous time or scrolling coordinates,
-  wrap the phase with `periodic_x` (for audio) or `(phase - phase.floor()) * TAU`
+  wrap the phase with `start.time() % period` (for audio) or `(phase - phase.floor()) * TAU`
   before calling `.sin()` / `.cos()` so long sessions never cross `|x| = 2²⁰`.
 
 ---

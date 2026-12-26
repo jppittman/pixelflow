@@ -110,30 +110,50 @@ generations even if their dimensions match.
 
 ## Audio
 
-An [`AudioScene`](src/audio.rs) holds finite and repeating mono fields. Each field
-uses X for elapsed seconds and Y = 0. Bind a field with `scene.bind` and
-open a window with `scene.window()`. Calling `window.present(sound)`
-replaces or restarts the sound at the next audio block and returns an
-error if the queue is full or disconnected. Present `Sound::ZERO` to stop.
+An [`AudioScene`](src/audio.rs) is one mono kernel. Mix by adding and duck by
+multiplying: there is no mixer. What the kernel reads from the runtime is the
+time since a `Start`, which the application sets with `play` and `stop`.
 
-`prepare(sample_rate)` compiles each field at the requested rate.
-For a loop, use `scene.bind(field.periodic_x(seconds), ..)`. Preparation
-requires a provable whole-sample period of at most 2²⁴ samples for
-unlimited playback. A cycle that fits in 4 MiB is baked once. Larger
-cycles run live. Both wrap the integer sample offset before converting
-to floating point, so playback retains sample precision across cycles.
+```rust
+let (music, hop) = (Start::in_phase(), Start::whole());
+let theme = music.time().started().select(tune().at(music.time() % 16., 0.), 0.);
+let t = hop.time().seconds();
+let sounding = hop.time().started().and(&t.lt(&0.16.into()));
+let jump = sounding.select(takeoff(0.16).at(&t, 0.), 0.);
+let scene = AudioScene::new(theme.add(&jump), [&music, &hop]);
+```
 
-`AudioTarget::render` evaluates active intervals on demand with bounded
-scratch space, mixes overlapping voices and clips the mono sum to
-`[-1, 1]`. The target tracks the device position as an integer sample
-count. Only the voice's local time enters its field. This path also
-works offline without the `audio` feature.
+`time % period` repeats a field and stays exact however long it plays.
+`play_at` and `stop_at` take an `Instant`. A start is a point in absolute time
+whether or not a device is open, so setting it cannot fail.
 
-With `audio`, `EngineTroupe::play_with_audio` opens the default device
-through [CPAL](src/audio/device.rs). Its callback advances the audio clock
-and copies the mono mix to each output channel. Display requests never
-advance sound. See the [jump sound](examples/foldlight/sound.rs) and the
-[game's registration code](examples/foldlight.rs).
+Open speakers or headphones by sending the engine a message, as for a window.
+`device` is `None` for the system default. Send it again with another id to play
+the same scene elsewhere, and `DestroySink(id)` to close one sink.
+
+```rust
+engine.send(Message::Management(AppManagement::CreateSink(SinkDescriptor {
+    id: WindowId(1),
+    device: None,
+    scene: Arc::new(scene),
+})))?;
+```
+
+A driver asks its device when each block will be heard, and each start lands
+on the sample heard at that time. If a sink has already drawn past a start,
+`Start::whole` plays the sound late from its beginning and `Start::in_phase`
+joins it where it should be by now. See
+[the design](../docs/runtime/2026-12-24-a-scene-plays-on-many-sinks.md).
+
+`AudioTarget::render(heard, output)` fills mono samples, the first heard at
+`heard`, and clips them to `[-1, 1]`. Get one from `scene.prepare(rate)`. This
+path also works offline without the `audio` feature.
+
+On Linux the `audio` feature links ALSA, and without it `CreateSink` is an
+error. Each sink runs on its own thread or callback and copies the mono mix to
+each output channel. Display requests never advance sound. See the
+[jump sound](examples/foldlight/sound.rs) and the
+[game's registration code](examples/foldlight/native/mod.rs).
 
 ## Verify and measure
 

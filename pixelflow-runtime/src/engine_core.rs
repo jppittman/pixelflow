@@ -318,6 +318,12 @@ impl EngineCore {
                     settings: descriptor,
                 });
             }
+            AppManagement::CreateSink(settings) => {
+                out.driver_mgmt = Some(DisplayMgmt::CreateSink { settings });
+            }
+            AppManagement::DestroySink(id) => {
+                out.driver_mgmt = Some(DisplayMgmt::Destroy { id });
+            }
             AppManagement::Quit => out.quit = true,
         }
         Ok(out)
@@ -336,6 +342,7 @@ mod tests {
     //! input produce the right `CoordinatorData` on the `coordinator` port.
 
     use super::*;
+    use crate::api::public::SinkDescriptor;
     use crate::display::messages::{Generation, Surface, Window, WindowMeta};
     use crate::input::{Modifiers, MouseButton};
     use std::time::{Duration, Instant};
@@ -481,6 +488,38 @@ mod tests {
             Some(DisplayControl::ToggleFullscreen {
                 id: WindowId::PRIMARY
             })
+        ));
+    }
+
+    #[test]
+    fn audio_sinks_open_and_close_by_message() {
+        const HEADPHONES: WindowId = WindowId(2);
+        let mut core = EngineCore::new();
+        let scene = std::sync::Arc::new(crate::audio::AudioScene::default());
+        let out = core
+            .step(EngineInput::Application(AppManagement::CreateSink(
+                SinkDescriptor {
+                    id: HEADPHONES,
+                    device: Some("headphones".into()),
+                    scene: scene.clone(),
+                },
+            )))
+            .unwrap();
+        let Some(DisplayMgmt::CreateSink { settings }) = out.driver_mgmt else {
+            panic!("the driver was not asked to open the sink");
+        };
+        assert_eq!(settings.id, HEADPHONES);
+        assert_eq!(settings.device.as_deref(), Some("headphones"));
+        assert!(std::sync::Arc::ptr_eq(&settings.scene, &scene));
+
+        let out = core
+            .step(EngineInput::Application(AppManagement::DestroySink(
+                HEADPHONES,
+            )))
+            .unwrap();
+        assert!(matches!(
+            out.driver_mgmt,
+            Some(DisplayMgmt::Destroy { id: HEADPHONES })
         ));
     }
 

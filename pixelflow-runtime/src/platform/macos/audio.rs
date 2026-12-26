@@ -1,30 +1,81 @@
 //! Native macOS audio sink backed directly by AudioToolbox `AudioQueue`.
 //!
 //! No `cpal` dependency: mirrors the manual Objective-C/CoreGraphics bindings in
-//! `sys.rs`. Pulls interleaved `f32` PCM straight from an [`AudioTarget`] or a
-//! queue of [`Sink`] blocks without allocating inside the OS audio callback.
+//! `sys.rs`. The queue's callback pulls interleaved `f32` PCM straight from an
+//! [`AudioTarget`] without allocating.
 
 #![expect(
     clippy::must_use_candidate,
     reason = "minimal FFI bindings directly mirroring AudioToolbox/AudioQueue.h"
 )]
 
-use crate::display::messages::{Sink, Surface};
+use super::cocoa::make_nsstring;
+use crate::api::public::SinkDescriptor;
+use crate::audio::AudioTarget;
+use crate::audio::timeline::Moment;
+use crate::display::messages::Surface;
 use crate::error::RuntimeError;
-use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::num::NonZeroU32;
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Sender, channel};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-const K_AUDIO_FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
-const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
-const K_AUDIO_FORMAT_FLAG_IS_PACKED: u32 = 1 << 3;
+const RATE: NonZeroU32 = NonZeroU32::new(48_000).expect("non-zero sample rate");
+const CHANNELS: usize = 2;
+const FRAMES: usize = 512;
+const SAMPLES: usize = FRAMES * CHANNELS;
+const BLOCK_BYTES: u32 = (SAMPLES * size_of::<f32>()) as u32;
 const BUFFER_COUNT: usize = 3;
 
 type OSStatus = i32;
 type AudioQueueRef = *mut c_void;
 type AudioQueueBufferRef = *mut AudioQueueBuffer;
+type AudioObjectId = u32;
+
+const fn four_cc(code: &[u8; 4]) -> u32 {
+    u32::from_be_bytes(*code)
+}
+
+const K_AUDIO_FORMAT_LINEAR_PCM: u32 = four_cc(b"lpcm");
+const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
+const K_AUDIO_FORMAT_FLAG_IS_PACKED: u32 = 1 << 3;
+const K_AUDIO_TIME_STAMP_SAMPLE_TIME_VALID: u32 = 1 << 0;
+const K_AUDIO_QUEUE_PROPERTY_CURRENT_DEVICE: u32 = four_cc(b"aqcd");
+const K_AUDIO_OBJECT_SYSTEM_OBJECT: AudioObjectId = 1;
+
+/// Which of an audio object's properties to read.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AudioObjectPropertyAddress {
+    selector: u32,
+    scope: u32,
+    element: u32,
+}
+
+impl AudioObjectPropertyAddress {
+    const fn global(selector: &[u8; 4]) -> Self {
+        Self {
+            selector: four_cc(selector),
+            scope: four_cc(b"glob"),
+            element: 0,
+        }
+    }
+    const fn output(selector: &[u8; 4]) -> Self {
+        Self {
+            scope: four_cc(b"outp"),
+            ..Self::global(selector)
+        }
+    }
+}
+
+const DEFAULT_OUTPUT_DEVICE: AudioObjectPropertyAddress =
+    AudioObjectPropertyAddress::global(b"dOut");
+const DEVICE_FROM_UID: AudioObjectPropertyAddress = AudioObjectPropertyAddress::global(b"uidd");
+const NOMINAL_SAMPLE_RATE: AudioObjectPropertyAddress = AudioObjectPropertyAddress::global(b"nsrt");
+const DEVICE_LATENCY: AudioObjectPropertyAddress = AudioObjectPropertyAddress::output(b"ltnc");
+const SAFETY_OFFSET: AudioObjectPropertyAddress = AudioObjectPropertyAddress::output(b"saft");
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -51,6 +102,26 @@ struct AudioQueueBuffer {
     packet_description_count: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct AudioTimeStamp {
+    sample_time: f64,
+    host_time: u64,
+    rate_scalar: f64,
+    word_clock_time: u64,
+    smpte_time: [u32; 6],
+    flags: u32,
+    reserved: u32,
+}
+
+const _: () = assert!(size_of::<AudioTimeStamp>() == 64);
+
+impl AudioTimeStamp {
+    fn sample(&self) -> Option<f64> {
+        (self.flags & K_AUDIO_TIME_STAMP_SAMPLE_TIME_VALID != 0).then_some(self.sample_time)
+    }
+}
+
 type AudioQueueOutputCallback =
     extern "C" fn(user_data: *mut c_void, aq: AudioQueueRef, buf: AudioQueueBufferRef);
 
@@ -65,214 +136,353 @@ unsafe extern "C" {
         flags: u32,
         out_aq: *mut AudioQueueRef,
     ) -> OSStatus;
+    fn AudioQueueSetProperty(
+        aq: AudioQueueRef,
+        property: u32,
+        data: *const c_void,
+        data_size: u32,
+    ) -> OSStatus;
     fn AudioQueueAllocateBuffer(
         aq: AudioQueueRef,
         buffer_byte_size: u32,
         out_buffer: *mut AudioQueueBufferRef,
     ) -> OSStatus;
-    fn AudioQueueEnqueueBuffer(
+    fn AudioQueueEnqueueBufferWithParameters(
         aq: AudioQueueRef,
         buffer: AudioQueueBufferRef,
         num_packet_descs: u32,
         packet_descs: *const c_void,
+        trim_frames_at_start: u32,
+        trim_frames_at_end: u32,
+        num_param_values: u32,
+        param_values: *const c_void,
+        start_time: *const AudioTimeStamp,
+        out_actual_start_time: *mut AudioTimeStamp,
+    ) -> OSStatus;
+    fn AudioQueueGetCurrentTime(
+        aq: AudioQueueRef,
+        timeline: *mut c_void,
+        out_time_stamp: *mut AudioTimeStamp,
+        out_timeline_discontinuity: *mut u8,
     ) -> OSStatus;
     fn AudioQueueStart(aq: AudioQueueRef, start_time: *const c_void) -> OSStatus;
     fn AudioQueueStop(aq: AudioQueueRef, immediate: u8) -> OSStatus;
     fn AudioQueueDispose(aq: AudioQueueRef, immediate: u8) -> OSStatus;
 }
 
-enum Source {
-    #[cfg(feature = "audio")]
-    Target(crate::audio::AudioTarget),
-    Blocks(Arc<Mutex<VecDeque<Vec<f32>>>>),
+#[link(name = "CoreAudio", kind = "framework")]
+unsafe extern "C" {
+    fn AudioObjectGetPropertyData(
+        object: AudioObjectId,
+        address: *const AudioObjectPropertyAddress,
+        qualifier_size: u32,
+        qualifier: *const c_void,
+        data_size: *mut u32,
+        data: *mut c_void,
+    ) -> OSStatus;
 }
 
-struct CallbackState {
-    source: Source,
-    channels: usize,
-    frames_per_buffer: usize,
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(cf: *const c_void);
+}
+
+fn check(call: &str, status: OSStatus) -> Result<(), RuntimeError> {
+    if status == 0 {
+        return Ok(());
+    }
+    Err(RuntimeError::InitError(format!(
+        "{call} failed: OSStatus {status}"
+    )))
+}
+
+/// A device's UID as the `CFString` that CoreAudio takes.
+struct Uid(*const c_void);
+
+impl Uid {
+    fn new(uid: &str) -> Self {
+        // `NSString` and `CFString` are the same object, owned here.
+        Self(make_nsstring(uid).cast_const().cast())
+    }
+
+    fn device(&self) -> Result<AudioObjectId, RuntimeError> {
+        let mut device: AudioObjectId = 0;
+        let mut size = size_of::<AudioObjectId>() as u32;
+        // SAFETY: the qualifier is one `CFStringRef` and the output one id.
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &DEVICE_FROM_UID,
+                size_of::<*const c_void>() as u32,
+                (&raw const self.0).cast(),
+                &mut size,
+                (&raw mut device).cast(),
+            )
+        };
+        check("AudioObjectGetPropertyData(device UID)", status)?;
+        if device == 0 {
+            return Err(RuntimeError::InitError("no such audio device".into()));
+        }
+        Ok(device)
+    }
+}
+
+impl Drop for Uid {
+    fn drop(&mut self) {
+        // SAFETY: `make_nsstring` returned an owned reference.
+        unsafe { CFRelease(self.0) };
+    }
+}
+
+/// Read a property whose type is `T`.
+///
+/// # Safety
+/// `T` must be the plain number the property is documented to hold.
+unsafe fn property<T: Copy + Default>(
+    object: AudioObjectId,
+    address: AudioObjectPropertyAddress,
+) -> Result<T, RuntimeError> {
+    let mut value = T::default();
+    let mut size = size_of::<T>() as u32;
+    // SAFETY: the output is as large as `size` says.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            object,
+            &address,
+            0,
+            ptr::null(),
+            &mut size,
+            (&raw mut value).cast(),
+        )
+    };
+    check("AudioObjectGetPropertyData", status)?;
+    Ok(value)
+}
+
+/// How long `device` holds a sample after the queue hands it over.
+fn device_latency(device: AudioObjectId) -> Result<Duration, RuntimeError> {
+    // SAFETY: these properties are two frame counts and a rate.
+    let (frames, rate) = unsafe {
+        let latency: u32 = property(device, DEVICE_LATENCY)?;
+        let safety: u32 = property(device, SAFETY_OFFSET)?;
+        let rate: f64 = property(device, NOMINAL_SAMPLE_RATE)?;
+        (f64::from(latency) + f64::from(safety), rate)
+    };
+    Ok(Duration::from_secs_f64(frames / rate))
+}
+
+/// What the callback owns while the queue runs.
+struct Playing {
+    target: AudioTarget,
+    latency: Duration,
+    /// Where the next buffer starts on the queue's own timeline.
+    next: f64,
+}
+
+impl Playing {
+    /// When the next buffer enqueued will be heard.
+    fn heard(&self, aq: AudioQueueRef) -> Moment {
+        let mut now = AudioTimeStamp::default();
+        // SAFETY: the queue is alive and `now` is a valid out pointer.
+        let status =
+            unsafe { AudioQueueGetCurrentTime(aq, ptr::null_mut(), &mut now, ptr::null_mut()) };
+        // The queue has no time until it starts, which it does at zero.
+        let current = now.sample().filter(|_| status == 0).unwrap_or(0.);
+        let queued = (self.next - current).max(0.) / f64::from(RATE.get());
+        Moment::from(Instant::now()) + self.latency + Duration::from_secs_f64(queued)
+    }
 }
 
 extern "C" fn output_callback(user_data: *mut c_void, aq: AudioQueueRef, buf: AudioQueueBufferRef) {
-    // SAFETY: `user_data` points to the heap-pinned `CallbackState` kept alive
-    // until `AudioQueueStop`/`AudioQueueDispose` finishes in `Drop`.
-    unsafe {
-        let state = &mut *(user_data as *mut CallbackState);
-        let sample_count = state.frames_per_buffer * state.channels;
-        let out = std::slice::from_raw_parts_mut((*buf).audio_data as *mut f32, sample_count);
-        match &mut state.source {
-            #[cfg(feature = "audio")]
-            Source::Target(target) => {
-                target.render_frames(out, state.channels, |s| s);
-            }
-            Source::Blocks(queue) => {
-                if let Ok(mut q) = queue.lock() {
-                    if let Some(block) = q.pop_front() {
-                        let copy = block.len().min(out.len());
-                        out[..copy].copy_from_slice(&block[..copy]);
-                        out[copy..].fill(0.0);
-                    } else {
-                        out.fill(0.0);
-                    }
-                } else {
-                    out.fill(0.0);
-                }
-            }
-        }
-        (*buf).audio_data_byte_size = (sample_count * std::mem::size_of::<f32>()) as u32;
-        let _ = AudioQueueEnqueueBuffer(aq, buf, 0, ptr::null());
+    // SAFETY: `user_data` is the `Playing` that `Queue` keeps alive until the
+    // queue is disposed of. The queue makes one call at a time, and the calls
+    // that prime it are finished before it starts.
+    let playing = unsafe { &mut *user_data.cast::<Option<Playing>>() };
+    let playing = playing.as_mut().expect("audio queue ran before its scene");
+    // SAFETY: every buffer was allocated with room for `BLOCK_BYTES`.
+    let block = unsafe { std::slice::from_raw_parts_mut((*buf).audio_data.cast(), SAMPLES) };
+    let heard = playing.heard(aq);
+    playing.target.render_frames(heard, block, CHANNELS);
+
+    let mut start = AudioTimeStamp::default();
+    // SAFETY: the buffer belongs to this queue, and is not enqueued now.
+    let status = unsafe {
+        (*buf).audio_data_byte_size = BLOCK_BYTES;
+        AudioQueueEnqueueBufferWithParameters(
+            aq,
+            buf,
+            0,
+            ptr::null(),
+            0,
+            0,
+            0,
+            ptr::null(),
+            ptr::null(),
+            &mut start,
+        )
+    };
+    if status != 0 {
+        // The queue refuses buffers while it is being stopped.
+        log::debug!("AudioQueue refused a buffer: OSStatus {status}");
+        return;
     }
+    playing.next = start.sample().unwrap_or(playing.next) + FRAMES as f64;
 }
 
-/// Active macOS AudioQueue output stream. Stops and disposes cleanly on drop.
-pub struct MacAudioSink {
+/// An AudioQueue and the state its callback uses.
+struct Queue {
     queue: AudioQueueRef,
-    state: *mut CallbackState,
-    blocks: Option<Arc<Mutex<VecDeque<Vec<f32>>>>>,
-    surface: Surface,
+    playing: *mut Option<Playing>,
 }
 
-// SAFETY: `AudioQueueRef` is thread-safe for `AudioQueueStop`/`AudioQueueDispose`
-// and `blocks` is guarded by a `Mutex`.
-unsafe impl Send for MacAudioSink {}
+// SAFETY: AudioQueue calls may come from any thread, and `playing` is touched
+// only by the callback once the queue has started.
+unsafe impl Send for Queue {}
 
-impl MacAudioSink {
-    pub fn default_sample_rate() -> NonZeroU32 {
-        NonZeroU32::new(48_000).expect("non-zero sample rate")
-    }
-
-    /// Open a sink accepting [`Sink`] blocks submitted via `DisplayData::PresentAudio`.
-    pub fn open_blocks(surface: Surface) -> Result<Self, RuntimeError> {
-        let blocks = Arc::new(Mutex::new(VecDeque::new()));
-        let sink = Self::start_with(surface, Source::Blocks(Arc::clone(&blocks)), Some(blocks))?;
-        Ok(sink)
-    }
-
-    /// Open a sink pulling directly from an [`AudioTarget`] (for `EngineTroupe::play_with_audio`).
-    #[cfg(feature = "audio")]
-    pub fn open_target(
-        target: crate::audio::AudioTarget,
-        sample_rate: NonZeroU32,
-        channels: u16,
-        frames_per_buffer: u32,
-    ) -> Result<Self, RuntimeError> {
-        let surface = Surface {
-            id: crate::api::private::WindowId::PRIMARY,
-            width_px: frames_per_buffer,
-            height_px: u32::from(channels),
-            frame_width: frames_per_buffer,
-            frame_height: u32::from(channels),
-            scale: f64::from(sample_rate.get()),
-        };
-        Self::start_with(surface, Source::Target(target), None)
-    }
-
-    fn start_with(
-        surface: Surface,
-        source: Source,
-        blocks: Option<Arc<Mutex<VecDeque<Vec<f32>>>>>,
-    ) -> Result<Self, RuntimeError> {
-        let frames_per_buffer = surface.frame_width.max(64) as usize;
-        let channels = surface.frame_height.max(1) as usize;
-        let sample_rate = if surface.scale > 0.0 {
-            surface.scale
-        } else {
-            48_000.0
-        };
-        let bytes_per_frame = (channels * std::mem::size_of::<f32>()) as u32;
-        let desc = AudioStreamBasicDescription {
-            sample_rate,
+impl Queue {
+    fn open(device: Option<&Uid>) -> Result<Self, RuntimeError> {
+        let bytes_per_frame = (CHANNELS * size_of::<f32>()) as u32;
+        let format = AudioStreamBasicDescription {
+            sample_rate: f64::from(RATE.get()),
             format_id: K_AUDIO_FORMAT_LINEAR_PCM,
             format_flags: K_AUDIO_FORMAT_FLAG_IS_FLOAT | K_AUDIO_FORMAT_FLAG_IS_PACKED,
             bytes_per_packet: bytes_per_frame,
             frames_per_packet: 1,
             bytes_per_frame,
-            channels_per_frame: channels as u32,
-            bits_per_channel: 32,
+            channels_per_frame: CHANNELS as u32,
+            bits_per_channel: u32::BITS,
             reserved: 0,
         };
-
-        let state = Box::into_raw(Box::new(CallbackState {
-            source,
-            channels,
-            frames_per_buffer,
-        }));
-        let mut queue: AudioQueueRef = ptr::null_mut();
+        let mut this = Self {
+            queue: ptr::null_mut(),
+            playing: Box::into_raw(Box::new(None)),
+        };
+        // SAFETY: the format is complete and `playing` outlives the queue.
         let status = unsafe {
             AudioQueueNewOutput(
-                &desc,
+                &format,
                 output_callback,
-                state as *mut c_void,
+                this.playing.cast(),
                 ptr::null_mut(),
                 ptr::null_mut(),
                 0,
-                &mut queue,
+                &mut this.queue,
             )
         };
-        if status != 0 || queue.is_null() {
-            unsafe {
-                drop(Box::from_raw(state));
-            }
-            return Err(RuntimeError::InitError(format!(
-                "AudioQueueNewOutput failed: OSStatus {status}"
-            )));
+        check("AudioQueueNewOutput", status)?;
+        if let Some(uid) = device {
+            // SAFETY: the property is one `CFStringRef`, which the queue retains.
+            let status = unsafe {
+                AudioQueueSetProperty(
+                    this.queue,
+                    K_AUDIO_QUEUE_PROPERTY_CURRENT_DEVICE,
+                    (&raw const uid.0).cast(),
+                    size_of::<*const c_void>() as u32,
+                )
+            };
+            check("AudioQueueSetProperty(device)", status)?;
         }
+        Ok(this)
+    }
 
-        let buf_bytes = (frames_per_buffer * channels * std::mem::size_of::<f32>()) as u32;
+    fn start(&self, playing: Playing) -> Result<(), RuntimeError> {
+        // SAFETY: the queue has not started, so nothing else uses `playing`.
+        unsafe { *self.playing = Some(playing) };
         for _ in 0..BUFFER_COUNT {
             let mut buf: AudioQueueBufferRef = ptr::null_mut();
-            let alloc = unsafe { AudioQueueAllocateBuffer(queue, buf_bytes, &mut buf) };
-            if alloc != 0 || buf.is_null() {
-                unsafe {
-                    let _ = AudioQueueDispose(queue, 1);
-                    drop(Box::from_raw(state));
+            // SAFETY: the queue is alive and `buf` is a valid out pointer.
+            let status = unsafe { AudioQueueAllocateBuffer(self.queue, BLOCK_BYTES, &mut buf) };
+            check("AudioQueueAllocateBuffer", status)?;
+            output_callback(self.playing.cast(), self.queue, buf);
+        }
+        // SAFETY: the queue is alive.
+        check("AudioQueueStart", unsafe {
+            AudioQueueStart(self.queue, ptr::null())
+        })
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        // SAFETY: an immediate stop and disposal return after the last callback,
+        // so `playing` has no other user.
+        unsafe {
+            if !self.queue.is_null() {
+                for status in [
+                    AudioQueueStop(self.queue, 1),
+                    AudioQueueDispose(self.queue, 1),
+                ] {
+                    if status != 0 {
+                        log::warn!("closing an AudioQueue failed: OSStatus {status}");
+                    }
                 }
-                return Err(RuntimeError::InitError(format!(
-                    "AudioQueueAllocateBuffer failed: OSStatus {alloc}"
-                )));
             }
-            output_callback(state as *mut c_void, queue, buf);
+            drop(Box::from_raw(self.playing));
         }
+    }
+}
 
-        let start = unsafe { AudioQueueStart(queue, ptr::null()) };
-        if start != 0 {
-            unsafe {
-                let _ = AudioQueueDispose(queue, 1);
-                drop(Box::from_raw(state));
+/// An open device and the scene playing on it. Dropping it closes the device.
+pub struct MacAudioSink {
+    /// Dropped to tell `thread` to close the queue.
+    open: Option<Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+    surface: Surface,
+}
+
+impl MacAudioSink {
+    /// Open the device, then compile and start the scene on another thread.
+    pub fn open(settings: SinkDescriptor) -> Result<Self, RuntimeError> {
+        let SinkDescriptor { id, device, scene } = settings;
+        let uid = device.as_deref().map(Uid::new);
+        let queue = Queue::open(uid.as_ref())?;
+        let device = match &uid {
+            Some(uid) => uid.device()?,
+            // SAFETY: the property is one object id.
+            None => unsafe { property(K_AUDIO_OBJECT_SYSTEM_OBJECT, DEFAULT_OUTPUT_DEVICE)? },
+        };
+        let latency = device_latency(device)?;
+        let (open, closed) = channel::<()>();
+        let thread = thread::spawn(move || {
+            let playing = Playing {
+                target: scene.prepare(RATE),
+                latency,
+                next: 0.,
+            };
+            if let Err(e) = queue.start(playing) {
+                log::error!("audio sink {} ended: {e}", id.0);
+                return;
             }
-            return Err(RuntimeError::InitError(format!(
-                "AudioQueueStart failed: OSStatus {start}"
-            )));
-        }
-
+            // Nothing is ever sent. The wait ends when the sink is dropped.
+            if closed.recv().is_err() {
+                drop(queue);
+            }
+        });
         Ok(Self {
-            queue,
-            state,
-            blocks,
-            surface,
+            open: Some(open),
+            thread: Some(thread),
+            surface: Surface {
+                id,
+                width_px: FRAMES as u32,
+                height_px: CHANNELS as u32,
+                frame_width: FRAMES as u32,
+                frame_height: CHANNELS as u32,
+                scale: f64::from(RATE.get()),
+            },
         })
     }
 
     pub fn surface(&self) -> Surface {
         self.surface
     }
-
-    /// Submit one interleaved `f32` audio block for playback.
-    pub fn submit(&mut self, sink: Sink) {
-        if let Some(queue) = &self.blocks
-            && let Ok(mut q) = queue.lock()
-        {
-            q.push_back(sink.block);
-        }
-    }
 }
 
 impl Drop for MacAudioSink {
     fn drop(&mut self) {
-        unsafe {
-            let _ = AudioQueueStop(self.queue, 1);
-            let _ = AudioQueueDispose(self.queue, 1);
-            drop(Box::from_raw(self.state));
+        self.open = None;
+        let thread = self.thread.take().expect("sink closed twice");
+        if thread.join().is_err() {
+            log::error!("CoreAudio playback thread panicked");
         }
     }
 }

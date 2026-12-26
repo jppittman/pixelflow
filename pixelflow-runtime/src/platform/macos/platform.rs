@@ -101,14 +101,6 @@ impl PlatformOps for MetalOps {
     fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
         let window = match msg {
             DisplayData::Present { window } => window,
-            DisplayData::PresentAudio { sink } => {
-                if let Some(audio) = self.sinks.get_mut(&sink.id) {
-                    audio.submit(sink);
-                } else {
-                    log::warn!("MetalOps: PresentAudio for unknown sink {:?}", sink.id);
-                }
-                return Ok(());
-            }
         };
         log::trace!("MetalOps: Presenting frame for window {:?}", window.id);
         let Some(win) = self.windows.get_mut(&window.id) else {
@@ -241,14 +233,20 @@ impl PlatformOps for MetalOps {
             }
             // Answered by `PlatformActor` from its keeper; the ops hold no buffer.
             DisplayMgmt::RequestWindow => {}
-            DisplayMgmt::CreateSink { surface } => {
-                let audio = super::audio::MacAudioSink::open_blocks(surface)
+            DisplayMgmt::CreateSink { settings } => {
+                let id = settings.id;
+                if id == WindowId::PRIMARY || self.sinks.contains_key(&id) {
+                    return Err(HandlerError::new(format!(
+                        "CoreAudio: {id:?} is already open"
+                    )));
+                }
+                let audio = super::audio::MacAudioSink::open(settings)
                     .map_err(|e| HandlerError::new(format!("CoreAudio: CreateSink failed: {e}")))?;
-                let actual = audio.surface();
-                self.sinks.insert(actual.id, audio);
-                out.event(DisplayEvent::SinkCreated { surface: actual });
+                out.event(DisplayEvent::SinkCreated {
+                    surface: audio.surface(),
+                });
+                self.sinks.insert(id, audio);
             }
-            DisplayMgmt::RequestSink => {}
         }
         Ok(())
     }

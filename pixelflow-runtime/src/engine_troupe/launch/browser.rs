@@ -1,7 +1,6 @@
 use super::super::{EngineTroupe, RendererActor, Troupe};
 use super::{Completion, Renderer};
 use crate::EngineConfig;
-use crate::audio::AudioScene;
 use crate::platform::web::{self, WebOps, WebWorkers};
 
 pub(crate) fn configure(config: &mut EngineConfig) {
@@ -31,17 +30,6 @@ pub(crate) fn spawn_renderer(threads: usize, completion: Completion) -> Renderer
 }
 
 pub(crate) fn play(engine: EngineTroupe) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    web::start_session(engine, AudioScene::default());
+    web::start_session(engine);
     Ok(())
-}
-
-impl EngineTroupe {
-    /// Run the engine with an independent browser AudioWorklet render target.
-    pub fn play_with_audio(
-        self,
-        scene: AudioScene,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        web::start_session(self, scene);
-        Ok(())
-    }
 }

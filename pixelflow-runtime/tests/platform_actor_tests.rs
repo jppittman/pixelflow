@@ -41,9 +41,6 @@ impl PlatformOps for MockOps {
             DisplayData::Present { window } => {
                 self.push_log(&format!("Present {:?}", window.id));
             }
-            DisplayData::PresentAudio { sink } => {
-                self.push_log(&format!("PresentAudio {:?}", sink.id));
-            }
         }
         Ok(())
     }
@@ -155,9 +152,7 @@ fn platform_ops_emit_without_an_engine() {
             pixelflow_runtime::testing::frame(surface.frame_width, surface.frame_height)
         }
         fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
-            let DisplayData::Present { window } = msg else {
-                return Ok(());
-            };
+            let DisplayData::Present { window } = msg;
             // The buffer, after its pixels reached the screen: handed back rather than sent.
             out.blitted(window);
             Ok(())
@@ -426,9 +421,7 @@ fn request_window_grants_spare_buffer_before_present_blits_in_same_pass() {
         }
 
         fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
-            let DisplayData::Present { window } = msg else {
-                return Ok(());
-            };
+            let DisplayData::Present { window } = msg;
             // Before this synchronous blit even runs, poll the engine's inbox: Management
             // (`RequestWindow`) must already have been drained and granted the spare buffer.
             let mut sched = self.engine_sched_probe.lock().unwrap();

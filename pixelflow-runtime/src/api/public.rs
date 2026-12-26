@@ -408,6 +408,11 @@ pub enum AppManagement {
     /// **Receiver** (Engine): Relays the request to the driver. Driver will create the window,
     /// assign an ID, and respond with WindowCreated event containing the assigned ID.
     CreateWindow(WindowDescriptor),
+    /// Open an audio sink. The engine relays it to the driver as
+    /// [`DisplayMgmt::CreateSink`](crate::display::messages::DisplayMgmt::CreateSink).
+    CreateSink(SinkDescriptor),
+    /// Close the audio sink with this id. Its scene carries on elsewhere.
+    DestroySink(WindowId),
     SetTitle(String),
     ResizeRequest(u32, u32),
     /// Put text in a selection, for other applications to paste.
@@ -434,6 +439,10 @@ impl std::fmt::Debug for AppManagement {
             AppManagement::CreateWindow(descriptor) => {
                 f.debug_tuple("CreateWindow").field(descriptor).finish()
             }
+            AppManagement::CreateSink(descriptor) => {
+                f.debug_tuple("CreateSink").field(descriptor).finish()
+            }
+            AppManagement::DestroySink(id) => f.debug_tuple("DestroySink").field(id).finish(),
             AppManagement::SetTitle(s) => f.debug_tuple("SetTitle").field(s).finish(),
             AppManagement::ResizeRequest(w, h) => {
                 f.debug_tuple("ResizeRequest").field(&(w, h)).finish()
@@ -500,6 +509,19 @@ impl Default for WindowDescriptor {
             color_space: ColorSpace::Srgb,
         }
     }
+}
+
+/// Descriptor for opening an audio sink: speakers or headphones.
+#[derive(Debug, Clone)]
+pub struct SinkDescriptor {
+    /// Names this sink in later messages. Windows and sinks share one set of
+    /// ids, and [`WindowId::PRIMARY`] is the window's.
+    pub id: WindowId,
+    /// The platform's own name for a device, or `None` for the system default:
+    /// a PCM name on ALSA, a device UID on macOS, a `deviceId` in a browser.
+    pub device: Option<String>,
+    /// What to play. Give the same scene to several sinks to play it on each.
+    pub scene: std::sync::Arc<crate::audio::AudioScene>,
 }
 
 /// Unregistered engine handle - can ONLY register an application.

@@ -282,9 +282,7 @@ impl PlatformOps for WebOps {
         PlatformFrame::from_memory(memory, s.frame_width, s.frame_height, s.frame_width)
     }
     fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
-        let DisplayData::Present { window } = msg else {
-            return Ok(());
-        };
+        let DisplayData::Present { window } = msg;
         let m = &window.frame.data;
         present(m.pixels.as_ptr(), m.gpu);
         out.blitted(window);
@@ -328,10 +326,10 @@ impl PlatformOps for WebOps {
                     },
                 });
             }
-            DisplayMgmt::CreateSink { surface } => {
-                out.event(DisplayEvent::SinkCreated { surface });
-            }
-            DisplayMgmt::RequestSink | DisplayMgmt::Destroy { .. } => {}
+            // The context picks the rate, and a page has none before a gesture,
+            // so there is no geometry to report yet.
+            DisplayMgmt::CreateSink { settings } => session::Sinks::open(settings)?,
+            DisplayMgmt::Destroy { id } => session::Sinks::close(id),
             other => panic!("unexpected Web management {other:?}"),
         }
         Ok(())

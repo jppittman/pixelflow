@@ -6,7 +6,8 @@ callbacks and WASI workers sharing one memory.
 ## Owns
 - [WebOps, WebWaker and WebWorkers](mod.rs) connect the main driver to
   callback dispatch and worker creation. [Session](session.rs) exports the
-  Rust side of dispatch, refresh, Tab interest and audio initialization.
+  Rust side of dispatch, refresh, Tab interest and the
+  audio sinks waiting for a context.
   [Launch](../../engine_troupe/launch/browser.rs) connects renderer completion
   directly to the coordinator.
 - [openRuntime](runtime.js) owns page resources, canvas presentation and
@@ -16,7 +17,7 @@ callbacks and WASI workers sharing one memory.
 - [PlatformMemory](mod.rs) carries CPU pixels, a persistent [raster team](../../../../pixelflow-core/src/raster/intent.md)
   and a WebGPU surface. The driver uses one frame and returns it after
   presentation. [The audio worklet](worklet.js) pulls an independent
-  [prepared mixer](../../audio/backend/intent.md) at the context’s rate.
+  [prepared scene](../../audio/backend/intent.md) at the context’s rate.
 
 ## Never
 - Never wait for a worker handshake on the browser principal. Prepare
@@ -44,8 +45,8 @@ exercise distinct host boundaries. [Build packaging](build.sh) targets threaded 
 ## Behind
 As of 2026-12-22 surface geometry is fixed at launch. `createWebGpuBridge`
 in [the host](runtime.js) decodes commands from [the compiler](../../../../pixelflow-codegen/src/webgpu/mod.rs).
-Keep both ends of that ABI synchronized. The `PresentAudio` display message
-currently returns without submitting a block. Browser audio uses the worklet.
+Keep both ends of that ABI synchronized. An audio
+sink reports no `SinkCreated`, because its context has no rate before a gesture.
 
 ## Decided in
 [Browser guide](README.md) ·

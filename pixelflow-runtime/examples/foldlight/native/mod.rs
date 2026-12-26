@@ -21,10 +21,9 @@ mod cpu;
 
 pub(super) fn play(mut troupe: EngineTroupe, [width, height]: [u32; 2]) -> anyhow::Result<()> {
     #[cfg(feature = "audio")]
-    let mut audio = pixelflow_runtime::audio::AudioScene::default();
+    let (audio, playback) = sound::mix();
     #[cfg(feature = "audio")]
-    let playback =
-        Some(sound::windows(&mut audio).map_err(|err| anyhow::anyhow!("start audio: {err:?}"))?);
+    let playback = Some(playback);
     #[cfg(not(feature = "audio"))]
     let playback = None;
     let window = WindowDescriptor {
@@ -34,12 +33,14 @@ pub(super) fn play(mut troupe: EngineTroupe, [width, height]: [u32; 2]) -> anyho
         resizable: true,
         ..Default::default()
     };
-    let _handle = troupe
+    let engine = troupe
         .engine_handle()
         .register_transducer(draw::application(playback, compile), window)?;
     #[cfg(feature = "audio")]
-    let result = troupe.play_with_audio(audio);
+    engine
+        .send(actor_scheduler::Message::Management(sound::speakers(audio)))
+        .map_err(|err| anyhow::anyhow!("open speakers: {err:?}"))?;
     #[cfg(not(feature = "audio"))]
-    let result = troupe.play();
-    result.map_err(anyhow::Error::from_boxed)
+    drop(engine);
+    troupe.play().map_err(anyhow::Error::from_boxed)
 }
