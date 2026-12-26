@@ -439,6 +439,11 @@ impl<'a> Plan<'a> {
         let mut facts = BTreeMap::new();
         let allowed =
             contract.is_some() && supported && !varying.is_empty() && field.root().names_a_kernel();
+        let prices = FramePrices {
+            extent,
+            frames,
+            model,
+        };
         let mut collect = |a: &ExprArena, root: ExprId, sites: &[LinkedCall]| {
             let sampling = contract.expect("sampling permission");
             if a.at(root)
@@ -452,7 +457,13 @@ impl<'a> Plan<'a> {
                 Sampling::Fixed(_) => BTreeMap::new(),
             };
             let words = read_as_words(field);
-            let mut offer = |callee: &KernelRef, args: [ExprId; 2]| {
+            let displaced = if matches!(sampling, Sampling::Inferred(_)) {
+                prices.displaced(a, root, sites)
+            } else {
+                Vec::new()
+            };
+            let mut offer = |site: &LinkedCall, signed: Option<[[i64; 2]; 2]>| {
+                let (callee, args) = (&site.callee, site.args);
                 let key = callee.key();
                 if words.contains(&key) {
                     return None;
@@ -462,7 +473,19 @@ impl<'a> Plan<'a> {
                 let (local, v) = facts
                     .entry(key)
                     .or_insert_with(|| {
-                        let local = callee.kernel().linked();
+                        let linked = callee.kernel().linked();
+                        // A projection of a record keeps the record ABI, including
+                        // uniforms used only by other fields. A producer owns just
+                        // the inputs reachable from its root.
+                        let mut source = ExprArena::new();
+                        let r = source.splice_term(linked.term());
+                        let mut body = ExprArena::new();
+                        let r = body.splice(&source, r);
+                        if !continuous(&body, r) {
+                            return None;
+                        }
+                        let local =
+                            Kernel::from_parts(body, r).with_reachable_buffers_from(&linked);
                         let v = callee.variance();
                         if !matches!(v, Variance::X | Variance::Y | Variance::COORDS)
                             || local.uniforms().iter().any(|decl| {
@@ -479,9 +502,7 @@ impl<'a> Plan<'a> {
                         {
                             return None;
                         }
-                        let mut body = ExprArena::new();
-                        let r = body.splice_term(local.term());
-                        continuous(&body, r).then_some((local, v))
+                        Some((local, v))
                     })
                     .as_ref()?;
                 let v = *v;
@@ -499,6 +520,7 @@ impl<'a> Plan<'a> {
                 }
                 let [w, h] = extent;
                 let area = u128::from(w) * u128::from(h);
+                let origin = signed.map_or([0., 0.], |bounds| bounds.map(|[lo, _]| lo as f32));
                 let (grid, span, horizon, guards, demanded) = match sampling {
                     Sampling::Fixed(r) => {
                         assert!(!r.grid.contains(&0), "empty sampling domain");
@@ -506,8 +528,24 @@ impl<'a> Plan<'a> {
                         (grid, grid.map(|n| n as f32), r.frames, 0, area)
                     }
                     Sampling::Inferred(policy) => {
-                        let site = domains.get(&(key, args.map(|p| a.term(p).key())))?;
-                        let d = site.domain(v)?;
+                        let d = match signed {
+                            Some(rect) => {
+                                let grid = rect.map(|[lo, hi]| {
+                                    u32::try_from(hi - lo + 1).expect("invalid signed grid")
+                                });
+                                if grid.iter().any(|n| *n > 16384) {
+                                    return None;
+                                }
+                                domain::Domain {
+                                    grid,
+                                    span: grid.map(|n| n as f32),
+                                    uniform_guards: 0,
+                                }
+                            }
+                            None => domains
+                                .get(&(key, args.map(|p| a.term(p).key())))?
+                                .domain(v)?,
+                        };
                         (
                             d.grid,
                             d.span,
@@ -531,9 +569,17 @@ impl<'a> Plan<'a> {
                     }
                 };
                 let (param, _, cost) = planes
-                    .entry((key, grid, span.map(f32::to_bits)))
+                    .entry((key, grid, span.map(f32::to_bits), origin.map(f32::to_bits)))
                     .or_insert_with(|| {
-                        let body = producer(local, grid, span);
+                        let body = if signed.is_some() {
+                            let shifted = local.at(
+                                Kernel::x().add(&Kernel::constant(origin[0])),
+                                Kernel::y().add(&Kernel::constant(origin[1])),
+                            );
+                            producer(&shifted, grid, span)
+                        } else {
+                            producer(local, grid, span)
+                        };
                         let stores = u128::from(grid[0]) * u128::from(grid[1]);
                         let work = tabulation_cost_with_search(&body, grid, &placement);
                         let cost = placement.materialization_cost(Inputs::plane(work, stores));
@@ -545,11 +591,11 @@ impl<'a> Plan<'a> {
                     .checked_mul(area)
                     .expect("tabulation price exceeds u128")
                     .div_ceil(u128::from(frames) * demanded);
-                let half = Kernel::constant(0.5);
+                let half = |i: usize| Kernel::constant(0.5 + origin[i]);
                 let [x, y] = v.project_coordinates(
                     [
-                        scaled(0, scale(0)).sub(&half),
-                        scaled(1, scale(1)).sub(&half),
+                        scaled(0, scale(0)).sub(&half(0)),
+                        scaled(1, scale(1)).sub(&half(1)),
                     ],
                     Kernel::constant(0.),
                 );
@@ -558,11 +604,15 @@ impl<'a> Plan<'a> {
             };
             let mut seen = BTreeSet::new();
             let mut out = Vec::new();
-            for site in sites {
+            for (site, signed) in sites
+                .iter()
+                .map(|s| (s, None))
+                .chain(displaced.iter().map(|(s, b)| (s, Some(*b))))
+            {
                 if seen.contains(&site.result) {
                     continue;
                 }
-                if let Some(bake) = offer(&site.callee, site.args) {
+                if let Some(bake) = offer(site, signed) {
                     let mut local = ExprArena::new();
                     let args = site.args.map(|p| local.splice(a, p));
                     let r = local.splice_term(bake.read.term());
@@ -607,11 +657,7 @@ impl<'a> Plan<'a> {
                     !exact || contract.is_none() || varying.iter().any(|u| u.identity() == decl.id)
                 },
             },
-            FramePrices {
-                extent,
-                frames,
-                model,
-            },
+            prices,
             |body, grid| {
                 let param = DiscreteParam::new(grid);
                 decisions.planes.push(body.term().key());
@@ -635,7 +681,7 @@ impl<'a> Plan<'a> {
         // A selected read can be under a surviving named call. Its plane
         // belongs to the expanded ABI even when absent from the outer arena.
         let bound = &result.link_signature().expanded.buffers;
-        for ((key, grid, _), (param, body, _)) in planes {
+        for ((key, grid, _, _), (param, body, _)) in planes {
             if !bound.iter().any(|d| param.matches(d)) {
                 continue;
             }
@@ -830,6 +876,48 @@ mod tests {
 
     fn expensive(input: Kernel) -> Kernel {
         (0..12).fold(input, |v, _| v.sin())
+    }
+
+    #[test]
+    fn signed_warps_share_one_body_plane_and_obey_the_read_price() {
+        let t = Uniform::new(0.);
+        let frames = 120.try_into().unwrap();
+        let size = [32, 24];
+        let [x, y] = [Kernel::x(), Kernel::y()];
+        let u = x.sub(&Kernel::constant(16.)).add(&t.kernel().sin());
+        let v = y
+            .sub(&Kernel::constant(12.))
+            .add(&u.mul(&Kernel::constant(0.2)).add(&t.kernel()).cos());
+        let body = expensive(x.add(&y).mul(&Kernel::constant(0.01)));
+        let field = body.at(&u, &v).add(&body.at(u.neg(), &v));
+        let choose = |model: &SearchModel| {
+            Plan::repeated_with_search(&field, size, &[t], Automatic { frames }, model).unwrap()
+        };
+        let mut model = SearchModel::default();
+        let (lowered, chosen) = choose(&model);
+        assert_eq!(chosen.sampled, 2);
+        assert_eq!(chosen.filtered_recipes, 1);
+        let cache = chosen.prepare();
+        let lattice = Lattice::new(size);
+        let programs = [
+            lattice.compile(&field),
+            lattice.compile(&lowered).with_cache(&cache),
+        ];
+        for value in [-3.25, 0., 2.1] {
+            let [direct, sampled] = programs.each_ref().map(|p| {
+                let mut block = p.block();
+                block.set(t, value).unwrap();
+                let mut out = vec![0.; 32 * 24];
+                p.with_uniforms(&block)
+                    .collapse_rows(PlaneRegion::rows(32, 0, 24), &mut out, 32);
+                out
+            });
+            for (a, b) in direct.iter().zip(sampled) {
+                assert!((a - b).abs() < 0.001, "signed reconstruction {a} vs {b}");
+            }
+        }
+        model.calls.materialize.read = 1_000_000;
+        assert_eq!(choose(&model).1.sampled, 0);
     }
 
     #[test]
