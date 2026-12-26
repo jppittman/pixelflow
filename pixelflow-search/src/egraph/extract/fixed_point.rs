@@ -366,20 +366,6 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             }) {
                 return Some(());
             }
-            if first && self.coalesce_reads(&eligible, affected)? {
-                // The entire witness was repriced. Rebuild reachability before
-                // projecting single-site cuts of this winner.
-                for live in todo.drain(..) {
-                    active[live] = false;
-                }
-                active[root] = true;
-                todo.push(root);
-                prefix.clear();
-                cursor = 0;
-                // Another address may now be able to share the same table.
-                // Each accepted group strictly lowers the complete root key.
-                continue;
-            }
             let mut changed = false;
             let mut frontier = Frontier::new(self, &todo, history);
             let sites: Vec<_> = self
@@ -390,133 +376,150 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                     (!alternatives.is_empty()).then_some((live, alternatives))
                 })
                 .collect();
-            if sites.is_empty() {
-                return Some(());
-            }
-            let mut projection = frontier.schedule(self, &sites);
-            'sweep: for batch in sites.chunks(projection.batch_size()) {
-                // Debit the logical projection once per sweep. An equivalent
-                // physical tile width must not alter the program we select.
-                projection.project(self, batch);
-                for (lane, &(live, ref alternatives)) in batch.iter().enumerate() {
-                    // Reverse postorder of chosen use edges. Include off-root
-                    // readers for cycle detection, but refresh their cached facts
-                    // only if the edit wins.
-                    stack.push((live, false));
-                    while let Some((id, exit)) = stack.pop() {
-                        if exit {
-                            if active[id] {
-                                readers.push(id);
-                            } else {
-                                outside.push(id);
-                            }
-                        } else if !affected[id] {
-                            affected[id] = true;
-                            stack.push((id, true));
-                            for parent in graph.parents(id) {
-                                if self.chosen(parent.live()).idx() == parent.idx() {
-                                    stack.push((parent.live(), false));
+            if !sites.is_empty() {
+                let mut projection = frontier.schedule(self, &sites);
+                'sweep: for batch in sites.chunks(projection.batch_size()) {
+                    // Debit the logical projection once per sweep. An equivalent
+                    // physical tile width must not alter the program we select.
+                    projection.project(self, batch);
+                    for (lane, &(live, ref alternatives)) in batch.iter().enumerate() {
+                        // Reverse postorder of chosen use edges. Include off-root
+                        // readers for cycle detection, but refresh their cached facts
+                        // only if the edit wins.
+                        stack.push((live, false));
+                        while let Some((id, exit)) = stack.pop() {
+                            if exit {
+                                if active[id] {
+                                    readers.push(id);
+                                } else {
+                                    outside.push(id);
+                                }
+                            } else if !affected[id] {
+                                affected[id] = true;
+                                stack.push((id, true));
+                                for parent in graph.parents(id) {
+                                    if self.chosen(parent.live()).idx() == parent.idx() {
+                                        stack.push((parent.live(), false));
+                                    }
                                 }
                             }
                         }
-                    }
-                    readers.reverse();
-                    debug_assert_eq!(readers.last(), Some(&root));
-                    for &candidate in alternatives {
-                        if graph.children(candidate).iter().any(|c| affected[c.live]) {
-                            continue;
-                        }
-                        // Recording an already proved rejection must not take
-                        // budget from the next distinct comparison.
-                        let replay = (R::READERS || !self.pricer.policy().evaluator.reusable())
-                            && projection.frontier.replays(graph, candidate);
-                        if replay && changed {
-                            // The observer can no longer replay the original
-                            // comparison after a preceding edit changed its inputs.
-                            continue;
-                        }
-                        if !replay
-                            && !self.spend(super::decision::effort::Inputs {
-                                trials: 1,
-                                readers: (readers.len() + outside.len()) as u128,
-                                ..Default::default()
-                            })
-                        {
-                            break;
-                        }
-                        let state = self.pricer.progress();
-                        state.trials.set(state.trials.get() + 1);
-                        let node = self.problem.egraph().node(graph.node_id(candidate));
-                        let price = self.pricer.price(candidate, node);
-                        // After one win the other lanes describe the old projection.
-                        // Finish this class in its original order and rebuild on the next sweep.
-                        let edit = Edit {
-                            choice: candidate,
-                            price,
-                            readers: &readers,
-                        };
-                        let prediction = if changed {
-                            None
-                        } else {
-                            self.trial(&mut projection, lane, edit)
-                        };
-                        if prediction.is_some() {
-                            let state = self.pricer.progress();
-                            state.deltas.set(state.deltas.get() + 1);
-                        }
-                        if prediction == Some(false) {
-                            continue;
-                        }
-                        let won = self.reprice(edit, Goal::Root(root))?;
-                        assert!(!replay || !won, "stale guard rejection");
-                        assert!(
-                            prediction.is_none_or(|expected| expected == won),
-                            "incremental winner disagrees with settlement"
-                        );
-                        changed |= won;
-                        if won {
-                            let state = self.pricer.progress();
-                            state.wins.set(state.wins.get() + 1);
-                        }
-                    }
-                    if changed {
-                        for &id in outside.iter().rev() {
-                            let chosen = self.chosen(id);
-                            let price = self
-                                .pricer
-                                .price(chosen, self.problem.egraph().node(graph.node_id(chosen)));
-                            if !self.pricer.settle(chosen, price) {
-                                return None;
+                        readers.reverse();
+                        debug_assert_eq!(readers.last(), Some(&root));
+                        for &candidate in alternatives {
+                            if graph.children(candidate).iter().any(|c| affected[c.live]) {
+                                continue;
                             }
-                            self.best[id] = Some((price, chosen.idx()));
+                            // Recording an already proved rejection must not take
+                            // budget from the next distinct comparison.
+                            let replay = (R::READERS || !self.pricer.policy().evaluator.reusable())
+                                && projection.frontier.replays(graph, candidate);
+                            if replay && changed {
+                                // The observer can no longer replay the original
+                                // comparison after a preceding edit changed its inputs.
+                                continue;
+                            }
+                            if !replay
+                                && !self.spend(super::decision::effort::Inputs {
+                                    trials: 1,
+                                    readers: (readers.len() + outside.len()) as u128,
+                                    ..Default::default()
+                                })
+                            {
+                                break;
+                            }
+                            let state = self.pricer.progress();
+                            state.trials.set(state.trials.get() + 1);
+                            let node = self.problem.egraph().node(graph.node_id(candidate));
+                            let price = self.pricer.price(candidate, node);
+                            // After one win the other lanes describe the old projection.
+                            // Finish this class in its original order and rebuild on the next sweep.
+                            let edit = Edit {
+                                choice: candidate,
+                                price,
+                                readers: &readers,
+                            };
+                            let prediction = if changed {
+                                None
+                            } else {
+                                self.trial(&mut projection, lane, edit)
+                            };
+                            if prediction.is_some() {
+                                let state = self.pricer.progress();
+                                state.deltas.set(state.deltas.get() + 1);
+                            }
+                            if prediction == Some(false) {
+                                continue;
+                            }
+                            let won = self.reprice(edit, Goal::Root(root))?;
+                            assert!(!replay || !won, "stale guard rejection");
+                            assert!(
+                                prediction.is_none_or(|expected| expected == won),
+                                "incremental winner disagrees with settlement"
+                            );
+                            changed |= won;
+                            if won {
+                                let state = self.pricer.progress();
+                                state.wins.set(state.wins.get() + 1);
+                            }
                         }
-                    }
-                    if changed && let Some(history) = &mut projection.frontier.history {
-                        history.invalidate(readers.iter().chain(&outside).copied());
-                    }
-                    for id in readers.drain(..).chain(outside.drain(..)) {
-                        affected[id] = false;
-                    }
-                    if self.pricer.progress().exhausted.get() {
-                        return Some(());
-                    }
-                    if changed {
-                        // Exactly one outgoing edge list changed. Discovery and
-                        // order through its queue insertion are still valid.
-                        cursor = positions[live];
-                        for id in todo.drain(prefix[cursor]..) {
-                            active[id] = false;
+                        if changed {
+                            for &id in outside.iter().rev() {
+                                let chosen = self.chosen(id);
+                                let price = self.pricer.price(
+                                    chosen,
+                                    self.problem.egraph().node(graph.node_id(chosen)),
+                                );
+                                if !self.pricer.settle(chosen, price) {
+                                    return None;
+                                }
+                                self.best[id] = Some((price, chosen.idx()));
+                            }
                         }
-                        prefix.truncate(cursor);
-                        break 'sweep;
+                        if changed && let Some(history) = &mut projection.frontier.history {
+                            history.invalidate(readers.iter().chain(&outside).copied());
+                        }
+                        for id in readers.drain(..).chain(outside.drain(..)) {
+                            affected[id] = false;
+                        }
+                        if self.pricer.progress().exhausted.get() {
+                            return Some(());
+                        }
+                        if changed {
+                            // Exactly one outgoing edge list changed. Discovery and
+                            // order through its queue insertion are still valid.
+                            cursor = positions[live];
+                            for id in todo.drain(prefix[cursor]..) {
+                                active[id] = false;
+                            }
+                            prefix.truncate(cursor);
+                            break 'sweep;
+                        }
                     }
                 }
+                if changed {
+                    first = false;
+                    history = projection.frontier.history;
+                    continue;
+                }
             }
-            if !changed {
+            // Preserve the incumbent that ordinary root refinement can
+            // reach under the original allowance. Joint read trials pay
+            // for their full reverse slice only after that pass settles.
+            if !self.coalesce_reads(&eligible, affected)? {
                 return Some(());
             }
+            // Multiple outgoing lists changed together. No prior suffix
+            // or replay certificate survives a successful group edit.
+            for live in todo.drain(..) {
+                active[live] = false;
+            }
+            active[root] = true;
+            todo.push(root);
+            prefix.clear();
+            history = None;
+            cursor = 0;
             first = false;
-            history = projection.frontier.history;
         }
     }
 }
