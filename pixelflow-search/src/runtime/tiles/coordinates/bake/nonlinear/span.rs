@@ -7,6 +7,13 @@ mod norm;
 #[derive(Clone, Copy, Debug)]
 struct Span(f32, f32);
 
+/// Structural identities require the original producers on every input.
+#[derive(Clone, Copy)]
+enum InputSource {
+    Original,
+    Reconstructed,
+}
+
 impl Span {
     const ANY: Self = Self(f32::NEG_INFINITY, f32::INFINITY);
     const UNIT: Self = Self(-1., 1.);
@@ -46,7 +53,8 @@ impl Span {
         Self(lo, a.max(b).next_up())
     }
 
-    fn infer(n: Term<'_>, bounds: &Enclosures<'_>, exact: bool) -> Self {
+    fn infer(n: Term<'_>, bounds: &Enclosures<'_>, source: InputSource) -> Self {
+        let exact = matches!(source, InputSource::Original);
         let values = &bounds.values;
         let extent = bounds.extent;
         use OpKind::*;
@@ -167,7 +175,7 @@ impl<'a> Enclosures<'a> {
         }
     }
     pub(super) fn visit(&mut self, n: Term<'a>) {
-        self.values[n] = Span::infer(n, self, true);
+        self.values[n] = Span::infer(n, self, InputSource::Original);
     }
     pub(super) fn support(&self, id: ExprId) -> Option<[i64; 2]> {
         self.values[self.arena.at(id)].support()
@@ -208,13 +216,18 @@ impl Enclosures<'_> {
                 // normals, reflections, smoothsteps) no longer follow.
                 let exact = n.children().all(|c| !changed[c]);
                 changed[n] = cut[n] || !exact;
-                suffix.push((n, exact));
+                let source = if exact {
+                    InputSource::Original
+                } else {
+                    InputSource::Reconstructed
+                };
+                suffix.push((n, source));
             } else {
                 facts.values[n] = self.values[n];
             }
         }
         let mut exterior = |axis: usize, interval: Span| {
-            for &(n, exact) in &suffix {
+            for &(n, source) in &suffix {
                 let id = a.id_of(n);
                 let range = if id == args[axis] {
                     interval
@@ -228,7 +241,7 @@ impl Enclosures<'_> {
                 {
                     Span(0., 0.)
                 } else {
-                    Span::infer(n, &facts, exact)
+                    Span::infer(n, &facts, source)
                 };
                 facts.values[n] = range;
                 active[n] = cut[n] || (range.0 != range.1 && n.children().any(|c| active[c]));
