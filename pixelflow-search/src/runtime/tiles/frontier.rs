@@ -1045,9 +1045,6 @@ impl Frontier<'_> {
                 }
             }
         }
-        for (id, lookup) in filtered {
-            replacements.push((id, out.splice_term(lookup.term())));
-        }
         for &(id, spatial) in chosen {
             let grid = spatial.project_coordinates(extent, 1);
             let plane = read(self.fragment(id, domains), grid);
@@ -1060,9 +1057,12 @@ impl Frontier<'_> {
         // cuts or capture substitutions under its address must survive.
         // Intern the maps beside the linked source to recover common nodes.
         // Cells arrive in source (child before parent) order.
-        if !cells.is_empty() {
+        if !cells.is_empty() || !filtered.is_empty() {
             let mut source = self.arena.clone();
-            for (id, lookup) in cells {
+            let mut readers = cells;
+            readers.extend(filtered);
+            readers.sort_unstable_by_key(|(id, _)| *id);
+            for (id, lookup) in readers {
                 let key = source.splice_term(lookup.term());
                 let read = out.splice_replacing(&source, key, &replacements);
                 replacements.push((id, read));

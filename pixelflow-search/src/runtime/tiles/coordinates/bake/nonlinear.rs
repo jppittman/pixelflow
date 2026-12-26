@@ -4,6 +4,7 @@
 //! independence of the labels, or invariance of the map is required.
 use super::*;
 mod span;
+mod warp;
 use span::Enclosures;
 
 #[derive(Clone, Copy)]
@@ -93,15 +94,15 @@ impl Domain<'_> {
             let id = a.id_of(n);
             // Do not move a read outside a binder, differentiate a table,
             // capture another buffer or depend on an interpolated label.
-            valid[n] = !(self.filtered)(id)
-                && matches!(
-                    *n,
-                    ExprData::Const(_)
-                        | ExprData::Uniform(_)
-                        | ExprData::Var(0..=1)
-                        | ExprData::Op(_)
-                )
-                && n.children().all(|c| valid[c]);
+            // A filtered *alternative at this site* does not change
+            // the direct operands of the competing exact table. A
+            // filtered child would change its address and stays barred.
+            valid[n] = matches!(
+                *n,
+                ExprData::Const(_) | ExprData::Uniform(_) | ExprData::Var(0..=1) | ExprData::Op(_)
+            ) && n
+                .children()
+                .all(|c| valid[c] && !(self.filtered)(a.id_of(c)));
             if valid[n] {
                 bounds.visit(n);
             }
@@ -255,6 +256,14 @@ mod tests {
         assert_eq!(readers[0], readers[1]);
         assert!(offers(&scene, Some(&source)).is_empty());
         assert!(offers(&scene, Some(&row)).is_empty());
+        let competing = offers(&scene, Some(&a));
+        assert_eq!(
+            competing
+                .iter()
+                .filter(|(_, o)| o.projection.producers[0].1.root().kind() == OpKind::Sin)
+                .count(),
+            2
+        );
     }
 
     #[test]

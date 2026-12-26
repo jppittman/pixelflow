@@ -437,7 +437,7 @@ struct Physical<'a> {
     // Each buffer is one shared setup. A gather owns only its local read,
     // leaving all its operand work visible to the ordinary DAG extractor.
     tables: BTreeMap<BufferDecl, (usize, i128)>,
-    gathers: BTreeMap<ENode, usize>,
+    physical_ops: BTreeMap<ENode, usize>,
 }
 impl<'a> Physical<'a> {
     fn new(model: &'a SearchModel, shape: LatticeShape) -> Self {
@@ -447,7 +447,7 @@ impl<'a> Physical<'a> {
             reads: BTreeMap::new(),
             pinned: BTreeMap::new(),
             tables: BTreeMap::new(),
-            gathers: BTreeMap::new(),
+            physical_ops: BTreeMap::new(),
         }
     }
 
@@ -455,7 +455,7 @@ impl<'a> Physical<'a> {
         let local = self.model.focused("cell", source);
         let unit = physical_read(read, self.shape, &local);
         assert!(
-            self.gathers.insert(node, unit).is_none(),
+            self.physical_ops.insert(node, unit).is_none(),
             "duplicate physical read price"
         );
     }
@@ -534,9 +534,7 @@ impl CostFunction for Physical<'_> {
         match node.0 {
             ENode::Ref { key } => self.reads[key].2,
             ENode::Buffer(decl) if self.tables.contains_key(decl) => 0,
-            ENode::Op {
-                op: OpKind::Gather, ..
-            } if self.gathers.contains_key(node.0) => self.gathers[node.0],
+            ENode::Op { .. } if self.physical_ops.contains_key(node.0) => self.physical_ops[node.0],
             _ => usize::try_from(
                 self.model
                     .direct_residual_cost(self.model.costs.node_cost(node) as u128),
@@ -861,6 +859,9 @@ pub(crate) fn frame(
     let mut scratch = arena.dag().scratch();
     let mut filtered = 0usize;
     let mut sampled = 0usize;
+    let mut blended = Vec::new();
+    let mut taps = Vec::new();
+    let source_count = graph.num_classes();
     let spatial = offers.iter().map(|(&id, b)| (id, b.as_ref(), None));
     let indexed = projections.iter().map(|(&id, p)| (id, None, Some(p)));
     for (id, recipe, projection) in spatial.chain(indexed) {
@@ -881,6 +882,59 @@ pub(crate) fn frame(
             filtered += 1;
             let mut a = ExprArena::new();
             let r = a.splice_term(bake.read.term());
+            let mut buffers = bake
+                .read
+                .buffers()
+                .iter()
+                .filter(|buf| !arena.buffers().contains(buf));
+            if let Some(&decl) = buffers.next()
+                && buffers.next().is_none()
+                && bake.read.root().kind() == OpKind::Add
+            {
+                // In this physical-only graph the caller authorizes reconstruction.
+                // Keep the real read DAG so both the warp and the interpolation
+                // weights can be shared by several fields. No arithmetic rules
+                // run here and no equation escapes into saturation.
+                let (result, nodes) =
+                    crate::egraph::insert::storage_classes(bake.read.term(), &mut graph)?;
+                let make = |node: Node<'_, ExprData>| {
+                    let args: Vec<_> = node
+                        .children()
+                        .map(|c| nodes[c].expect("missing filtered operand"))
+                        .collect();
+                    ENode::apply(node.kind(), &args)
+                };
+                let setup = model.materialization_cost(Inputs {
+                    setup: bake.setup,
+                    ..Inputs::default()
+                });
+                let setup = usize::try_from(setup).expect("filtered setup exceeds usize");
+                let slot = prices.tables.entry(decl).or_insert((setup, 0));
+                slot.0 = slot.0.max(setup);
+                for n in bake.read.root().descendants() {
+                    if let ExprData::Op(op) = *n
+                        && let Some(class) = nodes[n]
+                        && class.0 as usize >= source_count
+                    {
+                        let cost = model.materialization_cost(Inputs {
+                            read: model.costs.cost(op) as u128,
+                            ..Inputs::default()
+                        });
+                        taps.push((
+                            make(n),
+                            usize::try_from(cost).expect("filtered read price overflow"),
+                        ));
+                    }
+                }
+                blended.push((make(bake.read.root()), id));
+                graph.union(class, result);
+                assert_eq!(
+                    graph.find(class),
+                    graph.find(result),
+                    "filtered alternative refused"
+                );
+                continue;
+            }
             let read = Work::new(&a, shape, &model.costs);
             let wires = Edges::new(&a, model);
             let (units, adjustment) = a
@@ -1127,6 +1181,18 @@ pub(crate) fn frame(
         ));
     }
     graph.rebuild();
+    let mut blend_sites = BTreeMap::<ENode, Vec<ExprId>>::new();
+    for (node, id) in blended {
+        blend_sites
+            .entry(graph.as_frozen().canonical_node(node))
+            .or_default()
+            .push(id);
+    }
+    for (node, price) in taps {
+        let node = graph.as_frozen().canonical_node(node);
+        let unit = prices.physical_ops.entry(node).or_insert(price);
+        *unit = (*unit).max(price);
+    }
     let mut cell_sites = BTreeMap::<ENode, Vec<Storage>>::new();
     for (id, node, choice, gather) in pending_cells {
         let node = graph.as_frozen().canonical_node(node);
@@ -1158,6 +1224,17 @@ pub(crate) fn frame(
                 sampled += usize::from(offers[&site].is_some());
             }
             assert!(chosen.insert(id), "duplicated storage selection");
+        } else if let Some(ids) = blend_sites.get(node) {
+            for &id in ids {
+                assert!(
+                    chosen.insert(Storage::Plane(id)),
+                    "duplicated filtered selection"
+                );
+                sampled += 1;
+                if std::env::var_os("PF_PATH_AUDIT").is_some() {
+                    eprintln!("WARP_WIN {id:?}");
+                }
+            }
         } else if let Some(ids) = cell_sites.get(node) {
             for &choice in ids {
                 assert!(chosen.insert(choice), "duplicated coordinate selection");
@@ -1180,7 +1257,13 @@ pub(crate) fn frame(
         eprintln!(
             "STORAGE_FRAME {} {} {} {} {} {} {}",
             arena.len(),
-            sites.len() + cells.len() + persistent.len() + baked.len() + updates.len() - filtered,
+            sites.len()
+                + blend_sites.values().map(Vec::len).sum::<usize>()
+                + cells.len()
+                + persistent.len()
+                + baked.len()
+                + updates.len()
+                - filtered,
             filtered,
             chosen.len() - sampled,
             sampled,
