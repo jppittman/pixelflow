@@ -137,6 +137,7 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | Owner | Look here for |
 | --- | --- |
 | [xtask](../xtask/intent.md) | ISA test matrix, application bundling and launch diagnostics |
+| [pfc](../pfc/intent.md) | Standalone `.pf` AOT compiler CLI emitting `.o`, `.dylib`, and `.so` artifacts |
 | [desloppify](../desloppify/intent.md) | Rule-driven review and reporting |
 | [Review](../desloppify/src/review/intent.md) | Rule execution, module context and review orchestration |
 | [Rule](../desloppify/src/rule/intent.md) | Validating the review contract and required context |
