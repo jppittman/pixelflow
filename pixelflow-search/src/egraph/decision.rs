@@ -137,6 +137,36 @@ impl SearchModel {
         self
     }
 
+    /// Bound admissions from one immutable ranked frontier. A refresh is an
+    /// ordinary rebuild and sweep, charged against the same run limits.
+    /// A constant row fixes the cadence across the ranked and neutral
+    /// arms of a comparison. With no ranking, ties use scan order.
+    #[must_use]
+    pub fn with_refresh_interval(mut self, interval: core::num::NonZeroU64) -> Self {
+        self.exploration.refresh = refresh::Weights {
+            fixed: u32::try_from(interval.get()).expect("refresh interval exceeds u32"),
+            ..refresh::Weights::ZERO
+        };
+        self
+    }
+
+    /// Observe actual applications after replay masks and admission. The
+    /// target names the proposal on the pre-commit frontier. Ordinals are
+    /// one-based within this saturation and include no-op applications.
+    #[cfg(feature = "provenance-journal")]
+    #[must_use]
+    pub fn observe_edit_commits(
+        mut self,
+        observe: impl Fn(super::RewriteTarget, u64) + Send + Sync + 'static,
+    ) -> Self {
+        let trace = &mut self.extraction_mut().evaluator;
+        assert!(
+            trace.commits.replace(Arc::new(observe)).is_none(),
+            "duplicate commit observer"
+        );
+        self
+    }
+
     /// Rank legal proposals across the dirty rules of one sweep, using a
     /// table prepared once by the host. Requires an application budget.
     /// Ties use the existing rule, class and member order. Bindings still
@@ -222,6 +252,8 @@ pub enum Site {
     Applications(&'static str),
     /// Worklist allowance immediately after a productive rule scan.
     PartialRebuild(RuleId),
+    /// Maximum admissions before rescanning the ranked frontier.
+    Refresh,
     /// Rule scan order within a round.
     Rule(RuleId),
     /// One deduplicated candidate from the learned guide.
@@ -447,6 +479,8 @@ type EditPriority = dyn Fn(super::BoundEdit<'_>) -> u8 + Send + Sync;
 #[derive(Clone, Default)]
 pub(crate) struct Evaluator {
     focus: Option<Arc<focus::Focus>>,
+    #[cfg(feature = "provenance-journal")]
+    read_probe: Option<Arc<focus::ReadProbe>>,
     stable_focus: bool,
     members: Option<Arc<focus::Members>>,
     observer: Option<Arc<Observer>>,
@@ -454,6 +488,8 @@ pub(crate) struct Evaluator {
     binding_rank: Option<Arc<BindingRank>>,
     #[cfg(feature = "provenance-journal")]
     pub(crate) edits: Option<Arc<EditPriority>>,
+    #[cfg(feature = "provenance-journal")]
+    pub(crate) commits: Option<Arc<dyn Fn(super::RewriteTarget, u64) + Send + Sync>>,
     pub(crate) rewrite_ranks: Option<Arc<super::RankTable>>,
 }
 
@@ -468,6 +504,8 @@ impl fmt::Debug for Evaluator {
 
 impl Evaluator {
     pub(crate) const LINEAR: Self = Self {
+        #[cfg(feature = "provenance-journal")]
+        read_probe: None,
         focus: None,
         stable_focus: false,
         members: None,
@@ -476,6 +514,8 @@ impl Evaluator {
         binding_rank: None,
         #[cfg(feature = "provenance-journal")]
         edits: None,
+        #[cfg(feature = "provenance-journal")]
+        commits: None,
         rewrite_ranks: None,
     };
 
@@ -500,7 +540,7 @@ impl Evaluator {
 
     pub(crate) fn has_scheduler(&self) -> bool {
         #[cfg(feature = "provenance-journal")]
-        if self.edits.is_some() {
+        if self.edits.is_some() || self.commits.is_some() {
             return true;
         }
         self.focus.is_some()
@@ -665,6 +705,19 @@ pub mod allowance {
         classes,
         /// Bounded class allowance.
         minted,
+    }
+}
+
+/// How much of the current frontier to consume before rescanning.
+/// This bounds a sweep within the original application and iteration limits.
+pub mod refresh {
+    crate::decision::features! {
+        /// Intercept.
+        fixed,
+        /// Classes minted so far.
+        classes,
+        /// Applications left in this run, or zero without a fixed allowance.
+        remaining,
     }
 }
 
@@ -1072,6 +1125,9 @@ pub struct Exploration {
     pub applications: allowance::Weights,
     /// Items to process between productive rule scans. A sweep still ends with full closure.
     pub rebuild: rebuild::Weights,
+    /// Zero preserves the ordinary scan schedule. Otherwise compare all
+    /// dirty rules together and admit at most the scored number of edits.
+    pub refresh: refresh::Weights,
     /// Cost of proposing a combined guard, after checking speculation safety.
     pub factor_guard: chain::Weights,
     /// Cost of keeping the original conditional chain alone. Wins ties.
@@ -1156,6 +1212,7 @@ impl Exploration {
             minted: super::saturate::APPLICATIONS_PER_CLASS as u32,
             ..allowance::Weights::ZERO
         },
+        refresh: refresh::Weights::ZERO,
         rebuild: rebuild::Weights {
             fixed: 256,
             ..rebuild::Weights::ZERO
@@ -1875,6 +1932,20 @@ impl LocalPricing<'_> {
 }
 
 impl ExplorationOrder<'_> {
+    pub(crate) fn refresh_interval(
+        &self,
+        inputs: refresh::Inputs,
+    ) -> Option<core::num::NonZeroU64> {
+        let count = self.evaluator.price(
+            Site::Refresh,
+            refresh::COLUMNS,
+            inputs.row(),
+            self.policy.refresh.row(),
+        );
+        // No frontier can consume more than the representable application count.
+        core::num::NonZeroU64::new(count.min(u128::from(u64::MAX)) as u64)
+    }
+
     pub(crate) fn rebuild_items(
         self,
         rule: RuleId,

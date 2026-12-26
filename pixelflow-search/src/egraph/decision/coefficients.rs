@@ -334,4 +334,7 @@ registry! {
     Site::ExtractionAllowance => costs.extraction.allowance [budget],
     Site::ExtractionWork => costs.extraction.effort [budget],
 }
+5 {
+    Site::Refresh => exploration.refresh [budget],
+}
 }

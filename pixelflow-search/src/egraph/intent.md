@@ -2,10 +2,10 @@
 
 **Is.** The [optimizer's](../../intent.md) equality store, bounded rewrite engine and cost-based expression extractor.
 
-[Module map](../../../docs/MODULES.md) · [Exports](mod.rs)
-· [Optimizer policy](optimizer.rs) · [Runtime client](../runtime.rs)
+[Module map](../../../docs/MODULES.md) · [Exports](mod.rs) · [Optimizer policy](optimizer.rs) · [Runtime client](../runtime.rs)
 
 ## Owns
+- [Grouped table reads](extract/grouped.rs) can expose a common [label function](../../../docs/compiler/2026-12-26-bounded-labels.md) that single edits miss. Charge the same effort row and require a strict whole-root improvement. Include inactive users in cycle checks and restore settled costs on rejection.
 - [Incremental settlement](../../../docs/compiler/2026-12-25-incremental-settlement.md) charges optional work across both extraction objectives. Local gates see immutable candidate ports. Position-dependent ranks still use the current order.
 - [Image pricing](decision/image.rs) ranks complete legal implementations against a new build before row saturation. [Codegen](../../../pixelflow-codegen/src/jit_cache/images.rs) validates the ABI, supplies the measured image properties and rebinds the current inputs. A machine image is a physical alternative. Its presence cannot establish a new algebraic equality.
 - [Insertion](insert.rs) checks the [vocabulary](ops.rs) and shares a node memo across the caller and exact expansions. Optional equalities spend the marginal insertion budget of reachable choices.
@@ -22,9 +22,9 @@
 - [Binding prices and commits](../../../docs/compiler/2026-12-22-search-decision-matrices.md#measured-decision-credit) connect legal alternatives to measured terminal paths in the training build.
   [Peel admission](decision/peel.rs) concerns an optional alternative when halving is legal.
 - [Declaration matrices](graph/matrices.rs) project repeated inputs and route ordered outputs. The [opt-in audit](../../../docs/compiler/2026-12-23-rewrite-declarations-as-matrices.md)
-  keeps rule identity, checks the original guards and compares both edit previews. [Factoring](../../../docs/compiler/2026-12-23-factoring-as-a-port-projection.md)
-  uses a four-bit projection directly. Hardware prices belong to extraction and scheduling.
+  keeps rule identity, checks the original guards and compares both edit previews. [Factoring](../../../docs/compiler/2026-12-23-factoring-as-a-port-projection.md) uses a four-bit projection. Hardware prices belong to extraction and scheduling.
 - [Reduction counter rows](decision.rs) share that scoring and observation API. [Code generation](../../../pixelflow-codegen/src/selection.rs) supplies counts only for legal alternatives. Repricing a latch does not rerun saturation.
+- [Word cofactors](quotient/keys.rs) combine [sufficient keys](../../../docs/compiler/2026-12-26-word-cofactors.md) for the same e-class and account for other live readers. Only unrestricted word equalities can reach union.
 - [Occurrence matching](occurrences.rs) supports [order cells](quotient.rs), [singleton inverse images](fold_rules/fiber.rs) and [digit elimination](quotient/polynomial.rs). [Ordered products](traversal/products.rs) compose
   prime splits and extract a path under supplied prices.
 

@@ -6,6 +6,8 @@ use crate::egraph::decision::binding::{Inputs, Member, Order};
 use std::sync::LazyLock;
 
 mod products;
+#[cfg(feature = "provenance-journal")]
+mod pullback;
 type Choice = (Inputs, RewriteAction);
 
 /// An evaluation borrows one snapshot. Its binding order and journal
@@ -61,6 +63,11 @@ struct Dispatch {
 }
 
 impl Rewrite for Dispatch {
+    #[cfg(feature = "provenance-journal")]
+    fn uses_registered_matrix(&self) -> bool {
+        self.compiled.program.is_some()
+    }
+
     fn name(&self) -> &str {
         self.compiled.declaration.name()
     }

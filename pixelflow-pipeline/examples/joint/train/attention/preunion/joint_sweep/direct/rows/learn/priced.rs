@@ -90,6 +90,9 @@ pub(in super::super) fn fit(dir: &Path) {
     let rank = Rank::load(dir);
     let cases = cases(dir);
     let mut bank = price::batch(dir, &cases, Job { rank: Some(&rank) });
+    let mask = pixelflow_codegen::packed::projection::Masks::new(1, cases.len(), |_, _| true);
+    let mut objective = objective::Objective::new(&mask);
+
     let initial = Joint::new(load(dir, "rows-static.json"));
     drop(initial.static_model());
     let mut base = initial.clone();
@@ -182,9 +185,9 @@ pub(in super::super) fn fit(dir: &Path) {
             let winner = Window {
                 policies: &proposals,
                 inputs: &sites,
-                fit: Fit::Static(Some(names)),
+                fit: Fit::Static,
             }
-            .choose(&mut bank);
+            .choose(&mut bank, &mut objective, names);
             eprintln!("pass {pass} {i}/{n} {names:?} winner {winner}");
             policy = proposals[winner].clone();
             step += 1;
@@ -200,9 +203,8 @@ pub(in super::super) fn fit(dir: &Path) {
     save(dir, "prices.json", &prices);
     save(dir, "stack.json", &stack);
     save(dir, "fitted.json", &fitted);
-    save(dir, "joint.json", &policy);
     let models = [initial, stack, fitted, policy];
-    price::replay(&mut bank, &models, Fit::Static(None));
+    objective.replay(dir, &mut bank, &models, Fit::Static);
 }
 
 #[cfg(test)]

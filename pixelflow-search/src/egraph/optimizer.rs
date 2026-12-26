@@ -929,7 +929,8 @@ impl Optimizer {
             self.exploration.rule == Exploration::DEFAULT.rule
                 && self.exploration.class == Exploration::DEFAULT.class
                 && self.exploration.scan == Exploration::DEFAULT.scan
-                && self.exploration.rebuild == Exploration::DEFAULT.rebuild,
+                && self.exploration.rebuild == Exploration::DEFAULT.rebuild
+                && self.exploration.refresh == Exploration::DEFAULT.refresh,
             "a guide replaces the deterministic sweep. Configure exploration.guided for guided ordering"
         );
         self.episode

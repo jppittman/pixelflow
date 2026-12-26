@@ -1259,6 +1259,7 @@ impl FrameInput<'_> {
                 );
             }
             captures.extend(joint);
+            captures.extend(domain.bounded(&arena, root));
             // A rectangular table requires separate per-axis floors.
             // Those cannot also prove a single, exact mixed-axis strip.
             for (id, projection) in refreshed {
@@ -1607,6 +1608,92 @@ mod coordinate_tests {
     use super::*;
     use crate::runtime::tiles::Domains;
     use pixelflow_ir::Uniform;
+
+    #[test]
+    fn tables_of_three_consumers_can_share_one_bounded_producer() {
+        let clock = Uniform::new(0.);
+        let t = clock.kernel();
+        let k = Kernel::constant;
+        let row = Kernel::y().add(&t).sin().floor();
+        let cell = Kernel::x().add(&row).cos().floor();
+        let source = row.mul(&k(2.3)).add(&cell.mul(&k(3.4))).sin().cos().sin();
+        let a = source.mul(&k(1.2)).add(&t);
+        let b = source.mul(&k(0.5)).sub(&t);
+        let c = source.add(&k(0.25)).max(&k(0.)).mul(&t);
+        let field = a.mul(&b).add(&c);
+        let model = SearchModel::default();
+        let choice = FrameInput {
+            field: &field,
+            params: &[clock],
+            collect: None,
+            exact_enabled: true,
+            domains: Domains::WithIndices,
+            varies: &|_| true,
+        }
+        .place(
+            FramePrices {
+                extent: [64, 32],
+                frames: NonZeroU32::new(8).unwrap(),
+                model: &model,
+            },
+            |_, _| panic!("unexpected spatial plane"),
+            Coordinates::Off,
+        )
+        .unwrap();
+        assert_eq!(choice.baked.len(), 1);
+        assert_eq!(choice.baked[0].producer.root().kind(), OpKind::Sin);
+        assert_eq!(
+            choice
+                .residual
+                .root()
+                .descendants()
+                .filter(|x| x.kind() == OpKind::Gather)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn nonlinear_labels_are_priced_in_default_frame_storage() {
+        let clock = Uniform::new(0.);
+        let t = clock.kernel();
+        let row = Kernel::y().add(&t).sin().floor();
+        let cell = Kernel::x().add(&row).cos().floor();
+        let field = row.add(&cell).sin().cos().sin().cos().sin();
+        let plan = |domains, read| {
+            let model = SearchModel::default()
+                .reweighted([(("calls.materialize", "read"), read)])
+                .unwrap();
+            FrameInput {
+                field: &field,
+                params: &[clock],
+                collect: None,
+                exact_enabled: true,
+                domains,
+                varies: &|_| true,
+            }
+            .place(
+                FramePrices {
+                    extent: [64, 32],
+                    frames: NonZeroU32::new(8).unwrap(),
+                    model: &model,
+                },
+                |_, _| panic!("unexpected spatial plane"),
+                Coordinates::Off,
+            )
+            .unwrap()
+        };
+        let cheap = plan(Domains::WithIndices, 1);
+        assert_eq!(cheap.baked.len(), 1);
+        assert_eq!(cheap.baked[0].samples(), 9);
+        assert_eq!(cheap.residual.root().kind(), OpKind::Gather);
+        assert_eq!(cheap.residual.uniforms(), t.uniforms());
+        let expensive = plan(Domains::WithIndices, 1_000_000);
+        assert!(expensive.baked.is_empty());
+        assert_eq!(expensive.residual.root().kind(), OpKind::Sin);
+        assert_eq!(expensive.rank, plan(Domains::Spatial, 1).rank);
+        assert!(cheap.rank < expensive.rank);
+    }
 
     #[test]
     fn joint_reads_preserve_word_and_mask_types_in_the_selected_graph() {

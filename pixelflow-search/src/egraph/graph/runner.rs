@@ -175,11 +175,13 @@ pub(crate) struct ApplyResult {
 /// How a single rule's scan over the e-graph ended.
 ///
 /// Two budgets can cut a scan short and they are *different facts*, so this
-/// is a three-valued type rather than a `truncated: bool` the caller has to
+/// is an explicit enumeration rather than a `truncated: bool` the caller has to
 /// disambiguate afterwards by asking which budget looks closer — that
 /// inference is exactly what a stop reason exists to replace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScanStop {
+    /// Deferred proposals need a fresh scan. Leave watermarks untouched.
+    Refresh,
     /// Every e-class was visited and every match committed.
     Completed,
     /// The minted-id budget stopped the scan: the ids the graph has minted
@@ -289,6 +291,7 @@ struct Ceilings {
     /// The cumulative application count at which the run stops.
     applications: Option<u64>,
     deadline: Option<Instant>,
+    refresh: Option<core::num::NonZeroU64>,
 }
 
 impl Ceilings {
@@ -299,6 +302,7 @@ impl Ceilings {
             minted: minted.min(HARD_MINTED_LIMIT),
             applications: None,
             deadline: None,
+            refresh: None,
         }
     }
 
@@ -337,6 +341,8 @@ struct Proposal {
 /// exceed the budget or become redundant when earlier matches commit.
 #[cfg(feature = "provenance-journal")]
 pub struct BoundEdit<'a> {
+    /// Declaration vocabulary that owns target.rule_idx on this snapshot.
+    pub rules: &'a RuleSet,
     pub graph: &'a EGraph,
     pub target: RewriteTarget,
     pub member: &'a ENode,
@@ -421,7 +427,10 @@ pub struct Saturation {
     predictor_pending: HashMap<ENode, EClassId>,
     /// The actions a scan has accepted and not yet committed. Emptied by
     /// the commit, so its allocation serves every sweep of the run.
-    updates: Vec<(RuleIdx, EClassId, Proposal)>,
+    updates: Vec<(RewriteTarget, Proposal)>,
+    /// The visited prefix of a partially drained, unchanged frontier.
+    /// A graph mutation invalidates all visits, including those for no-ops.
+    drained: HashMap<RewriteTarget, u64>,
     #[cfg(feature = "provenance-journal")]
     record_bindings: bool,
     #[cfg(feature = "provenance-journal")]
@@ -471,6 +480,7 @@ impl Saturation {
             mask_skips: 0,
             predictor_pending: HashMap::default(),
             updates: Vec::new(),
+            drained: HashMap::default(),
             #[cfg(feature = "provenance-journal")]
             record_bindings: false,
             #[cfg(feature = "provenance-journal")]
@@ -828,7 +838,14 @@ impl Saturation {
 
         // The batched path already knows how to execute every action; reuse
         // it so the single-step path can't drift out of sync.
-        let changed = self.commit(rule_idx, class_id, action) > 0;
+        let changed = self.commit(
+            RewriteTarget {
+                rule_idx,
+                class_id,
+                tag,
+            },
+            action,
+        ) > 0;
 
         if changed {
             self.graph.rebuild();
@@ -960,6 +977,7 @@ impl Saturation {
             // `Instant + Duration::MAX` panics, so the deadline is optional
             // rather than "infinitely far away".
             deadline: timeout.map(|t| start + t),
+            refresh: None,
         };
         let ranks = evaluator.rewrite_ranks.as_deref().map(|table| {
             assert!(
@@ -968,6 +986,7 @@ impl Saturation {
             );
             clock::RankTable::checked(&self.rules, table)
         });
+        self.drained.clear();
         self.graph.graph.allowance = ceilings.applications;
         let initial_applications = self.applications;
         let mut iterations = 0;
@@ -1003,6 +1022,17 @@ impl Saturation {
 
             // Each batch sees a single graph snapshot, with partial
             // rebuilds after commit and a full rebuild at the sweep boundary.
+            let refresh = decisions.refresh_interval(crate::egraph::decision::refresh::Inputs {
+                fixed: 1,
+                classes: self.graph.num_classes() as u128,
+                remaining: ceilings
+                    .applications
+                    .map_or(0, |cap| u128::from(cap - self.applications)),
+            });
+            let ceilings = Ceilings {
+                refresh,
+                ..ceilings
+            };
             let (unions, sweep) = self.sweep(Round {
                 ceilings: &ceilings,
                 policy,
@@ -1034,6 +1064,7 @@ impl Saturation {
                     stop = SaturationStop::ApplicationBudget;
                     break;
                 }
+                ScanStop::Refresh => continue,
                 // A full sweep that changed nothing is the one diagnostic
                 // fixed point this loop can report.
                 ScanStop::Completed => {
@@ -1136,7 +1167,7 @@ impl Saturation {
         let mut total = 0;
         let mut sweep = ScanStop::Completed;
         let order = self.rule_order(ceilings.minted, policy, evaluator);
-        let width = if ranks.is_some() || self.batch_edits() {
+        let width = if ranks.is_some() || self.batch_edits() || ceilings.refresh.is_some() {
             order.len().max(1)
         } else {
             1
@@ -1150,6 +1181,10 @@ impl Saturation {
             any_changes |= result.changes > 0;
             total += result.changes;
             match result.scan {
+                ScanStop::Refresh => {
+                    sweep = ScanStop::Refresh;
+                    break;
+                }
                 ScanStop::Completed => {}
                 // The id budget cut this rule short. A later rule may still
                 // fit inside the cap, so the sweep goes on — but it is no
@@ -1345,12 +1380,29 @@ impl Saturation {
         let mut estimated = self.graph.num_classes();
         // Exact growth per proposal on this snapshot. The sum remains an
         // estimate when several edits share newly created classes.
-        let mut admit = |target: RewriteTarget, proposal: Proposal| {
-            estimated += self.graph.predicted_growth(&proposal.action, &mut pending);
-            if estimated > ceilings.minted {
+        let joint = ranks.is_some() || self.batch_edits() || ceilings.refresh.is_some();
+        let mut skipped_growth = false;
+        let mut admit = |updates: &mut Vec<_>, target: RewriteTarget, proposal: Proposal| {
+            if ceilings
+                .refresh
+                .is_some_and(|n| updates.len() as u64 >= n.get())
+            {
+                return ScanStop::Refresh;
+            }
+            let next = estimated
+                .checked_add(self.graph.predicted_growth(&proposal.action, &mut pending))
+                .expect("class estimate overflow");
+            if next > ceilings.minted {
+                // In a joint frontier there is no next rule batch. A later
+                // match may need fewer fresh classes, including none at all.
+                if joint {
+                    skipped_growth = true;
+                    return ScanStop::Completed;
+                }
                 return ScanStop::MintedCap;
             }
-            updates.push((target.rule_idx, target.class_id, proposal));
+            estimated = next;
+            updates.push((target, proposal));
             if self.allowance_spent(ceilings, updates.len()) {
                 ScanStop::ApplicationBudget
             } else {
@@ -1365,10 +1417,14 @@ impl Saturation {
                 break;
             }
             scan = self.scan_rule(rule, &mut state, |target, proposal| {
+                if ceilings.refresh.is_some() && self.drained.get(&target) == Some(&sweep_start) {
+                    return ScanStop::Completed;
+                }
                 #[cfg(feature = "provenance-journal")]
                 if self.batch_edits() {
                     assert!(ranks.is_none(), "two active proposal rankers");
                     let edit = BoundEdit {
+                        rules: &self.rules,
                         graph: &self.graph,
                         target,
                         member: self.graph.as_frozen().node(target.tag),
@@ -1393,7 +1449,7 @@ impl Saturation {
                     candidates.push(Some((target, proposal)));
                     ScanStop::Completed
                 } else {
-                    admit(target, proposal)
+                    admit(&mut updates, target, proposal)
                 }
             });
         }
@@ -1405,7 +1461,7 @@ impl Saturation {
                     scan = ScanStop::Deadline;
                     break;
                 }
-                scan = admit(target, proposal);
+                scan = admit(&mut updates, target, proposal);
                 if scan != ScanStop::Completed {
                     break;
                 }
@@ -1419,12 +1475,13 @@ impl Saturation {
             // Each projection has sixteen possible scores. Queue a live
             // proposal at most once for each distinct query in this batch.
             let mut queues = HashMap::<usize, [Vec<u32>; 16]>::default();
-            for slot in 0..candidates.len() {
+            for _ in 0..candidates.len() {
                 if ceilings.expired() {
                     scan = ScanStop::Deadline;
                     break;
                 }
-                let step = self.applications + slot as u64;
+                // Skipping an infeasible proposal spends no application.
+                let step = self.applications + updates.len() as u64;
                 let q = table.project(
                     step.try_into().expect("packed step overflow"),
                     (cap - step - 1).try_into().expect("packed budget overflow"),
@@ -1458,11 +1515,14 @@ impl Saturation {
                     })
                     .expect("missing packed proposal");
                 let (target, proposal) = candidates[i].take().expect("duplicate packed proposal");
-                scan = admit(target, proposal);
+                scan = admit(&mut updates, target, proposal);
                 if scan != ScanStop::Completed {
                     break;
                 }
             }
+        }
+        if skipped_growth && scan == ScanStop::Completed {
+            scan = ScanStop::MintedCap;
         }
         self.predictor_pending = pending;
         // A truncated batch leaves every watermark intact for resumption.
@@ -1472,18 +1532,25 @@ impl Saturation {
             }
         }
         let mut unions = 0;
-        let mut changes =
-            (ranks.is_some() || self.batch_edits()).then(|| vec![0; self.rules.len()]);
+        let mut changes = joint.then(|| vec![0; self.rules.len()]);
         let mut changed = evaluator
             .has_local_focus()
             .then(|| vec![None; self.rules.len()]);
-        for (rule, class, proposal) in updates.drain(..) {
+        for (target, proposal) in updates.drain(..) {
+            let RewriteTarget {
+                rule_idx: rule,
+                class_id: class,
+                ..
+            } = target;
+            if ceilings.refresh.is_some() {
+                self.drained.insert(target, sweep_start);
+            }
             assert!(
                 !self.allowance_spent(ceilings, 0),
                 "proposal escaped the application cap"
             );
             *self.match_counts.entry(self.rules.id(rule)).or_insert(0) += 1;
-            let n = self.commit(rule, class, proposal);
+            let n = self.commit(target, proposal);
             if n > 0
                 && let Some(classes) = &mut changed
             {
@@ -1522,7 +1589,7 @@ impl Saturation {
         // A deadline that elapsed inside a rule's `apply` or inside the commit
         // above reached none of the checks in the walk. Left as `Completed`,
         // a sweep that blew the hard ceiling would be recorded as quiescence.
-        if scan == ScanStop::Completed && ceilings.expired() {
+        if matches!(scan, ScanStop::Completed | ScanStop::Refresh) && ceilings.expired() {
             scan = ScanStop::Deadline;
         }
 
@@ -1600,7 +1667,10 @@ impl Saturation {
     /// unconditionally keeps `step` bookkeeping simple. The match root is the
     /// class the rule matched against, i.e. `class_id` as passed in (cheap:
     /// already in hand at the call site).
-    fn commit(&mut self, rule_idx: RuleIdx, class_id: EClassId, proposal: Proposal) -> usize {
+    fn commit(&mut self, target: RewriteTarget, proposal: Proposal) -> usize {
+        let RewriteTarget {
+            rule_idx, class_id, ..
+        } = target;
         let action = proposal.action;
         // Counterfactual replay (docs/archive/plans/2026-09-01-guide-return-to-go.md
         // §4.1): a masked application is not counted, not recorded and not
@@ -1646,6 +1716,9 @@ impl Saturation {
 
         #[cfg(feature = "provenance-journal")]
         {
+            if let Some(observe) = &self.bindings.1.commits {
+                observe(target, self.applications);
+            }
             let minted_from = self.graph.num_classes() as u64;
             let opening = Opening {
                 binding: proposal.binding,
@@ -1736,6 +1809,131 @@ mod tests {
     use crate::egraph::extract::extract_dag;
     use crate::egraph::optimizer::{Budget, Optimizer};
 
+    #[test]
+    fn refresh_row_owns_the_cadence_and_saturation_identity() {
+        use crate::egraph::decision::{DecisionSchema, SearchModel, Site, budget};
+        use std::sync::{Arc, Mutex};
+        let stock = SearchModel::default();
+        let row = Site::Refresh.row();
+        assert!(budget(row));
+        assert!(!DecisionSchema::from_version(4).unwrap().includes(row));
+        assert!(DecisionSchema::current().includes(row));
+        let key = |m: &SearchModel| Optimizer::production().model(m).saturation_key().unwrap();
+        let fixed = stock.clone().with_refresh_interval(1.try_into().unwrap());
+        assert_ne!(key(&stock), key(&fixed));
+        assert_eq!(
+            key(&fixed),
+            key(&stock.reweighted([((row, "fixed"), 1)]).unwrap())
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let model = fixed.observe(move |o| {
+            if o.site == Site::Refresh {
+                record.lock().unwrap().push((o.inputs[2], o.score));
+            }
+        });
+        let mut g = Saturation::over(RuleSet::runtime());
+        let [x, y, z] = [0, 1, 2].map(|v| g.add(ENode::Var(v)));
+        for rhs in [y, z] {
+            let _ = g.add(ENode::apply(pixelflow_ir::OpKind::Add, &[x, rhs]));
+        }
+        let stats = g.saturate_ordered(
+            Limits {
+                iterations: 2,
+                minted: 100,
+                applications: Some(2),
+            },
+            &model.exploration,
+            model.evaluator(),
+        );
+        assert_eq!(stats.stop, SaturationStop::ApplicationBudget);
+        assert_eq!(stats.iterations, 2);
+        assert_eq!(*seen.lock().unwrap(), [(2, 1), (1, 1)]);
+    }
+
+    #[cfg(feature = "provenance-journal")]
+    #[test]
+    fn refresh_exposes_a_new_rule_before_the_second_admission() {
+        use crate::egraph::decision::SearchModel;
+        use pixelflow_ir::OpKind::Sub;
+        use std::sync::{Arc, Mutex};
+        let run = |interval: u64, rhs: u8| {
+            let mut g = Saturation::over(RuleSet::runtime());
+            let [x, y] = [0, 1].map(|i| g.add(ENode::Var(i)));
+            let a = g.add(ENode::apply(Sub, &[x, if rhs == 0 { x } else { y }]));
+            let b = g.add(ENode::apply(Sub, &[y, x]));
+            let tagged = g.tags(a).next().expect("first subtraction");
+            let initial = g.find_rewrite_matches();
+            assert!(initial.iter().any(|t| t.class_id == b));
+            assert!(
+                initial
+                    .iter()
+                    .all(|t| g.rules().rule(t.rule_idx).name() != "inverse-annihilation")
+            );
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let record = log.clone();
+            let model = SearchModel::default()
+                .with_edit_priority(move |e| match e.rules.rule(e.target.rule_idx).name() {
+                    "inverse-annihilation" => 0,
+                    "canonicalize" if e.target.tag == tagged => 1,
+                    _ => 2,
+                })
+                .reweighted([(
+                    ("exploration.refresh", "fixed"),
+                    interval.try_into().unwrap(),
+                )])
+                .unwrap()
+                .observe_edit_commits(move |t, n| record.lock().unwrap().push((t, n)));
+            let limits = Limits {
+                iterations: 5,
+                minted: 100,
+                applications: Some(2),
+            };
+            let stats = g.saturate_ordered(limits, &model.exploration, model.evaluator());
+            assert_eq!(stats.stop, SaturationStop::ApplicationBudget);
+            assert_eq!(g.application_count(), 2);
+            let log = log.lock().unwrap();
+            assert_eq!(log.len(), 2);
+            assert_eq!((log[0].0.tag, log[0].1, log[1].1), (tagged, 1, 2));
+            let enabled = g.rules().rule(log[1].0.rule_idx).name() == "inverse-annihilation";
+            assert_eq!(
+                enabled,
+                g.nodes(g.find(a)).any(|node| node.as_f32() == Some(0.0))
+            );
+            enabled
+        };
+        assert!(!run(2, 0));
+        assert!(run(1, 0));
+        assert!(!run(1, 1));
+    }
+
+    #[cfg(feature = "provenance-journal")]
+    #[test]
+    fn refreshing_a_noop_prefix_still_drains_the_frontier() {
+        use crate::egraph::decision::SearchModel;
+        use pixelflow_ir::OpKind::Add;
+        let mut g = Saturation::over(RuleSet::runtime());
+        let [x, y] = [0, 1].map(|i| g.add(ENode::Var(i)));
+        let a = g.add(ENode::apply(Add, &[x, y]));
+        let b = g.add(ENode::apply(Add, &[y, x]));
+        g.union(a, b);
+        g.rebuild();
+        let model = SearchModel::default()
+            .with_edit_priority(|_| 0)
+            .with_refresh_interval(1.try_into().unwrap());
+        let stats = g.saturate_ordered(
+            Limits {
+                iterations: 8,
+                minted: 50,
+                applications: Some(8),
+            },
+            &model.exploration,
+            model.evaluator(),
+        );
+        assert_eq!(stats.stop, SaturationStop::Quiesced);
+        assert_eq!(g.application_count(), 2);
+    }
+
     #[cfg(feature = "provenance-journal")]
     #[test]
     fn ordering_a_bound_edit_changes_the_commit_before_the_cut() {
@@ -1775,6 +1973,42 @@ mod tests {
         assert_eq!(run(Disposition::Rank(1)), [true, false]);
         assert_eq!(run(Disposition::Rank(2)), [false, true]);
         assert_eq!(run(Disposition::Withhold), [false, true]);
+    }
+
+    #[test]
+    fn joint_frontier_can_union_after_a_higher_ranked_edit_exceeds_growth() {
+        use crate::egraph::decision::SearchModel;
+        use pixelflow_ir::OpKind::Add;
+        let neutral = clock::RankTable::test_column(3072 + 256 + 1).neutral();
+        for model in [
+            SearchModel::default().with_refresh_interval(2.try_into().unwrap()),
+            SearchModel::default().with_rewrite_ranks(neutral.into()),
+        ] {
+            for feasible in [false, true] {
+                let mut g = Saturation::over(RuleSet::production());
+                let [x, y, z] = [0, 1, 2].map(|i| g.add(ENode::Var(i)));
+                let first = g.add(ENode::apply(Add, &[x, y]));
+                let later = g.add(ENode::apply(Add, &[x, z]));
+                let reverse = feasible.then(|| g.add(ENode::apply(Add, &[z, x])));
+                assert_eq!(g.find_rewrite_matches()[0].class_id, first);
+                let minted = g.graph.num_classes();
+                let limits = Limits {
+                    iterations: 1,
+                    minted,
+                    applications: Some(1),
+                };
+                let stats = g.saturate_ordered(limits, &model.exploration, model.evaluator());
+                assert_eq!(g.graph.num_classes(), minted);
+                if let Some(other) = reverse {
+                    assert_eq!(stats.stop, SaturationStop::ApplicationBudget);
+                    assert_eq!(g.application_count(), 1);
+                    assert_eq!(g.find(later), g.find(other));
+                } else {
+                    assert_eq!(stats.stop, SaturationStop::MintedCap);
+                    assert_eq!(g.application_count(), 0);
+                }
+            }
+        }
     }
 
     #[test]

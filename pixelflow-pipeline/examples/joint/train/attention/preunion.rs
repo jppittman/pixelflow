@@ -3,7 +3,8 @@
 //! target and allowance. Only the chosen action changes availability.
 //! The query is ordered structure and budget. IDs are for replay only.
 mod force;
-mod joint_sweep;
+pub(in crate::joint::train::attention) mod joint_sweep;
+mod path_experiment;
 use super::*;
 use crate::joint::flat;
 use pixelflow_codegen::dag_query::query;
@@ -196,10 +197,18 @@ fn optimizer() -> pixelflow_search::egraph::native::Optimizer {
     ProductionBaseline::optimizer(SHAPE).budget(Budget::Applications(CAP))
 }
 fn select(src: &Source, arm: Arm) -> Product {
+    select_with(src, arm, None)
+}
+fn select_with(src: &Source, arm: Arm, replay: Option<&path_experiment::Run>) -> Product {
     let start = Instant::now();
     let term = src.a.term(src.r);
     let mut opt = optimizer();
-    let audit = matches!(arm, Arm::Intervention(..));
+    let cap = replay.map_or(CAP, |run| run.cap);
+    if let Some(run) = replay {
+        assert!(matches!(arm, Arm::Stock), "multiple ranking paths");
+        opt = opt.model(&run.model).budget(Budget::Applications(cap));
+    }
+    let audit = matches!(arm, Arm::Intervention(..)) || replay.is_some_and(|run| run.audit);
     if audit {
         opt = opt.observe(Some(Box::new(KeepJournal)))
     }
@@ -220,8 +229,8 @@ fn select(src: &Source, arm: Arm) -> Product {
     );
     let stats = opt.saturate_term(&mut g);
     let search_ns = search_start.elapsed().as_nanos();
-    assert!(stats.applications <= CAP);
-    assert_eq!(stats.limits.applications, Some(CAP));
+    assert!(stats.applications <= cap);
+    assert_eq!(stats.limits.applications, Some(cap));
     let ex = Instant::now();
     let selected = opt.extract(&g, seed.root, stats);
     let (a, r) = selected.to_arena(&g, seed.root);
@@ -472,6 +481,7 @@ fn training_targets(mut visit: impl FnMut(&Source, RewriteTarget)) {
 
 pub fn run(mode: &str, dir: &Path) {
     match mode {
+        mode if mode.starts_with("paths-") => path_experiment::run(mode, dir),
         mode if mode.starts_with("direct-") || mode.starts_with("rows-") => {
             joint_sweep::direct::run(mode, dir)
         }

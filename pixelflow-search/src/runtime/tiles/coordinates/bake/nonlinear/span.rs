@@ -1,0 +1,175 @@
+//! Enclosures for label arguments in a finite pixel domain. A missing
+//! endpoint stays unbounded until an operator proves a bound of its own.
+//! In particular no frame uniform is specialized to its first binding.
+use super::*;
+mod norm;
+
+#[derive(Clone, Copy, Debug)]
+struct Span(f32, f32);
+
+impl Span {
+    const ANY: Self = Self(f32::NEG_INFINITY, f32::INFINITY);
+    const UNIT: Self = Self(-1., 1.);
+
+    fn support(self) -> Option<[i64; 2]> {
+        let bound = CENTER_LIMIT as f32;
+        (self.0 >= -bound && self.1 <= bound && self.0 <= self.1)
+            .then(|| [self.0.floor() as i64, self.1.floor() as i64])
+    }
+
+    fn neg(self) -> Self {
+        Self(-self.1, -self.0)
+    }
+
+    fn plus(self, y: Self) -> Self {
+        Self((self.0 + y.0).next_down(), (self.1 + y.1).next_up())
+    }
+
+    fn times(self, y: Self) -> Self {
+        let products = [self.0 * y.0, self.0 * y.1, self.1 * y.0, self.1 * y.1];
+        if products.iter().any(|p| p.is_nan()) {
+            return Self::ANY;
+        }
+        let lo = products.into_iter().fold(f32::INFINITY, f32::min);
+        let hi = products.into_iter().fold(f32::NEG_INFINITY, f32::max);
+        Self(lo.next_down(), hi.next_up())
+    }
+
+    fn square(self) -> Self {
+        let a = self.0 * self.0;
+        let b = self.1 * self.1;
+        let lo = if self.0 <= 0. && self.1 >= 0. {
+            0.
+        } else {
+            a.min(b).next_down().max(0.)
+        };
+        Self(lo, a.max(b).next_up())
+    }
+
+    fn infer(n: Term<'_>, bounds: &Enclosures<'_>) -> Self {
+        let values = &bounds.values;
+        let extent = bounds.extent;
+        use OpKind::*;
+        let k = n.kids();
+        let x = || values[k[0]];
+        let y = || values[k[1]];
+        match *n {
+            ExprData::Var(i @ 0..=1) => Self(0., (extent[usize::from(i)] as f32).next_up()),
+            ExprData::Const(Lit::Real(c)) if c.is_finite() => Self(c, c),
+            ExprData::Op(op) => match op {
+                Add => x().plus(y()),
+                Sub if norm::reflection(bounds, k[0], k[1]) => Self::UNIT,
+                Sub => x().plus(y().neg()),
+                Neg => x().neg(),
+                Abs => Self(0., (-x().0).max(x().1)),
+                Min => Self(x().0.min(y().0), x().1.min(y().1)),
+                Max => Self(x().0.max(y().0), x().1.max(y().1)),
+                If => Self(y().0.min(values[k[2]].0), y().1.max(values[k[2]].1)),
+                Floor => Self(x().0.floor(), x().1.floor()),
+                Sin | Cos => Self::UNIT,
+                Atan2 => {
+                    let hi = if y().0 >= 0. {
+                        core::f32::consts::FRAC_PI_2
+                    } else {
+                        core::f32::consts::PI
+                    };
+                    Self(-hi.next_up(), hi.next_up())
+                }
+                Sqrt if x().0 >= 0. => {
+                    Self(x().0.sqrt().next_down().max(0.), x().1.sqrt().next_up())
+                }
+                Mul if k[0] == k[1] => x().square(),
+                Mul if smooth(k[0], k[1], values) => Self(0., 1.),
+                Mul => {
+                    // (a*x)*x has the sign of a, even across a zero crossing.
+                    if k[0].kind() == Mul {
+                        let m = k[0].kids();
+                        if m[1] == k[1] {
+                            return values[m[0]].times(y().square());
+                        }
+                    }
+                    x().times(y())
+                }
+                MulAdd => x().times(y()).plus(values[k[2]]),
+                Div if y().0 > 0. && normalized(bounds, k[0], k[1]) => Self::UNIT,
+                Div if y().0 > 0. || y().1 < 0. => {
+                    x().times(Self(y().1.recip().next_down(), y().0.recip().next_up()))
+                }
+                _ => Self::ANY,
+            },
+            _ => Self::ANY,
+        }
+    }
+}
+
+// The cubic x²(3−2x) is monotone on the unit interval. Both uses must
+// refer to exactly the same argument.
+fn smooth(square: Term<'_>, linear: Term<'_>, values: &SideTable<Span>) -> bool {
+    if square.kind() != OpKind::Mul || linear.kind() != OpKind::Sub {
+        return false;
+    }
+    let x = square.kids()[0];
+    let m = linear.kids()[1];
+    x == square.kids()[1]
+        && values[x].0 >= 0.
+        && values[x].1 <= 1.
+        && matches!(*linear.kids()[0], ExprData::Const(Lit::Real(3.)))
+        && m.kind() == OpKind::Mul
+        && m.kids()[1] == x
+        && matches!(*m.kids()[0], ExprData::Const(Lit::Real(2.)))
+}
+
+// |±x / sqrt(x² + s)| ≤ 1 for nonnegative s and a positive denominator.
+// The component need not itself have a known range.
+fn normalized(bounds: &Enclosures<'_>, mut x: Term<'_>, norm: Term<'_>) -> bool {
+    let values = &bounds.values;
+    let arena = bounds.arena;
+    if norm.kind() != OpKind::Sqrt {
+        return false;
+    }
+    if x.kind() == OpKind::Neg {
+        x = x.kids()[0];
+    }
+    let mut pending = vec![norm.kids()[0]];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(n) = pending.pop() {
+        if !seen.insert(arena.id_of(n)) {
+            continue;
+        }
+        let k = n.kids();
+        if n.kind() == OpKind::Mul && k[0] == x && k[1] == x {
+            return true;
+        }
+        if n.kind() == OpKind::Add {
+            for i in 0..2 {
+                if values[k[1 - i]].0 >= 0. {
+                    pending.push(k[i]);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Forward facts are meaningful only on the original linked DAG at its
+/// frame extent. Unvisited and ineligible sites have no finite support.
+pub(super) struct Enclosures<'a> {
+    arena: &'a ExprArena,
+    extent: [u32; 2],
+    values: SideTable<Span>,
+}
+impl<'a> Enclosures<'a> {
+    pub(super) fn new(arena: &'a ExprArena, extent: [u32; 2]) -> Self {
+        Self {
+            arena,
+            extent,
+            values: arena.dag().side_table(Span::ANY),
+        }
+    }
+    pub(super) fn visit(&mut self, n: Term<'a>) {
+        self.values[n] = Span::infer(n, self);
+    }
+    pub(super) fn support(&self, id: ExprId) -> Option<[i64; 2]> {
+        self.values[self.arena.at(id)].support()
+    }
+}

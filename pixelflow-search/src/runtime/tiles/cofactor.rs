@@ -12,13 +12,7 @@ pub enum Arm {
     Else,
 }
 
-const COLUMNS: [u32; 5] = [
-    0xaaaa_aaaa,
-    0xcccc_cccc,
-    0xf0f0_f0f0,
-    0xff00_ff00,
-    0xffff_0000,
-];
+use crate::egraph::quotient::keys::COLUMNS;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Test {

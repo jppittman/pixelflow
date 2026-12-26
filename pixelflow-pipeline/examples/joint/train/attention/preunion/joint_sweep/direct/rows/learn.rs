@@ -3,6 +3,7 @@
 use super::*;
 use crate::joint::factorial::{Table, classes};
 use census::Case;
+pub(in crate::joint::train::attention) mod objective;
 pub(super) mod platform;
 pub(super) mod price;
 pub(super) mod priced;
@@ -290,13 +291,74 @@ impl Guidance<'_> {
     }
 }
 
+// During a coverage replay, retain the ordered inputs of the two consumers.
+// A query at an unrelated member of the same scope is not a training example.
+type SeenInputs = BTreeMap<usize, [BTreeSet<Vec<Key>>; 2]>;
+#[derive(Default)]
+struct Reads(Arc<Mutex<SeenInputs>>);
+impl Reads {
+    fn observe(&self, model: &SearchModel, case: &Case, names: [Control; 2]) -> SearchModel {
+        let [(a, scope), (b, other)] = names;
+        assert_eq!(scope, other);
+        let scope = scope.to_owned();
+        let rows = [a.to_owned(), b.to_owned()];
+        let i = case.index;
+        let sink = Arc::clone(&self.0);
+        let paths = case.keys[&scope]
+            .iter()
+            .map(|(k, _)| k.path.clone())
+            .collect::<BTreeSet<_>>();
+        let project = move |probe: &Probe<'_>| {
+            paths
+                .iter()
+                .filter_map(|path| {
+                    probe(path).map(|token| Key {
+                        path: path.clone(),
+                        token,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        if scope == "frame" {
+            // One inherited prior applies to both stages of this frame.
+            return model.clone().observe_focus(move |s, q| {
+                if s == "frame" {
+                    let keys = project(q);
+                    let mut data = sink.lock().expect("frame read receipt");
+                    for set in data.entry(i).or_default() {
+                        set.insert(keys.clone());
+                    }
+                }
+            });
+        }
+        let rows = Arc::new(rows);
+        model.clone().observe_local_reads(move |s, q| {
+            if s != scope {
+                return None;
+            }
+            let keys = project(q);
+            let sink = Arc::clone(&sink);
+            let rows = Arc::clone(&rows);
+            Some(Arc::new(move |name| {
+                if let Some(j) = rows.iter().position(|r| r == name) {
+                    sink.lock()
+                        .expect("coefficient receipt")
+                        .entry(i)
+                        .or_default()[j]
+                        .insert(keys.clone());
+                }
+            }))
+        })
+    }
+}
+
 struct Lab<'a> {
     job: Job<'a>,
     sources: Vec<Source>,
     aux: Option<Corpus>,
 }
 const ROUNDS: usize = 24;
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Outcome {
     ids: [usize; 4],
     charged: Vec<Value>,
@@ -305,6 +367,26 @@ struct Outcome {
     changes: [usize; 4],
     cost: [i64; 4],
 }
+fn medians(ids: [usize; 4], clocks: &[Vec<i128>; 4]) -> [i128; 4] {
+    if ids == [0; 4] {
+        return [1; 4];
+    }
+    ids.map(|id| {
+        let mut a: Vec<_> = (0..4)
+            .filter(|&k| ids[k] == id)
+            .flat_map(|k| clocks[k].iter().copied())
+            .collect();
+        assert!(
+            a.len() >= ROUNDS && a.len().is_multiple_of(ROUNDS),
+            "incomplete clocks"
+        );
+        a.sort_unstable();
+        a[a.len() / 2]
+            .checked_add(a[a.len() / 2 - 1])
+            .expect("median overflow")
+    })
+}
+
 struct Intervention<'a> {
     case: usize,
     axes: [Control<'a>; 2],
@@ -330,6 +412,11 @@ impl Outcome {
         }
     }
 }
+struct Measurement<'a> {
+    seed: u64,
+    seen: [Arc<Mutex<census::Visit>>; 4],
+    capture: Option<(&'a Reads, [Control<'a>; 2])>,
+}
 impl Lab<'_> {
     fn trial(&mut self, case: &Case, policy: &[Local; 4], seed: u64) -> Outcome {
         let seen: [_; 4] = std::array::from_fn(|_| Arc::new(Mutex::new(census::Visit::default())));
@@ -343,16 +430,32 @@ impl Lab<'_> {
             let model = census::at(policy[k].clone(), prior).model();
             census::observe(model, seen[k].clone())
         });
-        self.measure(case, &models, seen, seed)
+        self.measure(
+            case,
+            &models,
+            Measurement {
+                seen,
+                seed,
+                capture: None,
+            },
+        )
     }
 
     fn measure(
         &mut self,
         case: &Case,
         models: &[SearchModel; 4],
-        seen: [Arc<Mutex<census::Visit>>; 4],
-        seed: u64,
+        measurement: Measurement<'_>,
     ) -> Outcome {
+        let Measurement {
+            seed,
+            seen,
+            capture,
+        } = measurement;
+        assert!(
+            capture.is_none() || !case.auxiliary,
+            "pair calibration requires a CPU scene"
+        );
         let i = case.index;
         let mut extra = self.aux.as_mut();
         let mut charged = vec![];
@@ -365,7 +468,7 @@ impl Lab<'_> {
             let src = &self.sources[i];
             assert_eq!(src.name, case.name);
             let mut corners = models.each_ref().map(|m| self.job.compile(src, m));
-            let ids = classes(&corners, |a, b| a.image == b.image && a.changed(b) == 0);
+            let ids = classes(&corners, Program::same);
             charged = corners.iter().map(|c| c.log.clone()).collect();
             let changed = std::array::from_fn(|i| corners[0].changed(&corners[i]));
             let measured = if ids == [0; 4] {
@@ -376,8 +479,15 @@ impl Lab<'_> {
             // Finish all four clocks before a coverage replay can warm caches
             // or change the relative order of the timed compilations.
             for k in 0..4 {
-                self.job
-                    .verify_coverage(src, &models[k], &corners[k], seen[k].clone());
+                let traced = capture
+                    .filter(|_| k == 3)
+                    .map(|(reads, names)| reads.observe(&models[k], case, names));
+                self.job.verify_coverage(
+                    src,
+                    traced.as_ref().unwrap_or(&models[k]),
+                    &corners[k],
+                    seen[k].clone(),
+                );
             }
             measured
         };
@@ -409,19 +519,7 @@ impl Lab<'_> {
         let cost = if ids == [0; 4] {
             [0; 4]
         } else {
-            let t = ids.map(|id| {
-                let mut a: Vec<_> = (0..4)
-                    .filter(|&k| ids[k] == id)
-                    .flat_map(|k| clocks[k].iter().copied())
-                    .collect();
-                assert!(
-                    a.len() >= ROUNDS && a.len().is_multiple_of(ROUNDS),
-                    "incomplete clocks"
-                );
-                a.sort_unstable();
-                a[a.len() / 2] + a[a.len() / 2 - 1]
-            });
-            regret(t)
+            regret(medians(ids, &clocks))
         };
         Outcome {
             ids,
