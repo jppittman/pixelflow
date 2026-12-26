@@ -705,3 +705,52 @@ To include an earlier price vector as a transfer control, copy its
 `rows-priced-transfer-audit` in place of `rows-priced-audit` and include
 `transfer` in the timing rotation. Each audit creates a fresh image
 directory. Each single run checks against its corresponding saved archive.
+
+### Condition local decisions on platform prices
+
+The [conditional fitter](train/attention/preunion/joint_sweep/direct/rows/learn/platform.rs)
+starts at stock prices with no row changes. The [joint installer](../../../pixelflow-codegen/src/dag_attention/local/platform.rs)
+reads a bit `b` of a platform price and selects between two ordered
+subgraph tests `x` and `y` in the same scope. The Boolean response is
+`x XOR (b AND (x XOR y))`. Binding the platform resolves each switch to
+one test before the local evaluator sees any graphs. The same prices
+also supply operation, call and register costs.
+
+Use a fresh training directory. Every arm of this study uses ordinary
+rewrite order, without `rank.json`. The CPU census records this choice.
+Ranked and ordinary censuses cannot be exchanged.
+
+```sh
+set -eu
+export PIXELFLOW_SATURATION_CEILING_MS=15000
+mkdir study
+"$lab" preunion rows-platform-index study
+"$lab" preunion rows-joint study
+"$lab" preunion rows-conditional-audit study
+for arm in platform prices attention joint clamped; do
+    PF_COMPARE_BLOCK=0 "$lab" preunion "rows-conditional-${arm}-single" study
+done
+```
+
+The fitter samples up to five supporting training scenes per price and
+probe pair in each of two passes. It shares the static fitter’s 768
+application limit per search, four-corner measurement and two-window
+acceptance test. It records program identity, timing samples, coverage
+and the mixed gain in `joint.jsonl`. Only the audit and single runs use
+the twelve held-out scenes. The audit checks that no extra edit ranker ran.
+
+| Checkpoint | Operation prices | Probe selectors |
+| --- | --- | --- |
+| platform | stock | none |
+| prices | fitted | none |
+| attention | stock | fitted switches using stock bits |
+| joint | fitted | fitted switches using fitted bits |
+| clamped | fitted | fitted switches using stock bits |
+
+The clamped control exchanges the two probes wherever the selected
+price bit differs. This isolates the input to attention while keeping
+the fitted optimizer prices. These controls come from one fit.
+For independent fits, copy `index.jsonl` and `index.complete` from the
+platform census to separate fresh directories and run `rows-prices` or
+`rows-attention` in place of `rows-joint`. Each freezes the other group
+before generating any programs and saves its own `joint.json`.

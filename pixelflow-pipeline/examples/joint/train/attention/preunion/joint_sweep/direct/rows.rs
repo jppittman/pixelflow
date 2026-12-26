@@ -206,31 +206,54 @@ const PRICED: &[&str] = &[
 
 const ADAPTIVE: &[&str] = &["priced-static-original", "priced-static-adaptive"];
 
+const CONDITIONAL: &[&str] = &[
+    "conditional-platform",
+    "conditional-prices",
+    "conditional-attention",
+    "conditional-joint",
+    "conditional-clamped",
+];
+
+fn load_joint(d: &Path, name: &str) -> pixelflow_codegen::dag_attention::local::platform::Joint {
+    let p: pixelflow_codegen::dag_attention::local::platform::Joint = serde_json::from_str(
+        &read_to_string(d.join(format!("{name}.json"))).expect("missing priced policy"),
+    )
+    .expect("invalid priced policy");
+    assert_eq!(
+        u64::from(p.local.applications.get()),
+        CAP,
+        "wrong policy allowance"
+    );
+    p
+}
+
 fn model_for(d: &Path, label: &str) -> SearchModel {
+    if let Some(name) = label.strip_prefix("conditional-") {
+        assert!(
+            CONDITIONAL.contains(&label),
+            "unknown conditional checkpoint {name}"
+        );
+        return load_joint(d, name).model();
+    }
     if let Some(name) = label.strip_prefix("priced-") {
         assert!(
             PRICED.contains(&label) || ADAPTIVE.contains(&label) || label == "priced-transfer",
             "unknown static checkpoint {name}"
         );
-        let p: pixelflow_codegen::dag_attention::local::platform::Joint = serde_json::from_str(
-            &read_to_string(d.join(format!("{name}.json"))).expect("missing priced policy"),
-        )
-        .expect("invalid priced policy");
-        assert_eq!(
-            u64::from(p.local.applications.get()),
-            CAP,
-            "wrong policy allowance"
-        );
-        p.static_model()
-    } else {
-        mode(d, label).model()
+        return load_joint(d, name).static_model();
     }
+    mode(d, label).model()
 }
+
+fn uses_rank(label: &str) -> bool {
+    !matches!(label, "rows-platform" | "priced-platform") && !CONDITIONAL.contains(&label)
+}
+
 fn single(d: &Path, label: &str) {
     let model = model_for(d, label);
-    let rank = Rank::load(d);
+    let rank = uses_rank(label).then(|| Rank::load(d));
     let job = Job {
-        rank: (!matches!(label, "rows-platform" | "priced-platform")).then_some(&rank),
+        rank: rank.as_ref(),
     };
     let block: usize = std::env::var("PF_COMPARE_BLOCK").unwrap().parse().unwrap();
     let inputs = evaluation();
@@ -268,14 +291,17 @@ fn single(d: &Path, label: &str) {
     }
 }
 fn audit(d: &Path, arms: &[&str]) {
-    let rank = Rank::load(d);
+    let rank = arms
+        .iter()
+        .any(|label| uses_rank(label))
+        .then(|| Rank::load(d));
     let inputs = evaluation();
     create_dir(d.join("images")).unwrap();
     let mut log = File::create_new(d.join("coverage.jsonl")).unwrap();
     for &label in arms {
         let m = model_for(d, label);
         let job = Job {
-            rank: (!matches!(label, "rows-platform" | "priced-platform")).then_some(&rank),
+            rank: rank.as_ref().filter(|_| uses_rank(label)),
         };
         let mut ranked = 0;
         for src in &inputs {
@@ -310,17 +336,26 @@ pub(super) fn run(mode: &str, d: &Path) {
         "rows-fit" => learn::fit(d),
         "rows-contrast" => learn::contrast(d),
         "rows-audit" => audit(d, &["rows-platform", "rows-base", "rows-static", "rows"]),
+        "rows-platform-index" => census::inventory(d, census::TrainingSet::Platform),
+        "rows-joint" => learn::platform::fit(d, learn::price::Axes::Both),
+        "rows-prices" => learn::platform::fit(d, learn::price::Axes::Prices),
+        "rows-attention" => learn::platform::fit(d, learn::price::Axes::Attention),
+        "rows-conditional-audit" => audit(d, CONDITIONAL),
         "rows-static-prices" => learn::priced::fit(d),
         "rows-adaptive-audit" => audit(d, ADAPTIVE),
         "rows-priced-audit" => audit(d, PRICED),
         "rows-priced-transfer-audit" => audit(d, &[PRICED, &["priced-transfer"]].concat()),
-        s if s.starts_with("rows-priced-") && s.ends_with("-single") => single(
-            d,
-            s.strip_prefix("rows-")
-                .unwrap()
-                .strip_suffix("-single")
-                .unwrap(),
-        ),
+        s if (s.starts_with("rows-priced-") || s.starts_with("rows-conditional-"))
+            && s.ends_with("-single") =>
+        {
+            single(
+                d,
+                s.strip_prefix("rows-")
+                    .unwrap()
+                    .strip_suffix("-single")
+                    .unwrap(),
+            )
+        }
         s if s.ends_with("-single") => single(d, s.strip_suffix("-single").unwrap()),
         _ => panic!("unknown registry experiment {mode}"),
     }
@@ -331,6 +366,16 @@ mod tests {
     use super::*;
     use pixelflow_codegen::dag_attention::local::platform::Joint;
     use pixelflow_search::egraph::decision::{choice, pass};
+
+    #[test]
+    fn conditional_controls_keep_ordinary_rewrite_order() {
+        assert!(uses_rank("priced-joint"));
+        assert!(uses_rank("rows-static"));
+        assert!(!uses_rank("priced-platform"));
+        for label in CONDITIONAL {
+            assert!(!uses_rank(label));
+        }
+    }
 
     #[test]
     fn adaptive_pair_preserves_edit_rank_and_switches_shared_pricing() {

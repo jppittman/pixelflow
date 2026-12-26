@@ -3,6 +3,8 @@
 use super::*;
 use crate::joint::factorial::{Table, classes};
 use census::Case;
+pub(super) mod platform;
+pub(super) mod price;
 pub(super) mod priced;
 
 #[derive(Serialize, Clone)]
@@ -406,6 +408,9 @@ struct Batch<'a> {
     out: File,
 }
 fn cases(dir: &Path) -> Vec<Case> {
+    cases_at(dir, census::RANKED)
+}
+fn cases_at(dir: &Path, scene: &str) -> Vec<Case> {
     let cases: Vec<Case> = read_to_string(dir.join("index.jsonl"))
         .unwrap()
         .lines()
@@ -422,11 +427,9 @@ fn cases(dir: &Path) -> Vec<Case> {
     for case in &cases {
         assert_eq!(
             case.compiler_path,
-            if case.auxiliary {
-                "auxiliary"
-            } else {
-                "cpu-scene"
-            }
+            if case.auxiliary { "auxiliary" } else { scene },
+            "wrong census path for {}",
+            case.name
         );
     }
     cases
@@ -610,7 +613,7 @@ mod tests {
                 };
                 d.toggle(&mut model);
                 assert_eq!(model.gates.len(), 1);
-                let _ = model.model();
+                drop(model.model());
                 d.toggle(&mut model);
                 assert!(model.gates.is_empty());
             }

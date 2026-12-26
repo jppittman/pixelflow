@@ -1,0 +1,175 @@
+//! A measured four-corner comparison shared by the two platform fits.
+//! Each fit keeps its own graph probes, rewrite order and controls.
+use super::*;
+use pixelflow_codegen::dag_attention::local::platform::Joint;
+use pixelflow_ir::PlatformCostVector;
+
+pub(super) const PASSES: usize = 2;
+pub(super) const SEED: u64 = 92387;
+
+pub(super) fn columns(p: &Joint) -> Vec<usize> {
+    p.prices
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (name, _))| {
+            let allowed = OpKind::from_name(name)
+                .is_none_or(|op| PlatformCostVector::is_priced_real_op(op) && op != OpKind::Dwrt);
+            allowed.then_some(i)
+        })
+        .collect()
+}
+
+pub(super) enum Step {
+    Raise,
+    Lower,
+}
+
+pub(super) struct Price {
+    pub(super) column: usize,
+    pub(super) value: usize,
+}
+
+pub(super) fn propose(old: usize, step: Step) -> usize {
+    if old <= 1 || matches!(step, Step::Raise) {
+        old.checked_mul(2)
+            .expect("platform price overflow")
+            .max(old + 1)
+    } else {
+        old / 2
+    }
+}
+
+impl Price {
+    pub(super) fn next(policy: &Joint, column: usize, pass: usize) -> Self {
+        let step = if (column + pass).is_multiple_of(2) {
+            Step::Raise
+        } else {
+            Step::Lower
+        };
+        Self {
+            column,
+            value: propose(policy.prices[column].1, step),
+        }
+    }
+}
+
+// A frozen axis must disappear before timing, including from the
+// normalization against the fastest attainable program.
+#[derive(Clone, Copy)]
+pub(in super::super) enum Axes {
+    Prices = 1,
+    Attention = 2,
+    Both = 3,
+}
+impl Axes {
+    pub(super) fn pick(self, scores: [i64; 4]) -> usize {
+        (0usize..4)
+            .filter(|&k| k & self as usize == k)
+            .min_by_key(|&k| (Reverse(scores[k]), k.count_ones(), k))
+            .expect("missing incumbent")
+    }
+}
+
+pub(super) fn batch<'a>(dir: &Path, cases: &'a [Case], job: Job<'a>) -> Batch<'a> {
+    let sources = training();
+    assert_eq!(sources.len(), cases.len(), "incomplete CPU census");
+    for (i, (case, src)) in cases.iter().zip(&sources).enumerate() {
+        assert!(
+            case.index == i && !case.auxiliary && case.name == src.name,
+            "wrong CPU scene at index {i}"
+        );
+    }
+    Batch {
+        lab: Lab {
+            job,
+            sources,
+            aux: None,
+        },
+        cases,
+        next: SEED,
+        out: File::create_new(dir.join("joint.jsonl")).expect("fresh fit"),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Fit {
+    Static,
+    Conditional(Axes),
+}
+
+pub(super) struct Window<'a> {
+    pub(super) policies: &'a [Joint; 4],
+    pub(super) inputs: &'a [usize],
+    pub(super) fit: Fit,
+}
+
+impl Window<'_> {
+    fn compare(&self, bank: &mut Batch<'_>, stage: &str) -> [i64; 4] {
+        let models = match self.fit {
+            Fit::Static => self.policies.each_ref().map(Joint::static_model),
+            Fit::Conditional(_) => self.policies.each_ref().map(Joint::model),
+        };
+        let inputs = self.inputs;
+        let mut total = [0i64; 4];
+        for &i in inputs {
+            let case = &bank.cases[i];
+            assert!(!case.auxiliary, "expected complete CPU scenes");
+            let seed = bank.next;
+            bank.next += 1;
+            // Timing uses the production evaluator, without a tracing callback.
+            let result = bank.lab.measure(case, &models, Default::default(), seed);
+            let gain = gains(result.cost);
+            for j in 0..4 {
+                total[j] = total[j].checked_add(gain[j]).expect("gain overflow");
+            }
+            writeln!(
+                bank.out,
+                "{}",
+                json!({"stage":stage,"seed":seed,"name":case.name,"result":result,"gain":gain})
+            )
+            .unwrap();
+        }
+        total
+    }
+
+    pub(super) fn choose(&self, bank: &mut Batch<'_>) -> usize {
+        let active = match self.fit {
+            Fit::Static => Axes::Both,
+            Fit::Conditional(axes) => axes,
+        };
+        let scores = self.compare(bank, "fit");
+        let leader = active.pick(scores);
+        let check = (leader != 0).then(|| self.compare(bank, "repeat"));
+        let winner = check.map_or(0, |other| {
+            let combined = std::array::from_fn(|k| {
+                if k == 0 || (scores[k] > 0 && other[k] > 0) {
+                    scores[k].checked_add(other[k]).expect("total overflow")
+                } else {
+                    i64::MIN
+                }
+            });
+            active.pick(combined)
+        });
+        let mixed = i128::from(scores[3]) - i128::from(scores[2]) - i128::from(scores[1]);
+        writeln!(
+            bank.out,
+            "{}",
+            json!({"update":winner,"leader":leader,"gain":scores,
+             "repeat":check,"mixed_gain":mixed})
+        )
+        .expect("write confirmed gain");
+        winner
+    }
+}
+
+pub(super) fn replay(bank: &mut Batch<'_>, policies: &[Joint; 4], fit: Fit) {
+    let all = (0..bank.cases.len()).collect::<Vec<_>>();
+    let window = Window {
+        policies,
+        inputs: &all,
+        fit,
+    };
+    let final_gain = window.compare(bank, "replay");
+    eprintln!("training replay on {} scenes {final_gain:?}", all.len());
+    bank.out.sync_all().expect("flush contrasts");
+}
