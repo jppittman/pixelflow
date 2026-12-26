@@ -291,6 +291,7 @@ struct Ceilings {
     /// The cumulative application count at which the run stops.
     applications: Option<u64>,
     deadline: Option<Instant>,
+    refresh: Option<core::num::NonZeroU64>,
 }
 
 impl Ceilings {
@@ -301,6 +302,7 @@ impl Ceilings {
             minted: minted.min(HARD_MINTED_LIMIT),
             applications: None,
             deadline: None,
+            refresh: None,
         }
     }
 
@@ -975,6 +977,7 @@ impl Saturation {
             // `Instant + Duration::MAX` panics, so the deadline is optional
             // rather than "infinitely far away".
             deadline: timeout.map(|t| start + t),
+            refresh: None,
         };
         let ranks = evaluator.rewrite_ranks.as_deref().map(|table| {
             assert!(
@@ -984,16 +987,6 @@ impl Saturation {
             clock::RankTable::checked(&self.rules, table)
         });
         self.drained.clear();
-        if evaluator.refresh_interval.is_some() {
-            assert!(
-                ranks.is_some() || self.batch_edits(),
-                "frontier refresh requires ranked proposals"
-            );
-            assert!(
-                limits.applications.is_some(),
-                "frontier refresh requires bounded applications"
-            );
-        }
         self.graph.graph.allowance = ceilings.applications;
         let initial_applications = self.applications;
         let mut iterations = 0;
@@ -1029,6 +1022,17 @@ impl Saturation {
 
             // Each batch sees a single graph snapshot, with partial
             // rebuilds after commit and a full rebuild at the sweep boundary.
+            let refresh = decisions.refresh_interval(crate::egraph::decision::refresh::Inputs {
+                fixed: 1,
+                classes: self.graph.num_classes() as u128,
+                remaining: ceilings
+                    .applications
+                    .map_or(0, |cap| u128::from(cap - self.applications)),
+            });
+            let ceilings = Ceilings {
+                refresh,
+                ..ceilings
+            };
             let (unions, sweep) = self.sweep(Round {
                 ceilings: &ceilings,
                 policy,
@@ -1163,7 +1167,7 @@ impl Saturation {
         let mut total = 0;
         let mut sweep = ScanStop::Completed;
         let order = self.rule_order(ceilings.minted, policy, evaluator);
-        let width = if ranks.is_some() || self.batch_edits() {
+        let width = if ranks.is_some() || self.batch_edits() || ceilings.refresh.is_some() {
             order.len().max(1)
         } else {
             1
@@ -1377,8 +1381,8 @@ impl Saturation {
         // Exact growth per proposal on this snapshot. The sum remains an
         // estimate when several edits share newly created classes.
         let mut admit = |target: RewriteTarget, proposal: Proposal| {
-            if evaluator
-                .refresh_interval
+            if ceilings
+                .refresh
                 .is_some_and(|n| updates.len() as u64 >= n.get())
             {
                 return ScanStop::Refresh;
@@ -1402,9 +1406,7 @@ impl Saturation {
                 break;
             }
             scan = self.scan_rule(rule, &mut state, |target, proposal| {
-                if evaluator.refresh_interval.is_some()
-                    && self.drained.get(&target) == Some(&sweep_start)
-                {
+                if ceilings.refresh.is_some() && self.drained.get(&target) == Some(&sweep_start) {
                     return ScanStop::Completed;
                 }
                 #[cfg(feature = "provenance-journal")]
@@ -1515,8 +1517,8 @@ impl Saturation {
             }
         }
         let mut unions = 0;
-        let mut changes =
-            (ranks.is_some() || self.batch_edits()).then(|| vec![0; self.rules.len()]);
+        let mut changes = (ranks.is_some() || self.batch_edits() || ceilings.refresh.is_some())
+            .then(|| vec![0; self.rules.len()]);
         let mut changed = evaluator
             .has_local_focus()
             .then(|| vec![None; self.rules.len()]);
@@ -1526,7 +1528,7 @@ impl Saturation {
                 class_id: class,
                 ..
             } = target;
-            if evaluator.refresh_interval.is_some() {
+            if ceilings.refresh.is_some() {
                 self.drained.insert(target, sweep_start);
             }
             assert!(
@@ -1793,6 +1795,48 @@ mod tests {
     use crate::egraph::extract::extract_dag;
     use crate::egraph::optimizer::{Budget, Optimizer};
 
+    #[test]
+    fn refresh_row_owns_the_cadence_and_saturation_identity() {
+        use crate::egraph::decision::{DecisionSchema, SearchModel, Site, budget};
+        use std::sync::{Arc, Mutex};
+        let stock = SearchModel::default();
+        let row = Site::Refresh.row();
+        assert!(budget(row));
+        assert!(!DecisionSchema::from_version(4).unwrap().includes(row));
+        assert!(DecisionSchema::current().includes(row));
+        let key = |m: &SearchModel| Optimizer::production().model(m).saturation_key().unwrap();
+        let fixed = stock.clone().with_refresh_interval(1.try_into().unwrap());
+        assert_ne!(key(&stock), key(&fixed));
+        assert_eq!(
+            key(&fixed),
+            key(&stock.reweighted([((row, "fixed"), 1)]).unwrap())
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let model = fixed.observe(move |o| {
+            if o.site == Site::Refresh {
+                record.lock().unwrap().push((o.inputs[2], o.score));
+            }
+        });
+        let mut g = Saturation::over(RuleSet::runtime());
+        let [x, y, z] = [0, 1, 2].map(|v| g.add(ENode::Var(v)));
+        for rhs in [y, z] {
+            let _ = g.add(ENode::apply(pixelflow_ir::OpKind::Add, &[x, rhs]));
+        }
+        let stats = g.saturate_ordered(
+            Limits {
+                iterations: 2,
+                minted: 100,
+                applications: Some(2),
+            },
+            &model.exploration,
+            model.evaluator(),
+        );
+        assert_eq!(stats.stop, SaturationStop::ApplicationBudget);
+        assert_eq!(stats.iterations, 2);
+        assert_eq!(*seen.lock().unwrap(), [(2, 1), (1, 1)]);
+    }
+
     #[cfg(feature = "provenance-journal")]
     #[test]
     fn refresh_exposes_a_new_rule_before_the_second_admission() {
@@ -1820,7 +1864,11 @@ mod tests {
                     "canonicalize" if e.target.tag == tagged => 1,
                     _ => 2,
                 })
-                .with_refresh_interval(interval.try_into().unwrap())
+                .reweighted([(
+                    ("exploration.refresh", "fixed"),
+                    interval.try_into().unwrap(),
+                )])
+                .unwrap()
                 .observe_edit_commits(move |t, n| record.lock().unwrap().push((t, n)));
             let limits = Limits {
                 iterations: 5,
