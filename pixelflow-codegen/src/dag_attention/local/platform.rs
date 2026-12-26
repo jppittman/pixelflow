@@ -230,7 +230,7 @@ mod tests {
                 token: 0,
             }],
         });
-        let _ = p.static_model();
+        drop(p.static_model());
     }
 
     #[test]
@@ -271,13 +271,21 @@ mod tests {
         let site = |path: &[u16]| (path == [0]).then_some(47);
         p.interactions.push(sw.clone());
         let old = p.project().gates[0].selects(&site);
-        assert_eq!(p.model().costs.cost(OpKind::Gather), a);
+        let before = p.model();
+        assert_eq!(before.costs.cost(OpKind::Gather), a);
         p.prices[i].1 = other;
         let rebound = p.model();
         assert_eq!(rebound.costs.cost(OpKind::Gather), other);
         assert_ne!(old, p.project().gates[0].selects(&site));
         assert_eq!(p.interactions, [sw]);
-        assert_ne!(rebound.coefficients(), initial.coefficients());
+        let choice = |model: &SearchModel| {
+            model
+                .focused_query("extract", &site)
+                .costs
+                .extraction
+                .choice
+        };
+        assert_ne!(choice(&before), choice(&rebound));
         p.interactions.clear();
         assert_eq!(
             p.model().costs.platform_vector(),
@@ -291,6 +299,6 @@ mod tests {
     fn reordered_prices_fail_before_installation() {
         let mut p = empty();
         p.prices.swap(0, 1);
-        let _ = p.model();
+        drop(p.model());
     }
 }
