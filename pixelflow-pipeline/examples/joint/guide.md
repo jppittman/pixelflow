@@ -646,6 +646,14 @@ policy in the same training cases. Use a fresh `contrast.jsonl` and
 `contrast.json` for this diagnostic. Compare the resulting checkpoint
 with `rows.json` before attributing any change to the extra probes.
 
+### Replay the adaptive static plane policy
+
+The [paired checkpoints](checkpoints/adaptive/README.md) isolate a regression
+in static extraction. They share one frozen rewrite ranker. Use
+`rows-adaptive-audit` to evaluate their installed prices on the same twelve
+CPU scenes before timing. This uses the [joint installer](../../../pixelflow-codegen/src/dag_attention/local/platform.rs)
+and the production shared extractor.
+
 ### Static decisions with independently fitted platform prices
 
 Reproduce with the release `joint_credit` example and the CPU training

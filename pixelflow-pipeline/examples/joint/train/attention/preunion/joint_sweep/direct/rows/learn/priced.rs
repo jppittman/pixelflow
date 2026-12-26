@@ -21,8 +21,18 @@ fn columns(p: &Joint) -> Vec<usize> {
         .collect()
 }
 
-fn propose(old: usize, up: bool) -> usize {
-    if old <= 1 || up {
+enum Step {
+    Raise,
+    Lower,
+}
+
+struct Price {
+    column: usize,
+    value: usize,
+}
+
+fn propose(old: usize, step: Step) -> usize {
+    if old <= 1 || matches!(step, Step::Raise) {
         old.checked_mul(2)
             .expect("platform price overflow")
             .max(old + 1)
@@ -31,7 +41,7 @@ fn propose(old: usize, up: bool) -> usize {
     }
 }
 
-fn alternatives(p: &Joint, col: usize, new: usize, axis: &Direction) -> [Joint; 4] {
+fn alternatives(p: &Joint, price: Price, axis: &Direction) -> [Joint; 4] {
     assert!(
         axis.key.is_none() && !axis.complement,
         "conditional intervention"
@@ -39,7 +49,7 @@ fn alternatives(p: &Joint, col: usize, new: usize, axis: &Direction) -> [Joint; 
     std::array::from_fn(|k| {
         let mut q = p.clone();
         if k & 1 != 0 {
-            q.prices[col].1 = new;
+            q.prices[price.column].1 = price.value;
         }
         if k & 2 != 0 {
             axis.toggle(&mut q.local);
@@ -48,7 +58,13 @@ fn alternatives(p: &Joint, col: usize, new: usize, axis: &Direction) -> [Joint; 
     })
 }
 
-fn compare(bank: &mut Batch<'_>, policies: &[Joint; 4], inputs: &[usize], stage: &str) -> [i64; 4] {
+struct Window<'a> {
+    inputs: &'a [usize],
+    stage: &'static str,
+}
+
+fn compare(bank: &mut Batch<'_>, policies: &[Joint; 4], window: Window<'_>) -> [i64; 4] {
+    let Window { inputs, stage } = window;
     let models = policies.each_ref().map(Joint::static_model);
     let mut total = [0i64; 4];
     for &i in inputs {
@@ -143,19 +159,44 @@ pub(in super::super) fn fit(dir: &Path) {
             let (term, available) = &choices[i % choices.len()];
             let col = slots[i % slots.len()];
             let (name, old) = &policy.prices[col];
-            let up = (col + pass).is_multiple_of(2);
-            let new = propose(*old, up);
+            let direction = if (col + pass).is_multiple_of(2) {
+                Step::Raise
+            } else {
+                Step::Lower
+            };
+            let new = propose(*old, direction);
             let mut sites = available.clone();
             rng.shuffle(&mut sites);
             sites.truncate(CONTEXTS);
-            let proposals = alternatives(&policy, col, new, term);
+            let proposals = alternatives(
+                &policy,
+                Price {
+                    column: col,
+                    value: new,
+                },
+                term,
+            );
             writeln!(bank.out,"{}",json!({"step":step,"pass":pass,"column":name,"old":old,"new":new,"row":term,"sites":sites})).unwrap();
-            let scores = compare(&mut bank, &proposals, &sites, "fit");
+            let scores = compare(
+                &mut bank,
+                &proposals,
+                Window {
+                    inputs: &sites,
+                    stage: "fit",
+                },
+            );
             let leader = pick(scores);
             // Only accept improvements that win a second set of timing
             // windows. The selected parameter step remains a joint step.
             let check = if leader != 0 {
-                Some(compare(&mut bank, &proposals, &sites, "repeat"))
+                Some(compare(
+                    &mut bank,
+                    &proposals,
+                    Window {
+                        inputs: &sites,
+                        stage: "repeat",
+                    },
+                ))
             } else {
                 None
             };
@@ -173,7 +214,7 @@ pub(in super::super) fn fit(dir: &Path) {
                 bank.out,
                 "{}",
                 json!({"update":winner,"leader":leader,"gain":scores,
-                "repeat":check,"mixed_gain":scores[3]-scores[2]-scores[1]})
+                "repeat":check,"mixed_gain":i128::from(scores[3])-i128::from(scores[2])-i128::from(scores[1])})
             )
             .unwrap();
             eprintln!(
@@ -197,7 +238,14 @@ pub(in super::super) fn fit(dir: &Path) {
     save(dir, "joint.json", &policy);
     let models = [initial, stack, fitted, policy];
     let all = (0..cases.len()).collect::<Vec<_>>();
-    let final_gain = compare(&mut bank, &models, &all, "replay");
+    let final_gain = compare(
+        &mut bank,
+        &models,
+        Window {
+            inputs: &all,
+            stage: "replay",
+        },
+    );
     eprintln!("training replay on {} scenes {final_gain:?}", all.len());
     bank.out.sync_all().expect("flush contrasts");
 }
@@ -209,14 +257,24 @@ mod tests {
     fn static_contrast_is_crossed() {
         let p = Joint::new(blank());
         let col = columns(&p)[0];
-        let new = propose(p.prices[col].1, true);
+        let new = propose(p.prices[col].1, Step::Raise);
         let axis = Direction {
             row: "costs.extraction.choice".into(),
             scope: "extract".into(),
             key: None,
             complement: false,
         };
-        for (k, v) in alternatives(&p, col, new, &axis).iter().enumerate() {
+        for (k, v) in alternatives(
+            &p,
+            Price {
+                column: col,
+                value: new,
+            },
+            &axis,
+        )
+        .iter()
+        .enumerate()
+        {
             assert_eq!(v.prices[col].1 == new, k & 1 != 0);
             assert_eq!(v.local.gates.len(), k >> 1);
             let _ = v.static_model();

@@ -204,16 +204,23 @@ const PRICED: &[&str] = &[
     "priced-joint",
 ];
 
+const ADAPTIVE: &[&str] = &["priced-static-original", "priced-static-adaptive"];
+
 fn model_for(d: &Path, label: &str) -> SearchModel {
     if let Some(name) = label.strip_prefix("priced-") {
         assert!(
-            PRICED.contains(&label) || label == "priced-transfer",
+            PRICED.contains(&label) || ADAPTIVE.contains(&label) || label == "priced-transfer",
             "unknown static checkpoint {name}"
         );
         let p: pixelflow_codegen::dag_attention::local::platform::Joint = serde_json::from_str(
             &read_to_string(d.join(format!("{name}.json"))).expect("missing priced policy"),
         )
         .expect("invalid priced policy");
+        assert_eq!(
+            u64::from(p.local.applications.get()),
+            CAP,
+            "wrong policy allowance"
+        );
         p.static_model()
     } else {
         mode(d, label).model()
@@ -304,6 +311,7 @@ pub(super) fn run(mode: &str, d: &Path) {
         "rows-contrast" => learn::contrast(d),
         "rows-audit" => audit(d, &["rows-platform", "rows-base", "rows-static", "rows"]),
         "rows-static-prices" => learn::priced::fit(d),
+        "rows-adaptive-audit" => audit(d, ADAPTIVE),
         "rows-priced-audit" => audit(d, PRICED),
         "rows-priced-transfer-audit" => audit(d, &[PRICED, &["priced-transfer"]].concat()),
         s if s.starts_with("rows-priced-") && s.ends_with("-single") => single(
@@ -315,5 +323,56 @@ pub(super) fn run(mode: &str, d: &Path) {
         ),
         s if s.ends_with("-single") => single(d, s.strip_suffix("-single").unwrap()),
         _ => panic!("unknown registry experiment {mode}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pixelflow_codegen::dag_attention::local::platform::Joint;
+    use pixelflow_search::egraph::decision::{choice, pass};
+
+    #[test]
+    fn adaptive_pair_preserves_edit_rank_and_switches_shared_pricing() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/joint/checkpoints/adaptive");
+        let _rank = Rank::load(&dir);
+        let [original, adaptive] = ["static-original.json", "static-adaptive.json"].map(|name| {
+            let joint: Joint =
+                serde_json::from_str(&read_to_string(dir.join(name)).unwrap()).unwrap();
+            assert_eq!(u64::from(joint.local.applications.get()), CAP);
+            assert!(joint.interactions.is_empty());
+            joint
+        });
+        assert_eq!(original.prices, adaptive.prices);
+        // Keep the target's structural costs on non-NEON test hosts.
+        let [old, new] = [original, adaptive].map(|joint| {
+            let model = Joint::new(joint.local).static_model();
+            let local = model.focused_query("extract", &|_| panic!("static gate probed the graph"));
+            local.costs.extraction.clone()
+        });
+        assert_eq!(old.run_shared.classes, 4);
+        assert_eq!(old.choice.tree, 2);
+        assert_eq!(old.choice.nodes, 4);
+        assert_eq!(
+            new.run_shared,
+            pass::Weights {
+                fixed: 4096,
+                ..pass::Weights::ZERO
+            }
+        );
+        assert_eq!(
+            new.keep_tree,
+            pass::Weights {
+                classes: 1,
+                ..pass::Weights::ZERO
+            }
+        );
+        assert_eq!(
+            new.choice,
+            choice::Weights {
+                dag: 1,
+                ..choice::Weights::ZERO
+            }
+        );
     }
 }
