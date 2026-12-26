@@ -224,3 +224,35 @@ fn rule_identity_survives_matching_and_checkpoint_without_case_ids() {
     p.context = "different snapshot".to_string();
     assert_eq!(learned, fit(&[p], Mode::Current));
 }
+
+#[test]
+fn paths_reject_conflicting_observations_instead_of_silently_tying() {
+    let first = fork(2, [1, 2]);
+    let [win, lose] = first.keys;
+    let cases = [(win, true), (lose, false)];
+    assert_eq!(interpolate(&cases, Mode::Current), Err(1));
+    let future = interpolate(&cases, Mode::Future).expect("observable future");
+    assert_eq!(future.priority(&cases[0].0), 0);
+    assert_eq!(future.priority(&cases[1].0), 1);
+}
+
+#[test]
+fn one_compiled_prefix_policy_for_both_steps_and_partial_words() {
+    let mut observations = vec![];
+    for budget in [1, 2] {
+        let [a, b] = fork(budget, [1, 2]).keys;
+        observations.extend([(a, budget == 2), (b, budget == 1)]);
+    }
+    let h =
+        interpolate(&observations, Mode::Future).expect("budget must separate the two decisions");
+    let live = packed::Packed::compile(&h);
+    for (i, slice) in observations.chunks_exact(2).enumerate() {
+        let sample = (0..65).map(|j| slice[j % 2].0.clone()).collect::<Vec<_>>();
+        let scores = h.packed(&sample);
+        for (j, k) in sample.iter().enumerate() {
+            let y = u8::try_from((i + j + 1) % 2).unwrap();
+            assert_eq!(scores[j], y);
+            assert_eq!(live.priority(k), y);
+        }
+    }
+}

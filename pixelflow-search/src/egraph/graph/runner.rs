@@ -1851,6 +1851,57 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), [(2, 1), (1, 1)]);
     }
 
+    #[test]
+    fn scheduled_refresh_consumes_the_original_allowance() {
+        use crate::egraph::decision::{SearchModel, Site};
+        use std::sync::{Arc, Mutex};
+        let mut g = Saturation::over(RuleSet::runtime());
+        let [x, y, z] = [0, 1, 2].map(|v| g.add(ENode::Var(v)));
+        for rhs in [y, z] {
+            let _ = g.add(ENode::apply(pixelflow_ir::OpKind::Add, &[x, rhs]));
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let events = seen.clone();
+        let model = SearchModel::default()
+            .with_refresh_interval(2.try_into().unwrap())
+            .with_scheduler(|rows| {
+                rows.iter()
+                    .map(|r| {
+                        if r.site != Site::Refresh {
+                            return r.score;
+                        }
+                        let i = r
+                            .columns
+                            .iter()
+                            .position(|c| *c == "remaining")
+                            .expect("allowance");
+                        if r.inputs[i] == 2 { 1 } else { 100 }
+                    })
+                    .collect()
+            })
+            .observe(move |r| {
+                if r.site == Site::Refresh {
+                    events
+                        .lock()
+                        .unwrap()
+                        .push((r.score, r.priority.expect("unscheduled refresh")));
+                }
+            });
+        let stats = g.saturate_ordered(
+            Limits {
+                iterations: 2,
+                minted: 100,
+                applications: Some(2),
+            },
+            &model.exploration,
+            model.evaluator(),
+        );
+        assert_eq!(stats.stop, SaturationStop::ApplicationBudget);
+        assert_eq!(stats.iterations, 2);
+        assert_eq!(g.application_count(), 2);
+        assert_eq!(*seen.lock().unwrap(), [(2, 1), (2, 100)]);
+    }
+
     #[cfg(feature = "provenance-journal")]
     #[test]
     fn refresh_exposes_a_new_rule_before_the_second_admission() {

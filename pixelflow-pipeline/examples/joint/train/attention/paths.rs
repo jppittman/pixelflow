@@ -184,9 +184,37 @@ impl Head {
         out.sync_all().expect("sync path checkpoint");
     }
     pub(crate) fn load(path: &Path) -> Self {
+        let h = Self::read(path);
+        assert!(
+            !h.has_ordered(),
+            "ordered prefix model requires the ordered DAG reader"
+        );
+        h
+    }
+    pub(crate) fn load_ordered(path: &Path) -> Self {
+        let h = Self::read(path);
+        assert!(
+            h.has_ordered() && h.mode == Mode::Current,
+            "expected an ordered prefix model"
+        );
+        h
+    }
+    fn has_ordered(&self) -> bool {
+        self.weights
+            .iter()
+            .any(|w| w.atom.as_ref().is_some_and(|a| a.0.starts_with(&[2, 8])))
+    }
+    fn read(path: &Path) -> Self {
         let file = File::open(path).expect("open path checkpoint");
         let head: Self = serde_json::from_reader(file).expect("decode path checkpoint");
         head.check();
+        assert!(
+            !head.weights.iter().any(|w| w
+                .atom
+                .as_ref()
+                .is_some_and(|a| a.0.starts_with(&[3, u16::MAX]))),
+            "offline continuation probes cannot be served by a normal matcher"
+        );
         head
     }
 }
@@ -435,6 +463,78 @@ pub(crate) fn fit(pairs: &[Pair], mode: Mode) -> Head {
     }
     eprintln!("PATH_FIT {:?} {:?}", mode, head.evidence);
     head
+}
+
+pub(crate) mod packed;
+
+// Diagnostic inverse problem: which measured two-step paths can the current
+// linear head realize at both budget queries? Prefix members must rank
+// behind the chosen move, later members are unconstrained (stable ties).
+// Contradictions are reported, never replaced with unobserved clocks.
+pub(crate) fn interpolate(rows: &[(Key, bool)], mode: Mode) -> Result<Head, usize> {
+    type Column = (u64, Option<Atom>);
+    let mut basis: BTreeMap<Column, (BTreeSet<Column>, bool)> = BTreeMap::new();
+    for (i, (key, target)) in rows.iter().enumerate() {
+        assert!(
+            matches!(key.remaining, 1 | 2),
+            "teaching experiment needs two queries"
+        );
+        let mut active = key
+            .support
+            .iter()
+            .filter(|a| mode.sees(a))
+            .map(|a| (key.remaining, Some(a.clone())))
+            .collect::<BTreeSet<_>>();
+        active.insert((key.remaining, None));
+        let mut rhs = *target;
+        loop {
+            let Some(first) = active.first().cloned() else {
+                if rhs {
+                    return Err(i);
+                }
+                break;
+            };
+            if let Some((row, out)) = basis.get(&first) {
+                active = active.symmetric_difference(row).cloned().collect();
+                rhs ^= out;
+            } else {
+                basis.insert(first, (active, rhs));
+                break;
+            }
+        }
+    }
+    let mut chosen = BTreeSet::new();
+    for (id, (row, out)) in basis.iter().rev() {
+        if row.intersection(&chosen).fold(*out, |r, _| !r) {
+            chosen.insert(id.clone());
+        }
+    }
+    let mut projected = BTreeMap::new();
+    for (query, atom) in chosen {
+        *projected.entry(atom).or_insert(0u64) |= query;
+    }
+    let model = Head {
+        format: FORMAT.into(),
+        mode,
+        weights: projected
+            .into_iter()
+            .map(|(atom, budget)| Weight {
+                atom,
+                budget,
+                bias: false,
+            })
+            .collect(),
+        evidence: Evidence::default(),
+    };
+    model.check();
+    for (k, y) in rows {
+        assert_eq!(
+            model.priority(k) == 0,
+            *y,
+            "failed to reconstruct an admitted preference"
+        );
+    }
+    Ok(model)
 }
 
 #[cfg(test)]
