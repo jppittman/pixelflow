@@ -9,7 +9,7 @@ you can tell whether your own number is good.
 | You are writing | Write it in | It has type |
 |---|---|---|
 | Shape geometry: distances, angles, local frames, repetition | `kernel!` | `f32` (a signed distance, negative inside), a record of them, or a `bool` mask |
-| A `[0, 1]` coverage or opacity | host, from the kernel's `f32` | `Unit` (`Unit::ramp`, `Unit::smooth`, `sdf::aa`) |
+| A `[0, 1]` coverage or opacity | host, from the kernel's `f32` | `Unit` (`Unit::ramp`, `Unit::smooth`). `sdf::aa`, `crisp` and `bloom` return a `Kernel` already in `[0, 1]`; pass it to `tint` as it is, without `Unit::clamp` |
 | Colour: paint a distance, blend layers | host | `Rgba` (`sdf::paint`, `colors::tint`, `Rgba::mix`, `over`) |
 | Choosing whole colours by region; the bounding guard | `kernel!` entry returning `Rgba`, or host `Rgba::select` | `Rgba` |
 | Placement of a finished value | host `Map`, or `.at` / `with` in `kernel!` | same as its input |
@@ -19,7 +19,8 @@ Inside `kernel!` an `Rgba` can only be chosen (`if` / `.select`), placed
 `Rgba::new` inside the block, so a kernel returns reals and the host turns
 them into coverage and colour. Host code that wires library values together
 (`Map::translate(..).pull(&rgba)`, `paint(..)`, `uniform.kernel()`) is the
-intended form. What does not belong on the host is shape arithmetic spelled
+intended form, and so is one scaling of a uniform on its way into a library
+call (`Map::rotate(clock.kernel().mul(&0.5.into()))`). What does not belong on the host is shape arithmetic spelled
 with `Kernel::x().sub(..).mul(..)`.
 
 ## 1. A scene that animates: uniforms into `compile_scene`
@@ -92,7 +93,8 @@ Things this recipe decides for you:
   entry `f32` parameter that is a uniform (any entry returning `f32` or a
   record) and is not named in `compile_scene`'s list keeps its default on every
   frame, with no error. If your picture does not move, this is the first thing
-  to check.
+  to check. The opposite mistake is loud: naming a uniform the scene never
+  reads is refused with `unknown scene input`.
 - **Which parameter spelling takes a host kernel.** In an entry returning
   `f32`, a record or `bool`: `t: impl Fn(f32, f32) -> f32`, read as `t(X, Y)`.
   In an entry returning `Rgba` (or another library field): plain `t: f32`;
@@ -215,9 +217,11 @@ kernel! {
   use it only for this.
 - **A fold costs its body once per index per pixel.** Guard the body
   (`if near { .. } else { identity }`) when each copy covers a small part of
-  the frame, or fold the plane instead of the shape: `Map::fold_radial(n)`
-  draws one copy in one sector and costs the same for any `n` (24 copies:
-  1.0 ms against 4.15 ms), for copies that are identical and do not overlap.
+  the frame. For many identical copies that do not overlap, fold the plane
+  instead of the shape: `Map::fold_radial(n)` draws one copy in one sector and
+  costs the same for any `n`. It pays off only when `n` is large: 24 copies
+  measured 1.0 ms against 2.05 ms for the literal-bound fold, while for 5
+  copies the fold was the faster of the two.
 - **The monoids are sum, product, min, max, any, all.** There is no "over"
   fold. `max` of coverages gives a union with exact outer edges; where copies
   of different brightness overlap, the brighter wins and the inner edge is
@@ -225,7 +229,7 @@ kernel! {
 
 ## 5. What a frame should cost
 
-One thread, nanoseconds per pixel (multiply by width × height):
+One thread, nanoseconds per pixel of the whole frame (frame time ÷ (width × height)), not per covered pixel:
 
 | Scene | ns per pixel |
 |---|---|
