@@ -614,8 +614,11 @@ missing complement support in the second.
 
 In each of two rounds, compare a constant gate and a path-dependent gate on
 the same row pairs, input cases and seeds. Interleave the two fits in ABBA
-order. Both start at platform prices and subsequently keep their own learned
-updates. Each intervention times four complete continuations in the order
+order. Freeze both schedules before either arm runs. In round two, use
+observations from both first-round arms to nominate up to one pair per
+four eligible rows. Reserve the remaining rows for ordinary exploration.
+Both fits start at platform prices and keep their own updates. Each
+intervention times four complete continuations in the order
 00, 10, 01 and 11. A common native image can share its clock samples.
 If a mixed contrast cancels but a main effect remains, recover it with the
 corresponding pair. Relative timing regret gives each measured input a vote
@@ -671,17 +674,25 @@ for arm in platform base static prices stack fitted joint; do
 done
 ```
 
-For each training step, render the incumbent and cross a proposed integer
-platform price with a static row toggle in the same supported scenes. The
-four complete programs share the frozen edit ranker and compiler limits.
-Use the existing paired clock and Boolean regret calculation. Keep the
-incumbent unless a change reduces aggregate regret in two timing windows.
-The two shuffled passes sample up to four contexts per pair. The result
-is a local fit, with no claim of optimality. The replay uses all CPU
-training scenes. Training writes the costs, emitted program equivalence
-groups, individual clocks, row coverage and accepted changes to
-`joint.jsonl`. The separate coverage replay must reconstruct the same
-archive as each uninstrumented program.
+The first sweep crosses an integer platform price with a supported static
+row. Both parallel edges of the four-corner comparison yield
+[dependency evidence](../../../docs/compiler/2026-12-25-decision-dependencies.md).
+The second sweep can spend up to half its slots testing the best supported
+pairs from that evidence, including pairs of rows from different stages.
+The remaining slots sample price and row combinations. Each comparison
+uses up to four scenes, a fixed incumbent, frozen edit ranker and identical
+compiler limits. A change must win two timing windows on those scenes.
+
+The fit records the axes, inputs, measured clocks, program equivalence
+classes, observations and updates in `joint.jsonl`. The coverage replay
+must reconstruct the same archive as the uninstrumented program. When a
+sweep has support, `nominations-<pass>.json` records the ordered pairs
+and their evidence. The four `probe-<pass>-<corner>.json` checkpoints
+apply the leading hypothesis to the original static seed for evaluation
+on another workload. Timing that probe cannot change the fitted checkpoint.
+The last replay reports the combined fit on the full CPU training set.
+The separate conditional platform fit keeps its original price and probe
+pairing, ordinary rewrite order and frozen-axis controls.
 
 Each output is a `local::platform::Joint` checkpoint. `static_model()`
 validates the ordered platform vector and requires constant row gates.

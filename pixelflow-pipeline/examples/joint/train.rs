@@ -14,7 +14,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 mod attention;
+mod dependency;
 pub use attention::{learn, preunion};
+use dependency::{Contrast, Control, Dependencies};
 mod replay;
 mod second;
 pub use replay::resume;
@@ -442,10 +444,14 @@ fn fit(
     } else {
         rows
     };
+    let use_dependencies = lab.replay.dependencies();
     let mut report = json!({"mode":mode,"epochs":epochs,"seed":seed,"contexts":cases,"rounds":lab.rounds,
         "coin_denominator":if matched { None } else { Some(COIN) },"eligible":pool,
         "training":train.iter().map(|&i|lab.suite.name(i)).collect::<Vec<_>>(),
         "validation":validate.iter().map(|&i|lab.suite.name(i)).collect::<Vec<_>>()});
+    if use_dependencies {
+        report["pair_evidence"] = json!(1);
+    }
     if matched {
         report["packed_frames"] = json!(true);
         report["frame_interactions"] =
@@ -505,6 +511,7 @@ fn fit(
         let mut projected = current.clone();
         let mut decisions = vec![];
         let mut affected = BTreeSet::new();
+        let mut deps = Dependencies::default();
         let mut order = rows.clone();
         rng.shuffle(&mut order);
         for target in order {
@@ -540,6 +547,17 @@ fn fit(
                     }
                 }
                 let t = lab.trial(i, [&a, &b], Measurement {seed:rng.next(), rounds, info:json!({"stage":"gradient","epoch":epoch,"row":target,"mask":mask,"condition_home":expose})});
+                if use_dependencies {
+                    deps.record(
+                        Contrast {
+                            source: (target, ""),
+                            case: i,
+                            identical: t.times.is_none(),
+                            counts: t.visits.each_ref(),
+                        },
+                        |_| false,
+                    );
+                }
                 reached += usize::from(t.hit(target));
                 if let Some([base, _]) = t.times {
                     assert!(
@@ -576,6 +594,7 @@ fn fit(
                 rows: &rows,
                 pool: &pool,
                 changed: &affected,
+                deps: &deps,
                 cases,
                 current: &current,
                 alt: &alt,

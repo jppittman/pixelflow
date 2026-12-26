@@ -278,6 +278,10 @@ Use [the module map](MODULES.md) to route changes. A change to cost should be te
 
 ## Attention training products
 
+The [joint trainer](../pixelflow-pipeline/examples/joint/train/dependency.rs)
+reuses observations to [nominate interacting decisions](compiler/2026-12-25-decision-dependencies.md).
+This runs offline. The production compiler still consumes an ordinary checkpoint.
+
 [Training](../pixelflow-pipeline/examples/joint/guide.md#scheduled-training-products)
 and [batched trial binding](../pixelflow-codegen/src/dag_attention/batch.rs)
 use the [row scheduler](../pixelflow-search/src/contraction/rows/updates.rs).

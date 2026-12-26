@@ -24,6 +24,16 @@ pub(super) enum Step {
     Lower,
 }
 
+impl Step {
+    pub(super) fn for_pass(column: usize, pass: usize) -> Self {
+        if (column + pass).is_multiple_of(2) {
+            Self::Raise
+        } else {
+            Self::Lower
+        }
+    }
+}
+
 pub(super) struct Price {
     pub(super) column: usize,
     pub(super) value: usize,
@@ -41,11 +51,7 @@ pub(super) fn propose(old: usize, step: Step) -> usize {
 
 impl Price {
     pub(super) fn next(policy: &Joint, column: usize, pass: usize) -> Self {
-        let step = if (column + pass).is_multiple_of(2) {
-            Step::Raise
-        } else {
-            Step::Lower
-        };
+        let step = Step::for_pass(column, pass);
         Self {
             column,
             value: propose(policy.prices[column].1, step),
@@ -68,6 +74,25 @@ impl Axes {
             .min_by_key(|&k| (Reverse(scores[k]), k.count_ones(), k))
             .expect("missing incumbent")
     }
+
+    pub(super) fn confirmed(self, scores: [i64; 4], check: Option<[i64; 4]>) -> usize {
+        assert_eq!(scores[0], 0);
+        assert_eq!(
+            self.pick(scores) != 0,
+            check.is_some(),
+            "confirmation window mismatch"
+        );
+        check.map_or(0, |other| {
+            let combined = std::array::from_fn(|k| {
+                if k == 0 || (scores[k] > 0 && other[k] > 0) {
+                    scores[k].checked_add(other[k]).expect("total overflow")
+                } else {
+                    i64::MIN
+                }
+            });
+            self.pick(combined)
+        })
+    }
 }
 
 pub(super) fn batch<'a>(dir: &Path, cases: &'a [Case], job: Job<'a>) -> Batch<'a> {
@@ -80,6 +105,7 @@ pub(super) fn batch<'a>(dir: &Path, cases: &'a [Case], job: Job<'a>) -> Batch<'a
         );
     }
     Batch {
+        deps: Default::default(),
         lab: Lab {
             job,
             sources,
@@ -92,21 +118,21 @@ pub(super) fn batch<'a>(dir: &Path, cases: &'a [Case], job: Job<'a>) -> Batch<'a
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Fit {
-    Static,
+pub(super) enum Fit<'a> {
+    Static(Option<[Control<'a>; 2]>),
     Conditional(Axes),
 }
 
 pub(super) struct Window<'a> {
     pub(super) policies: &'a [Joint; 4],
     pub(super) inputs: &'a [usize],
-    pub(super) fit: Fit,
+    pub(super) fit: Fit<'a>,
 }
 
 impl Window<'_> {
     fn compare(&self, bank: &mut Batch<'_>, stage: &str) -> [i64; 4] {
         let models = match self.fit {
-            Fit::Static => self.policies.each_ref().map(Joint::static_model),
+            Fit::Static(_) => self.policies.each_ref().map(Joint::static_model),
             Fit::Conditional(_) => self.policies.each_ref().map(Joint::model),
         };
         let inputs = self.inputs;
@@ -118,6 +144,11 @@ impl Window<'_> {
             bank.next += 1;
             // Timing uses the production evaluator, without a tracing callback.
             let result = bank.lab.measure(case, &models, Default::default(), seed);
+            if let Fit::Static(Some(axes)) = self.fit
+                && stage == "fit"
+            {
+                result.observe(&mut bank.deps, Intervention { case: i, axes });
+            }
             let gain = gains(result.cost);
             for j in 0..4 {
                 total[j] = total[j].checked_add(gain[j]).expect("gain overflow");
@@ -134,22 +165,13 @@ impl Window<'_> {
 
     pub(super) fn choose(&self, bank: &mut Batch<'_>) -> usize {
         let active = match self.fit {
-            Fit::Static => Axes::Both,
+            Fit::Static(_) => Axes::Both,
             Fit::Conditional(axes) => axes,
         };
         let scores = self.compare(bank, "fit");
         let leader = active.pick(scores);
         let check = (leader != 0).then(|| self.compare(bank, "repeat"));
-        let winner = check.map_or(0, |other| {
-            let combined = std::array::from_fn(|k| {
-                if k == 0 || (scores[k] > 0 && other[k] > 0) {
-                    scores[k].checked_add(other[k]).expect("total overflow")
-                } else {
-                    i64::MIN
-                }
-            });
-            active.pick(combined)
-        });
+        let winner = active.confirmed(scores, check);
         let mixed = i128::from(scores[3]) - i128::from(scores[2]) - i128::from(scores[1]);
         writeln!(
             bank.out,
@@ -162,7 +184,7 @@ impl Window<'_> {
     }
 }
 
-pub(super) fn replay(bank: &mut Batch<'_>, policies: &[Joint; 4], fit: Fit) {
+pub(super) fn replay(bank: &mut Batch<'_>, policies: &[Joint; 4], fit: Fit<'_>) {
     let all = (0..bank.cases.len()).collect::<Vec<_>>();
     let window = Window {
         policies,
