@@ -1654,6 +1654,59 @@ mod coordinate_tests {
     }
 
     #[test]
+    fn repeated_consumers_under_two_warps_share_one_producer_at_distinct_addresses() {
+        let clock = Uniform::new(0.);
+        let t = clock.kernel();
+        let k = Kernel::constant;
+        let view = |v: Kernel| {
+            let row = v.sin().floor();
+            let cell = Kernel::x().add(&row).cos().floor();
+            let source = row.mul(&k(2.3)).add(&cell.mul(&k(3.4))).sin().cos().sin();
+            let a = source.mul(&k(1.2)).add(&t);
+            let b = source.mul(&k(0.5)).sub(&t);
+            let c = source.add(&k(0.25)).max(&k(0.)).mul(&t);
+            a.mul(&b).add(&c)
+        };
+        let field = view(Kernel::y().add(&t)).add(&view(Kernel::y().sub(&t)));
+        let place = |read| {
+            let model = SearchModel::default()
+                .reweighted([(("calls.materialize", "read"), read)])
+                .unwrap();
+            FrameInput {
+                field: &field,
+                params: &[clock],
+                collect: None,
+                exact_enabled: true,
+                domains: Domains::WithIndices,
+                varies: &|_| true,
+            }
+            .place(
+                FramePrices {
+                    extent: [64, 32],
+                    frames: NonZeroU32::new(8).unwrap(),
+                    model: &model,
+                },
+                |_, _| panic!("unexpected spatial plane"),
+                Coordinates::Off,
+            )
+            .unwrap()
+        };
+        let choice = place(1);
+        assert_eq!(choice.baked.len(), 1);
+        assert_eq!(choice.baked[0].producer.root().kind(), OpKind::Sin);
+        assert_eq!(
+            choice
+                .residual
+                .root()
+                .descendants()
+                .filter(|x| x.kind() == OpKind::Gather)
+                .count(),
+            2
+        );
+        assert!(place(1_000_000).baked.is_empty());
+    }
+
+    #[test]
     fn nonlinear_labels_are_priced_in_default_frame_storage() {
         let clock = Uniform::new(0.);
         let t = clock.kernel();

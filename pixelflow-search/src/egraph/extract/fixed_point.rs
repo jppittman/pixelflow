@@ -5,6 +5,7 @@ use super::decision::{
     Group, Site, schedule,
     visit::{self, Sweep},
 };
+use super::grouped::ReadScope;
 use super::{
     Candidate, CostFunction, ENode, Edit, Live, LiveTable, OpKind, Priced, Settlement, Settling,
     SharedPricer, StageRecorder, TieBreak, Work, incremental::Frontier,
@@ -324,6 +325,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
         let mut outside = Vec::new();
         let mut history = None;
         let mut first = true;
+        let mut check_families = true;
         let mut cursor = 0;
         let mut positions = graph.table(0usize);
         let mut prefix = Vec::new();
@@ -365,6 +367,20 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                 ..Default::default()
             }) {
                 return Some(());
+            }
+            if check_families {
+                check_families = false;
+                if self.coalesce_reads(&eligible, ReadScope::SharedTables, affected)? {
+                    for live in todo.drain(..) {
+                        active[live] = false;
+                    }
+                    active[root] = true;
+                    todo.push(root);
+                    prefix.clear();
+                    cursor = 0;
+                    first = false;
+                    continue;
+                }
             }
             let mut changed = false;
             let mut frontier = Frontier::new(self, &todo, history);
@@ -503,10 +519,9 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                     continue;
                 }
             }
-            // Preserve the incumbent that ordinary root refinement can
-            // reach under the original allowance. Joint read trials pay
-            // for their full reverse slice only after that pass settles.
-            if !self.coalesce_reads(&eligible, affected)? {
+            // Single-address trials follow local refinement. The shared
+            // table trial above and both later stages draw on one budget.
+            if !self.coalesce_reads(&eligible, ReadScope::SingleAddress, affected)? {
                 return Some(());
             }
             // Multiple outgoing lists changed together. No prior suffix
