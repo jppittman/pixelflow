@@ -370,7 +370,9 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             }
             if check_families {
                 check_families = false;
-                if self.coalesce_reads(&eligible, ReadScope::SharedTables, affected)? {
+                if self.coalesce_reads(&eligible, ReadScope::SharedTables, affected)?
+                    || self.coordinated_reads(&active, affected)?
+                {
                     for live in todo.drain(..) {
                         active[live] = false;
                     }
@@ -521,7 +523,9 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             }
             // Single-address trials follow local refinement. The shared
             // table trial above and both later stages draw on one budget.
-            if !self.coalesce_reads(&eligible, ReadScope::SingleAddress, affected)? {
+            if (first || !self.coordinated_reads(&active, affected)?)
+                && !self.coalesce_reads(&eligible, ReadScope::SingleAddress, affected)?
+            {
                 return Some(());
             }
             // Multiple outgoing lists changed together. No prior suffix

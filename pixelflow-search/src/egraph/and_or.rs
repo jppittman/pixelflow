@@ -451,6 +451,7 @@ impl<G: Borrow<FrozenGraph>> Frozen<G> {
         Problem {
             egraph: self.egraph.borrow(),
             graph: &self.graph,
+            edits: &[],
         }
     }
 
@@ -481,9 +482,20 @@ impl AndOrGraph {
 pub(crate) struct Problem<'a> {
     egraph: &'a FrozenGraph,
     graph: &'a AndOrGraph,
+    // Domain-scoped substitutions nominated together. Candidates still
+    // compete independently in both objectives and in ordinary refinement.
+    edits: &'a [Vec<Candidate>],
 }
 
 impl<'a> Problem<'a> {
+    pub(super) fn with_edits(self, edits: &'a [Vec<Candidate>]) -> Self {
+        Self { edits, ..self }
+    }
+
+    pub(super) fn edits(self) -> &'a [Vec<Candidate>] {
+        self.edits
+    }
+
     pub(crate) fn egraph(self) -> &'a FrozenGraph {
         self.egraph
     }

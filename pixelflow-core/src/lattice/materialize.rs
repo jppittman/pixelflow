@@ -27,6 +27,7 @@ pub struct Reconstruction {
     pub frames: core::num::NonZeroU32,
 }
 
+mod body;
 pub(super) mod domain;
 mod indices;
 pub use indices::{TableLayout, Tables};
@@ -458,7 +459,7 @@ impl<'a> Plan<'a> {
             };
             let words = read_as_words(field);
             let displaced = if matches!(sampling, Sampling::Inferred(_)) {
-                prices.displaced(a, root, sites)
+                prices.displaced(a, root, sites, body::factor)
             } else {
                 Vec::new()
             };

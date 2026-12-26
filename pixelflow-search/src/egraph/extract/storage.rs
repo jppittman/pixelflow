@@ -2,7 +2,7 @@
 //! names denote the same logical call. Only the sampling contract can lower
 //! the indirect name to a filtered read, after selection. A filtered value
 //! never enters an arithmetic equality, rewrite, or saturation cache.
-use super::{ENode, Frozen, Pricing, Work as _, extract_dag_over};
+use super::{Candidate, EClassId, ENode, Frozen, Pricing, Problem, Work as _, extract_dag_over};
 use crate::egraph::{
     CostFunction, CostNode, Declined, EGraph, Vocabulary,
     decision::{Extraction, SearchModel},
@@ -831,6 +831,119 @@ impl crate::runtime::tiles::FramePrices<'_> {
     }
 }
 
+/// One physical projection is incident to two shared resources. Other
+/// projections at this address reuse the taps' coordinates. Other addresses
+/// reading this declaration reuse the table, including its setup.
+struct Filtered {
+    direct: ENode,
+    read: ENode,
+    table: BufferDecl,
+    address: Vec<[EClassId; 2]>,
+}
+
+fn filtered_edits(problem: Problem<'_>, reads: Vec<Filtered>) -> Vec<Vec<Candidate>> {
+    if reads.len() < 2 {
+        return Vec::new();
+    }
+    let graph = problem.graph();
+    let egraph = problem.egraph();
+    let mut views = BTreeMap::new();
+    let mut tables = BTreeMap::new();
+    let mut members = BTreeMap::new();
+    for read in reads {
+        let mut address = read.address;
+        for tap in &mut address {
+            *tap = tap.map(|x| egraph.find(x));
+        }
+        address.sort_unstable();
+        let node = egraph.canonical_node(read.read);
+        members.insert(
+            node,
+            (egraph.canonical_node(read.direct), address, read.table),
+        );
+    }
+    let mut alternatives = Vec::new();
+    for live in graph.lives().filter(|&l| graph.candidate(l, 1).is_some()) {
+        let node = |c| egraph.node(graph.node_id(c));
+        for sample in graph.candidates(live) {
+            let Some((source, address, table)) = members.get(node(sample)) else {
+                continue;
+            };
+            let direct = graph
+                .candidates(live)
+                .find(|&c| node(c) == source)
+                .expect("filtered alternative lost its direct source");
+            let i = alternatives.len();
+            alternatives.push([direct, sample]);
+            views.entry(address).or_insert_with(Vec::new).push(i);
+            tables.entry(table).or_insert_with(Vec::new).push(i);
+        }
+    }
+
+    let families = shared_resources(alternatives.len(), views.values().chain(tables.values()));
+    let mut edits = Vec::new();
+    for family in families {
+        for arm in 0..2 {
+            let mut proposal = Vec::new();
+            for &i in &family {
+                let candidate = alternatives[i][arm];
+                if proposal
+                    .last()
+                    .is_some_and(|prior: &Candidate| prior.live() == candidate.live())
+                {
+                    // More than one representation for the same class.
+                    // Its alternatives still compete singly.
+                    proposal.clear();
+                    break;
+                }
+                proposal.push(candidate);
+            }
+            if proposal.len() > 1 {
+                edits.push(proposal);
+            }
+        }
+    }
+    edits
+}
+
+/// Nominate each individual resource and each connected component of
+/// the address/declaration incidence graph. The latter releases the last
+/// reader even when two views share only some of their material outputs.
+/// A star per resource keeps the total number of edges linear.
+fn shared_resources<'a>(
+    count: usize,
+    groups: impl Iterator<Item = &'a Vec<usize>>,
+) -> Vec<Vec<usize>> {
+    let mut families = BTreeSet::new();
+    let mut adjacent = vec![Vec::new(); count];
+    for group in groups.filter(|group| group.len() > 1) {
+        families.insert(group.clone());
+        for &other in &group[1..] {
+            adjacent[group[0]].push(other);
+            adjacent[other].push(group[0]);
+        }
+    }
+    let mut seen = vec![false; count];
+    for i in 0..count {
+        if seen[i] || adjacent[i].is_empty() {
+            continue;
+        }
+        let mut stack = vec![i];
+        let mut component = Vec::new();
+        while let Some(site) = stack.pop() {
+            if !core::mem::replace(&mut seen[site], true) {
+                component.push(site);
+                stack.extend_from_slice(&adjacent[site]);
+            }
+        }
+        component.sort_unstable();
+        families.insert(component);
+    }
+    let mut families: Vec<_> = families.into_iter().collect();
+    families.sort_by_key(|family| core::cmp::Reverse(family.len()));
+    families
+}
+
 /// One extraction for the whole linked frame. Opaque names denote planes
 /// and index recipes. Exact coordinate tables enter as real gathers, only
 /// in this domain-scoped graph. No approximate read enters an equality.
@@ -869,6 +982,15 @@ pub(crate) fn frame(
     let mut scratch = arena.dag().scratch();
     let mut filtered = 0usize;
     let mut sampled = 0usize;
+    let originals: BTreeMap<_, _> = offers
+        .iter()
+        .filter(|(_, b)| b.is_some())
+        .map(|(&id, _)| {
+            let class = classes[arena.at(id)].expect("filtered source missing");
+            let node = *graph.nodes(class).next().expect("empty source class");
+            (id, node)
+        })
+        .collect();
     let mut blended = Vec::new();
     let mut taps = Vec::new();
     let source_count = graph.num_classes();
@@ -921,7 +1043,17 @@ pub(crate) fn frame(
                 let setup = usize::try_from(setup).expect("filtered setup exceeds usize");
                 let slot = prices.tables.entry(decl).or_insert((setup, 0));
                 slot.0 = slot.0.max(setup);
+                let mut address = Vec::new();
                 for n in bake.read.root().descendants() {
+                    if matches!(*n, ExprData::Op(OpKind::Gather))
+                        && let ExprData::Buffer(slot) = *n.kids()[0]
+                        && bake.read.buffers()[usize::from(slot.0)] == decl
+                    {
+                        address.push(
+                            [n.kids()[1], n.kids()[2]]
+                                .map(|c| nodes[c].expect("missing tap address")),
+                        );
+                    }
                     if let ExprData::Op(op) = *n
                         && let Some(class) = nodes[n]
                         && class.0 as usize >= source_count
@@ -936,7 +1068,16 @@ pub(crate) fn frame(
                         ));
                     }
                 }
-                blended.push((make(bake.read.root()), id));
+                assert!(!address.is_empty(), "filtered projection lacks a gather");
+                blended.push((
+                    Filtered {
+                        direct: originals[&id],
+                        read: make(bake.read.root()),
+                        table: decl,
+                        address,
+                    },
+                    id,
+                ));
                 graph.union(class, result);
                 assert_eq!(
                     graph.find(class),
@@ -1192,11 +1333,11 @@ pub(crate) fn frame(
     }
     graph.rebuild();
     let mut blend_sites = BTreeMap::<ENode, Vec<ExprId>>::new();
-    for (node, id) in blended {
+    for (read, id) in &blended {
         blend_sites
-            .entry(graph.as_frozen().canonical_node(node))
+            .entry(graph.as_frozen().canonical_node(read.read))
             .or_default()
-            .push(id);
+            .push(*id);
     }
     for (node, price) in taps {
         let node = graph.as_frozen().canonical_node(node);
@@ -1214,7 +1355,11 @@ pub(crate) fn frame(
     }
     let root = graph.find(entry);
     let frozen = Frozen::new(graph.freeze(), root);
-    let problem = frozen.problem();
+    let edits = filtered_edits(
+        frozen.problem(),
+        blended.into_iter().map(|(r, _)| r).collect(),
+    );
+    let problem = frozen.problem().with_edits(&edits);
     let picked = extract_dag_over(
         problem,
         &Pricing {
@@ -1385,5 +1530,131 @@ mod coordinate_storage_tests {
             score
         };
         assert_eq!(rank(2) - rank(1), u128::try_from(ticks(8 * 4)).unwrap());
+    }
+
+    #[test]
+    fn overlapping_materials_reach_the_last_reader_without_crossing_independent_views() {
+        let groups = [vec![0, 1], vec![1, 2], vec![2, 3], vec![4, 5]];
+        assert_eq!(
+            shared_resources(7, groups.iter()),
+            [
+                vec![0, 1, 2, 3],
+                vec![0, 1],
+                vec![1, 2],
+                vec![2, 3],
+                vec![4, 5]
+            ]
+        );
+    }
+
+    /// Compare two mapped uses of a shared plane, or two projections that
+    /// share a direct producer. These have opposite coordinated improvements.
+    fn filtered_pair(shared_plane: bool, setup: u128, enabled: [bool; 2]) -> usize {
+        let declaration = || BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 128,
+            height: 1,
+        };
+        let first = declaration();
+        let mut arena = ExprArena::new();
+        let mut offers = BTreeMap::new();
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let q = x.add(&y);
+        let sites = if shared_plane {
+            let other = x.mul(&y).mul(&Kernel::constant(0.025));
+            [(q.sin(), q, first), (other.sin(), other, first)]
+        } else {
+            [
+                (q.sin().cos(), q.clone(), first),
+                (q.sin().abs(), q, declaration()),
+            ]
+        };
+        let mut roots = Vec::new();
+        for ((body, address, decl), offer) in sites.into_iter().zip(enabled) {
+            let id = arena.splice_term(body.term());
+            roots.push(id);
+            if !offer {
+                continue;
+            }
+            let mut read = ExprArena::new();
+            let slot = read.declare_buffer(decl);
+            let c = read.splice_term(address.term());
+            let i = read.push_unary(OpKind::Floor, c);
+            let one = read.push_const(1.);
+            let zero = read.push_const(0.);
+            let j = read.push_binary(OpKind::Add, i, one);
+            let a = read.push_gather(slot, i, zero);
+            let b = read.push_gather(slot, j, zero);
+            let t = read.push_binary(OpKind::Sub, c, i);
+            let delta = read.push_binary(OpKind::Sub, b, a);
+            let offset = read.push_binary(OpKind::Mul, t, delta);
+            let r = read.push_binary(OpKind::Add, a, offset);
+            assert!(
+                offers
+                    .insert(
+                        id,
+                        Some(Bake {
+                            read: Kernel::from_parts(read, r),
+                            setup: setup * 64 * 64,
+                        })
+                    )
+                    .is_none()
+            );
+        }
+        let root = arena.push_binary(OpKind::Add, roots[0], roots[1]);
+        let mut model = SearchModel::default();
+        for op in [
+            OpKind::Mul,
+            OpKind::Add,
+            OpKind::Sub,
+            OpKind::Floor,
+            OpKind::Gather,
+            OpKind::Cos,
+            OpKind::Abs,
+        ] {
+            model.costs.set_cost(op, 1);
+        }
+        model.costs.set_cost(OpKind::Sin, 100);
+        let (choices, _) = frame(
+            LinkedFrame {
+                arena: &arena,
+                root,
+                edges: &Edges::new(&arena, &model),
+            },
+            FramePrices {
+                extent: [64, 64],
+                frames: core::num::NonZeroU32::MIN,
+                model: &model,
+            },
+            FrameOffers {
+                offers: &offers,
+                projections: &BTreeMap::new(),
+                cells: &BTreeMap::new(),
+                persistent: &BTreeMap::new(),
+                baked: &[],
+                updates: &[],
+            },
+        )
+        .expect("filtered choices");
+        choices.len()
+    }
+
+    #[test]
+    fn two_warps_share_one_filtered_setup_only_when_both_switch() {
+        // 150 is more than one direct evaluation (100), less than two.
+        for one in [[true, false], [false, true]] {
+            assert_eq!(filtered_pair(true, 150, one), 0);
+        }
+        assert_eq!(filtered_pair(true, 150, [true; 2]), 2);
+        assert_eq!(filtered_pair(true, 250, [true; 2]), 0);
+    }
+
+    #[test]
+    fn material_outputs_can_recover_their_shared_direct_producer() {
+        // A single setup of 70 beats the shared sine, but two setups
+        // cost more than recomputing the sine once for both outputs.
+        assert_eq!(filtered_pair(false, 70, [true; 2]), 0);
+        assert_eq!(filtered_pair(false, 20, [true; 2]), 2);
     }
 }

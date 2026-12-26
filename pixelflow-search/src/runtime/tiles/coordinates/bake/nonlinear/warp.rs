@@ -5,102 +5,33 @@ use super::*;
 use crate::runtime::tiles::LinkedCall;
 use std::collections::BTreeSet;
 
-const X: u8 = 1;
-const Y: u8 = 2;
-const OPEN: u8 = 4;
-const BOTH: u8 = X | Y;
-
-// Relative to a *particular* use. Treat the two caller arguments as leaves.
-// Any other route to a varying input keeps the residual on the original grid.
-fn inputs(n: Term<'_>, used: &SideTable<u8>) -> u8 {
-    match *n {
-        ExprData::Const(_) => 0,
-        ExprData::Op(op) if !matches!(op, OpKind::Dwrt | OpKind::RawGather | OpKind::Gather) => {
-            n.children().fold(0, |acc, c| acc | used[c])
-        }
-        _ => OPEN,
+// The supply of local fields is a product. Preserve sharing while abstracting
+// each changing argument, then replay the product against the original DAG.
+fn product(a: &ExprArena, args: [ExprId; 2], fields: &BTreeSet<ExprId>) -> Vec<Kernel> {
+    assert!(!fields.is_empty());
+    let mut body = ExprArena::new();
+    let inputs = [(args[0], body.push_var(0)), (args[1], body.push_var(1))];
+    let outputs: Vec<_> = fields
+        .iter()
+        .map(|&id| body.splice_replacing(a, id, &inputs))
+        .collect();
+    let mut proof = ExprArena::new();
+    let inverse = inputs.map(|(arg, port)| (port, proof.splice(a, arg)));
+    for (&source, &result) in fields.iter().zip(&outputs) {
+        assert_eq!(
+            proof.splice_replacing(&body, result, &inverse),
+            proof.splice(a, source),
+            "local product failed substitution"
+        );
     }
-}
-
-fn boundaries(a: &ExprArena, roots: &[ExprId], args: [ExprId; 2]) -> Vec<ExprId> {
-    let mut used = a.dag().side_table(0);
-    for n in a.dag().iter() {
-        let id = a.id_of(n);
-        used[n] = if id == args[0] {
-            X
-        } else if id == args[1] {
-            Y
-        } else {
-            inputs(n, &used)
-        };
-    }
-    let mut marked = a.dag().side_table(false);
-    for &r in roots {
-        marked[a.at(r)] = true;
-    }
-    let mut out = Vec::new();
-    for n in a.dag().iter().rev() {
-        if !marked[n] {
-            continue;
-        }
-        if used[n] == BOTH {
-            out.push(a.id_of(n));
-        } else if used[n] & OPEN != 0 && used[n] & BOTH == BOTH {
-            for c in n.children() {
-                marked[c] = true;
-            }
-        }
-    }
-    out
-}
-
-// A useful cut may lie inside a two-coordinate surface. Split the
-// disconnected single-coordinate fragments wherever they join the other
-// coordinate, a changing value, or a discrete operation. A projected
-// sample may never become a selector, label or address.
-fn profiles(a: &ExprArena, roots: &[ExprId], args: [ExprId; 2]) -> BTreeSet<ExprId> {
-    let mut used = a.dag().side_table(0);
-    let mut eligible = a.dag().side_table(false);
-    for n in a.dag().iter() {
-        let id = a.id_of(n);
-        if args.contains(&id) {
-            used[n] = if id == args[0] { X } else { Y };
-            eligible[n] = true;
-        } else {
-            used[n] = inputs(n, &used);
-            eligible[n] = match *n {
-                ExprData::Const(_) => true,
-                ExprData::Op(
-                    OpKind::Add
-                    | OpKind::Mul
-                    | OpKind::Sub
-                    | OpKind::Neg
-                    | OpKind::MulAdd
-                    | OpKind::Sin
-                    | OpKind::Cos,
-                ) => n.children().all(|c| eligible[c]),
-                _ => false,
-            };
-        }
-    }
-    let mut marked = a.dag().side_table(false);
-    for &r in roots {
-        marked[a.at(r)] = true;
-    }
-    let mut out = BTreeSet::new();
-    for n in a.dag().iter().rev() {
-        if !marked[n] || args.contains(&a.id_of(n)) {
-            continue;
-        }
-        if matches!(used[n], X | Y) && eligible[n] {
-            out.insert(a.id_of(n));
-        } else {
-            for c in n.children() {
-                marked[c] = true;
-            }
-        }
-    }
-    out
+    let expressions = Kernel::from_roots(body, &outputs);
+    assert!(
+        expressions
+            .iter()
+            .all(|k| k.uniforms().is_empty() && k.buffers().is_empty()),
+        "local product retained a changing input"
+    );
+    expressions
 }
 
 impl crate::runtime::tiles::FramePrices<'_> {
@@ -113,11 +44,19 @@ impl crate::runtime::tiles::FramePrices<'_> {
         a: &ExprArena,
         root: ExprId,
         calls: &[LinkedCall],
+        factor: impl Fn(&ExprArena, &[ExprId], [ExprId; 2]) -> (BTreeSet<ExprId>, BTreeSet<ExprId>),
     ) -> Vec<(LinkedCall, [[i64; 2]; 2])> {
         let extent = self.extent;
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for c in calls {
-            if c.args[0] != c.args[1] && c.callee.variance() == pixelflow_ir::Variance::COORDS {
+            if c.args[0] != c.args[1]
+                && matches!(
+                    c.callee.variance(),
+                    pixelflow_ir::Variance::COORDS
+                        | pixelflow_ir::Variance::X
+                        | pixelflow_ir::Variance::Y
+                )
+            {
                 groups.entry(c.args).or_default().push(c.result);
             }
         }
@@ -179,66 +118,77 @@ impl crate::runtime::tiles::FramePrices<'_> {
             }) {
                 continue;
             }
-            for result in profiles(a, &roots, args)
-                .into_iter()
-                .filter(|&id| !protected[a.at(id)])
-            {
-                let local = abstract_body(a, result, args.map(Some));
+            let (closed, sampling) = factor(a, &roots, args);
+            let fields: BTreeSet<_> = closed.union(&sampling).copied().collect();
+            if fields.is_empty() {
+                continue;
+            }
+            let mut surfaces = BTreeSet::new();
+            let mut pending = Vec::new();
+            for (&result, local) in fields.iter().zip(product(a, args, &fields)) {
+                let eligible = sampling.contains(&result) && !protected[a.at(result)];
+                if trace {
+                    eprintln!(
+                        "BODY_FIELD {args:?} {result:?} {:?} {:?} {} {} {:?}",
+                        local.root().kind(),
+                        local.term().key(),
+                        closed.contains(&result),
+                        eligible,
+                        local.root().descendants().count()
+                    );
+                }
+                if !eligible {
+                    continue;
+                }
                 let callee = pixelflow_ir::KernelStore::intern(&local);
-                let axes = callee.variance();
-                assert!(
-                    matches!(axes, pixelflow_ir::Variance::X | pixelflow_ir::Variance::Y),
-                    "profile lost its one varying input"
-                );
-                let intervals = args.map(|id| {
-                    let [lo, hi] = bounds.support(id).expect("missing finite profile bound");
-                    [lo - 1, hi + 1]
-                });
-                let hull = Box2(axes.project_coordinates(intervals, [0, 0]));
-                hulls
-                    .entry(callee.key())
-                    .and_modify(|v| v.include(hull))
-                    .or_insert(hull);
-                out.push(LinkedCall {
+                if callee.variance() == pixelflow_ir::Variance::COORDS {
+                    surfaces.insert(result);
+                }
+                pending.push(LinkedCall {
                     callee,
                     args,
                     result,
                 });
             }
-            let sites: BTreeSet<_> = boundaries(a, &roots, args)
-                .into_iter()
-                .filter(|&id| !protected[a.at(id)])
-                .collect();
-            if sites.is_empty() {
-                continue;
-            }
-            let mut domain = bounds.visible(root, args, &sites);
             if trace {
-                eprintln!("WARP_BOUNDS {args:?} {domain:?} {sites:?}");
+                eprintln!(
+                    "BODY_PRODUCT {args:?} roots={roots:?} closed={closed:?} samples={} surfaces={}",
+                    pending.len(),
+                    surfaces.len()
+                );
             }
-            for axis in &mut domain {
-                axis[0] -= 1;
-                axis[1] += 1;
-            }
-            if domain.iter().any(|[lo, hi]| lo > hi) {
-                continue;
-            }
-            let hull = Box2(domain);
-            if hull.grid().is_none() {
-                continue;
-            }
-            for result in sites {
-                let local = abstract_body(a, result, args.map(Some));
-                let callee = pixelflow_ir::KernelStore::intern(&local);
+            let full = args.map(|id| bounds.support(id).expect("missing finite projection"));
+            let visible = if surfaces.is_empty() {
+                full
+            } else {
+                bounds.visible(root, args, &surfaces)
+            };
+            for site in pending {
+                let axes = site.callee.variance();
+                let domain = if axes == pixelflow_ir::Variance::COORDS {
+                    visible
+                } else {
+                    full
+                };
+                let halo = domain.map(|[lo, hi]| [lo - 1, hi + 1]);
+                let hull = Box2(axes.project_coordinates(halo, [0, 0]));
+                if hull.grid().is_none() {
+                    continue;
+                }
                 hulls
-                    .entry(callee.key())
+                    .entry(site.callee.key())
                     .and_modify(|v| v.include(hull))
                     .or_insert(hull);
-                out.push(LinkedCall {
-                    callee,
-                    args,
-                    result,
-                });
+                if trace {
+                    eprintln!(
+                        "BODY_OFFER {:?} {:?} {:?} {:?}",
+                        site.result,
+                        site.callee.key(),
+                        axes,
+                        hull.0
+                    );
+                }
+                out.push(site);
             }
         }
         out.into_iter()

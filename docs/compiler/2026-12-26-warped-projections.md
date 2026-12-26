@@ -1,77 +1,74 @@
-# Filtered reuse in moving coordinate systems
+# Factoring a material in its own coordinates
 
-The frame compiler can discover that two sites sample one field through different
-coordinate maps. For example, the same painted surface might be observed through
-reflected and refracted rays. Its coordinates move as the viewer moves.
+A caller samples a product of fields at a moving point `b = W(p,t)`. A use of
+time inside `W` changes the sampling address. A second path from time to a
+projection can change the material even at fixed `b`. The compiler factors the
+live projections into a shared product `S(b)` and a residual
+`L(S(W(p,t)), W(p,t), t)`. No inverse of the warp is required.
 
-A named record can declare time for all its fields even if just one field reads
-time. [Application linking](../../pixelflow-search/src/runtime/tiles/frontier.rs)
-retains each pair of arguments before expanding the frame. For a group of named
-results at the same arguments, [the cut](../../pixelflow-search/src/runtime/tiles/coordinates/bake/nonlinear/warp.rs)
-treats the arguments as variables. A subtree feeding a changing result can be
-static in those variables. Every path to a varying input must pass through one
-of them. Substituting the original inputs back into the two-variable body must
-recover the source DAG exactly.
+For example, suppose three results are
 
-The reconstructed body still has a continuous domain. Knowing that equal
-coordinate pairs produce equal results does not authorize replacing them with
-nearby pairs. The frame needs the caller's `Automatic` sampling contract to
-offer the signed local grid at unit pitch. The existing explicitly sized grid
-keeps its own scale and origin. The integer-label proof and exact table
-implementation are described in [Bounded labels](2026-12-26-bounded-labels.md).
-Inputs used as floor labels, bit patterns or gather addresses stay on their
-original paths. An unbounded or unsupported map retains direct evaluation.
+    F = a(u, v)
+    G = a(u, v) × highlight(t + q(u))
+    H = floor(v) + q(u)
 
-## Coverage
+The maximal product contains F, q and H. F crosses the cut both as a root
+and as an input to G. A projection that mentions time can therefore expose a
+whole static subgraph. A continuous reconstruction may be possible for F or q.
+H contains a step. Its exact evaluation and any proved integer label table stay
+available independently of the smooth profiles.
 
-[Forward enclosures](../../pixelflow-search/src/runtime/tiles/coordinates/bake/nonlinear/span.rs)
-start with the drawable and treat varying scalars as unknown. Each signed
-argument needs finite support spanning at least the matching drawable extent.
-A support reduction additionally requires that every path from the proposed
-values to the frame output becomes insensitive outside the strip. For example,
-an opacity clamped to zero can annihilate a color contribution. A second reader
-without that opacity can keep the full range live. The proof holds the other
-axis free. A one-cell halo contains the taps adjacent to the retained region.
+## The dependency calculation runs in PixelFlow
 
-The compiler combines the bounds for the same local producer across its
-readers. It shifts sample centers by the signed origin and subtracts that
-same shift at readback. Changing time only changes the address and residual.
-The plane remains immutable for its capture lifetime.
+[Linking](../../pixelflow-search/src/runtime/tiles/frontier.rs) retains each
+caller's two ordered arguments. Treat them as variables and group the reachable
+outputs by those arguments. [The word kernel](../../pixelflow-core/src/lattice/materialize/body.rs)
+takes a seed and the operand facts at each vertex. Its dependency join is
+Boolean OR. The flags say whether either axis, an uncut input, or an operation
+requiring exact evaluation reaches the result. A shared input through two
+paths remains a dependency. XOR would cancel it.
 
-## Physical selection
+A local value depends on at least one axis and has no uncut input. The
+reconstructible subset excludes paths through discrete or unsupported
+operations. Its one-axis subset yields line profiles. For each family and
+each operand the kernel evaluates `member(child) AND NOT member(parent)`.
+The host supplies the DAG in topological levels, unions the marked edges
+with the declared roots and binds the next batch. Tile width limits scratch
+space only. The same compiled program serves different DAGs and all views.
+No planning kernel executes during drawing.
 
-The [storage decision](../../pixelflow-search/src/egraph/extract/storage.rs)
-is local to this frame. It sees the actual four taps, weights and address
-expressions. It charges one setup per shared buffer and one evaluation per
-shared expression. The existing `calls.materialize` coefficients price setup
-and new read operations. The direct implementation stays available. No
-filtered equality reaches arithmetic saturation or its cache.
+[Abstraction](../../pixelflow-search/src/runtime/tiles/coordinates/bake/nonlinear/warp.rs)
+builds all factors in one arena, checks substitution against each source, and
+freezes a shared multi-root kernel. A time input or buffer remaining in the
+product is an error. Direct evaluation on the original DAG is always legal.
 
-Only live winners become [plane recipes](../../pixelflow-core/src/lattice/materialize.rs).
-The existing tiled cache, binding API, and immutable ownership rules apply.
-A multi-output surface can share coordinates and interpolation weights,
-while each distinct sampled scalar still needs its own memory.
+## Representation and physical selection
 
-## Axis profiles within a surface
+The CPU frame must authorize automatic reconstruction. The supported maps
+have finite signed ranges at drawable scale. [Enclosures](../../pixelflow-search/src/runtime/tiles/coordinates/bake/nonlinear/span.rs)
+infer each range without specializing uniforms to initial values. A narrower
+strip needs proof that every path to the output becomes insensitive outside
+it. The other axis stays free. A one-sample halo covers the adjacent taps.
+Readers of the same local producer share the hull of their supports.
 
-A continuous interior fragment can depend on just one argument before it
-joins the other argument, a time-varying term, or a discrete operation. The
-compiler can offer that fragment on its own, leaving its consumer live. The
-profile proof treats the two arguments as independent leaves and accepts
-constant arithmetic, polynomials and sine or cosine compositions. A floor,
-comparison, address, word reinterpretation or derivative elsewhere on a
-reader path protects its inputs. In particular a shared angle that feeds a
-floor must stay direct even if another reader could filter it.
+The exact [bounded-label](2026-12-26-bounded-labels.md) path handles discrete
+keys. Filtering cannot replace a label input, comparison input, derivative
+operand or memory address. No proof about equal coordinates permits substituting
+nearby ones in arithmetic saturation. Filtering uses the caller's separate
+sampling permission. A continuous function can still vary rapidly between
+samples. This analysis does not certify a maximum reconstruction error.
 
-An axis profile uses the full signed range of its one input across all maps
-plus a one-cell halo. Its other dimension has size one. Linear interpolation
-requires two taps. The consumer still covers the drawable even though the
-stored field has only one row or column. The physical extractor retains both
-that read graph and any competing two-dimensional body. Its `filtered` query
-sees the actual ordered operand paths of the proposed fragment. Setup and
-read costs use `calls.materialize`. Only selected planes need storage.
+[Physical extraction](../../pixelflow-search/src/egraph/extract/storage.rs)
+sees the address calculations, interpolation weights, two or four gathers,
+shared subexpressions, stores, bytes and amortized setup. The existing
+`calls.materialize` prices and local model apply. A declaration pays for its
+setup once, even under different warps. Different retained scalar fields
+each need their own storage and producer.
 
-This is still a filtered sample under the caller's reconstruction permission.
-A continuous but rapidly oscillating profile can have substantial error
-between grid points. No derivative certificate or higher sampling density
-is inferred from continuity by this proposal.
+[Coordinated trials](../../pixelflow-search/src/egraph/extract/grouped.rs)
+can switch several outputs at one address, several views of a table, or a
+connected family sharing both, in either direction. They use the existing
+whole-root settlement and refinement allowance. Only live winners become
+[plane recipes](../../pixelflow-core/src/lattice/materialize.rs).
+`PF_PATH_AUDIT=1` reports BODY_PRODUCT, BODY_FIELD and BODY_OFFER during
+discovery. WARP_WIN and STORAGE_GROUP record selection and grouped trials.

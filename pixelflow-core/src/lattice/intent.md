@@ -3,6 +3,11 @@
 **Is.** [Core’s](../../intent.md) finite domain, compiled demand and resulting function on that domain, with `index(collapse(f)) = f` at each valid index.
 
 ## Owns
+- [Local material factoring](materialize/body.rs) compiles the dependency
+  and cut calculations as one word kernel over ordered operands. Each
+  caller supplies a pair of argument ports. [Frame extraction](../../../docs/compiler/2026-12-26-warped-projections.md)
+  owns the resulting storage choices. A time-dependent address can still
+  read a shared immutable body.
 - [Closed program layouts](manifold/cache/layout/archive.rs) keep captures,
   shared planes, [demand windows](materialize/window/archive.rs), [index slots](materialize/indices/archive.rs)
   and exact row shapes together. [The manifest](manifold/archive.rs)

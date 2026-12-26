@@ -11,6 +11,37 @@ pub(super) enum ReadScope {
 }
 
 impl<S: Settling> Settlement<'_, S> {
+    /// Compare each coordinated substitution under the current incumbent.
+    /// A single remaining change is handled by ordinary member refinement.
+    pub(super) fn coordinated_reads(
+        &mut self,
+        active: &LiveTable<bool>,
+        affected: &mut LiveTable<bool>,
+    ) -> Option<bool> {
+        for proposal in self.problem.edits() {
+            let edits: Vec<_> = proposal
+                .iter()
+                .copied()
+                .filter(|c| active[c.live()] && self.chosen(c.live()) != *c)
+                .collect();
+            if edits.len() < 2 {
+                continue;
+            }
+            let accepted = self.try_group(&edits, affected)?;
+            if std::env::var_os("PF_PATH_AUDIT").is_some() {
+                eprintln!(
+                    "STORAGE_GROUP {} {} {accepted}",
+                    proposal.len(),
+                    edits.len()
+                );
+            }
+            if accepted {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
     pub(super) fn coalesce_reads(
         &mut self,
         eligible: &[Live],
