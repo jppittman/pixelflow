@@ -22,9 +22,9 @@
 - [Binding prices and commits](../../../docs/compiler/2026-12-22-search-decision-matrices.md#measured-decision-credit) connect legal alternatives to measured terminal paths in the training build.
   [Peel admission](decision/peel.rs) concerns an optional alternative when halving is legal.
 - [Declaration matrices](graph/matrices.rs) project repeated inputs and route ordered outputs. The [opt-in audit](../../../docs/compiler/2026-12-23-rewrite-declarations-as-matrices.md)
-  keeps rule identity, checks the original guards and compares both edit previews. [Factoring](../../../docs/compiler/2026-12-23-factoring-as-a-port-projection.md)
-  uses a four-bit projection directly. Hardware prices belong to extraction and scheduling.
+  keeps rule identity, checks the original guards and compares both edit previews. [Factoring](../../../docs/compiler/2026-12-23-factoring-as-a-port-projection.md) uses a four-bit projection. Hardware prices belong to extraction and scheduling.
 - [Reduction counter rows](decision.rs) share that scoring and observation API. [Code generation](../../../pixelflow-codegen/src/selection.rs) supplies counts only for legal alternatives. Repricing a latch does not rerun saturation.
+- [Word cofactors](quotient/keys.rs) combine [sufficient keys](../../../docs/compiler/2026-12-26-word-cofactors.md) for the same e-class and account for other live readers. Only unrestricted word equalities can reach union.
 - [Occurrence matching](occurrences.rs) supports [order cells](quotient.rs), [singleton inverse images](fold_rules/fiber.rs) and [digit elimination](quotient/polynomial.rs). [Ordered products](traversal/products.rs) compose
   prime splits and extract a path under supplied prices.
 

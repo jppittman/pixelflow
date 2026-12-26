@@ -1,6 +1,7 @@
 //! Factor a family of masked reductions by simultaneous quotient of
 //! the demand and binder. For distinct quotient classes, comparison is
 //! independent of both remainders. Coincident classes retain the predicate.
+pub(crate) mod keys;
 pub mod polynomial;
 pub mod pricing;
 use super::{EClassId, EGraph, ENode, Vocabulary, insert};
