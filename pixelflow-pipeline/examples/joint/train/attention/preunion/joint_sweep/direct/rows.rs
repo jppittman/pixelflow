@@ -7,6 +7,7 @@ use pixelflow_search::egraph::decision::{budget, focus::Probe};
 use std::collections::BTreeMap;
 mod census;
 pub(in crate::joint::train::attention) mod learn;
+mod paths;
 
 fn blank() -> Local {
     let stock = platform_search_model().coefficients();
@@ -341,6 +342,8 @@ fn audit(d: &Path, arms: &[&str]) {
 }
 pub(super) fn run(mode: &str, d: &Path) {
     match mode {
+        "rows-paths" => paths::compare(d),
+        "rows-confirm-paths" => paths::confirm(d),
         "rows-index" => census::inventory(d, census::TrainingSet::Cpu),
         "rows-index-mixed" => census::inventory(d, census::TrainingSet::Mixed),
         "rows-fit" => learn::fit(d),

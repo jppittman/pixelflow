@@ -12,8 +12,8 @@ pub(crate) struct Key {
     pub(crate) support: Vec<Atom>,
 }
 impl Key {
-    pub(crate) fn observe(edit: &BoundEdit<'_>, support: &[Atom]) -> Self {
-        Self::from_support(edit.remaining, support.to_vec())
+    pub(crate) fn observe(edit: &BoundEdit<'_>) -> Self {
+        Self::from_support(edit.remaining, edit.transformation_key())
     }
 }
 

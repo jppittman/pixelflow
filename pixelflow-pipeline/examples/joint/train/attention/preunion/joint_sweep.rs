@@ -219,7 +219,7 @@ impl Term {
     }
 }
 
-fn training() -> Vec<Source> {
+pub(super) fn training() -> Vec<Source> {
     use pixelflow_pipeline::shader_bench::pixel_shader_64;
     let mut train = flat::Suite::new().cases;
     for name in [
@@ -261,7 +261,7 @@ fn training() -> Vec<Source> {
     }
     result
 }
-fn timings(run: &LatticeRun) -> Value {
+pub(super) fn timings(run: &LatticeRun) -> Value {
     let rows=run.timings.iter().map(|r|json!({"same":r.identical_to,"ns":r.samples.iter().map(|v|ticks(v.get())).collect::<Vec<_>>(),
         "bytes":r.bytes,"spills":r.spill_count,"different":r.num.changed_outputs,"max_abs":r.num.max_abs,"nonfinite":r.num.nonfinite_mismatches})).collect::<Vec<_>>();
     json!(rows)
