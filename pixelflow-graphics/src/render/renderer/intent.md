@@ -4,8 +4,9 @@
 metadata and returns the frame and metadata when the request completes.
 
 ## Owns
-- [RenderCore](actor.rs) is the state transition for drawing, pause, resume,
-  thread count and configuration. It clamps requests to at least one thread.
+- [RenderCore](actor.rs) handles drawing, pause, resume, thread count and
+  configuration queries. It holds nothing: `RenderConfig` arrives with each message
+  and leaves with the output. `RendererActor` keeps it in between. It clamps requests to at least one thread.
   A paused draw immediately returns the unmodified frame with `render_time: None`.
 - [Messages](messages.rs) place draws on Data, playback changes on Control and
   configuration on Management. The reply endpoint is connected before use.

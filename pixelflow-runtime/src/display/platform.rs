@@ -2,7 +2,7 @@ use crate::api::private::{EngineActorHandle, EngineData};
 use crate::display::messages::{DisplayControl, DisplayData, DisplayEvent, DisplayMgmt};
 use crate::display::ops::{DriverEmit, DriverOut, PlatformOps};
 use crate::display::window_keeper::{WindowInput, WindowKeeper, WindowOutput};
-use crate::vsync_actor::{VsyncCore, VsyncInput, VsyncOutput};
+use crate::vsync_actor::{self, Vsync, VsyncInput, VsyncOutput};
 use actor_scheduler::mealy::Transducer;
 use actor_scheduler::{Actor, ActorStatus, HandlerError, HandlerResult, Message, SystemStatus};
 
@@ -32,14 +32,14 @@ enum Effect {
 /// Private composition of frame ownership and display pacing. No native calls or sends.
 struct PlatformCore {
     keeper: WindowKeeper,
-    vsync: VsyncCore,
+    vsync: Vsync,
 }
 impl Transducer for PlatformCore {
     type Input = PlatformInput;
     type Output = Effect;
     fn step(&mut self, input: PlatformInput) -> Result<Effect, HandlerError> {
         Ok(match input {
-            PlatformInput::Pacing(VsyncInput::Refresh(_)) if self.keeper.target().is_none() => {
+            PlatformInput::Pacing(VsyncInput::Data(_)) if self.keeper.target().is_none() => {
                 Effect::Idle
             }
             PlatformInput::Pacing(msg) => match self.vsync.step(msg)? {
@@ -96,7 +96,7 @@ impl<Ops: PlatformOps> PlatformActor<Ops> {
             engine_handle,
             core: PlatformCore {
                 keeper: WindowKeeper::new(Ops::FRAMES),
-                vsync: VsyncCore::started(f64::from(
+                vsync: vsync_actor::started(f64::from(
                     crate::config::PerformanceConfig::default().target_fps,
                 )),
             },
@@ -146,7 +146,7 @@ impl<Ops: PlatformOps> PlatformActor<Ops> {
         );
         self.out.emits = emits;
         if let Some(tick) = self.out.refresh.take() {
-            self.apply(VsyncInput::Refresh(tick))?;
+            self.apply(VsyncInput::Data(tick))?;
         }
         self.apply(WindowInput::EndBatch)
     }
@@ -162,8 +162,8 @@ impl<Ops: PlatformOps> Actor<DisplayData, DisplayControl, DisplayMgmt> for Platf
     }
     fn handle_control(&mut self, msg: DisplayControl) -> HandlerResult {
         match msg {
-            DisplayControl::Pacing(cmd) => self.apply(VsyncInput::Command(cmd))?,
-            DisplayControl::Rendered(sample) => self.apply(VsyncInput::Rendered(sample))?,
+            DisplayControl::Pacing(cmd) => self.apply(VsyncInput::Control(cmd))?,
+            DisplayControl::Rendered(sample) => self.apply(VsyncInput::Management(sample))?,
             other => self.ops.handle_control(other, &mut self.out)?,
         }
         self.flush()
@@ -194,7 +194,7 @@ mod tests {
     fn virtual_refreshes_drive_the_platform_without_a_window_server() {
         let mut platform = PlatformCore {
             keeper: WindowKeeper::new(1),
-            vsync: VsyncCore::started(60.),
+            vsync: vsync_actor::started(60.),
         };
         assert!(matches!(
             platform
@@ -222,7 +222,7 @@ mod tests {
                 refresh_interval: interval,
                 target_timestamp: t + interval,
             };
-            let out = platform.step(VsyncInput::Refresh(sample).into()).unwrap();
+            let out = platform.step(VsyncInput::Data(sample).into()).unwrap();
             match out {
                 Effect::Engine(EngineData::VSync {
                     target,
@@ -239,7 +239,7 @@ mod tests {
                     count += 1;
                     assert!(matches!(
                         platform
-                            .step(VsyncInput::Command(VsyncCommand::ReturnToken).into())
+                            .step(VsyncInput::Control(VsyncCommand::ReturnToken).into())
                             .unwrap(),
                         Effect::Idle
                     ));

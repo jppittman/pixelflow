@@ -1,0 +1,342 @@
+//! Mailboxes on a shared queue: who runs, in what order, and what wakes them.
+
+use actor_scheduler::mealy::{Flush, Lanes, NoLane, Node, Transducer, Wiring, send_port};
+use actor_scheduler::spsc::{SpscReceiver, spsc_channel};
+use actor_scheduler::{
+    ActorHandle, GreenSender, Handler, HandlerError, MailboxBuilder, Message, RunQueue,
+    SchedulerParams, Stateful, green_channel,
+};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
+
+const SOON: Duration = Duration::from_secs(10);
+
+/// Folds `(sum, message)` in an order-sensitive way and emits every sum.
+struct Fold;
+
+/// Not `Clone`: there is one, and whichever worker has the mailbox has it.
+struct Sum(u64);
+
+impl Handler<(Sum, u64), (Sum, !), (Sum, !)> for Fold {
+    type Out = (Sum, Option<u64>);
+    fn handle_data(&self, (Sum(sum), msg): (Sum, u64)) -> Result<Self::Out, HandlerError> {
+        let sum = fold(sum, msg);
+        Ok((Sum(sum), Some(sum)))
+    }
+    fn handle_control(&self, (_, msg): (Sum, !)) -> Result<Self::Out, HandlerError> {
+        msg
+    }
+    fn handle_management(&self, (_, msg): (Sum, !)) -> Result<Self::Out, HandlerError> {
+        msg
+    }
+}
+
+fn fold(sum: u64, msg: u64) -> u64 {
+    sum.wrapping_mul(31).wrapping_add(msg)
+}
+
+struct To<T>(T);
+impl<T: actor_scheduler::mealy::PortTarget<u64>> Wiring for To<T> {
+    type Out = Option<u64>;
+    fn flush(&mut self, out: &mut Self::Out) -> Flush {
+        send_port(out, &self.0)
+    }
+}
+
+/// Start a `Fold` on `queue` that sends its sums to `target`.
+fn folding<T>(queue: &RunQueue, capacity: usize, target: T) -> GreenSender<u64>
+where
+    T: actor_scheduler::mealy::PortTarget<u64> + Send + 'static,
+{
+    let place = queue.place();
+    let (tx, data) = green_channel(capacity, place.waker());
+    place
+        .start(Node::new(
+            Stateful::new(Fold, Sum(0)),
+            Lanes {
+                control: NoLane::new(),
+                management: NoLane::new(),
+                data,
+            }
+            .by_priority(SchedulerParams::DEFAULT),
+            To(target),
+        ))
+        .keep();
+    tx
+}
+
+fn sums(messages: u64) -> Vec<u64> {
+    (0..messages)
+        .scan(0, |sum, msg| {
+            *sum = fold(*sum, msg);
+            Some(*sum)
+        })
+        .collect()
+}
+
+/// Four workers fight over eight mailboxes, and each mailbox still sees one ordered history.
+#[test]
+fn messages_stay_in_order_whichever_worker_runs_them() {
+    const MESSAGES: u64 = 5_000;
+    thread::scope(|threads| {
+        let queue = RunQueue::new(4, threads);
+        let feeds: Vec<_> = (0..8)
+            .map(|_| {
+                let (seen_tx, seen) = mpsc::channel();
+                (folding(&queue, 16, seen_tx), seen)
+            })
+            .collect();
+        let histories: Vec<_> = feeds
+            .into_iter()
+            .map(|(tx, seen)| {
+                threads.spawn(move || {
+                    for msg in 0..MESSAGES {
+                        tx.send(msg).expect("the mailbox is alive");
+                    }
+                    // Ends when the mailbox halts and drops its end, which it does only
+                    // because dropping its last sender wakes it.
+                    drop(tx);
+                    seen.iter().collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for history in histories {
+            assert_eq!(history.join().expect("a feeder panicked"), sums(MESSAGES));
+        }
+    });
+}
+
+/// A sender that filled its target takes no worker while it waits, and comes back when there is
+/// room. Nothing else rings: the only event after the drain is the drain.
+#[test]
+fn a_full_target_wakes_its_sender_when_it_drains() {
+    const MESSAGES: u64 = 2_000;
+    thread::scope(|threads| {
+        let queue = RunQueue::new(1, threads);
+        let (out_tx, mut out) = spsc_channel(2);
+        let tx = folding(&queue, MESSAGES as usize, out_tx);
+        for msg in 0..MESSAGES {
+            tx.send(msg).expect("the inbox holds them all");
+        }
+        assert_eq!(receive(&mut out, MESSAGES), sums(MESSAGES));
+    });
+}
+
+/// The same, with both ends on one worker: if the blocked sender held it, nothing would drain.
+#[test]
+fn a_blocked_sender_gives_its_worker_to_its_receiver() {
+    const MESSAGES: u64 = 2_000;
+    thread::scope(|threads| {
+        let queue = RunQueue::new(1, threads);
+        let (seen_tx, seen) = mpsc::channel();
+        let second = folding(&queue, 2, seen_tx);
+        let first = folding(&queue, 2, second);
+        for msg in 0..MESSAGES {
+            first.send(msg).expect("the pipeline drains");
+        }
+        let expected = sums(MESSAGES).into_iter().scan(0, |sum, msg| {
+            *sum = fold(*sum, msg);
+            Some(*sum)
+        });
+        for want in expected {
+            assert_eq!(seen.recv_timeout(SOON), Ok(want));
+        }
+    });
+}
+
+/// A mailbox with a thousand messages waiting gets at most one more turn before a newcomer, not
+/// a thousand.
+#[test]
+fn a_deep_mailbox_does_not_hold_up_a_shallow_one() {
+    /// Says its name once per message, when the test lets it.
+    struct Named {
+        name: &'static str,
+        go: Arc<Mutex<mpsc::Receiver<()>>>,
+    }
+    impl Transducer for Named {
+        type Input = ();
+        type Output = Option<&'static str>;
+        fn step(&mut self, (): ()) -> Result<Self::Output, HandlerError> {
+            // Fails once the test is done, which lets the worker run free.
+            let _go = self.go.lock().expect("one worker").recv();
+            Ok(Some(self.name))
+        }
+    }
+    struct Say(mpsc::Sender<&'static str>);
+    impl Wiring for Say {
+        type Out = Option<&'static str>;
+        fn flush(&mut self, out: &mut Self::Out) -> Flush {
+            send_port(out, &self.0)
+        }
+    }
+
+    // Outlives the worker, which may still have a word to say when the queue closes.
+    let (said_tx, said) = mpsc::channel();
+    let (go_tx, go) = mpsc::channel();
+    let go = Arc::new(Mutex::new(go));
+    thread::scope(|threads| {
+        let queue = RunQueue::new(1, threads);
+        let start = |name, messages| {
+            let place = queue.place();
+            let (tx, data) = green_channel(1_000, place.waker());
+            for _ in 0..messages {
+                tx.send(()).expect("room");
+            }
+            let go = Arc::clone(&go);
+            place
+                .start(Node::new(Named { name, go }, data, Say(said_tx.clone())))
+                .keep();
+            tx
+        };
+        let turn = || {
+            go_tx.send(()).expect("the worker is listening");
+            said.recv_timeout(SOON)
+        };
+        let _deep = start("deep", 1_000);
+        assert_eq!(turn(), Ok("deep"));
+        // The worker is in, or about to take, the second message. The newcomer is next either way.
+        let _shallow = start("shallow", 1);
+        let next = [turn(), turn()];
+        assert!(next.contains(&Ok("shallow")), "{next:?}");
+        drop(queue);
+        drop(go_tx);
+    });
+}
+
+/// Dropping the queue drops what its mailboxes own, even while someone can still send to them.
+/// The runtime's shutdown is made of this: the renderer stops when its last sender goes.
+#[test]
+fn closing_the_queue_drops_its_mailboxes() {
+    thread::scope(|threads| {
+        let queue = RunQueue::new(2, threads);
+        let (seen_tx, seen) = mpsc::channel();
+        let tx = folding(&queue, 4, seen_tx);
+        tx.send(7).expect("open");
+        assert_eq!(seen.recv_timeout(SOON), Ok(7));
+        drop(queue);
+        assert_eq!(
+            seen.recv_timeout(SOON),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(tx.send(8).is_err(), "nobody is left to receive");
+    });
+}
+
+/// A place reserved before the queue closed may be taken after it. The actor never runs.
+#[test]
+fn a_place_taken_after_closing_is_empty() {
+    thread::scope(|threads| {
+        let queue = RunQueue::new(1, threads);
+        let place = queue.place();
+        let (seen_tx, seen) = mpsc::channel();
+        let (_tx, data) = green_channel(4, place.waker());
+        drop(queue);
+        place
+            .start(Node::new(
+                Stateful::new(Fold, Sum(0)),
+                Lanes {
+                    control: NoLane::new(),
+                    management: NoLane::new(),
+                    data,
+                }
+                .by_priority(SchedulerParams::DEFAULT),
+                To(seen_tx),
+            ))
+            .keep();
+        assert_eq!(seen.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    });
+}
+
+/// A full inbox that nobody drains is reported, not waited on forever.
+#[test]
+fn sending_to_a_stuck_mailbox_times_out() {
+    let (tx, _rx) = spsc_channel::<u64>(2);
+    tx.try_send(1).expect("room");
+    tx.try_send(2).expect("room");
+    thread::scope(|threads| {
+        let queue = RunQueue::new(1, threads);
+        let params = SchedulerParams {
+            spin_attempts: 0,
+            yield_attempts: 0,
+            min_backoff: Duration::from_micros(1),
+            max_backoff: Duration::from_micros(1),
+            ..SchedulerParams::DEFAULT
+        };
+        let tx = GreenSender::new_with_params(tx, queue.place().waker(), params);
+        assert!(matches!(
+            tx.send(3),
+            Err(actor_scheduler::SendError::Timeout)
+        ));
+    });
+}
+
+/// Dropping the seat drops the actor and its wiring, although a sender is still there.
+#[test]
+fn a_mailbox_leaves_with_its_seat() {
+    let place = RunQueue::shared().place();
+    let (seen_tx, seen) = mpsc::channel();
+    let mut builder = MailboxBuilder::new(place, 4, SchedulerParams::DEFAULT);
+    let tx: ActorHandle<u64, !, !> = builder.add_producer();
+    let seat = builder.start(Stateful::new(Fold, Sum(0)), To(seen_tx));
+    tx.send(Message::Data(3)).expect("seated");
+    assert_eq!(seen.recv_timeout(SOON), Ok(fold(0, 3)));
+    drop(seat);
+    assert_eq!(
+        seen.recv_timeout(SOON),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert!(tx.send(Message::Data(4)).is_err(), "nobody is there");
+}
+
+/// `Message::Shutdown` evicts, even when it comes before the actor does.
+#[test]
+fn a_shutdown_sent_early_still_evicts() {
+    let place = RunQueue::shared().place();
+    let (seen_tx, seen) = mpsc::channel();
+    let mut builder = MailboxBuilder::new(place, 4, SchedulerParams::DEFAULT);
+    let tx: ActorHandle<u64, !, !> = builder.add_producer();
+    tx.send(Message::Shutdown).expect("a latch");
+    builder
+        .start(Stateful::new(Fold, Sum(0)), To(seen_tx))
+        .keep();
+    assert_eq!(
+        seen.recv_timeout(SOON),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+}
+
+/// The mailbox finishes once its last producer is gone, and not before.
+#[test]
+fn every_producer_of_a_mailbox_is_heard() {
+    let place = RunQueue::shared().place();
+    let (seen_tx, seen) = mpsc::channel();
+    let mut builder = MailboxBuilder::new(place, 4, SchedulerParams::DEFAULT);
+    let producers: [ActorHandle<u64, !, !>; 3] = std::array::from_fn(|_| builder.add_producer());
+    builder
+        .start(Stateful::new(Fold, Sum(0)), To(seen_tx))
+        .keep();
+    for tx in producers {
+        tx.send(Message::Data(1)).expect("seated");
+    }
+    assert_eq!(seen.iter().count(), 3);
+}
+
+fn receive(rx: &mut SpscReceiver<u64>, count: u64) -> Vec<u64> {
+    let deadline = std::time::Instant::now() + SOON;
+    let mut got = Vec::new();
+    while (got.len() as u64) < count {
+        match rx.try_recv() {
+            Ok(sum) => got.push(sum),
+            Err(_) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the sender never came back: {} of {count}",
+                    got.len()
+                );
+                thread::yield_now();
+            }
+        }
+    }
+    got
+}

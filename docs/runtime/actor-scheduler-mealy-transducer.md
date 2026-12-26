@@ -1,9 +1,20 @@
 # Design Doc: Actor Scheduler — The Mealy-Transducer Actor
 
 > **Implementation update, December 2026.** The [scheduler migration guide](../../actor-scheduler/README.md#composing-transducers)
-> describes the current API. Lane routing, native polling and continuation extraction
-> now belong to the scheduler. The platform composes frame ownership and pacing inline.
+> describes the current API. The platform composes frame ownership and pacing inline.
 > The original design below records the earlier lane-based interface.
+>
+> **Direction, December 2026.** [`Handler`](../../actor-scheduler/README.md#static-handlers)
+> replaces `&mut self` with `&self`: everything mutable arrives in the message and leaves in
+> the one returned. State then belongs to the mailbox rather than to a thread, so an actor
+> can move between threads and a stateless one can run on several.
+> [`RunQueue`](../../actor-scheduler/README.md#run-queue) schedules those mailboxes and replaces
+> `Host`, which §5.1 to §5.4 describe. It is the shared queue §5.2 deferred. The render
+> coordinator and the raster bands run on it.
+>
+> A `Node` is now an actor, its inbox, its wiring and its undelivered output. The continuation
+> slot (§2.3, `[self]` in §7.2), the dedicated-thread driver and the OS hook (§5) had no users
+> and are gone. An actor with blocking work keeps its own thread through `ActorScheduler`.
 
 ## Metadata
 - **Author**: jppittman (with Claude)
@@ -330,7 +341,7 @@ tests over transition tables.
 | Scheduler owns staging + partial flush + park-on-full; wake on ring-not-full | `actor-scheduler/src/lib.rs` |
 | `poll_once` removed from the public API | `actor-scheduler/src/lib.rs` |
 | Kubelet / `PodSlot` registry / `ServiceHandle` deleted; `PodPhase` → `Exit` (two variants, both actually returned) | removed |
-| `Host`: an `Actor` whose `park` sweeps owned green `Node`s, `Busy`/`Idle` driving the thread | `actor-scheduler/src/host.rs` |
+| `Host`: an `Actor` whose `park` sweeps owned green `Node`s, `Busy`/`Idle` driving the thread | replaced by `actor-scheduler/src/run_queue.rs` |
 | `Waker` + `GreenSender`/`green_channel`: push-then-wake, so a green actor can be fed from another thread | `actor-scheduler/src/lib.rs`, `host.rs` |
 | `ports!` generating the output word + wiring + flush from a port declaration | `actor-scheduler-macros/src/lib.rs` |
 | `PortTarget`: one trait `send_port` uses for all three port target kinds (`SpscSender`, `ActorHandle`, `GreenSender`) — deleted `Delivery` (`Blocking`/`Droppable`); every port parks | `actor-scheduler/src/mealy.rs` |

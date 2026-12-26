@@ -95,6 +95,34 @@ let scheduler = builder.build();
 `troupe!` builds statically declared actor groups on top of this layer. It creates the actor
 directory and dedicated SPSC handles at startup.
 
+## Static handlers
+
+A `Handler` borrows `self`, owns its message and returns one:
+
+```rust
+pub trait Handler<D, C, M> {
+    type Out;
+    fn handle_data(&self, msg: D) -> Result<Self::Out, HandlerError>;
+    fn handle_control(&self, msg: C) -> Result<Self::Out, HandlerError>;
+    fn handle_management(&self, msg: M) -> Result<Self::Out, HandlerError>;
+}
+```
+
+Whatever a handler needs is static and in `self`, or it is in the message. An actor with
+memory takes `(State, Event)` and returns `(State, Effects)`. The returned message can have
+a different type and go somewhere else. Since `self` never changes, any thread can run the
+actor, and several can run it at once. An actor that caches something referentially
+transparent in a `Cell` is copied to each thread instead of shared.
+
+`Stateful::new(actor, state)` seats a handler in a `Node`. The node lends the state with each
+message and keeps what comes back, beside the lanes and the outbox. Send the node to another
+thread and the next message runs there. There is one state, so messages still run one at a
+time and in order.
+
+The render coordinator runs this way, and frame pacing is a `Stateful` stepped inline by the
+platform. `EngineCore` and `RenderCore` are handlers whose `Actor` adapters still perform the
+sends.
+
 ## Composing transducers
 
 A machine consumes one input per step. Its caller chooses the order of observations.
@@ -121,12 +149,9 @@ a nonzero drawable extent. Only snapshots reach the drawing step.
 1. Define one domain input type. An enum works for multiple kinds of observation.
 2. Replace `step_data`, `step_control`, and `step_management` with one `step`.
    Rename the associated `Out` type to `Output`. It no longer requires `Default`.
-3. For one inbox use `Node::new`. For multiple inboxes pass `Routes` to
-   `Node::routed` or `ActorBuilder::build_routed_thread`. Each route is a constructor
-   from a lane message to the machine's input. If the machine consumes explicit
-   `Lane` variants, use `new_with_lanes` or `build_dedicated_thread`.
-4. Install optional continuation extraction with `with_continuation` and native
-   polling with `with_os`. Only a dedicated driver polls the OS.
+3. Give `Node::new` an inbox of that input. A lone receiver is one. For priority lanes,
+   `Lanes { control, management, data }.by_priority(params)` is an inbox of `Lane`, with
+   `NoLane` in the place of an unused lane.
 
 A synchronous composition has one delivery boundary. Intermediate values have no
 queue, independent priority, or retry of their own. Keep separate nodes when those
@@ -134,66 +159,69 @@ properties matter. Reordering inputs can change a stateful machine's behavior.
 
 ### Scheduled delivery
 
-A `Node` owns a `Transducer`, its inbox lanes, typed output `Wiring`, and at most one pending
+A `Node` owns a `Transducer`, its inbox, typed output `Wiring`, and at most one pending
 output word. `Node::poll()` performs at most one transition. It always retries a blocked
 outbox before consuming another input, so downstream backpressure stops the producer without
 suspending a partially executed handler.
 
 The `ports!` macro generates an output word and matching wiring. A full downstream port
-parks the output. One `[self]` port may carry a continuation without entering a queue.
-Pass its generated extractor to `with_continuation`.
+parks the output.
 
 ```rust
 use actor_scheduler::ports;
 
 struct RenderCommand;
-struct ParserInput;
 
 ports! {
     Parser {
         render: RenderCommand,
         write: Vec<u8>,
-        continue_parse: ParserInput [self],
     }
 }
 ```
 
 `Topology` validates the static graph before it runs. A cycle made entirely of blocking edges
-is rejected. A self-continuation has a reserved slot and cannot block.
+is rejected.
 
-## Hosting several nodes
+## Run queue
 
-`Host` implements `Actor`. Its `handle_os` method polls each owned node
-once per sweep.
+A `RunQueue` is one queue of runnable mailboxes shared by its worker threads.
 
-```text
-ActorScheduler on one OS thread
-              │
-             Host
-       ┌──────┼──────┐
-       ▼      ▼      ▼
-     Node A Node B Node C
+```rust
+let queue = RunQueue::new(workers, spawner);
+let place = queue.place();
+let (tx, rx) = green_channel(64, place.waker());
+let seat = place.start(Node::new(actor, rx, wiring));
 ```
 
-The host owns a heterogeneous set of green actors. They do not migrate between threads and
-therefore do not need to be `Send`. Sweep order is adoption order. Adopting a pipeline in
-topological order lets one host sweep carry a message through several local stages.
+A worker takes the mailbox at the front, runs one message, and puts the mailbox at the back if
+it has more. Mailboxes take turns, so a deep one delays another by a turn rather than by its
+whole backlog. That is why there is no priority between mailboxes. Control, Management and Data
+still have theirs inside one.
 
-External producers use `green_channel`/`GreenSender`, which first pushes the message and then
-wakes the host. A quiet host reports `Idle`, allowing its OS thread to sleep on the ordinary
-scheduler doorbell.
+A mailbox is resting, queued or running, never two of them, so its messages run in order and
+its state needs no lock. For an actor that should run on several workers at once, start several
+mailboxes. The raster workers do this, sharing one counter of bands between their inboxes.
 
-`Host` also implements `Transducer<Input = RunSweep, Output = HostOut>`.
-`GreenThread` drives this form using a continuation to request another
-sweep after progress.
+A mailbox whose message does not fit in its target rests, and the ring wakes it when the target
+drains. Nothing spins.
+
+Nothing preempts either. A long message delays everyone by its length, and an actor that blocks
+holds a worker, so give a blocking actor its own thread.
+
+`RunQueue::shared()` is the queue for the whole process. It never closes. Starting a mailbox
+returns its `Seat`, and dropping the seat evicts the mailbox. `Seat::keep` leaves it until its
+senders are gone. `MailboxBuilder` starts one that several `ActorHandle`s feed. See
+[one run queue](../docs/runtime/2026-12-24-one-run-queue.md) for what an actor there must not do.
+
+Dropping any other `RunQueue` stops the workers after their current message and drops every mailbox.
 
 The full design and its non-goals are recorded in
 [`docs/runtime/actor-scheduler-mealy-transducer.md`](../docs/runtime/actor-scheduler-mealy-transducer.md).
 
 ## Lifecycle and shutdown
 
-A node reports `Step::Halted` when all input lanes have disconnected and
-their queues have drained. The host removes that node. A failed transition
+A node reports `Step::Halted` when its inbox has disconnected and drained. The run queue drops that mailbox. A failed transition
 or disconnected output during a flush panics the scheduling thread.
 
 `ActorScheduler::run` returns `()` on normal termination. Dropping every

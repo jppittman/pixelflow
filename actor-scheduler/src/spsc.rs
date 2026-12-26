@@ -6,6 +6,10 @@
 //! No CAS, no retry, no contention between producers — each producer gets its
 //! own channel.
 //!
+//! A mailbox in a [`RunQueue`](crate::RunQueue) that finds the ring full rests,
+//! and the receive that finds the ring drained wakes it. Neither costs anything
+//! on a send that fits or a receive that finds a message.
+//!
 //! Cache-line padding on head and tail prevents false sharing between the
 //! producer and consumer cores.
 //!
@@ -20,10 +24,11 @@
 //! - Slots are `ptr::write` / `ptr::read` (no double-drop)
 
 use crate::cache_padded::{CACHE_LINE, CachePadded};
+use crate::run_queue::Slot;
 use std::cell::{Cell, UnsafeCell};
 use std::mem::MaybeUninit;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
+use std::sync::{Arc, Mutex};
 
 /// Errors returned by `SpscSender::try_send`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +71,12 @@ struct RingBuffer<T> {
     /// nothing, so a consumer could see the count drop before the final
     /// tail store and abandon buffered messages.)
     producer_gone: AtomicBool,
+    /// Set by the consumer's Drop, so a sender it wakes then finds it gone.
+    consumer_gone: AtomicBool,
+    /// Set by a mailbox that found the ring full and will rest until it has room.
+    waiting: AtomicBool,
+    /// Who set `waiting`. Touched only when a ring fills and when it then drains.
+    sender: Mutex<Option<Arc<Slot>>>,
     /// Consumer's read position. Only the consumer stores to this.
     head: CachePadded<AtomicUsize>,
     /// Producer's write position. Only the producer stores to this.
@@ -102,8 +113,37 @@ impl<T> RingBuffer<T> {
             cap,
             mask,
             producer_gone: AtomicBool::new(false),
+            consumer_gone: AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
+            sender: Mutex::new(None),
             head: CachePadded::new(AtomicUsize::new(0)),
             tail: CachePadded::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Remember the mailbox this thread is running, if any, so that [`Self::has_room`] wakes it.
+    ///
+    /// The fence here and the one there order each side's store before its load of the other's.
+    /// Either the consumer sees `waiting`, or the sender's next look at `head` sees the drain.
+    fn wait_for_room(&self) {
+        let Some(slot) = Slot::current() else {
+            return;
+        };
+        *self.sender.lock().expect("ring poisoned") = Some(slot);
+        self.waiting.store(true, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+    }
+
+    /// Wake a mailbox that is waiting to send. Called when the ring has drained, not on every
+    /// receive, so a sender comes back to a whole ring of room rather than to one slot.
+    fn has_room(&self) {
+        fence(Ordering::SeqCst);
+        if !self.waiting.load(Ordering::Relaxed) || !self.waiting.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let sender = self.sender.lock().expect("ring poisoned").take();
+        if let Some(slot) = sender {
+            slot.wake();
         }
     }
 }
@@ -149,6 +189,8 @@ pub struct SpscReceiver<T> {
     cached_head: usize,
     /// Cached copy of tail (may be stale — always conservative).
     cached_tail: usize,
+    /// Whether the drain that emptied the ring has been announced to a waiting sender.
+    announced: bool,
 }
 
 // Safety: SpscReceiver<T> can be sent to the consumer thread.
@@ -173,6 +215,7 @@ pub fn spsc_channel<T>(min_capacity: usize) -> (SpscSender<T>, SpscReceiver<T>) 
         ring,
         cached_head: 0,
         cached_tail: 0,
+        announced: true,
     };
 
     (sender, receiver)
@@ -190,8 +233,7 @@ impl<T> SpscSender<T> {
     /// buffer is full, or `Err(TrySendError::Disconnected(msg))` if the
     /// consumer has been dropped.
     pub fn try_send(&self, msg: T) -> Result<(), TrySendError<T>> {
-        // Early disconnect check (relaxed load — cheap, may be slightly stale)
-        if Arc::strong_count(&self.ring) == 1 {
+        if self.is_disconnected() {
             return Err(TrySendError::Disconnected(msg));
         }
 
@@ -202,11 +244,14 @@ impl<T> SpscSender<T> {
             // Refresh head from the consumer's atomic
             self.cached_head.set(self.ring.head.load(Ordering::Acquire));
             if tail - self.cached_head.get() >= self.ring.cap {
-                // Check if consumer is gone
-                if Arc::strong_count(&self.ring) == 1 {
+                self.ring.wait_for_room();
+                self.cached_head.set(self.ring.head.load(Ordering::Acquire));
+                if self.is_disconnected() {
                     return Err(TrySendError::Disconnected(msg));
                 }
-                return Err(TrySendError::Full(msg));
+                if tail - self.cached_head.get() >= self.ring.cap {
+                    return Err(TrySendError::Full(msg));
+                }
             }
         }
 
@@ -229,7 +274,7 @@ impl<T> SpscSender<T> {
 
     /// Returns true if the consumer has been dropped.
     pub fn is_disconnected(&self) -> bool {
-        Arc::strong_count(&self.ring) == 1
+        self.ring.consumer_gone.load(Ordering::Acquire)
     }
 }
 
@@ -252,6 +297,10 @@ impl<T> SpscReceiver<T> {
                 // after the producer's last publish; re-check the tail so a
                 // disconnect never outruns messages already sent (the CI-
                 // caught race: 256 of 100k lost at teardown).
+                if !self.announced {
+                    self.announced = true;
+                    self.ring.has_room();
+                }
                 if self.ring.producer_gone.load(Ordering::Acquire) {
                     self.cached_tail = self.ring.tail.load(Ordering::Acquire);
                     if head == self.cached_tail {
@@ -273,6 +322,7 @@ impl<T> SpscReceiver<T> {
 
         // Publish: free the slot for the producer
         self.cached_head = head + 1;
+        self.announced = false;
         self.ring.head.store(self.cached_head, Ordering::Release);
 
         Ok(msg)
@@ -312,8 +362,10 @@ impl<T> Drop for SpscSender<T> {
 
 impl<T> Drop for SpscReceiver<T> {
     fn drop(&mut self) {
-        // No special action needed — the RingBuffer's Drop handles cleanup.
-        // The producer will see Disconnected on next try_send when full.
+        // A sender waiting for room learns there will never be any. The
+        // RingBuffer's Drop handles slot cleanup.
+        self.ring.consumer_gone.store(true, Ordering::Release);
+        self.ring.has_room();
     }
 }
 
