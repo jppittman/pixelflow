@@ -37,6 +37,7 @@ one context. A useful combination can have two individually harmful moves.
 ### Learning pair interactions during the fit
 [Recheck nominations](guide.md#learning-pair-interactions-during-the-fit)
 against the current incumbent before accepting a joint change.
+See [Finding interacting compiler decisions](../../../docs/compiler/2026-12-25-decision-dependencies.md) for the shared training evidence and timing contract.
 
 ### Decision-local frame training
 [The local procedure](guide.md#decision-local-frame-training) uses ordered

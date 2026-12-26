@@ -1,26 +1,89 @@
-//! Cross a platform price with a constant row decision while keeping the
-//! edit ranker and actual compile limits fixed. Retain both main effects and
-//! their measured interaction on exactly the same complete CPU scenes.
-use super::price::{self, Fit, PASSES, Price, SEED, Window, columns};
+//! Joint price and row interventions. Discovery and confirmation share a
+//! compiler, fixed limits, policy context and four-corner timing path.
+use super::price::{self, Fit, PASSES, SEED, Step, Window, columns, propose};
 use super::*;
 use pixelflow_codegen::dag_attention::local::platform::Joint;
 const CONTEXTS: usize = 4;
 
-fn alternatives(p: &Joint, price: Price, axis: &Direction) -> [Joint; 4] {
-    assert!(
-        axis.key.is_none() && !axis.complement,
-        "conditional intervention"
-    );
+#[derive(Clone, Copy, Serialize)]
+enum Axis<'a> {
+    Price {
+        index: usize,
+        name: &'a str,
+        up: bool,
+    },
+    Row(&'a Direction),
+}
+impl Axis<'_> {
+    fn label(&self) -> Control<'_> {
+        match self {
+            Axis::Price { name, .. } => (name, ""),
+            Axis::Row(d) => d.control(),
+        }
+    }
+    fn flip(&self, p: &mut Joint) {
+        match self {
+            Axis::Price { index, name, up } => {
+                let (key, value) = &mut p.prices[*index];
+                assert_eq!(key, *name);
+                *value = propose(*value, if *up { Step::Raise } else { Step::Lower });
+            }
+            Axis::Row(d) => {
+                assert!(d.key.is_none() && !d.complement, "conditional intervention");
+                d.toggle(&mut p.local);
+            }
+        }
+    }
+}
+
+fn alternatives(p: &Joint, axes: [Axis; 2]) -> [Joint; 4] {
+    assert_ne!(axes[0].label(), axes[1].label());
     std::array::from_fn(|k| {
         let mut q = p.clone();
-        if k & 1 != 0 {
-            q.prices[price.column].1 = price.value;
-        }
-        if k & 2 != 0 {
-            axis.toggle(&mut q.local);
+        for (bit, axis) in axes.iter().enumerate() {
+            if k & (1 << bit) != 0 {
+                axis.flip(&mut q);
+            }
         }
         q
     })
+}
+
+struct Discovery<'a> {
+    deps: &'a Dependencies,
+    cases: usize,
+    capacity: usize,
+}
+type Nomination<'a> = ([Axis<'a>; 2], Vec<usize>, [usize; 5]);
+impl Discovery<'_> {
+    fn nominate<'a>(&self, axes: &[Axis<'a>], rng: &mut Rng) -> Vec<Nomination<'a>> {
+        let labels: Vec<_> = axes.iter().map(Axis::label).collect();
+        // Freeze the nominations before this sweep's clocks. At least half
+        // the slots still explore price/row pairs as before.
+        let ranked = self.deps.ranked(&labels, self.cases);
+        let mut nominations = Vec::new();
+        for &(x, y, score) in &ranked {
+            if nominations.len() == self.capacity {
+                break;
+            }
+            let mut sites = Vec::new();
+            for i in 0..self.cases {
+                if let Some(signal) = self.deps.signal(labels[x], labels[y], i) {
+                    sites.push((Reverse(signal), i));
+                }
+            }
+            rng.shuffle(&mut sites);
+            sites.sort_by_key(|s| s.0);
+            let pair = [axes[x], axes[y]];
+            nominations.push((
+                pair,
+                sites.into_iter().map(|s| s.1).collect::<Vec<_>>(),
+                score,
+            ));
+        }
+
+        nominations
+    }
 }
 
 pub(in super::super) fn fit(dir: &Path) {
@@ -70,24 +133,59 @@ pub(in super::super) fn fit(dir: &Path) {
         rng.shuffle(&mut slots);
         rng.shuffle(&mut choices);
         let n = slots.len().max(choices.len());
+        let axes: Vec<_> = slots
+            .iter()
+            .map(|&index| Axis::Price {
+                index,
+                name: &base.prices[index].0,
+                up: matches!(Step::for_pass(index, pass), Step::Raise),
+            })
+            .chain(choices.iter().map(|(d, _)| Axis::Row(d)))
+            .collect();
+        let nominations = Discovery {
+            deps: &bank.deps,
+            cases: cases.len(),
+            capacity: n / 2,
+        }
+        .nominate(&axes, &mut rng);
+        if let Some((axes, _, _)) = nominations.first() {
+            // Export the leading hypothesis on the original checkpoint for
+            // independent measurement. No validation input enters training.
+            save(dir, &format!("nominations-{pass}.json"), &nominations);
+            for (k, q) in alternatives(&initial, *axes).iter().enumerate() {
+                save(dir, &format!("probe-{pass}-{k}.json"), q);
+            }
+        }
         for i in 0..n {
-            let (term, available) = &choices[i % choices.len()];
-            let col = slots[i % slots.len()];
-            let (name, old) = &policy.prices[col];
-            let price = Price::next(&policy, col, pass);
-            let new = price.value;
-            let mut sites = available.clone();
-            rng.shuffle(&mut sites);
+            let (pair, mut sites, support) = if let Some((pair, sites, score)) = nominations.get(i)
+            {
+                (*pair, sites.clone(), Some(*score))
+            } else {
+                let mut sites = choices[i % choices.len()].1.clone();
+                rng.shuffle(&mut sites);
+                (
+                    [axes[i % slots.len()], axes[slots.len() + i % choices.len()]],
+                    sites,
+                    None,
+                )
+            };
             sites.truncate(CONTEXTS);
-            let proposals = alternatives(&policy, price, term);
-            writeln!(bank.out,"{}",json!({"step":step,"pass":pass,"column":name,"old":old,"new":new,"row":term,"sites":sites})).unwrap();
+            assert!(!sites.is_empty());
+            let proposals = alternatives(&policy, pair);
+            let names = pair.each_ref().map(Axis::label);
+            writeln!(
+                bank.out,
+                "{}",
+                json!({"step":step,"pass":pass,"axes":pair,"sites":sites,"support":support})
+            )
+            .unwrap();
             let winner = Window {
                 policies: &proposals,
                 inputs: &sites,
-                fit: Fit::Static,
+                fit: Fit::Static(Some(names)),
             }
             .choose(&mut bank);
-            eprintln!("pass {pass} {i}/{n} {name} {} winner {winner}", term.row);
+            eprintln!("pass {pass} {i}/{n} {names:?} winner {winner}");
             policy = proposals[winner].clone();
             step += 1;
         }
@@ -104,13 +202,61 @@ pub(in super::super) fn fit(dir: &Path) {
     save(dir, "fitted.json", &fitted);
     save(dir, "joint.json", &policy);
     let models = [initial, stack, fitted, policy];
-    price::replay(&mut bank, &models, Fit::Static);
+    price::replay(&mut bank, &models, Fit::Static(None));
 }
 
 #[cfg(test)]
 mod tests {
-    use super::price::{Axes, Step, propose};
+    use super::price::Axes;
     use super::*;
+    #[test]
+    fn a_masked_pair_needs_a_repeated_terminal_win() {
+        let good = gains(regret([50, 50, 50, 20]));
+        let bad = gains(regret([50, 50, 50, 55]));
+        assert_eq!(Axes::Both.confirmed(good, Some(good)), 3);
+        assert_eq!(Axes::Both.confirmed(good, Some(bad)), 0);
+        assert_eq!(Axes::Both.confirmed(bad, None), 0);
+    }
+
+    #[test]
+    fn a_configured_row_can_be_nominated_with_another_row() {
+        let rows = ["costs.extraction.choice", "costs.extraction.keep_tree"].map(|row| Direction {
+            row: row.into(),
+            scope: "extract".into(),
+            key: None,
+            complement: false,
+        });
+        let axes = rows.each_ref().map(Axis::Row);
+        let mut deps = Dependencies::default();
+        let visited = [(rows[1].row.as_str(), 1)].into();
+        let empty = BTreeMap::new();
+        deps.record(
+            Contrast {
+                source: axes[0].label(),
+                case: 1,
+                identical: true,
+                counts: [&empty, &visited],
+            },
+            |_| true,
+        );
+        let nominations = Discovery {
+            deps: &deps,
+            cases: 3,
+            capacity: 1,
+        }
+        .nominate(&axes, &mut Rng(SEED));
+        assert_eq!(nominations.len(), 1);
+        let (pair, sites, histogram) = &nominations[0];
+        assert_eq!(sites, &[1]);
+        assert_eq!(histogram, &[1, 0, 0, 0, 0]);
+        let p = Joint::new(blank());
+        for (i, q) in alternatives(&p, *pair).iter().enumerate() {
+            assert_eq!(q.prices, p.prices);
+            assert_eq!(q.local.gates.len(), i.count_ones() as usize);
+            drop(q.static_model());
+        }
+    }
+
     #[test]
     fn static_contrast_is_crossed() {
         let p = Joint::new(blank());
@@ -124,11 +270,14 @@ mod tests {
         };
         for (k, v) in alternatives(
             &p,
-            Price {
-                column: col,
-                value: new,
-            },
-            &axis,
+            [
+                Axis::Price {
+                    index: col,
+                    name: &p.prices[col].0,
+                    up: true,
+                },
+                Axis::Row(&axis),
+            ],
         )
         .iter()
         .enumerate()
