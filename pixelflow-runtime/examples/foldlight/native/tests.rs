@@ -25,14 +25,11 @@ fn replay_frame_requests_without_an_engine() {
         let timestamp = start + interval * i;
         EngineEvent::Data(EngineEventData::RequestFrame {
             target: pixelflow_runtime::display::messages::FrameTarget {
-                surface: pixelflow_runtime::display::messages::Surface {
-                    id: pixelflow_runtime::display::messages::WindowId::PRIMARY,
-                    width_px: SIZE[0],
-                    height_px: SIZE[1],
-                    frame_width: SIZE[0],
-                    frame_height: SIZE[1],
-                    scale: 1.,
-                },
+                surface: pixelflow_runtime::display::messages::Surface::from_logical(
+                    pixelflow_runtime::display::messages::WindowId::PRIMARY,
+                    pixelflow_runtime::geometry::LogicalSize::new(SIZE[0], SIZE[1]),
+                    1.,
+                ),
                 generation,
             },
             timestamp,

@@ -1,7 +1,7 @@
 //! Event mapping for X11 -> DisplayEvent.
 
-use super::window::{physical_coord_to_logical, physical_to_logical};
 use crate::display::messages::{DisplayEvent, Surface, WindowId};
+use crate::geometry::{LogicalPoint, PhysicalSize};
 use crate::input::{KeySymbol, Modifiers, MouseButton};
 use std::ffi::c_int;
 use std::ptr;
@@ -53,8 +53,7 @@ pub fn map_event(
             }
             xlib::ConfigureNotify => handle_configure_notify(
                 event.configure,
-                &mut window.width,
-                &mut window.height,
+                &mut window.physical_size,
                 window.scale_factor,
                 window_id,
             ),
@@ -221,28 +220,18 @@ unsafe fn handle_selection_notify(
 
 fn handle_configure_notify(
     conf: xlib::XConfigureEvent,
-    width: &mut u32,
-    height: &mut u32,
+    physical_size: &mut PhysicalSize,
     scale_factor: f64,
     id: WindowId,
 ) -> Option<DisplayEvent> {
-    let new_width = conf.width.max(0) as u32;
-    let new_height = conf.height.max(0) as u32;
-    // Only emit Resized if size actually changed
-    if new_width == *width && new_height == *height {
+    let new_physical = PhysicalSize::new(conf.width.max(0) as u32, conf.height.max(0) as u32);
+    // Only emit Resized if physical size actually changed
+    if new_physical == *physical_size {
         return None;
     }
-    *width = new_width;
-    *height = new_height;
+    *physical_size = new_physical;
     Some(DisplayEvent::Resized {
-        surface: Surface {
-            id,
-            width_px: physical_to_logical(new_width, scale_factor),
-            height_px: physical_to_logical(new_height, scale_factor),
-            frame_width: new_width,
-            frame_height: new_height,
-            scale: scale_factor,
-        },
+        surface: Surface::from_physical(id, new_physical, scale_factor),
     })
 }
 
@@ -250,8 +239,7 @@ fn handle_motion_notify(e: xlib::XMotionEvent, id: WindowId, scale_factor: f64) 
     let modifiers = extract_modifiers(e.state);
     DisplayEvent::MouseMove {
         id,
-        x: physical_coord_to_logical(e.x, scale_factor),
-        y: physical_coord_to_logical(e.y, scale_factor),
+        position: LogicalPoint::from_physical(e.x, e.y, scale_factor),
         modifiers,
     }
 }
@@ -275,46 +263,40 @@ fn handle_button_press(
     scale_factor: f64,
 ) -> Option<DisplayEvent> {
     let modifiers = extract_modifiers(state);
-    let x = physical_coord_to_logical(e.x, scale_factor);
-    let y = physical_coord_to_logical(e.y, scale_factor);
+    let position = LogicalPoint::from_physical(e.x, e.y, scale_factor);
     match e.button {
         4 => Some(DisplayEvent::MouseScroll {
             id,
             dx: 0.0,
             dy: 1.0,
-            x,
-            y,
+            position,
             modifiers,
         }),
         5 => Some(DisplayEvent::MouseScroll {
             id,
             dx: 0.0,
             dy: -1.0,
-            x,
-            y,
+            position,
             modifiers,
         }),
         6 => Some(DisplayEvent::MouseScroll {
             id,
             dx: -1.0,
             dy: 0.0,
-            x,
-            y,
+            position,
             modifiers,
         }),
         7 => Some(DisplayEvent::MouseScroll {
             id,
             dx: 1.0,
             dy: 0.0,
-            x,
-            y,
+            position,
             modifiers,
         }),
         _ => Some(DisplayEvent::MouseButtonPress {
             id,
             button: map_button(e.button)?,
-            x,
-            y,
+            position,
             modifiers,
         }),
     }
@@ -327,11 +309,11 @@ fn handle_button_release(
     scale_factor: f64,
 ) -> Option<DisplayEvent> {
     let modifiers = extract_modifiers(state);
+    let position = LogicalPoint::from_physical(e.x, e.y, scale_factor);
     Some(DisplayEvent::MouseButtonRelease {
         id,
         button: map_button(e.button)?,
-        x: physical_coord_to_logical(e.x, scale_factor),
-        y: physical_coord_to_logical(e.y, scale_factor),
+        position,
         modifiers,
     })
 }
@@ -541,8 +523,7 @@ mod tests {
                 Some(DisplayEvent::MouseButtonPress {
                     id: WindowId::PRIMARY,
                     button,
-                    x: 15,
-                    y: 25,
+                    position: LogicalPoint { x: 15, y: 25 },
                     ..
                 }) if button == expected
             ));
@@ -553,8 +534,7 @@ mod tests {
                 Some(DisplayEvent::MouseButtonRelease {
                     id: WindowId::PRIMARY,
                     button,
-                    x: 15,
-                    y: 25,
+                    position: LogicalPoint { x: 15, y: 25 },
                     ..
                 }) if button == expected
             ));
@@ -579,8 +559,7 @@ mod tests {
                     id: WindowId::PRIMARY,
                     dx,
                     dy,
-                    x: 40,
-                    y: 50,
+                    position: LogicalPoint { x: 40, y: 50 },
                     ..
                 }) if dx == expected_dx && dy == expected_dy
             ));
@@ -591,38 +570,36 @@ mod tests {
 
     #[test]
     fn configure_notify_emits_logical_points_and_device_frame_size() {
+        use crate::geometry::LogicalSize;
+
         for (scale, phys_w, phys_h, logical_w, logical_h) in [
             (1.0, 800, 600, 800, 600),
             (1.25, 1000, 750, 800, 600),
             (1.5, 1200, 900, 800, 600),
             (2.0, 1600, 1200, 800, 600),
         ] {
-            let mut width = 0;
-            let mut height = 0;
+            let mut physical_size = PhysicalSize::default();
             let event = handle_configure_notify(
                 configure_event(phys_w, phys_h),
-                &mut width,
-                &mut height,
+                &mut physical_size,
                 scale,
                 WindowId::PRIMARY,
             );
-            assert_eq!((width, height), (phys_w as u32, phys_h as u32));
+            let expected_physical = PhysicalSize::new(phys_w as u32, phys_h as u32);
+            assert_eq!(physical_size, expected_physical);
             let Some(DisplayEvent::Resized { surface }) = event else {
                 panic!("expected Resized event for scale {scale}");
             };
             assert_eq!(surface.id, WindowId::PRIMARY);
-            assert_eq!(surface.width_px, logical_w);
-            assert_eq!(surface.height_px, logical_h);
-            assert_eq!(surface.frame_width, phys_w as u32);
-            assert_eq!(surface.frame_height, phys_h as u32);
+            assert_eq!(surface.logical, LogicalSize::new(logical_w, logical_h));
+            assert_eq!(surface.physical, expected_physical);
             assert_eq!(surface.scale, scale);
 
             // Duplicate ConfigureNotify with identical device dimensions emits nothing.
             assert!(
                 handle_configure_notify(
                     configure_event(phys_w, phys_h),
-                    &mut width,
-                    &mut height,
+                    &mut physical_size,
                     scale,
                     WindowId::PRIMARY,
                 )
@@ -632,64 +609,40 @@ mod tests {
     }
 
     #[test]
-    fn pointer_events_convert_device_pixels_to_logical_points() {
-        for (scale, phys_x, phys_y, expected_x, expected_y) in [
-            (1.0, 100, 200, 100, 200),
-            (1.25, 125, 250, 100, 200),
-            (1.5, 150, 300, 100, 200),
-            (2.0, 200, 400, 100, 200),
-            (2.0, 19, 39, 9, 19),
-        ] {
-            let motion =
-                handle_motion_notify(motion_event(phys_x, phys_y), WindowId::PRIMARY, scale);
+    fn x11_pointer_events_scale_physical_pixels_to_logical_points_across_dpi_scales() {
+        let cases = [
+            (1.0, (200, 320), LogicalPoint::new(200, 320)),
+            (1.25, (250, 400), LogicalPoint::new(200, 320)),
+            (1.5, (300, 480), LogicalPoint::new(200, 320)),
+            (2.0, (400, 640), LogicalPoint::new(200, 320)),
+            (2.0, (399, 639), LogicalPoint::new(199, 319)),
+        ];
+
+        for (scale, (px, py), expected) in cases {
+            let motion = handle_motion_notify(motion_event(px, py), WindowId::PRIMARY, scale);
             assert!(matches!(
                 motion,
                 DisplayEvent::MouseMove {
                     id: WindowId::PRIMARY,
-                    x,
-                    y,
+                    position,
                     ..
-                } if x == expected_x && y == expected_y
+                } if position == expected
             ));
 
-            let press =
-                handle_button_press(button_event(1, phys_x, phys_y), WindowId::PRIMARY, 0, scale);
+            let click = button_event(1, px, py);
             assert!(matches!(
-                press,
-                Some(DisplayEvent::MouseButtonPress {
-                    id: WindowId::PRIMARY,
-                    button: MouseButton::Left,
-                    x,
-                    y,
-                    ..
-                }) if x == expected_x && y == expected_y
+                handle_button_press(click, WindowId::PRIMARY, 0, scale),
+                Some(DisplayEvent::MouseButtonPress { position, .. }) if position == expected
+            ));
+            assert!(matches!(
+                handle_button_release(click, WindowId::PRIMARY, 0, scale),
+                Some(DisplayEvent::MouseButtonRelease { position, .. }) if position == expected
             ));
 
-            let release =
-                handle_button_release(button_event(1, phys_x, phys_y), WindowId::PRIMARY, 0, scale);
+            let scroll = button_event(4, px, py);
             assert!(matches!(
-                release,
-                Some(DisplayEvent::MouseButtonRelease {
-                    id: WindowId::PRIMARY,
-                    button: MouseButton::Left,
-                    x,
-                    y,
-                    ..
-                }) if x == expected_x && y == expected_y
-            ));
-
-            let scroll =
-                handle_button_press(button_event(4, phys_x, phys_y), WindowId::PRIMARY, 0, scale);
-            assert!(matches!(
-                scroll,
-                Some(DisplayEvent::MouseScroll {
-                    id: WindowId::PRIMARY,
-                    dx,
-                    dy,
-                    x,
-                    y,
-                    ..
-                }) if dx == 0.0 && dy == 1.0 && x == expected_x && y == expected_y
+                handle_button_press(scroll, WindowId::PRIMARY, 0, scale),
+                Some(DisplayEvent::MouseScroll { position, .. }) if position == expected
             ));
         }
     }

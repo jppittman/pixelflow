@@ -158,10 +158,8 @@ impl MacAudioSink {
     ) -> Result<Self, RuntimeError> {
         let surface = Surface {
             id: crate::api::private::WindowId::PRIMARY,
-            width_px: frames_per_buffer,
-            height_px: u32::from(channels),
-            frame_width: frames_per_buffer,
-            frame_height: u32::from(channels),
+            logical: crate::geometry::LogicalSize::new(frames_per_buffer, u32::from(channels)),
+            physical: crate::geometry::PhysicalSize::new(frames_per_buffer, u32::from(channels)),
             scale: f64::from(sample_rate.get()),
         };
         Self::start_with(surface, Source::Target(target), None)
@@ -172,8 +170,8 @@ impl MacAudioSink {
         source: Source,
         blocks: Option<Arc<Mutex<VecDeque<Vec<f32>>>>>,
     ) -> Result<Self, RuntimeError> {
-        let frames_per_buffer = surface.frame_width.max(64) as usize;
-        let channels = surface.frame_height.max(1) as usize;
+        let frames_per_buffer = surface.physical.width.max(64) as usize;
+        let channels = surface.physical.height.max(1) as usize;
         let sample_rate = if surface.scale > 0.0 {
             surface.scale
         } else {

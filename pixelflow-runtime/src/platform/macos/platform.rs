@@ -2,6 +2,7 @@ use crate::api::private::WindowId;
 use crate::display::messages::{DisplayControl, DisplayData, DisplayEvent, DisplayMgmt, Surface};
 use crate::display::ops::{DriverOut, PlatformOps};
 use crate::error::RuntimeError;
+use crate::geometry::LogicalSize;
 use crate::input::Selection;
 use crate::platform::macos::cocoa::{self, NSApplication, NSPasteboard, event_type};
 use crate::platform::macos::events;
@@ -94,8 +95,13 @@ impl PlatformOps for MetalOps {
             .unwrap_or_else(|| panic!("allocate for window {:?}, which is not open", surface.id))
             .color_space();
         let (memory, pitch) =
-            PlatformMemory::new(surface.frame_width, surface.frame_height, color_space);
-        PlatformFrame::from_memory(memory, surface.frame_width, surface.frame_height, pitch)
+            PlatformMemory::new(surface.physical.width, surface.physical.height, color_space);
+        PlatformFrame::from_memory(
+            memory,
+            surface.physical.width,
+            surface.physical.height,
+            pitch,
+        )
     }
 
     fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
@@ -136,9 +142,9 @@ impl PlatformOps for MetalOps {
                     win.set_title(&title);
                 }
             }
-            DisplayControl::SetSize { id, width, height } => {
+            DisplayControl::SetSize { id, size } => {
                 if let Some(win) = self.windows.get_mut(&id) {
-                    win.set_size(width, height);
+                    win.set_size(size);
                 }
             }
             DisplayControl::SetCursor { id, cursor } => {
@@ -199,12 +205,11 @@ impl PlatformOps for MetalOps {
                             win.observe_refresh();
                         }
                         let ptr = win.window.0;
-                        let width = win.current_width;
-                        let height = win.current_height;
+                        let logical = LogicalSize::new(win.current_width, win.current_height);
                         let scale = win.scale_factor();
                         // Frame is device-pixel sized (the sample lattice);
-                        // width_px/height_px stay in points for layout/input.
-                        let (px_w, px_h) = win.pixel_size();
+                        // logical stays in points for layout/input.
+                        let physical = win.pixel_size();
 
                         // Generate window ID from pointer (like Linux does)
                         let id = WindowId(ptr as u64);
@@ -217,10 +222,8 @@ impl PlatformOps for MetalOps {
                         out.event(DisplayEvent::WindowCreated {
                             surface: Surface {
                                 id,
-                                width_px: width,
-                                height_px: height,
-                                frame_width: px_w,
-                                frame_height: px_h,
+                                logical,
+                                physical,
                                 scale,
                             },
                         });
@@ -288,15 +291,13 @@ impl PlatformOps for MetalOps {
 
             // Poll for window resize
             for (id, mac_window) in self.windows.iter_mut() {
-                if let Some((width, height)) = mac_window.poll_resize() {
-                    let (px_w, px_h) = mac_window.pixel_size();
+                if let Some(logical) = mac_window.poll_resize() {
+                    let physical = mac_window.pixel_size();
                     out.event(DisplayEvent::Resized {
                         surface: Surface {
                             id: *id,
-                            width_px: width,
-                            height_px: height,
-                            frame_width: px_w,
-                            frame_height: px_h,
+                            logical,
+                            physical,
                             scale: mac_window.scale_factor(),
                         },
                     });
@@ -335,7 +336,7 @@ impl PlatformOps for MetalOps {
                             // We have the window ID.
                             // Get window height from self.windows if needed for coordinate flip.
                             let height = if let Some(w) = self.windows.get(wid) {
-                                w.size().1 as f64
+                                f64::from(w.size().height)
                             } else {
                                 0.0
                             };
@@ -386,15 +387,13 @@ impl PlatformOps for MetalOps {
                         .windows
                         .get(&id)
                         .expect("window_map entry without a matching window");
-                    let (px_w, px_h) = win.pixel_size();
+                    let physical = win.pixel_size();
                     processed_any = true;
                     out.event(DisplayEvent::Resized {
                         surface: Surface {
                             id,
-                            width_px: win.current_width,
-                            height_px: win.current_height,
-                            frame_width: px_w,
-                            frame_height: px_h,
+                            logical: LogicalSize::new(win.current_width, win.current_height),
+                            physical,
                             scale,
                         },
                     });

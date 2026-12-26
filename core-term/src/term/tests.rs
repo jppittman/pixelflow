@@ -34,8 +34,7 @@ fn create_test_emulator(cols: usize, rows: usize) -> TerminalEmulator {
 /// Uses default cell dimensions from CONFIG (10x16 px).
 fn resize_event(cols: usize, rows: usize) -> ControlEvent {
     ControlEvent::Resize {
-        width_px: (cols * 10) as u16,
-        height_px: (rows * 16) as u16,
+        size: pixelflow_runtime::geometry::LogicalSize::new((cols * 10) as u32, (rows * 16) as u32),
     }
 }
 
@@ -43,8 +42,10 @@ fn resize_event(cols: usize, rows: usize) -> ControlEvent {
 /// Uses default cell dimensions from CONFIG (10x16 px).
 fn start_selection_at(col: usize, row: usize) -> UserInputAction {
     UserInputAction::StartSelection {
-        x_px: (col * 10) as u16,
-        y_px: (row * 16) as u16,
+        position: pixelflow_runtime::geometry::LogicalPoint::new(
+            (col * 10) as u32,
+            (row * 16) as u32,
+        ),
     }
 }
 
@@ -52,8 +53,10 @@ fn start_selection_at(col: usize, row: usize) -> UserInputAction {
 /// Uses default cell dimensions from CONFIG (10x16 px).
 fn extend_selection_to(col: usize, row: usize) -> UserInputAction {
     UserInputAction::ExtendSelection {
-        x_px: (col * 10) as u16,
-        y_px: (row * 16) as u16,
+        position: pixelflow_runtime::geometry::LogicalPoint::new(
+            (col * 10) as u32,
+            (row * 16) as u32,
+        ),
     }
 }
 

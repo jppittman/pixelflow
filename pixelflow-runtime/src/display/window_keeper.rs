@@ -142,12 +142,10 @@ impl WindowKeeper {
 
     pub(super) fn target(&self) -> Option<super::messages::FrameTarget> {
         let surface = self.surface?;
-        (surface.frame_width > 0 && surface.frame_height > 0).then_some(
-            super::messages::FrameTarget {
-                surface,
-                generation: self.generation,
-            },
-        )
+        (!surface.physical.is_empty()).then_some(super::messages::FrameTarget {
+            surface,
+            generation: self.generation,
+        })
     }
 
     /// Install a surface eagerly for callers managing their own pool outside the actor.
@@ -167,7 +165,10 @@ impl WindowKeeper {
             .expect("allocation without drawable surface")
             .surface;
         self.needs_pool = false;
-        let lattice = (surface.frame_width as usize, surface.frame_height as usize);
+        let lattice = (
+            surface.physical.width as usize,
+            surface.physical.height as usize,
+        );
         for _ in 0..self.frames {
             let frame = allocate(&surface);
             assert_eq!(
@@ -182,8 +183,7 @@ impl WindowKeeper {
             self.resting.push_back(Window {
                 id: surface.id,
                 frame,
-                width_px: surface.width_px,
-                height_px: surface.height_px,
+                logical: surface.logical,
                 scale: surface.scale,
                 generation: self.generation,
             });
@@ -220,10 +220,12 @@ impl WindowKeeper {
             Presented::Blit(window)
         } else {
             log::debug!(
-                "Discarding superseded buffer {} ({}x{}) - buffer {} is current",
+                "Discarding superseded buffer {} ({}x{} logical, {}x{} physical) - buffer {} is current",
                 window.generation,
-                window.width_px,
-                window.height_px,
+                window.logical.width,
+                window.logical.height,
+                window.frame.width,
+                window.frame.height,
                 self.generation
             );
             Presented::Superseded
@@ -263,12 +265,13 @@ impl WindowKeeper {
 /// platform.
 #[cfg(test)]
 pub(crate) fn frame_at(surface: &Surface) -> PlatformFrame {
-    crate::testing::frame(surface.frame_width, surface.frame_height)
+    crate::testing::frame(surface.physical.width, surface.physical.height)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry::{LogicalSize, PhysicalSize};
 
     /// The frame counts the laws are checked at: today's single buffer, the platforms' current
     /// choice, and one past it.
@@ -303,10 +306,8 @@ mod tests {
     fn flat(width: u32, height: u32) -> Surface {
         Surface {
             id: super::super::messages::WindowId(1),
-            width_px: width,
-            height_px: height,
-            frame_width: width,
-            frame_height: height,
+            logical: LogicalSize::new(width, height),
+            physical: PhysicalSize::new(width, height),
             scale: 1.0,
         }
     }
@@ -329,8 +330,7 @@ mod tests {
         }
         idle(SurfaceChanged(Surface {
             scale: 2.,
-            frame_width: 40,
-            frame_height: 20,
+            physical: PhysicalSize::new(40, 20),
             ..flat(20, 10)
         }));
         assert!(matches!(
@@ -339,7 +339,7 @@ mod tests {
         ));
         let mut allocations = 0;
         keeper.materialize(|s| {
-            assert_eq!((s.frame_width, s.frame_height), (40, 20));
+            assert_eq!(s.physical, PhysicalSize::new(40, 20));
             allocations += 1;
             frame_at(s)
         });
@@ -456,7 +456,7 @@ mod tests {
                 "n = {n}: the new generation lends exactly n; no old frame came back to rest"
             );
             assert!(
-                fresh.iter().all(|w| (w.width_px, w.height_px) == (8, 8)),
+                fresh.iter().all(|w| w.logical == LogicalSize::new(8, 8)),
                 "n = {n}: every frame lent after the resize is the new size"
             );
             assert_distinct(&fresh, n);
@@ -476,7 +476,7 @@ mod tests {
             let fresh = keeper
                 .pending_grant()
                 .expect("the resize made a pool and somebody is waiting for a frame");
-            assert_eq!((fresh.width_px, fresh.height_px), (8, 8), "n = {n}");
+            assert_eq!(fresh.logical, LogicalSize::new(8, 8), "n = {n}");
             for window in old {
                 assert!(
                     matches!(keeper.presented(window), Presented::Superseded),
@@ -510,7 +510,7 @@ mod tests {
         resize(&mut keeper, flat(8, 8));
         assert!(matches!(keeper.presented(old), Presented::Superseded));
         let fresh = ask(&mut keeper).expect("the resize already made the new buffer");
-        assert_eq!((fresh.width_px, fresh.height_px), (8, 8));
+        assert_eq!(fresh.logical, LogicalSize::new(8, 8));
         assert!(ask(&mut keeper).is_none(), "and it is still one buffer");
     }
 
@@ -521,10 +521,8 @@ mod tests {
             &mut keeper,
             Surface {
                 id: super::super::messages::WindowId(1),
-                width_px: 400,
-                height_px: 300,
-                frame_width: 800,
-                frame_height: 600,
+                logical: LogicalSize::new(400, 300),
+                physical: PhysicalSize::new(800, 600),
                 scale: 2.0,
             },
         );
@@ -536,8 +534,8 @@ mod tests {
             "the buffer is the sample lattice"
         );
         assert_eq!(
-            (window.width_px, window.height_px),
-            (400, 300),
+            window.logical,
+            LogicalSize::new(400, 300),
             "and it still reports the point extent the scene is authored in"
         );
     }
@@ -557,13 +555,11 @@ mod tests {
         keeper.surface_changed(
             Surface {
                 id: super::super::messages::WindowId(1),
-                width_px: 400,
-                height_px: 300,
-                frame_width: 800,
-                frame_height: 600,
+                logical: LogicalSize::new(400, 300),
+                physical: PhysicalSize::new(800, 600),
                 scale: 2.0,
             },
-            |surface| crate::testing::frame(surface.width_px, surface.height_px),
+            |surface| crate::testing::frame(surface.logical.width, surface.logical.height),
         );
     }
 }

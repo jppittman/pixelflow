@@ -313,14 +313,11 @@ mod tests {
 
     fn one_to_one_window() -> Window {
         let mut keeper = WindowKeeper::new(FRAMES);
-        let surface = Surface {
-            id: WindowId(1),
-            width_px: 100,
-            height_px: 100,
-            frame_width: 100,
-            frame_height: 100,
-            scale: 1.0,
-        };
+        let surface = Surface::from_logical(
+            WindowId(1),
+            crate::geometry::LogicalSize::new(100, 100),
+            1.0,
+        );
         keeper.surface_changed(surface, frame_at);
         keeper.request();
         keeper.pending_grant().expect("a buffer is at rest")
@@ -557,7 +554,8 @@ mod node_tests {
             let Some(window) = self.presenting.pop_front() else {
                 return false;
             };
-            self.blitted.push((window.width_px, window.height_px));
+            self.blitted
+                .push((window.logical.width, window.logical.height));
             self.keeper.rest(window);
             self.grant();
             true
@@ -575,7 +573,8 @@ mod node_tests {
                     if self.delay_present {
                         self.presenting.push_back(window);
                     } else {
-                        self.blitted.push((window.width_px, window.height_px));
+                        self.blitted
+                            .push((window.logical.width, window.logical.height));
                         self.keeper.rest(window);
                     }
                 }
@@ -679,7 +678,8 @@ mod node_tests {
             loop {
                 let _ = self.render_sched.poll_once(&mut self.render_spy);
                 for meta in self.render_spy.requests.drain(..) {
-                    self.request_log.push((meta.width_px, meta.height_px));
+                    self.request_log
+                        .push((meta.logical.width, meta.logical.height));
                     self.in_flight.push_back(meta);
                 }
 
@@ -699,14 +699,11 @@ mod node_tests {
         /// to look. Used for the initial window and for resizes alike, because the driver
         /// treats them identically.
         fn surface(&mut self, (width_px, height_px): Size) {
-            let surface = Surface {
-                id: WindowId(1),
-                width_px,
-                height_px,
-                frame_width: width_px,
-                frame_height: height_px,
-                scale: 1.0,
-            };
+            let surface = Surface::from_logical(
+                WindowId(1),
+                crate::geometry::LogicalSize::new(width_px, height_px),
+                1.0,
+            );
             self.driver_spy.keeper.surface_changed(surface, frame_at);
             // A resize can answer a request that was refused while the old buffer was out, which
             // is why `PlatformActor` flushes here too.
@@ -724,7 +721,7 @@ mod node_tests {
                 .pop_front()
                 .expect("a render must be outstanding to complete");
             let sent = self.mgmt_tx.try_send(RenderResponse {
-                frame: crate::testing::frame(meta.width_px, meta.height_px),
+                frame: crate::testing::frame(meta.logical.width, meta.logical.height),
                 render_time: Some(Duration::from_millis(1)),
                 meta,
             });

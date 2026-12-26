@@ -129,7 +129,7 @@ impl Transducer for Simulation {
                 }
                 let surface = target.surface;
                 return Ok(Some(Snapshot {
-                    extent: [surface.frame_width, surface.frame_height],
+                    extent: surface.physical.as_array(),
                     values,
                 }));
             }

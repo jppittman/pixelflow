@@ -167,8 +167,11 @@ impl PlatformOps for LinuxOps {
     /// A frame of the kind the probe chose: a shared segment at the server's row pitch, or a
     /// heap block.
     fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
-        self.memory
-            .frame(&self.connection, surface.frame_width, surface.frame_height)
+        self.memory.frame(
+            &self.connection,
+            surface.physical.width,
+            surface.physical.height,
+        )
     }
 
     /// Show the frame. The path is the frame's memory: a shared segment is named to the server
@@ -222,8 +225,8 @@ impl PlatformOps for LinuxOps {
                 DisplayControl::SetTitle { title, .. } => {
                     window.set_title(&title);
                 }
-                DisplayControl::SetSize { width, height, .. } => {
-                    window.set_size(width, height);
+                DisplayControl::SetSize { size, .. } => {
+                    window.set_size(size);
                 }
                 DisplayControl::Copy { selection, text } => {
                     window.copy(selection, text);
@@ -261,11 +264,10 @@ impl PlatformOps for LinuxOps {
                 );
                 match X11Window::new(&settings, &self.waker, &self.connection) {
                     Ok(window) => {
-                        // Geometry only — the driver allocates the buffer from this. `width_px`
-                        // and `height_px` are logical points while `frame_width` and
-                        // `frame_height` are X11 device pixels.
+                        // Geometry only — the driver allocates the buffer from `surface.physical`
+                        // while the app lays out its grid in `surface.logical`.
                         out.event(DisplayEvent::WindowCreated {
-                            surface: window.surface(WindowId(window.window)),
+                            surface: window.surface(),
                         });
                         if self.observe_refresh {
                             self.clock = Some(super::refresh::Clock::new(

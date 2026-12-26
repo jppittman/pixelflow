@@ -7,6 +7,7 @@
 // for "where is (x, y)?" questions.
 
 use crate::config::CONFIG;
+use pixelflow_runtime::geometry::{LogicalPoint, LogicalSize};
 
 /// How much one zoom step scales a cell.
 const ZOOM_STEP_FACTOR: f64 = 1.1;
@@ -59,7 +60,7 @@ pub struct Layout {
     zoom_steps: i32,
 
     /// The window's size in logical points, once one has been reported.
-    window_px: Option<(u16, u16)>,
+    window_size: Option<LogicalSize>,
 }
 
 impl Layout {
@@ -80,27 +81,27 @@ impl Layout {
                 CONFIG.appearance.cell_height_px,
             ),
             zoom_steps: 0,
-            window_px: None,
+            window_size: None,
         }
     }
 
-    /// Remembers the window's size, so a zoom can refit the grid to it.
-    pub fn set_window_px(&mut self, width_px: u16, height_px: u16) {
-        self.window_px = Some((width_px, height_px));
+    /// Remembers the window's logical size, so a zoom can refit the grid to it.
+    pub fn set_window_size(&mut self, size: LogicalSize) {
+        self.window_size = Some(size);
     }
 
     /// The window's size in logical points, once one has been reported.
     #[must_use]
-    pub fn window_px(&self) -> Option<(u16, u16)> {
-        self.window_px
+    pub fn window_size(&self) -> Option<LogicalSize> {
+        self.window_size
     }
 
-    /// The grid that fits a window of the given size at the current cell size.
+    /// The grid that fits a window of the given logical size at the current cell size.
     #[must_use]
-    pub fn grid_for_window(&self, width_px: u16, height_px: u16) -> (usize, usize) {
+    pub fn grid_for_window(&self, size: LogicalSize) -> (usize, usize) {
         (
-            usize::from(width_px) / self.cell_width_px.max(1),
-            usize::from(height_px) / self.cell_height_px.max(1),
+            size.width as usize / self.cell_width_px.max(1),
+            size.height as usize / self.cell_height_px.max(1),
         )
     }
 
@@ -129,30 +130,31 @@ impl Layout {
 
     /// The core "unrender" function.
     ///
-    /// Converts physical pixel coordinates (from mouse events) to logical grid coordinates.
+    /// Converts logical pixel coordinates (from mouse events) to logical grid coordinates.
     ///
     /// Returns None if the coordinates are outside the terminal grid (in padding or beyond).
     ///
     /// # Arguments
-    /// * `x_px` - X coordinate in pixels (logical points, not physical pixels)
-    /// * `y_px` - Y coordinate in pixels (logical points, not physical pixels)
+    /// * `point` - Pointer position in logical points
     ///
     /// # Returns
     /// * `Some((col, row))` if the coordinates are within the grid
     /// * `None` if the coordinates are in padding or outside the grid
     #[must_use]
-    pub fn pixels_to_cells(&self, x_px: u16, y_px: u16) -> Option<(usize, usize)> {
+    pub fn pixels_to_cells(&self, point: LogicalPoint) -> Option<(usize, usize)> {
         // Apply padding (if any)
-        if x_px < self.padding_x || y_px < self.padding_y {
+        let pad_x = u32::from(self.padding_x);
+        let pad_y = u32::from(self.padding_y);
+        if point.x < pad_x || point.y < pad_y {
             return None; // Click in the border/margin
         }
 
-        let effective_x = x_px - self.padding_x;
-        let effective_y = y_px - self.padding_y;
+        let effective_x = (point.x - pad_x) as usize;
+        let effective_y = (point.y - pad_y) as usize;
 
         // Convert to cell coordinates
-        let col = (effective_x as usize) / self.cell_width_px.max(1);
-        let row = (effective_y as usize) / self.cell_height_px.max(1);
+        let col = effective_x / self.cell_width_px.max(1);
+        let row = effective_y / self.cell_height_px.max(1);
 
         // Bounds check
         if col >= self.cols || row >= self.rows {
@@ -214,17 +216,32 @@ mod tests {
         };
 
         // Top-left cell
-        assert_eq!(layout.pixels_to_cells(0, 0), Some((0, 0)));
-        assert_eq!(layout.pixels_to_cells(5, 10), Some((0, 0)));
+        assert_eq!(
+            layout.pixels_to_cells(LogicalPoint::new(0, 0)),
+            Some((0, 0))
+        );
+        assert_eq!(
+            layout.pixels_to_cells(LogicalPoint::new(5, 10)),
+            Some((0, 0))
+        );
 
         // Cell (1, 0)
-        assert_eq!(layout.pixels_to_cells(10, 0), Some((1, 0)));
+        assert_eq!(
+            layout.pixels_to_cells(LogicalPoint::new(10, 0)),
+            Some((1, 0))
+        );
 
         // Cell (0, 1)
-        assert_eq!(layout.pixels_to_cells(0, 20), Some((0, 1)));
+        assert_eq!(
+            layout.pixels_to_cells(LogicalPoint::new(0, 20)),
+            Some((0, 1))
+        );
 
         // Middle cell
-        assert_eq!(layout.pixels_to_cells(395, 239), Some((39, 11)));
+        assert_eq!(
+            layout.pixels_to_cells(LogicalPoint::new(395, 239)),
+            Some((39, 11))
+        );
     }
 
     #[test]
@@ -240,14 +257,20 @@ mod tests {
         };
 
         // Click in padding
-        assert_eq!(layout.pixels_to_cells(0, 0), None);
-        assert_eq!(layout.pixels_to_cells(4, 9), None);
+        assert_eq!(layout.pixels_to_cells(LogicalPoint::new(0, 0)), None);
+        assert_eq!(layout.pixels_to_cells(LogicalPoint::new(4, 9)), None);
 
         // Top-left cell (accounting for padding)
-        assert_eq!(layout.pixels_to_cells(5, 10), Some((0, 0)));
+        assert_eq!(
+            layout.pixels_to_cells(LogicalPoint::new(5, 10)),
+            Some((0, 0))
+        );
 
         // Cell (1, 0)
-        assert_eq!(layout.pixels_to_cells(15, 10), Some((1, 0)));
+        assert_eq!(
+            layout.pixels_to_cells(LogicalPoint::new(15, 10)),
+            Some((1, 0))
+        );
     }
 
     #[test]
@@ -265,18 +288,21 @@ mod tests {
         // Both coordinates inside the padding is the easy case; each axis must also
         // reject on its own, or dropping either bounds check still passes.
         assert_eq!(
-            layout.pixels_to_cells(4, 10),
+            layout.pixels_to_cells(LogicalPoint::new(4, 10)),
             None,
             "x inside padding, y past it"
         );
         assert_eq!(
-            layout.pixels_to_cells(5, 9),
+            layout.pixels_to_cells(LogicalPoint::new(5, 9)),
             None,
             "y inside padding, x past it"
         );
 
         // The corner where both axes have just cleared their padding is a hit.
-        assert_eq!(layout.pixels_to_cells(5, 10), Some((0, 0)));
+        assert_eq!(
+            layout.pixels_to_cells(LogicalPoint::new(5, 10)),
+            Some((0, 0))
+        );
     }
 
     #[test]
@@ -292,13 +318,16 @@ mod tests {
         };
 
         // Beyond right edge (col 80 doesn't exist)
-        assert_eq!(layout.pixels_to_cells(800, 0), None);
+        assert_eq!(layout.pixels_to_cells(LogicalPoint::new(800, 0)), None);
 
         // Beyond bottom edge (row 24 doesn't exist)
-        assert_eq!(layout.pixels_to_cells(0, 480), None);
+        assert_eq!(layout.pixels_to_cells(LogicalPoint::new(0, 480)), None);
 
         // Way out of bounds
-        assert_eq!(layout.pixels_to_cells(10000, 10000), None);
+        assert_eq!(
+            layout.pixels_to_cells(LogicalPoint::new(10000, 10000)),
+            None
+        );
     }
 
     #[test]
