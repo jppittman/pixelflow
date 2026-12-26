@@ -40,6 +40,12 @@ pub(crate) fn program_digest(arena: &ExprArena, root: ExprId) -> u64 {
     }
     for node in dag.iter() {
         let (variant, op, payload): (u8, Option<OpKind>, u128) = match node.get() {
+            ExprData::Precision(proof) => {
+                let mut bytes = Vec::new();
+                proof.write(&mut bytes);
+                feed(&bytes);
+                (10, None, 0)
+            }
             ExprData::Placeholder(identity) => (9, None, u128::from(*identity)),
             ExprData::Var(i) => (0, None, u128::from(*i)),
             ExprData::Const(v) => (1, None, u128::from(v.bits())),

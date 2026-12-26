@@ -42,6 +42,17 @@ impl OperationMatrix {
         &self.rows[row(axes)]
     }
 
+    /// Add a scheduled instruction to its dependency row.
+    ///
+    /// # Errors
+    /// Reports overflow before changing the matrix.
+    ///
+    /// # Panics
+    /// Axes must be spatial.
+    pub fn record(&mut self, axes: Variance, op: OpKind, count: u128) -> Result<(), MatrixError> {
+        self.add(row(axes), op, count)
+    }
+
     fn add(&mut self, i: usize, op: OpKind, n: u128) -> Result<(), MatrixError> {
         let cell = &mut self.rows[i][op];
         *cell = cell.checked_add(n).ok_or(MatrixError::Overflow)?;
@@ -390,7 +401,149 @@ pub struct SymbolicRows<'a> {
     terms: Box<[(RowTotals, RowTotals)]>,
 }
 
+/// Target-priced dependency rows carried by a linked scene. Only fold edges,
+/// argument slots and scalar coefficients cross the build boundary.
+pub struct LinkedRows {
+    summary: OperationSummary,
+    schedule: FoldSchedule,
+    fixed: RowTotals,
+    terms: Box<[(RowTotals, RowTotals)]>,
+}
+
+impl LinkedRows {
+    /// Restore an original build-local coefficient stream. The caller
+    /// supplies slots in the same order used by [SymbolicRows::write].
+    ///
+    /// # Panics
+    /// Rejects invalid fold headers, forward edges and unknown slots.
+    pub fn read(mut word: impl FnMut() -> u128, inputs: &[crate::Uniform]) -> Self {
+        let fixed = ROWS.map(|_| word());
+        let schedule = match word() {
+            0 => FoldSchedule::Inline,
+            1 => FoldSchedule::Projected,
+            _ => panic!("invalid fold scope"),
+        };
+        let count = usize::try_from(word()).expect("fold count");
+        let mut reductions = Vec::with_capacity(count);
+        let mut terms = Vec::with_capacity(count);
+        for i in 0..count {
+            let header = FoldHeader::from_bits(word()).expect("invalid linked fold");
+            let axes = match usize::try_from(word()).expect("row index") {
+                n if n == ROWS.len() => Variance::BINDERS,
+                n => ROWS[n],
+            };
+            let [lo, hi] = [(); 2].map(|_| {
+                let b = word();
+                if b & 1 == 0 {
+                    Bound::Lit(u64::try_from(b >> 1).expect("bound overflow"))
+                } else {
+                    Bound::Value(inputs[usize::try_from(b >> 1).expect("slot overflow")].identity())
+                }
+            });
+            let children = (0..word())
+                .map(|_| {
+                    let child = usize::try_from(word()).expect("child index");
+                    assert!(child < i, "invalid fold edge");
+                    child
+                })
+                .collect();
+            terms.push((ROWS.map(|_| word()), ROWS.map(|_| word())));
+            reductions.push(Reduction {
+                bounds: Ok((lo, hi)),
+                header,
+                axes,
+                children,
+                body: Default::default(),
+            });
+        }
+        Self {
+            summary: OperationSummary {
+                result: Variance::CONST,
+                base: Default::default(),
+                reductions: reductions.into_boxed_slice(),
+            },
+            schedule,
+            fixed,
+            terms: terms.into_boxed_slice(),
+        }
+    }
+
+    /// Bind schedule arguments with the same range and overflow semantics
+    /// used during compilation. A closed program needs no fold traversal.
+    ///
+    /// # Errors
+    /// Reports invalid counts, missing inputs and arithmetic overflow.
+    pub fn bind(
+        &self,
+        value: impl FnMut(UniformIdentity) -> Option<f32>,
+    ) -> Result<RowTotals, MatrixError> {
+        if self.terms.is_empty() {
+            return Ok(self.fixed);
+        }
+        let matrix = self.summary.symbolic(self.schedule)?;
+        matrix.weighted(self.fixed, &self.terms, value)
+    }
+}
+
 impl SymbolicRows<'_> {
+    /// Export prices, folding closed trip counts at build time.
+    ///
+    /// # Errors
+    /// Rejects unbound schedule values or overflow.
+    pub fn write(
+        &self,
+        inputs: &[crate::Uniform],
+        mut word: impl FnMut(u128),
+    ) -> Result<(), MatrixError> {
+        let closed = self.matrix.parameters.is_empty();
+        let fixed = if closed {
+            self.bind(|_| None)?
+        } else {
+            self.fixed
+        };
+        for v in fixed {
+            word(v);
+        }
+        word(match self.matrix.schedule {
+            FoldSchedule::Inline => 0,
+            FoldSchedule::Projected => 1,
+        });
+        if closed {
+            word(0);
+            return Ok(());
+        }
+        word(self.terms.len() as u128);
+        for (r, (step, combine)) in self.matrix.summary.reductions.iter().zip(&self.terms) {
+            word(r.header.to_bits());
+            word(if r.axes.depends_on_binder() {
+                ROWS.len()
+            } else {
+                row(r.axes)
+            } as u128);
+            let (lo, hi) = r.bounds.expect("validated symbolic bounds");
+            for b in [lo, hi] {
+                word(match b {
+                    Bound::Lit(n) => u128::from(n) << 1,
+                    Bound::Value(id) => {
+                        let i = inputs
+                            .iter()
+                            .position(|u| u.identity() == id)
+                            .ok_or(MatrixError::Unbound(id))?;
+                        ((i as u128) << 1) | 1
+                    }
+                });
+            }
+            word(r.children.len() as u128);
+            for &c in &r.children {
+                word(c as u128);
+            }
+            for &v in step.iter().chain(combine) {
+                word(v);
+            }
+        }
+        Ok(())
+    }
+
     /// Read each distinct uniform endpoint once and evaluate the weighted
     /// rows. A caller can apply any number of frequency vectors afterwards.
     ///
@@ -400,12 +553,23 @@ impl SymbolicRows<'_> {
         &self,
         value: impl FnMut(UniformIdentity) -> Option<f32>,
     ) -> Result<RowTotals, MatrixError> {
+        self.matrix.weighted(self.fixed, &self.terms, value)
+    }
+}
+
+impl SymbolicMatrix<'_> {
+    fn weighted(
+        &self,
+        fixed: RowTotals,
+        terms: &[(RowTotals, RowTotals)],
+        value: impl FnMut(UniformIdentity) -> Option<f32>,
+    ) -> Result<RowTotals, MatrixError> {
         FoldWork {
-            reductions: &self.matrix.summary.reductions,
-            trips: self.matrix.trips(value)?,
+            reductions: &self.summary.reductions,
+            trips: self.trips(value)?,
         }
-        .aggregate(self.matrix.schedule, self.fixed, |i, steps, combines| {
-            let (step, combine) = &self.terms[i];
+        .aggregate(self.schedule, fixed, |i, steps, combines| {
+            let (step, combine) = &terms[i];
             let mut result = RowTotals::default();
             result.accumulate(step, u128::from(steps), core::convert::identity)?;
             result.accumulate(combine, u128::from(combines), core::convert::identity)?;

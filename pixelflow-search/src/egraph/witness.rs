@@ -381,6 +381,12 @@ pub fn induce(
         }
         let class_of = |c: Node<'_, ExprData>| memo[c].expect("post-order maps children first");
         let node = match n.get() {
+            ExprData::Precision(_) => {
+                return Err(TermMiss {
+                    node: "precision must be resolved before exact induction".into(),
+                    mapped,
+                });
+            }
             ExprData::Var(i) => ENode::Var(*i),
             ExprData::Const(v) => ENode::Const(*v),
             ExprData::Param(i) => ENode::Param(*i),

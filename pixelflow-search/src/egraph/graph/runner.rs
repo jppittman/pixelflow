@@ -651,7 +651,7 @@ impl Saturation {
     fn batch_edits(&self) -> bool {
         #[cfg(feature = "provenance-journal")]
         {
-            self.intervention.is_some()
+            self.intervention.is_some() || self.bindings.1.edits.is_some()
         }
         #[cfg(not(feature = "provenance-journal"))]
         {
@@ -938,6 +938,7 @@ impl Saturation {
         timeout: Option<Duration>,
         decisions: crate::egraph::decision::ExplorationOrder<'_>,
     ) -> SaturationStats {
+        crate::egraph::SEARCHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let crate::egraph::decision::ExplorationOrder { policy, evaluator } = decisions;
         // Growth is decided here and in `sweep_batch`, so the ceiling is
         // applied here: a caller asking for `usize::MAX` ids gets
@@ -967,6 +968,7 @@ impl Saturation {
             );
             clock::RankTable::checked(&self.rules, table)
         });
+        self.graph.graph.allowance = ceilings.applications;
         let initial_applications = self.applications;
         let mut iterations = 0;
         let mut total_unions = 0;
@@ -1364,9 +1366,9 @@ impl Saturation {
             }
             scan = self.scan_rule(rule, &mut state, |target, proposal| {
                 #[cfg(feature = "provenance-journal")]
-                if let Some(callback) = &self.intervention {
+                if self.batch_edits() {
                     assert!(ranks.is_none(), "two active proposal rankers");
-                    let decision = callback(BoundEdit {
+                    let edit = BoundEdit {
                         graph: &self.graph,
                         target,
                         member: self.graph.as_frozen().node(target.tag),
@@ -1376,7 +1378,12 @@ impl Saturation {
                             .expect("bounded intervention")
                             .checked_sub(self.applications)
                             .expect("spent budget"),
-                    });
+                    };
+                    let decision = match (&self.intervention, &self.bindings.1.edits) {
+                        (Some(callback), None) => callback(edit),
+                        (None, Some(rank)) => Disposition::Rank(rank(edit)),
+                        _ => panic!("expected exactly one bound edit policy"),
+                    };
                     if let Disposition::Rank(priority) = decision {
                         ordered.push((priority, target, proposal));
                     }
@@ -1391,7 +1398,7 @@ impl Saturation {
             });
         }
         #[cfg(feature = "provenance-journal")]
-        if self.intervention.is_some() && scan == ScanStop::Completed {
+        if self.batch_edits() && scan == ScanStop::Completed {
             ordered.sort_by_key(|entry| entry.0);
             for (_, target, proposal) in ordered {
                 if ceilings.expired() {
@@ -2036,7 +2043,9 @@ mod tests {
         let sum = arena.push_binary(pixelflow_ir::OpKind::Add, xx, yy);
         let dist = arena.push_unary(pixelflow_ir::OpKind::Sqrt, sum);
         let doubled = arena.push_binary(pixelflow_ir::OpKind::Add, dist, dist);
-        let root = arena.push_binary(pixelflow_ir::OpKind::Sub, doubled, doubled);
+        // A product on the right would let subtract-product change this
+        // class before the masked canonicalization can match it again.
+        let root = arena.push_binary(pixelflow_ir::OpKind::Sub, doubled, x);
         (arena, root)
     }
 

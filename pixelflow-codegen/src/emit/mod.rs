@@ -70,11 +70,10 @@ mod select;
 mod traffic;
 mod x86_64;
 
-// The whole public surface: the driver (it lives in pipeline.rs, and keeps
-// this path), what it hands back, and the counts inside that.
-pub use crate::pipeline::{compile, compile_term};
 #[cfg(feature = "schedule-model")]
-pub use crate::pipeline::{compile_rows_with_schedule, compile_term_with_schedule};
+pub use crate::pipeline::compile_rows_with_schedule;
+#[cfg(test)]
+use crate::pipeline::{compile, compile_term};
 pub use call::CallContext;
 pub use executable::{CompiledKernel, Page, StaticKernel};
 pub use traffic::{EmitTraffic, ScopeTraffic, Trips};
@@ -696,6 +695,19 @@ trait IsaBackend: Sized + 'static {
     /// arithmetic, so [`IsaBackend::lane`] is never handed one.
     const NATIVE: OpSet;
 
+    fn byte_indices(
+        _b: &mut build::Builder<Self>,
+        _bytes: crate::packed::register_map::Mask,
+    ) -> Result<Self::Lane, CompileError> {
+        panic!("target has no register selector constants")
+    }
+    fn half(
+        _b: &mut build::Builder<Self>,
+        _op: crate::program::HalfOp,
+        _operands: [Self::Lane; 2],
+    ) -> Result<Self::Lane, CompileError> {
+        panic!("target did not advertise halfword arithmetic")
+    }
     // Selection. Operands are values; the driver resolved them.
     fn lane(
         b: &mut build::Builder<Self>,
@@ -821,8 +833,8 @@ struct Edges {
     next: Label,
 }
 
-/// What [`compile`] hands back: the code, and what was emitted, counted —
-/// the static half of what a measurement harness prices a kernel by.
+/// The executable and static traffic counts for one compiled program.
+/// [`crate::lattice::compile`] returns these together for measurement.
 pub struct CompileResult {
     /// The executable code.
     pub code: CompiledKernel,
@@ -842,6 +854,17 @@ pub struct CompileResult {
 // =============================================================================
 // The one place a target decides anything
 // =============================================================================
+
+/// The target advertises physical projections. Deriving legal schedules
+/// from these matrices belongs to the program builder.
+pub(crate) fn half_dictionary()
+-> impl IntoIterator<Item = (crate::program::HalfOp, crate::packed::register_map::Matrix)> {
+    aarch64::projections::dictionary()
+}
+
+pub(crate) fn supports_half(target: isa::Target, batches: u32) -> bool {
+    target.isa() == Isa::Neon && aarch64::Neon::COLUMN_FACTORS.contains(&batches)
+}
 
 /// Run `front`, the stages that make a scoped schedule, and then the emitter
 /// on it, for `target`, on its tier's backend, stopping at the bytes
@@ -891,6 +914,15 @@ pub(crate) struct Lowering<F, T> {
     pub input: T,
 }
 
+static EMISSIONS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Process-wide number of native machine emissions started, including unsuccessful attempts.
+/// For runtime isolation checks, compare snapshots in a dedicated process.
+#[must_use]
+pub fn emission_count() -> usize {
+    EMISSIONS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 impl Link {
     pub(crate) fn machine_linked<P, F, M>(
         self,
@@ -903,6 +935,7 @@ impl Link {
         F: FnOnce(u32, crate::schedule::Native) -> P,
         M: Prices + ColumnPrices,
     {
+        EMISSIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let link = self;
         let front = |lanes| front(lanes, native_schedule(target));
         match target.isa() {

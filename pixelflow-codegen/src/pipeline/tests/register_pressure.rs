@@ -18,8 +18,9 @@
 
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
-use pixelflow_codegen::emit::{CompileResult, compile};
-use pixelflow_codegen::jit_vector_bytes;
+use crate::emit::CompileResult;
+use crate::jit_vector_bytes;
+use crate::pipeline::compile;
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity, ExprArena, ExprId};
 use pixelflow_ir::{LatticeShape, OpKind};
 

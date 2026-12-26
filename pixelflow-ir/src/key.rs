@@ -497,6 +497,15 @@ impl<'a> Walk<'a> {
                     self.push_child(child);
                 }
             }
+            // Tag 15 belongs to integer literals. Two obligations may
+            // have identical arms and still expose different interfaces.
+            ExprData::Precision(proof) => {
+                self.scratch.push(16);
+                proof.write(&mut self.scratch);
+                for child in node.children() {
+                    self.push_child(child);
+                }
+            }
             // The fold's header is metadata, so it is *in the tag bytes*
             // rather than encoded as three child nodes; a bound that is a
             // value writes its header field's marker and its child's key after

@@ -3,7 +3,7 @@
 **Source audit, 2026-12-22.** Use the [module map](MODULES.md) to find owners, [Denotation](DENOTATION.md) to check obligations and [the matrix design](compiler/2026-12-22-expression-cost-is-a-matrix.md#what-runs-today) for the implemented pricing interfaces. [Search decisions](compiler/2026-12-22-search-decision-matrices.md) documents the current matrices. The audit distinguishes implemented choices from proposals. It makes no performance claim.
 
 The [declaration matcher](compiler/2026-12-23-rewrite-declarations-as-matrices.md#dispatch-after-the-extractor-refactor)
-supplies the default actions for all 59 paired declarations. Its [12-shader control](../pixelflow-pipeline/examples/integration_replay.rs)
+supplies the default actions for all paired declarations, including [guarded powers and residuals](../pixelflow-search/src/math/laws.rs). Its [12-shader control](../pixelflow-pipeline/examples/integration_replay.rs)
 compares the live optimizer, benchmark baseline and explicit exploration
 through native emission. The same frozen graphs can be repriced separately
 to test extraction without changing which rewrites were reachable.
@@ -21,11 +21,33 @@ row can change its price without changing the program.
 
 ## Defaults and deployment
 
+For CPU playback use [linked scenes](compiler/2026-12-24-linked-cpu-scenes.md).
+Bake a field once with `CpuField::bake` and an explicit viewport. Use
+`bake_with_search` to supply a model. Link the
+artifact and call `lattice.scene(&library)` at setup and resize. This path
+has no compiler fallback. Calling `compile_scene` on a raw field still
+requests compilation. An application must supply a built scene to avoid it.
+
 - The native compiler uses the target costs, a single search model and the ordinary saturation limits. The packed proposal table and fitted wire and frame policies require explicit selection. Changing their scores cannot legalize a rewrite.
-- CPU frame placement considers exact spatial and index-domain reads in one extraction. Filtered reads require an explicit reconstruction contract. Metal and WebGPU keep spatial placement. A live CPU scene can compile new extents. A linked CPU scene requires a declared extent and the matching target image.
+- [Bounded extraction](compiler/2026-12-25-incremental-settlement.md) runs by default. Tree and shared refinement spend one allowance per root. An installed local attention checkpoint can reuse its compiled GF(2) evaluator across graphs. Each extraction computes its own answers.
+- CPU frame placement considers exact spatial and index-domain reads in one extraction. Filtered reads require an explicit reconstruction contract. Metal and WebGPU keep spatial placement. A live CPU scene can compile new extents. A linked CPU scene uses a parametric plan or a fixed set of declared extents and requires the matching target image.
 - [Coordinate classes](compiler/2026-12-24-coordinate-classes.md) add optional CPU placement candidates in that same extraction. Set `PF_COORDINATE_CLASSES` when planning the frame. The default is `off`. The `update` setting admits guarded refreshes alongside persistent tables and closed captures. A cheaper fill and a cache hit are separate effects.
 - Band planning prices calls against retained text. Its default prices favor fewer calls. Only compatible scalar witnesses can share extraction. Each emitted entry keeps its own height and ABI.
 - A model with external callbacks bypasses model-blind caches. Frozen model data must match the schema, vocabulary, price mode and target that consume it. Missing inputs and incompatible checkpoints are errors.
+
+## Choosing the compilation entry
+
+For an arena of source expressions, use `pixelflow_codegen::lattice::compile`,
+`compile_term` or `compile_term_with_schedule`. These replace the old
+`emit` exports and run row selection with the caller's input slots.
+For ordinary kernels use `jit_cache::compile` or `FrameImages::rows`.
+
+Once extraction has selected a producer, use `FrameImages::extracted`
+with its kernel. A measurement of the fresh build can use
+`FrameImages::profile_extracted` with the linked term in caller slot order.
+The caller is responsible for completing selection and linking. Running a
+source search here could replace the program under measurement. Profiling
+retains the traffic counters and omits image reuse.
 
 ## The distinction to preserve
 
@@ -51,9 +73,12 @@ that execution reused prepared code.
 
 | Entry points | Common work | Why a distinction remains |
 | --- | --- | --- |
-| [Closed CPU scenes](compiler/2026-12-24-linked-cpu-scenes.md) and [live preparation](../pixelflow-graphics/src/render/contract.rs) | The build runs ordinary placement, image pricing, row search and emission. The [layout](../pixelflow-core/src/lattice/manifold/cache/layout/archive.rs) restores the same slot order, guard programs, plane ownership and cache inputs. | A linked scene has only declared extents. Resize selects an extent and allocates cold storage. Missing coverage has no compiler fallback. |
+| [Closed CPU scenes](compiler/2026-12-24-linked-cpu-scenes.md) and [live preparation](../pixelflow-graphics/src/render/contract.rs) | The build runs ordinary placement, image pricing, row search and emission. The [layout](../pixelflow-core/src/lattice/manifold/cache/layout/archive.rs) restores the same slot order, guard programs, plane ownership and cache inputs. | Resize schedules precompiled spans and reuses eligible cache pages for a parametric scene. Fixed libraries select a declared extent. Missing coverage is an error. |
 | [Native JIT](../pixelflow-codegen/src/jit_cache.rs) and [AOT](../pixelflow-codegen/src/aot.rs) | [rows_machine](../pixelflow-codegen/src/pipeline.rs) uses [RowSearch](../pixelflow-search/src/runtime.rs), restores binding order and emits for the chosen target. | Ordinary extraction can be reused across tiers in a job. A product reduction can depend on the lane count. Machine code still depends on ISA and shape. |
-| [Host GF(2) products](../pixelflow-codegen/src/packed.rs) and [incremental root demand](../pixelflow-search/src/egraph/extract/incremental/product.rs) | One [packed row kernel](../pixelflow-search/src/contraction/rows/panel.rs) visits selected rows and accumulates whole words. | Parity uses XOR. Reachability uses OR so multiple uses stay live. A dependency frontier contributes at most 32 independent inputs to 64 trial bits per block. This admits one leaf traversal. |
+| [Certified choices before frame placement](../pixelflow-core/src/lattice/materialize.rs) | Frame and row selection lower open derivatives before choosing a representation. Frame placement prices [direct and sampled implementations](compiler/2026-12-25-bounded-transfer-tables.md) per shared site at the actual extent, then plans storage for the winner. [Transfer coordinates](compiler/2026-12-25-bounded-transfer-tables.md#discovering-coordinates-from-the-dag) from the source and derivative DAGs enter that same comparison. Selected splicing skips rejected subgraphs within each trial. [Static discovery](../pixelflow-search/src/runtime/tiles/frontier.rs) has no extent and uses a single sample. | Keep unrelated names available for placement. A linked copy serves only to price the candidate. Resolve any new choices introduced by a lookup before quoting it. Product discovery leaves unresolved fields to row selection. |
+| [Joint coordinate classes](compiler/2026-12-25-joint-coordinate-classes.md) | A closed grid can emit one immutable row over a joint integer key. The [CPU frame extractor](../pixelflow-search/src/egraph/extract/storage.rs) also prices closed subexpressions under [moving overlays](../pixelflow-graphics/src/render/contract/archive.rs) against direct work and spatial planes. | Prove every variable path, including intermediate values on the extended producer. Compare pitched output and change just the read price in [coverage tests](../pixelflow-graphics/tests/coverage_contract.rs). |
+| [Bounded entries](language/2026-12-22-the-program-states-its-requirement.md#8-when-the-target-chooses) and [NEON register maps](../pixelflow-codegen/src/packed/register_map.rs) | [Row search](../pixelflow-search/src/runtime/precision.rs) prices the settled consumer and legal widths. Revision 3 adds routing prices. JIT and AOT emit the chosen layout. | Keep the precision certificate separate from algebraic equality. Use a shape-local choice for precision rows. Test price reversal and Q14 packing over the full interval. |
+| [Host GF(2) products](../pixelflow-codegen/src/packed.rs) and [incremental root demand](../pixelflow-search/src/egraph/extract/incremental/product.rs) | One [packed row kernel](../pixelflow-search/src/contraction/rows/panel.rs) visits selected rows and accumulates whole words. | Parity uses XOR. Reachability uses OR so multiple uses stay live. The [demand scheduler](../pixelflow-search/src/contraction/rows/demand.rs) prices packed incidence panels, direct scatter and reversible reader counts. Workspace, prices and the number of trials determine the layout. |
 | [Packed scene preparation](../pixelflow-graphics/src/render/packed.rs) and [exact application search](../pixelflow-search/src/runtime/tiles/applications.rs) | Scene preparation extracts exact and authorized filtered storage once per frame root. The residual enters row search. | Placement uses exact expressions and opaque names. Only the sampling contract permits lowering a selected name to a filtered read. |
 | [Coordinate substitution](../pixelflow-ir/src/arena.rs) and [opening or expanding named calls](../pixelflow-ir/src/passes.rs) | One postorder rebuild handles both single substitutions and successive applications. Within a pass on an append-only caller, the scratch table grows with the arena and clears just the entries written by the previous substitution. | Coordinates belong to one application. Only the storage is reusable. A named call inherits coordinates through a substitution and keeps its own binders. |
 | [Site pricing](../pixelflow-search/src/runtime/tiles/work.rs) and [retained kernel summaries](../pixelflow-ir/src/operations.rs) | One binder walk and reduction expansion preserve local dependencies. A child depending on the outer index pays every outer trip. A closed child is billed independently. | Inline execution charges inner operations at the enclosing scope. Projected work is a different estimate with its own legality, storage and demand requirements. An X-only reprice of an inline fold cannot bound the value of further factoring. |
@@ -97,6 +122,28 @@ pay for the same trip count. A mask with identical Boolean
 cofactors cannot add a spurious spatial dependency. The projection never
 moves work across an inner binder or uses an unrepresentable address.
 A backend with only static images advertises spatial domains.
+
+[Index alternatives](../pixelflow-search/src/runtime/alternatives/indices.rs)
+use the same [fixed-point arithmetic](../pixelflow-search/src/representation/indices.rs)
+as bounded kernels and grid induction. Reserved indices are integral under
+every combiner. The integer exponent construction for `exp2(±i)` retains the
+existing clamp, even when two loops share an index slot. A narrower range
+can justify a different complete fold only within its own lexical scope.
+The known, nonempty range includes its stride. Affine sums and extrema can
+become literals. A sum of N terms of magnitude at most M needs room for
+N × M in the accumulator regardless of grouping. Both the e-graph and
+[precision selection](../pixelflow-search/src/representation.rs) use that
+bound, accumulate the term errors and charge for decoding to a real.
+Only zero certified error admits an equality. An explicit precision
+requirement can pay for nonzero error during representation selection.
+Real zero has one value regardless of sign. Other real combiners keep
+their operation and decode the exact word term before combining.
+[Symbolic differentiation](../pixelflow-ir/src/passes.rs) can treat a
+word-encoded real coefficient as constant along an axis when its word
+construction is discrete and its inputs are invariant along that axis.
+For example, in the derivative of `x × exp2(i)` with respect to `x`, the
+encoded power remains the coefficient. [Native tests](../pixelflow-codegen/tests/halve_fold_jit.rs)
+compare both representations, including long exponents and strided loops.
 
 The storage matrix prices the actual residual loop, gathers, setup, stores
 and table bytes. A proposal owns a group of outputs. Sharing across selected
@@ -238,9 +285,25 @@ use the [row scheduler](../pixelflow-search/src/contraction/rows/updates.rs).
 share the latency and scratch frontier. Only parity admits XOR cancellation.
 The signed reduction keeps the magnitude and multiplicity of timing evidence.
 
+A single [policy query](../pixelflow-codegen/src/dag_attention.rs) arrives
+packed along the reduction. The planner prices dense and sparse visits once
+for all gates. There is no previous product to update. A batch keeps the
+previous gates and can also choose exact updates. Training reindexes the
+selected support words in their established tie order.
+
+[Root extraction](../pixelflow-search/src/egraph/extract/incremental.rs)
+uses the same traversal prices and scratch frontier with Boolean work
+estimates. Set `SearchModel::extraction_mut().demand` to change these
+compiler costs independently of operation prices for the generated program.
+The current OR and reader-count rates are priors. The parity latency fit
+does not predict either one. A schedule can batch independent trials,
+but it cannot reorder the visits. A commit invalidates all remaining lanes.
+
 ## Ordered DAG policy and optional packed proposal ordering
 
 [Measured DAG policy](results/2026-12-24-dag-attention.md) · [Training and controls](../pixelflow-pipeline/examples/joint/intent.md) · [Proposal runner](../pixelflow-search/src/egraph/graph/runner.rs) · [Frozen rank product](../pixelflow-codegen/src/packed.rs)
+
+[Platform-conditioned local attention](../pixelflow-codegen/src/dag_attention/local/platform.rs) binds a labeled target vector into both ordinary prices and ordered operand probes. One bit of a price chooses between two probes through a sparse GF(2) product. The result uses the usual local decision path. [Measured joint training](../pixelflow-pipeline/examples/joint/train/attention/preunion/joint_sweep/direct/rows/learn/platform.rs) varies a price and a product together or freezes either group. The target calibration does not participate in rewrite legality or alter the fixed search ceiling.
 
 There are two distinct queries. The [trained head](../pixelflow-codegen/src/dag_attention.rs) asks which price vector a row should use for the source DAG. Its two live priority hooks are explained in the training note. The frozen side experiment at 1569e9be asks which legal proposal to spend the next application on. Its four score bits use application count and remaining budget, plus rule label, root and two levels of directed operand paths. It is a separate checkpoint. The reported twelve-shader measurements used the former only.
 
@@ -249,7 +312,7 @@ The host opts in with `model.with_rewrite_ranks(pixelflow_codegen::packed::rewri
 - In both modes a dirty rule scans admissible root shapes and calls `propose`. The matched rule chooses the binding. Its evidence travels with the proposal to the growth check, allowance, replay mask and commit. An uncommitted match never acquires an application ID.
 - The ordinary schedule streams a rule at a time. The packed schedule compares matches across all dirty rules on one snapshot before the application cut. A new match enabled by a commit can first enter the next sweep. Comparing ordinary and packed therefore measures both batching and scoring.
 - Budget queries are projected per queued slot. The packed queue has sixteen stable buckets per encountered query. Reusing a query skips already selected entries. A replay mask can veto an admitted slot at commit, preserving the existing batch convention. A truncated scan leaves the dirty watermarks unchanged.
-- The [vocabulary](../pixelflow-search/src/egraph/graph/clock.rules) has 69 labels. This checkout uses 62 macro rules, 68 runtime rules and an optional product rule. The missing select implementation has no learned coefficient. Pair-folds contributes structural keys and has no fitted label coefficient. Binding checks the actual labels and rejects incompatible sets. A bounded application allowance is required.
+- The [frozen vocabulary](../pixelflow-search/src/egraph/graph/clock.rules) has 69 labels. The [current rule set](compiler/2026-12-23-rewrite-declarations-as-matrices.md#dispatch-after-the-extractor-refactor) adds 13 paired laws to the historical 62 macro and 68 runtime rules. Binding checks the labels by identity and rejects incomplete sets. New laws and the optional pair-folds rule use ordered operand scores without a fitted rule coefficient. The clock requires a bounded application allowance.
 - The [host test](../pixelflow-codegen/tests/packed_rows.rs) changes the actual committed swap from Add to Mul with one application. A within-rule test switches between two Add sites by changing only a right-port rank bit. With provenance enabled a third test compares every committed rule and class with direct argmin at 768 steps over 800 initially legal proposals. These controls establish routing. They make no claim about faster shaders.
 
 Run the controls with `cargo test --locked -p pixelflow-codegen --test packed_rows` and `cargo test --locked -p pixelflow-search --lib --features provenance-journal,saturation-telemetry packed_`. Use `PF_PATH_AUDIT=1` with `-- --nocapture` for the chosen product and host binding. The host Bazel build declares both serialized inputs as compile data. The shared cache workflow is described in [BAZEL.md](../BAZEL.md).

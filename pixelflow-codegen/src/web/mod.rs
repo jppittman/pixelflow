@@ -62,6 +62,10 @@ struct Browser;
 impl crate::backend::Backend for Browser {
     type Program = Graph;
     type Error = Error;
+    fn row_lanes(&self) -> core::num::NonZeroU32 {
+        core::num::NonZeroU32::new((wasm::simd_bytes() / size_of::<u32>()) as u32)
+            .expect("SIMD lanes")
+    }
     fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel {
         wasm::search_model()
     }

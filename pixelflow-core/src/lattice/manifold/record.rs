@@ -192,7 +192,7 @@ impl<R: Record> RecordManifold<R> {
                 values.unwrap_or_else(|open| panic!("RecordManifold::with_uniforms: {open}"));
             let local = UniformBlock {
                 values: Arc::new(values),
-                link: Arc::clone(&plane.program.link),
+                link: Arc::clone(&plane.program.codes.link),
             };
             Plane {
                 program: plane.program.with_uniforms(&local),

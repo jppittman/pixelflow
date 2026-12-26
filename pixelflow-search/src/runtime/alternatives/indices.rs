@@ -1,0 +1,292 @@
+//! Exact alternatives for fold indices. A reserved binder always denotes
+//! an integer. Its narrower range belongs only to the enclosing reduction.
+//! Never attach a fact from one loop to a shared variable class.
+use super::{EClassId as Id, EGraph, ENode, OpKind as O};
+use crate::egraph::ShiftDirection;
+use crate::representation::Exact;
+use pixelflow_ir::{Binder, ExprArena, KnownRange, Lit, Monoid, ShiftCount, Variance};
+use std::collections::{BTreeMap, BTreeSet};
+
+// The same variable class can occur both in 0..5 and in 0..130. Keep
+// exp2's clamp for the full binder domain, even for short literal loops.
+// Its fractional part is always zero and the polynomial evaluates to 1.
+fn exponent(g: &EGraph, node: &ENode) -> Option<(Id, O)> {
+    if node.op() != Some(O::Exp2) {
+        return None;
+    }
+    let operand = g.find(node.children_slice()[0]);
+    let index = |id| {
+        g.nodes(id)
+            .any(|n| matches!(n, ENode::Var(v) if Binder::from_var(*v).is_some()))
+    };
+    if index(operand) {
+        return Some((operand, O::IAdd));
+    }
+    g.nodes(operand).find_map(|n| {
+        if n.op() != Some(O::Neg) {
+            return None;
+        }
+        let id = g.find(n.children_slice()[0]);
+        index(id).then_some((id, O::ISub))
+    })
+}
+
+fn power(g: &mut EGraph, index: Id, op: O) -> Id {
+    use pixelflow_ir::passes::{EXP2_CLAMP, EXP2_POLY};
+    const {
+        assert!(EXP2_CLAMP == 126. && EXP2_POLY[0] == 1.);
+    }
+    let bias = g.add(ENode::Const(Lit::Int(127)));
+    let limit = g.add(ENode::Const(Lit::Int(EXP2_CLAMP as i32)));
+    let i = g.add(ENode::apply(O::TruncToInt, &[index]));
+    let clamped = g.add(ENode::apply(O::IMin, &[i, limit]));
+    let biased = g.add(ENode::apply(op, &[bias, clamped]));
+    let bits = g.add(ENode::Shift {
+        direction: ShiftDirection::Left,
+        operand: biased,
+        count: ShiftCount::from_literal(23.).expect("binary32 fraction width"),
+    });
+    g.add(ENode::apply(O::Float, &[bits]))
+}
+
+pub(super) fn seed(g: &mut EGraph) -> bool {
+    let mut powers = Vec::new();
+    let mut folds = Vec::new();
+    for class in g.class_ids() {
+        for node in g.nodes(class) {
+            if let Some((i, op)) = exponent(g, node) {
+                powers.push((class, i, op));
+            }
+            if let Some((fold, lo, hi, body)) = node.as_reduce()
+                && matches!(
+                    fold.monoid(),
+                    Monoid::SUM | Monoid::MIN | Monoid::MAX | Monoid::PRODUCT
+                )
+                && let Some(range) = KnownRange::of(fold, lo, hi)
+                && !range.is_empty()
+                && g.variance(g.find(body)) == Variance::from_var(fold.binder().var())
+            {
+                folds.push((class, fold, range, g.find(body)));
+            }
+        }
+    }
+    let mut changed = false;
+    for (class, fold, range, body) in folds {
+        let axis = fold.binder().var();
+        // Never recurse on the host stack. Keep a nested reduction opaque
+        // here. It gets its own proof in the outer worklist.
+        let mut stack = vec![(body, None)];
+        let mut seen = BTreeSet::new();
+
+        let mut exact = BTreeMap::<Id, Exact>::new();
+        let mut scratch = ExprArena::new();
+        while let Some((id, done)) = stack.pop() {
+            let Some(node): Option<ENode> = done else {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let mut choices = g.nodes(id);
+                let n = *choices.next().expect("empty class");
+                if choices.next().is_some()
+                    || !matches!(n, ENode::Var(_) | ENode::Const(_))
+                        && !matches!(
+                            n.op(),
+                            Some(O::Add | O::Sub | O::Mul | O::Min | O::Max | O::MulAdd)
+                        )
+                {
+                    continue;
+                }
+                stack.push((id, Some(n)));
+                stack.extend(n.children_slice().iter().map(|&v| (g.find(v), None)));
+                continue;
+            };
+            let args = node.children_slice();
+            {
+                let a = &mut scratch;
+                let read = |k: usize| exact.get(&g.find(args[k])).copied();
+                let x = match node {
+                    ENode::Var(i) if i == axis => Exact::index(i, range, a),
+                    ENode::Const(Lit::Real(x)) => Exact::literal(x, a),
+                    _ => match node.op() {
+                        Some(op @ (O::Add | O::Sub | O::Mul | O::Min | O::Max)) => {
+                            read(0).zip(read(1)).and_then(|(x, y)| x.binary(op, y, a))
+                        }
+                        Some(O::MulAdd) => read(0)
+                            .zip(read(1))
+                            .zip(read(2))
+                            .and_then(|((x, y), z)| x.binary(O::Mul, y, a)?.binary(O::Add, z, a)),
+                        _ => None,
+                    },
+                };
+                if let Some(x) = x {
+                    exact.insert(id, x);
+                }
+            }
+        }
+        let Some(result) = exact.get(&body) else {
+            continue;
+        };
+        if let Some(sum) = result.closed(fold, range) {
+            let literal = g.add(ENode::constant(sum));
+            g.union(class, literal);
+            changed = true;
+        }
+        let a = &mut scratch;
+        if let Some(root) = result.reduction(fold, range, a) {
+            let other = crate::egraph::insert(a.term(root), g, crate::egraph::Vocabulary::Runtime)
+                .expect("closed exact index reduction");
+            g.union(class, other);
+            changed = true;
+        }
+    }
+    for (class, index, op) in powers {
+        let alt = power(g, index, op);
+        g.union(class, alt);
+        changed = true;
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::egraph::{CostModel, extract::extract};
+    use pixelflow_ir::{Bound, Fold};
+
+    fn axis() -> Binder {
+        Binder::from_slot(0).unwrap()
+    }
+    fn sum(g: &mut EGraph, b: Id, start: u64, end: u64, stride: u64) -> Id {
+        g.add(ENode::reduce(
+            Fold::strided(Monoid::SUM, axis(), stride),
+            Bound::Lit(start),
+            Bound::Lit(end),
+            b,
+        ))
+    }
+    #[test]
+    fn clamped_power_is_shared_across_short_long_and_other_monoids() {
+        let mut g = EGraph::new();
+        let v = g.add(ENode::Var(axis().var()));
+        let p = g.add(ENode::apply(O::Exp2, &[v]));
+        let short = sum(&mut g, p, 0, 5, 1);
+        let long = sum(&mut g, p, 0, 130, 1);
+        let minimum = g.add(ENode::reduce(
+            Fold::new(Monoid::MIN, axis()),
+            Bound::Lit(0),
+            Bound::Lit(5),
+            p,
+        ));
+        let product = g.add(ENode::reduce(
+            Fold::new(Monoid::PRODUCT, axis()),
+            Bound::Lit(0),
+            Bound::Lit(5),
+            p,
+        ));
+        assert!(seed(&mut g));
+        g.rebuild();
+        assert_eq!(g.nodes(g.find(p)).count(), 2);
+        for id in [short, minimum, product, long] {
+            assert_eq!(g.nodes(g.find(id)).count(), 1);
+        }
+        let mut prices = CostModel::latency_prior();
+        prices.set_cost(O::Exp2, 1000);
+        let chosen = |costs: &CostModel| {
+            let (a, r, _) = extract(&g, g.find(short), costs);
+            a.at(r).descendants().any(|n| n.kind() == O::Exp2)
+        };
+        assert!(!chosen(&prices));
+        prices.set_cost(O::TruncToInt, 10000);
+        assert!(chosen(&prices));
+    }
+    #[test]
+    fn affine_and_square_sums_require_every_partial_sum_to_fit() {
+        let mut g = EGraph::new();
+        let v = g.add(ENode::Var(axis().var()));
+        let half = g.add(ENode::constant(0.5));
+        let t = g.add(ENode::apply(O::Mul, &[v, half]));
+        let total = sum(&mut g, t, 1, 17, 4);
+        let square = g.add(ENode::apply(O::Mul, &[t, t]));
+        let good = sum(&mut g, square, 1, 17, 4);
+        let bad = sum(&mut g, square, 0, 1024, 1);
+        assert!(seed(&mut g));
+        g.rebuild();
+        assert!(
+            g.nodes(g.find(total))
+                .any(|n| n.literal() == Some(Lit::Real(14.)))
+        );
+        assert_eq!(g.nodes(g.find(bad)).count(), 1);
+        assert_eq!(g.nodes(g.find(good)).count(), 2);
+        let mut prices = CostModel::latency_prior();
+        prices.set_cost(O::Mul, 1000);
+        let (a, r, _) = extract(&g, g.find(good), &prices);
+        assert!(a.at(r).descendants().any(|n|matches!(n.get(),pixelflow_ir::ExprData::Reduce(h) if h.fold().combine_op()==O::IAdd)));
+    }
+    #[test]
+    fn negative_slope_uses_visited_endpoints_and_stays_local_to_the_fold() {
+        let mut g = EGraph::new();
+        let i = g.add(ENode::Var(axis().var()));
+        let k = g.add(ENode::constant(-0.5));
+        let t = g.add(ENode::apply(O::Mul, &[i, k]));
+        let four = g.add(ENode::constant(4.));
+        let body = g.add(ENode::apply(O::Add, &[four, t]));
+        let cases =
+            [(Monoid::SUM, 2.), (Monoid::MIN, -2.5), (Monoid::MAX, 3.5)].map(|(op, expected)| {
+                let id = g.add(ENode::reduce(
+                    Fold::strided(op, axis(), 4),
+                    Bound::Lit(1),
+                    Bound::Lit(17),
+                    body,
+                ));
+                (id, expected)
+            });
+        let outer = Binder::from_slot(1).unwrap();
+        let end = g.add(ENode::Var(outer.var()));
+        let dynamic = g.add(ENode::reduce(
+            Fold::new(Monoid::SUM, axis()),
+            Bound::Lit(0),
+            Bound::Value(end),
+            body,
+        ));
+        assert!(seed(&mut g));
+        g.rebuild();
+        for (id, expected) in cases {
+            assert!(
+                g.nodes(g.find(id))
+                    .any(|n| n.literal() == Some(Lit::Real(expected)))
+            );
+        }
+        assert_eq!(g.nodes(g.find(dynamic)).count(), 1);
+        assert_eq!(g.nodes(g.find(body)).count(), 1);
+    }
+
+    #[test]
+    fn a_nonzero_decode_bound_cannot_enter_the_equality_class() {
+        let mut g = EGraph::new();
+        let i = g.add(ENode::Var(axis().var()));
+        let [exact, needs_budget] = [8_388_608., 8_388_609.].map(|factor| {
+            let k = g.add(ENode::constant(factor));
+            let body = g.add(ENode::apply(O::Mul, &[i, k]));
+            sum(&mut g, body, 0, 2, 1)
+        });
+        assert!(seed(&mut g));
+        g.rebuild();
+        assert!(g.nodes(g.find(exact)).count() > 1);
+        assert_eq!(g.nodes(g.find(needs_budget)).count(), 1);
+    }
+
+    #[test]
+    fn a_coordinate_is_not_an_integer_binder() {
+        let mut g = EGraph::new();
+        let v = g.add(ENode::Var(0));
+        let p = g.add(ENode::apply(O::Exp2, &[v]));
+        let k = g.add(ENode::constant(130.));
+        let _root = g.add(ENode::reduce(
+            Fold::new(Monoid::SUM, axis()),
+            Bound::Lit(0),
+            Bound::Value(k),
+            p,
+        ));
+        assert!(!seed(&mut g));
+    }
+}

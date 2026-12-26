@@ -5,6 +5,9 @@
 //! [`pixelflow_ir::ExprArena`].
 
 mod fixed_point;
+mod progress;
+mod ready;
+use progress::Progress;
 mod incremental;
 pub(crate) mod storage;
 mod wires;
@@ -1086,6 +1089,12 @@ pub struct SharedPassStats {
 /// the `saturation-telemetry` record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExtractionReport {
+    /// Credits granted for optional work after mandatory seeding.
+    pub allowance: u128,
+    /// Debits committed before returning this complete program.
+    pub spent: u128,
+    /// A complete next edit could not be admitted.
+    pub exhausted: bool,
     /// Which term was returned.
     pub objective: ExtractionObjective,
     /// Present whenever the sharing pass ran, including a memory limit stop.
@@ -1251,6 +1260,16 @@ pub struct ChoiceCost {
     pub critical_path: usize,
 }
 
+impl ChoiceCost {
+    pub(crate) fn inputs(self, nodes: usize) -> decision::choice::Inputs {
+        decision::choice::Inputs {
+            tree: self.tree as u128,
+            dag: self.dag as u128,
+            nodes: nodes as u128,
+        }
+    }
+}
+
 /// The production extraction of `root`, priced at [`LatticeShape::POINT`].
 pub fn extract_dag<C: CostFunction>(egraph: &EGraph, root: EClassId, costs: &C) -> ExtractedDAG {
     extract_dag_scoped(egraph, root, costs, LatticeShape::POINT)
@@ -1350,6 +1369,7 @@ pub(crate) fn extract_recorded<C: CostFunction, T: TieBreak + Copy, R: StageReco
     let at = problem;
     let mut dp = Dp::new(costs, shape, ties, record());
     let tree = costed(at, tree_dp_pass(problem, &mut dp), CostScale::Tree, pricing);
+    let progress = core::mem::take(&mut dp.progress);
     finished(dp.into_recorder(), &tree.choices, tree.cost);
     let policy = costs.extraction();
     // Traverse the settled witness, so the two final alternatives can
@@ -1371,14 +1391,20 @@ pub(crate) fn extract_recorded<C: CostFunction, T: TieBreak + Copy, R: StageReco
             nodes: tree.selection.len() as u128,
             repeated: tree.cost.tree.saturating_sub(tree.cost.dag) as u128,
         })
+        || !progress.debit(
+            policy,
+            decision::effort::Inputs::block(problem.graph().slot_count()),
+        )
     {
-        return assemble(tree, ExtractionObjective::TreeOnly, None);
+        return progress.assemble(tree, ExtractionObjective::TreeOnly, None);
     }
     let mut run = Dp::new(costs, shape, ties, record());
+    run.progress = progress;
     let pass = shared_dag_dp_pass(problem, &mut run, SHARED_DAG_PASS_BYTE_BUDGET);
+    let progress = core::mem::take(&mut run.progress);
     let stats = Some(pass.stats);
     let Some(dp) = pass.outcome else {
-        return assemble(tree, ExtractionObjective::TreeOnly, stats);
+        return progress.assemble(tree, ExtractionObjective::TreeOnly, stats);
     };
     let shared = costed(at, dp, CostScale::Dag, pricing);
     finished(run.into_recorder(), &shared.choices, shared.cost);
@@ -1389,19 +1415,15 @@ pub(crate) fn extract_recorded<C: CostFunction, T: TieBreak + Copy, R: StageReco
     let score = |site, term: &CostedChoices| {
         policy.at(selected(&term.selection)).settled(
             site,
-            decision::choice::Inputs {
-                tree: term.cost.tree as u128,
-                dag: term.cost.dag as u128,
-                nodes: term.selection.len() as u128,
-            },
+            term.cost.inputs(term.selection.len()),
             |base| term.signed.and_then(|quote| quote.wire_rank(base)),
         )
     };
     let tree_score = score(Site::Tree, &tree);
     if score(Site::Shared, &shared) < tree_score {
-        return assemble(shared, ExtractionObjective::Shared, stats);
+        return progress.assemble(shared, ExtractionObjective::Shared, stats);
     }
-    assemble(tree, ExtractionObjective::TreeCheaper, stats)
+    progress.assemble(tree, ExtractionObjective::TreeCheaper, stats)
 }
 
 /// The most memory `shared_dag_dp_pass` may hold in reach sets before it
@@ -1436,6 +1458,49 @@ impl<C: CostFunction> Pricing<'_, C> {
     #[inline]
     fn evals(&self, variance: Variance) -> u64 {
         self.costs.evaluations(self.shape, variance)
+    }
+}
+
+/// Whole-program price for a fixed implementation. Keep the wire adjustment
+/// separate so each physical layout applies it to its own execution cost.
+pub(crate) struct Quote {
+    pub(crate) inputs: decision::choice::Inputs,
+    signed: Option<Signed>,
+}
+
+impl Quote {
+    pub(crate) fn wire_rank(&self, base: u128) -> Option<decision::WireRank> {
+        self.signed.and_then(|work| work.wire_rank(base))
+    }
+}
+
+/// A precision trial interns an already chosen program. Reuse settlement's
+/// sharing and demand accounting without choosing another implementation.
+pub(crate) fn quote<C: CostFunction>(
+    graph: &EGraph,
+    root: EClassId,
+    prices: &Pricing<'_, C>,
+) -> Quote {
+    let frozen = Frozen::new(graph.as_frozen(), root);
+    let at = frozen.problem();
+    let selection = Selection::settled(at, |live| {
+        assert_eq!(
+            at.graph().candidates(live).len(),
+            1,
+            "ambiguous implementation in a precision quote"
+        );
+        Some(0)
+    });
+    let (cost, signed) = if prices.costs.signed_work() {
+        let (cost, _, dag) =
+            selection.price_work::<Signed, _>(at, prices.costs, |v| prices.evals(v));
+        (cost, Some(dag))
+    } else {
+        (selection.price_over(at, prices), None)
+    };
+    Quote {
+        inputs: cost.inputs(selection.len()),
+        signed,
     }
 }
 
@@ -1477,22 +1542,22 @@ pub(crate) fn extract_dag_tree_arm<C: CostFunction>(
     shape: LatticeShape,
 ) -> ExtractedDAG {
     let frozen = Frozen::new(egraph.as_frozen(), root);
+    let mut dp = Dp::production(costs, shape);
     let term = costed(
         frozen.problem(),
-        tree_dp_pass(frozen.problem(), &mut Dp::production(costs, shape)),
+        tree_dp_pass(frozen.problem(), &mut dp),
         CostScale::Tree,
         &Pricing { costs, shape },
     );
     // `shared_pass: None` — the pass was not run, as opposed to run and
     // abandoned, which is what production's `TreeOnly` carries.
-    assemble(term, ExtractionObjective::TreeOnly, None)
+    dp.progress
+        .assemble(term, ExtractionObjective::TreeOnly, None)
 }
 
-/// The sharing-aware arm on its own (#1116). Runs the pass to completion
-/// whatever it costs — an A/B that silently swapped its arm for the tree
-/// term above some size would be measuring nothing — so a graph that would
-/// exceed [`SHARED_DAG_PASS_BYTE_BUDGET`] in production is the caller's
-/// memory to spend here.
+/// Measure sharing alone under its own full logical allowance, without
+/// the production memory cap or the tree pass. Report any refinement cut
+/// alongside the actual term, even when its initial sweep is all that fit.
 #[cfg(test)]
 pub(crate) fn extract_dag_shared_arm<C: CostFunction>(
     egraph: &EGraph,
@@ -1501,21 +1566,19 @@ pub(crate) fn extract_dag_shared_arm<C: CostFunction>(
     shape: LatticeShape,
 ) -> ExtractedDAG {
     let frozen = Frozen::new(egraph.as_frozen(), root);
-    let pass = shared_dag_dp_pass(
-        frozen.problem(),
-        &mut Dp::production(costs, shape),
-        usize::MAX,
-    );
+    let mut dp = Dp::production(costs, shape);
+    let pass = shared_dag_dp_pass(frozen.problem(), &mut dp, usize::MAX);
     let choices = pass
         .outcome
-        .expect("an unbounded shared pass cannot run out of budget");
+        .expect("the uncapped shared pass ran out of memory");
     let term = costed(
         frozen.problem(),
         choices,
         CostScale::Dag,
         &Pricing { costs, shape },
     );
-    assemble(term, ExtractionObjective::Shared, Some(pass.stats))
+    dp.progress
+        .assemble(term, ExtractionObjective::Shared, Some(pass.stats))
 }
 
 /// Price the term a settlement selected.
@@ -1596,34 +1659,41 @@ fn costed<C: CostFunction>(
     }
 }
 
-/// The result of an extraction: the priced term and the objective that found
-/// it.
-fn assemble(
-    costed: CostedChoices,
-    objective: ExtractionObjective,
-    shared_pass: Option<SharedPassStats>,
-) -> ExtractedDAG {
-    let CostedChoices {
-        signed,
-        choices,
-        selection,
-        cost,
-        audit,
-    } = costed;
-    ExtractedDAG {
-        signed,
-        #[cfg(feature = "native-api")]
-        root: selection.root(),
-        choices,
-        selection,
-        total_cost: cost.tree,
-        dag_cost: cost.dag,
-        critical_path: cost.critical_path,
-        report: ExtractionReport {
-            objective,
-            shared_pass,
+impl Progress {
+    /// The result of an extraction: the priced term and the objective that found
+    /// it.
+    fn assemble(
+        &self,
+        costed: CostedChoices,
+        objective: ExtractionObjective,
+        shared_pass: Option<SharedPassStats>,
+    ) -> ExtractedDAG {
+        self.trace(objective);
+        let CostedChoices {
+            signed,
+            choices,
+            selection,
+            cost,
             audit,
-        },
+        } = costed;
+        ExtractedDAG {
+            signed,
+            #[cfg(feature = "native-api")]
+            root: selection.root(),
+            choices,
+            selection,
+            total_cost: cost.tree,
+            dag_cost: cost.dag,
+            critical_path: cost.critical_path,
+            report: ExtractionReport {
+                allowance: self.limit(),
+                spent: self.spent.get(),
+                exhausted: self.exhausted.get(),
+                objective,
+                shared_pass,
+                audit,
+            },
+        }
     }
 }
 
@@ -1644,25 +1714,48 @@ fn node_prices(
     (graph, node): (&FrozenGraph, &ENode),
     (variance, weight): (Variance, u64),
 ) -> (usize, usize) {
-    let unit = costs.node_cost(CostNode(node));
-    if let Some((work, _)) = costs.integrated(CostNode(node)) {
-        return (work, unit);
+    Frequency {
+        variance,
+        evaluations: weight,
     }
-    let work = costs
-        .extraction()
-        .own((graph, node), variance, (unit, weight));
-    let latency = match node {
-        ENode::Reduce { header, .. } => {
-            let combines =
-                usize::try_from(costs.trips(*header).saturating_sub(1)).unwrap_or(usize::MAX);
-            match combines {
-                0 => 0,
-                n => unit / n,
-            }
+    .focused_prices(costs, node, || {
+        costs.extraction().evaluator.candidate(graph, node)
+    })
+}
+
+/// The evaluation frequency attached to one variance class on this lattice.
+struct Frequency {
+    variance: Variance,
+    evaluations: u64,
+}
+
+impl Frequency {
+    fn focused_prices(
+        self,
+        costs: &impl CostFunction,
+        node: &ENode,
+        local: impl FnOnce() -> decision::focus::Local,
+    ) -> (usize, usize) {
+        let unit = costs.node_cost(CostNode(node));
+        if let Some((work, _)) = costs.integrated(CostNode(node)) {
+            return (work, unit);
         }
-        _ => unit,
-    };
-    (work, latency)
+        let work = costs
+            .extraction()
+            .own((local(), node), self.variance, (unit, self.evaluations));
+        let latency = match node {
+            ENode::Reduce { header, .. } => {
+                let combines =
+                    usize::try_from(costs.trips(*header).saturating_sub(1)).unwrap_or(usize::MAX);
+                match combines {
+                    0 => 0,
+                    n => unit / n,
+                }
+            }
+            _ => unit,
+        };
+        (work, latency)
+    }
 }
 
 /// **What `node`'s children cost per evaluation of `node`**, from each
@@ -1783,6 +1876,7 @@ enum Scoped {
 /// Production uses `Dp<C, Insertion, ()>`. A witness recorder or an
 /// alternate order for equal scores changes only the corresponding type.
 pub(crate) struct Dp<'a, C, T, R> {
+    progress: Progress,
     costs: &'a C,
     shape: LatticeShape,
     ties: T,
@@ -1801,6 +1895,7 @@ impl<'a, C: CostFunction, T, R> Dp<'a, C, T, R> {
     /// The same DP under a chosen tie-break, writing to `rec`.
     pub(crate) fn new(costs: &'a C, shape: LatticeShape, ties: T, rec: R) -> Self {
         Self {
+            progress: Progress::default(),
             costs,
             shape,
             ties,
@@ -1853,9 +1948,8 @@ impl<C: CostFunction, T, R: StageRecorder> Dp<'_, C, T, R> {
         ));
         let comparison = cost.with_retained(retained);
         let policy = self.costs.extraction();
-        let node = problem.egraph().node(problem.graph().node_id(candidate));
         let key = policy
-            .at(policy.evaluator.candidate(problem.egraph(), node))
+            .at(self.progress.local(problem, policy, candidate))
             .member_key(
                 sites,
                 decision::member::Inputs {
@@ -2000,6 +2094,7 @@ trait Settling {
 
     /// Candidate ordering also determines safe bounds in a cyclic component.
     fn policy(&self) -> &decision::Extraction;
+    fn progress(&self) -> &Progress;
 
     /// Price `candidate`, whose e-node is `node`. Every child class is
     /// settled, and none of them is the candidate's own.
@@ -2053,6 +2148,7 @@ impl<W: Work> Priced<W> {
 enum Frontier {
     ByMember(BinaryHeap<Reverse<(decision::member::Key, EClassId, Live)>>),
     Batch(Vec<Live>),
+    Fixed(ready::Queue),
 }
 
 /// What a settlement tracks beside the problem it settles: the candidates it
@@ -2072,6 +2168,7 @@ struct Settlement<'a, S: Settling> {
 impl<'a, S: Settling> Settlement<'a, S> {
     fn new(problem: Problem<'a>, pricer: &'a mut S) -> Self {
         let graph = problem.graph();
+        pricer.progress().begin(problem, pricer.policy());
         Self {
             problem,
             pricer,
@@ -2102,6 +2199,25 @@ impl<'a, S: Settling> Settlement<'a, S> {
         }
         match ready {
             Frontier::ByMember(heap) => heap.push(Reverse((priced.key, class, live))),
+            Frontier::Fixed(queue) => {
+                let graph = self.problem.graph();
+                let site = Site::Ready(decision::Group::of(class));
+                let row = self.focus(candidate).row(
+                    site,
+                    decision::schedule::COLUMNS,
+                    self.pricer.policy().ready.row(),
+                );
+                let quote = priced.ready_quote(
+                    graph,
+                    candidate,
+                    decision::schedule::Weights::from_row(row),
+                );
+                if self.best[live].is_none() {
+                    queue.insert(quote);
+                } else {
+                    queue.replace(quote);
+                }
+            }
             Frontier::Batch(classes) => {
                 if self.best[live].is_none() {
                     classes.push(live);
@@ -2127,6 +2243,7 @@ impl<'a, S: Settling> Settlement<'a, S> {
                 return None;
             }
             Frontier::Batch(classes) => classes,
+            Frontier::Fixed(queue) => return queue.pop(),
         };
         if classes.is_empty() {
             return None;
@@ -2152,6 +2269,8 @@ impl<'a, S: Settling> Settlement<'a, S> {
         let mut ready =
             if policy.ready == decision::schedule::Weights::ZERO && !policy.evaluator.enabled() {
                 Frontier::ByMember(BinaryHeap::new())
+            } else if policy.evaluator.reusable() {
+                Frontier::Fixed(ready::Queue::new(graph.table(0)))
             } else {
                 Frontier::Batch(Vec::new())
             };
@@ -2302,6 +2421,9 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
     fn policy(&self) -> &decision::Extraction {
         self.dp.costs.extraction()
     }
+    fn progress(&self) -> &Progress {
+        &self.dp.progress
+    }
 
     fn price(&mut self, candidate: Candidate, node: &ENode) -> Priced<W> {
         let egraph = self.problem.egraph();
@@ -2309,7 +2431,18 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
         let twin = node.literal_twin(|class| self.chosen[egraph.find(class).index()]);
         let form = twin.as_ref().unwrap_or(node);
         let evaluations = self.dp.costs.evaluations(self.dp.shape, var);
-        let (prior, cp_own) = node_prices(self.dp.costs, (egraph, form), (var, evaluations));
+        let (prior, cp_own) = Frequency {
+            variance: var,
+            evaluations,
+        }
+        .focused_prices(self.dp.costs, form, || {
+            let policy = self.dp.costs.extraction();
+            if core::ptr::eq(node, form) {
+                self.dp.progress.local(self.problem, policy, candidate)
+            } else {
+                policy.evaluator.candidate(egraph, form)
+            }
+        });
         let own = W::charge(
             wires::Charge {
                 prior,
@@ -2773,7 +2906,18 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> SharedPricer<'_, '
         let egraph = self.problem.egraph();
         let var = node_variance(egraph, node, &self.var, candidate.class());
         let evaluations = self.dp.costs.evaluations(self.dp.shape, var);
-        let (prior, cp_own) = node_prices(self.dp.costs, (egraph, form), (var, evaluations));
+        let (prior, cp_own) = Frequency {
+            variance: var,
+            evaluations,
+        }
+        .focused_prices(self.dp.costs, form, || {
+            let policy = self.dp.costs.extraction();
+            if core::ptr::eq(node, form) {
+                self.dp.progress.local(self.problem, policy, candidate)
+            } else {
+                policy.evaluator.candidate(egraph, form)
+            }
+        });
         let own = W::charge(
             wires::Charge {
                 prior,
@@ -2854,6 +2998,9 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
 
     fn policy(&self) -> &decision::Extraction {
         self.dp.costs.extraction()
+    }
+    fn progress(&self) -> &Progress {
+        &self.dp.progress
     }
 
     fn price(&mut self, candidate: Candidate, node: &ENode) -> Priced<W> {

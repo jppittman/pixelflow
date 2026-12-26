@@ -16,6 +16,7 @@ use pixelflow_ir::kind::OpSet;
 pub(super) struct Native<'m, B: IsaBackend, M> {
     b: Builder<B>,
     entry: Entry,
+    induction: Option<B::Lane>,
     loops: Vec<(usize, Trips)>,
     prices: &'m M,
 }
@@ -43,6 +44,7 @@ impl<'m, B: IsaBackend, M: Prices> Native<'m, B, M> {
         Self {
             b,
             entry,
+            induction: None,
             loops: Vec::new(),
             prices,
         }
@@ -56,7 +58,15 @@ impl<'m, B: IsaBackend, M: Prices> Native<'m, B, M> {
         count: Count,
         seeds: [ValueName; N],
     ) -> (Loop, [ValueName; N]) {
-        let (head, params) = self.loop_params(j, parent_scope, count, seeds.into());
+        let mut inputs = Vec::from(seeds);
+        let extra = self.induction.take();
+        if let Some(seed) = extra {
+            inputs.push(B::lane_name(seed));
+        }
+        let (head, mut params) = self.loop_params(j, parent_scope, count, inputs);
+        if extra.is_some() {
+            self.induction = Some(B::param_lane(params.pop().expect("missing induction lane")));
+        }
         (head, params.try_into().expect("one parameter per seed"))
     }
     fn loop_params(
@@ -112,6 +122,7 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B,
         self.prices.costs()
     }
     fn finish(mut self, scheduled: Vec<u64>, batches: u32) -> Self::Output {
+        assert!(self.induction.is_none(), "unconsumed loop argument");
         assert!(self.loops.is_empty(), "unclosed loop");
         B::ret(&mut self.b);
         let mut function = self.b.finish();
@@ -151,6 +162,15 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B,
     fn context(&mut self, slot: u32) -> Result<Self::Pointer, CompileError> {
         B::context(&mut self.b, self.entry.ctx, u64::from(slot))
     }
+    fn carry_lane(&mut self, lane: Self::Lane) {
+        assert!(
+            self.induction.replace(lane).is_none(),
+            "duplicate induction lane"
+        );
+    }
+    fn take_lane(&mut self) -> Self::Lane {
+        self.induction.take().expect("missing induction lane")
+    }
     fn begin_sweep(&mut self, scope: LoopScope, index: Self::Index) -> (Loop, Self::Index) {
         let (head, [i]) = self.loop_head(scope.fold, scope.parent, scope.count, [index.name()]);
         (head, i.typed())
@@ -186,6 +206,9 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B,
         let mut args = alloc::vec![step.name()];
         if let Some(p) = cursor {
             args.push(p.name());
+        }
+        if let Some(next) = self.induction.take() {
+            args.push(B::lane_name(next));
         }
         B::repeat(&mut self.b, step, end, head.edges(args));
         self.end_loop(head)
@@ -307,6 +330,20 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B,
         self.b.enter(past);
     }
 
+    fn byte_indices(
+        &mut self,
+        bytes: crate::packed::register_map::Mask,
+    ) -> Result<B::Lane, CompileError> {
+        B::byte_indices(&mut self.b, bytes)
+    }
+    fn half(
+        &mut self,
+        op: crate::program::HalfOp,
+        x: B::Lane,
+        y: B::Lane,
+    ) -> Result<B::Lane, CompileError> {
+        B::half(&mut self.b, op, [x, y])
+    }
     fn lane(&mut self, op: LaneOp<B::Lane>) -> Result<B::Lane, CompileError> {
         B::lane(&mut self.b, op)
     }

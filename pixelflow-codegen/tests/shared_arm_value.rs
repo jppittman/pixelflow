@@ -15,8 +15,8 @@
 
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
-use pixelflow_codegen::emit::compile;
 use pixelflow_codegen::jit_vector_bytes;
+use pixelflow_codegen::lattice::compile;
 use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, OpKind};
 

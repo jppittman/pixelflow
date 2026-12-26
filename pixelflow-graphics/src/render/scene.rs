@@ -1,6 +1,8 @@
 //! # Scenes and frame targets
 //!
-//! [`SceneLattice`] compiles a color field for a backend and extent.
+//! For CPU playback, [`LinkedScene::scene`] schedules a built [`SceneLibrary`]
+//! on a lattice. [`CpuField::bake`] prepares that library at build time.
+//! [`SceneLattice`] explicitly compiles a raw color field for a backend and extent.
 //! [`SceneProgram::bind`] captures the uniform values for one submission.
 //! CPU scenes write packed words directly to the destination. Workers
 //! claim horizontal bands and fill each with a row traversal or complete

@@ -4,9 +4,10 @@
 //! onto candidate keys in the live graph. No table keyed by source identity.
 pub mod batch;
 pub mod local;
-use crate::dag_query::query;
+use crate::{dag_query::query, packed::projection::Vector};
 use crate::{platform_frame_model, platform_search_model};
 use pixelflow_ir::Term;
+use pixelflow_search::contraction::rows::updates::Prices;
 use pixelflow_search::egraph::decision::{
     Coefficients, DecisionSchema, Observation, SearchModel, Site,
 };
@@ -24,8 +25,7 @@ pub struct Column {
 impl Column {
     #[must_use]
     pub fn score(&self, q: Query) -> bool {
-        let word = self.bits.iter().zip(q).fold(0, |a, (w, x)| a ^ (w & x));
-        self.bias ^ (word.count_ones() & 1 != 0)
+        self.bias ^ Vector::new(q, 1, Prices::default()).parity(&self.bits)
     }
     pub fn flip(&mut self, d: usize) {
         if d == batch::BIAS {
@@ -188,9 +188,15 @@ impl Policy {
         f.sync_all().unwrap();
     }
     fn project(&self, q: Query) -> BTreeMap<&str, bool> {
+        let vector = Vector::new(q, self.columns.len(), Prices::default());
         self.columns
             .iter()
-            .map(|(r, c)| (r.as_str(), (!self.fixed_caps || !budget(r)) && c.score(q)))
+            .map(|(r, c)| {
+                (
+                    r.as_str(),
+                    (!self.fixed_caps || !budget(r)) && (c.bias ^ vector.parity(&c.bits)),
+                )
+            })
             .collect()
     }
     #[must_use]
@@ -399,6 +405,50 @@ mod tests {
             selected.focused("row", x.term()).coefficients()
         );
         assert_eq!(selected.focused("band", x.term()).bands.cover.bytes, 1);
+    }
+
+    #[test]
+    fn routing_gates_leave_older_checkpoints_on_the_supplied_prior() {
+        use super::local::{Gate, Local};
+        let key = ("costs.extraction.routing", "split");
+        let prior = platform_search_model().reweighted([(key, 17)]).unwrap();
+        let template = frame_policy();
+        for version in [1, 2] {
+            let schema = DecisionSchema::from_version(version).unwrap();
+            let mut old = template.clone();
+            old.version = version;
+            old.values.retain(|v| schema.includes(&v.0));
+            old.columns.retain(|r, _| schema.includes(r));
+            let restored: Policy =
+                serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
+            restored.validate();
+            assert!(!restored.columns.contains_key(key.0));
+            assert_eq!(restored.bind_on([0; 8], &prior).coefficients()[&key], 17);
+        }
+        assert_eq!(Local::scopes(key.0), &["extract"]);
+        let model = Local {
+            local_revision: 1,
+            applications: 768.try_into().unwrap(),
+            template,
+            gates: vec![Gate {
+                scope: "extract".into(),
+                row: key.0.into(),
+                bias: true,
+                keys: vec![],
+            }],
+        }
+        .model();
+        let x = Kernel::x();
+        let stock = model.coefficients()[&key];
+        assert_eq!(
+            model.focused("extract", x.term()).coefficients()[&key],
+            stock ^ 1
+        );
+        assert_eq!(
+            model.focused("allocation", x.term()).coefficients()[&key],
+            stock
+        );
+        assert_eq!(model.exploration.applications.fixed, 768);
     }
 
     #[test]

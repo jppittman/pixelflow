@@ -62,7 +62,9 @@
 ## Behind
 - The ordinary cache is process-local, with a default limit of 256 keys. Live handles can outlast eviction.
   [Linked native rows](src/jit_cache/linked.rs) have a separate lifetime. Neither mechanism writes a disk cache.
-- The low-level `emit::compile` accepts a selected expression directly. Callers needing runtime optimization use the cache path.
+- Source arenas go through `lattice::compile`. The private emitter also serves
+  `FrameImages::extracted` for selected producers. `profile_extracted` measures
+  that fresh stage in the caller's slots, retaining allocation traffic.
 
 ## Decided in
 [Backend denotation](../docs/DENOTATION.md#10-the-backend)

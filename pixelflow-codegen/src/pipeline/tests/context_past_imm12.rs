@@ -9,7 +9,7 @@
 
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
-use pixelflow_codegen::emit::compile;
+use crate::pipeline::compile;
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity, ExprArena};
 use pixelflow_ir::{LatticeShape, OpKind};
 

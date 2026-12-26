@@ -177,7 +177,7 @@ fn compare(dir: &Path, arms: Vec<Policy>) {
                 )
                 .unwrap();
             let meta = cases.iter().map(|(_, p)| &p.log).collect::<Vec<_>>();
-            writeln!(f,"{}",json!({"version":"pixel64-v2","source":src.name,"key":src.key(),"block":block,"arms":labels,"order":order,"compile":meta,"times":timings(&run)})).unwrap();
+            writeln!(f,"{}",json!({"version":study_version(),"source":src.name,"key":src.key(),"block":block,"arms":labels,"order":order,"compile":meta,"times":timings(&run)})).unwrap();
         }
         eprintln!("completed paired block {block}");
     }

@@ -120,6 +120,9 @@ impl Corpus {
         if schema.includes(Site::Call("band").row()) {
             suites.push(Box::new(frames::Suite::BAND));
         }
+        if schema.includes("costs.extraction.routing") {
+            suites.push(Box::new(tiled::Suite::routing()));
+        }
         Self(suites)
     }
     fn len(&self) -> usize {
@@ -166,6 +169,13 @@ fn checkpoint_selects_the_matching_training_cases() {
             .filter(|&i| corpus.name(i) == "band/lanterns")
             .count();
         assert_eq!(bands, usize::from(schema.includes("bands.cover")));
+        let routed = (0..corpus.len())
+            .filter(|&i| corpus.name(i) == "routing/coverage")
+            .count();
+        assert_eq!(
+            routed,
+            usize::from(schema.includes("costs.extraction.routing"))
+        );
     }
 }
 

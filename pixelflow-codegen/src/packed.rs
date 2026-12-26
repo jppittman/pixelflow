@@ -385,3 +385,4 @@ mod rank_tests {
 
 /// Stateful products of a fixed bit matrix with changing operands.
 pub mod projection;
+pub(crate) mod register_map;

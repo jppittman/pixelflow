@@ -171,9 +171,129 @@ impl TileWork {
 
 /// Reuse the kernel's structural summary with the current trip policy.
 /// After resolving uncertain loop bounds, the matrix has no price data.
+/// A standalone summary has no extent. Select certified alternatives at
+/// one point, using the supplied operation prices. Plane pricing instead
+/// uses its actual grid and full policy.
+///
+/// # Panics
+/// A constrained implementation must be admitted for extraction.
 #[must_use]
 pub fn operation_matrix(k: &pixelflow_ir::Kernel, model: &CostModel) -> OperationMatrix {
+    if k.term().has_precision() {
+        return producer_matrix(
+            k,
+            LatticeShape::POINT.extent(),
+            &super::SearchModel::from_cost_model(model.clone()),
+        );
+    }
     k.operations().matrix(|header| model.trips(header))
+}
+
+fn producer_matrix(
+    k: &pixelflow_ir::Kernel,
+    extent: [u32; 2],
+    model: &super::SearchModel,
+) -> OperationMatrix {
+    let selected = crate::runtime::resolve_precision(k, extent, model)
+        .expect("precision selection failed while pricing a producer");
+    selected
+        .operations()
+        .matrix(|header| model.costs.trips(header))
+}
+
+/// The selected direct implementation and its equivalent row producer.
+#[derive(Clone, Copy)]
+pub(crate) struct JointWork<'a> {
+    /// Already linked, unconstrained expression evaluated on the extended row.
+    pub kernel: &'a pixelflow_ir::Kernel,
+    /// Arithmetic lanes per batch. Storage and traffic count individual words.
+    pub lanes: core::num::NonZeroU32,
+    /// Whole-root price of a selected layout, when available. A zero is binding.
+    pub settled: Option<u128>,
+}
+
+/// Compare a direct grid traversal with one fill of a proved joint strip
+/// and one full draw. Returns (direct, table). Direct wins ties.
+///
+/// The caller certifies that every output row is a contiguous window of
+/// the selected kernel on the first row extended to `keys` samples.
+/// Both programs write the same destination. The strip writes each key
+/// once and reads one contiguous source word per output sample.
+///
+/// # Panics
+/// The kernel must be selected, closed and linked. The shape and key
+/// count must describe a nonempty strip and all costs must fit in u128.
+#[must_use]
+pub(crate) fn joint_price(
+    work: JointWork<'_>,
+    key: &crate::representation::JointKey,
+    model: &super::SearchModel,
+) -> (u128, u128) {
+    use super::cache_cost::{COLUMNS, Inputs};
+    use crate::egraph::decision::Site;
+    use crate::runtime::precision::batches;
+
+    let JointWork {
+        kernel,
+        lanes,
+        settled,
+    } = work;
+    let shape = key.shape();
+    let keys = key.keys();
+    let [width, height] = shape.extent();
+    let words = u128::from(width) * u128::from(height);
+    assert!(
+        words != 0 && keys >= width && u128::from(keys) <= words,
+        "invalid joint strip"
+    );
+    assert!(
+        !kernel.root().names_a_kernel()
+            && !kernel.term().has_precision()
+            && kernel.uniforms().is_empty()
+            && kernel.buffers().is_empty(),
+        "joint pricing requires a closed, selected kernel"
+    );
+    let model = model.focused("placement", kernel.term());
+    let counts = kernel
+        .operations()
+        .matrix(|header| model.costs.trips(header));
+    let units = row_costs(&counts, &model.costs);
+    let price = |grid| {
+        Frequencies::rows(grid)
+            .contract(units)
+            .expect("joint work overflow")
+    };
+    let direct = Inputs {
+        residual: settled.unwrap_or_else(|| price(batches(shape, lanes))),
+        ..Inputs::default()
+    };
+    let stores = u128::from(keys);
+    let fill = price(batches(LatticeShape::new([keys, 1]), lanes))
+        .checked_add(stores)
+        .expect("joint fill overflow");
+    let table = Inputs {
+        removed: direct.residual,
+        // Unit-stride copies use the ordinary word traffic column. There
+        // is no per-pixel address computation or indirect gather.
+        read: words,
+        ..Inputs::plane(fill, stores)
+    };
+    let [direct, table] = model
+        .evaluator()
+        .schedule(
+            COLUMNS,
+            &[
+                (Site::Call("direct"), direct.row(), model.calls.direct.row()),
+                (
+                    Site::Call("materialize"),
+                    table.row(),
+                    model.calls.materialize.row(),
+                ),
+            ],
+        )
+        .try_into()
+        .expect("two joint schedule prices");
+    (direct, table)
 }
 
 /// Price the actual linked plane producer over its grid, including a
@@ -199,7 +319,7 @@ pub fn tabulation_cost_with_search(
 ) -> u128 {
     assert!(!grid.contains(&0), "empty tabulation grid");
     let stores = u128::from(grid[0]) * u128::from(grid[1]);
-    let operations = operation_matrix(producer, &model.costs);
+    let operations = producer_matrix(producer, grid, model);
     Frequencies::rows(LatticeShape::new(grid))
         .price(&operations, &model.costs)
         .checked_add(stores)
@@ -223,6 +343,117 @@ mod tests {
 
     fn measure(k: &Kernel, costs: &CostModel) -> u128 {
         total(k, LatticeShape::new([7, 3]), costs)
+    }
+
+    #[test]
+    fn joint_strip_charges_one_fill_and_contiguous_reads_at_a_tunable_price() {
+        use crate::{egraph::decision::SearchModel, representation::JointKey};
+
+        let shape = LatticeShape::new([960, 540]);
+        let phase = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(2.)));
+        let channel = phase.mul(&phase).trunc_to_int();
+        let field = channel.shl(8).or(&channel).into_kernel();
+        let key = JointKey::prove(field.term(), shape, [0.5; 2]).expect("shared quadratic cut");
+        assert_eq!(key.keys(), 2038);
+        let model = SearchModel::default();
+        let work = JointWork {
+            kernel: &field,
+            lanes: core::num::NonZeroU32::MIN,
+            settled: None,
+        };
+        let (direct, table) = joint_price(work, &key, &model);
+        let samples = 960 * 540u128;
+        let fill = total(&field, LatticeShape::new([key.keys(), 1]), &model.costs);
+        let stores = u128::from(key.keys());
+        let bytes = stores * 4;
+        assert_eq!(direct, total(&field, shape, &model.costs));
+        assert_eq!(table, fill + stores + bytes + samples);
+        assert!(table < direct);
+
+        // Cross the exact break-even read price without changing any other row.
+        let price = u32::try_from((direct - (table - samples)) / samples + 1).unwrap();
+        let expensive = model
+            .reweighted([(("calls.materialize", "read"), price)])
+            .unwrap();
+        let (same, higher) = joint_price(work, &key, &expensive);
+        assert_eq!(same, direct);
+        assert_eq!(higher, table + samples * u128::from(price - 1));
+        assert!(higher > direct);
+        let local = model.clone().with_fixed_focus(move |scope, probe| {
+            assert_eq!(scope, "placement");
+            assert_eq!(probe(&[0, 0]), probe(&[1]));
+            assert!(probe(&[1]).is_some());
+            vec![(("calls.materialize", "read"), price)]
+        });
+        assert_eq!(joint_price(work, &key, &local), (same, higher));
+        let reuse = model
+            .reweighted([(("calls.reuse", "bytes"), u32::MAX)])
+            .unwrap();
+        assert_eq!(joint_price(work, &key, &reuse), (direct, table));
+
+        // A partial final vector pays for its batch but only the live words.
+        let vector = JointWork {
+            lanes: core::num::NonZeroU32::new(4).unwrap(),
+            ..work
+        };
+        let (full, projected) = joint_price(vector, &key, &model);
+        assert_eq!(
+            full,
+            total(&field, LatticeShape::new([240, 540]), &model.costs)
+        );
+        assert_eq!(
+            projected,
+            total(&field, LatticeShape::new([510, 1]), &model.costs) + stores + bytes + samples
+        );
+        let narrow = JointWork {
+            settled: Some(1),
+            ..vector
+        };
+        assert_eq!(joint_price(narrow, &key, &model), (1, projected));
+    }
+
+    #[test]
+    fn joint_strip_schedules_both_proved_options_in_one_observable_batch() {
+        use crate::egraph::decision::{SearchModel, Site};
+        use crate::representation::JointKey;
+        use crate::runtime::tiles::cache_cost::Inputs;
+        use std::sync::{Arc, Mutex};
+
+        let field = Kernel::x().add(&Kernel::y()).sin();
+        let shape = LatticeShape::new([16, 8]);
+        let key = JointKey::prove(field.term(), shape, [0.; 2]).expect("diagonal cut");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&log);
+        let model = SearchModel::default()
+            .with_scheduler(|rows| {
+                let [direct, table] = rows else {
+                    panic!("expected a joint pair")
+                };
+                assert_eq!(direct.site, Site::Call("direct"));
+                assert_eq!(table.site, Site::Call("materialize"));
+                let input = Inputs::from_row(table.inputs.try_into().unwrap());
+                assert_eq!(input.removed, direct.score);
+                assert_eq!(input.read, 16 * 8);
+                assert_eq!((input.stores, input.bytes, input.planes), (23, 92, 1));
+                assert_eq!((input.x_reads, input.y_reads, input.xy_reads), (0, 0, 0));
+                vec![5, 11]
+            })
+            .observe(move |row| {
+                observed.lock().unwrap().push((row.site, row.priority));
+            });
+        let work = JointWork {
+            kernel: &field,
+            lanes: core::num::NonZeroU32::MIN,
+            settled: None,
+        };
+        assert_eq!(joint_price(work, &key, &model), (5, 11));
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                (Site::Call("direct"), Some(5)),
+                (Site::Call("materialize"), Some(11))
+            ]
+        );
     }
 
     #[test]

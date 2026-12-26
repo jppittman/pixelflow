@@ -77,7 +77,7 @@ impl Experiment {
     pub(super) fn direct(dir: &Path) -> Self {
         let frozen: Frozen =
             serde_json::from_str(&read_to_string(dir.join("gates.json")).unwrap()).unwrap();
-        assert_eq!(frozen.format, FORMAT);
+        assert_eq!(frozen.format, format_version());
         assert_eq!(frozen.vocabulary, vocabulary());
         let gates = frozen.gates;
         for (gate, scope) in gates.iter().zip(["price", "sweep"]) {
@@ -112,7 +112,7 @@ fn train(dir: &Path, weighting: Weighting) {
     let mut totals = BTreeMap::new();
     let mut corpus = Vec::new();
     for (src, v) in inputs.iter().zip(rows) {
-        assert_eq!(v["version"], "pixel64-v2");
+        assert_eq!(v["version"], study_version());
         assert_eq!(v["key"], src.key());
         assert_eq!(v["source"], src.name);
         assert_eq!(v.get("q"), Some(&Value::Null), "legacy label");
@@ -180,7 +180,7 @@ fn train(dir: &Path, weighting: Weighting) {
         dir,
         "gates.json",
         &Frozen {
-            format: FORMAT.into(),
+            format: format_version(),
             vocabulary: vocabulary(),
             gates: fitted.0,
         },
@@ -245,4 +245,6 @@ struct Frozen {
     vocabulary: Vec<String>,
     gates: [Gate; 2],
 }
-const FORMAT: &str = "pixel64-v2/member-port-v1";
+fn format_version() -> String {
+    format!("{}/member-port-v1", study_version())
+}

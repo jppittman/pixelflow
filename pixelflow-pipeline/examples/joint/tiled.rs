@@ -2,8 +2,9 @@
 //! including private quotient arguments, global pixel origins and all calls.
 use super::Pair;
 use pixelflow_codegen::{
-    emit::{CompiledKernel, compile_rows_with_schedule, compile_term_with_schedule},
+    emit::{CompiledKernel, compile_rows_with_schedule},
     jit_cache::DEFAULT_BAND_ROWS,
+    jit_cache::FrameImages,
 };
 use pixelflow_ir::{Kernel, LatticeShape};
 use pixelflow_pipeline::jit_bench::lattice::Comparison;
@@ -67,10 +68,10 @@ impl Dispatch {
         assert!(
             !step.contains(&0) && WIDTH.is_multiple_of(step[0]) && HEIGHT.is_multiple_of(step[1])
         );
-        let code =
-            compile_term_with_schedule(plan.arena.term(plan.root), LatticeShape::new(tile), model)
-                .expect("native tile emission")
-                .code;
+        let code = FrameImages::new(Some(model))
+            .profile_extracted(plan.arena.term(plan.root), LatticeShape::new(tile))
+            .expect("native tile emission")
+            .code;
         Self {
             code,
             step,
@@ -116,6 +117,19 @@ pub struct Suite {
 }
 
 impl Suite {
+    // Compile a packed consumer with certified alternatives through the
+    // ordinary row entry. Scalar-only training inputs never price lane routing.
+    pub fn routing() -> Self {
+        use pixelflow_graphics::{Rgba8, colors::Rgba, unit::Unit};
+        let x = Kernel::x().mul(&Kernel::constant(1. / 128.));
+        let y = Kernel::y().mul(&Kernel::constant(1. / 256.));
+        let ramp = Unit::smooth_coverage(x.add(&y));
+        let pixels = Rgba::new(ramp, 0., 0., 1.).packed_for::<Rgba8>();
+        Self {
+            cases: vec![("routing/coverage", pixels)],
+        }
+    }
+
     pub fn new() -> Self {
         let (x, y) = (Kernel::x(), Kernel::y());
         let c = Kernel::constant;

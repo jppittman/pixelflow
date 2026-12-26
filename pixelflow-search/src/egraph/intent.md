@@ -6,6 +6,7 @@
 · [Optimizer policy](optimizer.rs) · [Runtime client](../runtime.rs)
 
 ## Owns
+- [Incremental settlement](../../../docs/compiler/2026-12-25-incremental-settlement.md) charges optional work across both extraction objectives. Local gates see immutable candidate ports. Position-dependent ranks still use the current order.
 - [Image pricing](decision/image.rs) ranks complete legal implementations against a new build before row saturation. [Codegen](../../../pixelflow-codegen/src/jit_cache/images.rs) validates the ABI, supplies the measured image properties and rebinds the current inputs. A machine image is a physical alternative. Its presence cannot establish a new algebraic equality.
 - [Insertion](insert.rs) checks the [vocabulary](ops.rs) and shares a node memo across the caller and exact expansions. Optional equalities spend the marginal insertion budget of reachable choices.
   The caller root is mandatory. [Alternative seeding](../runtime/alternatives.rs) presents the choices.
@@ -41,7 +42,7 @@
   [cost function](cost.rs) and shape. A tie keeps the tree. Within a class compare the `member` and `member_tie` rows in order. The defaults minimize work first and max-plus
   critical-path latency second. Consumers inherit physical work and latency independently of the two scores. The [fixed point](extract/fixed_point.rs) uses the same pair for
   improvement, pruning and rollback. [Visit priorities](decision/visit.rs) rank classes and members independently in the component and shared root sweeps. These orders leave the dependency order for reader updates intact.
-- [Incremental pricing](extract/incremental.rs) packs current demand plus 63 independent cuts. Alternatives at one cut share demand from other readers. [Propagation](extract/incremental/product.rs) multiplies producers × readers by readers × trials.
+- [Incremental pricing](extract/incremental.rs) uses the [row frontier](../contraction/rows/demand.rs) to batch cuts or update the current demand by reader counts. Alternatives at one cut share demand from other readers. [Propagation](extract/incremental/product.rs) multiplies producers × readers by readers × trials.
   The [sparse panel](../contraction/rows/panel.rs) shares a kernel with [host multiplication](../../../pixelflow-codegen/src/packed.rs). OR preserves shared paths. GF(2) uses XOR and permits the seven-product split.
   Settle nested scopes inside out. [Guards and folds](extract/incremental/guard.rs) pack changed memberships into one word. Price work, directed operands and latency with the same matrix. Settle every winner and invalidate its panel.
 - [Guard dominance](extract/incremental/dominance.rs) lets the shared pass reuse a rejection within one refinement. Every selected path from the root to the edit must still cross the same guard. Compare its exported members, their individual work and its critical path. Only unchanged membership with no savings and no shorter path proves rejection independently of outside demand.
@@ -68,8 +69,7 @@
   [cost note](../../../docs/compiler/2026-12-22-expression-cost-is-a-matrix.md) distinguishes spatial support, paid visits and sharing.
 
 ## Behind
-- Both selection passes are heuristic. The shared pass caps reach sets at 256 MiB and reports `TreeOnly` on exhaustion. A policy skip also reports `TreeOnly` and has no shared-pass statistics.
-  Neither objective promises a globally minimal DAG or predicts native spills.
+- Both selection passes are heuristic. The shared pass caps reach sets at 256 MiB and reports `TreeOnly` on exhaustion. A policy skip also reports `TreeOnly` and has no shared-pass statistics. Neither objective promises a globally minimal DAG or predicts native spills.
 
 ## Decided in
 [Search decisions](../../../docs/compiler/2026-12-22-search-decision-matrices.md)

@@ -31,7 +31,9 @@ impl CostFunction for One {
 fn artifact(src: &ExprArena, a: &ExprArena, r: ExprId, shape: LatticeShape) -> (u64, Vec<u8>) {
     let (a, r) = a.relink(r, &[], src.uniforms());
     let (a, r) = pixelflow_ir::passes::lower_dwrt_owned(&a, r).expect("lower derivatives");
-    let program = pixelflow_codegen::emit::compile(&a, r, shape).expect("emit program");
+    let program = pixelflow_codegen::jit_cache::FrameImages::new(None)
+        .profile_extracted(a.term(r), shape)
+        .expect("emit program");
     (a.term(r).key().bits(), program.code.as_bytes().to_vec())
 }
 fn main() {

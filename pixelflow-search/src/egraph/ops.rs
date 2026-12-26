@@ -156,7 +156,8 @@ impl Vocabulary {
     ///   shares its subterms only if they are held. So does `Lookup`, a table read over words, held
     ///   opaque like `Gather`: no fold can see through its table.
     ///
-    /// No rewrite rule targets any of them, but admission is not fold-opacity:
+    /// Runtime seeding can expose an exact integer alternative to a real
+    /// conversion followed by quantization. Admission also permits folding:
     /// `ConstantFold` reads any `ENode::Op` or `ENode::Shift`, so every admitted
     /// op folds and each needs its own answer to "does this fold agree with
     /// what the backends emit?" `OpKind::fold_is_platform_specific` is where

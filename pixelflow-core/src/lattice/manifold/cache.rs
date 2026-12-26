@@ -210,7 +210,7 @@ impl Plane {
             width: rw,
             rows: rh,
             origin: [x as f32 + PIXEL_CENTER, y as f32 + PIXEL_CENTER],
-            pixel_row: None,
+            pixel_origin: None,
         };
         let mut scratch = [0.; SIDE * SIDE];
         self.source.collapse_rows(region, &mut scratch, rw);
@@ -235,6 +235,7 @@ impl Plane {
     }
 }
 
+#[derive(Clone)]
 struct Input {
     plane: Arc<Plane>,
     reader: Reader,
@@ -423,6 +424,83 @@ pub(super) struct Resident {
     bases: Vec<Option<usize>>,
 }
 
+// A plane's identity includes only the page parameters read by its source.
+// The reference allocations stay live. Keep one additional working set for
+// the active schedule, including any X/Y projections shared across pages.
+#[derive(Default)]
+pub(super) struct PageCache {
+    active: alloc::collections::BTreeMap<(usize, Vec<u32>), Arc<Plane>>,
+}
+
+/// A scheduled page and its bindings for the three coordinate parameters.
+pub(super) struct PageBinding {
+    pub(super) entry: Manifold,
+    pub(super) camera: [(crate::Uniform, f32); 3],
+}
+
+impl PageCache {
+    pub(super) fn bind(
+        &mut self,
+        previous: &Self,
+        binding: PageBinding,
+        indices: &[DiscreteParam],
+    ) -> Manifold {
+        let PageBinding {
+            entry: mut base,
+            camera,
+        } = binding;
+        let Some(template) = base.cache.take() else {
+            assert!(indices.is_empty());
+            return base;
+        };
+        let mut readers = template.inputs.iter();
+        let page = base.install(indices, |_| {
+            let input = readers.next().expect("missing page reader");
+            let plane = &input.plane;
+            let source = &plane.source;
+            let mut key = Vec::new();
+            let mut fixed = true;
+            for (u, v) in camera {
+                if source.uniforms().iter().any(|decl| decl.id == u.identity()) {
+                    key.push(v.to_bits());
+                    fixed &= u.decl().default.map(f32::to_bits) == Some(v.to_bits());
+                }
+            }
+            let bound = if fixed {
+                plane.clone()
+            } else {
+                let id = (Arc::as_ptr(plane) as usize, key);
+                let prior = previous.active.get(&id);
+                self.active
+                    .entry(id)
+                    .or_insert_with(|| {
+                        if let Some(p) = prior {
+                            return Arc::clone(p);
+                        }
+                        let mut block = source.block();
+                        for (u, v) in camera {
+                            if source.uniforms().iter().any(|decl| decl.id == u.identity()) {
+                                block.set(u, v).expect("bind projected coordinate");
+                            }
+                        }
+                        Arc::new(Plane::reserved(
+                            source.with_uniforms(&block),
+                            plane.extent,
+                            plane.edges,
+                        ))
+                    })
+                    .clone()
+            };
+            Input {
+                plane: bound,
+                reader: input.reader.clone(),
+            }
+        });
+        assert!(readers.next().is_none(), "extra page reader");
+        page
+    }
+}
+
 impl Resident {
     pub(super) fn fixed(&self) -> &[Option<usize>] {
         &self.bases
@@ -476,6 +554,27 @@ impl Resident {
 }
 
 impl Manifold {
+    /// Published spatial samples and the capacity of the selected planes.
+    /// Shared planes are counted once within this page. A joined frame
+    /// reports its first page, the same one used by [`Self::plane_entries`].
+    #[must_use]
+    pub fn resident_samples(&self) -> (usize, usize) {
+        let Some(cache) = &self.cache else {
+            return (0, 0);
+        };
+        let mut result = (0, 0);
+        for (i, p) in cache.inputs.iter().enumerate() {
+            if !cache.inputs[..i]
+                .iter()
+                .any(|q| Arc::ptr_eq(&q.plane, &p.plane))
+            {
+                result.0 += p.plane.count.load(Ordering::Acquire);
+                result.1 += p.plane.pixels.len();
+            }
+        }
+        result
+    }
+
     /// Resident producer code in input slot order. This remains available
     /// after the cache handle has been dropped.
     pub fn plane_entries(&self) -> impl Iterator<Item = &CompiledKernel> {
@@ -570,6 +669,100 @@ impl Manifold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_camera_defaults_do_not_alias_distinct_projection_slots() {
+        let policy = Arc::new(SearchModel::default());
+        let grid = [16, 1];
+        let cache = |shift: crate::Uniform| {
+            let recipe = (
+                DiscreteParam::new(grid),
+                Kernel::x().add(&shift.kernel()),
+                grid,
+            );
+            PlaneCache::planned(&[recipe], Source::Rows, Some(Reuse::Scheduled(&policy)))
+        };
+        let a = crate::Uniform::new(0.);
+        let b = crate::Uniform::new(0.);
+        let first = cache(a);
+        let alias = cache(a);
+        let other = cache(b);
+        assert!(Arc::ptr_eq(&first.0[0].plane, &alias.0[0].plane));
+        assert!(!Arc::ptr_eq(&first.0[0].plane, &other.0[0].plane));
+    }
+
+    #[test]
+    fn pages_reuse_only_their_projected_coordinates_and_keep_old_frames_alive() {
+        use crate::Uniform;
+        let grid = [65, 3];
+        let x = DiscreteParam::new([65, 1]);
+        let y = DiscreteParam::new([1, 3]);
+        let camera = [0., 0., 1.].map(Uniform::new);
+        let [dx, dy, scale] = camera.map(Uniform::kernel);
+        let cache = PlaneCache::new(&[
+            (x, Kernel::x().add(&dx).mul(&scale), x.extent()),
+            (y, Kernel::y().add(&dy).mul(&scale), y.extent()),
+        ]);
+        let field = x.nearest().add(&y.nearest());
+        let images = jit_cache::FrameImages::new(None);
+        let program =
+            Manifold::regions_with(&field, [64, 1], [[1, 1]], |k, shape| images.rows(k, shape))
+                .with_cache(&cache);
+        let mut current = PageCache::default();
+        let mut bind = |extent: [u32; 2], z: f32| {
+            let mut fresh = PageCache::default();
+            let mut frames = Vec::new();
+            for j in (0..extent[1]).step_by(3) {
+                for i in (0..extent[0]).step_by(65) {
+                    let values = [i as f32, j as f32, z];
+                    let mut page = fresh.bind(
+                        &current,
+                        PageBinding {
+                            entry: program.clone(),
+                            camera: core::array::from_fn(|k| (camera[k], values[k])),
+                        },
+                        &[],
+                    );
+                    page.extent = [(extent[0] - i).min(grid[0]), (extent[1] - j).min(grid[1])];
+                    page.cover = Some(spans::Cover::Points);
+                    frames.push(page);
+                }
+            }
+            let additional = fresh.active.len();
+            current = fresh;
+            (Manifold::join_pages(extent, grid, frames), additional)
+        };
+        let (one, _) = bind(grid, 1.);
+        let render = |m: &Manifold, z: f32| {
+            let [w, h] = m.extent.map(|v| v as usize);
+            let pitch = w + 5;
+            let mut pixels = alloc::vec![-1.;h*pitch];
+            for start in (0..h).step_by(2).rev() {
+                m.collapse_rows(
+                    PlaneRegion::rows(w, start, 2.min(h - start)),
+                    &mut pixels[start * pitch..],
+                    pitch,
+                );
+            }
+            for (j, row) in pixels.chunks_exact(pitch).enumerate() {
+                for (i, &v) in row[..w].iter().enumerate() {
+                    assert_eq!(v, (i + j + 1) as f32 * z, "pixel {i},{j}");
+                }
+                assert!(row[w..].iter().all(|&v| v == -1.));
+            }
+        };
+        render(&one, 1.);
+        assert_eq!(one.resident_samples(), (68, 68));
+        let (two, allocated) = bind([128, 5], 1.);
+        assert_eq!(allocated, 2, "one extra X and one extra Y projection");
+        assert_eq!(two.resident_samples(), (68, 68));
+        let (later, allocated) = bind([131, 7], 2.);
+        assert_eq!(allocated, 6, "three X projections and three Y projections");
+        assert_eq!(later.resident_samples(), (0, 68));
+        render(&later, 2.);
+        render(&two, 1.);
+        render(&one, 1.);
+    }
 
     #[test]
     fn resident_planes_coexist_with_frame_arguments_and_survive_rebinding() {

@@ -15,8 +15,8 @@
 
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
-use pixelflow_codegen::CompileError;
-use pixelflow_codegen::emit::compile;
+use crate::CompileError;
+use crate::pipeline::compile;
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
 use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, OpKind};

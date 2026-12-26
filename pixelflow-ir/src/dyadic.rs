@@ -118,6 +118,18 @@ impl Dyadic {
         Self::normalize(signed, exp)
     }
 
+    /// Express this value as `units × 2^(-frac)` with the least possible
+    /// nonnegative `frac`. Returns `None` when the units exceed a signed
+    /// word. The consumer checks its own fractional-width limit.
+    #[must_use]
+    pub fn to_fixed_i32(self) -> Option<(i32, u32)> {
+        // A nonzero normalized mantissa is odd. A negative exponent
+        // therefore gives the exact denominator with no search or rounding.
+        let scale = 1_u32.checked_shl(self.exp.max(0) as u32)?;
+        let units = self.mantissa.checked_mul(i128::from(scale))?;
+        Some((i32::try_from(units).ok()?, self.exp.min(0).unsigned_abs()))
+    }
+
     /// Round to the nearest `f32`, ties to even — exactly ONE rounding.
     #[must_use]
     pub fn to_f32(self) -> f32 {
@@ -384,5 +396,22 @@ impl Ord for Dyadic {
         } else {
             magnitude_order
         }
+    }
+}
+
+#[cfg(test)]
+mod fixed_tests {
+    use super::Dyadic;
+
+    #[test]
+    fn fixed_word_uses_the_shortest_exact_scale() {
+        let fixed = |x| Dyadic::from_f32(x).unwrap().to_fixed_i32();
+        assert_eq!(fixed(-0.), Some((0, 0)));
+        assert_eq!(fixed(-3.125), Some((-25, 3)));
+        assert_eq!(fixed(4096.), Some((4096, 0)));
+        assert_eq!(fixed(f32::from_bits(1)), Some((1, 149)));
+        assert_eq!(fixed(-2_147_483_648.), Some((i32::MIN, 0)));
+        assert_eq!(fixed(2_147_483_648.), None);
+        assert_eq!(fixed(f32::MAX), None);
     }
 }

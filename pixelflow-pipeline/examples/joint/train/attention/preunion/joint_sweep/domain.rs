@@ -94,7 +94,7 @@ pub(super) fn run(dir: &Path, blocks: usize) {
                 .interleave_portfolio(entries.iter().map(|(_, p)| p.t.arm(&p.model)), trial)
                 .unwrap();
             let logs = entries.iter().map(|(_, e)| &e.log).collect::<Vec<_>>();
-            writeln!(f,"{}",json!({"version":"pixel64-v2","source":src.name,"key":src.key(),"old":legacy.key(),"block":block,"order":order,"arms":names,"compile":logs,"times":timings(&run)})).unwrap();
+            writeln!(f,"{}",json!({"version":study_version(),"source":src.name,"key":src.key(),"old":legacy.key(),"block":block,"order":order,"arms":names,"compile":logs,"times":timings(&run)})).unwrap();
             if block == 0 {
                 eprintln!(
                     "{} proof {} ns, charged {}, changed {}",

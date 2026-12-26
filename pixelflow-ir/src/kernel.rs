@@ -1200,9 +1200,11 @@ impl Kernel {
                 .map(|_| ())
                 .ok_or(BoundRefusal::BoundOutOfDomain { end, literal: real }),
             ExprData::Param(_) | ExprData::Buffer(_) => Err(BoundRefusal::BoundNotANumber { end }),
-            ExprData::Op(_) | ExprData::Reduce(_) | ExprData::Ref(_) | ExprData::Apply(_) => {
-                Err(BoundRefusal::BoundArithmetic { end })
-            }
+            ExprData::Precision(_)
+            | ExprData::Op(_)
+            | ExprData::Reduce(_)
+            | ExprData::Ref(_)
+            | ExprData::Apply(_) => Err(BoundRefusal::BoundArithmetic { end }),
         }
     }
 

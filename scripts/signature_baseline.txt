@@ -49,7 +49,6 @@ pixelflow-codegen/src/jit_cache/linked.rs install arguments
 pixelflow-codegen/src/metal/mod.rs emit_grid arguments
 pixelflow-codegen/src/metal/mod.rs link arguments
 pixelflow-codegen/src/metal/mod.rs select like
-pixelflow-codegen/src/pipeline.rs machine_with_product arguments
 pixelflow-codegen/src/program/demand.rs of arguments
 pixelflow-codegen/src/program/lattice.rs collapse arguments
 pixelflow-codegen/src/program/lower.rs arena_to_schedule arguments

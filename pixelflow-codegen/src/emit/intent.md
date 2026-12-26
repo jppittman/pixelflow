@@ -46,7 +46,7 @@
 ## Enforced by
 - [Builder checks](build.rs) validate definitions. Register-file declarations reject contradictory constraints.
   [Boundary checks](../../../scripts/check-emit-boundary.sh) restrict emitter and assembler imports.
-- [Large context offsets](../../tests/context_past_imm12.rs), [stack probing](../../tests/stack_probe.rs),
+- [Large context offsets](../pipeline/tests/context_past_imm12.rs), [stack probing](../../tests/stack_probe.rs),
   [x86 edge cases](../../tests/edges_x86_64.rs) and the [collapse ABI](../../tests/collapse_abi_smoke.rs)
   exercise emitted instructions through calls.
 - [Word-domain tests](../../tests/word_domain_jit.rs) compare word arithmetic, bit counts and bit matrices with Rust's integer

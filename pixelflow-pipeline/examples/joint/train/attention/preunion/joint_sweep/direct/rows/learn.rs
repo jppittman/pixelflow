@@ -3,6 +3,9 @@
 use super::*;
 use crate::joint::factorial::{Table, classes};
 use census::Case;
+pub(super) mod platform;
+pub(super) mod price;
+pub(super) mod priced;
 
 #[derive(Serialize, Clone)]
 struct Direction {
@@ -45,57 +48,103 @@ enum Mode {
     Static(usize),
     Local(usize),
 }
+struct Coordinate {
+    scope: String,
+    key: Key,
+    present: BTreeSet<usize>,
+    absent: BTreeSet<usize>,
+}
+
 struct Support {
     row: String,
-    // Gate candidates use structural variation only. No timings or validation
-    // programs enter the dictionary or the selection of training contexts.
-    keys: Vec<(String, Key, BTreeSet<usize>)>,
+    // A case can contain both polarities at different decision sites.
+    // Use sampled scope probes only, with no timings or held-out inputs.
+    keys: Vec<Coordinate>,
 }
 impl Support {
     fn new(row: &str, cases: &[Case]) -> Self {
-        let mut counts = BTreeMap::<(String, Key), BTreeSet<usize>>::new();
+        let mut counts = BTreeMap::<(String, Key), BTreeMap<usize, usize>>::new();
         for (i, c) in cases.iter().enumerate() {
             if !c.visits.counts.contains_key(row) {
                 continue;
             }
             for &scope in Local::scopes(row) {
                 if let Some(keys) = c.keys.get(scope) {
-                    for (k, _) in keys {
-                        counts
-                            .entry((scope.into(), k.clone()))
-                            .or_default()
-                            .insert(i);
+                    for (k, n) in keys {
+                        assert!(
+                            *n > 0 && *n <= census::samples(c.calls[scope]),
+                            "invalid sample count"
+                        );
+                        let column = counts.entry((scope.into(), k.clone())).or_default();
+                        assert!(column.insert(i, *n).is_none(), "duplicate scope probe");
                     }
                 }
             }
         }
-        let mut keys: Vec<_> = counts.into_iter().map(|((s, k), v)| (s, k, v)).collect();
+        let mut keys: Vec<_> = counts
+            .into_iter()
+            .map(|((scope, key), hits)| {
+                let absent = cases
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, case)| {
+                        let total = census::samples(*case.calls.get(&scope)?);
+                        (case.visits.counts.contains_key(row)
+                            && hits.get(&i).copied().unwrap_or(0) < total)
+                            .then_some(i)
+                    })
+                    .collect();
+                Coordinate {
+                    scope,
+                    key,
+                    present: hits.into_keys().collect(),
+                    absent,
+                }
+            })
+            .collect();
         let touched = cases
             .iter()
             .filter(|c| c.visits.counts.contains_key(row))
             .count();
-        keys.sort_by_key(|(_, k, v)| (Reverse(v.len() * (touched - v.len() + 1)), k.path.len()));
+        keys.sort_by_key(|c| {
+            (
+                Reverse(c.present.len() * (touched - c.present.len() + 1)),
+                c.key.path.len(),
+            )
+        });
         Self {
             row: row.to_owned(),
             keys,
         }
     }
-    fn pick(&self, mode: Mode) -> (Direction, BTreeSet<usize>) {
+    fn pick(&self, mode: Mode) -> Option<(Direction, BTreeSet<usize>)> {
         let n = match mode {
             Mode::Static(pass) | Mode::Local(pass) => pass,
         };
-        let (scope, key, cases) = &self.keys[n % self.keys.len()];
-        let selected = cases.clone();
+        // Match the static intervention to the exact contexts in which its
+        // conditional counterpart can fire, including complemented probes.
+        let flipped = n == 1;
+        let coord = self
+            .keys
+            .iter()
+            .cycle()
+            .skip(n)
+            .take(self.keys.len())
+            .find(|k| !flipped || !k.absent.is_empty())?;
         let conditional = matches!(mode, Mode::Local(_));
-        (
+        Some((
             Direction {
                 row: self.row.clone(),
-                scope: scope.clone(),
-                key: conditional.then(|| key.clone()),
-                complement: matches!(mode, Mode::Local(1)),
+                scope: coord.scope.clone(),
+                key: conditional.then(|| coord.key.clone()),
+                complement: conditional && flipped,
             },
-            selected,
-        )
+            if flipped {
+                coord.absent.clone()
+            } else {
+                coord.present.clone()
+            },
+        ))
     }
 }
 
@@ -109,7 +158,13 @@ fn plans(inputs: &[Support], mode: Mode, seed: u64) -> Vec<Plan> {
     let mut todo: Vec<_> = inputs
         .iter()
         .filter(|k| !k.keys.is_empty())
-        .map(|k| k.pick(mode))
+        .filter_map(|k| {
+            let pair = k.pick(mode);
+            if pair.is_none() {
+                eprintln!("no sampled complemented probe for {}", k.row);
+            }
+            pair
+        })
         .collect();
     rng.shuffle(&mut todo);
     todo.sort_by_key(|(_, set)| Reverse(set.len()));
@@ -126,7 +181,7 @@ fn plans(inputs: &[Support], mode: Mode, seed: u64) -> Vec<Plan> {
             inputs
                 .iter()
                 .filter(|s| s.row != x.row && !s.keys.is_empty())
-                .map(|s| s.pick(mode))
+                .filter_map(|s| s.pick(mode))
                 .max_by_key(|(_, b)| a.intersection(b).count())
                 .expect("no second row")
         } else {
@@ -136,6 +191,16 @@ fn plans(inputs: &[Support], mode: Mode, seed: u64) -> Vec<Plan> {
         rng.shuffle(&mut common);
         let mut rest: Vec<_> = a.symmetric_difference(&b).copied().collect();
         rng.shuffle(&mut rest);
+        // Even disjoint directions need one observed case each. They cannot
+        // demonstrate an interaction without both firing in one continuation.
+        if common.is_empty() {
+            let matches = |i: &usize| a.contains(i) != a.contains(&rest[0]);
+            let other = rest
+                .iter()
+                .position(matches)
+                .expect("empty contrast direction");
+            rest.swap(1, other);
+        }
         let mut chosen = common;
         chosen.extend(rest);
         chosen.truncate(5);
@@ -151,8 +216,7 @@ fn plans(inputs: &[Support], mode: Mode, seed: u64) -> Vec<Plan> {
 struct Lab<'a> {
     job: Job<'a>,
     sources: Vec<Source>,
-    aux: Corpus,
-    clock: BenchSession,
+    aux: Option<Corpus>,
 }
 const ROUNDS: usize = 24;
 #[derive(Serialize)]
@@ -168,45 +232,52 @@ impl Lab<'_> {
     fn trial(&mut self, case: &Case, policy: &[Local; 4], seed: u64) -> Outcome {
         let seen: [_; 4] = std::array::from_fn(|_| Arc::new(Mutex::new(census::Visit::default())));
         let i = case.index;
+        let extra = self.aux.as_ref();
         let models: [_; 4] = std::array::from_fn(|k| {
-            let p = policy[k].clone();
-            let m = if case.auxiliary {
-                census::at(p, self.aux.prior(i))
-            } else {
-                p
-            };
-            census::observe(m.model(), seen[k].clone())
+            if !case.auxiliary {
+                return policy[k].model();
+            }
+            let prior = extra.as_ref().expect("mixed inventory missing").prior(i);
+            let model = census::at(policy[k].clone(), prior).model();
+            census::observe(model, seen[k].clone())
         });
+        self.measure(case, &models, seen, seed)
+    }
+
+    fn measure(
+        &mut self,
+        case: &Case,
+        models: &[SearchModel; 4],
+        seen: [Arc<Mutex<census::Visit>>; 4],
+        seed: u64,
+    ) -> Outcome {
+        let i = case.index;
+        let mut extra = self.aux.as_mut();
         let mut charged = vec![];
         let mut table = if case.auxiliary {
-            let (s, j) = self.aux.locate(i);
-            assert_eq!(case.name, self.aux.name(i));
-            self.aux.0[s].four(j, models.each_ref(), seed, ROUNDS)
+            let aux = extra.as_mut().expect("mixed inventory missing");
+            let (s, j) = aux.locate(i);
+            assert_eq!(case.name, aux.name(i));
+            aux.0[s].four(j, models.each_ref(), seed, ROUNDS)
         } else {
             let src = &self.sources[i];
             assert_eq!(src.name, case.name);
-            let corners = models.each_ref().map(|m| self.job.compile(src, m));
-            let ids = classes(&corners, |a, b| a.image == b.image);
+            let mut corners = models.each_ref().map(|m| self.job.compile(src, m));
+            let ids = classes(&corners, |a, b| a.image == b.image && a.changed(b) == 0);
             charged = corners.iter().map(|c| c.log.clone()).collect();
-            if ids == [0; 4] {
-                Table::cancelled(ids, [0; 4])
+            let changed = std::array::from_fn(|i| corners[0].changed(&corners[i]));
+            let measured = if ids == [0; 4] {
+                Table::cancelled(ids, changed)
             } else {
-                let run = self
-                    .clock
-                    .interleave_checked(
-                        corners.iter().map(|p| p.t.arm(&p.model)),
-                        &corners.each_ref().map(|p| p.image.as_slice()),
-                        Trial {
-                            seed,
-                            rounds: ROUNDS,
-                            shape: SHAPE,
-                        },
-                    )
-                    .expect("time full four-way programs");
-                let result = Table::lattice(run);
-                assert_eq!(result.ids, ids);
-                result
+                Table::measure(ids, changed, seed, ROUNDS, |k| corners[k].sample())
+            };
+            // Finish all four clocks before a coverage replay can warm caches
+            // or change the relative order of the timed compilations.
+            for k in 0..4 {
+                self.job
+                    .verify_coverage(src, &models[k], &corners[k], seen[k].clone());
             }
+            measured
         };
         let ids = table.ids;
         // The older factorial harness skips clocks on a cancelling mixed
@@ -218,7 +289,12 @@ impl Lab<'_> {
                 ids.iter().all(|&n| n == 0 || n == k),
                 "unexpected cancellation"
             );
-            let pair = self.aux.pair(i, [&models[0], &models[k]], seed, ROUNDS);
+            let pair = extra.expect("mixed inventory missing").pair(
+                i,
+                [&models[0], &models[k]],
+                seed,
+                ROUNDS,
+            );
             assert!(!pair.identical, "missing main contrast");
             // Store every actual timing only once, in the representative arm.
             let [a, b] = pair.samples;
@@ -332,6 +408,9 @@ struct Batch<'a> {
     out: File,
 }
 fn cases(dir: &Path) -> Vec<Case> {
+    cases_at(dir, census::RANKED)
+}
+fn cases_at(dir: &Path, scene: &str) -> Vec<Case> {
     let cases: Vec<Case> = read_to_string(dir.join("index.jsonl"))
         .unwrap()
         .lines()
@@ -345,6 +424,14 @@ fn cases(dir: &Path) -> Vec<Case> {
             .parse::<usize>()
             .unwrap()
     );
+    for case in &cases {
+        assert_eq!(
+            case.compiler_path,
+            if case.auxiliary { "auxiliary" } else { scene },
+            "wrong census path for {}",
+            case.name
+        );
+    }
     cases
 }
 pub(super) fn fit(dir: &Path) {
@@ -379,15 +466,11 @@ pub(super) fn fit(dir: &Path) {
     );
     let rank = Rank::load(dir);
     let sources = training();
-    let aux = census::extra();
+    let aux = cases.iter().any(|c| c.auxiliary).then(census::extra);
     let lab = Lab {
-        job: Job {
-            rank: &rank,
-            scope: Scope::Unrestricted,
-        },
+        job: Job { rank: Some(&rank) },
         sources,
         aux,
-        clock: crate::joint::calibrated(),
     };
     let mut batch = Batch {
         lab,
@@ -436,6 +519,79 @@ pub(super) fn fit(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_cpu_corners_keep_four_compile_charges_and_four_coverage_replays() {
+        let case = Case {
+            name: "test/product".into(),
+            index: 0,
+            auxiliary: false,
+            compiler_path: "cpu-scene".into(),
+            visits: census::Visit::default(),
+            calls: BTreeMap::new(),
+            keys: BTreeMap::new(),
+        };
+        let field = Kernel::x().mul(&Kernel::y()).sin();
+        let mut lab = Lab {
+            job: Job { rank: None },
+            sources: vec![Source::kernel(case.name.clone(), field)],
+            aux: None,
+        };
+        let mut gate = blank();
+        gate.gates.push(Gate {
+            row: "costs.extraction.member".into(),
+            scope: "extract".into(),
+            bias: true,
+            keys: Vec::new(),
+        });
+        let result = lab.trial(&case, &std::array::from_fn(|_| gate.clone()), 0);
+        assert_eq!(result.ids, [0; 4]);
+        assert_eq!(result.charged.len(), 4);
+        assert!(result.clocks.iter().all(Vec::is_empty));
+        for visit in result.seen {
+            assert!(visit.counts["costs.extraction.allowance"] > 0);
+            assert!(visit.changed["costs.extraction.member"] > 0);
+        }
+    }
+
+    #[test]
+    fn complement_uses_misses_including_missing_ports_and_mixed_cases() {
+        let row = "allocation.evict";
+        let key = Key {
+            path: vec![1],
+            token: 31,
+        };
+        let case = |n| Case {
+            index: 0,
+            name: "toy".into(),
+            auxiliary: false,
+            compiler_path: "cpu-scene".into(),
+            visits: census::Visit {
+                counts: [(row.to_owned(), 1)].into(),
+                ..Default::default()
+            },
+            calls: [("eviction".into(), 33)].into(),
+            keys: [(
+                "eviction".into(),
+                if n == 0 {
+                    vec![]
+                } else {
+                    vec![(key.clone(), n)]
+                },
+            )]
+            .into(),
+        };
+        let support = Support::new(row, &[case(0), case(16), case(17)]);
+        assert_eq!(support.pick(Mode::Local(0)).unwrap().1, [1, 2].into());
+        for mode in [Mode::Static(1), Mode::Local(1)] {
+            assert_eq!(support.pick(mode).unwrap().1, [0, 1].into());
+        }
+        assert!(
+            Support::new(row, &[case(17)])
+                .pick(Mode::Local(1))
+                .is_none()
+        );
+    }
     #[test]
     fn two_decisions_can_win_after_both_single_edits_lose() {
         assert_eq!(gains([40, 60, 55, 10]), [0, -20, -15, 30]);
@@ -457,7 +613,7 @@ mod tests {
                 };
                 d.toggle(&mut model);
                 assert_eq!(model.gates.len(), 1);
-                let _ = model.model();
+                drop(model.model());
                 d.toggle(&mut model);
                 assert!(model.gates.is_empty());
             }
@@ -492,32 +648,31 @@ pub(super) fn contrast(dir: &Path) {
             }
         }
     }
+    // A CPU-only census can leave entire rows unexercised. Every supported
+    // row must still have a receipt, even if its gate never changed a price.
+    let supported: BTreeSet<_> = initial
+        .template
+        .columns
+        .keys()
+        .filter(|r| !budget(r) && !Support::new(r, &cases).keys.is_empty())
+        .cloned()
+        .collect();
     assert_eq!(
-        eligible.len(),
-        initial
-            .template
-            .columns
-            .keys()
-            .filter(|r| !budget(r))
-            .count(),
-        "missing training receipt"
+        eligible, supported,
+        "training receipts disagree with census"
     );
     let rank = Rank::load(dir);
     let mut lab = Lab {
-        job: Job {
-            rank: &rank,
-            scope: Scope::Unrestricted,
-        },
+        job: Job { rank: Some(&rank) },
         sources: training(),
-        aux: census::extra(),
-        clock: crate::joint::calibrated(),
+        aux: cases.iter().any(|c| c.auxiliary).then(census::extra),
     };
     let mut proposal = initial;
     let mut seed = 987012;
     let mut out = File::create_new(dir.join("contrast.jsonl")).expect("fresh contrast log");
     for row in eligible.difference(&changed) {
         let s = Support::new(row, &cases);
-        let (d, _) = s.pick(Mode::Local(0));
+        let (d, _) = s.pick(Mode::Local(0)).expect("missing original probe");
         let mut bias = d.clone();
         bias.key = None;
         let mut alternatives = std::array::from_fn(|_| proposal.clone());

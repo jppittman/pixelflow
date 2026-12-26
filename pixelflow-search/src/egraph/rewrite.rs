@@ -386,6 +386,11 @@ pub trait Rewrite: Send + Sync {
         self.apply(graph, site, node)
     }
 
+    /// A template declaration carries its binding predicate through compilation.
+    fn declaration(&self) -> Option<&super::template::TemplateRewrite> {
+        None
+    }
+
     /// LHS template expression (what this rule matches).
     ///
     /// `Var(0)`, `Var(1)`, … in the template are metavariables, not coordinates.

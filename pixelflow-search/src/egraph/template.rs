@@ -74,6 +74,7 @@ fn match_root(
         | ExprData::Buffer(_)
         | ExprData::Uniform(_)
         | ExprData::Ref(_)
+        | ExprData::Precision(_)
         | ExprData::Apply(_)
         | ExprData::Reduce(_) => false,
         ExprData::Op(_) => match_op(egraph, pat, node, bindings),
@@ -94,6 +95,7 @@ fn root_shapes_of(pat: Node<'_, ExprData>) -> RootShapes {
         | ExprData::Buffer(_)
         | ExprData::Uniform(_)
         | ExprData::Ref(_)
+        | ExprData::Precision(_)
         | ExprData::Apply(_)
         | ExprData::Reduce(_) => RootShapes::nothing(),
     }
@@ -114,6 +116,7 @@ fn match_class(
         | ExprData::Buffer(_)
         | ExprData::Uniform(_)
         | ExprData::Ref(_)
+        | ExprData::Precision(_)
         | ExprData::Apply(_)
         | ExprData::Reduce(_) => false,
         ExprData::Op(_) => {
@@ -171,7 +174,7 @@ fn collect_metavars(node: Node<'_, ExprData>, out: &mut std::collections::BTreeS
         | ExprData::Buffer(_)
         | ExprData::Uniform(_)
         | ExprData::Ref(_) => {}
-        ExprData::Reduce(_) | ExprData::Op(_) | ExprData::Apply(_) => {
+        ExprData::Precision(_) | ExprData::Reduce(_) | ExprData::Op(_) | ExprData::Apply(_) => {
             for c in node.children() {
                 collect_metavars(c, out);
             }
@@ -200,9 +203,11 @@ fn collect_metavars_arena(arena: &ExprArena, id: ExprId, out: &mut std::collecti
 
 /// A rewrite rule whose LHS/RHS are runtime data instead of a hand-written
 /// combinator. See the module docs for the matching contract.
+#[derive(Clone)]
 pub struct TemplateRewrite {
     name: String,
     composed_name: Option<Box<str>>,
+    guard: Option<fn(&EGraph, &[EClassId]) -> bool>,
     pattern: TemplatePattern,
     /// One past the highest metavariable index used in `lhs`/`rhs` — the
     /// fixed length every produced `bindings` vector has.
@@ -240,9 +245,28 @@ impl TemplateRewrite {
         Self {
             name: name.into(),
             composed_name: None,
+            guard: None,
             root_shapes: root_shapes_of(lhs),
             pattern,
             metavar_count,
+        }
+    }
+
+    pub(crate) fn when(mut self, guard: fn(&EGraph, &[EClassId]) -> bool) -> Self {
+        self.guard = Some(guard);
+        self
+    }
+
+    pub(crate) fn permits(&self, graph: &EGraph, bindings: &[EClassId]) -> bool {
+        self.guard.is_none_or(|allows| allows(graph, bindings))
+    }
+
+    pub(crate) fn instantiate(&self, bindings: Vec<EClassId>) -> RewriteAction {
+        assert_eq!(bindings.len(), usize::from(self.metavar_count));
+        RewriteAction::Instantiate {
+            template: self.pattern.clone(),
+            entry: 1,
+            bindings,
         }
     }
 
@@ -264,6 +288,10 @@ impl Rewrite for TemplateRewrite {
 
     fn instance_name(&self) -> &str {
         self.composed_name.as_deref().unwrap_or(&self.name)
+    }
+
+    fn declaration(&self) -> Option<&TemplateRewrite> {
+        Some(self)
     }
 
     fn root_shapes(&self) -> RootShapes {
@@ -289,11 +317,8 @@ impl Rewrite for TemplateRewrite {
                 )
             }));
         }
-        Some(RewriteAction::Instantiate {
-            template: self.pattern.clone(),
-            entry: 1,
-            bindings: binding_vec,
-        })
+        self.permits(egraph, &binding_vec)
+            .then(|| self.instantiate(binding_vec))
     }
 
     fn lhs_template(&self, out: &mut ExprArena) -> Option<ExprId> {
@@ -530,6 +555,13 @@ impl TemplateRewrite {
     /// surviving count, never treat an empty pool as an error by itself.
     #[must_use]
     pub fn compose(a: &dyn Rewrite, b: &dyn Rewrite, position: &[u8]) -> Option<TemplateRewrite> {
+        // Syntactic composition cannot transport predicates through a substitution.
+        if [a, b]
+            .iter()
+            .any(|r| r.declaration().is_some_and(|t| t.guard.is_some()))
+        {
+            return None;
+        }
         let mut arena = ExprArena::new();
         let a_lhs = a.lhs_template(&mut arena)?;
         let a_rhs = a.rhs_template(&mut arena)?;

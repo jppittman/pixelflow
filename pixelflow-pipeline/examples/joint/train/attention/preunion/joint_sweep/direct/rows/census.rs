@@ -27,12 +27,19 @@ struct Keys {
     count: usize,
     paths: BTreeMap<Key, usize>,
 }
+// Use the same sample clock for discovery and for the support of NOT key.
+// A missing port at a sampled site is a negative observation.
+const DENSE_PREFIX: usize = 16;
+pub(super) fn samples(calls: usize) -> usize {
+    let tail = calls.max(DENSE_PREFIX).ilog2() - DENSE_PREFIX.ilog2();
+    calls.min(DENSE_PREFIX) + tail as usize
+}
 impl Keys {
     fn record(&mut self, q: &Probe<'_>) {
         self.count += 1;
         // Bound training diagnostics on hot paths, independently of the live
         // policy. Fit from the first sites and geometrically spaced later ones.
-        if self.count > 16 && !self.count.is_power_of_two() {
+        if self.count > DENSE_PREFIX && !self.count.is_power_of_two() {
             return;
         }
         let mut pending = vec![Vec::new()];
@@ -54,6 +61,7 @@ pub(super) struct Case {
     pub name: String,
     pub index: usize,
     pub auxiliary: bool,
+    pub compiler_path: String,
     pub visits: Visit,
     pub keys: BTreeMap<String, Vec<(Key, usize)>>,
     pub calls: BTreeMap<String, usize>,
@@ -78,9 +86,9 @@ pub(super) fn at(mut p: Local, prior: &SearchModel) -> Local {
     }
     p
 }
-fn profile(case: (usize, &str), input: (&Local, bool), call: impl FnOnce(&SearchModel)) -> Case {
+fn profile(case: (usize, &str), input: (&Local, &str), call: impl FnOnce(&SearchModel)) -> Case {
     let (i, name) = case;
-    let (local, auxiliary) = input;
+    let (local, compiler_path) = input;
     let mut by_scope = BTreeMap::<String, Keys>::new();
     let history = Arc::new(Mutex::new(Visit::default()));
     let bank = Arc::new(Mutex::new(BTreeMap::<String, Keys>::new()));
@@ -108,18 +116,31 @@ fn profile(case: (usize, &str), input: (&Local, bool), call: impl FnOnce(&Search
     Case {
         name: name.into(),
         index: i,
-        auxiliary,
+        auxiliary: compiler_path == "auxiliary",
+        compiler_path: compiler_path.into(),
         visits,
         keys,
         calls,
     }
 }
-pub(super) fn inventory(dir: &Path) {
+// The ranker changes which members can be observed in a bounded search.
+// Never fit a platform-order policy on a ranked census or vice versa.
+pub(super) const RANKED: &str = "cpu-scene";
+pub(super) const PLATFORM: &str = "cpu-scene-platform";
+
+pub(super) enum TrainingSet {
+    Platform,
+    Cpu,
+    Mixed,
+}
+pub(super) fn inventory(dir: &Path, corpus: TrainingSet) {
     let root = blank();
-    let rank = Rank::load(dir);
+    let rank = match corpus {
+        TrainingSet::Platform => None,
+        TrainingSet::Cpu | TrainingSet::Mixed => Some(Rank::load(dir)),
+    };
     let job = Job {
-        rank: &rank,
-        scope: Scope::Unrestricted,
+        rank: rank.as_ref(),
     };
     let held = evaluation()
         .iter()
@@ -134,11 +155,18 @@ pub(super) fn inventory(dir: &Path) {
             "training overlap {}",
             s.name
         );
-        let record = profile((i, &s.name), (&root, false), |m| {
-            job.compile(s, m);
+        let scene = if job.rank.is_some() { RANKED } else { PLATFORM };
+        let record = profile((i, &s.name), (&root, scene), |m| {
+            job.build(s, m);
         });
         writeln!(out, "{}", serde_json::to_string(&record).unwrap()).unwrap();
         total += 1;
+    }
+    // Keep component microbenchmarks out of the end-to-end CPU fit.
+    if !matches!(corpus, TrainingSet::Mixed) {
+        eprintln!("training on {total} complete CPU scenes");
+        save(dir, "index.complete", &total);
+        return;
     }
     let mut more = extra();
     for i in 0..more.len() {
@@ -149,7 +177,7 @@ pub(super) fn inventory(dir: &Path) {
         }
         eprintln!("inventory {name}");
         let p = at(root.clone(), more.prior(i));
-        let record = profile((i, &name), (&p, true), |m| {
+        let record = profile((i, &name), (&p, "auxiliary"), |m| {
             let pair = more.pair(i, [m, m], 1831, 8);
             assert!(pair.identical, "control replica changed on {name}");
         });

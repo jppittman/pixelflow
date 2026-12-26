@@ -14,6 +14,11 @@ and controls derive their sizes and ordering from these labels. The census fails
 with the names of any unexposed decisions. A new decision still needs a real
 training case if existing inputs never exercise it.
 
+Fixed-budget fits preserve every row marked `[budget]`. The unrestricted
+trainer can shorten refinement by halving the available credits or doubling
+the charge for each unit of extraction work. The latter keeps unit debits
+positive. Both decisions first appear in registry revision 4.
+
 [Python audits](decision_registry.py) read the [Rust export](../../../pixelflow-search/examples/decision_schema.rs)
 once per process. To archive the schema with a run or replay without Cargo, run
 the following in the checkout used for the experiment.
@@ -413,7 +418,14 @@ including native emission. Quiescence can finish the search early.
 
 ### Corrected native viewport and kernel weighting
 
-The native 64×64 suite uses `pixel64-v2`. At origin zero each of the twelve
+The native 64×64 suite records `pixel64-v2/<rule fingerprint>` using the
+ordered runtime vocabulary. Recollect forks and corners whenever it changes.
+Keep earlier data and gates with the compiler revision that produced them.
+The direct model format carries that fingerprint, alongside the explicit
+ordered labels on rewrite gates. The separately shipped clock binds by
+rule identity and has no fitted coefficient for newly added laws.
+
+At origin zero each of the twelve
 authored ports receives (coordinate − 32) × half / 32 before its clamp.
 The five held-out ports use that adapter through the common evaluation
 fixtures. The other seven held-out kernels already use pixel coordinates.
@@ -492,7 +504,7 @@ match. Only fitting discovers paths. The model reads its selected positions
 on demand and has no whole-kernel feature budget. Input, term and image
 identities check experiment replay only.
 
-Start in a new directory. Set `previous` to the pixel64-v2 run directory
+Start in a new directory. Set `previous` to the matching pixel64-v2 run directory
 from the preceding example and `lab` to an absolute joint_credit executable.
 
 ```bash
@@ -547,11 +559,9 @@ a bias. Its output switches between a target price row and one alternative.
 The template stores the named price endpoints. Its legacy sketch columns
 must stay empty. No digest is used to predict a price.
 
-For all hardware rows build the joint_credit example with features
-`training,metal-schedule-bench` on a Metal host. Start with a fresh directory
-and the balanced direct rank checkpoint from the previous section. Use
-the same rank file for all arms. Only the pre-union ranker is frozen.
-From the compiler workspace, for example,
+Build the `joint_credit` example with `training`. Start with a fresh directory
+and the balanced direct rank checkpoint from the previous section.
+Run the following from the compiler workspace.
 
 ```sh
 set -eu
@@ -560,10 +570,18 @@ cp "$previous/balanced/rank.json" "$rows/"
 "$lab" preunion rows-index "$rows"
 "$lab" preunion rows-fit "$rows"
 "$lab" preunion rows-audit "$rows"
-for policy in rows-base rows-static rows rows-factored; do
-    PF_COMPARE_BLOCK=0 "$lab" preunion "$policy-single" "$rows"
+for policy in rows-platform rows-base rows-static rows; do
+    PF_COMPARE_BLOCK=0 "$lab" preunion "${policy}-single" "$rows"
 done
 ```
+
+The four arms use the same CPU scene compiler and search allowances.
+`rows-platform` uses platform prices with no edit ranker. `rows-base`
+adds the frozen pre-union ranker. `rows-static` and `rows` keep that
+ranker and apply the fitted constant and subgraph gates respectively.
+The scene receives pixel centers shifted by half a pixel to recover the
+authored integer coordinates. The previous `rows-factored` experiment
+required a separately verified origin-zero proof domain.
 
 Run the inventory on training programs only. The inventory samples local
 operands through depth three to nominate directions. This bounds discovery
@@ -572,6 +590,27 @@ There is no fixed-size vector representing the source. An absent path has
 no token. The input dictionary retains frequent distinctions across the
 cases that executed each decision. The held-out shaders never nominate
 probes. Check `support.json` for absent evidence.
+
+`rows-index` collects complete CPU scenes. For auxiliary hardware probes
+use `rows-index-mixed` in a separate directory, adding the
+`metal-schedule-bench` feature on a Metal host for Metal scheduling.
+The mixed corpus includes `routing/coverage` for registries with
+`costs.extraction.routing`. This packed gradient has a precision requirement
+so legal lane layouts can compete on targets that offer them. Unobserved
+rows retain platform prices. Revision 4 adds two fixed budget rows for
+extraction allowance and effort. Earlier checkpoints keep the platform
+defaults for later rows. Regenerate the inventory and both fits when
+changing registry, compiler path or training cases.
+
+The second local pass probes the complement of a path match. A case
+supports this direction when at least one sampled site in its scope
+misses the token, including when the port is absent. A mixed case can
+support both directions. The count of sampled sites follows the same
+first-sixteen and power-of-two schedule as the collector. Each paired
+static trial uses the same inputs. A scope hit alone gives no evidence
+that the target row changed. See the observed weights in `updates.jsonl`.
+A row with only positive evidence runs in the first pass and reports
+missing complement support in the second.
 
 In each of two rounds, compare a constant gate and a path-dependent gate on
 the same row pairs, input cases and seeds. Interleave the two fits in ABBA
@@ -586,19 +625,132 @@ in measured regret. Apply the best strict improvement in the sampled batch.
 This is stochastic coordinate descent. A positive batch gain can regress
 another input. Record all clocks and attempted changes in `updates.jsonl`.
 
-The corrected shader path carries one optimizer through saturation and
-extraction. It passes the same model to native scheduling and allocation.
-The 768-application ceiling includes any admitted symbolic alternatives.
-The 150 ms per-shader limit includes inference, search, extraction and
-emission. The auxiliary corpus also exercises non-shader decisions through
-its own hardware harnesses and existing limits. Keep budget rows fixed.
+Each CPU scene uses a 768-application ceiling per search. A scene may
+perform multiple searches. The 150 ms wall target covers scene compilation,
+including inference, search, extraction and emission. `over_budget` flags
+every miss after compilation. The trainer keeps those measurements.
+All four CPU programs compile without decision observers. Their charges
+and bind-and-render samples come from those runs. A separate observed
+replay checks the complete archive and rendered words for each corner,
+even when all four programs coincide. A discrepancy stops the fit.
+The replay contributes coverage only. The auxiliary probes use their
+own hardware harnesses and limits. Keep budget rows fixed.
 Use separate observations for actual row visits, changes in weights, changed
 code, learned updates and held-out execution. A fitted column alone cannot
 demonstrate that a particular shader used it.
 
-After fitting, run `rows-contrast` in the same directory to probe rows
+After fitting, run `rows-contrast` in the same directory to probe supported rows
 whose conditional gates never changed an observed price. Compare both
 polarities of the original path and a constant intervention with the fitted
 policy in the same training cases. Use a fresh `contrast.jsonl` and
 `contrast.json` for this diagnostic. Compare the resulting checkpoint
 with `rows.json` before attributing any change to the extra probes.
+
+### Replay the adaptive static plane policy
+
+The [paired checkpoints](checkpoints/adaptive/README.md) isolate a regression
+in static extraction. They share one frozen rewrite ranker. Use
+`rows-adaptive-audit` to evaluate their installed prices on the same twelve
+CPU scenes before timing. This uses the [joint installer](../../../pixelflow-codegen/src/dag_attention/local/platform.rs)
+and the production shared extractor.
+
+### Static decisions with independently fitted platform prices
+
+Reproduce with the release `joint_credit` example and the CPU training
+inventory above. Start a fresh directory containing the frozen `rank.json`
+and `rows-static.json` from the same stock policy and rule vocabulary.
+Do not reuse a directory containing a previous timing run.
+
+```sh
+export PIXELFLOW_SATURATION_CEILING_MS=15000
+"$lab" preunion rows-index "$rows"
+"$lab" preunion rows-static-prices "$rows"
+"$lab" preunion rows-priced-audit "$rows"
+for arm in platform base static prices stack fitted joint; do
+    PF_COMPARE_BLOCK=0 "$lab" preunion "rows-priced-${arm}-single" "$rows"
+done
+```
+
+For each training step, render the incumbent and cross a proposed integer
+platform price with a static row toggle in the same supported scenes. The
+four complete programs share the frozen edit ranker and compiler limits.
+Use the existing paired clock and Boolean regret calculation. Keep the
+incumbent unless a change reduces aggregate regret in two timing windows.
+The two shuffled passes sample up to four contexts per pair. The result
+is a local fit, with no claim of optimality. The replay uses all CPU
+training scenes. Training writes the costs, emitted program equivalence
+groups, individual clocks, row coverage and accepted changes to
+`joint.jsonl`. The separate coverage replay must reconstruct the same
+archive as each uninstrumented program.
+
+Each output is a `local::platform::Joint` checkpoint. `static_model()`
+validates the ordered platform vector and requires constant row gates.
+Prices supply the optimizer's operation costs, call costs and allocator
+defaults. An active static cell overrides its named coefficient at that
+scope. On overlap, the scope wins. Empty gates retain the fitted platform.
+Search limits remain fixed. The edit ranker is a separate input.
+
+| Arm | Edit ranker | Static rows | Platform vector |
+| --- | --- | --- | --- |
+| platform | none | none | stock |
+| base | frozen | none | stock |
+| static | frozen | initial | stock |
+| prices | frozen | none | fitted |
+| stack | frozen | initial | fitted |
+| fitted | frozen | refitted | stock |
+| joint | frozen | refitted | fitted |
+
+To include an earlier price vector as a transfer control, copy its
+`prices` into a copy of `static.json` named `transfer.json`. Use
+`rows-priced-transfer-audit` in place of `rows-priced-audit` and include
+`transfer` in the timing rotation. Each audit creates a fresh image
+directory. Each single run checks against its corresponding saved archive.
+
+### Condition local decisions on platform prices
+
+The [conditional fitter](train/attention/preunion/joint_sweep/direct/rows/learn/platform.rs)
+starts at stock prices with no row changes. The [joint installer](../../../pixelflow-codegen/src/dag_attention/local/platform.rs)
+reads a bit `b` of a platform price and selects between two ordered
+subgraph tests `x` and `y` in the same scope. The Boolean response is
+`x XOR (b AND (x XOR y))`. Binding the platform resolves each switch to
+one test before the local evaluator sees any graphs. The same prices
+also supply operation, call and register costs.
+
+Use a fresh training directory. Every arm of this study uses ordinary
+rewrite order, without `rank.json`. The CPU census records this choice.
+Ranked and ordinary censuses cannot be exchanged.
+
+```sh
+set -eu
+export PIXELFLOW_SATURATION_CEILING_MS=15000
+mkdir study
+"$lab" preunion rows-platform-index study
+"$lab" preunion rows-joint study
+"$lab" preunion rows-conditional-audit study
+for arm in platform prices attention joint clamped; do
+    PF_COMPARE_BLOCK=0 "$lab" preunion "rows-conditional-${arm}-single" study
+done
+```
+
+The fitter samples up to five supporting training scenes per price and
+probe pair in each of two passes. It shares the static fitter’s 768
+application limit per search, four-corner measurement and two-window
+acceptance test. It records program identity, timing samples, coverage
+and the mixed gain in `joint.jsonl`. Only the audit and single runs use
+the twelve held-out scenes. The audit checks that no extra edit ranker ran.
+
+| Checkpoint | Operation prices | Probe selectors |
+| --- | --- | --- |
+| platform | stock | none |
+| prices | fitted | none |
+| attention | stock | fitted switches using stock bits |
+| joint | fitted | fitted switches using fitted bits |
+| clamped | fitted | fitted switches using stock bits |
+
+The clamped control exchanges the two probes wherever the selected
+price bit differs. This isolates the input to attention while keeping
+the fitted optimizer prices. These controls come from one fit.
+For independent fits, copy `index.jsonl` and `index.complete` from the
+platform census to separate fresh directories and run `rows-prices` or
+`rows-attention` in place of `rows-joint`. Each freezes the other group
+before generating any programs and saves its own `joint.json`.

@@ -11,7 +11,7 @@
 //! ([`pixelflow_search::egraph::native::run_anytime_curve`]). UNGUIDED only, both
 //! arms: no Guide is loaded or trained here.
 //!
-//! For each arm (`base` = `all_rules()`, 62 rules; `batch` = `all_rules() +
+//! For each arm (`base` = `registered_base()`, 62 rules; `batch` = `registered_base() +
 //! experimental_rules()`, the Round 2 mode-(iii) batch) this reports, per
 //! production tier and B in {100, 200}:
 //! - median cost@B (deterministic `CostModel::latency_prior()` regret input)
@@ -40,10 +40,15 @@ use pixelflow_pipeline::training::eval::{loss_pct, stop_name, tier_name};
 use pixelflow_pipeline::training::stats::percentile_sorted;
 use pixelflow_search::egraph::native::{
     APP_CHECKPOINT_GRID, AnytimeCurveOutput, Budget, CostModel, Optimizer, RuleSet, SaturationStop,
-    all_rules, config_for_node_count, run_anytime_curve,
+    config_for_node_count, run_anytime_curve,
 };
-use pixelflow_search::math::inflate::rule_set_fingerprint;
+use pixelflow_search::math::inflate::{RuleSetSpec, build_rule_set, rule_set_fingerprint};
+
 use pixelflow_search::math::round2_rules::experimental_rules;
+
+fn registered_base() -> Vec<Box<dyn pixelflow_search::egraph::native::Rewrite>> {
+    build_rule_set(&RuleSetSpec::parse("base").expect("registered baseline")).expect("base rules")
+}
 
 #[derive(Parser)]
 #[command(name = "phase3_round2_new_rules")]
@@ -242,9 +247,9 @@ fn write_curve_csv(path: &str, grid: &[usize], arms: &[(&str, &Vec<ExprCurve>)])
     .unwrap();
     for (label, curves) in arms {
         let rules = match *label {
-            "base" => all_rules(),
+            "base" => registered_base(),
             "new" => {
-                let mut r = all_rules();
+                let mut r = registered_base();
                 r.extend(experimental_rules());
                 r
             }
@@ -288,11 +293,10 @@ fn main() {
         args.samples
     );
 
-    let base_count = all_rules().len();
+    let base_count = registered_base().len();
     assert_eq!(
         base_count, 62,
-        "phase3_round2_new_rules: all_rules() must stay 62 — a change here means production \
-         drifted, not that this binary's |R|=62 arm needs updating"
+        "phase3_round2_new_rules: registered vocabulary changed"
     );
     let batch_count = experimental_rules().len();
     let total_count = base_count + batch_count;
@@ -352,13 +356,13 @@ fn main() {
     );
 
     eprintln!("phase3_round2_new_rules: running base arm (|R|={base_count})...");
-    let base_curves = run_curves(&sampled, all_rules, BASE_SAFETY_TIMEOUT, "base");
+    let base_curves = run_curves(&sampled, registered_base, BASE_SAFETY_TIMEOUT, "base");
 
     eprintln!("phase3_round2_new_rules: running batch arm (|R|={total_count})...");
     let batch_curves = run_curves(
         &sampled,
         || {
-            let mut r = all_rules();
+            let mut r = registered_base();
             r.extend(experimental_rules());
             r
         },
@@ -379,9 +383,9 @@ fn main() {
     md.push_str("## Round 2, mode (iii): unguided anytime curves, |R|=62 vs 62+batch\n\n");
     md.push_str(&format!(
         "Agent: rule-batch implementation + unguided curves (docs/archive/plans/2026-09-01-phase3-round2-rule-scaling.md \
-         §2.3, §8). Base arm `|R|={base_count}` (`all_rules()`, unchanged production set); batch arm \
-         `|R|={total_count}` (`all_rules() + pixelflow_search::math::round2_rules::experimental_rules()`, \
-         `+{batch_count}` new rules, harness-only — never added to `all_rules()`). Same Round-1 400-expression \
+         §2.3, §8). Base arm `|R|={base_count}` (`registered_base()`, registered vocabulary); batch arm \
+         `|R|={total_count}` (`registered_base() + pixelflow_search::math::round2_rules::experimental_rules()`, \
+         `+{batch_count}` new rules, harness-only — excluded from the base arm). Same Round-1 400-expression \
          stratified sample (stride {:.2} over {total_available} TRAIN+DEV expressions), same shared \
          `run_anytime_curve`/`APP_CHECKPOINT_GRID`, deterministic `CostModel::latency_prior()` — UNGUIDED \
          only, no Guide loaded or trained. Batch arm's per-curve safety ceiling scaled by \

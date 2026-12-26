@@ -10,6 +10,25 @@ pub struct Panel<'a> {
     width: usize,
 }
 
+// The demand planner draws its batch widths from the same list as
+// the packed row specializations.
+macro_rules! widths {
+    ($($w:literal),+) => {
+        pub(super) const WIDTHS: &[usize] = &[$($w),+];
+        impl Panel<'_> {
+            #[inline]
+            fn join(self, bits: &[u32], dst: &mut [u32], join: impl Fn(u32, u32) -> u32 + Copy) {
+                assert_eq!(dst.len(), self.width, "packed product width mismatch");
+                match dst.len() {
+                    $($w => self.accumulate::<$w>(bits, dst, join),)+
+                    _ => self.tail(bits, dst, join),
+                }
+            }
+        }
+    };
+}
+widths!(1, 2, 4, 8, 16, 32, 64);
+
 impl<'a> Panel<'a> {
     /// Each set bit of the left row selects one row of this view.
     ///
@@ -42,32 +61,14 @@ impl<'a> Panel<'a> {
     /// must select a complete row, including for a partial panel.
     #[inline]
     pub fn parity(self, bits: &[u32], dst: &mut [u32]) {
-        assert_eq!(dst.len(), self.width, "packed product width mismatch");
-        match dst.len() {
-            4 => self.accumulate::<4>(bits, dst, |a, b| a ^ b),
-            8 => self.accumulate::<8>(bits, dst, |a, b| a ^ b),
-            16 => self.accumulate::<16>(bits, dst, |a, b| a ^ b),
-            32 => self.accumulate::<32>(bits, dst, |a, b| a ^ b),
-            64 => self.accumulate::<64>(bits, dst, |a, b| a ^ b),
-            _ => {
-                for (j, chunk) in dst.chunks_mut(64).enumerate() {
-                    let panel = Self {
-                        data: &self.data[j * 64..],
-                        width: chunk.len(),
-                        ..self
-                    };
-                    if chunk.len() == 64 {
-                        panel.accumulate::<64>(bits, chunk, |a, b| a ^ b);
-                    } else {
-                        panel.visit(bits, |row| {
-                            for (d, x) in chunk.iter_mut().zip(row) {
-                                *d ^= x;
-                            }
-                        });
-                    }
-                }
-            }
-        }
+        self.join(bits, dst, |a, b| a ^ b)
+    }
+
+    /// Boolean product. Contributions are idempotent even when two
+    /// selected readers demand the same lane.
+    #[inline]
+    pub(crate) fn demand_into(self, bits: &[u32], dst: &mut [u32]) {
+        self.join(bits, dst, |a, b| a | b)
     }
 
     /// One row of a Boolean product for 64 simultaneous demands. Even
@@ -80,10 +81,30 @@ impl<'a> Panel<'a> {
     pub fn demand(self, bits: u32) -> u64 {
         assert_eq!(self.width, 2);
         let mut out = [0; 2];
-        self.accumulate::<2>(&[bits], &mut out, |a, b| a | b);
+        self.demand_into(&[bits], &mut out);
         u64::from(out[0]) | (u64::from(out[1]) << 32)
     }
 
+    #[inline]
+    fn tail(self, bits: &[u32], dst: &mut [u32], join: impl Fn(u32, u32) -> u32 + Copy) {
+        const LAST: usize = WIDTHS[WIDTHS.len() - 1];
+        for (j, chunk) in dst.chunks_mut(LAST).enumerate() {
+            let panel = Self {
+                data: &self.data[j * LAST..],
+                width: chunk.len(),
+                ..self
+            };
+            if chunk.len() == LAST {
+                panel.accumulate::<LAST>(bits, chunk, join);
+            } else {
+                panel.visit(bits, |row| {
+                    for (d, x) in chunk.iter_mut().zip(row) {
+                        *d = join(*d, *x);
+                    }
+                });
+            }
+        }
+    }
     #[inline(always)]
     fn visit(self, bits: &[u32], mut f: impl FnMut(&[u32])) {
         for (k, &mask) in bits.iter().enumerate() {
@@ -121,7 +142,10 @@ fn packed_row_parity_and_demand_have_distinct_joins() {
     let mut parity = [0, 0];
     panel.parity(&[3], &mut parity);
     assert_eq!(parity, [1, 1]);
+    let mut dst = [0; 2];
+    panel.demand_into(&[3], &mut dst);
     assert_eq!(panel.demand(3), 0x8000_0001_0000_0007);
+    assert_eq!(dst, [7, 0x8000_0001]);
 }
 
 #[test]

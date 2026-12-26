@@ -9,6 +9,7 @@ use alloc::boxed::Box;
 pub(crate) struct ProgramLayout {
     extent: [u32; 2],
     band_rows: usize,
+    strip: Option<(u32, Vec<u32>)>,
     shapes: Vec<[u32; 2]>,
     tile: Option<([usize; 2], Vec<usize>)>,
     uniforms: Vec<(Option<usize>, Option<u32>)>,
@@ -69,7 +70,7 @@ impl Manifold {
                         first_reader,
                         tile: plane.tile,
                         edges: plane.edges,
-                        source: plane.source.program_layout(&[], &[]),
+                        source: plane.source.program_layout(params, &[]),
                         gates: input.reader.gates.clone(),
                         window: input.reader.window.clone(),
                     }))
@@ -90,6 +91,12 @@ impl Manifold {
         ProgramLayout {
             extent: self.extent,
             band_rows: codes.band_rows,
+            strip: codes.strip.as_ref().map(|strip| {
+                (
+                    strip.step,
+                    strip.words.iter().map(|word| word.to_bits()).collect(),
+                )
+            }),
             shapes: codes.resident.iter().map(|(s, _)| s.extent()).collect(),
             tile: codes.tile.as_ref().map(|t| (t.extent, t.axes.clone())),
             uniforms,

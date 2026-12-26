@@ -22,7 +22,8 @@ pub use pixelflow_core::lattice::materialize::{Automatic, Reconstruction, Sampli
 pub trait SceneLattice {
     /// The compiled scene retains its backend between frames.
     type Program<const N: usize>: SceneProgram<N>;
-    /// Specialize once per drawable extent.
+    /// Compile the raw field now. For linked CPU playback use
+    /// [`LinkedScene::scene`] with the result of [`CpuField::bake`].
     fn compile_scene<const N: usize>(
         &self,
         color: &Rgba,
@@ -53,10 +54,49 @@ pub struct CpuField<'a, const N: usize> {
     pub sampling: Option<Sampling>,
 }
 
+// Once the channel layout is fixed, a packed color and a raw scalar
+// both describe one output word under the same binding contract.
+struct CpuOutput<const N: usize> {
+    words: pixelflow_ir::Kernel,
+    params: [pixelflow_core::Uniform; N],
+    sampling: Option<Sampling>,
+}
+
+// Every schedule binds the same way. A page is one view of the
+// residual with a snapshot of its projected producers.
+struct Page {
+    packed: PackedManifold,
+    block: pixelflow_core::UniformBlock,
+    tables: Tables,
+    coordinates: Option<[f32; 3]>,
+}
+struct Program {
+    extent: [u32; 2],
+    size: [u32; 2],
+    pages: Vec<Page>,
+}
+impl Program {
+    fn fixed(packed: PackedManifold, tables: Tables) -> Self {
+        let size = packed.program.extent();
+        let block = packed.block();
+        Self {
+            extent: size,
+            size,
+            pages: vec![Page {
+                packed,
+                block,
+                tables,
+                coordinates: None,
+            }],
+        }
+    }
+}
+
 /// CPU scene compiled for the platform pixel layout.
 pub struct CpuScene<const N: usize> {
-    schedule: super::packed::Schedule<(PackedManifold, pixelflow_core::UniformBlock, Tables)>,
+    schedule: super::packed::Schedule<Program>,
     params: [pixelflow_core::Uniform; N],
+    pinned: Vec<(usize, u32)>,
 }
 impl SceneLattice for pixelflow_core::Lattice {
     type Program<const N: usize> = CpuScene<N>;
@@ -109,7 +149,26 @@ impl<const N: usize> CpuScene<N> {
         }: CpuField<'_, N>,
         explicit: Option<&SearchModel>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let field = cpu_scene_kernel(color);
+        Self::compile_output(
+            lattice,
+            CpuOutput {
+                words: cpu_scene_kernel(color),
+                params,
+                sampling,
+            },
+            explicit,
+        )
+    }
+
+    fn compile_output(
+        lattice: &pixelflow_core::Lattice,
+        CpuOutput {
+            words: field,
+            params,
+            sampling,
+        }: CpuOutput<N>,
+        explicit: Option<&SearchModel>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let configured = match explicit {
             None => configured_frame_model(field.term()),
             Some(_) => None,
@@ -135,11 +194,14 @@ impl<const N: usize> CpuScene<N> {
                 }
                 let program =
                     PackedManifold::on_lattice(kernel, lattice, policy).with_tables(cache, &tables);
-                let block = program.block();
-                Ok((program, block, tables))
+                Ok(Program::fixed(program, tables))
             },
         )?;
-        Ok(Self { schedule, params })
+        Ok(Self {
+            schedule,
+            params,
+            pinned: Vec::new(),
+        })
     }
 
     /// The exact specialization predicate, if a second program was selected.
@@ -148,23 +210,102 @@ impl<const N: usize> CpuScene<N> {
         self.schedule.guard()
     }
 
-    /// General program followed by any guarded program. Borrow the residual,
+    /// General pages followed by any guarded pages. Borrow each residual,
     /// index producers and binding order without sampling or selecting a frame.
     pub fn variants(&self) -> impl Iterator<Item = (&pixelflow_core::Manifold, &Tables, &[usize])> {
-        self.schedule
-            .programs()
-            .map(|((packed, _, tables), slots)| (packed.program(), tables, slots))
+        self.schedule.programs().flat_map(|(program, slots)| {
+            program
+                .pages
+                .iter()
+                .map(move |page| (page.packed.program(), &page.tables, slots))
+        })
     }
 }
+impl CpuScene<0> {
+    /// Preserve a field's exact output word through the same scene planner as RGBA.
+    /// Reading the frame as bits avoids clamping negative or high-dynamic-range values.
+    ///
+    /// # Errors
+    /// Returns the scene compiler's placement and open-input errors.
+    pub fn compile_plane_with_search(
+        lattice: &pixelflow_core::Lattice,
+        field: &pixelflow_ir::Kernel,
+        model: &SearchModel,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::compile_output(
+            lattice,
+            CpuOutput {
+                words: field.bits().into_kernel(),
+                params: [],
+                sampling: None,
+            },
+            Some(model),
+        )
+    }
+}
+
+#[test]
+fn lattice_plane_preserves_signed_words_and_centered_coordinates_through_the_tail() {
+    use crate::render::Frame;
+    use pixelflow_core::{Lattice, lattice::materialize::platform_frame_model};
+    use pixelflow_ir::Kernel;
+    let shape = [13, 9];
+    let field = Kernel::x().sub(&Kernel::y().mul(&Kernel::constant(2.)));
+    let mut scene =
+        CpuScene::compile_plane_with_search(&Lattice::new(shape), &field, platform_frame_model())
+            .unwrap();
+    let mut frame = Frame::<PlatformPixel>::new(13, 9);
+    for workers in [1, 2] {
+        scene.bind([]).render(&mut frame, workers);
+        for (i, pixel) in frame.data.iter().enumerate() {
+            let x = (i % 13) as f32 + 0.5;
+            let y = (i / 13) as f32 + 0.5;
+            assert_eq!(f32::from_bits(pixel.0), x - 2. * y, "sample {i}");
+        }
+    }
+}
+
 impl<const N: usize> SceneProgram<N> for CpuScene<N> {
     fn bind(&mut self, values: [f32; N]) -> Scene {
-        let ((program, block, tables), args) = self.schedule.select(self.params, values);
-        for (arg, value) in args {
-            block.set(arg, value).expect("bind CPU scene uniform");
+        for &(i, bits) in &self.pinned {
+            assert_eq!(
+                values[i].to_bits(),
+                bits,
+                "schedule argument {i} changed during execution"
+            );
         }
-        program
-            .frame_with_inputs(&tables.bind(&values), block)
-            .into()
+        let (program, args) = self.schedule.select(self.params, values);
+        for (arg, value) in args {
+            for page in &mut program.pages {
+                page.block.set(arg, value).expect("bind CPU scene uniform");
+            }
+        }
+        let mut slots = Vec::new();
+        let mut bind = |page: &mut Page| {
+            let values = if let Some(coordinates) = page.coordinates {
+                slots.clear();
+                slots.extend(values);
+                slots.extend(coordinates);
+                &slots[..]
+            } else {
+                &values[..]
+            };
+            page.packed
+                .program
+                .with_inputs(&page.tables.bind(values))
+                .with_uniforms(&page.block)
+        };
+        let shifts = program.pages[0].packed.shifts;
+        let frame = if let [page] = program.pages.as_mut_slice() {
+            bind(page)
+        } else {
+            pixelflow_core::Manifold::join_pages(
+                program.extent,
+                program.size,
+                program.pages.iter_mut().map(bind).collect(),
+            )
+        };
+        super::packed::PackedFrame::from_bound(frame, shifts).into()
     }
 }
 
@@ -172,8 +313,8 @@ impl<const N: usize> SceneProgram<N> for CpuScene<N> {
 /// The pixel type `P` determines the byte order. The driver checks
 /// that the frame matches the compiled layout before writing pixels.
 ///
-/// For repeated scenes that can reuse static fields, see
-/// [`SceneLattice::compile_scene`].
+/// For repeated CPU scenes, prepare a [`SceneLibrary`] and use
+/// [`LinkedScene::scene`] when the drawable changes size.
 ///
 /// The channel kernels are sampled at **device pixel centers** of the frame
 /// they are compiled for. A shader authored in some other space says so in
@@ -192,4 +333,4 @@ pub fn compile_packed_for<P: Pixel>(color: &Rgba, frame: [u32; 2]) -> PackedMani
 }
 
 mod archive;
-pub use archive::SceneLibrary;
+pub use archive::{LinkedScene, SceneLibrary, Viewport};

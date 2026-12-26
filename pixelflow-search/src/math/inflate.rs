@@ -2,8 +2,7 @@
 //! (`docs/archive/plans/2026-09-01-phase3-round2-rule-scaling.md` §2, §8).
 //!
 //! **Harness-only.** Nothing here is referenced by [`super::all_rules`], and
-//! nothing here changes production behavior: `all_rules()` still returns
-//! exactly 62 rules (pinned by `super::tests::all_rules_count`). Every
+//! the registered baseline stays fixed at its 62 historical rules. Every
 //! inflated set built here is a `Vec<Box<dyn Rewrite>>` a research binary
 //! hands to `Saturation::over` directly.
 //!
@@ -21,11 +20,15 @@ use std::hash::{Hash, Hasher};
 
 use pixelflow_ir::arena::ExprArena;
 
-use super::all_rules;
 use super::round2_rules;
 use crate::egraph::rewrite::{Rewrite, RewriteAction, RootShapes};
 use crate::egraph::template::{self, TemplateRewrite};
 use crate::egraph::{EClassId, EGraph, ENode};
+
+// Round 2 names a fixed historical vocabulary, including its exact ordering.
+fn all_rules() -> Vec<Box<dyn Rewrite>> {
+    crate::egraph::rule_order::registered(super::all_rules()).0
+}
 
 /// Which inflation mechanism a [`RuleSetSpec`] selects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -373,7 +376,9 @@ pub fn build_rule_set(spec: &RuleSetSpec) -> Result<Vec<Box<dyn Rewrite>>, RuleS
             RuleOrder::Append | RuleOrder::Interleave(_) => all_rules(),
             RuleOrder::OrderMatchedBase(seed, total) => order_matched_base(seed, total),
             RuleOrder::Shuffled(seed) => shuffled_base(seed),
-            RuleOrder::StaticReorder(order) => crate::egraph::rule_order::build_rule_set(order),
+            RuleOrder::StaticReorder(order) => {
+                crate::egraph::rule_order::ordered(all_rules(), order)
+            }
         }),
         Some(InflationMode::Duplicates) => build_duplicate_set(spec.total, spec.order),
         Some(InflationMode::Compositions) => build_composition_set(spec.total, spec.order),
@@ -1061,7 +1066,8 @@ mod tests {
             "NUMERIC_FIRST_ORDER must be a permutation of every base index exactly once"
         );
 
-        let rules = crate::egraph::rule_order::build_rule_set(
+        let rules = crate::egraph::rule_order::ordered(
+            all_rules(),
             crate::egraph::rule_order::RuleOrder::NumericFirst,
         );
         assert_eq!(rules.len(), 62);
@@ -1125,7 +1131,8 @@ mod tests {
         let production_fp = rule_set_fingerprint(&all_rules());
         let matched_fp = rule_set_fingerprint(&order_matched_base(DEFAULT_INTERLEAVE_SEED, 93));
         let shuffled_fp = rule_set_fingerprint(&shuffled_base(DEFAULT_INTERLEAVE_SEED));
-        let static_fp = rule_set_fingerprint(&crate::egraph::rule_order::build_rule_set(
+        let static_fp = rule_set_fingerprint(&crate::egraph::rule_order::ordered(
+            all_rules(),
             crate::egraph::rule_order::RuleOrder::NumericFirst,
         ));
         let fps = [production_fp, matched_fp, shuffled_fp, static_fp];

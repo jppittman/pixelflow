@@ -170,6 +170,41 @@ impl Cut {
         }
         Ok(rows)
     }
+    // Keep the bound inside the arm that can affect it. A proof about
+    // this lattice can only authorize an equality in this single-use graph.
+    fn guarded_limit(&self, g: &mut EGraph, node: ENode) -> Option<EClassId> {
+        use OpKind::{If, Max, Min};
+        let op @ (Min | Max) = node.op()? else {
+            return None;
+        };
+        let (a, b) = node.binary_operands()?;
+        for (bound, branch) in [(a, b), (b, a)] {
+            let Some(test) = self.nodes[branch.index()].filter(|n| n.op() == Some(If)) else {
+                continue;
+            };
+            let &[mask, yes, no] = test.children_slice() else {
+                unreachable!("If has three operands")
+            };
+            let identity = |arm: EClassId| {
+                let limit = self.whole[bound.index()]?;
+                let value = self.whole[arm.index()]?;
+                Some(if op == Min {
+                    limit.1 <= value.0
+                } else {
+                    limit.0 >= value.1
+                })
+            };
+            let arms = match (identity(yes), identity(no)) {
+                (Some(true), Some(true)) => return Some(bound),
+                (Some(true), _) => [bound, binary(g, op, bound, no)],
+                (_, Some(true)) => [binary(g, op, bound, yes), bound],
+                _ => continue,
+            };
+            return Some(g.add(ENode::apply(If, &[mask, arms[0], arms[1]])));
+        }
+        None
+    }
+
     fn alias(&self, n: ENode) -> Option<EClassId> {
         use OpKind::*;
         let c = n.children_slice();
@@ -245,6 +280,8 @@ impl Report {
             let Some(op) = node.op() else { continue };
             let (kind, other) = if let Some(c) = cut.alias(node) {
                 ("range", c)
+            } else if let Some(c) = cut.guarded_limit(g, node) {
+                ("guarded_limit", c)
             } else if boxes::mask(node)
                 || matches!(op, OpKind::BitAnd | OpKind::BitOr)
                     && node
@@ -305,6 +342,38 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restrict_a_limit_to_the_live_arm_only_under_a_lattice_proof() {
+        use OpKind::{Ge, If, Max, Min};
+        use pixelflow_ir::ExprArena;
+        use pixelflow_search::egraph::native::{Vocabulary, insert_with_witness};
+        for (op, sentinel, proved) in [(Min, 64., true), (Max, -1., true), (Min, 62., false)] {
+            let mut a = ExprArena::new();
+            let x = a.push_var(0);
+            let y = a.push_var(1);
+            let six = a.push_const(6.);
+            let outside = a.push_const(sentinel);
+            let mask = a.push_binary(Ge, x, six);
+            let branch = a.push_ternary(If, mask, x, outside);
+            let root = a.push_binary(op, y, branch);
+            let mut g = EGraph::new();
+            let seed = insert_with_witness(a.term(root), &mut g, Vocabulary::Runtime).unwrap();
+            let cut = Cut::new(&seed);
+            let node = cut.nodes[seed.root.index()].unwrap();
+            let alternative = cut.guarded_limit(&mut g, node);
+            assert_eq!(alternative.is_some(), proved);
+            if let Some(other) = alternative {
+                let out = g.nodes(other).next().expect("guarded alternative");
+                assert_eq!(out.op(), Some(If));
+                assert_eq!(out.children_slice()[2], node.children_slice()[0]);
+                assert_eq!(
+                    g.nodes(out.children_slice()[1]).next().unwrap().op(),
+                    Some(op)
+                );
+            }
+        }
+    }
+
     #[test]
     fn pivot_cancels_overlapping_rectangles() {
         let mut mask = [0; 64];

@@ -394,6 +394,7 @@ fn hash_cons(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
             (&ExprData::Param(i), _) => (Key::Param(i), Box::new(move |a| a.push_param(i))),
             (&ExprData::Buffer(b), _) => (Key::Buffer(b.0), Box::new(move |a| a.push_buffer(b))),
             (&ExprData::Uniform(u), _) => (Key::Uniform(u.0), Box::new(move |a| a.push_uniform(u))),
+            (ExprData::Precision(_), _) => panic!("hash_cons requires an extracted corpus"),
             (ExprData::Ref(k) | ExprData::Apply(k), _) => panic!(
                 "hash_cons: Ref({k:?}) names a kernel interned in this process; \
                  corpus arenas are self-contained, so expand_refs first"
@@ -759,7 +760,8 @@ fn measure(k: &Kernel, rules: &RuleSet) -> String {
     let emit_result = if emit_arena.retired_axis(emit_root).is_some() {
         Err(None)
     } else {
-        pixelflow_codegen::emit::compile(&emit_arena, emit_root, LatticeShape::new(k.extent))
+        pixelflow_codegen::jit_cache::FrameImages::new(None)
+            .profile_extracted(emit_arena.term(emit_root), LatticeShape::new(k.extent))
             .map_err(Some)
     };
     match emit_result {

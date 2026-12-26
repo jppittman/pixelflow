@@ -421,7 +421,14 @@ impl<T> Program<T> {
         }
         let runs = Runs(prices.runs);
         let tile = match metal.sampling {
-            Sampling::Pixels => runs.schedule_with_search(kernel, shape, prices.traversal)?,
+            Sampling::Pixels => runs.schedule_with_search(
+                kernel,
+                shape,
+                pixelflow_search::runtime::RowPricing {
+                    lanes: metal.row_lanes(),
+                    model: prices.traversal,
+                },
+            )?,
             Sampling::Indices => None,
             #[cfg(feature = "schedule-experiment")]
             Sampling::Reference => None,
@@ -617,6 +624,9 @@ fn metal_search_model() -> &'static SearchModel {
 impl Backend for Metal {
     type Program = Pipeline;
     type Error = Error;
+    fn row_lanes(&self) -> core::num::NonZeroU32 {
+        core::num::NonZeroU32::MIN
+    }
     fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel {
         metal_search_model()
     }
@@ -1038,7 +1048,14 @@ fn run_height_reweights_only_complete_vertical_partitions() {
         .into_kernel();
     let shape = LatticeShape::new([37, 24]);
     let mut tile = Runs(base)
-        .schedule_with_search(&field, shape, SearchModel::production())
+        .schedule_with_search(
+            &field,
+            shape,
+            pixelflow_search::runtime::RowPricing {
+                lanes: core::num::NonZeroU32::MIN,
+                model: SearchModel::production(),
+            },
+        )
         .unwrap()
         .expect("vertical run");
     assert_eq!(Runs(base).best(&tile).unwrap().0, 4);

@@ -934,6 +934,16 @@ impl FoldHeader {
         KnownRange::of(self.fold(), self.lo(), self.hi())
     }
 
+    /// All possible binder values before specialization. A dynamic bound
+    /// only enters the body when the guard accepts an exact count. This is
+    /// a range for precision proofs, never an estimate of runtime trips.
+    #[must_use]
+    pub fn index_domain(self) -> IndexDomain {
+        let lo = self.lo().lit().unwrap_or(0);
+        let hi = self.hi().lit().unwrap_or(Fold::EXACT_BOUND);
+        IndexDomain::new(lo..hi, self.fold().stride)
+    }
+
     /// How many children a node with this header has: its body, and one per
     /// value bound. What the arena's edge decode and `ExprData`'s builder
     /// check a node's edges against.
@@ -1186,6 +1196,79 @@ pub struct KnownRange {
     stride: u64,
 }
 
+/// Exact progression of indices before a translation by the lattice origin.
+/// Address sweeps can exceed the real-valued fold ABI. Empty progressions
+/// have zero width and no upper sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexDomain {
+    first: u64,
+    end: u64,
+    step: u64,
+}
+impl IndexDomain {
+    /// Construct a half-open progression.
+    ///
+    /// # Panics
+    /// A zero stride, reversed span or partial step is invalid.
+    #[must_use]
+    pub fn new(span: Range<u64>, step: u64) -> Self {
+        assert!(step > 0, "zero index step");
+        let len = span
+            .end
+            .checked_sub(span.start)
+            .expect("reversed index domain");
+        assert!(len.is_multiple_of(step), "partial index step");
+        Self {
+            first: span.start,
+            end: span.end,
+            step,
+        }
+    }
+    /// Bounding span, with the same exclusive end as the generated loop.
+    #[must_use]
+    pub fn range(self) -> Range<u64> {
+        self.first..self.end
+    }
+    /// Distance between successive indices.
+    #[must_use]
+    pub fn stride(self) -> u64 {
+        self.step
+    }
+    /// Number of visits.
+    #[must_use]
+    pub fn trips(self) -> u64 {
+        (self.end - self.first) / self.step
+    }
+    /// Inclusive extrema of the visited samples. The loop exit is excluded.
+    #[must_use]
+    pub fn bounds(self) -> Option<[u64; 2]> {
+        (self.first != self.end).then(|| [self.first, self.end - self.step])
+    }
+    /// Number of bits required by the largest unsigned sample.
+    #[must_use]
+    pub fn bits(self) -> u32 {
+        self.bounds()
+            .map_or(0, |[_, last]| u64::BITS - last.leading_zeros())
+    }
+    /// Bits required after removing the common power-of-two scale.
+    /// For a singleton the stride has no bearing on its precision.
+    #[must_use]
+    pub fn significant_bits(self) -> u32 {
+        let varying = if self.trips() > 1 { self.step } else { 0 };
+        self.bits()
+            .saturating_sub((self.first | varying).trailing_zeros())
+    }
+}
+impl From<KnownRange> for IndexDomain {
+    fn from(range: KnownRange) -> Self {
+        Self {
+            first: range.lo,
+            end: range.hi,
+            step: range.stride,
+        }
+    }
+}
+
 impl KnownRange {
     /// The range `range` visits every `stride`-th index of.
     ///
@@ -1196,7 +1279,7 @@ impl KnownRange {
     /// exactly — the invariant [`KnownRange::len`] and
     /// [`FoldHeader::from_bits`] both rely on.
     #[must_use]
-    pub(crate) fn new(range: Range<u64>, stride: u64) -> Self {
+    pub fn new(range: Range<u64>, stride: u64) -> Self {
         assert!(
             range.start <= range.end,
             "a fold's range runs forwards: {range:?}"
@@ -1363,6 +1446,44 @@ impl KnownRange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_indices_have_precision_even_when_trips_are_unknown() {
+        let fold = Fold::new(Monoid::SUM, Binder::from_slot(0).unwrap());
+        let unknown = FoldHeader::new(fold, Bound::Value(()), Bound::Value(()));
+        assert_eq!(unknown.known_range(), None);
+        assert_eq!(unknown.index_domain().bits(), 24);
+        let upper = FoldHeader::new(fold, Bound::Value(()), Bound::Lit(256));
+        assert_eq!(upper.index_domain().bounds(), Some([0, 255]));
+        assert_eq!(upper.index_domain().bits(), 8);
+        let empty = FoldHeader::new(fold, Bound::Lit(Fold::EXACT_BOUND), Bound::Value(()));
+        assert_eq!(empty.index_domain().bounds(), None);
+    }
+
+    #[test]
+    fn index_precision_excludes_the_latch_and_accounts_for_stride() {
+        let [x, y] = crate::LatticeShape::new([960, 540]).indices();
+        assert_eq!((x.bounds(), y.bounds()), (Some([0, 959]), Some([0, 539])));
+        assert_eq!((x.bits(), y.bits()), (10, 10));
+        let batch = IndexDomain::new(0..960, 4);
+        assert_eq!(
+            (batch.bounds(), batch.significant_bits()),
+            (Some([0, 956]), 8)
+        );
+        let tail = IndexDomain::new(12..13, 1);
+        assert_eq!(
+            (tail.bounds(), tail.significant_bits()),
+            (Some([12, 12]), 2)
+        );
+        let wide = IndexDomain::new(0..1 << 28, 16);
+        assert_eq!((wide.bits(), wide.significant_bits()), (28, 24));
+        let empty = IndexDomain::new(5..5, 3);
+        assert_eq!((empty.bounds(), empty.bits()), (None, 0));
+        assert_eq!(
+            IndexDomain::from(KnownRange::new(3..15, 4)).bounds(),
+            Some([3, 11])
+        );
+    }
 
     /// The range of a stride-1 fold between `range`'s ends, with no node behind
     /// it.

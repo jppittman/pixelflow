@@ -8,7 +8,7 @@ use crate::egraph::extract::storage::{Edges, Winner, ticks};
 use crate::runtime::temporal::{self, priority};
 use core::num::NonZeroU32;
 use pixelflow_ir::{ExprArena, ExprData, ExprId, Kernel, OpKind, Variance};
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 /// A static spatial expression read by the frame program.
 #[derive(Debug, Clone, Copy)]
@@ -69,7 +69,7 @@ impl BindingGuard {
 
 /// Shared expression graph after coordinate substitution.
 pub struct Frontier<'a> {
-    field: &'a Kernel,
+    field: Cow<'a, Kernel>,
     edges: Edges,
     arena: ExprArena,
     root: ExprId,
@@ -186,6 +186,7 @@ pub struct FrameInput<'a> {
 }
 
 struct Cuts<'a> {
+    domains: super::Domains,
     extent: [u32; 2],
     chosen: &'a [(ExprId, Variance)],
     filtered: Vec<(ExprId, Kernel)>,
@@ -480,7 +481,20 @@ impl<'a> Frontier<'a> {
     }
 
     fn build(field: &'a Kernel, frames: NonZeroU32, model: Arc<SearchModel>) -> Self {
-        let (arena, root, applications, _) = Applications::link(field, None, |_, _| {});
+        // Static discovery has no target extent. Price the entire consumer
+        // at the same point lattice as the cuts below. Keep the resolved
+        // field so restoring an uncut name cannot reintroduce an obligation.
+        // Frame placement instead knows the full extent before discovery.
+        let point = pixelflow_ir::LatticeShape::POINT;
+        let field = if field.term().has_precision() {
+            Cow::Owned(
+                crate::runtime::resolve_precision(field, point.extent(), &model)
+                    .expect("precision selection failed during static discovery"),
+            )
+        } else {
+            Cow::Borrowed(field)
+        };
+        let (arena, root, applications, _) = Applications::link(&field, None, |_, _| {});
         let edges = Edges::new(&arena, &model);
         // Derivatives must see the continuous expression before sampling.
         if arena.dag().iter().any(|n| n.kind() == OpKind::Dwrt) {
@@ -496,7 +510,7 @@ impl<'a> Frontier<'a> {
                 model,
             };
         }
-        let unit = super::work::Work::new(&arena, pixelflow_ir::LatticeShape::POINT, &model.costs);
+        let unit = super::work::Work::new(&arena, point, &model.costs);
         let mut dynamic = arena.dag().side_table(false);
         let mut readers = arena.dag().side_table(0_usize);
         let mut boundary = arena.dag().side_table(false);
@@ -831,7 +845,7 @@ impl Frontier<'_> {
         // exact alternatives and calls guards directly on the linked frame.
         let (body, root) =
             temporal::extract_with_search(&self.arena, self.root, extent, &self.model)?;
-        let extracted = Kernel::from_parts(body, root).with_reachable_buffers_from(self.field);
+        let extracted = Kernel::from_parts(body, root).with_reachable_buffers_from(&self.field);
         let ordinary = Frontier::build(&extracted, self.frames, Arc::clone(&self.model));
         let mut best = ordinary.estimate(extent).signed_ticks;
         let mut winner = None;
@@ -921,7 +935,7 @@ impl Frontier<'_> {
                 .collect();
             let result = arena.splice_replacing(body, root, &replacements);
             let specialized =
-                Kernel::from_parts(arena, result).with_reachable_buffers_from(self.field);
+                Kernel::from_parts(arena, result).with_reachable_buffers_from(&self.field);
             out.push((
                 BindingGuard {
                     slot: position,
@@ -933,7 +947,7 @@ impl Frontier<'_> {
         out
     }
 
-    fn fragment(&self, id: ExprId) -> Kernel {
+    fn fragment(&self, id: ExprId, domains: super::Domains) -> Kernel {
         let mut fragment = ExprArena::new();
         let root = fragment.splice_term(self.arena.term(id));
         assert!(
@@ -941,10 +955,10 @@ impl Frontier<'_> {
                 .term(root)
                 .node()
                 .descendants()
-                .any(|n| matches!(*n, ExprData::Uniform(_))),
-            "a cached field reads a uniform"
+                .any(|n| matches!(*n, ExprData::Uniform(u) if !domains.scheduled(fragment.uniform_decl(u).id))),
+            "a cached field reads a frame input"
         );
-        Kernel::from_parts(fragment, root).with_reachable_buffers_from(self.field)
+        Kernel::from_parts(fragment, root).with_reachable_buffers_from(&self.field)
     }
 
     /// Bind the selected functions to reads supplied by the lattice and
@@ -962,6 +976,7 @@ impl Frontier<'_> {
         let sites: Vec<_> = chosen.iter().map(|c| (c.id, c.spatial)).collect();
         self.lower(
             Cuts {
+                domains: super::Domains::Spatial,
                 extent,
                 chosen: &sites,
                 filtered: Vec::new(),
@@ -975,6 +990,7 @@ impl Frontier<'_> {
     fn lower(
         &self,
         Cuts {
+            domains,
             extent,
             chosen,
             filtered,
@@ -1005,9 +1021,9 @@ impl Frontier<'_> {
         if chosen.is_empty() && filtered.is_empty() && cells.is_empty() && !specialize {
             if !restore {
                 return Kernel::from_parts(self.arena.clone(), self.root)
-                    .with_reachable_buffers_from(self.field);
+                    .with_reachable_buffers_from(&self.field);
             }
-            return self.field.clone();
+            return self.field.as_ref().clone();
         }
         let mut out = ExprArena::new();
         for &decl in self.arena.uniforms() {
@@ -1034,7 +1050,7 @@ impl Frontier<'_> {
         }
         for &(id, spatial) in chosen {
             let grid = spatial.project_coordinates(extent, 1);
-            let plane = read(self.fragment(id), grid);
+            let plane = read(self.fragment(id, domains), grid);
             let [x, y] =
                 spatial.project_coordinates([Kernel::x(), Kernel::y()], Kernel::constant(0.));
             let read = plane.at(x, y).linked();
@@ -1069,7 +1085,7 @@ impl Frontier<'_> {
         } else {
             (out, root)
         };
-        Kernel::from_parts(out, root).with_reachable_buffers_from(self.field)
+        Kernel::from_parts(out, root).with_reachable_buffers_from(&self.field)
     }
     // A name is usable verbatim only if no input or plane beneath it
     // changed. A changed application gets a new key for the residual,
@@ -1103,7 +1119,8 @@ impl Frontier<'_> {
                 let r = crate::math::algebra::ConstantFold::specialize(out, r);
                 let mut body = ExprArena::new();
                 let entry = body.splice(out, r);
-                let bound = Kernel::from_parts(body, entry).with_reachable_buffers_from(self.field);
+                let bound =
+                    Kernel::from_parts(body, entry).with_reachable_buffers_from(&self.field);
                 rebound += 1;
                 out.push_ref(pixelflow_ir::KernelStore::intern(&bound))
             } else {
@@ -1172,7 +1189,8 @@ impl FrameInput<'_> {
         let mut dynamic = arena.dag().side_table(false);
         for n in arena.dag().iter() {
             dynamic[n] = match *n {
-                ExprData::Uniform(_) | ExprData::Param(_) | ExprData::Placeholder(_) => true,
+                ExprData::Uniform(u) => !domains.scheduled(arena.uniform_decl(u).id),
+                ExprData::Param(_) | ExprData::Placeholder(_) => true,
                 ExprData::Buffer(b) => !field
                     .buffer_data()
                     .any(|(key, _)| key == arena.buffer_decl(b).id),
@@ -1215,9 +1233,11 @@ impl FrameInput<'_> {
             varies,
             filtered: &|id| offers.get(&id).is_some_and(Option::is_some),
         };
-        let (mut cells, mut captures, updates) = match (mode, exact_enabled, domains) {
+        let (mut cells, captures, updates) = match (mode, exact_enabled, domains) {
             (Coordinates::Off, _, _) => Default::default(),
-            (_, true, super::Domains::WithIndices) => domain.options(&arena, root, mode),
+            (_, true, super::Domains::WithIndices | super::Domains::Paged(_)) => {
+                domain.options(&arena, root, mode)
+            }
             _ => {
                 if trace {
                     eprintln!("COORDINATE_DECLINED requires exact frame and table bindings");
@@ -1225,6 +1245,29 @@ impl FrameInput<'_> {
                 Default::default()
             }
         };
+        // Joint cuts use ordinary CPU captures or per-binding tables.
+        // Their proofs are independent of moving-label schedules.
+        let mut captures: Vec<_> = captures.into_iter().collect();
+        if exact_enabled && domains != super::Domains::Spatial {
+            let (joint, refreshed) = domain.joint(&arena, root);
+            if trace {
+                eprintln!(
+                    "STORAGE_JOINT offers={} closed={} changing={}",
+                    joint.len() + refreshed.len(),
+                    joint.len(),
+                    refreshed.len()
+                );
+            }
+            captures.extend(joint);
+            // A rectangular table requires separate per-axis floors.
+            // Those cannot also prove a single, exact mixed-axis strip.
+            for (id, projection) in refreshed {
+                assert!(
+                    cells.insert(id, projection).is_none(),
+                    "two refresh recipes at joint site {id:?}"
+                );
+            }
+        }
         let bake_proposals = captures.len();
         let mut retained = if matches!(
             mode,
@@ -1266,6 +1309,7 @@ impl FrameInput<'_> {
         let mut updates: Vec<_> = updates.into_iter().map(Some).collect();
         let mut changing = BTreeMap::new();
         let mut active = 0usize;
+        let mut captures: Vec<_> = captures.into_iter().map(Some).collect();
         let mut baked_wins = 0usize;
         for site in selected {
             let id = match site {
@@ -1284,10 +1328,17 @@ impl FrameInput<'_> {
                     lookups.push((offer.site, offer.residual));
                     continue;
                 }
-                Storage::Baked(id) => {
+                Storage::Baked(slot) => {
                     baked_wins += 1;
-                    let offer = captures.remove(&id).expect("missing AOT cell proof");
+                    let (id, offer) = captures[slot].take().expect("duplicate AOT cell selection");
                     let (read, recipe) = offer.split();
+                    if trace {
+                        eprintln!(
+                            "STORAGE_BAKED {id:?} {:?} samples={}",
+                            recipe.decl.id,
+                            recipe.samples()
+                        );
+                    }
                     baked.entry(recipe.decl.id).or_insert(recipe);
                     lookups.push((id, read));
                     continue;
@@ -1373,7 +1424,7 @@ impl FrameInput<'_> {
         }
         let calls = applications.as_ref().map_or(0, |a| a.sites.len());
         let view = Frontier {
-            field,
+            field: Cow::Borrowed(field),
             edges,
             arena,
             root,
@@ -1389,6 +1440,7 @@ impl FrameInput<'_> {
         filtered.extend(indexed);
         let residual = view.lower(
             Cuts {
+                domains,
                 extent,
                 chosen: &exact,
                 filtered,
@@ -1413,7 +1465,8 @@ impl FrameInput<'_> {
             );
         }
         baked.retain(|_, recipe| live.contains(&recipe.decl));
-        if trace && matches!(mode, Coordinates::Bake | Coordinates::Update) {
+        if trace && (bake_proposals > 0 || matches!(mode, Coordinates::Bake | Coordinates::Update))
+        {
             eprintln!(
                 "STORAGE_BAKE offers={bake_proposals} wins={baked_wins} live={} samples={}",
                 baked.len(),
@@ -1507,11 +1560,99 @@ fn persistent_choices(
     proposals
 }
 
+#[test]
+fn static_discovery_prices_nested_precision_and_keeps_the_resolved_field() {
+    use pixelflow_ir::{
+        Uniform,
+        requirement::{Domain, Requirement},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let input = Uniform::new(7.);
+    let mut a = ExprArena::new();
+    let slot = a.declare_uniform(input.decl());
+    let x = a.push_uniform(slot);
+    let sum = a.push_binary(OpKind::Add, x, x);
+    let req = Requirement {
+        inputs: vec![Domain::Count([0, 255])],
+        scheduled: 0,
+        abs_error: (0, 1.try_into().unwrap()),
+    };
+    let (a, r) = crate::representation::defer(&a, sum, &req).unwrap();
+    let field = Kernel::from_parts(a, r).by_ref().mul(&Kernel::constant(3.));
+    assert!(field.term().has_precision());
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    let policy = SearchModel::default().observe(move |row| {
+        if matches!(row.site, Site::Precision { .. }) {
+            seen.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let plan = Frontier::with_search(&field, NonZeroU32::MAX, &policy);
+    let trials = count.load(Ordering::Relaxed);
+    assert!(
+        trials >= 2,
+        "the caller must price both certified alternatives"
+    );
+    // No spatial cut is eligible. Returning the unresolved source here
+    // would discard the selection and force a second precision search.
+    assert!(plan.selected([32, 8]).is_empty());
+    let residual = plan.residual([32, 8], |_| true, |_, _| panic!("unexpected spatial cut"));
+    assert!(!residual.term().has_precision());
+    assert_eq!(residual.link_signature().expanded.uniforms, [input.decl()]);
+    assert_eq!(count.load(Ordering::Relaxed), trials);
+}
+
 #[cfg(test)]
 mod coordinate_tests {
     use super::*;
     use crate::runtime::tiles::Domains;
     use pixelflow_ir::Uniform;
+
+    #[test]
+    fn joint_reads_preserve_word_and_mask_types_in_the_selected_graph() {
+        let clock = Uniform::new(0.);
+        let t = clock.kernel();
+        let value = Kernel::x()
+            .add(&Kernel::y().mul(&Kernel::constant(3.)))
+            .sin()
+            .cos()
+            .sin();
+        let model = SearchModel::default();
+        let word = value.bits().xor(&t.bits()).into_kernel();
+        let mask = value.gt(&Kernel::constant(0.)).select(t, 0.);
+        for (field, decoder) in [(word, OpKind::Bits), (mask, OpKind::Gt)] {
+            let choice = FrameInput {
+                field: &field,
+                params: &[clock],
+                collect: None,
+                exact_enabled: true,
+                domains: Domains::WithIndices,
+                varies: &|_| true,
+            }
+            .place(
+                FramePrices {
+                    extent: [64, 32],
+                    frames: NonZeroU32::new(8).unwrap(),
+                    model: &model,
+                },
+                |_, _| panic!("joint key should be cheaper than a spatial plane"),
+                Coordinates::Off,
+            )
+            .unwrap();
+            assert_eq!(choice.baked.len(), 1);
+            let producer = &choice.baked[0];
+            assert_eq!(producer.samples(), 64 + 3 * 31);
+            assert!(producer.producer.uniforms().is_empty());
+            assert_eq!(choice.residual.buffers(), &[producer.decl]);
+            assert!(
+                choice
+                    .residual
+                    .root()
+                    .descendants()
+                    .any(|n| n.kind() == decoder && n.kids()[0].kind() == OpKind::Gather)
+            );
+        }
+    }
 
     #[test]
     fn coordinate_read_competes_with_direct_in_the_frame_extractor() {

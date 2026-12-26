@@ -88,6 +88,7 @@ impl Flow {
         Self {
             items,
             arms,
+            narrow: None,
             index_counter: false,
         }
     }

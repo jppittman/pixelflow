@@ -392,7 +392,7 @@ fn transfer<'a>(
             // all-varying, the conservative choice.
             Variance::ALL
         }
-        ExprData::Op(_) => node
+        ExprData::Op(_) | ExprData::Precision(_) => node
             .children()
             .fold(Variance::CONST, |v, c| v.union(child(c))),
         // A fold over nothing is its monoid's identity, whatever its body
@@ -516,6 +516,13 @@ impl LatticeShape {
     #[must_use]
     pub const fn extent(self) -> [u32; crate::arena::COORD_AXES] {
         self.0
+    }
+
+    /// One exact integer domain per lattice axis, before origin and warp.
+    #[must_use]
+    pub fn indices(self) -> [crate::fold::IndexDomain; crate::arena::COORD_AXES] {
+        self.0
+            .map(|n| crate::fold::IndexDomain::new(0..n.into(), 1))
     }
 
     /// How many times this lattice evaluates a value whose dependencies are

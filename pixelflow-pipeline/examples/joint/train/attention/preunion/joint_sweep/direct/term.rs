@@ -15,6 +15,7 @@ fn token(data: &ExprData) -> u64 {
         ExprData::Ref(_) => 6,
         ExprData::Apply(_) => 7,
         ExprData::Param(_) => 8,
+        ExprData::Precision(_) => 14,
         ExprData::Placeholder(_) => panic!("attention requires a closed binder"),
     }
 }

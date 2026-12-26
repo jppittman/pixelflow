@@ -11,6 +11,15 @@
 //! use pixelflow_search::egraph::EGraph;
 //! ```
 
+static SEARCHES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Process-wide number of e-graph saturation runs started, including unsuccessful attempts.
+/// For runtime isolation checks, compare snapshots in a dedicated process.
+#[must_use]
+pub fn search_count() -> usize {
+    SEARCHES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(feature = "native-api")]
 #[path = "native.rs"]
 pub mod native;

@@ -11,6 +11,7 @@
 mod counters;
 mod demand;
 mod focus;
+pub(crate) mod half;
 mod join;
 mod lattice;
 mod layout;
@@ -18,6 +19,8 @@ mod lower;
 mod ownership;
 mod scopes;
 pub(crate) use counters::PriceCounters;
+/// Halfword operations handed to a target after layout selection.
+pub(crate) use half::Op as HalfOp;
 pub(crate) use join::JoinGuards;
 pub(crate) use lattice::{Batches, Collapse, Domain, Factored};
 pub(crate) use layout::Layout;
@@ -28,7 +31,7 @@ pub(crate) use scopes::Nest;
 use alloc::vec::Vec;
 
 use pixelflow_ir::Lit;
-use pixelflow_ir::fold::{Binder, Bound, Fold, KnownRange};
+use pixelflow_ir::fold::{Binder, Bound, Fold, IndexDomain, KnownRange};
 use pixelflow_ir::kind::OpKind;
 use pixelflow_ir::variance::Variance;
 
@@ -250,27 +253,24 @@ impl Looping {
     /// The trips of the loop over `[lo, hi)`, or `None` when a bound is a
     /// value.
     pub(crate) fn range(self, lo: Bound<ValueId>, hi: Bound<ValueId>) -> Option<Counted> {
-        match self {
-            Self::Fold(fold) => KnownRange::of(fold, lo, hi).map(|range| Counted {
-                trips: range.len(),
-                stride: range.stride(),
-                empty: range.is_empty(),
-            }),
-            Self::Sweep { stride, .. } => {
-                let (lo, hi) = (lo.lit()?, hi.lit()?);
-                Some(Counted {
-                    trips: (hi - lo) / stride,
-                    stride,
-                    empty: hi <= lo,
-                })
-            }
-        }
+        let indices = match self {
+            Self::Fold(fold) => IndexDomain::from(KnownRange::of(fold, lo, hi)?),
+            Self::Sweep { stride, .. } => IndexDomain::new(lo.lit()?..hi.lit()?, stride),
+        };
+        Some(Counted {
+            trips: indices.trips(),
+            stride: indices.stride(),
+            empty: indices.trips() == 0,
+            indices,
+        })
     }
 }
 
 /// A loop whose bounds are literals, as selection reads it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Counted {
+    /// Includes wide address sweeps. Conversion to a real needs a separate proof.
+    pub(crate) indices: IndexDomain,
     /// How many times the body runs.
     pub(crate) trips: u64,
     /// The step between indices.
@@ -536,6 +536,8 @@ pub(crate) enum IfArm {
 /// before the blend. Later selects can reuse values from that path.
 #[derive(Debug, Default)]
 pub(crate) struct Flow {
+    /// The priced instruction schedule for this column group, when selected.
+    pub(super) narrow: Option<Box<half::Plan>>,
     /// For a reduction only, carry its exact index instead of a sample.
     /// Sweeps have their own fixed counter and ignore this flag.
     pub(super) index_counter: bool,

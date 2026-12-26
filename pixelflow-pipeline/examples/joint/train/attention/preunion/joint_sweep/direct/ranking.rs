@@ -17,7 +17,7 @@ impl Rank {
     pub(super) fn load(d: &Path) -> Arc<Self> {
         let model: Self =
             serde_json::from_str(&read_to_string(d.join("rank.json")).unwrap()).unwrap();
-        assert_eq!(model.format, FORMAT);
+        assert_eq!(model.format, format_version());
         assert_eq!(model.vocabulary, vocabulary());
         assert_eq!(model.labels, roster().0);
         assert_eq!(model.gates.len(), model.labels.len());
@@ -121,7 +121,7 @@ pub(super) fn replay(dir: &Path, mode: &str) {
     training_targets(|src, t| {
         let e = &data[n];
         let i = t.rule_idx.get();
-        assert_eq!(e["version"], "pixel64-v2");
+        assert_eq!(e["version"], study_version());
         assert_eq!(e["source"], src.name);
         assert_eq!(e["source_key"], src.key());
         assert_eq!(e["i"], i);
@@ -228,7 +228,7 @@ pub(super) fn train(dir: &Path, weight: Weighting) {
         dir,
         "rank.json",
         &Rank {
-            format: FORMAT.into(),
+            format: format_version(),
             vocabulary: vocabulary(),
             counts: None,
             labels,

@@ -207,7 +207,10 @@ where
 /// [`rebuild_arena`], with the hook also told which node of the input it is
 /// rebuilding: for a pass whose decision was taken on the input arena, before
 /// anything was rebuilt.
-fn rebuild_arena_from<F>(arena: &mut ExprArena, mut root: ExprId, mut lower: F) -> ExprId
+///
+/// # Panics
+/// Same substitution and arity requirements as [`rebuild_arena`].
+pub fn rebuild_arena_from<F>(arena: &mut ExprArena, mut root: ExprId, mut lower: F) -> ExprId
 where
     F: FnMut(&mut ExprArena, ExprId, &ExprData, &[ExprId]) -> Option<ExprId>,
 {
@@ -449,6 +452,7 @@ fn copy_node(arena: &mut ExprArena, data: ExprData, kids: &[ExprId]) -> ExprId {
         (ExprData::Uniform(u), _) => arena.push_uniform(u),
         (ExprData::Ref(k), _) => arena.push_ref(k),
         (ExprData::Apply(k), &[cx, cy]) => arena.push_apply(k, cx, cy),
+        (ExprData::Precision(c), kids) => arena.push_precision(c, kids),
         (ExprData::Op(op), &[a]) => arena.push_unary(op, a),
         (ExprData::Op(op), &[a, b]) => arena.push_binary(op, a, b),
         (ExprData::Op(op), &[a, b, c]) => arena.push_ternary(op, a, b, c),
@@ -1026,6 +1030,13 @@ fn discrete_word(arena: &ExprArena, root: ExprId) -> bool {
         let n = arena.at(id);
         match *n {
             ExprData::Const(Lit::Int(_)) | ExprData::Op(OpKind::TruncToInt) => {}
+            // Summing a fixed number of discrete terms is discrete. The
+            // accumulator is a word until the enclosing numeric conversion.
+            ExprData::Reduce(header)
+                if header.fold().monoid() == Monoid::ISUM && header.known_range().is_some() =>
+            {
+                stack.push(arena.id_of(n.kids()[0]));
+            }
             ExprData::Op(
                 OpKind::IAdd
                 | OpKind::ISub
@@ -1073,6 +1084,7 @@ fn push_deriv_children(arena: &ExprArena, id: ExprId, var: u8, stack: &mut Vec<E
             | ExprData::Buffer(_)
             | ExprData::Uniform(_)
             | ExprData::Ref(_)
+            | ExprData::Precision(_)
             | ExprData::Apply(_),
             _,
         ) => {}
@@ -1080,9 +1092,9 @@ fn push_deriv_children(arena: &ExprArena, id: ExprId, var: u8, stack: &mut Vec<E
             // d = 0 without touching the operand.
             OpKind::Floor | OpKind::Ceil | OpKind::Round => {}
             // A real observation of a discrete word checks its proof directly.
-            OpKind::IntToFloat => {}
+            OpKind::IntToFloat | OpKind::Float => {}
             // No rule: the error surfaces at the node, not its children.
-            OpKind::TruncToInt | OpKind::Bits | OpKind::Float | OpKind::Popcount => {}
+            OpKind::TruncToInt | OpKind::Bits | OpKind::Popcount => {}
             _ => stack.push(arena.id_of(a)),
         },
         (ExprData::Op(op), &[a, b]) => match op {
@@ -1146,6 +1158,7 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
     };
     match (data, &kids[..]) {
         (ExprData::Var(i), _) => Ok(arena.push_const(if i == var { 1.0 } else { 0.0 })),
+        (ExprData::Precision(_), _) => Err("a value error contract does not bound its derivative"),
         (ExprData::Placeholder(_), _) => Err("lower_dwrt: an open fold index has no derivative"),
         // Constants, scalar params (baked before evaluation) and uniforms
         // (invariant across the lattice) are coordinate-independent.
@@ -1174,7 +1187,16 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
                 OpKind::IntToFloat if discrete_word(arena, a) => {
                     return Ok(arena.push_const(0.0));
                 }
-                // Raw words and bit casts do not have a real derivative.
+                // A word can encode a real constant along this axis, e.g.
+                // the exponent of 2^i in d/dx (x * 2^i). Keep the primal
+                // value and differentiate only the varying factor. Never
+                // infer constancy from a bit reinterpretation alone.
+                OpKind::Float
+                    if discrete_word(arena, a) && arena.at(a).variance().is_invariant_in(var) =>
+                {
+                    return Ok(arena.push_const(0.0));
+                }
+                // Unproved raw words and bit casts have no real derivative.
                 OpKind::TruncToInt
                 | OpKind::IntToFloat
                 | OpKind::Bits
@@ -2493,6 +2515,36 @@ mod dwrt_tests {
         );
         assert_eq!(&*a.at(red).kids(), &[a.at(body), a.at(count)]);
         assert_eq!(a.at(red).known_range(), None);
+    }
+
+    #[test]
+    fn a_word_encoding_a_fold_coefficient_is_constant_along_spatial_axes() {
+        let mut a = ExprArena::new();
+        let i = a.push_var(binder().var());
+        let idx = a.push_unary(OpKind::TruncToInt, i);
+        let bias = a.push_lit(Lit::Int(127));
+        let exp = a.push_binary(OpKind::IAdd, bias, idx);
+        let shift = a.push_const(23.);
+        let bits = a.push_binary(OpKind::Shl, exp, shift);
+        let power = a.push_unary(OpKind::Float, bits);
+        let zero = a.push_const(0.);
+        let sum = a.push_reduce(
+            Fold::new(Monoid::ISUM, binder()),
+            Bound::Lit(0),
+            Bound::Lit(5),
+            idx,
+        );
+        let total = a.push_unary(OpKind::IntToFloat, sum);
+        for coefficient in [power, total] {
+            let dx = a.push_binary(OpKind::Dwrt, coefficient, zero);
+            let (out, root) = lower_dwrt_owned(&a, dx).expect("invariant coefficient");
+            assert!(matches!(*out.at(root), ExprData::Const(Lit::Real(0.0))));
+        }
+        let x = a.push_var(0);
+        let word = a.push_unary(OpKind::TruncToInt, x);
+        let moving = a.push_unary(OpKind::Float, word);
+        let dx = a.push_binary(OpKind::Dwrt, moving, zero);
+        assert!(lower_dwrt_owned(&a, dx).is_err());
     }
 
     #[test]

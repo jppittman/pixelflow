@@ -198,15 +198,15 @@ fn the_optimizer_selects_what_it_selected() {
 
 /// `(pieces, side, digest)` for each requested shape. The forty-piece
 /// rows at sides 2 and 16 have selected the same program since JP-112.
-/// Whole-root pricing now selects 3,873 nodes for both, down from 3,953.
-// See docs/results/2026-12-24-shared-selection.md for the program and pixel comparison.
+/// Whole-root pricing keeps 3,873 nodes for both with the guarded laws.
+// See docs/results/2026-12-25-guarded-selection.md for the program and pixel comparison.
 const SELECTED_PROGRAM_DIGESTS: [(usize, u32, u64); 6] = [
-    (2, 1, 0xfcc8_84d9_7c17_ac19),
-    (2, 2, 0x2c40_1d8f_04c5_b080),
-    (2, 16, 0xf068_cbad_7993_5416),
-    (40, 1, 0x638c_e338_df3c_8f3e),
-    (40, 2, 0x5b86_855f_5305_3f57),
-    (40, 16, 0x5b86_855f_5305_3f57),
+    (2, 1, 0x1931_769a_1b16_0b17),
+    (2, 2, 0xcb8f_3b5c_698e_660c),
+    (2, 16, 0xe667_53c7_42ef_523a),
+    (40, 1, 0x869a_f04e_095d_2b14),
+    (40, 2, 0x0489_714e_c767_1329),
+    (40, 16, 0x0489_714e_c767_1329),
 ];
 
 #[test]

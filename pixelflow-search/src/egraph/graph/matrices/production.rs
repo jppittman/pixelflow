@@ -67,6 +67,9 @@ impl Rewrite for Dispatch {
     fn instance_name(&self) -> &str {
         self.compiled.declaration.instance_name()
     }
+    fn declaration(&self) -> Option<&crate::egraph::template::TemplateRewrite> {
+        self.compiled.declaration.declaration()
+    }
     fn specialization(&self) -> Option<OpKind> {
         self.compiled.declaration.specialization()
     }
@@ -297,18 +300,6 @@ impl Join {
         }
     }
 
-    fn literal_matches(&self, g: &EGraph, c: EClassId, lit: Lit) -> bool {
-        if self.root.op == OpKind::Pow {
-            let Lit::Real(t) = lit else {
-                panic!("non-real exponent")
-            };
-            return g
-                .nodes(c)
-                .find_map(ENode::as_f32)
-                .is_some_and(|v| (v - t).abs() < 1e-6);
-        }
-        g.contains_lit(c, lit)
-    }
     fn evaluate(&self, eval: Evaluation<'_>, node: &ENode) -> Option<Choice> {
         let Evaluation {
             schema: s,
@@ -346,10 +337,10 @@ impl Join {
                     return None;
                 }
                 if let Some((at, lit)) = self.literal {
-                    let swapped = if self.literal_matches(g, children[at], lit) {
+                    let swapped = if g.contains_lit(children[at], lit) {
                         0
                     } else if self.symmetry == Symmetry::Root
-                        && self.literal_matches(g, children[at ^ 1], lit)
+                        && g.contains_lit(children[at ^ 1], lit)
                     {
                         1
                     } else {
@@ -370,7 +361,7 @@ impl Join {
             }
             Walk::Nested(pos, gate) => {
                 if let Some((at, lit)) = self.literal
-                    && !self.literal_matches(g, children[at], lit)
+                    && !g.contains_lit(children[at], lit)
                 {
                     return None;
                 }
@@ -393,6 +384,7 @@ impl Join {
                             }
                             let outer = children[at ^ 1];
                             match (pos, inner) {
+                                (0, &[a]) => s.offer(g, row, &[a, outer]),
                                 (0, &[a, b]) => s.offer(g, row, &[a, b, outer]).or_else(|| {
                                     if self.symmetry != Symmetry::Cancel
                                         || !gate.op.is_commutative()
@@ -433,7 +425,16 @@ impl Schema {
                 return None;
             }
         }
-        Some((row, self.production_action(wiring)))
+        let action = self.production_action(wiring);
+        if let Some((template, _)) = &self.declaration {
+            let RewriteAction::Instantiate { bindings, .. } = &action else {
+                unreachable!("declaration must project its bound variables")
+            };
+            if !template.permits(g, bindings) {
+                return None;
+            }
+        }
+        Some((row, action))
     }
 }
 
@@ -499,7 +500,13 @@ impl Evaluation<'_> {
                         swap_both: u128::from(k == 3),
                         ..row
                     };
-                    schema.offer(g, row, &[a[i], a[i ^ 1], b[j], b[j ^ 1]])
+                    match (a, b) {
+                        (&[x], &[y]) => schema.offer(g, row, &[x, y]),
+                        (&[_, _], &[_, _]) => {
+                            schema.offer(g, row, &[a[i], a[i ^ 1], b[j], b[j ^ 1]])
+                        }
+                        _ => panic!("unsupported paired arities"),
+                    }
                 })
             })
         });

@@ -43,6 +43,17 @@ impl Imm12 {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub(in crate::emit) enum Alu {
+    ZipLow = 0x4e40_3800,
+    ZipHigh = 0x4e40_7800,
+    UzpH = 0x4e40_1800,
+    TrnH = 0x4e40_2800,
+    AddH = 0x4e60_8400,
+    SubH = 0x6e60_8400,
+    MinH = 0x6e60_6c00,
+    MaxH = 0x6e60_6400,
+    Umull = 0x2e60_c000,
+    Umull2 = 0x6e60_c000,
+    Sqdmulh = 0x4e60_b400,
     Fadd = 0x4E20_D400,
     Fsub = 0x4EA0_D400,
     Fmul = 0x6E20_DC00,
@@ -78,6 +89,9 @@ pub(in crate::emit) enum Alu {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub(in crate::emit) enum Lanewise {
+    Extend = 0x2f10_a400,
+    Extend2 = 0x6f10_a400,
+    DupH = 0x4e02_0400,
     Fsqrt = 0x6EA1_F800,
     Fabs = 0x4EA0_F800,
     Fneg = 0x6EA0_F800,

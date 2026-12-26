@@ -159,6 +159,18 @@ fn node(
     context: &EntryContext,
 ) -> TokenStream {
     match (n.get(), &*n.kids()) {
+        (ExprData::Precision(proof), children) => {
+            let mut bytes = Vec::new();
+            proof.write(&mut bytes);
+            let record = proc_macro2::Literal::byte_string(&bytes);
+            let kids = children.iter().copied().map(var_of);
+            emitted! {{
+                let mut __record=&#record[..];
+                let __proof=::pixelflow_core::__macro::ir::requirement::Precision::read(&mut __record);
+                ::core::assert!(__record.is_empty(),"trailing precision bytes");
+                __arena.push_precision(__proof.into(),&[#(#kids),*])
+            }}
+        }
         (ExprData::Var(i), _) => emitted! { __arena.push_var(#i) },
         (ExprData::Placeholder(identity), _) => {
             panic!("emit: fold index scope {identity} escaped without its binder")
