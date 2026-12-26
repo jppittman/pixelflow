@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use pixelflow_codegen::aot;
 use pixelflow_codegen::linker::{
-    ObjectArch, ObjectFormat, ObjectTarget, ObjectUnit, UniformSort, link_shared_object,
-    param_bindings_for_kernel, write_object,
+    ExportBinding, ObjectArch, ObjectFormat, ObjectTarget, ObjectUnit, UniformSort,
+    link_shared_object, param_bindings_for_kernel, write_object,
 };
 use pixelflow_frontend::{
     CompiledEntry, CompiledModule, EntryOutput, UniformKind, compile_pf_source, macro_tier,
@@ -163,13 +163,13 @@ fn compile_kernel_unit(
     let label = meta.entry_name.as_deref().unwrap_or("<closure>");
     let aot_artifact = aot::compile(kernel, args.extent)
         .map_err(|e| format!("AOT compilation of `{label}` failed: {e}"))?;
-    let mut static_artifact = aot_artifact.to_static_artifact(kernel);
+    let static_artifact = aot_artifact.to_static_artifact(kernel);
     let params = param_bindings_for_kernel(kernel, meta.declared)
         .map_err(|e| format!("parameter binding for `{label}` failed: {e}"))?;
+    let mut export = ExportBinding::anonymous().with_parameters(params);
     if let Some(name) = meta.entry_name {
-        static_artifact.contract = static_artifact.contract.with_entry_name(name);
+        export = export.with_entry_name(name);
     }
-    static_artifact.contract = static_artifact.contract.with_parameters(params);
     let entries = aot_artifact.code_entries(args.arch);
 
     let unit = match args.ir_mode {
@@ -179,7 +179,8 @@ fn compile_kernel_unit(
         IrMode::Opaque => {
             ObjectUnit::opaque(static_artifact.contract, aot_artifact.digest, entries)
         }
-    };
+    }
+    .with_export(export);
     Ok(unit)
 }
 

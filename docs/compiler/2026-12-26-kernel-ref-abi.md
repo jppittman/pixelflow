@@ -361,10 +361,8 @@ When a kernel is referenced dynamically (`.o`, `.so`/`.dylib`, or in-process
 
 ```text
 KernelUnit
-├── contract : Contract                  // ALWAYS present (portable)
+├── contract : Contract                  // ALWAYS present (portable; governs PortableKey & collisions)
 │   ├── portable_key : PortableKey       // 64-bit structural + ABI digest
-│   ├── entry_name   : Option<String>    // exported entry name (e.g. "ring", "bounds.lo")
-│   ├── parameters   : [ParamBinding]    // declaration-order (name, sort, Option<ctx[0] slot>)
 │   ├── signature    : KernelSignature   // typed I/O & slot schema
 │   │   ├── domain   : DomainSort        // R² | Z² | Lattice(w, h)
 │   │   ├── range    : RangeSort         // Real | Int | Mask | Record([FieldSort])
@@ -373,10 +371,22 @@ KernelUnit
 │   ├── dependencies : DependencySummary // output/factor variance + formal→actual pullback map
 │   ├── cost_matrix  : Option<CostMatrix>// sparse M[S, op] counts (2026-12-22 proposal)
 │   └── assumptions  : AssumptionFlags   // total, pure, no_dwrt_required, domain_guards
+├── export : ExportBinding               // per-artifact naming (NOT part of Contract / collision checks)
+│   ├── entry_name   : Option<String>    // exported entry name (e.g. "ring", "bounds.lo")
+│   └── parameters   : [ParamBinding]    // declaration-order (name, sort, Option<ctx[0] slot>)
 └── realizations
     ├── body  : Option<CanonicalBody>    // optional Static-Link wire IR (+ carried tables)
     └── impls : [NativeImpl]             // keyed by (IsaTag, AbiKind, ExtentSpec)
 ```
+
+Separating `ExportBinding` from `Contract` reflects the denotation: a `Contract`
+is *what* a kernel computes, whereas an `ExportBinding` is *how* one library
+names and binds that computation. Two exports with identical maths (e.g.,
+`left(k) = X * k` and `right(m) = X * m`, or two record fields with equal
+bodies) share one `PortableKey` and `Contract` in `LinkRegistry` without
+colliding, while `load_shared_object` / `register_manifest` return a
+`LoadedExport` per manifest entry so each export keeps its own name and
+parameter-to-slot map.
 
 **Why every field is load-bearing:**
 - **`signature`**: closes the gap where `Ty` exists only in
@@ -462,9 +472,10 @@ Both static linking (`.o`/`.a` via `extern "C"`) and dynamic loading
 1. **Validate all descriptors first (zero side effects on failure):**
    - Verify `desc.magic == ABI_MAGIC`, `desc.abi_version == ABI_VERSION_TAG`,
      `desc._reserved == 0`, and non-null pointers for non-zero lengths.
-   - Decode `desc.meta_ptr[..meta_len]` into `Contract` + `Option<WireIr>` and
-     verify `desc` header fields (`portable_key`, `tables`, `uniforms`, `flags`,
-     `name_ptr`, `params_ptr`) match `.pixelflow` metadata exactly.
+   - Decode `desc.meta_ptr[..meta_len]` into `UnitMetadata` (`Contract`,
+     `ExportBinding`, and `Option<WireIr>`) and verify `desc` header fields
+     (`portable_key`, `tables`, `uniforms`, `flags`, `name_ptr`, `params_ptr`)
+     match `.pixelflow` metadata exactly.
    - Validate every `CEntryPoint` (`IsaTag`, `AbiKind`, 4 KiB alignment,
      non-zero `code_len`) and require at least one `Collapse` entrypoint
      runnable on the host CPU tier (`isa::detect()`).
@@ -474,13 +485,15 @@ Both static linking (`.o`/`.a` via `extern "C"`) and dynamic loading
      `jit_cache::key_digest(&kernel, shape)` for every fixed-extent `Collapse`
      entry unconditionally.
 2. **Commit atomically:**
-   - Check all units against `LinkRegistry` (and each other) for `Collision`
-     before mutating anything; on any failure, leave `LinkRegistry` and
-     `jit_cache::linked` untouched.
+   - Check all units against `LinkRegistry` (and each other) for semantic
+     `Contract` `Collision` (excluding `ExportBinding` names and parameter
+     tables) before mutating anything; on any failure, leave `LinkRegistry`
+     and `jit_cache::linked` untouched.
    - Commit all units (merging both body and native `impls` when upgrading an
      opaque unit), wrap the selected host-tier `Collapse` entrypoint as
      `StaticKernel` (`Pages::Linked`, resident via `RTLD_NODELETE`, never
-     `dlclose`d), and install into `jit_cache::linked`.
+     `dlclose`d), install into `jit_cache::linked`, and return one
+     `LoadedExport { export, unit }` per manifest entry.
 
 This directly retires `pixelflow-svg`'s `FrozenLayer` reconstruction hack
 (`pixelflow-graphics/src/svg.rs:432-490`): an AOT SVG layer is simply an

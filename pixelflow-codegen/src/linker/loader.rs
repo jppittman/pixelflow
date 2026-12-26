@@ -22,10 +22,10 @@ use std::path::Path;
 use pixelflow_ir::{Kernel, KernelRef, KernelStore, LatticeShape};
 
 use crate::emit::{CompiledKernel, StaticKernel};
-use crate::linker::dynamic_link::{LinkRegistry, LinkedUnit, validate_external_desc};
-use crate::linker::object::decode_metadata;
+use crate::linker::dynamic_link::{LinkRegistry, LoadedExport, validate_external_desc};
+use crate::linker::object::{UnitMetadata, decode_metadata};
 use crate::linker::v1alpha1::{
-    ABI_VERSION, AbiKind, CManifest, Contract, ExtentSpec, ExternalKernelDesc,
+    ABI_VERSION, AbiKind, CManifest, Contract, ExportBinding, ExtentSpec, ExternalKernelDesc,
     FLAG_HAS_COST_MATRIX, FLAG_HAS_IR_BODY, IsaTag, LinkerError, MANIFEST_SYMBOL, NativeImpl,
     PARAM_SLOT_DROPPED, PortableKey, UniformSort,
 };
@@ -68,7 +68,7 @@ use crate::linker::wire::decode_term;
 pub unsafe fn load_shared_object(
     path: &Path,
     registry: &LinkRegistry,
-) -> Result<Vec<LinkedUnit>, LinkerError> {
+) -> Result<Vec<LoadedExport>, LinkerError> {
     let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
         LinkerError::DynamicLoad(format!(
             "shared object path contains interior NUL byte: {}",
@@ -130,7 +130,7 @@ pub unsafe fn load_shared_object(
 pub unsafe fn register_manifest(
     manifest: &CManifest,
     registry: &LinkRegistry,
-) -> Result<Vec<LinkedUnit>, LinkerError> {
+) -> Result<Vec<LoadedExport>, LinkerError> {
     if manifest.len > 0 && manifest.ptr.is_null() {
         return Err(LinkerError::InvalidNativeImpl(
             "CManifest has non-zero len with null ptr",
@@ -157,11 +157,13 @@ pub unsafe fn register_manifest(
 
     // Phase 2: atomically commit all units to `registry`, then install host Collapse entries.
     let mut install_plan = Vec::new();
+    let mut exports = Vec::with_capacity(staged.units.len());
     let mut commit_batch = Vec::with_capacity(staged.units.len());
     for unit in staged.units {
         if let (Some(kernel), Some((shape, digest, native))) = (&unit.body, unit.host_install) {
             install_plan.push((kernel.clone(), shape, digest, native));
         }
+        exports.push(unit.export);
         commit_batch.push((unit.contract, unit.body, unit.impls));
     }
 
@@ -179,7 +181,12 @@ pub unsafe fn register_manifest(
         });
     }
 
-    Ok(committed)
+    let loaded = exports
+        .into_iter()
+        .zip(committed)
+        .map(|(export, unit)| LoadedExport { export, unit })
+        .collect();
+    Ok(loaded)
 }
 
 /// Wrap a process-lifetime resident [`NativeImpl`] (such as one loaded via
@@ -209,6 +216,7 @@ pub unsafe fn compiled_kernel_from_impl(
 
 struct ValidatedUnit {
     contract: Contract,
+    export: ExportBinding,
     body: Option<Kernel>,
     impls: Vec<NativeImpl>,
     host_install: Option<(LatticeShape, u64, NativeImpl)>,
@@ -251,7 +259,11 @@ impl<'a> StagedManifest<'a> {
             // SAFETY: `validate_external_desc` checked `meta_ptr` non-null; caller guarantees validity.
             unsafe { core::slice::from_raw_parts(desc.meta_ptr, desc.meta_len) }
         };
-        let (contract, wire_ir) = decode_metadata(meta_bytes)?;
+        let UnitMetadata {
+            contract,
+            export,
+            body: wire_ir,
+        } = decode_metadata(meta_bytes)?;
 
         if desc.portable_key != contract.portable_key.bits() {
             return Err(LinkerError::InvalidNativeImpl(
@@ -279,9 +291,9 @@ impl<'a> StagedManifest<'a> {
             ));
         }
 
-        // Cross-check C-ABI entry name and parameter descriptors against `.pixelflow` Contract.
+        // Cross-check C-ABI entry name and parameter descriptors against `.pixelflow` ExportBinding.
         // SAFETY: caller upholds pointer validity for `name_ptr` and `params_ptr`.
-        unsafe { validate_c_name_and_params(desc, &contract)? };
+        unsafe { validate_c_name_and_params(desc, &export)? };
 
         let mut impls = Vec::with_capacity(desc.entries_len);
         for j in 0..desc.entries_len {
@@ -349,18 +361,28 @@ impl<'a> StagedManifest<'a> {
                     }
                     ExtentSpec::Dynamic => None,
                 };
+                let kref = KernelStore::intern(&kernel);
                 self.staged_refs
-                    .insert(contract.portable_key, Some(KernelStore::intern(&kernel)));
+                    .entry(contract.portable_key)
+                    .and_modify(|slot| {
+                        if slot.is_none() {
+                            *slot = Some(kref.clone());
+                        }
+                    })
+                    .or_insert(Some(kref));
                 (Some(kernel), install)
             }
             None => {
-                self.staged_refs.insert(contract.portable_key, None);
+                self.staged_refs
+                    .entry(contract.portable_key)
+                    .or_insert(None);
                 (None, None)
             }
         };
 
         self.units.push(ValidatedUnit {
             contract,
+            export,
             body,
             impls,
             host_install,
@@ -387,7 +409,7 @@ fn select_host_collapse(impls: &[NativeImpl], host_isa: IsaTag) -> Option<Native
 
 unsafe fn validate_c_name_and_params(
     desc: &ExternalKernelDesc,
-    contract: &Contract,
+    export: &ExportBinding,
 ) -> Result<(), LinkerError> {
     let c_name = if desc.name_ptr.is_null() {
         None
@@ -405,18 +427,18 @@ unsafe fn validate_c_name_and_params(
         })?;
         Some(s)
     };
-    if c_name != contract.entry_name.as_deref() {
+    if c_name != export.entry_name.as_deref() {
         return Err(LinkerError::InvalidNativeImpl(
-            "ExternalKernelDesc entry name disagrees with .pixelflow Contract",
+            "ExternalKernelDesc entry name disagrees with .pixelflow ExportBinding",
         ));
     }
 
-    if desc.params_len != contract.parameters.len() {
+    if desc.params_len != export.parameters.len() {
         return Err(LinkerError::InvalidNativeImpl(
-            "ExternalKernelDesc params_len disagrees with .pixelflow Contract",
+            "ExternalKernelDesc params_len disagrees with .pixelflow ExportBinding",
         ));
     }
-    for (idx, expected) in contract.parameters.iter().enumerate() {
+    for (idx, expected) in export.parameters.iter().enumerate() {
         // SAFETY: `validate_external_desc` checked `params_ptr` non-null when `params_len > 0`.
         let param_ptr = unsafe { desc.params_ptr.add(idx) };
         let raw_bytes = param_ptr.cast::<u8>();

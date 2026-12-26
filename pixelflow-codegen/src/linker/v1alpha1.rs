@@ -738,7 +738,7 @@ impl AlgebraicAssumptions {
 /// in `ctx[0]`.
 pub const PARAM_SLOT_DROPPED: u32 = u32::MAX;
 
-/// One declared parameter binding on a [`Contract`], in declaration order.
+/// One declared parameter binding on an [`ExportBinding`], in declaration order.
 ///
 /// Maps a declared parameter (or flattened record field `param.field`) to its
 /// runtime slot index in `ctx[0]` (`Contract::signature.uniforms`), or `None`
@@ -751,6 +751,65 @@ pub struct ParamBinding {
     pub sort: UniformSort,
     /// Runtime uniform slot index in `ctx[0]`, or `None` if dropped.
     pub slot: Option<u32>,
+}
+
+/// How a specific artifact exports a kernel: its entry name and its
+/// declaration-order mapping from declared parameters to runtime `ctx[0]` slots.
+///
+/// Kept distinct from [`Contract`] because a [`Contract`] describes *what* a
+/// kernel computes (and governs [`PortableKey`] identity and
+/// [`crate::linker::LinkRegistry`] collision checks), whereas an
+/// [`ExportBinding`] describes *how* one library names and binds that
+/// computation. Two exports with identical maths (such as `left(k) = X * k`
+/// and `right(m) = X * m`, or two record fields with equal bodies) share one
+/// [`Contract`] and [`PortableKey`] without colliding, while each export keeps
+/// its own name and parameter-to-slot table.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ExportBinding {
+    /// Optional exported entry name (e.g. `"ring"` or `"bounds.lo"` for `.pf` entries).
+    pub entry_name: Option<String>,
+    /// Declared parameter bindings in declaration order, mapping each parameter
+    /// to its runtime `ctx[0]` slot (or `None` if dropped).
+    pub parameters: Vec<ParamBinding>,
+}
+
+impl ExportBinding {
+    /// Create an unnamed export binding with no declared parameters.
+    #[must_use]
+    pub const fn anonymous() -> Self {
+        Self {
+            entry_name: None,
+            parameters: Vec::new(),
+        }
+    }
+
+    /// Attach an exported entry name to this binding.
+    #[must_use]
+    pub fn with_entry_name(mut self, name: impl Into<String>) -> Self {
+        self.entry_name = Some(name.into());
+        self
+    }
+
+    /// Attach declaration-order parameter-to-slot bindings.
+    #[must_use]
+    pub fn with_parameters(mut self, parameters: Vec<ParamBinding>) -> Self {
+        self.parameters = parameters;
+        self
+    }
+
+    /// Look up the runtime `ctx[0]` slot for a declared parameter by `name`.
+    ///
+    /// Returns:
+    /// - `None` if `name` is not declared on this export.
+    /// - `Some(None)` if `name` was declared but dropped (unused) by compilation.
+    /// - `Some(Some(slot))` if `name` is bound to `ctx[0][slot]`.
+    #[must_use]
+    pub fn param_slot(&self, name: &str) -> Option<Option<u32>> {
+        self.parameters
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| p.slot)
+    }
 }
 
 /// Compute declaration-order [`ParamBinding`]s mapping each declared uniform
@@ -798,15 +857,14 @@ pub fn param_bindings_for_kernel(
 }
 
 /// Portable semantic contract carried by every linked kernel unit.
+///
+/// Describes *what* a kernel computes (structural identity, I/O signature,
+/// variance dependencies, cost matrix, and assumptions) — never how a
+/// particular library names its exports or parameters (see [`ExportBinding`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Contract {
     /// Stable 64-bit structural + ABI digest.
     pub portable_key: PortableKey,
-    /// Optional exported entry name (e.g. `"ring"` or `"bounds.lo"` for `.pf` entries).
-    pub entry_name: Option<String>,
-    /// Declared parameter bindings in declaration order, mapping each parameter
-    /// to its runtime `ctx[0]` slot (or `None` if dropped).
-    pub parameters: Vec<ParamBinding>,
     /// Typed I/O and slot schema.
     pub signature: KernelSignature,
     /// Output variance and coordinate pullback map.
@@ -861,41 +919,11 @@ impl Contract {
         let cost_matrix = Some(CostMatrix::from_term(term));
         Self {
             portable_key,
-            entry_name: None,
-            parameters: Vec::new(),
             signature,
             dependencies,
             cost_matrix,
             assumptions: AlgebraicAssumptions::STANDARD,
         }
-    }
-
-    /// Attach an exported entry name to this contract.
-    #[must_use]
-    pub fn with_entry_name(mut self, name: impl Into<String>) -> Self {
-        self.entry_name = Some(name.into());
-        self
-    }
-
-    /// Attach declaration-order parameter-to-slot bindings to this contract.
-    #[must_use]
-    pub fn with_parameters(mut self, parameters: Vec<ParamBinding>) -> Self {
-        self.parameters = parameters;
-        self
-    }
-
-    /// Look up the runtime `ctx[0]` slot for a declared parameter by `name`.
-    ///
-    /// Returns:
-    /// - `None` if `name` is not declared on this contract.
-    /// - `Some(None)` if `name` was declared but dropped (unused) by compilation.
-    /// - `Some(Some(slot))` if `name` is bound to `ctx[0][slot]`.
-    #[must_use]
-    pub fn param_slot(&self, name: &str) -> Option<Option<u32>> {
-        self.parameters
-            .iter()
-            .find(|p| p.name == name)
-            .map(|p| p.slot)
     }
 }
 

@@ -12,11 +12,12 @@ use pixelflow_codegen::isa;
 use pixelflow_codegen::jit_cache;
 use pixelflow_codegen::linker::{
     ABI_MAGIC, ABI_VERSION, ABI_VERSION_TAG, AbiKind, AbiStage, AbiVersion, CEntryPoint, CManifest,
-    DynamicLinker, ExtentSpec, ExternalKernelDesc, FLAG_HAS_COST_MATRIX, FLAG_HAS_IR_BODY,
-    ImplTarget, InliningLinker, IsaTag, KERNEL_CODE_ALIGN, KernelFn, LinkRegistry, LinkerError,
-    ObjectArch, ObjectCodeEntry, ObjectFormat, ObjectTarget, ObjectUnit, PortableKey,
-    StaticLinkScope, StaticLinker, compiled_kernel_from_impl, emit_object, encode_metadata,
-    link_shared_object, load_shared_object, register_manifest, write_object,
+    DynamicLinker, ExportBinding, ExtentSpec, ExternalKernelDesc, FLAG_HAS_COST_MATRIX,
+    FLAG_HAS_IR_BODY, ImplTarget, InliningLinker, IsaTag, KERNEL_CODE_ALIGN, KernelFn,
+    LinkRegistry, LinkerError, ObjectArch, ObjectCodeEntry, ObjectFormat, ObjectTarget, ObjectUnit,
+    PortableKey, StaticLinkScope, StaticLinker, UnitMetadata, compiled_kernel_from_impl,
+    emit_object, encode_metadata, link_shared_object, load_shared_object, register_manifest,
+    write_object,
 };
 use pixelflow_ir::arena::{ExprArena, UniformDecl, UniformIdentity};
 use pixelflow_ir::kind::OpKind;
@@ -117,7 +118,7 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
     // SAFETY: `dylib_path` was just emitted and linked by this test from trusted AOT code.
     let loaded = unsafe { load_shared_object(&dylib_path, &registry) }.expect("load shared object");
     assert_eq!(loaded.len(), 1);
-    let unit = &loaded[0];
+    let unit = &loaded[0].unit;
     assert_eq!(
         unit.contract.portable_key,
         static_artifact.contract.portable_key
@@ -340,7 +341,7 @@ fn version_mismatch_and_opaque_unit_behavior() {
     let loaded =
         unsafe { load_shared_object(&opaque_dylib, &registry) }.expect("load opaque shared object");
     assert_eq!(loaded.len(), 1);
-    let unit = &loaded[0];
+    let unit = &loaded[0].unit;
     assert!(unit.body.is_none());
     assert!(unit.kernel_ref.is_none());
     let key = unit.contract.portable_key;
@@ -528,7 +529,11 @@ fn failed_loads_reject_foreign_tier_bad_digest_and_tampered_key_atomically() {
 
     // 3. Manifest whose only entry is for a foreign CPU tier must be rejected loudly (I1)
     //    and leave `registry` untouched.
-    let meta = encode_metadata(&static_artifact.contract, Some(&static_artifact.body));
+    let meta = encode_metadata(&UnitMetadata {
+        contract: static_artifact.contract.clone(),
+        export: ExportBinding::anonymous(),
+        body: Some(static_artifact.body),
+    });
     // SAFETY: Never invoked; `register_manifest` rejects before installation.
     let aligned_dummy: KernelFn =
         unsafe { core::mem::transmute::<usize, KernelFn>(16 * KERNEL_CODE_ALIGN) };

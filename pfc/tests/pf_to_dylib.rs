@@ -116,7 +116,7 @@ fn pf_to_dylib_dynamic_and_static_inlining_bit_exact() {
     // SAFETY: `dylib_path` was just compiled by `pfc` from trusted `.pf` source in this test.
     let loaded = unsafe { load_shared_object(&dylib_path, &registry) }.expect("load_shared_object");
     assert_eq!(loaded.len(), 1);
-    let unit = &loaded[0];
+    let unit = &loaded[0].unit;
     assert!(unit.body.is_some());
     assert!(unit.kernel_ref.is_some());
 
@@ -315,7 +315,7 @@ fn no_ir_produces_opaque_shared_object_that_runs_bit_exact_and_refuses_inlining(
     let loaded =
         unsafe { load_shared_object(&dylib_path, &registry) }.expect("load opaque shared object");
     assert_eq!(loaded.len(), 1);
-    let unit = &loaded[0];
+    let unit = &loaded[0].unit;
     assert!(unit.body.is_none());
     assert!(unit.kernel_ref.is_none());
     let key = unit.contract.portable_key;
@@ -413,29 +413,29 @@ fn pfc_exposes_parameter_slot_bindings_for_reordered_and_dropped_params() {
     // SAFETY: `dylib_path` was just compiled by `pfc` from trusted `.pf` source in this test.
     let loaded = unsafe { load_shared_object(&dylib_path, &registry) }.expect("load shared object");
     assert_eq!(loaded.len(), 1);
-    let unit = &loaded[0];
+    let entry = &loaded[0];
+    let export = &entry.export;
+    let unit = &entry.unit;
 
     // Verify entry name and declaration-order parameter bindings (B1).
-    assert_eq!(unit.contract.entry_name.as_deref(), Some("linear"));
-    assert_eq!(unit.contract.parameters.len(), 3);
-    assert_eq!(unit.contract.parameters[0].name, "unused");
-    assert_eq!(unit.contract.parameters[0].sort, UniformSort::Real);
-    assert_eq!(unit.contract.parameters[0].slot, None);
-    assert_eq!(unit.contract.parameters[1].name, "a");
-    assert_eq!(unit.contract.parameters[2].name, "b");
+    assert_eq!(export.entry_name.as_deref(), Some("linear"));
+    assert_eq!(export.parameters.len(), 3);
+    assert_eq!(export.parameters[0].name, "unused");
+    assert_eq!(export.parameters[0].sort, UniformSort::Real);
+    assert_eq!(export.parameters[0].slot, None);
+    assert_eq!(export.parameters[1].name, "a");
+    assert_eq!(export.parameters[2].name, "b");
 
     // `b` is used first so it lands in slot 0; `a` lands in slot 1; `unused` is dropped.
-    let slot_a = unit
-        .contract
+    let slot_a = export
         .param_slot("a")
         .expect("a declared")
         .expect("a active") as usize;
-    let slot_b = unit
-        .contract
+    let slot_b = export
         .param_slot("b")
         .expect("b declared")
         .expect("b active") as usize;
-    assert_eq!(unit.contract.param_slot("unused"), Some(None));
+    assert_eq!(export.param_slot("unused"), Some(None));
     assert_eq!(
         slot_b, 0,
         "first-used parameter `b` lands in runtime slot 0"
@@ -569,5 +569,223 @@ fn emit_shared_links_requested_arch_or_refuses_loudly() {
             );
             assert!(!cross_out.exists());
         }
+    }
+}
+
+/// Two distinct entries in one module with identical canonical maths and signature.
+const SAME_MATH_PAIR_PF: &str = r#"
+pub fn left(k: f32) -> f32 { X * k }
+pub fn right(m: f32) -> f32 { X * m }
+"#;
+
+/// First of two separate libraries with identical canonical maths but different
+/// parameter lists (reordered + dropped vs direct).
+const LIB_F_PF: &str = r#"
+pub fn f(a: f32, b: f32, unused: f32) -> f32 { X * b - a }
+"#;
+
+const LIB_G_PF: &str = r#"
+pub fn g(p: f32, q: f32) -> f32 { X * p - q }
+"#;
+
+/// A record-returning entry whose two fields have identical bodies.
+const DUP_RECORD_PF: &str = r#"
+struct Pair {
+    lo: f32,
+    hi: f32,
+}
+
+pub fn dup(v: f32) -> Pair {
+    Pair {
+        lo: X + v,
+        hi: X + v,
+    }
+}
+"#;
+
+fn run_pfc_shared(pf_path: &std::path::Path, out_path: &std::path::Path, extent: &str) {
+    let output = Command::new(env!("CARGO_BIN_EXE_pfc"))
+        .arg(pf_path)
+        .arg("--emit")
+        .arg("shared")
+        .arg("--extent")
+        .arg(extent)
+        .arg("-o")
+        .arg(out_path)
+        .output()
+        .expect("invoke pfc");
+    assert!(
+        output.status.success(),
+        "pfc failed for {}: stdout={}, stderr={}",
+        pf_path.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn entries_with_identical_math_load_without_collision_and_keep_distinct_bindings() {
+    let extent = [16u32, 4u32];
+    let width = extent[0] as usize;
+    let height = extent[1] as usize;
+    let pitch = width;
+
+    let format = ObjectFormat::host();
+    let host_isa = IsaTag::from(isa::detect());
+    let target_impl = ImplTarget {
+        isa: host_isa,
+        abi: AbiKind::Collapse,
+        extent: ExtentSpec::Fixed(extent),
+    };
+
+    let dir = TempDir::new("same_math_exports");
+
+    // 1. Same library: `left(k) = X * k` and `right(m) = X * m`.
+    let pair_pf = dir.path.join("pair.pf");
+    let pair_lib = dir.path.join(format!("libpair.{}", shared_ext(format)));
+    std::fs::write(&pair_pf, SAME_MATH_PAIR_PF).expect("write pair.pf");
+    run_pfc_shared(&pair_pf, &pair_lib, "16x4");
+
+    let registry = LinkRegistry::new();
+    // SAFETY: `pair_lib` was just compiled by `pfc` from trusted `.pf` source in this test.
+    let loaded_pair =
+        unsafe { load_shared_object(&pair_lib, &registry) }.expect("load pair library");
+    assert_eq!(loaded_pair.len(), 2);
+    assert_eq!(
+        registry.len(),
+        1,
+        "identical canonical maths share one PortableKey unit in LinkRegistry"
+    );
+    assert_eq!(
+        loaded_pair[0].unit.contract.portable_key,
+        loaded_pair[1].unit.contract.portable_key
+    );
+
+    let left = loaded_pair
+        .iter()
+        .find(|e| e.export.entry_name.as_deref() == Some("left"))
+        .expect("left export present");
+    let right = loaded_pair
+        .iter()
+        .find(|e| e.export.entry_name.as_deref() == Some("right"))
+        .expect("right export present");
+    assert_eq!(left.export.param_slot("k"), Some(Some(0)));
+    assert_eq!(left.export.param_slot("m"), None);
+    assert_eq!(right.export.param_slot("m"), Some(Some(0)));
+    assert_eq!(right.export.param_slot("k"), None);
+
+    // Execute both via their own parameter slot bindings.
+    let origin = [0.0f32, 0.0f32];
+    for (entry, param_name, coeff) in [(left, "k", 3.0f32), (right, "m", 7.0f32)] {
+        let slot = entry
+            .export
+            .param_slot(param_name)
+            .expect("param declared")
+            .expect("param active") as usize;
+        let mut uniforms = vec![0.0f32; entry.unit.contract.signature.uniforms.len()];
+        uniforms[slot] = coeff;
+        let native = entry
+            .unit
+            .select_impl(target_impl)
+            .expect("host native impl");
+        let ctx = [uniforms.as_ptr(), origin.as_ptr()];
+        let mut out = vec![0.0f32; width * height];
+        // SAFETY: validated `Collapse` kernel for `[16, 4]` with 0 tables.
+        unsafe {
+            (native.entry)(ctx.as_ptr(), out.as_mut_ptr(), pitch);
+        }
+        for (x, &got) in out.iter().enumerate().take(width) {
+            assert_eq!(got.to_bits(), ((x as f32) * coeff).to_bits());
+        }
+    }
+
+    // 2. Across separate libraries into the SAME registry:
+    //    `f(a, b, unused) = X * b - a` and `g(p, q) = X * p - q`.
+    let f_pf = dir.path.join("f.pf");
+    let g_pf = dir.path.join("g.pf");
+    let f_lib = dir.path.join(format!("libf.{}", shared_ext(format)));
+    let g_lib = dir.path.join(format!("libg.{}", shared_ext(format)));
+    std::fs::write(&f_pf, LIB_F_PF).expect("write f.pf");
+    std::fs::write(&g_pf, LIB_G_PF).expect("write g.pf");
+    run_pfc_shared(&f_pf, &f_lib, "16x4");
+    run_pfc_shared(&g_pf, &g_lib, "16x4");
+
+    let cross_registry = LinkRegistry::new();
+    // SAFETY: `f_lib` and `g_lib` were just compiled by `pfc` from trusted `.pf` source.
+    let loaded_f = unsafe { load_shared_object(&f_lib, &cross_registry) }.expect("load f library");
+    let loaded_g = unsafe { load_shared_object(&g_lib, &cross_registry) }.expect("load g library");
+    assert_eq!(loaded_f.len(), 1);
+    assert_eq!(loaded_g.len(), 1);
+    assert_eq!(
+        cross_registry.len(),
+        1,
+        "f and g share one PortableKey unit without colliding"
+    );
+    assert_eq!(
+        loaded_f[0].unit.contract.portable_key,
+        loaded_g[0].unit.contract.portable_key
+    );
+
+    // `f` preserves `(a -> 1, b -> 0, unused -> None)`.
+    let exp_f = &loaded_f[0].export;
+    assert_eq!(exp_f.entry_name.as_deref(), Some("f"));
+    assert_eq!(exp_f.param_slot("a"), Some(Some(1)));
+    assert_eq!(exp_f.param_slot("b"), Some(Some(0)));
+    assert_eq!(exp_f.param_slot("unused"), Some(None));
+
+    // `g` preserves `(p -> 0, q -> 1)`.
+    let exp_g = &loaded_g[0].export;
+    assert_eq!(exp_g.entry_name.as_deref(), Some("g"));
+    assert_eq!(exp_g.param_slot("p"), Some(Some(0)));
+    assert_eq!(exp_g.param_slot("q"), Some(Some(1)));
+
+    // Execute both using their respective parameter maps.
+    let mut u_f = vec![0.0f32; loaded_f[0].unit.contract.signature.uniforms.len()];
+    u_f[exp_f.param_slot("a").unwrap().unwrap() as usize] = 100.0;
+    u_f[exp_f.param_slot("b").unwrap().unwrap() as usize] = 1.0;
+    let mut u_g = vec![0.0f32; loaded_g[0].unit.contract.signature.uniforms.len()];
+    u_g[exp_g.param_slot("p").unwrap().unwrap() as usize] = 2.0;
+    u_g[exp_g.param_slot("q").unwrap().unwrap() as usize] = 5.0;
+
+    let native_f = loaded_f[0].unit.select_impl(target_impl).unwrap();
+    let native_g = loaded_g[0].unit.select_impl(target_impl).unwrap();
+    let mut out_f = vec![0.0f32; width * height];
+    let mut out_g = vec![0.0f32; width * height];
+    let ctx_f = [u_f.as_ptr(), origin.as_ptr()];
+    let ctx_g = [u_g.as_ptr(), origin.as_ptr()];
+    // SAFETY: validated `Collapse` kernels for `[16, 4]` with 0 tables.
+    unsafe {
+        (native_f.entry)(ctx_f.as_ptr(), out_f.as_mut_ptr(), pitch);
+        (native_g.entry)(ctx_g.as_ptr(), out_g.as_mut_ptr(), pitch);
+    }
+    for (x, (&got_f, &got_g)) in out_f.iter().zip(&out_g).enumerate().take(width) {
+        assert_eq!(got_f.to_bits(), ((x as f32) - 100.0).to_bits());
+        assert_eq!(got_g.to_bits(), ((x as f32) * 2.0 - 5.0).to_bits());
+    }
+
+    // 3. Record fields with identical bodies (`dup.lo` and `dup.hi`).
+    let rec_pf = dir.path.join("dup.pf");
+    let rec_lib = dir.path.join(format!("libdup.{}", shared_ext(format)));
+    std::fs::write(&rec_pf, DUP_RECORD_PF).expect("write dup.pf");
+    run_pfc_shared(&rec_pf, &rec_lib, "16x4");
+
+    let rec_registry = LinkRegistry::new();
+    // SAFETY: `rec_lib` was just compiled by `pfc` from trusted `.pf` source.
+    let loaded_rec =
+        unsafe { load_shared_object(&rec_lib, &rec_registry) }.expect("load record library");
+    assert_eq!(loaded_rec.len(), 2);
+    assert_eq!(rec_registry.len(), 1);
+    assert_eq!(
+        loaded_rec[0].unit.contract.portable_key,
+        loaded_rec[1].unit.contract.portable_key
+    );
+    let names: Vec<Option<&str>> = loaded_rec
+        .iter()
+        .map(|e| e.export.entry_name.as_deref())
+        .collect();
+    assert!(names.contains(&Some("dup.lo")), "missing dup.lo: {names:?}");
+    assert!(names.contains(&Some("dup.hi")), "missing dup.hi: {names:?}");
+    for e in &loaded_rec {
+        assert_eq!(e.export.param_slot("v"), Some(Some(0)));
     }
 }

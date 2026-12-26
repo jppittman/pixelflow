@@ -23,7 +23,9 @@ pub mod static_link;
 pub mod v1alpha1;
 pub mod wire;
 
-pub use dynamic_link::{DynamicLinker, LinkRegistry, LinkedUnit, validate_external_desc};
+pub use dynamic_link::{
+    DynamicLinker, LinkRegistry, LinkedUnit, LoadedExport, validate_external_desc,
+};
 #[cfg(unix)]
 pub use loader::compiled_kernel_from_impl;
 #[cfg(unix)]
@@ -31,16 +33,18 @@ pub use loader::load_shared_object;
 #[cfg(unix)]
 pub use loader::register_manifest;
 pub use object::{
-    ObjectArch, ObjectCodeEntry, ObjectFormat, ObjectTarget, ObjectUnit, decode_metadata,
-    emit_object, encode_metadata, encode_metadata_with_version, link_shared_object, write_object,
+    ObjectArch, ObjectCodeEntry, ObjectFormat, ObjectTarget, ObjectUnit, UnitMetadata,
+    decode_metadata, emit_object, encode_metadata, encode_metadata_with_version,
+    link_shared_object, write_object,
 };
 pub use static_link::{InliningLinker, StaticArtifact, StaticLinkScope, StaticLinker};
 pub use v1alpha1::{
     ABI_MAGIC, ABI_VERSION, ABI_VERSION_TAG, AbiKind, AbiStage, AbiVersion, AlgebraicAssumptions,
     BufferSchema, CEntryPoint, CManifest, CParamDesc, Contract, CostMatrix, CostMatrixEntry,
-    DependencySummary, DomainSort, ExtentSpec, ExternalKernelDesc, FLAG_HAS_COST_MATRIX,
-    FLAG_HAS_IR_BODY, FieldSort, ImplTarget, IsaTag, KERNEL_CODE_ALIGN, KernelFn, KernelSignature,
-    LinkerError, MANIFEST_SYMBOL, NativeImpl, PARAM_SLOT_DROPPED, ParamBinding, PortableKey,
-    RangeSort, UniformSchema, UniformSort, WireErrorKind, param_bindings_for_kernel,
+    DependencySummary, DomainSort, ExportBinding, ExtentSpec, ExternalKernelDesc,
+    FLAG_HAS_COST_MATRIX, FLAG_HAS_IR_BODY, FieldSort, ImplTarget, IsaTag, KERNEL_CODE_ALIGN,
+    KernelFn, KernelSignature, LinkerError, MANIFEST_SYMBOL, NativeImpl, PARAM_SLOT_DROPPED,
+    ParamBinding, PortableKey, RangeSort, UniformSchema, UniformSort, WireErrorKind,
+    param_bindings_for_kernel,
 };
 pub use wire::{WireIr, decode_bytes, decode_term, encode_term, encode_term_with_ref_key};

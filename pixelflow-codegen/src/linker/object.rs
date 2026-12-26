@@ -36,10 +36,10 @@ use crate::linker::static_link::StaticArtifact;
 use crate::linker::v1alpha1::{
     ABI_MAGIC, ABI_VERSION, AbiKind, AbiVersion, AlgebraicAssumptions, BufferSchema, CEntryPoint,
     CManifest, CParamDesc, Contract, CostMatrix, CostMatrixEntry, DependencySummary, DomainSort,
-    ExtentSpec, ExternalKernelDesc, FLAG_HAS_COST_MATRIX, FLAG_HAS_IR_BODY, FieldSort, IsaTag,
-    KERNEL_CODE_ALIGN, KernelSignature, LinkerError, MANIFEST_SYMBOL, PARAM_SLOT_DROPPED,
-    ParamBinding, PortableKey, RangeSort, UniformSchema, UniformSort, WireErrorKind,
-    variance_from_raw_bits,
+    ExportBinding, ExtentSpec, ExternalKernelDesc, FLAG_HAS_COST_MATRIX, FLAG_HAS_IR_BODY,
+    FieldSort, IsaTag, KERNEL_CODE_ALIGN, KernelSignature, LinkerError, MANIFEST_SYMBOL,
+    PARAM_SLOT_DROPPED, ParamBinding, PortableKey, RangeSort, UniformSchema, UniformSort,
+    WireErrorKind, variance_from_raw_bits,
 };
 use crate::linker::wire::WireIr;
 
@@ -161,12 +161,25 @@ pub struct ObjectUnit {
     pub abi_version: AbiVersion,
     /// Portable semantic contract of the kernel unit.
     pub contract: Contract,
+    /// Export name and declaration-order parameter bindings for this unit.
+    pub export: ExportBinding,
     /// Primary `Collapse` compile-cache digest (`jit_cache::key_digest`).
     pub cache_digest: u64,
     /// Optional Static-Link wire IR body (`None` produces an opaque unit).
     pub body: Option<WireIr>,
     /// Native code realizations for this unit.
     pub entries: Vec<ObjectCodeEntry>,
+}
+
+/// Decoded `.pixelflow` metadata payload for one object/manifest unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnitMetadata {
+    /// Portable semantic contract of the kernel.
+    pub contract: Contract,
+    /// Export name and declaration-order parameter-to-slot bindings.
+    pub export: ExportBinding,
+    /// Optional Static-Link wire IR body (`None` for opaque units).
+    pub body: Option<WireIr>,
 }
 
 impl ObjectUnit {
@@ -181,6 +194,7 @@ impl ObjectUnit {
         Self {
             abi_version: artifact.abi_version,
             contract: artifact.contract,
+            export: ExportBinding::anonymous(),
             cache_digest,
             body: Some(artifact.body),
             entries,
@@ -194,10 +208,18 @@ impl ObjectUnit {
         Self {
             abi_version: ABI_VERSION,
             contract,
+            export: ExportBinding::anonymous(),
             cache_digest,
             body: None,
             entries,
         }
+    }
+
+    /// Attach an [`ExportBinding`] (entry name and declaration-order parameter bindings).
+    #[must_use]
+    pub fn with_export(mut self, export: ExportBinding) -> Self {
+        self.export = export;
+        self
     }
 
     /// Override the stamped [`AbiVersion`] (primarily for version-mismatch testing).
@@ -208,21 +230,20 @@ impl ObjectUnit {
     }
 }
 
-/// Serialize a `v1alpha1` [`Contract`] and optional [`WireIr`] into the
-/// `.pixelflow` section payload format (prefixed with [`ABI_MAGIC`] and
-/// [`ABI_VERSION`]).
+/// Serialize a `v1alpha1` [`UnitMetadata`] ([`Contract`], [`ExportBinding`], and
+/// optional [`WireIr`]) into the `.pixelflow` section payload format (prefixed
+/// with [`ABI_MAGIC`] and [`ABI_VERSION`]).
 #[must_use]
-pub fn encode_metadata(contract: &Contract, body: Option<&WireIr>) -> Vec<u8> {
-    encode_metadata_with_version(ABI_VERSION, contract, body)
+pub fn encode_metadata(meta: &UnitMetadata) -> Vec<u8> {
+    encode_metadata_with_version(ABI_VERSION, meta)
 }
 
-/// Serialize a [`Contract`] and optional [`WireIr`] stamped with `abi_version`.
+/// Serialize a [`UnitMetadata`] stamped with `abi_version`.
 #[must_use]
-pub fn encode_metadata_with_version(
-    abi_version: AbiVersion,
-    contract: &Contract,
-    body: Option<&WireIr>,
-) -> Vec<u8> {
+pub fn encode_metadata_with_version(abi_version: AbiVersion, meta: &UnitMetadata) -> Vec<u8> {
+    let contract = &meta.contract;
+    let export = &meta.export;
+    let body = meta.body.as_ref();
     let mut out = Vec::with_capacity(128);
     out.extend_from_slice(&ABI_MAGIC);
     out.extend_from_slice(&abi_version.to_u32().to_le_bytes());
@@ -296,7 +317,7 @@ pub fn encode_metadata_with_version(
     }
 
     // Option<entry_name>
-    match &contract.entry_name {
+    match &export.entry_name {
         None => out.push(0),
         Some(name) => {
             out.push(1);
@@ -306,8 +327,8 @@ pub fn encode_metadata_with_version(
     }
 
     // ParamBinding list in declaration order
-    out.extend_from_slice(&(contract.parameters.len() as u32).to_le_bytes());
-    for param in &contract.parameters {
+    out.extend_from_slice(&(export.parameters.len() as u32).to_le_bytes());
+    for param in &export.parameters {
         out.extend_from_slice(&(param.name.len() as u32).to_le_bytes());
         out.extend_from_slice(param.name.as_bytes());
         out.push(param.sort as u8);
@@ -328,8 +349,7 @@ pub fn encode_metadata_with_version(
     out
 }
 
-/// Decode and validate a `.pixelflow` metadata payload into a [`Contract`] and
-/// optional [`WireIr`].
+/// Decode and validate a `.pixelflow` metadata payload into a [`UnitMetadata`].
 ///
 /// # Errors
 ///
@@ -337,7 +357,7 @@ pub fn encode_metadata_with_version(
 /// - [`LinkerError::InvalidMagic`] if the 4-byte prefix is not [`ABI_MAGIC`].
 /// - [`LinkerError::VersionMismatch`] if the encoded version does not match [`ABI_VERSION`].
 /// - [`LinkerError::InvalidWireIr`] if any field is truncated, malformed, or has trailing bytes.
-pub fn decode_metadata(bytes: &[u8]) -> Result<(Contract, Option<WireIr>), LinkerError> {
+pub fn decode_metadata(bytes: &[u8]) -> Result<UnitMetadata, LinkerError> {
     let mut cur = MetaCursor::new(bytes);
     let magic = cur.read_array::<4>()?;
     if magic != ABI_MAGIC {
@@ -551,8 +571,6 @@ pub fn decode_metadata(bytes: &[u8]) -> Result<(Contract, Option<WireIr>), Linke
 
     let contract = Contract {
         portable_key,
-        entry_name,
-        parameters,
         signature: KernelSignature {
             domain,
             range,
@@ -563,8 +581,16 @@ pub fn decode_metadata(bytes: &[u8]) -> Result<(Contract, Option<WireIr>), Linke
         cost_matrix,
         assumptions,
     };
+    let export = ExportBinding {
+        entry_name,
+        parameters,
+    };
 
-    Ok((contract, body))
+    Ok(UnitMetadata {
+        contract,
+        export,
+        body,
+    })
 }
 
 /// Emit a relocatable native object file (`.o`) for `target`,
@@ -657,8 +683,12 @@ pub fn emit_object(target: ObjectTarget, units: &[ObjectUnit]) -> Result<Vec<u8>
         }
 
         // Emit `.pixelflow` metadata payload.
-        let meta_bytes =
-            encode_metadata_with_version(unit.abi_version, &unit.contract, unit.body.as_ref());
+        let meta_payload = UnitMetadata {
+            contract: unit.contract.clone(),
+            export: unit.export.clone(),
+            body: unit.body.clone(),
+        };
+        let meta_bytes = encode_metadata_with_version(unit.abi_version, &meta_payload);
         let meta_offset = obj.append_section_data(meta_sec, &meta_bytes, 8);
         let meta_sym = obj.add_symbol(Symbol {
             name: format!("pf_meta_{}_{unit_idx}", unit.contract.portable_key).into_bytes(),
@@ -715,7 +745,7 @@ pub fn emit_object(target: ObjectTarget, units: &[ObjectUnit]) -> Result<Vec<u8>
         };
 
         // Emit NUL-terminated UTF-8 entry name if present.
-        let (name_sym, name_len) = match &unit.contract.entry_name {
+        let (name_sym, name_len) = match &unit.export.entry_name {
             Some(name) => {
                 if name.as_bytes().contains(&0) {
                     return Err(LinkerError::ObjectEmit(String::from(
@@ -742,12 +772,12 @@ pub fn emit_object(target: ObjectTarget, units: &[ObjectUnit]) -> Result<Vec<u8>
         };
 
         // Emit `CParamDesc` array (24 bytes each) in `.data.rel.ro` / `__DATA_CONST,__const`.
-        let params_sym = if unit.contract.parameters.is_empty() {
+        let params_sym = if unit.export.parameters.is_empty() {
             None
         } else {
-            let mut param_name_syms = Vec::with_capacity(unit.contract.parameters.len());
-            let mut params_bytes = Vec::with_capacity(unit.contract.parameters.len() * 24);
-            for (p_idx, param) in unit.contract.parameters.iter().enumerate() {
+            let mut param_name_syms = Vec::with_capacity(unit.export.parameters.len());
+            let mut params_bytes = Vec::with_capacity(unit.export.parameters.len() * 24);
+            for (p_idx, param) in unit.export.parameters.iter().enumerate() {
                 if param.name.as_bytes().contains(&0) {
                     return Err(LinkerError::ObjectEmit(String::from(
                         "parameter name contains interior NUL byte",
@@ -839,7 +869,7 @@ pub fn emit_object(target: ObjectTarget, units: &[ObjectUnit]) -> Result<Vec<u8>
         desc_bytes.extend_from_slice(&0u64.to_le_bytes()); // name_ptr (relocated if Some)
         desc_bytes.extend_from_slice(&(name_len as u64).to_le_bytes());
         desc_bytes.extend_from_slice(&0u64.to_le_bytes()); // params_ptr (relocated if non-empty)
-        desc_bytes.extend_from_slice(&(unit.contract.parameters.len() as u64).to_le_bytes());
+        desc_bytes.extend_from_slice(&(unit.export.parameters.len() as u64).to_le_bytes());
         desc_bytes.extend_from_slice(&0u64.to_le_bytes()); // entries_ptr (relocated)
         desc_bytes.extend_from_slice(&(unit.entries.len() as u64).to_le_bytes());
         desc_bytes.extend_from_slice(&0u64.to_le_bytes()); // meta_ptr (relocated)
@@ -1165,9 +1195,8 @@ mod tests {
         let sy = arena.push_unary(OpKind::Sqrt, y);
         let root = arena.push_binary(OpKind::Add, prod, sy);
         let kernel = Kernel::from_parts(arena, root);
-        let mut artifact = StaticArtifact::from_kernel(&kernel);
-        artifact.contract = artifact
-            .contract
+        let artifact = StaticArtifact::from_kernel(&kernel);
+        let export = ExportBinding::anonymous()
             .with_entry_name("sample_entry")
             .with_parameters(alloc::vec![
                 ParamBinding {
@@ -1182,19 +1211,30 @@ mod tests {
                 },
             ]);
 
-        let encoded = encode_metadata(&artifact.contract, Some(&artifact.body));
-        let (decoded_contract, decoded_body) = decode_metadata(&encoded).expect("metadata decodes");
-        assert_eq!(decoded_contract, artifact.contract);
-        assert_eq!(decoded_contract.entry_name.as_deref(), Some("sample_entry"));
-        assert_eq!(decoded_contract.param_slot("dropped_param"), Some(None));
-        assert_eq!(decoded_contract.param_slot("scale"), Some(Some(0)));
-        assert_eq!(decoded_body, Some(artifact.body));
+        let meta = UnitMetadata {
+            contract: artifact.contract.clone(),
+            export: export.clone(),
+            body: Some(artifact.body.clone()),
+        };
+        let encoded = encode_metadata(&meta);
+        let decoded = decode_metadata(&encoded).expect("metadata decodes");
+        assert_eq!(decoded.contract, artifact.contract);
+        assert_eq!(decoded.export, export);
+        assert_eq!(decoded.export.entry_name.as_deref(), Some("sample_entry"));
+        assert_eq!(decoded.export.param_slot("dropped_param"), Some(None));
+        assert_eq!(decoded.export.param_slot("scale"), Some(Some(0)));
+        assert_eq!(decoded.body, Some(artifact.body));
 
-        let opaque_encoded = encode_metadata(&artifact.contract, None);
-        let (opaque_contract, opaque_body) =
-            decode_metadata(&opaque_encoded).expect("opaque metadata decodes");
-        assert_eq!(opaque_contract, artifact.contract);
-        assert_eq!(opaque_body, None);
+        let opaque_meta = UnitMetadata {
+            contract: artifact.contract.clone(),
+            export: export.clone(),
+            body: None,
+        };
+        let opaque_encoded = encode_metadata(&opaque_meta);
+        let opaque_decoded = decode_metadata(&opaque_encoded).expect("opaque metadata decodes");
+        assert_eq!(opaque_decoded.contract, artifact.contract);
+        assert_eq!(opaque_decoded.export, export);
+        assert_eq!(opaque_decoded.body, None);
     }
 
     fn elf64_find_section(bytes: &[u8], target_name: &str) -> Option<(u32, u64)> {

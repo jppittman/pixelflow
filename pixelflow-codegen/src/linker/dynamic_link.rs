@@ -16,9 +16,22 @@ use std::sync::Mutex;
 use pixelflow_ir::{Kernel, KernelKey, KernelRef, KernelStore};
 
 use crate::linker::v1alpha1::{
-    ABI_MAGIC, ABI_VERSION, AbiVersion, Contract, ExtentSpec, ExternalKernelDesc, ImplTarget,
-    LinkerError, NativeImpl, PortableKey,
+    ABI_MAGIC, ABI_VERSION, AbiVersion, Contract, ExportBinding, ExtentSpec, ExternalKernelDesc,
+    ImplTarget, LinkerError, NativeImpl, PortableKey,
 };
+
+/// One exported entry returned by loading a manifest or shared object.
+///
+/// Pairs the library's own [`ExportBinding`] (exported name and
+/// declaration-order parameter-to-slot map) with the committed [`LinkedUnit`]
+/// (whose [`Contract`] and [`PortableKey`] describe the shared computation).
+#[derive(Clone, Debug)]
+pub struct LoadedExport {
+    /// How this manifest entry names and binds the kernel's parameters.
+    pub export: ExportBinding,
+    /// The registered computation unit backing this export.
+    pub unit: LinkedUnit,
+}
 
 /// A registered kernel unit inside a [`DynamicLinker`] / [`LinkRegistry`].
 #[derive(Clone)]
@@ -303,11 +316,23 @@ impl LinkRegistry {
             }
         }
 
-        // Phase 2: commit all units cleanly, merging both body and impls on updates.
-        let mut out = Vec::with_capacity(prepared.len());
+        // Phase 2: commit all units cleanly, merging both body and impls on updates,
+        // then return each entry's final merged `LinkedUnit` in manifest order.
+        let mut keys = Vec::with_capacity(prepared.len());
         for staged in prepared {
-            out.push(apply_unit_locked(&mut guard, staged));
+            keys.push(staged.contract.portable_key);
+            let _ = apply_unit_locked(&mut guard, staged);
         }
+        let out = keys
+            .into_iter()
+            .map(|key| {
+                guard
+                    .by_portable
+                    .get(&key)
+                    .expect("unit just committed")
+                    .clone()
+            })
+            .collect();
         Ok(out)
     }
 }
@@ -517,8 +542,6 @@ mod tests {
         let key = PortableKey::from_bits(0xBEEF_CAFE_0000_0042);
         let contract = Contract {
             portable_key: key,
-            entry_name: None,
-            parameters: Vec::new(),
             signature: KernelSignature {
                 domain: DomainSort::R2,
                 range: RangeSort::Real,
