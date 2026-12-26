@@ -91,3 +91,61 @@ invoke more than one bounded search. Report wall time and overruns
 separately from the 768-application limit per search. Keep the heads
 frozen on held-out inputs. Neither a changed rank nor a changed archive
 establishes an execution gain.
+
+## Delayed credit on measured programs
+
+When a scheduler is installed, the `exploration.refresh` row exposes the
+raw count to the scheduler once per sweep. Returning the score keeps the
+existing schedule. Returning a different count changes the batch size
+within the same hard limits. The observer records both the price and
+the applied count. The runner regression uses two slots, admits one edit,
+then requests a hundred with one left. It commits exactly two.
+
+The [delayed-credit study](../../pixelflow-pipeline/examples/joint/train/attention/preunion/path_experiment/unlock.rs)
+uses the training partition. An edit A exposes a bound action B that was
+absent at the original site and remains absent after a control C. No
+measurement is assigned to the impossible sequence C then B. Instead
+a common legal action D completes both controls. A and C alone, A then D,
+C then D and neutral must emit the same machine code. A then B must differ
+from every one-step image. This establishes a delayed difference in
+emitted code under the sampled bindings. Timing determines its sign.
+
+There are two different training questions.
+
+* Pair training compares A against C and B against D. Each pair carries
+  the same measured terminal preference. Report one independent result per
+  kernel. Neither comparison prices every other competing match.
+* To test capacity, take one measured winning sequence per kernel.
+  On each of its frontiers, solve for a Boolean linear head giving the
+  selected match priority zero and every earlier match priority one.
+  Stable ties allow later matches either priority. The solver reports the
+  first inconsistent constraint. The joint fit admits complete paths in
+  corpus order and replays every case, including rejected cases. It does
+  not estimate the maximum consistent subset.
+
+The [ordered view](../../pixelflow-pipeline/examples/joint/train/attention/preunion/path_experiment/ordered.rs)
+uses the bound member and predicted replacement. Edge endpoints use
+local encounter order, with one slot per shared producer. It reads a
+representative of each input class. Rule identity conditions the addresses.
+There is no source name, whole-expression digest or timing in a query.
+The offline continuation probe uses observed later rule families and
+cannot be loaded as a live policy.
+
+The [word kernel](../../pixelflow-pipeline/examples/joint/train/attention/paths/packed.rs)
+computes the GF(2) parity of active coefficients for up to 32 matches
+per call. In the [live replay](../../pixelflow-pipeline/examples/joint/train/attention/preunion/path_experiment/check.rs)
+the rank hook supplies one match per call. The host gathers membership,
+solves the training constraints, maintains the graph, and enforces legality.
+One compiled scorer serves both steps and all kernels. Both arms update
+after each of the first two commits. Subsequent rounds use neutral scores
+and request 192 admissions. The two-bit input is the remaining length of
+the taught prefix. A 768-application replay tests whether that prefix
+survives further search. It does not train a 768-step policy.
+
+The experiment commands under `joint_credit preunion` use fresh output files.
+`paths-mine` produces the inventory. `paths-delay` reads it and measures the
+matched continuations. `paths-overfit` and `paths-frontier` consume the
+same selected `cases.json`. `paths-check` also reads the fitted
+`frontier-ordered.json` and verifies the real journal and native image.
+Fresh windows test timing repeatability on deliberately selected training
+inputs. They provide no held-out estimate.

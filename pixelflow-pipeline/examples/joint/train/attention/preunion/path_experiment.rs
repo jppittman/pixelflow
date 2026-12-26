@@ -4,6 +4,10 @@ use super::super::paths::{self, Clocks, Key, Mode, Pair};
 use super::*;
 use pixelflow_pipeline::jit_bench::lattice::Trial;
 use std::num::NonZeroU64;
+mod ordered;
+use ordered::View;
+mod check;
+mod unlock;
 
 pub(super) struct Run {
     pub cap: u64,
@@ -32,6 +36,7 @@ struct Branch {
 
 #[derive(Clone)]
 struct Control {
+    view: View,
     cap: u64,
     cadence: NonZeroU64,
     policy: Option<Arc<paths::Head>>,
@@ -42,6 +47,7 @@ impl Control {
         assert!(cap > 0 && cadence <= cap);
         Self {
             cap,
+            view: View::Immediate,
             cadence: NonZeroU64::new(cadence).expect("zero refresh interval"),
             policy: None,
         }
@@ -55,13 +61,14 @@ impl Control {
         let policy = self.policy.clone();
         let forced = prefix.to_vec();
         let cap = self.cap;
+        let view = self.view;
 
         let model = platform_search_model()
             .clone()
             .with_refresh_interval(self.cadence)
             .with_edit_priority(move |edit| {
                 let remaining = edit.remaining;
-                let key = Key::observe(&edit);
+                let key = view.observe(&edit);
                 let here = Choice {
                     target: edit.target,
                     key,
@@ -176,6 +183,11 @@ fn inspect(dir: &Path) {
 
 pub(super) fn run(mode: &str, dir: &Path) {
     match mode {
+        "paths-mine" => unlock::mine(dir),
+        "paths-delay" => unlock::challenge(dir),
+        "paths-overfit" => unlock::overfit(dir),
+        "paths-check" => check::replay(dir),
+        "paths-frontier" => unlock::frontier(dir),
         "paths-inspect" => inspect(dir),
         "paths-fit" => train(dir),
         "paths-corpus" => corpus(dir, Inventory::First),
@@ -293,61 +305,64 @@ impl Credit {
     }
 
     fn clocks(&mut self, arms: [&Product; 2]) -> (Clocks, Value) {
-        // All arms here relink to the very same caller. A code replica
-        // can cancel before sampling only with precisely the same slots.
-        assert_eq!(
-            arms[0].a.uniforms(),
-            arms[1].a.uniforms(),
-            "matched continuations changed caller slots"
-        );
-        if arms[0].image == arms[1].image {
-            return (
-                Clocks {
-                    same_image: true,
-                    windows: [[0; 2]; 2],
-                },
-                json!([]),
-            );
-        }
-        let mut windows = [[0; 2]; 2];
-        let mut samples = Vec::new();
-        // select_with emits the selected term under FrameImages::new(None),
-        // which resolves to the host platform model. Verify each timed image
-        // against its own budgeted emission before either clock window runs.
-        let images = arms.map(|p| p.image.as_slice());
-        for (w, slot) in windows.iter_mut().enumerate() {
-            let run = self
-                .clock
-                .interleave_checked(
-                    arms.map(|p| (&p.a, p.r, platform_search_model())),
-                    &images,
-                    Trial {
-                        shape: SHAPE,
-                        seed: 8001 + 2 * self.pairs.len() as u64 + w as u64,
-                        rounds: 31,
-                    },
-                )
-                .expect("matched terminal clock");
-            assert_ne!(
-                run.timings[1].identical_to, run.timings[0].identical_to,
-                "distinct checked images reported as replicas"
-            );
-            for (arm, t) in run.timings.iter().enumerate() {
-                let mut values = t.samples.iter().map(|x| ticks(x.get())).collect::<Vec<_>>();
-                values.sort_unstable();
-                assert_eq!(values.len(), 31);
-                slot[arm] = values[15];
-            }
-            samples.push(joint_sweep::timings(&run));
-        }
-        (
-            Clocks {
-                same_image: false,
-                windows,
-            },
-            Value::Array(samples),
-        )
+        measured(&mut self.clock, arms, self.pairs.len())
     }
+}
+
+fn measured(clock: &mut BenchSession, arms: [&Product; 2], number: usize) -> (Clocks, Value) {
+    // All arms here relink to the very same caller. A code replica
+    // can cancel before sampling only with precisely the same slots.
+    assert_eq!(
+        arms[0].a.uniforms(),
+        arms[1].a.uniforms(),
+        "matched continuations changed caller slots"
+    );
+    if arms[0].image == arms[1].image {
+        return (
+            Clocks {
+                same_image: true,
+                windows: [[0; 2]; 2],
+            },
+            json!([]),
+        );
+    }
+    let mut windows = [[0; 2]; 2];
+    let mut samples = Vec::new();
+    // select_with emits the selected term under FrameImages::new(None),
+    // which resolves to the host platform model. Verify each timed image
+    // against its own budgeted emission before either clock window runs.
+    let images = arms.map(|p| p.image.as_slice());
+    for (w, slot) in windows.iter_mut().enumerate() {
+        let run = clock
+            .interleave_checked(
+                arms.map(|p| (&p.a, p.r, platform_search_model())),
+                &images,
+                Trial {
+                    shape: SHAPE,
+                    seed: 8001 + 2 * number as u64 + w as u64,
+                    rounds: 31,
+                },
+            )
+            .expect("matched terminal clock");
+        assert_ne!(
+            run.timings[1].identical_to, run.timings[0].identical_to,
+            "distinct checked images reported as replicas"
+        );
+        for (arm, t) in run.timings.iter().enumerate() {
+            let mut values = t.samples.iter().map(|x| ticks(x.get())).collect::<Vec<_>>();
+            values.sort_unstable();
+            assert_eq!(values.len(), 31);
+            slot[arm] = values[15];
+        }
+        samples.push(joint_sweep::timings(&run));
+    }
+    (
+        Clocks {
+            same_image: false,
+            windows,
+        },
+        Value::Array(samples),
+    )
 }
 
 fn train(dir: &Path) {
