@@ -690,9 +690,13 @@ sweep has support, `nominations-<pass>.json` records the ordered pairs
 and their evidence. The four `probe-<pass>-<corner>.json` checkpoints
 apply the leading hypothesis to the original static seed for evaluation
 on another workload. Timing that probe cannot change the fitted checkpoint.
-The last replay reports the combined fit on the full CPU training set.
-The separate conditional platform fit keeps its original price and probe
-pairing, ordinary rewrite order and frozen-axis controls.
+The [whole-corpus objective](../../../docs/compiler/2026-12-26-corpus-objective.md)
+owns acceptance and publication in both platform fits. A local win only
+nominates a change. Each update needs two successful comparisons on the
+complete CPU training set. Set `PF_CONFIRM_AUDIT=1` when fitting to check
+every precompile cancellation by forcing the ordinary compile. The final
+replay can retain the original seed. `joint.json` is the published result.
+The other fitted files describe the candidate before that decision.
 
 Each output is a `local::platform::Joint` checkpoint. `static_model()`
 validates the ordered platform vector and requires constant row gates.
@@ -765,3 +769,33 @@ For independent fits, copy `index.jsonl` and `index.complete` from the
 platform census to separate fresh directories and run `rows-prices` or
 `rows-attention` in place of `rows-joint`. Each freezes the other group
 before generating any programs and saves its own `joint.json`.
+
+### Learn one condition for two decision rows
+
+[Pair fitting](train/attention/preunion/joint_sweep/direct/rows/learn/platform/pairs.rs)
+runs inside the joint and attention fits. A price-only fit freezes all gates.
+Each discovery batch consumes slots from the same two sweeps. With no previous
+trace, the second sweep uses dependency evidence from the first. A previous
+static fit can instead supply training-only evidence before the first sweep.
+The optional input must be the static four-corner log for these same training
+scenes and limits. It supplies changes in exposure, never time labels. Measure
+each candidate again under the job's actual rewrite order and starting policy.
+
+The ordinary commands above start with the platform vector. For a ranked
+start, put the static seed, fixed rank table and matching ranked CPU census
+in a fresh directory. In these runs the file named `platform.json` records
+the starting joint policy, including its static row changes.
+
+```sh
+set -eu
+mkdir paired
+cp static/rows-static.json static/rank.json static/index.jsonl static/index.complete paired/
+PF_CONFIRM_AUDIT=1 PF_PAIR_EVIDENCE="$PWD/static/joint.jsonl" \
+    "$lab" preunion rows-ranked-joint "$PWD/paired"
+"$lab" preunion rows-ranked-audit "$PWD/paired"
+for arm in platform joint candidate; do
+    PF_COMPARE_BLOCK=0 "$lab" preunion "rows-ranked-${arm}-single" "$PWD/paired"
+done
+```
+
+See [how a local condition is learned and confirmed](../../../docs/compiler/2026-12-26-corpus-objective.md#joint-conditions).

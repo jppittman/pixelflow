@@ -12,6 +12,9 @@ to test extraction without changing which rewrites were reachable.
 row intervention through the remaining compiler stages. Its
 [held-out comparison](results/2026-12-24-joint-timing.md) separates search
 limits, expression selection, guard scheduling and register allocation.
+The [whole-corpus comparison](compiler/2026-12-26-corpus-objective.md)
+connects local proposals, pure query reuse, archive identity, measured
+execution and checkpoint publication in both CPU platform fits.
 
 The [direct attention study](../pixelflow-pipeline/examples/joint/guide.md#train-direct-probes-for-the-decision-registry)
 uses [ordered subgraphs](../pixelflow-codegen/src/dag_attention/local.rs)

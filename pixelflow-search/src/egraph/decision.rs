@@ -447,6 +447,8 @@ type EditPriority = dyn Fn(super::BoundEdit<'_>) -> u8 + Send + Sync;
 #[derive(Clone, Default)]
 pub(crate) struct Evaluator {
     focus: Option<Arc<focus::Focus>>,
+    #[cfg(feature = "provenance-journal")]
+    read_probe: Option<Arc<focus::ReadProbe>>,
     stable_focus: bool,
     members: Option<Arc<focus::Members>>,
     observer: Option<Arc<Observer>>,
@@ -468,6 +470,8 @@ impl fmt::Debug for Evaluator {
 
 impl Evaluator {
     pub(crate) const LINEAR: Self = Self {
+        #[cfg(feature = "provenance-journal")]
+        read_probe: None,
         focus: None,
         stable_focus: false,
         members: None,

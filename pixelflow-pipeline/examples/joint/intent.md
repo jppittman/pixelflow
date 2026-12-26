@@ -35,6 +35,10 @@ Use the [four corners](guide.md#pair-interactions) of two interventions in
 one context. A useful combination can have two individually harmful moves.
 
 ### Learning pair interactions during the fit
+The [whole-corpus comparison](../../../docs/compiler/2026-12-26-corpus-objective.md)
+connects local proposals, pure query reuse, archive identity, measured
+execution and checkpoint publication in both CPU platform fits.
+
 [Recheck nominations](guide.md#learning-pair-interactions-during-the-fit)
 against the current incumbent before accepting a joint change.
 See [Finding interacting compiler decisions](../../../docs/compiler/2026-12-25-decision-dependencies.md) for the shared training evidence and timing contract.

@@ -57,6 +57,9 @@ struct Program {
 }
 
 impl Program {
+    fn same(&self, rhs: &Self) -> bool {
+        self.image == rhs.image && self.changed(rhs) == 0
+    }
     fn sample(&mut self) -> f64 {
         let t = Instant::now();
         self.scene.bind([]).render(&mut self.frame, 1);
@@ -228,6 +231,13 @@ fn load_joint(d: &Path, name: &str) -> pixelflow_codegen::dag_attention::local::
 }
 
 fn model_for(d: &Path, label: &str) -> SearchModel {
+    if let Some(name) = label.strip_prefix("ranked-") {
+        assert!(
+            matches!(name, "platform" | "joint" | "candidate"),
+            "unknown ranked checkpoint"
+        );
+        return load_joint(d, name).model();
+    }
     if let Some(name) = label.strip_prefix("conditional-") {
         assert!(
             CONDITIONAL.contains(&label),
@@ -337,15 +347,27 @@ pub(super) fn run(mode: &str, d: &Path) {
         "rows-contrast" => learn::contrast(d),
         "rows-audit" => audit(d, &["rows-platform", "rows-base", "rows-static", "rows"]),
         "rows-platform-index" => census::inventory(d, census::TrainingSet::Platform),
-        "rows-joint" => learn::platform::fit(d, learn::price::Axes::Both),
-        "rows-prices" => learn::platform::fit(d, learn::price::Axes::Prices),
-        "rows-attention" => learn::platform::fit(d, learn::price::Axes::Attention),
+        "rows-joint" => learn::platform::fit(d, learn::price::Axes::Both, None),
+        "rows-ranked-joint" => {
+            learn::platform::fit(d, learn::price::Axes::Both, Some(&Rank::load(d)))
+        }
+        "rows-prices" => learn::platform::fit(d, learn::price::Axes::Prices, None),
+        "rows-ranked-prices" => {
+            learn::platform::fit(d, learn::price::Axes::Prices, Some(&Rank::load(d)))
+        }
+        "rows-attention" => learn::platform::fit(d, learn::price::Axes::Attention, None),
+        "rows-ranked-attention" => {
+            learn::platform::fit(d, learn::price::Axes::Attention, Some(&Rank::load(d)))
+        }
+        "rows-ranked-audit" => audit(d, &["ranked-platform", "ranked-joint", "ranked-candidate"]),
         "rows-conditional-audit" => audit(d, CONDITIONAL),
         "rows-static-prices" => learn::priced::fit(d),
         "rows-adaptive-audit" => audit(d, ADAPTIVE),
         "rows-priced-audit" => audit(d, PRICED),
         "rows-priced-transfer-audit" => audit(d, &[PRICED, &["priced-transfer"]].concat()),
-        s if (s.starts_with("rows-priced-") || s.starts_with("rows-conditional-"))
+        s if (s.starts_with("rows-ranked-")
+            || s.starts_with("rows-priced-")
+            || s.starts_with("rows-conditional-"))
             && s.ends_with("-single") =>
         {
             single(

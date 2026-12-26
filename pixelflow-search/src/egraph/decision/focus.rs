@@ -91,7 +91,16 @@ pub(crate) fn class(graph: &FrozenGraph, id: EClassId, path: &[u16]) -> Option<u
 /// Apply only the queried rows. This avoids cloning the compiler policy
 /// or materializing a coefficient table per candidate.
 #[derive(Clone, Default)]
-pub(crate) struct Local(Option<Arc<Edits>>);
+pub(crate) struct Local(
+    Option<Arc<Edits>>,
+    #[cfg(feature = "provenance-journal")] Option<ReadRow>,
+);
+
+/// Deferred receipt. The compiler reads only some of a local projection's rows.
+#[cfg(feature = "provenance-journal")]
+pub type ReadRow = Arc<dyn Fn(&'static str) + Send + Sync>;
+#[cfg(feature = "provenance-journal")]
+pub(super) type ReadProbe = dyn Fn(&'static str, &Probe<'_>) -> Option<ReadRow> + Send + Sync;
 
 impl Local {
     pub(crate) fn row<const N: usize>(
@@ -100,6 +109,10 @@ impl Local {
         columns: &'static [&'static str],
         mut weights: [u32; N],
     ) -> [u32; N] {
+        #[cfg(feature = "provenance-journal")]
+        if let Some(read) = &self.1 {
+            read(site.row());
+        }
         let Some(changes) = &self.0 else {
             return weights;
         };
@@ -159,6 +172,56 @@ impl SearchModel {
         model.extraction_mut().evaluator.stable_focus = true;
         model
     }
+
+    /// Associate each actual coefficient read with its original graph
+    /// query. Consumers can retain a small projection of the borrowed input.
+    /// The batched and scalar policy both use the same receipt.
+    ///
+    /// # Panics
+    /// Requires an installed local function and a single read observer.
+    #[cfg(feature = "provenance-journal")]
+    #[must_use]
+    pub fn observe_local_reads(
+        mut self,
+        f: impl Fn(&'static str, &Probe<'_>) -> Option<ReadRow> + Send + Sync + 'static,
+    ) -> Self {
+        assert!(self.has_focus(), "missing focus policy");
+        let read = &mut self.extraction_mut().evaluator.read_probe;
+        assert!(read.is_none(), "duplicate local read observer");
+        *read = Some(Arc::new(f));
+        self
+    }
+
+    /// Observe all local queries, retaining the installed scalar and batched
+    /// implementations and their sharing contract. The observer is read-only.
+    ///
+    /// # Panics
+    /// Requires a model with a local policy.
+    #[cfg(feature = "provenance-journal")]
+    #[must_use]
+    pub fn observe_focus(
+        mut self,
+        observe: impl Fn(&'static str, &Probe<'_>) + Send + Sync + 'static,
+    ) -> Self {
+        let evaluator = &mut self.extraction_mut().evaluator;
+        let f = evaluator.focus.take().expect("missing focus policy");
+        let trace = Arc::new(observe);
+        let scalar = Arc::clone(&trace);
+        evaluator.focus = Some(Arc::new(move |scope, query| {
+            scalar(scope, query);
+            f(scope, query)
+        }));
+        if let Some(batch) = evaluator.members.take() {
+            evaluator.members = Some(Arc::new(move |count, probe| {
+                for i in 0..count {
+                    trace("extract", &|path| probe(i, path));
+                }
+                batch(count, probe)
+            }));
+        }
+        self
+    }
+
     /// Install the batched form of the same fixed extraction policy.
     /// The callback returns one coefficient patch per frozen member in order.
     ///
@@ -255,7 +318,11 @@ impl Evaluator {
                 "a subgraph gate cannot alter fixed budget row {row}"
             );
         }
-        Local((!updates.is_empty()).then(|| Arc::new(updates)))
+        Local(
+            (!updates.is_empty()).then(|| Arc::new(updates)),
+            #[cfg(feature = "provenance-journal")]
+            self.read_probe.as_ref().and_then(|f| f(scope, probe)),
+        )
     }
 
     pub(crate) fn members(&self, p: super::super::and_or::Problem<'_>) -> Option<Vec<Local>> {
@@ -287,7 +354,13 @@ impl Evaluator {
                         edits.iter().all(|((row, _), _)| !super::budget(row)),
                         "member program changed a budget"
                     );
-                    Local((!edits.is_empty()).then(|| Arc::new(edits)))
+                    Local(
+                        (!edits.is_empty()).then(|| Arc::new(edits)),
+                        #[cfg(feature = "provenance-journal")]
+                        self.read_probe
+                            .as_ref()
+                            .and_then(|f| f("extract", &|path| member(p.egraph(), get(i), path))),
+                    )
                 })
                 .collect(),
         )
@@ -318,4 +391,58 @@ impl Evaluator {
             prior.try_into().expect("coefficient row length"),
         )
     }
+}
+
+#[cfg(all(test, feature = "provenance-journal"))]
+#[test]
+fn observation_preserves_batches_and_reports_only_consumed_rows() {
+    use crate::egraph::{EGraph, and_or::Frozen};
+    use std::sync::Mutex;
+
+    let mut graph = EGraph::new();
+    let x = graph.add(ENode::Var(0));
+    let y = graph.add(ENode::Var(1));
+    let root = graph.add(ENode::apply(pixelflow_ir::OpKind::Add, &[x, y]));
+    graph.rebuild();
+    let frozen = Frozen::new(graph.as_frozen(), root);
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let inputs = Arc::clone(&queries);
+    let consumed = Arc::clone(&reads);
+    let model = SearchModel::default()
+        .with_fixed_focus(|_, _| vec![])
+        .with_member_program(|count, _| vec![vec![]; count])
+        .observe_focus(move |scope, probe| {
+            inputs.lock().unwrap().push((scope, probe(&[0])));
+        })
+        .observe_local_reads(move |scope, probe| {
+            let left = probe(&[0]);
+            let log = Arc::clone(&consumed);
+            Some(Arc::new(move |row| {
+                log.lock().unwrap().push((scope, left, row))
+            }))
+        });
+    assert!(model.fixed_row_policy());
+    let scalar = model.evaluator().local("frame", &|_| None);
+    let batch = model
+        .evaluator()
+        .members(frozen.problem())
+        .expect("lost packed policy");
+    assert_eq!(batch.len(), 3);
+    assert!(reads.lock().unwrap().is_empty());
+    let left = member(graph.as_frozen(), graph.nodes(root).next().unwrap(), &[0]);
+    assert!(left.is_some());
+    let seen = queries.lock().unwrap();
+    assert!(seen.contains(&("frame", None)));
+    assert!(seen.contains(&("extract", left)));
+    assert!(seen.contains(&("extract", None)));
+    drop(seen);
+    let read = |local: &Local| local.row(Site::Arms, super::guard::COLUMNS, [2, 1]);
+    assert_eq!(read(batch.last().unwrap()), [2, 1]);
+    assert_eq!(read(&scalar), [2, 1]);
+    let row = Site::Arms.row();
+    assert_eq!(
+        *reads.lock().unwrap(),
+        [("extract", left, row), ("frame", None, row)]
+    );
 }
