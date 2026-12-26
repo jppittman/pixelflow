@@ -87,13 +87,19 @@ fn samples<const N: usize>(p: &mut [Program; N], offset: usize) -> [Vec<u64>; N]
     times
 }
 
-fn window(samples: &[Vec<u64>; 3], replicas: bool) -> [u64; 3] {
+#[derive(Clone, Copy)]
+enum RankedPrograms {
+    Shared,
+    Distinct,
+}
+
+fn window(samples: &[Vec<u64>; 3], programs: RankedPrograms) -> [u64; 3] {
     let median = |mut times: Vec<u64>| {
         assert!(!times.is_empty(), "empty confirmation window");
         times.sort_unstable();
         times[times.len() / 2]
     };
-    if replicas {
+    if matches!(programs, RankedPrograms::Shared) {
         let pooled = median([samples[1].as_slice(), samples[2].as_slice()].concat());
         [median(samples[0].clone()), pooled, pooled]
     } else {
@@ -104,8 +110,8 @@ fn window(samples: &[Vec<u64>; 3], replicas: bool) -> [u64; 3] {
 #[test]
 fn a_shared_archive_has_one_execution_contribution_per_window() {
     let raw = [vec![10, 11], vec![1, 2], vec![6, 7]];
-    assert_eq!(window(&raw, false), [11, 2, 7]);
-    assert_eq!(window(&raw, true), [11, 6, 6]);
+    assert_eq!(window(&raw, RankedPrograms::Distinct), [11, 2, 7]);
+    assert_eq!(window(&raw, RankedPrograms::Shared), [11, 6, 6]);
 }
 
 pub(super) fn confirm(dir: &Path) {
@@ -125,7 +131,12 @@ pub(super) fn confirm(dir: &Path) {
         // Keep their compilation receipts separate. Pool only within the
         // same window, on identical complete archives and frame outputs.
         let replicas = p[1].same(&p[2]);
-        let windows = raw.each_ref().map(|samples| window(samples, replicas));
+        let programs = if replicas {
+            RankedPrograms::Shared
+        } else {
+            RankedPrograms::Distinct
+        };
+        let windows = raw.each_ref().map(|samples| window(samples, programs));
         let mut same = [false; 2];
         for i in 1..3 {
             same[i - 1] = p[0].same(&p[i]);
