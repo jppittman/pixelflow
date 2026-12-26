@@ -144,7 +144,9 @@ survives further search. It does not train a 768-step policy.
 
 The experiment commands under `joint_credit preunion` use fresh output files.
 `paths-mine` produces the inventory. `paths-delay` reads it and measures the
-matched continuations. `paths-overfit` and `paths-frontier` consume the
+matched continuations. `paths-select` keeps the largest worst-window gain
+per source among paths winning by at least 1% in both windows.
+`paths-overfit` and `paths-frontier` consume the
 same selected `cases.json`. `paths-check` also reads the fitted
 `frontier-ordered.json` and verifies the real journal and native image.
 Fresh windows test timing repeatability on deliberately selected training

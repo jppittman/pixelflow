@@ -6,6 +6,7 @@ use pixelflow_pipeline::jit_bench::lattice::Trial;
 use std::num::NonZeroU64;
 mod ordered;
 use ordered::View;
+mod cases;
 mod check;
 mod unlock;
 
@@ -187,6 +188,7 @@ pub(super) fn run(mode: &str, dir: &Path) {
         "paths-delay" => unlock::challenge(dir),
         "paths-overfit" => unlock::overfit(dir),
         "paths-check" => check::replay(dir),
+        "paths-select" => cases::select(dir),
         "paths-frontier" => unlock::frontier(dir),
         "paths-inspect" => inspect(dir),
         "paths-fit" => train(dir),
