@@ -1,4 +1,4 @@
-# pixelflow-compiler/src/ast
+# pixelflow-frontend/src/ast
 
 **Is.** The [front end's](../../intent.md) shared vocabulary for declarations, expressions, identifiers and lexical bindings in a kernel block.
 
@@ -32,8 +32,8 @@
 ## Enforced by
 - [Vocabulary tests](../tests/ast.rs) check grouped type names and shadowing.
   [Parser tests](../tests/parser.rs) check expression forms and resolution.
-- [Word entries](../../tests/word_entry.rs), [library fields](../../tests/library_field.rs) [enums](../../tests/enums.rs) and
-  [number types](../../tests/number_types.rs) exercise literal and type distinctions through generated code.
+- [Word entries](../../../pixelflow-compiler/tests/word_entry.rs), [library fields](../../../pixelflow-compiler/tests/library_field.rs) [enums](../../../pixelflow-compiler/tests/enums.rs) and
+  [number types](../../../pixelflow-compiler/tests/number_types.rs) exercise literal and type distinctions through generated code.
 
 ## Behind
 - `LiteralExpr` shares its lift via `Rc<OnceCell<_>>`. The lift is set during analysis and read in lowering.

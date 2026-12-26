@@ -20,13 +20,14 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 
 | Owner | Look here for |
 | --- | --- |
-| [pixelflow-compiler](../pixelflow-compiler/intent.md) | Macro entry points and when the arguments of a kernel are available |
-| [Parser](../pixelflow-compiler/src/parser/intent.md) | Recognition of tokens, source locations and syntax errors |
-| [AST](../pixelflow-compiler/src/ast/intent.md) | Declarations, expressions, names and the vocabulary passed between stages |
-| [Semantics](../pixelflow-compiler/src/sema/intent.md) | Whole-block validation, type constraints and admissible calls |
-| [Lowering](../pixelflow-compiler/src/lower/intent.md) | One walk over checked entries with a construction site for each stage |
-| [Macro emission](../pixelflow-compiler/src/emit/intent.md) | Rust constructors and the interface exposed to callers |
-| [Stage tests](../pixelflow-compiler/src/tests/intent.md) | Internal checks at pass boundaries |
+| [pixelflow-compiler](../pixelflow-compiler/intent.md) | Proc-macro entry points (`kernel!`, `kernel_raw!`) delegating to `pixelflow-frontend` |
+| [pixelflow-frontend](../pixelflow-frontend/intent.md) | Standalone `.pf` language front end for both proc-macros and AOT compilation |
+| [Parser](../pixelflow-frontend/src/parser/intent.md) | Recognition of tokens, source locations and syntax errors |
+| [AST](../pixelflow-frontend/src/ast/intent.md) | Declarations, expressions, names and the vocabulary passed between stages |
+| [Semantics](../pixelflow-frontend/src/sema/intent.md) | Whole-block validation, type constraints and admissible calls |
+| [Lowering](../pixelflow-frontend/src/lower/intent.md) | One walk over checked entries with a construction site for each stage |
+| [Macro emission](../pixelflow-frontend/src/emit/intent.md) | Rust constructors and the interface exposed to callers |
+| [Stage tests](../pixelflow-frontend/src/tests/intent.md) | Internal checks at pass boundaries |
 | [pixelflow-ir](../pixelflow-ir/intent.md) | Immutable DAG, signatures, argument identity, binders, linking and spatial dependencies |
 
 ## Equivalence and cost

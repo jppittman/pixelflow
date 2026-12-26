@@ -1721,11 +1721,9 @@ version = "0.1.0"
 dependencies = [
  "pixelflow-codegen",
  "pixelflow-core",
+ "pixelflow-frontend",
  "pixelflow-ir",
  "pixelflow-search",
- "proc-macro2",
- "quote",
- "syn 2.0.101",
 ]
 
 [[package]]
@@ -1736,6 +1734,17 @@ dependencies = [
  "pixelflow-codegen",
  "pixelflow-ir",
  "pixelflow-search",
+]
+
+[[package]]
+name = "pixelflow-frontend"
+version = "0.1.0"
+dependencies = [
+ "pixelflow-ir",
+ "pixelflow-search",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.101",
 ]
 
 [[package]]

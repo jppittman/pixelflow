@@ -1,4 +1,4 @@
-# pixelflow-compiler/src/parser
+# pixelflow-frontend/src/parser
 
 **Is.** The stage that maps kernel syntax into the [front end's](../../intent.md) vocabulary while preserving source spans.
 
@@ -28,8 +28,8 @@
 
 ## Enforced by
 - [Parser contract tests](../tests/parser.rs) cover accepted trees, refused syntax and the nesting boundary.
-  [Item blocks](../../tests/items_block.rs), [lexical coordinates](../../tests/with_is_lexical_scope.rs)
-  and [fold comparisons](../../tests/fold_is_kernel_over.rs) exercise the grammar through the public macros.
+  [Item blocks](../../../pixelflow-compiler/tests/items_block.rs), [lexical coordinates](../../../pixelflow-compiler/tests/with_is_lexical_scope.rs)
+  and [fold comparisons](../../../pixelflow-compiler/tests/fold_is_kernel_over.rs) exercise the grammar through the public macros.
 
 ## Behind
 - The conversion depth check runs after `syn` has parsed nested delimiters.

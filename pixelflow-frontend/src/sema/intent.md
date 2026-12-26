@@ -1,4 +1,4 @@
-# pixelflow-compiler/src/sema
+# pixelflow-frontend/src/sema
 
 **Is.** The [front end](../../intent.md) stage that checks an entire kernel block before its entries can become terms.
 
@@ -31,8 +31,8 @@
 
 ## Enforced by
 - [Stage tests](../tests/sema.rs) cover type and binding refusals.
-  [Calls between entries](../../tests/entry_calls.rs) and [kernel parameters](../../tests/kernel_typed_parameters.rs)
-  exercise call semantics. [A non-graphics field](../../tests/library_field.rs) checks contextual literal conversion.
+  [Calls between entries](../../../pixelflow-compiler/tests/entry_calls.rs) and [kernel parameters](../../../pixelflow-compiler/tests/kernel_typed_parameters.rs)
+  exercise call semantics. [A non-graphics field](../../../pixelflow-compiler/tests/library_field.rs) checks contextual literal conversion.
 
 ## Behind
 - Analysis validates each range without storing its classification on the fold.

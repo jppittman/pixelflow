@@ -1,8 +1,8 @@
-# pixelflow-compiler/src/tests
+# pixelflow-frontend/src/tests
 
 **Is.** The [front end's](../../intent.md) unit-test suite that exercises stages from their callers' side of the module boundary.
 
-[Module map](../../../docs/MODULES.md) · [Test modules](mod.rs) · [Integration test helpers](../../tests/common/program.rs)
+[Module map](../../../docs/MODULES.md) · [Test modules](mod.rs) · [Integration test helpers](../../../pixelflow-compiler/tests/common/program.rs)
 
 ## Owns
 - [Vocabulary cases](ast.rs) check the [AST](../ast/intent.md) rules for grouped names and lexical shadowing.
@@ -27,11 +27,11 @@
 ## Enforced by
 - The [module layout](mod.rs) supplies visibility checks. [Expansion tests](front_end.rs) cover deferred
   record optimization, reachable derivatives, count guards and ambiguous selector diagnostics.
-  [Entry calls](../../tests/entry_calls.rs) separately compile generated items as a client would.
+  [Entry calls](../../../pixelflow-compiler/tests/entry_calls.rs) separately compile generated items as a client would.
 
 ## Behind
 - A token comparison cannot prove the generated Rust type-checks or evaluates correctly.
-  [Rust value comparisons](../../tests/rustc_is_the_oracle.rs) and [builder parity](../../tests/the_library_is_the_builders.rs)
+  [Rust value comparisons](../../../pixelflow-compiler/tests/rustc_is_the_oracle.rs) and [builder parity](../../../pixelflow-compiler/tests/the_library_is_the_builders.rs)
   cover those concerns in integration binaries.
 
 ## Decided in

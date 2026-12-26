@@ -83,8 +83,8 @@ pixelflow-codegen/src/webgpu/mod.rs pf_wg_render like
 pixelflow-codegen/src/webgpu/mod.rs pf_wg_submit arguments
 pixelflow-codegen/src/wgsl.rs select like
 pixelflow-codegen/src/wgsl_compute.rs compute arguments
-pixelflow-compiler/src/emit/host.rs entry_arena arguments
-pixelflow-compiler/src/lower/walk.rs lower_with arguments
+pixelflow-frontend/src/emit/host.rs entry_arena arguments
+pixelflow-frontend/src/lower/walk.rs lower_with arguments
 pixelflow-core/src/harmonics.rs project like
 pixelflow-core/src/lattice/backend/cpu.rs collapse_periodic arguments
 pixelflow-core/src/lattice/cell_grid.rs collapse_channel_rows arguments

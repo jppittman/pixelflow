@@ -1,4 +1,4 @@
-# pixelflow-compiler/src/lower
+# pixelflow-frontend/src/lower
 
 **Is.** One walk over a checked entry that builds terms through a `Site` chosen for the time its arguments become available.
 
@@ -31,8 +31,8 @@
 
 ## Enforced by
 - [Walk tests](../tests/lower.rs) cover coordinate restoration and fold depth through helpers.
-  [Builder parity](../../tests/the_library_is_the_builders.rs), [fold parity](../../tests/fold_is_kernel_over.rs)
-  and [kernel arguments](../../tests/kernel_typed_parameters.rs) compare the generated programs with public constructions.
+  [Builder parity](../../../pixelflow-compiler/tests/the_library_is_the_builders.rs), [fold parity](../../../pixelflow-compiler/tests/fold_is_kernel_over.rs)
+  and [kernel arguments](../../../pixelflow-compiler/tests/kernel_typed_parameters.rs) compare the generated programs with public constructions.
 
 ## Behind
 - Fold classification runs in both analysis and lowering. [Token emission](../emit/intent.md) still needs

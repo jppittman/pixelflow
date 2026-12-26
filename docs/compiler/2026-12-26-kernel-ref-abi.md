@@ -336,7 +336,7 @@ KernelUnit
 
 **Why every field is load-bearing:**
 - **`signature`**: closes the gap where `Ty` exists only in
-  `pixelflow-compiler/src/sema/` (`docs/DENOTATION.md` §9). Allows `kernel!`
+  `pixelflow-frontend/src/sema/` (`docs/DENOTATION.md` §9). Allows `kernel!`
   and `pixelflow-ir` to typecheck calls to imported native kernels without
   seeing their body.
 - **`dependencies`**: allows `variance::transfer` (`pixelflow-ir/src/variance.rs`)
