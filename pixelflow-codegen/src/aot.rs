@@ -32,6 +32,10 @@ use pixelflow_ir::{Kernel, LatticeShape};
 
 use crate::error::CompileError;
 use crate::isa::Isa;
+use crate::linker::{
+    AbiKind, ExtentSpec, IsaTag, LinkRegistry, LinkedUnit, LinkerError, ObjectArch,
+    ObjectCodeEntry, StaticArtifact,
+};
 
 /// A tier of linked code: which tier, and its bytes in the binary's text.
 /// What `__static_tiers!` yields for each tier the target links.
@@ -48,6 +52,44 @@ pub struct Artifact {
     /// One `KernelFn` per tier, as position-independent bytes that must be
     /// placed on a 4 KiB boundary.
     pub tiers: Vec<(Isa, Vec<u8>)>,
+}
+
+impl Artifact {
+    /// Pair this AOT artifact's source `kernel` with its portable
+    /// [`StaticArtifact`] descriptor (contract + `v1alpha1` wire IR + direct
+    /// dependencies).
+    #[must_use]
+    pub fn to_static_artifact(&self, kernel: &Kernel) -> StaticArtifact {
+        StaticArtifact::from_kernel(kernel)
+    }
+
+    /// Look up the emitted machine-code bytes for `isa`, if present.
+    #[must_use]
+    pub fn tier_bytes(&self, isa: IsaTag) -> Option<&[u8]> {
+        let target = Isa::from(isa);
+        self.tiers
+            .iter()
+            .find_map(|(tier, bytes)| (*tier == target).then_some(bytes.as_slice()))
+    }
+
+    /// Extract all tiers compatible with `arch` as [`ObjectCodeEntry`] records
+    /// ready for native `.o` emission.
+    #[must_use]
+    pub fn code_entries(&self, arch: ObjectArch) -> Vec<ObjectCodeEntry> {
+        let extent = ExtentSpec::Fixed(self.extent);
+        self.tiers
+            .iter()
+            .filter_map(|(tier, bytes)| {
+                let isa = IsaTag::from(*tier);
+                arch.accepts_isa(isa).then(|| ObjectCodeEntry {
+                    isa,
+                    abi: AbiKind::Collapse,
+                    extent,
+                    code: bytes.clone(),
+                })
+            })
+            .collect()
+    }
 }
 
 /// Why a kernel has no ahead-of-time form.
@@ -145,6 +187,39 @@ pub fn link(kernel: &Kernel, shape: LatticeShape, digest: u64, tiers: &'static [
             )
         });
     crate::jit_cache::linked::install(kernel, shape, digest, |tables| code.compiled(tables));
+}
+
+/// Build-time linked AOT unit descriptor for [`link_unit`].
+#[derive(Clone, Copy)]
+pub struct LinkedAot<'a> {
+    /// Source kernel whose compile `tiers` implement.
+    pub kernel: &'a Kernel,
+    /// Lattice shape the linked tiers were compiled at.
+    pub shape: LatticeShape,
+    /// Expected [`crate::jit_cache::key_digest`] for `(kernel, shape)`.
+    pub digest: u64,
+    /// Static machine-code tiers linked into the binary's text.
+    pub tiers: &'static [LinkedTier],
+}
+
+/// Link `aot.tiers` into the compile cache (like [`link`]) and register the
+/// kernel's [`LinkedUnit`] and validated [`crate::linker::NativeImpl`]s in
+/// `registry`.
+///
+/// # Errors
+///
+/// Returns [`LinkerError`] if any linked tier fails alignment/length validation
+/// or collides with a different contract in `registry`.
+pub fn link_unit(registry: &LinkRegistry, aot: LinkedAot<'_>) -> Result<LinkedUnit, LinkerError> {
+    let extent = ExtentSpec::Fixed(aot.shape.extent());
+    let impls = aot
+        .tiers
+        .iter()
+        .map(|&(isa, code)| code.to_native_impl(isa, extent))
+        .collect::<Result<Vec<_>, _>>()?;
+    let unit = registry.register_kernel(aot.kernel, impls)?;
+    link(aot.kernel, aot.shape, aot.digest, aot.tiers);
+    Ok(unit)
 }
 
 /// Identifier for a same-build, host-specific library, including optional CPU features.

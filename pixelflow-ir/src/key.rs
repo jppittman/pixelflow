@@ -214,7 +214,17 @@ impl Term<'_> {
     #[must_use]
     pub fn canonical(self) -> Canonical {
         let mut walk = Walk::new(self);
-        walk.post_order(self.node());
+        walk.post_order(self.node(), None);
+        walk.finish()
+    }
+
+    /// Canonicalize this term with a caller-provided key projection for `Ref`
+    /// and `Apply` nodes, letting external callers (such as a wire serializer)
+    /// substitute portable identities for process-local [`KernelKey`]s.
+    #[must_use]
+    pub fn canonical_with_ref_ids(self, mut ref_id: impl FnMut(&KernelRef) -> u64) -> Canonical {
+        let mut walk = Walk::new(self);
+        walk.post_order(self.node(), Some(&mut ref_id));
         walk.finish()
     }
 
@@ -239,7 +249,7 @@ impl Term<'_> {
         }
         let mut walk = Walk::new(self);
         walk.encode_application = encode;
-        walk.post_order(self.node());
+        walk.post_order(self.node(), None);
         walk.finish().key
     }
 }
@@ -315,7 +325,11 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn post_order(&mut self, root: Node<'a, ExprData>) {
+    fn post_order(
+        &mut self,
+        root: Node<'a, ExprData>,
+        mut ref_id: Option<&mut dyn FnMut(&KernelRef) -> u64>,
+    ) {
         let mut work = vec![Step::Descend(root)];
         while let Some(step) = work.pop() {
             match step {
@@ -327,7 +341,7 @@ impl<'a> Walk<'a> {
                     // Reversed, so the stack pops the first child first.
                     work.extend(node.children().rev().map(Step::Descend));
                 }
-                Step::Emit(node) => self.emit(node),
+                Step::Emit(node) => self.emit(node, &mut ref_id),
             }
         }
     }
@@ -335,7 +349,11 @@ impl<'a> Walk<'a> {
     /// Emit `node`, whose children are all emitted: encode it, and give it the
     /// canonical id of an earlier node with the same encoding if there is
     /// one, or the next id and a place in the key if there is not.
-    fn emit(&mut self, node: Node<'a, ExprData>) {
+    fn emit(
+        &mut self,
+        node: Node<'a, ExprData>,
+        ref_id: &mut Option<&mut dyn FnMut(&KernelRef) -> u64>,
+    ) {
         // The DAG has no cycles, so nothing above an `Emit` on the stack can
         // be a second `Descend` of the same node.
         debug_assert_eq!(
@@ -343,7 +361,7 @@ impl<'a> Walk<'a> {
             UNVISITED,
             "a node is emitted once"
         );
-        self.encode(node);
+        self.encode(node, ref_id);
         let canonical_id = match self.probe() {
             Probe::Emitted(seen) => seen,
             Probe::Empty(slot) => self.intern(slot),
@@ -404,7 +422,11 @@ impl<'a> Walk<'a> {
     /// canonical ids. An operation's tag is its child count's — 3, 4 and 5
     /// for one, two and three children, 6 and the count for any other — so
     /// a node is keyed by what it is, never by which builder call made it.
-    fn encode(&mut self, node: Node<'a, ExprData>) {
+    fn encode(
+        &mut self,
+        node: Node<'a, ExprData>,
+        ref_id: &mut Option<&mut dyn FnMut(&KernelRef) -> u64>,
+    ) {
         self.scratch.clear();
         match node.get() {
             // A key names a closed program, and an escaped fold index is a
@@ -482,8 +504,11 @@ impl<'a> Walk<'a> {
             // encoding the key is encoding the referent.
             ExprData::Ref(referent) => {
                 self.scratch.push(9);
-                self.scratch
-                    .extend_from_slice(&referent.key().bits().to_le_bytes());
+                let id = match ref_id {
+                    Some(f) => f(referent),
+                    None => referent.key().bits(),
+                };
+                self.scratch.extend_from_slice(&id.to_le_bytes());
             }
             // The same name read at warped coordinates: the referent's key
             // and the warp's canonical ids, so the composite is keyed from
@@ -492,7 +517,10 @@ impl<'a> Walk<'a> {
             // §8). Tag 14: 13 is the mask literal's.
             ExprData::Apply(referent) => {
                 self.scratch.push(14);
-                (self.encode_application)(referent, &mut self.scratch);
+                match ref_id {
+                    Some(f) => self.scratch.extend_from_slice(&f(referent).to_le_bytes()),
+                    None => (self.encode_application)(referent, &mut self.scratch),
+                }
                 for child in node.children() {
                     self.push_child(child);
                 }

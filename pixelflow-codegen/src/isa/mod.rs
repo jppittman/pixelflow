@@ -154,6 +154,26 @@ impl Isa {
     }
 }
 
+impl From<Isa> for crate::linker::IsaTag {
+    fn from(isa: Isa) -> Self {
+        match isa {
+            Isa::Avx2 => Self::Avx2,
+            Isa::Avx512 => Self::Avx512,
+            Isa::Neon => Self::Neon,
+        }
+    }
+}
+
+impl From<crate::linker::IsaTag> for Isa {
+    fn from(tag: crate::linker::IsaTag) -> Self {
+        match tag {
+            crate::linker::IsaTag::Avx2 => Self::Avx2,
+            crate::linker::IsaTag::Avx512 => Self::Avx512,
+            crate::linker::IsaTag::Neon => Self::Neon,
+        }
+    }
+}
+
 /// A CPU feature that some hosts of a tier have and others lack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Feature {
