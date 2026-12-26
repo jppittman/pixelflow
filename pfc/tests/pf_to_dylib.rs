@@ -20,8 +20,8 @@ use pixelflow_codegen::isa;
 use pixelflow_codegen::jit_cache;
 use pixelflow_codegen::linker::{
     AbiKind, DynamicLinker, ExtentSpec, ImplTarget, InliningLinker, IsaTag, KERNEL_CODE_ALIGN,
-    LinkRegistry, LinkerError, ObjectFormat, StaticLinkScope, StaticLinker,
-    compiled_kernel_from_impl, load_shared_object,
+    LinkRegistry, LinkerError, ObjectArch, ObjectFormat, StaticLinkScope, StaticLinker,
+    UniformSort, compiled_kernel_from_impl, load_shared_object,
 };
 use pixelflow_frontend::{compile_pf_source, macro_tier};
 use pixelflow_ir::arena::ExprArena;
@@ -113,7 +113,8 @@ fn pf_to_dylib_dynamic_and_static_inlining_bit_exact() {
     let kernel = entry.kernel().expect("scalar f32 kernel");
 
     let registry = LinkRegistry::new();
-    let loaded = load_shared_object(&dylib_path, &registry).expect("load_shared_object");
+    // SAFETY: `dylib_path` was just compiled by `pfc` from trusted `.pf` source in this test.
+    let loaded = unsafe { load_shared_object(&dylib_path, &registry) }.expect("load_shared_object");
     assert_eq!(loaded.len(), 1);
     let unit = &loaded[0];
     assert!(unit.body.is_some());
@@ -310,7 +311,9 @@ fn no_ir_produces_opaque_shared_object_that_runs_bit_exact_and_refuses_inlining(
         .expect("f32 kernel");
 
     let registry = LinkRegistry::new();
-    let loaded = load_shared_object(&dylib_path, &registry).expect("load opaque shared object");
+    // SAFETY: `dylib_path` was just compiled by `pfc --no-ir` from trusted `.pf` source in this test.
+    let loaded =
+        unsafe { load_shared_object(&dylib_path, &registry) }.expect("load opaque shared object");
     assert_eq!(loaded.len(), 1);
     let unit = &loaded[0];
     assert!(unit.body.is_none());
@@ -364,5 +367,207 @@ fn no_ir_produces_opaque_shared_object_that_runs_bit_exact_and_refuses_inlining(
             out_jit[i].to_bits(),
             "opaque native execution mismatch at pixel {i}"
         );
+    }
+}
+
+/// First-use order (`b` before `a`) differs from declaration order (`unused, a, b`),
+/// and `unused` is dropped by compilation.
+const REORDERED_PF: &str = r#"
+pub fn linear(unused: f32, a: f32, b: f32) -> f32 {
+    X * b - a
+}
+"#;
+
+#[test]
+fn pfc_exposes_parameter_slot_bindings_for_reordered_and_dropped_params() {
+    let extent = [16u32, 4u32];
+    let width = extent[0] as usize;
+    let height = extent[1] as usize;
+    let pitch = width;
+
+    let format = ObjectFormat::host();
+    let host_isa = IsaTag::from(isa::detect());
+
+    let dir = TempDir::new("reordered_params");
+    let pf_path = dir.path.join("linear.pf");
+    let dylib_path = dir.path.join(format!("liblinear.{}", shared_ext(format)));
+    std::fs::write(&pf_path, REORDERED_PF).expect("write linear.pf");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pfc"))
+        .arg(&pf_path)
+        .arg("--emit")
+        .arg("shared")
+        .arg("--extent")
+        .arg("16x4")
+        .arg("-o")
+        .arg(&dylib_path)
+        .output()
+        .expect("invoke pfc");
+    assert!(
+        output.status.success(),
+        "pfc failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let registry = LinkRegistry::new();
+    // SAFETY: `dylib_path` was just compiled by `pfc` from trusted `.pf` source in this test.
+    let loaded = unsafe { load_shared_object(&dylib_path, &registry) }.expect("load shared object");
+    assert_eq!(loaded.len(), 1);
+    let unit = &loaded[0];
+
+    // Verify entry name and declaration-order parameter bindings (B1).
+    assert_eq!(unit.contract.entry_name.as_deref(), Some("linear"));
+    assert_eq!(unit.contract.parameters.len(), 3);
+    assert_eq!(unit.contract.parameters[0].name, "unused");
+    assert_eq!(unit.contract.parameters[0].sort, UniformSort::Real);
+    assert_eq!(unit.contract.parameters[0].slot, None);
+    assert_eq!(unit.contract.parameters[1].name, "a");
+    assert_eq!(unit.contract.parameters[2].name, "b");
+
+    // `b` is used first so it lands in slot 0; `a` lands in slot 1; `unused` is dropped.
+    let slot_a = unit
+        .contract
+        .param_slot("a")
+        .expect("a declared")
+        .expect("a active") as usize;
+    let slot_b = unit
+        .contract
+        .param_slot("b")
+        .expect("b declared")
+        .expect("b active") as usize;
+    assert_eq!(unit.contract.param_slot("unused"), Some(None));
+    assert_eq!(
+        slot_b, 0,
+        "first-used parameter `b` lands in runtime slot 0"
+    );
+    assert_eq!(
+        slot_a, 1,
+        "second-used parameter `a` lands in runtime slot 1"
+    );
+    assert_eq!(unit.contract.signature.uniforms.len(), 2);
+
+    // Bind `(a = 100.0, b = 1.0)` using the contract's slot map and verify `X * 1 - 100`.
+    let mut uniforms = vec![0.0f32; unit.contract.signature.uniforms.len()];
+    uniforms[slot_a] = 100.0;
+    uniforms[slot_b] = 1.0;
+
+    let native = registry
+        .select_impl(
+            unit.contract.portable_key,
+            ImplTarget {
+                isa: host_isa,
+                abi: AbiKind::Collapse,
+                extent: ExtentSpec::Fixed(extent),
+            },
+        )
+        .expect("host ISA native impl present");
+
+    let origin = [0.0f32, 0.0f32];
+    let ctx = [uniforms.as_ptr(), origin.as_ptr()];
+    let mut out = vec![0.0f32; width * height];
+    // SAFETY: `native.entry` is a validated `Collapse` kernel for `[16, 4]` with 0 tables.
+    unsafe {
+        (native.entry)(ctx.as_ptr(), out.as_mut_ptr(), pitch);
+    }
+
+    for y in 0..height {
+        for x in 0..width {
+            let expected = (x as f32) * 1.0 - 100.0;
+            let got = out[y * pitch + x];
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "mismatch at ({x}, {y}): got {got}, expected {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn emit_shared_links_requested_arch_or_refuses_loudly() {
+    let dir = TempDir::new("shared_arch_check");
+    let pf_path = dir.path.join("ring.pf");
+    std::fs::write(&pf_path, RING_PF).expect("write ring.pf");
+
+    // 1. Cross-format `--emit shared` must always fail loudly and never emit a bogus library.
+    let foreign_format = match ObjectFormat::host() {
+        ObjectFormat::MachO => "elf",
+        ObjectFormat::Elf => "macho",
+    };
+    let bad_out = dir.path.join("libforeign.out");
+    let output = Command::new(env!("CARGO_BIN_EXE_pfc"))
+        .arg(&pf_path)
+        .arg("--emit")
+        .arg("shared")
+        .arg("--format")
+        .arg(foreign_format)
+        .arg("--extent")
+        .arg("8x8")
+        .arg("-o")
+        .arg(&bad_out)
+        .output()
+        .expect("invoke pfc");
+    assert!(
+        !output.status.success(),
+        "cross-format --emit shared must fail loudly"
+    );
+    assert!(
+        !bad_out.exists(),
+        "failed --emit shared must not leave an output file behind"
+    );
+
+    // 2. Cross-architecture `--emit shared` on host format:
+    //    - On Mach-O (macOS), Apple `cc -dynamiclib -arch <arch>` links a real library of the
+    //      requested architecture (never an empty host-arch dylib).
+    //    - On ELF (Linux), host `cc` cannot link a foreign arch and must fail loudly.
+    let other_arch = match ObjectArch::host() {
+        ObjectArch::AArch64 => "x86_64",
+        ObjectArch::X86_64 => "aarch64",
+    };
+    let cross_out = dir
+        .path
+        .join(format!("libcross.{}", shared_ext(ObjectFormat::host())));
+    let output = Command::new(env!("CARGO_BIN_EXE_pfc"))
+        .arg(&pf_path)
+        .arg("--emit")
+        .arg("shared")
+        .arg("--arch")
+        .arg(other_arch)
+        .arg("--extent")
+        .arg("8x8")
+        .arg("-o")
+        .arg(&cross_out)
+        .output()
+        .expect("invoke pfc cross-arch shared");
+
+    match ObjectFormat::host() {
+        ObjectFormat::MachO => {
+            assert!(
+                output.status.success(),
+                "macOS --emit shared --arch {other_arch} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let bytes = std::fs::read(&cross_out).expect("read cross-arch Mach-O dylib");
+            assert!(bytes.len() >= 32);
+            let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+            let cputype = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            assert_eq!(magic, 0xfeed_facf, "expected 64-bit Mach-O magic");
+            let expected_cputype = match other_arch {
+                "x86_64" => 0x0100_0007u32,  // CPU_TYPE_X86_64
+                "aarch64" => 0x0100_000Cu32, // CPU_TYPE_ARM64
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                cputype, expected_cputype,
+                "linked Mach-O dylib must match requested --arch {other_arch}"
+            );
+        }
+        ObjectFormat::Elf => {
+            assert!(
+                !output.status.success(),
+                "cross-arch ELF --emit shared must fail loudly on host cc"
+            );
+            assert!(!cross_out.exists());
+        }
     }
 }

@@ -12,9 +12,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use pixelflow_codegen::aot;
 use pixelflow_codegen::linker::{
-    ObjectArch, ObjectFormat, ObjectTarget, ObjectUnit, link_shared_object, write_object,
+    ObjectArch, ObjectFormat, ObjectTarget, ObjectUnit, UniformSort, link_shared_object,
+    param_bindings_for_kernel, write_object,
 };
-use pixelflow_frontend::{CompiledModule, EntryOutput, compile_pf_source, macro_tier};
+use pixelflow_frontend::{
+    CompiledEntry, CompiledModule, EntryOutput, UniformKind, compile_pf_source, macro_tier,
+};
 
 const USAGE: &str = "\
 Usage: pfc <input.pf> -o <output> --extent <W>x<H> [OPTIONS]
@@ -108,15 +111,23 @@ fn compile_module_units(
 
     let mut units = Vec::new();
     for entry in &module.entries {
-        let entry_name = entry.name.as_deref().unwrap_or("<closure>");
+        let declared = declared_uniforms(entry);
         match &entry.output {
             EntryOutput::F32(kernel) | EntryOutput::U32(kernel) => {
-                units.push(compile_kernel_unit(entry_name, kernel, args)?);
+                let meta = EntryMeta {
+                    entry_name: entry.name.clone(),
+                    declared: &declared,
+                };
+                units.push(compile_kernel_unit(meta, kernel, args)?);
             }
             EntryOutput::Record { fields, .. } => {
+                let base_name = entry.name.as_deref().unwrap_or("<closure>");
                 for (field_name, kernel) in fields {
-                    let label = format!("{entry_name}.{field_name}");
-                    units.push(compile_kernel_unit(&label, kernel, args)?);
+                    let meta = EntryMeta {
+                        entry_name: Some(format!("{base_name}.{field_name}")),
+                        declared: &declared,
+                    };
+                    units.push(compile_kernel_unit(meta, kernel, args)?);
                 }
             }
         }
@@ -125,14 +136,40 @@ fn compile_module_units(
     Ok(units)
 }
 
+fn declared_uniforms(entry: &CompiledEntry) -> Vec<(String, UniformSort)> {
+    entry
+        .uniforms
+        .iter()
+        .map(|u| match &u.kind {
+            UniformKind::Param(name) => (name.clone(), UniformSort::Real),
+            UniformKind::Count(name) => (name.clone(), UniformSort::Count),
+            UniformKind::RecordField { param, field } => {
+                (format!("{param}.{field}"), UniformSort::Real)
+            }
+        })
+        .collect()
+}
+
+struct EntryMeta<'a> {
+    entry_name: Option<String>,
+    declared: &'a [(String, UniformSort)],
+}
+
 fn compile_kernel_unit(
-    label: &str,
+    meta: EntryMeta<'_>,
     kernel: &pixelflow_ir::Kernel,
     args: &CliArgs,
 ) -> Result<ObjectUnit, String> {
+    let label = meta.entry_name.as_deref().unwrap_or("<closure>");
     let aot_artifact = aot::compile(kernel, args.extent)
         .map_err(|e| format!("AOT compilation of `{label}` failed: {e}"))?;
-    let static_artifact = aot_artifact.to_static_artifact(kernel);
+    let mut static_artifact = aot_artifact.to_static_artifact(kernel);
+    let params = param_bindings_for_kernel(kernel, meta.declared)
+        .map_err(|e| format!("parameter binding for `{label}` failed: {e}"))?;
+    if let Some(name) = meta.entry_name {
+        static_artifact.contract = static_artifact.contract.with_entry_name(name);
+    }
+    static_artifact.contract = static_artifact.contract.with_parameters(params);
     let entries = aot_artifact.code_entries(args.arch);
 
     let unit = match args.ir_mode {
@@ -185,7 +222,7 @@ fn emit_shared_object(
     let temp_obj = TempFileGuard::new("pfc_stage", "o");
     write_object(temp_obj.path(), target, units)
         .map_err(|e| format!("failed to emit intermediate object: {e}"))?;
-    link_shared_object(target.format, temp_obj.path(), output)
+    link_shared_object(target, temp_obj.path(), output)
         .map_err(|e| format!("failed to link shared object `{}`: {e}", output.display()))
 }
 
@@ -214,14 +251,22 @@ impl<'a> ArgCursor<'a> {
     }
 }
 
+fn set_once<T>(slot: &mut Option<T>, flag: &str, value: T) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate `{flag}` option"));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
 fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut extent: Option<[u32; 2]> = None;
-    let mut emit = EmitKind::Obj;
-    let mut format = ObjectFormat::host();
-    let mut arch = ObjectArch::host();
-    let mut ir_mode = IrMode::Embed;
+    let mut emit: Option<EmitKind> = None;
+    let mut format: Option<ObjectFormat> = None;
+    let mut arch: Option<ObjectArch> = None;
+    let mut ir_mode: Option<IrMode> = None;
 
     let mut cursor = ArgCursor::new(args);
     while let Some(arg) = cursor.next() {
@@ -233,27 +278,27 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                 if inline_val.is_some() {
                     return Err(String::from("`--no-ir` does not take a value"));
                 }
-                ir_mode = IrMode::Opaque;
+                set_once(&mut ir_mode, "--no-ir", IrMode::Opaque)?;
             }
             "-o" | "--output" => {
                 let val = cursor.take_value(flag, inline_val)?;
-                output = Some(PathBuf::from(val));
+                set_once(&mut output, "-o/--output", PathBuf::from(val))?;
             }
             "--extent" => {
                 let val = cursor.take_value(flag, inline_val)?;
-                extent = Some(parse_extent(val)?);
+                set_once(&mut extent, "--extent", parse_extent(val)?)?;
             }
             "--emit" => {
                 let val = cursor.take_value(flag, inline_val)?;
-                emit = parse_emit(val)?;
+                set_once(&mut emit, "--emit", parse_emit(val)?)?;
             }
             "--format" => {
                 let val = cursor.take_value(flag, inline_val)?;
-                format = parse_format(val)?;
+                set_once(&mut format, "--format", parse_format(val)?)?;
             }
             "--arch" => {
                 let val = cursor.take_value(flag, inline_val)?;
-                arch = parse_arch(val)?;
+                set_once(&mut arch, "--arch", parse_arch(val)?)?;
             }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option `{other}`"));
@@ -276,10 +321,10 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         input,
         output,
         extent,
-        emit,
-        format,
-        arch,
-        ir_mode,
+        emit: emit.unwrap_or(EmitKind::Obj),
+        format: format.unwrap_or_else(ObjectFormat::host),
+        arch: arch.unwrap_or_else(ObjectArch::host),
+        ir_mode: ir_mode.unwrap_or(IrMode::Embed),
     }))
 }
 
@@ -374,6 +419,13 @@ mod tests {
         assert_eq!(parsed.format, ObjectFormat::Elf);
         assert_eq!(parsed.arch, ObjectArch::X86_64);
         assert_eq!(parsed.ir_mode, IrMode::Opaque);
+    }
+
+    #[test]
+    fn rejects_duplicate_output_flag() {
+        let raw = to_strings(&["ring.pf", "-o", "a.o", "-o", "b.o", "--extent", "8x8"]);
+        let err = parse_args(&raw).err().expect("duplicate -o must fail");
+        assert!(err.contains("duplicate"), "{err}");
     }
 
     #[test]

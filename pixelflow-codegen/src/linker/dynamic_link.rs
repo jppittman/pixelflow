@@ -16,8 +16,8 @@ use std::sync::Mutex;
 use pixelflow_ir::{Kernel, KernelKey, KernelRef, KernelStore};
 
 use crate::linker::v1alpha1::{
-    ABI_VERSION, AbiVersion, Contract, ExtentSpec, ExternalKernelDesc, ImplTarget, LinkerError,
-    NativeImpl, PortableKey,
+    ABI_MAGIC, ABI_VERSION, AbiVersion, Contract, ExtentSpec, ExternalKernelDesc, ImplTarget,
+    LinkerError, NativeImpl, PortableKey,
 };
 
 /// A registered kernel unit inside a [`DynamicLinker`] / [`LinkRegistry`].
@@ -110,18 +110,42 @@ pub trait DynamicLinker {
 }
 
 /// Validate the `#[repr(C)]` header fields of an [`ExternalKernelDesc`]
-/// against [`ABI_VERSION`] without performing any OS calls.
+/// against [`ABI_MAGIC`] and [`ABI_VERSION`] without performing any OS calls.
 ///
 /// # Errors
 ///
-/// Returns [`LinkerError::VersionMismatch`] if `desc.abi_version != ABI_VERSION.to_u32()`,
-/// or [`LinkerError::InvalidNativeImpl`] if a non-zero length is paired with a null pointer.
+/// Returns [`LinkerError::InvalidMagic`] if `desc.magic != ABI_MAGIC`,
+/// [`LinkerError::VersionMismatch`] if `desc.abi_version != ABI_VERSION.to_u32()`,
+/// or [`LinkerError::InvalidNativeImpl`] if reserved fields are non-zero or a
+/// non-zero length is paired with a null pointer.
 pub const fn validate_external_desc(desc: &ExternalKernelDesc) -> Result<AbiVersion, LinkerError> {
+    if desc.magic[0] != ABI_MAGIC[0]
+        || desc.magic[1] != ABI_MAGIC[1]
+        || desc.magic[2] != ABI_MAGIC[2]
+        || desc.magic[3] != ABI_MAGIC[3]
+    {
+        return Err(LinkerError::InvalidMagic { found: desc.magic });
+    }
     if desc.abi_version != ABI_VERSION.to_u32() {
         return Err(LinkerError::VersionMismatch {
             expected: ABI_VERSION,
             found_raw: desc.abi_version,
         });
+    }
+    if desc._reserved != 0 {
+        return Err(LinkerError::InvalidNativeImpl(
+            "ExternalKernelDesc has non-zero reserved field",
+        ));
+    }
+    if desc.name_len > 0 && desc.name_ptr.is_null() {
+        return Err(LinkerError::InvalidNativeImpl(
+            "ExternalKernelDesc has non-zero name_len with null name_ptr",
+        ));
+    }
+    if desc.params_len > 0 && desc.params_ptr.is_null() {
+        return Err(LinkerError::InvalidNativeImpl(
+            "ExternalKernelDesc has non-zero params_len with null params_ptr",
+        ));
     }
     if desc.entries_len > 0 && desc.entries_ptr.is_null() {
         return Err(LinkerError::InvalidNativeImpl(
@@ -237,6 +261,104 @@ impl LinkRegistry {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Atomically validate compatibility with existing registrations (and
+    /// within `batch`) and commit all units under one lock acquisition.
+    ///
+    /// If any unit collides with an existing unit or another unit in `batch`,
+    /// returns [`LinkerError::Collision`] without mutating the registry.
+    pub(crate) fn commit_units(
+        &self,
+        batch: Vec<(Contract, Option<Kernel>, Vec<NativeImpl>)>,
+    ) -> Result<Vec<LinkedUnit>, LinkerError> {
+        let prepared: Vec<StagedUnit> = batch
+            .into_iter()
+            .map(|(contract, body, impls)| {
+                let kernel_ref = body.as_ref().map(KernelStore::intern);
+                StagedUnit {
+                    contract,
+                    body,
+                    kernel_ref,
+                    impls,
+                }
+            })
+            .collect();
+
+        let mut guard = self.state.lock().expect("LinkRegistry: lock poisoned");
+
+        // Phase 1: check every unit in `prepared` for collisions before mutating anything.
+        let mut seen_in_batch: HashMap<PortableKey, &Contract> =
+            HashMap::with_capacity(prepared.len());
+        for staged in &prepared {
+            let key = staged.contract.portable_key;
+            if let Some(existing) = guard.by_portable.get(&key)
+                && existing.contract != staged.contract
+            {
+                return Err(LinkerError::Collision { key });
+            }
+            if let Some(prev) = seen_in_batch.insert(key, &staged.contract)
+                && *prev != staged.contract
+            {
+                return Err(LinkerError::Collision { key });
+            }
+        }
+
+        // Phase 2: commit all units cleanly, merging both body and impls on updates.
+        let mut out = Vec::with_capacity(prepared.len());
+        for staged in prepared {
+            out.push(apply_unit_locked(&mut guard, staged));
+        }
+        Ok(out)
+    }
+}
+
+struct StagedUnit {
+    contract: Contract,
+    body: Option<Kernel>,
+    kernel_ref: Option<KernelRef>,
+    impls: Vec<NativeImpl>,
+}
+
+fn apply_unit_locked(guard: &mut RegistryState, unit: StagedUnit) -> LinkedUnit {
+    let StagedUnit {
+        contract,
+        body,
+        kernel_ref,
+        impls,
+    } = unit;
+    let key = contract.portable_key;
+    if let Some(existing) = guard.by_portable.get_mut(&key) {
+        let mut new_kkey = None;
+        if existing.body.is_none() && body.is_some() {
+            existing.body = body;
+            existing.kernel_ref = kernel_ref;
+            if let Some(kref) = &existing.kernel_ref {
+                new_kkey = Some(kref.key());
+            }
+        }
+        for candidate in impls {
+            if !existing.impls.contains(&candidate) {
+                existing.impls.push(candidate);
+            }
+        }
+        let unit_clone = existing.clone();
+        if let Some(kkey) = new_kkey {
+            guard.by_kernel_key.insert(kkey, key);
+        }
+        return unit_clone;
+    }
+
+    let unit = LinkedUnit {
+        contract,
+        body,
+        kernel_ref: kernel_ref.clone(),
+        impls,
+    };
+    guard.by_portable.insert(key, unit.clone());
+    if let Some(kref) = kernel_ref {
+        guard.by_kernel_key.insert(kref.key(), key);
+    }
+    unit
 }
 
 impl DynamicLinker for LinkRegistry {
@@ -250,39 +372,20 @@ impl DynamicLinker for LinkRegistry {
         let kernel_ref = body.as_ref().map(KernelStore::intern);
 
         let mut guard = self.state.lock().expect("LinkRegistry: lock poisoned");
-        if let Some(existing) = guard.by_portable.get_mut(&key) {
-            if existing.contract != contract {
-                return Err(LinkerError::Collision { key });
-            }
-            if existing.body.is_none() && body.is_some() {
-                existing.body = body;
-                existing.kernel_ref = kernel_ref;
-                if let Some(kref) = &existing.kernel_ref {
-                    let kkey = kref.key();
-                    let unit_clone = existing.clone();
-                    guard.by_kernel_key.insert(kkey, key);
-                    return Ok(unit_clone);
-                }
-            }
-            for candidate in impls {
-                if !existing.impls.contains(&candidate) {
-                    existing.impls.push(candidate);
-                }
-            }
-            return Ok(existing.clone());
+        if let Some(existing) = guard.by_portable.get(&key)
+            && existing.contract != contract
+        {
+            return Err(LinkerError::Collision { key });
         }
-
-        let unit = LinkedUnit {
-            contract,
-            body,
-            kernel_ref: kernel_ref.clone(),
-            impls,
-        };
-        guard.by_portable.insert(key, unit.clone());
-        if let Some(kref) = kernel_ref {
-            guard.by_kernel_key.insert(kref.key(), key);
-        }
-        Ok(unit)
+        Ok(apply_unit_locked(
+            &mut guard,
+            StagedUnit {
+                contract,
+                body,
+                kernel_ref,
+                impls,
+            },
+        ))
     }
 
     fn lookup(&self, key: PortableKey) -> Option<LinkedUnit> {
@@ -313,18 +416,31 @@ mod tests {
     #[test]
     fn validate_external_desc_rejects_version_mismatch_and_null_slices() {
         let mut desc = ExternalKernelDesc {
+            magic: ABI_MAGIC,
             abi_version: ABI_VERSION_TAG,
             flags: 0,
-            portable_key: 0x1234,
-            cache_digest: 0x5678,
             tables: 0,
             uniforms: 0,
+            _reserved: 0,
+            portable_key: 0x1234,
+            cache_digest: 0x5678,
+            name_ptr: core::ptr::null(),
+            name_len: 0,
+            params_ptr: core::ptr::null(),
+            params_len: 0,
             entries_ptr: core::ptr::null(),
             entries_len: 0,
             meta_ptr: core::ptr::null(),
             meta_len: 0,
         };
         assert_eq!(validate_external_desc(&desc), Ok(ABI_VERSION));
+
+        desc.magic = *b"NOPE";
+        assert_eq!(
+            validate_external_desc(&desc),
+            Err(LinkerError::InvalidMagic { found: *b"NOPE" })
+        );
+        desc.magic = ABI_MAGIC;
 
         let stable_tag = AbiVersion {
             major: 1,
@@ -349,11 +465,60 @@ mod tests {
     }
 
     #[test]
+    fn adding_body_to_opaque_unit_preserves_and_merges_native_impls() {
+        let registry = LinkRegistry::new();
+        let kernel = Kernel::x().add(&Kernel::y());
+        let contract = Contract::from_kernel(&kernel);
+        let key = contract.portable_key;
+
+        let first_impl = NativeImpl::new(
+            ImplTarget {
+                isa: IsaTag::Neon,
+                abi: AbiKind::Collapse,
+                extent: ExtentSpec::Fixed([8, 8]),
+            },
+            dummy_aligned_fn(10),
+            256,
+        )
+        .expect("valid first impl");
+        let second_impl = NativeImpl::new(
+            ImplTarget {
+                isa: IsaTag::Neon,
+                abi: AbiKind::Collapse,
+                extent: ExtentSpec::Fixed([16, 8]),
+            },
+            dummy_aligned_fn(11),
+            320,
+        )
+        .expect("valid second impl");
+
+        // Register opaque with zero impls, then add body + one impl.
+        registry
+            .register_opaque(contract.clone(), Vec::new())
+            .expect("register opaque");
+        let updated = registry
+            .register_unit(contract.clone(), Some(kernel), alloc::vec![first_impl])
+            .expect("upgrade opaque with body and impl");
+        assert!(updated.body.is_some());
+        assert!(updated.kernel_ref.is_some());
+        assert_eq!(updated.impls, alloc::vec![first_impl]);
+
+        // Merging another impl preserves both.
+        let merged = registry
+            .register_unit(contract, None, alloc::vec![second_impl])
+            .expect("merge second impl");
+        assert_eq!(merged.impls, alloc::vec![first_impl, second_impl]);
+        assert_eq!(registry.lookup(key).unwrap().impls.len(), 2);
+    }
+
+    #[test]
     fn link_registry_supports_opaque_units_impl_selection_pullback_and_collisions() {
         let registry = LinkRegistry::new();
         let key = PortableKey::from_bits(0xBEEF_CAFE_0000_0042);
         let contract = Contract {
             portable_key: key,
+            entry_name: None,
+            parameters: Vec::new(),
             signature: KernelSignature {
                 domain: DomainSort::R2,
                 range: RangeSort::Real,

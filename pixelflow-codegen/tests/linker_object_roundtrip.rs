@@ -11,10 +11,12 @@ use pixelflow_codegen::aot;
 use pixelflow_codegen::isa;
 use pixelflow_codegen::jit_cache;
 use pixelflow_codegen::linker::{
-    ABI_VERSION, AbiKind, AbiStage, AbiVersion, DynamicLinker, ExtentSpec, ImplTarget,
-    InliningLinker, IsaTag, KERNEL_CODE_ALIGN, LinkRegistry, LinkerError, ObjectArch,
-    ObjectCodeEntry, ObjectFormat, ObjectTarget, ObjectUnit, StaticLinkScope, StaticLinker,
-    compiled_kernel_from_impl, emit_object, link_shared_object, load_shared_object, write_object,
+    ABI_MAGIC, ABI_VERSION, ABI_VERSION_TAG, AbiKind, AbiStage, AbiVersion, CEntryPoint, CManifest,
+    DynamicLinker, ExtentSpec, ExternalKernelDesc, FLAG_HAS_COST_MATRIX, FLAG_HAS_IR_BODY,
+    ImplTarget, InliningLinker, IsaTag, KERNEL_CODE_ALIGN, KernelFn, LinkRegistry, LinkerError,
+    ObjectArch, ObjectCodeEntry, ObjectFormat, ObjectTarget, ObjectUnit, PortableKey,
+    StaticLinkScope, StaticLinker, compiled_kernel_from_impl, emit_object, encode_metadata,
+    link_shared_object, load_shared_object, register_manifest, write_object,
 };
 use pixelflow_ir::arena::{ExprArena, UniformDecl, UniformIdentity};
 use pixelflow_ir::kind::OpKind;
@@ -109,10 +111,11 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
     let dylib_path = dir.path.join(format!("libkernel.{}", shared_ext(format)));
 
     write_object(&obj_path, target, &[unit_spec]).expect("write .o");
-    link_shared_object(format, &obj_path, &dylib_path).expect("link shared object");
+    link_shared_object(target, &obj_path, &dylib_path).expect("link shared object");
 
     let registry = LinkRegistry::new();
-    let loaded = load_shared_object(&dylib_path, &registry).expect("load shared object");
+    // SAFETY: `dylib_path` was just emitted and linked by this test from trusted AOT code.
+    let loaded = unsafe { load_shared_object(&dylib_path, &registry) }.expect("load shared object");
     assert_eq!(loaded.len(), 1);
     let unit = &loaded[0];
     assert_eq!(
@@ -306,10 +309,11 @@ fn version_mismatch_and_opaque_unit_behavior() {
     let bad_obj = dir.path.join("tampered.o");
     let bad_dylib = dir.path.join(format!("libtampered.{}", shared_ext(format)));
     write_object(&bad_obj, target, &[tampered_unit]).expect("write tampered .o");
-    link_shared_object(format, &bad_obj, &bad_dylib).expect("link tampered shared object");
+    link_shared_object(target, &bad_obj, &bad_dylib).expect("link tampered shared object");
 
     let registry = LinkRegistry::new();
-    let err = load_shared_object(&bad_dylib, &registry)
+    // SAFETY: `bad_dylib` was just emitted by this test to verify version-mismatch rejection.
+    let err = unsafe { load_shared_object(&bad_dylib, &registry) }
         .expect_err("tampered ABI version must be rejected");
     assert_eq!(
         err,
@@ -330,9 +334,11 @@ fn version_mismatch_and_opaque_unit_behavior() {
     let opaque_obj = dir.path.join("opaque.o");
     let opaque_dylib = dir.path.join(format!("libopaque.{}", shared_ext(format)));
     write_object(&opaque_obj, target, &[opaque_unit]).expect("write opaque .o");
-    link_shared_object(format, &opaque_obj, &opaque_dylib).expect("link opaque shared object");
+    link_shared_object(target, &opaque_obj, &opaque_dylib).expect("link opaque shared object");
 
-    let loaded = load_shared_object(&opaque_dylib, &registry).expect("load opaque shared object");
+    // SAFETY: `opaque_dylib` was just emitted and linked by this test from trusted AOT code.
+    let loaded =
+        unsafe { load_shared_object(&opaque_dylib, &registry) }.expect("load opaque shared object");
     assert_eq!(loaded.len(), 1);
     let unit = &loaded[0];
     assert!(unit.body.is_none());
@@ -454,4 +460,123 @@ fn cross_format_emit_produces_valid_elf_and_macho_magic_headers() {
         ),
         Err(LinkerError::ObjectEmit(_))
     ));
+}
+
+#[test]
+fn failed_loads_reject_foreign_tier_bad_digest_and_tampered_key_atomically() {
+    let extent = [8u32, 4u32];
+    let target = ObjectTarget::host();
+    let host_isa = IsaTag::from(isa::detect());
+    let foreign_isa = match host_isa {
+        IsaTag::Neon => IsaTag::Avx2,
+        IsaTag::Avx2 | IsaTag::Avx512 => IsaTag::Neon,
+    };
+
+    let kernel = Kernel::x()
+        .mul(&Kernel::constant(2.25))
+        .add(&Kernel::y().mul(&Kernel::constant(1.75)));
+    let aot_artifact = aot::compile(&kernel, extent).expect("aot::compile");
+    let static_artifact = aot_artifact.to_static_artifact(&kernel);
+    let key = static_artifact.contract.portable_key;
+    let entries = aot_artifact.code_entries(target.arch);
+
+    let dir = TempDir::new("atomic_reject");
+
+    // 1. Bad cache_digest must fail and leave `registry` completely untouched (I2).
+    let bad_digest_unit = ObjectUnit::from_static_artifact(
+        static_artifact.clone(),
+        aot_artifact.digest ^ 0xDEAD_BEEF,
+        entries.clone(),
+    );
+    let bad_digest_obj = dir.path.join("bad_digest.o");
+    let bad_digest_lib = dir
+        .path
+        .join(format!("libbad_digest.{}", shared_ext(target.format)));
+    write_object(&bad_digest_obj, target, &[bad_digest_unit]).expect("write bad digest .o");
+    link_shared_object(target, &bad_digest_obj, &bad_digest_lib).expect("link bad digest lib");
+
+    let registry = LinkRegistry::new();
+    // SAFETY: `bad_digest_lib` was emitted by this test to test digest validation rollback.
+    let err = unsafe { load_shared_object(&bad_digest_lib, &registry) }
+        .expect_err("wrong cache_digest must be rejected");
+    assert!(matches!(err, LinkerError::InvalidNativeImpl(_)), "{err}");
+    assert!(
+        registry.lookup(key).is_none(),
+        "failed load must not leave rejected unit in registry"
+    );
+    assert!(registry.is_empty());
+
+    // 2. Tampered portable_key disagreeing with WireIr body must be rejected atomically.
+    let mut tampered_artifact = static_artifact.clone();
+    let fake_key = PortableKey::from_bits(key.bits() ^ 0x00FF_00FF);
+    tampered_artifact.contract.portable_key = fake_key;
+    let tampered_unit =
+        ObjectUnit::from_static_artifact(tampered_artifact, aot_artifact.digest, entries);
+    let tampered_obj = dir.path.join("tampered_key.o");
+    let tampered_lib = dir
+        .path
+        .join(format!("libtampered_key.{}", shared_ext(target.format)));
+    write_object(&tampered_obj, target, &[tampered_unit]).expect("write tampered_key .o");
+    link_shared_object(target, &tampered_obj, &tampered_lib).expect("link tampered_key lib");
+
+    // SAFETY: `tampered_lib` was emitted by this test to verify portable_key validation.
+    let err = unsafe { load_shared_object(&tampered_lib, &registry) }
+        .expect_err("contract portable_key disagreeing with WireIr must be rejected");
+    assert!(matches!(err, LinkerError::InvalidNativeImpl(_)), "{err}");
+    assert!(registry.lookup(fake_key).is_none());
+    assert!(registry.is_empty());
+
+    // 3. Manifest whose only entry is for a foreign CPU tier must be rejected loudly (I1)
+    //    and leave `registry` untouched.
+    let meta = encode_metadata(&static_artifact.contract, Some(&static_artifact.body));
+    // SAFETY: Never invoked; `register_manifest` rejects before installation.
+    let aligned_dummy: KernelFn =
+        unsafe { core::mem::transmute::<usize, KernelFn>(16 * KERNEL_CODE_ALIGN) };
+    let foreign_entry = CEntryPoint {
+        isa: foreign_isa,
+        abi: AbiKind::Collapse,
+        extent_kind: 0,
+        _reserved: 0,
+        extent,
+        entry: aligned_dummy,
+        code_len: 64,
+    };
+    let flags = FLAG_HAS_IR_BODY
+        | if static_artifact.contract.cost_matrix.is_some() {
+            FLAG_HAS_COST_MATRIX
+        } else {
+            0
+        };
+    let desc = ExternalKernelDesc {
+        magic: ABI_MAGIC,
+        abi_version: ABI_VERSION_TAG,
+        flags,
+        tables: 0,
+        uniforms: 0,
+        _reserved: 0,
+        portable_key: key.bits(),
+        cache_digest: aot_artifact.digest,
+        name_ptr: core::ptr::null(),
+        name_len: 0,
+        params_ptr: core::ptr::null(),
+        params_len: 0,
+        entries_ptr: &raw const foreign_entry,
+        entries_len: 1,
+        meta_ptr: meta.as_ptr(),
+        meta_len: meta.len(),
+    };
+    let desc_ptrs = [&raw const desc];
+    let manifest = CManifest {
+        ptr: desc_ptrs.as_ptr(),
+        len: 1,
+    };
+    // SAFETY: `manifest`, `desc`, `foreign_entry`, and `meta` are valid for the duration
+    // of this call, which returns `Err` without retaining any pointers.
+    let err = unsafe { register_manifest(&manifest, &registry) }
+        .expect_err("foreign-tier-only manifest must be rejected");
+    assert!(matches!(err, LinkerError::InvalidNativeImpl(_)), "{err}");
+    assert!(
+        registry.lookup(key).is_none(),
+        "rejected foreign-tier manifest must leave registry empty"
+    );
 }

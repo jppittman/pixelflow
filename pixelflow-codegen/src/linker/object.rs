@@ -23,7 +23,9 @@ use core::mem::{offset_of, size_of};
 use std::path::Path;
 use std::process::Command;
 
-use object::write::{Object, Relocation, StandardSection, Symbol, SymbolSection};
+use object::write::{
+    MachOBuildVersion, Object, Relocation, StandardSection, Symbol, SymbolSection,
+};
 use object::{
     Architecture, BinaryFormat, Endianness, RelocationEncoding, RelocationFlags, RelocationKind,
     SectionKind, SymbolFlags, SymbolKind, SymbolScope,
@@ -33,10 +35,11 @@ use pixelflow_ir::kind::{OpCode, OpKind};
 use crate::linker::static_link::StaticArtifact;
 use crate::linker::v1alpha1::{
     ABI_MAGIC, ABI_VERSION, AbiKind, AbiVersion, AlgebraicAssumptions, BufferSchema, CEntryPoint,
-    CManifest, Contract, CostMatrix, CostMatrixEntry, DependencySummary, DomainSort, ExtentSpec,
-    ExternalKernelDesc, FLAG_HAS_COST_MATRIX, FLAG_HAS_IR_BODY, FieldSort, IsaTag,
-    KERNEL_CODE_ALIGN, KernelSignature, LinkerError, MANIFEST_SYMBOL, PortableKey, RangeSort,
-    UniformSchema, UniformSort, WireErrorKind, variance_from_raw_bits,
+    CManifest, CParamDesc, Contract, CostMatrix, CostMatrixEntry, DependencySummary, DomainSort,
+    ExtentSpec, ExternalKernelDesc, FLAG_HAS_COST_MATRIX, FLAG_HAS_IR_BODY, FieldSort, IsaTag,
+    KERNEL_CODE_ALIGN, KernelSignature, LinkerError, MANIFEST_SYMBOL, PARAM_SLOT_DROPPED,
+    ParamBinding, PortableKey, RangeSort, UniformSchema, UniformSort, WireErrorKind,
+    variance_from_raw_bits,
 };
 use crate::linker::wire::WireIr;
 
@@ -53,17 +56,30 @@ const _: () = {
         assert!(offset_of!(CEntryPoint, entry) == 16);
         assert!(offset_of!(CEntryPoint, code_len) == 24);
 
-        assert!(size_of::<ExternalKernelDesc>() == 64);
-        assert!(offset_of!(ExternalKernelDesc, abi_version) == 0);
-        assert!(offset_of!(ExternalKernelDesc, flags) == 4);
-        assert!(offset_of!(ExternalKernelDesc, portable_key) == 8);
-        assert!(offset_of!(ExternalKernelDesc, cache_digest) == 16);
-        assert!(offset_of!(ExternalKernelDesc, tables) == 24);
-        assert!(offset_of!(ExternalKernelDesc, uniforms) == 28);
-        assert!(offset_of!(ExternalKernelDesc, entries_ptr) == 32);
-        assert!(offset_of!(ExternalKernelDesc, entries_len) == 40);
-        assert!(offset_of!(ExternalKernelDesc, meta_ptr) == 48);
-        assert!(offset_of!(ExternalKernelDesc, meta_len) == 56);
+        assert!(size_of::<CParamDesc>() == 24);
+        assert!(offset_of!(CParamDesc, name_ptr) == 0);
+        assert!(offset_of!(CParamDesc, name_len) == 8);
+        assert!(offset_of!(CParamDesc, sort) == 16);
+        assert!(offset_of!(CParamDesc, _reserved) == 17);
+        assert!(offset_of!(CParamDesc, slot) == 20);
+
+        assert!(size_of::<ExternalKernelDesc>() == 104);
+        assert!(offset_of!(ExternalKernelDesc, magic) == 0);
+        assert!(offset_of!(ExternalKernelDesc, abi_version) == 4);
+        assert!(offset_of!(ExternalKernelDesc, flags) == 8);
+        assert!(offset_of!(ExternalKernelDesc, tables) == 12);
+        assert!(offset_of!(ExternalKernelDesc, uniforms) == 16);
+        assert!(offset_of!(ExternalKernelDesc, _reserved) == 20);
+        assert!(offset_of!(ExternalKernelDesc, portable_key) == 24);
+        assert!(offset_of!(ExternalKernelDesc, cache_digest) == 32);
+        assert!(offset_of!(ExternalKernelDesc, name_ptr) == 40);
+        assert!(offset_of!(ExternalKernelDesc, name_len) == 48);
+        assert!(offset_of!(ExternalKernelDesc, params_ptr) == 56);
+        assert!(offset_of!(ExternalKernelDesc, params_len) == 64);
+        assert!(offset_of!(ExternalKernelDesc, entries_ptr) == 72);
+        assert!(offset_of!(ExternalKernelDesc, entries_len) == 80);
+        assert!(offset_of!(ExternalKernelDesc, meta_ptr) == 88);
+        assert!(offset_of!(ExternalKernelDesc, meta_len) == 96);
 
         assert!(size_of::<CManifest>() == 16);
         assert!(offset_of!(CManifest, ptr) == 0);
@@ -279,6 +295,25 @@ pub fn encode_metadata_with_version(
         }
     }
 
+    // Option<entry_name>
+    match &contract.entry_name {
+        None => out.push(0),
+        Some(name) => {
+            out.push(1);
+            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+        }
+    }
+
+    // ParamBinding list in declaration order
+    out.extend_from_slice(&(contract.parameters.len() as u32).to_le_bytes());
+    for param in &contract.parameters {
+        out.extend_from_slice(&(param.name.len() as u32).to_le_bytes());
+        out.extend_from_slice(param.name.as_bytes());
+        out.push(param.sort as u8);
+        out.extend_from_slice(&param.slot.unwrap_or(PARAM_SLOT_DROPPED).to_le_bytes());
+    }
+
     // Option<WireIr>
     match body {
         None => out.push(0),
@@ -444,6 +479,53 @@ pub fn decode_metadata(bytes: &[u8]) -> Result<(Contract, Option<WireIr>), Linke
         }
     };
 
+    let has_name_off = cur.pos;
+    let entry_name = match cur.read_u8()? {
+        0 => None,
+        1 => {
+            let name_len = cur.read_u32()? as usize;
+            let name_off = cur.pos;
+            let raw = cur.read_slice(name_len)?;
+            let name = decode_utf8_no_nul(raw, name_off)?;
+            Some(name)
+        }
+        other => {
+            return Err(LinkerError::InvalidWireIr {
+                offset: has_name_off,
+                reason: WireErrorKind::UnknownTag(other),
+            });
+        }
+    };
+
+    let param_count = cur.read_u32()? as usize;
+    let mut parameters = Vec::with_capacity(param_count.min(1024));
+    for _ in 0..param_count {
+        let name_len = cur.read_u32()? as usize;
+        let name_off = cur.pos;
+        let raw = cur.read_slice(name_len)?;
+        let name = decode_utf8_no_nul(raw, name_off)?;
+        let sort_off = cur.pos;
+        let sort_byte = cur.read_u8()?;
+        let sort = UniformSort::from_u8(sort_byte).ok_or(LinkerError::InvalidWireIr {
+            offset: sort_off,
+            reason: WireErrorKind::InvalidUniformSort(sort_byte),
+        })?;
+        let slot_off = cur.pos;
+        let raw_slot = cur.read_u32()?;
+        let slot = if raw_slot == PARAM_SLOT_DROPPED {
+            None
+        } else {
+            if (raw_slot as usize) >= uniforms.len() {
+                return Err(LinkerError::InvalidWireIr {
+                    offset: slot_off,
+                    reason: WireErrorKind::InvalidUniformSlot(u64::from(raw_slot)),
+                });
+            }
+            Some(raw_slot)
+        };
+        parameters.push(ParamBinding { name, sort, slot });
+    }
+
     let has_body_off = cur.pos;
     let body = match cur.read_u8()? {
         0 => None,
@@ -469,6 +551,8 @@ pub fn decode_metadata(bytes: &[u8]) -> Result<(Contract, Option<WireIr>), Linke
 
     let contract = Contract {
         portable_key,
+        entry_name,
+        parameters,
         signature: KernelSignature {
             domain,
             range,
@@ -505,16 +589,30 @@ pub fn emit_object(target: ObjectTarget, units: &[ObjectUnit]) -> Result<Vec<u8>
     let text_sec = obj.section_id(StandardSection::Text);
     let relro_sec = obj.section_id(StandardSection::ReadOnlyDataWithRel);
     let meta_sec = match format {
-        ObjectFormat::Elf => obj.add_section(
-            Vec::new(),
-            b".pixelflow".to_vec(),
-            SectionKind::ReadOnlyData,
-        ),
-        ObjectFormat::MachO => obj.add_section(
-            b"__DATA".to_vec(),
-            b"__pixelflow".to_vec(),
-            SectionKind::ReadOnlyData,
-        ),
+        ObjectFormat::Elf => {
+            // Mark stack as non-executable for GNU ld / glibc `dlopen`.
+            obj.add_section(Vec::new(), b".note.GNU-stack".to_vec(), SectionKind::Other);
+            obj.add_section(
+                Vec::new(),
+                b".pixelflow".to_vec(),
+                SectionKind::ReadOnlyData,
+            )
+        }
+        ObjectFormat::MachO => {
+            // Stamp an explicit macOS LC_BUILD_VERSION load command so modern Apple `ld`
+            // links the `.o` cleanly without platform-assumption warnings under
+            // `-Wl,-fatal_warnings`.
+            let mut build = MachOBuildVersion::default();
+            build.platform = object::macho::PLATFORM_MACOS;
+            build.minos = 11 << 16; // macOS 11.0.0
+            build.sdk = 11 << 16;
+            obj.set_macho_build_version(build);
+            obj.add_section(
+                b"__DATA".to_vec(),
+                b"__pixelflow".to_vec(),
+                SectionKind::ReadOnlyData,
+            )
+        }
     };
 
     let abs64 = RelocationFlags::Generic {
@@ -616,7 +714,107 @@ pub fn emit_object(target: ObjectTarget, units: &[ObjectUnit]) -> Result<Vec<u8>
             Some(sym)
         };
 
-        // Emit `ExternalKernelDesc` (64 bytes).
+        // Emit NUL-terminated UTF-8 entry name if present.
+        let (name_sym, name_len) = match &unit.contract.entry_name {
+            Some(name) => {
+                if name.as_bytes().contains(&0) {
+                    return Err(LinkerError::ObjectEmit(String::from(
+                        "entry_name contains interior NUL byte",
+                    )));
+                }
+                let mut nul_name = Vec::with_capacity(name.len() + 1);
+                nul_name.extend_from_slice(name.as_bytes());
+                nul_name.push(0);
+                let name_offset = obj.append_section_data(meta_sec, &nul_name, 1);
+                let sym = obj.add_symbol(Symbol {
+                    name: format!("pf_name_{}_{unit_idx}", unit.contract.portable_key).into_bytes(),
+                    value: name_offset,
+                    size: nul_name.len() as u64,
+                    kind: SymbolKind::Data,
+                    scope: SymbolScope::Compilation,
+                    weak: false,
+                    section: SymbolSection::Section(meta_sec),
+                    flags: SymbolFlags::None,
+                });
+                (Some(sym), name.len())
+            }
+            None => (None, 0usize),
+        };
+
+        // Emit `CParamDesc` array (24 bytes each) in `.data.rel.ro` / `__DATA_CONST,__const`.
+        let params_sym = if unit.contract.parameters.is_empty() {
+            None
+        } else {
+            let mut param_name_syms = Vec::with_capacity(unit.contract.parameters.len());
+            let mut params_bytes = Vec::with_capacity(unit.contract.parameters.len() * 24);
+            for (p_idx, param) in unit.contract.parameters.iter().enumerate() {
+                if param.name.as_bytes().contains(&0) {
+                    return Err(LinkerError::ObjectEmit(String::from(
+                        "parameter name contains interior NUL byte",
+                    )));
+                }
+                if let Some(slot) = param.slot
+                    && (slot as usize) >= unit.contract.signature.uniforms.len()
+                {
+                    return Err(LinkerError::ObjectEmit(format!(
+                        "parameter `{}` slot {slot} out of bounds for {} runtime uniforms",
+                        param.name,
+                        unit.contract.signature.uniforms.len()
+                    )));
+                }
+                let mut nul_name = Vec::with_capacity(param.name.len() + 1);
+                nul_name.extend_from_slice(param.name.as_bytes());
+                nul_name.push(0);
+                let p_name_off = obj.append_section_data(meta_sec, &nul_name, 1);
+                let p_name_sym = obj.add_symbol(Symbol {
+                    name: format!("pf_pname_{}_{unit_idx}_{p_idx}", unit.contract.portable_key)
+                        .into_bytes(),
+                    value: p_name_off,
+                    size: nul_name.len() as u64,
+                    kind: SymbolKind::Data,
+                    scope: SymbolScope::Compilation,
+                    weak: false,
+                    section: SymbolSection::Section(meta_sec),
+                    flags: SymbolFlags::None,
+                });
+                param_name_syms.push(p_name_sym);
+
+                params_bytes.extend_from_slice(&0u64.to_le_bytes()); // name_ptr (relocated)
+                params_bytes.extend_from_slice(&(param.name.len() as u64).to_le_bytes());
+                params_bytes.push(param.sort as u8);
+                params_bytes.extend_from_slice(&[0u8; 3]); // _reserved
+                params_bytes
+                    .extend_from_slice(&param.slot.unwrap_or(PARAM_SLOT_DROPPED).to_le_bytes());
+            }
+            let params_offset = obj.append_section_data(relro_sec, &params_bytes, 8);
+            for (i, &p_name_sym) in param_name_syms.iter().enumerate() {
+                obj.add_relocation(
+                    relro_sec,
+                    Relocation {
+                        offset: params_offset + (i as u64) * 24,
+                        symbol: p_name_sym,
+                        addend: 0,
+                        flags: abs64,
+                    },
+                )
+                .map_err(|e| {
+                    LinkerError::ObjectEmit(format!("CParamDesc name_ptr relocation failed: {e}"))
+                })?;
+            }
+            let sym = obj.add_symbol(Symbol {
+                name: format!("pf_params_{}_{unit_idx}", unit.contract.portable_key).into_bytes(),
+                value: params_offset,
+                size: params_bytes.len() as u64,
+                kind: SymbolKind::Data,
+                scope: SymbolScope::Compilation,
+                weak: false,
+                section: SymbolSection::Section(relro_sec),
+                flags: SymbolFlags::None,
+            });
+            Some(sym)
+        };
+
+        // Emit `ExternalKernelDesc` (104 bytes).
         let mut flags = 0u32;
         if unit.body.is_some() {
             flags |= FLAG_HAS_IR_BODY;
@@ -629,25 +827,55 @@ pub fn emit_object(target: ObjectTarget, units: &[ObjectUnit]) -> Result<Vec<u8>
         let uniforms = u32::try_from(unit.contract.signature.uniforms.len())
             .map_err(|_| LinkerError::ObjectEmit(String::from("uniform count overflows u32")))?;
 
-        let mut desc_bytes = Vec::with_capacity(64);
+        let mut desc_bytes = Vec::with_capacity(104);
+        desc_bytes.extend_from_slice(&ABI_MAGIC);
         desc_bytes.extend_from_slice(&unit.abi_version.to_u32().to_le_bytes());
         desc_bytes.extend_from_slice(&flags.to_le_bytes());
-        desc_bytes.extend_from_slice(&unit.contract.portable_key.bits().to_le_bytes());
-        desc_bytes.extend_from_slice(&unit.cache_digest.to_le_bytes());
         desc_bytes.extend_from_slice(&tables.to_le_bytes());
         desc_bytes.extend_from_slice(&uniforms.to_le_bytes());
+        desc_bytes.extend_from_slice(&0u32.to_le_bytes()); // _reserved
+        desc_bytes.extend_from_slice(&unit.contract.portable_key.bits().to_le_bytes());
+        desc_bytes.extend_from_slice(&unit.cache_digest.to_le_bytes());
+        desc_bytes.extend_from_slice(&0u64.to_le_bytes()); // name_ptr (relocated if Some)
+        desc_bytes.extend_from_slice(&(name_len as u64).to_le_bytes());
+        desc_bytes.extend_from_slice(&0u64.to_le_bytes()); // params_ptr (relocated if non-empty)
+        desc_bytes.extend_from_slice(&(unit.contract.parameters.len() as u64).to_le_bytes());
         desc_bytes.extend_from_slice(&0u64.to_le_bytes()); // entries_ptr (relocated)
         desc_bytes.extend_from_slice(&(unit.entries.len() as u64).to_le_bytes());
         desc_bytes.extend_from_slice(&0u64.to_le_bytes()); // meta_ptr (relocated)
         desc_bytes.extend_from_slice(&(meta_bytes.len() as u64).to_le_bytes());
-        debug_assert_eq!(desc_bytes.len(), 64);
+        debug_assert_eq!(desc_bytes.len(), 104);
 
         let desc_offset = obj.append_section_data(relro_sec, &desc_bytes, 8);
+        if let Some(nsym) = name_sym {
+            obj.add_relocation(
+                relro_sec,
+                Relocation {
+                    offset: desc_offset + 40,
+                    symbol: nsym,
+                    addend: 0,
+                    flags: abs64,
+                },
+            )
+            .map_err(|e| LinkerError::ObjectEmit(format!("name_ptr relocation failed: {e}")))?;
+        }
+        if let Some(psym) = params_sym {
+            obj.add_relocation(
+                relro_sec,
+                Relocation {
+                    offset: desc_offset + 56,
+                    symbol: psym,
+                    addend: 0,
+                    flags: abs64,
+                },
+            )
+            .map_err(|e| LinkerError::ObjectEmit(format!("params_ptr relocation failed: {e}")))?;
+        }
         if let Some(esym) = entries_sym {
             obj.add_relocation(
                 relro_sec,
                 Relocation {
-                    offset: desc_offset + 32,
+                    offset: desc_offset + 72,
                     symbol: esym,
                     addend: 0,
                     flags: abs64,
@@ -658,7 +886,7 @@ pub fn emit_object(target: ObjectTarget, units: &[ObjectUnit]) -> Result<Vec<u8>
         obj.add_relocation(
             relro_sec,
             Relocation {
-                offset: desc_offset + 48,
+                offset: desc_offset + 88,
                 symbol: meta_sym,
                 addend: 0,
                 flags: abs64,
@@ -669,7 +897,7 @@ pub fn emit_object(target: ObjectTarget, units: &[ObjectUnit]) -> Result<Vec<u8>
         let desc_sym = obj.add_symbol(Symbol {
             name: format!("pf_desc_{}_{unit_idx}", unit.contract.portable_key).into_bytes(),
             value: desc_offset,
-            size: 64,
+            size: 104,
             kind: SymbolKind::Data,
             scope: SymbolScope::Linkage,
             weak: false,
@@ -758,36 +986,82 @@ pub fn write_object(
 }
 
 /// Link a relocatable `.o` file into a shared library (`.dylib` for Mach-O,
-/// `.so` for ELF) using the system C compiler driver (`cc`).
+/// `.so` for ELF) for `target` using the system C compiler driver (`cc`).
+///
+/// Refuses cross-format linking, refuses cross-architecture ELF linking, passes
+/// `-arch` on Mach-O, and treats linker warnings as fatal so an architecture
+/// mismatch never silently produces an empty shared library.
 ///
 /// # Errors
 ///
-/// Returns [`LinkerError::Io`] if invoking `cc` fails or exits non-zero.
+/// Returns [`LinkerError::Io`] if `target` cannot be linked on this host or if
+/// invoking `cc` fails or exits non-zero.
 pub fn link_shared_object(
-    format: ObjectFormat,
+    target: ObjectTarget,
     obj_path: &Path,
     out_path: &Path,
 ) -> Result<(), LinkerError> {
-    let link_flag = match format {
-        ObjectFormat::MachO => "-dynamiclib",
-        ObjectFormat::Elf => "-shared",
+    if target.format != ObjectFormat::host() {
+        return Err(LinkerError::Io(format!(
+            "cannot link {:?} shared object on {:?} host; use `--emit obj` for cross-format emission",
+            target.format,
+            ObjectFormat::host()
+        )));
+    }
+    let mut cmd = Command::new("cc");
+    let link_desc = match target.format {
+        ObjectFormat::MachO => {
+            let darwin_arch = match target.arch {
+                ObjectArch::AArch64 => "arm64",
+                ObjectArch::X86_64 => "x86_64",
+            };
+            cmd.arg("-dynamiclib")
+                .arg("-arch")
+                .arg(darwin_arch)
+                .arg("-Wl,-fatal_warnings");
+            format!("cc -dynamiclib -arch {darwin_arch}")
+        }
+        ObjectFormat::Elf => {
+            if target.arch != ObjectArch::host() {
+                return Err(LinkerError::Io(format!(
+                    "cannot link {:?} ELF shared object on {:?} host with system `cc`; use `--emit obj` for cross-target objects",
+                    target.arch,
+                    ObjectArch::host()
+                )));
+            }
+            cmd.arg("-shared").arg("-Wl,--fatal-warnings");
+            String::from("cc -shared")
+        }
     };
-    let output = Command::new("cc")
-        .arg(link_flag)
+    let output = cmd
         .arg("-o")
         .arg(out_path)
         .arg(obj_path)
         .output()
-        .map_err(|e| LinkerError::Io(format!("failed to invoke cc {link_flag}: {e}")))?;
+        .map_err(|e| LinkerError::Io(format!("failed to invoke `{link_desc}`: {e}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(LinkerError::Io(format!(
-            "cc {link_flag} failed with {}: {}",
+            "`{link_desc}` failed with {}: {}",
             output.status,
             stderr.trim()
         )));
     }
     Ok(())
+}
+
+fn decode_utf8_no_nul(raw: &[u8], offset: usize) -> Result<String, LinkerError> {
+    if raw.contains(&0) {
+        return Err(LinkerError::InvalidWireIr {
+            offset,
+            reason: WireErrorKind::InvalidUtf8,
+        });
+    }
+    let s = core::str::from_utf8(raw).map_err(|_| LinkerError::InvalidWireIr {
+        offset,
+        reason: WireErrorKind::InvalidUtf8,
+    })?;
+    Ok(String::from(s))
 }
 
 #[derive(Clone, Copy)]
@@ -891,11 +1165,29 @@ mod tests {
         let sy = arena.push_unary(OpKind::Sqrt, y);
         let root = arena.push_binary(OpKind::Add, prod, sy);
         let kernel = Kernel::from_parts(arena, root);
-        let artifact = StaticArtifact::from_kernel(&kernel);
+        let mut artifact = StaticArtifact::from_kernel(&kernel);
+        artifact.contract = artifact
+            .contract
+            .with_entry_name("sample_entry")
+            .with_parameters(alloc::vec![
+                ParamBinding {
+                    name: String::from("dropped_param"),
+                    sort: UniformSort::Real,
+                    slot: None,
+                },
+                ParamBinding {
+                    name: String::from("scale"),
+                    sort: UniformSort::Real,
+                    slot: Some(0),
+                },
+            ]);
 
         let encoded = encode_metadata(&artifact.contract, Some(&artifact.body));
         let (decoded_contract, decoded_body) = decode_metadata(&encoded).expect("metadata decodes");
         assert_eq!(decoded_contract, artifact.contract);
+        assert_eq!(decoded_contract.entry_name.as_deref(), Some("sample_entry"));
+        assert_eq!(decoded_contract.param_slot("dropped_param"), Some(None));
+        assert_eq!(decoded_contract.param_slot("scale"), Some(Some(0)));
         assert_eq!(decoded_body, Some(artifact.body));
 
         let opaque_encoded = encode_metadata(&artifact.contract, None);
@@ -905,30 +1197,74 @@ mod tests {
         assert_eq!(opaque_body, None);
     }
 
+    fn elf64_find_section(bytes: &[u8], target_name: &str) -> Option<(u32, u64)> {
+        let e_shoff = u64::from_le_bytes(bytes[40..48].try_into().ok()?) as usize;
+        let e_shentsize = u16::from_le_bytes(bytes[58..60].try_into().ok()?) as usize;
+        let e_shnum = u16::from_le_bytes(bytes[60..62].try_into().ok()?) as usize;
+        let e_shstrndx = u16::from_le_bytes(bytes[62..64].try_into().ok()?) as usize;
+
+        let shstr_hdr = e_shoff + e_shstrndx * e_shentsize;
+        let shstr_off =
+            u64::from_le_bytes(bytes[shstr_hdr + 24..shstr_hdr + 32].try_into().ok()?) as usize;
+        let shstr_size =
+            u64::from_le_bytes(bytes[shstr_hdr + 32..shstr_hdr + 40].try_into().ok()?) as usize;
+        let strtab = &bytes[shstr_off..shstr_off + shstr_size];
+
+        for i in 0..e_shnum {
+            let hdr = e_shoff + i * e_shentsize;
+            let sh_name = u32::from_le_bytes(bytes[hdr..hdr + 4].try_into().ok()?) as usize;
+            let sh_type = u32::from_le_bytes(bytes[hdr + 4..hdr + 8].try_into().ok()?);
+            let sh_flags = u64::from_le_bytes(bytes[hdr + 8..hdr + 16].try_into().ok()?);
+            let end = strtab[sh_name..].iter().position(|&b| b == 0)?;
+            let name = core::str::from_utf8(&strtab[sh_name..sh_name + end]).ok()?;
+            if name == target_name {
+                return Some((sh_type, sh_flags));
+            }
+        }
+        None
+    }
+
     #[test]
     fn emit_object_produces_valid_elf_and_macho_headers() {
         let kernel = Kernel::x().add(&Kernel::y());
         let artifact = StaticArtifact::from_kernel(&kernel);
 
-        let elf_unit = ObjectUnit::from_static_artifact(
-            artifact.clone(),
-            0x1122_3344_5566_7788,
-            alloc::vec![ObjectCodeEntry {
-                isa: IsaTag::Avx2,
-                abi: AbiKind::Collapse,
-                extent: ExtentSpec::Fixed([8, 8]),
-                code: alloc::vec![0xC3],
-            }],
-        );
-        let elf_bytes = emit_object(
-            ObjectTarget {
-                format: ObjectFormat::Elf,
-                arch: ObjectArch::X86_64,
-            },
-            &[elf_unit],
-        )
-        .expect("ELF x86_64 emits");
-        assert_eq!(&elf_bytes[0..4], b"\x7fELF");
+        for (arch, isa, code) in [
+            (ObjectArch::X86_64, IsaTag::Avx2, alloc::vec![0xC3]),
+            (
+                ObjectArch::AArch64,
+                IsaTag::Neon,
+                0xD65F_03C0u32.to_le_bytes().to_vec(),
+            ),
+        ] {
+            let elf_unit = ObjectUnit::from_static_artifact(
+                artifact.clone(),
+                0x1122_3344_5566_7788,
+                alloc::vec![ObjectCodeEntry {
+                    isa,
+                    abi: AbiKind::Collapse,
+                    extent: ExtentSpec::Fixed([8, 8]),
+                    code,
+                }],
+            );
+            let elf_bytes = emit_object(
+                ObjectTarget {
+                    format: ObjectFormat::Elf,
+                    arch,
+                },
+                &[elf_unit],
+            )
+            .expect("ELF emits");
+            assert_eq!(&elf_bytes[0..4], b"\x7fELF");
+            // `.note.GNU-stack` must exist as SHT_PROGBITS (1) with sh_flags == 0 (non-exec).
+            let (sh_type, sh_flags) = elf64_find_section(&elf_bytes, ".note.GNU-stack")
+                .expect("ELF object must carry .note.GNU-stack section");
+            assert_eq!(sh_type, 1, ".note.GNU-stack must be SHT_PROGBITS");
+            assert_eq!(
+                sh_flags, 0,
+                ".note.GNU-stack must have sh_flags == 0 (non-executable stack)"
+            );
+        }
 
         let macho_unit = ObjectUnit::from_static_artifact(
             artifact,

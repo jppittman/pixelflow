@@ -18,6 +18,7 @@
 //! Pure data: zero `target_arch`/`target_os` checks.
 
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
@@ -232,6 +233,17 @@ impl IsaTag {
             3 => Some(Self::Neon),
             _ => None,
         }
+    }
+
+    /// Whether a host running `self` can execute machine code emitted for `code_isa`.
+    #[must_use]
+    pub const fn can_execute(self, code_isa: Self) -> bool {
+        matches!(
+            (self, code_isa),
+            (Self::Avx2, Self::Avx2)
+                | (Self::Avx512, Self::Avx512 | Self::Avx2)
+                | (Self::Neon, Self::Neon)
+        )
     }
 }
 
@@ -721,11 +733,80 @@ impl AlgebraicAssumptions {
     }
 }
 
+/// Sentinel value for [`CParamDesc::slot`] indicating that a declared
+/// parameter was unused/dropped by the compiled kernel and occupies no slot
+/// in `ctx[0]`.
+pub const PARAM_SLOT_DROPPED: u32 = u32::MAX;
+
+/// One declared parameter binding on a [`Contract`], in declaration order.
+///
+/// Maps a declared parameter (or flattened record field `param.field`) to its
+/// runtime slot index in `ctx[0]` (`Contract::signature.uniforms`), or `None`
+/// if the parameter was unused and dropped by compilation.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ParamBinding {
+    /// Declared parameter name (or `param.field` for flattened record fields).
+    pub name: String,
+    /// Semantic sort (`UniformSort::Real` or `UniformSort::Count`).
+    pub sort: UniformSort,
+    /// Runtime uniform slot index in `ctx[0]`, or `None` if dropped.
+    pub slot: Option<u32>,
+}
+
+/// Compute declaration-order [`ParamBinding`]s mapping each declared uniform
+/// of `kernel` (paired with its `(name, sort)` in declaration order) to its
+/// runtime `ctx[0]` slot in `kernel.link_signature().expanded.uniforms`, or
+/// `None` if dropped by compilation.
+///
+/// # Errors
+///
+/// Returns [`LinkerError::InvalidNativeImpl`] if `declared.len()` disagrees
+/// with `kernel.uniforms().len()` or a runtime slot index overflows `u32`.
+pub fn param_bindings_for_kernel(
+    kernel: &Kernel,
+    declared: &[(String, UniformSort)],
+) -> Result<Vec<ParamBinding>, LinkerError> {
+    let decls = kernel.uniforms();
+    if decls.len() != declared.len() {
+        return Err(LinkerError::InvalidNativeImpl(
+            "declared parameter count disagrees with kernel.uniforms()",
+        ));
+    }
+    let runtime = &kernel.link_signature().expanded.uniforms;
+    let mut bindings = Vec::with_capacity(decls.len());
+    for (decl, (name, sort)) in decls.iter().zip(declared) {
+        let slot = match runtime.iter().position(|u| u.id == decl.id) {
+            Some(idx) => {
+                let slot = u32::try_from(idx)
+                    .map_err(|_| LinkerError::InvalidNativeImpl("uniform slot overflows u32"))?;
+                if slot == PARAM_SLOT_DROPPED {
+                    return Err(LinkerError::InvalidNativeImpl(
+                        "uniform slot collides with PARAM_SLOT_DROPPED sentinel",
+                    ));
+                }
+                Some(slot)
+            }
+            None => None,
+        };
+        bindings.push(ParamBinding {
+            name: name.clone(),
+            sort: *sort,
+            slot,
+        });
+    }
+    Ok(bindings)
+}
+
 /// Portable semantic contract carried by every linked kernel unit.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Contract {
     /// Stable 64-bit structural + ABI digest.
     pub portable_key: PortableKey,
+    /// Optional exported entry name (e.g. `"ring"` or `"bounds.lo"` for `.pf` entries).
+    pub entry_name: Option<String>,
+    /// Declared parameter bindings in declaration order, mapping each parameter
+    /// to its runtime `ctx[0]` slot (or `None` if dropped).
+    pub parameters: Vec<ParamBinding>,
     /// Typed I/O and slot schema.
     pub signature: KernelSignature,
     /// Output variance and coordinate pullback map.
@@ -780,11 +861,41 @@ impl Contract {
         let cost_matrix = Some(CostMatrix::from_term(term));
         Self {
             portable_key,
+            entry_name: None,
+            parameters: Vec::new(),
             signature,
             dependencies,
             cost_matrix,
             assumptions: AlgebraicAssumptions::STANDARD,
         }
+    }
+
+    /// Attach an exported entry name to this contract.
+    #[must_use]
+    pub fn with_entry_name(mut self, name: impl Into<String>) -> Self {
+        self.entry_name = Some(name.into());
+        self
+    }
+
+    /// Attach declaration-order parameter-to-slot bindings to this contract.
+    #[must_use]
+    pub fn with_parameters(mut self, parameters: Vec<ParamBinding>) -> Self {
+        self.parameters = parameters;
+        self
+    }
+
+    /// Look up the runtime `ctx[0]` slot for a declared parameter by `name`.
+    ///
+    /// Returns:
+    /// - `None` if `name` is not declared on this contract.
+    /// - `Some(None)` if `name` was declared but dropped (unused) by compilation.
+    /// - `Some(Some(slot))` if `name` is bound to `ctx[0][slot]`.
+    #[must_use]
+    pub fn param_slot(&self, name: &str) -> Option<Option<u32>> {
+        self.parameters
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| p.slot)
     }
 }
 
@@ -956,22 +1067,59 @@ pub struct CEntryPoint {
     pub code_len: usize,
 }
 
+/// `#[repr(C)]` declared parameter binding descriptor exported in `.rodata` /
+/// `__DATA_CONST`.
+///
+/// Maps a declared parameter (or flattened record field `param.field`) in
+/// declaration order to its runtime index in `ctx[0]`, or
+/// [`PARAM_SLOT_DROPPED`] (`u32::MAX`) if dropped by compilation.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CParamDesc {
+    /// Pointer to NUL-terminated UTF-8 parameter name bytes.
+    pub name_ptr: *const u8,
+    /// Byte length of the parameter name, excluding the trailing NUL terminator.
+    pub name_len: usize,
+    /// Semantic sort (`UniformSort::Real = 0`, `UniformSort::Count = 1`).
+    pub sort: UniformSort,
+    /// Reserved padding bytes; must be `0`.
+    pub _reserved: [u8; 3],
+    /// Index in `ctx[0]` (`0..uniforms`), or [`PARAM_SLOT_DROPPED`] if dropped.
+    pub slot: u32,
+}
+
+// SAFETY: `CParamDesc` is an immutable read-only descriptor pointing to static
+// NUL-terminated UTF-8 name bytes.
+unsafe impl Sync for CParamDesc {}
+
 /// `#[repr(C)]` per-kernel discovery descriptor exported by `.o`/`.a`/`.so`/`.dylib`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ExternalKernelDesc {
-    /// Must equal [`ABI_VERSION_TAG`].
+    /// Must equal [`ABI_MAGIC`] (`*b"PFLK"`).
+    pub magic: [u8; 4],
+    /// Must equal [`ABI_VERSION_TAG`] (`0x0001_8001` for `v1alpha1`).
     pub abi_version: u32,
     /// Feature bits ([`FLAG_HAS_IR_BODY`], [`FLAG_HAS_COST_MATRIX`]).
     pub flags: u32,
+    /// Declared buffer/table slot count (`ctx[2]` length).
+    pub tables: u32,
+    /// Runtime uniform slot count (`ctx[0]` length).
+    pub uniforms: u32,
+    /// Reserved padding; must be `0`.
+    pub _reserved: u32,
     /// Stable 64-bit [`PortableKey`] digest.
     pub portable_key: u64,
-    /// Primary `Collapse` compile-cache digest.
+    /// Primary `Collapse` compile-cache digest (`jit_cache::key_digest`).
     pub cache_digest: u64,
-    /// Declared buffer/table slot count.
-    pub tables: u32,
-    /// Declared uniform slot count.
-    pub uniforms: u32,
+    /// Pointer to NUL-terminated UTF-8 entry name, or null if anonymous.
+    pub name_ptr: *const u8,
+    /// Byte length of the entry name excluding NUL (`0` if `name_ptr` is null).
+    pub name_len: usize,
+    /// Pointer to `params_len` [`CParamDesc`] records in declaration order.
+    pub params_ptr: *const CParamDesc,
+    /// Number of declared parameter bindings at `params_ptr`.
+    pub params_len: usize,
     /// Pointer to `entries_len` [`CEntryPoint`] records.
     pub entries_ptr: *const CEntryPoint,
     /// Number of entries at `entries_ptr`.
@@ -986,7 +1134,8 @@ pub struct ExternalKernelDesc {
 // pointing to static `.rodata`/`.pixelflow` symbols in an object or shared library.
 unsafe impl Sync for ExternalKernelDesc {}
 
-/// `#[repr(C)]` bulk manifest returned by `pixelflow_kernel_manifest()`.
+/// `#[repr(C)]` bulk manifest exported as the static data symbol
+/// [`MANIFEST_SYMBOL`] (`pixelflow_manifest_v1alpha1`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CManifest {
@@ -1046,6 +1195,8 @@ pub enum WireErrorKind {
     InvalidFoldHeader,
     /// `Precision` proof record failed structural or error-budget validation.
     InvalidPrecision,
+    /// Entry or parameter name is not valid UTF-8 or contains an interior NUL byte.
+    InvalidUtf8,
 }
 
 impl fmt::Display for WireErrorKind {
@@ -1076,6 +1227,7 @@ impl fmt::Display for WireErrorKind {
             }
             Self::InvalidFoldHeader => f.write_str("invalid FoldHeader or fold bound"),
             Self::InvalidPrecision => f.write_str("invalid Precision proof or certificate"),
+            Self::InvalidUtf8 => f.write_str("invalid UTF-8 or interior NUL in metadata string"),
         }
     }
 }

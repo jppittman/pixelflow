@@ -151,27 +151,28 @@ register kernels:
 
 ```rust
 pub const ABI_MAGIC: [u8; 4] = *b"PFLK";
+pub const MANIFEST_SYMBOL: &str = "pixelflow_manifest_v1alpha1";
+pub const PARAM_SLOT_DROPPED: u32 = u32::MAX;
 
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AbiStage {
-    Alpha(u8), // e.g. Alpha(1) => v1alpha1 (pre-release)
-    Stable,    // v1 (frozen release switch)
+    Alpha(u16), // e.g. Alpha(1) => v1alpha1 (pre-release; 1..=32767)
+    Stable,     // v1 (frozen release switch)
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AbiVersion {
     pub major: u16,
-    pub stage_kind: u8, // 0 = Alpha, 1 = Stable
-    pub stage_num: u8,  // alpha ordinal (1 for v1alpha1); 0 for Stable
+    pub stage: AbiStage,
 }
 
+// Compact C-ABI `u32` tag: `(major << 16) | stage_bits`
+// where `stage_bits == 0` is `Stable`, and `0x8000 | n` is `Alpha(n)`.
 pub const ABI_VERSION: AbiVersion = AbiVersion {
     major: 1,
-    stage_kind: 0,
-    stage_num: 1,
-}; // v1alpha1
+    stage: AbiStage::Alpha(1),
+};
+pub const ABI_VERSION_TAG: u32 = 0x0001_8001; // v1alpha1
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,38 +191,79 @@ pub enum AbiKind {
     BatchCall = 2,
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UniformSort {
+    Real  = 0,
+    Count = 1,
+}
+
+/// 24-byte `#[repr(C)]` parameter binding descriptor (declaration order).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CParamDesc {
+    pub name_ptr: *const u8,    // NUL-terminated UTF-8 name (or `param.field`)
+    pub name_len: usize,        // byte length excluding trailing NUL
+    pub sort: UniformSort,      // 0 = Real, 1 = Count
+    pub _reserved: [u8; 3],     // must be 0
+    pub slot: u32,              // index in `ctx[0]`, or `PARAM_SLOT_DROPPED` (`u32::MAX`)
+}
+
+/// 32-byte `#[repr(C)]` native entrypoint descriptor.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CEntryPoint {
     pub isa: IsaTag,
     pub abi: AbiKind,
-    pub extent_kind: u8,       // 0 = Fixed([w, h]), 1 = Dynamic (reserved)
-    pub _reserved: u8,
-    pub extent: [u32; 2],      // [w, h] when extent_kind == 0; [0, 0] when Dynamic
-    pub entry: KernelFn,       // 4 KiB-aligned symbol address
-    pub code_len: usize,       // byte length of emitted machine code
+    pub extent_kind: u8,        // 0 = Fixed([w, h]), 1 = Dynamic (reserved)
+    pub _reserved: u8,          // must be 0
+    pub extent: [u32; 2],       // [w, h] when extent_kind == 0; [0, 0] when Dynamic
+    pub entry: KernelFn,        // 4 KiB-aligned symbol address
+    pub code_len: usize,        // byte length of emitted machine code
 }
 
+/// 104-byte `#[repr(C)]` per-kernel discovery descriptor.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ExternalKernelDesc {
-    pub magic: [u8; 4],        // must equal ABI_MAGIC
-    pub abi_version: AbiVersion, // exact match required; else LinkerError::VersionMismatch
-    pub flags: u32,            // bit 0: has_ir_body, bit 1: has_cost_matrix
-    pub portable_key: u64,     // stable structural + ABI digest (§3.1)
-    pub cache_digest: u64,     // jit_cache::key_digest for primary Collapse entry
-    pub tables: u32,           // declared table slot count
-    pub uniforms: u32,         // declared uniform slot count
+    pub magic: [u8; 4],         // must equal ABI_MAGIC ("PFLK")
+    pub abi_version: u32,       // must equal ABI_VERSION_TAG (0x0001_8001)
+    pub flags: u32,             // bit 0: has_ir_body, bit 1: has_cost_matrix
+    pub tables: u32,            // declared table slot count (`ctx[2]`)
+    pub uniforms: u32,          // runtime uniform slot count (`ctx[0]`)
+    pub _reserved: u32,         // must be 0
+    pub portable_key: u64,      // stable structural + ABI digest (§3.1)
+    pub cache_digest: u64,      // jit_cache::key_digest for primary Collapse entry
+    pub name_ptr: *const u8,    // NUL-terminated UTF-8 entry name, or null if anonymous
+    pub name_len: usize,        // byte length of entry name excluding NUL
+    pub params_ptr: *const CParamDesc, // declared parameter bindings (declaration order)
+    pub params_len: usize,      // number of CParamDesc entries
     pub entries_ptr: *const CEntryPoint,
     pub entries_len: usize,
-    pub meta_ptr: *const u8,   // pointer to .pixelflow encoded KernelRef Contract (§3.2)
+    pub meta_ptr: *const u8,    // pointer to .pixelflow encoded Contract (+ optional WireIr)
     pub meta_len: usize,
+}
+
+/// 16-byte `#[repr(C)]` bulk manifest exported as the static data symbol
+/// `pixelflow_manifest_v1alpha1`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CManifest {
+    pub ptr: *const *const ExternalKernelDesc,
+    pub len: usize,
 }
 ```
 
-A shared object or archive also exports a manifest symbol
-(`pixelflow_kernel_manifest() -> CManifest { ptr: *const *const ExternalKernelDesc, len: usize }`)
-for bulk registration on `dlopen` or startup.
+A shared object or archive exports the static data symbol
+`pixelflow_manifest_v1alpha1` (`MANIFEST_SYMBOL`, typed `CManifest`) for bulk
+discovery via `dlsym` or static `extern "C"` linkage. On Mach-O, the object
+writer automatically prefixes the symbol with `_`, which `dlsym` strips so
+callers always look up `"pixelflow_manifest_v1alpha1"`.
+
+Because emitted `ctx[0]` uniform slots follow canonical first-use order and
+drop unused parameters, C and Rust hosts map declared parameters to runtime
+`ctx[0]` indices via `params_ptr[0..params_len]` (`CParamDesc::slot`, or
+`PARAM_SLOT_DROPPED` for dropped parameters).
 
 ### 2.6 Static vs. Dynamic Linker Interfaces (`pixelflow-codegen/src/linker/`)
 
@@ -321,6 +363,8 @@ When a kernel is referenced dynamically (`.o`, `.so`/`.dylib`, or in-process
 KernelUnit
 ├── contract : Contract                  // ALWAYS present (portable)
 │   ├── portable_key : PortableKey       // 64-bit structural + ABI digest
+│   ├── entry_name   : Option<String>    // exported entry name (e.g. "ring", "bounds.lo")
+│   ├── parameters   : [ParamBinding]    // declaration-order (name, sort, Option<ctx[0] slot>)
 │   ├── signature    : KernelSignature   // typed I/O & slot schema
 │   │   ├── domain   : DomainSort        // R² | Z² | Lattice(w, h)
 │   │   ├── range    : RangeSort         // Real | Int | Mask | Record([FieldSort])
@@ -389,40 +433,54 @@ platform sections — no bespoke archive format is required.
 | Content | Linux (ELF) | macOS (Mach-O) | Alignment | Flags |
 |---|---|---|---|---|
 | Native tier code (`KernelFn`) | `.text` | `__TEXT,__text,regular,pure_instructions` | **4096 B** (`2^12`) | `RX` (executable, read-only) |
-| Encoded `Contract` + optional wire IR | `.pixelflow` | `__DATA,__pixelflow` (or `__TEXT,__pixelflow`) | 8 B | `R` (read-only) |
-| C descriptors (`ExternalKernelDesc`) | `.rodata` / `.data.rel.ro` | `__DATA_CONST,__const` | 8 B | `R` (relocated symbol ptrs) |
+| Encoded `Contract` + optional wire IR + NUL-terminated names | `.pixelflow` | `__DATA,__pixelflow` | 8 B | `R` (read-only) |
+| C descriptors (`CParamDesc`, `CEntryPoint`, `ExternalKernelDesc`, `CManifest`) | `.data.rel.ro` | `__DATA_CONST,__const` | 8 B | `R` (relocated symbol ptrs) |
+| Non-executable stack marker | `.note.GNU-stack` | *(not applicable)* | 1 B | `0` (empty `SHT_PROGBITS`, non-exec) |
 
 ### 4.2 Symbol Naming & Zero-Relocation PIC
 
-- Code symbols: `pf_k_<portable_key_hex>_<isa>_<abi>_<w>x<h>` (4 KiB-aligned).
-- Descriptor symbols: `pf_desc_<portable_key_hex>`.
-- Manifest symbol (per object/dylib): `pf_manifest_<unit_name>` (or
-  `pixelflow_kernel_manifest` for a standalone `.so`/`.dylib`).
+- Code symbols: `pf_k_<portable_key_hex>_<isa>_<abi>_<w>x<h>_u<unit>_e<entry>`
+  (or `..._dyn_u<unit>_e<entry>` for dynamic extent; 4 KiB-aligned).
+- Descriptor symbols: `pf_desc_<portable_key_hex>_<unit>`.
+- Metadata symbols: `pf_meta_<portable_key_hex>_<unit>` (plus internal
+  `pf_name_*`, `pf_pname_*`, `pf_params_*`, `pf_entries_*`, `pf_manifest_ptrs`).
+- Manifest symbol (exported dynamic data symbol): `pixelflow_manifest_v1alpha1`
+  (`MANIFEST_SYMBOL`).
 - **Zero-relocation code body:** inside each `pf_k_*` function, every jump
   and constant-pool load is PC-relative (`emit/asm.rs`). Only the
-  `ExternalKernelDesc` / `CEntryPoint` tables carry standard linker
-  relocations pointing to `pf_k_*` and `.pixelflow` bytes.
+  `ExternalKernelDesc`, `CParamDesc`, `CEntryPoint`, and `CManifest` tables
+  carry standard 64-bit absolute linker relocations pointing to `pf_k_*` and
+  `.pixelflow` bytes.
 
 ### 4.3 Loading & Registration (Retiring Ad-Hoc Glue)
 
 Both static linking (`.o`/`.a` via `extern "C"`) and dynamic loading
-(`.so`/`.dylib` via `dlopen`/`dlsym` on `pixelflow_kernel_manifest`) feed the
-exact same registration function:
+(`.so`/`.dylib` via `unsafe fn load_shared_object` calling `dlopen`/`dlsym` on
+`pixelflow_manifest_v1alpha1`) feed the exact same atomic two-phase
+`unsafe fn register_manifest` function:
 
-1. Verify `desc.magic == ABI_MAGIC` and `desc.abi_version == ABI_VERSION`
-   (failing cleanly with `LinkerError::VersionMismatch` on any mismatch).
-2. Decode `desc.meta_ptr[..meta_len]` into `Contract` + `Option<CanonicalBody>`.
-3. Intern the `KernelUnit` into `KernelStore` (producing an ordinary
-   `KernelRef` whose mathematical identity is preserved).
-4. Select the entry matching `isa::detect()` (for `AbiKind::Collapse`) and
-   wrap `(entry.entry as *const u8, entry.code_len)` as `StaticKernel`
-   (`Pages::Linked`, zero-copy, never `munmap`ped). Because `StaticKernel`
-   carries `&'static [u8]` and `Pages::Linked` owns no library handle, any
-   `dlopen`ed `.so`/`.dylib` mapped through `Pages::Linked` must stay
-   resident for the process lifetime (never `dlclose`d / `RTLD_NODELETE`);
-   unloadable libraries would require a separate `Pages::Dynamic` variant
-   owning an `Arc` to the library handle.
-5. Install into `jit_cache::linked` under `(key, shape, cache_digest)`.
+1. **Validate all descriptors first (zero side effects on failure):**
+   - Verify `desc.magic == ABI_MAGIC`, `desc.abi_version == ABI_VERSION_TAG`,
+     `desc._reserved == 0`, and non-null pointers for non-zero lengths.
+   - Decode `desc.meta_ptr[..meta_len]` into `Contract` + `Option<WireIr>` and
+     verify `desc` header fields (`portable_key`, `tables`, `uniforms`, `flags`,
+     `name_ptr`, `params_ptr`) match `.pixelflow` metadata exactly.
+   - Validate every `CEntryPoint` (`IsaTag`, `AbiKind`, 4 KiB alignment,
+     non-zero `code_len`) and require at least one `Collapse` entrypoint
+     runnable on the host CPU tier (`isa::detect()`).
+   - If `wire_ir` is `Some`, verify `contract.portable_key` matches
+     `PortableKey::derive(ABI_VERSION, &contract.signature, &wire.canonical_nodes)`,
+     decode the term into a `Kernel`, and verify `desc.cache_digest` matches
+     `jit_cache::key_digest(&kernel, shape)` for every fixed-extent `Collapse`
+     entry unconditionally.
+2. **Commit atomically:**
+   - Check all units against `LinkRegistry` (and each other) for `Collision`
+     before mutating anything; on any failure, leave `LinkRegistry` and
+     `jit_cache::linked` untouched.
+   - Commit all units (merging both body and native `impls` when upgrading an
+     opaque unit), wrap the selected host-tier `Collapse` entrypoint as
+     `StaticKernel` (`Pages::Linked`, resident via `RTLD_NODELETE`, never
+     `dlclose`d), and install into `jit_cache::linked`.
 
 This directly retires `pixelflow-svg`'s `FrozenLayer` reconstruction hack
 (`pixelflow-graphics/src/svg.rs:432-490`): an AOT SVG layer is simply an
