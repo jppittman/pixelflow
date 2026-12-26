@@ -324,6 +324,7 @@ fn fit(
     if matched || matches!(mode, "second" | "attention") {
         assert_eq!(rounds % 4, 0, "quartets require balanced timing rounds");
     }
+    let use_dependencies = replay.dependencies();
     create_dir(dir).expect("use a fresh output directory");
     let mut rng = Rng(seed);
     if matched || mode == "attention" {
@@ -444,7 +445,6 @@ fn fit(
     } else {
         rows
     };
-    let use_dependencies = lab.replay.dependencies();
     let mut report = json!({"mode":mode,"epochs":epochs,"seed":seed,"contexts":cases,"rounds":lab.rounds,
         "coin_denominator":if matched { None } else { Some(COIN) },"eligible":pool,
         "training":train.iter().map(|&i|lab.suite.name(i)).collect::<Vec<_>>(),
