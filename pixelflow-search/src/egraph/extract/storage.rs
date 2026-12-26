@@ -448,6 +448,9 @@ struct Physical<'a> {
     // leaving all its operand work visible to the ordinary DAG extractor.
     tables: BTreeMap<BufferDecl, (usize, i128)>,
     physical_ops: BTreeMap<ENode, usize>,
+    // Private to this graph. The exact arm of a guarded projection must
+    // never recursively select the projection itself.
+    fallback: BTreeMap<KernelKey, usize>,
 }
 impl<'a> Physical<'a> {
     fn new(model: &'a SearchModel, shape: LatticeShape) -> Self {
@@ -458,6 +461,7 @@ impl<'a> Physical<'a> {
             pinned: BTreeMap::new(),
             tables: BTreeMap::new(),
             physical_ops: BTreeMap::new(),
+            fallback: BTreeMap::new(),
         }
     }
 
@@ -542,6 +546,7 @@ impl crate::runtime::tiles::FramePrices<'_> {
 impl CostFunction for Physical<'_> {
     fn node_cost(&self, node: CostNode<'_>) -> usize {
         match node.0 {
+            ENode::Ref { key } if self.fallback.contains_key(key) => self.fallback[key],
             ENode::Ref { key } => self.reads[key].2,
             ENode::Buffer(decl) if self.tables.contains_key(decl) => 0,
             ENode::Op { .. } if self.physical_ops.contains_key(node.0) => self.physical_ops[node.0],
@@ -554,12 +559,14 @@ impl CostFunction for Physical<'_> {
     }
     fn retained(&self, node: CostNode<'_>) -> (usize, i128) {
         match node.0 {
+            ENode::Ref { key } if self.fallback.contains_key(key) => (0, 0),
             ENode::Ref { key } => self.pinned[key],
             _ => (0, 0),
         }
     }
     fn integrated(&self, node: CostNode<'_>) -> Option<(usize, i128)> {
         match node.0 {
+            ENode::Ref { key } if self.fallback.contains_key(key) => None,
             ENode::Ref { key } => {
                 let (work, correction, _) = self.reads[key];
                 Some((work, correction))
@@ -1021,7 +1028,7 @@ pub(crate) fn frame(
                 .filter(|buf| !arena.buffers().contains(buf));
             if let Some(&decl) = buffers.next()
                 && buffers.next().is_none()
-                && bake.read.root().kind() == OpKind::Add
+                && matches!(bake.read.root().kind(), OpKind::Add | OpKind::If)
             {
                 // In this physical-only graph the caller authorizes reconstruction.
                 // Keep the real read DAG so both the warp and the interpolation
@@ -1044,6 +1051,61 @@ pub(crate) fn frame(
                 let slot = prices.tables.entry(decl).or_insert((setup, 0));
                 slot.0 = slot.0.max(setup);
                 let mut address = Vec::new();
+                let mut reader = make(bake.read.root());
+                let mut entry = result;
+                let guarded = bake.read.root().kind() == OpKind::If;
+                if guarded {
+                    let [mask, sample, direct] = *bake.read.root().kids() else {
+                        panic!("malformed guarded reconstruction");
+                    };
+                    assert_eq!(
+                        graph.find(nodes[direct].expect("guarded formula")),
+                        graph.find(class),
+                        "guard lost the original formula"
+                    );
+                    // Keep the mask and all taps in the graph. Charge the
+                    // exact arm only for its work beyond the shared test.
+                    let mut required = mask.dag().side_table(false);
+                    for v in mask.descendants() {
+                        required[v] = true;
+                    }
+                    let units = direct
+                        .descendants()
+                        .filter(|&v| !required[v])
+                        .try_fold(0u128, |total, v| {
+                            total.checked_add(model.costs.cost(v.kind()) as u128)
+                        })
+                        .expect("exact arm cost overflow");
+                    let key = bake.read.term().key();
+                    // Physical extraction sums integrated charges from both
+                    // arms. Apply the existing guard estimate to this private
+                    // work before integrating it. The shared test and taps
+                    // remain fully charged, even when another use needs them.
+                    let residual = usize::try_from(units).expect("exact arm work overflow");
+                    let price = usize::try_from(model.materialization_cost(Inputs {
+                        residual: model.costs.extraction().arms(0, residual) as u128,
+                        ..Inputs::default()
+                    }))
+                    .expect("exact arm price overflow");
+                    assert!(
+                        prices.fallback.insert(key, price).is_none(),
+                        "duplicate exact arm"
+                    );
+                    graph.admit_unit(key, scope);
+                    let exact = graph.add(ENode::Ref { key });
+                    reader = ENode::apply(
+                        OpKind::If,
+                        &[
+                            nodes[mask].expect("guard"),
+                            nodes[sample].expect("blend"),
+                            exact,
+                        ],
+                    );
+                    entry = graph.add(reader);
+                    if std::env::var_os("PF_PATH_AUDIT").is_some() {
+                        eprintln!("BODY_GUARD {id:?} {:?} {price}", decl.id);
+                    }
+                }
                 for n in bake.read.root().descendants() {
                     if matches!(*n, ExprData::Op(OpKind::Gather))
                         && let ExprData::Buffer(slot) = *n.kids()[0]
@@ -1072,16 +1134,16 @@ pub(crate) fn frame(
                 blended.push((
                     Filtered {
                         direct: originals[&id],
-                        read: make(bake.read.root()),
+                        read: reader,
                         table: decl,
                         address,
                     },
                     id,
                 ));
-                graph.union(class, result);
+                graph.union(class, entry);
                 assert_eq!(
                     graph.find(class),
-                    graph.find(result),
+                    graph.find(entry),
                     "filtered alternative refused"
                 );
                 continue;
@@ -1374,6 +1436,10 @@ pub(crate) fn frame(
             .node_for_tag(class, tag)
             .expect("missing frame selection");
         if let ENode::Ref { key } = node {
+            if prices.fallback.contains_key(key) {
+                assert!(!sites.contains_key(key), "ambiguous exact arm");
+                continue;
+            }
             let id = sites[key];
             if let Storage::Plane(site) = id {
                 sampled += usize::from(offers[&site].is_some());

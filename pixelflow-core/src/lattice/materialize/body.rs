@@ -152,10 +152,75 @@ pub(super) fn factor(
     (closed, samples)
 }
 
+/// A piecewise continuous producer can use the smooth reconstruction only
+/// inside one piece. Compare the exact floor tuple at the query and the
+/// clamped texel centers. Otherwise the original formula owns this pixel.
+pub(super) fn guard(local: &Kernel, read: Kernel, origin: [f32; 2], grid: [u32; 2]) -> Kernel {
+    let mut a = ExprArena::new();
+    let root = a.splice_term(local.term());
+    let labels: Vec<_> = a
+        .at(root)
+        .descendants()
+        .filter(|n| n.kind() == OpKind::Floor)
+        .map(|n| a.id_of(n))
+        .collect();
+    if labels.is_empty() {
+        return read;
+    }
+    let mut agreement = None::<ExprId>;
+    let zero = a.push_const(0.);
+    let one = a.push_const(1.);
+    let port = [a.push_var(0), a.push_var(1)];
+    let taps = [0, 1].map(|axis| {
+        let offset = a.push_const(origin[axis] + 0.5);
+        let q = a.push_binary(OpKind::Sub, port[axis], offset);
+        let lo = a.push_unary(OpKind::Floor, q);
+        let hi = a.push_binary(OpKind::Add, lo, one);
+        let end = a.push_const((grid[axis] - 1) as f32);
+        [lo, hi].map(|i| {
+            let i = a.push_binary(OpKind::Max, i, zero);
+            let i = a.push_binary(OpKind::Min, i, end);
+            a.push_binary(OpKind::Add, i, offset)
+        })
+    });
+    for label in labels {
+        for x in taps[0] {
+            for y in taps[1] {
+                let tap = a.warp(label, [x, y]);
+                let same = a.push_binary(OpKind::Eq, label, tap);
+                agreement = Some(match agreement {
+                    None => same,
+                    Some(prior) => a.push_binary(OpKind::BitAnd, prior, same),
+                });
+            }
+        }
+    }
+    let sample = a.splice_term(read.term());
+    let result = a.push_ternary(OpKind::If, agreement.expect("missing labels"), sample, root);
+    Kernel::from_parts(a, result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Uniform;
+
+    #[test]
+    fn seams_keep_exact_labels_even_if_the_taps_agree_with_each_other() {
+        // A narrow stripe contains the query but neither sample center.
+        let x = Kernel::x();
+        let stripe = x
+            .sub(&Kernel::constant(1.))
+            .abs()
+            .add(&Kernel::constant(0.75))
+            .min(&Kernel::constant(1.))
+            .floor();
+        let local = stripe.add(&Kernel::y());
+        let reader = guard(&local, Kernel::constant(42.), [-1., -1.], [6, 6]);
+        let program = Manifold::compile(&reader, [4, 4]);
+        assert_eq!(program.eval_at(1., 1.), 1.);
+        assert_eq!(program.eval_at(2., 1.), 42.);
+    }
 
     #[test]
     fn local_product_includes_partial_highlights_and_preserves_seams() {

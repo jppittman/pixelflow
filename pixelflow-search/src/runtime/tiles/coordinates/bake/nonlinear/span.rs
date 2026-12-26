@@ -177,6 +177,17 @@ impl<'a> Enclosures<'a> {
     pub(super) fn visit(&mut self, n: Term<'a>) {
         self.values[n] = Span::infer(n, self, InputSource::Original);
     }
+    /// A provably dead equality arm cannot demand exact operands. Both
+    /// intervals include every binding, including disjoint constant spans.
+    pub(super) fn disjoint_equality(&self, test: Term<'_>) -> bool {
+        if test.kind() != OpKind::Eq {
+            return false;
+        }
+        let k = test.kids();
+        let left = self.values[k[0]];
+        let right = self.values[k[1]];
+        left.1 < right.0 || right.1 < left.0
+    }
     pub(super) fn support(&self, id: ExprId) -> Option<[i64; 2]> {
         self.values[self.arena.at(id)].support()
     }
@@ -299,4 +310,41 @@ mod tests {
             [[0, 256], [0, 128]]
         );
     }
+}
+
+/// Check a local body's domain independent of any one view. A floor
+/// partitions the domain. The reader must compare its actual label at the
+/// query with every contributing sample, including nested floors.
+pub(super) fn piecewise(body: &Kernel) -> bool {
+    use OpKind::*;
+    let mut a = ExprArena::new();
+    let root = a.splice_term(body.term());
+    let mut bounds = Enclosures::new(&a, [1, 1]);
+    for n in a.dag().iter() {
+        let k = n.kids();
+        match *n {
+            ExprData::Var(0..=1) => {
+                // The finite signed supports, including the sample halo.
+                bounds.values[n] = Span(-2. * CENTER_LIMIT as f32, 2. * CENTER_LIMIT as f32);
+                continue;
+            }
+            ExprData::Const(Lit::Real(r)) if r.is_finite() => {}
+            ExprData::Op(Add | Sub | Mul | MulAdd | Abs | Min | Max | Neg | Sin | Cos | Floor) => {}
+            ExprData::Op(Div) if bounds.values[k[1]].0 > 0. || bounds.values[k[1]].1 < 0. => {}
+            ExprData::Op(Sqrt) if bounds.values[k[0]].0 >= 0. => {}
+            ExprData::Op(Atan2) if bounds.values[k[1]].0 > 0. => {}
+            _ => return false,
+        }
+        let mut range = Span::infer(n, &bounds, InputSource::Reconstructed);
+        if n.kind() == Add && k.iter().all(|&x| bounds.values[x].0 >= 0.) {
+            // The outward rounding of 0 + 0 crosses zero, but a sum of
+            // nonnegative values is a valid square-root argument.
+            range.0 = range.0.max(0.);
+        }
+        if !range.0.is_finite() || !range.1.is_finite() {
+            return false;
+        }
+        bounds.values[n] = range;
+    }
+    a.at(root).kind() != Floor
 }

@@ -265,6 +265,9 @@ impl Applications {
                 .collect();
             for (out, bake) in collect(&expanded, roots[0], &images) {
                 let id = mapping[expanded.at(out)].expect("unreachable sampling contract");
+                if std::env::var_os("PF_PATH_AUDIT").is_some() {
+                    eprintln!("BODY_MAP {out:?} {id:?} {:?}", bake.read.root().kind());
+                }
                 assert!(
                     offers.insert(id, Some(bake)).is_none(),
                     "duplicate filtered site"

@@ -635,6 +635,11 @@ impl<'a> Plan<'a> {
                 } else {
                     param.bilinear().at(x, y).linked()
                 };
+                let read = if signed.is_some() {
+                    body::guard(local, read, origin, grid)
+                } else {
+                    read
+                };
                 Some(Bake { read, setup })
             };
             let mut seen = BTreeSet::new();
@@ -998,6 +1003,51 @@ mod tests {
             });
             for (a, b) in direct.iter().zip(sampled) {
                 assert!((a - b).abs() < 0.001, "profile and live floor {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_guarded_body_is_an_actual_priced_option() {
+        let t = Uniform::new(0.);
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let stripe = x.mul(&Kernel::constant(0.25)).floor();
+        let local = expensive(stripe.add(&y.mul(&Kernel::constant(0.002))));
+        let u = x.sub(&Kernel::constant(16.)).add(&t.kernel().sin());
+        let v = y.sub(&Kernel::constant(12.)).add(&t.kernel().cos());
+        let field = local.at(u, v);
+        let size = [32, 24];
+        let policy = |price| {
+            let mut model = SearchModel::default();
+            model.calls.materialize.read = price;
+            model.calls.materialize.setup = price;
+            let s = Automatic {
+                frames: 120.try_into().unwrap(),
+            };
+            Plan::repeated_with_search(&field, size, &[t], s, &model).unwrap()
+        };
+        let (result, plan) = policy(0);
+        assert_eq!(plan.filtered_recipes, 1);
+        assert_eq!(plan.recipes[0].2.iter().filter(|&&n| n > 1).count(), 2);
+        assert_eq!(policy(1_000_000).1.filtered_recipes, 0);
+        let lattice = Lattice::new(size);
+        let direct = lattice.compile(&field);
+        let cached = lattice.compile(&result).with_cache(&plan.prepare());
+        for phase in [0.2, 0.8, 2.5, 0.2] {
+            let [a, b] = [&direct, &cached].map(|program| {
+                let mut block = program.block();
+                block.set(t, phase).unwrap();
+                let mut data = vec![0.; 32 * 24];
+                program.with_uniforms(&block).collapse_rows(
+                    PlaneRegion::rows(32, 0, 24),
+                    &mut data,
+                    32,
+                );
+                data
+            });
+            for (lhs, rhs) in a.iter().zip(b) {
+                assert!((lhs - rhs).abs() < 0.001, "seam {lhs} vs {rhs}");
             }
         }
     }

@@ -71,7 +71,22 @@ impl crate::runtime::tiles::FramePrices<'_> {
         // A physical reconstruction must not perturb an exact label or
         // a word reader at another use of the same source node.
         let mut protected = a.dag().side_table(false);
-        for n in a.dag().iter().rev().filter(|n| live[*n]) {
+        let mut demanded = a.dag().side_table(false);
+        demanded[a.at(root)] = true;
+        for n in a.dag().iter().rev() {
+            if !demanded[n] {
+                continue;
+            }
+            if n.kind() == OpKind::If && bounds.disjoint_equality(n.kids()[0]) {
+                let k = n.kids();
+                demanded[k[0]] = true;
+                demanded[k[2]] = true;
+                protected[k[2]] |= protected[n];
+                continue;
+            }
+            for c in n.children() {
+                demanded[c] = true;
+            }
             if protected[n]
                 || matches!(
                     *n,
@@ -126,7 +141,9 @@ impl crate::runtime::tiles::FramePrices<'_> {
             let mut surfaces = BTreeSet::new();
             let mut pending = Vec::new();
             for (&result, local) in fields.iter().zip(product(a, args, &fields)) {
-                let eligible = sampling.contains(&result) && !protected[a.at(result)];
+                let eligible = demanded[a.at(result)]
+                    && !protected[a.at(result)]
+                    && (sampling.contains(&result) || span::piecewise(&local));
                 if trace {
                     eprintln!(
                         "BODY_FIELD {args:?} {result:?} {:?} {:?} {} {} {:?}",
