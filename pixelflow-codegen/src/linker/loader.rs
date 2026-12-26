@@ -2,12 +2,12 @@
 //!
 //! Loads PixelFlow shared libraries via POSIX `dlopen(..., RTLD_NOW |
 //! RTLD_LOCAL | RTLD_NODELETE)` and resolves [`MANIFEST_SYMBOL`]
-//! (`pixelflow_manifest_v1alpha1`) via `dlsym`.
+//! (`pixelflow_manifest_v1alpha2`) via `dlsym`.
 //!
 //! ## Residency Invariant (`Pages::Linked`)
 //!
-//! Loaded native entrypoints are wrapped as zero-copy [`StaticKernel`] handles
-//! (`Pages::Linked`, never `munmap`ped). Opening libraries with
+//! Loaded native entrypoints are wrapped as zero-copy
+//! [`crate::emit::CompiledKernel`] handles (`Pages::Linked`, never `munmap`ped). Opening libraries with
 //! `RTLD_NODELETE` and never calling `dlclose` guarantees that mapped text
 //! pages remain valid for the process lifetime, matching ABI §4.3.
 
@@ -21,8 +21,9 @@ use std::path::Path;
 
 use pixelflow_ir::{Kernel, KernelRef, KernelStore, LatticeShape};
 
-use crate::emit::{CompiledKernel, StaticKernel};
-use crate::linker::dynamic_link::{LinkRegistry, LoadedExport, validate_external_desc};
+use crate::linker::dynamic_link::{
+    CompiledSlot, LinkRegistry, LoadedExport, validate_external_desc,
+};
 use crate::linker::object::{UnitMetadata, decode_metadata};
 use crate::linker::v1alpha1::{
     ABI_VERSION, AbiKind, CManifest, Contract, ExportBinding, ExtentSpec, ExternalKernelDesc,
@@ -32,10 +33,10 @@ use crate::linker::v1alpha1::{
 use crate::linker::wire::decode_term;
 
 /// Load a PixelFlow shared object (`.dylib` or `.so`) at `path`, validate its
-/// `v1alpha1` [`CManifest`] and all [`ExternalKernelDesc`] /
+/// `v1alpha2` [`CManifest`] and all [`ExternalKernelDesc`] /
 /// [`crate::linker::CEntryPoint`] / [`crate::linker::CParamDesc`] records,
-/// decode `.pixelflow` metadata, and atomically register every unit into
-/// `registry` and `jit_cache::linked`.
+/// decode `.pixelflow` metadata, and atomically register every unit and its
+/// host-ISA compiled realizations into `registry`.
 ///
 /// The library is opened with `RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE` and kept
 /// resident for the process lifetime so `Pages::Linked` handles stay sound.
@@ -55,7 +56,7 @@ use crate::linker::wire::decode_term;
 /// - [`LinkerError::DynamicLoad`] if `path` is invalid, `dlopen` fails, or
 ///   [`MANIFEST_SYMBOL`] is missing.
 /// - [`LinkerError::InvalidMagic`] / [`LinkerError::VersionMismatch`] if any
-///   descriptor or metadata payload does not match `v1alpha1`.
+///   descriptor or metadata payload does not match [`ABI_VERSION`].
 /// - [`LinkerError::InvalidNativeImpl`] if any pointer, alignment (4 KiB),
 ///   code length, `portable_key`, `cache_digest`, parameter binding, or host
 ///   CPU-tier compatibility check fails.
@@ -64,7 +65,7 @@ use crate::linker::wire::decode_term;
 /// - [`LinkerError::Collision`] if a conflicting contract occupies the same
 ///   `PortableKey`.
 ///
-/// On any error, `registry` and `jit_cache::linked` are left untouched.
+/// On any error, `registry` is left untouched.
 pub unsafe fn load_shared_object(
     path: &Path,
     registry: &LinkRegistry,
@@ -107,12 +108,12 @@ pub unsafe fn load_shared_object(
 }
 
 /// Validate and atomically register all kernel units referenced by a
-/// process-lifetime [`CManifest`] into `registry` and `jit_cache::linked`.
+/// process-lifetime [`CManifest`] into `registry`.
 ///
 /// Performs two-phase validate-then-commit: every descriptor, metadata block,
 /// `portable_key`, `cache_digest`, parameter table, entrypoint, and host-tier
 /// availability check must succeed for every unit before any unit is committed
-/// to `registry` or installed into `jit_cache::linked`.
+/// to `registry` or installed into its compiled-kernel index.
 ///
 /// # Safety
 ///
@@ -137,10 +138,12 @@ pub unsafe fn register_manifest(
         ));
     }
 
-    let host_isa = IsaTag::from(crate::isa::detect());
+    let host_isa = crate::host_policy::host_isa().ok_or(LinkerError::InvalidNativeImpl(
+        "no native CPU ISA available on this target",
+    ))?;
     let mut staged = StagedManifest::new(registry, manifest.len);
 
-    // Phase 1: validate every descriptor completely without mutating `registry` or `jit_cache`.
+    // Phase 1: validate every descriptor completely without mutating `registry`.
     for i in 0..manifest.len {
         // SAFETY: caller guarantees `manifest.ptr` has `manifest.len` valid entries.
         let desc_ptr = unsafe { *manifest.ptr.add(i) };
@@ -170,15 +173,18 @@ pub unsafe fn register_manifest(
     let committed = registry.commit_units(commit_batch)?;
 
     for (kernel, shape, digest, native) in install_plan {
-        let ptr = native.entry as *const u8;
-        // SAFETY: process-lifetime `RTLD_NODELETE` executable code validated to 4 KiB align.
-        let code_slice: &'static [u8] =
-            unsafe { core::slice::from_raw_parts(ptr, native.code_len) };
-        // SAFETY: `StaticKernel` wraps 4 KiB-aligned whole `KernelFn` bytes.
-        let static_kernel = unsafe { StaticKernel::new(code_slice) };
-        crate::jit_cache::linked::install(&kernel, shape, digest, |tables| {
-            static_kernel.compiled(tables)
-        });
+        registry.install_compiled(
+            CompiledSlot {
+                kernel: &kernel,
+                shape,
+                digest,
+            },
+            |tables| {
+                // SAFETY: process-lifetime `RTLD_NODELETE` executable code validated to 4 KiB align.
+                unsafe { crate::host_policy::compiled_kernel_from_impl(native, tables) }
+                    .expect("validated host native impl")
+            },
+        );
     }
 
     let loaded = exports
@@ -187,31 +193,6 @@ pub unsafe fn register_manifest(
         .map(|(export, unit)| LoadedExport { export, unit })
         .collect();
     Ok(loaded)
-}
-
-/// Wrap a process-lifetime resident [`NativeImpl`] (such as one loaded via
-/// [`load_shared_object`]) as a zero-copy [`CompiledKernel`] (`Pages::Linked`).
-///
-/// # Safety
-///
-/// `native.entry` must point to at least `native.code_len` bytes of valid
-/// executable machine code for the running host ISA, remaining mapped for the
-/// lifetime of the process.
-///
-/// # Errors
-///
-/// Returns [`LinkerError::InvalidNativeImpl`] if `native` fails validation.
-pub unsafe fn compiled_kernel_from_impl(
-    native: NativeImpl,
-    tables: usize,
-) -> Result<CompiledKernel, LinkerError> {
-    let validated = native.validate()?;
-    let ptr = validated.entry as *const u8;
-    // SAFETY: caller guarantees process-lifetime executable code at `ptr..ptr+code_len`.
-    let slice: &'static [u8] = unsafe { core::slice::from_raw_parts(ptr, validated.code_len) };
-    // SAFETY: `StaticKernel` requires a 4 KiB-aligned whole `KernelFn` in executable memory.
-    let static_kernel = unsafe { StaticKernel::new(slice) };
-    Ok(static_kernel.compiled(tables))
 }
 
 struct ValidatedUnit {

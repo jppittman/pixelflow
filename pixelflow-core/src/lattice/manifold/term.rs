@@ -1,6 +1,7 @@
 //! Build-local linked terms. Slot identities belong to the receiving program.
+//! Encoded and decoded through [`pixelflow_codegen::linker::wire`] (`v1alpha2`).
 use alloc::{sync::Arc, vec::Vec};
-use pixelflow_ir::{ExprArena, ExprData, ExprId, Kernel, LatticeShape, Lit, OpKind, fold::Bound};
+use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape};
 
 pub(super) fn word(out: &mut Vec<u8>, n: usize) {
     out.extend(
@@ -11,85 +12,16 @@ pub(super) fn word(out: &mut Vec<u8>, n: usize) {
 }
 
 pub(super) fn write(out: &mut Vec<u8>, a: &ExprArena, root: ExprId) {
-    use ExprData::*;
-    word(out, a.len());
-    let mut position = a.dag().side_table(0usize);
-    for (index, node) in a.dag().iter().enumerate() {
-        position[node] = index;
-        match node.get() {
-            Var(x) => out.extend([0, *x]),
-            Const(Lit::Real(x)) => {
-                out.push(1);
-                out.extend(x.to_le_bytes());
-            }
-            Const(Lit::Mask(x)) => out.extend([2, u8::from(*x)]),
-            Const(Lit::Int(x)) => {
-                out.push(10);
-                out.extend(x.to_le_bytes());
-            }
-            Buffer(x) => {
-                out.push(3);
-                word(out, x.0 as usize);
-            }
-            Uniform(x) => {
-                out.push(4);
-                word(out, x.0 as usize);
-            }
-            Op(op) => {
-                let arity = node.children().count();
-                out.push(match arity {
-                    1 => 5,
-                    2 => 6,
-                    3 => 7,
-                    _ => 8,
-                });
-                out.extend(op.marshal().to_bytes());
-                if !(1..=3).contains(&arity) {
-                    word(out, arity);
-                }
-                for child in node.children() {
-                    word(out, position[child]);
-                }
-            }
-            Precision(proof) => {
-                out.push(11);
-                proof.write(out);
-                for child in node.children() {
-                    word(out, position[child]);
-                }
-            }
-            Reduce(header) => {
-                let fold = header.fold();
-                let mut children = node.children();
-                let body = children.next().expect("reduction body");
-                let (Bound::Lit(lo), Bound::Lit(hi)) = header.attach(children) else {
-                    panic!("scene export requires static bounds")
-                };
-                assert_eq!(
-                    fold.combine_op(),
-                    OpKind::Add,
-                    "SIMD requires sum reduction"
-                );
-                out.extend([9, fold.binder().slot()]);
-                for x in [
-                    lo,
-                    hi,
-                    header.known_range().expect("static sum range").stride(),
-                ] {
-                    word(out, x as usize);
-                }
-                word(out, position[body]);
-            }
-            other => panic!("unsupported linked scene node {other:?}"),
-        }
-    }
-    word(out, position[a.at(root)]);
+    pixelflow_codegen::linker::wire::write_bound_term(out, a, root);
 }
 
-pub(super) use pixelflow_codegen::jit_cache::archive::{byte, number, op, read_arena};
+pub(super) use pixelflow_codegen::jit_cache::archive::{byte, number, op};
 
 pub(super) fn read(input: &mut &[u8], a: ExprArena) -> Kernel {
-    let (a, root) = read_arena(input, a);
+    let (a, root) = pixelflow_codegen::linker::wire::read_bound_term(input, a, |pk| {
+        pixelflow_codegen::linker::LinkRegistry::global().resolve_ref(pk)
+    })
+    .expect("invalid archived term wire IR");
     Kernel::from_parts(a, root)
 }
 
@@ -153,6 +85,7 @@ pub(super) fn capture(body: &Kernel, mut term: Kernel) -> Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pixelflow_ir::{ExprData, Lit};
 
     /// A constant comes back with its sort, whichever literals share its lane.
     #[test]
@@ -171,8 +104,9 @@ mod tests {
             let mut image = Vec::new();
             write(&mut image, &arena, root);
             let mut input = image.as_slice();
-            let (back, root) = read_arena(&mut input, ExprArena::new());
-            assert!(matches!(*back.at(root), ExprData::Const(got) if got == literal));
+            let back = read(&mut input, ExprArena::new());
+            assert!(input.is_empty());
+            assert!(matches!(*back.root().get(), ExprData::Const(got) if got == literal));
         }
     }
 }

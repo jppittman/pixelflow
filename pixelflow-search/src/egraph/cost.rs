@@ -609,6 +609,88 @@ impl CostModel {
             .unwrap_or_else(|| panic!("CostModel::cost_by_name: unknown op name {name:?}"));
         self.cost(op)
     }
+
+    /// Price `node`, consulting `oracle` when `node` is an `ENode::Ref`
+    /// backed by a registered [`RefContract`](crate::runtime::tiles::invocation::RefContract)
+    /// instead of blindly returning `0`.
+    #[must_use]
+    pub fn node_cost_with_oracle(
+        &self,
+        node: CostNode<'_>,
+        oracle: Option<&dyn crate::runtime::tiles::invocation::LinkOracle>,
+    ) -> usize {
+        if let ENode::Ref { key } = node.0
+            && let Some(contract) = oracle.and_then(|o| o.contract(*key))
+        {
+            return contract.unit_price(self);
+        }
+        self.node_op_cost(node.0)
+    }
+
+    /// Price an `ENode::Ref` leaf naming `key`, consulting `oracle` for a
+    /// [`RefContract`](crate::runtime::tiles::invocation::RefContract) instead
+    /// of blindly returning `0`.
+    #[must_use]
+    pub fn ref_cost(
+        &self,
+        key: pixelflow_ir::KernelKey,
+        oracle: Option<&dyn crate::runtime::tiles::invocation::LinkOracle>,
+    ) -> usize {
+        let node = ENode::Ref { key };
+        self.node_cost_with_oracle(CostNode(&node), oracle)
+    }
+
+    /// Pair this cost model with a [`LinkOracle`](crate::runtime::tiles::invocation::LinkOracle)
+    /// so extraction prices contracted `ENode::Ref` leaves from their ABI
+    /// `OperationMatrix` + `call_overhead` rather than `0`.
+    #[must_use]
+    pub fn with_oracle<'a>(
+        &'a self,
+        oracle: &'a dyn crate::runtime::tiles::invocation::LinkOracle,
+    ) -> OracleCostModel<'a> {
+        OracleCostModel { base: self, oracle }
+    }
+}
+
+/// [`CostFunction`] adapter pairing a [`CostModel`] with a
+/// [`LinkOracle`](crate::runtime::tiles::invocation::LinkOracle) so
+/// `ENode::Ref` nodes backed by a contract are priced from their
+/// `OperationMatrix` + `call_overhead` instead of `0`.
+#[derive(Clone, Copy)]
+pub struct OracleCostModel<'a> {
+    base: &'a CostModel,
+    oracle: &'a dyn crate::runtime::tiles::invocation::LinkOracle,
+}
+
+impl OracleCostModel<'_> {
+    /// Price an `ENode::Ref` leaf naming `key` through the attached
+    /// [`LinkOracle`](crate::runtime::tiles::invocation::LinkOracle).
+    #[must_use]
+    pub fn ref_cost(&self, key: pixelflow_ir::KernelKey) -> usize {
+        self.base.ref_cost(key, Some(self.oracle))
+    }
+}
+
+impl CostFunction for OracleCostModel<'_> {
+    fn evaluations(
+        &self,
+        shape: pixelflow_ir::LatticeShape,
+        variance: pixelflow_ir::Variance,
+    ) -> u64 {
+        self.base.evaluations(shape, variance)
+    }
+
+    fn extraction(&self) -> &super::decision::Extraction {
+        self.base.extraction()
+    }
+
+    fn trips(&self, header: FoldHeader) -> u64 {
+        self.base.trips(header)
+    }
+
+    fn node_cost(&self, node: CostNode<'_>) -> usize {
+        self.base.node_cost_with_oracle(node, Some(self.oracle))
+    }
 }
 
 // ============================================================================
@@ -626,6 +708,82 @@ impl CostFunction for CostModel {
 
     fn node_cost(&self, node: CostNode<'_>) -> usize {
         self.node_op_cost(node.0)
+    }
+}
+
+#[cfg(test)]
+mod oracle_cost_tests {
+    use super::{CostFunction, CostModel, CostNode};
+    use crate::egraph::ENode;
+    use crate::runtime::tiles::invocation::{LinkOracle, Protocol, RefContract};
+    use pixelflow_ir::operations::OperationMatrix;
+    use pixelflow_ir::{Kernel, KernelKey, OpKind, Variance};
+
+    struct FixedOracle {
+        key: KernelKey,
+        contract: RefContract,
+    }
+
+    impl LinkOracle for FixedOracle {
+        fn contract(&self, key: KernelKey) -> Option<RefContract> {
+            (key == self.key).then(|| self.contract.clone())
+        }
+
+        fn protocol(&self, _key: KernelKey) -> Option<Protocol> {
+            None
+        }
+    }
+
+    #[test]
+    fn oracle_cost_model_prices_contracted_ref_instead_of_zero() {
+        let model = CostModel::latency_prior();
+        let key = Kernel::x().term().key();
+        let other_key = Kernel::y().term().key();
+
+        let mut ops = OperationMatrix::default();
+        ops.record(Variance::X, OpKind::Sin, 3).unwrap();
+        let oracle = FixedOracle {
+            key,
+            contract: RefContract {
+                variance: Variance::X,
+                cofactors: [Variance::X, Variance::CONST],
+                operations: ops,
+                call_overhead: 25,
+                inlineable: false,
+            },
+        };
+
+        let ref_node = ENode::Ref { key };
+        let other_node = ENode::Ref { key: other_key };
+        assert_eq!(model.node_cost(CostNode(&ref_node)), 0);
+
+        let priced = model.with_oracle(&oracle);
+        let expected = 3 * model.cost(OpKind::Sin) + 25;
+        assert_eq!(priced.node_cost(CostNode(&ref_node)), expected);
+        assert_eq!(priced.ref_cost(key), expected);
+        assert_eq!(priced.node_cost(CostNode(&other_node)), 0);
+
+        // Full e-graph extraction over an admitted `ENode::Ref` sees the
+        // contracted cost (not 0), so a cheaper inline expression wins extraction.
+        let mut graph = crate::egraph::EGraph::new();
+        graph.admit_unit(key, Variance::X);
+        let x = graph.add(ENode::Var(0));
+        let cheap_inline = graph.add(ENode::apply(OpKind::Neg, &[x]));
+        let ref_leaf = graph.add(ENode::Ref { key });
+        let root = graph.union(ref_leaf, cheap_inline);
+        graph.rebuild();
+
+        let bare = crate::egraph::extract::extract_dag(&graph, root, &model);
+        assert_eq!(
+            bare.dag_cost, 0,
+            "without oracle, Ref priced at 0 beats Neg"
+        );
+        let with_oracle = crate::egraph::extract::extract_dag(&graph, root, &priced);
+        assert_eq!(
+            with_oracle.dag_cost,
+            model.cost(OpKind::Neg),
+            "with oracle, Neg beats contracted Ref cost ({expected})"
+        );
     }
 }
 

@@ -20,14 +20,17 @@
 //! document's painting, premultiplied, one named kernel per channel. It is a
 //! kernel, and it is run the one way any kernel is run — a lattice compiles
 //! and collapses it. What the build added is that compile. During expansion
-//! each channel's plane producer (what a scene's write-through cache fills
-//! the drawing's plane with) is saturated, extracted, scheduled and emitted
-//! for every ISA tier at every tile shape the plane is filled at
-//! (`pixelflow_codegen::aot`), and the bytes are placed in the executable's
-//! text section. On first use they become those kernels' compile in the one
-//! compile cache every lattice goes through, so the plane fills with code
-//! that was there at load. Nothing reads them but the CPU, and no new way of
-//! running a kernel exists for them.
+//! the 4-channel painting is serialized as `v1alpha2` `.pixelflow` metadata
+//! (`Contract` + `WireIr` + carried piece-row tables), and each channel's
+//! plane producer (what a scene's write-through cache fills the drawing's
+//! plane with) is saturated, extracted, scheduled and emitted for every ISA
+//! tier at every tile shape the plane is filled at, paired with its `v1alpha2`
+//! linker metadata (`pixelflow_codegen::linker`) and placed in the
+//! executable's text section. On first use those units register through
+//! `pixelflow_codegen::linker::register_static_units` into
+//! `LinkRegistry::global()`, so the plane fills with code that was there at
+//! load. Nothing reads them but the CPU, and no new way of running a kernel
+//! exists for them.
 //!
 //! It is not a raster: the output of the build is a program.
 //!
@@ -72,11 +75,10 @@ use quote::quote;
 use syn::parse::{Parse, ParseStream};
 use syn::{Ident, LitFloat, LitStr, Token};
 
-use pixelflow_codegen::aot;
 use pixelflow_codegen::isa::Isa;
-use pixelflow_graphics::svg::__macro::producer_shapes;
-use pixelflow_graphics::svg::{Brush, Drawing, Layer, Library, Stop, View};
-use pixelflow_graphics::vector::{FillRule, Segment};
+use pixelflow_codegen::{aot, linker};
+use pixelflow_graphics::svg::__macro::{encode_painting, producer_shapes};
+use pixelflow_graphics::svg::{Drawing, Library, View};
 
 /// Compile an SVG document into a `pixelflow_graphics::svg::Svg` whose
 /// producers are linked code. See the [crate documentation](crate).
@@ -217,37 +219,72 @@ fn expand(request: &Request) -> syn::Result<TokenStream2> {
     };
     let drawing = read(scale)?.tiled();
     let frame = drawing.frame();
-    let mut producers = Vec::new();
+    let encoded_painting = encode_painting(&drawing.channels());
+    let painting_meta = Literal::byte_string(&encoded_painting.metadata);
+    let painting_tables: Vec<Literal> = encoded_painting
+        .tables
+        .iter()
+        .map(|bytes| Literal::byte_string(bytes))
+        .collect();
+
+    let mut units = Vec::new();
     for (channel, kernel) in drawing.producers().iter().enumerate() {
         for shape in producer_shapes(frame.extent) {
             let artifact = aot::compile(kernel, shape)
                 .map_err(|e| fail(format!("{}: {e}", path.display())))?;
-            producers.push(producer(channel, &artifact));
+            let static_artifact = artifact.to_static_artifact(kernel);
+            units.push(linked_unit(channel, &artifact, &static_artifact));
         }
     }
-    let layers = drawing.layers().iter().map(layer);
     let [w, h] = frame.extent;
     let [ox, oy] = frame.origin.map(bits);
     let scale = bits(frame.scale);
     Ok(quote! {{
         #(#tracking)*
-        static LAYERS: &[::pixelflow_graphics::svg::__macro::FrozenLayer] = &[#(#layers),*];
-        static PRODUCERS: &[::pixelflow_graphics::svg::__macro::Producer] = &[#(#producers),*];
+        static PAINTING_META: &[u8] = #painting_meta;
+        static PAINTING_TABLES: &[&[u8]] = &[#(#painting_tables),*];
+        static UNITS: &[::pixelflow_graphics::svg::__macro::LinkedUnitDesc] = &[#(#units),*];
         ::pixelflow_graphics::svg::__macro::Svg::__new(
             ::pixelflow_graphics::svg::Frame {
                 extent: [#w, #h],
                 origin: [#ox, #oy],
                 scale: #scale,
             },
-            LAYERS,
-            PRODUCERS,
+            ::pixelflow_graphics::svg::__macro::LinkedPainting {
+                metadata: PAINTING_META,
+                tables: PAINTING_TABLES,
+            },
+            UNITS,
         )
     }})
 }
 
-/// One channel's producer at one tile shape: its code for every tier, handed
-/// to the target's tier seam, and the key it must be the compile of.
-fn producer(channel: usize, artifact: &aot::Artifact) -> TokenStream2 {
+/// One channel's producer at one tile shape in `v1alpha2` linker format:
+/// `.pixelflow` metadata (`Contract` + `WireIr`), descriptor header fields,
+/// and machine code for every tier handed to the target's tier seam.
+fn linked_unit(
+    channel: usize,
+    artifact: &aot::Artifact,
+    static_artifact: &linker::StaticArtifact,
+) -> TokenStream2 {
+    let contract = &static_artifact.contract;
+    let meta_bytes = linker::encode_metadata(&linker::UnitMetadata {
+        contract: contract.clone(),
+        export: linker::ExportBinding::anonymous(),
+        body: Some(static_artifact.body.clone()),
+    });
+    let metadata = Literal::byte_string(&meta_bytes);
+    let mut flags = linker::FLAG_HAS_IR_BODY;
+    if contract.cost_matrix.is_some() {
+        flags |= linker::FLAG_HAS_COST_MATRIX;
+    }
+    let portable_key = contract.portable_key.bits();
+    let cache_digest = artifact.digest;
+    let tables = u32::try_from(contract.signature.buffers.len())
+        .expect("SVG producer buffer count fits u32");
+    let uniforms = u32::try_from(contract.signature.uniforms.len())
+        .expect("SVG producer uniform count fits u32");
+
     let code = |isa: Isa| -> Literal {
         let (_, bytes) = artifact
             .tiers
@@ -258,86 +295,23 @@ fn producer(channel: usize, artifact: &aot::Artifact) -> TokenStream2 {
     };
     let (avx2, avx512, neon) = (code(Isa::Avx2), code(Isa::Avx512), code(Isa::Neon));
     let [w, h] = artifact.extent;
-    let digest = artifact.digest;
     quote! {
-        ::pixelflow_graphics::svg::__macro::Producer {
+        ::pixelflow_graphics::svg::__macro::LinkedUnitDesc {
             channel: #channel,
-            shape: [#w, #h],
-            digest: #digest,
-            tiers: ::pixelflow_graphics::svg::__macro::static_tiers!(
-                avx2: #avx2, avx512: #avx512, neon: #neon
-            ),
+            unit: ::pixelflow_graphics::svg::__macro::StaticUnitDesc {
+                extent: [#w, #h],
+                portable_key: #portable_key,
+                cache_digest: #cache_digest,
+                flags: #flags,
+                tables: #tables,
+                uniforms: #uniforms,
+                metadata: #metadata,
+                tiers: ::pixelflow_graphics::svg::__macro::static_tiers!(
+                    avx2: #avx2, avx512: #avx512, neon: #neon
+                ),
+            },
         }
     }
-}
-
-/// A layer as `static` data, every number bit for bit.
-fn layer(layer: &Layer) -> TokenStream2 {
-    let contours = layer.outline.contours.iter().map(|contour| {
-        let segments = contour.segments().iter().map(|s| match *s {
-            Segment::Line { from, to } => {
-                let (from, to) = (point(from), point(to));
-                quote! { ::pixelflow_graphics::vector::Segment::Line { from: #from, to: #to } }
-            }
-            Segment::Quad { from, control, to } => {
-                let (from, control, to) = (point(from), point(control), point(to));
-                quote! {
-                    ::pixelflow_graphics::vector::Segment::Quad {
-                        from: #from, control: #control, to: #to
-                    }
-                }
-            }
-        });
-        quote! { &[#(#segments),*] }
-    });
-    let rule = match layer.rule {
-        FillRule::NonZero => quote! { NonZero },
-        FillRule::EvenOdd => quote! { EvenOdd },
-    };
-    let brush = brush(&layer.brush);
-    let opacity = bits(layer.opacity);
-    quote! {
-        ::pixelflow_graphics::svg::__macro::FrozenLayer {
-            contours: &[#(#contours),*],
-            rule: ::pixelflow_graphics::vector::FillRule::#rule,
-            brush: #brush,
-            opacity: #opacity,
-        }
-    }
-}
-
-fn brush(brush: &Brush) -> TokenStream2 {
-    let ramp = |frame: &[f32; 6], stops: &[Stop]| {
-        let frame = frame.iter().map(|v| bits(*v));
-        let stops = stops.iter().map(|stop| {
-            let offset = bits(stop.offset);
-            let color = stop.color.iter().map(|v| bits(*v));
-            quote! { ::pixelflow_graphics::svg::Stop { offset: #offset, color: [#(#color),*] } }
-        });
-        quote! {
-            frame: [#(#frame),*],
-            stops: ::std::borrow::Cow::Borrowed(&[#(#stops),*]),
-        }
-    };
-    match brush {
-        Brush::Solid(color) => {
-            let color = color.iter().map(|v| bits(*v));
-            quote! { ::pixelflow_graphics::svg::Brush::Solid([#(#color),*]) }
-        }
-        Brush::Linear { frame, stops } => {
-            let fields = ramp(frame, stops);
-            quote! { ::pixelflow_graphics::svg::Brush::Linear { #fields } }
-        }
-        Brush::Radial { frame, stops } => {
-            let fields = ramp(frame, stops);
-            quote! { ::pixelflow_graphics::svg::Brush::Radial { #fields } }
-        }
-    }
-}
-
-fn point([x, y]: [f32; 2]) -> TokenStream2 {
-    let (x, y) = (bits(x), bits(y));
-    quote! { [#x, #y] }
 }
 
 /// `value`, bit for bit: a decimal literal would round-trip every finite

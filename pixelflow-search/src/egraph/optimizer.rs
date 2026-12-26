@@ -743,7 +743,18 @@ impl Optimizer {
 
     /// Price a reusable, immutable search space for this lattice.
     pub(crate) fn extract_over(&self, problem: Problem<'_>, stats: OptimizerStats) -> Optimized {
-        let dag = self.settle_over(problem);
+        self.extract_over_with_oracle(problem, stats, None)
+    }
+
+    /// Price a reusable, immutable search space for this lattice, consulting
+    /// `oracle` for any admitted [`ENode::Ref`](super::ENode::Ref) contracts.
+    pub(crate) fn extract_over_with_oracle(
+        &self,
+        problem: Problem<'_>,
+        stats: OptimizerStats,
+        oracle: Option<&dyn crate::runtime::tiles::invocation::LinkOracle>,
+    ) -> Optimized {
+        let dag = self.settle_over_with_oracle(problem, oracle);
         let cost = dag.cost();
         Optimized {
             choices: dag.choices,
@@ -761,21 +772,37 @@ impl Optimizer {
     #[must_use]
     pub fn extract_prefix(&self, graph: &EGraph, root: EClassId) -> (ExprArena, ExprId) {
         let frozen = graph.as_frozen();
-        self.settle_over(Frozen::new(frozen, root).problem())
+        self.settle_over_with_oracle(Frozen::new(frozen, root).problem(), None)
             .to_arena(frozen)
     }
 
-    fn settle_over(&self, problem: Problem<'_>) -> super::extract::ExtractedDAG {
+    fn settle_over_with_oracle(
+        &self,
+        problem: Problem<'_>,
+        oracle: Option<&dyn crate::runtime::tiles::invocation::LinkOracle>,
+    ) -> super::extract::ExtractedDAG {
         let costs = self.cost.focused_demand(&|path| {
             crate::egraph::decision::focus::class(problem.egraph(), problem.root(), path)
         });
-        super::extract::extract_dag_over(
-            problem,
-            &Pricing {
-                costs: costs.as_ref(),
-                shape: self.shape,
-            },
-        )
+        match oracle {
+            Some(oracle) => {
+                let priced = costs.with_oracle(oracle);
+                super::extract::extract_dag_over(
+                    problem,
+                    &Pricing {
+                        costs: &priced,
+                        shape: self.shape,
+                    },
+                )
+            }
+            None => super::extract::extract_dag_over(
+                problem,
+                &Pricing {
+                    costs: costs.as_ref(),
+                    shape: self.shape,
+                },
+            ),
+        }
     }
 
     pub(crate) fn exploration_policy(&self) -> super::decision::ExplorationOrder<'_> {

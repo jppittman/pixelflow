@@ -185,7 +185,7 @@ fn pf_to_dylib_dynamic_and_static_inlining_bit_exact() {
     let composed_root = composed_arena.push_binary(OpKind::Add, scaled, swapped);
     assert!(composed_arena.names_a_kernel());
 
-    let linker = InliningLinker::for_registry(&registry);
+    let linker = InliningLinker::new();
     let inlined_root = linker
         .link(&mut composed_arena, composed_root, StaticLinkScope::All)
         .expect("InliningLinker expands loaded WireIr");

@@ -24,7 +24,7 @@
 ## Contract
 
 - Compiles every entry in a `.pf` file (`F32`, `U32`, or each field of a `Record`) at `--extent`
-  into a `v1alpha1` object or shared library exporting `pixelflow_manifest_v1alpha1`.
+  into a `v1alpha2` object or shared library exporting `pixelflow_manifest_v1alpha2`.
 - `--no-ir` omits embedded `WireIr` so emitted units execute natively while refusing static inlining.
 - Returns non-zero exit status with a diagnostic on stderr for invalid arguments, compile errors,
   or object emission failures.

@@ -8,17 +8,24 @@
 //! remain sound without an IR body.
 
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{OnceLock, RwLock};
 
-use pixelflow_ir::{Kernel, KernelKey, KernelRef, KernelStore};
+use pixelflow_ir::{Kernel, KernelKey, KernelRef, KernelStore, LatticeShape};
+use pixelflow_search::runtime::tiles::invocation::{LinkOracle, Protocol, RefContract};
 
+use crate::emit::CompiledKernel;
+use crate::jit_cache::{CacheKey, Plan, TileQuery, plan};
+use crate::linker::object::{UnitMetadata, decode_metadata};
 use crate::linker::v1alpha1::{
-    ABI_MAGIC, ABI_VERSION, AbiVersion, Contract, ExportBinding, ExtentSpec, ExternalKernelDesc,
-    ImplTarget, LinkerError, NativeImpl, PortableKey,
+    ABI_MAGIC, ABI_VERSION, AbiKind, AbiVersion, Contract, ExportBinding, ExtentSpec,
+    ExternalKernelDesc, FLAG_HAS_COST_MATRIX, FLAG_HAS_IR_BODY, ImplTarget, IsaTag, LinkerError,
+    NativeImpl, PortableKey,
 };
+use crate::linker::wire::decode_term;
 
 /// One exported entry returned by loading a manifest or shared object.
 ///
@@ -173,21 +180,82 @@ pub const fn validate_external_desc(desc: &ExternalKernelDesc) -> Result<AbiVers
     Ok(ABI_VERSION)
 }
 
+/// Compile-cache slot and expected build digest for [`LinkRegistry::install_compiled`].
+#[derive(Clone, Copy)]
+pub struct CompiledSlot<'a> {
+    /// Source kernel implemented by the linked code.
+    pub kernel: &'a Kernel,
+    /// Lattice shape the linked code was compiled at.
+    pub shape: LatticeShape,
+    /// Expected [`crate::jit_cache::key_digest`] for `(kernel, shape)`.
+    pub digest: u64,
+}
+
+/// Build-time linked `v1alpha2` kernel unit descriptor: `.pixelflow` metadata
+/// paired with its static native tiers (`__static_tiers!`).
+///
+/// Portable across native CPU and WebAssembly targets: on `wasm32`,
+/// [`crate::aot::LinkedTier`] is uninhabited so `tiers` is empty and
+/// registration installs only the decoded [`Contract`] and optional IR body.
+#[derive(Clone, Copy, Debug)]
+pub struct StaticUnitDesc {
+    /// The tile shape `[width, height]` the code's loops run over.
+    pub extent: [u32; 2],
+    /// Stable 64-bit `v1alpha2` [`PortableKey`] digest.
+    pub portable_key: u64,
+    /// The compile cache's key digest for that unit at `extent`.
+    pub cache_digest: u64,
+    /// `v1alpha2` [`ExternalKernelDesc::flags`] bitmask.
+    pub flags: u32,
+    /// Declared buffer/table slot count.
+    pub tables: u32,
+    /// Declared uniform slot count.
+    pub uniforms: u32,
+    /// Serialized `v1alpha2` `.pixelflow` metadata (`Contract` + `WireIr`).
+    pub metadata: &'static [u8],
+    /// Build-time linked native tiers for the current target (`__static_tiers!`).
+    pub tiers: &'static [crate::aot::LinkedTier],
+}
+
+/// Header fields and `.pixelflow` metadata bytes for validating a build-time
+/// [`StaticUnitDesc`].
+struct UnitMeta<'a> {
+    portable_key: u64,
+    cache_digest: u64,
+    flags: u32,
+    tables: u32,
+    uniforms: u32,
+    metadata: &'a [u8],
+}
+
 #[derive(Default)]
 struct RegistryState {
     by_portable: HashMap<PortableKey, LinkedUnit>,
     by_kernel_key: HashMap<KernelKey, PortableKey>,
+    compiled: HashMap<CacheKey, (Option<PortableKey>, Arc<CompiledKernel>)>,
 }
 
 /// Thread-safe dynamic link registry holding [`Contract`]s, optional IR bodies
-/// (bridged to [`KernelStore`] / [`KernelRef`]), and [`NativeImpl`]s.
+/// (bridged to [`KernelStore`] / [`KernelRef`]), [`NativeImpl`]s, and
+/// precompiled [`CompiledKernel`] realizations indexed by compile-cache key.
+///
+/// Use [`LinkRegistry::global`] for the process-global linker registry shared
+/// across runtime linking, `dlopen` loading, compile-cache lookup, and e-graph
+/// LTO (`LinkOracle`), or [`LinkRegistry::new`] for an isolated registry.
 #[derive(Default)]
 pub struct LinkRegistry {
-    state: Mutex<RegistryState>,
+    state: RwLock<RegistryState>,
 }
 
 impl LinkRegistry {
-    /// Create an empty [`LinkRegistry`].
+    /// Return the single process-global [`LinkRegistry`].
+    #[must_use]
+    pub fn global() -> &'static Self {
+        static GLOBAL: OnceLock<LinkRegistry> = OnceLock::new();
+        GLOBAL.get_or_init(Self::new)
+    }
+
+    /// Create an empty, isolated [`LinkRegistry`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -211,7 +279,7 @@ impl LinkRegistry {
     /// Look up a registered unit by its process-local [`KernelKey`].
     #[must_use]
     pub fn lookup_by_kernel_key(&self, key: KernelKey) -> Option<LinkedUnit> {
-        let guard = self.state.lock().expect("LinkRegistry: lock poisoned");
+        let guard = self.state.read().expect("LinkRegistry: lock poisoned");
         let portable = guard.by_kernel_key.get(&key)?;
         guard.by_portable.get(portable).cloned()
     }
@@ -223,7 +291,7 @@ impl LinkRegistry {
     /// - [`LinkerError::UnresolvedRef`] if `key` is not registered.
     /// - [`LinkerError::OpaqueRefCannotInline`] if `key` is registered as opaque (`body: None`).
     pub fn resolve_ref(&self, key: PortableKey) -> Result<KernelRef, LinkerError> {
-        let guard = self.state.lock().expect("LinkRegistry: lock poisoned");
+        let guard = self.state.read().expect("LinkRegistry: lock poisoned");
         let unit = guard
             .by_portable
             .get(&key)
@@ -233,29 +301,321 @@ impl LinkRegistry {
             .ok_or(LinkerError::OpaqueRefCannotInline { key })
     }
 
-    /// Return the map of `KernelKey -> PortableKey` for any registered units
-    /// whose IR body is absent (used by [`crate::linker::InliningLinker::for_registry`]).
-    #[must_use]
-    pub fn opaque_kernel_keys(&self) -> BTreeMap<KernelKey, PortableKey> {
-        let guard = self.state.lock().expect("LinkRegistry: lock poisoned");
-        let mut out = BTreeMap::new();
-        for (&kernel_key, &portable_key) in &guard.by_kernel_key {
-            if let Some(unit) = guard.by_portable.get(&portable_key)
-                && unit.body.is_none()
-            {
-                out.insert(kernel_key, portable_key);
-            }
+    /// Install precompiled host code for `slot` (`kernel` at `shape`, verified
+    /// against `slot.digest`), making it the compiled realization served for
+    /// that key.
+    ///
+    /// When invoked on [`LinkRegistry::global`], any already-resident compile
+    /// cache entry for the key whose row slot is still empty is seeded with the
+    /// installed handle.
+    ///
+    /// # Panics
+    ///
+    /// Panics before calling `build` if `slot.digest` disagrees with the
+    /// kernel's key digest at `slot.shape`.
+    pub fn install_compiled(
+        &self,
+        slot: CompiledSlot<'_>,
+        build: impl FnOnce(usize) -> CompiledKernel,
+    ) -> Arc<CompiledKernel> {
+        let Plan { buffers, key, .. } = plan(slot.kernel, slot.shape);
+        assert_eq!(
+            key.digest(),
+            slot.digest,
+            "linked code for a {:?} lattice was compiled from a different kernel or pricing checkpoint than the one \
+             linking it; rebuild the crate that emitted it",
+            slot.shape.extent()
+        );
+        let owner = Some(Contract::from_kernel(slot.kernel).portable_key);
+        let code = Arc::new(build(buffers.len()));
+        {
+            let mut guard = self.state.write().expect("LinkRegistry: lock poisoned");
+            guard
+                .compiled
+                .insert(key.clone(), (owner, Arc::clone(&code)));
         }
-        out
+        // Release `self.state` before touching `jit_cache` so the two locks are never nested.
+        if core::ptr::eq(self, Self::global()) {
+            crate::jit_cache::seed_resident_rows(&key, &code);
+        }
+        code
     }
 
-    /// Remove a registered unit by [`PortableKey`], returning it if present.
-    pub fn unregister(&self, key: PortableKey) -> Option<LinkedUnit> {
-        let mut guard = self.state.lock().expect("LinkRegistry: lock poisoned");
-        let removed = guard.by_portable.remove(&key)?;
-        if let Some(kref) = &removed.kernel_ref {
-            guard.by_kernel_key.remove(&kref.key());
+    /// Look up a precompiled row realization by internal [`CacheKey`].
+    pub(crate) fn lookup_compiled(&self, key: &CacheKey) -> Option<Arc<CompiledKernel>> {
+        self.state
+            .read()
+            .expect("LinkRegistry: lock poisoned")
+            .compiled
+            .get(key)
+            .map(|(_, code)| Arc::clone(code))
+    }
+
+    /// Look up a precompiled row realization for `kernel` at `shape`.
+    #[must_use]
+    pub fn lookup_compiled_kernel(
+        &self,
+        kernel: &Kernel,
+        shape: LatticeShape,
+    ) -> Option<Arc<CompiledKernel>> {
+        let key = plan(kernel, shape).key;
+        self.lookup_compiled(&key)
+    }
+
+    /// Largest linked row entry for `kernel` whose whole rectangle fits within
+    /// `limit`.
+    #[must_use]
+    pub fn linked_tile(&self, kernel: &Kernel, limit: [u32; 2]) -> Option<[u32; 2]> {
+        let sig = kernel.link_signature();
+        let query = TileQuery {
+            expanded: &sig.expanded.key,
+            as_written: sig.composition.as_deref(),
+            checkpoint: crate::host_policy::checkpoint(kernel),
+            limit,
+        };
+        let guard = self.state.read().expect("LinkRegistry: lock poisoned");
+        guard
+            .compiled
+            .keys()
+            .filter_map(|key| key.matches_tile(&query))
+            .max_by_key(|&[w, h]| (u64::from(w) * u64::from(h), w, h))
+    }
+
+    /// All linked row entries for `kernel` whose rectangles fit within `limit`.
+    pub(crate) fn matching_compiled_tiles(
+        &self,
+        kernel: &Kernel,
+        limit: [u32; 2],
+    ) -> Vec<([u32; 2], Arc<CompiledKernel>)> {
+        let sig = kernel.link_signature();
+        let query = TileQuery {
+            expanded: &sig.expanded.key,
+            as_written: sig.composition.as_deref(),
+            checkpoint: crate::host_policy::checkpoint(kernel),
+            limit,
+        };
+        let guard = self.state.read().expect("LinkRegistry: lock poisoned");
+        guard
+            .compiled
+            .iter()
+            .filter_map(|(key, (_, code))| {
+                key.matches_tile(&query)
+                    .map(|size| (size, Arc::clone(code)))
+            })
+            .collect()
+    }
+
+    /// Validate a single build-time static unit's metadata, header fields,
+    /// decoded body, host-tier availability, and `cache_digest` without
+    /// mutating `self`.
+    unsafe fn validate_described_unit(
+        &self,
+        meta: &UnitMeta<'_>,
+        impls: Vec<NativeImpl>,
+        staged_refs: &mut BTreeMap<PortableKey, Option<KernelRef>>,
+    ) -> Result<PreparedStaticUnit, LinkerError> {
+        let UnitMetadata {
+            contract,
+            export: _,
+            body: wire_ir,
+        } = decode_metadata(meta.metadata)?;
+
+        if meta.portable_key != contract.portable_key.bits() {
+            return Err(LinkerError::InvalidNativeImpl(
+                "unit descriptor portable_key disagrees with .pixelflow Contract",
+            ));
         }
+        if meta.tables as usize != contract.signature.buffers.len() {
+            return Err(LinkerError::InvalidNativeImpl(
+                "unit descriptor tables count disagrees with .pixelflow Contract",
+            ));
+        }
+        if meta.uniforms as usize != contract.signature.uniforms.len() {
+            return Err(LinkerError::InvalidNativeImpl(
+                "unit descriptor uniforms count disagrees with .pixelflow Contract",
+            ));
+        }
+        if (meta.flags & FLAG_HAS_IR_BODY != 0) != wire_ir.is_some() {
+            return Err(LinkerError::InvalidNativeImpl(
+                "unit descriptor FLAG_HAS_IR_BODY disagrees with .pixelflow payload",
+            ));
+        }
+        if (meta.flags & FLAG_HAS_COST_MATRIX != 0) != contract.cost_matrix.is_some() {
+            return Err(LinkerError::InvalidNativeImpl(
+                "unit descriptor FLAG_HAS_COST_MATRIX disagrees with .pixelflow payload",
+            ));
+        }
+
+        let host_isa = crate::host_policy::host_isa();
+        if let Some(host) = host_isa
+            && !impls.is_empty()
+            && !impls.iter().any(|n| is_host_runnable(n.isa, host))
+        {
+            return Err(LinkerError::InvalidNativeImpl(
+                "unit carries no native implementation for the running host ISA",
+            ));
+        }
+
+        match wire_ir {
+            Some(wire) => {
+                let expected_key =
+                    PortableKey::derive(ABI_VERSION, &contract.signature, &wire.canonical_nodes);
+                if contract.portable_key != expected_key {
+                    return Err(LinkerError::InvalidNativeImpl(
+                        "unit Contract portable_key disagrees with decoded WireIr body",
+                    ));
+                }
+
+                let (arena, root) = decode_term(&wire, |pk| {
+                    if let Some(entry) = staged_refs.get(&pk) {
+                        return entry
+                            .clone()
+                            .ok_or(LinkerError::OpaqueRefCannotInline { key: pk });
+                    }
+                    self.resolve_ref(pk)
+                })?;
+                let kernel = Kernel::from_parts(arena, root);
+
+                // Validate cache_digest for every fixed-extent Collapse entry
+                // unconditionally before mutating the registry.
+                for native in &impls {
+                    if native.abi != AbiKind::Collapse {
+                        continue;
+                    }
+                    if let ExtentSpec::Fixed(extent) = native.extent {
+                        let shape = LatticeShape::new(extent);
+                        let expected_digest = crate::jit_cache::key_digest(&kernel, shape);
+                        if meta.cache_digest != expected_digest {
+                            return Err(LinkerError::InvalidNativeImpl(
+                                "unit descriptor cache_digest disagrees with decoded kernel",
+                            ));
+                        }
+                    }
+                }
+
+                let mut compiled = Vec::new();
+                if let Some(host) = host_isa {
+                    for native in host_collapse_impls(&impls, host) {
+                        let ExtentSpec::Fixed(extent) = native.extent else {
+                            continue;
+                        };
+                        let shape = LatticeShape::new(extent);
+                        let Plan { buffers, key, .. } = plan(&kernel, shape);
+                        // SAFETY: caller guarantees process-lifetime validated executable code.
+                        let code = unsafe {
+                            crate::host_policy::compiled_kernel_from_impl(native, buffers.len())
+                        }?;
+                        compiled.push((key, Arc::new(code)));
+                    }
+                }
+
+                staged_refs.insert(contract.portable_key, Some(KernelStore::intern(&kernel)));
+                Ok(PreparedStaticUnit {
+                    contract,
+                    body: Some(kernel),
+                    impls,
+                    compiled,
+                })
+            }
+            None => {
+                staged_refs.insert(contract.portable_key, None);
+                Ok(PreparedStaticUnit {
+                    contract,
+                    body: None,
+                    impls,
+                    compiled: Vec::new(),
+                })
+            }
+        }
+    }
+
+    /// Validate and atomically register build-time linked [`StaticUnitDesc`]
+    /// units into this registry, installing host-ISA `Collapse` realizations
+    /// when present.
+    ///
+    /// Performs two-phase validate-then-commit across all units in `units`: on
+    /// any error, `self` is left untouched.
+    ///
+    /// Portable across native CPU and WebAssembly targets: on `wasm32`,
+    /// `tiers` is empty ([`crate::aot::LinkedTier`] is uninhabited), so
+    /// registration installs only the decoded [`Contract`] and optional IR body.
+    ///
+    /// # Safety
+    ///
+    /// Every [`StaticUnitDesc`] in `units` must pair `.pixelflow` `metadata`
+    /// with `tiers` compiled from that exact kernel at `extent` (matching
+    /// `tables`, `uniforms`, and `cache_digest`), with process-lifetime
+    /// 4 KiB-aligned executable machine code.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinkerError`] on invalid metadata or wire IR, header/contract
+    /// disagreements, invalid native tier alignment/length, missing host-tier
+    /// entrypoint, cache-digest mismatch, or registry contract collision.
+    pub unsafe fn register_static_units(
+        &self,
+        units: &[StaticUnitDesc],
+    ) -> Result<Vec<LinkedUnit>, LinkerError> {
+        let mut staged = Vec::with_capacity(units.len());
+        let mut staged_refs = BTreeMap::new();
+        for unit in units {
+            let extent = ExtentSpec::Fixed(unit.extent);
+            let mut impls = Vec::with_capacity(unit.tiers.len());
+            for &tier in unit.tiers {
+                impls.push(crate::aot::linked_tier_to_native_impl(tier, extent)?);
+            }
+            let meta = UnitMeta {
+                portable_key: unit.portable_key,
+                cache_digest: unit.cache_digest,
+                flags: unit.flags,
+                tables: unit.tables,
+                uniforms: unit.uniforms,
+                metadata: unit.metadata,
+            };
+            // SAFETY: caller upholds `register_static_units` preconditions for
+            // each `StaticUnitDesc` and its `'static` executable tier bytes.
+            staged.push(unsafe { self.validate_described_unit(&meta, impls, &mut staged_refs)? });
+        }
+
+        let mut compiled_plan = Vec::new();
+        let mut commit_batch = Vec::with_capacity(staged.len());
+        for unit in staged {
+            let owner = unit.contract.portable_key;
+            for (cache_key, code) in unit.compiled {
+                compiled_plan.push((owner, cache_key, code));
+            }
+            commit_batch.push((unit.contract, unit.body, unit.impls));
+        }
+
+        let committed = self.commit_units(commit_batch)?;
+
+        if !compiled_plan.is_empty() {
+            let is_global = core::ptr::eq(self, Self::global());
+            {
+                let mut guard = self.state.write().expect("LinkRegistry: lock poisoned");
+                for (owner, cache_key, code) in &compiled_plan {
+                    guard
+                        .compiled
+                        .insert(cache_key.clone(), (Some(*owner), Arc::clone(code)));
+                }
+            }
+            if is_global {
+                for (_, cache_key, code) in &compiled_plan {
+                    crate::jit_cache::seed_resident_rows(cache_key, code);
+                }
+            }
+        }
+
+        Ok(committed)
+    }
+
+    /// Remove a registered unit and any compiled realizations owned by
+    /// `key`, returning the removed unit if present.
+    pub fn unregister(&self, key: PortableKey) -> Option<LinkedUnit> {
+        let mut guard = self.state.write().expect("LinkRegistry: lock poisoned");
+        let removed = guard.by_portable.remove(&key)?;
+        guard.by_kernel_key.retain(|_, &mut pk| pk != key);
+        guard.compiled.retain(|_, (owner, _)| *owner != Some(key));
         Some(removed)
     }
 
@@ -263,7 +623,7 @@ impl LinkRegistry {
     #[must_use]
     pub fn len(&self) -> usize {
         self.state
-            .lock()
+            .read()
             .expect("LinkRegistry: lock poisoned")
             .by_portable
             .len()
@@ -297,7 +657,7 @@ impl LinkRegistry {
             })
             .collect();
 
-        let mut guard = self.state.lock().expect("LinkRegistry: lock poisoned");
+        let mut guard = self.state.write().expect("LinkRegistry: lock poisoned");
 
         // Phase 1: check every unit in `prepared` for collisions before mutating anything.
         let mut seen_in_batch: HashMap<PortableKey, &Contract> =
@@ -335,6 +695,13 @@ impl LinkRegistry {
             .collect();
         Ok(out)
     }
+}
+
+struct PreparedStaticUnit {
+    contract: Contract,
+    body: Option<Kernel>,
+    impls: Vec<NativeImpl>,
+    compiled: Vec<(CacheKey, Arc<CompiledKernel>)>,
 }
 
 struct StagedUnit {
@@ -396,7 +763,7 @@ impl DynamicLinker for LinkRegistry {
         let key = contract.portable_key;
         let kernel_ref = body.as_ref().map(KernelStore::intern);
 
-        let mut guard = self.state.lock().expect("LinkRegistry: lock poisoned");
+        let mut guard = self.state.write().expect("LinkRegistry: lock poisoned");
         if let Some(existing) = guard.by_portable.get(&key)
             && existing.contract != contract
         {
@@ -415,11 +782,53 @@ impl DynamicLinker for LinkRegistry {
 
     fn lookup(&self, key: PortableKey) -> Option<LinkedUnit> {
         self.state
-            .lock()
+            .read()
             .expect("LinkRegistry: lock poisoned")
             .by_portable
             .get(&key)
             .cloned()
+    }
+}
+
+fn is_host_runnable(isa: IsaTag, host: IsaTag) -> bool {
+    host.can_execute(isa)
+}
+
+fn host_collapse_impls(impls: &[NativeImpl], host: IsaTag) -> Vec<NativeImpl> {
+    let exact: Vec<NativeImpl> = impls
+        .iter()
+        .copied()
+        .filter(|n| n.isa == host && n.abi == AbiKind::Collapse)
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    if host == IsaTag::Avx512 {
+        return impls
+            .iter()
+            .copied()
+            .filter(|n| n.isa == IsaTag::Avx2 && n.abi == AbiKind::Collapse)
+            .collect();
+    }
+    Vec::new()
+}
+
+impl LinkOracle for LinkRegistry {
+    fn contract(&self, key: KernelKey) -> Option<RefContract> {
+        let unit = self.lookup_by_kernel_key(key)?;
+        let cm = unit.contract.cost_matrix.as_ref()?;
+        Some(RefContract {
+            variance: unit.contract.dependencies.variance,
+            cofactors: unit.contract.dependencies.cofactors,
+            operations: cm.to_operation_matrix(),
+            call_overhead: cm.call_overhead,
+            inlineable: unit.body.is_some(),
+        })
+    }
+
+    fn protocol(&self, key: KernelKey) -> Option<Protocol> {
+        let unit = self.lookup_by_kernel_key(key)?;
+        crate::host_policy::call_protocol(&unit.impls)
     }
 }
 
@@ -496,44 +905,41 @@ mod tests {
         let contract = Contract::from_kernel(&kernel);
         let key = contract.portable_key;
 
-        let first_impl = NativeImpl::new(
-            ImplTarget {
-                isa: IsaTag::Neon,
-                abi: AbiKind::Collapse,
-                extent: ExtentSpec::Fixed([8, 8]),
-            },
-            dummy_aligned_fn(10),
-            256,
-        )
-        .expect("valid first impl");
-        let second_impl = NativeImpl::new(
-            ImplTarget {
-                isa: IsaTag::Neon,
-                abi: AbiKind::Collapse,
-                extent: ExtentSpec::Fixed([16, 8]),
-            },
-            dummy_aligned_fn(11),
-            320,
-        )
-        .expect("valid second impl");
+        let first_target = ImplTarget {
+            isa: IsaTag::Neon,
+            abi: AbiKind::Collapse,
+            extent: ExtentSpec::Fixed([8, 8]),
+        };
+        let second_target = ImplTarget {
+            isa: IsaTag::Neon,
+            abi: AbiKind::Collapse,
+            extent: ExtentSpec::Fixed([16, 8]),
+        };
+        let first_impl =
+            NativeImpl::new(first_target, dummy_aligned_fn(10), 256).expect("valid first impl");
+        let second_impl =
+            NativeImpl::new(second_target, dummy_aligned_fn(11), 320).expect("valid second impl");
 
-        // Register opaque with zero impls, then add body + one impl.
+        // Register opaque with one impl, then upgrade with body + second impl
+        // and verify both impls are preserved and selectable.
         registry
-            .register_opaque(contract.clone(), Vec::new())
+            .register_opaque(contract.clone(), alloc::vec![first_impl])
             .expect("register opaque");
         let updated = registry
-            .register_unit(contract.clone(), Some(kernel), alloc::vec![first_impl])
-            .expect("upgrade opaque with body and impl");
+            .register_unit(contract.clone(), Some(kernel), alloc::vec![second_impl])
+            .expect("upgrade opaque with body and second impl");
         assert!(updated.body.is_some());
         assert!(updated.kernel_ref.is_some());
-        assert_eq!(updated.impls, alloc::vec![first_impl]);
+        assert_eq!(updated.impls, alloc::vec![first_impl, second_impl]);
+        assert_eq!(registry.lookup(key).unwrap().impls.len(), 2);
+        assert_eq!(registry.select_impl(key, first_target), Some(first_impl));
+        assert_eq!(registry.select_impl(key, second_target), Some(second_impl));
 
-        // Merging another impl preserves both.
+        // Re-merging an already-present impl is idempotent.
         let merged = registry
             .register_unit(contract, None, alloc::vec![second_impl])
-            .expect("merge second impl");
+            .expect("idempotent impl merge");
         assert_eq!(merged.impls, alloc::vec![first_impl, second_impl]);
-        assert_eq!(registry.lookup(key).unwrap().impls.len(), 2);
     }
 
     #[test]
@@ -634,5 +1040,262 @@ mod tests {
 
         assert!(registry.unregister(key).is_some());
         assert!(registry.lookup(key).is_none());
+    }
+
+    #[test]
+    fn link_registry_link_oracle_projects_contracts_and_handles_missing_cost_matrix() {
+        let registry = LinkRegistry::new();
+        let host_isa = crate::host_policy::host_isa().expect("native host ISA");
+        let target = ImplTarget {
+            isa: host_isa,
+            abi: AbiKind::Collapse,
+            extent: ExtentSpec::Fixed([16, 4]),
+        };
+        let native = NativeImpl::new(target, dummy_aligned_fn(12), 512).expect("valid native");
+
+        // Body-backed unit with CostMatrix projects inlineable = true and host protocol.
+        let body = Kernel::sum_over(6, |i| Kernel::x().mul(i).sin());
+        let unit = registry
+            .register_kernel(&body, alloc::vec![native])
+            .expect("register body-backed unit");
+        let kref = unit.kernel_ref.expect("body-backed unit has KernelRef");
+        let contract = registry
+            .contract(kref.key())
+            .expect("LinkOracle returns RefContract");
+        assert!(contract.inlineable);
+        assert_eq!(contract.variance, Variance::X);
+        assert_eq!(contract.cofactors, [Variance::X, Variance::CONST]);
+        assert_eq!(
+            contract.operations.row(Variance::X)[pixelflow_ir::kind::OpKind::Sin],
+            6
+        );
+        assert!(registry.protocol(kref.key()).is_some());
+
+        // A registered unit with `cost_matrix: None` must NOT pretend to cost zero ops.
+        let other = Kernel::x().add(&Kernel::y());
+        let mut no_cm_contract = Contract::from_kernel(&other);
+        no_cm_contract.cost_matrix = None;
+        let no_cm_unit = registry
+            .register_unit(no_cm_contract, Some(other), Vec::new())
+            .expect("register unit without cost matrix");
+        let no_cm_ref = no_cm_unit
+            .kernel_ref
+            .expect("body-backed unit has KernelRef");
+        assert!(
+            registry.contract(no_cm_ref.key()).is_none(),
+            "LinkOracle must return None when Contract::cost_matrix is absent"
+        );
+    }
+
+    #[test]
+    fn register_described_unit_is_atomic_and_rejects_bad_digest_foreign_tier_and_forged_key() {
+        let host_isa = crate::host_policy::host_isa().expect("native host ISA");
+        let foreign_isa = match host_isa {
+            IsaTag::Neon => IsaTag::Avx2,
+            IsaTag::Avx2 | IsaTag::Avx512 => IsaTag::Neon,
+        };
+        let kernel = Kernel::x().add(&Kernel::y()).sin();
+        let extent = [16, 16];
+        let shape = LatticeShape::new(extent);
+        let contract = Contract::from_kernel(&kernel);
+        let wire = crate::linker::encode_term(kernel.term());
+        let metadata = crate::linker::encode_metadata(&UnitMetadata {
+            contract: contract.clone(),
+            export: ExportBinding::anonymous(),
+            body: Some(wire.clone()),
+        });
+        let flags = FLAG_HAS_IR_BODY
+            | if contract.cost_matrix.is_some() {
+                FLAG_HAS_COST_MATRIX
+            } else {
+                0
+            };
+        let valid_digest = crate::jit_cache::key_digest(&kernel, shape);
+        let host_impl = NativeImpl::new(
+            ImplTarget {
+                isa: host_isa,
+                abi: AbiKind::Collapse,
+                extent: ExtentSpec::Fixed(extent),
+            },
+            dummy_aligned_fn(16),
+            256,
+        )
+        .expect("host_impl");
+        let foreign_impl = NativeImpl::new(
+            ImplTarget {
+                isa: foreign_isa,
+                abi: AbiKind::Collapse,
+                extent: ExtentSpec::Fixed(extent),
+            },
+            dummy_aligned_fn(17),
+            256,
+        )
+        .expect("foreign_impl");
+
+        // 1. Bad cache_digest must fail AND leave nothing registered.
+        let reg_bad_digest = LinkRegistry::new();
+        let bad_digest_meta = UnitMeta {
+            portable_key: contract.portable_key.bits(),
+            cache_digest: valid_digest ^ 1,
+            flags,
+            tables: 0,
+            uniforms: 0,
+            metadata: &metadata,
+        };
+        let mut staged_refs = BTreeMap::new();
+        // SAFETY: rejected before invoking or wrapping native code.
+        assert!(matches!(
+            unsafe {
+                reg_bad_digest.validate_described_unit(
+                    &bad_digest_meta,
+                    alloc::vec![host_impl],
+                    &mut staged_refs,
+                )
+            },
+            Err(LinkerError::InvalidNativeImpl(_))
+        ));
+        assert!(reg_bad_digest.lookup(contract.portable_key).is_none());
+        assert!(
+            reg_bad_digest
+                .lookup_compiled_kernel(&kernel, shape)
+                .is_none()
+        );
+
+        // 2. Foreign-tier-only impl on a native host must fail loudly and leave nothing registered.
+        let reg_foreign = LinkRegistry::new();
+        let good_meta = UnitMeta {
+            portable_key: contract.portable_key.bits(),
+            cache_digest: valid_digest,
+            flags,
+            tables: 0,
+            uniforms: 0,
+            metadata: &metadata,
+        };
+        let mut staged_refs = BTreeMap::new();
+        // SAFETY: rejected before wrapping native code because ISA is foreign.
+        assert!(matches!(
+            unsafe {
+                reg_foreign.validate_described_unit(
+                    &good_meta,
+                    alloc::vec![foreign_impl],
+                    &mut staged_refs,
+                )
+            },
+            Err(LinkerError::InvalidNativeImpl(_))
+        ));
+        assert!(reg_foreign.lookup(contract.portable_key).is_none());
+
+        // 3. Forged Contract::portable_key that disagrees with decoded WireIr body must fail.
+        let reg_forged = LinkRegistry::new();
+        let mut forged_contract = contract.clone();
+        forged_contract.portable_key = PortableKey::from_bits(contract.portable_key.bits() ^ 0x55);
+        let forged_metadata = crate::linker::encode_metadata(&UnitMetadata {
+            contract: forged_contract.clone(),
+            export: ExportBinding::anonymous(),
+            body: Some(wire),
+        });
+        let forged_meta = UnitMeta {
+            portable_key: forged_contract.portable_key.bits(),
+            cache_digest: valid_digest,
+            flags,
+            tables: 0,
+            uniforms: 0,
+            metadata: &forged_metadata,
+        };
+        let mut staged_refs = BTreeMap::new();
+        // SAFETY: `impls` is empty; testing body/portable_key verification.
+        assert!(matches!(
+            unsafe {
+                reg_forged.validate_described_unit(&forged_meta, Vec::new(), &mut staged_refs)
+            },
+            Err(LinkerError::InvalidNativeImpl(_))
+        ));
+        assert!(reg_forged.lookup(forged_contract.portable_key).is_none());
+    }
+
+    #[test]
+    fn unregister_clears_compiled_kernel_index() {
+        let registry = LinkRegistry::new();
+        let kernel = Kernel::x().mul(&Kernel::y()).add(&Kernel::constant(1.0));
+        let shape = LatticeShape::new([8, 4]);
+        let digest = crate::jit_cache::key_digest(&kernel, shape);
+        let unit = registry
+            .register_kernel(&kernel, Vec::new())
+            .expect("register kernel");
+        registry.install_compiled(
+            CompiledSlot {
+                kernel: &kernel,
+                shape,
+                digest,
+            },
+            |_| {
+                let mut arena = pixelflow_ir::ExprArena::new();
+                let root = arena.splice_term(kernel.term());
+                crate::host_policy::compile(&arena, root, shape)
+                    .expect("compile kernel")
+                    .code
+            },
+        );
+        assert!(registry.lookup_compiled_kernel(&kernel, shape).is_some());
+        assert!(registry.unregister(unit.contract.portable_key).is_some());
+        assert!(registry.lookup(unit.contract.portable_key).is_none());
+        assert!(registry.lookup_compiled_kernel(&kernel, shape).is_none());
+    }
+
+    #[test]
+    fn register_static_units_decodes_metadata_and_rejects_header_mismatches() {
+        let registry = LinkRegistry::new();
+        let kernel = Kernel::x().add(&Kernel::y()).sin();
+        let contract = Contract::from_kernel(&kernel);
+        let wire = crate::linker::encode_term(kernel.term());
+        let metadata: &'static [u8] = alloc::boxed::Box::leak(
+            crate::linker::encode_metadata(&UnitMetadata {
+                contract: contract.clone(),
+                export: ExportBinding::anonymous(),
+                body: Some(wire),
+            })
+            .into_boxed_slice(),
+        );
+        let flags = FLAG_HAS_IR_BODY
+            | if contract.cost_matrix.is_some() {
+                FLAG_HAS_COST_MATRIX
+            } else {
+                0
+            };
+        let valid = StaticUnitDesc {
+            extent: [16, 16],
+            portable_key: contract.portable_key.bits(),
+            cache_digest: crate::jit_cache::key_digest(&kernel, LatticeShape::new([16, 16])),
+            flags,
+            tables: 0,
+            uniforms: 0,
+            metadata,
+            tiers: &[],
+        };
+
+        // SAFETY: `tiers` is empty and `metadata` is a valid `'static` `.pixelflow` payload.
+        let units = unsafe { registry.register_static_units(&[valid]) }
+            .expect("valid static unit registers");
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].contract, contract);
+        assert!(units[0].body.is_some());
+        assert!(registry.lookup(contract.portable_key).is_some());
+
+        // Header mismatches are rejected cleanly without panicking.
+        let mut bad_key = valid;
+        bad_key.portable_key ^= 1;
+        // SAFETY: `tiers` is empty; testing header validation error path.
+        assert!(matches!(
+            unsafe { registry.register_static_units(&[bad_key]) },
+            Err(LinkerError::InvalidNativeImpl(_))
+        ));
+
+        let mut bad_flags = valid;
+        bad_flags.flags &= !FLAG_HAS_IR_BODY;
+        // SAFETY: `tiers` is empty; testing flag validation error path.
+        assert!(matches!(
+            unsafe { registry.register_static_units(&[bad_flags]) },
+            Err(LinkerError::InvalidNativeImpl(_))
+        ));
     }
 }

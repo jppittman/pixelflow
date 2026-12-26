@@ -1,4 +1,4 @@
-//! PixelFlow Linker & `v1alpha1` KernelRef ABI.
+//! PixelFlow Linker & `v1alpha2` KernelRef ABI.
 //!
 //! See `pixelflow-codegen/src/linker/intent.md` and
 //! `docs/compiler/2026-12-26-kernel-ref-abi.md`.
@@ -13,7 +13,7 @@
 //! - [`object`]: cross-platform ELF64 / Mach-O64 `.o` emission, `.pixelflow`
 //!   metadata codec, and shared-object linking helper.
 //! - [`loader`]: POSIX `dlopen`/`dlsym` (`RTLD_NODELETE`) loader registering
-//!   `v1alpha1` manifests into [`LinkRegistry`] and `jit_cache::linked`.
+//!   `v1alpha2` manifests into [`LinkRegistry`].
 
 pub mod dynamic_link;
 #[cfg(unix)]
@@ -24,10 +24,9 @@ pub mod v1alpha1;
 pub mod wire;
 
 pub use dynamic_link::{
-    DynamicLinker, LinkRegistry, LinkedUnit, LoadedExport, validate_external_desc,
+    CompiledSlot, DynamicLinker, LinkRegistry, LinkedUnit, LoadedExport, StaticUnitDesc,
+    validate_external_desc,
 };
-#[cfg(unix)]
-pub use loader::compiled_kernel_from_impl;
 #[cfg(unix)]
 pub use loader::load_shared_object;
 #[cfg(unix)]
@@ -47,4 +46,51 @@ pub use v1alpha1::{
     ParamBinding, PortableKey, RangeSort, UniformSchema, UniformSort, WireErrorKind,
     param_bindings_for_kernel,
 };
-pub use wire::{WireIr, decode_bytes, decode_term, encode_term, encode_term_with_ref_key};
+pub use wire::{
+    WireIr, decode_bytes, decode_term, encode_term, encode_term_with_ref_key, read_bound_term,
+    write_bound_term,
+};
+
+/// Wrap a process-lifetime resident [`NativeImpl`] (such as one loaded via
+/// [`load_shared_object`]) as a zero-copy [`crate::emit::CompiledKernel`]
+/// (`Pages::Linked`), validating alignment, code length, and host ISA.
+///
+/// # Safety
+///
+/// `native.entry` must point to at least `native.code_len` bytes of valid
+/// executable machine code for `native.isa`, remaining mapped for the
+/// lifetime of the process.
+///
+/// # Errors
+///
+/// Returns [`LinkerError::InvalidNativeImpl`] if `native` fails validation or
+/// cannot execute on the running host.
+pub unsafe fn compiled_kernel_from_impl(
+    native: NativeImpl,
+    tables: usize,
+) -> Result<crate::emit::CompiledKernel, LinkerError> {
+    // SAFETY: caller upholds process-lifetime native code invariant.
+    unsafe { crate::host_policy::compiled_kernel_from_impl(native, tables) }
+}
+
+/// Validate and register build-time linked [`StaticUnitDesc`] units directly
+/// into the process-global [`LinkRegistry`].
+///
+/// Portable across native CPU and WebAssembly targets: on `wasm32`, `tiers` is
+/// empty ([`crate::aot::LinkedTier`] is uninhabited), so only the decoded
+/// [`Contract`] and optional IR body are registered.
+///
+/// # Safety
+///
+/// Same preconditions as [`LinkRegistry::register_static_units`].
+///
+/// # Errors
+///
+/// Propagates all validation and collision errors from
+/// [`LinkRegistry::register_static_units`].
+pub unsafe fn register_static_units(
+    units: &[StaticUnitDesc],
+) -> Result<alloc::vec::Vec<LinkedUnit>, LinkerError> {
+    // SAFETY: caller upholds `register_static_units` invariants.
+    unsafe { LinkRegistry::global().register_static_units(units) }
+}

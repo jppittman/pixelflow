@@ -29,6 +29,7 @@ saturation-telemetry = ["pixelflow-search/saturation-telemetry"]
 serde = { version = "1.0", features = ["derive"], optional = true }
 serde_json = { version = "1.0", optional = true }
 wasm-encoder = { version = "0.240", default-features = false }
+object = { version = "0.37", default-features = false, features = ["write_core", "elf", "macho"] }
 pixelflow-ir = { path = "../pixelflow-ir" }
 # The compile entries own the optimize-then-emit pipeline, which is the reason
 # this crate sits ABOVE the e-graph rather than beside it. Callers ask for a
@@ -37,9 +38,6 @@ pixelflow-search = { path = "../pixelflow-search" }
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", default-features = false }
-
-[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
-object = { version = "0.37", default-features = false, features = ["write_core", "elf", "macho"] }
 
 [dev-dependencies]
 # Direct native rewrite fixtures live only in integration tests.

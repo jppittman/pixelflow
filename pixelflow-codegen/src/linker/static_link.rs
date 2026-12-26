@@ -22,7 +22,6 @@ use pixelflow_ir::key::KernelKey;
 use pixelflow_ir::passes;
 use pixelflow_ir::term::Term;
 
-use crate::linker::dynamic_link::LinkRegistry;
 use crate::linker::v1alpha1::{ABI_VERSION, AbiVersion, Contract, LinkerError, PortableKey};
 use crate::linker::wire::{WireIr, encode_term};
 
@@ -135,8 +134,8 @@ pub trait StaticLinker {
 
 /// Default [`StaticLinker`] backed by [`pixelflow_ir::passes`].
 ///
-/// Optionally carries a map of opaque `KernelKey -> PortableKey` entries (for
-/// example, sourced from a [`LinkRegistry`]) that must never be inlined.
+/// Optionally carries an explicit map of opaque `KernelKey -> PortableKey`
+/// exclusions (via [`Self::refusing_opaque`]) that must never be inlined.
 #[derive(Clone, Debug, Default)]
 pub struct InliningLinker {
     opaque: BTreeMap<KernelKey, PortableKey>,
@@ -156,15 +155,6 @@ impl InliningLinker {
     #[must_use]
     pub fn refusing_opaque(opaque: BTreeMap<KernelKey, PortableKey>) -> Self {
         Self { opaque }
-    }
-
-    /// Snapshot opaque units from `registry` so any reference to an opaque unit
-    /// is refused cleanly with [`LinkerError::OpaqueRefCannotInline`].
-    #[must_use]
-    pub fn for_registry(registry: &LinkRegistry) -> Self {
-        Self {
-            opaque: registry.opaque_kernel_keys(),
-        }
     }
 
     fn verify_inlineable(
