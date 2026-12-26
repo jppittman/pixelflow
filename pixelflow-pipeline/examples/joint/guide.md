@@ -645,3 +645,112 @@ polarities of the original path and a constant intervention with the fitted
 policy in the same training cases. Use a fresh `contrast.jsonl` and
 `contrast.json` for this diagnostic. Compare the resulting checkpoint
 with `rows.json` before attributing any change to the extra probes.
+
+### Replay the adaptive static plane policy
+
+The [paired checkpoints](checkpoints/adaptive/README.md) isolate a regression
+in static extraction. They share one frozen rewrite ranker. Use
+`rows-adaptive-audit` to evaluate their installed prices on the same twelve
+CPU scenes before timing. This uses the [joint installer](../../../pixelflow-codegen/src/dag_attention/local/platform.rs)
+and the production shared extractor.
+
+### Static decisions with independently fitted platform prices
+
+Reproduce with the release `joint_credit` example and the CPU training
+inventory above. Start a fresh directory containing the frozen `rank.json`
+and `rows-static.json` from the same stock policy and rule vocabulary.
+Do not reuse a directory containing a previous timing run.
+
+```sh
+export PIXELFLOW_SATURATION_CEILING_MS=15000
+"$lab" preunion rows-index "$rows"
+"$lab" preunion rows-static-prices "$rows"
+"$lab" preunion rows-priced-audit "$rows"
+for arm in platform base static prices stack fitted joint; do
+    PF_COMPARE_BLOCK=0 "$lab" preunion "rows-priced-${arm}-single" "$rows"
+done
+```
+
+For each training step, render the incumbent and cross a proposed integer
+platform price with a static row toggle in the same supported scenes. The
+four complete programs share the frozen edit ranker and compiler limits.
+Use the existing paired clock and Boolean regret calculation. Keep the
+incumbent unless a change reduces aggregate regret in two timing windows.
+The two shuffled passes sample up to four contexts per pair. The result
+is a local fit, with no claim of optimality. The replay uses all CPU
+training scenes. Training writes the costs, emitted program equivalence
+groups, individual clocks, row coverage and accepted changes to
+`joint.jsonl`. The separate coverage replay must reconstruct the same
+archive as each uninstrumented program.
+
+Each output is a `local::platform::Joint` checkpoint. `static_model()`
+validates the ordered platform vector and requires constant row gates.
+Prices supply the optimizer's operation costs, call costs and allocator
+defaults. An active static cell overrides its named coefficient at that
+scope. On overlap, the scope wins. Empty gates retain the fitted platform.
+Search limits remain fixed. The edit ranker is a separate input.
+
+| Arm | Edit ranker | Static rows | Platform vector |
+| --- | --- | --- | --- |
+| platform | none | none | stock |
+| base | frozen | none | stock |
+| static | frozen | initial | stock |
+| prices | frozen | none | fitted |
+| stack | frozen | initial | fitted |
+| fitted | frozen | refitted | stock |
+| joint | frozen | refitted | fitted |
+
+To include an earlier price vector as a transfer control, copy its
+`prices` into a copy of `static.json` named `transfer.json`. Use
+`rows-priced-transfer-audit` in place of `rows-priced-audit` and include
+`transfer` in the timing rotation. Each audit creates a fresh image
+directory. Each single run checks against its corresponding saved archive.
+
+### Condition local decisions on platform prices
+
+The [conditional fitter](train/attention/preunion/joint_sweep/direct/rows/learn/platform.rs)
+starts at stock prices with no row changes. The [joint installer](../../../pixelflow-codegen/src/dag_attention/local/platform.rs)
+reads a bit `b` of a platform price and selects between two ordered
+subgraph tests `x` and `y` in the same scope. The Boolean response is
+`x XOR (b AND (x XOR y))`. Binding the platform resolves each switch to
+one test before the local evaluator sees any graphs. The same prices
+also supply operation, call and register costs.
+
+Use a fresh training directory. Every arm of this study uses ordinary
+rewrite order, without `rank.json`. The CPU census records this choice.
+Ranked and ordinary censuses cannot be exchanged.
+
+```sh
+set -eu
+export PIXELFLOW_SATURATION_CEILING_MS=15000
+mkdir study
+"$lab" preunion rows-platform-index study
+"$lab" preunion rows-joint study
+"$lab" preunion rows-conditional-audit study
+for arm in platform prices attention joint clamped; do
+    PF_COMPARE_BLOCK=0 "$lab" preunion "rows-conditional-${arm}-single" study
+done
+```
+
+The fitter samples up to five supporting training scenes per price and
+probe pair in each of two passes. It shares the static fitter’s 768
+application limit per search, four-corner measurement and two-window
+acceptance test. It records program identity, timing samples, coverage
+and the mixed gain in `joint.jsonl`. Only the audit and single runs use
+the twelve held-out scenes. The audit checks that no extra edit ranker ran.
+
+| Checkpoint | Operation prices | Probe selectors |
+| --- | --- | --- |
+| platform | stock | none |
+| prices | fitted | none |
+| attention | stock | fitted switches using stock bits |
+| joint | fitted | fitted switches using fitted bits |
+| clamped | fitted | fitted switches using stock bits |
+
+The clamped control exchanges the two probes wherever the selected
+price bit differs. This isolates the input to attention while keeping
+the fitted optimizer prices. These controls come from one fit.
+For independent fits, copy `index.jsonl` and `index.complete` from the
+platform census to separate fresh directories and run `rows-prices` or
+`rows-attention` in place of `rows-joint`. Each freezes the other group
+before generating any programs and saves its own `joint.json`.

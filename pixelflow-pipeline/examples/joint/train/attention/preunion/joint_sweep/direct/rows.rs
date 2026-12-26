@@ -194,11 +194,66 @@ fn mode(d: &Path, label: &str) -> Local {
         _ => panic!("bad policy {label}"),
     }
 }
+const PRICED: &[&str] = &[
+    "priced-platform",
+    "priced-base",
+    "priced-static",
+    "priced-prices",
+    "priced-stack",
+    "priced-fitted",
+    "priced-joint",
+];
+
+const ADAPTIVE: &[&str] = &["priced-static-original", "priced-static-adaptive"];
+
+const CONDITIONAL: &[&str] = &[
+    "conditional-platform",
+    "conditional-prices",
+    "conditional-attention",
+    "conditional-joint",
+    "conditional-clamped",
+];
+
+fn load_joint(d: &Path, name: &str) -> pixelflow_codegen::dag_attention::local::platform::Joint {
+    let p: pixelflow_codegen::dag_attention::local::platform::Joint = serde_json::from_str(
+        &read_to_string(d.join(format!("{name}.json"))).expect("missing priced policy"),
+    )
+    .expect("invalid priced policy");
+    assert_eq!(
+        u64::from(p.local.applications.get()),
+        CAP,
+        "wrong policy allowance"
+    );
+    p
+}
+
+fn model_for(d: &Path, label: &str) -> SearchModel {
+    if let Some(name) = label.strip_prefix("conditional-") {
+        assert!(
+            CONDITIONAL.contains(&label),
+            "unknown conditional checkpoint {name}"
+        );
+        return load_joint(d, name).model();
+    }
+    if let Some(name) = label.strip_prefix("priced-") {
+        assert!(
+            PRICED.contains(&label) || ADAPTIVE.contains(&label) || label == "priced-transfer",
+            "unknown static checkpoint {name}"
+        );
+        return load_joint(d, name).static_model();
+    }
+    mode(d, label).model()
+}
+
+fn uses_rank(label: &str) -> bool {
+    !matches!(label, "rows-platform" | "priced-platform") && !CONDITIONAL.contains(&label)
+}
+
 fn single(d: &Path, label: &str) {
-    let model = mode(d, label).model();
-    let rank = Rank::load(d);
+    let model = model_for(d, label);
+    let rank = uses_rank(label).then(|| Rank::load(d));
     let job = Job {
-        rank: (label != "rows-platform").then_some(&rank),
+        rank: rank.as_ref(),
     };
     let block: usize = std::env::var("PF_COMPARE_BLOCK").unwrap().parse().unwrap();
     let inputs = evaluation();
@@ -235,16 +290,18 @@ fn single(d: &Path, label: &str) {
         );
     }
 }
-fn audit(d: &Path) {
-    let rank = Rank::load(d);
+fn audit(d: &Path, arms: &[&str]) {
+    let rank = arms
+        .iter()
+        .any(|label| uses_rank(label))
+        .then(|| Rank::load(d));
     let inputs = evaluation();
     create_dir(d.join("images")).unwrap();
     let mut log = File::create_new(d.join("coverage.jsonl")).unwrap();
-    for label in ["rows-platform", "rows-base", "rows-static", "rows"] {
-        let p = mode(d, label);
-        let m = p.model();
+    for &label in arms {
+        let m = model_for(d, label);
         let job = Job {
-            rank: (label != "rows-platform").then_some(&rank),
+            rank: rank.as_ref().filter(|_| uses_rank(label)),
         };
         let mut ranked = 0;
         for src in &inputs {
@@ -278,8 +335,132 @@ pub(super) fn run(mode: &str, d: &Path) {
         "rows-index-mixed" => census::inventory(d, census::TrainingSet::Mixed),
         "rows-fit" => learn::fit(d),
         "rows-contrast" => learn::contrast(d),
-        "rows-audit" => audit(d),
+        "rows-audit" => audit(d, &["rows-platform", "rows-base", "rows-static", "rows"]),
+        "rows-platform-index" => census::inventory(d, census::TrainingSet::Platform),
+        "rows-joint" => learn::platform::fit(d, learn::price::Axes::Both),
+        "rows-prices" => learn::platform::fit(d, learn::price::Axes::Prices),
+        "rows-attention" => learn::platform::fit(d, learn::price::Axes::Attention),
+        "rows-conditional-audit" => audit(d, CONDITIONAL),
+        "rows-static-prices" => learn::priced::fit(d),
+        "rows-adaptive-audit" => audit(d, ADAPTIVE),
+        "rows-priced-audit" => audit(d, PRICED),
+        "rows-priced-transfer-audit" => audit(d, &[PRICED, &["priced-transfer"]].concat()),
+        s if (s.starts_with("rows-priced-") || s.starts_with("rows-conditional-"))
+            && s.ends_with("-single") =>
+        {
+            single(
+                d,
+                s.strip_prefix("rows-")
+                    .unwrap()
+                    .strip_suffix("-single")
+                    .unwrap(),
+            )
+        }
         s if s.ends_with("-single") => single(d, s.strip_suffix("-single").unwrap()),
         _ => panic!("unknown registry experiment {mode}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pixelflow_codegen::dag_attention::local::platform::Joint;
+    use pixelflow_search::egraph::decision::{choice, pass};
+
+    #[test]
+    fn conditional_controls_keep_ordinary_rewrite_order() {
+        assert!(uses_rank("priced-joint"));
+        assert!(uses_rank("rows-static"));
+        assert!(!uses_rank("priced-platform"));
+        for label in CONDITIONAL {
+            assert!(!uses_rank(label));
+        }
+    }
+
+    // The recorded register costs belong to the Apple Silicon training host.
+    // Exercise the three saved extraction rows against the test host's own
+    // calibration. Full-checkpoint replay still requires a matching target.
+    fn extraction_fixture(mut local: Local) -> Joint {
+        const ROWS: [&str; 3] = [
+            "costs.extraction.run_shared",
+            "costs.extraction.keep_tree",
+            "costs.extraction.choice",
+        ];
+        #[derive(Deserialize)]
+        struct Template {
+            values: Vec<(String, String, u32, u32)>,
+        }
+
+        let saved: Template =
+            serde_json::from_value(serde_json::to_value(&local.template).unwrap()).unwrap();
+        let stock = platform_search_model().coefficients();
+        let mut prices = BTreeMap::new();
+        for (row, col, base, replacement) in saved.values {
+            if ROWS.contains(&row.as_str()) {
+                assert!(
+                    prices.insert((row, col), (base, replacement)).is_none(),
+                    "duplicate extraction price"
+                );
+            }
+        }
+        let mut alt = stock.clone();
+        for (&(row, col), value) in &mut alt {
+            if ROWS.contains(&row) {
+                let (base, replacement) = prices
+                    .remove(&(row.to_owned(), col.to_owned()))
+                    .expect("missing extraction price");
+                assert_eq!(*value, base, "changed extraction prior {row}.{col}");
+                *value = replacement;
+            } else if !budget(row) {
+                *value ^= 1;
+            }
+        }
+        assert!(prices.is_empty(), "unknown extraction prices {prices:?}");
+        local.template = Policy::new(&stock, &alt);
+        local.gates.retain(|g| ROWS.contains(&g.row.as_str()));
+        Joint::new(local)
+    }
+
+    #[test]
+    fn adaptive_pair_preserves_edit_rank_and_switches_shared_pricing() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/joint/checkpoints/adaptive");
+        let _rank = Rank::load(&dir);
+        let [original, adaptive] = ["static-original.json", "static-adaptive.json"].map(|name| {
+            let joint: Joint =
+                serde_json::from_str(&read_to_string(dir.join(name)).unwrap()).unwrap();
+            assert_eq!(u64::from(joint.local.applications.get()), CAP);
+            assert!(joint.interactions.is_empty());
+            joint
+        });
+        assert_eq!(original.prices, adaptive.prices);
+        let [old, new] = [original, adaptive].map(|joint| {
+            let model = extraction_fixture(joint.local).static_model();
+            let local = model.focused_query("extract", &|_| panic!("static gate probed the graph"));
+            local.costs.extraction.clone()
+        });
+        assert_eq!(old.run_shared.classes, 4);
+        assert_eq!(old.choice.tree, 2);
+        assert_eq!(old.choice.nodes, 4);
+        assert_eq!(
+            new.run_shared,
+            pass::Weights {
+                fixed: 4096,
+                ..pass::Weights::ZERO
+            }
+        );
+        assert_eq!(
+            new.keep_tree,
+            pass::Weights {
+                classes: 1,
+                ..pass::Weights::ZERO
+            }
+        );
+        assert_eq!(
+            new.choice,
+            choice::Weights {
+                dag: 1,
+                ..choice::Weights::ZERO
+            }
+        );
     }
 }

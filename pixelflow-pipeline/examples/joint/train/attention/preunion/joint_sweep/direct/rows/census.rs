@@ -86,9 +86,9 @@ pub(super) fn at(mut p: Local, prior: &SearchModel) -> Local {
     }
     p
 }
-fn profile(case: (usize, &str), input: (&Local, bool), call: impl FnOnce(&SearchModel)) -> Case {
+fn profile(case: (usize, &str), input: (&Local, &str), call: impl FnOnce(&SearchModel)) -> Case {
     let (i, name) = case;
-    let (local, auxiliary) = input;
+    let (local, compiler_path) = input;
     let mut by_scope = BTreeMap::<String, Keys>::new();
     let history = Arc::new(Mutex::new(Visit::default()));
     let bank = Arc::new(Mutex::new(BTreeMap::<String, Keys>::new()));
@@ -116,21 +116,32 @@ fn profile(case: (usize, &str), input: (&Local, bool), call: impl FnOnce(&Search
     Case {
         name: name.into(),
         index: i,
-        auxiliary,
-        compiler_path: if auxiliary { "auxiliary" } else { "cpu-scene" }.into(),
+        auxiliary: compiler_path == "auxiliary",
+        compiler_path: compiler_path.into(),
         visits,
         keys,
         calls,
     }
 }
+// The ranker changes which members can be observed in a bounded search.
+// Never fit a platform-order policy on a ranked census or vice versa.
+pub(super) const RANKED: &str = "cpu-scene";
+pub(super) const PLATFORM: &str = "cpu-scene-platform";
+
 pub(super) enum TrainingSet {
+    Platform,
     Cpu,
     Mixed,
 }
 pub(super) fn inventory(dir: &Path, corpus: TrainingSet) {
     let root = blank();
-    let rank = Rank::load(dir);
-    let job = Job { rank: Some(&rank) };
+    let rank = match corpus {
+        TrainingSet::Platform => None,
+        TrainingSet::Cpu | TrainingSet::Mixed => Some(Rank::load(dir)),
+    };
+    let job = Job {
+        rank: rank.as_ref(),
+    };
     let held = evaluation()
         .iter()
         .map(Source::key)
@@ -144,14 +155,15 @@ pub(super) fn inventory(dir: &Path, corpus: TrainingSet) {
             "training overlap {}",
             s.name
         );
-        let record = profile((i, &s.name), (&root, false), |m| {
+        let scene = if job.rank.is_some() { RANKED } else { PLATFORM };
+        let record = profile((i, &s.name), (&root, scene), |m| {
             job.build(s, m);
         });
         writeln!(out, "{}", serde_json::to_string(&record).unwrap()).unwrap();
         total += 1;
     }
     // Keep component microbenchmarks out of the end-to-end CPU fit.
-    if matches!(corpus, TrainingSet::Cpu) {
+    if !matches!(corpus, TrainingSet::Mixed) {
         eprintln!("training on {total} complete CPU scenes");
         save(dir, "index.complete", &total);
         return;
@@ -165,7 +177,7 @@ pub(super) fn inventory(dir: &Path, corpus: TrainingSet) {
         }
         eprintln!("inventory {name}");
         let p = at(root.clone(), more.prior(i));
-        let record = profile((i, &name), (&p, true), |m| {
+        let record = profile((i, &name), (&p, "auxiliary"), |m| {
             let pair = more.pair(i, [m, m], 1831, 8);
             assert!(pair.identical, "control replica changed on {name}");
         });
