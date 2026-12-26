@@ -79,9 +79,12 @@ with a refresh. A shared subtraction can reach zero through
 are the negative control. Success on this test alone cannot establish
 that the head used the derived future atoms. Check the actual weights.
 
-The larger run samples two challengers from the tail of the first
-frontier. The remaining trajectory determines the terminal reward.
-It gives sparse supervision on the first action. Identical archives,
+The first-action run samples up to two challengers from the tail of the
+first frontier. The trajectory run repeats the same intervention at
+each subsequent refresh on the neutral path. It verifies the common
+prefix and each offered batch through the fork. The remaining trajectory
+determines the terminal reward. Both runs validate each sampled image
+against its own budgeted emission before starting the clock. Identical archives,
 ties, inconclusive windows and missing actions must remain visible.
 The full-scene comparison runs through CPU frame compilation, which can
 invoke more than one bounded search. Report wall time and overruns

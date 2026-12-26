@@ -2,6 +2,7 @@
 //! Each branch keeps the same policy after the one nominated action.
 use super::super::paths::{self, Clocks, Key, Mode, Pair};
 use super::*;
+use pixelflow_pipeline::jit_bench::lattice::Trial;
 use std::num::NonZeroU64;
 
 pub(super) struct Run {
@@ -177,7 +178,8 @@ pub(super) fn run(mode: &str, dir: &Path) {
     match mode {
         "paths-inspect" => inspect(dir),
         "paths-fit" => train(dir),
-        "paths-corpus" => corpus(dir),
+        "paths-corpus" => corpus(dir, Inventory::First),
+        "paths-trajectory" => corpus(dir, Inventory::Trajectory),
         _ => panic!("unknown path experiment {mode}"),
     }
 }
@@ -206,13 +208,13 @@ impl Credit {
             return;
         };
         assert!(
-            prefix.is_empty() || control.cadence.get() == 1,
+            first.trace.frontiers.contains_key(&remaining) && chosen.key.remaining == remaining,
             "prefix must end at a refresh boundary"
         );
         let candidates = &first.trace.frontiers[&remaining];
         let mut seen = 0;
         // Bounded sampling in large scenes. Pick from the tail of the
-        // first frontier so the forced move can cross the admission cut.
+        // current frontier so the forced move can cross the admission cut.
         let take = if control.cap == CAP {
             2
         } else {
@@ -222,13 +224,16 @@ impl Credit {
             let mut next = prefix.to_vec();
             next.push(other.clone());
             let second = control.run(src, &next);
-            for step in 0..=at {
-                let r = control.cap - step as u64;
-                assert_eq!(
-                    first.trace.frontiers[&r], second.trace.frontiers[&r],
-                    "mismatched frontier"
-                );
-            }
+            // A batch can spend more than one application. Only actual
+            // refresh boundaries have a new legal frontier and a new query.
+            assert!(
+                first
+                    .trace
+                    .frontiers
+                    .range(remaining..)
+                    .eq(second.trace.frontiers.range(remaining..)),
+                "mismatched frontier along the common prefix"
+            );
             let mut trajectories = [&first, &second].map(|branch| {
                 branch
                     .trace
@@ -274,7 +279,12 @@ impl Credit {
     fn clocks(&mut self, arms: [&Product; 2]) -> (Clocks, Value) {
         // All arms here relink to the very same caller. A code replica
         // can cancel before sampling only with precisely the same slots.
-        if arms[0].image == arms[1].image && arms[0].a.uniforms() == arms[1].a.uniforms() {
+        assert_eq!(
+            arms[0].a.uniforms(),
+            arms[1].a.uniforms(),
+            "matched continuations changed caller slots"
+        );
+        if arms[0].image == arms[1].image {
             return (
                 Clocks {
                     same_image: true,
@@ -285,24 +295,27 @@ impl Credit {
         }
         let mut windows = [[0; 2]; 2];
         let mut samples = Vec::new();
-        let mut same = None;
+        // select_with emits the selected term under FrameImages::new(None),
+        // which resolves to the host platform model. Verify each timed image
+        // against its own budgeted emission before either clock window runs.
+        let images = arms.map(|p| p.image.as_slice());
         for (w, slot) in windows.iter_mut().enumerate() {
             let run = self
                 .clock
-                .interleave_lattice(
-                    arms.iter().map(|p| (&p.a, p.r)),
-                    SHAPE,
-                    8001 + 2 * self.pairs.len() as u64 + w as u64,
-                    31,
+                .interleave_checked(
+                    arms.map(|p| (&p.a, p.r, platform_search_model())),
+                    &images,
+                    Trial {
+                        shape: SHAPE,
+                        seed: 8001 + 2 * self.pairs.len() as u64 + w as u64,
+                        rounds: 31,
+                    },
                 )
                 .expect("matched terminal clock");
-            let identical = run.timings[1].identical_to == run.timings[0].identical_to;
-            assert_eq!(
-                identical,
-                arms[0].image == arms[1].image,
-                "image mismatch in clock harness"
+            assert_ne!(
+                run.timings[1].identical_to, run.timings[0].identical_to,
+                "distinct checked images reported as replicas"
             );
-            assert_eq!(*same.get_or_insert(identical), identical);
             for (arm, t) in run.timings.iter().enumerate() {
                 let mut values = t.samples.iter().map(|x| ticks(x.get())).collect::<Vec<_>>();
                 values.sort_unstable();
@@ -313,7 +326,7 @@ impl Credit {
         }
         (
             Clocks {
-                same_image: same.unwrap(),
+                same_image: false,
                 windows,
             },
             Value::Array(samples),
@@ -386,7 +399,13 @@ fn train(dir: &Path) {
     }
 }
 
-fn corpus(dir: &Path) {
+#[derive(Clone, Copy)]
+enum Inventory {
+    First,
+    Trajectory,
+}
+
+fn corpus(dir: &Path, inventory: Inventory) {
     let mut credit = Credit {
         clock: crate::joint::calibrated(),
         out: File::create_new(dir.join("corpus.jsonl")).expect("new fork log"),
@@ -406,6 +425,18 @@ fn corpus(dir: &Path) {
     for src in &inputs {
         eprintln!("PATH_TRAIN {}", src.name);
         credit.forks(src, &control, &[]);
+        if let Inventory::Trajectory = inventory {
+            // Each snapshot has one budget query. Reproduce the neutral
+            // path to every later snapshot, then intervene once there.
+            let seed = control.run(src, &[]);
+            for &remaining in seed.trace.frontiers.keys().rev() {
+                if remaining == control.cap {
+                    continue;
+                }
+                let at = usize::try_from(control.cap - remaining).expect("prefix exceeds usize");
+                credit.forks(src, &control, &seed.trace.committed[..at]);
+            }
+        }
     }
     assert!(!credit.pairs.is_empty(), "empty training set");
     for (name, mode) in [("current", Mode::Current), ("future", Mode::Future)] {

@@ -822,3 +822,10 @@ Run `joint_credit preunion rows-paths "$study"`. The harness writes
 `held.jsonl` and native archives, checks them across rotations and keeps
 over-budget observations visible. Held-out timing is diagnostic and
 never publishes a model.
+
+Use `joint_credit preunion paths-trajectory "$study"` in a separate,
+fresh study folder to repeat the challenges at later refreshes. This
+keeps the neutral prefix, checks all proposal batches through the fork,
+and changes one action before continuing with the same policy. A commit
+within a batch is not a new scoring context. The recorded `index` gives
+the first changed commit, with zero for the first decision.
