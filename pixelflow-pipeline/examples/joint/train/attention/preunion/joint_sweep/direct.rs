@@ -7,7 +7,7 @@ use pixelflow_ir::Lit;
 use view::View;
 mod fit;
 mod ranking;
-mod rows;
+pub(in crate::joint::train::attention) mod rows;
 mod term;
 mod view;
 

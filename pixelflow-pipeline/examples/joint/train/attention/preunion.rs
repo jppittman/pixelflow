@@ -3,7 +3,7 @@
 //! target and allowance. Only the chosen action changes availability.
 //! The query is ordered structure and budget. IDs are for replay only.
 mod force;
-mod joint_sweep;
+pub(in crate::joint::train::attention) mod joint_sweep;
 use super::*;
 use crate::joint::flat;
 use pixelflow_codegen::dag_query::query;

@@ -6,7 +6,7 @@ use pixelflow_codegen::dag_attention::{Policy, local::Local};
 use pixelflow_search::egraph::decision::{budget, focus::Probe};
 use std::collections::BTreeMap;
 mod census;
-mod learn;
+pub(in crate::joint::train::attention) mod learn;
 
 fn blank() -> Local {
     let stock = platform_search_model().coefficients();

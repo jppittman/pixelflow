@@ -3,7 +3,7 @@
 //! the crossed decisions in the same kernel, caller slots and graph.
 mod boxes;
 mod comparison;
-pub(super) mod direct;
+pub(in crate::joint::train::attention) mod direct;
 mod domain;
 mod factors;
 use super::*;

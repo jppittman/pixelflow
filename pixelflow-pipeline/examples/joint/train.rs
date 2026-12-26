@@ -13,7 +13,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-mod attention;
+pub(crate) mod attention;
 mod dependency;
 pub use attention::{learn, preunion};
 use dependency::{Contrast, Control, Dependencies};

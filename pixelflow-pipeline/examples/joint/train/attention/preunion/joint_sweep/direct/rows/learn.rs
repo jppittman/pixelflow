@@ -3,7 +3,7 @@
 use super::*;
 use crate::joint::factorial::{Table, classes};
 use census::Case;
-mod objective;
+pub(in crate::joint::train::attention) mod objective;
 pub(super) mod platform;
 pub(super) mod price;
 pub(super) mod priced;

@@ -7,6 +7,9 @@ use pixelflow_codegen::packed::projection::{Masks, Signed};
 use pixelflow_core::{Bits, Manifold, PlaneRegion, WordParam, WordValues};
 use pixelflow_search::contraction::rows::updates::Prices;
 
+/// Worst Q16 uncertainty of a difference of two one-sided log estimates.
+pub(in crate::joint::train::attention) const LOG_BOUND: i64 = 7;
+
 /// One word carries the exponent and the leading sixteen significant bits.
 fn normalized(t: i128) -> u32 {
     let v = u128::try_from(t).expect("negative clock");
@@ -31,7 +34,7 @@ fn logarithm(word: Bits) -> Bits {
     acc
 }
 
-pub(super) struct Objective<'a> {
+pub(in crate::joint::train::attention) struct Objective<'a> {
     input: WordParam,
     log: Manifold,
     sum: Signed<'a>,
@@ -41,7 +44,7 @@ pub(super) struct Objective<'a> {
 }
 
 impl<'a> Objective<'a> {
-    pub(super) fn new(membership: &'a Masks) -> Self {
+    pub(in crate::joint::train::attention) fn new(membership: &'a Masks) -> Self {
         let width = membership.cols();
         assert!(
             width > 0 && membership.rows() == 1 && (0..width).all(|i| membership.at(0, i)),
@@ -64,7 +67,7 @@ impl<'a> Objective<'a> {
         }
     }
 
-    pub(super) fn differences(&self, times: &[[i128; 2]]) -> Vec<i64> {
+    pub(in crate::joint::train::attention) fn differences(&self, times: &[[i128; 2]]) -> Vec<i64> {
         assert_eq!(times.len(), self.width, "missing training scenes");
         let packed: Vec<_> = (0..2)
             .flat_map(|j| times.iter().map(move |v| normalized(v[j])))
@@ -81,14 +84,15 @@ impl<'a> Objective<'a> {
             .collect()
     }
 
-    pub(super) fn score(&mut self, times: &[[i128; 2]]) -> (i64, i64) {
+    pub(in crate::joint::train::attention) fn score(&mut self, times: &[[i128; 2]]) -> (i64, i64) {
         let gains = self.differences(times);
         let schedule = self.sum.replace(&gains);
         if std::env::var_os("PF_PATH_AUDIT").is_some() {
             eprintln!("CORPUS_PROJECTION {schedule:?} {}", self.width);
         }
-        let uncertainty =
-            i64::try_from(times.iter().filter(|[x, y]| x != y).count()).expect("corpus size") * 7;
+        let uncertainty = i64::try_from(times.iter().filter(|[x, y]| x != y).count())
+            .expect("corpus size")
+            * LOG_BOUND;
         (self.sum.row(0)[0], uncertainty)
     }
 
