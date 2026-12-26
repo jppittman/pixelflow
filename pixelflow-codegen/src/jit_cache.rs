@@ -65,9 +65,6 @@ use pixelflow_ir::arena::{BufferDecl, UniformDecl};
 /// Decoding build-local, already selected lattice programs.
 pub mod archive;
 mod images;
-// Linked code exists only where native tiers do (`crate::aot`).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) mod linked;
 pub(crate) use images::Band;
 pub use images::{FrameImages, Padding};
 
@@ -128,10 +125,6 @@ struct Resident {
 
 struct Cache {
     entries: HashMap<CacheKey, Resident>,
-    /// Code linked into the binary at build time (`crate::aot::link`), by the key it is
-    /// the row entry of. Never evicted: it costs no memory the binary does
-    /// not already hold, and an entry admitted for its key starts with it.
-    linked: HashMap<CacheKey, Arc<CompiledKernel>>,
     capacity: NonZeroUsize,
     clock: u64,
     misses: usize,
@@ -142,7 +135,6 @@ impl Cache {
     fn new(capacity: NonZeroUsize) -> Self {
         Self {
             entries: HashMap::new(),
-            linked: HashMap::new(),
             capacity,
             clock: 0,
             misses: 0,
@@ -195,9 +187,10 @@ impl Cache {
                 .expect("missing least recently used JIT entry")
                 .1
         });
+        let linked = crate::linker::LinkRegistry::global().lookup_compiled(&key);
         let entry = Arc::new(CpuEntry {
             code_bytes: AtomicUsize::new(0),
-            rows: Slot(Mutex::new(self.linked.get(&key).cloned())),
+            rows: Slot(Mutex::new(linked)),
             extracted: Slot(Mutex::new(None)),
             pixels: Slot(Mutex::new(None)),
         });
@@ -238,6 +231,24 @@ fn cache() -> std::sync::MutexGuard<'static, Cache> {
 #[must_use]
 pub fn stats() -> CacheStats {
     cache().stats()
+}
+
+/// If `key` is already resident in the process-wide compile cache with an empty
+/// row slot, seed that slot with the linked `code` installed in
+/// [`crate::linker::LinkRegistry::global`].
+pub(crate) fn seed_resident_rows(key: &CacheKey, code: &Arc<CompiledKernel>) {
+    if let Some(cache_lock) = CACHE.get() {
+        let cache = cache_lock.lock().expect("jit_cache: lock poisoned");
+        if let Some(resident) = cache.entries.get(key) {
+            let mut rows = resident
+                .entry
+                .rows
+                .0
+                .lock()
+                .expect("jit_cache: poisoned compilation slot");
+            rows.get_or_insert_with(|| Arc::clone(code));
+        }
+    }
 }
 
 /// Inner CPU loop for complete aligned rectangles on the compiled pixel grid.
@@ -332,7 +343,7 @@ impl Backend for Cpu {
 pub(crate) struct Plan {
     pub buffers: Vec<BufferDecl>,
     pub uniforms: Vec<UniformDecl>,
-    key: CacheKey,
+    pub(crate) key: CacheKey,
 }
 
 pub(crate) fn plan(kernel: &Kernel, shape: LatticeShape) -> Plan {
@@ -647,21 +658,7 @@ fn rows(
 /// still verifies the full key including the chosen shape.
 #[must_use]
 pub fn linked_tile(kernel: &Kernel, limit: [u32; 2]) -> Option<[u32; 2]> {
-    let sig = kernel.link_signature();
-    let cache = cache();
-    cache
-        .linked
-        .keys()
-        .filter(|k| {
-            let [w, h] = k.shape.extent();
-            w <= limit[0]
-                && h <= limit[1]
-                && k.expanded == sig.expanded.key
-                && k.as_written == sig.composition
-                && k.row_checkpoint == crate::host_policy::checkpoint(kernel)
-        })
-        .map(|k| k.shape.extent())
-        .max_by_key(|&[w, h]| (u64::from(w) * u64::from(h), w, h))
+    crate::linker::LinkRegistry::global().linked_tile(kernel, limit)
 }
 
 fn lookup(kernel: &Kernel, shape: LatticeShape) -> Linked<Arc<CpuEntry>> {
@@ -836,8 +833,16 @@ pub const DEFAULT_BAND_ROWS: u32 = 8;
 /// Applied bodies are keyed structurally. Their expanded key already
 /// contains the slot layout, including sharing across the call boundary.
 /// Explicit bare references retain their content identity.
+/// Query parameters for matching linked tile keys in [`crate::linker::LinkRegistry`].
+pub(crate) struct TileQuery<'a> {
+    pub(crate) expanded: &'a [u8],
+    pub(crate) as_written: Option<&'a [u8]>,
+    pub(crate) checkpoint: Option<u64>,
+    pub(crate) limit: [u32; 2],
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct CacheKey {
+pub(crate) struct CacheKey {
     expanded: Vec<u8>,
     shape: LatticeShape,
     as_written: Option<Vec<u8>>,
@@ -846,10 +851,21 @@ struct CacheKey {
 }
 
 impl CacheKey {
+    /// If this key matches `query` and fits within `query.limit`, return its extent.
+    pub(crate) fn matches_tile(&self, query: &TileQuery<'_>) -> Option<[u32; 2]> {
+        let [w, h] = self.shape.extent();
+        (w <= query.limit[0]
+            && h <= query.limit[1]
+            && self.expanded.as_slice() == query.expanded
+            && self.as_written.as_deref() == query.as_written
+            && self.row_checkpoint == query.checkpoint)
+            .then_some([w, h])
+    }
+
     /// A digest of the key, the same in every process that builds the same
     /// kernel at the same shape: what a build records beside code it links,
     /// so the process that links it can check the code is this kernel's.
-    fn digest(&self) -> u64 {
+    pub(crate) fn digest(&self) -> u64 {
         let mut bytes = Vec::with_capacity(
             self.expanded.len() + self.as_written.as_ref().map_or(0, Vec::len) + 9,
         );
@@ -873,7 +889,7 @@ impl CacheKey {
 }
 
 /// The digest of the compile cache's key for `kernel` at `shape`: what
-/// `crate::aot::link` checks linked code against.
+/// [`crate::linker::LinkRegistry::install_compiled`] checks linked code against.
 #[must_use]
 pub fn key_digest(kernel: &Kernel, shape: LatticeShape) -> u64 {
     plan(kernel, shape).key.digest()
@@ -1048,6 +1064,96 @@ mod tests {
                 assert!(visits.contains("traversal.frame") && visits.contains("traversal.tile"));
                 assert_eq!(visits.contains("allocation.vector_reserve"), tile);
             }
+        }
+
+        fn applied_kernel() -> Kernel {
+            Kernel::x().sub(&Kernel::y()).at(Kernel::y(), Kernel::x())
+        }
+
+        #[test]
+        fn named_rows_reuse_identical_links_but_never_the_expansion() {
+            const SHAPE: LatticeShape = LatticeShape::new([32, 3]);
+            let mut cache = Cache::new(NonZeroUsize::new(4).unwrap());
+            let mut compile = |kernel: &Kernel| {
+                let Plan {
+                    buffers,
+                    uniforms,
+                    key,
+                } = plan(kernel, SHAPE);
+                let (entry, evicted) = cache.lookup(key);
+                assert!(evicted.is_none());
+                rows(
+                    Linked {
+                        kernel: entry,
+                        buffers,
+                        uniforms,
+                    },
+                    kernel,
+                    SHAPE,
+                )
+                .expect("compile the row entry")
+                .kernel
+            };
+            for (first, second) in [
+                (applied_kernel(), applied_kernel()),
+                (Kernel::x().sin().by_ref(), Kernel::x().sin().by_ref()),
+            ] {
+                let flat = first.linked();
+                let named = plan(&first, SHAPE).key;
+                let plain = plan(&flat, SHAPE).key;
+                assert_eq!(named.expanded, plain.expanded);
+                assert!(named.as_written.is_some() && plain.as_written.is_none());
+                assert_eq!(plain.row_checkpoint, None);
+                assert_eq!(
+                    named.row_checkpoint.is_some(),
+                    option_env!("PF_PRICING") == Some("learned")
+                );
+                let artifact =
+                    crate::aot::compile(&first, SHAPE.extent()).expect("compile all tiers");
+                assert_eq!(artifact.digest, key_digest(&second, SHAPE));
+                assert_ne!(artifact.digest, key_digest(&flat, SHAPE));
+                let code = compile(&first);
+                assert!(Arc::ptr_eq(&code, &compile(&second)));
+                assert!(!Arc::ptr_eq(&code, &compile(&flat)));
+            }
+            assert_eq!((cache.stats().hits, cache.stats().misses), (2, 4));
+        }
+
+        #[test]
+        #[should_panic(expected = "different kernel or pricing checkpoint")]
+        fn named_link_refuses_the_other_pricing_mode_before_loading_code() {
+            const SHAPE: LatticeShape = LatticeShape::new([32, 3]);
+            let kernel = applied_kernel();
+            let mut other = plan(&kernel, SHAPE).key;
+            other.row_checkpoint = match other.row_checkpoint {
+                Some(_) => None,
+                None => Some(crate::isa::named_rows::test_checkpoints().0),
+            };
+            crate::linker::LinkRegistry::new().install_compiled(
+                crate::linker::CompiledSlot {
+                    kernel: &kernel,
+                    shape: SHAPE,
+                    digest: other.digest(),
+                },
+                |_| panic!("loaded stale code"),
+            );
+        }
+
+        #[test]
+        #[should_panic(expected = "different kernel or pricing checkpoint")]
+        fn named_link_refuses_a_different_checkpoint_before_loading_code() {
+            const SHAPE: LatticeShape = LatticeShape::new([32, 3]);
+            let kernel = applied_kernel();
+            let mut other = plan(&kernel, SHAPE).key;
+            other.row_checkpoint = Some(crate::isa::named_rows::test_checkpoints().1);
+            crate::linker::LinkRegistry::new().install_compiled(
+                crate::linker::CompiledSlot {
+                    kernel: &kernel,
+                    shape: SHAPE,
+                    digest: other.digest(),
+                },
+                |_| panic!("loaded stale code"),
+            );
         }
     }
 

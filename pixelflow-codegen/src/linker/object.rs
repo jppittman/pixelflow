@@ -13,7 +13,7 @@
 //!   [`WireIr`].
 //! - Relocated `#[repr(C)]` [`CEntryPoint`], [`ExternalKernelDesc`], and
 //!   [`CManifest`] tables in `.data.rel.ro` / `__DATA_CONST,__const`, exporting
-//!   [`MANIFEST_SYMBOL`] (`pixelflow_manifest_v1alpha1`; prefixed with `_`
+//!   [`MANIFEST_SYMBOL`] (`pixelflow_manifest_v1alpha2`; prefixed with `_`
 //!   automatically on Mach-O so `dlsym` resolves it directly).
 
 use alloc::format;
@@ -31,6 +31,8 @@ use object::{
     SectionKind, SymbolFlags, SymbolKind, SymbolScope,
 };
 use pixelflow_ir::kind::{OpCode, OpKind};
+use pixelflow_ir::operations::OperationMatrix;
+use pixelflow_ir::variance::Variance;
 
 use crate::linker::static_link::StaticArtifact;
 use crate::linker::v1alpha1::{
@@ -230,7 +232,7 @@ impl ObjectUnit {
     }
 }
 
-/// Serialize a `v1alpha1` [`UnitMetadata`] ([`Contract`], [`ExportBinding`], and
+/// Serialize a `v1alpha2` [`UnitMetadata`] ([`Contract`], [`ExportBinding`], and
 /// optional [`WireIr`]) into the `.pixelflow` section payload format (prefixed
 /// with [`ABI_MAGIC`] and [`ABI_VERSION`]).
 #[must_use]
@@ -469,8 +471,18 @@ pub fn decode_metadata(bytes: &[u8]) -> Result<UnitMetadata, LinkerError> {
             let call_overhead = cur.read_u32()?;
             let entry_count = cur.read_u32()? as usize;
             let mut entries = Vec::with_capacity(entry_count.min(1024));
+            let mut validate_matrix = OperationMatrix::default();
             for _ in 0..entry_count {
+                let proj_off = cur.pos;
                 let projection = variance_from_raw_bits(cur.read_u64()?);
+                if !projection.without(Variance::COORDS).is_const() {
+                    return Err(LinkerError::InvalidWireIr {
+                        offset: proj_off,
+                        reason: WireErrorKind::InvalidVar(
+                            projection.without(Variance::COORDS).bits().trailing_zeros() as u8,
+                        ),
+                    });
+                }
                 let op_off = cur.pos;
                 let op_byte = cur.read_u8()?;
                 let op = OpKind::unmarshal(OpCode::from_bytes([op_byte])).ok_or(
@@ -479,7 +491,14 @@ pub fn decode_metadata(bytes: &[u8]) -> Result<UnitMetadata, LinkerError> {
                         reason: WireErrorKind::UnknownOpCode(op_byte),
                     },
                 )?;
-                let count = cur.read_u32()?;
+                let count_off = cur.pos;
+                let count = cur.read_u128()?;
+                validate_matrix.record(projection, op, count).map_err(|_| {
+                    LinkerError::InvalidWireIr {
+                        offset: count_off,
+                        reason: WireErrorKind::Overflow,
+                    }
+                })?;
                 entries.push(CostMatrixEntry {
                     projection,
                     op,
@@ -595,7 +614,7 @@ pub fn decode_metadata(bytes: &[u8]) -> Result<UnitMetadata, LinkerError> {
 
 /// Emit a relocatable native object file (`.o`) for `target`,
 /// containing all `units` and exporting [`MANIFEST_SYMBOL`]
-/// (`pixelflow_manifest_v1alpha1`) as a [`CManifest`].
+/// (`pixelflow_manifest_v1alpha2`) as a [`CManifest`].
 ///
 /// # Errors
 ///
@@ -968,7 +987,7 @@ pub fn emit_object(target: ObjectTarget, units: &[ObjectUnit]) -> Result<Vec<u8>
         Some(sym)
     };
 
-    // Emit exported `CManifest` (`pixelflow_manifest_v1alpha1`, 16 bytes).
+    // Emit exported `CManifest` (`pixelflow_manifest_v1alpha2`, 16 bytes).
     let mut manifest_bytes = Vec::with_capacity(16);
     manifest_bytes.extend_from_slice(&0u64.to_le_bytes()); // ptr (relocated)
     manifest_bytes.extend_from_slice(&(units.len() as u64).to_le_bytes());
@@ -1031,11 +1050,15 @@ pub fn link_shared_object(
     obj_path: &Path,
     out_path: &Path,
 ) -> Result<(), LinkerError> {
-    if target.format != ObjectFormat::host() {
+    let Some(host) = crate::host_policy::host_object_target() else {
+        return Err(LinkerError::Io(String::from(
+            "cannot link native shared objects on a non-native host; use `--emit obj` instead",
+        )));
+    };
+    if target.format != host.format {
         return Err(LinkerError::Io(format!(
             "cannot link {:?} shared object on {:?} host; use `--emit obj` for cross-format emission",
-            target.format,
-            ObjectFormat::host()
+            target.format, host.format
         )));
     }
     let mut cmd = Command::new("cc");
@@ -1052,11 +1075,10 @@ pub fn link_shared_object(
             format!("cc -dynamiclib -arch {darwin_arch}")
         }
         ObjectFormat::Elf => {
-            if target.arch != ObjectArch::host() {
+            if target.arch != host.arch {
                 return Err(LinkerError::Io(format!(
                     "cannot link {:?} ELF shared object on {:?} host with system `cc`; use `--emit obj` for cross-target objects",
-                    target.arch,
-                    ObjectArch::host()
+                    target.arch, host.arch
                 )));
             }
             cmd.arg("-shared").arg("-Wl,--fatal-warnings");
@@ -1171,6 +1193,10 @@ impl<'a> MetaCursor<'a> {
 
     fn read_u64(&mut self) -> Result<u64, LinkerError> {
         Ok(u64::from_le_bytes(self.read_array::<8>()?))
+    }
+
+    fn read_u128(&mut self) -> Result<u128, LinkerError> {
+        Ok(u128::from_le_bytes(self.read_array::<16>()?))
     }
 }
 
@@ -1327,6 +1353,63 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(macho_bytes[0..4].try_into().unwrap()),
             0xfeed_facf
+        );
+    }
+
+    #[test]
+    fn decode_metadata_rejects_cost_matrix_u128_overflow_with_overflow_error() {
+        let mut contract = Contract::from_kernel(&Kernel::x().sin());
+        contract.cost_matrix = Some(CostMatrix {
+            entries: alloc::vec![
+                CostMatrixEntry {
+                    projection: Variance::X,
+                    op: OpKind::Sin,
+                    count: u128::MAX,
+                },
+                CostMatrixEntry {
+                    projection: Variance::X,
+                    op: OpKind::Sin,
+                    count: 1,
+                },
+            ],
+            call_overhead: 0,
+        });
+        let encoded = encode_metadata(&UnitMetadata {
+            contract,
+            export: ExportBinding::anonymous(),
+            body: None,
+        });
+        let err = decode_metadata(&encoded).expect_err("u128 overflow must be rejected");
+        assert!(matches!(
+            err,
+            LinkerError::InvalidWireIr {
+                reason: WireErrorKind::Overflow,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn decode_metadata_rejects_v1alpha1_payload_with_version_mismatch() {
+        let v1_alpha1 = AbiVersion {
+            major: 1,
+            stage: crate::linker::v1alpha1::AbiStage::Alpha(1),
+        };
+        let contract = Contract::from_kernel(&Kernel::x().sin());
+        let encoded = encode_metadata_with_version(
+            v1_alpha1,
+            &UnitMetadata {
+                contract,
+                export: ExportBinding::anonymous(),
+                body: None,
+            },
+        );
+        assert_eq!(
+            decode_metadata(&encoded),
+            Err(LinkerError::VersionMismatch {
+                expected: ABI_VERSION,
+                found_raw: v1_alpha1.to_u32(),
+            })
         );
     }
 }

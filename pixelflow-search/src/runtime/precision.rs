@@ -118,6 +118,7 @@ struct Problem<'a> {
     settled: EGraph,
     trial: usize,
     model: &'a SearchModel,
+    oracle: Option<&'a dyn tiles::invocation::LinkOracle>,
 }
 
 impl Problem<'_> {
@@ -126,9 +127,9 @@ impl Problem<'_> {
         layouts: &mut impl FnMut(&ColumnProgram, &SearchModel) -> Result<Vec<LaneLayout<L>>, E>,
         term: Term<'_>,
     ) -> Result<(u128, RowSelection<L>), E> {
-        let program = RowSearch::new(term, self.shape)
-            .with_search(self.model)
-            .extract_ordinary(self.target)?;
+        let mut row = RowSearch::new(term, self.shape).with_search(self.model);
+        row.bind_oracle(self.oracle);
+        let program = row.extract_ordinary(self.target)?;
         // Use the extractor's own settled price, including operand rows,
         // demand, trip counts, DAG sharing and tree vs DAG weights.
         // Re-interning the linked result accounts for cross-boundary CSE.
@@ -138,21 +139,37 @@ impl Problem<'_> {
         let mut costs = Prices {
             base: model.costs.clone(),
             calls: BTreeMap::new(),
+            oracle: self.oracle,
         };
         // Keep the selected boundary. A retained call is already applied to
         // its coordinates, and cannot share internal work with the caller.
         for n in term.node().descendants() {
             if let ExprData::Ref(name) = n.get() {
-                let abi = self.target.calls.expect("retained call without a row ABI");
-                let body = name.kernel();
-                self.settled.admit_unit(name.key(), name.variance());
-                let local = model.focused("placement", body.term());
-                let profile = tiles::invocation::Profile::of(body, &local.costs);
+                let contract = self.oracle.and_then(|o| o.contract(name.key()));
+                let abi = self
+                    .oracle
+                    .and_then(|o| o.protocol(name.key()))
+                    .or(self.target.calls);
+                let scope = contract
+                    .as_ref()
+                    .map_or_else(|| name.variance(), |c| c.variance);
+                self.settled.admit_unit(name.key(), scope);
+                let price = if let Some(contract) = contract {
+                    if let Some(abi) = abi {
+                        let profile = contract.profile([Variance::X, Variance::Y]);
+                        profile.price_with_overhead(abi, contract.call_overhead, &model)
+                    } else {
+                        contract.unit_price(&model.costs)
+                    }
+                } else {
+                    let abi = abi.expect("retained call without a row ABI");
+                    let body = name.kernel();
+                    let local = model.focused("placement", body.term());
+                    let profile = tiles::invocation::Profile::of(body, &local.costs);
+                    profile.price(abi, &local)
+                };
                 assert!(
-                    costs
-                        .calls
-                        .insert(name.key(), profile.price(abi, &local))
-                        .is_none(),
+                    costs.calls.insert(name.key(), price).is_none(),
                     "unshared duplicate reference"
                 );
             }
@@ -272,6 +289,7 @@ impl RowSearch<'_> {
             shape: self.shape,
             target,
             model: self.model,
+            oracle: self.oracle,
             settled: EGraph::new(),
             trial: 0,
         };

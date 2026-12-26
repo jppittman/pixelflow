@@ -1,12 +1,15 @@
 //! `include_svg!` links the code this process would have compiled, and a
 //! scene that places the drawing runs it.
 
-use pixelflow_codegen::{aot, isa};
+use pixelflow_codegen::linker::{
+    AbiKind, Contract, DynamicLinker, ExtentSpec, ImplTarget, IsaTag, LinkRegistry, PortableKey,
+};
+use pixelflow_codegen::{aot, isa, linker};
 use pixelflow_core::{Kernel, Lattice, Uniform};
 use pixelflow_graphics::colors::Rgba;
 use pixelflow_graphics::render::scene::{Automatic, SceneLattice, SceneProgram};
 use pixelflow_graphics::svg::{Drawing, Svg};
-use pixelflow_graphics::{Frame, PlatformPixel};
+use pixelflow_graphics::{Frame, PlatformPixel, Rgba8};
 use pixelflow_svg::include_svg;
 
 static SQUARE: Svg = include_svg!("tests/assets/square.svg");
@@ -25,24 +28,34 @@ fn assert_linked_is_compiled(svg: &Svg, source: &[u8], scale: f32) {
     assert_eq!(svg.extent(), drawing.extent());
     let producers = drawing.producers();
     let tier = isa::detect();
-    assert!(
-        !svg.__producers().is_empty(),
-        "the build linked no producer"
-    );
-    for linked in svg.__producers() {
+    assert!(!svg.__units().is_empty(), "the build linked no producer");
+    for linked in svg.__units() {
+        let producer_kernel = &producers[linked.channel];
         let compiled =
-            aot::compile(&producers[linked.channel], linked.shape).expect("the producer compiles");
+            aot::compile(producer_kernel, linked.unit.extent).expect("the producer compiles");
         assert_eq!(
-            compiled.digest, linked.digest,
+            compiled.digest, linked.unit.cache_digest,
             "channel {} at {:?}",
-            linked.channel, linked.shape
+            linked.channel, linked.unit.extent
         );
+        let expected_contract = Contract::from_kernel(producer_kernel);
+        assert_eq!(
+            expected_contract.portable_key.bits(),
+            linked.unit.portable_key,
+            "channel {} portable key",
+            linked.channel
+        );
+        let decoded = linker::decode_metadata(linked.unit.metadata)
+            .expect("valid v1alpha2 producer metadata");
+        assert_eq!(decoded.contract, expected_contract);
+        assert!(decoded.body.is_some(), "producer carries v1alpha2 WireIr");
         let (_, expected) = compiled
             .tiers
             .iter()
             .find(|(t, _)| *t == tier)
             .expect("every tier");
         let (_, code) = linked
+            .unit
             .tiers
             .iter()
             .find(|(t, _)| *t == tier)
@@ -51,7 +64,7 @@ fn assert_linked_is_compiled(svg: &Svg, source: &[u8], scale: f32) {
             code.as_bytes() == expected.as_slice(),
             "channel {} at {:?}: linked code differs from this process's compile",
             linked.channel,
-            linked.shape
+            linked.unit.extent
         );
     }
 }
@@ -68,15 +81,24 @@ fn a_scaled_channel_reuses_the_linked_producer_when_its_tile_fits() {
     use pixelflow_codegen::jit_cache;
     use pixelflow_core::lattice::materialize::producer;
 
-    let _painting = BADGE.painting();
+    let painting = BADGE.painting();
+    let painting_channels = painting.fold(&|c| c.clone(), &|_, _, _| {
+        unreachable!("a painting over transparency is four channels")
+    });
     let drawing = Drawing::parse(BADGE_SVG, 1.).expect("badge").tiled();
     let span = drawing.extent().map(|n| n as f32);
     let grid = [19, 23];
     let channels = drawing.channels();
-    for entry in BADGE.__producers() {
+    for entry in BADGE.__units() {
         let rescaled = producer(&channels[entry.channel], grid, span);
         let shape = jit_cache::linked_tile(&rescaled, grid).expect("reuse the baked tile");
         assert!(shape[0] <= grid[0] && shape[1] <= grid[1]);
+        let decoded_rescaled = producer(&painting_channels[entry.channel], grid, span);
+        assert_eq!(
+            jit_cache::linked_tile(&decoded_rescaled, grid),
+            Some(shape),
+            "decoded v1alpha2 painting channel reuses the linked producer tile"
+        );
         let mut policy = pixelflow_codegen::platform_search_model().clone();
         let (tile, entry_link) = jit_cache::FrameImages::new(Some(&policy))
             .padded(
@@ -106,8 +128,8 @@ fn a_scaled_channel_reuses_the_linked_producer_when_its_tile_fits() {
                 )
                 .is_none()
         );
-        let compiled = aot::compile(&rescaled, entry.shape).expect("rescaled entry");
-        assert_eq!(compiled.digest, entry.digest);
+        let compiled = aot::compile(&rescaled, entry.unit.extent).expect("rescaled entry");
+        assert_eq!(compiled.digest, entry.unit.cache_digest);
         let native = isa::detect();
         let (_, code) = compiled
             .tiers
@@ -115,6 +137,7 @@ fn a_scaled_channel_reuses_the_linked_producer_when_its_tile_fits() {
             .find(|(tier, _)| *tier == native)
             .expect("native code");
         let (_, linked) = entry
+            .unit
             .tiers
             .iter()
             .find(|(tier, _)| *tier == native)
@@ -125,24 +148,48 @@ fn a_scaled_channel_reuses_the_linked_producer_when_its_tile_fits() {
 }
 
 #[test]
-fn the_frozen_layers_are_the_document() {
-    // `painting` links against the kernels rebuilt from the frozen layers,
-    // and refuses (panics) on a key that is not the build's.
+fn v1alpha2_units_register_in_global_linker_and_match_the_document() {
+    let host_isa = IsaTag::from(isa::detect());
     for svg in [&SQUARE, &BADGE, &BADGE_LARGE] {
         let _painting = svg.painting();
+        let registry = LinkRegistry::global();
+        for entry in svg.__units() {
+            let key = PortableKey::from_bits(entry.unit.portable_key);
+            let registered = registry
+                .lookup(key)
+                .expect("Svg::painting registers every producer in LinkRegistry::global()");
+            assert!(
+                registered.body.is_some(),
+                "registered producer carries decoded IR body"
+            );
+            let target = ImplTarget {
+                isa: host_isa,
+                abi: AbiKind::Collapse,
+                extent: ExtentSpec::Fixed(entry.unit.extent),
+            };
+            let native = registry
+                .select_impl(key, target)
+                .expect("LinkRegistry::global() resolves host-ISA Collapse impl");
+            let (_, expected_tier) = entry
+                .unit
+                .tiers
+                .iter()
+                .find(|(isa, _)| IsaTag::from(*isa) == host_isa)
+                .expect("host tier linked");
+            assert_eq!(native.code_len, expected_tier.as_bytes().len());
+        }
     }
+
+    // The decoded v1alpha2 painting (WireIr + carried piece-row tables) renders
+    // bit-for-bit identically to parsing the SVG document directly.
     let parsed = Drawing::parse(BADGE_SVG, 1.0).expect("parses").tiled();
-    let frozen = BADGE.drawing();
-    assert_eq!(frozen.layers().len(), parsed.layers().len());
-    for (a, b) in frozen.layers().iter().zip(parsed.layers()) {
-        assert_eq!(a.brush, b.brush);
-        assert_eq!(a.rule, b.rule);
-        assert_eq!(a.opacity.to_bits(), b.opacity.to_bits());
-        assert_eq!(
-            a.outline.segments().collect::<Vec<_>>(),
-            b.outline.segments().collect::<Vec<_>>()
-        );
-    }
+    assert_eq!(BADGE.__painting().tables.len(), parsed.layers().len());
+    let extent = parsed.extent();
+    let expected = Lattice::new(extent).bake(&parsed.paint(Rgba::clear()).packed_for::<Rgba8>());
+    let actual = Lattice::new(extent).bake(&BADGE.painting().packed_for::<Rgba8>());
+    let expected_bits: Vec<u32> = expected.buffer().iter().map(|w| w.to_bits()).collect();
+    let actual_bits: Vec<u32> = actual.buffer().iter().map(|w| w.to_bits()).collect();
+    assert_eq!(actual_bits, expected_bits);
 }
 
 const W: u32 = 37;
@@ -299,9 +346,17 @@ fn assert_linked_is_compiled_view(svg: &Svg, group: &str) {
     .tiled();
     assert_eq!(drawing.frame(), svg.frame());
     let producers = drawing.producers();
-    for linked in svg.__producers() {
-        let compiled = aot::compile(&producers[linked.channel], linked.shape).expect("compiles");
-        assert_eq!(compiled.digest, linked.digest, "group {group}");
+    for linked in svg.__units() {
+        let compiled =
+            aot::compile(&producers[linked.channel], linked.unit.extent).expect("compiles");
+        assert_eq!(compiled.digest, linked.unit.cache_digest, "group {group}");
+        assert_eq!(
+            Contract::from_kernel(&producers[linked.channel])
+                .portable_key
+                .bits(),
+            linked.unit.portable_key,
+            "group {group}"
+        );
     }
 }
 

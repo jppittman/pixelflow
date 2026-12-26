@@ -1,4 +1,4 @@
-//! `v1alpha1` Static-Link wire IR encoder and validated round-trip decoder.
+//! `v1alpha2` Static-Link wire IR encoder and validated round-trip decoder.
 //!
 //! Encodes any closed [`Term`] into a versioned [`WireIr`] envelope over the
 //! canonical post-order node stream (`0..=16` tags, matching
@@ -153,7 +153,7 @@ impl WireIr {
     }
 }
 
-/// Encode `term` into a `v1alpha1` [`WireIr`] envelope.
+/// Encode `term` into a `v1alpha2` [`WireIr`] envelope.
 ///
 /// Uses the canonical post-order walk (`0..=16` tags) with `Ref` and `Apply`
 /// referencing callees by their derived [`PortableKey`].
@@ -162,7 +162,7 @@ pub fn encode_term(term: Term<'_>) -> WireIr {
     encode_term_with_ref_key(term, |r| Contract::from_kernel(r.kernel()).portable_key)
 }
 
-/// Encode `term` into a `v1alpha1` [`WireIr`] envelope using `ref_key` to map
+/// Encode `term` into a `v1alpha2` [`WireIr`] envelope using `ref_key` to map
 /// each referenced [`KernelRef`] to its [`PortableKey`].
 #[must_use]
 pub fn encode_term_with_ref_key(
@@ -188,6 +188,215 @@ pub fn encode_term_with_ref_key(
     }
 }
 
+/// Pre-declared destination buffer and uniform slots for [`WireIr::decode_into`].
+struct BoundSlots<'a> {
+    buffers: &'a [BufferId],
+    uniforms: &'a [UniformId],
+}
+
+impl WireIr {
+    /// Decode this validated wire envelope directly into `arena`, binding
+    /// each wire buffer/uniform slot to the corresponding slot in `slots`.
+    fn decode_into<F>(
+        &self,
+        mut arena: ExprArena,
+        slots: BoundSlots<'_>,
+        mut resolve_ref: F,
+    ) -> Result<(ExprArena, ExprId), LinkerError>
+    where
+        F: FnMut(PortableKey) -> Result<KernelRef, LinkerError>,
+    {
+        ABI_VERSION.check(self.abi_version)?;
+        if self.buffers.len() > usize::from(u16::MAX) {
+            return Err(LinkerError::InvalidWireIr {
+                offset: 0,
+                reason: WireErrorKind::TooManyBuffers(self.buffers.len()),
+            });
+        }
+        if self.canonical_nodes.is_empty() {
+            return Err(LinkerError::InvalidWireIr {
+                offset: 0,
+                reason: WireErrorKind::EmptyNodeStream,
+            });
+        }
+        debug_assert_eq!(slots.buffers.len(), self.buffers.len());
+        debug_assert_eq!(slots.uniforms.len(), self.uniforms.len());
+
+        let mut nodes: Vec<ExprId> = Vec::new();
+        let mut cur = Cursor::new(&self.canonical_nodes);
+
+        while !cur.is_eof() {
+            let node_offset = cur.pos;
+            let current_id =
+                u32::try_from(nodes.len()).map_err(|_| LinkerError::InvalidWireIr {
+                    offset: node_offset,
+                    reason: WireErrorKind::UnexpectedEof,
+                })?;
+            let tag = cur.read_u8()?;
+            let expr_id = match tag {
+                0 => {
+                    let var = cur.read_u8()?;
+                    if !is_valid_wire_var(var) {
+                        return Err(LinkerError::InvalidWireIr {
+                            offset: node_offset,
+                            reason: WireErrorKind::InvalidVar(var),
+                        });
+                    }
+                    arena.push_var(var)
+                }
+                1 => {
+                    let bits = cur.read_u32()?;
+                    arena.push_lit(Lit::Real(f32::from_bits(bits)))
+                }
+                2 => {
+                    let param = cur.read_u8()?;
+                    arena.push_param(param)
+                }
+                3 => {
+                    let op = read_op(&mut cur, node_offset, 1)?;
+                    let c0 = read_child(&mut cur, &nodes, current_id)?;
+                    arena.push_unary(op, c0)
+                }
+                4 => {
+                    let op = read_op(&mut cur, node_offset, 2)?;
+                    let c0 = read_child(&mut cur, &nodes, current_id)?;
+                    let c1 = read_child(&mut cur, &nodes, current_id)?;
+                    arena.push_binary(op, c0, c1)
+                }
+                5 => {
+                    let op = read_op(&mut cur, node_offset, 3)?;
+                    let c0 = read_child(&mut cur, &nodes, current_id)?;
+                    let c1 = read_child(&mut cur, &nodes, current_id)?;
+                    let c2 = read_child(&mut cur, &nodes, current_id)?;
+                    arena.push_ternary(op, c0, c1, c2)
+                }
+                6 => {
+                    let op_byte = cur.read_u8()?;
+                    let count = usize::from(cur.read_u16()?);
+                    let op = validate_op(op_byte, node_offset, count)?;
+                    let mut kids = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        kids.push(read_child(&mut cur, &nodes, current_id)?);
+                    }
+                    arena.push_nary(op, &kids)
+                }
+                7 => {
+                    let slot = cur.read_u16()?;
+                    let width = cur.read_u32()?;
+                    let height = cur.read_u32()?;
+                    let schema =
+                        self.buffers
+                            .get(usize::from(slot))
+                            .ok_or(LinkerError::InvalidWireIr {
+                                offset: node_offset,
+                                reason: WireErrorKind::InvalidBufferSlot(slot),
+                            })?;
+                    if schema.width != width || schema.height != height {
+                        return Err(LinkerError::InvalidWireIr {
+                            offset: node_offset,
+                            reason: WireErrorKind::InvalidBufferSlot(slot),
+                        });
+                    }
+                    arena.push_buffer(slots.buffers[usize::from(slot)])
+                }
+                8 => {
+                    let slot = cur.read_u64()?;
+                    let idx = usize::try_from(slot).map_err(|_| LinkerError::InvalidWireIr {
+                        offset: node_offset,
+                        reason: WireErrorKind::InvalidUniformSlot(slot),
+                    })?;
+                    let uniform_id =
+                        *slots.uniforms.get(idx).ok_or(LinkerError::InvalidWireIr {
+                            offset: node_offset,
+                            reason: WireErrorKind::InvalidUniformSlot(slot),
+                        })?;
+                    arena.push_uniform(uniform_id)
+                }
+                9 => {
+                    let key = PortableKey::from_bits(cur.read_u64()?);
+                    let referent = resolve_ref(key)?;
+                    arena.push_ref(referent)
+                }
+                10 => {
+                    let header_bits = cur.read_u128()?;
+                    let header =
+                        FoldHeader::from_bits(header_bits).ok_or(LinkerError::InvalidWireIr {
+                            offset: node_offset,
+                            reason: WireErrorKind::InvalidFoldHeader,
+                        })?;
+                    let body = read_child(&mut cur, &nodes, current_id)?;
+                    let value_count = header.arity() - 1;
+                    let mut values = Vec::with_capacity(value_count);
+                    for _ in 0..value_count {
+                        values.push(read_child(&mut cur, &nodes, current_id)?);
+                    }
+                    let (lo, hi) = header.attach(values);
+                    validate_reduce_bounds(&arena, header, [lo, hi]).map_err(|reason| {
+                        LinkerError::InvalidWireIr {
+                            offset: node_offset,
+                            reason,
+                        }
+                    })?;
+                    arena.push_reduce(header.fold(), lo, hi, body)
+                }
+                11 | 12 => {
+                    return Err(LinkerError::InvalidWireIr {
+                        offset: node_offset,
+                        reason: WireErrorKind::RetiredTag(tag),
+                    });
+                }
+                13 => {
+                    let b = cur.read_u8()?;
+                    let mask = match b {
+                        0 => false,
+                        1 => true,
+                        other => {
+                            return Err(LinkerError::InvalidWireIr {
+                                offset: node_offset,
+                                reason: WireErrorKind::InvalidMaskLit(other),
+                            });
+                        }
+                    };
+                    arena.push_lit(Lit::Mask(mask))
+                }
+                14 => {
+                    let key = PortableKey::from_bits(cur.read_u64()?);
+                    let cx = read_child(&mut cur, &nodes, current_id)?;
+                    let cy = read_child(&mut cur, &nodes, current_id)?;
+                    let referent = resolve_ref(key)?;
+                    arena.push_apply(referent, cx, cy)
+                }
+                15 => {
+                    let val = i32::from_le_bytes(cur.read_array::<4>()?);
+                    arena.push_lit(Lit::Int(val))
+                }
+                16 => {
+                    let proof = read_precision(&mut cur, node_offset)?;
+                    let child_count = 1 + proof.alternatives.len();
+                    let mut kids = Vec::with_capacity(child_count);
+                    for _ in 0..child_count {
+                        kids.push(read_child(&mut cur, &nodes, current_id)?);
+                    }
+                    arena.push_precision(Arc::new(proof), &kids)
+                }
+                other => {
+                    return Err(LinkerError::InvalidWireIr {
+                        offset: node_offset,
+                        reason: WireErrorKind::UnknownTag(other),
+                    });
+                }
+            };
+            nodes.push(expr_id);
+        }
+
+        let root = *nodes.last().ok_or(LinkerError::InvalidWireIr {
+            offset: 0,
+            reason: WireErrorKind::EmptyNodeStream,
+        })?;
+        Ok((arena, root))
+    }
+}
+
 /// Decode and validate a [`WireIr`] envelope into a fresh [`ExprArena`] and root [`ExprId`].
 ///
 /// Fresh process-local [`BufferIdentity`] and [`UniformIdentity`] values are
@@ -200,7 +409,7 @@ pub fn encode_term_with_ref_key(
 /// [`LinkerError::InvalidWireIr`] if `wire.buffers.len() > u16::MAX` or any node
 /// tag, opcode, arity, `Var` index, slot index, child index, or `FoldHeader` is
 /// invalid, or propagates any error returned by `resolve_ref`.
-pub fn decode_term<F>(wire: &WireIr, mut resolve_ref: F) -> Result<(ExprArena, ExprId), LinkerError>
+pub fn decode_term<F>(wire: &WireIr, resolve_ref: F) -> Result<(ExprArena, ExprId), LinkerError>
 where
     F: FnMut(PortableKey) -> Result<KernelRef, LinkerError>,
 {
@@ -211,13 +420,6 @@ where
             reason: WireErrorKind::TooManyBuffers(wire.buffers.len()),
         });
     }
-    if wire.canonical_nodes.is_empty() {
-        return Err(LinkerError::InvalidWireIr {
-            offset: 0,
-            reason: WireErrorKind::EmptyNodeStream,
-        });
-    }
-
     let mut arena = ExprArena::new();
     let buffer_ids: Vec<BufferId> = wire
         .buffers
@@ -240,177 +442,141 @@ where
             })
         })
         .collect();
+    wire.decode_into(
+        arena,
+        BoundSlots {
+            buffers: &buffer_ids,
+            uniforms: &uniform_ids,
+        },
+        resolve_ref,
+    )
+}
 
-    let mut nodes: Vec<ExprId> = Vec::new();
-    let mut cur = Cursor::new(&wire.canonical_nodes);
+/// Encode `(arena, root)` as a length-prefixed `v1alpha2` [`WireIr`] envelope
+/// paired with the dense-slot -> declaration-slot remapping into `arena`'s
+/// buffer and uniform tables.
+///
+/// Preserves the caller's exact buffer/uniform ABI layout even when
+/// optimization reorders or eliminates uses of declared slots.
+///
+/// # Panics
+///
+/// Panics if the serialized [`WireIr`] length exceeds `u32::MAX` or if a
+/// uniform declaration slot exceeds `u32::MAX`.
+pub fn write_bound_term(out: &mut Vec<u8>, arena: &ExprArena, root: ExprId) {
+    let canonical = arena
+        .term(root)
+        .canonical_with_ref_ids(|r| Contract::from_kernel(r.kernel()).portable_key.bits());
+    let wire = WireIr {
+        abi_version: ABI_VERSION,
+        buffers: canonical
+            .buffers
+            .iter()
+            .copied()
+            .map(BufferSchema::from_decl)
+            .collect(),
+        uniforms: canonical
+            .uniforms
+            .iter()
+            .copied()
+            .map(UniformSchema::from_decl)
+            .collect(),
+        canonical_nodes: canonical.key,
+    };
+    let wire_bytes = wire.to_bytes();
+    let wire_len = u32::try_from(wire_bytes.len()).expect("wire IR exceeds u32 length");
+    out.extend_from_slice(&wire_len.to_le_bytes());
+    out.extend_from_slice(&wire_bytes);
+    for decl in &canonical.buffers {
+        let slot = arena
+            .buffers()
+            .iter()
+            .position(|d| d.id == decl.id)
+            .expect("canonical buffer missing from arena");
+        let slot = u16::try_from(slot).expect("buffer slot fits u16");
+        out.extend_from_slice(&slot.to_le_bytes());
+    }
+    for decl in &canonical.uniforms {
+        let slot = arena
+            .uniforms()
+            .iter()
+            .position(|d| d.id == decl.id)
+            .expect("canonical uniform missing from arena");
+        let slot = u32::try_from(slot).expect("uniform slot fits u32");
+        out.extend_from_slice(&slot.to_le_bytes());
+    }
+}
 
-    while !cur.is_eof() {
-        let node_offset = cur.pos;
-        let current_id = u32::try_from(nodes.len()).map_err(|_| LinkerError::InvalidWireIr {
-            offset: node_offset,
-            reason: WireErrorKind::UnexpectedEof,
-        })?;
-        let tag = cur.read_u8()?;
-        let expr_id = match tag {
-            0 => {
-                let var = cur.read_u8()?;
-                if !is_valid_wire_var(var) {
-                    return Err(LinkerError::InvalidWireIr {
-                        offset: node_offset,
-                        reason: WireErrorKind::InvalidVar(var),
-                    });
-                }
-                arena.push_var(var)
-            }
-            1 => {
-                let bits = cur.read_u32()?;
-                arena.push_lit(Lit::Real(f32::from_bits(bits)))
-            }
-            2 => {
-                let param = cur.read_u8()?;
-                arena.push_param(param)
-            }
-            3 => {
-                let op = read_op(&mut cur, node_offset, 1)?;
-                let c0 = read_child(&mut cur, &nodes, current_id)?;
-                arena.push_unary(op, c0)
-            }
-            4 => {
-                let op = read_op(&mut cur, node_offset, 2)?;
-                let c0 = read_child(&mut cur, &nodes, current_id)?;
-                let c1 = read_child(&mut cur, &nodes, current_id)?;
-                arena.push_binary(op, c0, c1)
-            }
-            5 => {
-                let op = read_op(&mut cur, node_offset, 3)?;
-                let c0 = read_child(&mut cur, &nodes, current_id)?;
-                let c1 = read_child(&mut cur, &nodes, current_id)?;
-                let c2 = read_child(&mut cur, &nodes, current_id)?;
-                arena.push_ternary(op, c0, c1, c2)
-            }
-            6 => {
-                let op_byte = cur.read_u8()?;
-                let count = usize::from(cur.read_u16()?);
-                let op = validate_op(op_byte, node_offset, count)?;
-                let mut kids = Vec::with_capacity(count);
-                for _ in 0..count {
-                    kids.push(read_child(&mut cur, &nodes, current_id)?);
-                }
-                arena.push_nary(op, &kids)
-            }
-            7 => {
-                let slot = cur.read_u16()?;
-                let width = cur.read_u32()?;
-                let height = cur.read_u32()?;
-                let schema =
-                    wire.buffers
-                        .get(usize::from(slot))
-                        .ok_or(LinkerError::InvalidWireIr {
-                            offset: node_offset,
-                            reason: WireErrorKind::InvalidBufferSlot(slot),
-                        })?;
-                if schema.width != width || schema.height != height {
-                    return Err(LinkerError::InvalidWireIr {
-                        offset: node_offset,
-                        reason: WireErrorKind::InvalidBufferSlot(slot),
-                    });
-                }
-                arena.push_buffer(buffer_ids[usize::from(slot)])
-            }
-            8 => {
-                let slot = cur.read_u64()?;
-                let idx = usize::try_from(slot).map_err(|_| LinkerError::InvalidWireIr {
-                    offset: node_offset,
-                    reason: WireErrorKind::InvalidUniformSlot(slot),
-                })?;
-                let uniform_id = *uniform_ids.get(idx).ok_or(LinkerError::InvalidWireIr {
-                    offset: node_offset,
-                    reason: WireErrorKind::InvalidUniformSlot(slot),
-                })?;
-                arena.push_uniform(uniform_id)
-            }
-            9 => {
-                let key = PortableKey::from_bits(cur.read_u64()?);
-                let referent = resolve_ref(key)?;
-                arena.push_ref(referent)
-            }
-            10 => {
-                let header_bits = cur.read_u128()?;
-                let header =
-                    FoldHeader::from_bits(header_bits).ok_or(LinkerError::InvalidWireIr {
-                        offset: node_offset,
-                        reason: WireErrorKind::InvalidFoldHeader,
-                    })?;
-                let body = read_child(&mut cur, &nodes, current_id)?;
-                let value_count = header.arity() - 1;
-                let mut values = Vec::with_capacity(value_count);
-                for _ in 0..value_count {
-                    values.push(read_child(&mut cur, &nodes, current_id)?);
-                }
-                let (lo, hi) = header.attach(values);
-                validate_reduce_bounds(&arena, header, [lo, hi]).map_err(|reason| {
-                    LinkerError::InvalidWireIr {
-                        offset: node_offset,
-                        reason,
-                    }
-                })?;
-                arena.push_reduce(header.fold(), lo, hi, body)
-            }
-            11 | 12 => {
-                return Err(LinkerError::InvalidWireIr {
-                    offset: node_offset,
-                    reason: WireErrorKind::RetiredTag(tag),
-                });
-            }
-            13 => {
-                let b = cur.read_u8()?;
-                let mask = match b {
-                    0 => false,
-                    1 => true,
-                    other => {
-                        return Err(LinkerError::InvalidWireIr {
-                            offset: node_offset,
-                            reason: WireErrorKind::InvalidMaskLit(other),
-                        });
-                    }
-                };
-                arena.push_lit(Lit::Mask(mask))
-            }
-            14 => {
-                let key = PortableKey::from_bits(cur.read_u64()?);
-                let cx = read_child(&mut cur, &nodes, current_id)?;
-                let cy = read_child(&mut cur, &nodes, current_id)?;
-                let referent = resolve_ref(key)?;
-                arena.push_apply(referent, cx, cy)
-            }
-            15 => {
-                let val = i32::from_le_bytes(cur.read_array::<4>()?);
-                arena.push_lit(Lit::Int(val))
-            }
-            16 => {
-                let proof = read_precision(&mut cur, node_offset)?;
-                let child_count = 1 + proof.alternatives.len();
-                let mut kids = Vec::with_capacity(child_count);
-                for _ in 0..child_count {
-                    kids.push(read_child(&mut cur, &nodes, current_id)?);
-                }
-                arena.push_precision(Arc::new(proof), &kids)
-            }
-            other => {
-                return Err(LinkerError::InvalidWireIr {
-                    offset: node_offset,
-                    reason: WireErrorKind::UnknownTag(other),
-                });
-            }
-        };
-        nodes.push(expr_id);
+/// Read a length-prefixed `v1alpha2` [`WireIr`] envelope and slot remapping
+/// written by [`write_bound_term`], decoding its nodes directly into `arena`
+/// against `arena`'s pre-declared buffer and uniform tables.
+///
+/// Advances `input` past the consumed record on success.
+///
+/// # Errors
+///
+/// Returns [`LinkerError`] if the envelope, ABI version, slot mapping, buffer
+/// extents, or canonical node stream fail validation, or if `resolve_ref` fails.
+pub fn read_bound_term<F>(
+    input: &mut &[u8],
+    arena: ExprArena,
+    resolve_ref: F,
+) -> Result<(ExprArena, ExprId), LinkerError>
+where
+    F: FnMut(PortableKey) -> Result<KernelRef, LinkerError>,
+{
+    let mut cur = Cursor::new(input);
+    let wire_len = cur.read_u32()? as usize;
+    let wire_bytes = cur.read_slice(wire_len)?;
+    let wire = WireIr::from_bytes(wire_bytes)?;
+
+    let mut buffer_ids = Vec::with_capacity(wire.buffers.len());
+    for schema in &wire.buffers {
+        let slot_offset = cur.pos;
+        let slot = cur.read_u16()?;
+        let decl = arena
+            .buffers()
+            .get(usize::from(slot))
+            .ok_or(LinkerError::InvalidWireIr {
+                offset: slot_offset,
+                reason: WireErrorKind::InvalidBufferSlot(slot),
+            })?;
+        if decl.width != schema.width || decl.height != schema.height {
+            return Err(LinkerError::InvalidWireIr {
+                offset: slot_offset,
+                reason: WireErrorKind::InvalidBufferSlot(slot),
+            });
+        }
+        buffer_ids.push(BufferId(slot));
     }
 
-    let root = *nodes.last().ok_or(LinkerError::InvalidWireIr {
-        offset: 0,
-        reason: WireErrorKind::EmptyNodeStream,
-    })?;
-    Ok((arena, root))
+    let mut uniform_ids = Vec::with_capacity(wire.uniforms.len());
+    for _ in &wire.uniforms {
+        let slot_offset = cur.pos;
+        let slot = u64::from(cur.read_u32()?);
+        let idx = usize::try_from(slot).map_err(|_| LinkerError::InvalidWireIr {
+            offset: slot_offset,
+            reason: WireErrorKind::InvalidUniformSlot(slot),
+        })?;
+        if idx >= arena.uniforms().len() {
+            return Err(LinkerError::InvalidWireIr {
+                offset: slot_offset,
+                reason: WireErrorKind::InvalidUniformSlot(slot),
+            });
+        }
+        uniform_ids.push(UniformId(slot));
+    }
+
+    let decoded = wire.decode_into(
+        arena,
+        BoundSlots {
+            buffers: &buffer_ids,
+            uniforms: &uniform_ids,
+        },
+        resolve_ref,
+    )?;
+    *input = &input[cur.pos..];
+    Ok(decoded)
 }
 
 /// Parse a serialized [`WireIr`] byte slice and decode its term in one step.
@@ -830,18 +996,33 @@ mod tests {
             })
         );
 
-        let mut v1_alpha2 = valid;
-        let alpha2_tag = AbiVersion {
+        let mut v1_alpha1 = valid.clone();
+        let alpha1_tag = AbiVersion {
             major: 1,
-            stage: AbiStage::Alpha(2),
+            stage: AbiStage::Alpha(1),
         }
         .to_u32();
-        v1_alpha2[4..8].copy_from_slice(&alpha2_tag.to_le_bytes());
+        v1_alpha1[4..8].copy_from_slice(&alpha1_tag.to_le_bytes());
         assert_eq!(
-            WireIr::from_bytes(&v1_alpha2),
+            WireIr::from_bytes(&v1_alpha1),
             Err(LinkerError::VersionMismatch {
                 expected: ABI_VERSION,
-                found_raw: alpha2_tag,
+                found_raw: alpha1_tag,
+            })
+        );
+
+        let mut v1_alpha3 = valid;
+        let alpha3_tag = AbiVersion {
+            major: 1,
+            stage: AbiStage::Alpha(3),
+        }
+        .to_u32();
+        v1_alpha3[4..8].copy_from_slice(&alpha3_tag.to_le_bytes());
+        assert_eq!(
+            WireIr::from_bytes(&v1_alpha3),
+            Err(LinkerError::VersionMismatch {
+                expected: ABI_VERSION,
+                found_raw: alpha3_tag,
             })
         );
     }
@@ -946,7 +1127,8 @@ mod tests {
         let word = a.push_lit(Lit::Int(-42));
         let as_f = a.push_unary(OpKind::Float, word);
         let src = a.push_binary(OpKind::Add, x, as_f);
-        let alt = a.push_binary(OpKind::Add, as_f, x);
+        let alt0 = a.push_binary(OpKind::Add, as_f, x);
+        let alt1 = a.push_binary(OpKind::Mul, x, as_f);
         let proof = Arc::new(Precision {
             inputs: alloc::vec![
                 Interval::Real([0.0f32.to_bits(), 1.0f32.to_bits()]),
@@ -954,12 +1136,210 @@ mod tests {
             ],
             scheduled: 1,
             abs_error: (1, NonZeroU64::new(1024).unwrap()),
-            alternatives: alloc::vec![Certificate {
-                encoding: Encoding::Binary32,
-                error: (1, 2048),
-            }],
+            alternatives: alloc::vec![
+                Certificate {
+                    encoding: Encoding::Binary32,
+                    error: (1, 2048),
+                },
+                Certificate {
+                    encoding: Encoding::Fixed {
+                        fractional_bits: 14,
+                    },
+                    error: (1, 1024),
+                },
+            ],
         });
-        let root = a.push_precision(proof, &[src, alt]);
+        let root = a.push_precision(proof, &[src, alt0, alt1]);
         assert_round_trip(&a, root);
+    }
+
+    #[test]
+    fn round_trip_int_literal_boundaries_and_typed_distinctness() {
+        let mut a = ExprArena::new();
+        let int_nodes: Vec<ExprId> = [0, -1, 1, i32::MIN, i32::MAX, 0x3f80_0000]
+            .into_iter()
+            .map(|v| a.push_lit(Lit::Int(v)))
+            .collect();
+        let real_one = a.push_lit(Lit::Real(1.0));
+        let mask_true = a.push_lit(Lit::Mask(true));
+        let mask_false = a.push_lit(Lit::Mask(false));
+        let mut kids = int_nodes;
+        kids.extend([real_one, mask_true, mask_false]);
+        let root = a.push_nary(OpKind::Tuple, &kids);
+        assert_round_trip(&a, root);
+
+        // Ensure Lit::Int(0x3f80_0000) and Lit::Real(1.0) keep distinct wire tags.
+        let mut a_int = ExprArena::new();
+        let r_int = a_int.push_lit(Lit::Int(0x3f80_0000));
+        let mut a_real = ExprArena::new();
+        let r_real = a_real.push_lit(Lit::Real(1.0));
+        let w_int = encode_term(a_int.term(r_int));
+        let w_real = encode_term(a_real.term(r_real));
+        assert_eq!(w_int.canonical_nodes[0], 15);
+        assert_eq!(w_real.canonical_nodes[0], 1);
+        assert_ne!(w_int.canonical_nodes, w_real.canonical_nodes);
+    }
+
+    #[test]
+    fn rejects_corrupt_precision_records_without_panicking() {
+        let decode_err = |nodes: Vec<u8>| -> LinkerError {
+            let wire = WireIr {
+                abi_version: ABI_VERSION,
+                buffers: Vec::new(),
+                uniforms: Vec::new(),
+                canonical_nodes: nodes,
+            };
+            decode_term(&wire, no_refs)
+                .err()
+                .expect("corrupt precision stream must fail")
+        };
+
+        // Helper: tag 16 with custom payload after a single Var(0) node (id 0).
+        let with_prec = |payload: &[u8]| {
+            let mut nodes = alloc::vec![0, 0, 16];
+            nodes.extend_from_slice(payload);
+            nodes
+        };
+
+        // 1. scheduled > inputs.len()
+        let mut bad_sched = Vec::new();
+        bad_sched.extend_from_slice(&0u64.to_le_bytes()); // count = 0
+        bad_sched.extend_from_slice(&1u64.to_le_bytes()); // scheduled = 1 > 0
+        assert_eq!(
+            decode_err(with_prec(&bad_sched)),
+            LinkerError::InvalidWireIr {
+                offset: 2,
+                reason: WireErrorKind::InvalidPrecision,
+            }
+        );
+
+        // 2. Zero denominator in abs_error
+        let mut zero_den = Vec::new();
+        zero_den.extend_from_slice(&0u64.to_le_bytes()); // count
+        zero_den.extend_from_slice(&0u64.to_le_bytes()); // scheduled
+        zero_den.extend_from_slice(&1u64.to_le_bytes()); // abs_error.n
+        zero_den.extend_from_slice(&0u64.to_le_bytes()); // abs_error.d == 0
+        assert_eq!(
+            decode_err(with_prec(&zero_den)),
+            LinkerError::InvalidWireIr {
+                offset: 2,
+                reason: WireErrorKind::InvalidPrecision,
+            }
+        );
+
+        // 3. Over-budget alternative certificate (p/q = 1/512 > n/d = 1/1024)
+        let mut over_budget = Vec::new();
+        over_budget.extend_from_slice(&0u64.to_le_bytes()); // count
+        over_budget.extend_from_slice(&0u64.to_le_bytes()); // scheduled
+        over_budget.extend_from_slice(&1u64.to_le_bytes()); // n = 1
+        over_budget.extend_from_slice(&1024u64.to_le_bytes()); // d = 1024
+        over_budget.extend_from_slice(&1u64.to_le_bytes()); // arms = 1
+        over_budget.push(0); // Binary32
+        over_budget.extend_from_slice(&1u64.to_le_bytes()); // p = 1
+        over_budget.extend_from_slice(&512u64.to_le_bytes()); // q = 512
+        over_budget.extend_from_slice(&0u32.to_le_bytes()); // child 0
+        over_budget.extend_from_slice(&0u32.to_le_bytes()); // child 1
+        assert_eq!(
+            decode_err(with_prec(&over_budget)),
+            LinkerError::InvalidWireIr {
+                offset: 2,
+                reason: WireErrorKind::InvalidPrecision,
+            }
+        );
+
+        // 4. NaN in Real interval
+        let mut nan_interval = Vec::new();
+        nan_interval.extend_from_slice(&1u64.to_le_bytes()); // count = 1
+        nan_interval.extend_from_slice(&0u64.to_le_bytes()); // scheduled = 0
+        nan_interval.push(1); // Interval::Real
+        nan_interval.extend_from_slice(&f32::NAN.to_bits().to_le_bytes());
+        nan_interval.extend_from_slice(&1.0f32.to_bits().to_le_bytes());
+        assert_eq!(
+            decode_err(with_prec(&nan_interval)),
+            LinkerError::InvalidWireIr {
+                offset: 2,
+                reason: WireErrorKind::InvalidPrecision,
+            }
+        );
+    }
+
+    #[test]
+    fn bound_term_preserves_reordered_and_unused_declaration_slots() {
+        let mut src = ExprArena::new();
+        let b_unused = src.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 4,
+            height: 2,
+        });
+        let b_used = src.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 8,
+            height: 3,
+        });
+        let _ = b_unused;
+        let u_unused = src.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let u_second = src.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: Some(2.5),
+        });
+        let u_first = src.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: Some(-1.0),
+        });
+        let _ = u_unused;
+
+        let x = src.push_var(0);
+        let y = src.push_var(1);
+        let buf = src.push_buffer(b_used);
+        let g = src.push_ternary(OpKind::Gather, buf, x, y);
+        let uf = src.push_uniform(u_first);
+        let us = src.push_uniform(u_second);
+        let sum = src.push_binary(OpKind::Add, uf, g);
+        let root = src.push_binary(OpKind::Mul, sum, us);
+
+        let mut bytes = Vec::new();
+        write_bound_term(&mut bytes, &src, root);
+        bytes.extend_from_slice(b"TAIL");
+
+        let mut dst = ExprArena::new();
+        let dst_b0 = dst.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 4,
+            height: 2,
+        });
+        let dst_b1 = dst.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 8,
+            height: 3,
+        });
+        let dst_u0 = dst.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let dst_u1 = dst.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: Some(2.5),
+        });
+        let dst_u2 = dst.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: Some(-1.0),
+        });
+        let _ = (dst_b0, dst_u0);
+
+        let mut cursor = bytes.as_slice();
+        let (decoded, droot) = read_bound_term(&mut cursor, dst, no_refs).expect("bound decodes");
+        assert_eq!(cursor, b"TAIL");
+        assert_eq!(decoded.buffers().len(), 2);
+        assert_eq!(decoded.uniforms().len(), 3);
+        // Verify exact slot identities were preserved (u_first -> slot 2, u_second -> slot 1, b_used -> slot 1).
+        let mul_kids: Vec<_> = decoded.at(droot).children().collect();
+        assert!(matches!(mul_kids[1].get(), ExprData::Uniform(id) if *id == dst_u1));
+        let add_kids: Vec<_> = mul_kids[0].children().collect();
+        assert!(matches!(add_kids[0].get(), ExprData::Uniform(id) if *id == dst_u2));
+        let gather_kids: Vec<_> = add_kids[1].children().collect();
+        assert!(matches!(gather_kids[0].get(), ExprData::Buffer(id) if *id == dst_b1));
     }
 }

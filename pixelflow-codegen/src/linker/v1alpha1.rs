@@ -1,4 +1,4 @@
-//! Pre-release `v1alpha1` KernelRef ABI and host discovery types.
+//! Pre-release `v1alpha2` KernelRef ABI and host discovery types.
 //!
 //! This module defines the explicit, versioned binary and semantic interface
 //! between PixelFlow's IR, static/dynamic linkers, AOT `.o`/`.a`/`.so`/`.dylib`
@@ -6,8 +6,8 @@
 //!
 //! ## Release-switch versioning
 //!
-//! [`ABI_VERSION`] is currently `AbiVersion { major: 1, stage: AbiStage::Alpha(1) }`
-//! (`v1alpha1`). Exact version equality is enforced at every wire and C-ABI
+//! [`ABI_VERSION`] is currently `AbiVersion { major: 1, stage: AbiStage::Alpha(2) }`
+//! (`v1alpha2`). Exact version equality is enforced at every wire and C-ABI
 //! boundary:
 //! - During `Alpha(n)`, breaking schema changes bump `n` and reject older alpha
 //!   artifacts loudly with [`LinkerError::VersionMismatch`].
@@ -17,30 +17,31 @@
 //!
 //! Pure data: zero `target_arch`/`target_os` checks.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 
-use pixelflow_ir::arena::{BufferDecl, UniformDecl};
+use pixelflow_ir::arena::{BufferDecl, ExprArena, UniformDecl};
 use pixelflow_ir::expr::ExprData;
+use pixelflow_ir::fold::FoldHeader;
 use pixelflow_ir::kernel::Kernel;
 use pixelflow_ir::key::fnv1a64;
 use pixelflow_ir::kind::OpKind;
 use pixelflow_ir::lit::Lit;
+use pixelflow_ir::operations::{OperationMatrix, OperationSummary, ROWS};
 use pixelflow_ir::term::Term;
 use pixelflow_ir::variance::Variance;
 
 /// 4-byte magic prefix for PixelFlow linker wire envelopes (`"PFLK"`).
 pub const ABI_MAGIC: [u8; 4] = *b"PFLK";
 
-/// Exported C symbol name for the `v1alpha1` [`CManifest`] in `.o`/`.so`/`.dylib` artifacts.
+/// Exported C symbol name for the active [`CManifest`] in `.o`/`.so`/`.dylib` artifacts.
 ///
 /// On Mach-O, object writers prepend `_` automatically so `dlsym(handle, MANIFEST_SYMBOL)`
 /// resolves directly to this symbol.
-pub const MANIFEST_SYMBOL: &str = "pixelflow_manifest_v1alpha1";
+pub const MANIFEST_SYMBOL: &str = "pixelflow_manifest_v1alpha2";
 
 /// Required byte alignment for every emitted native [`KernelFn`] code blob
 /// (4 KiB, required by AArch64 `AdrpAdd` constant-pool page-delta patching).
@@ -179,13 +180,14 @@ impl fmt::Display for AbiVersion {
     }
 }
 
-/// Active ABI version: `v1alpha1`.
+/// Active ABI version: `v1alpha2` (bumped from `v1alpha1` when `CostMatrixEntry::count`
+/// widened from `u32` to `u128` to match `OperationMatrix`).
 ///
 /// Flipping `stage` to [`AbiStage::Stable`] is the single release switch that
 /// promotes the ABI to frozen `v1` and rejects all pre-release artifacts.
 pub const ABI_VERSION: AbiVersion = AbiVersion {
     major: 1,
-    stage: AbiStage::Alpha(1),
+    stage: AbiStage::Alpha(2),
 };
 
 /// Compact `u32` representation of [`ABI_VERSION`] for `#[repr(C)]` descriptors.
@@ -615,62 +617,101 @@ impl DependencySummary {
 }
 
 /// One non-zero entry `M[projection, op] = count` in a sparse [`CostMatrix`].
+///
+/// Strictly the sparse `v1alpha2` wire representation of one cell of
+/// [`pixelflow_ir::operations::OperationMatrix`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CostMatrixEntry {
-    /// Variance projection `S` (which loop level executes this op).
+    /// Spatial variance projection `S` (`CONST`, `X`, `Y`, or `COORDS`).
     pub projection: Variance,
     /// Operation kind counted at `projection`.
     pub op: OpKind,
-    /// Number of occurrences of `op` at `projection`.
-    pub count: u32,
+    /// Exact multiplicity of `op` at `projection` (matching [`OperationMatrix`]'s `u128` cells).
+    pub count: u128,
 }
 
-/// Sparse expression cost matrix `M[S, op]` plus native call overhead.
+/// Sparse `v1alpha2` wire representation of [`OperationMatrix`] plus native call overhead.
 ///
 /// Mirrors `docs/compiler/2026-12-22-expression-cost-is-a-matrix.md`: lets
-/// extraction price a `Ref` as `vᵀ M w` (or native call overhead) for any
-/// lattice shape or target without re-walking the referent's IR DAG.
+/// extraction price a `Ref` as `vᵀ M w` (plus call overhead) for any lattice
+/// shape or target without re-walking the referent's IR DAG, while preserving
+/// fold trip counts via [`OperationSummary::from_linked`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CostMatrix {
-    /// Non-zero `(projection, op) -> count` entries, sorted by `(projection, op)`.
+    /// Non-zero `(projection, op) -> count` entries in canonical [`ROWS`] × [`OpKind`] order.
     pub entries: Vec<CostMatrixEntry>,
     /// Fixed per-call overhead (in abstract cost units) when invoked as a call.
     pub call_overhead: u32,
 }
 
 impl CostMatrix {
-    /// Build a sparse cost matrix over the reachable DAG of `term`.
+    /// Losslessly convert a dense [`OperationMatrix`] plus `call_overhead` into
+    /// its canonical sparse `v1alpha2` [`CostMatrix`] representation.
     #[must_use]
-    pub fn from_term(term: Term<'_>) -> Self {
-        let dag = term.node().dag();
-        let variances = pixelflow_ir::variance::table(dag);
-        let mut counts: BTreeMap<(u64, OpKind), u32> = BTreeMap::new();
-        let mut visited = dag.side_table(false);
-        let mut stack = alloc::vec![term.node()];
-        while let Some(node) = stack.pop() {
-            if visited[node] {
-                continue;
+    pub fn from_operation_matrix(matrix: &OperationMatrix, call_overhead: u32) -> Self {
+        let mut entries = Vec::new();
+        for projection in ROWS {
+            for (op, &count) in matrix.row(projection).iter() {
+                if count != 0 {
+                    entries.push(CostMatrixEntry {
+                        projection,
+                        op,
+                        count,
+                    });
+                }
             }
-            visited[node] = true;
-            if let ExprData::Op(op) = *node.get() {
-                let proj = variances[node].bits();
-                let entry = counts.entry((proj, op)).or_insert(0);
-                *entry = entry.saturating_add(1);
-            }
-            stack.extend(node.children());
         }
-        let entries = counts
-            .into_iter()
-            .map(|((proj_bits, op), count)| CostMatrixEntry {
-                projection: variance_from_raw_bits(proj_bits),
-                op,
-                count,
-            })
-            .collect();
         Self {
             entries,
-            call_overhead: 0,
+            call_overhead,
         }
+    }
+
+    /// Losslessly reconstruct the dense [`OperationMatrix`] represented by this
+    /// sparse [`CostMatrix`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if any entry carries a non-spatial projection or duplicate entries
+    /// overflow `u128`. Decoded metadata payloads validate both invariants on
+    /// decode so this conversion is panic-free for wire-decoded contracts.
+    #[must_use]
+    pub fn to_operation_matrix(&self) -> OperationMatrix {
+        let mut matrix = OperationMatrix::default();
+        for entry in &self.entries {
+            matrix
+                .record(entry.projection, entry.op, entry.count)
+                .expect("CostMatrix entry overflows OperationMatrix");
+        }
+        matrix
+    }
+
+    /// Build a sparse [`CostMatrix`] from `term` via
+    /// [`OperationSummary::from_linked`], preserving fold trip counts (using
+    /// [`pixelflow_search::egraph::DEFAULT_UNKNOWN_TRIPS`] for dynamic bounds).
+    #[must_use]
+    pub fn from_term(term: Term<'_>) -> Self {
+        Self::from_term_with_trips(term, |header| {
+            header
+                .known_range()
+                .map_or(pixelflow_search::egraph::DEFAULT_UNKNOWN_TRIPS, |r| r.len())
+        })
+    }
+
+    /// Build a sparse [`CostMatrix`] from `term` via
+    /// [`OperationSummary::from_linked`], using `trips` to assign fold trip counts.
+    #[must_use]
+    pub fn from_term_with_trips(term: Term<'_>, trips: impl FnMut(FoldHeader) -> u64) -> Self {
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(term);
+        let (arena, root) = if arena.at(root).names_a_kernel() {
+            let root = pixelflow_ir::passes::expand_refs(&mut arena, root);
+            arena.compact(root)
+        } else {
+            (arena, root)
+        };
+        let matrix = OperationSummary::from_linked(&arena, root).matrix(trips);
+        Self::from_operation_matrix(&matrix, 0)
     }
 }
 
@@ -916,7 +957,10 @@ impl Contract {
         };
         let portable_key = PortableKey::derive(ABI_VERSION, &signature, &canonical.key);
         let dependencies = DependencySummary::from_variance(term.node().variance());
-        let cost_matrix = Some(CostMatrix::from_term(term));
+        let cost_matrix = (!term.has_precision()
+            && term.node().free_index().is_none()
+            && term.node().variance().without(Variance::COORDS).is_const())
+        .then(|| CostMatrix::from_term(term));
         Self {
             portable_key,
             signature,
@@ -932,6 +976,7 @@ fn infer_range_sort(term: Term<'_>) -> RangeSort {
     let root = term.node();
     match root.get() {
         ExprData::Const(Lit::Mask(_)) => RangeSort::Mask,
+        ExprData::Const(Lit::Int(_)) => RangeSort::Int,
         ExprData::Op(
             OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge | OpKind::Eq | OpKind::Ne,
         ) => RangeSort::Mask,
@@ -946,7 +991,8 @@ fn infer_range_sort(term: Term<'_>) -> RangeSort {
                     | ExprData::Op(
                         OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge | OpKind::Eq | OpKind::Ne,
                     ) => FieldSort::Mask,
-                    ExprData::Op(
+                    ExprData::Const(Lit::Int(_))
+                    | ExprData::Op(
                         OpKind::TruncToInt
                         | OpKind::IAdd
                         | OpKind::Shl
@@ -1126,7 +1172,7 @@ unsafe impl Sync for CParamDesc {}
 pub struct ExternalKernelDesc {
     /// Must equal [`ABI_MAGIC`] (`*b"PFLK"`).
     pub magic: [u8; 4],
-    /// Must equal [`ABI_VERSION_TAG`] (`0x0001_8001` for `v1alpha1`).
+    /// Must equal [`ABI_VERSION_TAG`] (`0x0001_8002` for `v1alpha2`).
     pub abi_version: u32,
     /// Feature bits ([`FLAG_HAS_IR_BODY`], [`FLAG_HAS_COST_MATRIX`]).
     pub flags: u32,
@@ -1163,7 +1209,7 @@ pub struct ExternalKernelDesc {
 unsafe impl Sync for ExternalKernelDesc {}
 
 /// `#[repr(C)]` bulk manifest exported as the static data symbol
-/// [`MANIFEST_SYMBOL`] (`pixelflow_manifest_v1alpha1`).
+/// [`MANIFEST_SYMBOL`] (`pixelflow_manifest_v1alpha2`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CManifest {
@@ -1225,6 +1271,8 @@ pub enum WireErrorKind {
     InvalidPrecision,
     /// Entry or parameter name is not valid UTF-8 or contains an interior NUL byte.
     InvalidUtf8,
+    /// Accumulated `CostMatrix` / `OperationMatrix` operation count overflowed `u128`.
+    Overflow,
 }
 
 impl fmt::Display for WireErrorKind {
@@ -1256,6 +1304,7 @@ impl fmt::Display for WireErrorKind {
             Self::InvalidFoldHeader => f.write_str("invalid FoldHeader or fold bound"),
             Self::InvalidPrecision => f.write_str("invalid Precision proof or certificate"),
             Self::InvalidUtf8 => f.write_str("invalid UTF-8 or interior NUL in metadata string"),
+            Self::Overflow => f.write_str("operation count overflowed u128"),
         }
     }
 }
@@ -1368,8 +1417,8 @@ mod tests {
     #[test]
     fn abi_version_release_switch_enforces_exact_match() {
         assert_eq!(ABI_VERSION.major, 1);
-        assert_eq!(ABI_VERSION.stage, AbiStage::Alpha(1));
-        assert_eq!(ABI_VERSION.to_u32(), 0x0001_8001);
+        assert_eq!(ABI_VERSION.stage, AbiStage::Alpha(2));
+        assert_eq!(ABI_VERSION.to_u32(), 0x0001_8002);
         assert_eq!(AbiVersion::from_u32(ABI_VERSION_TAG), Some(ABI_VERSION));
         assert!(ABI_VERSION.check(ABI_VERSION).is_ok());
 
@@ -1387,15 +1436,27 @@ mod tests {
             })
         );
 
-        let v1_alpha2 = AbiVersion {
+        let v1_alpha1 = AbiVersion {
             major: 1,
-            stage: AbiStage::Alpha(2),
+            stage: AbiStage::Alpha(1),
         };
         assert_eq!(
-            ABI_VERSION.check(v1_alpha2),
+            ABI_VERSION.check(v1_alpha1),
             Err(LinkerError::VersionMismatch {
                 expected: ABI_VERSION,
-                found_raw: v1_alpha2.to_u32(),
+                found_raw: v1_alpha1.to_u32(),
+            })
+        );
+
+        let v1_alpha3 = AbiVersion {
+            major: 1,
+            stage: AbiStage::Alpha(3),
+        };
+        assert_eq!(
+            ABI_VERSION.check(v1_alpha3),
+            Err(LinkerError::VersionMismatch {
+                expected: ABI_VERSION,
+                found_raw: v1_alpha3.to_u32(),
             })
         );
 
@@ -1506,5 +1567,35 @@ mod tests {
             op: OpKind::Mul,
             count: 1,
         }));
+        let expected = OperationSummary::from_linked(&a, root).matrix(|_| 0);
+        assert_eq!(cm.to_operation_matrix(), expected);
+    }
+
+    #[test]
+    fn cost_matrix_preserves_fold_trip_counts_and_round_trips_operation_matrix() {
+        let folded = Kernel::sum_over(12, |i| Kernel::x().mul(i).sin().add(&Kernel::y()));
+        let expected = folded.operations().matrix(|h| {
+            h.known_range()
+                .map_or(pixelflow_search::egraph::DEFAULT_UNKNOWN_TRIPS, |r| r.len())
+        });
+        let cm = CostMatrix::from_term(folded.term());
+        assert_eq!(cm.to_operation_matrix(), expected);
+        assert_eq!(
+            cm.to_operation_matrix().row(Variance::COORDS)[OpKind::Sin],
+            12
+        );
+        assert_eq!(
+            cm.to_operation_matrix().row(Variance::COORDS)[OpKind::Mul],
+            12
+        );
+        // 12 body Adds + 11 fold-combiner Adds = 23.
+        assert_eq!(
+            cm.to_operation_matrix().row(Variance::COORDS)[OpKind::Add],
+            23
+        );
+
+        let with_overhead = CostMatrix::from_operation_matrix(&expected, 42);
+        assert_eq!(with_overhead.call_overhead, 42);
+        assert_eq!(with_overhead.to_operation_matrix(), expected);
     }
 }

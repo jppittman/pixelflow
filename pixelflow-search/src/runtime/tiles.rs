@@ -24,8 +24,8 @@ use crate::egraph::{
 };
 pub(super) use applications::frame;
 pub use applications::{
-    Application, ApplicationPlan, Bake, applications, applications_with_search, repeated,
-    repeated_sites, repeated_with_model, repeated_with_search,
+    Application, ApplicationPlan, ApplicationSearch, Bake, applications, applications_with_search,
+    repeated, repeated_sites, repeated_with_model, repeated_with_search,
 };
 pub use frontier::{
     BindingGuard, Candidate, Estimate, FrameInput, FramePlacement, FramePrices, Frontier,
@@ -79,9 +79,36 @@ fn pointwise(term: Term<'_>) -> bool {
 }
 
 fn linked_all(term: Term<'_>, predicate: impl Fn(Node<'_, ExprData>) -> bool) -> bool {
+    linked_all_with_oracle(term, None, predicate)
+}
+
+pub(super) fn linked_all_with_oracle(
+    term: Term<'_>,
+    oracle: Option<&dyn invocation::LinkOracle>,
+    predicate: impl Fn(Node<'_, ExprData>) -> bool,
+) -> bool {
     let flat = |t: Term<'_>| t.node().descendants().all(&predicate);
     if !term.node().names_a_kernel() {
         return flat(term);
+    }
+    if let Some(oracle) = oracle {
+        // Walk caller and inlineable callees without touching opaque units.
+        let mut visited = std::collections::BTreeSet::new();
+        let mut stack = vec![term];
+        while let Some(t) = stack.pop() {
+            for n in t.node().descendants() {
+                if !predicate(n) {
+                    return false;
+                }
+                if let ExprData::Ref(r) | ExprData::Apply(r) = n.get() {
+                    let inlineable = oracle.contract(r.key()).is_none_or(|c| c.inlineable);
+                    if inlineable && visited.insert(r.key()) {
+                        stack.push(r.kernel().term());
+                    }
+                }
+            }
+        }
+        return true;
     }
     // Linking builds, so it builds in an arena of its own.
     let mut linked = ExprArena::new();
@@ -324,8 +351,17 @@ impl Lowering<'_> {
 
 impl TileProgram {
     fn score(self, tiling: Tiling, costs: &CostModel) -> TilePlan {
+        self.score_with_ref_ops(tiling, costs, |_| None)
+    }
+
+    fn score_with_ref_ops(
+        self,
+        tiling: Tiling,
+        costs: &CostModel,
+        ref_ops: impl Fn(pixelflow_ir::KernelKey) -> Option<pixelflow_ir::operations::OperationMatrix>,
+    ) -> TilePlan {
         let Self { arena, root, axes } = self;
-        let work = Box::new(TileWork::from_linked(&arena, root, costs));
+        let work = Box::new(work::Inventory::new(costs, ref_ops).tile_work(&arena, root));
         let cost = work
             .price(Frequencies::rows(LatticeShape::new(tiling.tile)))
             .checked_mul(u128::from(tiling.calls()))

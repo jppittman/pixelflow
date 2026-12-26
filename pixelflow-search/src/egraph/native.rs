@@ -52,7 +52,9 @@ pub mod witness;
 // Shared names used by native modules and by the public facade.
 pub use crate::math::all_rules;
 pub use candidate::CandidateFeatures;
-pub use cost::{CostFunction, CostModel, CostNode, DEFAULT_UNKNOWN_TRIPS, FactorCostModel};
+pub use cost::{
+    CostFunction, CostModel, CostNode, DEFAULT_UNKNOWN_TRIPS, FactorCostModel, OracleCostModel,
+};
 pub use extract::{
     ChoiceCost, ClaimAudit, CostScale, ExtractionObjective, ExtractionReport, SharedPassStats,
 };

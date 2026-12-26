@@ -39,28 +39,29 @@ One invariant governs all layers below:
 
 > **One `linker/` module in `pixelflow-codegen`, pure IR in `pixelflow-ir`, no new crate.**
 > `pixelflow-ir` stays 100% pure IR primitives (`ExprArena`, `Kernel`,
-> `KernelRef`, `Canonical`). The entire `linker/` module — `v1alpha1` ABI,
+> `KernelRef`, `Canonical`). The entire `linker/` module — versioned KernelRef ABI (`v1alpha2` in `linker::v1alpha1`),
 > wire IR codec, `Contract`, `StaticLinker` (inlining + `.o`/`.a`),
 > `DynamicLinker` (`KernelRef` + `.so`/`.dylib`), and native object emission
 > & loading — lives directly in `pixelflow-codegen/src/linker/` (`mod.rs` +
 > `intent.md`). Both `StaticLinker` and `DynamicLinker` share one `Contract`
-> and one registry pair (`KernelStore` for semantic identity + optional IR,
-> `jit_cache::linked` for native entrypoints).
+> and one process-global registry (`LinkRegistry::global()`, which bridges
+> `KernelStore` for semantic identity + optional IR and owns the compiled
+> native-entrypoint index; the legacy `jit_cache/linked.rs` store is retired).
 >
 > For AOT compilation from source, `pixelflow-frontend` (extracted from
 > `pixelflow-compiler`) parses and lowers `.pf` files into `pixelflow-ir`
 > kernels and feeds them into `pixelflow-codegen::linker` to emit `.o`/`.so`
 > artifacts.
 
-### 1.1 Versioning Policy: `linker::v1alpha1` & The Release Switch
+### 1.1 Versioning Policy: `v1alpha2` (`linker::v1alpha1`) & The Release Switch
 
 All wire, C-ABI, and `KernelRef` contract types are exposed under
 `pixelflow_codegen::linker::v1alpha1` and stamped with `ABI_MAGIC` and
-`AbiVersion { major: 1, stage: AbiStage::Alpha(1) }`.
+`AbiVersion { major: 1, stage: AbiStage::Alpha(2) }` (`v1alpha2`).
 
 | Lifecycle Phase | `AbiStage` | Breaking Changes | Compatibility & Rejection Rule |
 |---|---|---|---|
-| **Pre-release (`v1alpha1`)** | `Alpha(1)` | **Allowed & expected.** No legacy compatibility shims are kept. | Loaders enforce strict exact `(major, stage)` equality and reject mismatches cleanly with `LinkerError::VersionMismatch`. |
+| **Pre-release (`v1alpha2`)** | `Alpha(2)` | **Allowed & expected.** No legacy compatibility shims are kept. | Loaders enforce strict exact `(major, stage)` equality and reject mismatches (including `v1alpha1`) cleanly with `LinkerError::VersionMismatch`. |
 | **Released (`v1`, switch flipped)** | `Stable` | **Forbidden within `v1`.** Only backward-compatible additive changes are allowed. | Any breaking change opens `v2alpha1` alongside `v1`; `v1` remains frozen. |
 
 Flipping the release switch is a single explicit transition from
@@ -142,7 +143,7 @@ zero external relocations).
   assuming buffer offset `0` starts on a 4 KiB page boundary. Misalignment
   corrupts constant-pool addressing.
 
-### 2.5 C-Linkable Metadata Descriptor Symbol (`linker::v1alpha1`)
+### 2.5 C-Linkable Metadata Descriptor Symbol (`v1alpha2`)
 
 Any `.o`, `.a`, `.so`, or `.dylib` exports a C-ABI descriptor (`#[repr(C)]`,
 defined in `pixelflow_codegen::linker::v1alpha1`) so any host language
@@ -151,12 +152,12 @@ register kernels:
 
 ```rust
 pub const ABI_MAGIC: [u8; 4] = *b"PFLK";
-pub const MANIFEST_SYMBOL: &str = "pixelflow_manifest_v1alpha1";
+pub const MANIFEST_SYMBOL: &str = "pixelflow_manifest_v1alpha2";
 pub const PARAM_SLOT_DROPPED: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AbiStage {
-    Alpha(u16), // e.g. Alpha(1) => v1alpha1 (pre-release; 1..=32767)
+    Alpha(u16), // e.g. Alpha(2) => v1alpha2 (pre-release; 1..=32767)
     Stable,     // v1 (frozen release switch)
 }
 
@@ -170,9 +171,9 @@ pub struct AbiVersion {
 // where `stage_bits == 0` is `Stable`, and `0x8000 | n` is `Alpha(n)`.
 pub const ABI_VERSION: AbiVersion = AbiVersion {
     major: 1,
-    stage: AbiStage::Alpha(1),
+    stage: AbiStage::Alpha(2),
 };
-pub const ABI_VERSION_TAG: u32 = 0x0001_8001; // v1alpha1
+pub const ABI_VERSION_TAG: u32 = 0x0001_8002; // v1alpha2
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,7 +228,7 @@ pub struct CEntryPoint {
 #[derive(Clone, Copy, Debug)]
 pub struct ExternalKernelDesc {
     pub magic: [u8; 4],         // must equal ABI_MAGIC ("PFLK")
-    pub abi_version: u32,       // must equal ABI_VERSION_TAG (0x0001_8001)
+    pub abi_version: u32,       // must equal ABI_VERSION_TAG (0x0001_8002)
     pub flags: u32,             // bit 0: has_ir_body, bit 1: has_cost_matrix
     pub tables: u32,            // declared table slot count (`ctx[2]`)
     pub uniforms: u32,          // runtime uniform slot count (`ctx[0]`)
@@ -245,7 +246,7 @@ pub struct ExternalKernelDesc {
 }
 
 /// 16-byte `#[repr(C)]` bulk manifest exported as the static data symbol
-/// `pixelflow_manifest_v1alpha1`.
+/// `pixelflow_manifest_v1alpha2`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CManifest {
@@ -255,10 +256,10 @@ pub struct CManifest {
 ```
 
 A shared object or archive exports the static data symbol
-`pixelflow_manifest_v1alpha1` (`MANIFEST_SYMBOL`, typed `CManifest`) for bulk
+`pixelflow_manifest_v1alpha2` (`MANIFEST_SYMBOL`, typed `CManifest`) for bulk
 discovery via `dlsym` or static `extern "C"` linkage. On Mach-O, the object
 writer automatically prefixes the symbol with `_`, which `dlsym` strips so
-callers always look up `"pixelflow_manifest_v1alpha1"`.
+callers always look up `"pixelflow_manifest_v1alpha2"`.
 
 Because emitted `ctx[0]` uniform slots follow canonical first-use order and
 drop unused parameters, C and Rust hosts map declared parameters to runtime
@@ -290,7 +291,7 @@ Inside PixelFlow, three distinct internal contracts sit behind the C ABI.
 The static-link wire format is a versioned envelope around `Term::canonical`
 (`pixelflow-ir/src/key.rs`). All multi-byte integers are little-endian.
 
-#### Canonical Post-Order Node Stream (`ABI_MAGIC` + `ABI_VERSION = v1alpha1`)
+#### Canonical Post-Order Node Stream (`ABI_MAGIC` + `ABI_VERSION = v1alpha2`)
 
 Nodes are emitted in post-order from the root; each node receives a dense
 canonical ID `0, 1, ...` (`u32`) and references only strictly smaller IDs.
@@ -454,7 +455,7 @@ platform sections — no bespoke archive format is required.
 - Descriptor symbols: `pf_desc_<portable_key_hex>_<unit>`.
 - Metadata symbols: `pf_meta_<portable_key_hex>_<unit>` (plus internal
   `pf_name_*`, `pf_pname_*`, `pf_params_*`, `pf_entries_*`, `pf_manifest_ptrs`).
-- Manifest symbol (exported dynamic data symbol): `pixelflow_manifest_v1alpha1`
+- Manifest symbol (exported dynamic data symbol): `pixelflow_manifest_v1alpha2`
   (`MANIFEST_SYMBOL`).
 - **Zero-relocation code body:** inside each `pf_k_*` function, every jump
   and constant-pool load is PC-relative (`emit/asm.rs`). Only the
@@ -466,7 +467,7 @@ platform sections — no bespoke archive format is required.
 
 Both static linking (`.o`/`.a` via `extern "C"`) and dynamic loading
 (`.so`/`.dylib` via `unsafe fn load_shared_object` calling `dlopen`/`dlsym` on
-`pixelflow_manifest_v1alpha1`) feed the exact same atomic two-phase
+`pixelflow_manifest_v1alpha2`) feed the exact same atomic two-phase
 `unsafe fn register_manifest` function:
 
 1. **Validate all descriptors first (zero side effects on failure):**
@@ -488,16 +489,19 @@ Both static linking (`.o`/`.a` via `extern "C"`) and dynamic loading
    - Check all units against `LinkRegistry` (and each other) for semantic
      `Contract` `Collision` (excluding `ExportBinding` names and parameter
      tables) before mutating anything; on any failure, leave `LinkRegistry`
-     and `jit_cache::linked` untouched.
+     untouched.
    - Commit all units (merging both body and native `impls` when upgrading an
      opaque unit), wrap the selected host-tier `Collapse` entrypoint as
      `StaticKernel` (`Pages::Linked`, resident via `RTLD_NODELETE`, never
-     `dlclose`d), install into `jit_cache::linked`, and return one
+     `dlclose`d), install into `LinkRegistry`'s compiled-kernel index
+     (retiring the legacy `jit_cache/linked.rs` store), and return one
      `LoadedExport { export, unit }` per manifest entry.
 
-This directly retires `pixelflow-svg`'s `FrozenLayer` reconstruction hack
-(`pixelflow-graphics/src/svg.rs:432-490`): an AOT SVG layer is simply an
-imported `KernelRef` with `body: Some(...)` and pre-linked `Collapse` impls.
+This retired `pixelflow-svg`'s `FrozenLayer` reconstruction hack
+(`pixelflow-graphics/src/svg.rs`): an AOT SVG painting now serializes directly
+as `v1alpha2` `.pixelflow` metadata + carried piece-row tables, and each
+channel's compiled producer registers through
+`pixelflow_codegen::linker::register_static_units` into `LinkRegistry::global()`.
 
 ---
 
@@ -518,7 +522,7 @@ There is **no** separate `pixelflow-linker` crate:
   object-file, ABI, or C-FFI machinery.
 - **`pixelflow-codegen/src/linker/`** (`mod.rs`, `intent.md`, `v1alpha1.rs`,
   `wire.rs`, `static_link.rs`, `dynamic_link.rs`, plus native `.o`/`.a` and
-  `.so`/`.dylib` emission/loading) owns the entire `v1alpha1` ABI, wire IR
+  `.so`/`.dylib` emission/loading) owns the entire versioned (`v1alpha2`) ABI, wire IR
   codec, `Contract`, `KernelFn` (`unsafe extern "C" fn`), `StaticLinker`,
   and `DynamicLinker`.
 - **`pixelflow-frontend`** (extracted from `pixelflow-compiler`) parses and
@@ -572,16 +576,16 @@ CPU ISA lives exclusively in `pixelflow-codegen/src/mod.rs`.
 
 ## 6. Current Gaps & Compatibility Table
 
-| ABI Component | Status at `ff20cbfd1` | Gap / Planned Slice |
+| ABI Component | Status | Notes / Remaining Slice |
 |---|---|---|
-| `KernelFn` C ABI (`ctx, out, pitch`) | Implemented (`emit/executable.rs`, `emit/select.rs`) | Exported as `unsafe extern "C" fn` under `pixelflow_codegen::linker::v1alpha1` (**Slice 1**). |
-| 4 KiB-aligned PIC emission (`Machine.code`) | Implemented (`emit/asm.rs`, `Page<N>`) | Emitted directly into ELF/Mach-O `.o` sections with `align(4096)` (**Slice 3**). |
-| `Canonical` wire encoder (tags `0..=16`) | Implemented (`pixelflow-ir/src/key.rs`) | Versioned envelope, `PortableKey` (excluding minted IDs), and round-trip decoder (**Slice 1**). |
-| `KernelRef` / `KernelStore` | Mandatory live `Kernel` body; process-local `KernelKey` (`store.rs`) | Split into `Contract` + `Option<Kernel>` + `TargetImpls` (**Slice 2**). |
-| Typed I/O signature on IR / `Ref` | Lives only in `pixelflow-frontend/src/sema/` (`DENOTATION.md` §9) | Carried as `KernelSignature` on `Contract` (**Slice 2**). |
-| `Ref` variance & cost pricing | Walks body (`variance.rs`); `ENode::Ref => 0` (`cost.rs`) + ad-hoc `Prices` (`applications.rs`) | Read `DependencySummary` + sparse `CostMatrix` from `Contract` (**Slice 2**). |
-| `jit_cache` / `link_signature` | Eagerly calls `self.linked()` (`kernel.rs`, `jit_cache.rs`) | Key opaque `Ref`s by `PortableKey` without forcing expansion (**Slice 2**). |
-| `.o`/`.a`/`.so`/`.dylib` emission & loading | Implemented in `pixelflow-codegen::linker` | Object emitter + `dlopen`/static descriptor loader registering into `KernelStore` + `jit_cache::linked` (**Slice 3**). |
-| `kernel!` external `Ref` emission | Panics on `Ref`/`Apply` (`pixelflow-frontend/src/emit/arena.rs`) | Emit portable `ExternalKernelDesc` / `Ref` references (**Slice 3–4**). |
-| L5 `AbiKind::BatchCall` lowering | Unbuilt (`program/lower.rs` panics on surviving `Ref`/`Apply`) | Reserved in `AbiKind`; add call lowering in `pixelflow-codegen` (**Slice 4+**). |
-| Stage 0 → 1 → 2 bootstrap | Unbuilt | `xtask bootstrap` + Stage 2 `build.rs` static linking + fixed-point CI check (**Slice 4**). |
+| `KernelFn` C ABI (`ctx, out, pitch`) | **Implemented** (`emit/executable.rs`, `linker/v1alpha1.rs`) | Exported as `unsafe extern "C" fn` under `pixelflow_codegen::linker::v1alpha1`. |
+| 4 KiB-aligned PIC emission (`Machine.code` → `.o`) | **Implemented** (`emit/asm.rs`, `linker/object.rs`) | Emitted directly into ELF64 / Mach-O64 `.o` sections with `align(4096)` and `pfc` AOT CLI. |
+| `Canonical` wire IR codec (`WireIr`, tags `0..=16`) | **Implemented** (`linker/wire.rs`) | Versioned `v1alpha2` envelope (`Lit::Int` tag 15, `Precision` tag 16), `PortableKey`, validated decoder, and slot-preserving bound-term transport (`write_bound_term`/`read_bound_term`), retiring `jit_cache/archive.rs::read_arena` and `pixelflow-core`'s duplicate `term.rs` wire codec. |
+| Single global registry (`LinkRegistry::global()`) | **Implemented** (`linker/dynamic_link.rs`, `linker/mod.rs`) | Owns `Contract`s, optional IR bodies (bridged to `KernelStore`), `NativeImpl`s, and the compiled-kernel index (`install_compiled`, `linked_tile`), retiring `jit_cache/linked.rs`, `Cache.linked`, and `aot::link`. Atomic validation rejects bad digests, forged keys, and foreign-tier-only payloads before mutating registry state. |
+| Typed I/O signature & `CostMatrix` on `Contract` | **Implemented** (`linker/v1alpha1.rs`, `linker/object.rs`) | `KernelSignature`, `DependencySummary`, and `CostMatrix` losslessly unified onto `pixelflow_ir::operations::OperationMatrix` (`u128` counts preserving fold trips; bumped ABI to `v1alpha2` so `v1alpha1` blobs fail with `VersionMismatch`). |
+| E-graph LTO (`LinkOracle` seam) | **Implemented** (`pixelflow-search/src/runtime/tiles/invocation.rs`, `egraph/cost.rs`, `linker/dynamic_link.rs`) | `CostModel::with_oracle`, `Prices`, `TileWork` inventory, `ApplicationSearch`, and `impl LinkOracle for LinkRegistry` price `ENode::Ref` in O(1) from ABI `CostMatrix` + `call_overhead`, refuse opaque inlining, and return `OptimizationError::OpaqueRef` under `Dwrt` with zero `pixelflow-search → pixelflow-codegen` dependency. |
+| `.o`/`.a`/`.so`/`.dylib` emission, `dlopen` & build-time linking | **Implemented** (`linker/object.rs`, `linker/loader.rs`, `linker/dynamic_link.rs`, `pfc`) | `load_shared_object`, `register_manifest`, and target-portable `register_static_units` all register into `LinkRegistry`. `pixelflow-svg` (`include_svg!`) is migrated off `FrozenLayer`/`aot::link`; same-host `SceneLibrary` keeps its exact CPU-feature check via `aot::host_slot`/`aot::resident`. |
+| `kernel!` external `Ref` emission | **Planned** (`pixelflow-frontend/src/emit/arena.rs`) | Emit portable `ExternalKernelDesc` / `Ref` references for cross-unit macro calls (**Next slice**). |
+| L5 `AbiKind::BatchCall` & `ExtentSpec::Dynamic` | **Reserved** (`v1alpha1.rs`; `program/lower.rs` requires inlining for surviving `Ref`/`Apply`) | Reserved in `AbiKind` / `ExtentSpec`; add intra-loop SIMD batch call lowering and dynamic-extent codegen (**Next slice**). |
+| Unloadable shared libraries (`Pages::Dynamic`) | **Deferred** (`linker/loader.rs` uses `RTLD_NODELETE` / `Pages::Linked`) | Keep loaded shared libraries process-resident until an `Arc`-backed handle variant is needed. |
+| Stage 0 → 1 → 2 self-hosted bootstrap | **Planned** | `xtask bootstrap` + Stage 2 `build.rs` static linking + fixed-point CI check (**Bootstrap slice**). |

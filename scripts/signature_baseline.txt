@@ -9,7 +9,6 @@ core-term/src/term/screen.rs clear_line_segment like
 core-term/src/term/screen.rs delete_chars_in_line like
 core-term/src/term/screen.rs insert_blank_chars_in_line like
 core-term/src/term/screen.rs write_ascii arguments
-pixelflow-codegen/src/aot.rs link arguments
 pixelflow-codegen/src/emit/aarch64.rs alu arguments
 pixelflow-codegen/src/emit/aarch64.rs reach arguments
 pixelflow-codegen/src/emit/aarch64.rs repeat arguments
@@ -45,7 +44,6 @@ pixelflow-codegen/src/emit/x86_64.rs vsib like
 pixelflow-codegen/src/emit/x86_64.rs vsib_scaled4 like
 pixelflow-codegen/src/emit/x86_64.rs vsib_scaled4_masked arguments
 pixelflow-codegen/src/emit/x86_64.rs vsib_scaled4_masked like
-pixelflow-codegen/src/jit_cache/linked.rs install arguments
 pixelflow-codegen/src/metal/mod.rs emit_grid arguments
 pixelflow-codegen/src/metal/mod.rs link arguments
 pixelflow-codegen/src/metal/mod.rs pf_dispatch arguments
@@ -69,7 +67,6 @@ pixelflow-codegen/src/shader.rs next_fold like
 pixelflow-codegen/src/shader.rs repeat arguments
 pixelflow-codegen/src/shader.rs sample arguments
 pixelflow-codegen/src/shader.rs select like
-pixelflow-codegen/src/web/aot.rs link arguments
 pixelflow-codegen/src/web/executable.rs invoke arguments
 pixelflow-codegen/src/web/wasm.rs next_fold arguments
 pixelflow-codegen/src/web/wasm.rs next_fold like
@@ -83,8 +80,6 @@ pixelflow-codegen/src/webgpu/mod.rs pf_wg_render like
 pixelflow-codegen/src/webgpu/mod.rs pf_wg_submit arguments
 pixelflow-codegen/src/wgsl.rs select like
 pixelflow-codegen/src/wgsl_compute.rs compute arguments
-pixelflow-frontend/src/emit/host.rs entry_arena arguments
-pixelflow-frontend/src/lower/walk.rs lower_with arguments
 pixelflow-core/src/harmonics.rs project like
 pixelflow-core/src/lattice/backend/cpu.rs collapse_periodic arguments
 pixelflow-core/src/lattice/cell_grid.rs collapse_channel_rows arguments
@@ -128,6 +123,8 @@ pixelflow-core/src/raster/mod.rs render arguments
 pixelflow-core/src/raster/mod.rs write arguments
 pixelflow-core/src/raster/mod.rs write arguments
 pixelflow-core/src/raster/mod.rs write arguments
+pixelflow-frontend/src/emit/host.rs entry_arena arguments
+pixelflow-frontend/src/lower/walk.rs lower_with arguments
 pixelflow-graphics/src/colors.rs ColorCube arguments
 pixelflow-graphics/src/colors.rs ColorCube like
 pixelflow-graphics/src/colors.rs new arguments
