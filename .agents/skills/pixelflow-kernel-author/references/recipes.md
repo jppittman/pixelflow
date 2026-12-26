@@ -42,7 +42,7 @@ const H: u32 = 240;
 
 kernel! {
     const TAU: f32 = 6.2831855;
-    const REACH: f32 = 2.0; // half a pixel of antialiasing, rounded up
+    const REACH: f32 = 1.0; // the antialiasing ramp reaches half a pixel past the edge
 
     /// Signed distance to a ring about (0, 0) whose radius breathes with `t`.
     /// An entry returning `f32` takes a host kernel as `impl Fn(f32, f32) -> f32`.
@@ -208,16 +208,21 @@ kernel! {
   With a literal bound, `compile_scene` computes terms that depend only on the
   index (the `cos`/`sin` above) once, in a table. With a run-time bound
   (`n: usize`) they are recomputed for every pixel: the same 24-petal picture
-  measured 2.05 ms per frame with a literal bound and 4.15 ms with `n: usize`.
+  measured 2.05 ms per 320×240 frame with a literal bound and 4.15 ms with
+  `n: usize` (27 and 54 ns per pixel; all fold figures here are that frame).
 - **A run-time count in a colour scene** has one route today: an entry
   `pub fn scales(n: usize) -> f32`, compiled with
   `render::scene::compile_platform_packed(&color, [w, h])`, rebound with
   `ScalesArgs { n }.write_into(&mut block)` on `program.block()`, drawn as
   `Scene::Packed(program.frame_with(&block))`. It skips the scene planner, so
   use it only for this.
-- **A fold costs its body once per index per pixel.** Guard the body
-  (`if near { .. } else { identity }`) when each copy covers a small part of
-  the frame. For many identical copies that do not overlap, fold the plane
+- **A fold costs its body once per index per pixel.** When each copy covers a
+  small part of the frame, guard the body: `if near { copy } else { identity }`
+  (identity is `f32::NEG_INFINITY` for `max`, `0.0` for a sum). Make `near` a
+  cheap test that does not need the copy's own `sin`/`cos`, for example the
+  angle of `(X, Y)` against the copy's sector, or a radius band. An `if` arm
+  is skipped for a SIMD batch that lies wholly outside its condition, a whole
+  fold included. This took a 24-copy ring from 3.6 ms to 1.5 ms. For many identical copies that do not overlap, fold the plane
   instead of the shape: `Map::fold_radial(n)` draws one copy in one sector and
   costs the same for any `n`. It pays off only when `n` is large: 24 copies
   measured 1.0 ms against 2.05 ms for the literal-bound fold, while for 5
@@ -225,7 +230,11 @@ kernel! {
 - **The monoids are sum, product, min, max, any, all.** There is no "over"
   fold. `max` of coverages gives a union with exact outer edges; where copies
   of different brightness overlap, the brighter wins and the inner edge is
-  not antialiased.
+  not antialiased. For painter order, fold the *index*: a `max` fold of
+  `if covered_i { i as f32 } else { -1.0 }` finds the topmost copy, and the
+  shape is then evaluated once more at that index (a helper taking the index
+  as `f32`); a second fold for the next copy down gives the antialiased inner
+  edge.
 
 ## 5. What a frame should cost
 
