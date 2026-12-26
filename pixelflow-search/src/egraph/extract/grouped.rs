@@ -27,13 +27,31 @@ impl<S: Settling> Settlement<'_, S> {
             if edits.len() < 2 {
                 continue;
             }
+            let before = self.pricer.progress().trials.get();
             let accepted = self.try_group(&edits, affected)?;
+            let progress = self.pricer.progress();
             if std::env::var_os("PF_PATH_AUDIT").is_some() {
-                eprintln!(
-                    "STORAGE_GROUP {} {} {accepted}",
-                    proposal.len(),
-                    edits.len()
-                );
+                if before == progress.trials.get() {
+                    let reason = if progress.exhausted.get() {
+                        "allowance"
+                    } else {
+                        "dependency"
+                    };
+                    eprintln!(
+                        "STORAGE_GROUP_SKIP {} {} {reason}",
+                        proposal.len(),
+                        edits.len()
+                    );
+                } else {
+                    eprintln!(
+                        "STORAGE_GROUP {} {} {accepted}",
+                        proposal.len(),
+                        edits.len()
+                    );
+                }
+            }
+            if progress.exhausted.get() {
+                return Some(false);
             }
             if accepted {
                 return Some(true);

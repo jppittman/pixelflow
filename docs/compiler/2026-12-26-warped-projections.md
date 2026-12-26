@@ -98,3 +98,14 @@ discovery. BODY_MAP links original nodes to compacted IDs. BODY_GUARD
 reports the estimated fallback work. WARP_WIN and STORAGE_GROUP record
 selection and grouped trials. The search can exhaust its effort allowance
 before coordinated trials, so check the log for actual attempts.
+
+Each coordinated trial starts from the current live root. The shared pass
+tries related material outputs first and gives existing exact table groups
+their own turn. If either wins, rebuild reachability before any subsequent
+trial. They draw on the same finite refinement allowance. This order is a
+scheduling choice. It can change the last edit reached under a tight budget.
+STORAGE_PRODUCTS reports the number and maximum width of the proposals.
+STORAGE_GROUP counts an actual comparison. STORAGE_GROUP_SKIP distinguishes a
+dependency that needs another ordering from an exhausted budget. The group
+refinement is bounded and leaves the other representation selectable at
+each individual site.

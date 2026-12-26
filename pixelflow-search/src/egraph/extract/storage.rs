@@ -1421,6 +1421,13 @@ pub(crate) fn frame(
         frozen.problem(),
         blended.into_iter().map(|(r, _)| r).collect(),
     );
+    if !edits.is_empty() && std::env::var_os("PF_PATH_AUDIT").is_some() {
+        eprintln!(
+            "STORAGE_PRODUCTS {} {}",
+            edits.len(),
+            edits.iter().map(Vec::len).max().expect("product")
+        );
+    }
     let problem = frozen.problem().with_edits(&edits);
     let picked = extract_dag_over(
         problem,

@@ -325,7 +325,8 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
         let mut outside = Vec::new();
         let mut history = None;
         let mut first = true;
-        let mut check_families = true;
+        let mut check_products = !self.problem.edits().is_empty();
+        let mut check_tables = true;
         let mut cursor = 0;
         let mut positions = graph.table(0usize);
         let mut prefix = Vec::new();
@@ -368,21 +369,24 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             }) {
                 return Some(());
             }
-            if check_families {
-                check_families = false;
-                if self.coalesce_reads(&eligible, ReadScope::SharedTables, affected)?
-                    || self.coordinated_reads(&active, affected)?
-                {
-                    for live in todo.drain(..) {
-                        active[live] = false;
-                    }
-                    active[root] = true;
-                    todo.push(root);
-                    prefix.clear();
-                    cursor = 0;
-                    first = false;
-                    continue;
+            // An accepted family changes reachability. Rebuild it before
+            // asking the next family. Only consume a turn when that family
+            // actually runs, even when the first edit succeeds.
+            let product_changed = core::mem::take(&mut check_products)
+                && self.coordinated_reads(&active, affected)?;
+            if product_changed
+                || (core::mem::take(&mut check_tables)
+                    && self.coalesce_reads(&eligible, ReadScope::SharedTables, affected)?)
+            {
+                for live in todo.drain(..) {
+                    active[live] = false;
                 }
+                active[root] = true;
+                todo.push(root);
+                prefix.clear();
+                cursor = 0;
+                first = false;
+                continue;
             }
             let mut changed = false;
             let mut frontier = Frontier::new(self, &todo, history);
