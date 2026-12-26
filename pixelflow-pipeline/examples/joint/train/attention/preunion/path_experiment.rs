@@ -180,11 +180,13 @@ pub(super) fn run(mode: &str, dir: &Path) {
         "paths-fit" => train(dir),
         "paths-corpus" => corpus(dir, Inventory::First),
         "paths-trajectory" => corpus(dir, Inventory::Trajectory),
+        "paths-exposure" => corpus(dir, Inventory::Exposure),
         _ => panic!("unknown path experiment {mode}"),
     }
 }
 
 struct Credit {
+    inventory: Inventory,
     clock: BenchSession,
     out: File,
     pairs: Vec<Pair>,
@@ -220,7 +222,21 @@ impl Credit {
         } else {
             candidates.len()
         };
-        for other in candidates.iter().rev().filter(|a| *a != chosen).take(take) {
+        let tail = candidates.iter().rev().filter(|a| *a != chosen);
+        // Change the sampling distribution only. Keep the same number of
+        // trials, and never use clocks or a held-out scene to select a fork.
+        let contrast = if matches!(self.inventory, Inventory::Exposure) {
+            let enabled = |c: &Choice| c.key.support.iter().any(|(path, _)| path[0] == 3);
+            let baseline = enabled(chosen);
+            tail.clone().find(|a| enabled(a) != baseline)
+        } else {
+            None
+        };
+        for other in contrast
+            .into_iter()
+            .chain(tail.filter(|a| Some(*a) != contrast))
+            .take(take)
+        {
             let mut next = prefix.to_vec();
             next.push(other.clone());
             let second = control.run(src, &next);
@@ -336,6 +352,7 @@ impl Credit {
 
 fn train(dir: &Path) {
     let mut credit = Credit {
+        inventory: Inventory::First,
         clock: crate::joint::calibrated(),
         out: File::create_new(dir.join("pairs.jsonl")).expect("new fork log"),
         pairs: Vec::new(),
@@ -403,10 +420,12 @@ fn train(dir: &Path) {
 enum Inventory {
     First,
     Trajectory,
+    Exposure,
 }
 
 fn corpus(dir: &Path, inventory: Inventory) {
     let mut credit = Credit {
+        inventory,
         clock: crate::joint::calibrated(),
         out: File::create_new(dir.join("corpus.jsonl")).expect("new fork log"),
         pairs: vec![],
@@ -425,7 +444,7 @@ fn corpus(dir: &Path, inventory: Inventory) {
     for src in &inputs {
         eprintln!("PATH_TRAIN {}", src.name);
         credit.forks(src, &control, &[]);
-        if let Inventory::Trajectory = inventory {
+        if !matches!(inventory, Inventory::First) {
             // Each snapshot has one budget query. Reproduce the neutral
             // path to every later snapshot, then intervene once there.
             let seed = control.run(src, &[]);

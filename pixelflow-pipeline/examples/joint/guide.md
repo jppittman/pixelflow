@@ -829,3 +829,10 @@ keeps the neutral prefix, checks all proposal batches through the fork,
 and changes one action before continuing with the same policy. A commit
 within a batch is not a new scoring context. The recorded `index` gives
 the first changed commit, with zero for the first decision.
+
+The `paths-exposure` inventory uses the same neutral prefixes and trial
+count as `paths-trajectory`. Where available, one challenger differs from
+the incumbent in whether the declaration proves a later match. This is
+an intervention on the sampling policy. Both heads see the same pairs,
+the ordinary matcher still owns legality, and the second match need
+not survive the other edits in the batch.
