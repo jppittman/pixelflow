@@ -377,6 +377,50 @@ mod tests {
         }
     }
 
+    // The recorded register costs belong to the Apple Silicon training host.
+    // Exercise the three saved extraction rows against the test host's own
+    // calibration. Full-checkpoint replay still requires a matching target.
+    fn extraction_fixture(mut local: Local) -> Joint {
+        const ROWS: [&str; 3] = [
+            "costs.extraction.run_shared",
+            "costs.extraction.keep_tree",
+            "costs.extraction.choice",
+        ];
+        #[derive(Deserialize)]
+        struct Template {
+            values: Vec<(String, String, u32, u32)>,
+        }
+
+        let saved: Template =
+            serde_json::from_value(serde_json::to_value(&local.template).unwrap()).unwrap();
+        let stock = platform_search_model().coefficients();
+        let mut prices = BTreeMap::new();
+        for (row, col, base, replacement) in saved.values {
+            if ROWS.contains(&row.as_str()) {
+                assert!(
+                    prices.insert((row, col), (base, replacement)).is_none(),
+                    "duplicate extraction price"
+                );
+            }
+        }
+        let mut alt = stock.clone();
+        for (&(row, col), value) in &mut alt {
+            if ROWS.contains(&row) {
+                let (base, replacement) = prices
+                    .remove(&(row.to_owned(), col.to_owned()))
+                    .expect("missing extraction price");
+                assert_eq!(*value, base, "changed extraction prior {row}.{col}");
+                *value = replacement;
+            } else if !budget(row) {
+                *value ^= 1;
+            }
+        }
+        assert!(prices.is_empty(), "unknown extraction prices {prices:?}");
+        local.template = Policy::new(&stock, &alt);
+        local.gates.retain(|g| ROWS.contains(&g.row.as_str()));
+        Joint::new(local)
+    }
+
     #[test]
     fn adaptive_pair_preserves_edit_rank_and_switches_shared_pricing() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/joint/checkpoints/adaptive");
@@ -389,9 +433,8 @@ mod tests {
             joint
         });
         assert_eq!(original.prices, adaptive.prices);
-        // Keep the target's structural costs on non-NEON test hosts.
         let [old, new] = [original, adaptive].map(|joint| {
-            let model = Joint::new(joint.local).static_model();
+            let model = extraction_fixture(joint.local).static_model();
             let local = model.focused_query("extract", &|_| panic!("static gate probed the graph"));
             local.costs.extraction.clone()
         });
