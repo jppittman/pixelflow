@@ -194,11 +194,36 @@ fn mode(d: &Path, label: &str) -> Local {
         _ => panic!("bad policy {label}"),
     }
 }
+const PRICED: &[&str] = &[
+    "priced-platform",
+    "priced-base",
+    "priced-static",
+    "priced-prices",
+    "priced-stack",
+    "priced-fitted",
+    "priced-joint",
+];
+
+fn model_for(d: &Path, label: &str) -> SearchModel {
+    if let Some(name) = label.strip_prefix("priced-") {
+        assert!(
+            PRICED.contains(&label) || label == "priced-transfer",
+            "unknown static checkpoint {name}"
+        );
+        let p: pixelflow_codegen::dag_attention::local::platform::Joint = serde_json::from_str(
+            &read_to_string(d.join(format!("{name}.json"))).expect("missing priced policy"),
+        )
+        .expect("invalid priced policy");
+        p.static_model()
+    } else {
+        mode(d, label).model()
+    }
+}
 fn single(d: &Path, label: &str) {
-    let model = mode(d, label).model();
+    let model = model_for(d, label);
     let rank = Rank::load(d);
     let job = Job {
-        rank: (label != "rows-platform").then_some(&rank),
+        rank: (!matches!(label, "rows-platform" | "priced-platform")).then_some(&rank),
     };
     let block: usize = std::env::var("PF_COMPARE_BLOCK").unwrap().parse().unwrap();
     let inputs = evaluation();
@@ -235,16 +260,15 @@ fn single(d: &Path, label: &str) {
         );
     }
 }
-fn audit(d: &Path) {
+fn audit(d: &Path, arms: &[&str]) {
     let rank = Rank::load(d);
     let inputs = evaluation();
     create_dir(d.join("images")).unwrap();
     let mut log = File::create_new(d.join("coverage.jsonl")).unwrap();
-    for label in ["rows-platform", "rows-base", "rows-static", "rows"] {
-        let p = mode(d, label);
-        let m = p.model();
+    for &label in arms {
+        let m = model_for(d, label);
         let job = Job {
-            rank: (label != "rows-platform").then_some(&rank),
+            rank: (!matches!(label, "rows-platform" | "priced-platform")).then_some(&rank),
         };
         let mut ranked = 0;
         for src in &inputs {
@@ -278,7 +302,17 @@ pub(super) fn run(mode: &str, d: &Path) {
         "rows-index-mixed" => census::inventory(d, census::TrainingSet::Mixed),
         "rows-fit" => learn::fit(d),
         "rows-contrast" => learn::contrast(d),
-        "rows-audit" => audit(d),
+        "rows-audit" => audit(d, &["rows-platform", "rows-base", "rows-static", "rows"]),
+        "rows-static-prices" => learn::priced::fit(d),
+        "rows-priced-audit" => audit(d, PRICED),
+        "rows-priced-transfer-audit" => audit(d, &[PRICED, &["priced-transfer"]].concat()),
+        s if s.starts_with("rows-priced-") && s.ends_with("-single") => single(
+            d,
+            s.strip_prefix("rows-")
+                .unwrap()
+                .strip_suffix("-single")
+                .unwrap(),
+        ),
         s if s.ends_with("-single") => single(d, s.strip_suffix("-single").unwrap()),
         _ => panic!("unknown registry experiment {mode}"),
     }

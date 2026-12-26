@@ -3,6 +3,7 @@
 //! positions in the sparse fitted column. No global buckets or DAG expansion.
 use super::{Policy, budget, frame_prior, learned_frame_prior};
 mod members;
+pub mod platform;
 use pixelflow_search::egraph::decision::{
     SearchModel,
     focus::{Edits, Probe},
@@ -116,8 +117,6 @@ impl Local {
     /// attempts to learn a fixed search ceiling.
     #[must_use]
     pub fn model(&self) -> SearchModel {
-        assert_eq!(self.local_revision, 1, "unsupported local policy");
-        self.template.validate();
         let base = match self.template.frame {
             Some(version) => {
                 assert_eq!(version, frame_prior(), "wrong frame prior");
@@ -125,6 +124,12 @@ impl Local {
             }
             None => crate::platform_search_model(),
         };
+        self.bind(base.clone())
+    }
+
+    fn bind(&self, mut prior: SearchModel) -> SearchModel {
+        assert_eq!(self.local_revision, 1, "unsupported local policy");
+        self.template.validate();
         assert!(
             self.template.fixed_caps,
             "local policy requires fixed limits"
@@ -136,7 +141,6 @@ impl Local {
                 .all(|c| !c.bias && c.bits == [0; 8]),
             "legacy global gates in local template"
         );
-        let mut prior = base.clone();
         prior.exploration.applications = pixelflow_search::egraph::decision::allowance::Weights {
             fixed: self.applications.get(),
             classes: 0,

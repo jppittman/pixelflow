@@ -645,3 +645,55 @@ polarities of the original path and a constant intervention with the fitted
 policy in the same training cases. Use a fresh `contrast.jsonl` and
 `contrast.json` for this diagnostic. Compare the resulting checkpoint
 with `rows.json` before attributing any change to the extra probes.
+
+### Static decisions with independently fitted platform prices
+
+Reproduce with the release `joint_credit` example and the CPU training
+inventory above. Start a fresh directory containing the frozen `rank.json`
+and `rows-static.json` from the same stock policy and rule vocabulary.
+Do not reuse a directory containing a previous timing run.
+
+```sh
+export PIXELFLOW_SATURATION_CEILING_MS=15000
+"$lab" preunion rows-index "$rows"
+"$lab" preunion rows-static-prices "$rows"
+"$lab" preunion rows-priced-audit "$rows"
+for arm in platform base static prices stack fitted joint; do
+    PF_COMPARE_BLOCK=0 "$lab" preunion "rows-priced-${arm}-single" "$rows"
+done
+```
+
+For each training step, render the incumbent and cross a proposed integer
+platform price with a static row toggle in the same supported scenes. The
+four complete programs share the frozen edit ranker and compiler limits.
+Use the existing paired clock and Boolean regret calculation. Keep the
+incumbent unless a change reduces aggregate regret in two timing windows.
+The two shuffled passes sample up to four contexts per pair. The result
+is a local fit, with no claim of optimality. The replay uses all CPU
+training scenes. Training writes the costs, emitted program equivalence
+groups, individual clocks, row coverage and accepted changes to
+`joint.jsonl`. The separate coverage replay must reconstruct the same
+archive as each uninstrumented program.
+
+Each output is a `local::platform::Joint` checkpoint. `static_model()`
+validates the ordered platform vector and requires constant row gates.
+Prices supply the optimizer's operation costs, call costs and allocator
+defaults. An active static cell overrides its named coefficient at that
+scope. On overlap, the scope wins. Empty gates retain the fitted platform.
+Search limits remain fixed. The edit ranker is a separate input.
+
+| Arm | Edit ranker | Static rows | Platform vector |
+| --- | --- | --- | --- |
+| platform | none | none | stock |
+| base | frozen | none | stock |
+| static | frozen | initial | stock |
+| prices | frozen | none | fitted |
+| stack | frozen | initial | fitted |
+| fitted | frozen | refitted | stock |
+| joint | frozen | refitted | fitted |
+
+To include an earlier price vector as a transfer control, copy its
+`prices` into a copy of `static.json` named `transfer.json`. Use
+`rows-priced-transfer-audit` in place of `rows-priced-audit` and include
+`transfer` in the timing rotation. Each audit creates a fresh image
+directory. Each single run checks against its corresponding saved archive.

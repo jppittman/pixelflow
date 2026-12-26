@@ -3,6 +3,7 @@
 use super::*;
 use crate::joint::factorial::{Table, classes};
 use census::Case;
+pub(super) mod priced;
 
 #[derive(Serialize, Clone)]
 struct Direction {
@@ -229,7 +230,7 @@ impl Lab<'_> {
     fn trial(&mut self, case: &Case, policy: &[Local; 4], seed: u64) -> Outcome {
         let seen: [_; 4] = std::array::from_fn(|_| Arc::new(Mutex::new(census::Visit::default())));
         let i = case.index;
-        let mut extra = self.aux.as_mut();
+        let extra = self.aux.as_ref();
         let models: [_; 4] = std::array::from_fn(|k| {
             if !case.auxiliary {
                 return policy[k].model();
@@ -238,6 +239,18 @@ impl Lab<'_> {
             let model = census::at(policy[k].clone(), prior).model();
             census::observe(model, seen[k].clone())
         });
+        self.measure(case, &models, seen, seed)
+    }
+
+    fn measure(
+        &mut self,
+        case: &Case,
+        models: &[SearchModel; 4],
+        seen: [Arc<Mutex<census::Visit>>; 4],
+        seed: u64,
+    ) -> Outcome {
+        let i = case.index;
+        let mut extra = self.aux.as_mut();
         let mut charged = vec![];
         let mut table = if case.auxiliary {
             let aux = extra.as_mut().expect("mixed inventory missing");
