@@ -46,7 +46,7 @@ impl Span {
         Self(lo, a.max(b).next_up())
     }
 
-    fn infer(n: Term<'_>, bounds: &Enclosures<'_>) -> Self {
+    fn infer(n: Term<'_>, bounds: &Enclosures<'_>, exact: bool) -> Self {
         let values = &bounds.values;
         let extent = bounds.extent;
         use OpKind::*;
@@ -58,7 +58,7 @@ impl Span {
             ExprData::Const(Lit::Real(c)) if c.is_finite() => Self(c, c),
             ExprData::Op(op) => match op {
                 Add => x().plus(y()),
-                Sub if norm::reflection(bounds, k[0], k[1]) => Self::UNIT,
+                Sub if exact && norm::reflection(bounds, k[0], k[1]) => Self::UNIT,
                 Sub => x().plus(y().neg()),
                 Neg => x().neg(),
                 Abs => Self(0., (-x().0).max(x().1)),
@@ -79,10 +79,10 @@ impl Span {
                     Self(x().0.sqrt().next_down().max(0.), x().1.sqrt().next_up())
                 }
                 Mul if k[0] == k[1] => x().square(),
-                Mul if smooth(k[0], k[1], values) => Self(0., 1.),
+                Mul if exact && smooth(k[0], k[1], values) => Self(0., 1.),
                 Mul => {
                     // (a*x)*x has the sign of a, even across a zero crossing.
-                    if k[0].kind() == Mul {
+                    if exact && k[0].kind() == Mul {
                         let m = k[0].kids();
                         if m[1] == k[1] {
                             return values[m[0]].times(y().square());
@@ -91,7 +91,7 @@ impl Span {
                     x().times(y())
                 }
                 MulAdd => x().times(y()).plus(values[k[2]]),
-                Div if y().0 > 0. && normalized(bounds, k[0], k[1]) => Self::UNIT,
+                Div if exact && y().0 > 0. && normalized(bounds, k[0], k[1]) => Self::UNIT,
                 Div if y().0 > 0. || y().1 < 0. => {
                     x().times(Self(y().1.recip().next_down(), y().0.recip().next_up()))
                 }
@@ -167,9 +167,123 @@ impl<'a> Enclosures<'a> {
         }
     }
     pub(super) fn visit(&mut self, n: Term<'a>) {
-        self.values[n] = Span::infer(n, self);
+        self.values[n] = Span::infer(n, self, true);
     }
     pub(super) fn support(&self, id: ExprId) -> Option<[i64; 2]> {
         self.values[self.arena.at(id)].support()
+    }
+}
+
+impl Enclosures<'_> {
+    // A visible sample must be demanded by at least one path to the root.
+    // A whole slab may be omitted only if every replaced value becomes
+    // irrelevant, including the opacity or guard producing that result.
+    // Vary the companion axis freely. On the exterior the outermost texel
+    // centers and every convex interpolation of them lie in the same hull.
+    pub(super) fn visible(
+        &self,
+        root: ExprId,
+        args: [ExprId; 2],
+        sites: &std::collections::BTreeSet<ExprId>,
+    ) -> [[i64; 2]; 2] {
+        let a = self.arena;
+        let mut facts = Enclosures::new(a, self.extent);
+        let mut active = a.dag().side_table(false);
+        let mut cut = a.dag().side_table(false);
+        for &id in sites {
+            cut[a.at(id)] = true;
+        }
+        let mut live = a.dag().side_table(false);
+        for n in a.at(root).descendants() {
+            live[n] = true;
+        }
+        let mut dependent = a.dag().side_table(false);
+        let mut changed = a.dag().side_table(false);
+        let mut suffix = Vec::new();
+        for n in a.dag().iter().filter(|n| live[*n]) {
+            dependent[n] = args.contains(&a.id_of(n)) || n.children().any(|c| dependent[c]);
+            if dependent[n] {
+                // A producer can move anywhere inside its interval.
+                // Identities spanning the producer and its caller (unit
+                // normals, reflections, smoothsteps) no longer follow.
+                let exact = n.children().all(|c| !changed[c]);
+                changed[n] = cut[n] || !exact;
+                suffix.push((n, exact));
+            } else {
+                facts.values[n] = self.values[n];
+            }
+        }
+        let mut exterior = |axis: usize, interval: Span| {
+            for &(n, exact) in &suffix {
+                let id = a.id_of(n);
+                let range = if id == args[axis] {
+                    interval
+                } else if id == args[1 - axis] {
+                    Span::ANY
+                } else if n.kind() == OpKind::Mul
+                    && n.children().any(|c| {
+                        let s = facts.values[c];
+                        s.0 == 0. && s.1 == 0.
+                    })
+                {
+                    Span(0., 0.)
+                } else {
+                    Span::infer(n, &facts, exact)
+                };
+                facts.values[n] = range;
+                active[n] = cut[n] || (range.0 != range.1 && n.children().any(|c| active[c]));
+            }
+            !active[a.at(root)]
+        };
+        std::array::from_fn(|axis| {
+            let [mut lo, mut hi] = self.support(args[axis]).expect("finite projection");
+            let mut r = 1;
+            while r < -lo {
+                if exterior(axis, Span(f32::NEG_INFINITY, -(r as f32))) {
+                    lo = -r;
+                    break;
+                }
+                r *= 2;
+            }
+            r = 1;
+            while r < hi {
+                if exterior(axis, Span(r as f32, f32::INFINITY)) {
+                    hi = r;
+                    break;
+                }
+                r *= 2;
+            }
+            [lo, hi]
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn a_reconstructed_denominator_no_longer_normalizes_its_numerator() {
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let u = x.add(&y);
+        let norm = u.mul(&u).add(&Kernel::constant(1.)).sqrt();
+        let value = u
+            .div(&norm)
+            .sub(&Kernel::constant(2.))
+            .max(&Kernel::constant(0.));
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(value.term());
+        let cut = arena.splice_term(norm.term());
+        let args = [x, y].map(|k| arena.splice_term(k.term()));
+        let mut ranges = Enclosures::new(&arena, [256, 128]);
+        for n in arena.dag().iter() {
+            ranges.visit(n);
+        }
+        assert_eq!(
+            ranges.visible(root, args, &BTreeSet::from([cut])),
+            [[0, 256], [0, 128]]
+        );
     }
 }
