@@ -9,6 +9,16 @@ resolver = "2"
 [profile.dev]
 opt-level = 0
 panic = "abort"
+# macOS defaults to `split-debuginfo = "unpacked"`, which leaves debuginfo in
+# the object files. Cargo then keeps them, and with incremental on every rebuild
+# adds a new set without collecting the old one: a target directory grew by
+# about 300 MB per edit to pixelflow-search. "off" is already Linux's default.
+# On macOS it costs backtraces their line numbers, not their function names, and
+# panics still name file and line. To debug there, use a separate target
+# directory with `CARGO_PROFILE_DEV_DEBUG=2` and
+# `CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=unpacked`.
+debug = "line-tables-only"
+split-debuginfo = "off"
 
 # The optimizing compiler, optimized. Nearly every test bakes a kernel, so a
 # test run is mostly these three crates saturating, extracting and emitting,
