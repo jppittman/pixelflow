@@ -163,6 +163,13 @@ let scene = floor.select(&wet_floor, &sky(&ray));
 - **Bounded `Shape` combinators:** `circle`, `ellipse`, `diamond`, `capsule`, `rectangle`, `petal`, plus `.at`, `.mirrored`, `.union`, `.excluding`, `.expand`, `.metric`, `.indexed`, `.stroke`, `.above`, `.below`, `.left_of`, `.flutter`.
 - **Guarded evaluation:** `Point::new(&x, &y, scale).surface(|p| ...)`, `Samples::{hit, glow}`, `Hit::{weighted, over}`, `Surface::select(&background)` — skips all shaded material outside the combined AA + glow bounding box.
 
+**Read before choosing a shape:**
+- `paint(material, &d, &back)` and `crisp(&d)` are `(0.5 - d).clamp(0, 1)`: a one-pixel edge **only** when `d` is a pixel-space Euclidean distance. `aa(&d)` divides by the gradient length first; use it for any scaled, squashed or warped distance.
+- `circle`, `capsule` are true distances. `ellipse(radius, y_scale)` is a circle with `Y` scaled (`hypot(x, y·y_scale) − radius`): its edge ramp and its `glow` radius are stretched by `1/y_scale` along `Y`. `rectangle` and `diamond` are max-norm / L1 fields: exact on their edges, not Euclidean outside the corners.
+- There is no rounded rectangle. `rectangle(..).expand(r)` grows the box and leaves the corners square. Write the closed form in `kernel!` ([recipes.md](./recipes.md) recipe 3) or union a `rectangle` with two `capsule`s.
+- `Point::surface` bounds come only from `Shape`s. A `kernel!` distance or an `Outline` coverage cannot be passed to `p.hit` and does not widen the box.
+- `union` is `min` of distances: a glow around a union shows a crease where the two shapes meet.
+
 ```rust
 use pixelflow_graphics::sdf::{Point, circle};
 

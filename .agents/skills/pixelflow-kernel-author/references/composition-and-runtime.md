@@ -20,6 +20,9 @@ Kernel ──Lattice::compile / Manifold::compile──▶ Manifold ──Lattic
 | `Lattice::index(n).bake(&k)` | Single row `(0..n, Y = 0)` | `DiscreteManifold` |
 | `Lattice::scanline(&k, w, y)` | Single row at integer `y` | `DiscreteManifold` |
 | `Lattice::eval_at(&k, x, y)` | Single point at arbitrary real `(x, y)` | `f32` |
+| `lattice.compile_scene(&rgba, [..])` + `bind` + `render` (and the packed compiles) | Pixel centers `(i + 0.5, j + 0.5)` | pixels in a `Frame` |
+
+`Lattice::frame(w, h)` takes `usize`; `Lattice::new([w, h])` and `Frame::new(w, h)` take `u32`.
 
 ### Compile Once, Rebind Every Frame (Zero Allocations)
 
@@ -40,6 +43,13 @@ for center in [10.0, 24.0, 48.0] {
 - `UniformBlock` is tied to its compiled program; passing a foreign block panics.
 - Recompile only when the lattice **extent** changes (extent is part of the
   compile key; uniform values are never in the key).
+- The first `collapse` after `Lattice::compile` compiles once more (the frame
+  is drawn in bands, which are another shape), as does the first `render` of a
+  `compile_platform_packed` program. It is paid once; draw a warm-up frame and
+  do not time the first one.
+- This block route is the **scalar** path. A colour scene binds by `Uniform`
+  handle (`compile_scene(&scene, [u])`, `bind([v])`, below), and
+  `<Entry>Args` does not reach it.
 - For a host uniform with no sensible default, mint `Uniform::open(&PARAMETER)`
   with a `static` naming it and its `range`, if it has one: a program refuses to run until it is bound.
 - For ad-hoc host uniforms outside an `Args` entry, mint `let u = Uniform::new(default);`,
@@ -106,6 +116,10 @@ let reused = table.kernel();                  // reapply whole record as discret
      `kernel!`) keeps a single choice tree through packing (`ColorCube`).
    - Packing emits **one** word-level conditional so CPU SIMD batches skip the
      entire shaded material outside the mask.
+   - The choice survives only while it is the outermost operation. A `mix`,
+     `tint`, `paint` or `over` applied to a selected colour reads its channels
+     and turns the choice back into arithmetic over the whole frame: the guard
+     is gone and nothing says so. Blend inside, select last.
 
 ### Conservative Bounding Guards with `sdf::Point::surface`
 
@@ -124,6 +138,10 @@ fn moon(x: &Kernel, y: &Kernel, scale: f32, sky: &Rgba) -> Rgba {
 
 - Always paint over the **same** `sky`/`background` inside the surface box so
   pixels match seamlessly across the guard boundary.
+- The box comes only from the `sdf` shapes passed to `p.hit` / `p.glow`. An
+  `Outline` coverage or a `kernel!` distance painted inside the closure adds
+  nothing to it and is clipped at the box edge without an error. Guard those
+  with your own mask ([recipes.md](./recipes.md) recipe 2).
 - When stacking multiple shapes, blend over the layers below inside the local
   surface, then `.select` finished colors in painter order.
 
@@ -142,13 +160,26 @@ let scene = Rgba::new(gain.kernel(), 0.2, 0.5, 1.0);
 let lattice = Lattice::frame(w, h);
 let mut program = lattice.compile_scene(&scene, [gain])?;
 
-let mut frame = Frame::<PlatformPixel>::new(w, h);
+let mut frame = Frame::<PlatformPixel>::new(w as u32, h as u32);
 program.bind([0.75]).render(&mut frame, num_threads);
 ```
 
-- `compile_scene` runs **automatic static materialization** (discovering
-  uniform-independent expressions like skies and baking them to a float atlas
-  while preserving fractional channel precision for blends).
+- `lattice` here is `Lattice::frame(w, h)` with `w, h: usize`; `Frame::new`
+  takes `u32`.
+- **Every per-frame value is a `Uniform` named in that list**, in bind order.
+  To use one inside `kernel!`, pass `gain.kernel()` to an entry parameter
+  ([recipes.md](./recipes.md) recipe 1). A uniform in the scene that is not
+  listed keeps its default forever, with no error.
+- **Use `compile_scene` for anything drawn more than once.** It plans static
+  layers and index tables and compiles the band shapes up front.
+  `render::scene::compile_platform_packed` (= `compile_packed_for::<PlatformPixel>`)
+  skips that planning; reach for it only for a non-platform pixel format or a
+  run-time fold count (recipe 4).
+- `compile_scene` **may** bake uniform-independent work (skies, static
+  scenery) into a float atlas. It is a priced decision: cheap layers are left
+  live, a scene with an empty parameter list is priced as drawn once and bakes
+  nothing, and nothing public reports the choice. Bake an expensive static
+  layer yourself: `lattice.bake_pixels(&layer).kernel()`.
 - Byte order lives strictly in `Pixel::packed_shifts` (`Rgba8`, `Bgra8`,
   `PlatformPixel`); never hardcode channel bit shifts in scene code.
 - **Backends:**
