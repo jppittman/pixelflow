@@ -22,6 +22,11 @@ available at each decision. It holds budget rows fixed. Count a changed
 price, a changed executable and an execution gain separately. An observed
 row can change its price without changing the program.
 
+[Bound rewrite paths](compiler/2026-12-26-bound-rewrite-paths.md) connect
+ordered matches to later applicability tests, measured continuations and
+shared extraction. The frontier refresh budget controls when newly
+reachable actions can compete.
+
 ## Defaults and deployment
 
 For CPU playback use [linked scenes](compiler/2026-12-24-linked-cpu-scenes.md).

@@ -799,3 +799,26 @@ done
 ```
 
 See [how a local condition is learned and confirmed](../../../docs/compiler/2026-12-26-corpus-objective.md#joint-conditions).
+
+## Train bound rewrite paths
+
+Use a fresh directory for each run. The
+[protocol](../../../docs/compiler/2026-12-26-bound-rewrite-paths.md)
+distinguishes the one- and two-action controls from the training corpus
+and the twelve held-out CPU scenes. Build the release `joint_credit`
+example with `training,metal-schedule-bench`. Invoke the resulting binary
+as follows, with `control` and `study` pointing to separate empty folders.
+
+```sh
+joint_credit preunion paths-fit "$control"
+joint_credit preunion paths-corpus "$study"
+joint_credit preunion rows-confirm-paths "$study"
+```
+
+Read `approval.json` for two fresh comparisons against a neutral ranker.
+To compare the frozen controls, supply `rank.json`, `static.json` and
+`attention.json` from the same baseline study in the study directory.
+Run `joint_credit preunion rows-paths "$study"`. The harness writes
+`held.jsonl` and native archives, checks them across rotations and keeps
+over-budget observations visible. Held-out timing is diagnostic and
+never publishes a model.

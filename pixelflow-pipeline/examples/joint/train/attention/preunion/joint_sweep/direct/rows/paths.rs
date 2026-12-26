@@ -30,13 +30,14 @@ impl Condition {
                 let key = BoundKey::observe(&edit);
                 let rank = head.priority(&key);
                 seen.fetch_add(1, Ordering::Relaxed);
-                votes.fetch_add(usize::from(rank == 0), Ordering::Relaxed);
-                if name == "neutral" {
+                let priority = if name == "neutral" {
                     std::hint::black_box(rank);
                     0
                 } else {
                     rank
-                }
+                };
+                votes.fetch_add(usize::from(priority == 0), Ordering::Relaxed);
+                priority
             });
         cond
     }
@@ -45,7 +46,8 @@ impl Condition {
         self.votes.store(0, Ordering::Relaxed);
         let mut p = Job { rank: None }.compile(src, &self.policy);
         p.log["ranked"] = json!(self.visits.load(Ordering::Relaxed));
-        p.log["preferred"] = json!(self.votes.load(Ordering::Relaxed));
+        // All neutral proposals tie at zero, regardless of the shadow rank.
+        p.log["zero_priority"] = json!(self.votes.load(Ordering::Relaxed));
         p
     }
 }
@@ -136,6 +138,7 @@ pub(super) fn compare(dir: &Path) {
     let frozen = Rank::load(dir);
     let mut frozen_arm = Condition::new("frozen", baseline());
     let seen = frozen_arm.visits.clone();
+    let votes = frozen_arm.votes.clone();
     frozen_arm.policy = frozen_arm
         .policy
         .with_refresh_interval(192.try_into().unwrap())
@@ -144,6 +147,7 @@ pub(super) fn compare(dir: &Path) {
             let Disposition::Rank(rank) = frozen.order(edit) else {
                 panic!("frozen rank suppressed a proposal")
             };
+            votes.fetch_add(usize::from(rank == 0), Ordering::Relaxed);
             rank
         });
     let arms = [
