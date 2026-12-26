@@ -1380,17 +1380,28 @@ impl Saturation {
         let mut estimated = self.graph.num_classes();
         // Exact growth per proposal on this snapshot. The sum remains an
         // estimate when several edits share newly created classes.
-        let mut admit = |target: RewriteTarget, proposal: Proposal| {
+        let joint = ranks.is_some() || self.batch_edits() || ceilings.refresh.is_some();
+        let mut skipped_growth = false;
+        let mut admit = |updates: &mut Vec<_>, target: RewriteTarget, proposal: Proposal| {
             if ceilings
                 .refresh
                 .is_some_and(|n| updates.len() as u64 >= n.get())
             {
                 return ScanStop::Refresh;
             }
-            estimated += self.graph.predicted_growth(&proposal.action, &mut pending);
-            if estimated > ceilings.minted {
+            let next = estimated
+                .checked_add(self.graph.predicted_growth(&proposal.action, &mut pending))
+                .expect("class estimate overflow");
+            if next > ceilings.minted {
+                // In a joint frontier there is no next rule batch. A later
+                // match may need fewer fresh classes, including none at all.
+                if joint {
+                    skipped_growth = true;
+                    return ScanStop::Completed;
+                }
                 return ScanStop::MintedCap;
             }
+            estimated = next;
             updates.push((target, proposal));
             if self.allowance_spent(ceilings, updates.len()) {
                 ScanStop::ApplicationBudget
@@ -1438,7 +1449,7 @@ impl Saturation {
                     candidates.push(Some((target, proposal)));
                     ScanStop::Completed
                 } else {
-                    admit(target, proposal)
+                    admit(&mut updates, target, proposal)
                 }
             });
         }
@@ -1450,7 +1461,7 @@ impl Saturation {
                     scan = ScanStop::Deadline;
                     break;
                 }
-                scan = admit(target, proposal);
+                scan = admit(&mut updates, target, proposal);
                 if scan != ScanStop::Completed {
                     break;
                 }
@@ -1464,12 +1475,13 @@ impl Saturation {
             // Each projection has sixteen possible scores. Queue a live
             // proposal at most once for each distinct query in this batch.
             let mut queues = HashMap::<usize, [Vec<u32>; 16]>::default();
-            for slot in 0..candidates.len() {
+            for _ in 0..candidates.len() {
                 if ceilings.expired() {
                     scan = ScanStop::Deadline;
                     break;
                 }
-                let step = self.applications + slot as u64;
+                // Skipping an infeasible proposal spends no application.
+                let step = self.applications + updates.len() as u64;
                 let q = table.project(
                     step.try_into().expect("packed step overflow"),
                     (cap - step - 1).try_into().expect("packed budget overflow"),
@@ -1503,11 +1515,14 @@ impl Saturation {
                     })
                     .expect("missing packed proposal");
                 let (target, proposal) = candidates[i].take().expect("duplicate packed proposal");
-                scan = admit(target, proposal);
+                scan = admit(&mut updates, target, proposal);
                 if scan != ScanStop::Completed {
                     break;
                 }
             }
+        }
+        if skipped_growth && scan == ScanStop::Completed {
+            scan = ScanStop::MintedCap;
         }
         self.predictor_pending = pending;
         // A truncated batch leaves every watermark intact for resumption.
@@ -1517,8 +1532,7 @@ impl Saturation {
             }
         }
         let mut unions = 0;
-        let mut changes = (ranks.is_some() || self.batch_edits() || ceilings.refresh.is_some())
-            .then(|| vec![0; self.rules.len()]);
+        let mut changes = joint.then(|| vec![0; self.rules.len()]);
         let mut changed = evaluator
             .has_local_focus()
             .then(|| vec![None; self.rules.len()]);
@@ -1959,6 +1973,42 @@ mod tests {
         assert_eq!(run(Disposition::Rank(1)), [true, false]);
         assert_eq!(run(Disposition::Rank(2)), [false, true]);
         assert_eq!(run(Disposition::Withhold), [false, true]);
+    }
+
+    #[test]
+    fn joint_frontier_can_union_after_a_higher_ranked_edit_exceeds_growth() {
+        use crate::egraph::decision::SearchModel;
+        use pixelflow_ir::OpKind::Add;
+        let neutral = clock::RankTable::test_column(3072 + 256 + 1).neutral();
+        for model in [
+            SearchModel::default().with_refresh_interval(2.try_into().unwrap()),
+            SearchModel::default().with_rewrite_ranks(neutral.into()),
+        ] {
+            for feasible in [false, true] {
+                let mut g = Saturation::over(RuleSet::production());
+                let [x, y, z] = [0, 1, 2].map(|i| g.add(ENode::Var(i)));
+                let first = g.add(ENode::apply(Add, &[x, y]));
+                let later = g.add(ENode::apply(Add, &[x, z]));
+                let reverse = feasible.then(|| g.add(ENode::apply(Add, &[z, x])));
+                assert_eq!(g.find_rewrite_matches()[0].class_id, first);
+                let minted = g.graph.num_classes();
+                let limits = Limits {
+                    iterations: 1,
+                    minted,
+                    applications: Some(1),
+                };
+                let stats = g.saturate_ordered(limits, &model.exploration, model.evaluator());
+                assert_eq!(g.graph.num_classes(), minted);
+                if let Some(other) = reverse {
+                    assert_eq!(stats.stop, SaturationStop::ApplicationBudget);
+                    assert_eq!(g.application_count(), 1);
+                    assert_eq!(g.find(later), g.find(other));
+                } else {
+                    assert_eq!(stats.stop, SaturationStop::MintedCap);
+                    assert_eq!(g.application_count(), 0);
+                }
+            }
+        }
     }
 
     #[test]
