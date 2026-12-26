@@ -12,11 +12,14 @@ use pixelflow_ir::{ExprArena, ExprData, ExprId, KernelKey, KernelStore, LatticeS
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::egraph::CostModel;
-pub(crate) struct Prices {
+use crate::runtime::tiles::invocation::LinkOracle;
+
+pub(crate) struct Prices<'o> {
     pub(crate) base: CostModel,
     pub(crate) calls: BTreeMap<KernelKey, usize>,
+    pub(crate) oracle: Option<&'o dyn LinkOracle>,
 }
-impl CostFunction for Prices {
+impl CostFunction for Prices<'_> {
     fn trips(&self, header: pixelflow_ir::FoldHeader) -> u64 {
         self.base.trips(header)
     }
@@ -27,7 +30,13 @@ impl CostFunction for Prices {
 
     fn node_cost(&self, node: CostNode<'_>) -> usize {
         match node.0 {
-            ENode::Ref { key } => self.calls[key],
+            ENode::Ref { key } => {
+                if let Some(&price) = self.calls.get(key) {
+                    price
+                } else {
+                    self.base.node_cost_with_oracle(node, self.oracle)
+                }
+            }
             _ => self.base.node_cost(node),
         }
     }
@@ -297,6 +306,7 @@ impl Applications<'_> {
             let mut charges = Prices {
                 base: costs.clone(),
                 calls: live.iter().map(|&key| (key, 0)).collect(),
+                oracle: None,
             };
             for s in &sites {
                 let old = if sampled { s.read } else { s.body };

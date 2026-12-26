@@ -1,11 +1,6 @@
 //! Only a decoded lattice selection may bypass a second search during image load.
 use super::*;
-use pixelflow_ir::{
-    Lit, OpKind,
-    arena::{BufferId, UniformId, UniformIdentity},
-    fold::{Binder, Bound, Fold, Monoid},
-    kind::OpCode,
-};
+use pixelflow_ir::{OpKind, arena::UniformIdentity, kind::OpCode};
 
 /// Read one byte from a build-local layout.
 ///
@@ -32,59 +27,6 @@ pub fn number(b: &mut &[u8]) -> u32 {
 /// Unknown or truncated opcode.
 pub fn op(b: &mut &[u8]) -> OpKind {
     OpKind::unmarshal(OpCode::from_bytes([byte(b)])).expect("unknown scene opcode")
-}
-
-/// Reconstruct an expression using declarations in the receiving ABI.
-///
-/// # Panics
-/// Invalid or incomplete build data.
-pub fn read_arena(input: &mut &[u8], mut a: ExprArena) -> (ExprArena, ExprId) {
-    let n = number(input) as usize;
-    assert!(n <= input.len(), "truncated term");
-    let mut ids: Vec<ExprId> = Vec::with_capacity(n);
-    for _ in 0..n {
-        let id = |b: &mut &[u8]| ids[number(b) as usize];
-        let x = match byte(input) {
-            0 => a.push_var(byte(input)),
-            1 => a.push_const(f32::from_bits(number(input))),
-            2 => a.push_lit(Lit::Mask(match byte(input) {
-                0 => false,
-                1 => true,
-                _ => panic!("invalid mask"),
-            })),
-            3 => a.push_buffer(BufferId(
-                number(input).try_into().expect("invalid buffer slot"),
-            )),
-            4 => a.push_uniform(UniformId(number(input).into())),
-            5 => a.push_unary(op(input), id(input)),
-            6 => a.push_binary(op(input), id(input), id(input)),
-            7 => a.push_ternary(op(input), id(input), id(input), id(input)),
-            8 => {
-                let k = op(input);
-                let children: Vec<_> = (0..number(input)).map(|_| id(input)).collect();
-                a.push_nary(k, &children)
-            }
-            9 => {
-                let binder = Binder::from_slot(byte(input)).expect("invalid scene binder");
-                let [lo, hi, stride] = [number(input), number(input), number(input)].map(u64::from);
-                a.push_reduce(
-                    Fold::strided(Monoid::SUM, binder, stride),
-                    Bound::Lit(lo),
-                    Bound::Lit(hi),
-                    id(input),
-                )
-            }
-            10 => a.push_lit(Lit::Int(number(input) as i32)),
-            11 => {
-                let proof = pixelflow_ir::requirement::Precision::read(input);
-                let kids: Vec<_> = (0..=proof.alternatives.len()).map(|_| id(input)).collect();
-                a.push_precision(proof.into(), &kids)
-            }
-            other => panic!("invalid scene record {other}"),
-        };
-        ids.push(x);
-    }
-    (a, ids[number(input) as usize])
 }
 
 /// An archived full lattice and its optional selected tile. The compiler
@@ -116,7 +58,10 @@ impl Shaders {
             for u in &link.uniforms {
                 a.declare_uniform(*u);
             }
-            read_arena(input, a)
+            crate::linker::wire::read_bound_term(input, a, |pk| {
+                crate::linker::LinkRegistry::global().resolve_ref(pk)
+            })
+            .expect("invalid archived shader wire IR")
         };
         let rows = read(input, 0);
         let tile = match byte(input) {

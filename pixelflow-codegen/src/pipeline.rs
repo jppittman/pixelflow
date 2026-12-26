@@ -184,7 +184,8 @@ impl crate::jit_cache::Cpu {
         kernel: &pixelflow_ir::Kernel,
         shape: LatticeShape,
     ) -> Result<CompileResult, CompileError> {
-        let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape);
+        let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape)
+            .with_oracle(crate::linker::LinkRegistry::global());
         let (machine, tables) = rows_machine(
             isa::target(),
             &mut search,
@@ -277,7 +278,8 @@ impl LatticeEntry<'_> {
         scope: RowScope<'_>,
     ) -> Result<CompileResult, CompileError> {
         let Self { term, abi } = self;
-        let search = pixelflow_search::runtime::RowSearch::new(term, shape);
+        let search = pixelflow_search::runtime::RowSearch::new(term, shape)
+            .with_oracle(crate::linker::LinkRegistry::global());
         let local = model.focused("row", term);
         let model = local.as_ref();
         let rows = model.for_rows(search.row_kind());
@@ -381,7 +383,8 @@ impl crate::jit_cache::Cpu {
         use pixelflow_search::runtime::RowSearch;
         let target = isa::target();
         let abi = &kernel.link_signature().expanded;
-        let search = RowSearch::new(kernel.term(), shape);
+        let search =
+            RowSearch::new(kernel.term(), shape).with_oracle(crate::linker::LinkRegistry::global());
         let kind = search.row_kind();
         let local;
         let rows;

@@ -162,9 +162,13 @@ impl Pass for Collapse<'_> {
             Batches::Product | Batches::Callee => SweepOrder::Rows,
             Batches::Caller(model) => {
                 // The spatial work inventory needs operations from both sides.
-                // Only the quote is expanded. Bind the original names below.
-                let (quote, value) = pixelflow_ir::passes::expand_refs_owned(&arena, root);
-                model.sweep_order(&quote, value, self.domain.shape, self.lanes)
+                // Only the quote is expanded via `InliningLinker`. Bind the original names below.
+                match crate::host_policy::inline_for_sweep_quote(&arena, root) {
+                    Some((quote, value)) => {
+                        model.sweep_order(&quote, value, self.domain.shape, self.lanes)
+                    }
+                    None => SweepOrder::Rows,
+                }
             }
             Batches::Independent(model) => {
                 model.sweep_order(&arena, root, self.domain.shape, self.lanes)

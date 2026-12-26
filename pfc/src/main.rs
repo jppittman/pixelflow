@@ -1,7 +1,7 @@
 //! Standalone ahead-of-time compiler CLI for PixelFlow (`.pf`) sources.
 //!
 //! Wires `pixelflow-frontend` directly into `pixelflow-codegen::linker`
-//! (`v1alpha1`) to emit native relocatable `.o` objects or linked
+//! (`v1alpha2`) to emit native relocatable `.o` objects or linked
 //! `.dylib`/`.so` shared libraries without touching Rust's proc-macro runtime.
 
 use std::env;

@@ -6,9 +6,11 @@
 //! pipeline (`pipeline::rows_machine`) with the target named rather than
 //! detected, and emission is a function of the kernel, the shape and the
 //! target alone. So the law is: **for one target, linked bytes are the JIT's
-//! row entry for the same kernel and shape, byte for byte.** [`link`] puts
-//! them in the compile cache under that kernel's key. The bytes are the
-//! kernel's compile, and the kernel is still the only thing anyone reads:
+//! row entry for the same kernel and shape, byte for byte.**
+//! [`crate::linker::register_static_units`] installs them into
+//! [`crate::linker::LinkRegistry::global`] under that kernel's key. The bytes
+//! are the kernel's compile, and the kernel is still the only thing anyone
+//! reads:
 //! its tables and uniforms are bound by the `Manifold` that runs the code,
 //! exactly as for code emitted in-process. There is no second way to run a
 //! kernel, and nothing reads the bytes but the CPU.
@@ -33,8 +35,8 @@ use pixelflow_ir::{Kernel, LatticeShape};
 use crate::error::CompileError;
 use crate::isa::Isa;
 use crate::linker::{
-    AbiKind, ExtentSpec, IsaTag, LinkRegistry, LinkedUnit, LinkerError, ObjectArch,
-    ObjectCodeEntry, StaticArtifact,
+    AbiKind, ExtentSpec, IsaTag, LinkerError, NativeImpl, ObjectArch, ObjectCodeEntry,
+    StaticArtifact,
 };
 
 /// A tier of linked code: which tier, and its bytes in the binary's text.
@@ -47,7 +49,8 @@ pub struct Artifact {
     /// The lattice extent the code's loops run over, `[x, y]`.
     pub extent: [u32; 2],
     /// The compile cache's key for this kernel and shape
-    /// ([`key_digest`](crate::jit_cache::key_digest)): what [`link`] checks.
+    /// ([`key_digest`](crate::jit_cache::key_digest)): what
+    /// [`crate::linker::LinkRegistry::install_compiled`] checks.
     pub digest: u64,
     /// One `KernelFn` per tier, as position-independent bytes that must be
     /// placed on a 4 KiB boundary.
@@ -56,7 +59,7 @@ pub struct Artifact {
 
 impl Artifact {
     /// Pair this AOT artifact's source `kernel` with its portable
-    /// [`StaticArtifact`] descriptor (contract + `v1alpha1` wire IR + direct
+    /// [`StaticArtifact`] descriptor (contract + `v1alpha2` wire IR + direct
     /// dependencies).
     #[must_use]
     pub fn to_static_artifact(&self, kernel: &Kernel) -> StaticArtifact {
@@ -130,7 +133,8 @@ impl std::error::Error for AotError {}
 /// On a zero extent, which has no sample to compute.
 pub fn compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Artifact, AotError> {
     let shape = LatticeShape::new(extent);
-    let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape);
+    let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape)
+        .with_oracle(crate::linker::LinkRegistry::global());
     let tiers = Isa::ALL
         .into_iter()
         .map(|isa| {
@@ -155,71 +159,13 @@ pub fn compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Artifact, AotError> 
     })
 }
 
-/// **Make build-time code the compile of `kernel` at `shape`.**
-///
-/// `tiers` is that compile's row entry, emitted by [`compile`] for every tier
-/// and linked into the binary's text; `digest` is the
-/// [`key_digest`](crate::jit_cache::key_digest) the build computed for it.
-/// From here on, every request the compile cache answers for `kernel` at
-/// `shape` — a `Manifold`, a plane cache's producer, a rasterizer's band —
-/// gets the linked code for the tier [`crate::isa::detect`] chose, instead of
-/// an emission. That is the whole mechanism: linked bytes are a compiled
-/// kernel, reached the one way any compiled kernel is reached.
-///
-/// Code the cache already emitted for this key is left in place: the two
-/// compute the same values, and are the same bytes where the process's target
-/// has no optional feature.
-///
-/// # Panics
-///
-/// When `digest` is not this kernel's at this shape — the code was compiled
-/// for a different kernel, so linking it would run the wrong program — and
-/// when the binary carries no code for the running tier.
-pub fn link(kernel: &Kernel, shape: LatticeShape, digest: u64, tiers: &'static [LinkedTier]) {
-    let isa = crate::isa::detect();
-    let code = tiers
-        .iter()
-        .find_map(|&(tier, code)| (tier == isa).then_some(code))
-        .unwrap_or_else(|| {
-            panic!(
-                "aot::link: the binary links no code for `{}`, the tier this process runs",
-                isa.name()
-            )
-        });
-    crate::jit_cache::linked::install(kernel, shape, digest, |tables| code.compiled(tables));
-}
-
-/// Build-time linked AOT unit descriptor for [`link_unit`].
-#[derive(Clone, Copy)]
-pub struct LinkedAot<'a> {
-    /// Source kernel whose compile `tiers` implement.
-    pub kernel: &'a Kernel,
-    /// Lattice shape the linked tiers were compiled at.
-    pub shape: LatticeShape,
-    /// Expected [`crate::jit_cache::key_digest`] for `(kernel, shape)`.
-    pub digest: u64,
-    /// Static machine-code tiers linked into the binary's text.
-    pub tiers: &'static [LinkedTier],
-}
-
-/// Link `aot.tiers` into the compile cache (like [`link`]) and register the
-/// kernel's [`LinkedUnit`] and validated [`crate::linker::NativeImpl`]s in
-/// `registry`.
-///
-/// # Errors
-///
-/// Returns [`LinkerError`] if any linked tier fails alignment/length validation
-/// or collides with a different contract in `registry`.
-pub fn link_unit(registry: &LinkRegistry, aot: LinkedAot<'_>) -> Result<LinkedUnit, LinkerError> {
-    let extent = ExtentSpec::Fixed(aot.shape.extent());
-    let impls = aot
-        .tiers
-        .iter()
-        .map(|&(isa, code)| code.to_native_impl(isa, extent))
-        .collect::<Result<Vec<_>, _>>()?;
-    let unit = registry.register_kernel(aot.kernel, impls)?;
-    link(aot.kernel, aot.shape, aot.digest, aot.tiers);
-    Ok(unit)
+/// Convert a build-time linked tier into a validated [`NativeImpl`] at `extent`.
+pub(crate) fn linked_tier_to_native_impl(
+    tier: LinkedTier,
+    extent: ExtentSpec,
+) -> Result<NativeImpl, LinkerError> {
+    let (isa, code) = tier;
+    code.to_native_impl(isa, extent)
 }
 
 /// Identifier for a same-build, host-specific library, including optional CPU features.
@@ -311,7 +257,8 @@ mod tests {
     /// `kernel`'s row entry for `target`.
     fn emitted(kernel: &Kernel, target: Target) -> crate::emit::Machine {
         let shape = LatticeShape::new(EXTENT);
-        let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape);
+        let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape)
+            .with_oracle(crate::linker::LinkRegistry::global());
         let (machine, _) =
             crate::pipeline::rows_machine(target, &mut search, &kernel.link_signature().expanded)
                 .expect("the kernel compiles");

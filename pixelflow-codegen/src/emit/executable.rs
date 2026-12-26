@@ -120,7 +120,8 @@ impl CompiledKernel {
 /// placement condition emitted code has (`Machine`). Which tiers a binary
 /// carries is the target architecture's (`__static_tiers!`); which one runs is
 /// still [`crate::isa::detect`]'s, at startup. It is not called directly:
-/// [`crate::aot::link`] makes it the compile of the kernel it was
+/// [`crate::linker::register_static_units`] installs it into
+/// [`crate::linker::LinkRegistry::global`] as the compile of the kernel it was
 /// emitted from.
 #[derive(Clone, Copy, Debug)]
 pub struct StaticKernel(&'static [u8]);

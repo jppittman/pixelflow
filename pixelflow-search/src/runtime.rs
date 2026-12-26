@@ -152,6 +152,9 @@ pub enum OptimizationError {
     },
     /// Symbolic differentiation could not lower the optimized program.
     Derivative(&'static str),
+    /// An operation (such as symbolic differentiation) attempted to open an
+    /// opaque reference that carries no IR body.
+    OpaqueRef(KernelKey),
 }
 
 /// Optimize a runtime-built arena via bounded e-graph saturation, through
@@ -340,6 +343,7 @@ enum Linkage {
 struct Callees<'a> {
     linkage: Linkage,
     model: &'a SearchModel,
+    oracle: Option<&'a dyn tiles::invocation::LinkOracle>,
 }
 
 impl Default for Callees<'_> {
@@ -353,7 +357,13 @@ impl<'a> Callees<'a> {
         Self {
             model,
             linkage: Linkage::Flat,
+            oracle: None,
         }
+    }
+
+    fn with_oracle(mut self, oracle: Option<&'a dyn tiles::invocation::LinkOracle>) -> Self {
+        self.oracle = oracle;
+        self
     }
 
     fn optimize(
@@ -361,9 +371,21 @@ impl<'a> Callees<'a> {
         term: Term<'_>,
         shape: LatticeShape,
     ) -> Result<(ExprArena, ExprId), OptimizationError> {
+        check_no_differentiated_opaque(term, self.oracle)?;
         // A bare identity alias is the complete program. There is no caller
-        // operation to move across its boundary. Optimize its definition once.
+        // operation to move across its boundary. Optimize its definition once —
+        // unless the oracle marks it opaque (no IR body), in which case keep
+        // the `Ref` intact rather than opening it.
         if let ExprData::Ref(k) = term.node().get() {
+            if self
+                .oracle
+                .and_then(|o| o.contract(k.key()))
+                .is_some_and(|c| !c.inlineable)
+            {
+                let mut arena = ExprArena::new();
+                let root = arena.push_ref(k.clone());
+                return Ok((arena, root));
+            }
             return self
                 .optimize(k.kernel().term(), shape)
                 .map_err(|error| match error {
@@ -379,7 +401,82 @@ impl<'a> Callees<'a> {
         if let Some(result) = tiles::frame(term, shape, self) {
             return result;
         }
-        Program::of(term).optimize(Run::new(shape, saturated_for).with_search(self.model))
+        Program::of_with_oracle(term, self.oracle)?.optimize(
+            Run::new(shape, saturated_for)
+                .with_search(self.model)
+                .with_oracle(self.oracle),
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DwrtScope {
+    Outside,
+    Under,
+}
+
+/// Reject any `Dwrt` whose operand reaches an opaque reference (`!inlineable`)
+/// according to `oracle`, returning [`OptimizationError::OpaqueRef`] instead
+/// of panicking or attempting to differentiate an absent IR body.
+pub(crate) fn check_no_differentiated_opaque(
+    term: Term<'_>,
+    oracle: Option<&dyn tiles::invocation::LinkOracle>,
+) -> Result<(), OptimizationError> {
+    let Some(oracle) = oracle else {
+        return Ok(());
+    };
+    if !term.node().names_a_kernel() {
+        return Ok(());
+    }
+    OpaqueDwrtCheck {
+        oracle,
+        checked: std::collections::BTreeSet::new(),
+    }
+    .visit(term, DwrtScope::Outside)
+}
+
+struct OpaqueDwrtCheck<'a> {
+    oracle: &'a dyn tiles::invocation::LinkOracle,
+    checked: std::collections::BTreeSet<(KernelKey, DwrtScope)>,
+}
+
+impl OpaqueDwrtCheck<'_> {
+    fn visit(&mut self, term: Term<'_>, initial_scope: DwrtScope) -> Result<(), OptimizationError> {
+        let root = term.node();
+        let mut outside = root.dag().side_table(false);
+        let mut inside = root.dag().side_table(false);
+        let mut stack = vec![(root, initial_scope)];
+        while let Some((n, scope)) = stack.pop() {
+            let seen = match scope {
+                DwrtScope::Under => &mut inside,
+                DwrtScope::Outside => &mut outside,
+            };
+            if core::mem::replace(&mut seen[n], true) {
+                continue;
+            }
+            match n.get() {
+                ExprData::Ref(r) | ExprData::Apply(r) => {
+                    let is_opaque = self.oracle.contract(r.key()).is_some_and(|c| !c.inlineable);
+                    if scope == DwrtScope::Under && is_opaque {
+                        return Err(OptimizationError::OpaqueRef(r.key()));
+                    }
+                    if !is_opaque && self.checked.insert((r.key(), scope)) {
+                        self.visit(r.kernel().term(), scope)?;
+                    }
+                    // Check warp argument expressions under the same scope.
+                    stack.extend(n.children().map(|c| (c, scope)));
+                }
+                ExprData::Op(OpKind::Dwrt) if n.child_count() == 2 => {
+                    let mut children = n.children();
+                    let operand = children.next().expect("a Dwrt has an operand");
+                    let axis = children.next().expect("a Dwrt has an axis");
+                    stack.push((operand, DwrtScope::Under));
+                    stack.push((axis, scope));
+                }
+                _ => stack.extend(n.children().map(|c| (c, scope))),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -525,6 +622,7 @@ pub fn optimize_columns(
 pub struct RowSearch<'a> {
     term: Term<'a>,
     model: &'a SearchModel,
+    oracle: Option<&'a dyn tiles::invocation::LinkOracle>,
     shape: LatticeShape,
     ordinary: Option<Arc<(ExprArena, ExprId)>>,
 }
@@ -537,7 +635,31 @@ impl<'a> RowSearch<'a> {
             term,
             shape,
             model: SearchModel::production(),
+            oracle: None,
             ordinary: None,
+        }
+    }
+
+    /// Supply a [`LinkOracle`](tiles::invocation::LinkOracle) providing ABI
+    /// contracts and call protocols for linked kernel references.
+    #[must_use]
+    pub fn with_oracle(mut self, oracle: &'a dyn tiles::invocation::LinkOracle) -> Self {
+        self.oracle = Some(oracle);
+        self.ordinary = None;
+        self
+    }
+
+    /// Replace the active [`LinkOracle`](tiles::invocation::LinkOracle),
+    /// invalidating any cached local extraction.
+    pub fn bind_oracle(&mut self, oracle: Option<&'a dyn tiles::invocation::LinkOracle>) {
+        let same = match (self.oracle, oracle) {
+            (None, None) => true,
+            (Some(a), Some(b)) => core::ptr::addr_eq(a, b),
+            _ => false,
+        };
+        if !same {
+            self.oracle = oracle;
+            self.ordinary = None;
         }
     }
 
@@ -681,6 +803,7 @@ impl<'a> RowSearch<'a> {
             let mut callees = Callees {
                 model,
                 linkage: Linkage::Calls(abi),
+                oracle: self.oracle,
             };
             let term = callees.optimize(self.term, self.shape)?;
             return Ok(ColumnProgram {
@@ -707,7 +830,11 @@ impl<'a> RowSearch<'a> {
         let term = match &self.ordinary {
             Some(term) => Arc::clone(term),
             None => {
-                let term = Arc::new(Callees::new(model).optimize(self.term, self.shape)?);
+                let term = Arc::new(
+                    Callees::new(model)
+                        .with_oracle(self.oracle)
+                        .optimize(self.term, self.shape)?,
+                );
                 // Model changes clear this slot. A callback has no stable
                 // identity, so it must never populate the slot or mark it ready.
                 if !self.model.evaluator().has_scheduler() {
@@ -803,6 +930,10 @@ struct Program<'a> {
     /// (`passes::lift_applies`), by the leaf's key. They are in `units` for
     /// their variance and name, and are not optimized themselves.
     applied: BTreeMap<KernelKey, (ExprArena, ExprId)>,
+    /// Units marked non-inlineable by the active [`LinkOracle`](tiles::invocation::LinkOracle):
+    /// admitted with their contract variance and left as `Ref` leaves rather
+    /// than optimized or linked away.
+    opaque: std::collections::BTreeSet<KernelKey>,
 }
 
 /// A term the unit walk reads, and whose it is: the caller's, a kernel's own,
@@ -814,6 +945,8 @@ enum Held<'a> {
     Kernel(Kernel),
     /// What `with_differentiated_refs_linked` made of a term it changed.
     Owned(ExprArena, ExprId),
+    /// Opaque unit with no IR body to optimize or inline.
+    Opaque,
 }
 
 impl Held<'_> {
@@ -822,6 +955,7 @@ impl Held<'_> {
             Held::Borrowed(term) => *term,
             Held::Kernel(kernel) => kernel.term(),
             Held::Owned(arena, root) => arena.term(*root),
+            Held::Opaque => panic!("cannot inspect IR body of an opaque unit"),
         }
     }
 }
@@ -835,35 +969,26 @@ struct Unit {
 }
 
 impl<'a> Program<'a> {
-    /// The units of `term`, walked directly from the owning [`KernelRef`]s
-    /// embedded in the graph.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a unit is not closed — its variance names a binder or a
-    /// retired axis, or it reads an index no fold in it binds, which no
-    /// rewrite outside it could substitute (Law U, step 2). `Kernel::by_ref`
-    /// refuses the open term it can see; `KernelStore::intern` and
-    /// `ExprArena::push_ref` can name anything, so the law is checked here,
-    /// where it is used.
-    ///
-    /// Two checks, because variance cannot be the whole of closedness: a fold
-    /// index that escaped its builder (a closure that kept a clone of it) is a
-    /// placeholder, and a placeholder varies with nothing
-    /// (`Variance::of_var`: it is a binder-to-be, and the question that
-    /// answer serves is L3's of
-    /// docs/language/2026-10-20-a-bound-is-a-value.md). The variance assertion
-    /// judges what the unit varies with; [`Node::free_index`] judges what
-    /// it leaves unbound, the test `Kernel::by_ref` makes.
+    #[cfg(test)]
     fn of(term: Term<'a>) -> Self {
+        Self::of_with_oracle(term, None).expect("unit walk without oracle cannot hit OpaqueRef")
+    }
+
+    fn of_with_oracle(
+        term: Term<'a>,
+        oracle: Option<&dyn tiles::invocation::LinkOracle>,
+    ) -> Result<Self, OptimizationError> {
+        check_no_differentiated_opaque(term, oracle)?;
         let mut units = BTreeMap::new();
         let mut applied = BTreeMap::new();
+        let mut opaque = std::collections::BTreeSet::new();
         if !term.node().names_a_kernel() {
-            return Self {
+            return Ok(Self {
                 outer: Held::Borrowed(term),
                 units,
                 applied,
-            };
+                opaque,
+            });
         }
         let outer = match with_differentiated_refs_linked(term, &mut applied) {
             Some((arena, root)) => Held::Owned(arena, root),
@@ -873,6 +998,25 @@ impl<'a> Program<'a> {
         while let Some(referent) = pending.pop() {
             let key = referent.key();
             if units.contains_key(&key) {
+                continue;
+            }
+            if let Some(contract) = oracle.and_then(|o| o.contract(key))
+                && !contract.inlineable
+            {
+                let variance = contract.variance;
+                assert!(
+                    variance.without(Variance::COORDS).is_const(),
+                    "optimize_runtime: opaque unit {key:?} varies as {variance:?}"
+                );
+                opaque.insert(key);
+                units.insert(
+                    key,
+                    Unit {
+                        referent,
+                        body: Held::Opaque,
+                        variance,
+                    },
+                );
                 continue;
             }
             let kernel = referent.kernel().clone();
@@ -914,11 +1058,12 @@ impl<'a> Program<'a> {
                 },
             );
         }
-        Self {
+        Ok(Self {
             outer,
             units,
             applied,
-        }
+            opaque,
+        })
     }
 
     /// `L_s`: every unit and the term around them optimized by itself, then
@@ -944,12 +1089,12 @@ impl<'a> Program<'a> {
                 .map_err(OptimizationError::Derivative);
         }
 
-        // The term around the units first, then each unit, in key order: the
-        // order results land in, whatever order the workers finish in.
+        // The term around the units first, then each inlineable unit, in key order:
+        // the order results land in, whatever order the workers finish in.
         let optimized_units: Vec<(&KernelKey, &Unit)> = self
             .units
             .iter()
-            .filter(|(key, _)| !self.applied.contains_key(key))
+            .filter(|(key, _)| !self.applied.contains_key(key) && !self.opaque.contains(key))
             .collect();
         let jobs: Vec<Job<'_>> = core::iter::once(outer)
             .chain(optimized_units.iter().map(|(_, u)| Job {
@@ -1137,28 +1282,16 @@ impl Job<'_> {
                 });
             }
         };
-        Ok(self.extract(&obtained, &canon, &optimizer))
-    }
-
-    /// Extract the graph `obtained` under `optimizer`'s lattice and hand the
-    /// term back in this job's own names and slot order — unlowered: a unit
-    /// is linked before `lower_dwrt` runs, once, over the whole program.
-    ///
-    /// With `saturation-telemetry`, the caller whose call ran the saturation
-    /// also writes its record, from the extraction production is making: a
-    /// caller that found the graph cached saturated nothing, so it records
-    /// nothing, and the record is always priced at the saturating caller's
-    /// shape.
-    fn extract(
-        &self,
-        obtained: &Obtained,
-        canon: &Canonical,
-        optimizer: &Optimizer,
-    ) -> (ExprArena, ExprId) {
+        // Extract the graph `obtained` under `optimizer`'s lattice and hand the
+        // term back in this job's own names and slot order — unlowered: a unit
+        // is linked before `lower_dwrt` runs, once, over the whole program.
         let saturated = &obtained.saturated;
-        let problem = saturated.frozen.problem();
-        let optimized = optimizer.extract_over(problem, saturated.stats.clone());
-        self.materialize(obtained, canon, optimized)
+        let optimized = optimizer.extract_over_with_oracle(
+            saturated.frozen.problem(),
+            saturated.stats.clone(),
+            run.oracle,
+        );
+        Ok(self.materialize(&obtained, &canon, optimized))
     }
 
     fn materialize(
@@ -1207,6 +1340,7 @@ impl Job<'_> {
 struct Run<'a> {
     shape: LatticeShape,
     model: &'a SearchModel,
+    oracle: Option<&'a dyn tiles::invocation::LinkOracle>,
     saturate: Saturate,
     workers: NonZeroUsize,
 }
@@ -1220,6 +1354,11 @@ impl<'a> Run<'a> {
         self
     }
 
+    fn with_oracle(mut self, oracle: Option<&'a dyn tiles::invocation::LinkOracle>) -> Self {
+        self.oracle = oracle;
+        self
+    }
+
     /// A run with as many workers as the host has threads — one where the
     /// host cannot say, which costs time and nothing else, since the worker
     /// count cannot reach the result ([`Run::each`]).
@@ -1228,6 +1367,7 @@ impl<'a> Run<'a> {
         Self {
             shape,
             model: SearchModel::production(),
+            oracle: None,
             saturate,
             workers,
         }
@@ -2246,6 +2386,7 @@ mod tests {
                 .optimize(Run {
                     shape,
                     model: SearchModel::production(),
+                    oracle: None,
                     saturate: saturate_fresh,
                     workers: NonZeroUsize::new(workers).expect("a worker"),
                 })
