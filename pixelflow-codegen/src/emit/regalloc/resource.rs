@@ -39,6 +39,7 @@ pub(in crate::emit) struct Reg<B: IsaBackend, F: File> {
     number: u8,
     written: Cell<bool>,
     extended: bool,
+    callee_saved: bool,
     _brand: PhantomData<fn() -> (B, F)>,
 }
 
@@ -75,6 +76,7 @@ impl<B: IsaBackend> Pool<B> {
                     number,
                     written: Cell::new(false),
                     extended: !B::FILE.members(F::ID).contains(&number),
+                    callee_saved: bank.callee_saved(F::ID).contains(&number),
                     _brand: PhantomData,
                 })
                 .collect()
@@ -242,6 +244,17 @@ impl<B: IsaBackend> Lent<'_, B> {
             Lent::General(lease) => lease.0.extended,
             Lent::Opmask(lease) => lease.0.extended,
             Lent::Flags(lease) => lease.0.extended,
+        }
+    }
+
+    /// Writing this register requires lazy callee-save preservation by `Enter`
+    /// and `Ret`.
+    pub(super) fn callee_saved(&self) -> bool {
+        match self {
+            Lent::Vector(lease) => lease.0.callee_saved,
+            Lent::General(lease) => lease.0.callee_saved,
+            Lent::Opmask(lease) => lease.0.callee_saved,
+            Lent::Flags(lease) => lease.0.callee_saved,
         }
     }
 
@@ -571,22 +584,29 @@ impl Frame {
     }
 }
 
-/// The frame's size, as `Enter` and `Ret` take it: set once, when the scan
-/// ends and the frame has stopped growing. An instruction is bound as the scan
-/// places it, before the frame is final, so it holds this handle and the
-/// encoder reads the size through it. Owned beside the pool, for one compile.
-pub(in crate::emit) struct FrameBytes(Cell<Option<u64>>);
+/// The frame's finalized size and lazy callee-saved write mask, as `Enter` and
+/// `Ret` take them: set once, when the scan ends and both the frame and the set
+/// of written registers are final. An instruction is bound as the scan places
+/// it, before either is final, so it holds this handle and the encoder reads
+/// them through it. Owned beside the pool, for one compile.
+pub(in crate::emit) struct FrameBytes {
+    bytes: Cell<Option<u64>>,
+    saved: Cell<Option<super::super::RegisterMask>>,
+}
 
 impl FrameBytes {
     pub(in crate::emit) fn pending() -> Self {
-        Self(Cell::new(None))
+        Self {
+            bytes: Cell::new(None),
+            saved: Cell::new(None),
+        }
     }
 
     /// # Panics
-    /// If the size was set already: the frame is final once.
-    pub(super) fn set(&self, bytes: u64) {
+    /// If the frame was finalized already: the frame is final once.
+    pub(super) fn set(&self, bytes: u64, saved: super::super::RegisterMask) {
         assert!(
-            self.0.replace(Some(bytes)).is_none(),
+            self.bytes.replace(Some(bytes)).is_none() && self.saved.replace(Some(saved)).is_none(),
             "the frame's size is set once, when the scan ends"
         );
     }
@@ -594,9 +614,19 @@ impl FrameBytes {
     /// # Panics
     /// If the scan has not ended: nothing encodes before allocation is done.
     pub(in crate::emit) fn get(&self) -> u64 {
-        self.0
+        self.bytes
             .get()
             .expect("the frame's size is read before the scan ended")
+    }
+
+    /// Callee-saved registers written during this allocation, per file.
+    ///
+    /// # Panics
+    /// If the scan has not ended: nothing encodes before allocation is done.
+    pub(in crate::emit) fn saved(&self) -> super::super::RegisterMask {
+        self.saved
+            .get()
+            .expect("the saved register mask is read before the scan ended")
     }
 }
 

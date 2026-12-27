@@ -362,8 +362,12 @@ impl<'m, B: IsaBackend> Gp<Bound<'m, B>> {
             Gp::Jcc { cond, .. } => inst.extend(&[0x0F, 0x80 | *cond as u8, 0, 0, 0, 0]),
             Gp::Jmp { .. } => inst.extend(&[0xE9, 0, 0, 0, 0]),
             Gp::Fallthrough { .. } => {}
-            Gp::Enter { size, .. } => inst = sub_rsp(frame_bytes(size)),
+            Gp::Enter { size, .. } => {
+                debug_assert_eq!(size.saved(), [0; 4], "x86-64 has no lazy callee-saved regs");
+                inst = sub_rsp(frame_bytes(size));
+            }
             Gp::Ret { size, .. } => {
+                debug_assert_eq!(size.saved(), [0; 4], "x86-64 has no lazy callee-saved regs");
                 inst = add_rsp(frame_bytes(size));
                 // `vzeroupper`: `VEX.128.0F.WIG 77`, zeroing bits 128 and up of
                 // vector registers 0–15, the sixteen a legacy-SSE instruction
@@ -388,6 +392,7 @@ impl<'m, B: IsaBackend> Gp<Bound<'m, B>> {
     /// The instruction's bytes, and the label fields in them.
     pub(super) fn assemble(&self, out: &mut Encoding<'_>) {
         if let Gp::Enter { size, .. } = self {
+            debug_assert_eq!(size.saved(), [0; 4], "x86-64 has no lazy callee-saved regs");
             return enter_probing(frame_bytes(size), out);
         }
         out.bytes(self.encode().as_bytes());
@@ -453,10 +458,18 @@ pub(super) trait X86: Sized + 'static {
     fn rematerializable_extra(_extra: &Self::Extra<Selected>) -> bool {
         false
     }
+    /// [`IsaBackend::retie_to_read`] for an instruction only this tier has.
+    fn retie_extra(
+        _extra: &Self::Extra<Selected>,
+        _operands: &[Operand],
+        _new_tied_read: usize,
+    ) -> Option<Self::Extra<Selected>> {
+        None
+    }
 
     /// [`IsaBackend::lane`].
     fn lane(b: &mut Builder<Self>, op: LaneOp<Self::Held>) -> Result<Self::Held, CompileError>;
-    /// [`IsaBackend::lane_name`].
+    /// [`IsaBackend::materialize`].
     fn lane_name(lane: Self::Held) -> ValueName;
     /// [`IsaBackend::param_lane`].
     fn param_lane(param: ValueName) -> Self::Held;
@@ -569,8 +582,8 @@ impl<B: X86> IsaBackend for B {
         B::lane(b, op)
     }
 
-    fn lane_name(lane: B::Held) -> ValueName {
-        B::lane_name(lane)
+    fn materialize(_b: &mut Builder<Self>, lane: B::Held) -> Result<ValueName, CompileError> {
+        Ok(B::lane_name(lane))
     }
 
     fn param_lane(param: ValueName) -> B::Held {
@@ -625,7 +638,7 @@ impl<B: X86> IsaBackend for B {
         base: Value<Pointer>,
         values: &[Self::Lane],
         lanes: u32,
-    ) -> Value<Pointer> {
+    ) -> Result<Value<Pointer>, CompileError> {
         let [value] = values else {
             unreachable!("x86 emits one vector per column trip")
         };
@@ -642,11 +655,12 @@ impl<B: X86> IsaBackend for B {
         let next = dst.write();
         let flags = b.def();
         b.push(Op::General(Gp::Bump { dst, bytes, flags }));
-        next
+        Ok(next)
     }
 
-    fn branch(b: &mut Builder<Self>, test: Test<Self>, edges: Edges) {
+    fn branch(b: &mut Builder<Self>, test: Test<Self>, edges: Edges) -> Result<(), CompileError> {
         B::branch(b, test, edges);
+        Ok(())
     }
 
     /// `jmp` to `to`, or nothing when `to` is the next block.
@@ -736,58 +750,83 @@ impl<B: X86> IsaBackend for B {
 
     fn retie_to_read(
         inst: &Op<Selected, B>,
-        _operands: &[Operand],
+        operands: &[Operand],
         new_tied_read: usize,
     ) -> Option<Op<Selected, B>> {
-        let (negated, form, dst, src2, src3) = match inst {
+        match inst {
             Op::Vector(Inst::Fma {
                 form,
                 dst,
                 src2,
                 src3,
-            }) => (false, form, dst, src2, src3),
-            Op::Vector(Inst::Fnma {
+            })
+            | Op::Vector(Inst::Fnma {
                 form,
                 dst,
                 src2,
                 src3,
-            }) => (true, form, dst, src2, src3),
-            _ => return None,
-        };
-        // Walk order of `Inst::Fma` / `Inst::Fnma` is:
-        //   [0] dst.read() (Read), [1] dst.write() (Tied { read: 0 }),
-        //   [2] src2 (Read), [3] src3 (Read).
-        // Decompose into canonical `(a, b, c)` representing `±(a * b) + c`.
-        let d = dst.read();
-        let (a, b, c, new_form) = match (form, new_tied_read) {
-            (FmaForm::R231, 2) => (*src2, *src3, d, FmaForm::R132),
-            (FmaForm::R231, 3) => (*src2, *src3, d, FmaForm::R213),
-            (FmaForm::R132, 2) => (d, *src3, *src2, FmaForm::R231),
-            (FmaForm::R132, 3) => (d, *src3, *src2, FmaForm::R213),
-            (FmaForm::R213, 2) => (*src2, d, *src3, FmaForm::R132),
-            (FmaForm::R213, 3) => (*src2, d, *src3, FmaForm::R231),
-            _ => return None,
-        };
-        let (new_read, new_src2, new_src3) = match new_form {
-            FmaForm::R132 => (a, c, b),
-            FmaForm::R213 => (b, a, c),
-            FmaForm::R231 => (c, a, b),
-        };
-        Some(Op::Vector(if negated {
-            Inst::Fnma {
-                form: new_form,
-                dst: dst.retie(new_read),
-                src2: new_src2,
-                src3: new_src3,
+            }) => {
+                let negated = matches!(inst, Op::Vector(Inst::Fnma { .. }));
+                // Walk order of `Inst::Fma` / `Inst::Fnma` is:
+                //   [0] dst.read() (Read), [1] dst.write() (Tied { read: 0 }),
+                //   [2] src2 (Read), [3] src3 (Read).
+                // Decompose into canonical `(a, b, c)` representing `±(a * b) + c`.
+                let d = dst.read();
+                let (a, b, c, new_form) = match (form, new_tied_read) {
+                    (FmaForm::R231, 2) => (*src2, *src3, d, FmaForm::R132),
+                    (FmaForm::R231, 3) => (*src2, *src3, d, FmaForm::R213),
+                    (FmaForm::R132, 2) => (d, *src3, *src2, FmaForm::R231),
+                    (FmaForm::R132, 3) => (d, *src3, *src2, FmaForm::R213),
+                    (FmaForm::R213, 2) => (*src2, d, *src3, FmaForm::R132),
+                    (FmaForm::R213, 3) => (*src2, d, *src3, FmaForm::R231),
+                    _ => return None,
+                };
+                let (new_read, new_src2, new_src3) = match new_form {
+                    FmaForm::R132 => (a, c, b),
+                    FmaForm::R213 => (b, a, c),
+                    FmaForm::R231 => (c, a, b),
+                };
+                Some(Op::Vector(if negated {
+                    Inst::Fnma {
+                        form: new_form,
+                        dst: dst.retie(new_read),
+                        src2: new_src2,
+                        src3: new_src3,
+                    }
+                } else {
+                    Inst::Fma {
+                        form: new_form,
+                        dst: dst.retie(new_read),
+                        src2: new_src2,
+                        src3: new_src3,
+                    }
+                }))
             }
-        } else {
-            Inst::Fma {
-                form: new_form,
-                dst: dst.retie(new_read),
-                src2: new_src2,
-                src3: new_src3,
+            Op::Vector(Inst::Extra(extra)) => {
+                B::retie_extra(extra, operands, new_tied_read).map(|e| Op::Vector(Inst::Extra(e)))
             }
-        }))
+            // Walk order of `Gp::Add` and `Gp::Imul` is:
+            //   [0] dst.read() (Read), [1] dst.write() (Tied { read: 0 }),
+            //   [2] src (Read), [3] flags (Write).
+            // Both operations and their flags are symmetric in their two
+            // register operands, so tying to `src` avoids a copy when `dst`
+            // stays live and `src` dies.
+            Op::General(Gp::Add { dst, src, flags }) if new_tied_read == 2 => {
+                Some(Op::General(Gp::Add {
+                    dst: dst.retie(*src),
+                    src: dst.read(),
+                    flags: flags.keep(),
+                }))
+            }
+            Op::General(Gp::Imul { dst, src, flags }) if new_tied_read == 2 => {
+                Some(Op::General(Gp::Imul {
+                    dst: dst.retie(*src),
+                    src: dst.read(),
+                    flags: flags.keep(),
+                }))
+            }
+            _ => None,
+        }
     }
 
     fn walk<T: Stage>(inst: &Op<Selected, B>, f: &mut impl Rebind<T>) -> Op<T, B> {

@@ -404,6 +404,10 @@ impl X86 for Avx2 {
             }
             LaneOp::Popcount(_) => crate::selection::not_native("a bit count"),
             LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
+            LaneOp::UnaryTranscendental(..) | LaneOp::BinaryTranscendental(..) => {
+                crate::selection::not_native("a native transcendental")
+            }
+            LaneOp::Gather2D { .. } => crate::selection::not_native("a 2D gather"),
             LaneOp::MatrixRows { pair, m0, m1 } => {
                 Lane::Vector(x86_64::matrix_rows(b, pair, [m0.value(), m1.value()])?)
             }

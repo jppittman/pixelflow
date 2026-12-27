@@ -783,6 +783,11 @@ impl Dialect for Msl<'_> {
         let last = u64::from(decl.width) * u64::from(decl.height) - 1;
         format!("table{slot}[min(uint({index}),{last}u)]")
     }
+    fn gather_2d(&self, slot: usize, x: String, y: String) -> String {
+        let decl = self.arena.buffers()[slot];
+        let offset = crate::shader::clamped_2d_index("uint", [decl.width, decl.height], [x, y]);
+        format!("table{slot}[{offset}]")
+    }
 }
 
 /// Compare two run heights on a fixed kernel with GPU timestamps.
@@ -1079,4 +1084,98 @@ fn run_height_reweights_only_complete_vertical_partitions() {
     tile.axes = vec![0];
     assert!(Runs(&trial).best(&tile).is_none());
     assert_eq!(*seen.lock().unwrap(), vec![4, 8, 4]);
+}
+
+#[test]
+fn metal_emits_native_sfu_transcendentals_instead_of_polynomials() {
+    use crate::program::{BinaryTranscendental, UnaryTranscendental};
+    use pixelflow_ir::OpKind;
+
+    for &op in UnaryTranscendental::ALL {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let root = a.push_unary(OpKind::from(op), x);
+        let dialect = Msl {
+            arena: &a,
+            axes: &[],
+        };
+        let body = sample(&a, root, dialect, Sort::Real).unwrap().body;
+        let expected = match op {
+            UnaryTranscendental::Sin => "sin(",
+            UnaryTranscendental::Cos => "cos(",
+            UnaryTranscendental::Tan => "tan(",
+            UnaryTranscendental::Asin => "asin(",
+            UnaryTranscendental::Acos => "acos(",
+            UnaryTranscendental::Atan => "atan(",
+            UnaryTranscendental::Exp => "exp(",
+            UnaryTranscendental::Exp2 => "exp2(",
+            UnaryTranscendental::Ln => "log(",
+            UnaryTranscendental::Log2 => "log2(",
+            UnaryTranscendental::Log10 => "log10(",
+        };
+        assert!(
+            body.contains(expected),
+            "{op:?} missing {expected}:\n{body}"
+        );
+        assert!(body.contains("if ("), "{op:?} must stay guarded:\n{body}");
+        assert!(
+            !body.contains("<< 23u"),
+            "{op:?} expanded exp2 poly:\n{body}"
+        );
+        assert!(
+            !body.contains(">> 23u"),
+            "{op:?} expanded log2 poly:\n{body}"
+        );
+        assert!(
+            !body.contains("fma("),
+            "{op:?} expanded Horner poly:\n{body}"
+        );
+    }
+
+    for &op in BinaryTranscendental::ALL {
+        let mut a = ExprArena::new();
+        let (x, y) = (a.push_var(0), a.push_var(1));
+        let root = a.push_binary(OpKind::from(op), y, x);
+        let dialect = Msl {
+            arena: &a,
+            axes: &[],
+        };
+        let body = sample(&a, root, dialect, Sort::Real).unwrap().body;
+        assert!(body.contains("atan2("), "{op:?}:\n{body}");
+        assert!(!body.contains("fma("), "{op:?}:\n{body}");
+    }
+}
+
+#[test]
+fn metal_gather_2d_clamps_axes_directly_without_float_row_multiply() {
+    use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+    let mut a = ExprArena::new();
+    let (x, y) = (a.push_var(0), a.push_var(1));
+    let table = a.declare_buffer(BufferDecl {
+        id: BufferIdentity::mint(),
+        width: 5,
+        height: 3,
+    });
+    let root = a.push_gather(table, x, y);
+    let dialect = Msl {
+        arena: &a,
+        axes: &[],
+    };
+    let body = sample(&a, root, dialect, Sort::Real).unwrap().body;
+    assert!(
+        body.contains("table0[min(uint(clamp(floor("),
+        "expected 2D clamped gather:\n{body}"
+    );
+    assert!(
+        body.contains("),2u) * 5u + min(uint(clamp(floor("),
+        "expected integer row stride * 5u + clamped x:\n{body}"
+    );
+    assert!(
+        body.contains("),4u)]"),
+        "expected width-1 clamp 4u:\n{body}"
+    );
+    assert!(
+        !body.contains(" * 0x1.400000p2f"),
+        "unexpected float width multiply:\n{body}"
+    );
 }

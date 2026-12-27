@@ -2,7 +2,8 @@
 //! canonical argument order and contiguous, read-only f32 table image.
 mod wasm;
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, Uniform};
-pub use wasm::{SimdProfile, cost_model, cost_vector, search_model, simd_bytes};
+pub(crate) use wasm::SimdProfile;
+pub use wasm::{cost_model, cost_vector, search_model, simd_bytes};
 type Error = Box<dyn std::error::Error>;
 
 /// A browser program with its linked input data.
@@ -35,8 +36,7 @@ impl Pixels {
         wasm::minimum_pages(g.extent, g.words, g.arena.uniforms().len())
     }
 
-    /// Emit a Wasm SIMD module for the profile this program was compiled for
-    /// ([`SimdProfile::Baseline`] by default), importing shared `env.memory`.
+    /// Emit a Wasm SIMD module importing shared `env.memory`.
     /// The exported `collapse(first_row, exclusive_end, tables, args, output)`
     /// takes byte addresses. Output begins at the first pixel of the supplied
     /// stripe.
@@ -45,9 +45,8 @@ impl Pixels {
     }
 
     /// Emit a Wasm SIMD module for an explicit [`SimdProfile`] importing
-    /// shared `env.memory`. Use [`SimdProfile::Relaxed`] when the host
-    /// capability probe confirms Relaxed SIMD support.
-    pub fn wasm_for(&self, profile: SimdProfile) -> Result<Vec<u8>, Error> {
+    /// shared `env.memory`.
+    pub(crate) fn wasm_for(&self, profile: SimdProfile) -> Result<Vec<u8>, Error> {
         let g = &self.graph;
         wasm::pixels(
             g.arena.term(g.root),
@@ -126,7 +125,7 @@ fn slots(
 impl SimdProfile {
     /// Compile a packed-word field sampled at pixel centers for this Wasm SIMD
     /// profile. Arguments are linked by identity.
-    pub fn pixels(
+    pub(crate) fn pixels(
         self,
         kernel: &Kernel,
         extent: [u32; 2],
@@ -161,7 +160,8 @@ impl SimdProfile {
 
     /// Emit the JIT entry for a table directory, sample origin and row stride
     /// targeting this Wasm SIMD profile.
-    pub fn executable(
+    #[cfg(test)]
+    pub(crate) fn executable(
         self,
         arena: &ExprArena,
         root: ExprId,
@@ -195,28 +195,26 @@ impl SimdProfile {
     }
 }
 
-/// Compile a packed-word field sampled at pixel centers for portable
-/// [`SimdProfile::Baseline`]. Arguments are linked by identity.
+/// Active Wasm SIMD profile for this host: probed once through the `jit` WASI
+/// seam on `wasm32`, and portable baseline SIMD128 on native build hosts.
+pub(crate) fn host_profile() -> SimdProfile {
+    static PROFILE: std::sync::OnceLock<SimdProfile> = std::sync::OnceLock::new();
+    *PROFILE
+        .get_or_init(|| SimdProfile::from_probe_flag(crate::host_policy::wasm_relaxed_simd_flag()))
+}
+
+/// Compile a packed-word field sampled at pixel centers for portable Wasm
+/// SIMD128. Arguments are linked by identity.
 pub fn pixels(kernel: &Kernel, extent: [u32; 2], args: &[Uniform]) -> Result<Pixels, Error> {
     SimdProfile::Baseline.pixels(kernel, extent, args)
 }
 
 /// Emit the JIT entry for a table directory, sample origin and row stride,
-/// targeting portable [`SimdProfile::Baseline`].
+/// targeting the active host's Wasm SIMD profile (portable SIMD128 on native
+/// build hosts, or Relaxed SIMD when confirmed by the browser probe).
 pub fn executable(arena: &ExprArena, root: ExprId, shape: LatticeShape) -> Result<Vec<u8>, Error> {
-    executable_with_schedule(
-        arena.term(root),
-        shape,
-        SimdProfile::Baseline.search_model(),
-    )
-}
-
-pub(crate) fn executable_with_schedule(
-    term: pixelflow_ir::Term<'_>,
-    shape: LatticeShape,
-    model: &pixelflow_search::egraph::decision::SearchModel,
-) -> Result<Vec<u8>, Error> {
-    SimdProfile::Baseline.executable_with_schedule(term, shape, model)
+    let profile = host_profile();
+    profile.executable_with_schedule(arena.term(root), shape, profile.search_model())
 }
 
 #[cfg(test)]
@@ -1031,6 +1029,22 @@ mod tests {
     }
 
     #[test]
+    fn host_profile_defaults_to_baseline_on_native_and_probe_flag_switches_emission() {
+        assert_eq!(host_profile(), SimdProfile::Baseline);
+        let (a, root) = relaxed_feature_arena();
+        let shape = LatticeShape::new([7, 1]);
+        const RELAXED_MADD: [u8; 3] = [0xFD, 0x85, 0x02];
+        let from_zero = SimdProfile::from_probe_flag(0)
+            .executable(&a, root, shape)
+            .unwrap();
+        let from_one = SimdProfile::from_probe_flag(1)
+            .executable(&a, root, shape)
+            .unwrap();
+        assert!(!contains_bytes(&from_zero, &RELAXED_MADD));
+        assert!(contains_bytes(&from_one, &RELAXED_MADD));
+    }
+
+    #[test]
     fn non_canonical_word_mask_blend_keeps_bitselect_under_relaxed_profile() {
         use pixelflow_ir::{
             OpKind,
@@ -1257,6 +1271,50 @@ mod tests {
                         const y = 2.5 + r;
                         assert.equal(out[r * 4 + col], 100.0 - x * y);
                     }
+                }
+            "#;
+            run_simd(&module, script);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn wasm_atan2_exact_div_matches_math_atan2_under_both_profiles() {
+        use pixelflow_ir::{
+            OpKind,
+            arena::{BufferDecl, BufferIdentity},
+        };
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let zero = a.push_const(0.0);
+        let [ty, tx] = [(); 2].map(|_| {
+            let buf = a.declare_buffer(BufferDecl {
+                id: BufferIdentity::mint(),
+                width: 8,
+                height: 1,
+            });
+            a.push_gather(buf, x, zero)
+        });
+        let root = a.push_binary(OpKind::Atan2, ty, tx);
+        for profile in SimdProfile::ALL {
+            let module = profile
+                .executable(&a, root, LatticeShape::new([8, 1]))
+                .unwrap();
+            let script = r#"
+                const assert = require("node:assert/strict");
+                const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+                const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+                const {collapse} = new WebAssembly.Instance(code,{env:{memory}}).exports;
+                new Uint32Array(memory.buffer,8,2).set([64,128]);
+                const ys = new Float32Array(memory.buffer,64,8);
+                const xs = new Float32Array(memory.buffer,128,8);
+                const out = new Float32Array(memory.buffer,512,8);
+                const pairs = [[1,1],[1,-1],[-1,-1],[-1,1],[0,1],[0,-1],[1,0],[-1,0]];
+                for (let i=0; i<8; i++) { ys[i] = pairs[i][0]; xs[i] = pairs[i][1]; }
+                collapse(0,8,8,0,512);
+                for (let i=0; i<8; i++) {
+                    const want = Math.atan2(ys[i], xs[i]);
+                    assert.ok(Math.abs(out[i] - want) < 2e-4, `pair ${i}: got ${out[i]}, want ${want}`);
                 }
             "#;
             run_simd(&module, script);

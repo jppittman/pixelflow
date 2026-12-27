@@ -21,7 +21,12 @@
   was actually free at that point. `Pool::past` lends it for the inserted store.
 
 - On an outer NEON row with definitions, the C entry owns preservation of
-  the additional register banks. A leaf only gets volatile registers.
+  the additional register banks (`CALLER_FILE`). A leaf (`FILE`) only gets
+  volatile registers. A standalone C entry (`STANDALONE_FILE`) may declare
+  lazily callee-saved registers (`RegisterFile::with_callee_saved`); the scan
+  strictly prefers volatile registers at equal reuse priority and reports the
+  written callee-saved subset through `FrameBytes::saved` so `Enter`/`Ret`
+  save and restore only touched pairs (zero overhead when none are written).
   [Call masks](local.rs) include loop carries and exclude a newly bound
   destination. [Writes](resource.rs) include tied updates, register copies,
   rematerialization and late spill addresses. See the
@@ -45,14 +50,17 @@
 
 ## Enforced by
 - [Register pressure](../../pipeline/tests/register_pressure.rs), [deep frames](../../../tests/deep_frame.rs),
-  [residency](../../../tests/residency.rs), [loop values](../../../tests/loops.rs) and
-  [stack probes](../../../tests/stack_probe.rs) observe execution, including branches and repeated reads.
+  [residency](../../../tests/residency.rs), [loop values](../../../tests/loops.rs),
+  [stack probes](../../../tests/stack_probe.rs) and
+  [NEON callee-saved ABI verification](../../../tests/callee_saved_neon.rs) observe execution,
+  including branches, repeated reads, and live AAPCS64 `d8..d15`/`x19..x28`/`x29`/`sp` preservation.
 - [Allocation rows](../../allocation_tests.rs) reach the scan from a trial model. A reprice moves registers and no value.
 - The [emit boundary](../../../../scripts/check-emit-boundary.sh) keeps allocation out of the schedule.
 
 ## Behind
-- The [ABI smoke test](../../../tests/collapse_abi_smoke.rs) exercises kernel calls.
-  It does not independently seed and verify every callee-saved register.
+- The [ABI smoke test](../../../tests/collapse_abi_smoke.rs) exercises kernel calls on x86-64 and aarch64;
+  independent inline-asm callee-save canary verification is implemented for aarch64 NEON in
+  [callee_saved_neon.rs](../../../tests/callee_saved_neon.rs) (x86-64 allocates caller-saved registers only).
 
 ## Decided in
 [Selection constraints](../../../../docs/archive/plans/2026-10-08-selection-is-a-phase.md)

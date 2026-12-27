@@ -669,6 +669,9 @@ trait IsaBackend: Sized + 'static {
     /// Maximum additional simultaneous general registers that this backend
     /// needs to address a vector spill outside the immediate range.
     const VECTOR_SPILL_GPRS: usize = 0;
+    /// Standalone C-ABI entry file: volatile registers plus any callee-saved
+    /// registers lazily preserved by `Enter`/`Ret` if written.
+    const STANDALONE_FILE: RegisterFile = Self::FILE;
     /// An outer entry may borrow additional registers under its ABI prologue.
     const CALLER_FILE: RegisterFile = Self::FILE;
     fn call_live<'a, 'm>(
@@ -713,12 +716,34 @@ trait IsaBackend: Sized + 'static {
         b: &mut build::Builder<Self>,
         op: LaneOp<Self::Lane>,
     ) -> Result<Self::Lane, CompileError>;
-    /// The name of `lane`, for a branch to pass it and a block to take its
-    /// class.
-    fn lane_name(lane: Self::Lane) -> ValueName;
+    /// Select a lane op with target-agnostic consumer information from the
+    /// schedule. Backends that defer single-use definitions override this;
+    /// others inherit [`Self::lane`].
+    fn lane_with_use(
+        b: &mut build::Builder<Self>,
+        op: LaneOp<Self::Lane>,
+        _use_kind: crate::program::UseKind,
+    ) -> Result<Self::Lane, CompileError> {
+        Self::lane(b, op)
+    }
+    /// Whether the most recently selected constant is rematerializable (so the
+    /// driver does not count it as an eager scheduled op).
+    fn constant_is_rematerializable(b: &build::Builder<Self>) -> bool {
+        b.ends_rematerializable()
+    }
+    /// Materialize `lane` as a concrete machine value name when it crosses a
+    /// block or loop boundary (branch arguments, loop seeds/latches, stores).
+    fn materialize(
+        b: &mut build::Builder<Self>,
+        lane: Self::Lane,
+    ) -> Result<ValueName, CompileError>;
     /// A block parameter, read back as a lane.
     fn param_lane(param: ValueName) -> Self::Lane;
-    fn call(_b: &mut build::Builder<Self>, _callee: Callee, _point: [Self::Lane; 2]) -> Self::Lane {
+    fn call(
+        _b: &mut build::Builder<Self>,
+        _callee: Callee,
+        _point: [Self::Lane; 2],
+    ) -> Result<Self::Lane, CompileError> {
         panic!("ISA has no batch call ABI")
     }
     fn argument(_b: &mut build::Builder<Self>, _out: Value<Pointer>, _axis: u8) -> Self::Lane {
@@ -747,10 +772,14 @@ trait IsaBackend: Sized + 'static {
         base: Value<Pointer>,
         values: &[Self::Lane],
         lanes: u32,
-    ) -> Value<Pointer>;
+    ) -> Result<Value<Pointer>, CompileError>;
     /// End the block: go to `edges.taken` when no lane of `test.cond` selects
     /// `test.dead`'s arm; otherwise fall through to `edges.next`.
-    fn branch(b: &mut build::Builder<Self>, test: Test<Self>, edges: Edges);
+    fn branch(
+        b: &mut build::Builder<Self>,
+        test: Test<Self>,
+        edges: Edges,
+    ) -> Result<(), CompileError>;
     /// End the block: go to `to`. A `Fallthrough` when `to` is `next`.
     fn jump(b: &mut build::Builder<Self>, to: Target, next: Label);
     /// The entry block's `Enter`, and the backend's per-function values
@@ -1006,13 +1035,11 @@ pub(crate) fn vector_bytes(isa: Isa) -> usize {
 
 pub(crate) fn native_schedule(target: isa::Target) -> crate::schedule::Native {
     use crate::program::XorLayout;
-    crate::schedule::Native {
-        ops: native_ops(target),
-        xor: match target.isa() {
-            Isa::Neon => XorLayout::Nibbles,
-            Isa::Avx2 | Isa::Avx512 => XorLayout::Rows,
-        },
-    }
+    let xor = match target.isa() {
+        Isa::Neon => XorLayout::Nibbles,
+        Isa::Avx2 | Isa::Avx512 => XorLayout::Rows,
+    };
+    crate::schedule::Native::cpu(native_ops(target), xor)
 }
 
 /// The optional word ops `target` has an instruction for: its tier's
@@ -1066,7 +1093,8 @@ where
         Link::Entry(defs) if !defs.is_empty() => {
             regalloc::resource::Pool::<B>::with_file(B::CALLER_FILE)
         }
-        _ => regalloc::resource::Pool::<B>::mint(),
+        Link::Entry(_) => regalloc::resource::Pool::<B>::with_file(B::STANDALONE_FILE),
+        Link::Definition => regalloc::resource::Pool::<B>::mint(),
     };
     let mut frame = regalloc::resource::Frame::empty(B::FILE.vector_bytes());
     let frame_bytes = FrameBytes::pending();
@@ -3413,17 +3441,19 @@ mod tests {
             aarch64::Neon::lane(&mut b, LaneOp::Const(Lit::Real(1.234_567))).expect("pool const");
         let sum =
             aarch64::Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Add, zero, pool)).expect("add");
-        let _ = (fmov, sum);
+        let total =
+            aarch64::Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Add, sum, fmov)).expect("add2");
+        let _ = total;
         aarch64::Neon::ret(&mut b);
         let f = b.finish();
         let insts = &f.blocks[0].insts;
 
-        // insts: [0]=Enter, [1]=AdrpAdd, [2]=Zero, [3]=FmovImm, [4]=LoadConst, [5]=Add, [6]=Ret
+        // insts: [0]=Enter, [1]=AdrpAdd, [2]=ModImm(0), [3]=LoadConst, [4]=Add, [5]=ModImm(1.0), [6]=Add, [7]=Ret
         let adrp = aarch64::Neon::reread(&insts[1].inst);
         let zero = aarch64::Neon::reread(&insts[2].inst);
-        let fmov = aarch64::Neon::reread(&insts[3].inst);
-        let pool = aarch64::Neon::reread(&insts[4].inst);
-        let add = aarch64::Neon::reread(&insts[5].inst);
+        let pool = aarch64::Neon::reread(&insts[3].inst);
+        let add = aarch64::Neon::reread(&insts[4].inst);
+        let fmov = aarch64::Neon::reread(&insts[5].inst);
         assert_eq!(adrp, Reread::Slot);
         assert_eq!(zero, Reread::Idiom);
         assert_eq!(fmov, Reread::Idiom);
@@ -3441,15 +3471,24 @@ mod tests {
     }
 
     fn allocate_with_prices<B: IsaBackend>(
+        function: Function<B>,
+        prices: &SearchModel,
+        inspect: impl FnOnce(&regalloc::Allocated<'_, B>, &Machine),
+    ) {
+        allocate_with_file(function, B::FILE, prices, inspect);
+    }
+
+    fn allocate_with_file<B: IsaBackend>(
         mut function: Function<B>,
+        file: register_file::RegisterFile,
         prices: &SearchModel,
         inspect: impl FnOnce(&regalloc::Allocated<'_, B>, &Machine),
     ) {
         if function.scheduled.is_empty() {
             function.scheduled.push(0);
         }
-        let pool = regalloc::resource::Pool::<B>::mint();
-        let mut frame = regalloc::resource::Frame::empty(B::FILE.vector_bytes());
+        let pool = regalloc::resource::Pool::<B>::with_file(file);
+        let mut frame = regalloc::resource::Frame::empty(file.vector_bytes());
         let frame_bytes = FrameBytes::pending();
         let mut allocated = regalloc::LinearScan {
             pool: &pool,
@@ -3541,7 +3580,8 @@ mod tests {
             let fma = B::lane(&mut b, LaneOp::MulAdd(v_a, v_b, v_c)).expect("fma");
             let keep_bc = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, v_b, v_c)).expect("b+c");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, keep_bc)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3572,7 +3612,8 @@ mod tests {
             let fma = B::lane(&mut b, LaneOp::MulAdd(v_a, v_b, v_c)).expect("fma");
             let keep_ac = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, v_a, v_c)).expect("a+c");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, keep_ac)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3603,7 +3644,8 @@ mod tests {
             let (v_x, _unused, v_c) = make_inputs(&mut b, entry);
             let fma = B::lane(&mut b, LaneOp::MulAdd(v_x, v_x, v_c)).expect("x*x+c");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, v_c)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3650,7 +3692,8 @@ mod tests {
             let (v_x, v_y, _unused) = make_inputs(&mut b, entry);
             let fma = B::lane(&mut b, LaneOp::MulAdd(v_x, v_y, v_x)).expect("x*y+x");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, v_x)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3691,7 +3734,8 @@ mod tests {
             let ab = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, v_a, v_b)).expect("a+b");
             let abc = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, ab, v_c)).expect("a+b+c");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, abc)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3733,7 +3777,8 @@ mod tests {
             let sum = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, x, y)).expect("sum");
             let (left, right) = if swap { (y, sum) } else { (sum, y) };
             let out = B::lane(&mut b, LaneOp::MulAdd(left, right, x)).expect("fma");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
             let mut result = None;
             allocate_with_prices(b.finish(), prices, |allocated, _| {
@@ -3806,7 +3851,8 @@ mod tests {
             avx512::Avx512::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma1, fma2)).expect("sum1");
         let out =
             avx512::Avx512::lane(&mut b, LaneOp::Binary(BinaryOp::Add, sum1, v_c)).expect("out");
-        let _ = avx512::Avx512::store(&mut b, entry.out, &[out], lanes_of::<avx512::Avx512>());
+        let _ = avx512::Avx512::store(&mut b, entry.out, &[out], lanes_of::<avx512::Avx512>())
+            .expect("store");
         avx512::Avx512::ret(&mut b);
 
         allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4066,7 +4112,8 @@ mod tests {
         .expect("s3");
         let out =
             aarch64::Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Add, s3, keep)).expect("out");
-        let _ = aarch64::Neon::store(&mut b, entry.out, &[out], lanes_of::<aarch64::Neon>());
+        let _ = aarch64::Neon::store(&mut b, entry.out, &[out], lanes_of::<aarch64::Neon>())
+            .expect("store");
         aarch64::Neon::ret(&mut b);
 
         allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4194,7 +4241,8 @@ mod tests {
             let fnma2 = B::lane(&mut b, LaneOp::NegMulAdd(fnma1, v_y, v_c)).expect("c-fnma1*y");
             let sum1 = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fnma1, fnma2)).expect("sum1");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, sum1, v_c)).expect("out");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4240,7 +4288,8 @@ mod tests {
                 },
             )
             .expect("load_contiguous");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[loaded], lanes_of::<B>());
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[loaded], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4272,7 +4321,8 @@ mod tests {
                 },
             )
             .expect("load_contiguous");
-            let _ = aarch64::Neon::store(&mut b, entry.out, &[loaded], lanes_of::<aarch64::Neon>());
+            let _ = aarch64::Neon::store(&mut b, entry.out, &[loaded], lanes_of::<aarch64::Neon>())
+                .expect("store");
             aarch64::Neon::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4374,5 +4424,424 @@ mod tests {
                 table[i]
             );
         }
+    }
+
+    /// AVX-512 `vpternlogd` (`Extra::Blend`) re-ties across all three
+    /// `BlendForm` truth tables (`0xCA` mask, `0xE2` if_true, `0xB8` if_false)
+    /// without vector copies, including duplicate-arm `select(mask, a, a)` and
+    /// the all-three-live fallback.
+    #[test]
+    fn avx512_vpternlogd_blend_reties_to_true_and_false_without_copy() {
+        use avx512::{Avx512 as B, BlendForm, Extra};
+        use x86_64::{Inst, Op};
+
+        let make_inputs = |b: &mut build::Builder<B>, entry: Entry| {
+            [0, 1, 2, 3].map(|element| {
+                B::lane(
+                    b,
+                    LaneOp::Uniform {
+                        base: entry.ctx,
+                        element,
+                    },
+                )
+                .expect("uniform")
+            })
+        };
+
+        // 1. Duplicate arm `select(mask, dup, dup)` (`dup` dies -> True, dst == src3),
+        //    `select(mask, keep, dead_f)` (`dead_f` dies -> False),
+        //    `select(mask, s1, s2)` (`mask` dies -> Mask), all with 0 copies.
+        {
+            let (mut b, entry) = build::Builder::<B>::new();
+            B::enter(&mut b);
+            let [mask, dup, keep, dead_f] = make_inputs(&mut b, entry);
+            let s1 = B::lane(
+                &mut b,
+                LaneOp::Blend {
+                    cond: mask,
+                    if_true: dup,
+                    if_false: dup,
+                },
+            )
+            .expect("s1");
+            let s2 = B::lane(
+                &mut b,
+                LaneOp::Blend {
+                    cond: mask,
+                    if_true: keep,
+                    if_false: dead_f,
+                },
+            )
+            .expect("s2");
+            let s3 = B::lane(
+                &mut b,
+                LaneOp::Blend {
+                    cond: mask,
+                    if_true: s1,
+                    if_false: s2,
+                },
+            )
+            .expect("s3");
+            let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, s3, keep)).expect("out");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
+            B::ret(&mut b);
+
+            allocate_and_inspect(b.finish(), |alloc, _machine| {
+                let mut forms = Vec::new();
+                let mut copies = 0usize;
+                for emitted in &alloc.blocks[0].insts {
+                    if emitted.origin == regalloc::Origin::Copy {
+                        copies += 1;
+                    }
+                    if let Op::Vector(Inst::Extra(Extra::Blend {
+                        form,
+                        dst,
+                        src2,
+                        src3,
+                    })) = &emitted.inst
+                    {
+                        if forms.is_empty() {
+                            assert_eq!(
+                                dst.number(),
+                                src3.number(),
+                                "duplicate arm select(mask, a, a) ties a to dst and reads a in src3"
+                            );
+                            assert_ne!(dst.number(), src2.number());
+                        }
+                        forms.push(*form);
+                    }
+                    assert!(
+                        !matches!(emitted.inst, Op::Vector(Inst::Mov { .. })),
+                        "unexpected EVEX vmovaps copy on vpternlogd blend"
+                    );
+                }
+                assert_eq!(
+                    forms,
+                    alloc::vec![BlendForm::True, BlendForm::False, BlendForm::Mask]
+                );
+                assert_eq!(copies, 0);
+            });
+        }
+
+        // 2. All three operands live after -> keeps `BlendForm::Mask` with 1 copy.
+        {
+            let (mut b, entry) = build::Builder::<B>::new();
+            B::enter(&mut b);
+            let [mask, t, f, _] = make_inputs(&mut b, entry);
+            let s = B::lane(
+                &mut b,
+                LaneOp::Blend {
+                    cond: mask,
+                    if_true: t,
+                    if_false: f,
+                },
+            )
+            .expect("s");
+            let mt = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, mask, t)).expect("m+t");
+            let mtf = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, mt, f)).expect("m+t+f");
+            let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, s, mtf)).expect("out");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
+            B::ret(&mut b);
+
+            allocate_and_inspect(b.finish(), |alloc, _machine| {
+                let mut forms = Vec::new();
+                let mut copies = 0usize;
+                for emitted in &alloc.blocks[0].insts {
+                    if emitted.origin == regalloc::Origin::Copy {
+                        copies += 1;
+                    }
+                    if let Op::Vector(Inst::Extra(Extra::Blend { form, .. })) = &emitted.inst {
+                        forms.push(*form);
+                    }
+                }
+                assert_eq!(forms, alloc::vec![BlendForm::Mask]);
+                assert_eq!(copies, 1);
+            });
+        }
+    }
+
+    /// Commutative x86-64 `Gp::Add` and `Gp::Imul` re-tie to `src` when `dst`
+    /// stays live and `src` dies, eliminating `mov` copies across both x86
+    /// tiers (`Avx2` and `Avx512`).
+    #[test]
+    fn x86_gp_add_and_imul_retie_to_dying_src_without_copy() {
+        fn check_tier<B: x86_64::X86>() {
+            use x86_64::{Gp, Op};
+
+            // 1. `Imul(row, pitch)` where `row` stays live and `pitch` dies,
+            //    followed by `Add(row, prod)` where `row` stays live and `prod`
+            //    dies -> both re-tie to their dying `src`, 0 `Gp::MovInt` copies!
+            {
+                let (mut b, entry) = build::Builder::<B>::new();
+                B::enter(&mut b);
+                let row = B::index(&mut b, 7);
+                let (t_imul, f1) = (b.tie(row), b.def());
+                let prod = t_imul.write();
+                b.push(Op::General(Gp::Imul {
+                    dst: t_imul,
+                    src: entry.pitch,
+                    flags: f1,
+                }));
+                let (t_add, f2) = (b.tie(row), b.def());
+                let sum = t_add.write();
+                b.push(Op::General(Gp::Add {
+                    dst: t_add,
+                    src: prod,
+                    flags: f2,
+                }));
+                // Keep `row` live past both `Imul` and `Add`.
+                let (t_final, f3) = (b.tie(sum), b.def());
+                let final_idx = t_final.write();
+                b.push(Op::General(Gp::Add {
+                    dst: t_final,
+                    src: row,
+                    flags: f3,
+                }));
+                let coord = B::coordinate(&mut b, final_idx);
+                let _ = <B as IsaBackend>::store(&mut b, entry.out, &[coord], lanes_of::<B>())
+                    .expect("store");
+                B::ret(&mut b);
+
+                allocate_and_inspect(b.finish(), |alloc, _machine| {
+                    let mut copies = 0usize;
+                    let mut imuls = 0usize;
+                    let mut adds = 0usize;
+                    for emitted in &alloc.blocks[0].insts {
+                        if emitted.origin == regalloc::Origin::Copy {
+                            copies += 1;
+                        }
+                        match &emitted.inst {
+                            Op::General(Gp::Imul { .. }) => imuls += 1,
+                            Op::General(Gp::Add { .. }) => adds += 1,
+                            Op::General(Gp::MovInt { .. }) => {
+                                panic!("unexpected Gp::MovInt copy when src dies")
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(imuls, 1);
+                    assert_eq!(adds, 2);
+                    assert_eq!(copies, 0);
+                });
+            }
+
+            // 2. Both operands live after `Imul(row, pitch)` -> 1 copy.
+            {
+                let (mut b, entry) = build::Builder::<B>::new();
+                B::enter(&mut b);
+                let row = B::index(&mut b, 7);
+                let (t_imul, f1) = (b.tie(row), b.def());
+                let prod = t_imul.write();
+                b.push(Op::General(Gp::Imul {
+                    dst: t_imul,
+                    src: entry.pitch,
+                    flags: f1,
+                }));
+                let (t_a1, f2) = (b.tie(prod), b.def());
+                let s1 = t_a1.write();
+                b.push(Op::General(Gp::Add {
+                    dst: t_a1,
+                    src: row,
+                    flags: f2,
+                }));
+                let (t_a2, f3) = (b.tie(s1), b.def());
+                let s2 = t_a2.write();
+                b.push(Op::General(Gp::Add {
+                    dst: t_a2,
+                    src: entry.pitch,
+                    flags: f3,
+                }));
+                let coord = B::coordinate(&mut b, s2);
+                let _ = <B as IsaBackend>::store(&mut b, entry.out, &[coord], lanes_of::<B>())
+                    .expect("store");
+                B::ret(&mut b);
+
+                allocate_and_inspect(b.finish(), |alloc, _machine| {
+                    let copies = alloc.blocks[0]
+                        .insts
+                        .iter()
+                        .filter(|e| e.origin == regalloc::Origin::Copy)
+                        .count();
+                    assert_eq!(copies, 1);
+                });
+            }
+        }
+
+        check_tier::<avx2::Avx2>();
+        check_tier::<avx512::Avx512>();
+    }
+
+    /// Standalone NEON (`Neon::STANDALONE_FILE`) prefers volatile registers
+    /// `v0..v7, v16..v31` first, paying zero `STP D`/`STR D`/`LDP D`/`LDR D`
+    /// overhead at `<= 24` simultaneous vectors, then lazily saves and restores
+    /// ONLY the exact touched subset of `d8..d15` across odd, paired, and full
+    /// counts (`25`, `26`, `27`, `32`) with zero vector spills, while
+    /// `Neon::FILE` (`Link::Definition`) remains strictly volatile-only.
+    #[test]
+    fn neon_standalone_lazily_saves_only_touched_d8_through_d15() {
+        use aarch64::Neon;
+
+        let build_live_vectors = |n: usize| {
+            let (mut b, entry) = build::Builder::<Neon>::new();
+            Neon::enter(&mut b);
+            let mut vals = Vec::with_capacity(n);
+            for i in 0..n {
+                vals.push(
+                    Neon::lane(
+                        &mut b,
+                        LaneOp::Uniform {
+                            base: entry.ctx,
+                            element: i as u64,
+                        },
+                    )
+                    .expect("uniform"),
+                );
+            }
+            // Fold all `n` values so all `n` are live simultaneously before the
+            // first reduction step.
+            let mut acc = vals[0];
+            for &v in &vals[1..] {
+                acc = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Add, acc, v)).expect("add");
+            }
+            let _ = Neon::store(&mut b, entry.out, &[acc], lanes_of::<Neon>()).expect("store");
+            Neon::ret(&mut b);
+            b.finish()
+        };
+
+        let text_words = |machine: &Machine| -> Vec<u32> {
+            let text_len: usize = machine
+                .traffic
+                .scopes
+                .iter()
+                .map(|s| s.bytes as usize)
+                .sum();
+            machine.code[..text_len]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_le_bytes(c))
+                .collect()
+        };
+
+        let is_d_save =
+            |w: u32| (w & 0xFFC0_03E0) == 0x6D00_03E0 || (w & 0xFFC0_03E0) == 0xFD00_03E0;
+        let is_d_restore =
+            |w: u32| (w & 0xFFC0_03E0) == 0x6D40_03E0 || (w & 0xFFC0_03E0) == 0xFD40_03E0;
+
+        // 24 simultaneous vectors: fits entirely in volatile v0..v7, v16..v31.
+        allocate_with_file(
+            build_live_vectors(24),
+            Neon::STANDALONE_FILE,
+            model_for::<Neon>(),
+            |alloc, machine| {
+                assert_eq!(alloc.writes[FileId::Vector as usize] & 0xFF00, 0);
+                assert_eq!(machine.traffic.body().stores, 0);
+                assert_eq!(machine.traffic.body().loads, 0);
+                let words = text_words(machine);
+                assert!(!words.iter().any(|&w| is_d_save(w) || is_d_restore(w)));
+            },
+        );
+
+        // 25 simultaneous vectors: touches ONLY v8 -> `str d8, [sp]` / `ldr d8, [sp]`.
+        allocate_with_file(
+            build_live_vectors(25),
+            Neon::STANDALONE_FILE,
+            model_for::<Neon>(),
+            |alloc, machine| {
+                assert_eq!(alloc.writes[FileId::Vector as usize] & 0xFF00, 1 << 8);
+                assert_eq!(machine.traffic.body().stores, 0);
+                assert_eq!(machine.traffic.body().loads, 0);
+                let words = text_words(machine);
+                let saves: Vec<u32> = words.iter().copied().filter(|&w| is_d_save(w)).collect();
+                let restores: Vec<u32> =
+                    words.iter().copied().filter(|&w| is_d_restore(w)).collect();
+                assert_eq!(saves, alloc::vec![0xfd00_03e8]);
+                assert_eq!(restores, alloc::vec![0xfd40_03e8]);
+            },
+        );
+
+        // 26 simultaneous vectors: touches v8, v9 -> `stp d8, d9, [sp]` / `ldp d8, d9, [sp]`.
+        allocate_with_file(
+            build_live_vectors(26),
+            Neon::STANDALONE_FILE,
+            model_for::<Neon>(),
+            |alloc, machine| {
+                assert_eq!(
+                    alloc.writes[FileId::Vector as usize] & 0xFF00,
+                    (1 << 8) | (1 << 9)
+                );
+                assert_eq!(machine.traffic.body().stores, 0);
+                assert_eq!(machine.traffic.body().loads, 0);
+                let words = text_words(machine);
+                let saves: Vec<u32> = words.iter().copied().filter(|&w| is_d_save(w)).collect();
+                let restores: Vec<u32> =
+                    words.iter().copied().filter(|&w| is_d_restore(w)).collect();
+                assert_eq!(saves, alloc::vec![0x6d00_27e8]);
+                assert_eq!(restores, alloc::vec![0x6d40_27e8]);
+            },
+        );
+
+        // 27 simultaneous vectors: touches v8, v9, v10 -> `stp d8, d9` + `str d10, [sp, #16]`.
+        allocate_with_file(
+            build_live_vectors(27),
+            Neon::STANDALONE_FILE,
+            model_for::<Neon>(),
+            |alloc, machine| {
+                assert_eq!(
+                    alloc.writes[FileId::Vector as usize] & 0xFF00,
+                    (1 << 8) | (1 << 9) | (1 << 10)
+                );
+                assert_eq!(machine.traffic.body().stores, 0);
+                assert_eq!(machine.traffic.body().loads, 0);
+                let words = text_words(machine);
+                let saves: Vec<u32> = words.iter().copied().filter(|&w| is_d_save(w)).collect();
+                let restores: Vec<u32> =
+                    words.iter().copied().filter(|&w| is_d_restore(w)).collect();
+                assert_eq!(saves, alloc::vec![0x6d00_27e8, 0xfd00_0bea]);
+                assert_eq!(restores, alloc::vec![0x6d40_27e8, 0xfd40_0bea]);
+            },
+        );
+
+        // 32 simultaneous vectors: touches all v8..v15 -> 4 paired `stp d`/`ldp d`, 0 spills.
+        allocate_with_file(
+            build_live_vectors(32),
+            Neon::STANDALONE_FILE,
+            model_for::<Neon>(),
+            |alloc, machine| {
+                assert_eq!(alloc.writes[FileId::Vector as usize] & 0xFF00, 0xFF00);
+                assert_eq!(machine.traffic.body().stores, 0);
+                assert_eq!(machine.traffic.body().loads, 0);
+                let words = text_words(machine);
+                let saves: Vec<u32> = words.iter().copied().filter(|&w| is_d_save(w)).collect();
+                let restores: Vec<u32> =
+                    words.iter().copied().filter(|&w| is_d_restore(w)).collect();
+                assert_eq!(
+                    saves,
+                    alloc::vec![0x6d00_27e8, 0x6d01_2fea, 0x6d02_37ec, 0x6d03_3fee]
+                );
+                assert_eq!(
+                    restores,
+                    alloc::vec![0x6d40_27e8, 0x6d41_2fea, 0x6d42_37ec, 0x6d43_3fee]
+                );
+            },
+        );
+
+        // Leaf `Neon::FILE` (`Link::Definition`) at 26 vectors stays strictly volatile-only.
+        allocate_with_file(
+            build_live_vectors(26),
+            Neon::FILE,
+            model_for::<Neon>(),
+            |alloc, machine| {
+                assert_eq!(alloc.writes[FileId::Vector as usize] & 0xFF00, 0);
+                assert!(
+                    machine.traffic.body().stores > 0,
+                    "volatile-only leaf must spill past 24 regs"
+                );
+                let words = text_words(machine);
+                assert!(!words.iter().any(|&w| is_d_save(w) || is_d_restore(w)));
+            },
+        );
     }
 }

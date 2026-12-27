@@ -31,18 +31,34 @@ use super::x86_64::{
     Alu, Direction, Evex, EvexPrefix, Lanewise, Mem, NoDisp, Pred, RegField, Sign, Vex, X86, emit,
 };
 use super::{
-    Bound, ClassId, Edges, EncodedInst, Flags, Integer, LaneOp, Opmask, Pointer, Rebind, Selected,
-    Stage, Store, Test, Value, ValueName, Vector,
+    Bound, ClassId, Edges, EncodedInst, Flags, Integer, LaneOp, Operand, Opmask, Pointer, Rebind,
+    Selected, Stage, Store, Test, Value, ValueName, Vector,
 };
 use crate::error::CompileError;
 use crate::program::IfArm;
 use crate::program::MaskOp;
 
-/// `vpternlogd`'s truth table for `A ? B : C` per bit, with `A` the
-/// destination (the mask), `B` the first source and `C` the second.
-const TERNLOG_SELECT: u8 = 0xCA;
 /// `vpternlogd`'s truth table for `B | ~C` (`src1 | !src2`), independent of `dst`.
 const TERNLOG_OR_NOT: u8 = 0xDD;
+
+/// The three `vpternlogd` bitwise-select truth tables (`imm8`): all compute
+/// `(mask & if_true) | (!mask & if_false)` across all 512 bits, differing only
+/// in which operand is tied to the destination `A` (`ModRM.reg`).
+///
+/// With `A = 0xF0`, `B = 0xCC` (`EVEX.vvvv`), `C = 0xAA` (`ModRM.rm`):
+/// - [`BlendForm::Mask`] (`0xCA`): `A = mask, B = if_true, C = if_false`
+/// - [`BlendForm::True`] (`0xE2`): `A = if_true, B = mask, C = if_false`
+/// - [`BlendForm::False`] (`0xB8`): `A = if_false, B = mask, C = if_true`
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum BlendForm {
+    /// `(A & B) | (!A & C)` — `dst` is `mask`, `src2` is `if_true`, `src3` is `if_false`.
+    Mask = 0xCA,
+    /// `(B & A) | (!B & C)` — `dst` is `if_true`, `src2` is `mask`, `src3` is `if_false`.
+    True = 0xE2,
+    /// `(B & C) | (!B & A)` — `dst` is `if_false`, `src2` is `mask`, `src3` is `if_true`.
+    False = 0xB8,
+}
 
 type Inst<S> = x86_64::Inst<S, Avx512>;
 type Op<S> = x86_64::Op<S, Avx512>;
@@ -51,12 +67,14 @@ type Op<S> = x86_64::Op<S, Avx512>;
 /// VEX-encoded mask-register forms. A destination that is also a source says
 /// so with a `Tie`.
 pub(super) enum Extra<S: Stage> {
-    /// `vpternlogd dst, if_true, if_false, 0xCA`: `dst = dst ? if_true :
-    /// if_false` per bit, `dst` holding an all-ones/all-zeros mask going in.
+    /// `vpternlogd dst, src2, src3, imm8`: bitwise select
+    /// `(mask & if_true) | (!mask & if_false)`. `dst` is tied; which operand
+    /// it holds is [`BlendForm`]'s.
     Blend {
+        form: BlendForm,
         dst: S::Tie<Vector>,
-        if_true: S::Read<Vector>,
-        if_false: S::Read<Vector>,
+        src2: S::Read<Vector>,
+        src3: S::Read<Vector>,
     },
     /// `vpinsrq dst, dst, src, 1`: eight bytes into the high half of the low
     /// 128 bits.
@@ -248,7 +266,7 @@ impl X86 for Avx512 {
     type Extra<S: Stage> = Extra<S>;
     fn extra_token(inst: &Extra<Selected>) -> u64 {
         match inst {
-            Extra::Blend { .. } => 0x501_0000_0000,
+            Extra::Blend { form, .. } => 0x501_0000_0000 | *form as u64,
             Extra::InsertHigh { .. } => 0x502_0000_0000,
             Extra::CmpK { pred, .. } => 0x503_0000_0000 | *pred as u64,
             Extra::Movm2d { .. } => 0x504_0000_0000,
@@ -305,16 +323,59 @@ impl X86 for Avx512 {
         matches!(extra, Extra::KOnes { .. })
     }
 
+    fn retie_extra(
+        extra: &Extra<Selected>,
+        _operands: &[Operand],
+        new_tied_read: usize,
+    ) -> Option<Extra<Selected>> {
+        let Extra::Blend {
+            form,
+            dst,
+            src2,
+            src3,
+        } = extra
+        else {
+            return None;
+        };
+        // Walk order of `Extra::Blend` is:
+        //   [0] dst.read() (Read), [1] dst.write() (Tied { read: 0 }),
+        //   [2] src2 (Read), [3] src3 (Read).
+        // Decompose into canonical `(mask, if_true, if_false)`.
+        let d = dst.read();
+        let (mask, if_true, if_false, new_form) = match (form, new_tied_read) {
+            (BlendForm::Mask, 2) => (d, *src2, *src3, BlendForm::True),
+            (BlendForm::Mask, 3) => (d, *src2, *src3, BlendForm::False),
+            (BlendForm::True, 2) => (*src2, d, *src3, BlendForm::Mask),
+            (BlendForm::True, 3) => (*src2, d, *src3, BlendForm::False),
+            (BlendForm::False, 2) => (*src2, *src3, d, BlendForm::Mask),
+            (BlendForm::False, 3) => (*src2, *src3, d, BlendForm::True),
+            _ => return None,
+        };
+        let (new_read, new_src2, new_src3) = match new_form {
+            BlendForm::Mask => (mask, if_true, if_false),
+            BlendForm::True => (if_true, mask, if_false),
+            BlendForm::False => (if_false, mask, if_true),
+        };
+        Some(Extra::Blend {
+            form: new_form,
+            dst: dst.retie(new_read),
+            src2: new_src2,
+            src3: new_src3,
+        })
+    }
+
     fn walk_extra<To: Stage>(extra: &Extra<Selected>, f: &mut impl Rebind<To>) -> Extra<To> {
         match extra {
             Extra::Blend {
+                form,
                 dst,
-                if_true,
-                if_false,
+                src2,
+                src3,
             } => Extra::Blend {
+                form: *form,
                 dst: f.tie(dst),
-                if_true: f.read(*if_true),
-                if_false: f.read(*if_false),
+                src2: f.read(*src2),
+                src3: f.read(*src3),
             },
             Extra::InsertHigh { dst, src } => Extra::InsertHigh {
                 dst: f.tie(dst),
@@ -408,12 +469,11 @@ impl X86 for Avx512 {
     fn encode_extra(extra: &Extra<Bound<'_, Self>>) -> EncodedInst {
         match extra {
             Extra::Blend {
+                form,
                 dst,
-                if_true,
-                if_false,
-            } => Evex::m0f3a_66(0x25)
-                .imm(TERNLOG_SELECT)
-                .rrr(dst, if_true, if_false),
+                src2,
+                src3,
+            } => Evex::m0f3a_66(0x25).imm(*form as u8).rrr(dst, src2, src3),
             Extra::InsertHigh { dst, src } => {
                 Evex::m0f3a_66(0x22).w1().xmm().imm(1).rrr(dst, dst, src)
             }
@@ -566,9 +626,10 @@ impl X86 for Avx512 {
                         let dst = b.tie(mask);
                         let blended = dst.write();
                         b.push(Op::Vector(Inst::Extra(Extra::Blend {
+                            form: BlendForm::Mask,
                             dst,
-                            if_true,
-                            if_false,
+                            src2: if_true,
+                            src3: if_false,
                         })));
                         blended
                     }
@@ -622,6 +683,10 @@ impl X86 for Avx512 {
                 Lane::Vector(emit(b, |dst| Inst::Extra(Extra::Popcount { dst, src })))
             }
             LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
+            LaneOp::UnaryTranscendental(..) | LaneOp::BinaryTranscendental(..) => {
+                crate::selection::not_native("a native transcendental")
+            }
+            LaneOp::Gather2D { .. } => crate::selection::not_native("a 2D gather"),
             LaneOp::MatrixRows { pair, m0, m1 } => {
                 let columns = [m0.vector(b), m1.vector(b)];
                 Lane::Vector(x86_64::matrix_rows(b, pair, columns)?)
@@ -1095,5 +1160,80 @@ mod tests {
             !has_vpmovm2d,
             "mask BitXor + If on AVX-512 must not widen via vpmovm2d"
         );
+    }
+
+    /// Exhaustive 8-entry truth-table law: all three `BlendForm` variants
+    /// compute `(mask & if_true) | (!mask & if_false)` across every bit tuple.
+    #[test]
+    fn vpternlogd_blend_forms_preserve_select_truth_table() {
+        let eval_ternlog = |imm8: u8, a: u8, b: u8, c: u8| -> u8 {
+            let idx = ((a & 1) << 2) | ((b & 1) << 1) | (c & 1);
+            (imm8 >> idx) & 1
+        };
+        for mask in 0..=1u8 {
+            for if_true in 0..=1u8 {
+                for if_false in 0..=1u8 {
+                    let want = (mask & if_true) | ((mask ^ 1) & if_false);
+                    assert_eq!(
+                        eval_ternlog(BlendForm::Mask as u8, mask, if_true, if_false),
+                        want,
+                        "BlendForm::Mask({mask}, {if_true}, {if_false})"
+                    );
+                    assert_eq!(
+                        eval_ternlog(BlendForm::True as u8, if_true, mask, if_false),
+                        want,
+                        "BlendForm::True({mask}, {if_true}, {if_false})"
+                    );
+                    assert_eq!(
+                        eval_ternlog(BlendForm::False as u8, if_false, mask, if_true),
+                        want,
+                        "BlendForm::False({mask}, {if_true}, {if_false})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `vpternlogd` for all three `BlendForm` truth tables (`0xCA`/`0xE2`/`0xB8`),
+    /// on both low and extended `zmm` registers, verified against
+    /// `clang -target x86_64-apple-darwin -mavx512f` + `objdump -d`.
+    #[test]
+    fn vpternlogd_blend_forms_encode_as_the_assembler_says() {
+        let [r0, r1, r2] = [0, 1, 2].map(Numbered);
+        let [r17, r25, r9] = [17, 25, 9].map(Numbered);
+        for (form, low, high) in [
+            (
+                BlendForm::Mask,
+                [0x62, 0xf3, 0x75, 0x48, 0x25, 0xc2, 0xca],
+                [0x62, 0xc3, 0x35, 0x40, 0x25, 0xc9, 0xca],
+            ),
+            (
+                BlendForm::True,
+                [0x62, 0xf3, 0x75, 0x48, 0x25, 0xc2, 0xe2],
+                [0x62, 0xc3, 0x35, 0x40, 0x25, 0xc9, 0xe2],
+            ),
+            (
+                BlendForm::False,
+                [0x62, 0xf3, 0x75, 0x48, 0x25, 0xc2, 0xb8],
+                [0x62, 0xc3, 0x35, 0x40, 0x25, 0xc9, 0xb8],
+            ),
+        ] {
+            assert_eq!(
+                Evex::m0f3a_66(0x25)
+                    .imm(form as u8)
+                    .rrr(r0, r1, r2)
+                    .as_bytes(),
+                low,
+                "low {form:?}"
+            );
+            assert_eq!(
+                Evex::m0f3a_66(0x25)
+                    .imm(form as u8)
+                    .rrr(r17, r25, r9)
+                    .as_bytes(),
+                high,
+                "high {form:?}"
+            );
+        }
     }
 }
