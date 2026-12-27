@@ -1,6 +1,7 @@
 //! Scheduling a linked plan at a new extent or fold count is arithmetic on
-//! saved prices. It never opens the expression: no saturation, no extraction
-//! request and no code generation happen between `link` and the last pixel.
+//! saved prices. It never opens the expression: between `link` and the last
+//! pixel no saturation is requested, no compile is requested of the JIT
+//! cache, and no native emission starts.
 //!
 //! This file holds one test on purpose. The compiler's caches are process
 //! globals, and a sibling test compiling on another thread would move the
@@ -21,9 +22,11 @@ use pixelflow_ir::{LatticeShape, Monoid};
 use pixelflow_search::runtime::saturation_cache_stats;
 use std::sync::{Arc, Mutex};
 
-/// Every lookup the compiler's two process caches have answered, hit or miss.
-/// A compile request moves at least one of these even when it is served warm.
-fn compiler_requests() -> [u64; 4] {
+/// Every way this process can have asked for compilation: each lookup the
+/// two compiler caches have answered, hit or miss, and each native emission
+/// started. The caches alone are not enough. The build below emits two
+/// entries through `FrameImages` and the JIT cache's counters do not move.
+fn compiler_requests() -> [u64; 5] {
     let saturation = saturation_cache_stats();
     let jit = jit_cache::stats();
     [
@@ -31,6 +34,7 @@ fn compiler_requests() -> [u64; 4] {
         saturation.misses as u64,
         jit.hits as u64,
         jit.misses as u64,
+        pixelflow_codegen::emit::emission_count() as u64,
     ]
 }
 
@@ -84,9 +88,10 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
     reader.finish();
 
     let after_link = compiler_requests();
-    assert_ne!(
-        after_link, before_build,
-        "the build compiled nothing, so these counters cannot witness a later compile"
+    assert!(
+        after_link[1] > before_build[1] && after_link[4] > before_build[4],
+        "the build must saturate and emit, or these counters cannot witness \
+         a later compile: {before_build:?} then {after_link:?}"
     );
     for (w, h, count) in [(129, 7, 0), (64, 8, 3), (13, 17, 3), (191, 5, 5), (1, 1, 1)] {
         let program = plan.schedule([w, h], &[count as f32]).unwrap();
@@ -107,7 +112,7 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
             compiler_requests(),
             after_link,
             "scheduling or drawing {w}x{h} with n={count} reached the compiler \
-             [saturation hits, saturation misses, jit hits, jit misses]"
+             [saturation hits, saturation misses, jit hits, jit misses, emissions]"
         );
     }
 }
