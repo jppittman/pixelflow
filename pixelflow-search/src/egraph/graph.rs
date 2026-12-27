@@ -638,16 +638,32 @@ impl EGraph {
         // see `class_is_dirty`/`DIRTY_TRACKING_MAX_DEPTH`.
         self.mutation_counter += 1;
         self.saturation.last_changed[parent] = self.mutation_counter;
-        let slot = Slot::at(parent);
-        if !self.saturation.queued[slot] {
-            self.saturation.queued[slot] = true;
-            self.worklist.push(slot);
-        }
+        self.enqueue_rebuild(parent.id());
         #[cfg(feature = "provenance-journal")]
         if let Some(journal) = &mut self.journal {
             journal.record_union(parent.id(), child.id());
         }
         parent.id()
+    }
+
+    fn enqueue_rebuild(&mut self, id: EClassId) {
+        let slot = Slot::at(self.graph.columns.root(id));
+        if !self.saturation.queued[slot] {
+            self.saturation.queued[slot] = true;
+            self.worklist.push(slot);
+        }
+    }
+
+    /// A bounded sweep queues merged classes, not every parent. Before
+    /// inserting a second DAG sharing the first one's producers, refresh
+    /// the original parents in child-first order so canonical hash-consing
+    /// can still recognize e.g. sin(x * 1) when x * 1 has merged with x.
+    pub(super) fn reindex_sources(&mut self, sources: impl Iterator<Item = EClassId>) {
+        let postorder: Vec<_> = sources.collect();
+        for class in postorder.into_iter().rev() {
+            self.enqueue_rebuild(class);
+        }
+        self.rebuild();
     }
 
     /// Rebuild the e-graph completely. Processes the entire worklist.

@@ -678,6 +678,19 @@ impl Selection {
         mut resolve_ref: impl FnMut(pixelflow_ir::KernelKey) -> pixelflow_ir::KernelRef,
     ) -> (ExprArena, ExprId) {
         let mut arena = ExprArena::with_capacity(self.len());
+        let ids = self.write_into(egraph, &mut arena, |a, key| a.push_ref(resolve_ref(key)));
+        let root = *ids.last().expect("a selection holds at least its root");
+        (arena, root)
+    }
+
+    /// Install exactly the settled DAG. The caller owns the meaning of opaque
+    /// leaves. Position i in the result is the image of the i-th live pick.
+    fn write_into(
+        &self,
+        egraph: &FrozenGraph,
+        arena: &mut ExprArena,
+        mut resolve_ref: impl FnMut(&mut ExprArena, pixelflow_ir::KernelKey) -> ExprId,
+    ) -> Vec<ExprId> {
         let mut ids: Vec<ExprId> = Vec::with_capacity(self.len());
         let mut operand_ids: Vec<ExprId> = Vec::new();
         for position in 0..self.len() {
@@ -718,13 +731,13 @@ impl Selection {
                 // A unit comes back as its owning reference: its body is
                 // optimized by itself and linked after extraction
                 // (`pixelflow_ir::passes::link`).
-                ENode::Ref { key } => arena.push_ref(resolve_ref(*key)),
-                ENode::Op { op, .. } => push_op(&mut arena, *op, &operand_ids),
+                ENode::Ref { key } => resolve_ref(arena, *key),
+                ENode::Op { op, .. } => push_op(arena, *op, &operand_ids),
                 ENode::Shift {
                     direction, count, ..
                 } => {
                     operand_ids.push(arena.push_lit(Lit::Real(count.literal())));
-                    push_op(&mut arena, direction.op(), &operand_ids)
+                    push_op(arena, direction.op(), &operand_ids)
                 }
                 ENode::Reduce { header, .. } => {
                     let (lo, hi) = header.attach(operand_ids[1..].iter().copied());
@@ -733,8 +746,7 @@ impl Selection {
             };
             ids.push(id);
         }
-        let root = *ids.last().expect("a selection holds at least its root");
-        (arena, root)
+        ids
     }
 
     /// The price of the term, in both shapes that matter.

@@ -2,6 +2,8 @@
 //! names denote the same logical call. Only the sampling contract can lower
 //! the indirect name to a filtered read, after selection. A filtered value
 //! never enters an arithmetic equality, rewrite, or saturation cache.
+mod algebra;
+
 use super::{Candidate, EClassId, ENode, Frozen, Pricing, Problem, Work as _, extract_dag_over};
 use crate::egraph::{
     CostFunction, CostNode, Declined, EGraph, Vocabulary,
@@ -599,6 +601,20 @@ pub(crate) enum Storage {
     Update(usize),
 }
 
+/// The expression and the resources it actually reads are a single result.
+/// Opaque slots are resolved at binding. All other reads are already part of
+/// the winning DAG, including their selected address and guard expressions.
+pub(crate) struct FrameChoice {
+    pub source_unchanged: bool,
+    pub selected: BTreeSet<Storage>,
+    pub rank: u128,
+    pub arena: ExprArena,
+    pub root: ExprId,
+    pub slots: BTreeMap<ExprId, ExprId>,
+    pub owners: BTreeMap<ExprId, ExprId>,
+    pub changed: BTreeSet<ExprId>,
+}
+
 pub(crate) struct LinkedFrame<'a> {
     pub arena: &'a ExprArena,
     pub root: ExprId,
@@ -890,7 +906,7 @@ fn filtered_edits(problem: Problem<'_>, reads: Vec<Filtered>) -> Vec<Vec<Candida
     let families = shared_resources(alternatives.len(), views.values().chain(tables.values()));
     let mut edits = Vec::new();
     for family in families {
-        for arm in 0..2 {
+        for arm in [0, 1] {
             let mut proposal = Vec::new();
             for &i in &family {
                 let candidate = alternatives[i][arm];
@@ -969,10 +985,11 @@ pub(crate) fn frame(
         baked,
         updates,
     }: FrameOffers<'_>,
-) -> Result<(BTreeSet<Storage>, u128), Declined> {
-    let mut graph = EGraph::new();
-    let (entry, classes) = crate::egraph::insert::storage_classes(arena.term(root), &mut graph)?;
+) -> Result<FrameChoice, Declined> {
     let shape = LatticeShape::new(extent);
+    let mut optimizer = algebra::optimizer(model, shape);
+    let mut graph = optimizer.fresh_graph();
+    let (entry, classes) = crate::egraph::insert::storage_classes(arena.term(root), &mut graph)?;
     let work = Work::new(arena, shape, &model.costs);
     let mut prices = Physical::new(model, shape);
     // Count the paths crossing the cut. An operand with an outside
@@ -989,15 +1006,45 @@ pub(crate) fn frame(
     let mut scratch = arena.dag().scratch();
     let mut filtered = 0usize;
     let mut sampled = 0usize;
-    let originals: BTreeMap<_, _> = offers
-        .iter()
-        .filter(|(_, b)| b.is_some())
-        .map(|(&id, _)| {
-            let class = classes[arena.at(id)].expect("filtered source missing");
-            let node = *graph.nodes(class).next().expect("empty source class");
-            (id, node)
-        })
-        .collect();
+    // Capture the source operator before exact equalities merge its class
+    // with an operand. A class representative alone cannot identify a call.
+    let source_root = root;
+    let mut original = arena.dag().side_table(None);
+    for node in arena.dag().iter() {
+        if let Some(class) = classes[node] {
+            original[node] = Some(*graph.nodes(class).next().expect("empty source class"));
+        }
+    }
+    // Algebra runs only on the exact domain. Physical implementations may
+    // consume the proofs, but must never feed equations back into the runner.
+    let stats = algebra::explore(&mut optimizer, &mut graph, entry, shape);
+    let mut graph = graph.into_graph();
+    if stats.unions != 0 {
+        graph.reindex_sources(arena.dag().iter().filter_map(|n| classes[n]));
+    }
+    let mut exact_classes = arena.dag().side_table(None);
+    let mut use_count = vec![0usize; graph.num_classes()];
+    for node in arena.dag().iter() {
+        if let Some(class) = classes[node] {
+            let canonical = graph.find(class);
+            exact_classes[node] = Some(canonical);
+            use_count[canonical.0 as usize] += 1;
+        }
+    }
+    if std::env::var_os("PF_PATH_AUDIT").is_some() {
+        let units = arena
+            .dag()
+            .iter()
+            .filter(|&n| {
+                classes[n].is_some_and(|class| {
+                    !matches!(*n, ExprData::Const(_))
+                        && graph.nodes(class).any(|&node| node == ENode::constant(1.))
+                })
+            })
+            .count();
+        eprintln!("FRAME_ALGEBRA_ONES {units}");
+    }
+    let mut fallback = BTreeMap::new();
     let mut blended = Vec::new();
     let mut taps = Vec::new();
     let source_count = graph.num_classes();
@@ -1013,6 +1060,11 @@ pub(crate) fn frame(
         let local = model.focused(scope, arena.term(id));
         let model = local.as_ref();
         let class = classes[n].expect("a storage site has no source class");
+        // A filtered read is authorized for its own original consumers. Do
+        // not transfer that permission to other expressions proved equal.
+        if recipe.is_some() && use_count[exact_classes[n].expect("filtered class").0 as usize] > 1 {
+            continue;
+        }
         let scope = work.scope(n);
         let visits = u128::from(shape.evals(scope));
         let (prior, correction) = if let Some(p) = projection {
@@ -1030,7 +1082,7 @@ pub(crate) fn frame(
                 && buffers.next().is_none()
                 && matches!(bake.read.root().kind(), OpKind::Add | OpKind::If)
             {
-                // In this physical-only graph the caller authorizes reconstruction.
+                // Reconstruction is authorized only in the physical phase.
                 // Keep the real read DAG so both the warp and the interpolation
                 // weights can be shared by several fields. No arithmetic rules
                 // run here and no equation escapes into saturation.
@@ -1077,6 +1129,10 @@ pub(crate) fn frame(
                         })
                         .expect("exact arm cost overflow");
                     let key = bake.read.term().key();
+                    assert!(
+                        fallback.insert(key, id).is_none(),
+                        "ambiguous guarded direct arm"
+                    );
                     // Physical extraction sums integrated charges from both
                     // arms. Apply the existing guard estimate to this private
                     // work before integrating it. The shared test and taps
@@ -1133,7 +1189,7 @@ pub(crate) fn frame(
                 assert!(!address.is_empty(), "filtered projection lacks a gather");
                 blended.push((
                     Filtered {
-                        direct: originals[&id],
+                        direct: original[n].expect("missing original operator"),
                         read: reader,
                         table: decl,
                         address,
@@ -1499,7 +1555,79 @@ pub(crate) fn frame(
             model.interaction_count()
         );
     }
-    Ok((chosen, score))
+    // Only recipe leaves are opaque. Replaying the source plus storage IDs
+    // would erase the algebraic winner and changes inside a physical reader.
+    let mut result = arena.clone();
+    let mut slots = BTreeMap::new();
+    let frozen = problem.egraph();
+    let ids = picked.selection.write_into(frozen, &mut result, |_, key| {
+        if let Some(&direct) = fallback.get(&key) {
+            return direct;
+        }
+        let id = match sites[&key] {
+            Storage::Plane(id) | Storage::Index(id) => id,
+            _ => unreachable!("a concrete table has no opaque reference"),
+        };
+        assert!(
+            slots.insert(id, id).is_none(),
+            "duplicate selected reference"
+        );
+        id
+    });
+    let winner = *ids.last().expect("frame has no root");
+    let source_unchanged = winner == source_root;
+    let (live, root, remap) = result.compact_tracked(winner);
+    for id in slots.values_mut() {
+        *id = remap[result.at(*id)].expect("unreachable opaque leaf");
+    }
+    let mut selected = BTreeMap::new();
+    for ((class, tag), id) in picked.selection.picks().zip(ids) {
+        let node = frozen
+            .node_for_tag(class, tag)
+            .expect("missing chosen node");
+        assert!(
+            selected
+                .insert(frozen.find(class), (frozen.canonical_node(*node), id))
+                .is_none(),
+            "multiple choices for one frame class"
+        );
+    }
+    let mut owners = BTreeMap::new();
+    let mut changed = BTreeSet::new();
+    for node in arena.dag().iter() {
+        let Some(class) = classes[node] else { continue };
+        let Some(&(member, id)) = selected.get(&frozen.find(class)) else {
+            continue;
+        };
+        if member != frozen.canonical_node(original[node].expect("missing source member")) {
+            continue;
+        }
+        let live_id = remap[result.at(id)].expect("unreachable selected expression");
+        owners.insert(arena.id_of(node), live_id);
+        if id != arena.id_of(node) {
+            changed.insert(live_id);
+        }
+    }
+    if std::env::var_os("PF_PATH_AUDIT").is_some() {
+        eprintln!(
+            "FRAME_SELECTION source={} winner={} opaque={} rebound={} owners={}",
+            arena.len(),
+            live.len(),
+            slots.len(),
+            changed.len(),
+            owners.len()
+        );
+    }
+    Ok(FrameChoice {
+        source_unchanged,
+        selected: chosen,
+        rank: score,
+        arena: live,
+        root,
+        slots,
+        owners,
+        changed,
+    })
 }
 #[cfg(test)]
 mod coordinate_storage_tests {
@@ -1575,7 +1703,11 @@ mod coordinate_storage_tests {
             let model = SearchModel::default()
                 .reweighted([(("calls.materialize", "bytes"), bytes)])
                 .unwrap();
-            let (selected, score) = frame(
+            let FrameChoice {
+                selected,
+                rank: score,
+                ..
+            } = frame(
                 LinkedFrame {
                     arena: &arena,
                     root,
@@ -1618,6 +1750,78 @@ mod coordinate_storage_tests {
                 vec![4, 5]
             ]
         );
+    }
+
+    #[test]
+    fn one_witness_chooses_a_read_and_folds_both_its_address_and_its_consumer() {
+        let mut arena = ExprArena::new();
+        let address = Kernel::x().mul(&Kernel::constant(1.)).add(&Kernel::y());
+        let field = address.sin();
+        let site = arena.splice_term(field.term());
+        let weight = Kernel::x().cos().mul(&Kernel::constant(0.));
+        let root = arena.splice_term(field.abs().add(&weight).term());
+        let mut read = ExprArena::new();
+        let buf = read.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 128,
+            height: 1,
+        });
+        let c = read.splice_term(address.term());
+        let i = read.push_unary(OpKind::Floor, c);
+        let one = read.push_const(1.);
+        let zero = read.push_const(0.);
+        let j = read.push_binary(OpKind::Add, i, one);
+        let a = read.push_gather(buf, i, zero);
+        let b = read.push_gather(buf, j, zero);
+        let t = read.push_binary(OpKind::Sub, c, i);
+        let delta = read.push_binary(OpKind::Sub, b, a);
+        let offset = read.push_binary(OpKind::Mul, t, delta);
+        let r = read.push_binary(OpKind::Add, a, offset);
+        let offers = BTreeMap::from([(
+            site,
+            Some(Bake {
+                read: Kernel::from_parts(read, r),
+                setup: 1,
+            }),
+        )]);
+
+        for (price, cached) in [(1, true), (1_000_000, false)] {
+            let mut model = SearchModel::default()
+                .reweighted([(("calls.materialize", "read"), price)])
+                .expect("registered read price");
+            model.costs.set_cost(OpKind::Sin, 10_000);
+            let outcome = frame(
+                LinkedFrame {
+                    arena: &arena,
+                    root,
+                    edges: &Edges::new(&arena, &model),
+                },
+                FramePrices {
+                    extent: [64, 64],
+                    frames: core::num::NonZeroU32::MIN,
+                    model: &model,
+                },
+                FrameOffers {
+                    offers: &offers,
+                    projections: &BTreeMap::new(),
+                    cells: &BTreeMap::new(),
+                    persistent: &BTreeMap::new(),
+                    baked: &[],
+                    updates: &[],
+                },
+            )
+            .expect("legal frame");
+            assert_eq!(outcome.selected.contains(&Storage::Plane(site)), cached);
+            assert!(outcome.slots.is_empty(), "concrete taps cannot be opaque");
+            let result = outcome.arena.at(outcome.root);
+            assert_eq!(result.kind(), OpKind::Abs);
+            let count = |op| result.descendants().filter(|n| n.kind() == op).count();
+            assert_eq!(count(OpKind::Cos), 0);
+            assert_eq!(count(OpKind::Sin), usize::from(!cached));
+            assert_eq!(count(OpKind::Gather), if cached { 2 } else { 0 });
+            // Only the interpolation multiply survives, never X * 1.
+            assert_eq!(count(OpKind::Mul), usize::from(cached));
+        }
     }
 
     /// Compare two mapped uses of a shared plane, or two projections that
@@ -1689,7 +1893,9 @@ mod coordinate_storage_tests {
             model.costs.set_cost(op, 1);
         }
         model.costs.set_cost(OpKind::Sin, 100);
-        let (choices, _) = frame(
+        let FrameChoice {
+            selected: choices, ..
+        } = frame(
             LinkedFrame {
                 arena: &arena,
                 root,

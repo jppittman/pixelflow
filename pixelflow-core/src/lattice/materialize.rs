@@ -349,11 +349,9 @@ impl<'a> Plan<'a> {
         let mut selected = None;
         for (guard, body) in guards {
             let (residual, choices, price, _) = Self::placement(&body, frame, Placement::Guarded)?;
-            if (!choices.planes.is_empty()
-                || !choices.indices.is_empty()
-                || !choices.baked.is_empty())
-                && price < best
-            {
+            // A binding can collapse the entire costly expression. Such a
+            // residual competes at its extracted price even with zero tables.
+            if price < best {
                 let mut choices = choices;
                 choices.model = Arc::clone(&decisions.model);
                 selected = Some((guard, residual, choices));

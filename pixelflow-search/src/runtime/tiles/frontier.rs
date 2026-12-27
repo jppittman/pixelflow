@@ -86,6 +86,9 @@ struct Applications {
     shared_factors: usize,
     source: ExprArena,
     sites: Vec<(ExprId, ExprId)>,
+    // Surviving operators whose chosen children changed. Restoring their
+    // original callee would undo the frame selection.
+    rebound: BTreeSet<ExprId>,
 }
 
 // Count each use whose exact projected arguments match another site.
@@ -172,7 +175,7 @@ pub struct FramePlacement {
 }
 
 use super::Bake;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 type Offers = BTreeMap<ExprId, Option<Bake>>;
 /// The lattice and prices used for every storage alternative in a frame.
 #[derive(Clone, Copy)]
@@ -199,7 +202,7 @@ struct Cuts<'a> {
     extent: [u32; 2],
     chosen: &'a [(ExprId, Variance)],
     filtered: Vec<(ExprId, Kernel)>,
-    cells: Vec<(ExprId, Kernel)>,
+    source_unchanged: bool,
 }
 
 type Collect<'a> = dyn FnMut(&ExprArena, ExprId, &[LinkedCall]) -> Vec<(ExprId, Bake)> + 'a;
@@ -208,7 +211,7 @@ impl Applications {
     fn link(
         field: &Kernel,
         collect: Option<&mut Collect<'_>>,
-        specialize: impl Fn(&mut ExprArena, &mut [ExprId]) -> Vec<bool>,
+        specialize: impl Fn(&mut ExprArena, &mut [ExprId]),
     ) -> (ExprArena, ExprId, Option<Self>, Offers) {
         let mut offers = Offers::new();
         let mut source = ExprArena::new();
@@ -246,10 +249,7 @@ impl Applications {
             }
         }
         pixelflow_ir::passes::expand_refs_many(&mut expanded, &mut roots);
-        // Erasing a call root hands its node to an existing operand. Only
-        // surviving roots may own a replacement at the resulting shared node.
-        let erased = specialize(&mut expanded, &mut roots);
-        assert_eq!(erased.len(), roots.len(), "missing call provenance");
+        specialize(&mut expanded, &mut roots);
         let (arena, root, mapping) = expanded.compact_tracked(roots[0]);
         if let Some(collect) = collect {
             let (rows, tail) = roots[offset..].as_chunks::<3>();
@@ -260,11 +260,7 @@ impl Applications {
             let images: Vec<_> = observed
                 .into_iter()
                 .zip(rows)
-                .zip(erased[offset..].chunks_exact(3))
-                .filter_map(|((callee, row), flags)| {
-                    if flags[0] {
-                        return None;
-                    }
+                .filter_map(|(callee, row)| {
                     let result = row[0];
                     if mapping[expanded.at(result)].is_none()
                         || expanded.free_index(result).is_some()
@@ -293,11 +289,7 @@ impl Applications {
         let sites: Vec<_> = calls
             .into_iter()
             .zip(&roots[1..offset])
-            .zip(&erased[1..offset])
-            .filter_map(|((original, &id), &erased)| {
-                if erased {
-                    return None;
-                }
+            .filter_map(|(original, &id)| {
                 // Warping can drop a coordinate that the callee never reads.
                 mapping[expanded.at(id)].map(|linked| (linked, original))
             })
@@ -317,6 +309,7 @@ impl Applications {
                 source,
                 sites,
                 shared_factors,
+                rebound: BTreeSet::new(),
             }),
             offers,
         )
@@ -517,8 +510,7 @@ impl<'a> Frontier<'a> {
         } else {
             Cow::Borrowed(field)
         };
-        let (arena, root, applications, _) =
-            Applications::link(&field, None, |_, roots| vec![false; roots.len()]);
+        let (arena, root, applications, _) = Applications::link(&field, None, |_, _| {});
         let edges = Edges::new(&arena, &model);
         // Derivatives must see the continuous expression before sampling.
         if arena.dag().iter().any(|n| n.kind() == OpKind::Dwrt) {
@@ -875,12 +867,8 @@ impl Frontier<'_> {
         let mut winner = None;
         for (guard, specialized) in ordinary.guards(extent, params) {
             let plan = Frontier::build(&specialized, self.frames, Arc::clone(&self.model));
-            let Estimate {
-                count,
-                signed_ticks: residual,
-                ..
-            } = plan.estimate(extent);
-            if residual >= best || count == 0 {
+            let residual = plan.estimate(extent).signed_ticks;
+            if residual >= best {
                 continue;
             }
             best = residual;
@@ -1004,11 +992,28 @@ impl Frontier<'_> {
                 extent,
                 chosen: &sites,
                 filtered: Vec::new(),
-                cells: Vec::new(),
+                source_unchanged: true,
             },
             varies,
             read,
         )
+    }
+
+    /// Keep a caller only when its original operator was selected. An
+    /// algebraic equality to one of its operands does not convey ownership.
+    fn install(&mut self, choice: crate::egraph::extract::storage::FrameChoice) {
+        if let Some(applications) = self.applications.as_mut() {
+            applications.sites.retain_mut(|(linked, _)| {
+                let Some(&winner) = choice.owners.get(linked) else {
+                    return false;
+                };
+                *linked = winner;
+                true
+            });
+            applications.rebound = choice.changed;
+        }
+        self.arena = choice.arena;
+        self.root = choice.root;
     }
 
     fn lower(
@@ -1018,7 +1023,7 @@ impl Frontier<'_> {
             extent,
             chosen,
             filtered,
-            cells,
+            source_unchanged,
         }: Cuts<'_>,
         varies: impl Fn(&pixelflow_ir::arena::UniformDecl) -> bool,
         mut read: impl FnMut(Kernel, [u32; 2]) -> Kernel,
@@ -1042,7 +1047,7 @@ impl Frontier<'_> {
                 restore
             );
         }
-        if chosen.is_empty() && filtered.is_empty() && cells.is_empty() && !specialize {
+        if source_unchanged && chosen.is_empty() && filtered.is_empty() && !specialize {
             if !restore {
                 return Kernel::from_parts(self.arena.clone(), self.root)
                     .with_reachable_buffers_from(&self.field);
@@ -1077,14 +1082,11 @@ impl Frontier<'_> {
             let read = plane.at(x, y).linked();
             replacements.push((id, out.splice_term(read.term())));
         }
-        // A cell lookup is an actual node in the selected graph, so any
-        // cuts or capture substitutions under its address must survive.
-        // Intern the maps beside the linked source to recover common nodes.
-        // Cells arrive in source (child before parent) order.
-        if !cells.is_empty() || !filtered.is_empty() {
+        // Only opaque leaves require binding. Concrete gathers and guards
+        // already have the operands chosen by the extractor.
+        if !filtered.is_empty() {
             let mut source = self.arena.clone();
-            let mut readers = cells;
-            readers.extend(filtered);
+            let mut readers = filtered;
             readers.sort_unstable_by_key(|(id, _)| *id);
             for (id, lookup) in readers {
                 let key = source.splice_term(lookup.term());
@@ -1138,7 +1140,7 @@ impl Frontier<'_> {
             if replaced[node] || matches!(*node, ExprData::Const(_)) {
                 continue;
             }
-            let id = if !crossing[node] {
+            let id = if !crossing[node] && !applications.rebound.contains(&linked) {
                 out.splice(&applications.source, original)
             } else if node.free_index().is_none() {
                 let r = out.splice_replacing(&self.arena, linked, cuts);
@@ -1187,46 +1189,6 @@ impl<'a> Frontier<'a> {
     }
 }
 
-// Prove identities on the common expression before a physical read can
-// hide either operand. Rebuild the call roots and coordinates in the same
-// traversal so that the frame still shares the results with its readers.
-fn simplify_frame(a: &mut ExprArena, roots: &mut [ExprId]) -> Vec<bool> {
-    let original = roots.to_vec();
-    let mut erased = a.dag().side_table(false);
-    pixelflow_ir::passes::rebuild_many_from(a, roots, |a, id, data, kids| {
-        let replacement = simplify_node(a, data, kids);
-        erased[a.at(id)] = replacement.is_some();
-        replacement
-    });
-    original.into_iter().map(|id| erased[a.at(id)]).collect()
-}
-
-fn simplify_node(a: &mut ExprArena, data: &ExprData, kids: &[ExprId]) -> Option<ExprId> {
-    use OpKind::{Add, If, Mul, Sub};
-    use pixelflow_ir::Lit;
-    let ExprData::Op(op) = *data else { return None };
-    let real = |i, value| matches!(*a.at(i), ExprData::Const(Lit::Real(v)) if v == value);
-    match (op, kids) {
-        (Sub, &[x, y]) if x == y => Some(a.push_const(0.)),
-        (Mul, &[x, y]) if real(x, 0.) || real(y, 0.) => Some(a.push_const(0.)),
-        (Mul, &[x, y]) if real(x, 1.) => Some(y),
-        (Mul, &[x, y]) if real(y, 1.) => Some(x),
-        (Add, &[x, y]) if real(x, 0.) => Some(y),
-        (Add | Sub, &[x, y]) if real(y, 0.) => Some(x),
-        (If, &[_, x, y]) if x == y => Some(x),
-        (Add, &[x, y]) => {
-            for (first, second) in [(x, y), (y, x)] {
-                let rhs = a.at(second);
-                if rhs.kind() == Sub && rhs.kids()[1] == a.at(first) {
-                    return Some(a.id_of(rhs.kids()[0]));
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
 impl FrameInput<'_> {
     fn place(
         self,
@@ -1251,7 +1213,6 @@ impl FrameInput<'_> {
         let (arena, root, applications, mut offers) =
             Applications::link(field, collect, |a, roots| {
                 super::indices::close_bounds(a, roots, varies);
-                simplify_frame(a, roots)
             });
         let scopes = pixelflow_ir::variance::table(arena.dag());
         let mut dynamic = arena.dag().side_table(false);
@@ -1349,7 +1310,7 @@ impl FrameInput<'_> {
         let alternatives = retained.len();
         let proof_us = started.map(|t| t.elapsed().as_micros());
         let proposals = cells.len();
-        let (selected, rank) = crate::egraph::extract::storage::frame(
+        let choice = crate::egraph::extract::storage::frame(
             LinkedFrame {
                 arena: &arena,
                 root,
@@ -1370,7 +1331,8 @@ impl FrameInput<'_> {
         let mut filtered = Vec::new();
         let mut indices = BTreeMap::new();
         let mut indexed = Vec::new();
-        let mut lookups = Vec::new();
+        let mut winners = 0usize;
+        let mut count = 0usize;
         let mut tables = std::collections::BTreeSet::new();
         let mut persistent = BTreeMap::new();
         let mut baked = BTreeMap::new();
@@ -1380,7 +1342,7 @@ impl FrameInput<'_> {
         let mut active = 0usize;
         let mut captures: Vec<_> = captures.into_iter().map(Some).collect();
         let mut baked_wins = 0usize;
-        for site in selected {
+        for &site in &choice.selected {
             let id = match site {
                 Storage::Plane(id) => id,
                 Storage::Update(slot) => {
@@ -1394,13 +1356,12 @@ impl FrameInput<'_> {
                         changing.insert(d.id, offer.update).is_none(),
                         "duplicate update binding"
                     );
-                    lookups.push((offer.site, offer.residual));
                     continue;
                 }
                 Storage::Baked(slot) => {
                     baked_wins += 1;
                     let (id, offer) = captures[slot].take().expect("duplicate AOT cell selection");
-                    let (read, recipe) = offer.split();
+                    let (_, recipe) = offer.split();
                     if trace {
                         eprintln!(
                             "STORAGE_BAKED {id:?} {:?} samples={}",
@@ -1409,7 +1370,6 @@ impl FrameInput<'_> {
                         );
                     }
                     baked.entry(recipe.decl.id).or_insert(recipe);
-                    lookups.push((id, read));
                     continue;
                 }
                 Storage::Cells(id) | Storage::Persistent(id) => {
@@ -1472,7 +1432,7 @@ impl FrameInput<'_> {
                             "shared coordinate table has two producers"
                         );
                     }
-                    lookups.push((id, p.residual));
+                    winners += 1;
                     continue;
                 }
                 Storage::Index(id) => {
@@ -1480,19 +1440,22 @@ impl FrameInput<'_> {
                     for (decl, body) in p.producers {
                         indices.entry(decl.id).or_insert((decl, body));
                     }
-                    indexed.push((id, p.residual));
+                    indexed.push((choice.slots[&id], p.residual));
                     continue;
                 }
             };
             if let Some(bake) = offers.remove(&id).expect("lost recipe") {
-                filtered.push((id, bake.read));
+                count += 1;
+                if let Some(&slot) = choice.slots.get(&id) {
+                    filtered.push((slot, bake.read));
+                }
             } else {
                 let n = arena.at(id);
-                exact.push((id, scopes[n]));
+                exact.push((choice.slots[&id], scopes[n]));
             }
         }
         let calls = applications.as_ref().map_or(0, |a| a.sites.len());
-        let view = Frontier {
+        let mut view = Frontier {
             field: Cow::Borrowed(field),
             edges,
             arena,
@@ -1503,9 +1466,12 @@ impl FrameInput<'_> {
             model: Arc::new(model.clone()),
             frames,
         };
-        let count = filtered.len();
-        lookups.sort_unstable_by_key(|(id, _)| *id);
-        let winners = lookups.len() - baked_wins - changing.len();
+        // Guard specialization is a separate root of the original program,
+        // not of a physical reader whose declaration is local to this plan.
+        let guards = view.guards(extent, params);
+        let rank = choice.rank;
+        let source_unchanged = choice.source_unchanged;
+        view.install(choice);
         filtered.extend(indexed);
         let residual = view.lower(
             Cuts {
@@ -1513,7 +1479,7 @@ impl FrameInput<'_> {
                 extent,
                 chosen: &exact,
                 filtered,
-                cells: lookups,
+                source_unchanged,
             },
             varies,
             read,
@@ -1577,7 +1543,7 @@ impl FrameInput<'_> {
             calls,
             filtered: count,
             rank,
-            guards: view.guards(extent, params),
+            guards,
         })
     }
 }
@@ -1677,6 +1643,48 @@ mod coordinate_tests {
     use crate::runtime::tiles::Domains;
     use pixelflow_ir::Uniform;
 
+    fn selected(field: &Kernel) -> Frontier<'_> {
+        use crate::egraph::extract::storage::{self, FrameOffers, LinkedFrame};
+        let (arena, root, applications, offers) = Applications::link(field, None, |_, _| {});
+        let model = Arc::new(SearchModel::default());
+        let edges = Edges::new(&arena, &model);
+        let frames = NonZeroU32::MIN;
+        let choice = storage::frame(
+            LinkedFrame {
+                arena: &arena,
+                root,
+                edges: &edges,
+            },
+            crate::runtime::tiles::FramePrices {
+                extent: [64, 64],
+                frames,
+                model: &model,
+            },
+            FrameOffers {
+                offers: &offers,
+                projections: &BTreeMap::new(),
+                cells: &BTreeMap::new(),
+                persistent: &BTreeMap::new(),
+                baked: &[],
+                updates: &[],
+            },
+        )
+        .expect("admit linked expression");
+        let mut view = Frontier {
+            field: Cow::Borrowed(field),
+            edges,
+            arena,
+            root,
+            applications,
+            candidates: Vec::new(),
+            frontiers: Vec::new(),
+            model,
+            frames,
+        };
+        view.install(choice);
+        view
+    }
+
     #[test]
     fn a_named_constant_does_not_restore_its_body_at_other_uses_of_one() {
         let k = Kernel::constant;
@@ -1684,19 +1692,8 @@ mod coordinate_tests {
         let noise = x.sin().mul(&Kernel::y().cos());
         let opaque = noise.add(&k(1.).sub(&noise)).by_ref();
         let field = x.min(&k(1.)).add(&opaque);
-        let (arena, root, applications, _) = Applications::link(&field, None, simplify_frame);
-        let model = Arc::new(SearchModel::default());
-        let view = Frontier {
-            field: Cow::Borrowed(&field),
-            edges: Edges::new(&arena, &model),
-            arena,
-            root,
-            applications,
-            candidates: Vec::new(),
-            frontiers: Vec::new(),
-            model,
-            frames: NonZeroU32::MIN,
-        };
+        let view = selected(&field);
+        let root = view.root;
         let sites = &view.applications.as_ref().expect("named site").sites;
         assert!(sites.is_empty(), "the folded constant has no named owner");
         assert!(
@@ -1731,8 +1728,9 @@ mod coordinate_tests {
             .min(&identity.by_ref())
             .add(&xy.min(&cancelled))
             .add(&identity.cos().by_ref());
-        let (arena, _, calls, _) = Applications::link(&field, None, simplify_frame);
-        let calls = calls.expect("three names");
+        let view = selected(&field);
+        let arena = &view.arena;
+        let calls = view.applications.expect("three names");
         assert_eq!(
             calls
                 .source
@@ -1756,18 +1754,17 @@ mod coordinate_tests {
         let t = Uniform::new(1.).kernel();
         let w = Kernel::x().sin();
         let mix = |to: &Kernel| k(1.).add(&to.sub(&k(1.)).mul(&w));
-        let mut a = ExprArena::new();
-        let mut roots = [
-            a.splice_term(mix(&k(1.)).term()),
-            a.splice_term(mix(&t).term()),
-        ];
-        simplify_frame(&mut a, &mut roots);
+        let fixed = mix(&k(1.));
+        let changing = mix(&t);
+        let a = selected(&fixed);
+        let b = selected(&changing);
         assert!(matches!(
-            *a.at(roots[0]),
+            *a.arena.at(a.root),
             ExprData::Const(pixelflow_ir::Lit::Real(1.))
         ));
         assert!(
-            a.at(roots[1])
+            b.arena
+                .at(b.root)
                 .descendants()
                 .any(|n| n.kind() == OpKind::Sin)
         );

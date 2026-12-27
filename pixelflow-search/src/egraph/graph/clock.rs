@@ -269,9 +269,12 @@ fn bind(rules: &RuleSet) -> [u8; COLUMNS] {
     // extension would make an old experiment silently use a different grammar.
     let added = seen[PRODUCT..].iter().filter(|&&present| present).count();
     assert!(
-        (matches!(count, RUNTIME | FULL) || count == MACRO && !seen[FULL])
+        ((matches!(count, RUNTIME | FULL) || count == MACRO && !seen[FULL])
             && seen[..count].iter().all(|&found| found)
-            && (added == 0 || added == LAWS.len()),
+            && (added == 0 || added == LAWS.len()))
+            // The frame contractions are a declared vocabulary in their own
+            // right, with each rule retaining its original column.
+            || rules.ids() == crate::math::laws::frame().ids(),
         "unsupported clock vocabulary: {columns:?}"
     );
     columns
@@ -376,6 +379,7 @@ mod tests {
             RuleSet::production(),
             RuleSet::runtime(),
             RuleSet::products(),
+            crate::math::laws::frame().clone(),
         ] {
             let columns = bind(&rules);
             for i in rules.indices() {

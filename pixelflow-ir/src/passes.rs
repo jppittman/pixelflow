@@ -199,21 +199,8 @@ pub fn rebuild_many<F>(arena: &mut ExprArena, roots: &mut [ExprId], mut lower: F
 where
     F: FnMut(&mut ExprArena, &ExprData, &[ExprId]) -> Option<ExprId>,
 {
-    rebuild_many_from(arena, roots, |a, _, data, kids| lower(a, data, kids));
-}
-
-/// Like [`rebuild_many`], giving the hook the input ID for each visited node.
-/// A pass can distinguish an operator replaced by a rule from an operator
-/// copied because its children changed, including when both have the same kind.
-///
-/// # Panics
-/// Same substitution and arity requirements as [`rebuild_many`].
-pub fn rebuild_many_from<F>(arena: &mut ExprArena, roots: &mut [ExprId], mut lower: F)
-where
-    F: FnMut(&mut ExprArena, ExprId, &ExprData, &[ExprId]) -> Option<ExprId>,
-{
-    let Ok(()) = try_rebuild_roots::<!, _>(arena, roots, &[], |a, id, data, kids| {
-        Ok(lower(a, id, data, kids))
+    let Ok(()) = try_rebuild_roots::<!, _>(arena, roots, &[], |a, _, data, kids| {
+        Ok(lower(a, data, kids))
     });
 }
 
@@ -223,11 +210,16 @@ where
 ///
 /// # Panics
 /// Same substitution and arity requirements as [`rebuild_arena`].
-pub fn rebuild_arena_from<F>(arena: &mut ExprArena, mut root: ExprId, lower: F) -> ExprId
+pub fn rebuild_arena_from<F>(arena: &mut ExprArena, mut root: ExprId, mut lower: F) -> ExprId
 where
     F: FnMut(&mut ExprArena, ExprId, &ExprData, &[ExprId]) -> Option<ExprId>,
 {
-    rebuild_many_from(arena, core::slice::from_mut(&mut root), lower);
+    let Ok(()) = try_rebuild_roots::<!, _>(
+        arena,
+        core::slice::from_mut(&mut root),
+        &[],
+        |arena, id, data, kids| Ok(lower(arena, id, data, kids)),
+    );
     root
 }
 

@@ -225,7 +225,87 @@ pub(crate) const LAWS: &[Law] = &[
         },
         guard: None,
     },
+    Law {
+        name: "subtract-self",
+        sides: |a| {
+            let x = a.push_var(0);
+            [a.push_binary(Sub, x, x), a.push_const(0.)]
+        },
+        guard: None,
+    },
+    Law {
+        name: "subtract-zero",
+        sides: |a| {
+            let x = a.push_var(0);
+            let zero = a.push_const(0.);
+            [a.push_binary(Sub, x, zero), x]
+        },
+        guard: None,
+    },
+    // Ordered ports. Neither orientation requires spending a second
+    // application on a commutative swap to expose the cancellation.
+    Law {
+        name: "add-difference",
+        sides: |a| {
+            let [x, y] = [0, 1].map(|i| a.push_var(i));
+            let delta = a.push_binary(Sub, y, x);
+            [a.push_binary(Add, x, delta), y]
+        },
+        guard: None,
+    },
+    Law {
+        name: "difference-add",
+        sides: |a| {
+            let [x, y] = [0, 1].map(|i| a.push_var(i));
+            let delta = a.push_binary(Sub, y, x);
+            [a.push_binary(Add, delta, x), y]
+        },
+        guard: None,
+    },
+    Law {
+        name: "equal-branches",
+        sides: |a| {
+            let [mask, x] = [0, 1].map(|i| a.push_var(i));
+            [a.push_ternary(If, mask, x, x), x]
+        },
+        guard: None,
+    },
 ];
+
+/// At frame scope a contraction may return an existing input or zero.
+/// The patterns consume only pointwise operations, so a captured term
+/// stays at its original binder depth. Use the same compiled declarations
+/// and binding guards as ordinary saturation, including symmetric ports.
+pub(crate) fn frame() -> &'static crate::egraph::RuleSet {
+    use crate::egraph::RuleSet;
+    use pixelflow_ir::{ExprData, Lit};
+    use std::sync::LazyLock;
+
+    static FRAME: LazyLock<RuleSet> = LazyLock::new(|| {
+        let rules = super::all_math_rules()
+            .into_iter()
+            .filter(|r| {
+                let mut a = ExprArena::new();
+                let (Some(lhs), Some(rhs)) = (r.lhs_template(&mut a), r.rhs_template(&mut a))
+                else {
+                    // Computed rules have no declarative contraction certificate.
+                    return false;
+                };
+                matches!(
+                    *a.at(rhs),
+                    ExprData::Var(_) | ExprData::Const(Lit::Real(0.))
+                ) && a.at(lhs).descendants().all(|n| {
+                    matches!(
+                        *n,
+                        ExprData::Var(_) | ExprData::Const(_) | ExprData::Op(Add | Sub | Mul | If)
+                    )
+                })
+            })
+            .collect();
+        RuleSet::new(rules)
+    });
+    &FRAME
+}
 
 #[cfg(test)]
 mod tests {
