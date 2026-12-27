@@ -480,11 +480,16 @@ pub(crate) struct ScopeRegion<A> {
 
 /// One surviving fold of a [`ScopedSchedule`]: a scope that opens in the
 /// middle of another scope.
+///
+/// Co-ranging independent sibling reductions may fuse into one loop; `reduces`
+/// lists every fused `Reduce` def of `parent` in schedule order, with
+/// `reduces[0]` as the anchor that opens the loop during selection.
 pub(crate) struct ScopeFold<A> {
-    /// The scope whose schedule holds this loop's def.
+    /// The scope whose schedule holds this loop's def(s).
     pub(super) parent: Scope,
-    /// The `Reduce` def of `parent` this is the body of.
-    pub(super) reduce: ValueId,
+    /// The `Reduce` def(s) of `parent` this is the body of, in schedule order.
+    /// Always non-empty.
+    pub(super) reduces: Vec<ValueId>,
     /// The fold's free variables: the values an enclosing scope computes that
     /// this fold reads, which `schedule` — only what the fold defines — does
     /// not hold.
@@ -496,6 +501,16 @@ pub(crate) struct ScopeFold<A> {
 }
 
 impl<A> ScopeFold<A> {
+    /// The primary `Reduce` def in `parent` that opens this loop.
+    pub(crate) fn anchor(&self) -> ValueId {
+        self.reduces[0]
+    }
+
+    /// Whether `reduce` is one of the `Reduce` defs fused into this loop.
+    pub(crate) fn contains(&self, reduce: ValueId) -> bool {
+        self.reduces.contains(&reduce)
+    }
+
     /// The ids the fold names: the ones it defines and the ones it reads
     /// from outside. Those its parent's schedule also holds are what the
     /// fold reads from there.
@@ -508,7 +523,7 @@ impl<A> ScopeFold<A> {
 impl<A> ScopedSchedule<A> {
     /// What `scope` holds: its defs, the ids it reads from outside (none for
     /// the body) and its analysis.
-    fn at(&self, scope: Scope) -> (&[Def], &[ValueId], &A) {
+    pub(crate) fn at(&self, scope: Scope) -> (&[Def], &[ValueId], &A) {
         match scope {
             Scope::Body => (&self.body.schedule, &[], &self.body.analysis),
             Scope::Fold(j) => {
@@ -535,7 +550,7 @@ impl<A> ScopedSchedule<A> {
             .zip(analyses)
             .map(|(fold, analysis)| ScopeFold {
                 parent: fold.parent,
-                reduce: fold.reduce,
+                reduces: fold.reduces,
                 outer: fold.outer,
                 schedule: fold.schedule,
                 analysis,

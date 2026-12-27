@@ -21,9 +21,10 @@ impl Pass for PriceCounters<'_> {
         for j in 0..nest.folds.len() {
             let body = &nest.folds[j];
             let (parent, _, _) = nest.at(body.parent);
+            let anchor = body.anchor();
             let def = parent
                 .iter()
-                .find(|def| def.value == body.reduce)
+                .find(|def| def.value == anchor)
                 .expect("surviving fold must have a definition in its parent");
             let ScheduledOp::Reduce {
                 looping, lo, hi, ..
@@ -42,7 +43,7 @@ impl Pass for PriceCounters<'_> {
             };
             if range.stride == 1 && !range.empty {
                 let inputs = induction_inputs(&body.schedule, fold.binder(), range.trips);
-                let index = decisions.at("counter", body.reduce).index_counter(inputs);
+                let index = decisions.at("counter", anchor).index_counter(inputs);
                 nest.folds[j].analysis.index_counter = index;
             }
         }

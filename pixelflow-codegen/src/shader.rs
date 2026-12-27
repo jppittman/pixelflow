@@ -198,7 +198,7 @@ impl<D: Dialect> Shader<D> {
 
 enum Loop {
     Sample,
-    Fold(Lane, Lane),
+    Fold(Lane, Vec<Lane>),
 }
 
 impl<D: Dialect> Selection for Shader<D> {
@@ -538,20 +538,25 @@ impl<D: Dialect> Selection for Shader<D> {
         &mut self,
         _: LoopScope,
         start: Lane,
-        identity: Lane,
-    ) -> Result<LoopHeader<Loop, Lane, Lane>, CompileError> {
+        identities: &[Lane],
+    ) -> Result<LoopHeader<Loop, Lane, Vec<Lane>>, CompileError> {
         self.read(start);
-        self.read(identity);
+        for &identity in identities {
+            self.read(identity);
+        }
         let index = self.feedback(Sort::Real, start.real::<D>());
         // A zero seed can mean SUM or ANY. Preserve every bit on the
         // back edge, including the all-ones mask produced by a quantifier.
-        let acc = self.feedback(Sort::Word, identity.bits::<D>());
+        let accs: Vec<Lane> = identities
+            .iter()
+            .map(|&identity| self.feedback(Sort::Word, identity.bits::<D>()))
+            .collect();
         self.lines.push(D::LOOP.into());
         self.blocks.push(self.lines.len());
         Ok(LoopHeader {
-            head: Loop::Fold(index, acc),
+            head: Loop::Fold(index, accs.clone()),
             counter: index,
-            state: acc,
+            state: accs,
         })
     }
     fn next_fold(
@@ -559,22 +564,23 @@ impl<D: Dialect> Selection for Shader<D> {
         head: Loop,
         done: Lane,
         step: Lane,
-        sum: Lane,
+        sums: &[Lane],
     ) -> Result<(), CompileError> {
-        let Loop::Fold(index, acc) = head else {
+        let Loop::Fold(index, accs) = head else {
             panic!("expected a reduction")
         };
-        self.read(sum);
+        assert_eq!(accs.len(), sums.len(), "accumulator count mismatch");
+        for &sum in sums {
+            self.read(sum);
+        }
         self.read(step);
         self.read(done);
-        self.lines.push(format!(
-            "{} = {}; {} = {}; if ({}) {{ break; }} }}",
-            index.name(),
-            step.real::<D>(),
-            acc.name(),
-            sum.bits::<D>(),
-            done.mask::<D>()
-        ));
+        let mut line = format!("{} = {};", index.name(), step.real::<D>());
+        for (acc, &sum) in accs.iter().zip(sums) {
+            write!(line, " {} = {};", acc.name(), sum.bits::<D>()).unwrap();
+        }
+        write!(line, " if ({}) {{ break; }} }}", done.mask::<D>()).unwrap();
+        self.lines.push(line);
         self.blocks.pop().expect("missing shader block");
         Ok(())
     }

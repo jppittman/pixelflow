@@ -603,7 +603,7 @@ pub(crate) fn layouts(
             .at(fold.parent)
             .0
             .iter()
-            .find(|d| d.value == fold.reduce)
+            .find(|d| d.value == fold.anchor())
             .map(|d| &d.op)
         else {
             continue;

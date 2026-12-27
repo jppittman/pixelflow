@@ -108,8 +108,8 @@ impl Plan<()> {
             }
             Some(range)
         };
-        let rows = domain(row.reduce, r)?;
-        let cols = domain(col.reduce, c)?;
+        let rows = domain(row.anchor(), r)?;
+        let cols = domain(col.anchor(), c)?;
         let [x, y] = grid.shape.indices();
         if rows != y || cols.stride() != u64::from(lanes) || cols.range() != x.range() {
             return None;
@@ -324,14 +324,14 @@ mod tests {
             folds: vec![
                 ScopeFold {
                     parent: Scope::Body,
-                    reduce: V(20),
+                    reduces: vec![V(20)],
                     outer: vec![],
                     schedule: vec![def(19, sweep(col, 4, 8, 18))],
                     analysis: Flow::default(),
                 },
                 ScopeFold {
                     parent: Scope::Fold(0),
-                    reduce: V(19),
+                    reduces: vec![V(19)],
                     outer: vec![V(0), V(1), V(2), V(3)],
                     schedule: columns,
                     analysis: Flow::default(),
