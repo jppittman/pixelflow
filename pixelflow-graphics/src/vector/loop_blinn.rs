@@ -113,42 +113,7 @@ pub const COVERAGE_SNAP: f32 = 1.0 / 1024.0;
 /// rounding.
 const ZERO_LENGTH: f64 = 1e-6;
 
-/// Half the pixel's side: the pixel about `(X, Y)` is
-/// `[X − ½, X + ½) × [Y − ½, Y + ½)`. A term is zero wherever the pixel's
-/// rows miss the piece's band, so the band is dilated by this before it is
-/// stored.
-const PIXEL_HALF: f32 = 0.5;
-
-/// `⅓`, rounded once: the closed form's cubic coefficient is a product by
-/// it, never a quotient by `3` (see [`RisingArc::pixel_area`], "Floating
-/// point").
-const ONE_THIRD: f32 = 1.0 / 3.0;
-
-/// What `Rise::monotone_root` floors its radicand at: `√max(r, 0)`.
-///
-/// Part of the root's definition, not a tunable: below zero `√` is NaN, and
-/// above it the floor would move the root wherever the radicand is small
-/// but real.
-const RADICAND_FLOOR: f32 = 0.0;
-
-/// `2⁻¹⁰⁰`: what `Rise::monotone_root` floors its denominator at.
-///
-/// Where the floor is active the root is not the rise's inverse, and the
-/// heights that happens at are at most the floor above the arc's start, so
-/// the root is exact everywhere a pixel can resolve.
-///
-/// **Normal**, not merely positive. A subnormal floor is zero wherever a
-/// kernel runs with denormals-are-zero — which the renderer's workers do
-/// (`FastMathGuard`) — and there `δ/max(0, floor)` is `0/0`. From `2⁻¹²⁸`
-/// down its reciprocal also overflows `f32`, so the exact `1/floor` the root
-/// multiplies by cannot be a finite literal. Measured before the bound: a
-/// vertical line under the subnormal floor `2⁻¹³⁶` read `1` for `0` along
-/// the pixel edge it starts on.
-const ROOT_FLOOR: f32 = 1.0 / 1_267_650_600_228_229_401_496_703_205_376.0;
-
-// The contract above, checked where the literal is written: normal, and
-// exactly 2⁻¹⁰⁰.
-const _: () = assert!(ROOT_FLOOR.is_normal() && ROOT_FLOOR == f32::from_bits(0x0d80_0000));
+use formula::PIXEL_HALF;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // The glyph, and the box outside which it is exactly zero
@@ -497,6 +462,12 @@ impl Piece {
     }
 }
 
+/// How many oriented monotone arc pieces [`glyph`] splits `outline` into.
+#[must_use]
+pub fn piece_count(outline: &Outline) -> usize {
+    pieces(outline).len()
+}
+
 /// `outline` as oriented monotone arcs, every contour's in order.
 ///
 /// A line is the quadratic whose control point is its midpoint — monotone
@@ -656,260 +627,9 @@ fn row_at<'a>(table: &'a Kernel, i: &'a Kernel) -> impl Fn(usize) -> Kernel + 'a
     move |k| table.at(Kernel::constant(k as f32), i)
 }
 
-/// One coordinate of a piece's arc, measured from its start:
-/// `q(t) = t·(2·step + bend·t)` for `t ∈ [0, 1]`, with `step = p₁ − p₀` and
-/// `bend = (p₂ − p₁) − step` along that axis.
-///
-/// **Certified to rise.** Both control-polygon steps are floored at `0`
-/// ([`Rise::certified`]), so `q′(t) = 2·((1 − t)·step + t·(step + bend))`
-/// is never negative, whatever number a row holds. The closed form's case
-/// analysis stands on that — the arc crosses each row and each column of
-/// the pixel at most once — and the host's orientation
-/// ([`Piece::oriented`]) is what makes the certified arc the glyph's arc:
-/// for a real row the floor moves nothing.
-#[derive(Clone)]
-struct Rise {
-    step: Kernel,
-    bend: Kernel,
-}
-
-impl Rise {
-    /// The rise whose control-polygon steps are `first` and `second`, each
-    /// floored at `0`.
-    fn certified([first, second]: [Kernel; 2]) -> Self {
-        let zero = Kernel::constant(0.0);
-        let step = first.max(&zero);
-        let second = second.max(&zero);
-        let bend = second.sub(&step);
-        Self { step, bend }
-    }
-
-    /// `2·step + bend·s`: the factor [`Rise::at`] and [`Rise::climb`] share.
-    fn slope_through(&self, s: Kernel) -> Kernel {
-        let twice = self.step.add(&self.step);
-        let bent = self.bend.mul(&s);
-        twice.add(&bent)
-    }
-
-    /// `q(t)`.
-    fn at(&self, t: Kernel) -> Kernel {
-        let slope = self.slope_through(t.clone());
-        t.mul(&slope)
-    }
-
-    /// `Δ(s, t) = q(t) − q(s) = (t − s)·(2·step + bend·(s + t))`: how far
-    /// the rise climbs from `s` to `t`, as one product, so an empty span is
-    /// exactly `0`.
-    fn climb(&self, [s, t]: [Kernel; 2]) -> Kernel {
-        let width = t.sub(&s);
-        let span = s.add(&t);
-        let slope = self.slope_through(span);
-        width.mul(&slope)
-    }
-
-    /// `clamp(τ(δ), lo, hi)`: where the rise reaches `δ`, held to
-    /// `[lo, hi]` — `τ` being `Rise::monotone_root`.
-    fn reaches(&self, delta: Kernel, bounds: [Kernel; 2]) -> Kernel {
-        let [lo, hi] = bounds;
-        self.monotone_root(delta).clamp(&lo, &hi)
-    }
-
-    /// `τ(δ) = δ / max(step + √max(step² + bend·δ, 0), ROOT_FLOOR)`: the
-    /// parameter at which the rise reaches `δ` — the one definition, which
-    /// the font's programs write out in `kernel!` (`loop_blinn/program.rs`).
-    ///
-    /// **Law.** `q(t) = δ` is `bend·t² + 2·step·t − δ = 0`, whose increasing
-    /// root `(√(step² + bend·δ) − step)/bend` is, rationalized, `τ(δ)` — a
-    /// form that holds at `bend = 0` too, and loses nothing to cancellation.
-    /// For a certified rise, and up to the floor below:
-    /// - on `[0, q(1)]`, `τ` is `q`'s inverse, so `τ(q(t)) = t`;
-    /// - below it `τ < 0` (a negative numerator over a positive
-    ///   denominator), and above it `τ > 1` — past the arc's end the
-    ///   increasing root is past `1`, and past the height a falling parabola
-    ///   (`bend < 0`) peaks at, the radicand's floor leaves `δ/step`, which is
-    ///   past `1` there because the peak, at `t = −step/bend ≥ 1`, is at least
-    ///   `step` high;
-    /// - so `[0 ≤ τ(δ) < 1]` is `[0 ≤ δ < q(1)]`: the arc's band.
-    ///
-    /// **The floors.** The radicand's ([`RADICAND_FLOOR`]) is active only
-    /// off the band, where no real root exists. The denominator's,
-    /// [`ROOT_FLOOR`], is active only where `step + √(step² + bend·δ)` is
-    /// below it; inside the band the true root `t*` is then at least
-    /// `δ/ROOT_FLOOR`, so `δ ≤ ROOT_FLOOR`. The root is exact at every height
-    /// the band holds but a sliver of `2⁻¹⁰⁰` at its start, and never divides
-    /// by zero.
-    ///
-    /// **Floating point.** The product, the sum, the square root, the
-    /// reciprocal and the product by it each round once, so `τ` is good to a
-    /// few ulps of itself away from the band's start; the parameter's
-    /// absolute resolution is `2⁻²⁴` near `1`, which is what an arc's length
-    /// multiplies ([`RisingArc::pixel_area`]). The floor is normal, so
-    /// `1/denominator ≤ 2¹²⁶` is finite and `δ` times it is never `0·∞`.
-    ///
-    /// **Emitted as `δ·(1/d)`**, the reciprocal an exact `Div`, not as `δ/d`.
-    /// Where `d` does not vary — the bend is zero, so the radicand drops `δ` —
-    /// the e-graph's `MulRecip` canonicalization turns `δ/d` into
-    /// `δ·recip(d)`, computed once and priced below a quotient per sample;
-    /// and `recip` is an *estimate* (AGENTS.md, "Floating point at the
-    /// edges"). Spelled with `1/d`, the reciprocal's class holds the exact
-    /// quotient too, which the latency prior prices below `Recip`, so the one
-    /// computed once is exact. Measured, a line read through one step column
-    /// with `δ/d` extracted a `recip`: `3.9e-2` of coverage wrong at AVX2,
-    /// `3.5e-3` at AVX-512 (`adversarial`'s one-step-column case pins it).
-    fn monotone_root(&self, delta: Kernel) -> Kernel {
-        let square = self.step.mul(&self.step);
-        let reach = self.bend.mul(&delta);
-        let radicand = square.add(&reach);
-        let real = Kernel::constant(RADICAND_FLOOR);
-        let radicand = radicand.max(&real);
-        let root = radicand.sqrt();
-        let denominator = self.step.add(&root);
-        let floor = Kernel::constant(ROOT_FLOOR);
-        let denominator = denominator.max(&floor);
-        let one = Kernel::constant(1.0);
-        let reciprocal = one.div(&denominator);
-        delta.mul(&reciprocal)
-    }
-}
-
-/// One piece's arc as the kernel reads it: from `(x₀, y₀)`, rising in both
-/// coordinates.
-struct RisingArc {
-    x0: Kernel,
-    y0: Kernel,
-    x: Rise,
-    y: Rise,
-}
-
-impl RisingArc {
-    /// **The area of the pixel about `(x, y)` left of the arc, within the
-    /// arc's band of rows**, in closed form.
-    ///
-    /// ## Derivation
-    ///
-    /// The arc is `x(t) = x₀ + q_x(t)`, `y(t) = y₀ + q_y(t)` for
-    /// `t ∈ [0, 1]`, both rising ([`Rise`]). The pixel is
-    /// `[L, L + 1) × [y − ½, y + ½)`, `L = x − ½`. Each of its rows the arc
-    /// crosses is ink from `L` to the arc, `clamp(x_arc − L, 0, 1)` of the
-    /// row, and a row the arc does not cross holds none of this piece's
-    /// ink. So the area is an integral over the rows the pixel and the band
-    /// share, and with `v = y(t)`, `dv = y′(t)·dt` it runs along the arc:
-    ///
-    /// ```text
-    /// A = ∫_{t₀}^{t₁} clamp(x(t) − L, 0, 1)·y′(t) dt
-    ///
-    /// t₀ = clamp(τ_y(y − ½ − y₀), 0, 1)      t₁ = clamp(τ_y(y + ½ − y₀), 0, 1)
-    /// ```
-    ///
-    /// `τ` is a rise's inverse (`Rise::monotone_root`), so `t₀` and
-    /// `t₁` are where the arc enters and leaves the pixel's rows, held to
-    /// the arc. `x` rises, so the clamp is `0` until the arc reaches the
-    /// pixel's left edge, `1` once it has passed the right one, and
-    /// `x(t) − L` between — three pieces:
-    ///
-    /// ```text
-    /// t_L = clamp(τ_x(L − x₀), t₀, t₁)      t_R = clamp(τ_x(L + 1 − x₀), t₀, t₁)
-    ///
-    /// A = ∫_{t_R}^{t₁} y′(t) dt + ∫_{t_L}^{t_R} (x(t) − L)·y′(t) dt
-    ///   = Δ_y(t_R, t₁)          + F(t_R) − F(t_L)
-    /// ```
-    ///
-    /// `Δ_y(s, t) = q_y(t) − q_y(s)` is the rows the arc climbs from `s` to
-    /// `t`: the first term is the rows where the arc is right of the pixel,
-    /// wholly inked. `F` is an antiderivative of `(x(t) − L)·y′(t)`, a
-    /// quartic, and `F(t_R) − F(t_L)` is not evaluated as two values and
-    /// their difference — each is the size of the arc's whole moment about
-    /// `L`, which its extent sets, while the difference is at most a
-    /// pixel — but as what it is, the area left of the sub-arc from `t_L`
-    /// to `t_R` over the rows it climbs: its chord's trapezoid, plus the
-    /// region between the sub-arc and its chord, which for a quadratic
-    /// depends on nothing but the span `w = t_R − t_L`, its second
-    /// derivative being the same everywhere:
-    ///
-    /// ```text
-    /// F(t_R) − F(t_L) = ½·(x̂(t_L) + x̂(t_R))·Δ_y(t_L, t_R) + K·w³
-    ///
-    /// x̂(t) = x(t) − L = q_x(t) − (L − x₀)      K = (β·a − b·α)/3
-    /// ```
-    ///
-    /// with `b`, `a` the `y` rise's step and bend and `β`, `α` the `x`
-    /// rise's. Expanded in `w` about `t_L`, the two sides agree in `w`, `w²`
-    /// and `w⁴`; in `w³` they differ by `(x′(t_L)·a − α·y′(t_L))/6`, which
-    /// is `2·(β·a − b·α)/6` wherever `t_L` is.
-    ///
-    /// No case needs an arm of its own. An arc left of the pixel has
-    /// `t_L = t_R = t₁`, one right of it `t_L = t_R = t₀`, and a band that
-    /// misses the pixel's rows `t₀ = t₁`; a horizontal arc (`b = a = 0`)
-    /// climbs nothing, and a vertical one (`β = α = 0`) divides by the
-    /// root's floor and saturates to `t₀` or `t₁`. Each lands on the
-    /// formula through a clamp, and where its area is `0` it is exactly `0`:
-    /// every term is then a product with an empty span's `t − s`.
-    ///
-    /// ## Floating point
-    ///
-    /// - `x − x₀` and `y − y₀` are taken before the pixel's `±½`, so where
-    ///   the pixel is relative to the arc is a difference of the two
-    ///   coordinates, exact when they are close, rather than a rounded edge
-    ///   less a coordinate.
-    /// - The only quotients are the roots', `δ·(1/d)` with `d` floored at a
-    ///   positive literal (`Rise::monotone_root`, "Emitted as
-    ///   `δ·(1/d)`"): never a `Recip` estimate, whatever the algebra proves
-    ///   about `d`. `⅓` and `½` are products by literals.
-    /// - The parameters resolve to about `2⁻²⁴`, and a parameter moved by
-    ///   `ε` moves a height by at most `ε·y′`: the error grows with the
-    ///   arc's extent, and a pixel wholly inside a region sums to `1` only
-    ///   to a few ulps ([`COVERAGE_SNAP`]). Measured within
-    ///   `2⁻²²·(1 + |X| + |Y| + 2·extent)` per texel of a glyph
-    ///   (`tests/glyph_exact_area.rs`, `tests/glyph_area_edge_cases.rs`),
-    ///   and within `2⁻²⁰·(1 + extent)` arc by arc (this module's
-    ///   `adversarial` tests, which use a quarter of it).
-    fn pixel_area(&self, [x, y]: [Kernel; 2]) -> Kernel {
-        let zero = Kernel::constant(0.0);
-        let one = Kernel::constant(1.0);
-        let half = Kernel::constant(PIXEL_HALF);
-        let across = x.sub(&self.x0);
-        let up = y.sub(&self.y0);
-        // `L − x₀` and `L + 1 − x₀`: the pixel's left and right edges, and
-        // its lowest and highest rows, measured from the arc's start.
-        let left = across.sub(&half);
-        let right = across.add(&half);
-        let lowest = up.sub(&half);
-        let highest = up.add(&half);
-
-        let t0 = self.y.reaches(lowest, [zero.clone(), one.clone()]);
-        let t1 = self.y.reaches(highest, [zero, one]);
-        let t_left = self.x.reaches(left.clone(), [t0.clone(), t1.clone()]);
-        let t_right = self.x.reaches(right, [t0, t1.clone()]);
-
-        let right_of_the_pixel = self.y.climb([t_right.clone(), t1]);
-
-        let x_left = self.x.at(t_left.clone());
-        let x_left = x_left.sub(&left);
-        let x_right = self.x.at(t_right.clone());
-        let x_right = x_right.sub(&left);
-        let ends = x_left.add(&x_right);
-        let mean = half.mul(&ends);
-        let rise = self.y.climb([t_left.clone(), t_right.clone()]);
-        let trapezoid = mean.mul(&rise);
-
-        let x_over_y = self.x.step.mul(&self.y.bend);
-        let y_over_x = self.y.step.mul(&self.x.bend);
-        let twist = x_over_y.sub(&y_over_x);
-        let third = Kernel::constant(ONE_THIRD);
-        let k = third.mul(&twist);
-        let w = t_right.sub(&t_left);
-        let square = w.mul(&w);
-        let cube = square.mul(&w);
-        let bow = k.mul(&cube);
-
-        let between = trapezoid.add(&bow);
-        right_of_the_pixel.add(&between)
-    }
-}
-
 /// **One piece's term**: `σ·A(X, S·Y)` where the pixel's rows reach the
 /// piece, `0` where they do not — `A` the area of the pixel left of the arc
-/// within its band ([`RisingArc::pixel_area`]).
+/// within its band (`formula::clamped_box_area`).
 ///
 /// The arc is read reflected, at `S·Y`; the pixel is symmetric, so the
 /// pixel about `(X, S·Y)` in the reflected frame is the pixel about
@@ -919,24 +639,21 @@ impl RisingArc {
 /// `0` — and its mask depends on the row and the piece alone, uniform over
 /// a batch: an `If` a guard may lower to a jump over the whole body.
 fn piece_term(c: Coeff) -> Kernel {
-    let row: [Kernel; PIECE_ROW_COLS] = core::array::from_fn(c);
-    let (x, y) = (Kernel::x(), Kernel::y());
-
-    let [x0, e0x, e1x, y0, e0y, e1y, sigma, reflect, rows_lo, rows_hi] = row;
-    let arc = RisingArc {
+    let [x0, e0x, e1x, y0, e0y, e1y, sigma, reflect, rows_lo, rows_hi] = core::array::from_fn(c);
+    formula::piece_term(
         x0,
+        e0x,
+        e1x,
         y0,
-        x: Rise::certified([e0x, e1x]),
-        y: Rise::certified([e0y, e1y]),
-    };
-    let reflected = reflect.mul(&y);
-    let area = arc.pixel_area([x, reflected]);
-    let signed = sigma.mul(&area);
-
-    let above = y.gt(&rows_lo);
-    let below = y.lt(&rows_hi);
-    let reaches = above.and(&below);
-    reaches.select(signed, Kernel::constant(0.0))
+        e0y,
+        e1y,
+        sigma,
+        reflect,
+        rows_lo,
+        rows_hi,
+        formula::Scalar::sink(),
+    )
+    .0
 }
 
 /// `value` rounded to `f32` toward `−∞`.
@@ -1036,10 +753,8 @@ fn padding_row() -> [f32; PIECE_ROW_COLS] {
 #[cfg(test)]
 mod adversarial;
 
-mod program;
-pub use program::{PathPrograms, PathRows};
-pub use program::{PathPrograms as FontPrograms, PathRows as GlyphRows};
 mod footprint;
+mod formula;
 pub use footprint::{Filter, coverage_at, coverage_with};
 
 #[cfg(test)]

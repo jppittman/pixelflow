@@ -108,11 +108,8 @@ pub use crate::vector::{loop_blinn, outline};
 pub mod text;
 pub mod ttf;
 
-#[cfg(test)]
-pub(crate) use pixelflow_core::lattice::PIXEL_CENTER;
-
 // Re-export font types (user-facing only)
-pub use loop_blinn::{FontPrograms, Glyph, GlyphRows, Support};
+pub use loop_blinn::{Glyph, Support};
 pub use outline::{Affine, Contour, ContourError, Outline, Segment};
 pub use ttf::Font;
 
