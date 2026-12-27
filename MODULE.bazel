@@ -26,6 +26,7 @@ use_repo(
     "pf_libc",
     "pf_libm",
     "pf_log",
+    "pf_object",
     "pf_once_cell",
     "pf_pkg_config",
     "pf_proc_macro2",

@@ -5,7 +5,7 @@ load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 def _labels(names):
     return ["@pf_" + name + "//:lib" for name in names]
 
-def _crate(name, version, checksum, edition, features = [], deps = [], macros = [], build_deps = [], build = False, proc_macro = False):
+def _crate(name, version, checksum, edition, features = [], deps = [], macros = [], build_deps = [], build = False, proc_macro = False, repo_name = None):
     crate = name.replace("-", "_")
     archive = name + "-" + version
     rule = "rust_proc_macro" if proc_macro else "rust_library"
@@ -51,7 +51,7 @@ cargo_build_script(
         flags = ["--cap-lints=warn"] if name == "serde_core" else [],
     )
     http_archive(
-        name = "pf_" + crate,
+        name = "pf_" + (repo_name or crate),
         urls = ["https://static.crates.io/crates/" + name + "/" + archive + ".crate"],
         sha256 = checksum,
         strip_prefix = archive,
@@ -67,14 +67,22 @@ def _pinned(_ctx):
     _crate("autocfg", "1.5.0", "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8", "2015")
     _crate("bitflags", "2.11.0", "843867be96c8daad0d758b57df9392b6d8d271134fce549de6ce169ff98a92af", "2021", features = ["serde", "serde_core"], deps = ["serde_core"])
     _crate("bytemuck", "1.25.2", "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797", "2018")
+    _crate("cfg-if", "1.0.5", "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600", "2018")
+    _crate("crc32fast", "1.5.0", "9481c1c90cbf2ac953f07c8d4a58aa3945c425b7185c9154d67a65e4230da511", "2021", deps = ["cfg_if"], build = True)
     _crate("data-url", "0.3.2", "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376", "2018", features = ["alloc", "default", "std"])
     _crate("enum_dispatch", "0.3.13", "aa18ce2bc66555b3218614519ac839ddb759a7d6720732f979ef8d13be147ecd", "2018", deps = ["once_cell", "proc_macro2", "quote", "syn"], proc_macro = True)
+    _crate("equivalent", "1.0.2", "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f", "2015")
     _crate("euclid", "0.22.14", "f1a05365e3b1c6d1650318537c7460c6923f1abdd272ad6842baa2b509957a06", "2021", features = ["std"], deps = ["num_traits"])
     _crate("filtra_types", "0.1.1", "41f1c187a92e1ee39a2e70ca7c569d53302c13ed721cce8deefe834595263d9f", "2024")
     _crate("float-cmp", "0.9.0", "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4", "2018", features = ["std"])
+    # Keep Cargo's distinct hashbrown versions for object, indexmap and the IR.
+    _crate("foldhash", "0.1.5", "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2", "2021", repo_name = "foldhash_01")
     _crate("foldhash", "0.2.0", "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb", "2021")
+    _crate("hashbrown", "0.15.5", "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1", "2021", features = ["default-hasher"], deps = ["foldhash_01"], repo_name = "hashbrown_015")
     _crate("hashbrown", "0.16.1", "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100", "2021", features = ["default-hasher"], deps = ["foldhash"])
+    _crate("hashbrown", "0.17.1", "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a", "2024", repo_name = "hashbrown_017")
     _crate("imagesize", "0.15.0", "65b27460c2c92b037f3f94c538ed9a3342f3fdf923606781629ccb35f82d042a", "2021", features = ["aesprite", "astc", "atc", "bmp", "dds", "default", "eac", "etc2", "exr", "farbfeld", "gif", "hdr", "heif", "ico", "ilbm", "jpeg", "jxl", "ktx2", "mod", "png", "pnm", "psd", "pvrtc", "qoi", "tga", "tiff", "vtf", "webp"])
+    _crate("indexmap", "2.14.2", "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855", "2024", deps = ["equivalent", "hashbrown_017"])
     _crate("itoa", "1.0.15", "4a5f13b858c8d314ee3e8f639011f7ccefe71f97f96e50151fb991f267928e2c", "2018")
     _crate("kurbo", "0.13.2", "d81955189231c3ba88324091588384f55ff31b2b651958892675a852cc0237ed", "2024", features = ["default", "std"], deps = ["arrayvec", "euclid", "polycool", "smallvec"])
     _crate("leb128fmt", "0.1.0", "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2", "2021")
@@ -84,6 +92,7 @@ def _pinned(_ctx):
     _crate("memchr", "2.7.4", "78ca9ab1a0babb1e7d5695e3530886289c18cf2f87ec19a575a0abdce112e3a3", "2021", features = ["alloc", "std"])
     _crate("miniz_oxide", "0.8.9", "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316", "2021", features = ["default", "with-alloc"], deps = ["adler2"])
     _crate("num-traits", "0.2.19", "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841", "2021", features = ["std"], build_deps = ["autocfg"], build = True)
+    _crate("object", "0.37.3", "ff76201f031d8863c38aa7f905eca4f53abbfa15f609db4277d44cd8938f33fe", "2018", features = ["elf", "macho", "write_core"], deps = ["crc32fast", "hashbrown_015", "indexmap", "memchr"], build = True)
     _crate("once_cell", "1.21.4", "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50", "2021", features = ["alloc", "default", "race", "std"])
     _crate("pico-args", "0.5.0", "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315", "2018", features = ["default", "eq-separator"])
     _crate("pkg-config", "0.3.32", "7edddbd0b52d732b21ad9a5fab5c704c14cd949e5e9a1ec5929a24fded1b904c", "2018")
