@@ -123,13 +123,17 @@ The x86 tiers use hardware division here because a shared reciprocal can
 feed a cell boundary or a glyph area. A raw `rcpps` changes even `1 / 4`.
 NEON retains its refinement step. Across targets `Recip`/`Rsqrt` remain
 estimates — only ever guaranteed close, never equal — so no argument to them is
-ever foldable. `MulAdd` and `NegMulAdd` are the opposite case and are *not* fold-refused: an FMA
-instruction is on every selectable tier (the x86-64 floor requires FMA3),
-and the emitter always uses it, whatever the register pressure. The folder
-and the oracle round once too (`libm::fmaf`); a differential check bounds the
-product's rounding as tolerance rather than skipping the point. (On GPU/Web
-targets, WGSL `fma` and Wasm Relaxed `relaxed_madd`/`relaxed_nmadd` permit one
-or two roundings per spec, and Wasm baseline rounds twice.)
+ever foldable. `MulAdd` and `NegMulAdd` are the opposite case and are *not*
+fold-refused: an FMA instruction is on every selectable native tier (the
+x86-64 floor requires FMA3 and aarch64 has `FMLA`/`FMLS`), and the native
+emitters always use it, whatever the register pressure. On WebAssembly,
+Baseline SIMD128 decomposes `MulAdd`/`NegMulAdd` into `f32x4.mul` +
+`f32x4.add`/`f32x4.sub` (two roundings), and Relaxed SIMD emits
+`f32x4.relaxed_madd`/`f32x4.relaxed_nmadd`, which (like WGSL `fma`) by spec
+may round once or twice depending on host hardware. The folder and the oracle
+round once too (`libm::fmaf`); one rounding versus two stays within the
+documented precision tolerance, so a differential check bounds the product's
+rounding as tolerance rather than skipping the point.
 
 Unifying any row costs instructions — x86 has no ties-away rounding mode, and
 NaN or signed-zero blending is a compare plus a select — so none of them are

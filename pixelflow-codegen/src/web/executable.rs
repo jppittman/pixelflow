@@ -82,13 +82,25 @@ pub(crate) fn compile(
     emit_module(arena.term(root), shape, crate::platform_search_model())
 }
 
+#[link(wasm_import_module = "jit")]
+unsafe extern "C" {
+    // No pointers cross the boundary; the browser probes Relaxed SIMD once via
+    // `WebAssembly.validate` and returns 1 when supported or 0 otherwise.
+    safe fn supports_relaxed_simd() -> u32;
+}
+
+pub(crate) fn supports_relaxed_simd_flag() -> u32 {
+    supports_relaxed_simd()
+}
+
 fn emit_module(
     term: pixelflow_ir::Term<'_>,
     shape: LatticeShape,
     model: &SearchModel,
 ) -> Result<CompileResult, CompileError> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let bytes = crate::web::executable_with_schedule(term, shape, model)
+    let bytes = crate::web::host_profile()
+        .executable_with_schedule(term, shape, model)
         .unwrap_or_else(|e| panic!("Wasm kernel emission failed: {e}"));
     let id = NEXT
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))

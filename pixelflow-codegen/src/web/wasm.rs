@@ -24,12 +24,12 @@ pub const fn simd_bytes() -> usize {
 ///
 /// [`SimdProfile::Baseline`] emits only portable SIMD128 instructions that run
 /// on every WebAssembly SIMD engine. [`SimdProfile::Relaxed`] adds WebAssembly
-/// Relaxed SIMD instructions (`f32x4.relaxed_madd`, `f32x4.relaxed_min`,
-/// `f32x4.relaxed_max`, `i32x4.relaxed_trunc_f32x4_s`, and
-/// `i32x4.relaxed_laneselect` for proven canonical lane masks) for hosts whose
-/// capability probe confirms Relaxed SIMD support.
+/// Relaxed SIMD instructions (`f32x4.relaxed_madd`, `f32x4.relaxed_nmadd`,
+/// `f32x4.relaxed_min`, `f32x4.relaxed_max`, `i32x4.relaxed_trunc_f32x4_s`,
+/// and `i32x4.relaxed_laneselect` for proven canonical lane masks) for hosts
+/// whose capability probe confirms Relaxed SIMD support.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum SimdProfile {
+pub(crate) enum SimdProfile {
     /// Portable WebAssembly SIMD128 (the default).
     #[default]
     Baseline,
@@ -39,20 +39,24 @@ pub enum SimdProfile {
 
 impl SimdProfile {
     /// Every Wasm SIMD profile.
-    pub const ALL: [Self; 2] = [Self::Baseline, Self::Relaxed];
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 2] = [Self::Baseline, Self::Relaxed];
 
-    /// Canonical profile name (`"simd128"` or `"simd128+relaxed"`).
+    /// Decode the active profile from the `jit.supports_relaxed_simd` host
+    /// capability flag (`0` selects portable SIMD128; non-zero selects Relaxed
+    /// SIMD).
     #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Baseline => "simd128",
-            Self::Relaxed => "simd128+relaxed",
+    pub(crate) const fn from_probe_flag(relaxed_supported: u32) -> Self {
+        if relaxed_supported != 0 {
+            Self::Relaxed
+        } else {
+            Self::Baseline
         }
     }
 
     /// Fixed-shape platform cost vector for this profile.
     #[must_use]
-    pub const fn cost_vector(self) -> &'static pixelflow_ir::PlatformCostVector {
+    pub(crate) const fn cost_vector(self) -> &'static pixelflow_ir::PlatformCostVector {
         match self {
             Self::Baseline => &COST_VECTOR,
             Self::Relaxed => &RELAXED_COST_VECTOR,
@@ -61,9 +65,9 @@ impl SimdProfile {
 
     /// Cost model for this profile, constructed from [`Self::cost_vector`].
     #[must_use]
-    pub fn cost_model(self) -> &'static pixelflow_search::egraph::CostModel {
+    pub(crate) fn cost_model(self) -> &'static pixelflow_search::egraph::CostModel {
         match self {
-            Self::Baseline => cost_model(),
+            Self::Baseline => baseline_cost_model(),
             Self::Relaxed => relaxed_cost_model(),
         }
     }
@@ -71,9 +75,9 @@ impl SimdProfile {
     /// Search model for this profile, pairing [`Self::cost_model`] with its
     /// derived cache/call matrix.
     #[must_use]
-    pub fn search_model(self) -> &'static pixelflow_search::egraph::decision::SearchModel {
+    pub(crate) fn search_model(self) -> &'static pixelflow_search::egraph::decision::SearchModel {
         match self {
-            Self::Baseline => search_model(),
+            Self::Baseline => baseline_search_model(),
             Self::Relaxed => relaxed_search_model(),
         }
     }
@@ -113,17 +117,21 @@ pub(crate) const RELAXED_COST_VECTOR: pixelflow_ir::PlatformCostVector = COST_VE
 /// Fixed-shape platform cost vector for portable WebAssembly SIMD128.
 #[must_use]
 pub fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
-    &COST_VECTOR
+    SimdProfile::Baseline.cost_vector()
 }
 
-/// Cost model for portable WebAssembly SIMD128, constructed from [`cost_vector`].
-#[must_use]
-pub fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
+fn baseline_cost_model() -> &'static pixelflow_search::egraph::CostModel {
     static MODEL: std::sync::LazyLock<pixelflow_search::egraph::CostModel> =
         std::sync::LazyLock::new(|| {
             pixelflow_search::egraph::CostModel::from_platform_vector(COST_VECTOR)
         });
     &MODEL
+}
+
+/// Cost model for portable WebAssembly SIMD128, constructed from [`cost_vector`].
+#[must_use]
+pub fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
+    SimdProfile::Baseline.cost_model()
 }
 
 fn relaxed_cost_model() -> &'static pixelflow_search::egraph::CostModel {
@@ -134,15 +142,21 @@ fn relaxed_cost_model() -> &'static pixelflow_search::egraph::CostModel {
     &MODEL
 }
 
+fn baseline_search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+    static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
+        std::sync::LazyLock::new(|| {
+            pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+                baseline_cost_model().clone(),
+            )
+        });
+    &MODEL
+}
+
 /// Search model for portable WebAssembly SIMD128, pairing [`cost_model`] with its
 /// derived cache/call matrix.
 #[must_use]
 pub fn search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
-    static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
-        std::sync::LazyLock::new(|| {
-            pixelflow_search::egraph::decision::SearchModel::from_cost_model(cost_model().clone())
-        });
-    &MODEL
+    SimdProfile::Baseline.search_model()
 }
 
 fn relaxed_search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
@@ -1075,8 +1089,9 @@ mod tests {
         use pixelflow_ir::PlatformCostVector;
 
         assert_eq!(SimdProfile::default(), SimdProfile::Baseline);
-        assert_eq!(SimdProfile::Baseline.name(), "simd128");
-        assert_eq!(SimdProfile::Relaxed.name(), "simd128+relaxed");
+        assert_eq!(SimdProfile::from_probe_flag(0), SimdProfile::Baseline);
+        assert_eq!(SimdProfile::from_probe_flag(1), SimdProfile::Relaxed);
+        assert_eq!(SimdProfile::from_probe_flag(u32::MAX), SimdProfile::Relaxed);
 
         for profile in SimdProfile::ALL {
             let vec = profile.cost_vector();

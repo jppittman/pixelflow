@@ -484,10 +484,17 @@ impl OpKind {
     /// - `Recip`/`Rsqrt` **always**. Both x86 tiers divide one by the operand
     ///   or its square root. NEON refines a hardware estimate. Equality
     ///   with the host folder is never guaranteed across targets.
-    /// - `MulAdd` where one rounding differs from two: `vfmadd`/`FMLA` round
-    ///   the product and sum together, a decomposed `mul`+`add` rounds twice.
-    ///   `mul_add(1.0000001, 4097.0, 4097.0)` is `8194.001` fused, `8194.0`
-    ///   split.
+    ///
+    /// Note that `MulAdd` and `NegMulAdd` are **not** refused by this
+    /// predicate: one rounding versus two is precision within the documented
+    /// tolerance, not an unpromised edge divergence. Native x86-64
+    /// (`vfmadd`/`vfnmadd`) and aarch64 (`FMLA`/`FMLS`) round once (matching
+    /// the folder's `libm::fmaf`), Wasm Baseline (`f32x4.mul` +
+    /// `f32x4.add`/`f32x4.sub`) rounds twice, and Wasm Relaxed
+    /// (`f32x4.relaxed_madd`/`f32x4.relaxed_nmadd`, like WGSL `fma`) may round
+    /// once or twice per spec depending on host hardware.
+    /// `mul_add(1.0000001, 4097.0, 4097.0)` is `8194.001` with one rounding
+    /// and `8194.0` with two.
     ///
     /// x86 has no ties-away rounding mode and NaN/zero blending costs extra
     /// instructions, so unifying any of these would spend hot-path work on
