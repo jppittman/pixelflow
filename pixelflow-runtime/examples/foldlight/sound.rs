@@ -182,8 +182,28 @@ fn balanced_phrases_match_linear_selection_through_the_silent_tail() {
         };
         let actual = sample(phrase(notes));
         let expected = sample(linear);
-        for (i, (&x, &y)) in actual.buffer().iter().zip(expected.buffer()).enumerate() {
-            assert_eq!(x.to_bits(), y.to_bits(), "sample {i}");
+        // Balancing can reassociate the oscillator phase. Bound the peak
+        // residual and check the block tolerance on every quarter-second
+        // tick so a short note cannot be hidden by the rest of the phrase.
+        let (actual, expected) = (actual.buffer(), expected.buffer());
+        let end = 4 * 48000;
+        assert_eq!(actual.len(), end + 2);
+        assert_eq!(expected.len(), end + 2);
+        for (i, (left, right)) in actual[..end]
+            .chunks_exact(12000)
+            .zip(expected[..end].chunks_exact(12000))
+            .enumerate()
+        {
+            let mut energy = 0.0;
+            for (&x, &y) in left.iter().zip(right) {
+                let error = f64::from(x) - f64::from(y);
+                assert!(error.abs() < 1e-4, "tick {i}: {x} versus {y}");
+                energy += error * error;
+            }
+            let rms = (energy / 12000.).sqrt();
+            assert!(rms < 1e-5, "tick {i}: RMS error {rms}");
         }
+        assert_eq!(&actual[end..], &[0.; 2]);
+        assert_eq!(&expected[end..], &[0.; 2]);
     }
 }
