@@ -86,7 +86,7 @@ pub use algebra::{
 pub use exp::{
     Exp2Log2, ExpHomomorphism, ExpLn, FunctionInverse, Homomorphism, LnHomomorphism, exp_rules,
 };
-pub use fusion::{FmaFusion, NegFmaFusion, RecipSqrt, fusion_rules};
+pub use fusion::{FmaFusion, RecipSqrt, fusion_rules};
 pub use parity::{
     AbsParity, AsinParity, AtanParity, CosParity, Parity, ParityKind, SinParity, TanParity,
     parity_rules,

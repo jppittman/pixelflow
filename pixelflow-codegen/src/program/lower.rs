@@ -99,8 +99,12 @@ struct IndexContext<'a> {
 
 impl IndexContext<'_> {
     fn active_traversal(&self) -> Option<&Traversal> {
-        self.traversal
-            .filter(|t| t.coordinates != Coordinates::Callee && t.lanes > 0)
+        self.traversal.filter(|t| {
+            t.coordinates != Coordinates::Callee
+                && t.lanes > 0
+                && t.extent[0] > 0
+                && t.extent[1] > 0
+        })
     }
 
     fn lane_max_offset(&self) -> Option<u64> {
@@ -159,7 +163,9 @@ fn index_fact_of(
                 let w = u64::from(t.extent[0]);
                 let l = u64::from(t.lanes);
                 let rem = w % l;
-                let col_max = if rem == 0 { w - l } else { w - rem };
+                let Some(col_max) = w.checked_sub(if rem == 0 { l } else { rem }) else {
+                    return IndexFact::Unknown;
+                };
                 if col_max <= EXACT_INT_MAX {
                     IndexFact::Uniform(IntRange { lo: 0, hi: col_max })
                 } else {
@@ -167,7 +173,9 @@ fn index_fact_of(
                 }
             }
             Some(b) if b == t.row => {
-                let row_max = u64::from(t.extent[1]) - 1;
+                let Some(row_max) = u64::from(t.extent[1]).checked_sub(1) else {
+                    return IndexFact::Unknown;
+                };
                 if row_max <= EXACT_INT_MAX {
                     IndexFact::Uniform(IntRange { lo: 0, hi: row_max })
                 } else {
@@ -287,7 +295,9 @@ fn index_fact_of(
 }
 
 fn contiguous_in_bounds(fact: IndexFact, decl: BufferDecl, traversal: Option<&Traversal>) -> bool {
-    let Some(t) = traversal.filter(|t| t.coordinates != Coordinates::Callee && t.lanes > 0) else {
+    let Some(t) = traversal.filter(|t| {
+        t.coordinates != Coordinates::Callee && t.lanes > 0 && t.extent[0] > 0 && t.extent[1] > 0
+    }) else {
         return false;
     };
     let Some(buf_len) = u64::from(decl.width).checked_mul(u64::from(decl.height)) else {
@@ -1682,6 +1692,28 @@ mod tests {
             assert!(matches!(
                 lowered_read_op(&a, root, Some(&t)),
                 ScheduledOp::Broadcast(..)
+            ));
+        }
+
+        // 11. Zero-extent traversals must not underflow and must stay `Gather`.
+        for extent in [[0, 4], [8, 0]] {
+            let zero_t = Traversal { extent, ..t };
+            let mut a = ExprArena::new();
+            let buf = a.declare_buffer(BufferDecl {
+                id: BufferIdentity::mint(),
+                width: 16,
+                height: 4,
+            });
+            let b = a.push_buffer(buf);
+            let r = a.push_var(zero_t.row.var());
+            let c = a.push_var(zero_t.col.var());
+            let l = a.push_var(zero_t.lane.var());
+            let rc = a.push_binary(OpKind::Add, r, c);
+            let idx = a.push_binary(OpKind::Add, rc, l);
+            let root = a.push_binary(OpKind::RawGather, b, idx);
+            assert!(matches!(
+                lowered_read_op(&a, root, Some(&zero_t)),
+                ScheduledOp::Gather(..)
             ));
         }
     }

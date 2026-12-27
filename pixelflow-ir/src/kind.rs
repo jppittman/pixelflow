@@ -308,12 +308,13 @@ op_table! {
     BitMatOr = 66,
     /// Fused negative multiply-add: `NegMulAdd(a, b, c) = c - a * b`.
     ///
-    /// Rounds once on every native FMA tier (`vfnmadd{132,213,231}ps` on
-    /// AVX2/AVX-512, `FMLS` on NEON, `fma(-(a), b, c)` in Metal/WGSL, and
-    /// `f32x4.relaxed_nmadd` on Wasm Relaxed SIMD). Portable Wasm SIMD128
-    /// baseline has no fused multiply-subtract and lowers to `f32x4.mul` +
-    /// `f32x4.sub` (two roundings), the same precision trade-off as
-    /// [`Self::MulAdd`]. Emitted by `NegFmaFusion` and lowering.
+    /// Rounds once on every native FMA target (`vfnmadd{132,213,231}ps` on
+    /// AVX2/AVX-512, `FMLS` on NEON, and `fma(-(a), b, c)` in Metal/WGSL).
+    /// On WebAssembly, Relaxed SIMD (`f32x4.relaxed_nmadd`) allows either one
+    /// or two roundings depending on host hardware per the Wasm Relaxed SIMD
+    /// spec, and portable SIMD128 baseline lowers to `f32x4.mul` + `f32x4.sub`
+    /// (two roundings) — the same precision contract as [`Self::MulAdd`].
+    /// Emitted by `NegFmaFusion` and lowering.
     NegMulAdd = 67,
 }
 
@@ -1129,10 +1130,12 @@ impl OpKind {
                 };
                 Some(Lit::Real(libm::fmaf(x, y, z)))
             }
-            // One rounding on every native FMA tier (`vfnmadd`, `FMLS`, Metal/WGSL
-            // `fma`, Wasm Relaxed `f32x4.relaxed_nmadd`); portable Wasm SIMD128
-            // baseline falls back to `mul` + `sub` (two roundings), matching
-            // `MulAdd`'s precision contract. Folds unconditionally with `libm::fmaf`.
+            // One rounding on every native FMA target (`vfnmadd`, `FMLS`, Metal/WGSL
+            // `fma`); Wasm Relaxed (`f32x4.relaxed_nmadd`) allows one or two
+            // roundings depending on host hardware per the Wasm Relaxed SIMD spec,
+            // and portable Wasm SIMD128 baseline rounds twice (`mul` + `sub`),
+            // matching `MulAdd`'s precision contract. Folds unconditionally with
+            // `libm::fmaf`.
             Self::NegMulAdd => {
                 let (Lit::Real(x), Lit::Real(y), Lit::Real(z)) = (x, y, z) else {
                     return None;

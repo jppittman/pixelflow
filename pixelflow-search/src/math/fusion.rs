@@ -109,11 +109,11 @@ impl Rewrite for FmaFusion {
 /// Modern CPUs (`FMLS` on NEON, `VFNMADD231PS` on AVX2/AVX-512) and GPU
 /// shaders (`fma(-(a), b, c)`) compute `c - a * b` with one rounding and no
 /// separate negation instruction.
-pub struct NegFmaFusion;
+pub(crate) struct NegFmaFusion;
 
 impl NegFmaFusion {
     #[must_use]
-    pub fn new() -> Box<Self> {
+    pub(crate) fn new() -> Box<Self> {
         Box::new(Self)
     }
 }
