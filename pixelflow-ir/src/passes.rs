@@ -913,13 +913,21 @@ pub(crate) fn expand_gather_owned(arena: &ExprArena, root: ExprId) -> (ExprArena
 ///
 /// `buf`/`x`/`y` are already lowered nodes in `arena`; `buf` is a `Buffer` leaf.
 /// Produces `RawGather(buf, clamp(floor(y),0,h-1) * width + clamp(floor(x),0,w-1))`,
-/// matching `DiscreteManifold::eval`.
+/// matching `DiscreteManifold::eval`, while omitting redundant `Floor` on
+/// already-integer-valued coordinates and folding constant coordinates so
+/// sibling gathers share index subterms through `ExprArena` hash-consing.
 fn lower_gather(arena: &mut ExprArena, buf: ExprId, x: ExprId, y: ExprId) -> ExprId {
     let decl = buffer_of(arena, buf);
     let row = row_start(arena, decl, y);
     let column = clamped_index(arena, x, decl.width);
     // idx = yi * width + xi  (float; exact for indices < 2^24, as in DiscreteManifold)
-    let idx = arena.push_binary(OpKind::Add, row, column);
+    let idx = if matches!(*arena.at(row), ExprData::Const(Lit::Real(r)) if r == 0.0) {
+        column
+    } else if matches!(*arena.at(column), ExprData::Const(Lit::Real(c)) if c == 0.0) {
+        row
+    } else {
+        arena.push_binary(OpKind::Add, row, column)
+    };
     arena.push_binary(OpKind::RawGather, buf, idx)
 }
 
@@ -931,12 +939,62 @@ fn buffer_of(arena: &ExprArena, buf: ExprId) -> crate::arena::BufferDecl {
     }
 }
 
+/// Whether a primitive op maps integer-valued inputs to integer-valued outputs.
+const fn preserves_integer(op: OpKind) -> bool {
+    matches!(
+        op,
+        OpKind::Neg | OpKind::Add | OpKind::Sub | OpKind::Mul | OpKind::Min | OpKind::Max
+    )
+}
+
+/// Whether `id` in `arena` is provably integer-valued (or non-finite, where
+/// `floor(x) == x`). Iterative and visited-set guarded so deep DAGs stay linear.
+fn is_integer_valued(arena: &ExprArena, id: ExprId) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack = alloc::vec![id];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        let node = arena.at(cur);
+        match *node {
+            ExprData::Const(Lit::Real(v)) if !v.is_finite() || libm::truncf(v) == v => {}
+            ExprData::Op(OpKind::Floor | OpKind::Ceil | OpKind::Round) => {}
+            ExprData::Op(op)
+                if preserves_integer(op)
+                    || op.meaning().is_some_and(|m| m.all_ops(preserves_integer)) =>
+            {
+                stack.extend(node.children().map(|c| arena.id_of(c)));
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// `clamp(floor(i), 0, extent − 1)`, written as the min/max composition clamp
 /// denotes — there is no `Clamp` primitive to lower to.
+///
+/// Skips `Floor` when `i` is already provably integer-valued and folds finite
+/// constant coordinates directly.
 fn clamped_index(arena: &mut ExprArena, i: ExprId, extent: u32) -> ExprId {
+    let floored = if is_integer_valued(arena, i) {
+        i
+    } else if let ExprData::Const(Lit::Real(v)) = *arena.at(i)
+        && v.is_finite()
+    {
+        arena.push_const(libm::floorf(v))
+    } else {
+        arena.push_unary(OpKind::Floor, i)
+    };
+    let max_idx = extent.saturating_sub(1) as f32;
+    if let ExprData::Const(Lit::Real(v)) = *arena.at(floored)
+        && v.is_finite()
+    {
+        return arena.push_const(v.clamp(0.0, max_idx));
+    }
     let zero = arena.push_const(0.0);
-    let last = arena.push_const(extent.saturating_sub(1) as f32);
-    let floored = arena.push_unary(OpKind::Floor, i);
+    let last = arena.push_const(max_idx);
     let at_least_zero = arena.push_binary(OpKind::Max, floored, zero);
     arena.push_binary(OpKind::Min, at_least_zero, last)
 }
@@ -945,6 +1003,17 @@ fn clamped_index(arena: &mut ExprArena, i: ExprId, extent: u32) -> ExprId {
 /// `Gather` clamps it, times the width.
 fn row_start(arena: &mut ExprArena, decl: crate::arena::BufferDecl, y: ExprId) -> ExprId {
     let row = clamped_index(arena, y, decl.height);
+    if decl.width == 1 {
+        return row;
+    }
+    if let ExprData::Const(Lit::Real(r)) = *arena.at(row)
+        && r.is_finite()
+    {
+        let prod = r * decl.width as f32;
+        if prod.is_finite() {
+            return arena.push_const(prod);
+        }
+    }
     let width = arena.push_const(decl.width as f32);
     arena.push_binary(OpKind::Mul, row, width)
 }
@@ -3287,6 +3356,163 @@ mod ref_expansion_tests {
     #[should_panic(expected = "an open term has no identity")]
     fn naming_an_open_term_is_refused() {
         let _refused = Kernel::sum_over(3, |i| i.by_ref());
+    }
+}
+
+#[cfg(test)]
+mod expand_gather_index_tests {
+    use super::*;
+    use crate::arena::{BufferDecl, BufferIdentity};
+
+    #[test]
+    fn skips_redundant_floors_and_shares_row_start_across_sibling_gathers() {
+        let mut arena = ExprArena::new();
+        let buf = arena.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 64,
+            height: 32,
+        });
+        let x = arena.push_var(0);
+        let y = arena.push_var(1);
+        let x0 = arena.push_unary(OpKind::Floor, x);
+        let y0 = arena.push_unary(OpKind::Floor, y);
+        let one = arena.push_const(1.0);
+        let x1 = arena.push_binary(OpKind::Add, x0, one);
+
+        let g0 = arena.push_gather(buf, x0, y0);
+        let g1 = arena.push_gather(buf, x1, y0);
+        let root = arena.push_binary(OpKind::Add, g0, g1);
+
+        let expanded = expand_gather(&mut arena, root);
+
+        // No redundant Floor(Floor(_)) or Floor(Add(Floor(_), 1.0)) should be
+        // created by expand_gather.
+        let mut floors = 0usize;
+        let mut raw_gather_indices = Vec::new();
+        let mut seen = arena.dag().side_table(false);
+        let mut stack = alloc::vec![arena.at(expanded)];
+        while let Some(node) = stack.pop() {
+            if seen[node] {
+                continue;
+            }
+            seen[node] = true;
+            match node.get() {
+                ExprData::Op(OpKind::Floor) => floors += 1,
+                ExprData::Op(OpKind::RawGather) => {
+                    let kids = node.kids();
+                    raw_gather_indices.push(arena.id_of(kids[1]));
+                }
+                _ => {}
+            }
+            stack.extend(node.children());
+        }
+        assert_eq!(
+            floors, 2,
+            "only the original Floor(x) and Floor(y) should remain after expand_gather"
+        );
+        assert_eq!(raw_gather_indices.len(), 2);
+        let row0 = arena.id_of(arena.at(raw_gather_indices[0]).kids()[0]);
+        let row1 = arena.id_of(arena.at(raw_gather_indices[1]).kids()[0]);
+        assert_eq!(
+            row0, row1,
+            "sibling gathers on the same row must share one row_start ExprId"
+        );
+    }
+
+    #[test]
+    fn leaves_non_gather_subtrees_untouched() {
+        let mut arena = ExprArena::new();
+        let buf = arena.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 16,
+            height: 8,
+        });
+        let x = arena.push_var(0);
+        let y = arena.push_var(1);
+        let three = arena.push_const(3.0);
+        let one = arena.push_const(1.0);
+        let two = arena.push_const(2.0);
+
+        // Deliberately non-canonical / fusable / double-floored arithmetic
+        // outside Gather: expand_gather must NOT rewrite any of it.
+        let mul = arena.push_binary(OpKind::Mul, x, three);
+        let unfused = arena.push_binary(OpKind::Add, mul, y);
+        let const_sum = arena.push_binary(OpKind::Add, one, two);
+        let inner_floor = arena.push_unary(OpKind::Floor, y);
+        let double_floor = arena.push_unary(OpKind::Floor, inner_floor);
+        let rhs_sum = arena.push_binary(OpKind::Add, const_sum, double_floor);
+        let non_gather = arena.push_binary(OpKind::Add, unfused, rhs_sum);
+
+        let g = arena.push_gather(buf, x, y);
+        let root = arena.push_binary(OpKind::Add, g, non_gather);
+
+        let expanded = expand_gather(&mut arena, root);
+        let expanded_kids = arena.at(expanded).kids();
+        assert_eq!(
+            arena.id_of(expanded_kids[1]),
+            non_gather,
+            "expand_gather must not rewrite or re-optimize nodes outside Gather"
+        );
+    }
+
+    #[test]
+    fn folds_constant_coordinates_and_elides_zero_row() {
+        let mut arena = ExprArena::new();
+        let buf = arena.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 16,
+            height: 1,
+        });
+        let x = arena.push_var(0);
+        let x0 = arena.push_unary(OpKind::Floor, x);
+        let zero = arena.push_const(0.0);
+        let g = arena.push_gather(buf, x0, zero);
+
+        let expanded = expand_gather(&mut arena, g);
+        assert!(matches!(
+            *arena.at(expanded),
+            ExprData::Op(OpKind::RawGather)
+        ));
+        let idx = arena.at(expanded).kids()[1];
+        assert!(
+            matches!(*idx, ExprData::Op(OpKind::Min)),
+            "1D gather at y=0 should elide row_start multiply and + 0.0, got {:?}",
+            *idx
+        );
+    }
+
+    #[test]
+    fn is_integer_valued_recognizes_compound_meaning_ops() {
+        let mut arena = ExprArena::new();
+        let x = arena.push_var(0);
+        let y = arena.push_var(1);
+        let ix = arena.push_unary(OpKind::Floor, x);
+        let iy = arena.push_unary(OpKind::Floor, y);
+        let two = arena.push_const(2.0);
+        let half = arena.push_const(0.5);
+
+        let fma = arena.push_ternary(OpKind::MulAdd, ix, two, iy);
+        let fnma = arena.push_ternary(OpKind::NegMulAdd, ix, two, iy);
+        let non_int = arena.push_ternary(OpKind::NegMulAdd, ix, half, iy);
+
+        assert!(is_integer_valued(&arena, fma));
+        assert!(is_integer_valued(&arena, fnma));
+        assert!(!is_integer_valued(&arena, non_int));
+    }
+
+    #[test]
+    fn is_integer_valued_handles_deep_shared_dag_in_linear_time() {
+        let mut arena = ExprArena::new();
+        let x = arena.push_var(0);
+        let y = arena.push_var(1);
+        let iy = arena.push_unary(OpKind::Floor, y);
+        let mut cx = arena.push_unary(OpKind::Floor, x);
+        // 32 rounds of shared-node doubling (2^32 tree paths, ~66 DAG nodes).
+        for _ in 0..32 {
+            let prod = arena.push_binary(OpKind::Mul, cx, iy);
+            cx = arena.push_binary(OpKind::Max, cx, prod);
+        }
+        assert!(is_integer_valued(&arena, cx));
     }
 }
 
