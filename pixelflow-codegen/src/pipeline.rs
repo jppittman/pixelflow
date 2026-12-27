@@ -76,7 +76,6 @@ fn reads_a_table(op: &ScheduledOp) -> bool {
     matches!(
         op,
         ScheduledOp::Gather(..)
-            | ScheduledOp::GatherInt(..)
             | ScheduledOp::Broadcast(..)
             | ScheduledOp::LoadContiguous(..)
             | ScheduledOp::TableRow(..)
@@ -143,9 +142,7 @@ impl Pass for AttachProduct {
                 return true;
             }
             inner.schedule.iter().all(|d| match &d.op {
-                ScheduledOp::Gather(..)
-                | ScheduledOp::GatherInt(..)
-                | ScheduledOp::LoadContiguous(..) => false,
+                ScheduledOp::Gather(..) | ScheduledOp::LoadContiguous(..) => false,
                 op => !reads_a_table(op) || d.variance.is_invariant_in(binder.var()),
             }) && inner.analysis.arms.iter().all(|arm| {
                 let invariant = |mask| {

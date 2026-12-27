@@ -1494,32 +1494,6 @@ fn scalar_index(b: &mut Builder<Neon>, index: Value<Vector>) -> Value<Integer> {
         .unwrap_or_else(|| define(b, |dst| Inst::FcvtzsX { dst, src: index }))
 }
 
-/// Gather four 32-bit lanes straight into vector `s` registers using
-/// already-truncated `i32` lane indices, combined in a `zip1` tree so loaded
-/// values never cross through GP registers.
-fn gather_int_lanes(
-    b: &mut Builder<Neon>,
-    base: Value<Pointer>,
-    indices: Value<Vector>,
-) -> Value<Vector> {
-    let load_lane = |b: &mut Builder<Neon>, lane| {
-        let at = define(b, |dst| Inst::UmovW {
-            dst,
-            src: indices,
-            lane,
-        });
-        let addr = MemIndexed { base, index: at };
-        define(b, |dst| Inst::LdrSIndexed { dst, addr })
-    };
-    let s0 = load_lane(b, 0);
-    let s1 = load_lane(b, 1);
-    let lo = alu(b, Alu::Zip1S, s0, s1);
-    let s2 = load_lane(b, 2);
-    let s3 = load_lane(b, 3);
-    let hi = alu(b, Alu::Zip1S, s2, s3);
-    alu(b, Alu::Zip1D, lo, hi)
-}
-
 fn half_shift(amount: u8) -> u32 {
     assert!((1..=16).contains(&amount));
     (32 - u32::from(amount)) << 16
@@ -1817,9 +1791,23 @@ impl IsaBackend for Neon {
             // a `zip1` tree so loaded values never cross through GP registers.
             LaneOp::Gather { base, index } => {
                 let indices = lanewise(b, Lanewise::Fcvtzs, index);
-                gather_int_lanes(b, base, indices)
+                let load_lane = |b: &mut Builder<Neon>, lane| {
+                    let at = define(b, |dst| Inst::UmovW {
+                        dst,
+                        src: indices,
+                        lane,
+                    });
+                    let addr = MemIndexed { base, index: at };
+                    define(b, |dst| Inst::LdrSIndexed { dst, addr })
+                };
+                let s0 = load_lane(b, 0);
+                let s1 = load_lane(b, 1);
+                let lo = alu(b, Alu::Zip1S, s0, s1);
+                let s2 = load_lane(b, 2);
+                let s3 = load_lane(b, 3);
+                let hi = alu(b, Alu::Zip1S, s2, s3);
+                alu(b, Alu::Zip1D, lo, hi)
             }
-            LaneOp::GatherInt { base, index } => gather_int_lanes(b, base, index),
             // One element, the same in every lane: the index is lane 0,
             // truncated, added scaled into an element address and replicated by
             // `ld1r`.

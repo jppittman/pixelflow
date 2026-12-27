@@ -459,16 +459,6 @@ impl Code {
         };
         self.push(LocalGet(index.local()));
         self.push(I32x4TruncSatF32x4U);
-        self.read_int_indices(base, last, width);
-    }
-    fn read_int(&mut self, address: Address, index: Lane, width: u8) {
-        let Address::Table { base, last } = address else {
-            panic!("expected a table")
-        };
-        self.push(LocalGet(index.local()));
-        self.read_int_indices(base, last, width);
-    }
-    fn read_int_indices(&mut self, base: u32, last: u32, width: u8) {
         self.push(I32Const(last as i32));
         self.push(I32x4Splat);
         self.push(I32x4MinU);
@@ -801,7 +791,6 @@ impl Selection for Simd<'_> {
                 });
             }
             LaneOp::Gather { base, index } => c.read(base, index, LANES as u8),
-            LaneOp::GatherInt { base, index } => c.read_int(base, index, LANES as u8),
             LaneOp::Broadcast { base, index } => c.read(base, index, 1),
             LaneOp::LoadContiguous { base, index } | LaneOp::TableRow { base, index } => {
                 c.table_row(base, index)

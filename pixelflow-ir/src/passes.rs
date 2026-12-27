@@ -850,8 +850,7 @@ const fn preserves_integer(op: OpKind) -> bool {
 
 /// Whether `id` in `arena` is provably integer-valued (or non-finite, where
 /// `floor(x) == x`). Iterative and visited-set guarded so deep DAGs stay linear.
-#[must_use]
-pub fn is_integer_valued(arena: &ExprArena, id: ExprId) -> bool {
+fn is_integer_valued(arena: &ExprArena, id: ExprId) -> bool {
     let mut visited = BTreeSet::new();
     let mut stack = alloc::vec![id];
     while let Some(cur) = stack.pop() {
@@ -3278,5 +3277,20 @@ mod expand_gather_index_tests {
         assert!(is_integer_valued(&arena, fma));
         assert!(is_integer_valued(&arena, fnma));
         assert!(!is_integer_valued(&arena, non_int));
+    }
+
+    #[test]
+    fn is_integer_valued_handles_deep_shared_dag_in_linear_time() {
+        let mut arena = ExprArena::new();
+        let x = arena.push_var(0);
+        let y = arena.push_var(1);
+        let iy = arena.push_unary(OpKind::Floor, y);
+        let mut cx = arena.push_unary(OpKind::Floor, x);
+        // 32 rounds of shared-node doubling (2^32 tree paths, ~66 DAG nodes).
+        for _ in 0..32 {
+            let prod = arena.push_binary(OpKind::Mul, cx, iy);
+            cx = arena.push_binary(OpKind::Max, cx, prod);
+        }
+        assert!(is_integer_valued(&arena, cx));
     }
 }

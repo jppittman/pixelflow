@@ -11,7 +11,6 @@
 mod counters;
 mod demand;
 mod focus;
-mod gather;
 pub(crate) mod half;
 mod join;
 mod lattice;
@@ -100,11 +99,6 @@ pub(crate) enum ScheduledOp {
     /// the allocator places like any other — so the index is the one vector
     /// operand and the base the one pointer operand.
     Gather(ValueId, ValueId),
-    /// Table gather whose first operand is already a vector of `i32` lane
-    /// indices (pre-converted from float via `TruncToInt` and optionally
-    /// offset by `IAdd`), avoiding redundant per-gather float-to-int
-    /// conversions on sibling gathers sharing a common base.
-    GatherInt(ValueId, ValueId),
     /// A `Gather` whose index is the same in every lane: one scalar load,
     /// broadcast. The same `RawGather(Buffer(slot), index)`, split from
     /// [`ScheduledOp::Gather`] by `lower::arena_to_schedule` on the index's
@@ -645,7 +639,6 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         | ScheduledOp::NibbleColumns(_, a)
         | ScheduledOp::ShiftImm(_, a, _)
         | ScheduledOp::Gather(a, _)
-        | ScheduledOp::GatherInt(a, _)
         | ScheduledOp::Broadcast(a, _)
         | ScheduledOp::LoadContiguous(a, _)
         | ScheduledOp::TableRow(a, _) => (Some(*a), None, None),
@@ -673,7 +666,6 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
 pub(crate) fn pointer_operand(sop: &ScheduledOp) -> Option<ValueId> {
     match sop {
         ScheduledOp::Gather(_, base)
-        | ScheduledOp::GatherInt(_, base)
         | ScheduledOp::Broadcast(_, base)
         | ScheduledOp::LoadContiguous(_, base)
         | ScheduledOp::TableRow(_, base) => Some(*base),

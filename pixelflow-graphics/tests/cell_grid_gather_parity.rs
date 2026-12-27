@@ -1,6 +1,6 @@
-//! End-to-end parity tests for sibling gather index coalescing and
-//! `expand_gather` index lowering across `BilinearSampler`, `CellGridView`
-//! (`CellGridPackedFrame`), and `CellGridPackedManifold`.
+//! End-to-end parity tests for `expand_gather` index lowering across
+//! `BilinearSampler`, `CellGridView` (`CellGridPackedFrame`), and
+//! `CellGridPackedManifold`.
 //!
 //! Covers:
 //! - full-frame and partial-width tiles (1, 5, 7, 10, 13, 17, 25 px wide)

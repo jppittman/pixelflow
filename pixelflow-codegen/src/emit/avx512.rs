@@ -600,19 +600,6 @@ impl X86 for Avx512 {
                 })));
                 Lane::Vector(gathered)
             }
-            LaneOp::GatherInt { base, index } => {
-                let indices = index.vector(b);
-                let ones = emit(b, |dst| Inst::Extra(Extra::KOnes { dst }));
-                let (dst, mask) = (b.early(), b.tie(ones));
-                let gathered = dst.value();
-                b.push(Op::Vector(Inst::Extra(Extra::Gather {
-                    dst,
-                    base,
-                    index: indices,
-                    mask,
-                })));
-                Lane::Vector(gathered)
-            }
             LaneOp::Broadcast { base, index } => {
                 let index = index.vector(b);
                 Lane::Vector(x86_64::broadcast(b, base, index))
@@ -856,13 +843,6 @@ mod tests {
                     index: x,
                 },
                 ScheduledOp::Gather(x_id, base),
-            );
-            every(
-                LaneOp::GatherInt {
-                    base: entry.ctx,
-                    index: x,
-                },
-                ScheduledOp::GatherInt(x_id, base),
             );
             every(
                 LaneOp::Broadcast {

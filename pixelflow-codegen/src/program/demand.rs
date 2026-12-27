@@ -112,7 +112,6 @@ impl Unions {
                         | ScheduledOp::ShiftImm(..)
                         | ScheduledOp::Call(..)
                         | ScheduledOp::Gather(..)
-                        | ScheduledOp::GatherInt(..)
                         | ScheduledOp::Broadcast(..)
                         | ScheduledOp::LoadContiguous(..)
                         | ScheduledOp::TableRow(..)
@@ -262,7 +261,6 @@ impl ArmBlock {
                 ScheduledOp::Call(..)
                 | ScheduledOp::Argument(..)
                 | ScheduledOp::Gather(..)
-                | ScheduledOp::GatherInt(..)
                 | ScheduledOp::Broadcast(..)
                 | ScheduledOp::LoadContiguous(..)
                 | ScheduledOp::TableRow(..)
@@ -354,7 +352,6 @@ mod tests {
         let max_threshold = PlatformCostVector::NEUTRAL.with_guard_edge_min_work(usize::MAX);
         for op in [
             ScheduledOp::Gather(ValueId(1), ValueId(2)),
-            ScheduledOp::GatherInt(ValueId(1), ValueId(2)),
             ScheduledOp::Broadcast(ValueId(1), ValueId(2)),
             ScheduledOp::LoadContiguous(ValueId(1), ValueId(2)),
             ScheduledOp::TableRow(ValueId(1), ValueId(2)),

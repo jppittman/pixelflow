@@ -641,13 +641,8 @@ pub(crate) fn arena_to_schedule(
         origin_slots: origin,
         fold_ranges,
     };
-    let index_facts = (has_buffers && index_ctx.active_traversal().is_some()).then(|| {
-        let mut facts = arena.dag().side_table(IndexFact::Unknown);
-        for n in arena.dag().iter().filter(|&n| reachable[n]) {
-            facts[n] = index_fact_of(n, &index_ctx, &facts);
-        }
-        facts
-    });
+    let mut index_facts = (has_buffers && index_ctx.active_traversal().is_some())
+        .then(|| arena.dag().side_table(IndexFact::Unknown));
 
     // What every value varies with, read once: each def carries its
     // node's, and a `RawGather` whose index lacks the lane binder's bit is
@@ -657,14 +652,6 @@ pub(crate) fn arena_to_schedule(
     let variance = pixelflow_ir::variance::table(arena.dag());
     let lane_uniform =
         |n: Node<'_, ExprData>| lane.is_some_and(|lane| variance[n].is_invariant_in(lane.var()));
-    let mut gathers = super::gather::GatherAnalyzer::new(arena, &variance, traversal);
-    if has_buffers {
-        gathers.scan_reachable(&reachable, |buf_id, idx| {
-            index_facts.as_ref().is_some_and(|facts| {
-                contiguous_in_bounds(facts[idx], *arena.buffer_decl(buf_id), traversal)
-            })
-        });
-    }
 
     // Node to ValueId mapping. u64::MAX = unmapped (unreachable).
     let mut id_map = arena.dag().side_table(ValueId(u64::MAX));
@@ -683,6 +670,9 @@ pub(crate) fn arena_to_schedule(
         }
         let kids = n.kids();
         folds.read_by(n);
+        if let Some(facts) = index_facts.as_mut() {
+            facts[n] = index_fact_of(n, &index_ctx, facts);
+        }
 
         let map_child = |child: Node<'_, ExprData>| -> ValueId {
             let mapped = id_map[child];
@@ -800,9 +790,8 @@ pub(crate) fn arena_to_schedule(
             // any other child. An index the lane binder does not reach is one
             // address for the whole batch (`Broadcast`); one provably affine
             // `base + lane` and in bounds for all `L` lanes without clamping
-            // or row wrapping is one vector load (`LoadContiguous`); sibling
-            // non-uniform gathers sharing a base lower via `GatherAnalyzer` to
-            // `GatherInt`; every other index stays a per-lane `Gather`.
+            // or row wrapping is one vector load (`LoadContiguous`); every
+            // other index stays a per-lane `Gather`.
             (ExprData::Op(OpKind::RawGather), &[buf, idx]) => {
                 let ExprData::Buffer(buf_id) = *buf else {
                     panic!(
@@ -817,12 +806,7 @@ pub(crate) fn arena_to_schedule(
                 {
                     ScheduledOp::LoadContiguous(map_child(idx), map_child(buf))
                 } else {
-                    let mut emit = super::gather::ScheduleEmitter {
-                        schedule: &mut schedule,
-                        next_id: &mut next_id,
-                        id_map: &id_map,
-                    };
-                    gathers.lower_gather(&mut emit, buf, idx)
+                    ScheduledOp::Gather(map_child(idx), map_child(buf))
                 }
             }
             // A lookup the target keeps (`IsaBackend::NATIVE`) is two defs:

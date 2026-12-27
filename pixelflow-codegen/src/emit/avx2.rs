@@ -390,18 +390,6 @@ impl X86 for Avx2 {
                 })));
                 Lane::Vector(gathered)
             }
-            LaneOp::GatherInt { base, index } => {
-                let ones = emit(b, |dst| Inst::Ones { dst });
-                let (dst, mask) = (b.early(), b.tie(ones));
-                let gathered = dst.value();
-                b.push(Op::Vector(Inst::Extra(Extra::Gather {
-                    dst,
-                    base,
-                    index: index.value(),
-                    mask,
-                })));
-                Lane::Vector(gathered)
-            }
             LaneOp::Broadcast { base, index } => {
                 Lane::Vector(x86_64::broadcast(b, base, index.value()))
             }
@@ -796,64 +784,6 @@ mod tests {
         assert!(
             has_vandnps(&compiled.code),
             "non-mask word If on AVX2 should emit bitwise vandnps"
-        );
-    }
-
-    fn count_avx2_vpaddd(code: &[u8]) -> usize {
-        // `vpaddd ymm, ymm, ymm`: VEX.256.66.0F FE /r (ModRM mod=11).
-        let vex2 = code
-            .windows(4)
-            .filter(|w| {
-                w[0] == 0xC5 && (w[1] & 0x07) == 0x05 && w[2] == 0xFE && (w[3] & 0xC0) == 0xC0
-            })
-            .count();
-        let vex3 = code
-            .windows(5)
-            .filter(|w| {
-                w[0] == 0xC4
-                    && (w[1] & 0x1F) == 0x01
-                    && (w[2] & 0x07) == 0x05
-                    && w[3] == 0xFE
-                    && (w[4] & 0xC0) == 0xC0
-            })
-            .count();
-        vex2 + vex3
-    }
-
-    #[test]
-    fn sibling_gathers_emit_vpaddd_on_avx2() {
-        use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
-        let mut a = ExprArena::new();
-        let buf = a.declare_buffer(BufferDecl {
-            id: BufferIdentity::mint(),
-            width: 320,
-            height: 4,
-        });
-        let (x, y) = (a.push_var(0), a.push_var(1));
-        let stride = a.push_const(10.0);
-        let fx = a.push_unary(OpKind::Floor, x);
-        let cx = a.push_binary(OpKind::Mul, fx, stride);
-        let one = a.push_const(1.0);
-        let two = a.push_const(2.0);
-        let cx1 = a.push_binary(OpKind::Add, cx, one);
-        let cx2 = a.push_binary(OpKind::Add, cx, two);
-        let g0 = a.push_gather(buf, cx, y);
-        let g1 = a.push_gather(buf, cx1, y);
-        let g2 = a.push_gather(buf, cx2, y);
-        let sum01 = a.push_binary(OpKind::Add, g0, g1);
-        let root = a.push_binary(OpKind::Add, sum01, g2);
-
-        let avx2 = Isa::Avx2.guaranteed();
-        let compiled = super::super::machine(
-            avx2,
-            |lanes, native| schedule(LatticeShape::new([16, 4]), lanes, native),
-            a.term(root),
-            avx2.search_model(),
-        )
-        .expect("avx2 compile");
-        assert!(
-            count_avx2_vpaddd(&compiled.code) >= 2,
-            "coalesced sibling gathers on AVX2 should emit vpaddd"
         );
     }
 }
