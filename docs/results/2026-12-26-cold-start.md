@@ -119,3 +119,26 @@ The stored path's first call, split, with what the build-side process paid:
   parts of it in planes.
 - Why the sphere's live pixels differ from the one-program pixels.
 - The game scene behind the 40-second report.
+
+## Addendum, 2026-12-27: the portrait is no longer refused
+
+The refusal in the tables above had one cause. A derivative's axis was a
+number in the search's graph, so it shared a class with every expression equal
+to zero, and extraction could hand back one of those for it. The axis is now a
+parameter of the derivative's node (`ENode::Derivative`), and
+`pixelflow-search/tests/derivative_axis_is_not_a_value.rs` reproduces the
+refusal on a 20-node term.
+
+One run of each mode at 560×640 after the change, not the medians of three the
+tables use, so read the times as orders of magnitude:
+
+| Mode | To first call (ms) | First frame (ms) | Frame (ms) | Saturated | Emitted | Pixels |
+|---|---|---|---|---|---|---|
+| live | 1185.1 | 522.6 | 520.0 | 1 | 1 | b020b7e0798eb6f4 |
+| rows | 904.2 | 1375.7 | 684.2 | 26 | 2 | 69c18c44b33084ea |
+| stored | 214.3 (read 0.2, link 45.3, emit 168.8) | 754.3 | 527.3 | 0 | 1 | 69c18c44b33084ea |
+
+The bake took 1299.8 ms, saturated 21 times and wrote 1,697,624 bytes. The
+stored process searched nothing and drew the same pixels as the one-program
+compile. As on the sphere, those differ from the live scene path's pixels,
+which is still not explained. The tables above were not regenerated.
