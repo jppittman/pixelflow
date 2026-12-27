@@ -62,6 +62,42 @@ impl StpImm7 {
     }
 }
 
+/// One of the four 32-bit `.S[i]` element lanes of a 128-bit NEON vector
+/// register, as encoded by indexed-element instructions (`FMUL`/`FMLA`/`FMLS`
+/// by element).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(in crate::emit) enum ElemLane {
+    S0 = 0,
+    S1 = 1,
+    S2 = 2,
+    S3 = 3,
+}
+
+impl ElemLane {
+    /// Construct from a lane index `0..4`.
+    ///
+    /// # Panics
+    ///
+    /// If `index >= 4`.
+    pub(super) fn from_index(index: u8) -> Self {
+        match index {
+            0 => Self::S0,
+            1 => Self::S1,
+            2 => Self::S2,
+            3 => Self::S3,
+            _ => panic!("ElemLane index {index} out of range 0..4"),
+        }
+    }
+
+    /// The `L` (bit 21) and `H` (bit 11) bitfields for `.4S` by-element
+    /// instructions (`size = 10`, `Q = 1`).
+    pub(super) fn field(self) -> u32 {
+        let idx = self as u32;
+        ((idx & 1) << 21) | ((idx >> 1) << 11)
+    }
+}
+
 /// Two-source vector operations: `dst = a ⊗ b` across all lanes. The
 /// discriminant is the opcode with its register fields clear.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -84,6 +120,8 @@ pub(in crate::emit) enum Alu {
     Sqdmulh = 0x4e60_b400,
     Fadd = 0x4E20_D400,
     Fsub = 0x4EA0_D400,
+    /// `fabd dst.4s, a.4s, b.4s`: `|a - b|`.
+    Fabd = 0x6EA0_D400,
     Fmul = 0x6E20_DC00,
     Fdiv = 0x6E20_FC00,
     Fmin = 0x4EA0_F400,
@@ -94,6 +132,10 @@ pub(in crate::emit) enum Alu {
     Fcmgt = 0x6EA0_E400,
     Fcmge = 0x6E20_E400,
     Fcmeq = 0x4E20_E400,
+    /// `facgt dst.4s, a.4s, b.4s`: `|a| > |b|`.
+    Facgt = 0x6EA0_EC00,
+    /// `facge dst.4s, a.4s, b.4s`: `|a| >= |b|`.
+    Facge = 0x6E20_EC00,
     AddI32 = 0x4EA0_8400,
     And = 0x4E20_1C00,
     /// `bic dst.16b, a.16b, b.16b`: `a & !b`.
@@ -148,6 +190,16 @@ pub(in crate::emit) enum Lanewise {
     UaddlpHalves = 0x6E60_2800,
     Uminv = 0x6EB1_A800,
     Umaxv = 0x6E30_A800,
+    /// `fcmgt dst.4s, src.4s, #0.0`: `src > 0.0`.
+    FcmgtZero = 0x4EA0_C800,
+    /// `fcmge dst.4s, src.4s, #0.0`: `src >= 0.0`.
+    FcmgeZero = 0x6EA0_C800,
+    /// `fcmeq dst.4s, src.4s, #0.0`: `src == 0.0`.
+    FcmeqZero = 0x4EA0_D800,
+    /// `fcmle dst.4s, src.4s, #0.0`: `src <= 0.0`.
+    FcmleZero = 0x6EA0_D800,
+    /// `fcmlt dst.4s, src.4s, #0.0`: `src < 0.0`.
+    FcmltZero = 0x4EA0_E800,
 }
 
 /// The three AArch64 NEON bitwise-select forms: all compute
@@ -444,6 +496,12 @@ pub(super) const STP_Q_OFFSET: u32 = 0xAD00_0000;
 pub(super) const STP_Q_POST: u32 = 0xAC80_0000;
 /// `ld1r {vt.4s}, [xn]`: load one 32-bit element and replicate to all four lanes.
 pub(super) const LD1R_4S: u32 = 0x4D40_C800;
+/// `fmul vd.4s, vn.4s, vm.s[i]`: register and `H:L` fields clear.
+pub(super) const FMUL_ELEM_4S: u32 = 0x4F80_9000;
+/// `fmla vd.4s, vn.4s, vm.s[i]`: register and `H:L` fields clear.
+pub(super) const FMLA_ELEM_4S: u32 = 0x4F80_1000;
+/// `fmls vd.4s, vn.4s, vm.s[i]`: register and `H:L` fields clear.
+pub(super) const FMLS_ELEM_4S: u32 = 0x4F80_5000;
 
 /// Bytes moved by a `q` (128-bit vector) access — also the scale of its offset.
 pub(super) const Q_BYTES: u32 = 16;

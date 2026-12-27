@@ -5,7 +5,7 @@ use crate::{
     pass::Pass,
     program::{BinaryOp, CompareOp, IfArm, Scope, ShiftOp, UnaryOp},
     schedule::schedule_for_batches,
-    selection::{Count, LaneOp, LoopScope, Select, Selection},
+    selection::{Count, LaneOp, LoopHeader, LoopScope, Select, Selection},
 };
 use pixelflow_ir::kind::{OpKind, OpSet};
 use pixelflow_ir::{LatticeShape, Term};
@@ -827,7 +827,7 @@ impl Selection for Simd<'_> {
     fn constant_is_rematerializable(&self) -> bool {
         false
     }
-    fn open_arm(&mut self, _: Scope, cond: Lane, arm: IfArm) {
+    fn open_arm(&mut self, _: Scope, cond: Lane, arm: IfArm) -> Result<(), CompileError> {
         let c = &mut self.code;
         c.push(LocalGet(cond.local()));
         match (arm, cond) {
@@ -846,14 +846,19 @@ impl Selection for Simd<'_> {
             }
         }
         c.push(If(BlockType::Empty));
+        Ok(())
     }
     fn close_arm(&mut self, (): ()) {
         self.code.push(End);
     }
-    fn begin_sweep(&mut self, scope: LoopScope, seed: Index) -> (BackEdge, Index) {
+    fn begin_sweep(
+        &mut self,
+        scope: LoopScope,
+        seed: Index,
+    ) -> Result<(BackEdge, Index), CompileError> {
         let index = Index(self.code.copy(seed.0, ValType::I32));
         self.code.begin_loop(scope);
-        (BackEdge::Sweep(index), index)
+        Ok((BackEdge::Sweep(index), index))
     }
     fn output(&mut self, row: Index, seed: Index) -> Address {
         let c = &mut self.code;
@@ -876,16 +881,25 @@ impl Selection for Simd<'_> {
         scope: LoopScope,
         row: Index,
         seed: Index,
-    ) -> (BackEdge, Index, Address) {
+    ) -> Result<LoopHeader<BackEdge, Index, Address>, CompileError> {
         let index = Index(self.code.copy(seed.0, ValType::I32));
         let Address::Cursor(ptr) = self.output(row, seed) else {
             unreachable!("a pixel output address is a cursor")
         };
         let c = &mut self.code;
         c.begin_loop(scope);
-        (BackEdge::Columns(index, ptr), index, Address::Cursor(ptr))
+        Ok(LoopHeader {
+            head: BackEdge::Columns(index, ptr),
+            counter: index,
+            state: Address::Cursor(ptr),
+        })
     }
-    fn store(&mut self, address: Address, values: &[Lane], lanes: u32) -> Address {
+    fn store(
+        &mut self,
+        address: Address,
+        values: &[Lane],
+        lanes: u32,
+    ) -> Result<Address, CompileError> {
         let Address::Cursor(ptr) = address else {
             panic!("expected a pixel cursor")
         };
@@ -910,9 +924,15 @@ impl Selection for Simd<'_> {
         c.push(LocalGet(ptr));
         c.push(I32Const((4 * lanes) as i32));
         c.push(I32Add);
-        Address::Cursor(c.save(ValType::I32))
+        Ok(Address::Cursor(c.save(ValType::I32)))
     }
-    fn repeat(&mut self, head: BackEdge, step: Index, limit: Index, cursor: Option<Address>) {
+    fn repeat(
+        &mut self,
+        head: BackEdge,
+        step: Index,
+        limit: Index,
+        cursor: Option<Address>,
+    ) -> Result<(), CompileError> {
         let c = &mut self.code;
         let index = match (head, cursor) {
             (BackEdge::Sweep(index), None) => index,
@@ -929,20 +949,31 @@ impl Selection for Simd<'_> {
         c.push(I32LtU);
         c.push(BrIf(0));
         c.push(End);
+        Ok(())
     }
     fn begin_fold(
         &mut self,
         scope: LoopScope,
         start: Lane,
         identity: Lane,
-    ) -> (BackEdge, Lane, Lane) {
+    ) -> Result<LoopHeader<BackEdge, Lane, Lane>, CompileError> {
         let c = &mut self.code;
         let index = Lane::Vector(c.copy(start.local(), ValType::V128));
         let acc = Lane::Vector(c.copy(identity.local(), ValType::V128));
         c.begin_loop(scope);
-        (BackEdge::Fold(index, acc), index, acc)
+        Ok(LoopHeader {
+            head: BackEdge::Fold(index, acc),
+            counter: index,
+            state: acc,
+        })
     }
-    fn next_fold(&mut self, head: BackEdge, done: Lane, step: Lane, sum: Lane) {
+    fn next_fold(
+        &mut self,
+        head: BackEdge,
+        done: Lane,
+        step: Lane,
+        sum: Lane,
+    ) -> Result<(), CompileError> {
         let BackEdge::Fold(index, acc) = head else {
             panic!("expected a reduction")
         };
@@ -956,6 +987,7 @@ impl Selection for Simd<'_> {
         c.push(I32Eqz);
         c.push(BrIf(0));
         c.push(End);
+        Ok(())
     }
     fn finish(self, _: Vec<u64>, _: u32) {}
 }

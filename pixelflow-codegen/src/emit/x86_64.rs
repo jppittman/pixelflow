@@ -456,7 +456,7 @@ pub(super) trait X86: Sized + 'static {
 
     /// [`IsaBackend::lane`].
     fn lane(b: &mut Builder<Self>, op: LaneOp<Self::Held>) -> Result<Self::Held, CompileError>;
-    /// [`IsaBackend::lane_name`].
+    /// [`IsaBackend::materialize`].
     fn lane_name(lane: Self::Held) -> ValueName;
     /// [`IsaBackend::param_lane`].
     fn param_lane(param: ValueName) -> Self::Held;
@@ -569,8 +569,8 @@ impl<B: X86> IsaBackend for B {
         B::lane(b, op)
     }
 
-    fn lane_name(lane: B::Held) -> ValueName {
-        B::lane_name(lane)
+    fn materialize(_b: &mut Builder<Self>, lane: B::Held) -> Result<ValueName, CompileError> {
+        Ok(B::lane_name(lane))
     }
 
     fn param_lane(param: ValueName) -> B::Held {
@@ -625,7 +625,7 @@ impl<B: X86> IsaBackend for B {
         base: Value<Pointer>,
         values: &[Self::Lane],
         lanes: u32,
-    ) -> Value<Pointer> {
+    ) -> Result<Value<Pointer>, CompileError> {
         let [value] = values else {
             unreachable!("x86 emits one vector per column trip")
         };
@@ -642,11 +642,12 @@ impl<B: X86> IsaBackend for B {
         let next = dst.write();
         let flags = b.def();
         b.push(Op::General(Gp::Bump { dst, bytes, flags }));
-        next
+        Ok(next)
     }
 
-    fn branch(b: &mut Builder<Self>, test: Test<Self>, edges: Edges) {
+    fn branch(b: &mut Builder<Self>, test: Test<Self>, edges: Edges) -> Result<(), CompileError> {
         B::branch(b, test, edges);
+        Ok(())
     }
 
     /// `jmp` to `to`, or nothing when `to` is the next block.

@@ -542,6 +542,19 @@ pub(crate) enum IfArm {
     False,
 }
 
+/// How a scheduled definition is consumed within its scope.
+///
+/// A target selector may defer emitting a definition into its sole consumer
+/// only when [`UseKind::SingleLocal`] holds: the value has exactly one operand
+/// read in the entire nest, that consumer is an ordinary lane operation in the
+/// same flat block segment (no intervening guard, branch, or loop), and
+/// nothing else (fold, guard condition, store, call, or outer scope) reads it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UseKind {
+    SingleLocal,
+    Shared,
+}
+
 /// How a scope runs. Each `If` flushes pending work under its guard path
 /// before the blend. Later selects can reuse values from that path.
 #[derive(Debug, Default)]
@@ -555,6 +568,17 @@ pub(crate) struct Flow {
     pub(super) items: Vec<Item>,
     /// Nonempty blocks in flush order. One guard may open several blocks.
     pub(super) arms: Vec<ArmBlock>,
+    /// Per-definition consumer classification indexed by schedule position.
+    /// Empty in synthetic `Flow::default()` fixtures, where [`Flow::use_kind`]
+    /// conservatively reports [`UseKind::Shared`].
+    pub(super) use_kind: Vec<UseKind>,
+}
+
+impl Flow {
+    /// How `schedule[pos]` is consumed in this scope.
+    pub(crate) fn use_kind(&self, pos: usize) -> UseKind {
+        self.use_kind.get(pos).copied().unwrap_or(UseKind::Shared)
+    }
 }
 
 /// One step of a block.
