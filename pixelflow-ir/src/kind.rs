@@ -350,6 +350,7 @@ pub struct OpMeaning {
 impl OpMeaning {
     /// True if every primitive binary operation in this definition satisfies
     /// `pred`.
+    #[inline]
     #[must_use]
     pub fn all_ops(self, mut pred: impl FnMut(OpKind) -> bool) -> bool {
         self.steps.iter().all(|step| pred(step.op))
@@ -360,6 +361,7 @@ impl OpMeaning {
     ///
     /// `input(i)` supplies the domain value for operand `i` (`0..arity`).
     /// Returns `None` if any input or primitive step returns `None`.
+    #[inline]
     pub fn eval<T: Clone>(
         self,
         mut input: impl FnMut(usize) -> Option<T>,
@@ -367,7 +369,7 @@ impl OpMeaning {
     ) -> Option<T> {
         const MAX_SLOTS: usize = 8;
         debug_assert!(self.arity + self.steps.len() <= MAX_SLOTS);
-        let mut slots: [Option<T>; MAX_SLOTS] = core::array::from_fn(|_| None);
+        let mut slots: [Option<T>; MAX_SLOTS] = [const { None }; MAX_SLOTS];
         for (i, slot) in slots.iter_mut().enumerate().take(self.arity) {
             *slot = Some(input(i)?);
         }
@@ -391,6 +393,7 @@ impl OpKind {
     ///
     /// Strictly for analysis/reasoning — never used to split an already-selected
     /// fused op during lowering or emission.
+    #[inline]
     #[must_use]
     pub const fn meaning(self) -> Option<OpMeaning> {
         const MUL_ADD: [MeaningStep; 2] = [

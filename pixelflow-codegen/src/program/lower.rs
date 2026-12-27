@@ -603,29 +603,34 @@ pub(crate) fn arena_to_schedule(
     let lane = traversal.map(|t| t.lane);
     let lattice = traversal.map_or(Variance::CONST, Traversal::variance);
     let mut value_folds = Vec::new();
+    let has_buffers = !arena.buffers().is_empty();
     let mut fold_ranges = [FoldBinderRange::Unseen; Binder::COUNT];
     for n in arena.dag().iter().filter(|&n| reachable[n]) {
         if let ExprData::Reduce(header) = *n {
-            let slot = header.fold().binder().slot() as usize;
             let (lo, hi) = header.attach(n.children().skip(1));
             if lo.value().is_some() || hi.value().is_some() {
                 value_folds.push(n);
-                fold_ranges[slot] = FoldBinderRange::Unknown;
-            } else if let Some(range) = n.known_range()
-                && let Some([first, last]) = IndexDomain::from(range).bounds()
-                && last <= EXACT_INT_MAX
-            {
-                let bounds = IntRange {
-                    lo: first,
-                    hi: last,
-                };
-                fold_ranges[slot] = match fold_ranges[slot] {
-                    FoldBinderRange::Unseen => FoldBinderRange::Known(bounds),
-                    FoldBinderRange::Known(prev) => FoldBinderRange::Known(prev.join(bounds)),
-                    FoldBinderRange::Unknown => FoldBinderRange::Unknown,
-                };
-            } else {
-                fold_ranges[slot] = FoldBinderRange::Unknown;
+                if has_buffers {
+                    fold_ranges[header.fold().binder().slot() as usize] = FoldBinderRange::Unknown;
+                }
+            } else if has_buffers {
+                let slot = header.fold().binder().slot() as usize;
+                if let Some(range) = n.known_range()
+                    && let Some([first, last]) = IndexDomain::from(range).bounds()
+                    && last <= EXACT_INT_MAX
+                {
+                    let bounds = IntRange {
+                        lo: first,
+                        hi: last,
+                    };
+                    fold_ranges[slot] = match fold_ranges[slot] {
+                        FoldBinderRange::Unseen => FoldBinderRange::Known(bounds),
+                        FoldBinderRange::Known(prev) => FoldBinderRange::Known(prev.join(bounds)),
+                        FoldBinderRange::Unknown => FoldBinderRange::Unknown,
+                    };
+                } else {
+                    fold_ranges[slot] = FoldBinderRange::Unknown;
+                }
             }
         }
     }
@@ -636,7 +641,8 @@ pub(crate) fn arena_to_schedule(
         origin_slots: origin,
         fold_ranges,
     };
-    let mut index_facts = arena.dag().side_table(IndexFact::Unknown);
+    let mut index_facts = (has_buffers && index_ctx.active_traversal().is_some())
+        .then(|| arena.dag().side_table(IndexFact::Unknown));
 
     // What every value varies with, read once: each def carries its
     // node's, and a `RawGather` whose index lacks the lane binder's bit is
@@ -664,7 +670,9 @@ pub(crate) fn arena_to_schedule(
         }
         let kids = n.kids();
         folds.read_by(n);
-        index_facts[n] = index_fact_of(n, &index_ctx, &index_facts);
+        if let Some(facts) = index_facts.as_mut() {
+            facts[n] = index_fact_of(n, &index_ctx, facts);
+        }
 
         let map_child = |child: Node<'_, ExprData>| -> ValueId {
             let mapped = id_map[child];
@@ -793,11 +801,9 @@ pub(crate) fn arena_to_schedule(
                 };
                 if lane_uniform(idx) {
                     ScheduledOp::Broadcast(map_child(idx), map_child(buf))
-                } else if contiguous_in_bounds(
-                    index_facts[idx],
-                    *arena.buffer_decl(buf_id),
-                    traversal,
-                ) {
+                } else if let Some(facts) = index_facts.as_ref()
+                    && contiguous_in_bounds(facts[idx], *arena.buffer_decl(buf_id), traversal)
+                {
                     ScheduledOp::LoadContiguous(map_child(idx), map_child(buf))
                 } else {
                     ScheduledOp::Gather(map_child(idx), map_child(buf))
