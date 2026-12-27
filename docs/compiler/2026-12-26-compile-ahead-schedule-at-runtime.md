@@ -1,8 +1,14 @@
 # Compile ahead of time, schedule at run time
 
-**2026-12-26 · Design for decision. One change is implemented (§10, step 0).**
-Verified against `c092108f9` (origin/main, includes #1689) and the diff of
-#1692 at `48f217d8f`.
+**2026-12-26 · Design for decision. One change is implemented (§12, step 0).**
+Verified against `fae879758` (origin/main, with #1689 and #1692 merged).
+The measurements in §3 were taken at `c092108f9`, before #1692.
+
+**Revision 2, same day.** JP's direction on the first draft is recorded in
+§1.1. It confirms the recommendation and sharpens three things, which are
+new sections: the run-time step is a projection with a stated budget (§6),
+the ABI carries what that projection reads (§7), and the release question
+has a firmer answer (§13, J1).
 
 [Compiler paths](../COMPILER_PATHS.md) · [Denotation](../DENOTATION.md) ·
 [Cost is a matrix](2026-12-22-expression-cost-is-a-matrix.md) ·
@@ -26,12 +32,32 @@ The recommendation is to make the linked scene's shape the only shape:
 > few decisions that genuinely depend on the extent, each as a compiled
 > inequality. Run time links, evaluates those inequalities, and draws.**
 
-Three independent judges scored three candidate architectures (§7). None of
+Three independent judges scored three candidate architectures (§9). None of
 them ranked my draft favourite first. All three proposed the same amendment,
 and it is the recommendation above.
 
-What is JP's to decide is in §11. The first of those decides whether a
+What is JP's to decide is in §13. The first of those decides whether a
 shipped binary contains the compiler at all.
+
+### 1.1 Direction received
+
+JP, dictated, relayed by the Engineering Director:
+
+> I want extraction at ahead of time too. I want […] AC in the ABI, and I
+> want like a kind of projection at runtime. That's what the JIT is like.
+> It uses the derivative information, the stuff that we derived at compile
+> time, to figure out the runtime schedule dynamically. Does linking and all
+> of that, and then is good to go. Should be like lightning fast.
+
+How this document reads it. The readings are the Director's and mine, not
+JP's, until he confirms them.
+
+| Phrase | Reading | Where it lands |
+|---|---|---|
+| "extraction ahead of time too" | No search of any kind at run time: no saturation, no extraction, no placement search, no emission. | Already the recommendation. §6 makes it a budget. |
+| "a kind of projection at runtime" | Scheduling is evaluation of data derived at bake against the actual shape and target, then linking. | §6 |
+| "the derivative information" | Three things, and they turn out to be one family. §6.2 | §6.2 |
+| "AC in the ABI" | Unclear from dictation. Designed for the first reading; the others are costed. | §7.3 |
 
 ## 2. Every path from a kernel to machine code
 
@@ -81,23 +107,36 @@ at its first compile.
   `extract_dag_over` serves the macro, the run time and storage placement.
 - Two saturate-and-extract drivers: `Saturate::optimize`
   (`saturate_pass.rs:118`) and `Job::optimize` (`runtime.rs:1119`).
-- Four artifact formats: static AOT tiers (svg), `.pixelflow` objects, the
-  scene archive (`0x50465302`, `0x50465304`), and PFP3. #1692 removes the
-  first.
-- Three arena serializers, three load-time linkers, seven identity schemes.
-  #1692 removes one serializer and one linker. `SceneLibrary::link` keeps
-  its own format and bypasses the registry.
+- Four artifact formats at `c092108f9`: static AOT tiers (svg),
+  `.pixelflow` objects, the scene archive (`0x50465302`, `0x50465304`), and
+  PFP3. #1692 removed the first.
+- Three arena serializers, three load-time linkers, seven identity schemes
+  at `c092108f9`. #1692 removed one serializer and one linker
+  (`aot::link`, `jit_cache/linked.rs`, `read_arena`). `SceneLibrary::link`
+  keeps its own format and bypasses the registry.
 - About 85 public compile or optimize entry points across core, codegen,
   search and graphics. Five switches change the compiled result:
   `PIXELFLOW_ISA`, `PF_FRAME_POLICY`, `PF_COORDINATE_CLASSES`, `PF_PRICING`,
   `PF_EXPERIMENT_PIXELS`.
 
 **What the artifacts carry.** One chosen implementation each. The
-KernelRef `Contract` has an optional cost matrix, but it is computed from
-the *source* term (`static_link.rs:52`), not from the program that was
-extracted and emitted, and no code reads it. The scene archive carries the
-saved rows of its residual and one real alternative: the two tail covers,
-both linked.
+KernelRef `Contract` has an optional cost matrix
+(`linker/v1alpha1.rs:914`). Three facts about it, at `fae879758`:
+
+- It is computed from the *source* term (`CostMatrix::from_term`,
+  `v1alpha1.rs:693`), not from the program that was extracted and emitted.
+- Fold trips are numbers, baked at build, with a default of 32 for a
+  run-time bound. It is a matrix of constants, not a polynomial.
+  `call_overhead` is always 0 (`:714`).
+- It has one reader since #1692: `impl LinkOracle for LinkRegistry`
+  (`dynamic_link.rs:816-826`), which lets *extraction* price keeping a
+  `Ref` against inlining it. That is a reader inside the search. Nothing on
+  the scheduling path reads it.
+
+The scene archive is the opposite case. It carries the saved symbolic rows
+of its emitted residual and one real alternative, the two tail covers, both
+linked, and `SpanPlan::schedule` reads them on every resize
+(`manifold/spans.rs:299-335`). It is not a KernelRef unit.
 
 Research's table holds. Three corrections:
 
@@ -252,7 +291,7 @@ existing oracle tests.
 
 L4 is stronger than what CLAUDE.md promises today, which is only that a
 kernel *should* build the same on two machines. A shipped artifact needs it
-as a check: bake twice, compare bytes (§10, step 3).
+as a check: bake twice, compare bytes (§12, step 3).
 
 ### Not concepts
 
@@ -401,9 +440,165 @@ policy with a measured cost. It is never a silent truncation.
 | Run-time fold bounds | A count arrives at setup | The count is a schedule parameter. One loop serves every count; the price is a polynomial in it. Computed or triangular bounds are refused by `OperationSummary::symbolic` today. |
 | Extent-dependent tiling | The extent arrives at setup | Entries at a fixed span and a point; the cover is an inequality. |
 | Precision rows | An interval certificate over `X ∈ [0, W)` depends on `W` | `Δ` bounds `W`. Outside it, L6. |
-| A description that does not exist until run time: text the user types, a font or SVG loaded from disk, a level built from data | There is nothing to bake | Either the varying part is *data* (a table and a count, bound like any argument) so one baked kernel serves every instance, or the application calls `bake` itself, visibly. §11, J1. |
+| A description that does not exist until run time: text the user types, a font or SVG loaded from disk, a level built from data | There is nothing to bake | Either the varying part is *data* (a table and a count, bound like any argument) so one baked kernel serves every instance, or the application calls `bake` itself, visibly. §13, J1. |
 
-## 6. Why the 40 seconds is not a saturation problem
+## 6. The run-time step is a projection
+
+### 6.1 What it is
+
+An artifact is a family indexed by the schedule point: for every `s ∈ Δ`
+it holds a member that is correct at `s` and a price for it. Scheduling
+picks the fibre over the actual `s`:
+
+```text
+schedule(𝒜, s) = π_s(𝒜)
+```
+
+It is a projection in the plain sense. It discards what does not apply at
+`s` and computes nothing new. Two laws follow, and both are testable:
+
+```text
+π_s(π_s(𝒜)) = π_s(𝒜)                   scheduling twice at one point is scheduling once
+π_s'(𝒜) needs only 𝒜 and s'            a resize never depends on the previous size
+```
+
+The second says a plan is a pure function of the artifact and the point.
+The scheduler may keep the last point to update incrementally, but the
+result must equal the from-scratch one. `SpanPlan::schedule` already works
+this way (`manifold/spans.rs:299-335`).
+
+"The JIT" under this design is link followed by this projection. It emits
+nothing and searches nothing.
+
+### 6.2 The derivative information
+
+Three things could be meant, and the artifact carries all three because
+they are one family: each is a derivative, taken at bake, of something the
+run time would otherwise have to recompute.
+
+| Derivative of | With respect to | What it is called here | What the projection does with it |
+|---|---|---|---|
+| A value | A coordinate | The dependency row. `b ∉ var(v)` means `∂v/∂b = 0`: variance is the Boolean shadow of the derivative ([DENOTATION §7](../DENOTATION.md)). | Decides how often the value is visited at this extent, and which coordinate bits identify a cached plane. |
+| A price | A schedule variable | The coefficients of `p` in the shifted variables `W − W₀`, `H − H₀`, `N`. For a multilinear price these *are* its finite differences. | Reprices by differences when the extent changes, as `Difference::update` does now (`spans.rs:205`, `:334`). |
+| A decision `δ = p_i − p_j` | A schedule variable | The sign of `∂δ/∂W` over `Δ`, tested at bake by the corner theorem applied to the derivative. | When the sign is constant, the decision is monotone in `W`: it flips at most once, at a threshold the bake can solve for. The run time compares against a stored number. |
+
+The third row is the literal reading of "where the optimum moves", and it
+is worth having. A monotone decision has a single breakpoint
+`W*(H) = −(α + γv) / (β + εv)` in the notation of §5.2. The artifact can
+store the inequality in cleared-denominator form, so the run time does one
+multiply-add and one comparison with no division, and a resize by a few
+pixels provably cannot flip a decision whose breakpoint is far away.
+
+The kernel's own derivatives (`Dwrt`) are a fourth kind and are not
+run-time data: they are lowered at bake, after composition (§5.5).
+
+### 6.3 The budget
+
+What `schedule` may loop over:
+
+| It may loop over | Bound |
+|---|---|
+| Retained decisions | `D`, a few per root (R3 measures it) |
+| Terms of one inequality | at most `2^(k+2)` for `k` schedule counts |
+| Schedule-count slots | `k` |
+| Pages of the reference extent that cover the viewport | `⌈W / W_ref⌉ · ⌈H / H_ref⌉` |
+| Code variants | the cap `V` |
+
+What it may never loop over: expression nodes, e-classes, operation
+columns, rows, pixels, or bytes of machine code. `link` may loop over
+units, entries and table descriptors, and may touch each byte of metadata
+once to check the digest. It maps text and tables; it does not copy or
+patch them (the entries carry zero relocations).
+
+So `schedule` is `O(D · 2^k + pages)` integer operations, and `link` is
+`O(units + metadata bytes)`.
+
+Targets, for a scene the size of the game portrait in §3:
+
+| Step | Target | Today, same scene, JIT |
+|---|---:|---:|
+| `schedule` at a new extent | under 20 µs | 1.3 s to 4.9 s |
+| `schedule` at an unchanged point | under 1 µs | 0.5 s |
+| `link`, cold, per scene | under 1 ms | 1.3 s to 4.3 s |
+
+The one number measured so far is on the tree's linked-span fixture (one
+fold, one count, two entries): `schedule` takes
+250 ns at the median and 333 ns at the 99th percentile over 20,000 calls
+cycling through seven extents up to 3840×2160 and counts up to 31, with one
+20 µs outlier. Reading the manifest and resolving its two entries took
+4 µs, once. M2 Max, NEON, release, loaded machine, a temporary probe built
+from §12 step 0's fixture and not kept in the tree. That link figure
+resolves entries already in memory; it does not include mapping text from
+a binary. The targets above allow two orders of magnitude over the fixture
+for a real scene's decisions and pages.
+
+**How to measure it.** Wall time is not a CI assertion in this repository.
+It is not stable there, and the as-if contract forbids it. So the budget
+is held in three ways:
+
+1. **By type.** `schedule` and `collapse` take no `Kernel`, and after
+   step 4 of §12 the crate that holds them does not depend on
+   `pixelflow-search`. The loop bounds above are then facts about what the
+   function can reach.
+2. **By count, in CI.** §12 step 0's test: no request to either compiler
+   cache. Step 2 extends it to a real scene.
+3. **By the clock, in a report.** Step 2's `cold_start` report: 10,000
+   `schedule` calls cycling through extents, median and 99th percentile,
+   and `link` over 100 fresh processes, per tier, written to
+   `docs/results/`. A regression there is a finding to act on, by adding a
+   count that would have caught it.
+
+## 7. What the ABI carries, and who reads it
+
+The rule: **every field below has a named reader on the run-time path or
+in a parent's bake, and a test that fails when the field is perturbed.** A
+field nothing reads is deleted, which is the state the contract's cost
+matrix was in before #1692 gave it one build-time reader.
+
+### 7.1 The fields
+
+| Field | Contents | Read by | Today |
+|---|---|---|---|
+| Signature | Domain and range sorts; uniforms, tables, and **schedule parameters as their own kind**, each with its binding stage | `link` (type and slot check); `schedule` (which arguments are counts) | Uniforms and buffers only (`v1alpha1.rs` `KernelSignature`). No stage. |
+| Domain `Δ` | The box of extents and counts the unit serves | `schedule` (L6 refusal) | Absent. `ExtentSpec::Fixed` only. |
+| Entries | Per tier: span and point entries, producer entries, each with its entry shape | `link` (selects the host tier or refuses) | One `Collapse` entry per fixed extent. `ExtentSpec::Dynamic` reserved. |
+| Price rows | The contracted rows `c = M w` **of the emitted residual**, symbolic in the counts (`LinkedRows`), and the identity of the price checkpoint `w` | `schedule`; a parent's bake, through `LinkOracle` | A constant matrix of the *source* term, default trips baked in. The scene archive has the right thing, outside the ABI. |
+| Dependency rows | Result variance; per producer, the coordinate bits it reads | The plane cache (identity of a resident plane); a parent's bake (pullback) | `DependencySummary { variance, cofactors }`: result only. |
+| Decisions | An ordered list. Each: coefficients of `δ` in shifted variables, and the variant on each side | `schedule` | One, `bands.cover`, in the scene archive. |
+| Tables and planes | Immutable table bytes; plane shapes, demand windows, gates | `link`; the plane cache | Scene archive, and out of band for svg. |
+| Assumptions | Total, pure, derivatives lowered or opaque | `link`; a parent's bake (`Dwrt` across an opaque unit is refused) | Present. `NO_DWRT_REQUIRED` is defined and never read. |
+| Digest | Over text and every field above, with the ABI version | `link` | `cache_digest` over the key and checkpoint, not over the text. |
+
+Two things are deliberately not in it. No expression: a closed root needs
+no wire body at run time, and the body stays a build-time realization for
+units a parent bake may inline. No e-graph.
+
+### 7.2 The readers, and the tests that prove them
+
+- Perturb one price coefficient in a baked artifact; the chosen tail cover
+  changes at the extent the arithmetic predicts. (Extends
+  `linked_spans.rs`.)
+- Bind the symbolic rows at three counts; they equal the rows of the same
+  residual baked with those counts as literals. (The shape of
+  `keep_caller_counts_open_and_close_only_the_captured_bounds`.)
+- Narrow `Δ`; `schedule` outside it is a named refusal.
+- Flip the tier tag; `link` refuses by name.
+- Change one byte of text; `link` refuses by name.
+- Clear the "derivatives lowered" assumption on a unit; a parent bake that
+  differentiates across it is refused by name.
+
+### 7.3 "AC in the ABI": the other readings
+
+The table in §7.1 is the reading "the cost data in the ABI". If JP meant
+something else, this is what each would add, and none conflicts with §7.1.
+
+| Reading | What it would add | Cost |
+|---|---|---|
+| **Algebraic normal form.** The selector as a polynomial over GF(2) in the decisions' sign bits. | Variant selection becomes one branch-free evaluation by the packed GF(2) kernel the tree already has (`pixelflow-codegen/src/packed.rs`). It also gives coupled decisions a canonical form: the cofactors of the selector say which decisions interact. | A few words per root. Worth it only once roots have more than a handful of coupled decisions (R3). |
+| **Associative-commutative normal form** of a unit's body as its identity. | `PortableKey` would identify bodies equal up to reordering, so equal units from separately baked artifacts share text and tables at link. | A canonicalization pass at bake and a wider key than today's 64-bit FNV, which the codegen judge already flagged as trusting a hash. |
+| **The contract** ("a contract in the ABI"). | Nothing: this is §7.1. | none |
+
+## 8. Why the 40 seconds is not a saturation problem
 
 Research's report places the game's 40-second first scene in extraction's
 shared-expression pricing during tile selection. §3 confirms it on a scene
@@ -419,7 +614,7 @@ Closing the root at build moves the whole cost, whatever phase it is in,
 to the build. It does not make the compile cheaper. That is Research's
 problem (R1), and this design makes it a build-time problem.
 
-## 7. Candidates and scores
+## 9. Candidates and scores
 
 - **A. Ship the frozen e-graph; extract at link time.**
 - **B. Ship a small Pareto set of extracted forms per unit with cost rows;
@@ -470,18 +665,20 @@ first. Their versions differ in one place.
   calls at run time. This needs x86 calls, non-leaf callees and a per-row
   entry.
 
-## 8. Recommendation
+## 10. Recommendation
 
-**D, with the refusal reading**, and the in-process `bake` kept as the same
-function called at a different time (§11, J1).
+**D, with the refusal reading.** JP's direction (§1.1) settles the part
+the judges split on: nothing searches or emits at run time, so the engine's
+run path is link, project, draw, and `bake` is a separate thing an
+application calls on purpose (§13, J1).
 
 Reasons, in order of weight:
 
 1. It is the only candidate whose run-time work is already written, tested
    and measured: `SceneLibrary::schedule_with`, `SpanPlan::schedule`.
-2. It needs no new mathematics at run time. §5 is used at bake to decide
-   what to retain.
-3. It deletes more than it adds (§8.3).
+2. Its run-time step is a projection with a stated bound (§6). §5 is used
+   at bake to decide what to retain.
+3. It deletes more than it adds (§10.3).
 4. `Dwrt` under a warp, shared work across kernels and the allocator limit
    stop being link-time problems, because nothing is composed at link time.
 5. It does not depend on Research making extraction faster. It benefits
@@ -490,7 +687,7 @@ Reasons, in order of weight:
 What it does not do: it does not make any compile cheaper, and it does not
 help an application that builds a new description every frame.
 
-### 8.1 The one surface
+### 10.1 The one surface
 
 ```text
 describe   kernel!, Kernel combinators, .pf                      Kernel
@@ -515,7 +712,7 @@ A manifold changes meaning, and DENOTATION §5 changes with it: a manifold is
 a kernel compiled for a **domain of shapes**. Today it is compiled at one
 shape, and a new shape is a new compile.
 
-### 8.2 How each existing path maps
+### 10.2 How each existing path maps
 
 | Today | Becomes |
 |---|---|
@@ -525,12 +722,12 @@ shape, and a new shape is a new compile.
 | Baked linked scenes | The model. The archive becomes v1alpha units with the `ExtentSpec::Dynamic` realization that the ABI reserves: span and point entries, saved rows, the cover inequality. |
 | `compile_scene` | `bake` then `link`, in process. A resize of a live scene becomes a reschedule. |
 | Scene requests (`claude/compassionate-moser-62546c`) | The place an in-process bake runs, off the engine thread. Orthogonal, and needed for the development loop. |
-| Glyph bakes, `PixelImage` | Open. §9, R8. |
+| Glyph bakes, `PixelImage` | Open. §11, R8. |
 | Metal, WebGPU | Not designed here. Their schedule is the vendor's. |
 
-### 8.3 What it removes
+### 10.3 What it removes
 
-After #1692 lands, and in the order of §10:
+In the order of §12:
 
 - The scene archive formats `0x50465302` and `0x50465304`, and with them
   `SceneLibrary::link`'s private resolver, `aot::resident` and
@@ -551,16 +748,16 @@ After #1692 lands, and in the order of §10:
 - Possibly `Saturate::optimize`, the second saturate-and-extract driver
   (R9).
 
-### 8.4 The run-time saturation call and its cache
+### 10.4 The run-time saturation call and its cache
 
 `runtime.rs:1728` stays, because `bake` stays. What changes is who can reach
-it. After step 7 of §10 the only callers are `bake` and the tools. Neither
+it. After step 7 of §12 the only callers are `bake` and the tools. Neither
 `schedule` nor `collapse` can reach it, and step 0's test pins that.
 
 The cache stays a process-local memo for a build that bakes many roots. It
 is not persisted. A disk cache of frozen graphs would be candidate A.
 
-## 9. Questions for Research
+## 11. Questions for Research
 
 **R1. Make the root compile finish, and bound it.** On the Rime impact
 frame, how does the time in `extract_dag_over`'s shared pass grow with the
@@ -609,7 +806,7 @@ cost per glyph against the per-structure compile in `fonts/atlas.rs:176`?
 root is baked? Compare bake time and frame time with `kernel!` and
 `kernel_raw!` entries on the same roots.
 
-## 10. Order of changes
+## 12. Order of changes
 
 Each step is small, keeps CI green, and names what pins it. "Cold start"
 is the game's 40 seconds.
@@ -617,31 +814,57 @@ is the game's 40 seconds.
 | # | Change | Pinned by | Effect on cold start |
 |---|---|---|---|
 | 0 | **Done on this branch.** A test that scheduling and drawing a linked plan at five extents and counts makes no request to either compiler cache. | `pixelflow-core/tests/resize_is_a_reschedule.rs` | none; pins L3 |
-| 1 | Land #1692. | its own tests | none |
+| 1 | **Merged** (`fae879758`): #1692, the single linker. | its own tests | none |
 | 2 | The same law at the graphics level: `CpuField::bake` → `SceneLibrary::link` → `lattice.scene` → first frame, zero compiler requests. Add a `cold_start` report to `pixelflow-pipeline` printing saturation, extraction, placement, emission and link time for a scene. | new test; the report's output in `docs/results/` | none; makes it measurable |
 | 3 | Scene archives carry entries for every tier of the target architecture and a header (ABI version, tier, price checkpoint, digest of text). `link` checks it and refuses by name. Bake twice, compare bytes. | refusal tests; reproducibility test | none; makes a baked scene shippable |
-| 4 | The archive becomes v1alpha units with an `ExtentSpec::Dynamic` realization, registered through `LinkRegistry`. Delete both archive formats, `aot::resident`, `aot::host_slot`. | steps 0 and 2 unchanged; `linker_object_roundtrip` | none |
+| 4 | The archive becomes KernelRef units with an `ExtentSpec::Dynamic` realization carrying the fields of §7.1, registered through `LinkRegistry`. Delete both archive formats, `aot::resident`, `aot::host_slot`. `schedule` and `collapse` then live where `pixelflow-search` is not a dependency. | steps 0 and 2 unchanged; `linker_object_roundtrip`; the six perturbation tests of §7.2 | none. The budget of §6.3 becomes a fact of the dependency graph. |
 | 5 | Build glue: one function a build script calls to bake a list of roots and write the object and the generated `link` call, with the `unsafe` inside it. First production consumer in this tree: an example, then core-term's frame. | example in CI; step 2's test on the example | **An adopting application's first frame costs a link.** The 40 seconds moves to its build. |
-| 6 | Contract rows come from the emitted residual. Delete `CostMatrix::from_term` on the source. | `symbolic_prices`; a test that the rows reprice to the scheduler's own total | none |
+| 6 | Contract rows come from the emitted residual and are symbolic in the counts. `LinkOracle` reads the same rows `schedule` reads. Delete `CostMatrix::from_term` on the source and its default trip count. | `symbolic_prices`; a test that the rows reprice to the scheduler's own total; `linker_lto_integration` | none. A parent's bake prices a unit by what it emits. |
 | 7 | `compile_scene` on a raw field is `bake` then `link` in process. Delete the live resize path. | step 0's law on a live scene | A live resize stops costing a cold compile (§3: 1.3 s and 4.9 s on the portrait), and a repeated request stops re-running placement (0.5 s on a cache hit). Cold start is unchanged for applications that do not bake at build. |
-| 8 | One decision list. `bands.cover` and `uniform_strip::Comparison` become instances of one retained inequality. The bake classifies each extractor alternative by the corner test and reports frozen decisions with their regret. | the theorem against brute-force enumeration over a box; `uniform_strip` unchanged | none; frame time at sizes far from the reference |
+| 8 | One decision list. `bands.cover` and `uniform_strip::Comparison` become instances of one retained inequality. The bake classifies each extractor alternative by the corner test, solves monotone decisions for their breakpoint (§6.2), and reports frozen decisions with their regret. | the theorem against brute-force enumeration over a box; the two projection laws of §6.1; `uniform_strip` unchanged | none; frame time at sizes far from the reference |
 | 9 | `pfc` bakes once. Decide R9 and delete `Saturate::optimize` or keep it. | `pf_to_dylib` | build time |
 | 10 | A domain on the public verb; DENOTATION §5 and §8 updated; `bake_with_search` and the `_with_search` family folded into one verb. | signature baseline | none |
 | 11 | Glyphs and `PixelImage`, after R8. | glyph goldens | first text frame |
 
 Steps 2 to 5 are the critical path for the 40 seconds and need nothing from
-Research. Steps 6 to 10 are the consolidation. R1 determines how long the
+Research. Step 2's report is also where §6.3's targets get their first
+real numbers. Steps 6 to 10 are the consolidation. R1 determines how long the
 build takes, never whether this works.
 
-## 11. Decisions that are JP's
+## 13. Decisions that are JP's
 
-**J1. Does a shipped binary contain the compiler?** The design works either
-way. "No" means an unbaked root in a release is a named refusal and
-`pixelflow-search` is a build dependency only: the strongest reading of "no
-silent fallback", and the largest deletion. "Yes" keeps an explicit
-in-process `bake` for descriptions that do not exist until run time. I
-recommend the in-process bake stays available, is never implicit, and is
-left out of a release by the application's choice, not the engine's.
+**J1. Does a shipped binary contain the compiler?** Recommendation under
+the direction of §1.1: **the engine's run path does not, and cannot reach
+one.** `link`, `schedule` and `collapse` live where `pixelflow-search` and
+the emitters are not dependencies. `bake` is the build-side library. An
+application that wants to compile at run time depends on it and calls it
+by name; the engine never does so on its behalf. An unbaked root handed to
+the run path is a refusal that names the root.
+
+This is stricter than the first draft, which kept an in-process bake as an
+ordinary option. "No search of any kind at run time" and "lightning fast"
+are properties of the run path only if the run path cannot call the
+compiler, and a dependency edge is the one enforcement that does not rely
+on discipline.
+
+What breaks, and what each needs:
+
+| Run-time-composed thing | Today | Under this rule |
+|---|---|---|
+| Glyphs of a font chosen at run time (core-term, the menu) | One bake per glyph structure (`fonts/atlas.rs:176`). The menu's glyph build is 56 ms in §3. | One coverage kernel over an arc table and a count, baked once in `pixelflow-graphics`; a glyph is a table binding. Needs R8. **Until it lands, core-term depends on `bake` explicitly.** This is the largest item: the flagship application composes at run time. |
+| An SVG read from disk at run time | Compiled on load | The same move as glyphs, a path table, or an explicit `bake`. `include_svg!` is unaffected. |
+| A scene assembled by Rust control flow from run-time data (a level, `n` objects) | Composed, then compiled at first use | Three legal forms. Enumerate the roots at build. Or make the varying part data: a fold over an object table with a schedule count. Or select among baked arms with a uniform. A form the build never saw is refused. |
+| `Kernel::at` with a warp chosen at run time | Composed, compiled | A warp whose *parameters* vary is a uniform and costs nothing. A warp whose *form* varies is a new root. |
+| The `Automatic` frame policy | Adapts at run time and saturates again on resize (§3) | An argument of `bake`. No run-time adaptation. |
+| `PixelImage` (PFP3) | Emits at load, without search | It emits, so it is outside the rule. It carries per-tier text or it calls `bake`. |
+| Metal and WebGPU | Search, then the vendor's shader compile | The search moves to `bake`. The vendor's compile stays where the device is. |
+| Tools, tests, examples, the research bins | Call the JIT | Depend on `bake`. Unchanged in substance. |
+| The edit-run loop | Implicit JIT at first use | An explicit bake at start-up, off the engine thread (scene requests). It is as slow as today, and visibly so. |
+
+The cost of the rule is the first and third rows. The alternative is a
+softer rule: the run path may depend on the compiler, and only the default
+entry points refuse. That keeps core-term working with no glyph change,
+and leaves "lightning fast" resting on nobody calling the wrong function.
 
 **J2. A manifold is compiled for a domain of shapes.** This changes
 DENOTATION §5 and the three-objects sentence in CLAUDE.md. Confirm, and
@@ -664,7 +887,7 @@ it, or keep it moving?
 [a reference is a call](2026-12-21-a-reference-is-a-call.md) §7 are
 unchanged by this design, and the first now matters only at build.
 
-## 12. Not verified
+## 14. Not verified
 
 - **The game's 40-second scene.** Not reproduced; it builds against another
   checkout. Every statement about its cold start after adoption is a
@@ -674,7 +897,13 @@ unchanged by this design, and the first now matters only at build.
   it.
 - **x86-64.** All measurements are NEON. No AVX2 or AVX-512 number exists
   here.
-- **#1692.** Read as a diff; not built, not run. Its CI was pending.
+- **#1692.** Merged and rebased onto. Its contract code was re-read at
+  `fae879758`; of its tests only this branch's own test was run on top of
+  it.
+- **§6.3's targets.** Only the fixture number is measured. The portrait-size
+  targets are a budget, not a result.
+- **"AC" and "derivative information".** Readings, not confirmations
+  (§1.1).
 - **The corner theorem in code.** Proved above and checked by one judge
   against `Frequencies`. No test in the tree exercises it; step 8 adds one.
 - **The dependent-decision count** (R3). §5.4's claim that the set is small
