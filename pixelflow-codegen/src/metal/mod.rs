@@ -21,12 +21,7 @@ unsafe extern "C" {
     fn pf_compile(source: *const c_char, message: *mut c_char, capacity: usize) -> *mut c_void;
     fn pf_add_table(handle: *mut c_void, data: *const f32, bytes: usize) -> bool;
     fn pf_add_parameter(handle: *mut c_void) -> bool;
-    fn pf_bind_plane(
-        handle: *mut c_void,
-        slot: usize,
-        storage: *mut c_void,
-        samples: *const f32,
-    ) -> bool;
+    fn pf_bind_plane(handle: *mut c_void, slot: usize, storage: *mut c_void) -> *const f32;
     fn pf_shared_plane(bytes: usize, samples: *mut *mut f32) -> *mut c_void;
     fn pf_take_plane(handle: *mut c_void) -> *mut c_void;
     fn pf_release(handle: *mut c_void);
@@ -279,14 +274,14 @@ impl<T> Staged<T> {
             }
             // SAFETY: both handles are live, the index belongs to this
             // program, and the array retains the immutable buffer on success.
-            if !unsafe {
+            let bound = unsafe {
                 pf_bind_plane(
                     self.program.pipeline.0.as_ptr(),
                     slot,
                     storage.handle.as_ptr(),
-                    plane.buffer().as_ptr(),
                 )
-            } {
+            };
+            if bound != plane.buffer().as_ptr() {
                 return Err(format!("failed to bind Metal plane {:?}", decl.id).into());
             }
         }

@@ -83,14 +83,14 @@ bool pf_add_parameter(void *handle) {
     return true;
 }
 
-bool pf_bind_plane(void *handle, size_t slot, void *storage, const float *samples) {
+const float *pf_bind_plane(void *handle, size_t slot, void *storage) {
     PFProgram *program = (__bridge PFProgram *)handle;
     id<MTLBuffer> table = (__bridge id<MTLBuffer>)storage;
     if (slot >= program.tables.count || !table || table.device != program.queue.device ||
-        table.storageMode != MTLStorageModeShared || table.contents != samples)
-        return false;
+        table.storageMode != MTLStorageModeShared)
+        return NULL;
     program.tables[slot] = table;
-    return true;
+    return table.contents;
 }
 
 // Transfer the completed buffer. Future dispatches of this program allocate
