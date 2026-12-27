@@ -351,12 +351,23 @@ impl<D: Dialect> Selection for Shader<D> {
                 },
                 _ => panic!("invalid uniform base"),
             },
-            LaneOp::Gather { base, index } | LaneOp::Broadcast { base, index } => {
+            LaneOp::Gather { base, index }
+            | LaneOp::LoadContiguous { base, index }
+            | LaneOp::Broadcast { base, index } => {
                 self.read(index);
                 let Address::Table(slot) = base else {
                     panic!("expected a table")
                 };
                 let word = self.dialect.gather(slot, index.real::<D>());
+                return Ok(self.word(word));
+            }
+            LaneOp::GatherInt { base, index } => {
+                self.read(index);
+                let Address::Table(slot) = base else {
+                    panic!("expected a table")
+                };
+                let float_idx = D::int_to_float(index.bits::<D>());
+                let word = self.dialect.gather(slot, float_idx);
                 return Ok(self.word(word));
             }
             LaneOp::TableRow { .. } => crate::selection::not_native("a lookup's table row"),

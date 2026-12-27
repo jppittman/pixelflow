@@ -1,0 +1,277 @@
+//! End-to-end parity tests for contiguous SIMD vector loads and sibling gather
+//! index coalescing across `BilinearSampler`, `CellGridView`
+//! (`CellGridPackedFrame`), and `CellGridPackedManifold`.
+//!
+//! Covers:
+//! - full-frame and partial-width tiles (1, 5, 7, 10, 13, 17, 25 px wide)
+//! - left-edge and right-edge buffer clamping
+//! - `Rgba8` and `Bgra8` pixel packing
+//! - native (1:1) and scaled (`scale != 1.0`, `density != 1.0`) `CellGridMetrics`
+
+use std::sync::Arc;
+
+use pixelflow_core::{
+    CellGridMetrics, CellGridProgram, CellGridShape, DiscreteManifold, IndexRange, Kernel, Lattice,
+};
+use pixelflow_graphics::render::cell_grid::{CellGridTables, CellGridView};
+use pixelflow_graphics::render::color::{Bgra8, Rgba8};
+use pixelflow_graphics::render::scene::compile_cell_grid_for;
+use pixelflow_graphics::render::Pixel;
+
+fn scalar_bilinear(tex: &[f32], width: usize, height: usize, x: f32, y: f32) -> f32 {
+    let x0 = x.floor();
+    let y0 = y.floor();
+    let x1 = x0 + 1.0;
+    let y1 = y0 + 1.0;
+    let fx = x - x0;
+    let fy = y - y0;
+    let gx = 1.0 - fx;
+    let gy = 1.0 - fy;
+
+    let sample = |sx: f32, sy: f32| -> f32 {
+        let xi = sx.floor().clamp(0.0, (width - 1) as f32) as usize;
+        let yi = sy.floor().clamp(0.0, (height - 1) as f32) as usize;
+        tex[yi * width + xi]
+    };
+
+    let c00 = sample(x0, y0);
+    let c10 = sample(x1, y0);
+    let c01 = sample(x0, y1);
+    let c11 = sample(x1, y1);
+    c00 * (gx * gy) + c10 * (fx * gy) + c01 * (gx * fy) + c11 * (fx * fy)
+}
+
+#[test]
+fn bilinear_sampler_parity_across_widths_edges_and_scales() {
+    let (tw, th) = (20usize, 12usize);
+    let data: Vec<f32> = (0..tw * th)
+        .map(|i| ((i * 37 + 5) % 97) as f32 / 96.0)
+        .collect();
+    let tex = DiscreteManifold::new(data.clone(), tw, th);
+    let sampler = tex.bilinear();
+
+    // 1:1 native sampling across partial widths, right-edge clamped origins,
+    // and negative left-edge origins.
+    for &(w, h, x0, y0) in &[
+        (20u32, 12u32, 0.0f32, 0.0f32),
+        (1, 3, 0.0, 0.0),
+        (5, 4, 2.0, 1.0),
+        (7, 4, 15.0, 9.0),
+        (10, 6, 14.0, 7.0),
+        (17, 5, -2.0, -1.0),
+        (25, 4, 3.5, 2.25),
+    ] {
+        let shifted = sampler.kernel().at(
+            Kernel::x().add(&Kernel::constant(x0)),
+            Kernel::y().add(&Kernel::constant(y0)),
+        );
+        let lattice = Lattice::frame(w as usize, h as usize);
+        let out = lattice.bake(&shifted);
+        for row in 0..h as usize {
+            for col in 0..w as usize {
+                let expected = scalar_bilinear(&data, tw, th, x0 + col as f32, y0 + row as f32);
+                let actual = out.buffer()[row * w as usize + col];
+                assert!(
+                    (actual - expected).abs() <= 1e-6,
+                    "bilinear 1:1 mismatch at ({col},{row}) origin=({x0},{y0}) extent=({w}x{h}): actual={actual} expected={expected}"
+                );
+            }
+        }
+    }
+
+    // Scaled sampling (non-unit stride): must fall back cleanly to Gather.
+    let scaled = sampler.kernel().at(
+        Kernel::x().mul(&Kernel::constant(1.5)),
+        Kernel::y().mul(&Kernel::constant(0.75)),
+    );
+    let out = Lattice::frame(17, 9).bake(&scaled);
+    for row in 0..9usize {
+        for col in 0..17usize {
+            let expected = scalar_bilinear(&data, tw, th, col as f32 * 1.5, row as f32 * 0.75);
+            let actual = out.buffer()[row * 17 + col];
+            assert!(
+                (actual - expected).abs() <= 1e-6,
+                "bilinear scaled mismatch at ({col},{row}): actual={actual} expected={expected}"
+            );
+        }
+    }
+}
+
+fn make_grid_tables(shape: CellGridShape) -> (Vec<f32>, Vec<f32>) {
+    let mut atlas = vec![0.0f32; shape.atlas_len()];
+    for (i, v) in atlas.iter_mut().enumerate() {
+        *v = ((i * 19 + 3) % 29) as f32 / 28.0;
+    }
+    let mut cells = vec![0.0f32; shape.cells_len()];
+    for row in 0..shape.rows as usize {
+        for col in 0..shape.cols as usize {
+            let base = (row * shape.cols as usize + col) * 10;
+            // Include cells near atlas left (0) and right (atlas_width - 4) edges
+            // to exercise both fast contiguous loads and clamped gather fallbacks.
+            let u0 = match (row + col) % 4 {
+                0 => 0.0,
+                1 => 2.0,
+                2 => (shape.atlas_width.saturating_sub(4)) as f32,
+                _ => 8.0,
+            };
+            let v0 = ((row * 3 + col) % shape.atlas_height.saturating_sub(4).max(1) as usize) as f32;
+            cells[base] = u0;
+            cells[base + 1] = v0;
+            for c in 0..4 {
+                cells[base + 2 + c] = ((col * 5 + row * 3 + c * 7) % 15 + 1) as f32 / 16.0;
+                cells[base + 6 + c] = ((col * 2 + row * 7 + c * 11) % 15 + 1) as f32 / 16.0;
+            }
+        }
+    }
+    (cells, atlas)
+}
+
+fn pack_channel_planes<P: Pixel>(planes: &[Vec<f32>; 4], idx: usize) -> u32 {
+    let shifts = P::packed_shifts().expect("packed pixel format");
+    let mut word = 0u32;
+    for ch in 0..4 {
+        let byte = u32::from((planes[ch][idx] * 255.0).clamp(0.0, 255.0) as u8);
+        word |= byte << shifts[ch];
+    }
+    word
+}
+
+#[test]
+fn cell_grid_packed_manifold_and_view_parity_rgba8_bgra8_native_and_scaled() {
+    let cases = [
+        // Native 1:1 with partial-width cells (10px wide -> 8 + 2 tail)
+        (
+            CellGridShape {
+                cols: 5,
+                rows: 3,
+                atlas_width: 32,
+                atlas_height: 32,
+                frame_w: 50,
+                frame_h: 48,
+            },
+            CellGridMetrics {
+                cell_w: 10.0,
+                cell_h: 16.0,
+                density: 1.0,
+                tile_w: 10,
+                tile_h: 16,
+                scale: 1.0,
+            },
+        ),
+        // Partial-width narrow frame (7px wide, narrower than AVX2 8-lane batch)
+        (
+            CellGridShape {
+                cols: 1,
+                rows: 2,
+                atlas_width: 16,
+                atlas_height: 16,
+                frame_w: 7,
+                frame_h: 12,
+            },
+            CellGridMetrics {
+                cell_w: 7.0,
+                cell_h: 6.0,
+                density: 1.0,
+                tile_w: 7,
+                tile_h: 6,
+                scale: 1.0,
+            },
+        ),
+        // Scaled metrics (scale != 1.0, density != 1.0)
+        (
+            CellGridShape {
+                cols: 3,
+                rows: 2,
+                atlas_width: 32,
+                atlas_height: 32,
+                frame_w: 45,
+                frame_h: 36,
+            },
+            CellGridMetrics {
+                cell_w: 10.0,
+                cell_h: 12.0,
+                density: 2.0,
+                tile_w: 10,
+                tile_h: 12,
+                scale: 1.5,
+            },
+        ),
+    ];
+
+    let border = [0.1, 0.2, 0.3, 1.0];
+
+    for (shape, metrics) in cases {
+        let (cells_vec, atlas_vec) = make_grid_tables(shape);
+        let cells = Arc::new(cells_vec);
+        let atlas = Arc::new(atlas_vec);
+
+        let w = shape.frame_w as usize;
+        let h = shape.frame_h as usize;
+        let region = IndexRange::new(0, 0, w, h);
+
+        // Reference: four-channel CellGridProgram.
+        let four_prog = CellGridProgram::compile(shape, border);
+        let four_frame =
+            four_prog.frame(&four_prog.params(&metrics), cells.clone(), atlas.clone());
+        let mut planes = [
+            vec![0.0f32; w * h],
+            vec![0.0f32; w * h],
+            vec![0.0f32; w * h],
+            vec![0.0f32; w * h],
+        ];
+        for (ch, plane) in planes.iter_mut().enumerate() {
+            four_frame.collapse_channel_rows(ch, region, plane, w);
+        }
+
+        // Packed Rgba8 parity (CellGridPackedManifold).
+        let rgba_prog = compile_cell_grid_for::<Rgba8>(shape, border);
+        let rgba_frame =
+            rgba_prog.frame(&rgba_prog.params(&metrics), cells.clone(), atlas.clone());
+        let mut rgba_out = vec![0u32; w * h];
+        rgba_frame.collapse_rows(region, &mut rgba_out, w);
+        for (i, &pixel) in rgba_out.iter().enumerate() {
+            assert_eq!(
+                pixel,
+                pack_channel_planes::<Rgba8>(&planes, i),
+                "Rgba8 CellGridPackedManifold mismatch at pixel {i} for shape={shape:?} metrics={metrics:?}"
+            );
+        }
+
+        // Packed Bgra8 parity (CellGridPackedManifold).
+        let bgra_prog = compile_cell_grid_for::<Bgra8>(shape, border);
+        let bgra_frame =
+            bgra_prog.frame(&bgra_prog.params(&metrics), cells.clone(), atlas.clone());
+        let mut bgra_out = vec![0u32; w * h];
+        bgra_frame.collapse_rows(region, &mut bgra_out, w);
+        for (i, &pixel) in bgra_out.iter().enumerate() {
+            assert_eq!(
+                pixel,
+                pack_channel_planes::<Bgra8>(&planes, i),
+                "Bgra8 CellGridPackedManifold mismatch at pixel {i} for shape={shape:?} metrics={metrics:?}"
+            );
+        }
+
+        // CellGridView (specialized + tiled CellGridPackedFrame) parity.
+        let mut view = CellGridView::default();
+        let view_frame = view.frame(
+            shape,
+            metrics,
+            border,
+            CellGridTables {
+                cells: cells.clone(),
+                atlas: atlas.clone(),
+            },
+        );
+        let mut view_out = vec![0u32; w * h];
+        view_frame.collapse_rows(region, &mut view_out, w);
+        for (i, &pixel) in view_out.iter().enumerate() {
+            let expected =
+                pack_channel_planes::<pixelflow_graphics::render::color::PlatformPixel>(&planes, i);
+            assert_eq!(
+                pixel, expected,
+                "CellGridView mismatch at pixel {i} (planes*255={:?}) for shape={shape:?} metrics={metrics:?}",
+                [planes[0][i] * 255.0, planes[1][i] * 255.0, planes[2][i] * 255.0, planes[3][i] * 255.0]
+            );
+        }
+    }
+}

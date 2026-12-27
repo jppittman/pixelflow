@@ -294,6 +294,11 @@ pub(super) enum Inst<S: Stage> {
     AddSpHi { dst: S::Write<Pointer>, imm: Imm12 },
     /// `ldr q<dst>, [base, #offset]`
     LdrQ { dst: S::Write<Vector>, addr: Mem<S> },
+    /// `ld1 {dst.4s}, [base]`: one contiguous 4-lane vector load.
+    Ld1 {
+        dst: S::Write<Vector>,
+        base: S::Read<Pointer>,
+    },
     /// `str q<src>, [base, #offset]`
     StrQ { src: S::Read<Vector>, addr: Mem<S> },
     /// `ldr q<dst>, [pool base, #offset]`: one pool entry. [`Inst::LdrQ`]'s
@@ -613,6 +618,10 @@ impl Inst<Selected> {
                 dst: f.write(dst),
                 addr: addr.walk(f),
             },
+            Inst::Ld1 { dst, base } => Inst::Ld1 {
+                dst: f.write(dst),
+                base: f.read(*base),
+            },
             Inst::StrQ { src, addr } => Inst::StrQ {
                 src: f.read(*src),
                 addr: addr.walk(f),
@@ -806,6 +815,8 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             Inst::LdrQ { dst, addr } | Inst::LoadConst { dst, addr } => {
                 transfer(0x3DC0_0000, rd(dst), addr, Q_BYTES)
             }
+            // `LD1 {Vt.4S}, [Xn]`: Q=1, L=1, opcode=0111 (1 reg), size=10 (.4S).
+            Inst::Ld1 { dst, base } => 0x4C40_7800 | rn(base) | rd(dst),
             Inst::StrQ { src, addr } => transfer(0x3D80_0000, rd(src), addr, Q_BYTES),
             Inst::SpillQ { src, slot } => frame(0x3D80_0000, rd(src), *slot, Q_BYTES),
             Inst::ReloadQ { dst, slot } => frame(0x3DC0_0000, rd(dst), *slot, Q_BYTES),
@@ -1508,6 +1519,34 @@ fn scalar_index(b: &mut Builder<Neon>, index: Value<Vector>) -> Value<Integer> {
         .unwrap_or_else(|| define(b, |dst| Inst::FcvtzsX { dst, src: index }))
 }
 
+/// Gather four 32-bit lanes using already-truncated `i32` lane indices.
+fn gather_int_lanes(
+    b: &mut Builder<Neon>,
+    base: Value<Pointer>,
+    indices: Value<Vector>,
+) -> Value<Vector> {
+    let mut gathered = None;
+    for lane in 0..4 {
+        let at = define(b, |dst| Inst::UmovW {
+            dst,
+            src: indices,
+            lane,
+        });
+        let addr = MemIndexed { base, index: at };
+        let word = define(b, |dst| Inst::LdrW { dst, addr });
+        gathered = Some(match gathered {
+            None => define(b, |dst| Inst::InsFirst { dst, src: word }),
+            Some(so_far) => {
+                let v = b.tie(so_far);
+                let result = v.write();
+                b.push(Inst::InsLane { v, lane, src: word });
+                result
+            }
+        });
+    }
+    gathered.expect("a gather has four lanes")
+}
+
 fn half_shift(amount: u8) -> u32 {
     assert!((1..=16).contains(&amount));
     (32 - u32::from(amount)) << 16
@@ -1551,6 +1590,7 @@ impl IsaBackend for Neon {
             Inst::AddImmHi { .. } => 0x11e_0000_0000,
             Inst::AddSpHi { .. } => 0x11f_0000_0000,
             Inst::LdrQ { .. } => 0x120_0000_0000,
+            Inst::Ld1 { .. } => 0x137_0000_0000,
             Inst::StrQ { .. } => 0x121_0000_0000,
             Inst::LoadConst { .. } => 0x122_0000_0000,
             Inst::SpillQ { .. } => 0x123_0000_0000,
@@ -1791,26 +1831,13 @@ impl IsaBackend for Neon {
             // loaded and inserted.
             LaneOp::Gather { base, index } => {
                 let indices = lanewise(b, Lanewise::Fcvtzs, index);
-                let mut gathered = None;
-                for lane in 0..4 {
-                    let at = define(b, |dst| Inst::UmovW {
-                        dst,
-                        src: indices,
-                        lane,
-                    });
-                    let addr = MemIndexed { base, index: at };
-                    let word = define(b, |dst| Inst::LdrW { dst, addr });
-                    gathered = Some(match gathered {
-                        None => define(b, |dst| Inst::InsFirst { dst, src: word }),
-                        Some(so_far) => {
-                            let v = b.tie(so_far);
-                            let result = v.write();
-                            b.push(Inst::InsLane { v, lane, src: word });
-                            result
-                        }
-                    });
-                }
-                gathered.expect("a gather has four lanes")
+                gather_int_lanes(b, base, indices)
+            }
+            LaneOp::GatherInt { base, index } => gather_int_lanes(b, base, index),
+            LaneOp::LoadContiguous { base, index } => {
+                let index = scalar_index(b, index);
+                let ptr = define(b, |dst| Inst::AddLsl2 { dst, base, index });
+                define(b, |dst| Inst::Ld1 { dst, base: ptr })
             }
             // One element, the same in every lane: the index is lane 0,
             // truncated.
@@ -2363,5 +2390,43 @@ mod disp_field_tests {
     fn an_unaligned_displacement_is_a_bug() {
         let mut code = alloc::vec![0u8; 4];
         DispField::IMM26.write(&mut code, 0, 2);
+    }
+
+    #[test]
+    fn unit_stride_gather_emits_ld1_on_aarch64() {
+        use crate::isa::Isa;
+        use crate::schedule::schedule;
+        use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+        use pixelflow_ir::{ExprArena, LatticeShape};
+
+        let mut a = ExprArena::new();
+        let buf = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 32,
+            height: 8,
+        });
+        let (x, y) = (a.push_var(0), a.push_var(1));
+        let root = a.push_gather(buf, x, y);
+
+        let target = Isa::Neon.guaranteed();
+        let compiled = super::super::machine(
+            target,
+            |lanes, native| schedule(LatticeShape::new([16, 4]), lanes, native),
+            a.term(root),
+            target.search_model(),
+        )
+        .expect("aarch64 compile");
+
+        let has_ld1_4s = compiled
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .any(|word| (word & 0xFFFF_FC00) == 0x4C40_7800);
+        assert!(
+            has_ld1_4s,
+            "unit-stride gather on AArch64 should emit LD1 {{Vt.4S}}, [Xn]"
+        );
     }
 }

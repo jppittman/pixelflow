@@ -323,6 +323,7 @@ pub(crate) fn arena_to_schedule(
     let variance = pixelflow_ir::variance::table(arena.dag());
     let lane_uniform =
         |n: Node<'_, ExprData>| lane.is_some_and(|lane| variance[n].is_invariant_in(lane.var()));
+    let mut gathers = super::gather::GatherAnalyzer::new(arena, &reachable, &variance, traversal);
 
     // Node to ValueId mapping. u64::MAX = unmapped (unreachable).
     let mut id_map = arena.dag().side_table(ValueId(u64::MAX));
@@ -455,20 +456,16 @@ pub(crate) fn arena_to_schedule(
                 ScheduledOp::ShiftImm(legal(*op), map_child(a), amount)
             }
             // RawGather's buffer leaf is its base pointer's def, mapped like
-            // any other child. An index the lane binder does not reach is one
-            // address for the whole batch, and the read is a broadcast load
-            // rather than a gather (see `ScheduledOp::Broadcast`).
+            // any other child. `GatherAnalyzer` lowers lane-uniform indices to
+            // `Broadcast`, proven/guarded unit-stride indices to
+            // `LoadContiguous`, and coalesced sibling indices to `GatherInt`.
             (ExprData::Op(OpKind::RawGather), &[buf, idx]) => {
-                assert!(
-                    matches!(*buf, ExprData::Buffer(_)),
-                    "RawGather's first child must be a Buffer leaf, got {:?}",
-                    *buf
-                );
-                if lane_uniform(idx) {
-                    ScheduledOp::Broadcast(map_child(idx), map_child(buf))
-                } else {
-                    ScheduledOp::Gather(map_child(idx), map_child(buf))
-                }
+                let mut emit = super::gather::ScheduleEmitter {
+                    schedule: &mut schedule,
+                    next_id: &mut next_id,
+                    id_map: &id_map,
+                };
+                gathers.lower_gather(&mut emit, buf, idx)
             }
             // A lookup the target keeps (`IsaBackend::NATIVE`) is two defs:
             // the table's row, which varies only as the row does and so is

@@ -113,6 +113,8 @@ fn token(op: &ScheduledOp) -> u64 {
         Call(..) => 7,
         Argument(i) => 0x400 + u64::from(*i),
         Gather(..) => 0x500,
+        GatherInt(..) => 0x50f,
+        LoadContiguous(..) => 0x510,
         Broadcast(..) => 0x501,
         TableRow(..) => 0x502,
         Shuffle(..) => 0x503,
