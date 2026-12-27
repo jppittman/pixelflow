@@ -1198,4 +1198,68 @@ mod tests {
             run_simd(&module, &script);
         }
     }
+
+    #[test]
+    fn neg_mul_add_emits_relaxed_nmadd_or_baseline_mul_sub() {
+        use pixelflow_ir::OpKind;
+
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let c = a.push_const(10.0);
+        let root = a.push_ternary(OpKind::NegMulAdd, x, y, c);
+
+        let baseline = SimdProfile::Baseline
+            .executable(&a, root, LatticeShape::new([4, 1]))
+            .expect("baseline wasm");
+        let relaxed = SimdProfile::Relaxed
+            .executable(&a, root, LatticeShape::new([4, 1]))
+            .expect("relaxed wasm");
+
+        // `f32x4.relaxed_nmadd` is SIMD opcode `0x106` -> `0xFD 0x86 0x02` in LEB128.
+        let nmadd = [0xFD, 0x86, 0x02];
+        assert!(
+            !baseline.windows(nmadd.len()).any(|w| w == nmadd),
+            "baseline Wasm must not emit relaxed_nmadd"
+        );
+        assert!(
+            relaxed.windows(nmadd.len()).any(|w| w == nmadd),
+            "relaxed Wasm must emit f32x4.relaxed_nmadd"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn neg_mul_add_matches_oracle_under_both_wasm_profiles() {
+        use pixelflow_ir::OpKind;
+
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let c = a.push_const(100.0);
+        let root = a.push_ternary(OpKind::NegMulAdd, x, y, c);
+
+        for profile in SimdProfile::ALL {
+            let module = profile
+                .executable(&a, root, LatticeShape::new([4, 2]))
+                .expect("wasm");
+            let script = r#"
+                const assert = require("node:assert/strict");
+                const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+                const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+                const {collapse} = new WebAssembly.Instance(code,{env:{memory}}).exports;
+                new Float32Array(memory.buffer, 0, 2).set([1.5, 2.5]);
+                const out = new Float32Array(memory.buffer, 512, 8);
+                collapse(0, 4, 8, 0, 512);
+                for (let r = 0; r < 2; r++) {
+                    for (let col = 0; col < 4; col++) {
+                        const x = 1.5 + col;
+                        const y = 2.5 + r;
+                        assert.equal(out[r * 4 + col], 100.0 - x * y);
+                    }
+                }
+            "#;
+            run_simd(&module, script);
+        }
+    }
 }

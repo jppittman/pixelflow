@@ -74,6 +74,12 @@ impl Window {
                     w.word(y);
                     w.word(z)
                 }
+                Step::NegMulAdd(x, y, z) => {
+                    w.word(6);
+                    w.word(x);
+                    w.word(y);
+                    w.word(z)
+                }
             }
         }
         w.word(self.tests.len());
@@ -125,6 +131,7 @@ impl Window {
                         3 => Step::Floor(r.word()),
                         4 => Step::Neg(r.word()),
                         5 => Step::MulAdd(r.word(), r.word(), r.word()),
+                        6 => Step::NegMulAdd(r.word(), r.word(), r.word()),
                         tag => panic!("invalid spatial demand opcode {tag}"),
                     },
                 )

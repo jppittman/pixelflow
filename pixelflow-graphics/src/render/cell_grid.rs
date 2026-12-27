@@ -1042,6 +1042,10 @@ mod tests {
                     }
                 }
                 assert_eq!(divisions, 3);
+                assert!(
+                    out.dag().iter().any(|n| n.kind() == OpKind::NegMulAdd),
+                    "cell grid should fuse subtract-product into NegMulAdd"
+                );
                 (shifts, program_digest(out, *out_root))
             })
             .into();
@@ -1055,8 +1059,8 @@ mod tests {
     /// selection the production optimizer makes for the cell-grid program.
     // See docs/results/2026-12-25-guarded-selection.md for the program and pixel comparison.
     const SELECTED_CELL_GRID_DIGESTS: [([u32; 4], u64); 2] = [
-        (RGBA_SHIFTS, 0x75ae_a759_596d_2de6),
-        (BGRA_SHIFTS, 0xd2f2_6fd2_98ed_9cbf),
+        (RGBA_SHIFTS, 0x4fd2_3f16_7f31_c5a6),
+        (BGRA_SHIFTS, 0xcc3b_e036_6086_b327),
     ];
 
     #[test]

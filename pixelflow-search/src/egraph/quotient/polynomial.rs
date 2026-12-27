@@ -151,6 +151,19 @@ impl Polynomial {
                         )?;
                     }
                 }
+                (ExprData::Op(OpKind::NegMulAdd), [x, y, z]) => {
+                    out = table[*z].clone();
+                    for (&key, &v) in &times(&table[*x], &table[*y], m)? {
+                        add(
+                            &mut out,
+                            Monomial {
+                                powers: key,
+                                count: m - v,
+                            },
+                            m,
+                        )?;
+                    }
+                }
                 _ => return Err("expected an integral polynomial in X and Y"),
             }
             table[n] = out;

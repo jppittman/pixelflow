@@ -206,6 +206,7 @@ impl Fact {
             Neg => arg(0).scale(minus),
             Mul => arg(0).scale(arg(1)),
             MulAdd => arg(0).scale(arg(1)).plus(arg(2)),
+            NegMulAdd => arg(2).plus(arg(0).scale(arg(1)).scale(minus)),
             Div => arg(0).scale(arg(1).reciprocal()),
             Recip => arg(0).reciprocal(),
             _ if !affine => Self::Scalar(None),

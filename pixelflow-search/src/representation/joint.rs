@@ -292,7 +292,7 @@ impl Sort {
             (O::BitMatXor | O::BitMatOr, [Word, Word, Word]) => Word,
             (O::If, [Mask, a, b]) if a == b => *a,
             (O::Lt | O::Le | O::Gt | O::Ge | O::Eq | O::Ne, [Real, Real]) => Mask,
-            (O::MulAdd, [Real, Real, Real]) => Real,
+            (O::MulAdd | O::NegMulAdd, [Real, Real, Real]) => Real,
             (
                 O::Add | O::Sub | O::Mul | O::Div | O::Min | O::Max | O::Pow | O::Atan2,
                 [Real, Real],
@@ -345,6 +345,7 @@ fn linear(op: O, inputs: &[Fact]) -> Option<Linear> {
     match (op, inputs) {
         (O::Add | O::Sub | O::Mul, [a, b]) => a.form?.binary(op, b.form?),
         (O::MulAdd, [a, b, c]) => a.form?.binary(O::Mul, b.form?)?.binary(O::Add, c.form?),
+        (O::NegMulAdd, [a, b, c]) => c.form?.binary(O::Sub, a.form?.binary(O::Mul, b.form?)?),
         (O::Neg, [a]) => a.form?.binary(O::Mul, Linear::literal(-1.)?),
         (O::TruncToInt | O::IntToFloat, [a]) => a.form?.integral(),
         (O::IAdd | O::ISub | O::IMul, [a, b]) => {

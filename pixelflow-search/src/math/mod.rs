@@ -86,7 +86,7 @@ pub use algebra::{
 pub use exp::{
     Exp2Log2, ExpHomomorphism, ExpLn, FunctionInverse, Homomorphism, LnHomomorphism, exp_rules,
 };
-pub use fusion::{FmaFusion, RecipSqrt, fusion_rules};
+pub use fusion::{FmaFusion, NegFmaFusion, RecipSqrt, fusion_rules};
 pub use parity::{
     AbsParity, AsinParity, AtanParity, CosParity, Parity, ParityKind, SinParity, TanParity,
     parity_rules,
@@ -186,6 +186,6 @@ mod tests {
     #[test]
     fn all_rules_count() {
         assert_eq!(all_math_rules().len(), 59 + laws::LAWS.len());
-        assert_eq!(all_rules().len(), all_math_rules().len() + 3);
+        assert_eq!(all_rules().len(), all_math_rules().len() + 4);
     }
 }

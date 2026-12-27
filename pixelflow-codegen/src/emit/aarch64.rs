@@ -136,6 +136,12 @@ pub(super) enum Inst<S: Stage> {
         a: S::Read<Vector>,
         b: S::Read<Vector>,
     },
+    /// `fmls acc.4s, a.4s, b.4s`: `acc -= a·b`, one rounding.
+    Fmls {
+        acc: S::Tie<Vector>,
+        a: S::Read<Vector>,
+        b: S::Read<Vector>,
+    },
     /// `op dst.4s, src.4s`
     Unary {
         op: Lanewise,
@@ -452,6 +458,11 @@ impl Inst<Selected> {
                 a: f.read(*a),
                 b: f.read(*b),
             },
+            Inst::Fmls { acc, a, b } => Inst::Fmls {
+                acc: f.tie(acc),
+                a: f.read(*a),
+                b: f.read(*b),
+            },
             Inst::Unary { op, dst, src } => Inst::Unary {
                 op: *op,
                 dst: f.write(dst),
@@ -733,6 +744,7 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
         match self {
             Inst::Alu { op, dst, a, b } => *op as u32 | rd(dst) | rn(a) | rm(b),
             Inst::Fmla { acc, a, b } => 0x4E20_CC00 | rd(acc) | rn(a) | rm(b),
+            Inst::Fmls { acc, a, b } => 0x4EA0_CC00 | rd(acc) | rn(a) | rm(b),
             Inst::Unary { op, dst, src } => *op as u32 | rd(dst) | rn(src),
             Inst::Select {
                 form,
@@ -1546,6 +1558,7 @@ impl IsaBackend for Neon {
             Inst::StpQ { .. } => 0x137_0000_0000,
             Inst::StorePairBatch { .. } => 0x138_0000_0000,
             Inst::Ld1rS { .. } => 0x139_0000_0000,
+            Inst::Fmls { .. } => 0x13a_0000_0000,
         }
     }
     type Constant = PoolEntry;
@@ -1724,6 +1737,14 @@ impl IsaBackend for Neon {
                 b.push(Inst::Fmla { acc, a: x, b: y });
                 result
             }
+            LaneOp::NegMulAdd(x, y, addend) => {
+                let acc = b.tie(addend);
+                let result = acc.write();
+                b.push(Inst::Fmls { acc, a: x, b: y });
+                result
+            }
+            LaneOp::BitAndNot(a, c) => alu(b, Alu::Bic, a, c),
+            LaneOp::BitOrNot(a, c) => alu(b, Alu::Orn, a, c),
             // `cond ? if_true : if_false`, bit by bit: starts as `bsl` (`cond`
             // tied), and the allocator may re-tie to `bit` (`if_false`) or
             // `bif` (`if_true`) when `cond` stays live and an arm dies.
@@ -1795,8 +1816,9 @@ impl IsaBackend for Neon {
                 let base = define(b, |dst| Inst::AddLsl2 { dst, base, index });
                 define(b, |dst| Inst::Ld1rS { dst, base })
             }
-            // The row's sixteen bytes, from the word lane 0 of the index names.
-            LaneOp::TableRow { base, index } => {
+            // The row's sixteen bytes, or a provably contiguous 4-lane vector
+            // load, from the word lane 0 of the index names.
+            LaneOp::TableRow { base, index } | LaneOp::LoadContiguous { base, index } => {
                 let index = scalar_index(b, index);
                 let base = define(b, |dst| Inst::AddLsl2 { dst, base, index });
                 let addr = Mem { base, offset: 0 };
@@ -2765,6 +2787,22 @@ mod tests {
                 .any(|&w| (w & !STP_REG_MASK) == (STP_Q_POST | StpImm7::new(4).field())),
             "expected stp q, q, [x], #64 in {words:#010x?}"
         );
+    }
+
+    /// `fmls Vd.4S, Vn.4S, Vm.4S` and `bic`/`orn Vd.16B, Vn.16B, Vm.16B` on
+    /// low and high registers, verified against `clang -target arm64-apple-darwin`
+    /// + `objdump -d`.
+    #[test]
+    fn fmls_bic_and_orn_encode_as_the_assembler_says() {
+        let encode = |base: u32, d: u32, n: u32, m: u32| {
+            base | (d & 0x1F) | ((n & 0x1F) << 5) | ((m & 0x1F) << 16)
+        };
+        assert_eq!(encode(0x4EA0_CC00, 0, 1, 2), 0x4ea2_cc20);
+        assert_eq!(encode(0x4EA0_CC00, 17, 25, 9), 0x4ea9_cf31);
+        assert_eq!(encode(Alu::Bic as u32, 0, 1, 2), 0x4e62_1c20);
+        assert_eq!(encode(Alu::Bic as u32, 17, 25, 9), 0x4e69_1f31);
+        assert_eq!(encode(Alu::Orn as u32, 0, 1, 2), 0x4ee2_1c20);
+        assert_eq!(encode(Alu::Orn as u32, 17, 25, 9), 0x4ee9_1f31);
     }
 }
 

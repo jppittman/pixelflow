@@ -1114,7 +1114,7 @@ fn push_deriv_children(arena: &ExprArena, id: ExprId, var: u8, stack: &mut Vec<E
             _ => {}
         },
         (ExprData::Op(op), &[a, b, c]) => match op {
-            OpKind::MulAdd => {
+            OpKind::MulAdd | OpKind::NegMulAdd => {
                 stack.push(arena.id_of(a));
                 stack.push(arena.id_of(b));
                 stack.push(arena.id_of(c));
@@ -1408,6 +1408,16 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
                 let prod = d_add(arena, t1, t2);
                 Ok(d_add(arena, prod, dc))
             }
+            // d(c − a·b) = c' − (a'·b + a·b').
+            OpKind::NegMulAdd => {
+                let da = dchild(memo, a);
+                let db = dchild(memo, b);
+                let dc = dchild(memo, c);
+                let t1 = d_mul(arena, da, b);
+                let t2 = d_mul(arena, a, db);
+                let prod = d_add(arena, t1, t2);
+                Ok(d_sub(arena, dc, prod))
+            }
             // Blend the branch derivatives on the primal mask (Jet2 `If`).
             OpKind::If => {
                 let db = dchild(memo, b);
@@ -1467,8 +1477,7 @@ fn dchild(memo: &BTreeMap<ExprId, ExprId>, child: ExprId) -> ExprId {
 /// `√(1 − u²)` — shared by the asin/acos rules.
 fn sqrt_one_minus_sq(arena: &mut ExprArena, u: ExprId) -> ExprId {
     let one = arena.push_const(1.0);
-    let u2 = arena.push_binary(OpKind::Mul, u, u);
-    let t = arena.push_binary(OpKind::Sub, one, u2);
+    let t = arena.push_ternary(OpKind::NegMulAdd, u, u, one);
     arena.push_unary(OpKind::Sqrt, t)
 }
 
@@ -1569,18 +1578,12 @@ fn expand_unary(arena: &mut ExprArena, op: OpKind, arg: ExprId) -> ExprId {
         }
         // asin(x) = atan2(x, sqrt(1 - x²))
         OpKind::Asin => {
-            let one = arena.push_const(1.0);
-            let x2 = arena.push_binary(OpKind::Mul, arg, arg);
-            let t = arena.push_binary(OpKind::Sub, one, x2);
-            let s = arena.push_unary(OpKind::Sqrt, t);
+            let s = sqrt_one_minus_sq(arena, arg);
             expand_atan2(arena, arg, s)
         }
         // acos(x) = atan2(sqrt(1 - x²), x)
         OpKind::Acos => {
-            let one = arena.push_const(1.0);
-            let x2 = arena.push_binary(OpKind::Mul, arg, arg);
-            let t = arena.push_binary(OpKind::Sub, one, x2);
-            let s = arena.push_unary(OpKind::Sqrt, t);
+            let s = sqrt_one_minus_sq(arena, arg);
             expand_atan2(arena, s, arg)
         }
         _ => unreachable!("expand_unary called on non-transcendental {op:?}"),
@@ -1948,12 +1951,9 @@ fn expand_sin_phase(arena: &mut ExprArena, x: ExprId, phase: f32) -> ExprId {
     let hi = arena.push_const(TAU_HI);
     let mid = arena.push_const(TAU_MID);
     let lo = arena.push_const(TAU_LO);
-    let k_hi = arena.push_binary(OpKind::Mul, k, hi);
-    let k_mid = arena.push_binary(OpKind::Mul, k, mid);
-    let k_lo = arena.push_binary(OpKind::Mul, k, lo);
-    let xx = arena.push_binary(OpKind::Sub, x, k_hi);
-    let xx = arena.push_binary(OpKind::Sub, xx, k_mid);
-    let xx = arena.push_binary(OpKind::Sub, xx, k_lo);
+    let xx = arena.push_ternary(OpKind::NegMulAdd, k, hi, x);
+    let xx = arena.push_ternary(OpKind::NegMulAdd, k, mid, xx);
+    let xx = arena.push_ternary(OpKind::NegMulAdd, k, lo, xx);
     let xx = shift(arena, xx);
 
     // t = xx / π ∈ [-1, 1]. Reduction error can push |t| to ~1.03 at the
@@ -2167,6 +2167,27 @@ mod dwrt_tests {
                 "eval_arena: unsupported node {other:?} with {} kids",
                 kids.len()
             ),
+        }
+    }
+
+    #[test]
+    fn lower_dwrt_differentiates_neg_mul_add() {
+        // d/dX (10 - (X * (X + 2))) = -(2X + 2)
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let two = a.push_const(2.0);
+        let ten = a.push_const(10.0);
+        let xp2 = a.push_binary(OpKind::Add, x, two);
+        let expr = a.push_ternary(OpKind::NegMulAdd, x, xp2, ten);
+        let wrt = a.push_const(0.0);
+        let root = a.push_binary(OpKind::Dwrt, expr, wrt);
+
+        let (lowered, lroot) = lower_dwrt_owned(&a, root).expect("lower_dwrt NegMulAdd");
+        for xv in [-3.5_f32, 0.0, 1.25, 4.0] {
+            let mut vars = BTreeMap::from([(0u8, xv)]);
+            let got = eval_arena(&lowered, lroot, &mut vars, &[]);
+            let want = -(2.0 * xv + 2.0);
+            assert!((got - want).abs() < 1e-5, "x={xv}: got {got}, want {want}");
         }
     }
 

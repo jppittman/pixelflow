@@ -187,6 +187,10 @@ fn the_optimizer_selects_what_it_selected() {
             )
             .unwrap_or_else(|_| panic!("{count} pieces at {side} px: the program declined"));
             let (out, out_root) = &*optimized;
+            assert!(
+                out.dag().iter().any(|n| n.kind() == OpKind::NegMulAdd),
+                "loop-blinn glyph program ({count} pieces, side {side}) should fuse NegMulAdd"
+            );
             (count, side, program_digest(out, *out_root))
         })
         .collect();
@@ -201,12 +205,12 @@ fn the_optimizer_selects_what_it_selected() {
 /// Whole-root pricing keeps 3,873 nodes for both with the guarded laws.
 // See docs/results/2026-12-25-guarded-selection.md for the program and pixel comparison.
 const SELECTED_PROGRAM_DIGESTS: [(usize, u32, u64); 6] = [
-    (2, 1, 0x1931_769a_1b16_0b17),
-    (2, 2, 0xcb8f_3b5c_698e_660c),
-    (2, 16, 0xe667_53c7_42ef_523a),
-    (40, 1, 0x869a_f04e_095d_2b14),
-    (40, 2, 0x0489_714e_c767_1329),
-    (40, 16, 0x0489_714e_c767_1329),
+    (2, 1, 0x941a_f695_17b8_1d45),
+    (2, 2, 0x3da6_a5a7_4c42_5ef4),
+    (2, 16, 0xca4b_74a3_65a3_ada2),
+    (40, 1, 0x25f2_a572_c493_8b01),
+    (40, 2, 0x3638_3dbe_097e_3599),
+    (40, 16, 0x3638_3dbe_097e_3599),
 ];
 
 #[test]

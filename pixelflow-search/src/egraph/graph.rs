@@ -1902,6 +1902,17 @@ fn derivative_shape<S: NodeSink>(sink: &mut S, inner: &ENode, var: u8) -> EClass
             let prod = op2(sink, OpKind::Add, t1, t2);
             op2(sink, OpKind::Add, prod, dc)
         }
+        // Fused negative multiply-add c - a*b: D = D(c) - (D(a)*b + a*D(b)).
+        OpKind::NegMulAdd => {
+            let (a, b, c) = (children[0], children[1], children[2]);
+            let da = dwrt(sink, a);
+            let db = dwrt(sink, b);
+            let dc = dwrt(sink, c);
+            let t1 = op2(sink, OpKind::Mul, da, b);
+            let t2 = op2(sink, OpKind::Mul, a, db);
+            let prod = op2(sink, OpKind::Add, t1, t2);
+            op2(sink, OpKind::Sub, dc, prod)
+        }
         // Quotient rule: D(a/b) = (D(a)*b - a*D(b)) / (b*b).
         OpKind::Div => {
             let (a, b) = (children[0], children[1]);

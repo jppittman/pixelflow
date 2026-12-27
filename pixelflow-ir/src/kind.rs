@@ -306,6 +306,15 @@ op_table! {
     /// `x`: the product over the Boolean semiring. Nothing cancels, so it is
     /// the one that follows paths in a graph.
     BitMatOr = 66,
+    /// Fused negative multiply-add: `NegMulAdd(a, b, c) = c - a * b`.
+    ///
+    /// Rounds once on every native FMA tier (`vfnmadd{132,213,231}ps` on
+    /// AVX2/AVX-512, `FMLS` on NEON, `fma(-(a), b, c)` in Metal/WGSL, and
+    /// `f32x4.relaxed_nmadd` on Wasm Relaxed SIMD). Portable Wasm SIMD128
+    /// baseline has no fused multiply-subtract and lowers to `f32x4.mul` +
+    /// `f32x4.sub` (two roundings), the same precision trade-off as
+    /// [`Self::MulAdd`]. Emitted by `NegFmaFusion` and lowering.
+    NegMulAdd = 67,
 }
 
 impl OpKind {
@@ -533,6 +542,7 @@ impl OpKind {
             | Self::RawGather => 2,
 
             Self::MulAdd
+            | Self::NegMulAdd
             | Self::If
             | Self::Gather
             | Self::Lookup
@@ -627,6 +637,7 @@ impl OpKind {
             Self::UMin => "umin",
             Self::BitMatXor => "bitmat_xor",
             Self::BitMatOr => "bitmat_or",
+            Self::NegMulAdd => "neg_mul_add",
         }
     }
 
@@ -702,6 +713,7 @@ impl OpKind {
             "umin" => Some(Self::UMin),
             "bitmat_xor" => Some(Self::BitMatXor),
             "bitmat_or" => Some(Self::BitMatOr),
+            "neg_mul_add" => Some(Self::NegMulAdd),
             _ => None,
         }
     }
@@ -859,6 +871,7 @@ impl OpKind {
                 | Self::Const
                 | Self::Tuple
                 | Self::MulAdd
+                | Self::NegMulAdd
                 | Self::Lt
                 | Self::Le
                 | Self::Gt
@@ -1115,6 +1128,16 @@ impl OpKind {
                     return None;
                 };
                 Some(Lit::Real(libm::fmaf(x, y, z)))
+            }
+            // One rounding on every native FMA tier (`vfnmadd`, `FMLS`, Metal/WGSL
+            // `fma`, Wasm Relaxed `f32x4.relaxed_nmadd`); portable Wasm SIMD128
+            // baseline falls back to `mul` + `sub` (two roundings), matching
+            // `MulAdd`'s precision contract. Folds unconditionally with `libm::fmaf`.
+            Self::NegMulAdd => {
+                let (Lit::Real(x), Lit::Real(y), Lit::Real(z)) = (x, y, z) else {
+                    return None;
+                };
+                Some(Lit::Real(libm::fmaf(-x, y, z)))
             }
             // What the bitwise blend every backend emits (`vandps`/`vandnps`/
             // `vorps` on AVX2, one `vpternlogd 0xCA` on AVX-512, `BSL` on
@@ -1836,6 +1859,7 @@ mod algebraic_properties {
         OpKind::Const,
         OpKind::Tuple,
         OpKind::MulAdd,
+        OpKind::NegMulAdd,
         OpKind::Lt,
         OpKind::Le,
         OpKind::Gt,
@@ -2005,6 +2029,7 @@ mod algebraic_properties {
                 | OpKind::RawGather => 2,
 
                 OpKind::MulAdd
+                | OpKind::NegMulAdd
                 | OpKind::If
                 | OpKind::Gather
                 | OpKind::Lookup
@@ -2416,6 +2441,18 @@ mod eval_ternary_arms {
         );
     }
 
+    #[test]
+    fn compute_z_minus_x_times_y_for_neg_mul_add() {
+        assert_eq!(
+            OpKind::NegMulAdd.eval_ternary(real(2.0), real(3.0), real(10.0)),
+            Some(real(4.0))
+        );
+        assert_eq!(
+            OpKind::NegMulAdd.eval_ternary(Lit::Mask(true), real(3.0), real(4.0)),
+            None
+        );
+    }
+
     /// A bit matrix product by hand: which byte is which column, which bit is
     /// which row, and that each byte of the operand is its own vector.
     #[test]
@@ -2565,6 +2602,22 @@ mod fold_is_platform_specific {
         assert_eq!(
             OpKind::MulAdd.eval_ternary(Lit::Real(a), Lit::Real(b), Lit::Real(c)),
             Some(Lit::Real(libm::fmaf(a, b, c)))
+        );
+    }
+
+    #[test]
+    fn always_fold_neg_mul_add_and_round_it_once() {
+        // Cancellation witness: `a * b` rounds to `c`, so two-rounding `c - (a*b)`
+        // collapses to 0 while single-rounding `fmaf(-a, b, c)` preserves the tail.
+        let (a, b, c) = (1.0000001f32, 4097.0, 4097.0);
+        assert_ne!(
+            libm::fmaf(-a, b, c).to_bits(),
+            (c - core::hint::black_box(a * b)).to_bits()
+        );
+        assert!(!OpKind::NegMulAdd.fold_is_platform_specific(&[a, b, c]));
+        assert_eq!(
+            OpKind::NegMulAdd.eval_ternary(Lit::Real(a), Lit::Real(b), Lit::Real(c)),
+            Some(Lit::Real(libm::fmaf(-a, b, c)))
         );
     }
 

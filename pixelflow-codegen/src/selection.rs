@@ -30,8 +30,14 @@ pub(crate) enum LaneOp<L, P> {
     Unary(UnaryOp, L),
     Binary(BinaryOp, L, L),
     Compare(CompareOp, L, L),
-    /// Multiply and add. SIMD128 has no deterministic fused instruction.
+    /// Multiply and add: `a * b + c`, one rounding. SIMD128 has no deterministic fused instruction.
     MulAdd(L, L, L),
+    /// Negative multiply and add: `c - a * b`, one rounding.
+    NegMulAdd(L, L, L),
+    /// Bitwise `a & !b`, preserving mask representation when both operands are masks.
+    BitAndNot(L, L),
+    /// Bitwise `a | !b`, preserving mask representation when both operands are masks.
+    BitOrNot(L, L),
     /// The `If`'s select: the mask picks each lane from the two arms, after
     /// both arms' guards have run.
     Blend {
@@ -47,6 +53,12 @@ pub(crate) enum LaneOp<L, P> {
     },
     /// `base[index]` for lane 0's index, in every lane.
     Broadcast {
+        base: P,
+        index: L,
+    },
+    /// Contiguous vector load `[base[i0], ..., base[i0 + L - 1]]` where `i0`
+    /// is lane 0's truncated index, proven in bounds for all `L` lanes.
+    LoadContiguous {
         base: P,
         index: L,
     },
@@ -457,17 +469,7 @@ impl<B: Selection> Selector<'_, B> {
         Ok(match masks {
             [Some(a), None] => (a, IfArm::True),
             [None, Some(b)] => (b, IfArm::False),
-            [Some(a), Some(b)] => {
-                let ones = self.constant(Lit::Mask(true))?;
-                (
-                    self.lane(LaneOp::Blend {
-                        cond: b,
-                        if_true: a,
-                        if_false: ones,
-                    })?,
-                    IfArm::True,
-                )
-            }
+            [Some(a), Some(b)] => (self.lane(LaneOp::BitOrNot(a, b))?, IfArm::True),
             [None, None] => unreachable!("empty demand union"),
         })
     }
@@ -670,17 +672,12 @@ impl<B: Selection> Selector<'_, B> {
                             (IfArm::True, Some(parent)) => {
                                 self.binary(BinaryOp::BitAnd, parent, cond)?
                             }
-                            (IfArm::False, parent) => {
-                                let zero = self.constant(Lit::Real(0.0))?;
-                                let enabled = match parent {
-                                    Some(v) => v,
-                                    None => self.constant(Lit::Mask(true))?,
-                                };
-                                self.lane(LaneOp::Blend {
-                                    cond,
-                                    if_true: zero,
-                                    if_false: enabled,
-                                })?
+                            (IfArm::False, Some(parent)) => {
+                                self.lane(LaneOp::BitAndNot(parent, cond))?
+                            }
+                            (IfArm::False, None) => {
+                                let ones = self.constant(Lit::Mask(true))?;
+                                self.lane(LaneOp::BitAndNot(ones, cond))?
                             }
                         };
                         active.push(next);
@@ -849,6 +846,10 @@ impl<B: Selection> Selector<'_, B> {
                 let (a, b, c) = (self.lookup(*a), self.lookup(*b), self.lookup(*c));
                 self.lane(LaneOp::MulAdd(a, b, c))?
             }
+            ScheduledOp::NegMulAdd(a, b, c) => {
+                let (a, b, c) = (self.lookup(*a), self.lookup(*b), self.lookup(*c));
+                self.lane(LaneOp::NegMulAdd(a, b, c))?
+            }
             ScheduledOp::If(cond, if_true, if_false) => {
                 let (cond, if_true, if_false) = (
                     self.lookup(*cond),
@@ -890,6 +891,10 @@ impl<B: Selection> Selector<'_, B> {
             ScheduledOp::Broadcast(index, base) => {
                 let (base, index) = (self.pointer(*base), self.lookup(*index));
                 self.lane(LaneOp::Broadcast { base, index })?
+            }
+            ScheduledOp::LoadContiguous(index, base) => {
+                let (base, index) = (self.pointer(*base), self.lookup(*index));
+                self.lane(LaneOp::LoadContiguous { base, index })?
             }
             ScheduledOp::TableRow(index, base) => {
                 let (base, index) = (self.pointer(*base), self.lookup(*index));

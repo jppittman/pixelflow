@@ -58,6 +58,7 @@ pub fn template_may_name(kind: OpKind) -> bool {
         | OpKind::Min
         | OpKind::Max
         | OpKind::MulAdd
+        | OpKind::NegMulAdd
         | OpKind::Floor
         | OpKind::Ceil
         | OpKind::Round
@@ -212,7 +213,7 @@ mod tests {
     /// `template_may_name` or `Vocabulary::admits` fails here and has to be
     /// decided. `OpKind::Tuple` is absent by design, since a node holds a
     /// fixed arity.
-    const NAMEABLE: [OpKind; 36] = [
+    const NAMEABLE: [OpKind; 37] = [
         OpKind::Add,
         OpKind::Sub,
         OpKind::Mul,
@@ -224,6 +225,7 @@ mod tests {
         OpKind::Min,
         OpKind::Max,
         OpKind::MulAdd,
+        OpKind::NegMulAdd,
         OpKind::Recip,
         OpKind::Floor,
         OpKind::Ceil,

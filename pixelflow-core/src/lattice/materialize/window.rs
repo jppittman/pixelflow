@@ -14,6 +14,7 @@ enum Step {
     Floor(usize),
     Neg(usize),
     MulAdd(usize, usize, usize),
+    NegMulAdd(usize, usize, usize),
 }
 
 /// A frame-wide node, read once per bind: its payload over the positions of
@@ -150,6 +151,9 @@ impl Window {
                 (ExprData::Op(OpKind::MulAdd), &[l, r, c]) => {
                     Step::MulAdd(index(l), index(r), index(c))
                 }
+                (ExprData::Op(OpKind::NegMulAdd), &[l, r, c]) => {
+                    Step::NegMulAdd(index(l), index(r), index(c))
+                }
                 (ExprData::Op(OpKind::Neg), &[i]) => Step::Neg(index(i)),
                 (ExprData::Op(OpKind::Floor), &[i]) => Step::Floor(index(i)),
                 (
@@ -237,6 +241,9 @@ impl Evaluation<'_> {
                 Step::Binary(op, l, r) => binary(op, get(l)?, get(r)?)?,
                 Step::MulAdd(l, r, c) => {
                     binary(OpKind::Add, binary(OpKind::Mul, get(l)?, get(r)?)?, get(c)?)?
+                }
+                Step::NegMulAdd(l, r, c) => {
+                    binary(OpKind::Sub, get(c)?, binary(OpKind::Mul, get(l)?, get(r)?)?)?
                 }
                 Step::Neg(i) => binary(OpKind::Sub, point(0.)?, get(i)?)?,
                 Step::Floor(i) => {

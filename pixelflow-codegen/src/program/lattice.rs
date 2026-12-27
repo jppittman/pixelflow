@@ -52,6 +52,9 @@ pub(crate) struct Domain {
 pub(crate) struct Traversal {
     /// Outer sweep of the rectangular domain.
     pub(crate) order: SweepOrder,
+    /// Coordinate convention of this traversal (`Callee` binds `lane` to an
+    /// arbitrary caller vector rather than `[0, 1, ..., L-1]`).
+    pub(super) coordinates: Coordinates,
     /// The row loop's binder.
     pub(crate) row: Binder,
     /// The column loop's binder.
@@ -197,8 +200,8 @@ impl Pass for Collapse<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Coordinates {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Coordinates {
     Flat,
     Caller,
     Callee,
@@ -317,6 +320,7 @@ fn bind(
     };
     let traversal = Traversal {
         order,
+        coordinates: mode,
         row,
         col,
         lane,
@@ -418,6 +422,7 @@ mod tests {
         let slot = |n| Binder::from_slot(n).expect("the slot exists");
         Traversal {
             order: SweepOrder::Rows,
+            coordinates: Coordinates::Flat,
             row: slot(0),
             col: slot(1),
             lane: slot(2),

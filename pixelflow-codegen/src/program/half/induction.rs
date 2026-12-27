@@ -136,6 +136,10 @@ impl Plan<()> {
                     .zip(get(y))
                     .zip(get(z))
                     .and_then(|((a, b), c)| a.binary(O::Mul, b)?.binary(O::Add, c)),
+                NegMulAdd(x, y, z) => get(x)
+                    .zip(get(y))
+                    .zip(get(z))
+                    .and_then(|((a, b), c)| c.binary(O::Sub, a.binary(O::Mul, b)?)),
                 _ => None,
             };
             if let Some(value) = value {
@@ -223,6 +227,7 @@ impl Plan<()> {
                 let op = match d.op {
                     Binary(b @ (B::Min | B::Max | B::Mul), ..) => O::from(b),
                     MulAdd(..) => O::MulAdd,
+                    NegMulAdd(..) => O::NegMulAdd,
                     _ => continue,
                 };
                 if d.variance.depends_on(c.var()) {

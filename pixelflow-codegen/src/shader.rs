@@ -319,6 +319,33 @@ impl<D: Dialect> Selection for Shader<D> {
                 self.read(c);
                 format!("fma({},{},{})", a.real::<D>(), b.real::<D>(), c.real::<D>())
             }
+            LaneOp::NegMulAdd(a, b, c) => {
+                self.read(a);
+                self.read(b);
+                self.read(c);
+                format!(
+                    "fma(-({}),{},{})",
+                    a.real::<D>(),
+                    b.real::<D>(),
+                    c.real::<D>()
+                )
+            }
+            LaneOp::BitAndNot(a, b) => {
+                self.read(a);
+                self.read(b);
+                if let (Some(x), Some(y)) = (a.opmask(), b.opmask()) {
+                    return Ok(self.define(Sort::Mask, format!("({} && !{})", x.name(), y.name())));
+                }
+                return Ok(self.word(format!("({} & ~{})", a.bits::<D>(), b.bits::<D>())));
+            }
+            LaneOp::BitOrNot(a, b) => {
+                self.read(a);
+                self.read(b);
+                if let (Some(x), Some(y)) = (a.opmask(), b.opmask()) {
+                    return Ok(self.define(Sort::Mask, format!("({} || !{})", x.name(), y.name())));
+                }
+                return Ok(self.word(format!("({} | ~{})", a.bits::<D>(), b.bits::<D>())));
+            }
             LaneOp::Blend {
                 cond,
                 if_true,
@@ -351,7 +378,9 @@ impl<D: Dialect> Selection for Shader<D> {
                 },
                 _ => panic!("invalid uniform base"),
             },
-            LaneOp::Gather { base, index } | LaneOp::Broadcast { base, index } => {
+            LaneOp::Gather { base, index }
+            | LaneOp::Broadcast { base, index }
+            | LaneOp::LoadContiguous { base, index } => {
                 self.read(index);
                 let Address::Table(slot) = base else {
                     panic!("expected a table")

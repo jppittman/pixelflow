@@ -90,17 +90,17 @@ fn polynomial(a: &ExprArena, root: ExprId) -> Option<Poly> {
                 arg: Some(id),
                 c: [0, 1, 0, 0],
             },
-            ExprData::Op(op @ (O::Add | O::Sub | O::Mul | O::MulAdd)) => {
+            ExprData::Op(op @ (O::Add | O::Sub | O::Mul | O::MulAdd | O::NegMulAdd)) => {
                 if !finish {
                     stack.push((id, true));
                     stack.extend(n.children().map(|c| (a.id_of(c), false)));
                     continue;
                 }
                 let v = |i: usize| values[&a.id_of(k[i])];
-                if op == O::MulAdd {
-                    v(0).combine(O::Mul, v(1))?.combine(O::Add, v(2))?
-                } else {
-                    v(0).combine(op, v(1))?
+                match op {
+                    O::MulAdd => v(0).combine(O::Mul, v(1))?.combine(O::Add, v(2))?,
+                    O::NegMulAdd => v(2).combine(O::Sub, v(0).combine(O::Mul, v(1))?)?,
+                    _ => v(0).combine(op, v(1))?,
                 }
             }
             _ => return None,
