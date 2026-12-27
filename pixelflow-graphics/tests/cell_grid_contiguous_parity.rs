@@ -13,10 +13,10 @@ use std::sync::Arc;
 use pixelflow_core::{
     CellGridMetrics, CellGridProgram, CellGridShape, DiscreteManifold, IndexRange, Kernel, Lattice,
 };
+use pixelflow_graphics::render::Pixel;
 use pixelflow_graphics::render::cell_grid::{CellGridTables, CellGridView};
 use pixelflow_graphics::render::color::{Bgra8, Rgba8};
 use pixelflow_graphics::render::scene::compile_cell_grid_for;
-use pixelflow_graphics::render::Pixel;
 
 fn scalar_bilinear(tex: &[f32], width: usize, height: usize, x: f32, y: f32) -> f32 {
     let x0 = x.floor();
@@ -114,7 +114,8 @@ fn make_grid_tables(shape: CellGridShape) -> (Vec<f32>, Vec<f32>) {
                 2 => (shape.atlas_width.saturating_sub(4)) as f32,
                 _ => 8.0,
             };
-            let v0 = ((row * 3 + col) % shape.atlas_height.saturating_sub(4).max(1) as usize) as f32;
+            let v0 =
+                ((row * 3 + col) % shape.atlas_height.saturating_sub(4).max(1) as usize) as f32;
             cells[base] = u0;
             cells[base + 1] = v0;
             for c in 0..4 {
@@ -211,8 +212,7 @@ fn cell_grid_packed_manifold_and_view_parity_rgba8_bgra8_native_and_scaled() {
 
         // Reference: four-channel CellGridProgram.
         let four_prog = CellGridProgram::compile(shape, border);
-        let four_frame =
-            four_prog.frame(&four_prog.params(&metrics), cells.clone(), atlas.clone());
+        let four_frame = four_prog.frame(&four_prog.params(&metrics), cells.clone(), atlas.clone());
         let mut planes = [
             vec![0.0f32; w * h],
             vec![0.0f32; w * h],
@@ -225,8 +225,7 @@ fn cell_grid_packed_manifold_and_view_parity_rgba8_bgra8_native_and_scaled() {
 
         // Packed Rgba8 parity (CellGridPackedManifold).
         let rgba_prog = compile_cell_grid_for::<Rgba8>(shape, border);
-        let rgba_frame =
-            rgba_prog.frame(&rgba_prog.params(&metrics), cells.clone(), atlas.clone());
+        let rgba_frame = rgba_prog.frame(&rgba_prog.params(&metrics), cells.clone(), atlas.clone());
         let mut rgba_out = vec![0u32; w * h];
         rgba_frame.collapse_rows(region, &mut rgba_out, w);
         for (i, &pixel) in rgba_out.iter().enumerate() {
@@ -239,8 +238,7 @@ fn cell_grid_packed_manifold_and_view_parity_rgba8_bgra8_native_and_scaled() {
 
         // Packed Bgra8 parity (CellGridPackedManifold).
         let bgra_prog = compile_cell_grid_for::<Bgra8>(shape, border);
-        let bgra_frame =
-            bgra_prog.frame(&bgra_prog.params(&metrics), cells.clone(), atlas.clone());
+        let bgra_frame = bgra_prog.frame(&bgra_prog.params(&metrics), cells.clone(), atlas.clone());
         let mut bgra_out = vec![0u32; w * h];
         bgra_frame.collapse_rows(region, &mut bgra_out, w);
         for (i, &pixel) in bgra_out.iter().enumerate() {
@@ -268,9 +266,15 @@ fn cell_grid_packed_manifold_and_view_parity_rgba8_bgra8_native_and_scaled() {
             let expected =
                 pack_channel_planes::<pixelflow_graphics::render::color::PlatformPixel>(&planes, i);
             assert_eq!(
-                pixel, expected,
+                pixel,
+                expected,
                 "CellGridView mismatch at pixel {i} (planes*255={:?}) for shape={shape:?} metrics={metrics:?}",
-                [planes[0][i] * 255.0, planes[1][i] * 255.0, planes[2][i] * 255.0, planes[3][i] * 255.0]
+                [
+                    planes[0][i] * 255.0,
+                    planes[1][i] * 255.0,
+                    planes[2][i] * 255.0,
+                    planes[3][i] * 255.0
+                ]
             );
         }
     }

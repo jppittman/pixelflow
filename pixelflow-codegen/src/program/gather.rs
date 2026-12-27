@@ -175,11 +175,9 @@ impl<'a> GatherAnalyzer<'a> {
                 emit.define(ScheduledOp::Binary(BinaryOp::IAdd, cx_int, k), cx_var)
             };
             let zero = emit.define(ScheduledOp::Const(Lit::Int(0)), Variance::CONST);
-            let at_least =
-                emit.define(ScheduledOp::Binary(BinaryOp::IMax, shifted, zero), cx_var);
+            let at_least = emit.define(ScheduledOp::Binary(BinaryOp::IMax, shifted, zero), cx_var);
             let upper = emit.define(ScheduledOp::Const(Lit::Int(max_col)), Variance::CONST);
-            let clamped =
-                emit.define(ScheduledOp::Binary(BinaryOp::IMin, at_least, upper), cx_var);
+            let clamped = emit.define(ScheduledOp::Binary(BinaryOp::IMin, at_least, upper), cx_var);
             let linear = emit.define(
                 ScheduledOp::Binary(BinaryOp::IAdd, row_int, clamped),
                 idx_var,
@@ -237,12 +235,7 @@ fn is_integer_valued(arena: &ExprArena, id: ExprId) -> bool {
             .next()
             .is_some_and(|c| is_integer_valued(arena, arena.id_of(c))),
         ExprData::Op(
-            OpKind::Add
-            | OpKind::Sub
-            | OpKind::Mul
-            | OpKind::Min
-            | OpKind::Max
-            | OpKind::MulAdd,
+            OpKind::Add | OpKind::Sub | OpKind::Mul | OpKind::Min | OpKind::Max | OpKind::MulAdd,
         ) => node
             .children()
             .all(|c| is_integer_valued(arena, arena.id_of(c))),

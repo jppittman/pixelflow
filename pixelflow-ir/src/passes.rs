@@ -858,19 +858,14 @@ fn row_start(arena: &mut ExprArena, decl: crate::arena::BufferDecl, y: ExprId) -
 fn is_integer_valued(arena: &ExprArena, id: ExprId) -> bool {
     let node = arena.at(id);
     match *node {
-        ExprData::Const(Lit::Real(v)) => !v.is_finite() || v.fract() == 0.0,
+        ExprData::Const(Lit::Real(v)) => !v.is_finite() || libm::truncf(v) == v,
         ExprData::Op(OpKind::Floor | OpKind::Ceil | OpKind::Round) => true,
         ExprData::Op(OpKind::Neg) => node
             .children()
             .next()
             .is_some_and(|c| is_integer_valued(arena, arena.id_of(c))),
         ExprData::Op(
-            OpKind::Add
-            | OpKind::Sub
-            | OpKind::Mul
-            | OpKind::Min
-            | OpKind::Max
-            | OpKind::MulAdd,
+            OpKind::Add | OpKind::Sub | OpKind::Mul | OpKind::Min | OpKind::Max | OpKind::MulAdd,
         ) => node
             .children()
             .all(|c| is_integer_valued(arena, arena.id_of(c))),
@@ -883,7 +878,7 @@ fn is_integer_valued(arena: &ExprArena, id: ExprId) -> bool {
 fn exact_int_real(arena: &ExprArena, id: ExprId) -> Option<f32> {
     match *arena.at(id) {
         ExprData::Const(Lit::Real(v))
-            if v.is_finite() && v.fract() == 0.0 && v.abs() < 16_777_216.0 =>
+            if v.is_finite() && libm::truncf(v) == v && v.abs() < 16_777_216.0 =>
         {
             Some(v)
         }
@@ -967,95 +962,88 @@ pub fn cse_and_fuse_fma(arena: &mut ExprArena, root: ExprId) -> ExprId {
 
     // Track whether each rebuilt ExprId came from an eligible single-use Mul.
     let mut fused_candidates: BTreeSet<ExprId> = BTreeSet::new();
-    rebuild_arena_from(arena, root, |arena, orig_id, data, kids| match (data, kids) {
-        (ExprData::Op(OpKind::Floor), &[x]) => {
-            if let ExprData::Const(Lit::Real(v)) = *arena.at(x)
-                && v.is_finite()
-            {
-                return Some(arena.push_const(v.floor()));
-            }
-            is_integer_valued(arena, x).then_some(x)
-        }
-        (ExprData::Op(OpKind::Mul), &[a, b]) => {
-            if let (ExprData::Const(Lit::Real(va)), ExprData::Const(Lit::Real(vb))) =
-                (arena.at(a).get(), arena.at(b).get())
-                && (va * vb).is_finite()
-            {
-                return Some(arena.push_const(va * vb));
-            }
-            let (lhs, rhs) = canonical_commutative(arena, a, b);
-            if matches!(*arena.at(rhs), ExprData::Const(Lit::Real(v)) if v == 1.0) {
-                return Some(lhs);
-            }
-            let res = arena.push_binary(OpKind::Mul, lhs, rhs);
-            if orig_mul_eligible[arena.at(orig_id)] {
-                fused_candidates.insert(res);
-            }
-            Some(res)
-        }
-        (ExprData::Op(OpKind::Sub), &[a, b]) => {
-            if let (ExprData::Const(Lit::Real(va)), ExprData::Const(Lit::Real(vb))) =
-                (arena.at(a).get(), arena.at(b).get())
-                && (va - vb).is_finite()
-            {
-                return Some(arena.push_const(va - vb));
-            }
-            None
-        }
-        (ExprData::Op(OpKind::Add), &[a, b]) => {
-            if let (ExprData::Const(Lit::Real(va)), ExprData::Const(Lit::Real(vb))) =
-                (arena.at(a).get(), arena.at(b).get())
-                && (va + vb).is_finite()
-            {
-                return Some(arena.push_const(va + vb));
-            }
-            let (lhs, rhs) = canonical_commutative(arena, a, b);
-            // Reassociate exact integer constant offsets: (x + c1) + c2 -> x + (c1 + c2).
-            if let Some(c2) = exact_int_real(arena, rhs)
-                && matches!(*arena.at(lhs), ExprData::Op(OpKind::Add))
-            {
-                let lhs_kids: Vec<ExprId> = arena
-                    .at(lhs)
-                    .children()
-                    .map(|c| arena.id_of(c))
-                    .collect();
-                if let [inner_x, inner_c] = lhs_kids.as_slice()
-                    && let Some(c1) = exact_int_real(arena, *inner_c)
-                    && (c1 + c2).is_finite()
-                    && (c1 + c2).abs() < 16_777_216.0
+    rebuild_arena_from(arena, root, |arena, orig_id, data, kids| {
+        match (data, kids) {
+            (ExprData::Op(OpKind::Floor), &[x]) => {
+                if let ExprData::Const(Lit::Real(v)) = *arena.at(x)
+                    && v.is_finite()
                 {
-                    let combined = arena.push_const(c1 + c2);
-                    return Some(arena.push_binary(OpKind::Add, *inner_x, combined));
+                    return Some(arena.push_const(libm::floorf(v)));
                 }
+                is_integer_valued(arena, x).then_some(x)
             }
-            // Fuse single-use, same-variance Mul + Add into MulAdd.
-            if fused_candidates.contains(&lhs)
-                && matches!(*arena.at(lhs), ExprData::Op(OpKind::Mul))
-            {
-                let mul_kids: Vec<ExprId> = arena
-                    .at(lhs)
-                    .children()
-                    .map(|c| arena.id_of(c))
-                    .collect();
-                if let [mx, my] = mul_kids.as_slice() {
-                    return Some(arena.push_ternary(OpKind::MulAdd, *mx, *my, rhs));
+            (ExprData::Op(OpKind::Mul), &[a, b]) => {
+                if let (ExprData::Const(Lit::Real(va)), ExprData::Const(Lit::Real(vb))) =
+                    (arena.at(a).get(), arena.at(b).get())
+                    && (va * vb).is_finite()
+                {
+                    return Some(arena.push_const(va * vb));
                 }
-            }
-            if fused_candidates.contains(&rhs)
-                && matches!(*arena.at(rhs), ExprData::Op(OpKind::Mul))
-            {
-                let mul_kids: Vec<ExprId> = arena
-                    .at(rhs)
-                    .children()
-                    .map(|c| arena.id_of(c))
-                    .collect();
-                if let [mx, my] = mul_kids.as_slice() {
-                    return Some(arena.push_ternary(OpKind::MulAdd, *mx, *my, lhs));
+                let (lhs, rhs) = canonical_commutative(arena, a, b);
+                if matches!(*arena.at(rhs), ExprData::Const(Lit::Real(v)) if v == 1.0) {
+                    return Some(lhs);
                 }
+                let res = arena.push_binary(OpKind::Mul, lhs, rhs);
+                if orig_mul_eligible[arena.at(orig_id)] {
+                    fused_candidates.insert(res);
+                }
+                Some(res)
             }
-            Some(arena.push_binary(OpKind::Add, lhs, rhs))
+            (ExprData::Op(OpKind::Sub), &[a, b]) => {
+                if let (ExprData::Const(Lit::Real(va)), ExprData::Const(Lit::Real(vb))) =
+                    (arena.at(a).get(), arena.at(b).get())
+                    && (va - vb).is_finite()
+                {
+                    return Some(arena.push_const(va - vb));
+                }
+                None
+            }
+            (ExprData::Op(OpKind::Add), &[a, b]) => {
+                if let (ExprData::Const(Lit::Real(va)), ExprData::Const(Lit::Real(vb))) =
+                    (arena.at(a).get(), arena.at(b).get())
+                    && (va + vb).is_finite()
+                {
+                    return Some(arena.push_const(va + vb));
+                }
+                let (lhs, rhs) = canonical_commutative(arena, a, b);
+                // Reassociate exact integer constant offsets: (x + c1) + c2 -> x + (c1 + c2).
+                if let Some(c2) = exact_int_real(arena, rhs)
+                    && matches!(*arena.at(lhs), ExprData::Op(OpKind::Add))
+                {
+                    let lhs_kids: Vec<ExprId> =
+                        arena.at(lhs).children().map(|c| arena.id_of(c)).collect();
+                    if let [inner_x, inner_c] = lhs_kids.as_slice()
+                        && let Some(c1) = exact_int_real(arena, *inner_c)
+                        && (c1 + c2).is_finite()
+                        && (c1 + c2).abs() < 16_777_216.0
+                    {
+                        let combined = arena.push_const(c1 + c2);
+                        return Some(arena.push_binary(OpKind::Add, *inner_x, combined));
+                    }
+                }
+                // Fuse single-use, same-variance Mul + Add into MulAdd.
+                if fused_candidates.contains(&lhs)
+                    && matches!(*arena.at(lhs), ExprData::Op(OpKind::Mul))
+                {
+                    let mul_kids: Vec<ExprId> =
+                        arena.at(lhs).children().map(|c| arena.id_of(c)).collect();
+                    if let [mx, my] = mul_kids.as_slice() {
+                        return Some(arena.push_ternary(OpKind::MulAdd, *mx, *my, rhs));
+                    }
+                }
+                if fused_candidates.contains(&rhs)
+                    && matches!(*arena.at(rhs), ExprData::Op(OpKind::Mul))
+                {
+                    let mul_kids: Vec<ExprId> =
+                        arena.at(rhs).children().map(|c| arena.id_of(c)).collect();
+                    if let [mx, my] = mul_kids.as_slice() {
+                        return Some(arena.push_ternary(OpKind::MulAdd, *mx, *my, lhs));
+                    }
+                }
+                Some(arena.push_binary(OpKind::Add, lhs, rhs))
+            }
+            _ => None,
         }
-        _ => None,
     })
 }
 
