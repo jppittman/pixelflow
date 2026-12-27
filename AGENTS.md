@@ -115,6 +115,7 @@ Behavior that differs by target, because the instructions do:
 | `Round` (`-0.5 ≤ x ≤ -0.0`) | `-0.0` (sign preserved) | `-0.0` |
 | `Recip`, `Rsqrt` | `vdivps` with numerator one, after `vsqrtps` for `Rsqrt` | `FRECPE` + one `FRECPS` step |
 | `MulAdd` | **one** rounding (`vfmadd231ps`; every selectable tier has FMA3), under any register pressure | one (`FMLA`) |
+| `NegMulAdd` | **one** rounding (`vfnmadd{132,213,231}ps`; every selectable tier has FMA3), under any register pressure | one (`FMLS`) |
 | `TruncToInt` (NaN, or `x >= 2^31`) | `cvttps2dq` → **`i32::MIN`** (integer indefinite) | `FCVTZS` **saturates**; NaN → 0 |
 | `Shl`, `Shr` (count outside `0..32`) | count > 31 zeroes the **whole** destination | immediate carries into `immh` → decodes as **`.2D`**, crossing lanes |
 
@@ -122,11 +123,13 @@ The x86 tiers use hardware division here because a shared reciprocal can
 feed a cell boundary or a glyph area. A raw `rcpps` changes even `1 / 4`.
 NEON retains its refinement step. Across targets `Recip`/`Rsqrt` remain
 estimates — only ever guaranteed close, never equal — so no argument to them is
-ever foldable. `MulAdd` is the opposite case and is *not* fold-refused: an FMA
+ever foldable. `MulAdd` and `NegMulAdd` are the opposite case and are *not* fold-refused: an FMA
 instruction is on every selectable tier (the x86-64 floor requires FMA3),
 and the emitter always uses it, whatever the register pressure. The folder
 and the oracle round once too (`libm::fmaf`); a differential check bounds the
-product's rounding as tolerance rather than skipping the point.
+product's rounding as tolerance rather than skipping the point. (On GPU/Web
+targets, WGSL `fma` and Wasm Relaxed `relaxed_madd`/`relaxed_nmadd` permit one
+or two roundings per spec, and Wasm baseline rounds twice.)
 
 Unifying any row costs instructions — x86 has no ties-away rounding mode, and
 NaN or signed-zero blending is a compare plus a select — so none of them are
@@ -201,12 +204,14 @@ copy is a future divergence.
 
 ## Workspace Structure
 
-Cargo workspace with 15 member crates:
+Cargo workspace with 17 member crates:
 
 | Crate | Purpose |
 |-------|---------|
 | `pixelflow-core` | Lattices, the compiled `Manifold`, `collapse`, and the cell grid. Targets x86-64 and aarch64 only — no portable/scalar fallback — and holds no vector code of its own: the ISA tier is the JIT's, decided at startup. `no_std`. Edition 2024. |
-| `pixelflow-compiler` | Proc-macro front end: `kernel!` and `kernel_raw!`, parser, sema, arena lowering, then optimization as an `Optimize` value over the arena. Edition 2024. |
+| `pixelflow-frontend` | Standalone PixelFlow (`.pf`) language front end: parser, sema, arena lowering, macro-tier optimization, Rust token emission, and direct `.pf` AOT compilation (`compile_pf_source`). Edition 2024. |
+| `pixelflow-compiler` | Thin `proc-macro = true` crate exposing `kernel!` and `kernel_raw!` by delegating to `pixelflow-frontend`. Edition 2024. |
+| `pfc` | Standalone ahead-of-time compiler CLI wiring `pixelflow-frontend` into `pixelflow-codegen::linker` to emit `.o`, `.dylib`, and `.so` artifacts. Edition 2024. |
 | `pixelflow-ir` | Shared IR. `ExprArena` (sole IR), OpKind enum, the `Kernel` value/AST. |
 | `pixelflow-codegen` | Expression graphs to machine code: per-ISA emitters (x86-64 AVX2 and AVX-512, aarch64 NEON), the startup ISA decision (`isa`), register allocation, executable memory, the JIT compile cache (`jit_cache`, `CompiledKernel`). Runs the optimizer itself, so a compiled kernel is never obtained unoptimized. |
 | `pixelflow-graphics` | Font loading (TTF, SDF), colors (`Rgba8`, `Color`), the packed frame program, analytic 3-D scenes. |

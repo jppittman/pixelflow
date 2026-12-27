@@ -4109,4 +4109,270 @@ mod tests {
             assert_eq!(copies, 0);
         });
     }
+
+    #[test]
+    fn x86_fnma_and_load_batch_indexed_encode_as_the_assembler_says() {
+        use x86_64::{Evex, FmaForm, RegField, Vex};
+
+        #[derive(Copy, Clone)]
+        struct R(u8);
+        impl RegField for R {
+            fn field(self) -> u8 {
+                self.0
+            }
+        }
+
+        // VEX `vfnmadd{132,213,231}ps ymm0, ymm1, ymm2`
+        assert_eq!(
+            Vex::m0f38_66(FmaForm::R132.neg_opcode())
+                .rrr(R(0), R(1), R(2))
+                .as_bytes(),
+            [0xc4, 0xe2, 0x75, 0x9c, 0xc2]
+        );
+        assert_eq!(
+            Vex::m0f38_66(FmaForm::R213.neg_opcode())
+                .rrr(R(0), R(1), R(2))
+                .as_bytes(),
+            [0xc4, 0xe2, 0x75, 0xac, 0xc2]
+        );
+        assert_eq!(
+            Vex::m0f38_66(FmaForm::R231.neg_opcode())
+                .rrr(R(0), R(1), R(2))
+                .as_bytes(),
+            [0xc4, 0xe2, 0x75, 0xbc, 0xc2]
+        );
+        // EVEX `vfnmadd{132,213,231}ps zmm17, zmm25, zmm9`
+        assert_eq!(
+            Evex::m0f38_66(FmaForm::R132.neg_opcode())
+                .rrr(R(17), R(25), R(9))
+                .as_bytes(),
+            [0x62, 0xc2, 0x35, 0x40, 0x9c, 0xc9]
+        );
+        assert_eq!(
+            Evex::m0f38_66(FmaForm::R213.neg_opcode())
+                .rrr(R(17), R(25), R(9))
+                .as_bytes(),
+            [0x62, 0xc2, 0x35, 0x40, 0xac, 0xc9]
+        );
+        assert_eq!(
+            Evex::m0f38_66(FmaForm::R231.neg_opcode())
+                .rrr(R(17), R(25), R(9))
+                .as_bytes(),
+            [0x62, 0xc2, 0x35, 0x40, 0xbc, 0xc9]
+        );
+        // VEX `vmovups ymm0, [rax + rcx*4]` and EVEX `vmovups zmm17, [r9 + r10*4]`
+        assert_eq!(
+            Vex::m0f(0x10).rm_scaled4(R(0), R(0), R(1)).as_bytes(),
+            [0xc5, 0xfc, 0x10, 0x04, 0x88]
+        );
+        assert_eq!(
+            Evex::m0f(0x10).rm_scaled4(R(17), R(9), R(10)).as_bytes(),
+            [0x62, 0x81, 0x7c, 0x48, 0x10, 0x0c, 0x91]
+        );
+    }
+
+    #[test]
+    fn avx2_and_avx512_fnma_retie_to_132_and_213_without_copy() {
+        use x86_64::{FmaForm, Inst, Op};
+
+        fn check<B: x86_64::X86>() {
+            let (mut b, entry) = build::Builder::<B>::new();
+            B::enter(&mut b);
+            let [v_x, v_y, v_c] = [0, 1, 2].map(|element| {
+                B::lane(
+                    &mut b,
+                    LaneOp::Uniform {
+                        base: entry.ctx,
+                        element,
+                    },
+                )
+                .expect("uniform")
+            });
+            // `c - x * x` (`x` dies, `c` stays live -> R132).
+            let fnma1 = B::lane(&mut b, LaneOp::NegMulAdd(v_x, v_x, v_c)).expect("c-x*x");
+            // `c - fnma1 * y` (`y` dies, `fnma1` and `c` stay live -> R213).
+            let fnma2 = B::lane(&mut b, LaneOp::NegMulAdd(fnma1, v_y, v_c)).expect("c-fnma1*y");
+            let sum1 = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fnma1, fnma2)).expect("sum1");
+            let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, sum1, v_c)).expect("out");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            B::ret(&mut b);
+
+            allocate_and_inspect(b.finish(), |alloc, _machine| {
+                let mut forms = Vec::new();
+                let mut copies = 0usize;
+                for emitted in &alloc.blocks[0].insts {
+                    if emitted.origin == regalloc::Origin::Copy {
+                        copies += 1;
+                    }
+                    if let Op::Vector(Inst::Fnma { form, .. }) = &emitted.inst {
+                        forms.push(*form);
+                    }
+                    assert!(
+                        !matches!(emitted.inst, Op::Vector(Inst::Mov { .. })),
+                        "unexpected vector vmovaps copy for NegMulAdd"
+                    );
+                }
+                assert_eq!(forms, alloc::vec![FmaForm::R132, FmaForm::R213]);
+                assert_eq!(copies, 0);
+            });
+        }
+
+        check::<avx2::Avx2>();
+        check::<avx512::Avx512>();
+    }
+
+    #[test]
+    fn load_contiguous_emits_single_vector_load_on_all_native_isas_and_executes_exact() {
+        use crate::pass::Pass;
+        use crate::program::ScheduledOp;
+        use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+
+        // 1. Verify AVX2 and AVX-512 emit `Inst::LoadBatchIndexed` (and zero `Gather`).
+        fn check_x86<B: x86_64::X86>() {
+            let (mut b, entry) = build::Builder::<B>::new();
+            B::enter(&mut b);
+            let idx = B::lane(&mut b, LaneOp::Lanes).expect("lanes");
+            let loaded = B::lane(
+                &mut b,
+                LaneOp::LoadContiguous {
+                    base: entry.ctx,
+                    index: idx,
+                },
+            )
+            .expect("load_contiguous");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[loaded], lanes_of::<B>());
+            B::ret(&mut b);
+
+            allocate_and_inspect(b.finish(), |alloc, _machine| {
+                let has_load = alloc.blocks[0].insts.iter().any(|e| {
+                    matches!(
+                        e.inst,
+                        x86_64::Op::Vector(x86_64::Inst::LoadBatchIndexed { .. })
+                    )
+                });
+                assert!(
+                    has_load,
+                    "expected Inst::LoadBatchIndexed for LoadContiguous"
+                );
+            });
+        }
+        check_x86::<avx2::Avx2>();
+        check_x86::<avx512::Avx512>();
+
+        // 2. Verify NEON emits `AddLsl2` + `LdrQ` (and zero scalar `LdrSIndexed`).
+        {
+            let (mut b, entry) = build::Builder::<aarch64::Neon>::new();
+            aarch64::Neon::enter(&mut b);
+            let idx = aarch64::Neon::lane(&mut b, LaneOp::Lanes).expect("lanes");
+            let loaded = aarch64::Neon::lane(
+                &mut b,
+                LaneOp::LoadContiguous {
+                    base: entry.ctx,
+                    index: idx,
+                },
+            )
+            .expect("load_contiguous");
+            let _ = aarch64::Neon::store(&mut b, entry.out, &[loaded], lanes_of::<aarch64::Neon>());
+            aarch64::Neon::ret(&mut b);
+
+            allocate_and_inspect(b.finish(), |alloc, _machine| {
+                let insts = &alloc.blocks[0].insts;
+                assert!(
+                    insts
+                        .iter()
+                        .any(|e| matches!(e.inst, aarch64::Inst::AddLsl2 { .. }))
+                );
+                assert!(
+                    insts
+                        .iter()
+                        .any(|e| matches!(e.inst, aarch64::Inst::LdrQ { .. }))
+                );
+                assert!(
+                    !insts
+                        .iter()
+                        .any(|e| matches!(e.inst, aarch64::Inst::LdrSIndexed { .. }))
+                );
+            });
+        }
+
+        // 3. End-to-end host execution of a real 2D `OpKind::Gather(buf, X, Y)`
+        //    compiled through the full `schedule_for_batches` pipeline with a
+        //    grid-bound pixel-center origin `[0.5, 0.5]` over a `16 x 2` lattice.
+        let target = crate::isa::target();
+        let lanes = (vector_bytes(target.isa()) / core::mem::size_of::<f32>()) as u32;
+        let extent = [16u32, 2];
+        let table: alloc::vec::Vec<f32> = (0..32).map(|i| 100.0 + i as f32 * 0.25).collect();
+
+        let mut arena = ExprArena::new();
+        let buf_id = arena.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: extent[0],
+            height: extent[1],
+        });
+        let x = arena.push_var(0);
+        let y = arena.push_var(1);
+        let root = arena.push_gather(buf_id, x, y);
+
+        let origin = [0.5f32, 0.5];
+        let scoped = crate::schedule::schedule_for_batches(
+            crate::program::half::Grid {
+                shape: LatticeShape::new(extent),
+                origin: Some(origin),
+            },
+            lanes,
+            native_schedule(target),
+            crate::program::Batches::Independent(target.search_model()),
+        )
+        .run(arena.term(root))
+        .expect("schedule grid Gather");
+        let has_contiguous = scoped
+            .body
+            .schedule
+            .iter()
+            .any(|d| matches!(d.op, ScheduledOp::LoadContiguous(..)))
+            || scoped.folds.iter().any(|f| {
+                f.schedule
+                    .iter()
+                    .any(|d| matches!(d.op, ScheduledOp::LoadContiguous(..)))
+            });
+        assert!(
+            has_contiguous,
+            "expected ScheduledOp::LoadContiguous in grid-scheduled Gather"
+        );
+
+        struct Ready;
+        impl Pass for Ready {
+            type Input = crate::program::ScopedSchedule<crate::program::Flow>;
+            type Output = Self::Input;
+            fn run(self, s: Self::Input) -> Result<Self::Output, CompileError> {
+                Ok(s)
+            }
+        }
+
+        let machine = machine(target, |_, _| Ready, scoped, target.search_model())
+            .expect("emit LoadContiguous");
+        let loaded = machine.load().expect("load executable");
+        let mut out = alloc::vec![f32::NAN; 32];
+        let tables = [table.as_ptr()];
+        unsafe {
+            loaded.code.call_tables(
+                CallContext {
+                    tables: tables.as_ptr(),
+                    uniforms: core::ptr::null(),
+                    origin: origin.as_ptr(),
+                },
+                out.as_mut_ptr(),
+                16,
+            );
+        }
+        for i in 0..32 {
+            assert_eq!(
+                out[i].to_bits(),
+                table[i].to_bits(),
+                "index {i}: got {}, want {}",
+                out[i],
+                table[i]
+            );
+        }
+    }
 }

@@ -5,6 +5,7 @@
 //! [`pixelflow_ir::ExprArena`].
 
 mod fixed_point;
+mod grouped;
 mod progress;
 mod ready;
 use progress::Progress;

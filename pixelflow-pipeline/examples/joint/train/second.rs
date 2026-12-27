@@ -58,6 +58,7 @@ pub(super) struct Step<'a> {
     pub train: &'a [usize],
     pub rows: &'a [Row],
     pub pool: &'a BTreeMap<Row, Vec<usize>>,
+    pub deps: &'a Dependencies,
     pub changed: &'a BTreeSet<(Row, usize)>,
     pub cases: usize,
     pub current: &'a Coefficients,
@@ -164,15 +165,27 @@ impl Step<'_> {
                     }
                 }
                 assert!(!inputs.is_empty(), "no observations for {edge:?}");
+                // An enabling edit may expose y only outside the census
+                // intersection. Keep suite-specific legality restrictions.
+                for &i in self.pool[x].iter().chain(&self.pool[y]) {
+                    if self.deps.signal((x, ""), (y, ""), i).is_some()
+                        && !inputs.contains(&i)
+                        && (![x, y].contains(&"runs.height")
+                            || self.pool["runs.height"].contains(&i))
+                    {
+                        inputs.push(i);
+                    }
+                }
                 rng.shuffle(&mut inputs);
                 // Prefer evidence of influence in either direction, including losses.
                 inputs.sort_by_key(|&i| {
-                    Reverse(
+                    Reverse((
+                        self.deps.signal((x, ""), (y, ""), i),
                         [x, y]
                             .iter()
                             .filter(|&&r| self.changed.contains(&(r, i)))
                             .count(),
-                    )
+                    ))
                 });
                 let mut score = 0;
                 for (pos, &i) in inputs.iter().take(self.cases).enumerate() {
@@ -186,7 +199,10 @@ impl Step<'_> {
                         rng,
                         &mut log,
                     );
-                    if pos == 0 && result.is_none() {
+                    if pos == 0
+                        && result.is_none()
+                        && self.deps.signal((x, ""), (y, ""), i).is_none()
+                    {
                         break;
                     }
                     if result.is_some_and(|v| v > 0) {

@@ -92,7 +92,8 @@ pub(super) fn partition(
 struct Call {
     leaf: ExprId,
     callee: KernelRef,
-    local: Kernel,
+    local: Option<Kernel>,
+    contract: Option<super::invocation::RefContract>,
     args: [ExprId; 2],
 }
 
@@ -101,6 +102,7 @@ struct Call {
 #[derive(Clone, Copy)]
 pub struct Application<'a> {
     call: &'a Call,
+    local: &'a Kernel,
     caller: &'a ExprArena,
     args: [ExprId; 2],
 }
@@ -132,7 +134,7 @@ impl<'a> Application<'a> {
     /// The definition with its internal names resolved, before substitution.
     #[must_use]
     pub fn local(self) -> &'a Kernel {
-        &self.call.local
+        self.local
     }
 
     /// Actual coordinates with the environment that declares their leaves.
@@ -157,14 +159,13 @@ fn measured(
     (work.total(root), work.scope(root))
 }
 
-impl Prices {
-    fn quote_shared(
-        &mut self,
+impl Prices<'_> {
+    fn shared_quotes(
+        &self,
         caller: Term<'_>,
         links: &BTreeMap<KernelKey, (ExprArena, ExprId)>,
-
         shape: LatticeShape,
-    ) {
+    ) -> Vec<(KernelKey, usize)> {
         let mut pool = ExprArena::new();
         let roots: Vec<_> = caller
             .node()
@@ -173,12 +174,12 @@ impl Prices {
                 let ExprData::Ref(k) = n.get() else {
                     return None;
                 };
-                let (a, id) = &links[&k.key()];
+                let (a, id) = links.get(&k.key())?;
                 Some((k.key(), pool.splice(a, *id)))
             })
             .collect();
         if roots.len() < 2 {
-            return;
+            return Vec::new();
         }
         let mut source = pool.dag().side_table(false);
         for &(_, r) in &roots {
@@ -186,6 +187,7 @@ impl Prices {
         }
         let measured = super::work::Work::new(&pool, shape, &self.base);
         let mut marked = pool.dag().side_table(0usize);
+        let mut updates = Vec::new();
         for (idx, &(key, id)) in roots.iter().enumerate() {
             let root = pool.at(id);
             let mut todo = vec![root];
@@ -207,12 +209,13 @@ impl Prices {
             }
             if shared {
                 price = price.div_ceil(u128::from(shape.evals(measured.scope(root))));
-                self.calls.insert(
+                updates.push((
                     key,
                     usize::try_from(price.min(usize::MAX as u128)).expect("bounded held price"),
-                );
+                ));
             }
         }
+        updates
     }
 }
 
@@ -236,26 +239,93 @@ pub fn applications_with_search(
     extent: [u32; 2],
     model: &SearchModel,
 ) -> Vec<ApplicationPlan> {
-    assert!(
-        extent.iter().all(|n| (1..=1 << 23).contains(n)),
-        "pixel centers must be exact"
-    );
-    if !a.term(root).node().names_a_kernel() {
-        return super::discover_with_search(a, root, extent, model)
-            .into_iter()
-            .map(|plan| ApplicationPlan {
-                residual: None,
-                plan,
-                calls: 0,
-                held: 0,
-                retained_callees: Vec::new(),
-                sampled: vec![],
-                #[cfg(test)]
-                saturation: None,
-            })
-            .collect();
+    ApplicationSearch::new(a, root, extent)
+        .model(model)
+        .search()
+        .expect("application search admission")
+}
+
+/// Application search over one rooted expression `(arena, root)` at `extent`,
+/// parameterized by a [`SearchModel`] and an optional
+/// [`LinkOracle`](super::invocation::LinkOracle) for O(1) contracted reference
+/// pricing and opaque-unit inlineability gating.
+pub struct ApplicationSearch<'a> {
+    arena: &'a ExprArena,
+    root: ExprId,
+    extent: [u32; 2],
+    model: &'a SearchModel,
+    oracle: Option<&'a dyn super::invocation::LinkOracle>,
+}
+
+impl<'a> ApplicationSearch<'a> {
+    /// Start an application search for `(arena, root)` over `extent` under the
+    /// production [`SearchModel`].
+    #[must_use]
+    pub fn new(arena: &'a ExprArena, root: ExprId, extent: [u32; 2]) -> Self {
+        Self {
+            arena,
+            root,
+            extent,
+            model: SearchModel::production(),
+            oracle: None,
+        }
     }
-    search_with_model(a.term(root), extent, partition, model).expect("application search admission")
+
+    /// Override the [`SearchModel`] governing extraction and call pricing.
+    #[must_use]
+    pub fn model(mut self, model: &'a SearchModel) -> Self {
+        self.model = model;
+        self
+    }
+
+    /// Supply a [`LinkOracle`](super::invocation::LinkOracle) for ABI contracts
+    /// and call protocols.
+    #[must_use]
+    pub fn with_oracle(mut self, oracle: &'a dyn super::invocation::LinkOracle) -> Self {
+        self.oracle = Some(oracle);
+        self
+    }
+
+    /// Compare call and tile alternatives for this search.
+    ///
+    /// # Errors
+    /// Returns [`OptimizationError::OpaqueRef`] if `Dwrt` crosses an opaque
+    /// reference, or [`OptimizationError::Admission`] if a term is declined.
+    ///
+    /// # Panics
+    /// Requires exact pixel centers (`1..=2²³`).
+    pub fn search(self) -> Result<Vec<ApplicationPlan>, OptimizationError> {
+        let Self {
+            arena,
+            root,
+            extent,
+            model,
+            oracle,
+        } = self;
+        assert!(
+            extent.iter().all(|n| (1..=1 << 23).contains(n)),
+            "pixel centers must be exact"
+        );
+        let term = arena.term(root);
+        if !term.node().names_a_kernel() {
+            return Ok(super::discover_with_search(arena, root, extent, model)
+                .into_iter()
+                .map(|plan| ApplicationPlan {
+                    residual: None,
+                    plan,
+                    calls: 0,
+                    held: 0,
+                    retained_callees: Vec::new(),
+                    sampled: vec![],
+                    #[cfg(test)]
+                    saturation: None,
+                })
+                .collect());
+        }
+        Callees::new(model)
+            .with_oracle(oracle)
+            .search_applications(term, extent, partition)
+    }
 }
 
 // The renderer supplies one physical traversal. Tile-local substitutions
@@ -265,14 +335,26 @@ pub(in crate::runtime) fn frame(
     shape: LatticeShape,
     callees: &mut Callees<'_>,
 ) -> Option<Result<(ExprArena, ExprId), OptimizationError>> {
-    if !term.node().names_a_kernel() || !closed_calls(term) {
+    if !term.node().names_a_kernel() {
+        return None;
+    }
+    if let Err(err) = super::super::check_no_differentiated_opaque(term, callees.oracle) {
+        return Some(Err(err));
+    }
+    if !closed_calls_with_oracle(term, callees.oracle) {
         return None;
     }
     // All closed call shapes, including an identity reference and parents of
     // nested calls, have exactly one caller job. No per-child optimization or
     // second whole-program competition after the caller settles.
     Some(
-        exact(Sites::nested(term), shape.extent(), |_, _, _| None, callees).map(|mut plans| {
+        exact(
+            Sites::nested_with_oracle(term, callees.oracle),
+            shape.extent(),
+            |_, _, _| None,
+            callees,
+        )
+        .map(|mut plans| {
             assert_eq!(plans.len(), 1);
             let result = plans.pop().expect("frame traversal");
             match callees.linkage {
@@ -286,11 +368,20 @@ pub(in crate::runtime) fn frame(
 }
 
 fn closed_calls(term: Term<'_>) -> bool {
+    closed_calls_with_oracle(term, None)
+}
+
+fn closed_calls_with_oracle(
+    term: Term<'_>,
+    oracle: Option<&dyn super::invocation::LinkOracle>,
+) -> bool {
     !term
         .node()
         .descendants()
         .any(|n| matches!(*n, ExprData::Apply(_)) && n.free_index().is_some())
-        && super::linked_all(term, |n| !matches!(*n, ExprData::Op(OpKind::Dwrt)))
+        && super::linked_all_with_oracle(term, oracle, |n| {
+            !matches!(*n, ExprData::Op(OpKind::Dwrt))
+        })
 }
 
 #[cfg(test)]
@@ -308,12 +399,24 @@ pub(super) fn search_with_model(
     factor: impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
     model: &SearchModel,
 ) -> Result<Vec<ApplicationPlan>, OptimizationError> {
-    exact(
-        Sites::for_placement(term, extent, model)?,
-        extent,
-        factor,
-        &mut Callees::new(model),
-    )
+    Callees::new(model).search_applications(term, extent, factor)
+}
+
+impl Callees<'_> {
+    fn search_applications(
+        &mut self,
+        term: Term<'_>,
+        extent: [u32; 2],
+        factor: impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
+    ) -> Result<Vec<ApplicationPlan>, OptimizationError> {
+        super::super::check_no_differentiated_opaque(term, self.oracle)?;
+        exact(
+            Sites::for_placement_with_callees(term, extent, self)?,
+            extent,
+            factor,
+            self,
+        )
+    }
 }
 
 fn exact(
@@ -329,6 +432,7 @@ fn exact(
             factor,
             offer: |_: Application<'_>| None,
             model: callees.model,
+            oracle: callees.oracle,
             opening: Opening::Selective(callees.linkage),
         },
     )
@@ -435,6 +539,7 @@ struct Hooks<'s, F, O> {
     offer: O,
     opening: Opening,
     model: &'s SearchModel,
+    oracle: Option<&'s dyn super::invocation::LinkOracle>,
 }
 
 /// An authorized implementation of a named call in its local coordinates.
@@ -544,25 +649,65 @@ impl Sites {
         extent: [u32; 2],
         model: &SearchModel,
     ) -> Result<Self, OptimizationError> {
-        if !term.has_precision() {
-            return Ok(Self::nested(term));
-        }
-        let selected =
-            crate::runtime::precision::resolve_term(term, LatticeShape::new(extent), model)?;
-        Ok(Self::nested(selected.term()))
+        Self::for_placement_with_callees(term, extent, &Callees::new(model))
     }
 
-    fn nested(term: Term<'_>) -> Self {
+    fn for_placement_with_callees(
+        term: Term<'_>,
+        extent: [u32; 2],
+        callees: &Callees<'_>,
+    ) -> Result<Self, OptimizationError> {
+        let oracle = callees.oracle;
+        let has_precision = if let Some(oracle) = oracle {
+            term.node().descendants().any(|n| match n.get() {
+                ExprData::Precision(_) => true,
+                ExprData::Ref(k) | ExprData::Apply(k) => {
+                    oracle.contract(k.key()).is_none_or(|c| c.inlineable) && k.has_precision()
+                }
+                _ => false,
+            })
+        } else {
+            term.has_precision()
+        };
+        if !has_precision {
+            return Ok(Self::nested_with_oracle(term, oracle));
+        }
+        let selected = crate::runtime::precision::resolve_term(
+            term,
+            LatticeShape::new(extent),
+            callees.model,
+        )?;
+        Ok(Self::nested_with_oracle(selected.term(), oracle))
+    }
+
+    fn nested_with_oracle(
+        term: Term<'_>,
+        oracle: Option<&dyn super::invocation::LinkOracle>,
+    ) -> Self {
         let mut source = ExprArena::new();
         let root = source.splice_term(term);
         // Calls this search exposed from inside another call's body.
         let mut exposed = std::collections::BTreeSet::new();
         // A parent expansion can expose another call. Give that subexpression
         // its own exact alternative in caller coordinates, even under a Ref.
-        if source.dag().iter().any(|n| match n.get() {
-            ExprData::Apply(r) | ExprData::Ref(r) => r.kernel().root().names_a_kernel(),
+        // Never inspect or open opaque units (`!contract.inlineable`).
+        let is_opaque = |r: &KernelRef| {
+            oracle
+                .and_then(|o| o.contract(r.key()))
+                .is_some_and(|c| !c.inlineable)
+        };
+        let has_nested_inlineable = source.dag().iter().any(|n| match n.get() {
+            ExprData::Apply(r) | ExprData::Ref(r) => {
+                !is_opaque(r) && r.kernel().root().names_a_kernel()
+            }
             _ => false,
-        }) {
+        });
+        if has_nested_inlineable
+            && !source.dag().iter().any(|n| match n.get() {
+                ExprData::Apply(r) | ExprData::Ref(r) => is_opaque(r),
+                _ => false,
+            })
+        {
             use pixelflow_ir::passes::{expand_refs_many, open_calls};
             let mut opened = source.clone();
             let mut r = open_calls(&mut opened, root, |_, _, _| {});
@@ -608,9 +753,85 @@ impl Sites {
                 offer,
                 opening: Opening::Storage,
                 model,
+                oracle: None,
             },
         )?;
         Ok(plans.pop().expect("frame traversal"))
+    }
+}
+
+/// Expand only inlineable references inside `roots`, leaving any opaque
+/// reference (`!contract.inlineable`) untouched.
+fn expand_inlineable_refs(
+    arena: &mut ExprArena,
+    roots: &mut [ExprId],
+    oracle: Option<&dyn super::invocation::LinkOracle>,
+) {
+    let Some(oracle) = oracle else {
+        pixelflow_ir::passes::expand_refs_many(arena, roots);
+        return;
+    };
+    let mut bodies = BTreeMap::new();
+    let mut pending: Vec<KernelRef> = roots
+        .iter()
+        .flat_map(|&r| {
+            arena.at(r).descendants().filter_map(|n| match n.get() {
+                ExprData::Ref(k) | ExprData::Apply(k) => Some(k.clone()),
+                _ => None,
+            })
+        })
+        .collect();
+    while let Some(k) = pending.pop() {
+        let key = k.key();
+        if bodies.contains_key(&key) {
+            continue;
+        }
+        if oracle.contract(key).is_some_and(|c| !c.inlineable) {
+            continue;
+        }
+        let mut sub = ExprArena::new();
+        let sub_root = sub.splice_term(k.kernel().term());
+        for n in sub.at(sub_root).descendants() {
+            if let ExprData::Ref(child) | ExprData::Apply(child) = n.get() {
+                pending.push(child.clone());
+            }
+        }
+        bodies.insert(key, (sub, sub_root));
+    }
+    if bodies.is_empty() {
+        return;
+    }
+    for root in roots.iter_mut() {
+        *root = pixelflow_ir::passes::link(arena, *root, &bodies);
+    }
+}
+
+impl Prices<'_> {
+    /// Add operations from a non-leaf caller warp argument expression into `dst`,
+    /// never touching the callee's IR body.
+    fn add_argument_ops(
+        &self,
+        dst: &mut pixelflow_ir::operations::OperationMatrix,
+        arena: &ExprArena,
+        arg: ExprId,
+    ) {
+        if arena.at(arg).is_leaf() {
+            return;
+        }
+        let work = super::work::Inventory::new(&self.base, |k| {
+            self.oracle
+                .and_then(|o| o.contract(k))
+                .map(|c| c.operations)
+        })
+        .tile_work(arena, arg);
+        for axes in pixelflow_ir::operations::ROWS {
+            for (op, &count) in work.counts().row(axes).iter() {
+                if count != 0 {
+                    dst.record(axes, op, count)
+                        .expect("warped argument operation count exceeds u128");
+                }
+            }
+        }
     }
 }
 
@@ -628,6 +849,7 @@ fn search_with(
         mut offer,
         opening,
         model,
+        oracle,
     } = hooks;
     let search = model;
     let mut optimizer = runtime_optimizer(LatticeShape::new(extent)).model(search);
@@ -638,11 +860,17 @@ fn search_with(
         root,
         exposed,
     } = sites;
+    super::super::check_no_differentiated_opaque(source.term(root), oracle)?;
     // A Ref applies a definition to the current coordinates. Keep the
     // actual coordinate nodes for costing and for local extraction.
     let identity = [source.push_var(0), source.push_var(1)];
     let a = &source;
     let var = variance::table(a.dag());
+    let is_opaque_ref = |r: &KernelRef| {
+        oracle
+            .and_then(|o| o.contract(r.key()))
+            .is_some_and(|c| !c.inlineable)
+    };
     // Suppress even this census when its coefficient cancels. Pricing
     // the emitted DAG always counts shared arithmetic exactly once.
     let sharing = (search.evaluator().enabled()
@@ -652,7 +880,10 @@ fn search_with(
             let ids = a
                 .dag()
                 .iter()
-                .filter(|n| matches!(n.get(), ExprData::Apply(_) | ExprData::Ref(_)))
+                .filter(|n| match n.get() {
+                    ExprData::Apply(r) | ExprData::Ref(r) => !is_opaque_ref(r),
+                    _ => false,
+                })
                 .map(|n| a.id_of(n));
             super::frontier::shared_factors(a, ids, identity, &var)
         });
@@ -687,6 +918,7 @@ fn search_with(
     for n in a.dag().iter() {
         let id = a.id_of(n);
         if let ExprData::Ref(k) | ExprData::Apply(k) = n.get()
+            && !is_opaque_ref(k)
             && validated.insert(k.key())
         {
             crate::egraph::insert::validate_runtime_body(resolve(k).0.term()).map_err(
@@ -699,7 +931,8 @@ fn search_with(
         let (callee, [x, y]) = match (n.get(), &*n.kids()) {
             (ExprData::Apply(k), &[x, y]) => (k, [a.id_of(x), a.id_of(y)]),
             (ExprData::Ref(k), _)
-                if !k.kernel().root().names_a_kernel()
+                if is_opaque_ref(k)
+                    || !k.kernel().root().names_a_kernel()
                     || matches!(opening, Opening::Selective(_)) =>
             {
                 (k, identity)
@@ -712,6 +945,8 @@ fn search_with(
             }
             _ => continue,
         };
+        let contract = oracle.and_then(|o| o.contract(callee.key()));
+        let inlineable = contract.as_ref().is_none_or(|c| c.inlineable);
         let leaf_ref = if matches!(*n, ExprData::Ref(_)) {
             callee.clone()
         } else {
@@ -720,8 +955,31 @@ fn search_with(
             KernelStore::intern(&Kernel::from_parts(unit, entry))
         };
         let key = leaf_ref.key();
-        leaves.insert(key, (leaf_ref.clone(), var[a.at(id)]));
+        let leaf_variance = match &contract {
+            Some(c) if matches!(*n, ExprData::Ref(_)) => c.variance,
+            Some(c) => c.pullback_variance([var[a.at(x)], var[a.at(y)]]),
+            None => var[a.at(id)],
+        };
+        leaves.insert(key, (leaf_ref.clone(), leaf_variance));
         let leaf = caller.push_ref(leaf_ref);
+
+        if !inlineable {
+            // Opaque `.o`/`.so` unit: refuse to open any inline alternative in
+            // the e-graph and never touch `callee.kernel()`.
+            cuts.push((id, leaf));
+            calls.insert(
+                key,
+                Call {
+                    leaf,
+                    callee: callee.clone(),
+                    local: None,
+                    contract,
+                    args: [x, y],
+                },
+            );
+            continue;
+        }
+
         // Expose parent structure to reach nested sites. For an expensive
         // terminal body, use its interned expansion only to locate the
         // boundary in that structure, never to seed the e-graph.
@@ -777,12 +1035,14 @@ fn search_with(
                         &local_model.calls,
                     )
                 });
+            let has_call_abi =
+                native.is_some() || oracle.and_then(|o| o.protocol(callee.key())).is_some();
             // Native bodies were already validated. Price affects priority
             // under the graph budget, never the equality of a legal pair.
-            if !open && native.is_some() {
+            if !open && has_call_abi {
                 deferred.insert(key);
             }
-            let offer_body = native.is_some() || open;
+            let offer_body = has_call_abi || open;
             if offer_body || nested {
                 let args = [x, y].map(|arg| caller.splice_replacing(a, arg, &cuts));
                 let r = caller.splice_term(local.term());
@@ -800,7 +1060,8 @@ fn search_with(
             Call {
                 leaf,
                 callee: callee.clone(),
-                local,
+                local: Some(local),
+                contract,
                 args: [x, y],
             },
         );
@@ -826,17 +1087,31 @@ fn search_with(
     let mut templates = BTreeMap::<Vec<u8>, Vec<KernelKey>>::new();
     let mut inline_names = BTreeMap::new();
     let mut reserved = 0usize;
-    if native.is_some() && calls.len() > 1 && calls.iter().all(|(key, c)| c.callee.key() == *key) {
+    if native.is_some()
+        && calls.len() > 1
+        && calls
+            .iter()
+            .all(|(key, c)| c.callee.key() == *key && c.local.is_some())
+    {
         let mut groups = BTreeMap::<Vec<u8>, Vec<KernelKey>>::new();
         for (&key, c) in &calls {
+            let local = c.local.as_ref().expect("inlineable template body");
             groups
-                .entry(c.local.term().canonical().key)
+                .entry(local.term().canonical().key)
                 .or_default()
                 .push(key);
         }
         let nodes = groups
             .values()
-            .map(|keys| calls[&keys[0]].local.root().descendants().count())
+            .map(|keys| {
+                calls[&keys[0]]
+                    .local
+                    .as_ref()
+                    .expect("inlineable template body")
+                    .root()
+                    .descendants()
+                    .count()
+            })
             .sum::<usize>();
         let base = caller.at(outer).descendants().count();
         let bound = base
@@ -855,7 +1130,13 @@ fn search_with(
                         .values()
                         .map(|keys| {
                             keys.len() as u128
-                                * calls[&keys[0]].local.root().descendants().count() as u128
+                                * calls[&keys[0]]
+                                    .local
+                                    .as_ref()
+                                    .expect("inlineable template body")
+                                    .root()
+                                    .descendants()
+                                    .count() as u128
                         })
                         .sum(),
                     unique: nodes as u128,
@@ -925,9 +1206,11 @@ fn search_with(
     let mut groups = templates;
     if matches!(opening, Opening::Selective(_)) && alternatives.is_empty() {
         for (key, call) in &calls {
-            if call.callee.key() == *key {
+            if call.callee.key() == *key
+                && let Some(local) = &call.local
+            {
                 groups
-                    .entry(call.local.term().canonical().key)
+                    .entry(local.term().canonical().key)
                     .or_default()
                     .push(*key);
             }
@@ -944,7 +1227,13 @@ fn search_with(
             if keys.len() < 2 {
                 return false;
             }
-            let nodes = calls[&keys[0]].local.root().descendants().count();
+            let nodes = calls[&keys[0]]
+                .local
+                .as_ref()
+                .expect("inlineable group body")
+                .root()
+                .descendants()
+                .count();
             let classes = size.checked_add(nodes).expect("definition size overflow");
             let limit = optimizer
                 .limits_for(crate::egraph::InputSize { classes })
@@ -958,7 +1247,16 @@ fn search_with(
         .collect();
     let definitions: Vec<_> = groups
         .iter()
-        .map(|keys| (keys[0], calls[&keys[0]].local.term()))
+        .map(|keys| {
+            (
+                keys[0],
+                calls[&keys[0]]
+                    .local
+                    .as_ref()
+                    .expect("inlineable definition body")
+                    .term(),
+            )
+        })
         .collect();
     let obtained = match opening {
         Opening::Storage => {
@@ -988,7 +1286,7 @@ fn search_with(
         partitions.insert(arg, proof);
     }
     let mut args: Vec<_> = partitions.keys().copied().collect();
-    pixelflow_ir::passes::expand_refs_many(&mut expanded, &mut args);
+    expand_inlineable_refs(&mut expanded, &mut args, oracle);
     let coordinates: BTreeMap<_, _> = partitions.keys().copied().zip(args).collect();
     let mut plans = vec![];
     for &w in &widths[0] {
@@ -1002,6 +1300,7 @@ fn search_with(
                     })
                     .into_owned(),
                 calls: BTreeMap::new(),
+                oracle,
             };
             let mut implementations = BTreeMap::new();
             if let Some(obtained) = &obtained {
@@ -1016,10 +1315,20 @@ fn search_with(
                     let costs = per_definition.as_ref();
                     let dag = extract_dag_over(problem.problem(), &Pricing { costs, shape });
                     let (arena, r) = dag.to_arena(graph);
-                    let source = calls[&keys[0]].local.term().canonical();
+                    let source = calls[&keys[0]]
+                        .local
+                        .as_ref()
+                        .expect("inlineable template body")
+                        .term()
+                        .canonical();
                     let (template, r) = arena.relink(r, &source.buffers, &source.uniforms);
                     for key in keys {
-                        let slots = calls[key].local.term().canonical();
+                        let slots = calls[key]
+                            .local
+                            .as_ref()
+                            .expect("inlineable template body")
+                            .term()
+                            .canonical();
                         assert_eq!(slots.key, source.key, "nonmatching definition");
                         let implementation =
                             template.clone().with_tables(slots.buffers, slots.uniforms);
@@ -1031,7 +1340,15 @@ fn search_with(
             let mut blocks = BTreeMap::new();
             let mut recipes = BTreeMap::new();
             let mut links = BTreeMap::new();
-            for (&key, call) in &calls {
+            let mut contract_profiles = BTreeMap::new();
+            let mut contracted_keys = BTreeSet::new();
+            let inline_template_targets: BTreeSet<KernelKey> =
+                inline_names.values().copied().collect();
+            let materialize_link = |key: KernelKey,
+                                    call: &Call,
+                                    blocks: &mut BTreeMap<usize, UniformDecl>|
+             -> Option<(ExprArena, ExprId, [ExprId; 2])> {
+                let local = call.local.as_ref()?;
                 let mut body = ExprArena::new();
                 let args = call.args.map(|arg| {
                     if let Some((axis, step)) = partitions[&arg]
@@ -1046,24 +1363,108 @@ fn search_with(
                     }
                     body.splice(&expanded, coordinates[&arg])
                 });
+                let term = match implementations.get(&key) {
+                    Some((arena, root)) => arena.term(*root),
+                    None => local.term(),
+                };
+                let r = body.splice_term(term);
+                let result = body.warp(r, args);
+                Some((body, result, args))
+            };
+
+            for (&key, call) in &calls {
+                if let Some(contract) = &call.contract {
+                    // O(1) pullback pricing directly from the ABI `RefContract`
+                    // without walking or splicing the referent's IR body.
+                    let mut actual = [Variance::CONST; 2];
+                    let mut partitioned = [false; 2];
+                    for (i, &arg) in call.args.iter().enumerate() {
+                        if let Some((axis, step)) = partitions[&arg]
+                            && tile[axis] == step
+                        {
+                            partitioned[i] = true;
+                            actual[i] = Variance::CONST;
+                        } else {
+                            actual[i] = var[a.at(arg)];
+                        }
+                    }
+                    let scope = contract.pullback_variance(actual);
+                    let mut ops = contract.operations.pullback(actual);
+                    let is_apply = call.callee.key() != key;
+                    if is_apply {
+                        for (i, &arg) in call.args.iter().enumerate() {
+                            if !partitioned[i] && !contract.cofactors[i].is_const() {
+                                prices.add_argument_ops(&mut ops, &expanded, coordinates[&arg]);
+                            }
+                        }
+                    }
+                    facts.push((key, scope));
+                    let work = super::work::Frequencies::rows(shape).price(&ops, &prices.base);
+                    let per_visit = work
+                        .div_ceil(u128::from(shape.evals(scope)))
+                        .saturating_add(u128::from(contract.call_overhead));
+                    prices.calls.insert(
+                        key,
+                        usize::try_from(per_visit.min(usize::MAX as u128))
+                            .expect("bounded call price"),
+                    );
+                    contract_profiles.insert(
+                        key,
+                        (
+                            super::invocation::Profile::from_parts(ops, scope),
+                            contract.call_overhead,
+                        ),
+                    );
+                    contracted_keys.insert(key);
+                    if (matches!(opening, Opening::Storage)
+                        || inline_template_targets.contains(&key))
+                        && let Some((mut body, result, args)) =
+                            materialize_link(key, call, &mut blocks)
+                    {
+                        if matches!(opening, Opening::Storage)
+                            && let Some(local) = call.local.as_ref()
+                            && let Some(mut bake) = offer(Application {
+                                call,
+                                local,
+                                caller: &body,
+                                args,
+                            })
+                        {
+                            bake.read = crate::runtime::resolve_precision(
+                                &bake.read,
+                                shape.extent(),
+                                search,
+                            )?
+                            .linked();
+                            let r = body.splice_term(bake.read.term());
+                            let read = body.warp(r, args);
+                            if body.at(read).variance() == scope {
+                                assert!(recipes.insert(key, (read, bake)).is_none());
+                            }
+                        }
+                        links.insert(key, (body, result));
+                    }
+                    continue;
+                }
+
+                // Uncontracted site: legacy body-walk measurement.
+                let (mut body, result, args) =
+                    materialize_link(key, call, &mut blocks).expect("uncontracted call has body");
                 // A tile replaces a partition coordinate by a uniform.
                 // Other arguments keep the caller's already known scopes.
 
                 // A late link executes this body as quoted. Never run a second
                 // extractor over it behind the caller's back.
-                let term = match implementations.get(&key) {
-                    Some((arena, root)) => arena.term(*root),
-                    None => call.local.term(),
-                };
-                let r = body.splice_term(term);
-                let result = body.warp(r, args);
                 let (work, scope) = measured(&body, result, shape, &prices.base);
                 facts.push((key, scope));
-                if let Some(mut bake) = offer(Application {
-                    call,
-                    caller: &body,
-                    args,
-                }) {
+                if let Some(local) = call.local.as_ref()
+                    && let Some(mut bake) = offer(Application {
+                        call,
+                        local,
+                        caller: &body,
+                        args,
+                    })
+                {
                     // The callback can introduce a new constrained lookup
                     // after the caller was resolved. Price only its selected,
                     // linked implementation on this traversal.
@@ -1097,20 +1498,39 @@ fn search_with(
                     // before any invocation overhead. No second saturation.
                     let unit = prices.calls[&key];
                     assert!(prices.calls.insert(alias, unit).is_none());
-                    let (body, root) = &links[&key];
-                    facts.push((alias, body.at(*root).variance()));
+                    let scope = if let Some((profile, _)) = contract_profiles.get(&key) {
+                        profile.scope()
+                    } else {
+                        let (body, root) = &links[&key];
+                        body.at(*root).variance()
+                    };
+                    facts.push((alias, scope));
                 }
-                if let Some(abi) = native {
-                    // The native callee cannot borrow an operation from a sibling
-                    // in the caller. Only the expanded alternative can share.
-                    for (&key, (body, root)) in &links {
-                        let profile = super::invocation::Profile::at(body, *root, costs);
-                        let local = search.focused("placement", body.term(*root));
-                        let price = profile.price(abi, &local);
-                        *prices.calls.get_mut(&key).expect("unpriced application") = price;
+                let mut any_protocol = native.is_some();
+                for (&key, call) in &calls {
+                    let abi = oracle
+                        .and_then(|o| o.protocol(call.callee.key()))
+                        .or(native);
+                    if let Some(abi) = abi {
+                        any_protocol = true;
+                        if let Some((profile, call_overhead)) = contract_profiles.get(&key) {
+                            let local = search.focused("placement", caller.term(call.leaf));
+                            let price = profile.price_with_overhead(abi, *call_overhead, &local);
+                            *prices.calls.get_mut(&key).expect("unpriced application") = price;
+                        } else if let Some((body, root)) = links.get(&key) {
+                            let profile = super::invocation::Profile::at(body, *root, costs);
+                            let local = search.focused("placement", body.term(*root));
+                            let price = profile.price(abi, &local);
+                            *prices.calls.get_mut(&key).expect("unpriced application") = price;
+                        }
                     }
-                } else {
-                    prices.quote_shared(job.term, &links, shape);
+                }
+                if !any_protocol {
+                    for (key, price) in prices.shared_quotes(job.term, &links, shape) {
+                        if !contracted_keys.contains(&key) {
+                            prices.calls.insert(key, price);
+                        }
+                    }
                 }
                 let frozen = &obtained.saturated;
                 let original = frozen.frozen.problem();
@@ -1165,6 +1585,18 @@ fn search_with(
                     _ => None,
                 })
                 .collect();
+            // Lazily materialize inlineable contracted bodies only if the
+            // extractor retained their `Ref` and a downstream flat/native
+            // lowering needs the warped body. Opaque refs (`local: None`) are
+            // never materialized and stay intact as `Ref`.
+            for &key in &live {
+                if !links.contains_key(&key)
+                    && let Some(call) = calls.get(&key)
+                    && let Some((body, result, _)) = materialize_link(key, call, &mut blocks)
+                {
+                    links.insert(key, (body, result));
+                }
+            }
             let selected = if recipes.is_empty() {
                 BTreeSet::new()
             } else {
@@ -1195,17 +1627,21 @@ fn search_with(
                     let ExprData::Ref(name) = n.get() else {
                         continue;
                     };
-                    // A leaf is a fully applied site. Use exactly the implementation
-                    // quoted to the extractor, including warp and captured bindings.
-                    let (body, root) = &links[&name.key()];
-                    let mut definition = ExprArena::new();
-                    let result = definition.splice_term(body.term(*root));
-                    assert!(
-                        !definition.at(result).names_a_kernel(),
-                        "unresolved nested call"
-                    );
-                    let callee = KernelStore::intern(&Kernel::from_parts(definition, result));
-                    replace.push((out.id_of(n), program.push_ref(callee)));
+                    if let Some((body, root)) = links.get(&name.key()) {
+                        // A leaf is a fully applied site. Use exactly the implementation
+                        // quoted to the extractor, including warp and captured bindings.
+                        let mut definition = ExprArena::new();
+                        let result = definition.splice_term(body.term(*root));
+                        assert!(
+                            !definition.at(result).names_a_kernel(),
+                            "unresolved nested call"
+                        );
+                        let callee = KernelStore::intern(&Kernel::from_parts(definition, result));
+                        replace.push((out.id_of(n), program.push_ref(callee)));
+                    } else {
+                        // Opaque reference: keep the original `Ref` intact.
+                        replace.push((out.id_of(n), program.push_ref(name.clone())));
+                    }
                 }
                 let entry = program.splice_replacing(&out, r, &replace);
                 Some((program, entry))
@@ -1262,7 +1698,12 @@ fn search_with(
                     root,
                     axes,
                 }
-                .score(Tiling { extent, tile }, &prices.base),
+                .score_with_ref_ops(Tiling { extent, tile }, &prices.base, |k| {
+                    contract_profiles
+                        .get(&k)
+                        .map(|(p, _)| p.operations.clone())
+                        .or_else(|| oracle.and_then(|o| o.contract(k)).map(|c| c.operations))
+                }),
                 calls: discovered,
                 held: retained_callees.len(),
                 retained_callees,

@@ -57,6 +57,11 @@ fn ra<B: IsaBackend, F: File>(reg: &Reg<B, F>) -> u32 {
     rd(reg) << 10
 }
 
+/// `Rt2`: the second register of a pair transfer (`stp`/`ldp`), at bit 10.
+fn rt2<B: IsaBackend, F: File>(reg: &Reg<B, F>) -> u32 {
+    rd(reg) << 10
+}
+
 /// Register 31 in `Rn`, as `sp`: the stack pointer is the frame's and in no
 /// file, and it reaches a word as this field alone, in the frame transfers
 /// (`SpillQ`, `ReloadQ`, `SpillPtr`, ...), [`Inst::AddSpHi`], the probe's store
@@ -94,7 +99,7 @@ fn imm5_lane(lane: u8) -> u32 {
 ///
 /// Generic over what its operands are ([`Stage`]); a field is declared by the
 /// class of what it holds and by what the instruction does to it, so
-/// `ldr w`'s index is an `Integer` and its base a `Pointer`. Every
+/// `ldr s`'s index is an `Integer` and its base a `Pointer`. Every
 /// instruction is one 32-bit word, except [`Inst::Index`] (one or two),
 /// [`Inst::Repeat`] (three), [`Inst::Coordinate`], [`Inst::CbzFar`],
 /// [`Inst::AdrpAdd`] and [`Inst::ProbePage`], which are two, and the frame's
@@ -127,6 +132,12 @@ pub(super) enum Inst<S: Stage> {
     },
     /// `fmla acc.4s, a.4s, b.4s`: `acc += a·b`, one rounding.
     Fmla {
+        acc: S::Tie<Vector>,
+        a: S::Read<Vector>,
+        b: S::Read<Vector>,
+    },
+    /// `fmls acc.4s, a.4s, b.4s`: `acc -= a·b`, one rounding.
+    Fmls {
         acc: S::Tie<Vector>,
         a: S::Read<Vector>,
         b: S::Read<Vector>,
@@ -197,24 +208,10 @@ pub(super) enum Inst<S: Stage> {
         src: S::Read<Vector>,
         lane: u8,
     },
-    /// `ins dst.s[0], src.w`: the first lane of a vector the gather builds.
-    /// The other three lanes are not defined by it.
-    InsFirst {
-        dst: S::Write<Vector>,
-        src: S::Read<Integer>,
-    },
-    /// `ins v.s[lane], src.w`: one more lane of a vector under construction.
-    InsLane {
-        v: S::Tie<Vector>,
-        lane: u8,
-        src: S::Read<Integer>,
-    },
     /// `mvn w, w`: the register inverted in place.
     MvnW { dst: S::Tie<Integer> },
-    /// `movi dst.4s, #0`
-    Zero { dst: S::Write<Vector> },
-    /// `fmov dst.4s, #imm8`: the 8-bit floating-point immediate.
-    FmovImm { dst: S::Write<Vector>, imm8: u8 },
+    /// `movi`/`mvni`/`fmov dst.4s, #imm`: one zero-memory modified immediate.
+    ModImm { dst: S::Write<Vector>, imm: ModImm },
     /// Materialize an unsigned lattice bound with MOVZ and an optional MOVK.
     Index { dst: S::Write<Integer>, value: u32 },
     Advance {
@@ -247,11 +244,26 @@ pub(super) enum Inst<S: Stage> {
         base: S::Read<Pointer>,
         index: S::Read<Integer>,
     },
-    /// `str q, [base], #bytes`: commit the first vector and advance past the group.
+    /// `str q, [base], #bytes`: commit one vector and advance past it.
     StoreBatch {
         base: S::Tie<Pointer>,
         src: S::Read<Vector>,
         bytes: u8,
+    },
+    /// `stp first, second, [base], #advance*16`: commit the first two vectors
+    /// and advance past the whole column group in one instruction.
+    StorePairBatch {
+        base: S::Tie<Pointer>,
+        first: S::Read<Vector>,
+        second: S::Read<Vector>,
+        advance: StpImm7,
+    },
+    /// `stp first, second, [base, #offset]`: store an aligned pair of vectors
+    /// at a positive 16-byte-scaled offset (`offset <= 1008`).
+    StpQ {
+        first: S::Read<Vector>,
+        second: S::Read<Vector>,
+        addr: Mem<S>,
     },
     /// `st1 {src.s}[lane], [base], #4`: one lane stored, the address moving
     /// past it.
@@ -334,13 +346,14 @@ pub(super) enum Inst<S: Stage> {
     },
     /// `ldr s<dst>, [base, #offset]`
     LdrS { dst: S::Write<Vector>, addr: Mem<S> },
-    /// `ldr w<dst>, [base, w<index>, uxtw #2]`
-    LdrW {
-        dst: S::Write<Integer>,
-        addr: MemIndexed<S>,
+    /// `ld1r {dst.4s}, [base]`: load one 32-bit element and replicate to all
+    /// four lanes.
+    Ld1rS {
+        dst: S::Write<Vector>,
+        base: S::Read<Pointer>,
     },
     /// `ldr s<dst>, [base, w<index>, uxtw #2]`: one element of a plane of
-    /// `f32`s straight into lane 0, where a `dup` can spread it.
+    /// `f32`s straight into lane 0, where a `zip1` tree gathers four of them.
     LdrSIndexed {
         dst: S::Write<Vector>,
         addr: MemIndexed<S>,
@@ -445,6 +458,11 @@ impl Inst<Selected> {
                 a: f.read(*a),
                 b: f.read(*b),
             },
+            Inst::Fmls { acc, a, b } => Inst::Fmls {
+                acc: f.tie(acc),
+                a: f.read(*a),
+                b: f.read(*b),
+            },
             Inst::Unary { op, dst, src } => Inst::Unary {
                 op: *op,
                 dst: f.write(dst),
@@ -504,20 +522,10 @@ impl Inst<Selected> {
                 src: f.read(*src),
                 lane: *lane,
             },
-            Inst::InsFirst { dst, src } => Inst::InsFirst {
-                dst: f.write(dst),
-                src: f.read(*src),
-            },
-            Inst::InsLane { v, lane, src } => Inst::InsLane {
-                v: f.tie(v),
-                lane: *lane,
-                src: f.read(*src),
-            },
             Inst::MvnW { dst } => Inst::MvnW { dst: f.tie(dst) },
-            Inst::Zero { dst } => Inst::Zero { dst: f.write(dst) },
-            Inst::FmovImm { dst, imm8 } => Inst::FmovImm {
+            Inst::ModImm { dst, imm } => Inst::ModImm {
                 dst: f.write(dst),
-                imm8: *imm8,
+                imm: *imm,
             },
             Inst::Madd { dst, a, b, addend } => Inst::Madd {
                 dst: f.write(dst),
@@ -534,6 +542,26 @@ impl Inst<Selected> {
                 base: f.tie(base),
                 src: f.read(*src),
                 bytes: *bytes,
+            },
+            Inst::StorePairBatch {
+                base,
+                first,
+                second,
+                advance,
+            } => Inst::StorePairBatch {
+                base: f.tie(base),
+                first: f.read(*first),
+                second: f.read(*second),
+                advance: *advance,
+            },
+            Inst::StpQ {
+                first,
+                second,
+                addr,
+            } => Inst::StpQ {
+                first: f.read(*first),
+                second: f.read(*second),
+                addr: addr.walk(f),
             },
             Inst::St1Lane { base, src, lane } => Inst::St1Lane {
                 base: f.tie(base),
@@ -653,9 +681,9 @@ impl Inst<Selected> {
                 dst: f.write(dst),
                 addr: addr.walk(f),
             },
-            Inst::LdrW { dst, addr } => Inst::LdrW {
+            Inst::Ld1rS { dst, base } => Inst::Ld1rS {
                 dst: f.write(dst),
-                addr: addr.walk(f),
+                base: f.read(*base),
             },
             Inst::LdrSIndexed { dst, addr } => Inst::LdrSIndexed {
                 dst: f.write(dst),
@@ -716,6 +744,7 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
         match self {
             Inst::Alu { op, dst, a, b } => *op as u32 | rd(dst) | rn(a) | rm(b),
             Inst::Fmla { acc, a, b } => 0x4E20_CC00 | rd(acc) | rn(a) | rm(b),
+            Inst::Fmls { acc, a, b } => 0x4EA0_CC00 | rd(acc) | rn(a) | rm(b),
             Inst::Unary { op, dst, src } => *op as u32 | rd(dst) | rn(src),
             Inst::Select {
                 form,
@@ -757,16 +786,8 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             Inst::UmovW { dst, src, lane } => {
                 0x0E00_3C00 | (imm5_lane(*lane) << 16) | rn(src) | rd(dst)
             }
-            Inst::InsFirst { dst, src } => 0x4E00_1C00 | (imm5_lane(0) << 16) | rn(src) | rd(dst),
-            Inst::InsLane { v, lane, src } => {
-                0x4E00_1C00 | (imm5_lane(*lane) << 16) | rn(src) | rd(v)
-            }
             Inst::MvnW { dst } => MVN_W | XZR_RN | rm(dst) | rd(dst),
-            Inst::Zero { dst } => 0x4F00_0400 | rd(dst),
-            Inst::FmovImm { dst, imm8 } => {
-                let (abc, defgh) = (u32::from(*imm8 >> 5), u32::from(*imm8 & 0x1F));
-                0x4F00_F400 | (abc << 16) | (defgh << 5) | rd(dst)
-            }
+            Inst::ModImm { dst, imm } => imm.word() | rd(dst),
             Inst::Madd { dst, a, b, addend } => 0x9B00_0000 | rm(b) | ra(addend) | rn(a) | rd(dst),
             Inst::AddLsl2 { dst, base, index } => {
                 0x8B00_0000 | rm(index) | (2 << 10) | rn(base) | rd(dst)
@@ -775,6 +796,20 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             // low bit in `S`.
             Inst::StoreBatch { base, src, bytes } => {
                 0x3c80_0400 | (u32::from(*bytes) << 12) | rn(base) | rd(src)
+            }
+            Inst::StorePairBatch {
+                base,
+                first,
+                second,
+                advance,
+            } => STP_Q_POST | advance.field() | rt2(second) | rn(base) | rd(first),
+            Inst::StpQ {
+                first,
+                second,
+                addr,
+            } => {
+                let imm7 = StpImm7::new(addr.scaled(Q_BYTES));
+                STP_Q_OFFSET | imm7.field() | rt2(second) | rn(&addr.base) | rd(first)
             }
             Inst::St1Lane { base, src, lane } => {
                 assert!(
@@ -815,7 +850,7 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             Inst::ReloadInt { dst, slot } => frame(0xF940_0000, rd(dst), *slot, X_BYTES),
             Inst::LdrX { dst, addr } => transfer(0xF940_0000, rd(dst), addr, X_BYTES),
             Inst::LdrS { dst, addr } => transfer(0xBD40_0000, rd(dst), addr, S_BYTES),
-            Inst::LdrW { dst, addr } => 0xB860_5800 | rm(&addr.index) | rn(&addr.base) | rd(dst),
+            Inst::Ld1rS { dst, base } => LD1R_4S | rn(base) | rd(dst),
             Inst::LdrSIndexed { dst, addr } => {
                 0xBC60_5800 | rm(&addr.index) | rn(&addr.base) | rd(dst)
             }
@@ -1127,55 +1162,6 @@ fn patch_adrp_add(code: &mut [u8], at: usize, target: usize) {
 }
 
 // =============================================================================
-// Constants
-// =============================================================================
-
-/// Try to encode an f32 as an ARM64 FMOV (vector, immediate) 8-bit value.
-///
-/// An f32 is FMOV-encodable when its bit pattern matches:
-///   `[a] [NOT(b)] [bbbbb] [cdefgh] [19 zeros]`
-/// producing imm8 = `abcdefgh`.
-///
-/// This covers values of the form `(-1)^a * 2^n * (1.0 + frac/64)`
-/// where n is in [-3, +4] and frac is in [0, 63].
-/// Common examples: 1.0, -1.0, 0.5, -0.5, 2.0, -2.0, 0.25, 1.5, etc.
-///
-/// Returns `None` for non-encodable values (including ±0.0, denormals, NaN, Inf).
-#[must_use]
-fn try_encode_fmov_imm8(val: f32) -> Option<u8> {
-    let bits = val.to_bits();
-
-    // Low 19 bits must be zero
-    if bits & 0x7_FFFF != 0 {
-        return None;
-    }
-
-    // ±0.0 is not FMOV-encodable (would require b=0 giving exp=0 which is denormal)
-    if bits & 0x7FFF_FFFF == 0 {
-        return None;
-    }
-
-    // bits[29:25] must all equal b, where NOT(b) = bit[30]
-    let not_b = (bits >> 30) & 1;
-    let b = not_b ^ 1;
-    let rep5 = if b == 1 { 0x1F } else { 0x00 };
-    let actual = (bits >> 25) & 0x1F;
-    if actual != rep5 {
-        return None;
-    }
-
-    let a = (bits >> 31) & 1;
-    let c = (bits >> 24) & 1;
-    let d = (bits >> 23) & 1;
-    let e = (bits >> 22) & 1;
-    let f = (bits >> 21) & 1;
-    let g = (bits >> 20) & 1;
-    let h = (bits >> 19) & 1;
-    let imm8 = (a << 7) | (b << 6) | (c << 5) | (d << 4) | (e << 3) | (f << 2) | (g << 1) | h;
-    Some(imm8 as u8)
-}
-
-// =============================================================================
 // Constant Pool Support
 // =============================================================================
 
@@ -1337,12 +1323,12 @@ fn pooled(b: &mut Builder<Neon>, entry: PoolEntry) -> Result<Value<Vector>, Comp
     Ok(define(b, |dst| Inst::LoadConst { dst, addr }))
 }
 
-/// `value` in every lane: zero, an `fmov` immediate, or a pool entry.
+/// `bits` in every lane: a modified immediate (`movi`, `mvni`, or `fmov`),
+/// or a pool entry.
 fn splat(b: &mut Builder<Neon>, bits: u32) -> Result<Value<Vector>, CompileError> {
-    match (bits, try_encode_fmov_imm8(f32::from_bits(bits))) {
-        (0, _) => Ok(define(b, |dst| Inst::Zero { dst })),
-        (_, Some(imm8)) => Ok(define(b, |dst| Inst::FmovImm { dst, imm8 })),
-        (bits, None) => pooled(b, [bits; 4]),
+    match ModImm::from_u32(bits) {
+        Some(imm) => Ok(define(b, |dst| Inst::ModImm { dst, imm })),
+        None => pooled(b, [bits; 4]),
     }
 }
 
@@ -1531,11 +1517,8 @@ impl IsaBackend for Neon {
             Inst::Mov { .. } => 0x10a_0000_0000,
             Inst::DupLane0 { .. } => 0x10b_0000_0000,
             Inst::UmovW { .. } => 0x10c_0000_0000,
-            Inst::InsFirst { .. } => 0x10d_0000_0000,
-            Inst::InsLane { .. } => 0x10e_0000_0000,
             Inst::MvnW { .. } => 0x10f_0000_0000,
-            Inst::Zero { .. } => 0x110_0000_0000,
-            Inst::FmovImm { .. } => 0x111_0000_0000,
+            Inst::ModImm { imm, .. } => 0x110_0000_0000 | imm.form() as u64,
             Inst::Index { .. } => 0x112_0000_0000,
             Inst::Advance { .. } => 0x113_0000_0000,
             Inst::Coordinate { .. } => 0x114_0000_0000,
@@ -1561,7 +1544,6 @@ impl IsaBackend for Neon {
             Inst::ReloadInt { .. } => 0x128_0000_0000,
             Inst::LdrX { .. } => 0x129_0000_0000,
             Inst::LdrS { .. } => 0x12a_0000_0000,
-            Inst::LdrW { .. } => 0x12b_0000_0000,
             Inst::LdrSIndexed { .. } => 0x12c_0000_0000,
             Inst::B { .. } => 0x12d_0000_0000,
             Inst::CbzFar { .. } => 0x12e_0000_0000,
@@ -1573,6 +1555,10 @@ impl IsaBackend for Neon {
             Inst::FcvtzsScaled { .. } => 0x134_0000_0000,
             Inst::Shrn { .. } => 0x135_0000_0000,
             Inst::Shrn2 { .. } => 0x136_0000_0000,
+            Inst::StpQ { .. } => 0x137_0000_0000,
+            Inst::StorePairBatch { .. } => 0x138_0000_0000,
+            Inst::Ld1rS { .. } => 0x139_0000_0000,
+            Inst::Fmls { .. } => 0x13a_0000_0000,
         }
     }
     type Constant = PoolEntry;
@@ -1751,6 +1737,14 @@ impl IsaBackend for Neon {
                 b.push(Inst::Fmla { acc, a: x, b: y });
                 result
             }
+            LaneOp::NegMulAdd(x, y, addend) => {
+                let acc = b.tie(addend);
+                let result = acc.write();
+                b.push(Inst::Fmls { acc, a: x, b: y });
+                result
+            }
+            LaneOp::BitAndNot(a, c) => alu(b, Alu::Bic, a, c),
+            LaneOp::BitOrNot(a, c) => alu(b, Alu::Orn, a, c),
             // `cond ? if_true : if_false`, bit by bit: starts as `bsl` (`cond`
             // tied), and the allocator may re-tie to `bit` (`if_false`) or
             // `bif` (`if_true`) when `cond` stays live and an arm dies.
@@ -1780,48 +1774,51 @@ impl IsaBackend for Neon {
             LaneOp::Shift(ShiftOp::Sar, src, amount) => {
                 define(b, |dst| Inst::Sshr { dst, src, amount })
             }
-            // `ldr s, [block, #4·element]`, then spread.
+            // At zero displacement, `ld1r` loads and replicates in one
+            // instruction; otherwise `ldr s, [block, #4·element]` then `dup`.
             LaneOp::Uniform { base, element } => {
                 let addr = reach(b, base, element, S_BYTES)?;
+                if addr.offset == 0 {
+                    return Ok(define(b, |dst| Inst::Ld1rS {
+                        dst,
+                        base: addr.base,
+                    }));
+                }
                 let loaded = define(b, |dst| Inst::LdrS { dst, addr });
                 define(b, |dst| Inst::DupLane0 { dst, src: loaded })
             }
-            // Four scalar loads: NEON has no gather. The indices are floats,
-            // so they are truncated first, and each lane is extracted,
-            // loaded and inserted.
+            // Four scalar loads straight into vector `s` registers, combined in
+            // a `zip1` tree so loaded values never cross through GP registers.
             LaneOp::Gather { base, index } => {
                 let indices = lanewise(b, Lanewise::Fcvtzs, index);
-                let mut gathered = None;
-                for lane in 0..4 {
+                let load_lane = |b: &mut Builder<Neon>, lane| {
                     let at = define(b, |dst| Inst::UmovW {
                         dst,
                         src: indices,
                         lane,
                     });
                     let addr = MemIndexed { base, index: at };
-                    let word = define(b, |dst| Inst::LdrW { dst, addr });
-                    gathered = Some(match gathered {
-                        None => define(b, |dst| Inst::InsFirst { dst, src: word }),
-                        Some(so_far) => {
-                            let v = b.tie(so_far);
-                            let result = v.write();
-                            b.push(Inst::InsLane { v, lane, src: word });
-                            result
-                        }
-                    });
-                }
-                gathered.expect("a gather has four lanes")
+                    define(b, |dst| Inst::LdrSIndexed { dst, addr })
+                };
+                let s0 = load_lane(b, 0);
+                let s1 = load_lane(b, 1);
+                let lo = alu(b, Alu::Zip1S, s0, s1);
+                let s2 = load_lane(b, 2);
+                let s3 = load_lane(b, 3);
+                let hi = alu(b, Alu::Zip1S, s2, s3);
+                alu(b, Alu::Zip1D, lo, hi)
             }
             // One element, the same in every lane: the index is lane 0,
-            // truncated.
+            // truncated, added scaled into an element address and replicated by
+            // `ld1r`.
             LaneOp::Broadcast { base, index } => {
-                let at = scalar_index(b, index);
-                let addr = MemIndexed { base, index: at };
-                let loaded = define(b, |dst| Inst::LdrSIndexed { dst, addr });
-                define(b, |dst| Inst::DupLane0 { dst, src: loaded })
+                let index = scalar_index(b, index);
+                let base = define(b, |dst| Inst::AddLsl2 { dst, base, index });
+                define(b, |dst| Inst::Ld1rS { dst, base })
             }
-            // The row's sixteen bytes, from the word lane 0 of the index names.
-            LaneOp::TableRow { base, index } => {
+            // The row's sixteen bytes, or a provably contiguous 4-lane vector
+            // load, from the word lane 0 of the index names.
+            LaneOp::TableRow { base, index } | LaneOp::LoadContiguous { base, index } => {
                 let index = scalar_index(b, index);
                 let base = define(b, |dst| Inst::AddLsl2 { dst, base, index });
                 let addr = Mem { base, offset: 0 };
@@ -1912,29 +1909,48 @@ impl IsaBackend for Neon {
         values: &[Self::Lane],
         lanes: u32,
     ) -> Value<Pointer> {
-        let (&value, rest) = values
+        let (&first, rest) = values
             .split_first()
             .expect("a column writes at least one vector");
         if u64::from(lanes) == Self::FILE.vector_bytes() / u64::from(S_BYTES) {
+            let Some((&second, tail)) = rest.split_first() else {
+                let base = b.tie(base);
+                let next = base.write();
+                b.push(Inst::StoreBatch {
+                    base,
+                    src: first,
+                    bytes: Q_BYTES as u8,
+                });
+                return next;
+            };
+            let advance = StpImm7::new(u32::try_from(values.len()).expect("batch count fits u32"));
             // All stores are disjoint. Address later vectors by displacement,
-            // so only one instruction reads and updates the loop cursor.
-            for (offset, &src) in (1..).zip(rest) {
+            // pairing adjacent ones into `stp`, so only one instruction reads
+            // and updates the loop cursor. Since `advance` fits `StpImm7`
+            // (<= 63 vectors), every pair offset fits `StpImm7` as well.
+            let (pairs, remainder) = tail.as_chunks::<2>();
+            let mut offset = 2 * Q_BYTES;
+            for &[a, c] in pairs {
+                b.push(Inst::StpQ {
+                    first: a,
+                    second: c,
+                    addr: Mem { base, offset },
+                });
+                offset += 2 * Q_BYTES;
+            }
+            if let &[last] = remainder {
                 b.push(Inst::StrQ {
-                    src,
-                    addr: Mem {
-                        base,
-                        offset: offset * Q_BYTES,
-                    },
+                    src: last,
+                    addr: Mem { base, offset },
                 });
             }
-            let bytes = u8::try_from(values.len() * Q_BYTES as usize)
-                .expect("positive post-index fits imm9");
             let base = b.tie(base);
             let next = base.write();
-            b.push(Inst::StoreBatch {
+            b.push(Inst::StorePairBatch {
                 base,
-                src: value,
-                bytes,
+                first,
+                second,
+                advance,
             });
             return next;
         }
@@ -1945,7 +1961,7 @@ impl IsaBackend for Neon {
             next = base.write();
             b.push(Inst::St1Lane {
                 base,
-                src: value,
+                src: first,
                 lane,
             });
         }
@@ -2070,10 +2086,7 @@ impl IsaBackend for Neon {
     fn rematerializable(inst: &Inst<Selected>) -> bool {
         matches!(
             inst,
-            Inst::Zero { .. }
-                | Inst::FmovImm { .. }
-                | Inst::LoadConst { .. }
-                | Inst::AdrpAdd { .. }
+            Inst::ModImm { .. } | Inst::LoadConst { .. } | Inst::AdrpAdd { .. }
         )
     }
 
@@ -2083,7 +2096,7 @@ impl IsaBackend for Neon {
 
     fn reread(inst: &Inst<Selected>) -> Reread {
         match inst {
-            Inst::Zero { .. } | Inst::FmovImm { .. } => Reread::Idiom,
+            Inst::ModImm { .. } => Reread::Idiom,
             Inst::LoadConst { .. } => Reread::Pool,
             // Recomputable, and priced as a reload all the same: every pool
             // load reads the pool's base, so it stays carried across loops.
@@ -2206,27 +2219,28 @@ mod tests {
         // Encodable values — imm8 derived from ARM ARM bit layout:
         //   f32 = [a][NOT(b)][bbbbb][cdefgh][19 zeros]
         //   imm8 = a:b:c:d:e:f:g:h
-        assert_eq!(try_encode_fmov_imm8(2.0), Some(0x00)); // 0x40000000
-        assert_eq!(try_encode_fmov_imm8(0.5), Some(0x60)); // 0x3F000000
-        assert_eq!(try_encode_fmov_imm8(1.0), Some(0x70)); // 0x3F800000
-        assert_eq!(try_encode_fmov_imm8(1.5), Some(0x78)); // 0x3FC00000
-        assert_eq!(try_encode_fmov_imm8(-1.0), Some(0xF0)); // 0xBF800000
-        assert_eq!(try_encode_fmov_imm8(-0.5), Some(0xE0)); // 0xBF000000
-        assert_eq!(try_encode_fmov_imm8(-2.0), Some(0x80)); // 0xC0000000
-        assert_eq!(try_encode_fmov_imm8(4.0), Some(0x10)); // 0x40800000
+        let encode = |v: f32| try_encode_fmov_imm8(v.to_bits());
+        assert_eq!(encode(2.0), Some(0x00)); // 0x40000000
+        assert_eq!(encode(0.5), Some(0x60)); // 0x3F000000
+        assert_eq!(encode(1.0), Some(0x70)); // 0x3F800000
+        assert_eq!(encode(1.5), Some(0x78)); // 0x3FC00000
+        assert_eq!(encode(-1.0), Some(0xF0)); // 0xBF800000
+        assert_eq!(encode(-0.5), Some(0xE0)); // 0xBF000000
+        assert_eq!(encode(-2.0), Some(0x80)); // 0xC0000000
+        assert_eq!(encode(4.0), Some(0x10)); // 0x40800000
 
         // More encodable values
-        assert_eq!(try_encode_fmov_imm8(3.0), Some(0x08)); // 0x40400000
-        assert_eq!(try_encode_fmov_imm8(0.25), Some(0x50)); // 0x3E800000
-        assert_eq!(try_encode_fmov_imm8(0.125), Some(0x40)); // 0x3E000000
+        assert_eq!(encode(3.0), Some(0x08)); // 0x40400000
+        assert_eq!(encode(0.25), Some(0x50)); // 0x3E800000
+        assert_eq!(encode(0.125), Some(0x40)); // 0x3E000000
 
         // Non-encodable values
-        assert_eq!(try_encode_fmov_imm8(0.0), None);
-        assert_eq!(try_encode_fmov_imm8(-0.0), None);
-        assert_eq!(try_encode_fmov_imm8(0.1), None);
-        assert_eq!(try_encode_fmov_imm8(f32::NAN), None);
-        assert_eq!(try_encode_fmov_imm8(f32::INFINITY), None);
-        assert_eq!(try_encode_fmov_imm8(100.0), None);
+        assert_eq!(encode(0.0), None);
+        assert_eq!(encode(-0.0), None);
+        assert_eq!(encode(0.1), None);
+        assert_eq!(encode(f32::NAN), None);
+        assert_eq!(encode(f32::INFINITY), None);
+        assert_eq!(encode(100.0), None);
     }
 
     #[test]
@@ -2248,7 +2262,7 @@ mod tests {
             // bits[18:0] = 0
 
             let val = f32::from_bits(bits);
-            let result = try_encode_fmov_imm8(val);
+            let result = try_encode_fmov_imm8(bits);
             assert_eq!(
                 result,
                 Some(imm8),
@@ -2270,6 +2284,641 @@ mod tests {
         assert_eq!(encode(SelectForm::Bsl, 17, 25, 9), 0x6e69_1f31);
         assert_eq!(encode(SelectForm::Bit, 17, 25, 9), 0x6ea9_1f31);
         assert_eq!(encode(SelectForm::Bif, 17, 25, 9), 0x6ee9_1f31);
+    }
+
+    /// Every `MOVI`/`MVNI` modified-immediate form verified against
+    /// `clang -target arm64-apple-darwin` + `objdump -d`.
+    #[test]
+    fn mod_imm_forms_encode_as_the_assembler_says() {
+        let cases: &[(u32, u32, u32)] = &[
+            // (lane_bits, rd, expected_word)
+            (0x0000_0000, 0, 0x4f00_0400),  // movi.4s v0, #0x0
+            (0x0000_007F, 0, 0x4f03_07e0),  // movi.4s v0, #0x7f
+            (0x0000_AB00, 3, 0x4f05_2563),  // movi.4s v3, #0xab, lsl #8
+            (0x00CD_0000, 17, 0x4f06_45b1), // movi.4s v17, #0xcd, lsl #16
+            (0xFF00_0000, 31, 0x4f07_67ff), // movi.4s v31, #0xff, lsl #24
+            (0x0000_FEFF, 5, 0x4f07_c7c5),  // movi.4s v5, #0xfe, msl #8
+            (0x007F_FFFF, 7, 0x4f03_d7e7),  // movi.4s v7, #0x7f, msl #16
+            (0xFFFF_FFFF, 0, 0x6f00_0400),  // mvni.4s v0, #0x0
+            (0x7FFF_FFFF, 2, 0x6f04_6402),  // mvni.4s v2, #0x80, lsl #24
+            (0xFFFF_EDFF, 4, 0x6f00_2644),  // mvni.4s v4, #0x12, lsl #8
+            (0xFFCB_FFFF, 6, 0x6f01_4686),  // mvni.4s v6, #0x34, lsl #16
+            (0xFFFF_0000, 8, 0x6f07_c7e8),  // mvni.4s v8, #0xff, msl #8
+            (0xFF80_0000, 9, 0x6f03_d7e9),  // mvni.4s v9, #0x7f, msl #16
+            (0x0F0F_0F0F, 10, 0x4f00_e5ea), // movi.16b v10, #0x0f
+            (0x00AA_00AA, 11, 0x4f05_854b), // movi.8h v11, #0xaa
+            (0xBB00_BB00, 12, 0x4f05_a76c), // movi.8h v12, #0xbb, lsl #8
+            (0xFF55_FF55, 13, 0x6f05_854d), // mvni.8h v13, #0xaa
+            (0x44FF_44FF, 14, 0x6f05_a76e), // mvni.8h v14, #0xbb, lsl #8
+            (0xFF00_00FF, 15, 0x6f04_e72f), // movi.2d v15, #0xff0000ffff0000ff
+            (0x00FF_FF00, 16, 0x6f03_e4d0), // movi.2d v16, #0x00ffff0000ffff00
+        ];
+        for &(bits, reg, expected) in cases {
+            let imm = ModImm::from_u32(bits)
+                .unwrap_or_else(|| panic!("{bits:#010x} should encode as ModImm"));
+            assert_eq!(imm.lane_bits(), bits, "{bits:#010x} decoded mismatch");
+            assert_eq!(
+                imm.word() | reg,
+                expected,
+                "bits={bits:#010x} rd={reg} form={:?}",
+                imm.form()
+            );
+        }
+        // Non-encodable patterns must fall back to the constant pool.
+        for bits in [
+            0x1234_5678,
+            1.234_567_f32.to_bits(),
+            f32::INFINITY.to_bits(),
+            f32::NAN.to_bits(),
+            0x0102_0304,
+        ] {
+            assert_eq!(
+                ModImm::from_u32(bits),
+                None,
+                "{bits:#010x} should require constant pool"
+            );
+        }
+    }
+
+    /// Exhaustive roundtrip law: every valid `(ModImmForm, imm8)` pair decodes
+    /// to a 32-bit lane value that `ModImm::from_u32` re-encodes to an
+    /// equivalent `ModImm` with the exact same `lane_bits()`.
+    #[test]
+    fn mod_imm_exhaustive_roundtrip() {
+        const ALL_FORMS: [ModImmForm; 18] = [
+            ModImmForm::MoviLsl0,
+            ModImmForm::MoviLsl8,
+            ModImmForm::MoviLsl16,
+            ModImmForm::MoviLsl24,
+            ModImmForm::MoviH0,
+            ModImmForm::MoviH8,
+            ModImmForm::MoviMsl8,
+            ModImmForm::MoviMsl16,
+            ModImmForm::MoviByte,
+            ModImmForm::Fmov,
+            ModImmForm::MvniLsl0,
+            ModImmForm::MvniLsl8,
+            ModImmForm::MvniLsl16,
+            ModImmForm::MvniLsl24,
+            ModImmForm::MvniH0,
+            ModImmForm::MvniH8,
+            ModImmForm::MvniMsl8,
+            ModImmForm::MvniMsl16,
+        ];
+        for form in ALL_FORMS {
+            for imm8 in 0..=255u8 {
+                let original = ModImm::from_parts(form, imm8);
+                let bits = original.lane_bits();
+                let reencoded = ModImm::from_u32(bits).unwrap_or_else(|| {
+                    panic!("{form:?} imm8={imm8:#04x} -> {bits:#010x} failed to re-encode")
+                });
+                assert_eq!(
+                    reencoded.lane_bits(),
+                    bits,
+                    "{form:?} imm8={imm8:#04x} -> {bits:#010x} re-encoded to {reencoded:?}"
+                );
+            }
+        }
+        for nibble in 0..16u8 {
+            let imm8 = nibble | (nibble << 4);
+            let original = ModImm::from_parts(ModImmForm::MoviMask64, imm8);
+            let bits = original.lane_bits();
+            let reencoded = ModImm::from_u32(bits)
+                .unwrap_or_else(|| panic!("MoviMask64 imm8={imm8:#04x} failed to re-encode"));
+            assert_eq!(reencoded.lane_bits(), bits);
+        }
+    }
+
+    /// `STP Q` (post-index and signed-offset), `LD1R {Vt.4S}, [Xn]`, and
+    /// `ZIP1 .4S`/`.2D` verified against `clang -target arm64-apple-darwin` +
+    /// `objdump -d` on both low and high registers.
+    #[test]
+    fn stp_ld1r_and_zip1_encode_as_the_assembler_says() {
+        let stp_post = |t1: u32, t2: u32, n: u32, vectors: u32| {
+            STP_Q_POST | StpImm7::new(vectors).field() | (t2 << 10) | (n << 5) | t1
+        };
+        let stp_off = |t1: u32, t2: u32, n: u32, offset: u32| {
+            let imm7 = StpImm7::new(scaled(offset, Q_BYTES));
+            STP_Q_OFFSET | imm7.field() | (t2 << 10) | (n << 5) | t1
+        };
+        assert_eq!(stp_post(0, 1, 0, 2), 0xac81_0400); // stp q0, q1, [x0], #32
+        assert_eq!(stp_post(17, 25, 9, 4), 0xac82_6531); // stp q17, q25, [x9], #64
+        assert_eq!(stp_post(2, 3, 1, 2), 0xac81_0c22); // stp q2, q3, [x1], #32
+        assert_eq!(stp_off(2, 3, 1, 32), 0xad01_0c22); // stp q2, q3, [x1, #32]
+        assert_eq!(stp_off(2, 3, 1, 1008), 0xad1f_8c22); // stp q2, q3, [x1, #1008]
+
+        let ld1r = |t: u32, n: u32| LD1R_4S | (n << 5) | t;
+        assert_eq!(ld1r(0, 0), 0x4d40_c800); // ld1r {v0.4s}, [x0]
+        assert_eq!(ld1r(17, 9), 0x4d40_c931); // ld1r {v17.4s}, [x9]
+        assert_eq!(ld1r(31, 17), 0x4d40_ca3f); // ld1r {v31.4s}, [x17]
+
+        let alu_word = |op: Alu, d: u32, n: u32, m: u32| op as u32 | d | (n << 5) | (m << 16);
+        assert_eq!(alu_word(Alu::Zip1S, 0, 1, 2), 0x4e82_3820);
+        assert_eq!(alu_word(Alu::Zip1S, 17, 25, 9), 0x4e89_3b31);
+        assert_eq!(alu_word(Alu::Zip1D, 0, 1, 2), 0x4ec2_3820);
+        assert_eq!(alu_word(Alu::Zip1D, 17, 25, 9), 0x4ec9_3b31);
+    }
+
+    #[test]
+    #[should_panic(expected = "an STP positive imm7 holds at most 63 vectors")]
+    fn stp_imm7_refuses_overflow_into_sign_bit() {
+        let _ = StpImm7::new(64);
+    }
+
+    /// `splat()` materializes bit/int immediates via `Inst::ModImm` with zero
+    /// pool entries, `rematerializable == true`, `reads_pool == false`, and
+    /// `reread == Reread::Idiom`.
+    #[test]
+    fn splat_movi_mvni_constants_are_zero_memory_rematerializable_idioms() {
+        let (mut b, _) = Builder::<Neon>::new();
+        Neon::enter(&mut b);
+        let immediate_bits = [
+            0x0000_0000u32,
+            0xFFFF_FFFF,
+            127,
+            0x007F_FFFF,
+            0xFF00_0000,
+            0x8000_0000,
+            0x7FFF_FFFF,
+            0x0000_FFFF,
+            0x0F0F_0F0F,
+            0xFFFF_0000,
+            0xFF80_0000,
+            0xFF00_00FF,
+            0x00FF_FF00,
+        ];
+        for bits in immediate_bits {
+            let _ = splat(&mut b, bits).expect("splat");
+            assert!(
+                b.ends_rematerializable(),
+                "{bits:#010x} must be rematerializable"
+            );
+        }
+        Neon::ret(&mut b);
+        let f = b.finish();
+        assert!(
+            f.constants.entries.is_empty(),
+            "MOVI/MVNI immediates must not allocate constant pool entries"
+        );
+        let insts = &f.blocks[0].insts;
+        // [0]=Enter, [1]=AdrpAdd, [2..2+N]=ModImm, last=Ret
+        for (i, &bits) in immediate_bits.iter().enumerate() {
+            let inst = &insts[2 + i].inst;
+            assert!(
+                matches!(inst, Inst::ModImm { imm, .. } if imm.lane_bits() == bits),
+                "expected ModImm for {bits:#010x}"
+            );
+            assert!(Neon::rematerializable(inst));
+            assert!(!Neon::reads_pool(inst));
+            assert_eq!(Neon::reread(inst), Reread::Idiom);
+        }
+    }
+
+    /// `Neon::store` emits `StoreBatch` for 1 vector, post-indexed `STP` for 2,
+    /// `StrQ` + post-indexed `STP` for 3, and paired `StpQ` + post-indexed
+    /// `STP` for 4 and 5.
+    #[test]
+    fn store_pairs_full_vector_batches_cleanly() {
+        let build_store = |count: usize| {
+            let (mut b, entry) = Builder::<Neon>::new();
+            Neon::enter(&mut b);
+            let mut vals = Vec::new();
+            for i in 0..count {
+                vals.push(splat(&mut b, i as u32).expect("const"));
+            }
+            let _ = Neon::store(&mut b, entry.out, &vals, 4);
+            Neon::ret(&mut b);
+            b.finish()
+        };
+
+        let f1 = build_store(1);
+        let s1 = &f1.blocks[0].insts[3..f1.blocks[0].insts.len() - 1];
+        assert_eq!(s1.len(), 1);
+        assert!(matches!(s1[0].inst, Inst::StoreBatch { bytes: 16, .. }));
+
+        let f2 = build_store(2);
+        let s2 = &f2.blocks[0].insts[4..f2.blocks[0].insts.len() - 1];
+        assert_eq!(s2.len(), 1);
+        assert!(matches!(
+            s2[0].inst,
+            Inst::StorePairBatch { advance, .. } if advance == StpImm7::new(2)
+        ));
+
+        let f3 = build_store(3);
+        let s3 = &f3.blocks[0].insts[5..f3.blocks[0].insts.len() - 1];
+        assert_eq!(s3.len(), 2);
+        assert!(matches!(
+            s3[0].inst,
+            Inst::StrQ {
+                addr: Mem { offset: 32, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            s3[1].inst,
+            Inst::StorePairBatch { advance, .. } if advance == StpImm7::new(3)
+        ));
+
+        let f4 = build_store(4);
+        let s4 = &f4.blocks[0].insts[6..f4.blocks[0].insts.len() - 1];
+        assert_eq!(s4.len(), 2);
+        assert!(matches!(
+            s4[0].inst,
+            Inst::StpQ {
+                addr: Mem { offset: 32, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            s4[1].inst,
+            Inst::StorePairBatch { advance, .. } if advance == StpImm7::new(4)
+        ));
+
+        let f5 = build_store(5);
+        let s5 = &f5.blocks[0].insts[7..f5.blocks[0].insts.len() - 1];
+        assert_eq!(s5.len(), 3);
+        assert!(matches!(
+            s5[0].inst,
+            Inst::StpQ {
+                addr: Mem { offset: 32, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            s5[1].inst,
+            Inst::StrQ {
+                addr: Mem { offset: 64, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            s5[2].inst,
+            Inst::StorePairBatch { advance, .. } if advance == StpImm7::new(5)
+        ));
+    }
+
+    /// `LaneOp::Uniform` emits `Ld1rS` whenever `addr.offset == 0` (element 0
+    /// and page-aligned offsets past `MAX_IMM12`), and `LdrS` + `DupLane0`
+    /// otherwise; `LaneOp::Broadcast` emits `AddLsl2` + `Ld1rS`; `LaneOp::Gather`
+    /// loads directly into vector `S` regs and combines via a `Zip1S`/`Zip1D` tree.
+    #[test]
+    fn uniform_broadcast_and_gather_select_expected_neon_sequences() {
+        let build_op = |make: fn(&mut Builder<Neon>, Entry)| {
+            let (mut b, entry) = Builder::<Neon>::new();
+            Neon::enter(&mut b);
+            make(&mut b, entry);
+            Neon::ret(&mut b);
+            b.finish()
+        };
+
+        let fu0 = build_op(|b, entry| {
+            let _ = Neon::lane(
+                b,
+                LaneOp::Uniform {
+                    base: entry.ctx,
+                    element: 0,
+                },
+            )
+            .expect("u0");
+        });
+        let u0 = &fu0.blocks[0].insts[2..fu0.blocks[0].insts.len() - 1];
+        assert_eq!(u0.len(), 1);
+        assert!(matches!(u0[0].inst, Inst::Ld1rS { .. }));
+
+        let fu1 = build_op(|b, entry| {
+            let _ = Neon::lane(
+                b,
+                LaneOp::Uniform {
+                    base: entry.ctx,
+                    element: 1,
+                },
+            )
+            .expect("u1");
+        });
+        let u1 = &fu1.blocks[0].insts[2..fu1.blocks[0].insts.len() - 1];
+        assert_eq!(u1.len(), 2);
+        assert!(matches!(
+            u1[0].inst,
+            Inst::LdrS {
+                addr: Mem { offset: 4, .. },
+                ..
+            }
+        ));
+        assert!(matches!(u1[1].inst, Inst::DupLane0 { .. }));
+
+        let fu4096 = build_op(|b, entry| {
+            let _ = Neon::lane(
+                b,
+                LaneOp::Uniform {
+                    base: entry.ctx,
+                    element: 4096,
+                },
+            )
+            .expect("u4096");
+        });
+        let u4096 = &fu4096.blocks[0].insts[2..fu4096.blocks[0].insts.len() - 1];
+        assert_eq!(u4096.len(), 2);
+        assert!(matches!(u4096[0].inst, Inst::AddImmHi { .. }));
+        assert!(matches!(u4096[1].inst, Inst::Ld1rS { .. }));
+
+        let fbcast = build_op(|b, entry| {
+            let idx = splat(b, 0).expect("idx");
+            let _ = Neon::lane(
+                b,
+                LaneOp::Broadcast {
+                    base: entry.ctx,
+                    index: idx,
+                },
+            )
+            .expect("bcast");
+        });
+        let bcast = &fbcast.blocks[0].insts[2..fbcast.blocks[0].insts.len() - 1];
+        // [0]=ModImm(0), [1]=FcvtzsX, [2]=AddLsl2, [3]=Ld1rS
+        assert_eq!(bcast.len(), 4);
+        assert!(matches!(bcast[1].inst, Inst::FcvtzsX { .. }));
+        assert!(matches!(bcast[2].inst, Inst::AddLsl2 { .. }));
+        assert!(matches!(bcast[3].inst, Inst::Ld1rS { .. }));
+
+        let fgather = build_op(|b, entry| {
+            let idx = splat(b, 0).expect("idx");
+            let _ = Neon::lane(
+                b,
+                LaneOp::Gather {
+                    base: entry.ctx,
+                    index: idx,
+                },
+            )
+            .expect("gather");
+        });
+        let gather = &fgather.blocks[0].insts[2..fgather.blocks[0].insts.len() - 1];
+        // [0]=ModImm(0), [1]=Fcvtzs, then 4*(UmovW+LdrSIndexed) + 2*Zip1S + Zip1D = 12 gather insts
+        assert_eq!(gather.len(), 13);
+        let ldr_s_indexed = gather
+            .iter()
+            .filter(|p| matches!(p.inst, Inst::LdrSIndexed { .. }))
+            .count();
+        let zip1_s = gather
+            .iter()
+            .filter(|p| matches!(p.inst, Inst::Alu { op: Alu::Zip1S, .. }))
+            .count();
+        let zip1_d = gather
+            .iter()
+            .filter(|p| matches!(p.inst, Inst::Alu { op: Alu::Zip1D, .. }))
+            .count();
+        assert_eq!(ldr_s_indexed, 4);
+        assert_eq!(zip1_s, 2);
+        assert_eq!(zip1_d, 1);
+    }
+
+    /// Run `LinearScan` + `asm::assemble` on a hand-built `Function<Neon>` that
+    /// exercises `ModImm`, `Ld1rS`, `AddLsl2` + `Ld1rS`, `Gather` (`LdrSIndexed`
+    /// with `Zip1S` and `Zip1D`), `StpQ` (signed offset), and `StorePairBatch`
+    /// (post-index), and verify the actual assembled 32-bit machine words
+    /// emitted by `Inst::encode` (not just the bitfield helpers).
+    #[test]
+    fn assembled_machine_words_match_arm64_encodings() {
+        use crate::emit::{asm, regalloc};
+        use crate::pass::Pass;
+        use pixelflow_search::egraph::decision::SearchModel;
+
+        let (mut b, entry) = Builder::<Neon>::new();
+        Neon::enter(&mut b);
+        let mask = splat(&mut b, 0x007F_FFFF).expect("msl16");
+        let ones = splat(&mut b, 0xFFFF_FFFF).expect("mvni0");
+        let u0 = Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 0,
+            },
+        )
+        .expect("u0");
+        let bcast = Neon::lane(
+            &mut b,
+            LaneOp::Broadcast {
+                base: entry.ctx,
+                index: mask,
+            },
+        )
+        .expect("bcast");
+        let gath = Neon::lane(
+            &mut b,
+            LaneOp::Gather {
+                base: entry.ctx,
+                index: ones,
+            },
+        )
+        .expect("gather");
+        let sum = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Add, u0, bcast)).expect("sum");
+        // Store 4 vectors so both `StpQ` (+32) and `StorePairBatch` (+64) emit.
+        let _ = Neon::store(&mut b, entry.out, &[u0, bcast, gath, sum], 4);
+        Neon::ret(&mut b);
+
+        let mut function = b.finish();
+        function.scheduled.push(0);
+        let pool = regalloc::resource::Pool::<Neon>::mint();
+        let mut frame = regalloc::resource::Frame::empty(Neon::FILE.vector_bytes());
+        let frame_bytes = regalloc::resource::FrameBytes::pending();
+        let prices = SearchModel::default();
+        let mut allocated = regalloc::LinearScan {
+            pool: &pool,
+            frame: &mut frame,
+            frame_bytes: &frame_bytes,
+            prices: &prices,
+        }
+        .run(function)
+        .expect("allocate");
+        let program = allocated.program();
+        let assembled = asm::assemble(&program, |emitted, out| Neon::encode(&emitted.inst, out));
+
+        let (chunks, rest) = assembled.code.as_chunks::<4>();
+        assert!(rest.is_empty(), "AArch64 instructions are 4-byte aligned");
+        let words: Vec<u32> = chunks.iter().map(|&c| u32::from_le_bytes(c)).collect();
+
+        const RD_MASK: u32 = 0x1F;
+        const TWO_REG_MASK: u32 = 0x03FF;
+        const THREE_REG_MASK: u32 = 0x001F_03FF;
+        const STP_REG_MASK: u32 = 0x0000_7FFF;
+
+        // `movi.4s v, #0x7f, msl #16` and `mvni.4s v, #0`
+        assert!(words.iter().any(|&w| (w & !RD_MASK) == 0x4f03_d7e0));
+        assert!(words.iter().any(|&w| (w & !RD_MASK) == 0x6f00_0400));
+        // `ld1r.4s {v}, [x]` (both Uniform offset 0 and Broadcast)
+        assert_eq!(
+            words
+                .iter()
+                .filter(|&&w| (w & !TWO_REG_MASK) == LD1R_4S)
+                .count(),
+            2
+        );
+        // `ldr s, [x, w, uxtw #2]`, `zip1.4s`, `zip1.2d`
+        assert_eq!(
+            words
+                .iter()
+                .filter(|&&w| (w & !THREE_REG_MASK) == 0xBC60_5800)
+                .count(),
+            4
+        );
+        assert_eq!(
+            words
+                .iter()
+                .filter(|&&w| (w & !THREE_REG_MASK) == Alu::Zip1S as u32)
+                .count(),
+            2
+        );
+        assert_eq!(
+            words
+                .iter()
+                .filter(|&&w| (w & !THREE_REG_MASK) == Alu::Zip1D as u32)
+                .count(),
+            1
+        );
+        // `stp q, q, [x, #32]` (imm7 = 2 -> 0xad01_0000) and
+        // `stp q, q, [x], #64` (imm7 = 4 -> 0xac82_0000)
+        assert!(
+            words
+                .iter()
+                .any(|&w| (w & !STP_REG_MASK) == (STP_Q_OFFSET | StpImm7::new(2).field())),
+            "expected stp q, q, [x, #32] in {words:#010x?}"
+        );
+        assert!(
+            words
+                .iter()
+                .any(|&w| (w & !STP_REG_MASK) == (STP_Q_POST | StpImm7::new(4).field())),
+            "expected stp q, q, [x], #64 in {words:#010x?}"
+        );
+    }
+
+    /// `fmls Vd.4S, Vn.4S, Vm.4S` and `bic`/`orn Vd.16B, Vn.16B, Vm.16B`
+    /// assembled through `Neon::lane` -> `LinearScan` -> `Neon::encode`
+    /// (exercising `Inst::Fmls` and `Inst::Alu` directly, not duplicated opcode
+    /// literals), verified against `clang -target arm64-apple-darwin` + `objdump -d`.
+    #[test]
+    fn fmls_bic_and_orn_encode_as_the_assembler_says() {
+        use crate::emit::{asm, regalloc};
+        use crate::pass::Pass;
+        use pixelflow_search::egraph::decision::SearchModel;
+
+        // First verify the register-bitfield reference encodings from clang on
+        // low (`v0, v1, v2`) and high (`v17, v25, v9`) registers.
+        let expected_word = |base: u32, d: u32, n: u32, m: u32| {
+            base | (d & 0x1F) | ((n & 0x1F) << 5) | ((m & 0x1F) << 16)
+        };
+        assert_eq!(expected_word(0x4EA0_CC00, 0, 1, 2), 0x4ea2_cc20);
+        assert_eq!(expected_word(0x4EA0_CC00, 17, 25, 9), 0x4ea9_cf31);
+        assert_eq!(expected_word(Alu::Bic as u32, 0, 1, 2), 0x4e62_1c20);
+        assert_eq!(expected_word(Alu::Bic as u32, 17, 25, 9), 0x4e69_1f31);
+        assert_eq!(expected_word(Alu::Orn as u32, 0, 1, 2), 0x4ee2_1c20);
+        assert_eq!(expected_word(Alu::Orn as u32, 17, 25, 9), 0x4ee9_1f31);
+
+        // Now assemble real `Inst::Fmls`, `Inst::Alu(Alu::Bic)`, and
+        // `Inst::Alu(Alu::Orn)` through `Neon::encode` and verify the exact
+        // 32-bit machine words produced for the allocator-assigned registers.
+        let (mut b, entry) = Builder::<Neon>::new();
+        Neon::enter(&mut b);
+        let a = Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 0,
+            },
+        )
+        .expect("a");
+        let x = Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 1,
+            },
+        )
+        .expect("x");
+        let acc = Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 2,
+            },
+        )
+        .expect("acc");
+        let fmls = Neon::lane(&mut b, LaneOp::NegMulAdd(a, x, acc)).expect("fmls");
+        let bic = Neon::lane(&mut b, LaneOp::BitAndNot(fmls, a)).expect("bic");
+        let orn = Neon::lane(&mut b, LaneOp::BitOrNot(bic, x)).expect("orn");
+        let _ = Neon::store(&mut b, entry.out, &[orn], 4);
+        Neon::ret(&mut b);
+
+        let mut function = b.finish();
+        function.scheduled.push(0);
+        let pool = regalloc::resource::Pool::<Neon>::mint();
+        let mut frame = regalloc::resource::Frame::empty(Neon::FILE.vector_bytes());
+        let frame_bytes = regalloc::resource::FrameBytes::pending();
+        let prices = SearchModel::default();
+        let mut allocated = regalloc::LinearScan {
+            pool: &pool,
+            frame: &mut frame,
+            frame_bytes: &frame_bytes,
+            prices: &prices,
+        }
+        .run(function)
+        .expect("allocate");
+        let program = allocated.program();
+        let assembled = asm::assemble(&program, |emitted, out| Neon::encode(&emitted.inst, out));
+        let (chunks, rest) = assembled.code.as_chunks::<4>();
+        assert!(rest.is_empty(), "AArch64 instructions are 4-byte aligned");
+        let words: Vec<u32> = chunks.iter().map(|&c| u32::from_le_bytes(c)).collect();
+
+        let (mut saw_fmls, mut saw_bic, mut saw_orn) = (false, false, false);
+        for item in &program.text {
+            let asm::Item::Inst(emitted) = item else {
+                continue;
+            };
+            match &emitted.inst {
+                Inst::Fmls { acc, a, b } => {
+                    let want = expected_word(
+                        0x4EA0_CC00,
+                        u32::from(acc.number()),
+                        u32::from(a.number()),
+                        u32::from(b.number()),
+                    );
+                    assert_eq!(emitted.inst.encode(), want);
+                    assert!(words.contains(&want), "missing fmls word {want:#010x}");
+                    saw_fmls = true;
+                }
+                Inst::Alu {
+                    op: Alu::Bic,
+                    dst,
+                    a,
+                    b,
+                } => {
+                    let want = expected_word(
+                        0x4E60_1C00,
+                        u32::from(dst.number()),
+                        u32::from(a.number()),
+                        u32::from(b.number()),
+                    );
+                    assert_eq!(emitted.inst.encode(), want);
+                    assert!(words.contains(&want), "missing bic word {want:#010x}");
+                    saw_bic = true;
+                }
+                Inst::Alu {
+                    op: Alu::Orn,
+                    dst,
+                    a,
+                    b,
+                } => {
+                    let want = expected_word(
+                        0x4EE0_1C00,
+                        u32::from(dst.number()),
+                        u32::from(a.number()),
+                        u32::from(b.number()),
+                    );
+                    assert_eq!(emitted.inst.encode(), want);
+                    assert!(words.contains(&want), "missing orn word {want:#010x}");
+                    saw_orn = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_fmls && saw_bic && saw_orn);
     }
 }
 

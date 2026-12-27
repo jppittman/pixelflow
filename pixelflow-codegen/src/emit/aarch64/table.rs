@@ -38,6 +38,30 @@ impl Imm12 {
     }
 }
 
+/// Non-negative 7-bit signed immediate for AArch64 `STP`/`LDP` of `Q`
+/// registers, counting 16-byte vectors (`0..=63`, reaching `+1008` bytes).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(in crate::emit) struct StpImm7(u8);
+
+impl StpImm7 {
+    /// # Panics
+    ///
+    /// If `vectors` is past [`MAX_STP_IMM7`]: bit 6 is the sign bit of the
+    /// 7-bit signed field, so a larger value would encode a negative offset.
+    pub(super) fn new(vectors: u32) -> Self {
+        assert!(
+            vectors <= MAX_STP_IMM7,
+            "an STP positive imm7 holds at most {MAX_STP_IMM7} vectors, not {vectors}"
+        );
+        Self(vectors as u8)
+    }
+
+    /// The `imm7` bitfield placed at bit 15 of an `STP`/`LDP` word.
+    pub(super) fn field(self) -> u32 {
+        u32::from(self.0) << 15
+    }
+}
+
 /// Two-source vector operations: `dst = a ⊗ b` across all lanes. The
 /// discriminant is the opcode with its register fields clear.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -45,6 +69,10 @@ impl Imm12 {
 pub(in crate::emit) enum Alu {
     ZipLow = 0x4e40_3800,
     ZipHigh = 0x4e40_7800,
+    /// `zip1 dst.4s, a.4s, b.4s`: interleave low two 32-bit lanes of each source.
+    Zip1S = 0x4E80_3800,
+    /// `zip1 dst.2d, a.2d, b.2d`: interleave low 64-bit halves of each source.
+    Zip1D = 0x4EC0_3800,
     UzpH = 0x4e40_1800,
     TrnH = 0x4e40_2800,
     AddH = 0x4e60_8400,
@@ -68,7 +96,11 @@ pub(in crate::emit) enum Alu {
     Fcmeq = 0x4E20_E400,
     AddI32 = 0x4EA0_8400,
     And = 0x4E20_1C00,
+    /// `bic dst.16b, a.16b, b.16b`: `a & !b`.
+    Bic = 0x4E60_1C00,
     Orr = 0x4EA0_1C00,
+    /// `orn dst.16b, a.16b, b.16b`: `a | !b`.
+    Orn = 0x4EE0_1C00,
     SubI32 = 0x6EA0_8400,
     /// The low half of the product.
     MulI32 = 0x4EA0_9C00,
@@ -136,6 +168,283 @@ pub(in crate::emit) enum SelectForm {
     Bif = 0x6EE0_1C00,
 }
 
+/// The ARM64 Advanced SIMD modified-immediate forms (`Q = 1`, 128-bit) that
+/// broadcast one 32-bit pattern across all four lanes of `Vd.4S`.
+///
+/// The discriminant is the instruction word with `a:b:c`, `d:e:f:g:h` and `Rd`
+/// clear (`0x4F00_0400 | (op << 29) | (cmode << 12)`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(in crate::emit) enum ModImmForm {
+    /// `movi vd.4s, #imm8` (`op = 0, cmode = 0000`): `0x0000_00xx`.
+    MoviLsl0 = 0x4F00_0400,
+    /// `movi vd.4s, #imm8, lsl #8` (`op = 0, cmode = 0010`): `0x0000_xx00`.
+    MoviLsl8 = 0x4F00_2400,
+    /// `movi vd.4s, #imm8, lsl #16` (`op = 0, cmode = 0100`): `0x00xx_0000`.
+    MoviLsl16 = 0x4F00_4400,
+    /// `movi vd.4s, #imm8, lsl #24` (`op = 0, cmode = 0110`): `0xxx_0000`.
+    MoviLsl24 = 0x4F00_6400,
+    /// `movi vd.8h, #imm8` (`op = 0, cmode = 1000`): `0x00xx_00xx`.
+    MoviH0 = 0x4F00_8400,
+    /// `movi vd.8h, #imm8, lsl #8` (`op = 0, cmode = 1010`): `0xxx00_xx00`.
+    MoviH8 = 0x4F00_A400,
+    /// `movi vd.4s, #imm8, msl #8` (`op = 0, cmode = 1100`): `0x0000_xxFF`.
+    MoviMsl8 = 0x4F00_C400,
+    /// `movi vd.4s, #imm8, msl #16` (`op = 0, cmode = 1101`): `0x00xx_FFFF`.
+    MoviMsl16 = 0x4F00_D400,
+    /// `movi vd.16b, #imm8` (`op = 0, cmode = 1110`): `0xxxxx_xxxx`.
+    MoviByte = 0x4F00_E400,
+    /// `fmov vd.4s, #imm8` (`op = 0, cmode = 1111`): 8-bit float immediate.
+    Fmov = 0x4F00_F400,
+    /// `mvni vd.4s, #imm8` (`op = 1, cmode = 0000`): `!(0x0000_00xx)`.
+    MvniLsl0 = 0x6F00_0400,
+    /// `mvni vd.4s, #imm8, lsl #8` (`op = 1, cmode = 0010`): `!(0x0000_xx00)`.
+    MvniLsl8 = 0x6F00_2400,
+    /// `mvni vd.4s, #imm8, lsl #16` (`op = 1, cmode = 0100`): `!(0x00xx_0000)`.
+    MvniLsl16 = 0x6F00_4400,
+    /// `mvni vd.4s, #imm8, lsl #24` (`op = 1, cmode = 0110`): `!(0xxx_0000)`.
+    MvniLsl24 = 0x6F00_6400,
+    /// `mvni vd.8h, #imm8` (`op = 1, cmode = 1000`): `!(0x00xx_00xx)`.
+    MvniH0 = 0x6F00_8400,
+    /// `mvni vd.8h, #imm8, lsl #8` (`op = 1, cmode = 1010`): `!(0xxx00_xx00)`.
+    MvniH8 = 0x6F00_A400,
+    /// `mvni vd.4s, #imm8, msl #8` (`op = 1, cmode = 1100`): `!(0x0000_xxFF)`.
+    MvniMsl8 = 0x6F00_C400,
+    /// `mvni vd.4s, #imm8, msl #16` (`op = 1, cmode = 1101`): `!(0x00xx_FFFF)`.
+    MvniMsl16 = 0x6F00_D400,
+    /// `movi vd.2d, #imm64` (`op = 1, cmode = 1110`): each byte of the lane is
+    /// `0x00` or `0xFF`, repeated across both 32-bit halves of each 64-bit lane.
+    MoviMask64 = 0x6F00_E400,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum LaneShape {
+    Lsl0,
+    Lsl8,
+    Lsl16,
+    Lsl24,
+    Msl8,
+    Msl16,
+    Half0,
+    Half8,
+}
+
+impl LaneShape {
+    const fn direct(self) -> ModImmForm {
+        match self {
+            Self::Lsl0 => ModImmForm::MoviLsl0,
+            Self::Lsl8 => ModImmForm::MoviLsl8,
+            Self::Lsl16 => ModImmForm::MoviLsl16,
+            Self::Lsl24 => ModImmForm::MoviLsl24,
+            Self::Msl8 => ModImmForm::MoviMsl8,
+            Self::Msl16 => ModImmForm::MoviMsl16,
+            Self::Half0 => ModImmForm::MoviH0,
+            Self::Half8 => ModImmForm::MoviH8,
+        }
+    }
+
+    const fn inverted(self) -> ModImmForm {
+        match self {
+            Self::Lsl0 => ModImmForm::MvniLsl0,
+            Self::Lsl8 => ModImmForm::MvniLsl8,
+            Self::Lsl16 => ModImmForm::MvniLsl16,
+            Self::Lsl24 => ModImmForm::MvniLsl24,
+            Self::Msl8 => ModImmForm::MvniMsl8,
+            Self::Msl16 => ModImmForm::MvniMsl16,
+            Self::Half0 => ModImmForm::MvniH0,
+            Self::Half8 => ModImmForm::MvniH8,
+        }
+    }
+}
+
+/// Try to match `bits` against one of the direct/inverted 32-bit or 16-bit
+/// `MOVI`/`MVNI` lane shapes.
+fn try_lane_shape(bits: u32) -> Option<(LaneShape, u8)> {
+    if bits & 0xFFFF_FF00 == 0 {
+        return Some((LaneShape::Lsl0, bits as u8));
+    }
+    if bits & 0xFFFF_00FF == 0 {
+        return Some((LaneShape::Lsl8, (bits >> 8) as u8));
+    }
+    if bits & 0xFF00_FFFF == 0 {
+        return Some((LaneShape::Lsl16, (bits >> 16) as u8));
+    }
+    if bits & 0x00FF_FFFF == 0 {
+        return Some((LaneShape::Lsl24, (bits >> 24) as u8));
+    }
+    if bits & 0xFFFF_00FF == 0x0000_00FF {
+        return Some((LaneShape::Msl8, (bits >> 8) as u8));
+    }
+    if bits & 0xFF00_FFFF == 0x0000_FFFF {
+        return Some((LaneShape::Msl16, (bits >> 16) as u8));
+    }
+    let lo = bits as u16;
+    let hi = (bits >> 16) as u16;
+    if lo == hi {
+        if lo & 0xFF00 == 0 {
+            return Some((LaneShape::Half0, lo as u8));
+        }
+        if lo & 0x00FF == 0 {
+            return Some((LaneShape::Half8, (lo >> 8) as u8));
+        }
+    }
+    None
+}
+
+/// Try to encode an IEEE-754 `f32` bit pattern as an ARM64 `FMOV` (vector,
+/// immediate) 8-bit value (`abcdefgh`).
+///
+/// An `f32` is `FMOV`-encodable when its bit pattern matches:
+///   `[a][NOT(b)][bbbbb][cdefgh][19 zeros]`
+/// covering `(-1)^a * 2^n * (1.0 + frac/64)` for `n in -3..=4`, `frac in 0..=63`.
+/// Returns `None` for non-encodable values (including ±0.0, denormals, NaN, Inf).
+#[must_use]
+pub(super) fn try_encode_fmov_imm8(bits: u32) -> Option<u8> {
+    if bits & 0x7_FFFF != 0 {
+        return None;
+    }
+    // ±0.0 is not FMOV-encodable (b=0 would decode as exponent 0, a denormal).
+    if bits & 0x7FFF_FFFF == 0 {
+        return None;
+    }
+    let not_b = (bits >> 30) & 1;
+    let b = not_b ^ 1;
+    let rep5 = if b == 1 { 0x1F } else { 0x00 };
+    if (bits >> 25) & 0x1F != rep5 {
+        return None;
+    }
+    let a = (bits >> 31) & 1;
+    let cdefgh = (bits >> 19) & 0x3F;
+    Some(((a << 7) | (b << 6) | cdefgh) as u8)
+}
+
+/// A repeating 32-bit lane constant materializable by a single zero-memory
+/// 128-bit ARM64 Advanced SIMD modified-immediate instruction (`MOVI`, `MVNI`,
+/// or `FMOV`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(in crate::emit) struct ModImm {
+    form: ModImmForm,
+    imm8: u8,
+}
+
+impl ModImm {
+    /// Construct a `ModImm` for `bits`, or `None` when the constant must live
+    /// in the constant pool.
+    #[must_use]
+    pub(super) fn from_u32(bits: u32) -> Option<Self> {
+        if let Some(imm8) = try_encode_fmov_imm8(bits) {
+            return Some(Self {
+                form: ModImmForm::Fmov,
+                imm8,
+            });
+        }
+        if let Some((shape, imm8)) = try_lane_shape(bits) {
+            return Some(Self {
+                form: shape.direct(),
+                imm8,
+            });
+        }
+        if let Some((shape, imm8)) = try_lane_shape(!bits) {
+            return Some(Self {
+                form: shape.inverted(),
+                imm8,
+            });
+        }
+        let byte = bits as u8;
+        if bits == u32::from_le_bytes([byte; 4]) {
+            return Some(Self {
+                form: ModImmForm::MoviByte,
+                imm8: byte,
+            });
+        }
+        let bytes = bits.to_le_bytes();
+        if bytes.iter().all(|&b| b == 0x00 || b == 0xFF) {
+            let mut nibble = 0u8;
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == 0xFF {
+                    nibble |= 1 << i;
+                }
+            }
+            return Some(Self {
+                form: ModImmForm::MoviMask64,
+                imm8: nibble | (nibble << 4),
+            });
+        }
+        None
+    }
+
+    pub(super) fn form(self) -> ModImmForm {
+        self.form
+    }
+
+    /// The instruction word with `Rd` clear.
+    pub(super) fn word(self) -> u32 {
+        let abc = u32::from(self.imm8 >> 5);
+        let defgh = u32::from(self.imm8 & 0x1F);
+        self.form as u32 | (abc << 16) | (defgh << 5)
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_parts(form: ModImmForm, imm8: u8) -> Self {
+        if form == ModImmForm::MoviMask64 {
+            assert_eq!(
+                imm8 & 0x0F,
+                imm8 >> 4,
+                "MoviMask64 splats 32-bit lanes only when both nibbles match"
+            );
+        }
+        Self { form, imm8 }
+    }
+
+    /// The exact 32-bit value placed in every lane of `Vd.4S` by this
+    /// modified-immediate instruction.
+    #[cfg(test)]
+    pub(super) fn lane_bits(self) -> u32 {
+        let v = u32::from(self.imm8);
+        match self.form {
+            ModImmForm::MoviLsl0 => v,
+            ModImmForm::MoviLsl8 => v << 8,
+            ModImmForm::MoviLsl16 => v << 16,
+            ModImmForm::MoviLsl24 => v << 24,
+            ModImmForm::MoviH0 => v | (v << 16),
+            ModImmForm::MoviH8 => (v << 8) | (v << 24),
+            ModImmForm::MoviMsl8 => (v << 8) | 0x0000_00FF,
+            ModImmForm::MoviMsl16 => (v << 16) | 0x0000_FFFF,
+            ModImmForm::MoviByte => u32::from_le_bytes([self.imm8; 4]),
+            ModImmForm::Fmov => {
+                let a = u32::from(self.imm8 >> 7);
+                let b = u32::from((self.imm8 >> 6) & 1);
+                let not_b = b ^ 1;
+                let rep5 = if b == 1 { 0x1F } else { 0x00 };
+                let cdefgh = u32::from(self.imm8 & 0x3F);
+                (a << 31) | (not_b << 30) | (rep5 << 25) | (cdefgh << 19)
+            }
+            ModImmForm::MvniLsl0 => !v,
+            ModImmForm::MvniLsl8 => !(v << 8),
+            ModImmForm::MvniLsl16 => !(v << 16),
+            ModImmForm::MvniLsl24 => !(v << 24),
+            ModImmForm::MvniH0 => !(v | (v << 16)),
+            ModImmForm::MvniH8 => !((v << 8) | (v << 24)),
+            ModImmForm::MvniMsl8 => !((v << 8) | 0x0000_00FF),
+            ModImmForm::MvniMsl16 => !((v << 16) | 0x0000_FFFF),
+            ModImmForm::MoviMask64 => u32::from_le_bytes(core::array::from_fn(|i| {
+                if (self.imm8 >> i) & 1 != 0 {
+                    0xFF
+                } else {
+                    0x00
+                }
+            })),
+        }
+    }
+}
+
+/// `stp qt1, qt2, [xn, #imm]` (signed offset, scaled by 16): registers and `imm7` clear.
+pub(super) const STP_Q_OFFSET: u32 = 0xAD00_0000;
+/// `stp qt1, qt2, [xn], #imm` (post-index, scaled by 16): registers and `imm7` clear.
+pub(super) const STP_Q_POST: u32 = 0xAC80_0000;
+/// `ld1r {vt.4s}, [xn]`: load one 32-bit element and replicate to all four lanes.
+pub(super) const LD1R_4S: u32 = 0x4D40_C800;
+
 /// Bytes moved by a `q` (128-bit vector) access — also the scale of its offset.
 pub(super) const Q_BYTES: u32 = 16;
 /// Bytes moved by an `x` (64-bit general/pointer) access.
@@ -144,6 +453,8 @@ pub(super) const X_BYTES: u32 = 8;
 pub(super) const S_BYTES: u32 = 4;
 /// The largest value a 12-bit scaled immediate holds.
 pub(super) const MAX_IMM12: u32 = 4095;
+/// The largest non-negative value a 7-bit signed `STP`/`LDP` immediate holds.
+pub(super) const MAX_STP_IMM7: u32 = 63;
 
 /// An address spelled `[base, #offset]` — the scaled-immediate addressing mode.
 ///

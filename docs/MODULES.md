@@ -20,13 +20,14 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 
 | Owner | Look here for |
 | --- | --- |
-| [pixelflow-compiler](../pixelflow-compiler/intent.md) | Macro entry points and when the arguments of a kernel are available |
-| [Parser](../pixelflow-compiler/src/parser/intent.md) | Recognition of tokens, source locations and syntax errors |
-| [AST](../pixelflow-compiler/src/ast/intent.md) | Declarations, expressions, names and the vocabulary passed between stages |
-| [Semantics](../pixelflow-compiler/src/sema/intent.md) | Whole-block validation, type constraints and admissible calls |
-| [Lowering](../pixelflow-compiler/src/lower/intent.md) | One walk over checked entries with a construction site for each stage |
-| [Macro emission](../pixelflow-compiler/src/emit/intent.md) | Rust constructors and the interface exposed to callers |
-| [Stage tests](../pixelflow-compiler/src/tests/intent.md) | Internal checks at pass boundaries |
+| [pixelflow-compiler](../pixelflow-compiler/intent.md) | Proc-macro entry points (`kernel!`, `kernel_raw!`) delegating to `pixelflow-frontend` |
+| [pixelflow-frontend](../pixelflow-frontend/intent.md) | Standalone `.pf` language front end for both proc-macros and AOT compilation |
+| [Parser](../pixelflow-frontend/src/parser/intent.md) | Recognition of tokens, source locations and syntax errors |
+| [AST](../pixelflow-frontend/src/ast/intent.md) | Declarations, expressions, names and the vocabulary passed between stages |
+| [Semantics](../pixelflow-frontend/src/sema/intent.md) | Whole-block validation, type constraints and admissible calls |
+| [Lowering](../pixelflow-frontend/src/lower/intent.md) | One walk over checked entries with a construction site for each stage |
+| [Macro emission](../pixelflow-frontend/src/emit/intent.md) | Rust constructors and the interface exposed to callers |
+| [Stage tests](../pixelflow-frontend/src/tests/intent.md) | Internal checks at pass boundaries |
 | [pixelflow-ir](../pixelflow-ir/intent.md) | Immutable DAG, signatures, argument identity, binders, linking and spatial dependencies |
 
 ## Equivalence and cost
@@ -57,6 +58,7 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | [Program](../pixelflow-codegen/src/program/intent.md) | Definition ownership, scope nesting and memory layout |
 | [Guards](../pixelflow-codegen/src/guards/intent.md) | Which control paths demand a use of a value |
 | [ISA](../pixelflow-codegen/src/isa/intent.md) | Detecting admissible CPU instruction sets for the running process |
+| [Linker](../pixelflow-codegen/src/linker/intent.md) | `v1alpha1` KernelRef ABI, wire IR codec, static/dynamic linking, and native object emission/loading |
 | [Native emission](../pixelflow-codegen/src/emit/intent.md) | Selecting CPU operations and emitting executable code |
 | [Register allocation](../pixelflow-codegen/src/emit/regalloc/intent.md) | Live ranges, physical locations, spills and reloads |
 | [Metal](../pixelflow-codegen/src/metal/intent.md) | Metal shaders, pipeline resources and dispatch |
@@ -135,6 +137,7 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | Owner | Look here for |
 | --- | --- |
 | [xtask](../xtask/intent.md) | ISA test matrix, application bundling and launch diagnostics |
+| [pfc](../pfc/intent.md) | Standalone `.pf` AOT compiler CLI emitting `.o`, `.dylib`, and `.so` artifacts |
 | [desloppify](../desloppify/intent.md) | Rule-driven review and reporting |
 | [Review](../desloppify/src/review/intent.md) | Rule execution, module context and review orchestration |
 | [Rule](../desloppify/src/rule/intent.md) | Validating the review contract and required context |

@@ -3,6 +3,7 @@
 use super::*;
 use crate::joint::factorial::{Table, classes};
 use census::Case;
+pub(in crate::joint::train::attention) mod objective;
 pub(super) mod platform;
 pub(super) mod price;
 pub(super) mod priced;
@@ -15,6 +16,9 @@ struct Direction {
     complement: bool,
 }
 impl Direction {
+    fn control(&self) -> Control<'_> {
+        (&self.row, &self.scope)
+    }
     fn toggle(&self, p: &mut Local) {
         let same = |g: &Gate| g.row == self.row && g.scope == self.scope;
         let i = p.gates.iter().position(same).unwrap_or_else(|| {
@@ -152,65 +156,200 @@ struct Plan {
     axes: [Direction; 2],
     inputs: Vec<usize>,
 }
-fn plans(inputs: &[Support], mode: Mode, seed: u64) -> Vec<Plan> {
-    let mut rng = Rng(seed);
-    let mut jobs = vec![];
-    let mut todo: Vec<_> = inputs
-        .iter()
-        .filter(|k| !k.keys.is_empty())
-        .filter_map(|k| {
-            let pair = k.pick(mode);
-            if pair.is_none() {
-                eprintln!("no sampled complemented probe for {}", k.row);
-            }
-            pair
-        })
-        .collect();
-    rng.shuffle(&mut todo);
-    todo.sort_by_key(|(_, set)| Reverse(set.len()));
-    while let Some((x, a)) = todo.pop() {
-        let partners: Vec<_> = todo
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, b))| !a.is_disjoint(b))
-            .map(|(j, _)| j)
-            .collect();
-        let (y, b) = if partners.is_empty() {
-            // A sparse row still receives a complete contrast. Pick the
-            // second axis from a different trained row where possible.
-            inputs
-                .iter()
-                .filter(|s| s.row != x.row && !s.keys.is_empty())
-                .filter_map(|s| s.pick(mode))
-                .max_by_key(|(_, b)| a.intersection(b).count())
-                .expect("no second row")
-        } else {
-            todo.remove(partners[rng.next() as usize % partners.len()])
-        };
-        let mut common: Vec<_> = a.intersection(&b).copied().collect();
-        rng.shuffle(&mut common);
-        let mut rest: Vec<_> = a.symmetric_difference(&b).copied().collect();
-        rng.shuffle(&mut rest);
-        // Even disjoint directions need one observed case each. They cannot
-        // demonstrate an interaction without both firing in one continuation.
-        if common.is_empty() {
-            let matches = |i: &usize| a.contains(i) != a.contains(&rest[0]);
-            let other = rest
-                .iter()
-                .position(matches)
-                .expect("empty contrast direction");
-            rest.swap(1, other);
+struct Guidance<'a> {
+    deps: &'a Dependencies,
+    cases: usize,
+}
+impl Guidance<'_> {
+    // Freeze support and pair order before either matched arm updates evidence.
+    fn matched(&self, inputs: &[Support], generation: usize) -> [(Mode, Vec<Plan>); 2] {
+        let mut modes = [Mode::Static(generation), Mode::Local(generation)];
+        if generation == 1 {
+            modes.reverse();
         }
-        let mut chosen = common;
-        chosen.extend(rest);
-        chosen.truncate(5);
-        assert!(!chosen.is_empty());
-        jobs.push(Plan {
-            axes: [x, y],
-            inputs: chosen,
-        });
+        let tasks = modes.map(|mode| (mode, self.plans(inputs, mode)));
+        let [(_, first), (_, second)] = &tasks;
+        assert_eq!(
+            first.len(),
+            second.len(),
+            "different budgets across matched policies"
+        );
+        for (a, b) in first.iter().zip(second) {
+            assert_eq!(a.inputs, b.inputs, "case mismatch across matched policies");
+            assert_eq!(
+                a.axes.each_ref().map(Direction::control),
+                b.axes.each_ref().map(Direction::control),
+                "different axes across matched policies"
+            );
+        }
+        tasks
     }
-    jobs
+    fn plans(&self, inputs: &[Support], mode: Mode) -> Vec<Plan> {
+        const SITES: usize = 5;
+        let generation = match mode {
+            Mode::Static(g) | Mode::Local(g) => g,
+        };
+        let deps = self.deps;
+        let cases = self.cases;
+        let mut rng = Rng(142 + generation as u64);
+        let mut jobs = vec![];
+        let mut todo: Vec<_> = inputs
+            .iter()
+            .filter(|k| !k.keys.is_empty())
+            .filter_map(|k| {
+                let pair = k.pick(mode);
+                if pair.is_none() {
+                    eprintln!("no sampled complemented probe for {}", k.row);
+                }
+                pair
+            })
+            .collect();
+        rng.shuffle(&mut todo);
+        todo.sort_by_key(|(_, set)| Reverse(set.len()));
+        let names: Vec<_> = todo.iter().map(|d| d.0.control()).collect();
+        let ranked = deps.ranked(&names, cases);
+        let mut pairs = Vec::new();
+        let mut taken = BTreeSet::new();
+        for (i, j, _) in ranked {
+            if pairs.len() >= todo.len() / 4 {
+                break;
+            }
+            if taken.contains(&i) || taken.contains(&j) {
+                continue;
+            }
+            let ((x, a), (y, b)) = (&todo[i], &todo[j]);
+            if a.union(b)
+                .any(|&k| deps.signal(x.control(), y.control(), k).is_some())
+            {
+                taken.extend([i, j]);
+                pairs.push((todo[i].clone(), todo[j].clone()));
+            }
+        }
+        todo = todo
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, p)| (!taken.contains(&i)).then_some(p))
+            .collect();
+        while let Some((x, a)) = todo.pop() {
+            let partners: Vec<_> = todo
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, b))| !a.is_disjoint(b))
+                .map(|(j, _)| j)
+                .collect();
+            let (y, b) = if partners.is_empty() {
+                // A sparse row still receives a complete contrast. Pick the
+                // second axis from a different trained row where possible.
+                inputs
+                    .iter()
+                    .filter(|s| s.row != x.row && !s.keys.is_empty())
+                    .filter_map(|s| s.pick(mode))
+                    .max_by_key(|(_, b)| a.intersection(b).count())
+                    .expect("no second row")
+            } else {
+                todo.remove(partners[rng.next() as usize % partners.len()])
+            };
+            pairs.push(((x, a), (y, b)));
+        }
+        for ((x, a), (y, b)) in pairs {
+            let mut common: Vec<_> = a.intersection(&b).copied().collect();
+            rng.shuffle(&mut common);
+            let mut rest: Vec<_> = a.symmetric_difference(&b).copied().collect();
+            rng.shuffle(&mut rest);
+            // Even disjoint directions need one observed case each. They cannot
+            // demonstrate an interaction without both firing in one continuation.
+            if common.is_empty() {
+                let matches = |i: &usize| a.contains(i) != a.contains(&rest[0]);
+                let other = rest
+                    .iter()
+                    .position(matches)
+                    .expect("empty contrast direction");
+                rest.swap(1, other);
+            }
+            let mut chosen = common;
+            chosen.extend(rest);
+            // Reserve one shared case even if five higher-priority signals
+            // touch only one axis. Disjoint probes already have one case each.
+            if !a.is_disjoint(&b) {
+                chosen.sort_by_key(|&i| Reverse(deps.signal(x.control(), y.control(), i)));
+                let shared = chosen
+                    .iter()
+                    .position(|i| a.contains(i) && b.contains(i))
+                    .expect("missing common support");
+                if shared >= SITES {
+                    chosen.swap(SITES - 1, shared);
+                }
+            }
+            chosen.truncate(SITES);
+            assert!(!chosen.is_empty());
+            jobs.push(Plan {
+                axes: [x, y],
+                inputs: chosen,
+            });
+        }
+        jobs
+    }
+}
+
+// During a coverage replay, retain the ordered inputs of the two consumers.
+// A query at an unrelated member of the same scope is not a training example.
+type SeenInputs = BTreeMap<usize, [BTreeSet<Vec<Key>>; 2]>;
+#[derive(Default)]
+struct Reads(Arc<Mutex<SeenInputs>>);
+impl Reads {
+    fn observe(&self, model: &SearchModel, case: &Case, names: [Control; 2]) -> SearchModel {
+        let [(a, scope), (b, other)] = names;
+        assert_eq!(scope, other);
+        let scope = scope.to_owned();
+        let rows = [a.to_owned(), b.to_owned()];
+        let i = case.index;
+        let sink = Arc::clone(&self.0);
+        let paths = case.keys[&scope]
+            .iter()
+            .map(|(k, _)| k.path.clone())
+            .collect::<BTreeSet<_>>();
+        let project = move |probe: &Probe<'_>| {
+            paths
+                .iter()
+                .filter_map(|path| {
+                    probe(path).map(|token| Key {
+                        path: path.clone(),
+                        token,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        if scope == "frame" {
+            // One inherited prior applies to both stages of this frame.
+            return model.clone().observe_focus(move |s, q| {
+                if s == "frame" {
+                    let keys = project(q);
+                    let mut data = sink.lock().expect("frame read receipt");
+                    for set in data.entry(i).or_default() {
+                        set.insert(keys.clone());
+                    }
+                }
+            });
+        }
+        let rows = Arc::new(rows);
+        model.clone().observe_local_reads(move |s, q| {
+            if s != scope {
+                return None;
+            }
+            let keys = project(q);
+            let sink = Arc::clone(&sink);
+            let rows = Arc::clone(&rows);
+            Some(Arc::new(move |name| {
+                if let Some(j) = rows.iter().position(|r| r == name) {
+                    sink.lock()
+                        .expect("coefficient receipt")
+                        .entry(i)
+                        .or_default()[j]
+                        .insert(keys.clone());
+                }
+            }))
+        })
+    }
 }
 
 struct Lab<'a> {
@@ -219,7 +358,7 @@ struct Lab<'a> {
     aux: Option<Corpus>,
 }
 const ROUNDS: usize = 24;
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Outcome {
     ids: [usize; 4],
     charged: Vec<Value>,
@@ -227,6 +366,56 @@ struct Outcome {
     clocks: [Vec<i128>; 4],
     changes: [usize; 4],
     cost: [i64; 4],
+}
+fn medians(ids: [usize; 4], clocks: &[Vec<i128>; 4]) -> [i128; 4] {
+    if ids == [0; 4] {
+        return [1; 4];
+    }
+    ids.map(|id| {
+        let mut a: Vec<_> = (0..4)
+            .filter(|&k| ids[k] == id)
+            .flat_map(|k| clocks[k].iter().copied())
+            .collect();
+        assert!(
+            a.len() >= ROUNDS && a.len().is_multiple_of(ROUNDS),
+            "incomplete clocks"
+        );
+        a.sort_unstable();
+        a[a.len() / 2]
+            .checked_add(a[a.len() / 2 - 1])
+            .expect("median overflow")
+    })
+}
+
+struct Intervention<'a> {
+    case: usize,
+    axes: [Control<'a>; 2],
+}
+
+impl Outcome {
+    fn observe(&self, deps: &mut Dependencies, intervention: Intervention<'_>) {
+        let Intervention { case, axes } = intervention;
+        for (bit, source) in [(1, axes[0]), (2, axes[1])] {
+            for i in [0, 3 ^ bit] {
+                let j = i ^ bit;
+                let (a, b) = (&self.seen[i], &self.seen[j]);
+                deps.record(
+                    Contrast {
+                        source,
+                        case,
+                        identical: self.ids[i] == self.ids[j],
+                        counts: [&a.counts, &b.counts],
+                    },
+                    |r| a.changed.contains_key(r) || b.changed.contains_key(r),
+                );
+            }
+        }
+    }
+}
+struct Measurement<'a> {
+    seed: u64,
+    seen: [Arc<Mutex<census::Visit>>; 4],
+    capture: Option<(&'a Reads, [Control<'a>; 2])>,
 }
 impl Lab<'_> {
     fn trial(&mut self, case: &Case, policy: &[Local; 4], seed: u64) -> Outcome {
@@ -241,16 +430,32 @@ impl Lab<'_> {
             let model = census::at(policy[k].clone(), prior).model();
             census::observe(model, seen[k].clone())
         });
-        self.measure(case, &models, seen, seed)
+        self.measure(
+            case,
+            &models,
+            Measurement {
+                seen,
+                seed,
+                capture: None,
+            },
+        )
     }
 
     fn measure(
         &mut self,
         case: &Case,
         models: &[SearchModel; 4],
-        seen: [Arc<Mutex<census::Visit>>; 4],
-        seed: u64,
+        measurement: Measurement<'_>,
     ) -> Outcome {
+        let Measurement {
+            seed,
+            seen,
+            capture,
+        } = measurement;
+        assert!(
+            capture.is_none() || !case.auxiliary,
+            "pair calibration requires a CPU scene"
+        );
         let i = case.index;
         let mut extra = self.aux.as_mut();
         let mut charged = vec![];
@@ -263,7 +468,7 @@ impl Lab<'_> {
             let src = &self.sources[i];
             assert_eq!(src.name, case.name);
             let mut corners = models.each_ref().map(|m| self.job.compile(src, m));
-            let ids = classes(&corners, |a, b| a.image == b.image && a.changed(b) == 0);
+            let ids = classes(&corners, Program::same);
             charged = corners.iter().map(|c| c.log.clone()).collect();
             let changed = std::array::from_fn(|i| corners[0].changed(&corners[i]));
             let measured = if ids == [0; 4] {
@@ -274,8 +479,15 @@ impl Lab<'_> {
             // Finish all four clocks before a coverage replay can warm caches
             // or change the relative order of the timed compilations.
             for k in 0..4 {
-                self.job
-                    .verify_coverage(src, &models[k], &corners[k], seen[k].clone());
+                let traced = capture
+                    .filter(|_| k == 3)
+                    .map(|(reads, names)| reads.observe(&models[k], case, names));
+                self.job.verify_coverage(
+                    src,
+                    traced.as_ref().unwrap_or(&models[k]),
+                    &corners[k],
+                    seen[k].clone(),
+                );
             }
             measured
         };
@@ -307,21 +519,7 @@ impl Lab<'_> {
         let cost = if ids == [0; 4] {
             [0; 4]
         } else {
-            let t = ids.map(|id| {
-                let mut a: Vec<_> = (0..4)
-                    .filter(|&k| ids[k] == id)
-                    .flat_map(|k| clocks[k].iter().copied())
-                    .collect();
-                assert!(
-                    a.len() >= ROUNDS && a.len().is_multiple_of(ROUNDS),
-                    "incomplete clocks"
-                );
-                a.sort_unstable();
-                a[a.len() / 2] + a[a.len() / 2 - 1]
-            });
-            let best = *t.iter().min().unwrap();
-            assert!(best > 0);
-            t.map(|v| i64::try_from((v - best) * 1_000_000 / best).expect("regret overflow"))
+            regret(medians(ids, &clocks))
         };
         Outcome {
             ids,
@@ -332,6 +530,15 @@ impl Lab<'_> {
             cost,
         }
     }
+}
+
+fn regret(t: [i128; 4]) -> [i64; 4] {
+    let best = *t.iter().min().unwrap();
+    assert!(best > 0);
+    t.map(|v| {
+        i64::try_from((v - best).checked_mul(1_000_000).expect("regret overflow") / best)
+            .expect("regret overflow")
+    })
 }
 
 // Differentiate the one-hot loss table in GF(2), then contract with
@@ -371,6 +578,13 @@ impl Plan {
             let seed = bank.next;
             bank.next += 1;
             let result = bank.lab.trial(c, &alternatives, seed);
+            result.observe(
+                &mut bank.deps,
+                Intervention {
+                    case: i,
+                    axes: self.axes.each_ref().map(Direction::control),
+                },
+            );
             let change = gains(result.cost);
             for j in 0..4 {
                 scores[j] = scores[j].checked_add(change[j]).unwrap();
@@ -402,6 +616,7 @@ impl Plan {
     }
 }
 struct Batch<'a> {
+    deps: Dependencies,
     lab: Lab<'a>,
     cases: &'a [Case],
     next: u64,
@@ -473,6 +688,7 @@ pub(super) fn fit(dir: &Path) {
         aux,
     };
     let mut batch = Batch {
+        deps: Default::default(),
         lab,
         cases: &cases,
         next: 78111,
@@ -480,37 +696,33 @@ pub(super) fn fit(dir: &Path) {
     };
     let mut direct = initial.clone();
     let mut fixed = initial;
-    for (pass, mode) in [
-        Mode::Static(0),
-        Mode::Local(0),
-        Mode::Local(1),
-        Mode::Static(1),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let generation = match mode {
-            Mode::Static(n) | Mode::Local(n) => n as u64,
-        };
-        let tasks = plans(&inputs, mode, 142 + generation);
-        batch.next = 78111 + generation * 10000;
-        let p = if matches!(mode, Mode::Static(_)) {
-            &mut fixed
-        } else {
-            &mut direct
-        };
-        for (i, plan) in tasks.iter().enumerate() {
-            eprintln!(
-                "pass {pass} paired intervention {i}/{} {} {} gates {}",
-                tasks.len(),
-                plan.axes[0].row,
-                plan.axes[1].row,
-                p.gates.len()
-            );
-            writeln!(batch.out, "{}", json!({"pass":pass,"trial":i})).unwrap();
-            plan.train(p, &mut batch);
+    for generation in 0..2 {
+        let scheduled = Guidance {
+            deps: &batch.deps,
+            cases: cases.len(),
         }
-        save(dir, &format!("step-{pass}.json"), p);
+        .matched(&inputs, generation);
+        for (side, (mode, tasks)) in scheduled.into_iter().enumerate() {
+            let pass = generation * 2 + side;
+            batch.next = 78111 + generation as u64 * 10000;
+            let p = if matches!(mode, Mode::Static(_)) {
+                &mut fixed
+            } else {
+                &mut direct
+            };
+            for (i, plan) in tasks.iter().enumerate() {
+                eprintln!(
+                    "pass {pass} paired intervention {i}/{} {} {} gates {}",
+                    tasks.len(),
+                    plan.axes[0].row,
+                    plan.axes[1].row,
+                    p.gates.len()
+                );
+                writeln!(batch.out, "{}", json!({"pass":pass,"trial":i})).unwrap();
+                plan.train(p, &mut batch);
+            }
+            save(dir, &format!("step-{pass}.json"), p);
+        }
     }
     save(dir, "rows-static.json", &fixed);
     save(dir, "rows.json", &direct);
@@ -592,6 +804,123 @@ mod tests {
                 .is_none()
         );
     }
+    #[test]
+    fn matched_arms_keep_the_same_cases_and_discovered_pair() {
+        let inputs = ["a", "b", "c", "d"].map(|row| Support {
+            row: row.into(),
+            keys: vec![Coordinate {
+                scope: "scope".into(),
+                key: Key {
+                    path: vec![1],
+                    token: 31,
+                },
+                present: [0, 1].into(),
+                absent: (0..8).collect(),
+            }],
+        });
+        let mut deps = Dependencies::default();
+        let empty = BTreeMap::new();
+        let visited = [("c", 1)].into();
+        deps.record(
+            Contrast {
+                source: ("a", "scope"),
+                case: 7,
+                identical: true,
+                counts: [&empty, &visited],
+            },
+            |_| true,
+        );
+        let [(_, local), (_, fixed)] = Guidance {
+            deps: &deps,
+            cases: 8,
+        }
+        .matched(&inputs, 1);
+        assert_eq!(local[0].inputs[0], 7);
+        assert_eq!(local[0].inputs, fixed[0].inputs);
+        assert!(
+            local[0]
+                .axes
+                .iter()
+                .all(|d| d.key.is_some() && d.complement)
+        );
+        assert!(
+            fixed[0]
+                .axes
+                .iter()
+                .all(|d| d.key.is_none() && !d.complement)
+        );
+        let mut pair = local[0].axes.each_ref().map(|d| d.row.as_str());
+        pair.sort();
+        assert_eq!(pair, ["a", "c"]);
+    }
+
+    #[test]
+    fn one_sided_signals_cannot_crowd_out_shared_support() {
+        let inputs = ["a", "b"].map(|row| Support {
+            row: row.into(),
+            keys: vec![Coordinate {
+                scope: "scope".into(),
+                key: Key {
+                    path: vec![1],
+                    token: 31,
+                },
+                present: if row == "a" {
+                    (0..6).collect()
+                } else {
+                    [5].into()
+                },
+                absent: BTreeSet::new(),
+            }],
+        });
+        let mut deps = Dependencies::default();
+        let empty = BTreeMap::new();
+        let visited = [("b", 1)].into();
+        for case in 0..5 {
+            deps.record(
+                Contrast {
+                    source: ("a", "scope"),
+                    case,
+                    identical: true,
+                    counts: [&empty, &visited],
+                },
+                |_| true,
+            );
+        }
+        let [(_, fixed), (_, local)] = Guidance {
+            deps: &deps,
+            cases: 6,
+        }
+        .matched(&inputs, 0);
+        for plans in [fixed, local] {
+            assert_eq!(plans[0].inputs.len(), 5);
+            assert!(plans[0].inputs.contains(&5));
+        }
+    }
+
+    #[test]
+    fn observe_keeps_the_other_axis_fixed() {
+        let mut result = Outcome {
+            ids: [0; 4],
+            charged: Vec::new(),
+            seen: Default::default(),
+            clocks: Default::default(),
+            changes: [0; 4],
+            cost: [0; 4],
+        };
+        for i in [1, 3] {
+            result.seen[i].counts.insert("active".to_string(), 1);
+        }
+        // The first edge only exists after the second intervention.
+        result.seen[3].counts.insert("joint".to_string(), 1);
+        let mut deps = Dependencies::default();
+        let axes = [("a", "x"), ("b", "y")];
+        result.observe(&mut deps, Intervention { case: 0, axes });
+        assert!(deps.signal(axes[0], ("active", ""), 0).is_some());
+        assert!(deps.signal(axes[1], ("active", ""), 0).is_none());
+        assert!(deps.signal(axes[0], ("joint", ""), 0).is_some());
+        assert!(deps.signal(axes[1], ("joint", ""), 0).is_some());
+    }
+
     #[test]
     fn two_decisions_can_win_after_both_single_edits_lose() {
         assert_eq!(gains([40, 60, 55, 10]), [0, -20, -15, 30]);

@@ -338,6 +338,14 @@ pub trait Rewrite: Send + Sync {
     /// a reordering or an insertion.
     fn name(&self) -> &str;
 
+    /// Only the compiled declaration dispatcher uses the registered occurrence
+    /// projections. A custom matcher sharing its label can add different guards.
+    #[cfg(feature = "provenance-journal")]
+    #[doc(hidden)]
+    fn uses_registered_matrix(&self) -> bool {
+        false
+    }
+
     /// Name used by [`crate::egraph::rule_label`] before appending the
     /// operator specialization. A composite preserves its operands' full
     /// labels here while [`Self::name`] remains the registered family name.

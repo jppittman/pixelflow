@@ -169,6 +169,158 @@ impl TileWork {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RowTarget {
+    /// Preserve each row's spatial scope unchanged.
+    Preserve,
+    /// Collapse every row into an enclosing fold's `axes`, scaled by `trips`.
+    Collapse { axes: Variance, trips: u128 },
+}
+
+fn add_matrix(dst: &mut OperationMatrix, src: &OperationMatrix, target: RowTarget) {
+    let scale = match target {
+        RowTarget::Preserve => 1,
+        RowTarget::Collapse { trips, .. } => trips,
+    };
+    for axes in ROWS {
+        let dest_axes = match target {
+            RowTarget::Preserve => axes,
+            RowTarget::Collapse { axes, .. } => axes,
+        };
+        for (op, &count) in src.row(axes).iter() {
+            if count != 0 {
+                let scaled = count
+                    .checked_mul(scale)
+                    .expect("scaled ref operation count overflows u128");
+                dst.record(dest_axes, op, scaled)
+                    .expect("operation count exceeds u128");
+            }
+        }
+    }
+}
+
+/// Operation-count inventory parameterized by hardware trip-count policy and
+/// optional [`OperationMatrix`] lookup for surviving `Ref`/`Apply` nodes.
+pub(super) struct Inventory<'a, F> {
+    hardware: &'a CostModel,
+    ref_ops: F,
+}
+
+impl<'a, F: Fn(pixelflow_ir::KernelKey) -> Option<OperationMatrix>> Inventory<'a, F> {
+    pub(super) fn new(hardware: &'a CostModel, ref_ops: F) -> Self {
+        Self { hardware, ref_ops }
+    }
+
+    /// Build a [`TileWork`] inventory from an arena that may still contain
+    /// opaque [`ExprData::Ref`] / [`ExprData::Apply`] nodes whose operation
+    /// counts come from `ref_ops` instead of expanding their IR bodies.
+    pub(super) fn tile_work(&self, arena: &ExprArena, root: pixelflow_ir::ExprId) -> TileWork {
+        if !arena.at(root).names_a_kernel() {
+            return TileWork::from_linked(arena, root, self.hardware);
+        }
+        let counts = self.operation_matrix(arena, root);
+        let units = row_costs(&counts, self.hardware);
+        TileWork { counts, units }
+    }
+
+    fn operation_matrix(&self, arena: &ExprArena, root: pixelflow_ir::ExprId) -> OperationMatrix {
+        let scopes = variance::table(arena.dag());
+        let mut counts = OperationMatrix::default();
+        let mut live_folds = None;
+
+        for n in arena.at(root).descendants() {
+            if let ExprData::Reduce(_) = n.get() {
+                live_folds.get_or_insert_with(|| arena.dag().side_table(false))[n] = true;
+                continue;
+            }
+            if scopes[n].depends_on_binder() {
+                continue;
+            }
+            match n.get() {
+                ExprData::Ref(k) => {
+                    if let Some(m) = (self.ref_ops)(k.key()) {
+                        add_matrix(&mut counts, &m, RowTarget::Preserve);
+                    }
+                }
+                ExprData::Apply(k) => {
+                    if let Some(m) = (self.ref_ops)(k.key()) {
+                        let mut kids = n.children();
+                        let actual = [
+                            kids.next().map_or(Variance::CONST, |c| scopes[c]),
+                            kids.next().map_or(Variance::CONST, |c| scopes[c]),
+                        ];
+                        let pulled = m.pullback(actual);
+                        add_matrix(&mut counts, &pulled, RowTarget::Preserve);
+                    }
+                }
+                _ => {
+                    counts
+                        .record(scopes[n], n.kind(), 1)
+                        .expect("operation count exceeds u128");
+                }
+            }
+        }
+
+        if let Some(live) = live_folds {
+            let mut fold_matrices: std::collections::BTreeMap<
+                pixelflow_ir::ExprId,
+                OperationMatrix,
+            > = std::collections::BTreeMap::new();
+            pixelflow_ir::operations::visit_fold_bodies(arena, &scopes, |node, header, body| {
+                if !live[node] {
+                    return;
+                }
+                let trips = self.hardware.trips(header);
+                let mut local = OperationMatrix::default();
+                if trips > 0 {
+                    let axes = scopes[node].without(Variance::BINDERS);
+                    let trips_u128 = u128::from(trips);
+                    let target = RowTarget::Collapse {
+                        axes,
+                        trips: trips_u128,
+                    };
+                    for &b in body {
+                        match b.get() {
+                            ExprData::Reduce(_) => {
+                                if let Some(child_m) = fold_matrices.get(&arena.id_of(b)) {
+                                    add_matrix(&mut local, child_m, target);
+                                }
+                            }
+                            ExprData::Ref(k) => {
+                                if let Some(m) = (self.ref_ops)(k.key()) {
+                                    add_matrix(&mut local, &m, target);
+                                }
+                            }
+                            ExprData::Apply(k) => {
+                                if let Some(m) = (self.ref_ops)(k.key()) {
+                                    add_matrix(&mut local, &m, target);
+                                }
+                            }
+                            _ => {
+                                local
+                                    .record(axes, b.kind(), trips_u128)
+                                    .expect("operation count exceeds u128");
+                            }
+                        }
+                    }
+                    if trips > 1 {
+                        local
+                            .record(axes, header.fold().combine_op(), u128::from(trips - 1))
+                            .expect("operation count exceeds u128");
+                    }
+                }
+                if !scopes[node].depends_on_binder() {
+                    add_matrix(&mut counts, &local, RowTarget::Preserve);
+                } else {
+                    fold_matrices.insert(arena.id_of(node), local);
+                }
+            });
+        }
+
+        counts
+    }
+}
+
 /// Reuse the kernel's structural summary with the current trip policy.
 /// After resolving uncertain loop bounds, the matrix has no price data.
 /// A standalone summary has no extent. Select certified alternatives at

@@ -11,10 +11,10 @@
   dynamic callback decisions or a selected tail with a standalone cache slot.
   The [band cost row](../pixelflow-search/src/egraph/decision/image.rs)
   compares frame calls and additional resident instruction bytes.
-- [Native scene linkage](src/aot.rs) requires a matching process target,
-  including optional ISA features. The consumer receives immutable text
-  at the emitter's page alignment. Treat the manifest and all its entries
-  as one trusted build output. See [scene scheduling](../pixelflow-graphics/src/render/contract/archive.rs).
+- [Native scene linkage](src/aot.rs) requires an exact process target match
+  (`aot::host_slot` / `aot::resident`) and wraps resident text without
+  copying or recompiling. Treat the manifest and all its entries as one
+  trusted build output. See [scene scheduling](../pixelflow-graphics/src/render/contract/archive.rs).
 - The implementation of a collapse. [Search](../pixelflow-search/intent.md) supplies an expression or traversal.
   [Scheduling](src/program/intent.md) places values, loops and guarded work. Each target supplies operations and storage.
 - [Native CPU code](src/emit/intent.md) for the process [target](src/isa/intent.md), a tier and its optional CPU features,
@@ -61,7 +61,7 @@
 
 ## Behind
 - The ordinary cache is process-local, with a default limit of 256 keys. Live handles can outlast eviction.
-  [Linked native rows](src/jit_cache/linked.rs) have a separate lifetime. Neither mechanism writes a disk cache.
+  [Linked native rows](src/linker/dynamic_link.rs) live in `LinkRegistry::global()` with a separate lifetime. Neither mechanism writes a disk cache.
 - Source arenas go through `lattice::compile`. The private emitter also serves
   `FrameImages::extracted` for selected producers. `profile_extracted` measures
   that fresh stage in the caller's slots, retaining allocation traffic.

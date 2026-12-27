@@ -94,6 +94,7 @@ mod guards;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod isa;
 pub mod jit_cache;
+pub mod linker;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use isa::Target;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -107,6 +108,89 @@ mod host_policy {
     pub(crate) use super::isa::named_rows::checkpoint;
     pub use super::isa::{platform_frame_model, platform_search_model};
     pub(crate) use super::pipeline::compile;
+
+    /// Host CPU ISA tag for the running native process.
+    pub(crate) fn host_isa() -> Option<super::linker::IsaTag> {
+        Some(super::linker::IsaTag::from(super::isa::detect()))
+    }
+
+    /// Host native object container target (format + architecture).
+    pub(crate) const fn host_object_target() -> Option<super::linker::ObjectTarget> {
+        Some(super::linker::ObjectTarget {
+            format: super::HOST_OBJECT_FORMAT,
+            arch: super::HOST_OBJECT_ARCH,
+        })
+    }
+
+    /// Resolve a call protocol for `impls` on the running host ISA.
+    pub(crate) fn call_protocol(
+        impls: &[super::linker::NativeImpl],
+    ) -> Option<pixelflow_search::runtime::tiles::invocation::Protocol> {
+        use super::linker::{AbiKind, IsaTag};
+        let host_isa = IsaTag::from(super::isa::detect());
+        // Prefer an internal BatchCall realization on the host ISA when present;
+        // otherwise fall back to a host-ISA Collapse realization.
+        if impls
+            .iter()
+            .any(|i| i.isa == host_isa && i.abi == AbiKind::BatchCall)
+        {
+            return Some(super::isa::call_protocol(host_isa, AbiKind::BatchCall));
+        }
+        if impls
+            .iter()
+            .any(|i| i.isa == host_isa && i.abi == AbiKind::Collapse)
+        {
+            return Some(super::isa::call_protocol(host_isa, AbiKind::Collapse));
+        }
+        None
+    }
+
+    /// Wrap a validated process-lifetime native realization as a zero-copy
+    /// [`super::emit::CompiledKernel`] (`Pages::Linked`), checking that the
+    /// host CPU can execute `native.isa`.
+    ///
+    /// # Safety
+    ///
+    /// `native.entry` must point to at least `native.code_len` bytes of valid
+    /// executable machine code for `native.isa`, remaining mapped for the
+    /// process lifetime.
+    pub(crate) unsafe fn compiled_kernel_from_impl(
+        native: super::linker::NativeImpl,
+        tables: usize,
+    ) -> Result<super::emit::CompiledKernel, super::linker::LinkerError> {
+        let validated = native.validate()?;
+        let host = super::linker::IsaTag::from(super::isa::detect());
+        let runnable = validated.isa == host
+            || matches!(
+                (host, validated.isa),
+                (super::linker::IsaTag::Avx512, super::linker::IsaTag::Avx2)
+            );
+        if !runnable {
+            return Err(super::linker::LinkerError::InvalidNativeImpl(
+                "NativeImpl ISA is not executable on this host CPU",
+            ));
+        }
+        let ptr = validated.entry as *const u8;
+        // SAFETY: caller guarantees process-lifetime executable code at `ptr..ptr+code_len`.
+        let slice: &'static [u8] = unsafe { core::slice::from_raw_parts(ptr, validated.code_len) };
+        // SAFETY: `StaticKernel` requires a 4 KiB-aligned whole `KernelFn` in executable memory.
+        let static_kernel = unsafe { super::emit::StaticKernel::new(slice) };
+        Ok(static_kernel.compiled(tables))
+    }
+
+    /// Expand inlineable references into a scratch quote for sweep-order
+    /// pricing using [`super::linker::InliningLinker`].
+    pub(crate) fn inline_for_sweep_quote(
+        arena: &pixelflow_ir::ExprArena,
+        root: pixelflow_ir::ExprId,
+    ) -> Option<(pixelflow_ir::ExprArena, pixelflow_ir::ExprId)> {
+        use super::linker::{InliningLinker, StaticLinkScope, StaticLinker};
+        let mut quote = arena.clone();
+        InliningLinker::new()
+            .link(&mut quote, root, StaticLinkScope::All)
+            .ok()
+            .map(|value| (quote, value))
+    }
 }
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use pipeline::lattice;
@@ -125,8 +209,40 @@ mod host_policy {
         search_model as platform_search_model, search_model as platform_frame_model,
     };
 
+    // The portable compiler has no native CPU ISA.
+    pub(crate) fn host_isa() -> Option<super::linker::IsaTag> {
+        None
+    }
+
+    // The portable compiler has no native host object target.
+    pub(crate) const fn host_object_target() -> Option<super::linker::ObjectTarget> {
+        None
+    }
+
+    pub(crate) fn call_protocol(
+        _impls: &[super::linker::NativeImpl],
+    ) -> Option<pixelflow_search::runtime::tiles::invocation::Protocol> {
+        None
+    }
+
+    pub(crate) unsafe fn compiled_kernel_from_impl(
+        _native: super::linker::NativeImpl,
+        _tables: usize,
+    ) -> Result<super::emit::CompiledKernel, super::linker::LinkerError> {
+        Err(super::linker::LinkerError::InvalidNativeImpl(
+            "native machine code cannot be linked on wasm32",
+        ))
+    }
+
     // The portable compiler has no native named-row checkpoint.
     pub(crate) fn checkpoint(_: &pixelflow_ir::Kernel) -> Option<u64> {
+        None
+    }
+
+    pub(crate) fn inline_for_sweep_quote(
+        _arena: &pixelflow_ir::ExprArena,
+        _root: pixelflow_ir::ExprId,
+    ) -> Option<(pixelflow_ir::ExprArena, pixelflow_ir::ExprId)> {
         None
     }
 }
@@ -146,6 +262,53 @@ mod neon_rows;
 const ROW_MODEL: Option<&LatencyModel> = Some(&neon_rows::MODEL);
 #[cfg(not(target_arch = "aarch64"))]
 const ROW_MODEL: Option<&LatencyModel> = None;
+
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    target_os = "macos"
+))]
+const HOST_OBJECT_FORMAT: linker::ObjectFormat = linker::ObjectFormat::MachO;
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(target_os = "macos")
+))]
+const HOST_OBJECT_FORMAT: linker::ObjectFormat = linker::ObjectFormat::Elf;
+#[cfg(target_arch = "aarch64")]
+const HOST_OBJECT_ARCH: linker::ObjectArch = linker::ObjectArch::AArch64;
+#[cfg(target_arch = "x86_64")]
+const HOST_OBJECT_ARCH: linker::ObjectArch = linker::ObjectArch::X86_64;
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod host_object_target {
+    use super::{HOST_OBJECT_ARCH, HOST_OBJECT_FORMAT, linker};
+
+    impl linker::ObjectFormat {
+        /// Default native object container format for the host OS.
+        #[must_use]
+        pub const fn host() -> Self {
+            HOST_OBJECT_FORMAT
+        }
+    }
+
+    impl linker::ObjectArch {
+        /// Default native 64-bit CPU architecture for the host target.
+        #[must_use]
+        pub const fn host() -> Self {
+            HOST_OBJECT_ARCH
+        }
+    }
+
+    impl linker::ObjectTarget {
+        /// Default native object container target (format + architecture) for the host.
+        #[must_use]
+        pub const fn host() -> Self {
+            Self {
+                format: HOST_OBJECT_FORMAT,
+                arch: HOST_OBJECT_ARCH,
+            }
+        }
+    }
+}
 
 pub mod packed;
 mod pass;

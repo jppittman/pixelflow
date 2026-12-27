@@ -470,7 +470,7 @@ impl<'a> CircuitMatrixIncremental<'a> {
                 matvec_add(&mut pre, &self.eval.w_bc, &s);
                 matvec_add(&mut pre, &self.eval.w_prod, &p);
             }
-            (NodeTag::Op(OpKind::MulAdd), &[x, y, z]) => {
+            (NodeTag::Op(OpKind::MulAdd | OpKind::NegMulAdd), &[x, y, z]) => {
                 let hx = &class_h[x];
                 let hy = &class_h[y];
                 let hz = &class_h[z];
@@ -726,7 +726,7 @@ impl<'a> CircuitMatrixIncremental<'a> {
                 matvec_add(&mut pre, &self.eval.w_bc, &s);
                 matvec_add(&mut pre, &self.eval.w_prod, &p);
             }
-            (NodeTag::Op(OpKind::MulAdd), &[x, y, z]) => {
+            (NodeTag::Op(OpKind::MulAdd | OpKind::NegMulAdd), &[x, y, z]) => {
                 let hx = get_h(x);
                 let hy = get_h(y);
                 let hz = get_h(z);
@@ -1287,7 +1287,7 @@ impl<L: LaneStructure> DirtyCone<'_, '_, '_, L> {
                 matvec_add(&mut pre, &eval.w_bc, &s);
                 matvec_add(&mut pre, &eval.w_prod, &p);
             }
-            (NodeTag::Op(OpKind::MulAdd), &[x, y, z]) => {
+            (NodeTag::Op(OpKind::MulAdd | OpKind::NegMulAdd), &[x, y, z]) => {
                 let hx = self.forward(x);
                 let hy = self.forward(y);
                 let hz = self.forward(z);
@@ -1513,7 +1513,7 @@ impl DifferentiableEvaluator for CircuitMatrixIncremental<'_> {
                         d_h_fwd[y][d] += dbc[d] + dprod[d] * hx[d];
                     }
                 }
-                (NodeTag::Op(OpKind::MulAdd), &[x, y, z]) => {
+                (NodeTag::Op(OpKind::MulAdd | OpKind::NegMulAdd), &[x, y, z]) => {
                     let hx = &state.class_h_fwd[pos.active[x].index()];
                     let hy = &state.class_h_fwd[pos.active[y].index()];
                     let da = matvec_t(&self.eval.w_a, &d_pre);

@@ -7,11 +7,63 @@ async function asset(path) {
     return response;
 }
 
-function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
+export const OPTIONAL_FEATURES = Object.freeze([
+    "shader-f16",
+    "subgroups",
+    "bgra8unorm-storage",
+]);
+export const CAP_SHADER_F16 = 1 << 0;
+export const CAP_SUBGROUPS = 1 << 1;
+export const CAP_BGRA8UNORM_STORAGE = 1 << 2;
+export const MIN_STORAGE_BUFFERS_PER_SHADER_STAGE = 8;
+export const KIND_SURFACE = 0;
+export const KIND_ARGS_STORAGE = 1 << 8;
+
+export function negotiateDeviceDescriptor(adapter) {
+    const requiredFeatures = OPTIONAL_FEATURES.filter(feature => adapter.features?.has?.(feature));
+    const requiredLimits = {};
+    const maxStorage = adapter.limits?.maxStorageBuffersPerShaderStage;
+    if (Number.isInteger(maxStorage) && maxStorage > 0) {
+        requiredLimits.maxStorageBuffersPerShaderStage = maxStorage;
+    }
+    return {requiredFeatures, requiredLimits};
+}
+
+export function readGpuCaps(device) {
+    const has = feature => Boolean(device.features?.has?.(feature));
+    const shaderF16 = has("shader-f16");
+    const subgroups = has("subgroups");
+    const bgra8unormStorage = has("bgra8unorm-storage");
+    const maxStorageBuffersPerShaderStage = device.limits?.maxStorageBuffersPerShaderStage;
+    if (!Number.isInteger(maxStorageBuffersPerShaderStage) ||
+        maxStorageBuffersPerShaderStage < MIN_STORAGE_BUFFERS_PER_SHADER_STAGE) {
+        throw Error("invalid WebGPU maxStorageBuffersPerShaderStage: " + maxStorageBuffersPerShaderStage);
+    }
+    const featureBits =
+        (shaderF16 ? CAP_SHADER_F16 : 0) |
+        (subgroups ? CAP_SUBGROUPS : 0) |
+        (bgra8unormStorage ? CAP_BGRA8UNORM_STORAGE : 0);
+    return {
+        shaderF16,
+        subgroups,
+        bgra8unormStorage,
+        maxStorageBuffersPerShaderStage,
+        featureBits,
+    };
+}
+
+export function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
     let devicePromise;
     let gpuCanvas;
     let gpuContext;
     let format;
+    let caps = {
+        shaderF16: false,
+        subgroups: false,
+        bgra8unormStorage: false,
+        maxStorageBuffersPerShaderStage: MIN_STORAGE_BUFFERS_PER_SHADER_STAGE,
+        featureBits: 0,
+    };
     let nextHandle = 1;
     const pipelines = new Map();
 
@@ -20,7 +72,8 @@ function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
             devicePromise = (async () => {
                 const adapter = await navigator.gpu?.requestAdapter();
                 if (!adapter) throw Error("WebGPU adapter unavailable");
-                const device = await adapter.requestDevice();
+                const device = await adapter.requestDevice(negotiateDeviceDescriptor(adapter));
+                caps = readGpuCaps(device);
                 device.lost.then(info => fail(Error("GPU device lost: " + info.message)));
                 device.onuncapturederror = event => fail(event.error);
                 format = navigator.gpu.getPreferredCanvasFormat();
@@ -60,6 +113,16 @@ function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
         return device.createBuffer({size: Math.max(4, size), usage});
     }
 
+    function createUniform(device, size) {
+        const limit = Math.min(device.limits.maxBufferSize, device.limits.maxUniformBufferBindingSize);
+        const padded = Math.max(16, Math.ceil(size / 16) * 16);
+        if (padded > limit) throw Error("WebGPU uniform exceeds device limit");
+        return device.createBuffer({
+            size: padded,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        });
+    }
+
     function upload(device, owner, memory, ptr, count) {
         const bytes = Math.max(4, count * 4);
         if (!owner.buffer || owner.buffer.size < bytes) {
@@ -71,11 +134,46 @@ function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
         return owner.buffer;
     }
 
+    function uploadArgs(device, entry, memory, ptr, count) {
+        if (entry.argsStorage) {
+            return upload(device, entry.args, memory, ptr, count);
+        }
+        const bytes = Math.max(16, Math.ceil(count / 4) * 16);
+        if (!entry.args.buffer || entry.args.buffer.size < bytes) {
+            const buffer = createUniform(device, bytes);
+            entry.args.buffer?.destroy();
+            entry.args.buffer = buffer;
+        }
+        if (count) {
+            device.queue.writeBuffer(entry.args.buffer, 0, new Float32Array(memory.buffer, ptr, count).slice());
+        }
+        return entry.args.buffer;
+    }
+
     return {
         canvas() {
             return gpuCanvas;
         },
+        caps() {
+            return {...caps};
+        },
         bridge: {
+            async pf_wg_caps(outPtr, words) {
+                const ptr = outPtr >>> 0;
+                const count = words >>> 0;
+                if (!ptr || count < 2) {
+                    return 0;
+                }
+                try {
+                    await ensureDevice();
+                    const dest = new Uint32Array(getMemory().buffer, ptr, 2);
+                    dest[0] = caps.featureBits >>> 0;
+                    dest[1] = caps.maxStorageBuffersPerShaderStage >>> 0;
+                    return 1;
+                } catch {
+                    return 0;
+                }
+            },
             async pf_wg_link(kind, srcPtr, srcLen, tablesPtr, tableWords, planes, msgPtr, cap) {
                 let tablesBuffer;
                 try {
@@ -95,8 +193,15 @@ function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
                         );
                         return 0;
                     }
+                    const rawKind = kind >>> 0;
+                    const baseKind = rawKind & 0xff;
+                    const argsStorage = Boolean(rawKind & KIND_ARGS_STORAGE);
+                    const argsBufferType = argsStorage ? "read-only-storage" : "uniform";
                     planes >>>= 0;
-                    if (kind !== 0 && planes + 3 > device.limits.maxStorageBuffersPerShaderStage) {
+                    const storageBindings = baseKind === KIND_SURFACE
+                        ? (argsStorage ? 2 : 1)
+                        : planes + (argsStorage ? 3 : 2);
+                    if (storageBindings > device.limits.maxStorageBuffersPerShaderStage) {
                         throw Error("too many WebGPU plane bindings");
                     }
                     const wordCount = tableWords >>> 0;
@@ -110,13 +215,12 @@ function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
                         device.queue.writeBuffer(tablesBuffer, 0, words);
                     }
                     let pipeline, layout;
-                    if ((kind >>> 0) === 0) {
+                    if (baseKind === KIND_SURFACE) {
                         layout = device.createBindGroupLayout({
-                            entries: [0, 1].map(binding => ({
-                                binding,
-                                visibility: GPUShaderStage.FRAGMENT,
-                                buffer: {type: "read-only-storage"},
-                            })),
+                            entries: [
+                                {binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: {type: argsBufferType}},
+                                {binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: {type: "read-only-storage"}},
+                            ],
                         });
                         pipeline = await device.createRenderPipelineAsync({
                             layout: device.createPipelineLayout({bindGroupLayouts: [layout]}),
@@ -127,7 +231,7 @@ function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
                         layout = device.createBindGroupLayout({
                             entries: [
                                 {binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: {type: "storage"}},
-                                {binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: {type: "read-only-storage"}},
+                                {binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: {type: argsBufferType}},
                                 ...Array.from({length: planes + 1}, (_, i) => ({
                                     binding: i + 2,
                                     visibility: GPUShaderStage.COMPUTE,
@@ -142,7 +246,8 @@ function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
                     }
                     const handle = nextHandle++;
                     pipelines.set(handle, {
-                        kind: kind >>> 0,
+                        kind: baseKind,
+                        argsStorage,
                         pipeline,
                         layout,
                         tablesBuffer,
@@ -160,13 +265,13 @@ function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
             async pf_wg_render(handle, w, h, argsPtr, argsLen, readbackPtr, readbackLen, msgPtr, cap) {
                 try {
                     const entry = pipelines.get(handle >>> 0);
-                    if (!entry || entry.kind !== 0) {
+                    if (!entry || entry.kind !== KIND_SURFACE) {
                         writeDiagnostic(msgPtr, cap, "invalid WebGPU surface pipeline");
                         return 0;
                     }
                     const device = await ensureDevice();
                     const memory = getMemory();
-                    const args = upload(device, entry.args, memory, argsPtr >>> 0, argsLen >>> 0);
+                    const args = uploadArgs(device, entry, memory, argsPtr >>> 0, argsLen >>> 0);
                     const group = device.createBindGroup({
                         layout: entry.layout,
                         entries: [
@@ -241,14 +346,14 @@ function createWebGpuBridge({width, height, getMemory, browserInput, fail}) {
                     const pass = encoder.beginComputePass();
                     while (cursor < stream.length) {
                         const entry = pipelines.get(read());
-                        if (!entry || entry.kind === 0) throw Error("invalid WebGPU compute pipeline");
+                        if (!entry || entry.kind === KIND_SURFACE) throw Error("invalid WebGPU compute pipeline");
                         const cols = read(), rows = read(), bytes = read();
                         if (!entry.outBuffer || entry.outBuffer.size !== bytes) {
                             const out = createStorage(device, bytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
                             entry.outBuffer?.destroy();
                             entry.outBuffer = out;
                         }
-                        const args = upload(device, entry.args, memory, read(), read());
+                        const args = uploadArgs(device, entry, memory, read(), read());
                         if (read() !== entry.inputs.length) throw Error("wrong WebGPU binding count");
                         const buffers = [entry.outBuffer, args, entry.tablesBuffer];
                         for (const input of entry.inputs) {

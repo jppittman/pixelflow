@@ -12,7 +12,7 @@ mod probes;
 mod sequence;
 mod special;
 mod tiled;
-mod train;
+pub(crate) mod train;
 use pixelflow_codegen::{dag_attention::learned_frame_prior, platform_search_model};
 use pixelflow_search::egraph::decision::{DecisionSchema, SearchModel, Site};
 pub use train::{Setup, learn, preunion, resume, run};

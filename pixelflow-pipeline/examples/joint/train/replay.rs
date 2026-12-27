@@ -22,7 +22,28 @@ fn read(path: &Path) -> VecDeque<String> {
     text.lines().map(str::to_owned).collect()
 }
 
+fn uses_dependencies(config: &Value) -> bool {
+    assert!(config.is_object(), "invalid setup document");
+    match config.get("pair_evidence") {
+        None => {
+            eprintln!("replaying historical pair order");
+            false
+        }
+        Some(v) => {
+            assert_eq!(v, 1, "unknown dependency evidence version");
+            true
+        }
+    }
+}
+
 impl Replay {
+    // Preserve the RNG draws and input order of older recorded prefixes.
+    pub(super) fn dependencies(&self) -> bool {
+        let Some(root) = &self.root else { return true };
+        let config: Value =
+            serde_json::from_str(&fs::read_to_string(root.join("setup.json")).unwrap()).unwrap();
+        uses_dependencies(&config)
+    }
     pub(super) fn schema(&self) -> Option<DecisionSchema> {
         self.root
             .as_ref()
@@ -129,4 +150,24 @@ pub fn resume(src: &Path, dest: &Path) {
         },
         Replay::open(src, epochs),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uses_dependencies;
+    use serde_json::json;
+
+    #[test]
+    fn historical_replay_keeps_its_pair_order() {
+        assert!(!uses_dependencies(&json!({"mode":"second"})));
+        assert!(uses_dependencies(
+            &json!({"mode":"second","pair_evidence":1})
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown dependency evidence version")]
+    fn unknown_pair_order_cannot_replay() {
+        uses_dependencies(&json!({"pair_evidence":2}));
+    }
 }

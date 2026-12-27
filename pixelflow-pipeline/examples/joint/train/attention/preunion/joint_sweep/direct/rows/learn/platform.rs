@@ -1,6 +1,6 @@
-//! Measure the joint response of one platform price and a target-dependent
-//! gate. Bind the target once per corner, with ordinary rewrite order in all
-//! arms. A compiled checkpoint serves many independent source graphs.
+//! Joint platform and attention fitting. A price with a conditional gate
+//! or two rows with one learned condition share the same trial budget.
+mod pairs;
 use super::price::{self, Axes, Fit, PASSES, Price, SEED, Window, columns};
 use super::*;
 use pixelflow_codegen::dag_attention::local::platform::{Joint, Switch};
@@ -119,10 +119,25 @@ fn clamped(policy: &Joint, stock: &Joint) -> Joint {
     result
 }
 
-pub(in super::super) fn fit(dir: &Path, active: Axes) {
-    let cases = cases_at(dir, census::PLATFORM);
-    let mut bank = price::batch(dir, &cases, Job { rank: None });
-    let base = Joint::new(blank());
+pub(in super::super) fn fit(dir: &Path, active: Axes, rank: Option<&Arc<Rank>>) {
+    let cases = cases_at(
+        dir,
+        if rank.is_some() {
+            census::RANKED
+        } else {
+            census::PLATFORM
+        },
+    );
+    let mut bank = price::batch(dir, &cases, Job { rank });
+    let mask = pixelflow_codegen::packed::projection::Masks::new(1, cases.len(), |_, _| true);
+    let mut objective = objective::Objective::new(&mask);
+
+    let base = Joint::new(if rank.is_some() {
+        load(dir, "rows-static.json")
+    } else {
+        blank()
+    });
+    drop(base.static_model());
     let mut policy = base.clone();
     let mut rng = Rng(SEED);
     let mut slots = columns(&base);
@@ -134,6 +149,17 @@ pub(in super::super) fn fit(dir: &Path, active: Axes) {
         .filter(|r| !budget(r))
         .map(|r| Support::new(r, &cases))
         .collect();
+    // Register the vocabulary once. Membership is measured at every actual
+    // query during confirmation, including sites the sampled census missed.
+    for pass in 0..PASSES {
+        for pair in rows.iter().filter_map(|s| ProbePair::choose(s, pass)) {
+            for c in [pair.x, pair.y] {
+                objective.register(&c.scope, &c.key.path);
+            }
+        }
+    }
+    let paired = !matches!(active, Axes::Prices);
+    let prior = paired && pairs::prepare(&mut bank, &mut objective);
     save(dir, "platform.json", &base);
     let mut step = 0;
     for pass in 0..PASSES {
@@ -151,7 +177,36 @@ pub(in super::super) fn fit(dir: &Path, active: Axes) {
         rng.shuffle(&mut slots);
         rng.shuffle(&mut choices);
         let n = slots.len().max(choices.len());
-        for i in 0..n {
+        // Freeze the ranking before measuring this sweep. Calibration and
+        // conditional trials each consume one existing four-corner slot.
+        // Spend at most half a sweep on calibrating and validating pairs.
+        // A prior supplies a first ranking. Otherwise learn it in sweep one.
+        let slots_now = if paired && pass == usize::from(!prior) {
+            n / 2
+        } else {
+            0
+        };
+        let mut jobs = if slots_now > 0 {
+            bank.rank_pairs(&rows, slots_now, &mut rng)
+        } else {
+            Vec::new()
+        };
+        let mut i = 0;
+        while i < n {
+            if let Some(job) = jobs.pop() {
+                let spent = job.run(
+                    &mut bank,
+                    &mut objective,
+                    pairs::Update {
+                        policy: &mut policy,
+                        pass,
+                        step,
+                    },
+                );
+                i += spent;
+                step += spent;
+                continue;
+            }
             let pair = &choices[i % choices.len()];
             let col = slots[i % slots.len()];
             let (name, old) = &policy.prices[col];
@@ -173,10 +228,15 @@ pub(in super::super) fn fit(dir: &Path, active: Axes) {
                 inputs: &sites,
                 fit: Fit::Conditional(active),
             }
-            .choose(&mut bank);
+            .choose(
+                &mut bank,
+                &mut objective,
+                [(name.as_str(), ""), (&term.row, &term.scope)],
+            );
             eprintln!("pass {pass} {i}/{n} {name} {} winner {winner}", term.row);
             policy = proposals[winner].clone();
             step += 1;
+            i += 1;
         }
         save(dir, &format!("joint-pass-{pass}.json"), &policy);
     }
@@ -184,12 +244,12 @@ pub(in super::super) fn fit(dir: &Path, active: Axes) {
     prices.prices.clone_from(&policy.prices);
     let mut attention = base.clone();
     attention.interactions.clone_from(&policy.interactions);
+    attention.local.gates.clone_from(&policy.local.gates);
     save(dir, "prices.json", &prices);
     save(dir, "attention.json", &attention);
-    save(dir, "joint.json", &policy);
     save(dir, "clamped.json", &clamped(&policy, &base));
     let models = [base, prices, attention, policy];
-    price::replay(&mut bank, &models, Fit::Conditional(active));
+    objective.replay(dir, &mut bank, &models, Fit::Conditional(active));
 }
 
 #[cfg(test)]

@@ -292,7 +292,13 @@ impl Sort {
             (O::BitMatXor | O::BitMatOr, [Word, Word, Word]) => Word,
             (O::If, [Mask, a, b]) if a == b => *a,
             (O::Lt | O::Le | O::Gt | O::Ge | O::Eq | O::Ne, [Real, Real]) => Mask,
-            (O::MulAdd, [Real, Real, Real]) => Real,
+            (op, [Real, Real, Real])
+                if op
+                    .meaning()
+                    .is_some_and(|m| m.all_ops(|p| matches!(p, O::Add | O::Sub | O::Mul))) =>
+            {
+                Real
+            }
             (
                 O::Add | O::Sub | O::Mul | O::Div | O::Min | O::Max | O::Pow | O::Atan2,
                 [Real, Real],
@@ -344,7 +350,9 @@ struct Fact {
 fn linear(op: O, inputs: &[Fact]) -> Option<Linear> {
     match (op, inputs) {
         (O::Add | O::Sub | O::Mul, [a, b]) => a.form?.binary(op, b.form?),
-        (O::MulAdd, [a, b, c]) => a.form?.binary(O::Mul, b.form?)?.binary(O::Add, c.form?),
+        (op, args) if op.meaning().is_some() => op
+            .meaning()?
+            .eval(|i| args.get(i)?.form, |prim, l, r| l.binary(prim, r)),
         (O::Neg, [a]) => a.form?.binary(O::Mul, Linear::literal(-1.)?),
         (O::TruncToInt | O::IntToFloat, [a]) => a.form?.integral(),
         (O::IAdd | O::ISub | O::IMul, [a, b]) => {

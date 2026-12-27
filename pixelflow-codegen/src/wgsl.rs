@@ -2,9 +2,14 @@
 use crate::shader::{Dialect, Sort, sample};
 use pixelflow_ir::kind::{OpKind, OpSet};
 use pixelflow_ir::{ExprArena, ExprId};
-const HEADER: &str = r#"
-@group(0) @binding(0) var<storage,read> args: array<f32>;
-@group(0) @binding(1) var<storage,read> tables: array<u32>;
+
+/// Guaranteed WebGPU minimum `maxUniformBufferBindingSize` (64 KiB) in `f32` scalars.
+pub(super) const MAX_UNIFORM_FLOATS: usize = 65_536 / 4;
+
+/// Guaranteed WebGPU minimum `maxStorageBuffersPerShaderStage`.
+pub(super) const MIN_STORAGE_BUFFERS_PER_SHADER_STAGE: u32 = 8;
+
+const FRAGMENT_BODY: &str = r#"@group(0) @binding(1) var<storage,read> tables: array<u32>;
 
 @vertex fn triangle(@builtin(vertex_index) index:u32)->@builtin(position) vec4f {
     let p=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));
@@ -13,10 +18,170 @@ const HEADER: &str = r#"
 @fragment fn pixels(@builtin(position) xy:vec4f)->@location(0) vec4f {
 "#;
 
-pub(super) struct Wgsl<'a> {
+/// Addressing mode for the linked scalar argument buffer in WGSL.
+///
+/// WGSL `var<uniform>` arrays require 16-byte element stride and a compile-time
+/// length (`array<vec4f, N>`). Scalars pack four per `vec4f` whenever the argument
+/// block fits the guaranteed 64 KiB uniform binding size; larger argument blocks
+/// fall back to `var<storage,read> args: array<f32>`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ArgsStorage {
+    /// Uniform buffer packed as `vec4s` (`>= 1`) four-float vectors.
+    Uniform {
+        /// Number of `vec4f` elements (`max(1, ceil(floats / 4))`).
+        vec4s: usize,
+    },
+    /// Read-only storage buffer fallback for blocks exceeding 16,384 floats (`MAX_UNIFORM_FLOATS`).
+    Storage,
+}
+
+impl ArgsStorage {
+    /// Choose uniform packing when `floats` fits guaranteed uniform capacity, else storage.
+    #[must_use]
+    pub(crate) const fn for_count(floats: usize) -> Self {
+        if floats <= MAX_UNIFORM_FLOATS {
+            let vec4s = floats.div_ceil(4);
+            Self::Uniform {
+                vec4s: if vec4s == 0 { 1 } else { vec4s },
+            }
+        } else {
+            Self::Storage
+        }
+    }
+
+    /// Emit the WGSL `@group(0) @binding(...)` declaration for `args`.
+    #[must_use]
+    pub(crate) fn declaration(self, binding: u32) -> String {
+        match self {
+            Self::Uniform { vec4s } => {
+                format!("@group(0) @binding({binding}) var<uniform> args: array<vec4f, {vec4s}>;")
+            }
+            Self::Storage => {
+                format!("@group(0) @binding({binding}) var<storage,read> args: array<f32>;")
+            }
+        }
+    }
+
+    /// Emit a WGSL expression reading scalar uniform `slot`.
+    #[must_use]
+    pub(crate) fn read_slot(self, slot: usize) -> String {
+        match self {
+            Self::Uniform { .. } => format!("args[{}u][{}u]", slot >> 2, slot & 3),
+            Self::Storage => format!("args[{slot}u]"),
+        }
+    }
+
+    /// Whether the argument block uses `var<storage,read>` instead of `var<uniform>`.
+    #[must_use]
+    pub(crate) const fn is_storage(self) -> bool {
+        matches!(self, Self::Storage)
+    }
+}
+
+/// Negotiated WebGPU device capabilities consumed by WGSL shader emission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct WgslCaps {
+    /// Device enables WGSL `shader-f16` (`enable f16;`).
+    pub(crate) shader_f16: bool,
+    /// Device enables WGSL `subgroups` (`enable subgroups;`).
+    pub(crate) subgroups: bool,
+    /// Negotiated `maxStorageBuffersPerShaderStage` limit (at least 8).
+    pub(crate) max_storage_buffers_per_shader_stage: u32,
+}
+
+impl Default for WgslCaps {
+    fn default() -> Self {
+        Self {
+            shader_f16: false,
+            subgroups: false,
+            max_storage_buffers_per_shader_stage: MIN_STORAGE_BUFFERS_PER_SHADER_STAGE,
+        }
+    }
+}
+
+impl WgslCaps {
+    /// Emit WGSL `enable` directives for negotiated optional shader extensions.
+    #[must_use]
+    pub(crate) fn directives(&self) -> String {
+        let mut out = String::new();
+        if self.shader_f16 {
+            out.push_str("enable f16;\n");
+        }
+        if self.subgroups {
+            out.push_str("enable subgroups;\n");
+        }
+        out
+    }
+
+    /// Check that the stage's storage-buffer binding count fits the device limit.
+    pub(crate) fn validate_storage_bindings(
+        &self,
+        bindings: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if bindings > self.max_storage_buffers_per_shader_stage as usize {
+            return Err(
+                "too many WebGPU storage buffer bindings for negotiated device limit".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Explicit WGSL code-generation options independent of build-host platform `cfg`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct WgslOptions {
+    /// Negotiated WebGPU device capabilities.
+    pub(crate) caps: WgslCaps,
+}
+
+impl WgslOptions {
+    /// Emit a fullscreen triangle + fragment shader using these options.
+    pub(super) fn pixels(
+        &self,
+        arena: &ExprArena,
+        root: ExprId,
+        tables: &[(u32, u32)],
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let dialect = Wgsl::for_arena(
+            TableBindings {
+                tables,
+                planes: &[],
+            },
+            arena,
+        );
+        let storage_bindings = if dialect.args.is_storage() { 2 } else { 1 };
+        self.caps.validate_storage_bindings(storage_bindings)?;
+        let directives = self.caps.directives();
+        let args_decl = dialect.args.declaration(0);
+        let shader = sample(arena, root, dialect, Sort::Word)?;
+        Ok(format!(
+            "{directives}{args_decl}\n{FRAGMENT_BODY}{}\nreturn unpack4x8unorm({});\n}}",
+            shader.body, shader.value
+        ))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TableBindings<'a> {
     pub(super) tables: &'a [(u32, u32)],
     // Canonical table indices backed by individual storage bindings.
     pub(super) planes: &'a [usize],
+}
+
+pub(super) struct Wgsl<'a> {
+    tables: &'a [(u32, u32)],
+    planes: &'a [usize],
+    pub(super) args: ArgsStorage,
+}
+
+impl<'a> Wgsl<'a> {
+    pub(super) fn for_arena(bindings: TableBindings<'a>, arena: &ExprArena) -> Self {
+        Self {
+            tables: bindings.tables,
+            planes: bindings.planes,
+            args: ArgsStorage::for_count(arena.uniforms().len()),
+        }
+    }
 }
 
 /// Fixed-shape platform cost vector for WebGPU (WGSL).
@@ -31,6 +196,7 @@ pub(crate) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
         .with_op(pixelflow_ir::OpKind::Abs, 1)
         .with_op(pixelflow_ir::OpKind::Mul, 4)
         .with_op(pixelflow_ir::OpKind::MulAdd, 4)
+        .with_op(pixelflow_ir::OpKind::NegMulAdd, 4)
         .with_op(pixelflow_ir::OpKind::Min, 4)
         .with_op(pixelflow_ir::OpKind::Max, 4)
         .with_op(pixelflow_ir::OpKind::Div, 14)
@@ -99,7 +265,7 @@ impl Dialect for Wgsl<'_> {
         format!("select({no},{yes},{cond})")
     }
     fn uniform(&self, slot: usize) -> String {
-        format!("args[{slot}u]")
+        self.args.read_slot(slot)
     }
     fn gather(&self, slot: usize, index: String) -> String {
         let (start, len) = self.tables[slot];
@@ -115,19 +281,7 @@ pub(super) fn pixels(
     root: ExprId,
     tables: &[(u32, u32)],
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let shader = sample(
-        arena,
-        root,
-        Wgsl {
-            tables,
-            planes: &[],
-        },
-        Sort::Word,
-    )?;
-    Ok(format!(
-        "{HEADER}{}\nreturn unpack4x8unorm({});\n}}",
-        shader.body, shader.value
-    ))
+    WgslOptions::default().pixels(arena, root, tables)
 }
 
 #[cfg(test)]
@@ -178,5 +332,160 @@ mod tests {
             assert_eq!(count(" * v"), 8, "{op:?}: {wgsl}");
             assert_eq!(count(join), 7, "{op:?}: {wgsl}");
         }
+    }
+
+    /// Uniform buffer sizing obeys WGSL's 16-byte `vec4f` stride and guaranteed
+    /// 64 KiB ceiling, falling back to read-only storage only past 16,384 floats.
+    #[test]
+    fn args_storage_packs_vec4f_uniforms_and_falls_back_past_64kib() {
+        for (floats, expected_vec4s) in [
+            (0, 1),
+            (1, 1),
+            (4, 1),
+            (5, 2),
+            (8, 2),
+            (9, 3),
+            (MAX_UNIFORM_FLOATS, MAX_UNIFORM_FLOATS / 4),
+        ] {
+            let storage = ArgsStorage::for_count(floats);
+            assert_eq!(
+                storage,
+                ArgsStorage::Uniform {
+                    vec4s: expected_vec4s
+                }
+            );
+            assert!(!storage.is_storage());
+            assert_eq!(
+                storage.declaration(0),
+                format!("@group(0) @binding(0) var<uniform> args: array<vec4f, {expected_vec4s}>;")
+            );
+        }
+
+        let uniform = ArgsStorage::for_count(9);
+        for slot in 0..9 {
+            assert_eq!(
+                uniform.read_slot(slot),
+                format!("args[{}u][{}u]", slot >> 2, slot & 3)
+            );
+        }
+
+        let overflow = ArgsStorage::for_count(MAX_UNIFORM_FLOATS + 1);
+        assert_eq!(overflow, ArgsStorage::Storage);
+        assert!(overflow.is_storage());
+        assert_eq!(
+            overflow.declaration(1),
+            "@group(0) @binding(1) var<storage,read> args: array<f32>;"
+        );
+        assert_eq!(overflow.read_slot(16_384), "args[16384u]");
+    }
+
+    #[test]
+    fn fragment_shader_uses_packed_vec4f_uniforms_and_falls_back_to_storage() {
+        let mut a = ExprArena::new();
+        let mut sum = a.push_var(0);
+        for i in 0..6 {
+            let slot = a.declare_uniform(pixelflow_ir::Uniform::new(i as f32).decl());
+            let u = a.push_uniform(slot);
+            sum = a.push_binary(OpKind::Add, sum, u);
+        }
+        let root = a.push_unary(OpKind::TruncToInt, sum);
+        let wgsl = pixels(&a, root, &[]).unwrap();
+        assert!(
+            wgsl.contains("@group(0) @binding(0) var<uniform> args: array<vec4f, 2>;"),
+            "{wgsl}"
+        );
+        for slot in 0..6 {
+            let access = format!("args[{}u][{}u]", slot >> 2, slot & 3);
+            assert!(wgsl.contains(&access), "missing {access} in {wgsl}");
+        }
+
+        // Beyond 64 KiB (16,384 floats), fragment args fall back to read-only storage.
+        let mut large = ExprArena::new();
+        let x = large.push_var(0);
+        let mut last = None;
+        for _ in 0..=MAX_UNIFORM_FLOATS {
+            last = Some(large.declare_uniform(pixelflow_ir::Uniform::new(1.0).decl()));
+        }
+        let u = large.push_uniform(last.unwrap());
+        let sum = large.push_binary(OpKind::Add, x, u);
+        let root = large.push_unary(OpKind::TruncToInt, sum);
+        let wgsl = pixels(&large, root, &[]).unwrap();
+        assert!(
+            wgsl.contains("@group(0) @binding(0) var<storage,read> args: array<f32>;"),
+            "{wgsl}"
+        );
+        assert!(
+            wgsl.contains(&format!("args[{MAX_UNIFORM_FLOATS}u]")),
+            "{wgsl}"
+        );
+    }
+
+    #[test]
+    fn wgsl_caps_prepend_enable_directives_and_enforce_storage_limits() {
+        let baseline = WgslCaps::default();
+        assert_eq!(
+            baseline.max_storage_buffers_per_shader_stage,
+            MIN_STORAGE_BUFFERS_PER_SHADER_STAGE
+        );
+        assert_eq!(baseline.directives(), "");
+        assert!(baseline.validate_storage_bindings(8).is_ok());
+        assert!(baseline.validate_storage_bindings(9).is_err());
+
+        let subgroups_only = WgslCaps {
+            subgroups: true,
+            ..WgslCaps::default()
+        };
+        assert_eq!(subgroups_only.directives(), "enable subgroups;\n");
+
+        let full = WgslCaps {
+            shader_f16: true,
+            subgroups: true,
+            max_storage_buffers_per_shader_stage: 16,
+        };
+        assert_eq!(full.directives(), "enable f16;\nenable subgroups;\n");
+        assert!(full.validate_storage_bindings(16).is_ok());
+        assert!(full.validate_storage_bindings(17).is_err());
+
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let root = a.push_unary(OpKind::TruncToInt, x);
+        let wgsl = WgslOptions { caps: full }.pixels(&a, root, &[]).unwrap();
+        assert!(
+            wgsl.starts_with("enable f16;\nenable subgroups;\n@group(0) @binding(0) var<uniform>"),
+            "{wgsl}"
+        );
+    }
+
+    #[test]
+    fn wgsl_emits_neg_mul_add_and_bitornot_mask_guard() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let four = a.push_const(4.0);
+        let eight = a.push_const(8.0);
+        let zero = a.push_const(0.0);
+        // `NegMulAdd(x, y, 8.0)` -> `fma(-(x), y, 8.0)` shared across a positive
+        // and negative arm (`Lt(x, 4.0)` true arm and `Lt(x, 8.0)` false arm),
+        // triggering `BitOrNot` (`|| !`) in `Selector::guard`.
+        let shared = a.push_ternary(OpKind::NegMulAdd, x, y, eight);
+        let expensive = a.push_unary(OpKind::Sqrt, shared);
+        let expensive = a.push_unary(OpKind::Sqrt, expensive);
+        let expensive = a.push_unary(OpKind::Sqrt, expensive);
+        let c1 = a.push_binary(OpKind::Lt, x, four);
+        let c2 = a.push_binary(OpKind::Lt, x, eight);
+        let s1 = a.push_ternary(OpKind::If, c1, expensive, zero);
+        let s2 = a.push_ternary(OpKind::If, c2, zero, expensive);
+        let sum = a.push_binary(OpKind::Add, s1, s2);
+        let root = a.push_unary(OpKind::TruncToInt, sum);
+
+        let wgsl = pixels(&a, root, &[]).expect("wgsl emit");
+        assert!(
+            wgsl.contains("fma(-("),
+            "expected WGSL NegMulAdd `fma(-(` in:\n{wgsl}"
+        );
+        assert!(
+            wgsl.contains(" || !"),
+            "expected WGSL BitOrNot ` || !` for mixed-polarity demand union in:\n{wgsl}"
+        );
     }
 }

@@ -2,6 +2,7 @@
 //! sample stays attached to its own source query through the backward pass.
 use super::*;
 mod matched;
+pub(crate) mod paths;
 mod preunion;
 use pixelflow_pipeline::dag_attention::{Column, Policy, Query, support};
 pub use preunion::run as preunion;
@@ -158,6 +159,12 @@ impl<'a> Pullback<'a> {
                 add(self.pairs[&(a.x, y)], a.case, mixed);
             }
         }
+        self.best_direction()
+    }
+
+    // Both intervention rows and matched path directions reduce signed
+    // responses against the same packed incidence matrix.
+    fn best_direction(&mut self) -> Option<(Direction, usize, i64)> {
         let schedule = self.product.replace(&self.credit);
         if std::env::var_os("PF_PATH_AUDIT").is_some() {
             eprintln!("FIT_BACKWARD {schedule:?}");

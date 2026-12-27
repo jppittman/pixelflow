@@ -12,12 +12,20 @@ to test extraction without changing which rewrites were reachable.
 row intervention through the remaining compiler stages. Its
 [held-out comparison](results/2026-12-24-joint-timing.md) separates search
 limits, expression selection, guard scheduling and register allocation.
+The [whole-corpus comparison](compiler/2026-12-26-corpus-objective.md)
+connects local proposals, pure query reuse, archive identity, measured
+execution and checkpoint publication in both CPU platform fits.
 
 The [direct attention study](../pixelflow-pipeline/examples/joint/guide.md#train-direct-probes-for-the-decision-registry)
 uses [ordered subgraphs](../pixelflow-codegen/src/dag_attention/local.rs)
 available at each decision. It holds budget rows fixed. Count a changed
 price, a changed executable and an execution gain separately. An observed
 row can change its price without changing the program.
+
+[Bound rewrite paths](compiler/2026-12-26-bound-rewrite-paths.md) connect
+ordered matches to later applicability tests, measured continuations and
+shared extraction. The frontier refresh budget controls when newly
+reachable actions can compete.
 
 ## Defaults and deployment
 
@@ -76,6 +84,7 @@ that execution reused prepared code.
 | [Closed CPU scenes](compiler/2026-12-24-linked-cpu-scenes.md) and [live preparation](../pixelflow-graphics/src/render/contract.rs) | The build runs ordinary placement, image pricing, row search and emission. The [layout](../pixelflow-core/src/lattice/manifold/cache/layout/archive.rs) restores the same slot order, guard programs, plane ownership and cache inputs. | Resize schedules precompiled spans and reuses eligible cache pages for a parametric scene. Fixed libraries select a declared extent. Missing coverage is an error. |
 | [Native JIT](../pixelflow-codegen/src/jit_cache.rs) and [AOT](../pixelflow-codegen/src/aot.rs) | [rows_machine](../pixelflow-codegen/src/pipeline.rs) uses [RowSearch](../pixelflow-search/src/runtime.rs), restores binding order and emits for the chosen target. | Ordinary extraction can be reused across tiers in a job. A product reduction can depend on the lane count. Machine code still depends on ISA and shape. |
 | [Certified choices before frame placement](../pixelflow-core/src/lattice/materialize.rs) | Frame and row selection lower open derivatives before choosing a representation. Frame placement prices [direct and sampled implementations](compiler/2026-12-25-bounded-transfer-tables.md) per shared site at the actual extent, then plans storage for the winner. [Transfer coordinates](compiler/2026-12-25-bounded-transfer-tables.md#discovering-coordinates-from-the-dag) from the source and derivative DAGs enter that same comparison. Selected splicing skips rejected subgraphs within each trial. [Static discovery](../pixelflow-search/src/runtime/tiles/frontier.rs) has no extent and uses a single sample. | Keep unrelated names available for placement. A linked copy serves only to price the candidate. Resolve any new choices introduced by a lookup before quoting it. Product discovery leaves unresolved fields to row selection. |
+| [Bounded nonlinear coordinates](compiler/2026-12-26-bounded-labels.md) | The default CPU frame extractor can share one closed table across different moving maps. [Grouped read trials](../pixelflow-search/src/egraph/extract/grouped.rs) price simultaneous substitutions through the whole root. |
 | [Joint coordinate classes](compiler/2026-12-25-joint-coordinate-classes.md) | A closed grid can emit one immutable row over a joint integer key. The [CPU frame extractor](../pixelflow-search/src/egraph/extract/storage.rs) also prices closed subexpressions under [moving overlays](../pixelflow-graphics/src/render/contract/archive.rs) against direct work and spatial planes. | Prove every variable path, including intermediate values on the extended producer. Compare pitched output and change just the read price in [coverage tests](../pixelflow-graphics/tests/coverage_contract.rs). |
 | [Bounded entries](language/2026-12-22-the-program-states-its-requirement.md#8-when-the-target-chooses) and [NEON register maps](../pixelflow-codegen/src/packed/register_map.rs) | [Row search](../pixelflow-search/src/runtime/precision.rs) prices the settled consumer and legal widths. Revision 3 adds routing prices. JIT and AOT emit the chosen layout. | Keep the precision certificate separate from algebraic equality. Use a shape-local choice for precision rows. Test price reversal and Q14 packing over the full interval. |
 | [Host GF(2) products](../pixelflow-codegen/src/packed.rs) and [incremental root demand](../pixelflow-search/src/egraph/extract/incremental/product.rs) | One [packed row kernel](../pixelflow-search/src/contraction/rows/panel.rs) visits selected rows and accumulates whole words. | Parity uses XOR. Reachability uses OR so multiple uses stay live. The [demand scheduler](../pixelflow-search/src/contraction/rows/demand.rs) prices packed incidence panels, direct scatter and reversible reader counts. Workspace, prices and the number of trials determine the layout. |
@@ -271,12 +280,16 @@ for the difference between a score, a committed edit and a terminal timing.
 | [Web export](../pixelflow-codegen/src/web/mod.rs), [Metal](../pixelflow-codegen/src/metal/mod.rs) and [WebGPU](../pixelflow-codegen/src/webgpu/mod.rs) each walk the expanded signature. | [Codegen](../pixelflow-codegen/src/intent.md) can produce one ordered plan for captured tables, open slots, uniform identity and lengths. Preserve per-device limits, uploads and submission. Exercise aliased slots, missing payloads, a wrong length and reordered declarations. |
 | [WebGPU batch encoding](../pixelflow-codegen/src/webgpu/mod.rs) and [JavaScript decoding](../pixelflow-runtime/src/platform/web/runtime.js) describe the same protocol. | Codegen owns the computation schema and operand layout. The [browser host](../pixelflow-runtime/src/platform/web/intent.md) owns page lifetime, device objects and canvas presentation. Verify command sizes, malformed inputs, slot order and propagated errors. |
 | [CPU](../pixelflow-core/src/lattice/backend/cpu.rs), [Metal](../pixelflow-core/src/lattice/backend/metal.rs) and [WebGPU](../pixelflow-core/src/lattice/backend/webgpu.rs) repeat empty, product and direct checks. [Scene adapters](../pixelflow-graphics/src/render/scene.rs) also repeat frame capture. | Put the common decision in the [lattice backend](../pixelflow-core/src/lattice/backend/intent.md) and the common immutable frame snapshot in [render](../pixelflow-graphics/src/render/intent.md). Keep device staging distinct. Prepare A then B, consume B then A, check resize, channels and failure propagation. |
-| [Semantic checking](../pixelflow-compiler/src/sema/body.rs) and [lowering](../pixelflow-compiler/src/lower/walk.rs) repeat fold classification through [the same evaluator](../pixelflow-compiler/src/sema/consts.rs). | Preserve the checked bounds in the analyzed fold. Compare literal, open and shadowed names under both static and staged construction. |
+| [Semantic checking](../pixelflow-frontend/src/sema/body.rs) and [lowering](../pixelflow-frontend/src/lower/walk.rs) repeat fold classification through [the same evaluator](../pixelflow-frontend/src/sema/consts.rs). | Preserve the checked bounds in the analyzed fold. Compare literal, open and shadowed names under both static and staged construction. |
 | [Trajectories](../pixelflow-pipeline/src/bin/gen_r2g_trajectories.rs), [at-budget evaluation](../pixelflow-pipeline/src/bin/phase3_at_budget_eval.rs) and [bilinear evaluation](../pixelflow-pipeline/src/bin/phase3_bilinear_eval.rs) each reconstruct training overlap. | Share [split and holdout handling](../pixelflow-pipeline/src/training/split.rs) and deterministic sampling. Preserve the sealed holdout boundary. Make unlimited and zero samples explicit. Check absent training inputs, literal variants and duplicate expressions. |
 
 Use [the module map](MODULES.md) to route changes. A change to cost should be testable by varying a coefficient while holding the expression and legal candidates fixed. A change to correctness needs a proof or a failing contract test.
 
 ## Attention training products
+
+The [joint trainer](../pixelflow-pipeline/examples/joint/train/dependency.rs)
+reuses observations to [nominate interacting decisions](compiler/2026-12-25-decision-dependencies.md).
+This runs offline. The production compiler still consumes an ordinary checkpoint.
 
 [Training](../pixelflow-pipeline/examples/joint/guide.md#scheduled-training-products)
 and [batched trial binding](../pixelflow-codegen/src/dag_attention/batch.rs)
