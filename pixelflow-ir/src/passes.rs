@@ -138,7 +138,6 @@ pub fn legalize_back(
     // The expansions read tables through `Gather`, which the next pass lowers.
     let (arena, root) = words::expand_words_owned(arena, root, keep);
     let (arena, root) = expand_gather_owned(&arena, root);
-    let (arena, root) = cse_and_fuse_fma_owned(&arena, root);
     let (arena, root) = expand_transcendentals_owned(&arena, root);
     // The guard is last: nothing after it rebuilds the `If` that holds a
     // value-bounded fold's loop, and lowering asserts that shape.
@@ -815,13 +814,21 @@ pub(crate) fn expand_gather_owned(arena: &ExprArena, root: ExprId) -> (ExprArena
 ///
 /// `buf`/`x`/`y` are already lowered nodes in `arena`; `buf` is a `Buffer` leaf.
 /// Produces `RawGather(buf, clamp(floor(y),0,h-1) * width + clamp(floor(x),0,w-1))`,
-/// matching `DiscreteManifold::eval`.
+/// matching `DiscreteManifold::eval`, while omitting redundant `Floor` on
+/// already-integer-valued coordinates and folding constant coordinates so
+/// sibling gathers share index subterms through `ExprArena` hash-consing.
 fn lower_gather(arena: &mut ExprArena, buf: ExprId, x: ExprId, y: ExprId) -> ExprId {
     let decl = buffer_of(arena, buf);
     let row = row_start(arena, decl, y);
     let column = clamped_index(arena, x, decl.width);
     // idx = yi * width + xi  (float; exact for indices < 2^24, as in DiscreteManifold)
-    let idx = arena.push_binary(OpKind::Add, row, column);
+    let idx = if matches!(*arena.at(row), ExprData::Const(Lit::Real(r)) if r == 0.0) {
+        column
+    } else if matches!(*arena.at(column), ExprData::Const(Lit::Real(c)) if c == 0.0) {
+        row
+    } else {
+        arena.push_binary(OpKind::Add, row, column)
+    };
     arena.push_binary(OpKind::RawGather, buf, idx)
 }
 
@@ -833,12 +840,59 @@ fn buffer_of(arena: &ExprArena, buf: ExprId) -> crate::arena::BufferDecl {
     }
 }
 
+/// Whether `id` in `arena` is provably integer-valued (or non-finite, where
+/// `floor(x) == x`). Iterative and visited-set guarded so deep DAGs stay linear.
+fn is_integer_valued(arena: &ExprArena, id: ExprId) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack = alloc::vec![id];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        let node = arena.at(cur);
+        match *node {
+            ExprData::Const(Lit::Real(v)) if !v.is_finite() || libm::truncf(v) == v => {}
+            ExprData::Op(OpKind::Floor | OpKind::Ceil | OpKind::Round) => {}
+            ExprData::Op(
+                OpKind::Neg
+                | OpKind::Add
+                | OpKind::Sub
+                | OpKind::Mul
+                | OpKind::Min
+                | OpKind::Max
+                | OpKind::MulAdd,
+            ) => {
+                stack.extend(node.children().map(|c| arena.id_of(c)));
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// `clamp(floor(i), 0, extent − 1)`, written as the min/max composition clamp
 /// denotes — there is no `Clamp` primitive to lower to.
+///
+/// Skips `Floor` when `i` is already provably integer-valued and folds finite
+/// constant coordinates directly.
 fn clamped_index(arena: &mut ExprArena, i: ExprId, extent: u32) -> ExprId {
+    let floored = if is_integer_valued(arena, i) {
+        i
+    } else if let ExprData::Const(Lit::Real(v)) = *arena.at(i)
+        && v.is_finite()
+    {
+        arena.push_const(libm::floorf(v))
+    } else {
+        arena.push_unary(OpKind::Floor, i)
+    };
+    let max_idx = extent.saturating_sub(1) as f32;
+    if let ExprData::Const(Lit::Real(v)) = *arena.at(floored)
+        && v.is_finite()
+    {
+        return arena.push_const(v.clamp(0.0, max_idx));
+    }
     let zero = arena.push_const(0.0);
-    let last = arena.push_const(extent.saturating_sub(1) as f32);
-    let floored = arena.push_unary(OpKind::Floor, i);
+    let last = arena.push_const(max_idx);
     let at_least_zero = arena.push_binary(OpKind::Max, floored, zero);
     arena.push_binary(OpKind::Min, at_least_zero, last)
 }
@@ -847,220 +901,19 @@ fn clamped_index(arena: &mut ExprArena, i: ExprId, extent: u32) -> ExprId {
 /// `Gather` clamps it, times the width.
 fn row_start(arena: &mut ExprArena, decl: crate::arena::BufferDecl, y: ExprId) -> ExprId {
     let row = clamped_index(arena, y, decl.height);
+    if decl.width == 1 {
+        return row;
+    }
+    if let ExprData::Const(Lit::Real(r)) = *arena.at(row)
+        && r.is_finite()
+    {
+        let prod = r * decl.width as f32;
+        if prod.is_finite() {
+            return arena.push_const(prod);
+        }
+    }
     let width = arena.push_const(decl.width as f32);
     arena.push_binary(OpKind::Mul, row, width)
-}
-
-// ──────────────────── Post-gather CSE & FMA fusion ──────────────────────────
-
-/// Whether `id` in `arena` is provably integer-valued (or non-finite, where
-/// `floor(x) == x`).
-fn is_integer_valued(arena: &ExprArena, id: ExprId) -> bool {
-    let node = arena.at(id);
-    match *node {
-        ExprData::Const(Lit::Real(v)) => !v.is_finite() || libm::truncf(v) == v,
-        ExprData::Op(OpKind::Floor | OpKind::Ceil | OpKind::Round) => true,
-        ExprData::Op(OpKind::Neg) => node
-            .children()
-            .next()
-            .is_some_and(|c| is_integer_valued(arena, arena.id_of(c))),
-        ExprData::Op(
-            OpKind::Add | OpKind::Sub | OpKind::Mul | OpKind::Min | OpKind::Max | OpKind::MulAdd,
-        ) => node
-            .children()
-            .all(|c| is_integer_valued(arena, arena.id_of(c))),
-        _ => false,
-    }
-}
-
-/// Extract an exact integer `f32` constant (within `±2^24` so integer addition
-/// is lossless in `f32`), if `id` is one.
-fn exact_int_real(arena: &ExprArena, id: ExprId) -> Option<f32> {
-    match *arena.at(id) {
-        ExprData::Const(Lit::Real(v))
-            if v.is_finite() && libm::truncf(v) == v && v.abs() < 16_777_216.0 =>
-        {
-            Some(v)
-        }
-        _ => None,
-    }
-}
-
-/// Canonicalize `Add`/`Mul` operands so constants sit on the right and
-/// otherwise smaller `ExprId`s sit on the left, enabling hash-consed CSE.
-fn canonical_commutative(arena: &ExprArena, a: ExprId, b: ExprId) -> (ExprId, ExprId) {
-    let a_const = matches!(*arena.at(a), ExprData::Const(_));
-    let b_const = matches!(*arena.at(b), ExprData::Const(_));
-    match (a_const, b_const) {
-        (true, false) => (b, a),
-        (false, true) => (a, b),
-        _ if a <= b => (a, b),
-        _ => (b, a),
-    }
-}
-
-/// Count reachable parent edges per node from `root`.
-fn reachable_use_counts(arena: &ExprArena, root: ExprId) -> SideTable<u32> {
-    let mut visited = arena.dag().side_table(false);
-    let mut uses = arena.dag().side_table(0u32);
-    let mut stack = alloc::vec![arena.at(root)];
-    while let Some(node) = stack.pop() {
-        if visited[node] {
-            continue;
-        }
-        visited[node] = true;
-        for child in node.children() {
-            uses[child] = uses[child].saturating_add(1);
-            if !visited[child] {
-                stack.push(child);
-            }
-        }
-    }
-    uses
-}
-
-/// Canonicalize post-`expand_gather` expressions for structural CSE and fuse
-/// single-use, same-variance `Mul`+`Add` pairs into `MulAdd`.
-///
-/// Specifically:
-/// - Eliminates redundant `Floor(e)` when `e` is already integer-valued
-///   (`Floor(Floor(x))`, `Floor(Floor(x) + 1.0)`, `Floor(col * stride + k)`).
-/// - Folds finite real constants and `Mul(x, 1.0) -> x`, canonicalizes
-///   commutative `Add`/`Mul` operand order so `ExprArena` hash-consing merges
-///   equivalent index expressions across sibling gathers, and combines nested
-///   exact-integer additive offsets `Add(Add(x, c1), c2) -> Add(x, c1 + c2)`.
-/// - Fuses `Add(Mul(a, b), c)` into `MulAdd(a, b, c)` only when the `Mul` has
-///   a single reachable reader and the same variance as the `Add`, so shared
-///   or loop-invariant `yi * width` terms remain hoisted.
-#[must_use]
-pub fn cse_and_fuse_fma(arena: &mut ExprArena, root: ExprId) -> ExprId {
-    let uses = reachable_use_counts(arena, root);
-    let variance = crate::variance::table(arena.dag());
-
-    // Snapshot original children and variance for FMA eligibility before
-    // `rebuild_arena_from` appends new nodes.
-    let mut orig_mul_eligible = arena.dag().side_table(false);
-    for node in arena.dag().iter() {
-        if matches!(*node, ExprData::Op(OpKind::Add)) {
-            let kids = node.kids();
-            if let [a, b] = *kids {
-                if matches!(*a, ExprData::Op(OpKind::Mul))
-                    && uses[a] == 1
-                    && variance[a] == variance[node]
-                {
-                    orig_mul_eligible[a] = true;
-                }
-                if matches!(*b, ExprData::Op(OpKind::Mul))
-                    && uses[b] == 1
-                    && variance[b] == variance[node]
-                {
-                    orig_mul_eligible[b] = true;
-                }
-            }
-        }
-    }
-
-    // Track whether each rebuilt ExprId came from an eligible single-use Mul.
-    let mut fused_candidates: BTreeSet<ExprId> = BTreeSet::new();
-    rebuild_arena_from(arena, root, |arena, orig_id, data, kids| {
-        match (data, kids) {
-            (ExprData::Op(OpKind::Floor), &[x]) => {
-                if let ExprData::Const(Lit::Real(v)) = *arena.at(x)
-                    && v.is_finite()
-                {
-                    return Some(arena.push_const(libm::floorf(v)));
-                }
-                is_integer_valued(arena, x).then_some(x)
-            }
-            (ExprData::Op(OpKind::Mul), &[a, b]) => {
-                if let (ExprData::Const(Lit::Real(va)), ExprData::Const(Lit::Real(vb))) =
-                    (arena.at(a).get(), arena.at(b).get())
-                    && (va * vb).is_finite()
-                {
-                    return Some(arena.push_const(va * vb));
-                }
-                let (lhs, rhs) = canonical_commutative(arena, a, b);
-                if matches!(*arena.at(rhs), ExprData::Const(Lit::Real(v)) if v == 1.0) {
-                    return Some(lhs);
-                }
-                let res = arena.push_binary(OpKind::Mul, lhs, rhs);
-                if orig_mul_eligible[arena.at(orig_id)] {
-                    fused_candidates.insert(res);
-                }
-                Some(res)
-            }
-            (ExprData::Op(OpKind::Sub), &[a, b]) => {
-                if let (ExprData::Const(Lit::Real(va)), ExprData::Const(Lit::Real(vb))) =
-                    (arena.at(a).get(), arena.at(b).get())
-                    && (va - vb).is_finite()
-                {
-                    return Some(arena.push_const(va - vb));
-                }
-                None
-            }
-            (ExprData::Op(OpKind::Add), &[a, b]) => {
-                if let (ExprData::Const(Lit::Real(va)), ExprData::Const(Lit::Real(vb))) =
-                    (arena.at(a).get(), arena.at(b).get())
-                    && (va + vb).is_finite()
-                {
-                    return Some(arena.push_const(va + vb));
-                }
-                let (lhs, rhs) = canonical_commutative(arena, a, b);
-                // Reassociate exact integer constant offsets: (x + c1) + c2 -> x + (c1 + c2).
-                if let Some(c2) = exact_int_real(arena, rhs)
-                    && matches!(*arena.at(lhs), ExprData::Op(OpKind::Add))
-                {
-                    let lhs_kids: Vec<ExprId> =
-                        arena.at(lhs).children().map(|c| arena.id_of(c)).collect();
-                    if let [inner_x, inner_c] = lhs_kids.as_slice()
-                        && let Some(c1) = exact_int_real(arena, *inner_c)
-                        && (c1 + c2).is_finite()
-                        && (c1 + c2).abs() < 16_777_216.0
-                    {
-                        let combined = arena.push_const(c1 + c2);
-                        return Some(arena.push_binary(OpKind::Add, *inner_x, combined));
-                    }
-                }
-                // Fuse single-use, same-variance Mul + Add into MulAdd.
-                if fused_candidates.contains(&lhs)
-                    && matches!(*arena.at(lhs), ExprData::Op(OpKind::Mul))
-                {
-                    let mul_kids: Vec<ExprId> =
-                        arena.at(lhs).children().map(|c| arena.id_of(c)).collect();
-                    if let [mx, my] = mul_kids.as_slice() {
-                        return Some(arena.push_ternary(OpKind::MulAdd, *mx, *my, rhs));
-                    }
-                }
-                if fused_candidates.contains(&rhs)
-                    && matches!(*arena.at(rhs), ExprData::Op(OpKind::Mul))
-                {
-                    let mul_kids: Vec<ExprId> =
-                        arena.at(rhs).children().map(|c| arena.id_of(c)).collect();
-                    if let [mx, my] = mul_kids.as_slice() {
-                        return Some(arena.push_ternary(OpKind::MulAdd, *mx, *my, lhs));
-                    }
-                }
-                Some(arena.push_binary(OpKind::Add, lhs, rhs))
-            }
-            _ => None,
-        }
-    })
-}
-
-/// Owned wrapper mirroring [`expand_gather_owned`]: identity fast-path when
-/// the arena has no `RawGather`, otherwise clone and canonicalize/fuse.
-#[must_use]
-pub(crate) fn cse_and_fuse_fma_owned(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
-    if !arena
-        .dag()
-        .iter()
-        .any(|n| matches!(n.get(), ExprData::Op(OpKind::RawGather)))
-    {
-        return (arena.clone(), root);
-    }
-    let mut owned = arena.clone();
-    let new_root = cse_and_fuse_fma(&mut owned, root);
-    (owned, new_root)
 }
 
 // ─────────────────────────────── Dwrt lowering ───────────────────────────────
@@ -3262,12 +3115,12 @@ mod ref_expansion_tests {
 }
 
 #[cfg(test)]
-mod cse_and_fuse_fma_tests {
+mod expand_gather_index_tests {
     use super::*;
     use crate::arena::{BufferDecl, BufferIdentity};
 
     #[test]
-    fn eliminates_redundant_floors_and_canonicalizes_sibling_gather_indices() {
+    fn skips_redundant_floors_and_shares_row_start_across_sibling_gathers() {
         let mut arena = ExprArena::new();
         let buf = arena.declare_buffer(BufferDecl {
             id: BufferIdentity::mint(),
@@ -3286,72 +3139,100 @@ mod cse_and_fuse_fma_tests {
         let root = arena.push_binary(OpKind::Add, g0, g1);
 
         let expanded = expand_gather(&mut arena, root);
-        let optimized = cse_and_fuse_fma(&mut arena, expanded);
 
-        // No nested Floor(Floor(_)) or Floor(Add(Floor(_), 1.0)) should survive.
+        // No redundant Floor(Floor(_)) or Floor(Add(Floor(_), 1.0)) should be
+        // created by expand_gather.
         let mut floors = 0usize;
+        let mut raw_gather_indices = Vec::new();
         let mut seen = arena.dag().side_table(false);
-        let mut stack = alloc::vec![arena.at(optimized)];
+        let mut stack = alloc::vec![arena.at(expanded)];
         while let Some(node) = stack.pop() {
             if seen[node] {
                 continue;
             }
             seen[node] = true;
-            if matches!(*node, ExprData::Op(OpKind::Floor)) {
-                floors += 1;
+            match node.get() {
+                ExprData::Op(OpKind::Floor) => floors += 1,
+                ExprData::Op(OpKind::RawGather) => {
+                    let kids = node.kids();
+                    raw_gather_indices.push(arena.id_of(kids[1]));
+                }
+                _ => {}
             }
             stack.extend(node.children());
         }
         assert_eq!(
             floors, 2,
-            "only the original Floor(x) and Floor(y) should remain after CSE"
+            "only the original Floor(x) and Floor(y) should remain after expand_gather"
+        );
+        assert_eq!(raw_gather_indices.len(), 2);
+        let row0 = arena.id_of(arena.at(raw_gather_indices[0]).kids()[0]);
+        let row1 = arena.id_of(arena.at(raw_gather_indices[1]).kids()[0]);
+        assert_eq!(
+            row0, row1,
+            "sibling gathers on the same row must share one row_start ExprId"
         );
     }
 
     #[test]
-    fn fuses_single_use_same_variance_mul_add_and_preserves_shared_row_mul() {
+    fn leaves_non_gather_subtrees_untouched() {
         let mut arena = ExprArena::new();
+        let buf = arena.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 16,
+            height: 8,
+        });
         let x = arena.push_var(0);
         let y = arena.push_var(1);
-        let w = arena.push_const(64.0);
-
-        // Shared row multiply (variance = {Y}, 2 uses) must NOT be fused into
-        // MulAdd with X-varying offsets.
-        let row = arena.push_binary(OpKind::Mul, y, w);
-        let one = arena.push_const(1.0);
-        let x1 = arena.push_binary(OpKind::Add, x, one);
-        let idx0 = arena.push_binary(OpKind::Add, row, x);
-        let idx1 = arena.push_binary(OpKind::Add, row, x1);
-
-        // Single-use same-variance multiply: (x * 3.0) + y -> MulAdd when
-        // both operands have the same variance.
         let three = arena.push_const(3.0);
-        let single_mul = arena.push_binary(OpKind::Mul, idx0, three);
-        let fused = arena.push_binary(OpKind::Add, single_mul, idx1);
+        let one = arena.push_const(1.0);
+        let two = arena.push_const(2.0);
 
-        let root = cse_and_fuse_fma(&mut arena, fused);
-        assert!(
-            matches!(*arena.at(root), ExprData::Op(OpKind::MulAdd)),
-            "single-use same-variance Add(Mul(..), _) should fuse into MulAdd"
+        // Deliberately non-canonical / fusable / double-floored arithmetic
+        // outside Gather: expand_gather must NOT rewrite any of it.
+        let mul = arena.push_binary(OpKind::Mul, x, three);
+        let unfused = arena.push_binary(OpKind::Add, mul, y);
+        let const_sum = arena.push_binary(OpKind::Add, one, two);
+        let inner_floor = arena.push_unary(OpKind::Floor, y);
+        let double_floor = arena.push_unary(OpKind::Floor, inner_floor);
+        let rhs_sum = arena.push_binary(OpKind::Add, const_sum, double_floor);
+        let non_gather = arena.push_binary(OpKind::Add, unfused, rhs_sum);
+
+        let g = arena.push_gather(buf, x, y);
+        let root = arena.push_binary(OpKind::Add, g, non_gather);
+
+        let expanded = expand_gather(&mut arena, root);
+        let expanded_kids = arena.at(expanded).kids();
+        assert_eq!(
+            arena.id_of(expanded_kids[1]),
+            non_gather,
+            "expand_gather must not rewrite or re-optimize nodes outside Gather"
         );
+    }
 
-        // Verify the shared `y * 64.0` Mul was preserved intact.
-        let mut has_row_mul = false;
-        let mut seen = arena.dag().side_table(false);
-        let mut stack = alloc::vec![arena.at(root)];
-        while let Some(node) = stack.pop() {
-            if seen[node] {
-                continue;
-            }
-            seen[node] = true;
-            if matches!(*node, ExprData::Op(OpKind::Mul)) {
-                has_row_mul = true;
-            }
-            stack.extend(node.children());
-        }
+    #[test]
+    fn folds_constant_coordinates_and_elides_zero_row() {
+        let mut arena = ExprArena::new();
+        let buf = arena.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 16,
+            height: 1,
+        });
+        let x = arena.push_var(0);
+        let x0 = arena.push_unary(OpKind::Floor, x);
+        let zero = arena.push_const(0.0);
+        let g = arena.push_gather(buf, x0, zero);
+
+        let expanded = expand_gather(&mut arena, g);
+        assert!(matches!(
+            *arena.at(expanded),
+            ExprData::Op(OpKind::RawGather)
+        ));
+        let idx = arena.at(expanded).kids()[1];
         assert!(
-            has_row_mul,
-            "shared lower-variance row multiply must not be fused away"
+            matches!(*idx, ExprData::Op(OpKind::Min)),
+            "1D gather at y=0 should elide row_start multiply and + 0.0, got {:?}",
+            *idx
         );
     }
 }

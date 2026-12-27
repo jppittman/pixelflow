@@ -1,5 +1,5 @@
 //! End-to-end parity tests for sibling gather index coalescing and
-//! post-`expand_gather` CSE/FMA fusion across `BilinearSampler`, `CellGridView`
+//! `expand_gather` index lowering across `BilinearSampler`, `CellGridView`
 //! (`CellGridPackedFrame`), and `CellGridPackedManifold`.
 //!
 //! Covers:
