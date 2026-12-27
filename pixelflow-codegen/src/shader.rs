@@ -6,7 +6,7 @@ use crate::{
     pass::Pass,
     program::{BinaryOp, CompareOp, IfArm, MaskOp, Scope, ShiftOp, UnaryOp},
     schedule::schedule,
-    selection::{Count, LaneOp, LoopScope, Select, Selection},
+    selection::{Count, LaneOp, LoopHeader, LoopScope, Select, Selection},
 };
 use pixelflow_ir::kind::OpSet;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Lit};
@@ -410,7 +410,7 @@ impl<D: Dialect> Selection for Shader<D> {
     fn constant_is_rematerializable(&self) -> bool {
         false
     }
-    fn open_arm(&mut self, _: Scope, cond: Lane, arm: IfArm) {
+    fn open_arm(&mut self, _: Scope, cond: Lane, arm: IfArm) -> Result<(), CompileError> {
         self.read(cond);
         let invert = match arm {
             IfArm::True => "",
@@ -419,27 +419,49 @@ impl<D: Dialect> Selection for Shader<D> {
         self.lines
             .push(format!("if ({invert}{}) {{", cond.mask::<D>()));
         self.blocks.push(self.lines.len());
+        Ok(())
     }
     fn close_arm(&mut self, (): ()) {
         self.lines.push("}".into());
         self.blocks.pop().expect("missing shader block");
     }
-    fn begin_sweep(&mut self, scope: LoopScope, index: u32) -> (Loop, u32) {
+    fn begin_sweep(&mut self, scope: LoopScope, index: u32) -> Result<(Loop, u32), CompileError> {
         assert_eq!(scope.count, Count::Exact(1));
-        (Loop::Sample, index)
+        Ok((Loop::Sample, index))
     }
     fn output(&mut self, row: u32, col: u32) -> Address {
         assert_eq!((row, col), (0, 0));
         Address::Output
     }
-    fn begin_columns(&mut self, scope: LoopScope, row: u32, index: u32) -> (Loop, u32, Address) {
+    fn begin_columns(
+        &mut self,
+        scope: LoopScope,
+        row: u32,
+        index: u32,
+    ) -> Result<LoopHeader<Loop, u32, Address>, CompileError> {
         assert_eq!((scope.count, row), (Count::Exact(1), 0));
-        (Loop::Sample, index, Address::Output)
+        Ok(LoopHeader {
+            head: Loop::Sample,
+            counter: index,
+            state: Address::Output,
+        })
     }
-    fn repeat(&mut self, head: Loop, step: u32, end: u32, _: Option<Address>) {
+    fn repeat(
+        &mut self,
+        head: Loop,
+        step: u32,
+        end: u32,
+        _: Option<Address>,
+    ) -> Result<(), CompileError> {
         assert!(matches!(head, Loop::Sample) && step == end);
+        Ok(())
     }
-    fn store(&mut self, out: Address, values: &[Lane], lanes: u32) -> Address {
+    fn store(
+        &mut self,
+        out: Address,
+        values: &[Lane],
+        lanes: u32,
+    ) -> Result<Address, CompileError> {
         assert!(matches!(out, Address::Output));
         assert_eq!((values.len(), lanes), (1, 1));
         self.read(values[0]);
@@ -447,9 +469,14 @@ impl<D: Dialect> Selection for Shader<D> {
             self.output.replace(values[0]).is_none(),
             "multiple shader results"
         );
-        out
+        Ok(out)
     }
-    fn begin_fold(&mut self, _: LoopScope, start: Lane, identity: Lane) -> (Loop, Lane, Lane) {
+    fn begin_fold(
+        &mut self,
+        _: LoopScope,
+        start: Lane,
+        identity: Lane,
+    ) -> Result<LoopHeader<Loop, Lane, Lane>, CompileError> {
         self.read(start);
         self.read(identity);
         let index = self.feedback(Sort::Real, start.real::<D>());
@@ -458,9 +485,19 @@ impl<D: Dialect> Selection for Shader<D> {
         let acc = self.feedback(Sort::Word, identity.bits::<D>());
         self.lines.push(D::LOOP.into());
         self.blocks.push(self.lines.len());
-        (Loop::Fold(index, acc), index, acc)
+        Ok(LoopHeader {
+            head: Loop::Fold(index, acc),
+            counter: index,
+            state: acc,
+        })
     }
-    fn next_fold(&mut self, head: Loop, done: Lane, step: Lane, sum: Lane) {
+    fn next_fold(
+        &mut self,
+        head: Loop,
+        done: Lane,
+        step: Lane,
+        sum: Lane,
+    ) -> Result<(), CompileError> {
         let Loop::Fold(index, acc) = head else {
             panic!("expected a reduction")
         };
@@ -476,6 +513,7 @@ impl<D: Dialect> Selection for Shader<D> {
             done.mask::<D>()
         ));
         self.blocks.pop().expect("missing shader block");
+        Ok(())
     }
     fn finish(self, _: Vec<u64>, _: u32) -> Self::Output {
         assert_eq!(self.blocks, [0]);

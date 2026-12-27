@@ -713,12 +713,34 @@ trait IsaBackend: Sized + 'static {
         b: &mut build::Builder<Self>,
         op: LaneOp<Self::Lane>,
     ) -> Result<Self::Lane, CompileError>;
-    /// The name of `lane`, for a branch to pass it and a block to take its
-    /// class.
-    fn lane_name(lane: Self::Lane) -> ValueName;
+    /// Select a lane op with target-agnostic consumer information from the
+    /// schedule. Backends that defer single-use definitions override this;
+    /// others inherit [`Self::lane`].
+    fn lane_with_use(
+        b: &mut build::Builder<Self>,
+        op: LaneOp<Self::Lane>,
+        _use_kind: crate::program::UseKind,
+    ) -> Result<Self::Lane, CompileError> {
+        Self::lane(b, op)
+    }
+    /// Whether the most recently selected constant is rematerializable (so the
+    /// driver does not count it as an eager scheduled op).
+    fn constant_is_rematerializable(b: &build::Builder<Self>) -> bool {
+        b.ends_rematerializable()
+    }
+    /// Materialize `lane` as a concrete machine value name when it crosses a
+    /// block or loop boundary (branch arguments, loop seeds/latches, stores).
+    fn materialize(
+        b: &mut build::Builder<Self>,
+        lane: Self::Lane,
+    ) -> Result<ValueName, CompileError>;
     /// A block parameter, read back as a lane.
     fn param_lane(param: ValueName) -> Self::Lane;
-    fn call(_b: &mut build::Builder<Self>, _callee: Callee, _point: [Self::Lane; 2]) -> Self::Lane {
+    fn call(
+        _b: &mut build::Builder<Self>,
+        _callee: Callee,
+        _point: [Self::Lane; 2],
+    ) -> Result<Self::Lane, CompileError> {
         panic!("ISA has no batch call ABI")
     }
     fn argument(_b: &mut build::Builder<Self>, _out: Value<Pointer>, _axis: u8) -> Self::Lane {
@@ -747,10 +769,14 @@ trait IsaBackend: Sized + 'static {
         base: Value<Pointer>,
         values: &[Self::Lane],
         lanes: u32,
-    ) -> Value<Pointer>;
+    ) -> Result<Value<Pointer>, CompileError>;
     /// End the block: go to `edges.taken` when no lane of `test.cond` selects
     /// `test.dead`'s arm; otherwise fall through to `edges.next`.
-    fn branch(b: &mut build::Builder<Self>, test: Test<Self>, edges: Edges);
+    fn branch(
+        b: &mut build::Builder<Self>,
+        test: Test<Self>,
+        edges: Edges,
+    ) -> Result<(), CompileError>;
     /// End the block: go to `to`. A `Fallthrough` when `to` is `next`.
     fn jump(b: &mut build::Builder<Self>, to: Target, next: Label);
     /// The entry block's `Enter`, and the backend's per-function values
@@ -3413,17 +3439,19 @@ mod tests {
             aarch64::Neon::lane(&mut b, LaneOp::Const(Lit::Real(1.234_567))).expect("pool const");
         let sum =
             aarch64::Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Add, zero, pool)).expect("add");
-        let _ = (fmov, sum);
+        let total =
+            aarch64::Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Add, sum, fmov)).expect("add2");
+        let _ = total;
         aarch64::Neon::ret(&mut b);
         let f = b.finish();
         let insts = &f.blocks[0].insts;
 
-        // insts: [0]=Enter, [1]=AdrpAdd, [2]=Zero, [3]=FmovImm, [4]=LoadConst, [5]=Add, [6]=Ret
+        // insts: [0]=Enter, [1]=AdrpAdd, [2]=ModImm(0), [3]=LoadConst, [4]=Add, [5]=ModImm(1.0), [6]=Add, [7]=Ret
         let adrp = aarch64::Neon::reread(&insts[1].inst);
         let zero = aarch64::Neon::reread(&insts[2].inst);
-        let fmov = aarch64::Neon::reread(&insts[3].inst);
-        let pool = aarch64::Neon::reread(&insts[4].inst);
-        let add = aarch64::Neon::reread(&insts[5].inst);
+        let pool = aarch64::Neon::reread(&insts[3].inst);
+        let add = aarch64::Neon::reread(&insts[4].inst);
+        let fmov = aarch64::Neon::reread(&insts[5].inst);
         assert_eq!(adrp, Reread::Slot);
         assert_eq!(zero, Reread::Idiom);
         assert_eq!(fmov, Reread::Idiom);
@@ -3541,7 +3569,8 @@ mod tests {
             let fma = B::lane(&mut b, LaneOp::MulAdd(v_a, v_b, v_c)).expect("fma");
             let keep_bc = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, v_b, v_c)).expect("b+c");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, keep_bc)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3572,7 +3601,8 @@ mod tests {
             let fma = B::lane(&mut b, LaneOp::MulAdd(v_a, v_b, v_c)).expect("fma");
             let keep_ac = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, v_a, v_c)).expect("a+c");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, keep_ac)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3603,7 +3633,8 @@ mod tests {
             let (v_x, _unused, v_c) = make_inputs(&mut b, entry);
             let fma = B::lane(&mut b, LaneOp::MulAdd(v_x, v_x, v_c)).expect("x*x+c");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, v_c)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3650,7 +3681,8 @@ mod tests {
             let (v_x, v_y, _unused) = make_inputs(&mut b, entry);
             let fma = B::lane(&mut b, LaneOp::MulAdd(v_x, v_y, v_x)).expect("x*y+x");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, v_x)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3691,7 +3723,8 @@ mod tests {
             let ab = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, v_a, v_b)).expect("a+b");
             let abc = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, ab, v_c)).expect("a+b+c");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, abc)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3733,7 +3766,8 @@ mod tests {
             let sum = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, x, y)).expect("sum");
             let (left, right) = if swap { (y, sum) } else { (sum, y) };
             let out = B::lane(&mut b, LaneOp::MulAdd(left, right, x)).expect("fma");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
             let mut result = None;
             allocate_with_prices(b.finish(), prices, |allocated, _| {
@@ -3806,7 +3840,8 @@ mod tests {
             avx512::Avx512::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma1, fma2)).expect("sum1");
         let out =
             avx512::Avx512::lane(&mut b, LaneOp::Binary(BinaryOp::Add, sum1, v_c)).expect("out");
-        let _ = avx512::Avx512::store(&mut b, entry.out, &[out], lanes_of::<avx512::Avx512>());
+        let _ = avx512::Avx512::store(&mut b, entry.out, &[out], lanes_of::<avx512::Avx512>())
+            .expect("store");
         avx512::Avx512::ret(&mut b);
 
         allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4066,7 +4101,8 @@ mod tests {
         .expect("s3");
         let out =
             aarch64::Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Add, s3, keep)).expect("out");
-        let _ = aarch64::Neon::store(&mut b, entry.out, &[out], lanes_of::<aarch64::Neon>());
+        let _ = aarch64::Neon::store(&mut b, entry.out, &[out], lanes_of::<aarch64::Neon>())
+            .expect("store");
         aarch64::Neon::ret(&mut b);
 
         allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4194,7 +4230,8 @@ mod tests {
             let fnma2 = B::lane(&mut b, LaneOp::NegMulAdd(fnma1, v_y, v_c)).expect("c-fnma1*y");
             let sum1 = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fnma1, fnma2)).expect("sum1");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, sum1, v_c)).expect("out");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>());
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4240,7 +4277,8 @@ mod tests {
                 },
             )
             .expect("load_contiguous");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[loaded], lanes_of::<B>());
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[loaded], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4272,7 +4310,8 @@ mod tests {
                 },
             )
             .expect("load_contiguous");
-            let _ = aarch64::Neon::store(&mut b, entry.out, &[loaded], lanes_of::<aarch64::Neon>());
+            let _ = aarch64::Neon::store(&mut b, entry.out, &[loaded], lanes_of::<aarch64::Neon>())
+                .expect("store");
             aarch64::Neon::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
