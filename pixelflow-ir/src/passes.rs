@@ -842,7 +842,8 @@ fn buffer_of(arena: &ExprArena, buf: ExprId) -> crate::arena::BufferDecl {
 
 /// Whether `id` in `arena` is provably integer-valued (or non-finite, where
 /// `floor(x) == x`). Iterative and visited-set guarded so deep DAGs stay linear.
-fn is_integer_valued(arena: &ExprArena, id: ExprId) -> bool {
+#[must_use]
+pub fn is_integer_valued(arena: &ExprArena, id: ExprId) -> bool {
     let mut visited = BTreeSet::new();
     let mut stack = alloc::vec![id];
     while let Some(cur) = stack.pop() {

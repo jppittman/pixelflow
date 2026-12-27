@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use pixelflow_ir::arena::{ExprArena, ExprId};
 use pixelflow_ir::fold::Binder;
 use pixelflow_ir::kind::OpKind;
+use pixelflow_ir::passes::is_integer_valued;
 use pixelflow_ir::variance::Variance;
 use pixelflow_ir::{ExprData, Lit, Node, SideTable};
 
@@ -23,6 +24,8 @@ use super::{BinaryOp, Def, ScheduledOp, UnaryOp, ValueId};
 
 /// Maximum `f32` exact integer magnitude (`2^24`).
 const MAX_EXACT_F32_INT: f32 = 16_777_216.0;
+/// Same bound as `i64` for exact range checks before float pre-clamping.
+const MAX_EXACT_F32_INT_I64: i64 = 16_777_216;
 
 /// Pattern matched for sibling gather index coalescing.
 #[derive(Clone, Copy, Debug)]
@@ -38,8 +41,46 @@ enum CoalescePattern {
     },
 }
 
+/// Aggregated sibling statistics for a shared clamped column base `cx`.
+///
+/// Pre-clamping `cx` in float to `[min_lo, max_hi]` before `TruncToInt`
+/// preserves exact clamping semantics for every sibling `(offset, max_col)`
+/// even when `cx` is outside `i32` range (e.g. `2^31`, `±1e10`, `±inf`):
+/// - `cx <= -offset` clamps to `min_lo <= -offset`, so `cx_int + offset <= 0` -> `0`;
+/// - `cx >= max_col - offset` clamps to `max_hi >= max_col - offset`, so
+///   `cx_int + offset >= max_col` -> `max_col`;
+/// - interior values stay exact and `cx_int + offset` never overflows `i32`.
+#[derive(Clone, Copy, Debug)]
+struct ClampedCxRange {
+    count: u32,
+    min_lo: i64,
+    max_hi: i64,
+}
+
+impl ClampedCxRange {
+    fn new(offset: i32, max_col: i32) -> Self {
+        let off = i64::from(offset);
+        Self {
+            count: 1,
+            min_lo: -off,
+            max_hi: i64::from(max_col) - off,
+        }
+    }
+
+    fn record(&mut self, offset: i32, max_col: i32) {
+        let off = i64::from(offset);
+        self.count += 1;
+        self.min_lo = self.min_lo.min(-off);
+        self.max_hi = self.max_hi.max(i64::from(max_col) - off);
+    }
+
+    fn fits_exact_f32(self) -> bool {
+        self.min_lo.abs() <= MAX_EXACT_F32_INT_I64 && self.max_hi.abs() <= MAX_EXACT_F32_INT_I64
+    }
+}
+
 /// Shared-base gather analysis computed once per [`super::lower::arena_to_schedule`]
-/// call, plus a memo table for deduplicating `TruncToInt` conversions across
+/// call, plus memo tables for deduplicating `TruncToInt` conversions across
 /// sibling gathers.
 pub(super) struct GatherAnalyzer<'a> {
     arena: &'a ExprArena,
@@ -47,8 +88,9 @@ pub(super) struct GatherAnalyzer<'a> {
     lane: Option<Binder>,
     lanes: u32,
     shared_direct: BTreeMap<ExprId, u32>,
-    shared_clamped_cx: BTreeMap<ExprId, u32>,
+    shared_clamped_cx: BTreeMap<ExprId, ClampedCxRange>,
     trunc_memo: BTreeMap<ValueId, ValueId>,
+    clamped_cx_memo: BTreeMap<ExprId, ValueId>,
 }
 
 /// Schedule emitter passed into [`GatherAnalyzer::lower_gather`].
@@ -95,6 +137,7 @@ impl<'a> GatherAnalyzer<'a> {
             shared_direct: BTreeMap::new(),
             shared_clamped_cx: BTreeMap::new(),
             trunc_memo: BTreeMap::new(),
+            clamped_cx_memo: BTreeMap::new(),
         }
     }
 
@@ -116,10 +159,17 @@ impl<'a> GatherAnalyzer<'a> {
                 continue;
             }
             let idx_id = self.arena.id_of(idx);
-            if let Some(CoalescePattern::ClampedRowCol { cx, .. }) =
-                match_clamped_row_col(self.arena, idx_id)
+            if let Some(CoalescePattern::ClampedRowCol {
+                cx,
+                offset,
+                max_col,
+                ..
+            }) = match_clamped_row_col(self.arena, idx_id)
             {
-                *self.shared_clamped_cx.entry(cx).or_insert(0) += 1;
+                self.shared_clamped_cx
+                    .entry(cx)
+                    .and_modify(|range| range.record(offset, max_col))
+                    .or_insert_with(|| ClampedCxRange::new(offset, max_col));
             }
             if let Some(CoalescePattern::DirectOffset { base, .. }) =
                 match_direct_offset(self.arena, idx_id)
@@ -163,10 +213,12 @@ impl<'a> GatherAnalyzer<'a> {
             offset,
             max_col,
         }) = match_clamped_row_col(self.arena, idx_id)
-            && self.shared_clamped_cx.get(&cx).copied().unwrap_or(0) >= 2
+            && let Some(&range) = self.shared_clamped_cx.get(&cx)
+            && range.count >= 2
+            && range.fits_exact_f32()
         {
             let row_int = self.trunc_to_int(emit, row);
-            let cx_int = self.trunc_to_int(emit, cx);
+            let cx_int = self.clamped_trunc_to_int(emit, cx, range);
             let cx_var = self.variance[self.arena.at(cx)];
             let shifted = if offset == 0 {
                 cx_int
@@ -212,6 +264,35 @@ impl<'a> GatherAnalyzer<'a> {
         self.trunc_memo.insert(src, res);
         res
     }
+
+    /// Pre-clamp shared column `cx` in float to `[range.min_lo, range.max_hi]`
+    /// before converting once via `TruncToInt`, so out-of-range floats (`±inf`,
+    /// `±1e10`, `2^31`) clamp to the right edge without overflowing `i32`.
+    fn clamped_trunc_to_int(
+        &mut self,
+        emit: &mut ScheduleEmitter<'_>,
+        cx: ExprId,
+        range: ClampedCxRange,
+    ) -> ValueId {
+        if let Some(&cached) = self.clamped_cx_memo.get(&cx) {
+            return cached;
+        }
+        let src = emit.map(self.arena, cx);
+        let var = self.variance[self.arena.at(cx)];
+        let lo = emit.define(
+            ScheduledOp::Const(Lit::Real(range.min_lo as f32)),
+            Variance::CONST,
+        );
+        let at_least = emit.define(ScheduledOp::Binary(BinaryOp::Max, src, lo), var);
+        let hi = emit.define(
+            ScheduledOp::Const(Lit::Real(range.max_hi as f32)),
+            Variance::CONST,
+        );
+        let clamped = emit.define(ScheduledOp::Binary(BinaryOp::Min, at_least, hi), var);
+        let res = emit.define(ScheduledOp::Unary(UnaryOp::TruncToInt, clamped), var);
+        self.clamped_cx_memo.insert(cx, res);
+        res
+    }
 }
 
 fn exact_i32_const(arena: &ExprArena, id: ExprId) -> Option<i32> {
@@ -222,24 +303,6 @@ fn exact_i32_const(arena: &ExprArena, id: ExprId) -> Option<i32> {
             Some(v as i32)
         }
         _ => None,
-    }
-}
-
-fn is_integer_valued(arena: &ExprArena, id: ExprId) -> bool {
-    let node = arena.at(id);
-    match *node {
-        ExprData::Const(Lit::Real(v)) => !v.is_finite() || v.fract() == 0.0,
-        ExprData::Op(OpKind::Floor | OpKind::Ceil | OpKind::Round) => true,
-        ExprData::Op(OpKind::Neg) => node
-            .children()
-            .next()
-            .is_some_and(|c| is_integer_valued(arena, arena.id_of(c))),
-        ExprData::Op(
-            OpKind::Add | OpKind::Sub | OpKind::Mul | OpKind::Min | OpKind::Max | OpKind::MulAdd,
-        ) => node
-            .children()
-            .all(|c| is_integer_valued(arena, arena.id_of(c))),
-        _ => false,
     }
 }
 
@@ -478,6 +541,93 @@ mod tests {
         assert_eq!(
             gather_ints, 2,
             "both clamped sibling gathers should lower to GatherInt"
+        );
+
+        // Verify that the shared `cx` TruncToInt consumes a float Min(Max(cx, -1.0), 31.0)
+        // pre-clamp so out-of-range floats cannot overflow i32 before integer clamping.
+        let mut saw_pre_clamped_cx = false;
+        for def in &schedule {
+            let ScheduledOp::Unary(UnaryOp::TruncToInt, src) = def.op else {
+                continue;
+            };
+            let Some(min_def) = schedule.iter().find(|d| d.value == src) else {
+                continue;
+            };
+            let ScheduledOp::Binary(BinaryOp::Min, at_least_id, hi_id) = min_def.op else {
+                continue;
+            };
+            let Some(max_def) = schedule.iter().find(|d| d.value == at_least_id) else {
+                continue;
+            };
+            let Some(hi_def) = schedule.iter().find(|d| d.value == hi_id) else {
+                continue;
+            };
+            let ScheduledOp::Binary(BinaryOp::Max, _, lo_id) = max_def.op else {
+                continue;
+            };
+            let Some(lo_def) = schedule.iter().find(|d| d.value == lo_id) else {
+                continue;
+            };
+            if matches!(lo_def.op, ScheduledOp::Const(Lit::Real(v)) if v == -1.0)
+                && matches!(hi_def.op, ScheduledOp::Const(Lit::Real(v)) if v == 31.0)
+            {
+                saw_pre_clamped_cx = true;
+            }
+        }
+        assert!(
+            saw_pre_clamped_cx,
+            "shared cx must be float-clamped to [-1.0, 31.0] before TruncToInt"
+        );
+    }
+
+    #[test]
+    fn deep_shared_dag_column_analyzes_in_linear_time() {
+        // 32 rounds of `cx = max(cx, cx * floor(row))` has 2^32 tree paths but
+        // only ~100 DAG nodes. A recursive `is_integer_valued` without a visited
+        // set would hang here.
+        let t = make_traversal(32, 4, 8);
+        let mut a = ExprArena::new();
+        let buf_id = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 32,
+            height: 4,
+        });
+        let buf = a.push_buffer(buf_id);
+        let row = a.push_var(t.row.var());
+        let width = a.push_const(32.0);
+        let row_floor = a.push_unary(OpKind::Floor, row);
+        let row_off = a.push_binary(OpKind::Mul, row_floor, width);
+
+        let lane = a.push_var(t.lane.var());
+        let mut cx = a.push_unary(OpKind::Floor, lane);
+        for _ in 0..32 {
+            let prod = a.push_binary(OpKind::Mul, cx, row_floor);
+            cx = a.push_binary(OpKind::Max, cx, prod);
+        }
+
+        let zero = a.push_const(0.0);
+        let max_col = a.push_const(31.0);
+        let one = a.push_const(1.0);
+        let cx_lo = a.push_binary(OpKind::Max, cx, zero);
+        let c0 = a.push_binary(OpKind::Min, cx_lo, max_col);
+        let cx1 = a.push_binary(OpKind::Add, cx, one);
+        let cx1_lo = a.push_binary(OpKind::Max, cx1, zero);
+        let c1 = a.push_binary(OpKind::Min, cx1_lo, max_col);
+        let idx0 = a.push_binary(OpKind::Add, row_off, c0);
+        let idx1 = a.push_binary(OpKind::Add, row_off, c1);
+
+        let g0 = a.push_binary(OpKind::RawGather, buf, idx0);
+        let g1 = a.push_binary(OpKind::RawGather, buf, idx1);
+        let root = a.push_binary(OpKind::Add, g0, g1);
+
+        let (schedule, _) = arena_to_schedule(&a, root, RAW_ORIGIN, Some(&t), XorLayout::Rows);
+        let gather_ints = schedule
+            .iter()
+            .filter(|d| matches!(d.op, ScheduledOp::GatherInt(..)))
+            .count();
+        assert_eq!(
+            gather_ints, 2,
+            "32-level shared DAG sibling gathers should coalesce cleanly to GatherInt"
         );
     }
 }

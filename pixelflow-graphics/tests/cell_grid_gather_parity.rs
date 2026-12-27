@@ -79,7 +79,7 @@ fn bilinear_sampler_parity_across_widths_edges_and_scales() {
         }
     }
 
-    // Scaled sampling (non-unit stride): must fall back cleanly to Gather.
+    // Scaled sampling (non-unit stride): must match scalar bilinear reference.
     let scaled = sampler.kernel().at(
         Kernel::x().mul(&Kernel::constant(1.5)),
         Kernel::y().mul(&Kernel::constant(0.75)),
@@ -107,7 +107,7 @@ fn make_grid_tables(shape: CellGridShape) -> (Vec<f32>, Vec<f32>) {
         for col in 0..shape.cols as usize {
             let base = (row * shape.cols as usize + col) * 10;
             // Include cells near atlas left (0) and right (atlas_width - 4) edges
-            // to exercise both fast contiguous loads and clamped gather fallbacks.
+            // to exercise both interior and clamped edge gathers.
             let u0 = match (row + col) % 4 {
                 0 => 0.0,
                 1 => 2.0,
@@ -277,5 +277,84 @@ fn cell_grid_packed_manifold_and_view_parity_rgba8_bgra8_native_and_scaled() {
                 ]
             );
         }
+    }
+}
+
+#[test]
+fn sibling_clamped_gathers_far_off_coordinates_match_edge_clamping() {
+    let (tw, th) = (16usize, 4usize);
+    // Table value equals its column index so `left * 100 + right` encodes both
+    // clamped column reads unambiguously (e.g. both at last column -> 1515).
+    let data: Vec<f32> = (0..tw * th).map(|i| (i % tw) as f32).collect();
+    let tex = DiscreteManifold::new(data, tw, th);
+    let lattice = Lattice::frame(tw, th);
+
+    let eval_pair = |cx: Kernel, off0: f32, off1: f32| -> Vec<f32> {
+        let col0 = if off0 == 0.0 {
+            cx.clone()
+        } else {
+            cx.add(&Kernel::constant(off0))
+        };
+        let col1 = if off1 == 0.0 {
+            cx
+        } else {
+            cx.add(&Kernel::constant(off1))
+        };
+        let left = tex.kernel().at(col0, Kernel::y());
+        let right = tex.kernel().at(col1, Kernel::y());
+        let combined = left.mul(&Kernel::constant(100.0)).add(&right);
+        lattice.bake(&combined).buffer().to_vec()
+    };
+
+    let x_plus_1 = Kernel::x().add(&Kernel::constant(1.0));
+
+    // 1. floor((X + 1) * 2^31) with offsets (0, +1) -> both clamp to col 15 (1515).
+    let cx_pow31 = x_plus_1.mul(&Kernel::constant(2_147_483_648.0)).floor();
+    for (i, &actual) in eval_pair(cx_pow31, 0.0, 1.0).iter().enumerate() {
+        assert_eq!(actual, 1515.0, "2^31 case mismatch at pixel {i}");
+    }
+
+    // 2. floor((X + 1) * 1e10) with offsets (0, +1) -> both clamp to col 15 (1515).
+    let cx_pos_huge = x_plus_1.mul(&Kernel::constant(1e10)).floor();
+    for (i, &actual) in eval_pair(cx_pos_huge, 0.0, 1.0).iter().enumerate() {
+        assert_eq!(actual, 1515.0, "+1e10 case mismatch at pixel {i}");
+    }
+
+    // 3. floor((X + 1) * -1e10) with offsets (-1, 0) -> both clamp to col 0 (0).
+    let cx_neg_huge = x_plus_1.mul(&Kernel::constant(-1e10)).floor();
+    for (i, &actual) in eval_pair(cx_neg_huge, -1.0, 0.0).iter().enumerate() {
+        assert_eq!(actual, 0.0, "-1e10 case mismatch at pixel {i}");
+    }
+
+    // 4. floor(1 / X) with offsets (0, +1):
+    //    at X = 0 -> +inf -> both clamp to col 15 (1515);
+    //    at X = 1 -> 1 -> (1, 2) -> 102;
+    //    at X >= 2 -> 0 -> (0, 1) -> 1.
+    let cx_inv = Kernel::constant(1.0).div(&Kernel::x()).floor();
+    let inv_out = eval_pair(cx_inv, 0.0, 1.0);
+    for row in 0..th {
+        for col in 0..tw {
+            let expected = match col {
+                0 => 1515.0,
+                1 => 102.0,
+                _ => 1.0,
+            };
+            let actual = inv_out[row * tw + col];
+            assert_eq!(
+                actual, expected,
+                "floor(1/X) mismatch at ({col},{row}): actual={actual} expected={expected}"
+            );
+        }
+    }
+
+    // 5. floor(-1 / X) with offsets (-1, 0): at X = 0 -> -inf -> both clamp to col 0 (0).
+    let cx_neg_inv = Kernel::constant(-1.0).div(&Kernel::x()).floor();
+    let neg_inv_out = eval_pair(cx_neg_inv, -1.0, 0.0);
+    for row in 0..th {
+        let actual = neg_inv_out[row * tw];
+        assert_eq!(
+            actual, 0.0,
+            "floor(-1/X) at X=0 mismatch at row {row}: actual={actual}"
+        );
     }
 }
