@@ -44,6 +44,10 @@ pub(crate) struct Domain {
     pub(crate) shape: LatticeShape,
     /// `[x0, y0]`: the lattice position of sample `(0, 0)`, bound per call.
     pub(crate) origin: [UniformDecl; COORD_AXES],
+    /// Compile-time origin contract for grid-specialized entries (`compile_grid`),
+    /// where every call supplies this exact `[x0, y0]`. `None` for unrestricted
+    /// entries whose origin varies across calls.
+    pub(crate) fixed_origin: Option<[f32; COORD_AXES]>,
 }
 
 /// How the CPU walks a lattice: the binders its row, column and lane loops
@@ -55,6 +59,8 @@ pub(crate) struct Traversal {
     /// Coordinate convention of this traversal (`Callee` binds `lane` to an
     /// arbitrary caller vector rather than `[0, 1, ..., L-1]`).
     pub(super) coordinates: Coordinates,
+    /// Fixed origin guaranteed by `compile_grid` (`None` for general collapses).
+    pub(super) fixed_origin: Option<[f32; COORD_AXES]>,
     /// The row loop's binder.
     pub(crate) row: Binder,
     /// The column loop's binder.
@@ -321,6 +327,7 @@ fn bind(
     let traversal = Traversal {
         order,
         coordinates: mode,
+        fixed_origin: domain.fixed_origin,
         row,
         col,
         lane,
@@ -414,6 +421,7 @@ mod tests {
         Domain {
             shape: LatticeShape::new(extent),
             origin: mint_origin(),
+            fixed_origin: None,
         }
     }
 
@@ -423,6 +431,7 @@ mod tests {
         Traversal {
             order: SweepOrder::Rows,
             coordinates: Coordinates::Flat,
+            fixed_origin: None,
             row: slot(0),
             col: slot(1),
             lane: slot(2),

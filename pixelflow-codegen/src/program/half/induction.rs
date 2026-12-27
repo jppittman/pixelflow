@@ -132,14 +132,16 @@ impl Plan<()> {
                 Binary(b @ (B::Add | B::Sub | B::Mul), x, y) => {
                     get(x).zip(get(y)).and_then(|(a, z)| a.binary(b.into(), z))
                 }
-                MulAdd(x, y, z) => get(x)
-                    .zip(get(y))
-                    .zip(get(z))
-                    .and_then(|((a, b), c)| a.binary(O::Mul, b)?.binary(O::Add, c)),
-                NegMulAdd(x, y, z) => get(x)
-                    .zip(get(y))
-                    .zip(get(z))
-                    .and_then(|((a, b), c)| c.binary(O::Sub, a.binary(O::Mul, b)?)),
+                MulAdd(x, y, z) | NegMulAdd(x, y, z) => {
+                    let op = match d.op {
+                        MulAdd(..) => O::MulAdd,
+                        NegMulAdd(..) => O::NegMulAdd,
+                        _ => unreachable!(),
+                    };
+                    let args = [x, y, z];
+                    op.meaning()
+                        .and_then(|m| m.eval(|i| get(args[i]), |prim, a, b| a.binary(prim, b)))
+                }
                 _ => None,
             };
             if let Some(value) = value {

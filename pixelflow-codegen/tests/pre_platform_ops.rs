@@ -266,3 +266,112 @@ fn gather_boundary_clamping_and_fractional_origin_remain_sound() {
         }
     }
 }
+
+#[test]
+fn compile_grid_emits_and_executes_load_contiguous_from_kernel() {
+    use pixelflow_codegen::isa::Isa;
+    use pixelflow_codegen::jit_cache::grid::{Grid, GridInputs, compile_grid};
+
+    let (w, h) = (16usize, 4usize);
+    let table: Vec<f32> = (0..(w * h)).map(|i| 10.0 + i as f32 * 0.5).collect();
+
+    let mut a = ExprArena::new();
+    let buf = a.declare_buffer(BufferDecl {
+        id: BufferIdentity::mint(),
+        width: w as u32,
+        height: h as u32,
+    });
+    let x = a.push_var(0);
+    let y = a.push_var(1);
+    let root = a.push_gather(buf, x, y);
+    let kernel = Kernel::from_parts(a, root);
+    let shape = LatticeShape::new([w as u32, h as u32]);
+    let model = pixelflow_codegen::platform_search_model();
+
+    // Exact integer `[0, 0]` and pixel-center `[0.5, 0.5]` grids must emit
+    // contiguous vector loads (no scalar gather on NEON) and execute exact.
+    for origin in [[0.0f32, 0.0], [0.5, 0.5]] {
+        let linked =
+            compile_grid(&kernel, Grid { shape, origin }, model).expect("compile_grid contiguous");
+
+        if pixelflow_codegen::isa::target().isa() == Isa::Neon {
+            let (chunks, rest) = linked.kernel.as_bytes().as_chunks::<4>();
+            assert!(rest.is_empty());
+            let words: Vec<u32> = chunks.iter().map(|&c| u32::from_le_bytes(c)).collect();
+            const THREE_REG_MASK: u32 = 0x001F_03FF;
+            const LDR_Q_ZERO_MASK: u32 = 0x03FF;
+            // Zero scalar `ldr s, [x, w, uxtw #2]` (`0xBC60_5800`) gathers.
+            assert!(
+                !words
+                    .iter()
+                    .any(|&word| (word & !THREE_REG_MASK) == 0xBC60_5800),
+                "origin={origin:?}: expected contiguous load with zero LdrSIndexed"
+            );
+            // Present `add x, x, x, lsl #2` (`0x8B00_0800`) + `ldr q, [x]` (`0x3DC0_0000`).
+            assert!(
+                words
+                    .iter()
+                    .any(|&word| (word & !THREE_REG_MASK) == 0x8B00_0800),
+                "origin={origin:?}: expected AddLsl2 for LoadContiguous"
+            );
+            assert!(
+                words
+                    .iter()
+                    .any(|&word| (word & !LDR_Q_ZERO_MASK) == 0x3DC0_0000),
+                "origin={origin:?}: expected LdrQ for LoadContiguous"
+            );
+        }
+
+        let mut out = vec![f32::NAN; w * h];
+        let tables = [table.as_ptr()];
+        unsafe {
+            linked.kernel.call(
+                GridInputs {
+                    tables: tables.as_ptr(),
+                    uniforms: core::ptr::null(),
+                },
+                out.as_mut_ptr(),
+                w,
+            );
+        }
+        for i in 0..(w * h) {
+            assert_bits(&format!("origin={origin:?} idx={i}"), out[i], table[i]);
+        }
+    }
+
+    // Clamping or non-exact origins must fall back safely and match the 2D
+    // clamped oracle bit-for-bit.
+    for origin in [
+        [1.0f32, 0.0],
+        [0.25, 0.0],
+        [-0.5, 0.0],
+        [1.0_f32.next_down(), 0.0],
+    ] {
+        let linked =
+            compile_grid(&kernel, Grid { shape, origin }, model).expect("compile_grid fallback");
+        let mut out = vec![f32::NAN; w * h];
+        let tables = [table.as_ptr()];
+        unsafe {
+            linked.kernel.call(
+                GridInputs {
+                    tables: tables.as_ptr(),
+                    uniforms: core::ptr::null(),
+                },
+                out.as_mut_ptr(),
+                w,
+            );
+        }
+        for row in 0..h {
+            for col in 0..w {
+                let xi = (origin[0] + col as f32).floor().clamp(0.0, (w - 1) as f32) as usize;
+                let yi = (origin[1] + row as f32).floor().clamp(0.0, (h - 1) as f32) as usize;
+                let want = table[yi * w + xi];
+                assert_bits(
+                    &format!("fallback origin={origin:?} row={row} col={col}"),
+                    out[row * w + col],
+                    want,
+                );
+            }
+        }
+    }
+}

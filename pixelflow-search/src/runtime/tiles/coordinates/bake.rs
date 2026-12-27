@@ -77,8 +77,17 @@ fn literal(n: Term<'_>) -> Option<Rate> {
 }
 fn total_arithmetic(n: Term<'_>) -> bool {
     use OpKind::*;
-    match n.kind() {
-        Add | Sub | Mul | Neg | Abs | Min | Max | Floor | Ceil | MulAdd | Sin | Cos => true,
+    let is_total_primitive = |op: OpKind| {
+        matches!(
+            op,
+            Add | Sub | Mul | Neg | Abs | Min | Max | Floor | Ceil | Sin | Cos
+        )
+    };
+    let op = n.kind();
+    if is_total_primitive(op) || op.meaning().is_some_and(|m| m.all_ops(is_total_primitive)) {
+        return true;
+    }
+    match op {
         Div => literal(n.kids()[1]).is_some_and(|r| r.0 != 0),
         Sqrt => {
             let v = n.kids()[0];
@@ -603,5 +612,77 @@ mod tests {
         assert_eq!([r.decl.width, r.decl.height], [9, 9]);
         assert_eq!(r.samples(), 69);
         assert_eq!(r.rows.as_ref().unwrap()[0], (2, 7));
+    }
+
+    #[test]
+    fn neg_mul_add_is_total_arithmetic_and_receives_baked_table_offer() {
+        // 1D: `Sin(NegMulAdd(floor(x), 2.0, 3.0))` vs unfused `Sin(3.0 - floor(x) * 2.0)`
+        let check_1d = |fused: bool| {
+            let mut a = ExprArena::new();
+            let x = a.push_var(0);
+            let y = a.push_var(1);
+            let xf = a.push_unary(OpKind::Floor, x);
+            let two = a.push_const(2.0);
+            let three = a.push_const(3.0);
+            let expr = if fused {
+                a.push_ternary(OpKind::NegMulAdd, xf, two, three)
+            } else {
+                let prod = a.push_binary(OpKind::Mul, xf, two);
+                a.push_binary(OpKind::Sub, three, prod)
+            };
+            let shade = a.push_unary(OpKind::Sin, expr);
+            let root = a.push_binary(OpKind::Add, shade, y);
+            let (_ordinary, baked, _) = Domain {
+                extent: [16, 16],
+                varies: &|_| true,
+                filtered: &|_| false,
+            }
+            .options(&a, root, Coordinates::Bake);
+            baked.get(&shade).map(|b| b.samples())
+        };
+        assert_eq!(check_1d(false), Some(16));
+        assert_eq!(check_1d(true), Some(16));
+
+        // 2D radial disk guard (same shape as `strict_disk_boundary_and_negative_origin`),
+        // verifying `sin(y_cell - x_cell * 2)` gets the identical baked table offer
+        // whether spelled as `Sub(y, Mul(x, 2))` or `NegMulAdd(x, 2, y)`.
+        let check_2d = |fused: bool| {
+            let mut a = ExprArena::new();
+            let x = a.push_var(0);
+            let y = a.push_var(1);
+            let xf = a.push_unary(OpKind::Floor, x);
+            let yf = a.push_unary(OpKind::Floor, y);
+            let one = a.push_const(1.0);
+            let two = a.push_const(2.0);
+            let five = a.push_const(5.0);
+            let zero = a.push_const(0.0);
+            let xs = a.push_binary(OpKind::Mul, xf, one);
+            let ys = a.push_binary(OpKind::Mul, yf, one);
+            let xs2 = a.push_binary(OpKind::Mul, xs, xs);
+            let ys2 = a.push_binary(OpKind::Mul, ys, ys);
+            let r2 = a.push_binary(OpKind::Add, xs2, ys2);
+            let d = a.push_unary(OpKind::Sqrt, r2);
+            let d_div = a.push_binary(OpKind::Div, d, one);
+            let rad = a.push_binary(OpKind::Sub, five, d_div);
+            let mask = a.push_binary(OpKind::Gt, rad, zero);
+            let expr = if fused {
+                a.push_ternary(OpKind::NegMulAdd, xf, two, yf)
+            } else {
+                let prod = a.push_binary(OpKind::Mul, xf, two);
+                a.push_binary(OpKind::Sub, yf, prod)
+            };
+            let shade = a.push_unary(OpKind::Sin, expr);
+            let field = a.push_ternary(OpKind::If, mask, shade, zero);
+
+            let (_ordinary, baked, _) = Domain {
+                extent: [16, 16],
+                varies: &|_| true,
+                filtered: &|_| false,
+            }
+            .options(&a, field, Coordinates::Bake);
+            baked.get(&shade).map(|b| b.samples())
+        };
+        assert_eq!(check_2d(false), Some(69));
+        assert_eq!(check_2d(true), Some(69));
     }
 }

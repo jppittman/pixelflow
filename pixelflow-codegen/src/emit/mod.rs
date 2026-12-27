@@ -4224,10 +4224,8 @@ mod tests {
     #[test]
     fn load_contiguous_emits_single_vector_load_on_all_native_isas_and_executes_exact() {
         use crate::pass::Pass;
-        use crate::program::{Factored, Layout, Nest, Own, ScheduledOp, XorLayout};
-        use crate::schedule::Lower;
+        use crate::program::ScheduledOp;
         use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
-        use pixelflow_ir::fold::Binder;
 
         // 1. Verify AVX2 and AVX-512 emit `Inst::LoadBatchIndexed` (and zero `Gather`).
         fn check_x86<B: x86_64::X86>() {
@@ -4297,59 +4295,50 @@ mod tests {
             });
         }
 
-        // 3. End-to-end host execution of a 2D `RawGather` lowered to `LoadContiguous`:
-        //    `table[row * 16 + col + lane]` over a `16 x 2` lattice on the host ISA.
+        // 3. End-to-end host execution of a real 2D `OpKind::Gather(buf, X, Y)`
+        //    compiled through the full `schedule_for_batches` pipeline with a
+        //    grid-bound pixel-center origin `[0.5, 0.5]` over a `16 x 2` lattice.
         let target = crate::isa::target();
         let lanes = (vector_bytes(target.isa()) / core::mem::size_of::<f32>()) as u32;
         let extent = [16u32, 2];
         let table: alloc::vec::Vec<f32> = (0..32).map(|i| 100.0 + i as f32 * 0.25).collect();
 
-        // Build a factored arena via `Collapse` (so origin uniforms and traversal
-        // binders exist) and replace its root with `RawGather(buf, row*16 + col + lane)`.
-        let mut seed = ExprArena::new();
-        let buf_id = seed.declare_buffer(BufferDecl {
+        let mut arena = ExprArena::new();
+        let buf_id = arena.declare_buffer(BufferDecl {
             id: BufferIdentity::mint(),
             width: extent[0],
             height: extent[1],
         });
-        let dummy = seed.push_const(0.0);
-        let Factored {
-            mut arena,
-            traversal,
-            ..
-        } = crate::schedule::legalization(
-            LatticeShape::new(extent),
+        let x = arena.push_var(0);
+        let y = arena.push_var(1);
+        let root = arena.push_gather(buf_id, x, y);
+
+        let origin = [0.5f32, 0.5];
+        let scoped = crate::schedule::schedule_for_batches(
+            crate::program::half::Grid {
+                shape: LatticeShape::new(extent),
+                origin: Some(origin),
+            },
             lanes,
             native_schedule(target),
+            crate::program::Batches::Independent(target.search_model()),
         )
-        .run(seed.term(dummy))
-        .expect("legalize seed");
-        let _ = Binder::COUNT;
-        let b = arena.push_buffer(buf_id);
-        let r = arena.push_var(traversal.row.var());
-        let c = arena.push_var(traversal.col.var());
-        let l = arena.push_var(traversal.lane.var());
-        let w = arena.push_const(extent[0] as f32);
-        let row_off = arena.push_binary(OpKind::Mul, r, w);
-        let col_idx = arena.push_binary(OpKind::Add, c, l);
-        let idx = arena.push_binary(OpKind::Add, row_off, col_idx);
-        let root = arena.push_binary(OpKind::RawGather, b, idx);
-
-        let lowered = Lower(XorLayout::Rows)
-            .run(Factored {
-                arena,
-                root,
-                traversal,
-            })
-            .expect("lower");
+        .run(arena.term(root))
+        .expect("schedule grid Gather");
+        let has_contiguous = scoped
+            .body
+            .schedule
+            .iter()
+            .any(|d| matches!(d.op, ScheduledOp::LoadContiguous(..)))
+            || scoped.folds.iter().any(|f| {
+                f.schedule
+                    .iter()
+                    .any(|d| matches!(d.op, ScheduledOp::LoadContiguous(..)))
+            });
         assert!(
-            lowered
-                .schedule
-                .iter()
-                .any(|d| matches!(d.op, ScheduledOp::LoadContiguous(..))),
-            "expected ScheduledOp::LoadContiguous in lowered schedule"
+            has_contiguous,
+            "expected ScheduledOp::LoadContiguous in grid-scheduled Gather"
         );
-        let scoped = Nest.then(Own).then(Layout).run(lowered).expect("scope");
 
         struct Ready;
         impl Pass for Ready {
@@ -4364,7 +4353,6 @@ mod tests {
             .expect("emit LoadContiguous");
         let loaded = machine.load().expect("load executable");
         let mut out = alloc::vec![f32::NAN; 32];
-        let origin = [0.0f32, 0.0];
         let tables = [table.as_ptr()];
         unsafe {
             loaded.code.call_tables(

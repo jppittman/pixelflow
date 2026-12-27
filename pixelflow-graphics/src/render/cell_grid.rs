@@ -1057,7 +1057,7 @@ mod tests {
 
     /// `(shifts, digest)` under `RGBA_SHIFTS` then `BGRA_SHIFTS`: the
     /// selection the production optimizer makes for the cell-grid program.
-    // See docs/results/2026-12-25-guarded-selection.md for the program and pixel comparison.
+    // See docs/results/2026-12-26-neg-mul-add-fusion.md for the program comparison.
     const SELECTED_CELL_GRID_DIGESTS: [([u32; 4], u64); 2] = [
         (RGBA_SHIFTS, 0x4fd2_3f16_7f31_c5a6),
         (BGRA_SHIFTS, 0xcc3b_e036_6086_b327),

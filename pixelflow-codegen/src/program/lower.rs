@@ -44,10 +44,9 @@ impl IntRange {
     }
 
     fn sub(self, other: Self) -> Option<Self> {
-        (self.lo >= other.hi).then_some(Self {
-            lo: self.lo - other.hi,
-            hi: self.hi - other.lo,
-        })
+        let lo = self.lo.checked_sub(other.hi)?;
+        let hi = self.hi.checked_sub(other.lo)?;
+        Some(Self { lo, hi })
     }
 
     fn mul(self, other: Self) -> Option<Self> {
@@ -94,6 +93,7 @@ enum IndexFact {
 
 struct IndexContext<'a> {
     traversal: Option<&'a Traversal>,
+    origin_slots: [UniformId; 2],
     fold_ranges: [FoldBinderRange; Binder::COUNT],
 }
 
@@ -130,6 +130,83 @@ impl IndexContext<'_> {
             _ => IndexFact::Unknown,
         }
     }
+
+    fn binary(&self, op: OpKind, lhs: IndexFact, rhs: IndexFact) -> IndexFact {
+        let Some(l_delta) = self.lane_max_offset() else {
+            return IndexFact::Unknown;
+        };
+        match (op, lhs, rhs) {
+            (OpKind::Add, IndexFact::Uniform(ra), IndexFact::Uniform(rb)) => ra
+                .add(rb, EXACT_INT_MAX)
+                .map_or(IndexFact::Unknown, IndexFact::Uniform),
+            (OpKind::Add, IndexFact::Uniform(ra), IndexFact::UniformHalf(rb))
+            | (OpKind::Add, IndexFact::UniformHalf(rb), IndexFact::Uniform(ra)) => ra
+                .add(rb, EXACT_HALF_MAX)
+                .map_or(IndexFact::Unknown, IndexFact::UniformHalf),
+            (OpKind::Add, IndexFact::Uniform(ra), IndexFact::Contiguous(rb))
+            | (OpKind::Add, IndexFact::Contiguous(rb), IndexFact::Uniform(ra)) => ra
+                .add(rb, EXACT_INT_MAX)
+                .map_or(IndexFact::Unknown, |r| self.exact_contiguous(r)),
+            (OpKind::Add, IndexFact::UniformHalf(ra), IndexFact::Contiguous(rb))
+            | (OpKind::Add, IndexFact::Contiguous(rb), IndexFact::UniformHalf(ra))
+            | (OpKind::Add, IndexFact::Uniform(ra), IndexFact::HalfContiguous(rb))
+            | (OpKind::Add, IndexFact::HalfContiguous(rb), IndexFact::Uniform(ra)) => ra
+                .add(rb, EXACT_HALF_MAX)
+                .map_or(IndexFact::Unknown, |r| self.exact_half_contiguous(r)),
+            (OpKind::Sub, IndexFact::Uniform(ra), IndexFact::Uniform(rb)) => {
+                ra.sub(rb).map_or(IndexFact::Unknown, IndexFact::Uniform)
+            }
+            (OpKind::Sub, IndexFact::UniformHalf(ra), IndexFact::Uniform(rb)) => ra
+                .sub(rb)
+                .map_or(IndexFact::Unknown, IndexFact::UniformHalf),
+            (OpKind::Sub, IndexFact::Contiguous(ra), IndexFact::Uniform(rb)) => ra
+                .sub(rb)
+                .map_or(IndexFact::Unknown, |r| self.exact_contiguous(r)),
+            (OpKind::Sub, IndexFact::HalfContiguous(ra), IndexFact::Uniform(rb)) => ra
+                .sub(rb)
+                .map_or(IndexFact::Unknown, |r| self.exact_half_contiguous(r)),
+            (OpKind::Mul, IndexFact::Uniform(ra), IndexFact::Uniform(rb)) => {
+                ra.mul(rb).map_or(IndexFact::Unknown, IndexFact::Uniform)
+            }
+            (
+                OpKind::Mul,
+                IndexFact::Contiguous(r),
+                IndexFact::Uniform(IntRange { lo: 1, hi: 1 }),
+            )
+            | (
+                OpKind::Mul,
+                IndexFact::Uniform(IntRange { lo: 1, hi: 1 }),
+                IndexFact::Contiguous(r),
+            ) => IndexFact::Contiguous(r),
+            (OpKind::Max, IndexFact::Uniform(ra), IndexFact::Uniform(rb)) => {
+                IndexFact::Uniform(IntRange {
+                    lo: ra.lo.max(rb.lo),
+                    hi: ra.hi.max(rb.hi),
+                })
+            }
+            // Lower clamp is a provable no-op when every lane already sits at or above `rb.hi`.
+            (OpKind::Max, IndexFact::Contiguous(ra), IndexFact::Uniform(rb))
+            | (OpKind::Max, IndexFact::Uniform(rb), IndexFact::Contiguous(ra))
+                if ra.lo >= rb.hi =>
+            {
+                IndexFact::Contiguous(ra)
+            }
+            (OpKind::Min, IndexFact::Uniform(ra), IndexFact::Uniform(rb)) => {
+                IndexFact::Uniform(IntRange {
+                    lo: ra.lo.min(rb.lo),
+                    hi: ra.hi.min(rb.hi),
+                })
+            }
+            // Upper clamp is a provable no-op when even lane `L - 1` stays at or below `rb.lo`.
+            (OpKind::Min, IndexFact::Contiguous(ra), IndexFact::Uniform(rb))
+            | (OpKind::Min, IndexFact::Uniform(rb), IndexFact::Contiguous(ra))
+                if ra.hi.checked_add(l_delta).is_some_and(|end| end <= rb.lo) =>
+            {
+                IndexFact::Contiguous(ra)
+            }
+            _ => IndexFact::Unknown,
+        }
+    }
 }
 
 fn literal_index_fact(v: f32) -> IndexFact {
@@ -154,9 +231,13 @@ fn index_fact_of(
         return IndexFact::Unknown;
     };
     let kids = node.kids();
-    let l_delta = u64::from(t.lanes - 1);
     match (node.get(), &*kids) {
         (ExprData::Const(Lit::Real(v)), _) => literal_index_fact(*v),
+        (ExprData::Uniform(u), _) => match t.fixed_origin {
+            Some([x0, _]) if *u == ctx.origin_slots[0] => literal_index_fact(x0),
+            Some([_, y0]) if *u == ctx.origin_slots[1] => literal_index_fact(y0),
+            _ => IndexFact::Unknown,
+        },
         (ExprData::Var(i), _) => match Binder::from_var(*i) {
             Some(b) if b == t.lane => ctx.exact_contiguous(IntRange::point(0)),
             Some(b) if b == t.col => {
@@ -198,98 +279,21 @@ fn index_fact_of(
             IndexFact::Contiguous(r) => IndexFact::Contiguous(r),
             _ => IndexFact::Unknown,
         },
-        (ExprData::Op(OpKind::Add), &[a, b]) => match (facts[a], facts[b]) {
-            (IndexFact::Uniform(ra), IndexFact::Uniform(rb)) => ra
-                .add(rb, EXACT_INT_MAX)
-                .map_or(IndexFact::Unknown, IndexFact::Uniform),
-            (IndexFact::Uniform(ra), IndexFact::UniformHalf(rb))
-            | (IndexFact::UniformHalf(rb), IndexFact::Uniform(ra)) => ra
-                .add(rb, EXACT_HALF_MAX)
-                .map_or(IndexFact::Unknown, IndexFact::UniformHalf),
-            (IndexFact::Uniform(ra), IndexFact::Contiguous(rb))
-            | (IndexFact::Contiguous(rb), IndexFact::Uniform(ra)) => ra
-                .add(rb, EXACT_INT_MAX)
-                .map_or(IndexFact::Unknown, |r| ctx.exact_contiguous(r)),
-            (IndexFact::UniformHalf(ra), IndexFact::Contiguous(rb))
-            | (IndexFact::Contiguous(rb), IndexFact::UniformHalf(ra))
-            | (IndexFact::Uniform(ra), IndexFact::HalfContiguous(rb))
-            | (IndexFact::HalfContiguous(rb), IndexFact::Uniform(ra)) => ra
-                .add(rb, EXACT_HALF_MAX)
-                .map_or(IndexFact::Unknown, |r| ctx.exact_half_contiguous(r)),
-            _ => IndexFact::Unknown,
-        },
-        (ExprData::Op(OpKind::Sub), &[a, b]) => match (facts[a], facts[b]) {
-            (IndexFact::Uniform(ra), IndexFact::Uniform(rb)) => {
-                ra.sub(rb).map_or(IndexFact::Unknown, IndexFact::Uniform)
-            }
-            (IndexFact::Contiguous(ra), IndexFact::Uniform(rb)) => ra
-                .sub(rb)
-                .map_or(IndexFact::Unknown, |r| ctx.exact_contiguous(r)),
-            (IndexFact::HalfContiguous(ra), IndexFact::Uniform(rb)) => ra
-                .sub(rb)
-                .map_or(IndexFact::Unknown, |r| ctx.exact_half_contiguous(r)),
-            _ => IndexFact::Unknown,
-        },
-        (ExprData::Op(OpKind::Mul), &[a, b]) => match (facts[a], facts[b]) {
-            (IndexFact::Uniform(ra), IndexFact::Uniform(rb)) => {
-                ra.mul(rb).map_or(IndexFact::Unknown, IndexFact::Uniform)
-            }
-            (IndexFact::Contiguous(r), IndexFact::Uniform(IntRange { lo: 1, hi: 1 }))
-            | (IndexFact::Uniform(IntRange { lo: 1, hi: 1 }), IndexFact::Contiguous(r)) => {
-                IndexFact::Contiguous(r)
-            }
-            _ => IndexFact::Unknown,
-        },
-        (ExprData::Op(OpKind::MulAdd), &[a, b, c]) => match (facts[a], facts[b], facts[c]) {
-            (IndexFact::Uniform(ra), IndexFact::Uniform(rb), IndexFact::Uniform(rc)) => ra
-                .mul(rb)
-                .and_then(|p| p.add(rc, EXACT_INT_MAX))
-                .map_or(IndexFact::Unknown, IndexFact::Uniform),
-            (IndexFact::Uniform(ra), IndexFact::Uniform(rb), IndexFact::Contiguous(rc)) => ra
-                .mul(rb)
-                .and_then(|p| p.add(rc, EXACT_INT_MAX))
-                .map_or(IndexFact::Unknown, |r| ctx.exact_contiguous(r)),
-            _ => IndexFact::Unknown,
-        },
-        (ExprData::Op(OpKind::NegMulAdd), &[a, b, c]) => match (facts[a], facts[b], facts[c]) {
-            (IndexFact::Uniform(ra), IndexFact::Uniform(rb), IndexFact::Uniform(rc)) => ra
-                .mul(rb)
-                .and_then(|p| rc.sub(p))
-                .map_or(IndexFact::Unknown, IndexFact::Uniform),
-            (IndexFact::Uniform(ra), IndexFact::Uniform(rb), IndexFact::Contiguous(rc)) => ra
-                .mul(rb)
-                .and_then(|p| rc.sub(p))
-                .map_or(IndexFact::Unknown, |r| ctx.exact_contiguous(r)),
-            _ => IndexFact::Unknown,
-        },
-        (ExprData::Op(OpKind::Max), &[a, b]) => match (facts[a], facts[b]) {
-            (IndexFact::Uniform(ra), IndexFact::Uniform(rb)) => IndexFact::Uniform(IntRange {
-                lo: ra.lo.max(rb.lo),
-                hi: ra.hi.max(rb.hi),
-            }),
-            // Lower clamp is a provable no-op when every lane already sits at or above `rb.hi`.
-            (IndexFact::Contiguous(ra), IndexFact::Uniform(rb))
-            | (IndexFact::Uniform(rb), IndexFact::Contiguous(ra))
-                if ra.lo >= rb.hi =>
-            {
-                IndexFact::Contiguous(ra)
-            }
-            _ => IndexFact::Unknown,
-        },
-        (ExprData::Op(OpKind::Min), &[a, b]) => match (facts[a], facts[b]) {
-            (IndexFact::Uniform(ra), IndexFact::Uniform(rb)) => IndexFact::Uniform(IntRange {
-                lo: ra.lo.min(rb.lo),
-                hi: ra.hi.min(rb.hi),
-            }),
-            // Upper clamp is a provable no-op when even lane `L - 1` stays at or below `rb.lo`.
-            (IndexFact::Contiguous(ra), IndexFact::Uniform(rb))
-            | (IndexFact::Uniform(rb), IndexFact::Contiguous(ra))
-                if ra.hi.checked_add(l_delta).is_some_and(|end| end <= rb.lo) =>
-            {
-                IndexFact::Contiguous(ra)
-            }
-            _ => IndexFact::Unknown,
-        },
+        (
+            ExprData::Op(
+                op @ (OpKind::Add | OpKind::Sub | OpKind::Mul | OpKind::Max | OpKind::Min),
+            ),
+            &[a, b],
+        ) => ctx.binary(*op, facts[a], facts[b]),
+        (ExprData::Op(op), args) if op.meaning().is_some() => op
+            .meaning()
+            .and_then(|m| {
+                m.eval(
+                    |i| args.get(i).map(|&kid| facts[kid]),
+                    |prim, l, r| Some(ctx.binary(prim, l, r)),
+                )
+            })
+            .unwrap_or(IndexFact::Unknown),
         _ => IndexFact::Unknown,
     }
 }
@@ -629,6 +633,7 @@ pub(crate) fn arena_to_schedule(
     let mut masks = MaskValues(Vec::new());
     let index_ctx = IndexContext {
         traversal,
+        origin_slots: origin,
         fold_ranges,
     };
     let mut index_facts = arena.dag().side_table(IndexFact::Unknown);
@@ -1176,6 +1181,7 @@ mod tests {
         let traversal = Traversal {
             order: super::super::lattice::SweepOrder::Rows,
             coordinates: Coordinates::Flat,
+            fixed_origin: None,
             row,
             col,
             lane,
@@ -1320,6 +1326,7 @@ mod tests {
         Traversal {
             order: super::super::lattice::SweepOrder::Rows,
             coordinates: Coordinates::Flat,
+            fixed_origin: None,
             row: slot(0),
             col: slot(1),
             lane: slot(2),
@@ -1716,5 +1723,98 @@ mod tests {
                 ScheduledOp::Gather(..)
             ));
         }
+
+        // 12. Subtraction / NegMulAdd whose result could be negative must never
+        //     underflow `IntRange::sub` and must fall back to `Gather`.
+        {
+            let mut a = ExprArena::new();
+            let buf = a.declare_buffer(BufferDecl {
+                id: BufferIdentity::mint(),
+                width: 16,
+                height: 1,
+            });
+            let b = a.push_buffer(buf);
+            let zero = a.push_const(0.0);
+            let five = a.push_const(5.0);
+            let two = a.push_const(2.0);
+            let three = a.push_const(3.0);
+            let one = a.push_const(1.0);
+            let neg_sub = a.push_binary(OpKind::Sub, zero, five);
+            let neg_fma = a.push_ternary(OpKind::NegMulAdd, two, three, one);
+            let l = a.push_var(t.lane.var());
+            for neg in [neg_sub, neg_fma] {
+                let idx = a.push_binary(OpKind::Add, neg, l);
+                let root = a.push_binary(OpKind::RawGather, b, idx);
+                assert!(matches!(
+                    lowered_read_op(&a, root, Some(&t)),
+                    ScheduledOp::Gather(..)
+                ));
+            }
+        }
+    }
+
+    /// Going through the full `schedule_for_batches` (`Front -> Collapse(bind)
+    /// -> Back(expand_gather) -> Lower -> Nest -> Own -> Layout`) pipeline on a
+    /// real `OpKind::Gather(buf, X, Y)` emits `ScheduledOp::LoadContiguous`
+    /// when a grid-bound origin proves `[x0, y0]` exact and in-bounds (`[0, 0]`
+    /// and pixel-center `[0.5, 0.5]`), and stays `ScheduledOp::Gather` for
+    /// unrestricted origins (`None`), clamping right-edge origins, negative or
+    /// fractional origins, and ragged remainder buffers.
+    #[test]
+    fn grid_origin_reaches_load_contiguous_through_full_schedule_pipeline() {
+        use crate::pass::Pass;
+        use crate::program::{Batches, half::Grid};
+        use crate::schedule::schedule_for_batches;
+        use pixelflow_ir::LatticeShape;
+        use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+        use pixelflow_ir::kind::OpSet;
+
+        let has_load_contiguous =
+            |shape: [u32; 2], buf_dims: [u32; 2], origin: Option<[f32; 2]>| {
+                let mut a = ExprArena::new();
+                let buf = a.declare_buffer(BufferDecl {
+                    id: BufferIdentity::mint(),
+                    width: buf_dims[0],
+                    height: buf_dims[1],
+                });
+                let x = a.push_var(0);
+                let y = a.push_var(1);
+                let root = a.push_gather(buf, x, y);
+                let scoped = schedule_for_batches(
+                    Grid {
+                        shape: LatticeShape::new(shape),
+                        origin,
+                    },
+                    4,
+                    OpSet::EMPTY,
+                    Batches::Independent(crate::platform_search_model()),
+                )
+                .run(a.term(root))
+                .expect("schedule gather");
+                let in_body = scoped
+                    .body
+                    .schedule
+                    .iter()
+                    .any(|d| matches!(d.op, ScheduledOp::LoadContiguous(..)));
+                let in_folds = scoped.folds.iter().any(|f| {
+                    f.schedule
+                        .iter()
+                        .any(|d| matches!(d.op, ScheduledOp::LoadContiguous(..)))
+                });
+                in_body || in_folds
+            };
+
+        // Positive: integer and pixel-center grid origins covering in-bounds rows.
+        assert!(has_load_contiguous([16, 4], [16, 4], Some([0.0, 0.0])));
+        assert!(has_load_contiguous([16, 4], [16, 4], Some([0.5, 0.5])));
+        assert!(has_load_contiguous([16, 4], [24, 6], Some([4.5, 1.5])));
+
+        // Negative: unrestricted origin, right-edge clamping, negative/fractional
+        // origin, and ragged remainder buffer without padding.
+        assert!(!has_load_contiguous([16, 4], [16, 4], None));
+        assert!(!has_load_contiguous([16, 4], [16, 4], Some([1.0, 0.0])));
+        assert!(!has_load_contiguous([16, 4], [16, 4], Some([-0.5, 0.0])));
+        assert!(!has_load_contiguous([16, 4], [16, 4], Some([0.25, 0.0])));
+        assert!(!has_load_contiguous([19, 4], [19, 4], Some([0.0, 0.0])));
     }
 }

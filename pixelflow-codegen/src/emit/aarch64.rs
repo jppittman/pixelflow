@@ -2789,20 +2789,136 @@ mod tests {
         );
     }
 
-    /// `fmls Vd.4S, Vn.4S, Vm.4S` and `bic`/`orn Vd.16B, Vn.16B, Vm.16B` on
-    /// low and high registers, verified against `clang -target arm64-apple-darwin`
-    /// + `objdump -d`.
+    /// `fmls Vd.4S, Vn.4S, Vm.4S` and `bic`/`orn Vd.16B, Vn.16B, Vm.16B`
+    /// assembled through `Neon::lane` -> `LinearScan` -> `Neon::encode`
+    /// (exercising `Inst::Fmls` and `Inst::Alu` directly, not duplicated opcode
+    /// literals), verified against `clang -target arm64-apple-darwin` + `objdump -d`.
     #[test]
     fn fmls_bic_and_orn_encode_as_the_assembler_says() {
-        let encode = |base: u32, d: u32, n: u32, m: u32| {
+        use crate::emit::{asm, regalloc};
+        use crate::pass::Pass;
+        use pixelflow_search::egraph::decision::SearchModel;
+
+        // First verify the register-bitfield reference encodings from clang on
+        // low (`v0, v1, v2`) and high (`v17, v25, v9`) registers.
+        let expected_word = |base: u32, d: u32, n: u32, m: u32| {
             base | (d & 0x1F) | ((n & 0x1F) << 5) | ((m & 0x1F) << 16)
         };
-        assert_eq!(encode(0x4EA0_CC00, 0, 1, 2), 0x4ea2_cc20);
-        assert_eq!(encode(0x4EA0_CC00, 17, 25, 9), 0x4ea9_cf31);
-        assert_eq!(encode(Alu::Bic as u32, 0, 1, 2), 0x4e62_1c20);
-        assert_eq!(encode(Alu::Bic as u32, 17, 25, 9), 0x4e69_1f31);
-        assert_eq!(encode(Alu::Orn as u32, 0, 1, 2), 0x4ee2_1c20);
-        assert_eq!(encode(Alu::Orn as u32, 17, 25, 9), 0x4ee9_1f31);
+        assert_eq!(expected_word(0x4EA0_CC00, 0, 1, 2), 0x4ea2_cc20);
+        assert_eq!(expected_word(0x4EA0_CC00, 17, 25, 9), 0x4ea9_cf31);
+        assert_eq!(expected_word(Alu::Bic as u32, 0, 1, 2), 0x4e62_1c20);
+        assert_eq!(expected_word(Alu::Bic as u32, 17, 25, 9), 0x4e69_1f31);
+        assert_eq!(expected_word(Alu::Orn as u32, 0, 1, 2), 0x4ee2_1c20);
+        assert_eq!(expected_word(Alu::Orn as u32, 17, 25, 9), 0x4ee9_1f31);
+
+        // Now assemble real `Inst::Fmls`, `Inst::Alu(Alu::Bic)`, and
+        // `Inst::Alu(Alu::Orn)` through `Neon::encode` and verify the exact
+        // 32-bit machine words produced for the allocator-assigned registers.
+        let (mut b, entry) = Builder::<Neon>::new();
+        Neon::enter(&mut b);
+        let a = Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 0,
+            },
+        )
+        .expect("a");
+        let x = Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 1,
+            },
+        )
+        .expect("x");
+        let acc = Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 2,
+            },
+        )
+        .expect("acc");
+        let fmls = Neon::lane(&mut b, LaneOp::NegMulAdd(a, x, acc)).expect("fmls");
+        let bic = Neon::lane(&mut b, LaneOp::BitAndNot(fmls, a)).expect("bic");
+        let orn = Neon::lane(&mut b, LaneOp::BitOrNot(bic, x)).expect("orn");
+        let _ = Neon::store(&mut b, entry.out, &[orn], 4);
+        Neon::ret(&mut b);
+
+        let mut function = b.finish();
+        function.scheduled.push(0);
+        let pool = regalloc::resource::Pool::<Neon>::mint();
+        let mut frame = regalloc::resource::Frame::empty(Neon::FILE.vector_bytes());
+        let frame_bytes = regalloc::resource::FrameBytes::pending();
+        let prices = SearchModel::default();
+        let mut allocated = regalloc::LinearScan {
+            pool: &pool,
+            frame: &mut frame,
+            frame_bytes: &frame_bytes,
+            prices: &prices,
+        }
+        .run(function)
+        .expect("allocate");
+        let program = allocated.program();
+        let assembled = asm::assemble(&program, |emitted, out| Neon::encode(&emitted.inst, out));
+        let (chunks, rest) = assembled.code.as_chunks::<4>();
+        assert!(rest.is_empty(), "AArch64 instructions are 4-byte aligned");
+        let words: Vec<u32> = chunks.iter().map(|&c| u32::from_le_bytes(c)).collect();
+
+        let (mut saw_fmls, mut saw_bic, mut saw_orn) = (false, false, false);
+        for item in &program.text {
+            let asm::Item::Inst(emitted) = item else {
+                continue;
+            };
+            match &emitted.inst {
+                Inst::Fmls { acc, a, b } => {
+                    let want = expected_word(
+                        0x4EA0_CC00,
+                        u32::from(acc.number()),
+                        u32::from(a.number()),
+                        u32::from(b.number()),
+                    );
+                    assert_eq!(emitted.inst.encode(), want);
+                    assert!(words.contains(&want), "missing fmls word {want:#010x}");
+                    saw_fmls = true;
+                }
+                Inst::Alu {
+                    op: Alu::Bic,
+                    dst,
+                    a,
+                    b,
+                } => {
+                    let want = expected_word(
+                        0x4E60_1C00,
+                        u32::from(dst.number()),
+                        u32::from(a.number()),
+                        u32::from(b.number()),
+                    );
+                    assert_eq!(emitted.inst.encode(), want);
+                    assert!(words.contains(&want), "missing bic word {want:#010x}");
+                    saw_bic = true;
+                }
+                Inst::Alu {
+                    op: Alu::Orn,
+                    dst,
+                    a,
+                    b,
+                } => {
+                    let want = expected_word(
+                        0x4EE0_1C00,
+                        u32::from(dst.number()),
+                        u32::from(a.number()),
+                        u32::from(b.number()),
+                    );
+                    assert_eq!(emitted.inst.encode(), want);
+                    assert!(words.contains(&want), "missing orn word {want:#010x}");
+                    saw_orn = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_fmls && saw_bic && saw_orn);
     }
 }
 

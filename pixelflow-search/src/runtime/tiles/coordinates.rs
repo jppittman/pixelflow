@@ -139,37 +139,39 @@ impl Fact {
     }
     fn op(n: Node<'_, ExprData>, facts: &SideTable<Self>) -> Self {
         use OpKind::*;
+        let is_primitive = |op: OpKind| {
+            matches!(
+                op,
+                Add | Sub
+                    | Mul
+                    | Div
+                    | Neg
+                    | Abs
+                    | Min
+                    | Max
+                    | Floor
+                    | Ceil
+                    | Round
+                    | Recip
+                    | Sqrt
+                    | Rsqrt
+                    | Sin
+                    | Cos
+                    | Tan
+                    | Asin
+                    | Acos
+                    | Atan
+                    | Atan2
+                    | Exp
+                    | Exp2
+                    | Ln
+                    | Log2
+                    | Log10
+                    | Pow
+            )
+        };
         let op = n.kind();
-        if !matches!(
-            op,
-            Add | Sub
-                | Mul
-                | Div
-                | Neg
-                | Abs
-                | Min
-                | Max
-                | MulAdd
-                | Floor
-                | Ceil
-                | Round
-                | Recip
-                | Sqrt
-                | Rsqrt
-                | Sin
-                | Cos
-                | Tan
-                | Asin
-                | Acos
-                | Atan
-                | Atan2
-                | Exp
-                | Exp2
-                | Ln
-                | Log2
-                | Log10
-                | Pow
-        ) {
+        if !is_primitive(op) && !op.meaning().is_some_and(|m| m.all_ops(is_primitive)) {
             return Self::Unknown;
         }
         let mut joined = [None; 2];
@@ -200,14 +202,21 @@ impl Fact {
         let k = n.kids();
         let arg = |i: usize| facts[k[i]];
         let minus = Self::Scalar(Some(Rate(-1, 1)));
+        let apply_primitive = |prim: OpKind, l: Self, r: Self| match prim {
+            Add => Some(l.plus(r)),
+            Sub => Some(l.plus(r.scale(minus))),
+            Mul => Some(l.scale(r)),
+            Div => Some(l.scale(r.reciprocal())),
+            _ => None,
+        };
+        if let Some(meaning) = op.meaning() {
+            return meaning
+                .eval(|i| Some(arg(i)), apply_primitive)
+                .unwrap_or(Self::Unknown);
+        }
         match op {
-            Add => arg(0).plus(arg(1)),
-            Sub => arg(0).plus(arg(1).scale(minus)),
+            Add | Sub | Mul | Div => apply_primitive(op, arg(0), arg(1)).unwrap_or(Self::Unknown),
             Neg => arg(0).scale(minus),
-            Mul => arg(0).scale(arg(1)),
-            MulAdd => arg(0).scale(arg(1)).plus(arg(2)),
-            NegMulAdd => arg(2).plus(arg(0).scale(arg(1)).scale(minus)),
-            Div => arg(0).scale(arg(1).reciprocal()),
             Recip => arg(0).reciprocal(),
             _ if !affine => Self::Scalar(None),
             _ => Self::Unknown,

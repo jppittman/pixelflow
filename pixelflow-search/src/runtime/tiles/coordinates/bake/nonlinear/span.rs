@@ -90,9 +90,21 @@ impl Span {
                     }
                     x().times(y())
                 }
-                MulAdd => x().times(y()).plus(values[k[2]]),
                 NegMulAdd if norm::reflection_parts(bounds, k[2], [k[0], k[1]]) => Self::UNIT,
-                NegMulAdd => values[k[2]].plus(x().times(y()).neg()),
+                op if op.meaning().is_some() => op
+                    .meaning()
+                    .and_then(|m| {
+                        m.eval(
+                            |i| Some(values[k[i]]),
+                            |prim, l, r| match prim {
+                                Add => Some(l.plus(r)),
+                                Sub => Some(l.plus(r.neg())),
+                                Mul => Some(l.times(r)),
+                                _ => None,
+                            },
+                        )
+                    })
+                    .unwrap_or(Self::ANY),
                 Div if y().0 > 0. && normalized(bounds, k[0], k[1]) => Self::UNIT,
                 Div if y().0 > 0. || y().1 < 0. => {
                     x().times(Self(y().1.recip().next_down(), y().0.recip().next_up()))

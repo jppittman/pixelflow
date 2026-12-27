@@ -25,7 +25,7 @@ fn interleave_reprices_real_machine_code_only_at_supported_widths() {
         let model = target.search_model();
         let compile = |m: &SearchModel| {
             RowEmitter { target, model: m }
-                .machine(field.term(), shape, None)
+                .machine(field.term(), shape.into(), None)
                 .unwrap()
                 .0
                 .code
@@ -112,7 +112,7 @@ fn interleave_excludes_reductions_and_incomplete_groups() {
             target,
             model: &trial,
         }
-        .machine(field.term(), shape, None)
+        .machine(field.term(), shape.into(), None)
         .unwrap();
         assert_eq!(*seen.lock().unwrap(), expected);
         // A tie after excluding the requested group must preserve the single loop.
@@ -121,7 +121,7 @@ fn interleave_excludes_reductions_and_incomplete_groups() {
             target,
             model: &single,
         }
-        .machine(field.term(), shape, None)
+        .machine(field.term(), shape.into(), None)
         .unwrap();
         assert_eq!(image.code, baseline.code);
     }

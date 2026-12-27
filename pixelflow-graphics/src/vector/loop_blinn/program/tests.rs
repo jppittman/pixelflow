@@ -202,8 +202,8 @@ fn the_optimizer_selects_what_it_selected() {
 
 /// `(pieces, side, digest)` for each requested shape. The forty-piece
 /// rows at sides 2 and 16 have selected the same program since JP-112.
-/// Whole-root pricing keeps 3,873 nodes for both with the guarded laws.
-// See docs/results/2026-12-25-guarded-selection.md for the program and pixel comparison.
+/// Whole-root pricing keeps 3,833 nodes for both after `NegMulAdd` fusion.
+// See docs/results/2026-12-26-neg-mul-add-fusion.md for the program comparison.
 const SELECTED_PROGRAM_DIGESTS: [(usize, u32, u64); 6] = [
     (2, 1, 0x941a_f695_17b8_1d45),
     (2, 2, 0x3da6_a5a7_4c42_5ef4),
