@@ -77,6 +77,8 @@ fn terms(a: &mut ExprArena) -> Vec<ExprId> {
 
     // Identities, annihilators, idempotence, constants, doubling, halving.
     roots.push(bin(a, OpKind::Add, x, zero));
+    roots.push(bin(a, OpKind::Sub, x, x));
+    roots.push(bin(a, OpKind::Sub, x, zero));
     roots.push(bin(a, OpKind::Mul, x, one));
     roots.push(bin(a, OpKind::Mul, x, zero));
     roots.push(bin(a, OpKind::Add, two, three));
