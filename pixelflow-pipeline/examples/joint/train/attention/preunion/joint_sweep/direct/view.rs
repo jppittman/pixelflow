@@ -18,7 +18,7 @@ fn symbol(n: &ENode) -> u64 {
             0x200 + u64::from(header.fold().combine_op().marshal().to_bytes()[0])
         }
         ENode::Op { op: o, .. } => op(*o),
-        ENode::Shift { .. } => op(n.op().unwrap()),
+        ENode::Shift { .. } | ENode::Derivative { .. } => op(n.op().unwrap()),
         _ => panic!("unexpected non-scalar alternative {n:?}"),
     }
 }

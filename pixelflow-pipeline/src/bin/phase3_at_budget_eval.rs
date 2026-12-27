@@ -90,6 +90,7 @@ use std::time::Duration;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
+use pixelflow_ir::arena::Axis;
 use pixelflow_ir::{ExprArena, ExprData, ExprId, OpKind, ShiftCount};
 use pixelflow_pipeline::journal::append_record;
 use pixelflow_pipeline::schema::fnv1a64_hex;
@@ -906,6 +907,10 @@ enum Term {
         count: ShiftCount,
         operand: Box<Term>,
     },
+    Derivative {
+        axis: Axis,
+        operand: Box<Term>,
+    },
 }
 
 fn term_of_chosen(
@@ -953,6 +958,19 @@ fn term_of_chosen(
                 operand: Box::new(term_of_chosen(egraph, choices, c, idx)),
             }
         }
+        ENode::Derivative { axis, operand } => {
+            let c = egraph.find(*operand);
+            let idx = choices.get(c.index()).and_then(|o| *o).unwrap_or_else(|| {
+                panic!(
+                    "term_of_chosen: operand class {} of a chosen derivative has no extraction choice",
+                    c.index()
+                )
+            });
+            Term::Derivative {
+                axis: *axis,
+                operand: Box::new(term_of_chosen(egraph, choices, c, idx)),
+            }
+        }
         leaf => Term::Leaf(*leaf),
     }
 }
@@ -982,6 +1000,19 @@ impl<'a> NodeIndex<'a> {
                 .iter()
                 .find(|(_, n)| *n == leaf)
                 .map(|(c, _)| *c),
+            Term::Derivative { axis, operand } => {
+                let operand_class = self.lookup(operand)?;
+                self.entries
+                    .iter()
+                    .find(|(_, n)| match n {
+                        ENode::Derivative {
+                            axis: a,
+                            operand: o,
+                        } => a == axis && self.egraph.find(*o) == operand_class,
+                        _ => false,
+                    })
+                    .map(|(c, _)| *c)
+            }
             Term::Shift {
                 direction,
                 count,
