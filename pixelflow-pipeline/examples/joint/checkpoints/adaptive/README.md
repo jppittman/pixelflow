@@ -19,6 +19,27 @@ The shared pass runs on a tie, subject to the normal limits. The choice
 row uses only the DAG column. The threshold was chosen on these workloads.
 It lives in the checkpoint and has no special case in the compiler.
 
+## Rule vocabulary
+
+The [original ranker](82fc1656e0c18cdc/rank.json) retains the exact bytes
+used in the measurements below. The [current ranker](rank.json) targets
+the ordered rule IDs of `1b6b84c3f34508cb`. This migration copied all 81
+old entries by canonical label, including 50 fitted gates. Inserting
+`subtract-self`, `subtract-zero`, `add-difference`, `difference-add` and
+`equal-branches` shifted the entries from `fma-fusion` onward. Each new
+entry has no gate and receives the usual neutral priority of one.
+No earlier measurements have been assigned to those rules.
+
+The loader requires the exact current fingerprint, labels and operator
+vocabulary. The [runner regression](../../train/attention/preunion/joint_sweep/direct/ranking/tests.rs)
+checks the original ordered fingerprint and every migrated gate. The runner
+and trace use stable rule IDs to select a gate even when a frame contains
+just a subset of the rule declarations. The extra `pair-folds` operation
+in product traversal has no fitted gate. Unknown operations fail loudly.
+The larger rule set can change a budgeted search even with identical
+weights. Use the original file with its matching compiler to reproduce
+the historical runs.
+
 ## Replay on the training target
 
 From the repository root, use an Apple Silicon host with the original CPU

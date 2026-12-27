@@ -2,6 +2,10 @@
 //! The clock labels are shared by both training representations.
 use super::*;
 use pixelflow_codegen::packed::projection::{Masks, Parity};
+use pixelflow_search::egraph::native::RuleId;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -29,17 +33,40 @@ impl Rank {
         }
         Arc::new(model)
     }
+    // A RuleIdx belongs to the runner that issued it. Frame contractions
+    // occupy different slots from the same rules in the training roster.
+    fn row(&self, id: RuleId) -> (&str, Option<&Gate>) {
+        static INDEX: std::sync::LazyLock<BTreeMap<RuleId, usize>> =
+            std::sync::LazyLock::new(|| {
+                let rules = RuleSet::runtime();
+                let index: BTreeMap<_, _> =
+                    rules.indices().map(|i| (rules.id(i), i.get())).collect();
+                assert_eq!(index.len(), rules.len(), "duplicate rule IDs");
+                index
+            });
+        if let Some(&i) = INDEX.get(&id) {
+            return (&self.labels[i], self.gates[i].as_ref());
+        }
+        // Product traversal adds exactly one operation outside this roster.
+        // It has no learned edit preference and retains its own trace label.
+        assert_eq!(id, RuleId::from_label("pair-folds"), "unknown edit rule");
+        ("pair-folds", None)
+    }
     pub(in crate::joint::train::attention::preunion) fn order(
         &self,
         b: BoundEdit<'_>,
     ) -> Disposition {
-        let Some(gate) = &self.gates[b.target.rule_idx.get()] else {
+        let (_, gate) = self.row(b.rules.id(b.target.rule_idx));
+        Self::score(gate, &b)
+    }
+    fn score(gate: Option<&Gate>, b: &BoundEdit<'_>) -> Disposition {
+        let Some(gate) = gate else {
             return Disposition::Rank(1);
         };
         let open = if gate.keys.is_empty() {
             gate.bias
         } else {
-            let site = View::edit(&b);
+            let site = View::edit(b);
             gate.selects(&|p| site.read(p))
         };
         Disposition::Rank(if open { 0 } else { 2 })
@@ -264,12 +291,12 @@ impl Rank {
         let rank = Arc::clone(self);
         if let Some(counts) = self.counts.clone() {
             g.rank_bound_edits(move |b| {
-                let i = b.target.rule_idx.get();
-                let result = rank.order(b);
+                let (label, gate) = rank.row(b.rules.id(b.target.rule_idx));
+                let result = Rank::score(gate, &b);
                 let mut totals = counts.lock().unwrap();
-                let c = totals.entry(rank.labels[i].clone()).or_default();
+                let c = totals.entry(label.to_owned()).or_default();
                 c[0] += 1;
-                if let Some(gate) = &rank.gates[i]
+                if let Some(gate) = gate
                     && !gate.keys.is_empty()
                 {
                     c[1] += 1;
