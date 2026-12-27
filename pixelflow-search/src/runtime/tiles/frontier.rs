@@ -199,7 +199,7 @@ impl Applications {
     fn link(
         field: &Kernel,
         collect: Option<&mut Collect<'_>>,
-        specialize: impl Fn(&mut ExprArena, &mut [ExprId]),
+        specialize: impl Fn(&mut ExprArena, &mut [ExprId]) -> Vec<bool>,
     ) -> (ExprArena, ExprId, Option<Self>, Offers) {
         let mut offers = Offers::new();
         let mut source = ExprArena::new();
@@ -237,7 +237,10 @@ impl Applications {
             }
         }
         pixelflow_ir::passes::expand_refs_many(&mut expanded, &mut roots);
-        specialize(&mut expanded, &mut roots);
+        // Erasing a call root hands its node to an existing operand. Only
+        // surviving roots may own a replacement at the resulting shared node.
+        let erased = specialize(&mut expanded, &mut roots);
+        assert_eq!(erased.len(), roots.len(), "missing call provenance");
         let (arena, root, mapping) = expanded.compact_tracked(roots[0]);
         if let Some(collect) = collect {
             let (rows, tail) = roots[offset..].as_chunks::<3>();
@@ -248,7 +251,11 @@ impl Applications {
             let images: Vec<_> = observed
                 .into_iter()
                 .zip(rows)
-                .filter_map(|(callee, row)| {
+                .zip(erased[offset..].chunks_exact(3))
+                .filter_map(|((callee, row), flags)| {
+                    if flags[0] {
+                        return None;
+                    }
                     let result = row[0];
                     if mapping[expanded.at(result)].is_none()
                         || expanded.free_index(result).is_some()
@@ -276,8 +283,12 @@ impl Applications {
         }
         let sites: Vec<_> = calls
             .into_iter()
-            .zip(&roots[1..])
-            .filter_map(|(original, &id)| {
+            .zip(&roots[1..offset])
+            .zip(&erased[1..offset])
+            .filter_map(|((original, &id), &erased)| {
+                if erased {
+                    return None;
+                }
                 // Warping can drop a coordinate that the callee never reads.
                 mapping[expanded.at(id)].map(|linked| (linked, original))
             })
@@ -497,7 +508,8 @@ impl<'a> Frontier<'a> {
         } else {
             Cow::Borrowed(field)
         };
-        let (arena, root, applications, _) = Applications::link(&field, None, |_, _| {});
+        let (arena, root, applications, _) =
+            Applications::link(&field, None, |_, roots| vec![false; roots.len()]);
         let edges = Edges::new(&arena, &model);
         // Derivatives must see the continuous expression before sampling.
         if arena.dag().iter().any(|n| n.kind() == OpKind::Dwrt) {
@@ -1169,32 +1181,41 @@ impl<'a> Frontier<'a> {
 // Prove identities on the common expression before a physical read can
 // hide either operand. Rebuild the call roots and coordinates in the same
 // traversal so that the frame still shares the results with its readers.
-fn simplify_frame(a: &mut ExprArena, roots: &mut [ExprId]) {
-    pixelflow_ir::passes::rebuild_many(a, roots, |a, data, kids| {
-        use OpKind::{Add, If, Mul, Sub};
-        use pixelflow_ir::Lit;
-        let ExprData::Op(op) = *data else { return None };
-        let real = |i, value| matches!(*a.at(i), ExprData::Const(Lit::Real(v)) if v == value);
-        match (op, kids) {
-            (Sub, &[x, y]) if x == y => Some(a.push_const(0.)),
-            (Mul, &[x, y]) if real(x, 0.) || real(y, 0.) => Some(a.push_const(0.)),
-            (Mul, &[x, y]) if real(x, 1.) => Some(y),
-            (Mul, &[x, y]) if real(y, 1.) => Some(x),
-            (Add, &[x, y]) if real(x, 0.) => Some(y),
-            (Add | Sub, &[x, y]) if real(y, 0.) => Some(x),
-            (If, &[_, x, y]) if x == y => Some(x),
-            (Add, &[x, y]) => {
-                for (first, second) in [(x, y), (y, x)] {
-                    let rhs = a.at(second);
-                    if rhs.kind() == Sub && rhs.kids()[1] == a.at(first) {
-                        return Some(a.id_of(rhs.kids()[0]));
-                    }
-                }
-                None
-            }
-            _ => None,
-        }
+fn simplify_frame(a: &mut ExprArena, roots: &mut [ExprId]) -> Vec<bool> {
+    let original = roots.to_vec();
+    let mut erased = a.dag().side_table(false);
+    pixelflow_ir::passes::rebuild_many_from(a, roots, |a, id, data, kids| {
+        let replacement = simplify_node(a, data, kids);
+        erased[a.at(id)] = replacement.is_some();
+        replacement
     });
+    original.into_iter().map(|id| erased[a.at(id)]).collect()
+}
+
+fn simplify_node(a: &mut ExprArena, data: &ExprData, kids: &[ExprId]) -> Option<ExprId> {
+    use OpKind::{Add, If, Mul, Sub};
+    use pixelflow_ir::Lit;
+    let ExprData::Op(op) = *data else { return None };
+    let real = |i, value| matches!(*a.at(i), ExprData::Const(Lit::Real(v)) if v == value);
+    match (op, kids) {
+        (Sub, &[x, y]) if x == y => Some(a.push_const(0.)),
+        (Mul, &[x, y]) if real(x, 0.) || real(y, 0.) => Some(a.push_const(0.)),
+        (Mul, &[x, y]) if real(x, 1.) => Some(y),
+        (Mul, &[x, y]) if real(y, 1.) => Some(x),
+        (Add, &[x, y]) if real(x, 0.) => Some(y),
+        (Add | Sub, &[x, y]) if real(y, 0.) => Some(x),
+        (If, &[_, x, y]) if x == y => Some(x),
+        (Add, &[x, y]) => {
+            for (first, second) in [(x, y), (y, x)] {
+                let rhs = a.at(second);
+                if rhs.kind() == Sub && rhs.kids()[1] == a.at(first) {
+                    return Some(a.id_of(rhs.kids()[0]));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 impl FrameInput<'_> {
@@ -1221,7 +1242,7 @@ impl FrameInput<'_> {
         let (arena, root, applications, mut offers) =
             Applications::link(field, collect, |a, roots| {
                 super::indices::close_bounds(a, roots, varies);
-                simplify_frame(a, roots);
+                simplify_frame(a, roots)
             });
         let scopes = pixelflow_ir::variance::table(arena.dag());
         let mut dynamic = arena.dag().side_table(false);
@@ -1668,10 +1689,12 @@ mod coordinate_tests {
             frames: NonZeroU32::MIN,
         };
         let sites = &view.applications.as_ref().expect("named site").sites;
+        assert!(sites.is_empty(), "the folded constant has no named owner");
         assert!(
-            sites
-                .iter()
-                .any(|&(id, _)| matches!(*view.arena.at(id), ExprData::Const(_)))
+            view.arena
+                .at(root)
+                .descendants()
+                .any(|n| matches!(*n, ExprData::Const(pixelflow_ir::Lit::Real(1.))))
         );
         let mut out = ExprArena::new();
         let mut cuts = Vec::new();
@@ -1685,6 +1708,37 @@ mod coordinate_tests {
                 .any(|n| matches!(n.kind(), OpKind::Sin | OpKind::Cos))
         );
         assert!(result.root().descendants().any(|n| n.kind() == OpKind::Min));
+    }
+
+    #[test]
+    fn folded_calls_do_not_claim_their_operands_but_surviving_parents_keep_their_names() {
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let xy = x.add(&y);
+        let identity = x.mul(&Kernel::constant(1.));
+        // Both the cancelled root and the surviving operand are additions.
+        let cancelled = y.sin().add(&xy.sub(&y.sin())).by_ref();
+        let field = x
+            .min(&identity.by_ref())
+            .add(&xy.min(&cancelled))
+            .add(&identity.cos().by_ref());
+        let (arena, _, calls, _) = Applications::link(&field, None, simplify_frame);
+        let calls = calls.expect("three names");
+        assert_eq!(
+            calls
+                .source
+                .dag()
+                .iter()
+                .filter(|n| matches!(n.get(), ExprData::Ref(_)))
+                .count(),
+            3
+        );
+        let restored: Vec<_> = calls
+            .sites
+            .iter()
+            .map(|&(id, _)| arena.at(id).kind())
+            .collect();
+        assert_eq!(restored, [OpKind::Cos]);
     }
 
     #[test]
