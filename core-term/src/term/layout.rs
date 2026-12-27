@@ -169,32 +169,6 @@ impl Layout {
         self.cols = cols;
         self.rows = rows;
     }
-
-    /// Calculates the total window pixel dimensions required for this layout.
-    ///
-    /// Includes padding on all sides.
-    ///
-    /// # Returns
-    /// `(width_px, height_px)` tuple
-    #[must_use]
-    pub fn pixel_dimensions(&self) -> (u32, u32) {
-        let w = (self.cols * self.cell_width_px) + (self.padding_x as usize * 2);
-        let h = (self.rows * self.cell_height_px) + (self.padding_y as usize * 2);
-        (w as u32, h as u32)
-    }
-
-    /// Converts cell coordinates to pixel coordinates (top-left corner of the cell).
-    ///
-    /// Useful for cursor positioning and rendering.
-    ///
-    /// # Returns
-    /// `(x_px, y_px)` tuple representing the top-left corner of the cell
-    #[must_use]
-    pub fn cells_to_pixels(&self, col: usize, row: usize) -> (u16, u16) {
-        let x = self.padding_x + (col * self.cell_width_px) as u16;
-        let y = self.padding_y + (row * self.cell_height_px) as u16;
-        (x, y)
-    }
 }
 
 #[cfg(test)]
@@ -299,41 +273,6 @@ mod tests {
 
         // Way out of bounds
         assert_eq!(layout.pixels_to_cells(10000, 10000), None);
-    }
-
-    #[test]
-    fn it_should_convert_cell_coordinates_to_pixel_coordinates_using_cell_size() {
-        let layout = Layout {
-            cols: 80,
-            rows: 24,
-            cell_width_px: 10,
-            cell_height_px: 20,
-            padding_x: 0,
-            padding_y: 0,
-            ..Layout::new(0, 0)
-        };
-
-        assert_eq!(layout.cells_to_pixels(0, 0), (0, 0));
-        assert_eq!(layout.cells_to_pixels(1, 0), (10, 0));
-        assert_eq!(layout.cells_to_pixels(0, 1), (0, 20));
-        assert_eq!(layout.cells_to_pixels(79, 23), (790, 460));
-    }
-
-    #[test]
-    fn it_should_compute_total_pixel_dimensions_including_padding() {
-        let layout = Layout {
-            cols: 80,
-            rows: 24,
-            cell_width_px: 10,
-            cell_height_px: 20,
-            padding_x: 5,
-            padding_y: 10,
-            ..Layout::new(0, 0)
-        };
-
-        // 80 * 10 + 5 * 2 = 810
-        // 24 * 20 + 10 * 2 = 500
-        assert_eq!(layout.pixel_dimensions(), (810, 500));
     }
 
     #[test]

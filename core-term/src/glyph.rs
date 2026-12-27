@@ -67,12 +67,6 @@ pub struct Attributes {
 }
 
 impl Glyph {
-    /// Provides a default Glyph instance, representing a cleared/empty cell.
-    #[must_use]
-    pub fn default_cell() -> Self {
-        Glyph::Single(ContentCell::default_space())
-    }
-
     /// Helper to get the displayable character of the cell, if applicable.
     /// For spacers, this might be the placeholder.
     #[must_use]

@@ -117,19 +117,3 @@ pub struct TerminalSnapshot {
     pub cell_width_px: usize,
     pub cell_height_px: usize,
 }
-
-// Point struct was moved up
-
-impl TerminalSnapshot {
-    /// Gets the glyph at the given `Point` (column, row) if it exists within the snapshot dimensions.
-    ///
-    /// Returns `None` if the coordinates are out of bounds.
-    #[must_use]
-    pub fn get_glyph(&self, p: Point) -> Option<Glyph> {
-        let (term_width, term_height) = self.dimensions;
-        if p.x >= term_width || p.y >= term_height {
-            return None;
-        }
-        Some(self.lines[p.y][p.x])
-    }
-}
