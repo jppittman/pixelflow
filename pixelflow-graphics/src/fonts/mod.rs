@@ -22,7 +22,7 @@
 //!      ↓
 //!      │  TTF parsing; a glyph is geometry, in the caller's frame
 //!      │
-//! Loading Layer (loader: DataSource, EmbeddedSource, MmapSource, LoadedFont)
+//! Loading Layer (loader: FontSource, MmapSource, LoadedFont)
 //!      ↓
 //! In-Memory Font Data
 //! ```
@@ -47,8 +47,7 @@
 //!
 //! ## Layer 1: Font Loading (`loader` module)
 //!
-//! Font bytes come from a [`FontSource`]: [`DataSource`] (owned bytes),
-//! [`EmbeddedSource`] (bytes baked into the binary), or [`MmapSource`]
+//! Font bytes come from a [`FontSource`], such as [`MmapSource`]
 //! (zero-copy memory-mapped file). [`LoadedFont`] owns the source and
 //! lends out parsed [`Font`] views.
 //!
@@ -117,10 +116,6 @@ pub use outline::{Affine, Contour, ContourError, Outline, Segment};
 pub use ttf::Font;
 
 // Re-export loader types
-#[cfg(any(unix, windows))]
-pub use loader::DataSource;
-#[cfg(any(unix, windows))]
-pub use loader::EmbeddedSource;
 #[cfg(any(unix, windows))]
 pub use loader::FontSource;
 #[cfg(any(unix, windows))]

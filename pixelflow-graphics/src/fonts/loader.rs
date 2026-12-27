@@ -1,27 +1,19 @@
 //! Generic font loading abstraction.
 //!
-//! This module provides a trait-based approach to loading font data from
-//! different sources:
-//!
-//! - `DataSource` - Loads from owned byte vectors
-//! - `EmbeddedSource` - Uses fonts compiled into the binary
-//! - `MmapSource` - Memory-maps font files for zero-copy access
+//! This module provides a trait-based approach to loading font data via
+//! [`FontSource`], with [`MmapSource`] memory-mapping font files for zero-copy
+//! access and [`LoadedFont`] owning the source to lend parsed `Font` views.
 //!
 //! # Example
 //!
 //! ```
-//! use pixelflow_graphics::fonts::loader::{EmbeddedSource, LoadedFont, MmapSource};
+//! use pixelflow_graphics::fonts::loader::{LoadedFont, MmapSource};
 //! # const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/DejaVuSansMono-Fallback.ttf");
 //!
 //! # fn main() -> std::io::Result<()> {
-//! // Compiled into the binary.
-//! static FONT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/DejaVuSansMono-Fallback.ttf"));
-//! let embedded = LoadedFont::new(EmbeddedSource::new(FONT)).expect("a valid font");
-//!
 //! // Mapped from disk: a large font doesn't bloat the binary.
 //! let mapped = LoadedFont::new(MmapSource::open(PATH)?).expect("a valid font");
 //!
-//! assert_eq!(embedded.as_bytes(), mapped.as_bytes());
 //! assert!(mapped.font().glyph_kernel_scaled('A', 16.0).is_some());
 //! # Ok(())
 //! # }
@@ -41,78 +33,14 @@ use std::os::unix::io::AsRawFd;
 
 /// A source of font data.
 ///
-/// This trait abstracts over different ways to provide font bytes:
-/// - In-memory data (`DataSource`)
-/// - Compiled-in static data (`EmbeddedSource`)
-/// - Memory-mapped files (`MmapSource`)
+/// This trait abstracts over backing storage for font bytes, such as
+/// memory-mapped files ([`MmapSource`]).
 ///
 /// All implementations must provide a contiguous byte slice that remains
 /// valid for the lifetime of the source.
 pub trait FontSource {
     /// Returns the font data as a byte slice.
     fn as_bytes(&self) -> &[u8];
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// DataSource - Owned byte vector
-// ═══════════════════════════════════════════════════════════════════════════
-
-/// Font source backed by an owned byte vector.
-///
-/// Use this when you have font data loaded dynamically (e.g., from network
-/// or generated programmatically).
-#[derive(Clone)]
-pub struct DataSource {
-    data: Vec<u8>,
-}
-
-impl DataSource {
-    /// Create a new data source from a byte vector.
-    #[must_use]
-    pub fn new(data: Vec<u8>) -> Self {
-        Self { data }
-    }
-
-    /// Load font data from a file into memory.
-    pub fn from_file<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        let data = std::fs::read(path)?;
-        Ok(Self::new(data))
-    }
-}
-
-impl FontSource for DataSource {
-    fn as_bytes(&self) -> &[u8] {
-        &self.data
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// EmbeddedSource - Static compiled-in data
-// ═══════════════════════════════════════════════════════════════════════════
-
-/// Font source backed by static data compiled into the binary.
-///
-/// Use this with `include_bytes!()` to embed fonts at compile time.
-/// The font data lives in the binary's read-only data section.
-#[derive(Clone, Copy)]
-pub struct EmbeddedSource {
-    data: &'static [u8],
-}
-
-impl EmbeddedSource {
-    /// Create a new embedded source from static data.
-    ///
-    /// Typically used with `include_bytes!()`.
-    #[must_use]
-    pub const fn new(data: &'static [u8]) -> Self {
-        Self { data }
-    }
-}
-
-impl FontSource for EmbeddedSource {
-    fn as_bytes(&self) -> &[u8] {
-        self.data
-    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -335,11 +263,6 @@ impl<S: FontSource> LoadedFont<S> {
         // SAFETY: We validated the font data in new(), so this should succeed.
         Font::parse(self.source.as_bytes()).expect("font was validated in new()")
     }
-
-    /// Get the raw font data bytes.
-    pub fn as_bytes(&self) -> &[u8] {
-        self.source.as_bytes()
-    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -353,41 +276,29 @@ mod tests {
     // Use fallback font checked into git (LFS Noto Sans may not be available)
     const FONT_DATA: &[u8] = include_bytes!("../../assets/DejaVuSansMono-Fallback.ttf");
 
-    #[test]
-    fn embedded_source() {
-        let source = EmbeddedSource::new(FONT_DATA);
-        assert_eq!(source.as_bytes().len(), FONT_DATA.len());
+    struct SliceSource(&'static [u8]);
 
-        let loaded = LoadedFont::new(source).expect("should parse font");
-        let font = loaded.font();
-        assert!(font.units_per_em > 0);
-    }
-
-    #[test]
-    fn data_source() {
-        let source = DataSource::new(FONT_DATA.to_vec());
-        assert_eq!(source.as_bytes().len(), FONT_DATA.len());
-
-        let loaded = LoadedFont::new(source).expect("should parse font");
-        let font = loaded.font();
-        assert!(font.glyph_kernel_scaled('A', 16.0).is_some());
+    impl FontSource for SliceSource {
+        fn as_bytes(&self) -> &[u8] {
+            self.0
+        }
     }
 
     #[test]
     fn invalid_font_returns_none() {
-        let source = DataSource::new(vec![0, 1, 2, 3]);
+        let source = SliceSource(&[0, 1, 2, 3]);
         assert!(LoadedFont::new(source).is_none());
     }
 
     #[test]
     fn empty_data_returns_none() {
-        let source = DataSource::new(vec![]);
+        let source = SliceSource(&[]);
         assert!(LoadedFont::new(source).is_none());
     }
 
     #[test]
     fn glyph_access_through_loaded_font() {
-        let source = EmbeddedSource::new(FONT_DATA);
+        let source = SliceSource(FONT_DATA);
         let loaded = LoadedFont::new(source).expect("should parse font");
 
         let font = loaded.font();
@@ -403,6 +314,12 @@ mod tests {
     fn mmap_source() {
         use std::io::Write;
         use tempfile::NamedTempFile;
+
+        let empty = NamedTempFile::new().expect("create empty temp file");
+        let err = MmapSource::open(empty.path())
+            .err()
+            .expect("empty file should fail to mmap");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
         // Create a temp file with font data
         let mut temp = NamedTempFile::new().expect("create temp file");
