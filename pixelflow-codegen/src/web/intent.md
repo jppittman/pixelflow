@@ -9,7 +9,12 @@
 - `pixels(kernel, extent, args)` maps caller uniforms into canonical slots, checks table lengths and
   copies captured tables into a contiguous little-endian image. The [common backend](../backend.rs)
   optimizes and relinks the graph against its expanded signature.
-- The [SIMD128 emitter](wasm.rs) implements [shared selection](../selection.rs) with typed locals.
+- The [SIMD128 emitter](wasm.rs) implements [shared selection](../selection.rs) with typed locals
+  and single-pass operand-stack elision (`LocalSet(x); LocalGet(x)` folds to `LocalTee(x)` and
+  unread locals drop during compaction). It uses lane loads/stores (`v128.load32_lane`,
+  `v128.store32_lane`) and `i32x4.all_true` + `i32.eqz` false-arm guards on baseline SIMD128, and
+  adds `SimdProfile::Relaxed` (`f32x4.relaxed_madd`, `f32x4.relaxed_min`/`max`,
+  `i32x4.relaxed_trunc_f32x4_s`, and `i32x4.relaxed_laneselect` for proven canonical lane masks).
   It keeps a lookup (`i8x16.swizzle`), a bit count (`i8x16.popcnt`), and a lane-invariant `BitMatOr`
   (two `i8x16.swizzle` over nibble tables of its columns' ors). A saturating add and `BitMatXor`
   arrive as word arithmetic.
@@ -28,8 +33,12 @@
 ## Contract
 - `Pixels::slots` maps each caller argument into `args`. [Bindings](../../../pixelflow-ir/src/bindings.rs)
   preserve captured defaults and refuse to expose a block containing an unset open argument.
-- `Pixels::wasm` imports shared `env.memory`. `minimum_pages` sizes it in 64 KiB pages.
+- `Pixels::wasm` emits for the profile the program was compiled for (`SimdProfile::Baseline` by
+  default) and `Pixels::wasm_for` selects an explicit `SimdProfile`. Both import shared
+  `env.memory`. `minimum_pages` sizes it in 64 KiB pages.
   `collapse(first_row, exclusive_end, tables, args, output)` takes byte addresses and writes a stripe.
+- `SimdProfile::pixels` and `SimdProfile::executable` opt into a profile (such as
+  `SimdProfile::Relaxed`) for both cost-model optimization and instruction emission.
 - `Pixels::wgsl` emits a fullscreen triangle and fragment shader. Bindings 0 and 1 hold arguments
   and tables respectively. The low byte of the packed result is red.
 - `executable` uses a separate table directory, sample origin and output pitch.
