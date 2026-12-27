@@ -108,8 +108,6 @@ In the order worth doing.
 | Where | Constant | What it decides |
 |---|---|---|
 | [CPU bands](../../pixelflow-codegen/src/jit_cache.rs) | `DEFAULT_BAND_ROWS` = 8 | Rows per worker claim |
-| [Depth penalty](../../pixelflow-search/src/egraph/cost.rs) | `depth_threshold`, `depth_penalty` | Off in production. `member_tie.critical_path` says the same thing better, so delete it rather than move it |
-
 
 ### Inlining
 
