@@ -13,8 +13,12 @@
   and single-pass operand-stack elision (`LocalSet(x); LocalGet(x)` folds to `LocalTee(x)` and
   unread locals drop during compaction). It uses lane loads/stores (`v128.load32_lane`,
   `v128.store32_lane`) and `i32x4.all_true` + `i32.eqz` false-arm guards on baseline SIMD128, and
-  adds `SimdProfile::Relaxed` (`f32x4.relaxed_madd`, `f32x4.relaxed_min`/`max`,
-  `i32x4.relaxed_trunc_f32x4_s`, and `i32x4.relaxed_laneselect` for proven canonical lane masks).
+  adds crate-internal `SimdProfile::Relaxed` (`f32x4.relaxed_madd`, `f32x4.relaxed_nmadd`,
+  `f32x4.relaxed_min`/`max`, `i32x4.relaxed_trunc_f32x4_s`, and `i32x4.relaxed_laneselect` for
+  proven canonical lane masks). `MulAdd`/`NegMulAdd` round twice on Wasm Baseline (`f32x4.mul` +
+  `f32x4.add`/`f32x4.sub`) and may round once or twice on Wasm Relaxed (`f32x4.relaxed_madd`/
+  `f32x4.relaxed_nmadd`, per the Wasm Relaxed SIMD spec depending on host CPU); both stay within
+  PixelFlow's documented precision tolerance rather than guaranteeing single rounding everywhere.
   It keeps a lookup (`i8x16.swizzle`), a bit count (`i8x16.popcnt`), and a lane-invariant `BitMatOr`
   (two `i8x16.swizzle` over nibble tables of its columns' ors). A saturating add and `BitMatXor`
   arrive as word arithmetic.
@@ -33,25 +37,27 @@
 ## Contract
 - `Pixels::slots` maps each caller argument into `args`. [Bindings](../../../pixelflow-ir/src/bindings.rs)
   preserve captured defaults and refuse to expose a block containing an unset open argument.
-- `Pixels::wasm` emits for the profile the program was compiled for (`SimdProfile::Baseline` by
-  default) and `Pixels::wasm_for` selects an explicit `SimdProfile`. Both import shared
-  `env.memory`. `minimum_pages` sizes it in 64 KiB pages.
-  `collapse(first_row, exclusive_end, tables, args, output)` takes byte addresses and writes a stripe.
-- `SimdProfile::pixels` and `SimdProfile::executable` opt into a profile (such as
-  `SimdProfile::Relaxed`) for both cost-model optimization and instruction emission.
+- `Pixels::wasm` emits portable SIMD128 importing shared `env.memory`. `minimum_pages` sizes it
+  in 64 KiB pages. `collapse(first_row, exclusive_end, tables, args, output)` takes byte addresses
+  and writes a stripe.
 - `Pixels::wgsl` emits a fullscreen triangle and fragment shader. Bindings 0 and 1 hold arguments
   and tables respectively. The low byte of the packed result is red.
 - `executable` uses a separate table directory, sample origin and output pitch.
-  The [wasm32 executable adapter](executable.rs) exposes this form through `crate::emit`.
+  The [wasm32 executable adapter](executable.rs) exposes this form through `crate::emit`, probing
+  Relaxed SIMD once per process via `jit.supports_relaxed_simd` (implemented in
+  [wasi.js](../../../pixelflow-runtime/src/platform/web/wasi.js) with `WebAssembly.validate`) to
+  select `SimdProfile::Relaxed` (cost/search model and instruction emission) when the browser
+  supports it and `SimdProfile::Baseline` otherwise.
 
 ## Enforced by
 - [Module tests](mod.rs) cover argument ordering, unset uniforms, table guards, typed masks,
-  memory size and partial batches. See the [Foldlight browser client](../../../pixelflow-runtime/examples/foldlight/web/README.md)
+  memory size, partial batches, and Baseline/Relaxed SIMD execution under Node.js. See the
+  [Foldlight browser client](../../../pixelflow-runtime/examples/foldlight/web/README.md)
   for both artifact formats.
 
 ## Behind
-- The directory, nested-select and shared-gather execution tests require Node.js and opt-in ignored tests.
-  [Presubmit](../../../.github/workflows/rust.yaml) runs them on Linux.
+- The Baseline and Relaxed SIMD execution tests require Node.js and opt-in ignored tests.
+  [Presubmit](../../../.github/workflows/rust.yaml) runs them under Node on Linux.
   [Wasm AOT](aot.rs) has no linked native tier.
 
 ## Decided in

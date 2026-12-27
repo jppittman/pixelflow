@@ -11,8 +11,9 @@ callbacks and WASI workers sharing one memory.
   directly to the coordinator.
 - [openRuntime](runtime.js) owns page resources, canvas presentation and
   animation callbacks. [Shared memory](shared.js), [thread startup](thread.js),
-  [WASI imports](wasi.js) and [callback instances](callback.js) host compiled
-  code. [DOM input](input.js) feeds [event translation](events.rs).
+  [WASI imports](wasi.js) (including the `jit.supports_relaxed_simd`
+  `WebAssembly.validate` capability probe) and [callback instances](callback.js)
+  host compiled code. [DOM input](input.js) feeds [event translation](events.rs).
 - [PlatformMemory](mod.rs) carries CPU pixels, a persistent [raster team](../../../../pixelflow-core/src/raster/intent.md)
   and a WebGPU surface. The driver uses one frame and returns it after
   presentation. [The audio worklet](worklet.js) pulls an independent
