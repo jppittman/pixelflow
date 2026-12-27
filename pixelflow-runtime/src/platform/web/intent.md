@@ -34,7 +34,7 @@ generation. [Foldlight](../../../examples/foldlight/web/intent.md) uses the
 ordinary `EngineTroupe` and [scene contract](../../../../pixelflow-graphics/src/render/intent.md).
 
 ## Enforced by
-[Input tests](input.test.mjs), [WASI tests](wasi.test.mjs),
+[Input tests](input.test.mjs), [WASI tests](wasi.test.mjs), [WebGPU host tests](webgpu.test.mjs),
 [browser checks](../../../../scripts/foldlight-tabs.mjs) and [offline audio](../../../examples/foldlight/web/verify.js)
 exercise distinct host boundaries. [Build packaging](build.sh) targets threaded WASI.
   [The Bazel rule](../../../../bazel/app.bzl) compiles the threaded cdylib and

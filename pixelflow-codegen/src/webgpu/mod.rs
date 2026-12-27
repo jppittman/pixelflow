@@ -1,5 +1,10 @@
 //! Browser WebGPU compilation and execution parallel to `metal`.
-use crate::{backend::Backend, wgsl_compute::ComputeKind};
+pub use crate::wgsl::{VerticalRuns, WgslCaps, WgslOptions};
+use crate::{
+    backend::Backend,
+    wgsl::{ArgsStorage, TableBindings},
+    wgsl_compute::{ComputeKind, ComputeSpec},
+};
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
 use std::ffi::CStr;
 
@@ -24,6 +29,7 @@ const DIAGNOSTIC_BYTES: usize = 4096;
 
 #[link(wasm_import_module = "webgpu")]
 unsafe extern "C" {
+    fn pf_wg_caps(out: *mut u32, words: usize) -> u32;
     fn pf_wg_link(
         kind: u32,
         source: *const u8,
@@ -67,6 +73,21 @@ fn diagnostic(message: &[u8]) -> Error {
             String::from_utf8_lossy(&message[..end]).into_owned()
         })
         .into()
+}
+
+/// Query the negotiated capabilities of the browser WebGPU device.
+///
+/// Falls back to [`WgslCaps::default`] when device initialization fails;
+/// subsequent compilation reports the underlying adapter diagnostic.
+#[must_use]
+pub fn device_caps() -> WgslCaps {
+    let mut words = [0u32; 2];
+    // SAFETY: `words` is a live writable two-word buffer for the synchronous bridge call.
+    let ok = unsafe { pf_wg_caps(words.as_mut_ptr(), words.len()) };
+    if ok == 0 {
+        return WgslCaps::default();
+    }
+    WgslCaps::from_device_caps(words[0], words[1])
 }
 
 /// WebGPU canvas presentation target owned by the browser platform driver.
@@ -125,6 +146,7 @@ struct WebGpuCompiler<'a> {
     tables: &'a [(u32, u32)],
     table_words: &'a [f32],
     planes: &'a [usize],
+    options: WgslOptions,
 }
 
 impl Backend for WebGpuCompiler<'_> {
@@ -145,25 +167,29 @@ impl Backend for WebGpuCompiler<'_> {
     }
 
     fn emit(&self, arena: &ExprArena, root: ExprId, shape: LatticeShape) -> Result<u32, Error> {
+        let args_flag = ArgsStorage::for_count(arena.uniforms().len()).kind_flag();
         let (kind, source) = match self.target {
-            Target::Surface => (KIND_SURFACE, crate::wgsl::pixels(arena, root, self.tables)?),
+            Target::Surface => (
+                KIND_SURFACE | args_flag,
+                self.options.pixels(arena, root, self.tables)?,
+            ),
             Target::Compute(compute_kind) => {
-                let kind = match compute_kind {
+                let base_kind = match compute_kind {
                     ComputeKind::RealIndices => KIND_COMPUTE_REAL,
                     ComputeKind::WordPixels | ComputeKind::WordIndices => KIND_COMPUTE_WORD,
                 };
                 (
-                    kind,
-                    crate::wgsl_compute::compute(
-                        arena,
-                        root,
-                        shape.extent(),
-                        crate::wgsl::Wgsl {
+                    base_kind | args_flag,
+                    ComputeSpec {
+                        extent: shape.extent(),
+                        bindings: TableBindings {
                             tables: self.tables,
                             planes: self.planes,
                         },
-                        compute_kind,
-                    )?,
+                        kind: compute_kind,
+                        options: self.options,
+                    }
+                    .emit(arena, root)?,
                 )
             }
         };
@@ -194,6 +220,7 @@ pub struct Program<T = f32> {
     output: std::marker::PhantomData<T>,
     handle: u32,
     extent: [u32; 2],
+    workgroups: [u32; 2],
     identities: Vec<pixelflow_ir::arena::UniformIdentity>,
     args: pixelflow_ir::Bindings,
     out: Vec<T>,
@@ -318,6 +345,7 @@ impl<T: Copy + Default> Program<T> {
         let dispatch = Dispatch {
             handle: self.handle,
             extent: self.extent,
+            workgroups: self.workgroups,
             args: self.args.values()?,
             inputs: Vec::new(),
         };
@@ -359,6 +387,7 @@ pub enum Input<'a> {
 struct Dispatch<'a> {
     handle: u32,
     extent: [u32; 2],
+    workgroups: [u32; 2],
     args: &'a [f32],
     inputs: Vec<Input<'a>>,
 }
@@ -401,6 +430,7 @@ impl<'a> Batch<'a> {
         self.0.push(Dispatch {
             handle: program.handle,
             extent: program.extent,
+            workgroups: program.workgroups,
             args: program.args.values()?,
             inputs: ordered,
         });
@@ -421,7 +451,7 @@ fn execute<T>(steps: &[Dispatch<'_>], out: &mut [T]) -> Result<(), Error> {
     // length denotes an earlier output. Captures stay bound at compilation.
     let mut commands = Vec::new();
     for step in steps {
-        let [cols, rows] = crate::wgsl_compute::grid(step.extent)?;
+        let [cols, rows] = step.workgroups;
         commands.extend([
             step.handle,
             cols,
@@ -498,17 +528,37 @@ impl<T> Program<T> {
             tables.push((start, len));
             table_words.extend_from_slice(data);
         }
+        let caps = device_caps();
+        let (options, workgroups) = match target {
+            Target::Surface => (
+                WgslOptions {
+                    caps,
+                    runs: VerticalRuns::Single,
+                },
+                [0, 0],
+            ),
+            Target::Compute(_) => {
+                let options = WgslOptions {
+                    caps,
+                    runs: VerticalRuns::Multi,
+                };
+                let dispatch = crate::wgsl_compute::plan_grid(extent, options.runs)?;
+                (options, dispatch.workgroups())
+            }
+        };
         let compiler = WebGpuCompiler {
             target,
             tables: &tables,
             table_words: &table_words,
             planes: &planes,
+            options,
         };
         let handle = compiler.compile(kernel, shape)?;
         Ok(Self {
             output: std::marker::PhantomData,
             handle,
             extent,
+            workgroups,
             identities: plan.uniforms.iter().map(|u| u.id).collect(),
             args: pixelflow_ir::Bindings::new(&plan.uniforms),
             out: Vec::new(),
