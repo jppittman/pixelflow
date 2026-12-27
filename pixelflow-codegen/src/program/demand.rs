@@ -112,7 +112,6 @@ impl Unions {
                         | ScheduledOp::Call(..)
                         | ScheduledOp::Gather(..)
                         | ScheduledOp::GatherInt(..)
-                        | ScheduledOp::LoadContiguous(..)
                         | ScheduledOp::Broadcast(..)
                         | ScheduledOp::TableRow(..)
                         | ScheduledOp::Shuffle(..)
@@ -261,7 +260,6 @@ impl ArmBlock {
                 | ScheduledOp::Argument(..)
                 | ScheduledOp::Gather(..)
                 | ScheduledOp::GatherInt(..)
-                | ScheduledOp::LoadContiguous(..)
                 | ScheduledOp::Broadcast(..)
                 | ScheduledOp::TableRow(..)
                 | ScheduledOp::Reduce { .. }
@@ -353,7 +351,6 @@ mod tests {
         for op in [
             ScheduledOp::Gather(ValueId(1), ValueId(2)),
             ScheduledOp::GatherInt(ValueId(1), ValueId(2)),
-            ScheduledOp::LoadContiguous(ValueId(1), ValueId(2)),
             ScheduledOp::Broadcast(ValueId(1), ValueId(2)),
             ScheduledOp::TableRow(ValueId(1), ValueId(2)),
         ] {

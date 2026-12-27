@@ -378,9 +378,6 @@ impl X86 for Avx2 {
                 })));
                 Lane::Vector(gathered)
             }
-            LaneOp::LoadContiguous { base, index } => {
-                Lane::Vector(x86_64::load_contiguous(b, base, index.value()))
-            }
             LaneOp::Broadcast { base, index } => {
                 Lane::Vector(x86_64::broadcast(b, base, index.value()))
             }
@@ -775,41 +772,6 @@ mod tests {
         );
     }
 
-    fn has_avx2_vmovups_sib_load(code: &[u8]) -> bool {
-        // `vmovups ymm, [base + index*4]`:
-        // 2-byte VEX (C5 xx 10 modrm sib) or 3-byte VEX (C4 xx xx 10 modrm sib)
-        // with ModRM mod=00, rm=100 (SIB) and SIB scale=10 (*4).
-        let vex2 = code.windows(5).any(|w| {
-            w[0] == 0xC5
-                && (w[1] & 0x07) == 0x04
-                && w[2] == 0x10
-                && (w[3] & 0xC7) == 0x04
-                && (w[4] & 0xC0) == 0x80
-        });
-        let vex3 = code.windows(6).any(|w| {
-            w[0] == 0xC4
-                && (w[1] & 0x1F) == 0x01
-                && (w[2] & 0x07) == 0x04
-                && w[3] == 0x10
-                && (w[4] & 0xC7) == 0x04
-                && (w[5] & 0xC0) == 0x80
-        });
-        vex2 || vex3
-    }
-
-    fn has_avx512_vmovups_sib_load(code: &[u8]) -> bool {
-        // `vmovups zmm, [base + index*4]`:
-        // EVEX (62 P0 P1 P2 10 modrm sib) with map=0F (P0[1:0]=01),
-        // ModRM mod=00, rm=100 (SIB), SIB scale=10 (*4).
-        code.windows(7).any(|w| {
-            w[0] == 0x62
-                && (w[1] & 0x03) == 0x01
-                && w[4] == 0x10
-                && (w[5] & 0xC7) == 0x04
-                && (w[6] & 0xC0) == 0x80
-        })
-    }
-
     fn count_avx2_vpaddd(code: &[u8]) -> usize {
         // `vpaddd ymm, ymm, ymm`: VEX.256.66.0F FE /r (ModRM mod=11).
         let vex2 = code
@@ -829,46 +791,6 @@ mod tests {
             })
             .count();
         vex2 + vex3
-    }
-
-    #[test]
-    fn unit_stride_gather_emits_vmovups_on_avx2_and_avx512() {
-        use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
-        let mut a = ExprArena::new();
-        let buf = a.declare_buffer(BufferDecl {
-            id: BufferIdentity::mint(),
-            width: 32,
-            height: 8,
-        });
-        let (x, y) = (a.push_var(0), a.push_var(1));
-        let root = a.push_gather(buf, x, y);
-
-        let shape = LatticeShape::new([16, 4]);
-        let avx2 = Isa::Avx2.guaranteed();
-        let compiled_avx2 = super::super::machine(
-            avx2,
-            |lanes, native| schedule(shape, lanes, native),
-            a.term(root),
-            avx2.search_model(),
-        )
-        .expect("avx2 compile");
-        assert!(
-            has_avx2_vmovups_sib_load(&compiled_avx2.code),
-            "unit-stride gather on AVX2 should emit indexed vmovups"
-        );
-
-        let avx512 = Isa::Avx512.guaranteed();
-        let compiled_avx512 = super::super::machine(
-            avx512,
-            |lanes, native| schedule(shape, lanes, native),
-            a.term(root),
-            avx512.search_model(),
-        )
-        .expect("avx512 compile");
-        assert!(
-            has_avx512_vmovups_sib_load(&compiled_avx512.code),
-            "unit-stride gather on AVX-512 should emit indexed vmovups"
-        );
     }
 
     #[test]

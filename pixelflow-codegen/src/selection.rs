@@ -51,11 +51,6 @@ pub(crate) enum LaneOp<L, P> {
         base: P,
         index: L,
     },
-    /// `base[index[0] .. index[0] + lanes]`, one contiguous vector load.
-    LoadContiguous {
-        base: P,
-        index: L,
-    },
     /// `base[index]` for lane 0's index, in every lane.
     Broadcast {
         base: P,
@@ -901,10 +896,6 @@ impl<B: Selection> Selector<'_, B> {
             ScheduledOp::GatherInt(index, base) => {
                 let (base, index) = (self.pointer(*base), self.lookup(*index));
                 self.lane(LaneOp::GatherInt { base, index })?
-            }
-            ScheduledOp::LoadContiguous(index, base) => {
-                let (base, index) = (self.pointer(*base), self.lookup(*index));
-                self.lane(LaneOp::LoadContiguous { base, index })?
             }
             ScheduledOp::Broadcast(index, base) => {
                 let (base, index) = (self.pointer(*base), self.lookup(*index));

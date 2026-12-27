@@ -529,7 +529,6 @@ impl<B: X86> IsaBackend for B {
                 Inst::Broadcast { .. } => 0x211_0000_0000,
                 Inst::BroadcastIndexed { .. } => 0x212_0000_0000,
                 Inst::BroadcastRow { .. } => 0x213_0000_0000,
-                Inst::LoadIndexed { .. } => 0x214_0000_0000,
                 Inst::Extra(extra) => B::extra_token(extra),
             },
         }
@@ -1061,16 +1060,6 @@ pub(super) fn broadcast<B: X86>(
 ) -> Value<Vector> {
     let index = emit(b, |dst| Inst::Cvtt { dst, src: index });
     emit(b, |dst| Inst::BroadcastIndexed { dst, base, index })
-}
-
-/// Contiguous vector load: `vcvttss2si` on lane 0, then `vmovups [base + idx*4]`.
-pub(super) fn load_contiguous<B: X86>(
-    b: &mut Builder<B>,
-    base: Value<Pointer>,
-    index: Value<Vector>,
-) -> Value<Vector> {
-    let index = emit(b, |dst| Inst::Cvtt { dst, src: index });
-    emit(b, |dst| Inst::LoadIndexed { dst, base, index })
 }
 
 /// A lookup table's row, the sixteen bytes from word `index` (lane 0,
@@ -2157,12 +2146,6 @@ pub(super) enum Inst<S: Stage, T: X86> {
         base: S::Read<Pointer>,
         index: S::Read<Integer>,
     },
-    /// `vmovups dst, [base + index*4]`: a contiguous vector load from a plane.
-    LoadIndexed {
-        dst: S::Write<Vector>,
-        base: S::Read<Pointer>,
-        index: S::Read<Integer>,
-    },
     /// An instruction only tier `T` has.
     Extra(T::Extra<S>),
 }
@@ -2261,11 +2244,6 @@ impl<T: X86> Inst<Selected, T> {
                 base: f.read(*base),
                 index: f.read(*index),
             },
-            Inst::LoadIndexed { dst, base, index } => Inst::LoadIndexed {
-                dst: f.write(dst),
-                base: f.read(*base),
-                index: f.read(*index),
-            },
             Inst::Extra(extra) => Inst::Extra(T::walk_extra(extra, f)),
         }
     }
@@ -2312,9 +2290,6 @@ impl<'m, T: X86> Inst<Bound<'m, T>, T> {
             }
             Inst::BroadcastRow { dst, base, index } => {
                 Code::<T>::m0f38_66(0x5A).rm_scaled4(dst, base, index)
-            }
-            Inst::LoadIndexed { dst, base, index } => {
-                Code::<T>::m0f(0x10).rm_scaled4(dst, base, index)
             }
             Inst::Extra(extra) => T::encode_extra(extra),
         }

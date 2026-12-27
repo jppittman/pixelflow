@@ -351,9 +351,7 @@ impl<D: Dialect> Selection for Shader<D> {
                 },
                 _ => panic!("invalid uniform base"),
             },
-            LaneOp::Gather { base, index }
-            | LaneOp::LoadContiguous { base, index }
-            | LaneOp::Broadcast { base, index } => {
+            LaneOp::Gather { base, index } | LaneOp::Broadcast { base, index } => {
                 self.read(index);
                 let Address::Table(slot) = base else {
                     panic!("expected a table")

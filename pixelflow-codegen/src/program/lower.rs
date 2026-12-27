@@ -323,7 +323,8 @@ pub(crate) fn arena_to_schedule(
     let variance = pixelflow_ir::variance::table(arena.dag());
     let lane_uniform =
         |n: Node<'_, ExprData>| lane.is_some_and(|lane| variance[n].is_invariant_in(lane.var()));
-    let mut gathers = super::gather::GatherAnalyzer::new(arena, &reachable, &variance, traversal);
+    let mut gathers = super::gather::GatherAnalyzer::new(arena, &variance, traversal);
+    gathers.scan_reachable(&reachable);
 
     // Node to ValueId mapping. u64::MAX = unmapped (unreachable).
     let mut id_map = arena.dag().side_table(ValueId(u64::MAX));
@@ -457,8 +458,7 @@ pub(crate) fn arena_to_schedule(
             }
             // RawGather's buffer leaf is its base pointer's def, mapped like
             // any other child. `GatherAnalyzer` lowers lane-uniform indices to
-            // `Broadcast`, proven/guarded unit-stride indices to
-            // `LoadContiguous`, and coalesced sibling indices to `GatherInt`.
+            // `Broadcast` and coalesced sibling indices to `GatherInt`.
             (ExprData::Op(OpKind::RawGather), &[buf, idx]) => {
                 let mut emit = super::gather::ScheduleEmitter {
                     schedule: &mut schedule,

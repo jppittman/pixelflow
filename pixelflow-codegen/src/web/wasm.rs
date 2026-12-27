@@ -523,7 +523,6 @@ impl Selection for Simd<'_> {
             }
             LaneOp::Gather { base, index } => c.read(base, index, LANES as u8),
             LaneOp::GatherInt { base, index } => c.read_int(base, index, LANES as u8),
-            LaneOp::LoadContiguous { base, index } => c.table_row(base, index),
             LaneOp::Broadcast { base, index } => c.read(base, index, 1),
             LaneOp::Uniform { base, element } => c.uniform(self.abi, base, element)?,
             LaneOp::TableRow { base, index } => c.table_row(base, index),
