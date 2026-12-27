@@ -90,14 +90,30 @@ struct Back {
 pub(crate) struct Native {
     pub ops: OpSet,
     pub xor: crate::program::XorLayout,
+    pub lowering: pixelflow_ir::passes::LoweringTarget,
+}
+
+impl Native {
+    pub(crate) const fn cpu(ops: OpSet, xor: crate::program::XorLayout) -> Self {
+        Self {
+            ops,
+            xor,
+            lowering: pixelflow_ir::passes::LoweringTarget::CPU,
+        }
+    }
+
+    pub(crate) const fn with_lowering(
+        mut self,
+        lowering: pixelflow_ir::passes::LoweringTarget,
+    ) -> Self {
+        self.lowering = lowering;
+        self
+    }
 }
 
 impl From<OpSet> for Native {
     fn from(ops: OpSet) -> Self {
-        Self {
-            ops,
-            xor: crate::program::XorLayout::Rows,
-        }
+        Self::cpu(ops, crate::program::XorLayout::Rows)
     }
 }
 
@@ -125,7 +141,9 @@ impl Pass for Back {
             self.native.ops.contains(op) && table.iter().all(|&n| variance[n].is_invariant_in(lane))
         };
         let (arena, root) =
-            pixelflow_ir::passes::legalize_back(&factored.arena, factored.root, &keep);
+            self.native
+                .lowering
+                .legalize_back(&factored.arena, factored.root, &keep);
         Ok(Factored {
             arena,
             root,

@@ -4,10 +4,11 @@ use crate::{
     CompileError,
     pass::Pass,
     program::{BinaryOp, CompareOp, IfArm, Scope, ShiftOp, UnaryOp},
-    schedule::schedule_for_batches,
+    schedule::{Native, schedule_for_batches},
     selection::{Count, LaneOp, LoopHeader, LoopScope, Select, Selection},
 };
 use pixelflow_ir::kind::{OpKind, OpSet};
+use pixelflow_ir::passes::LoweringTarget;
 use pixelflow_ir::{LatticeShape, Term};
 use wasm_encoder::{Instruction::*, *};
 
@@ -805,9 +806,13 @@ impl Selection for Simd<'_> {
                 });
             }
             LaneOp::Gather { base, index } => c.read(base, index, LANES as u8),
+            LaneOp::Gather2D { .. } => crate::selection::not_native("a 2D gather"),
             LaneOp::Broadcast { base, index } => c.read(base, index, 1),
             LaneOp::LoadContiguous { base, index } | LaneOp::TableRow { base, index } => {
                 c.table_row(base, index)
+            }
+            LaneOp::UnaryTranscendental(..) | LaneOp::BinaryTranscendental(..) => {
+                crate::selection::not_native("a native transcendental")
             }
             LaneOp::Uniform { base, element } => c.uniform(self.abi, base, element)?,
             LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
@@ -1052,7 +1057,7 @@ pub(super) fn pixels(
     schedule_for_batches(
         LatticeShape::new(shape),
         LANES,
-        Simd::NATIVE,
+        Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
         crate::program::Batches::Independent(model),
     )
     .then(Select(target))
@@ -1299,7 +1304,7 @@ mod tests {
             schedule_for_batches(
                 LatticeShape::new([7, 2]),
                 LANES,
-                Simd::NATIVE,
+                Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
                 crate::program::Batches::Independent(profile.search_model()),
             )
             .then(Select(target))
@@ -1321,6 +1326,61 @@ mod tests {
                     .windows(2)
                     .any(|w| matches!(w, [F32x4Sqrt, F32x4Floor])),
                 "{profile:?}: expected F32x4Sqrt to feed F32x4Floor directly on operand stack"
+            );
+        }
+    }
+
+    #[test]
+    fn wasm_atan2_uses_exact_div_without_reciprocal_one_splat() {
+        use pixelflow_ir::{ExprArena, OpKind};
+
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let root = a.push_binary(OpKind::Atan2, y, x);
+        let one_bits = i128::from_le_bytes(
+            [1.0f32; 4]
+                .map(f32::to_le_bytes)
+                .as_flattened()
+                .try_into()
+                .unwrap(),
+        );
+
+        for profile in SimdProfile::ALL {
+            let mut code = Code::default();
+            let target = Simd {
+                code: &mut code,
+                abi: Abi::Directory,
+                profile,
+                tables: &[],
+                width: 4,
+            };
+            schedule_for_batches(
+                LatticeShape::new([4, 1]),
+                LANES,
+                Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
+                crate::program::Batches::Independent(profile.search_model()),
+            )
+            .then(Select(target))
+            .run(a.term(root))
+            .unwrap();
+            code.compact_locals();
+
+            let div_count = code
+                .instructions
+                .iter()
+                .filter(|op| matches!(op, F32x4Div))
+                .count();
+            assert_eq!(
+                div_count, 2,
+                "{profile:?}: atan2 should emit two direct f32x4.div ratios (x/y and y/x)"
+            );
+            assert!(
+                !code
+                    .instructions
+                    .windows(3)
+                    .any(|w| matches!(w, [V128Const(bits), _, F32x4Div] if *bits == one_bits)),
+                "{profile:?}: atan2 must not emit 1.0 / d reciprocal divisions"
             );
         }
     }

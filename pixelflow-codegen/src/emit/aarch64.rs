@@ -2384,6 +2384,10 @@ impl IsaBackend for Neon {
                 let y = materialize(b, y)?;
                 NeonLane::Reg(alu(b, Alu::Uqadd, x, y))
             }
+            LaneOp::UnaryTranscendental(..) | LaneOp::BinaryTranscendental(..) => {
+                crate::selection::not_native("a native transcendental")
+            }
+            LaneOp::Gather2D { .. } => crate::selection::not_native("a 2D gather"),
             LaneOp::MatrixRows { .. }
             | LaneOp::MatrixProduct { .. }
             | LaneOp::LanewiseMatrixProduct { .. } => {

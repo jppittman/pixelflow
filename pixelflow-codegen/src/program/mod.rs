@@ -78,8 +78,14 @@ pub(crate) enum ScheduledOp {
     Const(Lit),
     /// Unary op with input value
     Unary(UnaryOp, ValueId),
+    /// Native unary transcendental preserved under
+    /// `pixelflow_ir::passes::Transcendentals::NativeGuarded`.
+    UnaryTranscendental(UnaryTranscendental, ValueId),
     /// Binary op with input values
     Binary(BinaryOp, ValueId, ValueId),
+    /// Native binary transcendental preserved under
+    /// `pixelflow_ir::passes::Transcendentals::NativeGuarded`.
+    BinaryTranscendental(BinaryTranscendental, ValueId, ValueId),
     /// A comparison: a mask, not a number.
     Compare(CompareOp, ValueId, ValueId),
     /// `a·b + c`, one rounding.
@@ -99,6 +105,10 @@ pub(crate) enum ScheduledOp {
     /// the allocator places like any other — so the index is the one vector
     /// operand and the base the one pointer operand.
     Gather(ValueId, ValueId),
+    /// 2D table gather preserved under `pixelflow_ir::passes::MemoryReads::Keep2D`:
+    /// read the buffer whose base is the third operand at 2D float coordinates
+    /// `(x, y)` (first and second operands), clamped independently per axis.
+    Gather2D(ValueId, ValueId, ValueId),
     /// A `Gather` whose index is the same in every lane: one scalar load,
     /// broadcast. The same `RawGather(Buffer(slot), index)`, split from
     /// [`ScheduledOp::Gather`] by `lower::arena_to_schedule` on the index's
@@ -331,12 +341,18 @@ macro_rules! legal_ops {
 legal_ops! {
     /// One operand in, one lane out.
     UnaryOp { Neg, Abs, Sqrt, Rsqrt, Recip, Floor, Ceil, Round, TruncToInt, IntToFloat }
+    /// One operand in, one lane out: native hardware transcendental preserved
+    /// only for targets with `Transcendentals::NativeGuarded`.
+    UnaryTranscendental { Sin, Cos, Tan, Asin, Acos, Atan, Exp, Exp2, Ln, Log2, Log10 }
     /// Two lanes in, a number or a word out (from `IAdd` on, both operands are
     /// read as words).
     BinaryOp {
         Add, Sub, Mul, Div, Min, Max,
         IAdd, ISub, IMul, IMin, IMax, UMin, BitAnd, BitOr, BitXor,
     }
+    /// Two lanes in, one lane out: native hardware transcendental preserved
+    /// only for targets with `Transcendentals::NativeGuarded`.
+    BinaryTranscendental { Atan2 }
     /// Two lanes in, a mask out.
     CompareOp { Lt, Le, Gt, Ge, Eq, Ne }
     /// A lane shifted by an immediate.
@@ -659,6 +675,7 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         // A gather's base is a pointer, read through `pointer_operand`; the
         // index is its one vector operand.
         ScheduledOp::Unary(_, a)
+        | ScheduledOp::UnaryTranscendental(_, a)
         | ScheduledOp::Popcount(a)
         | ScheduledOp::NibbleColumns(_, a)
         | ScheduledOp::ShiftImm(_, a, _)
@@ -669,7 +686,9 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         ScheduledOp::Write { value, .. } => (Some(*value), None, None),
         ScheduledOp::Call(_, a, b)
         | ScheduledOp::Binary(_, a, b)
+        | ScheduledOp::BinaryTranscendental(_, a, b)
         | ScheduledOp::Compare(_, a, b)
+        | ScheduledOp::Gather2D(a, b, _)
         | ScheduledOp::Shuffle(a, b)
         | ScheduledOp::SaturatingAdd(a, b)
         | ScheduledOp::MatrixRows(_, a, b)
@@ -690,6 +709,7 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
 pub(crate) fn pointer_operand(sop: &ScheduledOp) -> Option<ValueId> {
     match sop {
         ScheduledOp::Gather(_, base)
+        | ScheduledOp::Gather2D(_, _, base)
         | ScheduledOp::Broadcast(_, base)
         | ScheduledOp::LoadContiguous(_, base)
         | ScheduledOp::TableRow(_, base) => Some(*base),

@@ -683,6 +683,10 @@ impl X86 for Avx512 {
                 Lane::Vector(emit(b, |dst| Inst::Extra(Extra::Popcount { dst, src })))
             }
             LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
+            LaneOp::UnaryTranscendental(..) | LaneOp::BinaryTranscendental(..) => {
+                crate::selection::not_native("a native transcendental")
+            }
+            LaneOp::Gather2D { .. } => crate::selection::not_native("a 2D gather"),
             LaneOp::MatrixRows { pair, m0, m1 } => {
                 let columns = [m0.vector(b), m1.vector(b)];
                 Lane::Vector(x86_64::matrix_rows(b, pair, columns)?)

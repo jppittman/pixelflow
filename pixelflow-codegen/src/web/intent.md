@@ -20,11 +20,13 @@
   `f32x4.relaxed_nmadd`, per the Wasm Relaxed SIMD spec depending on host CPU); both stay within
   PixelFlow's documented precision tolerance rather than guaranteeing single rounding everywhere.
   It keeps a lookup (`i8x16.swizzle`), a bit count (`i8x16.popcnt`), and a lane-invariant `BitMatOr`
-  (two `i8x16.swizzle` over nibble tables of its columns' ors). A saturating add and `BitMatXor`
+  (two `i8x16.swizzle` over nibble tables of its columns' ors), and lowers with `LoweringTarget::WASM`
+  so `atan2` uses exact `f32x4.div` ratios instead of `1.0 / d * n`. A saturating add and `BitMatXor`
   arrive as word arithmetic.
   A value live across a back edge must survive the loop. A partial last batch stores only live lanes.
 - [WGSL generation](../wgsl.rs) consumes the same argument and table order and specializes
-  the [sample body](../shader.rs) to a fragment position. It keeps a bit count (`countOneBits`) and
+  the [sample body](../shader.rs) to a fragment position using `LoweringTarget::GPU` for domain-guarded
+  native SFU transcendentals and direct 2D clamped gathers. It keeps a bit count (`countOneBits`) and
   receives lookups, saturating adds and bit matrix products as word arithmetic. Tables are declared
   as words (`array<u32>`), which preserves a NaN payload in a table entry.
 

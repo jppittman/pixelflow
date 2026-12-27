@@ -1035,13 +1035,11 @@ pub(crate) fn vector_bytes(isa: Isa) -> usize {
 
 pub(crate) fn native_schedule(target: isa::Target) -> crate::schedule::Native {
     use crate::program::XorLayout;
-    crate::schedule::Native {
-        ops: native_ops(target),
-        xor: match target.isa() {
-            Isa::Neon => XorLayout::Nibbles,
-            Isa::Avx2 | Isa::Avx512 => XorLayout::Rows,
-        },
-    }
+    let xor = match target.isa() {
+        Isa::Neon => XorLayout::Nibbles,
+        Isa::Avx2 | Isa::Avx512 => XorLayout::Rows,
+    };
+    crate::schedule::Native::cpu(native_ops(target), xor)
 }
 
 /// The optional word ops `target` has an instruction for: its tier's

@@ -236,7 +236,6 @@ pixelflow-ir/src/kind.rs eval_ternary like
 pixelflow-ir/src/library.rs select like
 pixelflow-ir/src/operations.rs reductions arguments
 pixelflow-ir/src/operations.rs visit_fold_work arguments
-pixelflow-ir/src/passes.rs expand_binary arguments
 pixelflow-ir/src/passes.rs horner_step arguments
 pixelflow-ir/src/passes.rs horner_step like
 pixelflow-ir/src/passes.rs link_roots arguments
