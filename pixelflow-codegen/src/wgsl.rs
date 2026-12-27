@@ -46,7 +46,7 @@ pub enum ArgsStorage {
         /// Number of `vec4f` elements (`max(1, ceil(floats / 4))`).
         vec4s: usize,
     },
-    /// Read-only storage buffer fallback for blocks exceeding [`MAX_UNIFORM_FLOATS`].
+    /// Read-only storage buffer fallback for blocks exceeding 16,384 floats (`MAX_UNIFORM_FLOATS`).
     Storage,
 }
 
@@ -111,7 +111,7 @@ pub struct WgslCaps {
     pub subgroups: bool,
     /// Device enables `bgra8unorm-storage` textures.
     pub bgra8unorm_storage: bool,
-    /// Negotiated `maxStorageBuffersPerShaderStage` limit (at least [`MIN_STORAGE_BUFFERS_PER_SHADER_STAGE`]).
+    /// Negotiated `maxStorageBuffersPerShaderStage` limit (at least 8).
     pub max_storage_buffers_per_shader_stage: u32,
 }
 
@@ -212,8 +212,8 @@ pub enum VerticalRuns {
     /// One sample per invocation.
     #[default]
     Single,
-    /// [`RUN_ROWS`] vertically adjacent samples per invocation, hoisting
-    /// X-invariant work when the 2D lattice height is a multiple of [`RUN_ROWS`].
+    /// Four (`RUN_ROWS`) vertically adjacent samples per invocation, hoisting
+    /// X-invariant work when the 2D lattice height is a multiple of 4.
     Multi,
 }
 
