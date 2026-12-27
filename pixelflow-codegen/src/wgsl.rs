@@ -171,14 +171,16 @@ pub(super) struct TableBindings<'a> {
 pub(super) struct Wgsl<'a> {
     tables: &'a [(u32, u32)],
     planes: &'a [usize],
+    buffers: &'a [pixelflow_ir::arena::BufferDecl],
     pub(super) args: ArgsStorage,
 }
 
 impl<'a> Wgsl<'a> {
-    pub(super) fn for_arena(bindings: TableBindings<'a>, arena: &ExprArena) -> Self {
+    pub(super) fn for_arena(bindings: TableBindings<'a>, arena: &'a ExprArena) -> Self {
         Self {
             tables: bindings.tables,
             planes: bindings.planes,
+            buffers: arena.buffers(),
             args: ArgsStorage::for_count(arena.uniforms().len()),
         }
     }
@@ -264,6 +266,12 @@ impl Dialect for Wgsl<'_> {
     fn select(no: String, yes: String, cond: String) -> String {
         format!("select({no},{yes},{cond})")
     }
+    fn log10(x: String) -> String {
+        format!(
+            "(log2({x}) * {})",
+            crate::shader::literal(core::f32::consts::LOG10_2)
+        )
+    }
     fn uniform(&self, slot: usize) -> String {
         self.args.read_slot(slot)
     }
@@ -273,6 +281,15 @@ impl Dialect for Wgsl<'_> {
             return format!("plane{p}[min(u32({index}),{}u)]", len - 1);
         }
         format!("tables[{start}u + min(u32({index}),{}u)]", len - 1)
+    }
+    fn gather_2d(&self, slot: usize, x: String, y: String) -> String {
+        let decl = self.buffers[slot];
+        let offset = crate::shader::clamped_2d_index("u32", [decl.width, decl.height], [x, y]);
+        let (start, _) = self.tables[slot];
+        if let Some(p) = self.planes.iter().position(|&i| i == slot) {
+            return format!("plane{p}[{offset}]");
+        }
+        format!("tables[{start}u + {offset}]")
     }
 }
 
@@ -486,6 +503,125 @@ mod tests {
         assert!(
             wgsl.contains(" || !"),
             "expected WGSL BitOrNot ` || !` for mixed-polarity demand union in:\n{wgsl}"
+        );
+    }
+
+    #[test]
+    fn wgsl_emits_native_sfu_transcendentals_instead_of_polynomials() {
+        use crate::program::{BinaryTranscendental, UnaryTranscendental};
+
+        for &op in UnaryTranscendental::ALL {
+            let mut a = ExprArena::new();
+            let x = a.push_var(0);
+            let root = a.push_unary(OpKind::from(op), x);
+            let wgsl = pixels(&a, root, &[]).unwrap();
+            let expected = match op {
+                UnaryTranscendental::Sin => "sin(",
+                UnaryTranscendental::Cos => "cos(",
+                UnaryTranscendental::Tan => "tan(",
+                UnaryTranscendental::Asin => "asin(",
+                UnaryTranscendental::Acos => "acos(",
+                UnaryTranscendental::Atan => "atan(",
+                UnaryTranscendental::Exp => "exp(",
+                UnaryTranscendental::Exp2 => "exp2(",
+                UnaryTranscendental::Ln => "log(",
+                UnaryTranscendental::Log2 => "log2(",
+                UnaryTranscendental::Log10 => "(log2(",
+            };
+            assert!(
+                wgsl.contains(expected),
+                "{op:?} missing {expected}:\n{wgsl}"
+            );
+            assert!(wgsl.contains("if ("), "{op:?} must stay guarded:\n{wgsl}");
+            assert!(
+                !wgsl.contains("<< 23u"),
+                "{op:?} expanded exp2 poly:\n{wgsl}"
+            );
+            assert!(
+                !wgsl.contains(">> 23u"),
+                "{op:?} expanded log2 poly:\n{wgsl}"
+            );
+            assert!(
+                !wgsl.contains("fma("),
+                "{op:?} expanded Horner poly:\n{wgsl}"
+            );
+            if op == UnaryTranscendental::Log10 {
+                assert!(
+                    !wgsl.contains("log10("),
+                    "WGSL has no log10 builtin:\n{wgsl}"
+                );
+            }
+            if matches!(
+                op,
+                UnaryTranscendental::Atan | UnaryTranscendental::Exp | UnaryTranscendental::Exp2
+            ) {
+                assert!(
+                    wgsl.contains("0x7fffffffu"),
+                    "{op:?} NaN guard must use integer bit check immune to fast-math:\n{wgsl}"
+                );
+            }
+        }
+
+        for &op in BinaryTranscendental::ALL {
+            let mut a = ExprArena::new();
+            let (x, y) = (a.push_var(0), a.push_var(1));
+            let root = a.push_binary(OpKind::from(op), y, x);
+            let wgsl = pixels(&a, root, &[]).unwrap();
+            let expected = match op {
+                BinaryTranscendental::Atan2 => "atan2(",
+            };
+            assert!(
+                wgsl.contains(expected),
+                "{op:?} missing {expected}:\n{wgsl}"
+            );
+            assert!(wgsl.contains("if ("), "{op:?} must stay guarded:\n{wgsl}");
+            assert!(
+                !wgsl.contains("fma("),
+                "{op:?} expanded polynomial:\n{wgsl}"
+            );
+        }
+
+        // Pow emits guarded native log2 + exp2 rather than software polynomials.
+        let mut a = ExprArena::new();
+        let (x, y) = (a.push_var(0), a.push_var(1));
+        let root = a.push_binary(OpKind::Pow, x, y);
+        let wgsl = pixels(&a, root, &[]).unwrap();
+        assert!(wgsl.contains("log2(") && wgsl.contains("exp2("), "{wgsl}");
+        assert!(
+            !wgsl.contains("<< 23u") && !wgsl.contains(">> 23u"),
+            "{wgsl}"
+        );
+    }
+
+    #[test]
+    fn wgsl_gather_2d_clamps_axes_directly_without_float_row_multiply() {
+        use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+
+        let mut a = ExprArena::new();
+        let (x, y) = (a.push_var(0), a.push_var(1));
+        let table = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 5,
+            height: 3,
+        });
+        let root = a.push_gather(table, x, y);
+        let wgsl = pixels(&a, root, &[(0, 15)]).unwrap();
+        assert!(
+            wgsl.contains("tables[0u + min(u32(clamp(floor("),
+            "expected 2D clamped gather:\n{wgsl}"
+        );
+        assert!(
+            wgsl.contains("),2u) * 5u + min(u32(clamp(floor("),
+            "expected integer row stride * 5u + clamped x:\n{wgsl}"
+        );
+        assert!(
+            wgsl.contains("),4u)]"),
+            "expected width-1 clamp 4u:\n{wgsl}"
+        );
+        // No 1D float index arithmetic (`floor(y) * 5.0 + floor(x)`).
+        assert!(
+            !wgsl.contains(" * 0x1.400000p2f"),
+            "unexpected float width multiply:\n{wgsl}"
         );
     }
 }

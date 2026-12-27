@@ -15,7 +15,10 @@ use pixelflow_ir::variance::Variance;
 use pixelflow_ir::{ExprData, Lit, Node, ShiftCount, SideTable};
 
 use super::lattice::{Coordinates, Traversal};
-use super::{CompareOp, Def, LanePair, Legal, Looping, ScheduledOp, ValueId, legal, not_legal};
+use super::{
+    BinaryTranscendental, CompareOp, Def, LanePair, Legal, Looping, ScheduledOp,
+    UnaryTranscendental, ValueId, legal, not_legal,
+};
 
 /// Largest non-negative integer up to which every consecutive integer is
 /// exactly representable in IEEE-754 `f32` (`2^24`).
@@ -771,7 +774,10 @@ pub(crate) fn arena_to_schedule(
                 });
                 ScheduledOp::NibbleProduct(join, low, high, map_child(x))
             }
-            (ExprData::Op(op), &[child]) => ScheduledOp::Unary(legal(*op), map_child(child)),
+            (ExprData::Op(op), &[child]) => match UnaryTranscendental::of(*op) {
+                Some(trans) => ScheduledOp::UnaryTranscendental(trans, map_child(child)),
+                None => ScheduledOp::Unary(legal(*op), map_child(child)),
+            },
             // Shl/Shr/Sar fold their Const shift-count operand into an immediate, so
             // the count never becomes a scheduled value (matching the imm-only
             // hardware shift encoders). The count const may still appear as its
@@ -848,8 +854,21 @@ pub(crate) fn arena_to_schedule(
             ),
             (ExprData::Op(op), &[a, b]) => match CompareOp::of(*op) {
                 Some(compare) => ScheduledOp::Compare(compare, map_child(a), map_child(b)),
-                None => ScheduledOp::Binary(legal(*op), map_child(a), map_child(b)),
+                None => match BinaryTranscendental::of(*op) {
+                    Some(trans) => {
+                        ScheduledOp::BinaryTranscendental(trans, map_child(a), map_child(b))
+                    }
+                    None => ScheduledOp::Binary(legal(*op), map_child(a), map_child(b)),
+                },
             },
+            (ExprData::Op(OpKind::Gather), &[buf, x, y]) => {
+                assert!(
+                    matches!(*buf, ExprData::Buffer(_)),
+                    "Gather's first child must be a Buffer leaf, got {:?}",
+                    *buf
+                );
+                ScheduledOp::Gather2D(map_child(x), map_child(y), map_child(buf))
+            }
             (ExprData::Op(OpKind::MulAdd), &[a, b, c]) => {
                 ScheduledOp::MulAdd(map_child(a), map_child(b), map_child(c))
             }

@@ -1276,4 +1276,48 @@ mod tests {
             run_simd(&module, script);
         }
     }
+
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn wasm_atan2_exact_div_matches_math_atan2_under_both_profiles() {
+        use pixelflow_ir::{
+            OpKind,
+            arena::{BufferDecl, BufferIdentity},
+        };
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let zero = a.push_const(0.0);
+        let [ty, tx] = [(); 2].map(|_| {
+            let buf = a.declare_buffer(BufferDecl {
+                id: BufferIdentity::mint(),
+                width: 8,
+                height: 1,
+            });
+            a.push_gather(buf, x, zero)
+        });
+        let root = a.push_binary(OpKind::Atan2, ty, tx);
+        for profile in SimdProfile::ALL {
+            let module = profile
+                .executable(&a, root, LatticeShape::new([8, 1]))
+                .unwrap();
+            let script = r#"
+                const assert = require("node:assert/strict");
+                const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+                const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+                const {collapse} = new WebAssembly.Instance(code,{env:{memory}}).exports;
+                new Uint32Array(memory.buffer,8,2).set([64,128]);
+                const ys = new Float32Array(memory.buffer,64,8);
+                const xs = new Float32Array(memory.buffer,128,8);
+                const out = new Float32Array(memory.buffer,512,8);
+                const pairs = [[1,1],[1,-1],[-1,-1],[-1,1],[0,1],[0,-1],[1,0],[-1,0]];
+                for (let i=0; i<8; i++) { ys[i] = pairs[i][0]; xs[i] = pairs[i][1]; }
+                collapse(0,8,8,0,512);
+                for (let i=0; i<8; i++) {
+                    const want = Math.atan2(ys[i], xs[i]);
+                    assert.ok(Math.abs(out[i] - want) < 2e-4, `pair ${i}: got ${out[i]}, want ${want}`);
+                }
+            "#;
+            run_simd(&module, script);
+        }
+    }
 }

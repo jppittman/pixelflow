@@ -94,13 +94,16 @@ fn token(op: &ScheduledOp) -> u64 {
     let arithmetic = |kind: OpKind| 0x100 + u64::from(kind.marshal().to_bytes()[0]);
     match op {
         Unary(kind, _) => arithmetic((*kind).into()),
+        UnaryTranscendental(kind, _) => arithmetic((*kind).into()),
         Binary(kind, ..) => arithmetic((*kind).into()),
+        BinaryTranscendental(kind, ..) => arithmetic((*kind).into()),
         Compare(kind, ..) => arithmetic((*kind).into()),
         ShiftImm(kind, ..) => arithmetic((*kind).into()),
         MulAdd(..) => arithmetic(OpKind::MulAdd),
         NegMulAdd(..) => arithmetic(OpKind::NegMulAdd),
         If(..) => arithmetic(OpKind::If),
         Popcount(_) => arithmetic(OpKind::Popcount),
+        Gather2D(..) => arithmetic(OpKind::Gather),
         Reduce {
             looping: Looping::Fold(f),
             ..

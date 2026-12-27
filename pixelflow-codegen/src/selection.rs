@@ -4,8 +4,8 @@
 use crate::error::CompileError;
 use crate::pass::Pass;
 use crate::program::{
-    BinaryOp, CompareOp, Def, Flow, Guard, IfArm, Item, LanePair, Looping, ScheduledOp, Scope,
-    ScopedSchedule, UseKind, ValueId, legal,
+    BinaryOp, BinaryTranscendental, CompareOp, Def, Flow, Guard, IfArm, Item, LanePair, Looping,
+    ScheduledOp, Scope, ScopedSchedule, UnaryTranscendental, UseKind, ValueId, legal,
 };
 use crate::program::{ShiftOp, UnaryOp};
 use alloc::collections::BTreeMap;
@@ -28,7 +28,11 @@ pub(crate) enum LaneOp<L, P> {
     /// `[0, 1, …, L−1]`.
     Lanes,
     Unary(UnaryOp, L),
+    /// Native unary transcendental preserved for GPU SFU dialects.
+    UnaryTranscendental(UnaryTranscendental, L),
     Binary(BinaryOp, L, L),
+    /// Native binary transcendental preserved for GPU SFU dialects.
+    BinaryTranscendental(BinaryTranscendental, L, L),
     Compare(CompareOp, L, L),
     /// Multiply and add: `a * b + c`, one rounding. SIMD128 has no deterministic fused instruction.
     MulAdd(L, L, L),
@@ -50,6 +54,12 @@ pub(crate) enum LaneOp<L, P> {
     Gather {
         base: P,
         index: L,
+    },
+    /// 2D clamped read of `base` at `(x, y)` for targets with `MemoryReads::Keep2D`.
+    Gather2D {
+        base: P,
+        x: L,
+        y: L,
     },
     /// `base[index]` for lane 0's index, in every lane.
     Broadcast {
@@ -894,9 +904,19 @@ impl<B: Selection> Selector<'_, B> {
                 let a = self.lookup(*a);
                 self.b.lane_with_use(LaneOp::Unary(*op, a), use_kind)?
             }
+            ScheduledOp::UnaryTranscendental(op, a) => {
+                let a = self.lookup(*a);
+                self.b
+                    .lane_with_use(LaneOp::UnaryTranscendental(*op, a), use_kind)?
+            }
             ScheduledOp::Binary(op, a, b) => {
                 let (a, b) = (self.lookup(*a), self.lookup(*b));
                 self.b.lane_with_use(LaneOp::Binary(*op, a, b), use_kind)?
+            }
+            ScheduledOp::BinaryTranscendental(op, a, b) => {
+                let (a, b) = (self.lookup(*a), self.lookup(*b));
+                self.b
+                    .lane_with_use(LaneOp::BinaryTranscendental(*op, a, b), use_kind)?
             }
             ScheduledOp::Compare(op, a, b) => {
                 let (a, b) = (self.lookup(*a), self.lookup(*b));
@@ -959,6 +979,11 @@ impl<B: Selection> Selector<'_, B> {
                 let (base, index) = (self.pointer(*base), self.lookup(*index));
                 self.b
                     .lane_with_use(LaneOp::Gather { base, index }, use_kind)?
+            }
+            ScheduledOp::Gather2D(x, y, base) => {
+                let (base, x, y) = (self.pointer(*base), self.lookup(*x), self.lookup(*y));
+                self.b
+                    .lane_with_use(LaneOp::Gather2D { base, x, y }, use_kind)?
             }
             ScheduledOp::Broadcast(index, base) => {
                 let (base, index) = (self.pointer(*base), self.lookup(*index));
