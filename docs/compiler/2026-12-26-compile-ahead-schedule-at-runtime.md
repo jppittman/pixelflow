@@ -406,6 +406,7 @@ too much:
 | Evaluate a narrower-variance producer directly, or fill a strip or plane and read it | `direct = W H (b + N p)`; `strip = a + W (b + N p + t) + W H r` | `uniform_strip.rs`, one X-only fold; frame placement at bake |
 | A row-moving rewrite, such as separating `sin(X+Y)` | 1 `sin` at `XY`, against 2 `mul` at `XY` plus `sin`, `cos` at `X` and at `Y` | the separation experiment only |
 | How to cover the width remainder: points, or an overlapping span | `H·r·point + text` against `H·span` | `bands.cover`, `spans.rs:299` |
+| **Unrolling a fold whose bound is a schedule parameter** (JP, 2026-12-26). The bake emits the loop body at a few unroll factors, say 1, 4 and 8, each with a remainder. The projection picks the factor from the count. A trip count is covered by unrolled chunks and a remainder exactly as a row is covered by 64-pixel spans and points, so this is the tail-cover inequality on a different axis. | `loop = N·(p + c)`; `unrolled by u = ⌊N/u⌋·(u·p + c) + (N mod u)·(p + c) + text`, with `p` the body and `c` the per-trip overhead | not built. Today a literal bound may unroll at bake and a run-time bound never does. |
 | Band height and worker split | Linear in `H` and in the worker count, which is a host fact in `s`. A split is a division, so it is stored with the denominator cleared: `H ≥ rows · workers`. | `band_cover` `images.rs:129` |
 
 Every dependent decision is a choice of *traversal*, or a rewrite that
@@ -514,7 +515,7 @@ weighed. It is not a global optimum. The extractor never promised one
 | Derivative under a warp | `(Dwrt f).at(g)` means `∂(f ∘ g)`, which needs `f`'s body | Compose before baking. At a closed root this is today's behaviour and costs nothing. A unit linked opaquely refuses `Dwrt` by name (`OptimizationError::OpaqueRef` in #1692). |
 | Target-divergent folds | The build host's answer is the wrong value on the target | Leave them unfolded. A constant expression sits in row `∅`, visited once per call. The cost is a handful of instructions per frame. |
 | Host ISA | Known at process start | One set of entries per tier of the target architecture, as `aot::compile` emits now. The loader takes the host's tier or refuses. Roughly doubles text on x86-64. |
-| Run-time fold bounds | A count arrives at setup | The count is a schedule parameter. One loop serves every count; the price is a polynomial in it. |
+| Run-time fold bounds | A count arrives at setup | The count is a schedule parameter. One loop serves every count; the price is a polynomial in it. Whether to unroll is not lost by leaving the bound open: it is a retained decision, chosen by the projection (§5.3). What *is* lost against a literal bound is specialization on the table's values, since the data is no longer a constant of the term. |
 | Computed or triangular fold bounds | The trip count is a function of other values, so the price is not a polynomial in an argument. `OperationSummary::symbolic` refuses it. | The *code* is unaffected: one loop serves any count. Only the price is. The bake takes a declared estimate of the trips, every decision whose price reads it is frozen, and the bake reports them. The kernel is not refused. |
 | Extent-dependent tiling | The extent arrives at setup | Entries at a fixed span and a point; the cover is an inequality. |
 | Precision rows | An interval certificate over `X ∈ [0, W)` depends on `W` | `Δ` bounds `W`. Outside it, L6. |
@@ -879,7 +880,7 @@ shape, and a new shape is a new compile.
 | Baked linked scenes | The model. The archive becomes v1alpha units with the `ExtentSpec::Dynamic` realization that the ABI reserves: span and point entries, saved rows, the cover inequality. |
 | `compile_scene` | `bake` then `link`, in process. A resize of a live scene becomes a reschedule. |
 | Scene requests (`claude/compassionate-moser-62546c`) | The place an in-process bake runs, off the engine thread. Orthogonal, and needed for the development loop. |
-| Glyph bakes, and the terminal's cell grid (`cell_grid.rs:656`) | Fonts load from disk, so core-term composes at run time and needs `bake` in process until glyph coverage is one kernel over a table (§11, R8; §13, J1). |
+| Glyph bakes, and the terminal's cell grid (`cell_grid.rs:656`) | One baked coverage program with the piece count as a schedule parameter and the arc table as a binding (§13, J1). A font loaded from disk is data, and needs no compiler. Until step 11 lands the atlas path still compiles per glyph. |
 | `Lattice::bake` | **Stays in the vocabulary until step 11.** Glyphs depend on it. It leaves when they stop, and not before. |
 | `PixelImage` | Open. It emits at load. |
 | Kernels with computed or triangular fold bounds | Baked like any other. Their price uses a declared estimate and their decisions are frozen (§5.5). |
@@ -961,9 +962,12 @@ refit within its own uncertainty flip a discharged comparison?
 **R7. Is `(a + b) / 2` good enough for `If`?** It is the one price that no
 schedule argument can improve. Not blocking.
 
-**R8. One glyph kernel.** Is glyph coverage one kernel over an arc table
-and a count, so that it is baked once and bound per glyph? What does that
-cost per glyph against the per-structure compile in `fonts/atlas.rs:176`?
+**R8. Frame time of the one glyph program.** That glyph coverage is one
+program over an arc table and a count is settled (JP, 2026-12-26), and
+building it is Engineering's. What is open is a number: per-glyph draw
+time of that program, with unrolling chosen by the projection, against
+today's literal-bound kernels and against the per-count programs of
+`vector/loop_blinn/program.rs`. It belongs in step 2's report.
 
 **R10. Does GFNI move frame time** enough to justify four x86-64 targets
 per artifact in place of two?
@@ -995,7 +999,7 @@ is the game's 40 seconds.
 | 8 | Coupled decision groups (§5.4). `bands.cover` and `uniform_strip::Comparison` become groups of one. The bake builds the interaction graph from the extractor's reach sets, classifies joint alternatives by the corner test, solves monotone decisions for their breakpoint (§6.2), and reports frozen decisions with their regret bound. | the theorem against brute-force enumeration over a box; the two projection laws of §6.1; `uniform_strip` unchanged | none; frame time at sizes far from the reference |
 | 9 | `pfc` bakes once. Decide R9 and delete `Saturate::optimize` or keep it. | `pf_to_dylib` | build time |
 | 10 | A domain on the public verb; DENOTATION §5 and §8 updated; `bake_with_search` and the `_with_search` family folded into one verb. | signature baseline | none |
-| 11 | Glyphs and `PixelImage`, after R8. | glyph goldens | first text frame |
+| 11 | One glyph coverage program: the atlas moves off literal-bound folds onto a uniform-bound fold over a bound arc table, with unroll factors as a retained decision. Then `Lattice::bake` leaves the application vocabulary. `PixelImage` separately. | glyph goldens; step 0's law on a text frame; R8's number | first text frame; core-term needs no compiler at run time |
 
 Steps 2 to 5 are the critical path for the 40 seconds and need nothing from
 Research. Step 2's report is also where §6.3's targets get their first
@@ -1022,7 +1026,7 @@ What breaks, and what each needs:
 
 | Run-time-composed thing | Today | Under this rule |
 |---|---|---|
-| Glyphs of a font chosen at run time (core-term, the menu) | One bake per glyph structure (`fonts/atlas.rs:176`). The menu's glyph build is 56 ms in §3. | One coverage kernel over an arc table and a count, baked once in `pixelflow-graphics`; a glyph is a table binding. Needs R8. **Until it lands, core-term depends on `bake` explicitly.** This is the largest item: the flagship application composes at run time. |
+| Glyphs of a font chosen at run time (core-term, the menu) | The atlas builds each glyph as a fold with literal bounds over its own table (`fonts/atlas.rs:176` → `vector/loop_blinn.rs:420`), so each glyph structure compiles. The menu's glyph build is 56 ms in §3. `vector/loop_blinn/program.rs` is already most of the way: every glyph value is a uniform, one program per piece count, with no user outside the module. | **Not a compile at all** (JP, 2026-12-26). One coverage program, baked once in `pixelflow-graphics`: the piece count is a schedule parameter, the arc table is a binding, and unrolling is a retained decision. A font from disk is data. This is an engineering step (§12, step 11), not a research question, and the hard rule does not break core-term once it lands. |
 | An SVG read from disk at run time | Compiled on load | The same move as glyphs, a path table, or an explicit `bake`. `include_svg!` is unaffected. |
 | A scene assembled by Rust control flow from run-time data (a level, `n` objects) | Composed, then compiled at first use | Three legal forms. Enumerate the roots at build. Or make the varying part data: a fold over an object table with a schedule count. Or select among baked arms with a uniform. A form the build never saw is refused. |
 | `Kernel::at` with a warp chosen at run time | Composed, compiled | A warp whose *parameters* vary is a uniform and costs nothing. A warp whose *form* varies is a new root. |
@@ -1032,7 +1036,12 @@ What breaks, and what each needs:
 | Tools, tests, examples, the research bins | Call the JIT | Depend on `bake`. Unchanged in substance. |
 | The edit-run loop | Implicit JIT at first use | An explicit bake at start-up, off the engine thread (scene requests). It is as slow as today, and visibly so. |
 
-The cost of the rule is the first and third rows. The alternative is a
+The first draft of this table called glyphs the rule's largest cost. That
+was wrong: the varying part of a glyph is a table and a count. The same
+holds for the SVG and level rows wherever the varying part is data. What
+still needs a compile is a new *form* the build never saw.
+
+The cost of the rule is the third row. The alternative is a
 softer rule: the run path may depend on the compiler, and only the default
 entry points refuse. That keeps core-term working with no glyph change,
 and leaves "lightning fast" resting on nobody calling the wrong function.
