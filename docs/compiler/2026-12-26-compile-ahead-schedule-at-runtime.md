@@ -4,7 +4,15 @@
 Verified against `fae879758` (origin/main, with #1689 and #1692 merged).
 The measurements in §3 were taken at `c092108f9`, before #1692.
 
-**Revision 3, same day.** An independent review of the first draft
+**Revision 4, same day: read §1.2 first.** JP corrected the design's
+central mechanism. The artifact does not hold pre-emitted alternatives for
+the run time to choose among. It holds the code that does not depend on
+any trip count, and a mathematical description of how the loop structure
+depends on the trip counts. The run time evaluates that description and
+emits only the loop structure. §1.2 states the model and lists which later
+sections it supersedes. They are not yet rewritten.
+
+**Revision 3.** An independent review of the first draft
 returned "adopt with changes". Its ten points are answered where they
 apply and indexed in §15. JP named the method behind "AC": the
 Ashenhurst–Curtis decomposition (§7). The largest change is §5.4:
@@ -64,6 +72,77 @@ JP's, until he confirms them.
 | "a kind of projection at runtime" | Scheduling is evaluation of data derived at bake against the actual shape and target, then linking. | §6 |
 | "the derivative information" | Three things, and they turn out to be one family. §6.2 | §6.2 |
 | "AC in the ABI" | Since clarified by JP: the factorization and the dependency information, derived by Ashenhurst–Curtis decomposition. | §7 |
+
+### 1.2 The corrected model: store the schedule, emit only what depends on it
+
+JP, 2026-12-26, in three statements:
+
+1. The schedule, on the CPU, is everything that depends on the number of
+   iterations of the loops.
+2. Do not emit speculative code that may never run. Store how the schedule
+   changes with the loop bounds in an abstract form, which is what the
+   Ashenhurst–Curtis factorization gives.
+3. At run time, given the loop bounds, project, and emit the code for just
+   the part that depended on them, incrementally.
+
+**The artifact, restated.**
+
+| Part | What it is | Depends on trip counts |
+|---|---|---|
+| Bodies | The straight-line code of each factor: every `h` and the residual `g` of §7.0. Searched, extracted and emitted at bake, per target. Every body is used by every schedule; none is speculative. | no |
+| Factorization | Which body reads which, each cut's bound set, and its codomain size as a polynomial in the counts. | it is the description of the dependence |
+| Prices | One polynomial per way of arranging the bodies. No code is attached to an arrangement. | evaluated at the counts |
+
+**The run-time step, restated.** Evaluate the prices at the actual counts.
+That fixes the loop nest: which body sits at which loop level, which cuts
+are filled into storage and which are evaluated in place, how each loop is
+covered and unrolled. Then emit that nest: loop counters, bounds, branches
+and the loads and stores at the seams, around bodies that already exist.
+When a count changes, only the loops whose arrangement changed are
+re-emitted.
+
+**What this supersedes in the sections below.**
+
+- §5.4's code variants, and with them the cap `G` as a bound on *code*.
+  A coupled group still needs its joint prices to be chosen correctly. It
+  no longer needs linked code per joint alternative, so a larger group
+  costs polynomials, not text.
+- §6.3's rule that the run time never emits. It never *searches*. It emits
+  loop structure, bounded by the number of loops and seams, not by the
+  size of the bodies.
+- §7.1's "Decisions" and "Entries" rows. Entries are bodies with a seam
+  convention, not whole loop nests at a fixed span.
+- §13 J1. The run path cannot reach search or the body emitter. It holds a
+  small loop emitter.
+- The unrolling row of §5.3. Nothing is emitted at several factors in
+  advance. The factor is computed and that one loop is emitted.
+
+**What it needs that the tree does not have.**
+
+1. *A seam convention.* Bodies emitted separately must agree on where a
+   value crossing from one to the next lives: a register or a slot. Today
+   one allocator sees the whole program and no such agreement exists. This
+   is the same question as the per-row and per-batch entry in
+   [a reference is a call](2026-12-21-a-reference-is-a-call.md) §2.5, with
+   one difference that matters: bodies are placed inline by the loop
+   emitter, so no call is paid.
+2. *A loop emitter* that takes an arrangement and bodies and writes the
+   nest, with no register allocation of its own beyond the loop counters.
+3. *A measurement of what the seams cost per frame* against today's
+   single-allocation code. A seam is at least a move, and across a loop
+   boundary it may be a store and a load.
+
+**What exists already, as a first stage.** The tree can emit a selected
+expression with no search: `FrameImages::extracted`
+(`jit_cache/images.rs`) and `emit_rows` (`jit_cache.rs`), which is how a
+`PixelImage` loads. Shipping the extracted expression and the
+factorization, and running only scheduling and emission at run time, is
+JP's model with the whole program as one body. §3 prices it: scheduling
+plus emission is 1 to 2 ms on the small scenes and about 165 ms on the
+portrait, against 1.3 s to 4.3 s today. It is not the end state, because
+it re-emits the bodies, but it removes all search from run time with code
+that is already in the tree, and it gives the frame-time baseline the seam
+design must match.
 
 ## 2. Every path from a kernel to machine code
 
