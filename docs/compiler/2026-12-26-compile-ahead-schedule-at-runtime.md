@@ -245,7 +245,8 @@ alone.
 |---|---|
 | Kernel `k` | `⟦k⟧ : D × U → T`. A function of coordinates and frame uniforms. Unchanged from [DENOTATION §1](../DENOTATION.md). |
 | Target `t` | An ISA tier and a set of optional features. Fixes the price vector `w` and the instruction semantics. On x86-64 that is four targets today, not two: AVX2 and AVX-512, each with or without GFNI (`isa/mod.rs:182-222`, `:473-475`). |
-| Schedule point `s` | Every value fixed for the life of a plan. The extent, every schedule parameter, and the host facts known at start-up that a traversal depends on: `s = (W, H, N₁ … N_k, workers, …)`. |
+| Schedule point `s` | The trip count of every loop: `s = (W, H, N₁ … N_k, bands)`. The lattice's width and height are the counts of its two loops, a fold's bound is the count of its loop, and the worker split is the count of the band loop. They are one kind of thing. |
+| Schedule | **On the CPU, everything that depends on a trip count, and nothing else** (JP, 2026-12-26). |
 | Domain `Δ` | The set of schedule points an artifact promises to serve. A box: `W₀ ≤ W ≤ W₁`, and so on. An upper end may be unbounded. |
 | Implementation `i` | Code that computes `⟦k⟧` on any lattice of extent in `Δ`, with a price `C_i : Δ → ℕ`, a polynomial in `s`. |
 | Compiled kernel `𝒜` | A finite family `I` of implementations of the same kernel for the same target, and a selector `σ : Δ → I`. |
@@ -332,6 +333,23 @@ as a check: bake twice, compare bytes (§12, step 3).
 - The frozen e-graph is not an artifact. It is the build's scratch space.
 
 ## 5. Which decisions depend on the schedule
+
+The definition in §4 is the test this section applies: a decision belongs
+to the schedule exactly when its answer can change as a trip count
+changes. Everything else is compilation and is done once, at bake.
+
+Three things follow from taking it literally.
+
+- **The extent is not special.** `W` and `H` are trip counts like a fold's
+  `N`, so one mechanism serves all of them: a price that is a polynomial in
+  the counts. Tail cover and unrolling are the same decision on different
+  loops.
+- **It is a definition for the CPU.** On a GPU the loops are the vendor's,
+  which is why §10.2 leaves those targets alone.
+- **Two things that vary are not schedule.** A cache size is a fact of the
+  target, known at bake for a tier or at start-up for a host, and it sets
+  prices. How often an `If` takes each arm depends on the frame's data.
+  Neither is a count, so neither is decided by the projection.
 
 ### 5.1 The setting
 
