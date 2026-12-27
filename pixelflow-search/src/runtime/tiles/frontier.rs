@@ -1112,7 +1112,9 @@ impl Frontier<'_> {
         let mut rebound = 0;
         for &(linked, original) in &applications.sites {
             let node = self.arena.at(linked);
-            if replaced[node] {
+            // A constant can be shared by unrelated callers. Restoring a
+            // call at the literal would send all of them through its body.
+            if replaced[node] || matches!(*node, ExprData::Const(_)) {
                 continue;
             }
             let id = if !crossing[node] {
@@ -1163,6 +1165,38 @@ impl<'a> Frontier<'a> {
         input.place(prices, read, mode)
     }
 }
+
+// Prove identities on the common expression before a physical read can
+// hide either operand. Rebuild the call roots and coordinates in the same
+// traversal so that the frame still shares the results with its readers.
+fn simplify_frame(a: &mut ExprArena, roots: &mut [ExprId]) {
+    pixelflow_ir::passes::rebuild_many(a, roots, |a, data, kids| {
+        use OpKind::{Add, If, Mul, Sub};
+        use pixelflow_ir::Lit;
+        let ExprData::Op(op) = *data else { return None };
+        let real = |i, value| matches!(*a.at(i), ExprData::Const(Lit::Real(v)) if v == value);
+        match (op, kids) {
+            (Sub, &[x, y]) if x == y => Some(a.push_const(0.)),
+            (Mul, &[x, y]) if real(x, 0.) || real(y, 0.) => Some(a.push_const(0.)),
+            (Mul, &[x, y]) if real(x, 1.) => Some(y),
+            (Mul, &[x, y]) if real(y, 1.) => Some(x),
+            (Add, &[x, y]) if real(x, 0.) => Some(y),
+            (Add | Sub, &[x, y]) if real(y, 0.) => Some(x),
+            (If, &[_, x, y]) if x == y => Some(x),
+            (Add, &[x, y]) => {
+                for (first, second) in [(x, y), (y, x)] {
+                    let rhs = a.at(second);
+                    if rhs.kind() == Sub && rhs.kids()[1] == a.at(first) {
+                        return Some(a.id_of(rhs.kids()[0]));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    });
+}
+
 impl FrameInput<'_> {
     fn place(
         self,
@@ -1187,6 +1221,7 @@ impl FrameInput<'_> {
         let (arena, root, applications, mut offers) =
             Applications::link(field, collect, |a, roots| {
                 super::indices::close_bounds(a, roots, varies);
+                simplify_frame(a, roots);
             });
         let scopes = pixelflow_ir::variance::table(arena.dag());
         let mut dynamic = arena.dag().side_table(false);
@@ -1611,6 +1646,69 @@ mod coordinate_tests {
     use super::*;
     use crate::runtime::tiles::Domains;
     use pixelflow_ir::Uniform;
+
+    #[test]
+    fn a_named_constant_does_not_restore_its_body_at_other_uses_of_one() {
+        let k = Kernel::constant;
+        let x = Kernel::x();
+        let noise = x.sin().mul(&Kernel::y().cos());
+        let opaque = noise.add(&k(1.).sub(&noise)).by_ref();
+        let field = x.min(&k(1.)).add(&opaque);
+        let (arena, root, applications, _) = Applications::link(&field, None, simplify_frame);
+        let model = Arc::new(SearchModel::default());
+        let view = Frontier {
+            field: Cow::Borrowed(&field),
+            edges: Edges::new(&arena, &model),
+            arena,
+            root,
+            applications,
+            candidates: Vec::new(),
+            frontiers: Vec::new(),
+            model,
+            frames: NonZeroU32::MIN,
+        };
+        let sites = &view.applications.as_ref().expect("named site").sites;
+        assert!(
+            sites
+                .iter()
+                .any(|&(id, _)| matches!(*view.arena.at(id), ExprData::Const(_)))
+        );
+        let mut out = ExprArena::new();
+        let mut cuts = Vec::new();
+        view.keep_applications(&mut out, &mut cuts);
+        let id = out.splice_replacing(&view.arena, view.root, &cuts);
+        let result = Kernel::from_parts(out, id).linked();
+        assert!(
+            !result
+                .root()
+                .descendants()
+                .any(|n| matches!(n.kind(), OpKind::Sin | OpKind::Cos))
+        );
+        assert!(result.root().descendants().any(|n| n.kind() == OpKind::Min));
+    }
+
+    #[test]
+    fn equal_endpoints_remove_the_weight_but_a_changing_endpoint_keeps_it() {
+        let k = Kernel::constant;
+        let t = Uniform::new(1.).kernel();
+        let w = Kernel::x().sin();
+        let mix = |to: &Kernel| k(1.).add(&to.sub(&k(1.)).mul(&w));
+        let mut a = ExprArena::new();
+        let mut roots = [
+            a.splice_term(mix(&k(1.)).term()),
+            a.splice_term(mix(&t).term()),
+        ];
+        simplify_frame(&mut a, &mut roots);
+        assert!(matches!(
+            *a.at(roots[0]),
+            ExprData::Const(pixelflow_ir::Lit::Real(1.))
+        ));
+        assert!(
+            a.at(roots[1])
+                .descendants()
+                .any(|n| n.kind() == OpKind::Sin)
+        );
+    }
 
     #[test]
     fn tables_of_three_consumers_can_share_one_bounded_producer() {
