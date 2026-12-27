@@ -198,16 +198,12 @@ pixelflow-graphics/src/ui/paint.rs progress_color arguments
 pixelflow-graphics/src/ui/paint.rs progress_color like
 pixelflow-graphics/src/unit.rs ramp like
 pixelflow-graphics/src/unit.rs smooth like
-pixelflow-graphics/src/vector/loop_blinn/footprint.rs box_piece arguments
 pixelflow-graphics/src/vector/loop_blinn/footprint.rs coverage_with arguments
 pixelflow-graphics/src/vector/loop_blinn/footprint.rs inv_det arguments
 pixelflow-graphics/src/vector/loop_blinn/footprint.rs inv_det like
 pixelflow-graphics/src/vector/loop_blinn/footprint.rs mask_to_bounds arguments
 pixelflow-graphics/src/vector/loop_blinn/footprint.rs mask_to_bounds like
 pixelflow-graphics/src/vector/loop_blinn/footprint.rs monotone_root like
-pixelflow-graphics/src/vector/loop_blinn/footprint.rs smooth_eval arguments
-pixelflow-graphics/src/vector/loop_blinn/footprint.rs smooth_eval like
-pixelflow-graphics/src/vector/loop_blinn/footprint.rs smooth_piece arguments
 pixelflow-graphics/src/vector/loop_blinn/footprint.rs stokes_piece_box arguments
 pixelflow-graphics/src/vector/loop_blinn/footprint.rs stokes_piece_box like
 pixelflow-graphics/src/vector/loop_blinn/footprint.rs stokes_piece_smooth arguments

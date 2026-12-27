@@ -96,51 +96,33 @@ pub fn coverage_with(
     )
     .0;
 
+    let piece: stokes::PieceFn = match filter {
+        Filter::Box => stokes::stokes_piece_box,
+        Filter::Smooth => stokes::stokes_piece_smooth,
+    };
+
     let area = Kernel::over(
         Monoid::SUM,
         0..u32::try_from(count).expect("too many segments"),
         |i| {
             let row = row_at(&table, i);
-            match filter {
-                Filter::Box => {
-                    stokes::stokes_piece_box(
-                        row(0),
-                        row(1),
-                        row(2),
-                        row(3),
-                        row(4),
-                        row(5),
-                        u.clone(),
-                        v.clone(),
-                        a.clone(),
-                        b.clone(),
-                        c.clone(),
-                        d.clone(),
-                        inv.clone(),
-                        stokes::Scalar::sink(),
-                    )
-                    .0
-                }
-                Filter::Smooth => {
-                    stokes::stokes_piece_smooth(
-                        row(0),
-                        row(1),
-                        row(2),
-                        row(3),
-                        row(4),
-                        row(5),
-                        u.clone(),
-                        v.clone(),
-                        a.clone(),
-                        b.clone(),
-                        c.clone(),
-                        d.clone(),
-                        inv.clone(),
-                        stokes::Scalar::sink(),
-                    )
-                    .0
-                }
-            }
+            piece(
+                row(0),
+                row(1),
+                row(2),
+                row(3),
+                row(4),
+                row(5),
+                u.clone(),
+                v.clone(),
+                a.clone(),
+                b.clone(),
+                c.clone(),
+                d.clone(),
+                inv.clone(),
+                stokes::Scalar::sink(),
+            )
+            .0
         },
     );
 
@@ -171,6 +153,23 @@ mod stokes {
     use pixelflow_compiler::kernel;
     use pixelflow_core::Kernel;
 
+    pub(super) type PieceFn = fn(
+        Kernel,
+        Kernel,
+        Kernel,
+        Kernel,
+        Kernel,
+        Kernel,
+        Kernel,
+        Kernel,
+        Kernel,
+        Kernel,
+        Kernel,
+        Kernel,
+        Kernel,
+        Scalar,
+    ) -> Scalar;
+
     /// Library-field carrier so `kernel!` lowers staged scalar expressions via
     /// `splice_term` — preserving segment-table reads and open fold binders
     /// without minting uniform slots.
@@ -200,6 +199,66 @@ mod stokes {
             pub a: f32,
             pub b: f32,
             pub c: f32,
+        }
+
+        /// Whether a canonicalized sub-arc overlaps the filter's vertical band.
+        enum Visibility {
+            Hidden,
+            Visible,
+        }
+
+        /// Quadratic segment `p0 + 2·s0·t + b0·t²` in outline coordinates.
+        struct QuadSegment {
+            p0x: f32,
+            p0y: f32,
+            s0x: f32,
+            s0y: f32,
+            b0x: f32,
+            b0y: f32,
+        }
+
+        /// Local coordinate sample `(u, v)`, Jacobian `(a, b; c, d)`, and `1 / det`.
+        struct LocalFrame {
+            u: f32,
+            v: f32,
+            a: f32,
+            b: f32,
+            c: f32,
+            d: f32,
+            inv: f32,
+        }
+
+        /// Segment pulled into pixel-relative coordinates with sorted turning points.
+        struct PulledSegment {
+            xp: f32,
+            x_step: f32,
+            x_bend: f32,
+            yp: f32,
+            y_step: f32,
+            y_bend: f32,
+            first: f32,
+            last: f32,
+        }
+
+        /// Monotone parameter sub-interval `[start, end] ⊆ [0, 1]`.
+        struct Span {
+            start: f32,
+            end: f32,
+        }
+
+        /// Canonicalized monotone sub-arc oriented with increasing `x` and `y`
+        /// and vertically clamped to `[-half, half]`.
+        struct CanonicalArc {
+            x_start: f32,
+            rx_step: f32,
+            rx_bend: f32,
+            y_start: f32,
+            ry_step: f32,
+            ry_bend: f32,
+            t0: f32,
+            t1: f32,
+            direction: f32,
+            visibility: Visibility,
         }
 
         const BOX_HALF: f32 = 0.5;
@@ -273,15 +332,50 @@ mod stokes {
             delta * (1.0 / (step + (step * step + bend * delta).max(0.0).sqrt()).max(ROOT_FLOOR))
         }
 
-        /// Exact box-filtered Stokes integral on one monotone sub-arc `[s, t]`:
-        ///
-        /// `∫_{t₀}^{t₁} clamp(x(t) + ½, 0, 1) · y'(t) dt`
-        ///   `= (y(t₁) − y(t_R)) + ∫_{t_L}^{t_R} (x(t) + ½) · y'(t) dt`.
-        ///
-        /// Since `(x(t) + ½) · y'(t)` has degree 3, 2-point Gauss–Legendre is exact.
-        fn box_piece(x: Axis, y: Axis, s: f32, t: f32) -> f32 {
-            let sx = axis_section(x, s, t);
-            let sy = axis_section(y, s, t);
+        /// Pull one outline quadratic segment through the local inverse Jacobian
+        /// and compute its sorted interior turning points in `(0, 1]`.
+        fn pull_segment(seg: QuadSegment, frame: LocalFrame) -> PulledSegment {
+            let dx0 = seg.p0x - frame.u;
+            let dy0 = seg.p0y - frame.v;
+            let x = Axis {
+                p: (frame.d * dx0 - frame.b * dy0) * frame.inv,
+                step: (frame.d * seg.s0x - frame.b * seg.s0y) * frame.inv,
+                bend: (frame.d * seg.b0x - frame.b * seg.b0y) * frame.inv,
+            };
+            let y = Axis {
+                p: (frame.a * dy0 - frame.c * dx0) * frame.inv,
+                step: (frame.a * seg.s0y - frame.c * seg.s0x) * frame.inv,
+                bend: (frame.a * seg.b0y - frame.c * seg.b0x) * frame.inv,
+            };
+            let tx = axis_turn(x);
+            let ty = axis_turn(y);
+            PulledSegment {
+                xp: x.p,
+                x_step: x.step,
+                x_bend: x.bend,
+                yp: y.p,
+                y_step: y.step,
+                y_bend: y.bend,
+                first: tx.min(ty),
+                last: tx.max(ty),
+            }
+        }
+
+        /// Restrict a pulled segment to `span`, reorient so `x` and `y` increase,
+        /// and clamp vertically to `[-half, half]`.
+        fn canonicalize_piece(pulled: PulledSegment, span: Span, half: f32) -> CanonicalArc {
+            let x = Axis {
+                p: pulled.xp,
+                step: pulled.x_step,
+                bend: pulled.x_bend,
+            };
+            let y = Axis {
+                p: pulled.yp,
+                step: pulled.y_step,
+                bend: pulled.y_bend,
+            };
+            let sx = axis_section(x, span.start, span.end);
+            let sy = axis_section(y, span.start, span.end);
             let backwards = sx.c < sx.a;
             let direction = if sy.c < sy.a { -1.0 } else { 1.0 };
             let reflect = if backwards { -direction } else { direction };
@@ -292,19 +386,49 @@ mod stokes {
             let y_end = (if backwards { sy.a } else { sy.c }) * reflect;
             let y_mid = sy.b * reflect;
 
-            let visible = (y_start < BOX_HALF) & (y_end > -BOX_HALF) & (y_end > y_start);
+            let visible = (y_start < half) & (y_end > -half) & (y_end > y_start);
 
             let rx_step = (sx.b - x_start).max(0.0);
             let rx_bend = (x_end - sx.b).max(0.0) - rx_step;
             let ry_step = (y_mid - y_start).max(0.0);
             let ry_bend = (y_end - y_mid).max(0.0) - ry_step;
 
-            let t0 = monotone_root(-BOX_HALF - y_start, ry_step, ry_bend).clamp(0.0, 1.0);
-            let t1 = monotone_root(BOX_HALF - y_start, ry_step, ry_bend).clamp(0.0, 1.0);
-            let t_left = monotone_root(-BOX_HALF - x_start, rx_step, rx_bend).clamp(t0, t1);
-            let t_right = monotone_root(BOX_HALF - x_start, rx_step, rx_bend).clamp(t0, t1);
+            let t0 = monotone_root(-half - y_start, ry_step, ry_bend).clamp(0.0, 1.0);
+            let t1 = monotone_root(half - y_start, ry_step, ry_bend).clamp(0.0, 1.0);
 
-            let right_of_pixel = (t1 - t_right) * (ry_step + ry_step + ry_bend * (t_right + t1));
+            CanonicalArc {
+                x_start,
+                rx_step,
+                rx_bend,
+                y_start,
+                ry_step,
+                ry_bend,
+                t0,
+                t1,
+                direction,
+                visibility: if visible {
+                    Visibility::Visible
+                } else {
+                    Visibility::Hidden
+                },
+            }
+        }
+
+        /// Exact box-filtered Stokes integral on one monotone sub-arc `span`:
+        ///
+        /// `∫_{t₀}^{t₁} clamp(x(t) + ½, 0, 1) · y'(t) dt`
+        ///   `= (y(t₁) − y(t_R)) + ∫_{t_L}^{t_R} (x(t) + ½) · y'(t) dt`.
+        ///
+        /// Since `(x(t) + ½) · y'(t)` has degree 3, 2-point Gauss–Legendre is exact.
+        fn box_piece(pulled: PulledSegment, span: Span) -> f32 {
+            let arc = canonicalize_piece(pulled, span, BOX_HALF);
+            let t_left = monotone_root(-BOX_HALF - arc.x_start, arc.rx_step, arc.rx_bend)
+                .clamp(arc.t0, arc.t1);
+            let t_right = monotone_root(BOX_HALF - arc.x_start, arc.rx_step, arc.rx_bend)
+                .clamp(arc.t0, arc.t1);
+
+            let right_of_pixel = (arc.t1 - t_right)
+                * (arc.ry_step + arc.ry_step + arc.ry_bend * (t_right + arc.t1));
 
             // h · y'(t) = 0.5·(t_R − t_L) · 2·(ry_step + ry_bend·t) = w · (ry_step + ry_bend·t).
             let w = t_right - t_left;
@@ -312,11 +436,15 @@ mod stokes {
             let off = w * GL2_HALF_OFFSET;
             let tm = m - off;
             let tp = m + off;
-            let xm = (x_start + BOX_HALF) + tm * (rx_step + rx_step + rx_bend * tm);
-            let xp = (x_start + BOX_HALF) + tp * (rx_step + rx_step + rx_bend * tp);
-            let between = w * (xm * (ry_step + ry_bend * tm) + xp * (ry_step + ry_bend * tp));
+            let xm = (arc.x_start + BOX_HALF) + tm * (arc.rx_step + arc.rx_step + arc.rx_bend * tm);
+            let xp = (arc.x_start + BOX_HALF) + tp * (arc.rx_step + arc.rx_step + arc.rx_bend * tp);
+            let between = w
+                * (xm * (arc.ry_step + arc.ry_bend * tm) + xp * (arc.ry_step + arc.ry_bend * tp));
 
-            if visible { direction * (right_of_pixel + between) } else { 0.0 }
+            match arc.visibility {
+                Visibility::Visible => arc.direction * (right_of_pixel + between),
+                Visibility::Hidden => 0.0,
+            }
         }
 
         /// Horizontal CDF `Φ(u) = smoothstep((u + 1) / 2)` for `φ(u) = ¾(1 − u²)` on `[-1, 1]`.
@@ -326,22 +454,14 @@ mod stokes {
         }
 
         /// Unnormalized smooth integrand `Φ(x(t)) · (1 − y(t)²) · (ry_step + ry_bend·t)`.
-        fn smooth_eval(
-            x_start: f32,
-            rx_step: f32,
-            rx_bend: f32,
-            y_start: f32,
-            ry_step: f32,
-            ry_bend: f32,
-            t: f32,
-        ) -> f32 {
-            let x = x_start + t * (rx_step + rx_step + rx_bend * t);
-            let y = y_start + t * (ry_step + ry_step + ry_bend * t);
+        fn smooth_eval(arc: CanonicalArc, t: f32) -> f32 {
+            let x = arc.x_start + t * (arc.rx_step + arc.rx_step + arc.rx_bend * t);
+            let y = arc.y_start + t * (arc.ry_step + arc.ry_step + arc.ry_bend * t);
             let psi = (1.0 - y * y).max(0.0);
-            smooth_cdf(x) * psi * (ry_step + ry_bend * t)
+            smooth_cdf(x) * psi * (arc.ry_step + arc.ry_bend * t)
         }
 
-        /// Smooth C¹ Stokes integral on one monotone sub-arc `[s, t]`:
+        /// Smooth C¹ Stokes integral on one monotone sub-arc `span`:
         ///
         /// `∫_{t₀}^{t₁} Φ(x(t)) · ¾(1 − y(t)²) · y'(t) dt`
         ///
@@ -349,41 +469,22 @@ mod stokes {
         /// Because `Φ` is C¹ at `x = ±1`, no horizontal root clipping (`t_left`, `t_right`)
         /// is needed, and interior/exterior arcs (`Φ ∈ {0, 1}`) have degree 5 so
         /// 4-point Gauss–Legendre (exact to degree 7) reproduces 0 and 1 exactly.
-        fn smooth_piece(x: Axis, y: Axis, s: f32, t: f32) -> f32 {
-            let sx = axis_section(x, s, t);
-            let sy = axis_section(y, s, t);
-            let backwards = sx.c < sx.a;
-            let direction = if sy.c < sy.a { -1.0 } else { 1.0 };
-            let reflect = if backwards { -direction } else { direction };
+        fn smooth_piece(pulled: PulledSegment, span: Span) -> f32 {
+            let arc = canonicalize_piece(pulled, span, SMOOTH_HALF);
 
-            let x_start = sx.a.min(sx.c);
-            let x_end = sx.a.max(sx.c);
-            let y_start = (if backwards { sy.c } else { sy.a }) * reflect;
-            let y_end = (if backwards { sy.a } else { sy.c }) * reflect;
-            let y_mid = sy.b * reflect;
-
-            let visible = (y_start < SMOOTH_HALF) & (y_end > -SMOOTH_HALF) & (y_end > y_start);
-
-            let rx_step = (sx.b - x_start).max(0.0);
-            let rx_bend = (x_end - sx.b).max(0.0) - rx_step;
-            let ry_step = (y_mid - y_start).max(0.0);
-            let ry_bend = (y_end - y_mid).max(0.0) - ry_step;
-
-            let t0 = monotone_root(-SMOOTH_HALF - y_start, ry_step, ry_bend).clamp(0.0, 1.0);
-            let t1 = monotone_root(SMOOTH_HALF - y_start, ry_step, ry_bend).clamp(0.0, 1.0);
-
-            let w = t1 - t0;
-            let m = 0.5 * (t0 + t1);
+            let w = arc.t1 - arc.t0;
+            let m = 0.5 * (arc.t0 + arc.t1);
             let h = 0.5 * w;
             let d0 = h * GL4_X0;
             let d1 = h * GL4_X1;
-            let q0 = smooth_eval(x_start, rx_step, rx_bend, y_start, ry_step, ry_bend, m - d0)
-                + smooth_eval(x_start, rx_step, rx_bend, y_start, ry_step, ry_bend, m + d0);
-            let q1 = smooth_eval(x_start, rx_step, rx_bend, y_start, ry_step, ry_bend, m - d1)
-                + smooth_eval(x_start, rx_step, rx_bend, y_start, ry_step, ry_bend, m + d1);
+            let q0 = smooth_eval(arc, m - d0) + smooth_eval(arc, m + d0);
+            let q1 = smooth_eval(arc, m - d1) + smooth_eval(arc, m + d1);
             let area = 0.75 * w * (GL4_W0 * q0 + GL4_W1 * q1);
 
-            if visible { direction * area } else { 0.0 }
+            match arc.visibility {
+                Visibility::Visible => arc.direction * area,
+                Visibility::Hidden => 0.0,
+            }
         }
 
         /// Signed box-filtered Stokes area contribution of one segment table row.
@@ -403,26 +504,21 @@ mod stokes {
             inv: f32,
             out: Scalar,
         ) -> Scalar {
-            let dx0 = p0x - u;
-            let dy0 = p0y - v;
-            let x = Axis {
-                p: (d * dx0 - b * dy0) * inv,
-                step: (d * s0x - b * s0y) * inv,
-                bend: (d * b0x - b * b0y) * inv,
+            let pulled = pull_segment(
+                QuadSegment { p0x, p0y, s0x, s0y, b0x, b0y },
+                LocalFrame { u, v, a, b, c, d, inv },
+            );
+            let p1 = box_piece(pulled, Span { start: 0.0, end: pulled.first });
+            let p2 = if pulled.last > pulled.first {
+                box_piece(pulled, Span { start: pulled.first, end: pulled.last })
+            } else {
+                0.0
             };
-            let y = Axis {
-                p: (a * dy0 - c * dx0) * inv,
-                step: (a * s0y - c * s0x) * inv,
-                bend: (a * b0y - c * b0x) * inv,
+            let p3 = if pulled.last < 1.0 {
+                box_piece(pulled, Span { start: pulled.last, end: 1.0 })
+            } else {
+                0.0
             };
-            let tx = axis_turn(x);
-            let ty = axis_turn(y);
-            let first = tx.min(ty);
-            let last = tx.max(ty);
-
-            let p1 = box_piece(x, y, 0.0, first);
-            let p2 = if last > first { box_piece(x, y, first, last) } else { 0.0 };
-            let p3 = if last < 1.0 { box_piece(x, y, last, 1.0) } else { 0.0 };
             out.at(p1 + p2 + p3, 0.0)
         }
 
@@ -443,26 +539,21 @@ mod stokes {
             inv: f32,
             out: Scalar,
         ) -> Scalar {
-            let dx0 = p0x - u;
-            let dy0 = p0y - v;
-            let x = Axis {
-                p: (d * dx0 - b * dy0) * inv,
-                step: (d * s0x - b * s0y) * inv,
-                bend: (d * b0x - b * b0y) * inv,
+            let pulled = pull_segment(
+                QuadSegment { p0x, p0y, s0x, s0y, b0x, b0y },
+                LocalFrame { u, v, a, b, c, d, inv },
+            );
+            let p1 = smooth_piece(pulled, Span { start: 0.0, end: pulled.first });
+            let p2 = if pulled.last > pulled.first {
+                smooth_piece(pulled, Span { start: pulled.first, end: pulled.last })
+            } else {
+                0.0
             };
-            let y = Axis {
-                p: (a * dy0 - c * dx0) * inv,
-                step: (a * s0y - c * s0x) * inv,
-                bend: (a * b0y - c * b0x) * inv,
+            let p3 = if pulled.last < 1.0 {
+                smooth_piece(pulled, Span { start: pulled.last, end: 1.0 })
+            } else {
+                0.0
             };
-            let tx = axis_turn(x);
-            let ty = axis_turn(y);
-            let first = tx.min(ty);
-            let last = tx.max(ty);
-
-            let p1 = smooth_piece(x, y, 0.0, first);
-            let p2 = if last > first { smooth_piece(x, y, first, last) } else { 0.0 };
-            let p3 = if last < 1.0 { smooth_piece(x, y, last, 1.0) } else { 0.0 };
             out.at(p1 + p2 + p3, 0.0)
         }
     }
