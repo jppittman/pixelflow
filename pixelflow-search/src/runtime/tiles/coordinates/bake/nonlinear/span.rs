@@ -282,36 +282,6 @@ impl Enclosures<'_> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::BTreeSet;
-
-    #[test]
-    fn a_reconstructed_denominator_no_longer_normalizes_its_numerator() {
-        let x = Kernel::x();
-        let y = Kernel::y();
-        let u = x.add(&y);
-        let norm = u.mul(&u).add(&Kernel::constant(1.)).sqrt();
-        let value = u
-            .div(&norm)
-            .sub(&Kernel::constant(2.))
-            .max(&Kernel::constant(0.));
-        let mut arena = ExprArena::new();
-        let root = arena.splice_term(value.term());
-        let cut = arena.splice_term(norm.term());
-        let args = [x, y].map(|k| arena.splice_term(k.term()));
-        let mut ranges = Enclosures::new(&arena, [256, 128]);
-        for n in arena.dag().iter() {
-            ranges.visit(n);
-        }
-        assert_eq!(
-            ranges.visible(root, args, &BTreeSet::from([cut])),
-            [[0, 256], [0, 128]]
-        );
-    }
-}
-
 /// Check a local body's domain independent of any one view. A floor
 /// partitions the domain. The reader must compare its actual label at the
 /// query with every contributing sample, including nested floors.
@@ -347,4 +317,34 @@ pub(super) fn piecewise(body: &Kernel) -> bool {
         bounds.values[n] = range;
     }
     a.at(root).kind() != Floor
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn a_reconstructed_denominator_no_longer_normalizes_its_numerator() {
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let u = x.add(&y);
+        let norm = u.mul(&u).add(&Kernel::constant(1.)).sqrt();
+        let value = u
+            .div(&norm)
+            .sub(&Kernel::constant(2.))
+            .max(&Kernel::constant(0.));
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(value.term());
+        let cut = arena.splice_term(norm.term());
+        let args = [x, y].map(|k| arena.splice_term(k.term()));
+        let mut ranges = Enclosures::new(&arena, [256, 128]);
+        for n in arena.dag().iter() {
+            ranges.visit(n);
+        }
+        assert_eq!(
+            ranges.visible(root, args, &BTreeSet::from([cut])),
+            [[0, 256], [0, 128]]
+        );
+    }
 }

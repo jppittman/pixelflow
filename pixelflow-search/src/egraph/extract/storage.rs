@@ -1824,9 +1824,14 @@ mod coordinate_storage_tests {
         }
     }
 
+    enum SharedResource {
+        Plane,
+        Producer,
+    }
+
     /// Compare two mapped uses of a shared plane, or two projections that
     /// share a direct producer. These have opposite coordinated improvements.
-    fn filtered_pair(shared_plane: bool, setup: u128, enabled: [bool; 2]) -> usize {
+    fn filtered_pair(shared: SharedResource, setup: u128, enabled: [bool; 2]) -> usize {
         let declaration = || BufferDecl {
             id: BufferIdentity::mint(),
             width: 128,
@@ -1838,14 +1843,15 @@ mod coordinate_storage_tests {
         let x = Kernel::x();
         let y = Kernel::y();
         let q = x.add(&y);
-        let sites = if shared_plane {
-            let other = x.mul(&y).mul(&Kernel::constant(0.025));
-            [(q.sin(), q, first), (other.sin(), other, first)]
-        } else {
-            [
+        let sites = match shared {
+            SharedResource::Plane => {
+                let other = x.mul(&y).mul(&Kernel::constant(0.025));
+                [(q.sin(), q, first), (other.sin(), other, first)]
+            }
+            SharedResource::Producer => [
                 (q.sin().cos(), q.clone(), first),
                 (q.sin().abs(), q, declaration()),
-            ]
+            ],
         };
         let mut roots = Vec::new();
         for ((body, address, decl), offer) in sites.into_iter().zip(enabled) {
@@ -1923,17 +1929,17 @@ mod coordinate_storage_tests {
     fn two_warps_share_one_filtered_setup_only_when_both_switch() {
         // 150 is more than one direct evaluation (100), less than two.
         for one in [[true, false], [false, true]] {
-            assert_eq!(filtered_pair(true, 150, one), 0);
+            assert_eq!(filtered_pair(SharedResource::Plane, 150, one), 0);
         }
-        assert_eq!(filtered_pair(true, 150, [true; 2]), 2);
-        assert_eq!(filtered_pair(true, 250, [true; 2]), 0);
+        assert_eq!(filtered_pair(SharedResource::Plane, 150, [true; 2]), 2);
+        assert_eq!(filtered_pair(SharedResource::Plane, 250, [true; 2]), 0);
     }
 
     #[test]
     fn material_outputs_can_recover_their_shared_direct_producer() {
         // A single setup of 70 beats the shared sine, but two setups
         // cost more than recomputing the sine once for both outputs.
-        assert_eq!(filtered_pair(false, 70, [true; 2]), 0);
-        assert_eq!(filtered_pair(false, 20, [true; 2]), 2);
+        assert_eq!(filtered_pair(SharedResource::Producer, 70, [true; 2]), 0);
+        assert_eq!(filtered_pair(SharedResource::Producer, 20, [true; 2]), 2);
     }
 }
