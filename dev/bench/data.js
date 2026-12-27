@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798401907210,
+  "lastUpdate": 1798405331462,
   "repoUrl": "https://github.com/jppittman/pixelflow",
   "entries": {
     "Benchmark": [
@@ -250799,6 +250799,822 @@ window.BENCHMARK_DATA = {
             "name": "traverse/dag_descendants_in_scratch_reused",
             "value": 190877,
             "range": "± 191",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "315546542+google-labs-stitch[bot]@users.noreply.github.com",
+            "name": "google-labs-stitch[bot]",
+            "username": "google-labs-stitch[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5afba6075adda20708207f5980a9e0b50a9b8560",
+          "message": "perf(ir): build clean shared gather indices directly in expand_gather (#1698)\n\n## Summary\n\nBuilds clean, shared gather index arithmetic directly inside\n`expand_gather` (`pixelflow-ir/src/passes.rs`) without touching any\nnon-`Gather` nodes, alongside end-to-end gather parity tests\n(`pixelflow-graphics/tests/cell_grid_gather_parity.rs`).\n\n*(Per review, `ScheduledOp::LoadContiguous` was dropped in favor of\n#1702, the post-`expand_gather` `cse_and_fuse_fma` pass was removed so\nnothing re-optimizes expressions after the e-graph, and `GatherAnalyzer`\n/ `ScheduledOp::GatherInt` / `LaneOp::GatherInt` were removed after\nbenchmarking showed `GatherInt` regressed terminal performance while the\n`expand_gather` cleanup alone improved it.)*\n\n### Key Changes\n\n1. **Direct Clean Index Lowering in `expand_gather`\n(`pixelflow-ir/src/passes.rs`)**\n- Updated `expand_gather` (`clamped_index`, `row_start`, `lower_gather`)\nto construct clean index arithmetic directly without touching any\nnon-`Gather` nodes:\n- Omits redundant `OpKind::Floor` when a coordinate is already provably\ninteger-valued via an iterative, visited-set-guarded `is_integer_valued`\nhelper that consults `OpKind::meaning()` (covering `MulAdd`,\n`NegMulAdd`, and future compound ops in linear time on shared DAGs).\n- Folds finite constant coordinates directly in `clamped_index` and\n`row_start`, elides `* 1.0` when `decl.width == 1`, and elides `+ 0.0`\nwhen `row` or `column` is `0.0`.\n- Sibling gathers automatically share identical `row_start` and\n`clamped_index` subterms through `ExprArena` structural hash-consing.\n\n2. **Tests (`pixelflow-ir/src/passes.rs`,\n`pixelflow-graphics/src/render/contract/archive.rs`,\n`pixelflow-graphics/tests/cell_grid_gather_parity.rs`)**\n- Added unit tests in `expand_gather_index_tests` verifying\nredundant-floor elision, sibling `row_start` sharing, untouched\nnon-gather subtrees, constant-coordinate folding / zero-row elision,\n`OpKind::meaning()` compound ops (`MulAdd`/`NegMulAdd`), and linear-time\nanalysis on a 32-level shared DAG.\n- Pinned `direct` in\n`moving_overlay_keeps_one_closed_gradient_in_the_frame` (`archive.rs`)\nwith `(\"calls.materialize\", \"read\") = 1_000_000` (matching\n`packed_gradient_is_one_closed_capture_across_worker_bands`), since\neliding the dead zero-row multiply/add on 1D tables makes the 1D table\ngather cheaper than the direct cubic on NEON's platform cost model.\n- Added end-to-end parity tests in `cell_grid_gather_parity.rs` covering\n`BilinearSampler`, `CellGridPackedManifold` (`Rgba8`/`Bgra8`),\n`CellGridView`, and far-off sibling coordinates (`2^31`, `±1e10`, `±1/X`\nat `X=0`).\n\n## Benchmarks\n\n### x86_64 (Intel Xeon @ 2.30GHz, 4 vCPUs, AVX2+FMA)\n\nCompared against `main` (`955ca461`, including #1702):\n\n| Benchmark | `main` (`955ca461`) | This PR (`3bc9723b`) | Median change\n|\n|---|---:|---:|---:|\n| `terminal_tile_search` (1w shipping) | 43.10 ms (p10 41.71 ms) | 42.10\nms (p10 41.02 ms) | **-2.3%** |\n| `terminal_tile_search` (1w `[10, 16]`) | 42.53 ms (p10 41.13 ms) |\n40.47 ms (p10 40.15 ms) | **-4.8%** |\n| `terminal_tile_search` (1w `[2000, 960]` full frame) | 71.73 ms (p10\n69.19 ms) | 67.02 ms (p10 66.44 ms) | **-6.6%** |\n| `terminal_tile_search` (12w shipping, 4-vCPU VM) | 11.33 ms (p10 10.69\nms) | 11.35 ms (p10 10.65 ms) | +0.2% |\n| `packed_kernel_hot_loop` (Criterion) | — | 130.79 ms `[130.16,\n131.50]` | — |\n\n### Apple Silicon NEON (reviewer split measurement on M2 Max)\n\n- `terminal_tile_search` (1w, clean `expand_gather` only vs merge base):\n**-2.6%** shipping path, **-2.7%** `[10, 16]` tile, **-4.8%** full\nframe.\n\n## Verification\n\n- `cargo fmt --all -- --check` (passed)\n- `RUSTFLAGS=\"-D warnings\" cargo check -p pixelflow-ir\n--no-default-features` (passed)\n- `cargo test -p pixelflow-ir --no-default-features --lib` (338 passed)\n- `cargo test -p pixelflow-graphics --test cell_grid_gather_parity` (3\npassed)\n- `cargo test -p pixelflow-graphics --lib --\nrender::contract::archive::` (3 passed)\n- `RUSTDOCFLAGS=\"-D warnings\" cargo doc -p pixelflow-codegen --no-deps`\n(passed)\n- `cargo clippy -p pixelflow-ir -p pixelflow-graphics --all-targets\n--all-features -- -D warnings` (passed)\n- All CI check scripts (`check-driver-cfg-coverage.sh`,\n`check-bin-declarations.sh`, `check-cfg-encapsulation.sh`,\n`check-doc-paths.sh`, `check-intent.sh`, `check-emit-boundary.sh`,\n`check-provenance-journal-scope.sh`, `test_wasm_status.py`,\n`check-cl-metadata.sh`) (all passed)\n\n---\n*Automated PR from [Stitch\nLoop](https://stitch.google.com/loop/52acbe83-8320-48ab-9677-df11da6169bd/insights/eecc7812-f8e7-4663-9e7a-70d1a55d7e98?utm_source=github_pr&utm_medium=referral)\ninitiated by user @jppittman.*\n\n---------\n\nCo-authored-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-27T12:32:42-08:00",
+          "tree_id": "1b0ed33e1d18028b18477625a244d9d3eacbc7d6",
+          "url": "https://github.com/jppittman/pixelflow/commit/5afba6075adda20708207f5980a9e0b50a9b8560"
+        },
+        "date": 1798405330290,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "data_throughput_under_control_flood",
+            "value": 60387802,
+            "range": "± 13842",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "burst_limit_vs_unlimited",
+            "value": 50300287,
+            "range": "± 22851",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "four_control_flooders_vs_data",
+            "value": 62088666,
+            "range": "± 1721455",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "slow_receiver_backpressure",
+            "value": 63214213,
+            "range": "± 75406",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "control_latency_steady_state/buffer/10",
+            "value": 12763,
+            "range": "± 2901",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "control_latency_steady_state/buffer/32",
+            "value": 12732,
+            "range": "± 2850",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "control_latency_steady_state/buffer/100",
+            "value": 12676,
+            "range": "± 2509",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "control_latency_under_data_flood",
+            "value": 818,
+            "range": "± 203",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "management_latency_steady_state/buffer/10",
+            "value": 13251,
+            "range": "± 2367",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "management_latency_steady_state/buffer/32",
+            "value": 12810,
+            "range": "± 2462",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "management_latency_steady_state/buffer/100",
+            "value": 12316,
+            "range": "± 2322",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "management_latency_under_control_flood",
+            "value": 803,
+            "range": "± 295",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "multi_producer_burst_wake_5x32",
+            "value": 67593,
+            "range": "± 768",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dispatch/actor_sends/1000",
+            "value": 9596,
+            "range": "± 58",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dispatch/transducer_returns/1000",
+            "value": 11801,
+            "range": "± 48",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dispatch/actor_sends/10000",
+            "value": 103164,
+            "range": "± 1885",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dispatch/transducer_returns/10000",
+            "value": 126457,
+            "range": "± 899",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dispatch/actor_sends/100000",
+            "value": 976265,
+            "range": "± 2172",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dispatch/transducer_returns/100000",
+            "value": 1209354,
+            "range": "± 18806",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pipeline_3_stage/three_threads/1000",
+            "value": 105933,
+            "range": "± 4728",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pipeline_3_stage/one_thread/1000",
+            "value": 32294,
+            "range": "± 100",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pipeline_3_stage/three_threads/10000",
+            "value": 449157,
+            "range": "± 9620",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pipeline_3_stage/one_thread/10000",
+            "value": 308693,
+            "range": "± 9970",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pipeline_3_stage/three_threads/100000",
+            "value": 4345599,
+            "range": "± 134928",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pipeline_3_stage/one_thread/100000",
+            "value": 3043958,
+            "range": "± 72371",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "priority/data_uncontended",
+            "value": 17544,
+            "range": "± 462",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "priority/data_under_control_flood",
+            "value": 30031,
+            "range": "± 247",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "single_producer_throughput/mpsc/10000",
+            "value": 158260,
+            "range": "± 6188",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "single_producer_throughput/spsc/10000",
+            "value": 62959,
+            "range": "± 1634",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "single_producer_throughput/mpsc/100000",
+            "value": 1079057,
+            "range": "± 39151",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "single_producer_throughput/spsc/100000",
+            "value": 436893,
+            "range": "± 9444",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "single_producer_throughput/mpsc/1000000",
+            "value": 10102621,
+            "range": "± 187609",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "single_producer_throughput/spsc/1000000",
+            "value": 4129058,
+            "range": "± 77324",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "multi_producer_throughput/mpsc/2",
+            "value": 1162428,
+            "range": "± 51587",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "multi_producer_throughput/sharded_spsc/2",
+            "value": 595787,
+            "range": "± 8327",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "multi_producer_throughput/mpsc/4",
+            "value": 3777054,
+            "range": "± 103963",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "multi_producer_throughput/sharded_spsc/4",
+            "value": 1132630,
+            "range": "± 31459",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "multi_producer_throughput/mpsc/8",
+            "value": 7271048,
+            "range": "± 163217",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "multi_producer_throughput/sharded_spsc/8",
+            "value": 2243075,
+            "range": "± 250620",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "send_latency_ns/mpsc",
+            "value": 19,
+            "range": "± 13",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "send_latency_ns/spsc",
+            "value": 4,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "send_latency_contended/mpsc/2",
+            "value": 8,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "send_latency_contended/sharded_spsc/2",
+            "value": 2,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "send_latency_contended/mpsc/4",
+            "value": 11,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "send_latency_contended/sharded_spsc/4",
+            "value": 2,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "roundtrip_latency/mpsc",
+            "value": 13411,
+            "range": "± 2426",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "roundtrip_latency/spsc",
+            "value": 923,
+            "range": "± 54",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "data_throughput/messages/1000",
+            "value": 38120,
+            "range": "± 857",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "data_throughput/messages/10000",
+            "value": 251647,
+            "range": "± 5437",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "data_throughput/messages/100000",
+            "value": 3130237,
+            "range": "± 167933",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "control_throughput/messages/100",
+            "value": 37484,
+            "range": "± 948",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "control_throughput/messages/1000",
+            "value": 66772,
+            "range": "± 4706",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "control_throughput/messages/10000",
+            "value": 317136,
+            "range": "± 15406",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "mixed_lanes_10k_each",
+            "value": 1431368,
+            "range": "± 320387",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/ascii_text/1024",
+            "value": 641,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/csi_heavy/1024",
+            "value": 10446,
+            "range": "± 123",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/sgr_256_colors/1024",
+            "value": 7866,
+            "range": "± 42",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/cursor_movement/1024",
+            "value": 6309,
+            "range": "± 57",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/unicode_heavy/1024",
+            "value": 6719,
+            "range": "± 29",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/scrolling/1024",
+            "value": 1270,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/ascii_text/4096",
+            "value": 2486,
+            "range": "± 32",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/csi_heavy/4096",
+            "value": 41542,
+            "range": "± 209",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/sgr_256_colors/4096",
+            "value": 31206,
+            "range": "± 298",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/cursor_movement/4096",
+            "value": 24445,
+            "range": "± 149",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/unicode_heavy/4096",
+            "value": 26583,
+            "range": "± 119",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/scrolling/4096",
+            "value": 4672,
+            "range": "± 58",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/ascii_text/16384",
+            "value": 9803,
+            "range": "± 76",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/csi_heavy/16384",
+            "value": 164175,
+            "range": "± 247",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/sgr_256_colors/16384",
+            "value": 123326,
+            "range": "± 396",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/cursor_movement/16384",
+            "value": 96606,
+            "range": "± 460",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/unicode_heavy/16384",
+            "value": 106556,
+            "range": "± 1379",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/scrolling/16384",
+            "value": 18291,
+            "range": "± 114",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/ascii_text/65536",
+            "value": 39170,
+            "range": "± 81",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/csi_heavy/65536",
+            "value": 655911,
+            "range": "± 1407",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/sgr_256_colors/65536",
+            "value": 494543,
+            "range": "± 2500",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/cursor_movement/65536",
+            "value": 393002,
+            "range": "± 1370",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/unicode_heavy/65536",
+            "value": 434189,
+            "range": "± 1845",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/scrolling/65536",
+            "value": 71577,
+            "range": "± 617",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "vtebench_scenarios/alt_screen_random_write",
+            "value": 359719,
+            "range": "± 2285",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "vtebench_scenarios/scrolling",
+            "value": 68343,
+            "range": "± 818",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "vtebench_scenarios/unicode_random_write",
+            "value": 423762,
+            "range": "± 2453",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "vtebench_scenarios/osc_heavy",
+            "value": 474111,
+            "range": "± 2990",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "end_to_end/ascii_text",
+            "value": 234191,
+            "range": "± 4484",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "end_to_end/scrolling",
+            "value": 446544,
+            "range": "± 3455",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "end_to_end/csi_heavy",
+            "value": 814921,
+            "range": "± 4952",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "end_to_end/unicode_heavy",
+            "value": 911618,
+            "range": "± 2792",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "end_to_end/alt_screen_random_write",
+            "value": 519424,
+            "range": "± 4629",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "terminal_render_2000x960/1_threads",
+            "value": 8400188,
+            "range": "± 10082",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "terminal_render_2000x960/12_threads",
+            "value": 3749751,
+            "range": "± 32945",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "terminal_app_build_scene/200x60_1_dirty_row",
+            "value": 4379,
+            "range": "± 52",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keybindings/lookup_map_size_10",
+            "value": 14,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keybindings/lookup_vec_size_10",
+            "value": 11,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keybindings/lookup_binsearch_size_10",
+            "value": 10,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keybindings/lookup_map_size_100",
+            "value": 14,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keybindings/lookup_vec_size_100",
+            "value": 110,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keybindings/lookup_binsearch_size_100",
+            "value": 18,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keybindings/lookup_map_size_1000",
+            "value": 14,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keybindings/lookup_vec_size_1000",
+            "value": 1104,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keybindings/lookup_binsearch_size_1000",
+            "value": 28,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "jit_collapse_call/one_call_fills_the_plane",
+            "value": 4536,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_single_char/A_linear",
+            "value": 19925,
+            "range": "± 267",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_single_char/O_quadratic",
+            "value": 11333,
+            "range": "± 118",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_single_char/S_complex",
+            "value": 10820,
+            "range": "± 118",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_single_char/8_complex",
+            "value": 11686,
+            "range": "± 139",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_text_sizes/sum/5",
+            "value": 36584,
+            "range": "± 695",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_text_sizes/sum/10",
+            "value": 71913,
+            "range": "± 2116",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_text_sizes/sum/26",
+            "value": 212770,
+            "range": "± 12807",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_text_sizes/sum/50",
+            "value": 520065,
+            "range": "± 57353",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_caching/uncached_HELLO",
+            "value": 884078,
+            "range": "± 20946",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_caching/cache_warmup_alphabet",
+            "value": 5795183,
+            "range": "± 35166",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "packed_kernel_hot_loop",
+            "value": 29536856,
+            "range": "± 88310",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "packed_vs_four_plane_2560x1584/four_plane_per_pixel_pack",
+            "value": 82137865,
+            "range": "± 106713",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "packed_vs_four_plane_2560x1584/packed_kernel_direct_write",
+            "value": 29462840,
+            "range": "± 30215",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/open/1",
+            "value": 1147,
+            "range": "± 20",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/expand/1",
+            "value": 3962,
+            "range": "± 153",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/open/64",
+            "value": 27652,
+            "range": "± 508",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/expand/64",
+            "value": 35446,
+            "range": "± 298",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/open/512",
+            "value": 222678,
+            "range": "± 944",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/expand/512",
+            "value": 265310,
+            "range": "± 1289",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/open/2048",
+            "value": 925889,
+            "range": "± 4048",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/expand/2048",
+            "value": 1908475,
+            "range": "± 11889",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/open/8192",
+            "value": 5407222,
+            "range": "± 887565",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/expand/8192",
+            "value": 7653915,
+            "range": "± 319848",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "build/no_sharing/arena_push",
+            "value": 19860946,
+            "range": "± 2034229",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "build/no_sharing/dag_intern",
+            "value": 12247085,
+            "range": "± 324563",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "build/no_sharing/dag_push_unique",
+            "value": 320654,
+            "range": "± 1326",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "build/naive_sharing/arena_push",
+            "value": 16635760,
+            "range": "± 93737",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "build/naive_sharing/dag_intern",
+            "value": 12837338,
+            "range": "± 100270",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "build/naive_sharing/dag_push_unique",
+            "value": 409143,
+            "range": "± 6003",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traverse/arena_node_count_subtree",
+            "value": 1081043,
+            "range": "± 12918",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traverse/dag_descendants_alloc",
+            "value": 147128,
+            "range": "± 233",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traverse/dag_descendants_in_scratch_reused",
+            "value": 133496,
+            "range": "± 750",
             "unit": "ns/iter"
           }
         ]
