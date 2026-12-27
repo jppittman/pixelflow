@@ -34,8 +34,11 @@ export function readGpuCaps(device) {
     const shaderF16 = has("shader-f16");
     const subgroups = has("subgroups");
     const bgra8unormStorage = has("bgra8unorm-storage");
-    const maxStorageBuffersPerShaderStage =
-        device.limits?.maxStorageBuffersPerShaderStage ?? MIN_STORAGE_BUFFERS_PER_SHADER_STAGE;
+    const maxStorageBuffersPerShaderStage = device.limits?.maxStorageBuffersPerShaderStage;
+    if (!Number.isInteger(maxStorageBuffersPerShaderStage) ||
+        maxStorageBuffersPerShaderStage < MIN_STORAGE_BUFFERS_PER_SHADER_STAGE) {
+        throw Error("invalid WebGPU maxStorageBuffersPerShaderStage: " + maxStorageBuffersPerShaderStage);
+    }
     const featureBits =
         (shaderF16 ? CAP_SHADER_F16 : 0) |
         (subgroups ? CAP_SUBGROUPS : 0) |
@@ -156,15 +159,16 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
         },
         bridge: {
             async pf_wg_caps(outPtr, words) {
+                const ptr = outPtr >>> 0;
+                const count = words >>> 0;
+                if (!ptr || count < 2) {
+                    return 0;
+                }
                 try {
                     await ensureDevice();
-                    const ptr = outPtr >>> 0;
-                    const count = words >>> 0;
-                    if (ptr && count >= 2) {
-                        const dest = new Uint32Array(getMemory().buffer, ptr, 2);
-                        dest[0] = caps.featureBits >>> 0;
-                        dest[1] = caps.maxStorageBuffersPerShaderStage >>> 0;
-                    }
+                    const dest = new Uint32Array(getMemory().buffer, ptr, 2);
+                    dest[0] = caps.featureBits >>> 0;
+                    dest[1] = caps.maxStorageBuffersPerShaderStage >>> 0;
                     return 1;
                 } catch {
                     return 0;

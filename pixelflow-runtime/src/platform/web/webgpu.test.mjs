@@ -250,6 +250,15 @@ test("negotiateDeviceDescriptor requests only advertised optional features and r
         maxStorageBuffersPerShaderStage: 16,
         featureBits: CAP_SHADER_F16 | CAP_SUBGROUPS,
     });
+
+    assert.throws(
+        () => readGpuCaps({features: new Set(), limits: {maxStorageBuffersPerShaderStage: 4}}),
+        /invalid WebGPU maxStorageBuffersPerShaderStage/,
+    );
+    assert.throws(
+        () => readGpuCaps({features: new Set(), limits: {}}),
+        /invalid WebGPU maxStorageBuffersPerShaderStage/,
+    );
 });
 
 test("pf_wg_caps reports negotiated device capabilities into Wasm memory", async t => {
@@ -277,6 +286,14 @@ test("pf_wg_caps reports negotiated device capabilities into Wasm memory", async
         requiredLimits: {maxStorageBuffersPerShaderStage: 16},
     }]);
     assert.equal(host.caps().maxStorageBuffersPerShaderStage, 16);
+
+    // Invalid pointer or insufficient output length must fail loudly (return 0) without writing.
+    const sentinel = new Uint32Array(memory.buffer, 128, 2);
+    sentinel.set([0xdeadbeef, 0xcafebabe]);
+    assert.equal(await host.bridge.pf_wg_caps(0, 2), 0);
+    assert.equal(await host.bridge.pf_wg_caps(128, 1), 0);
+    assert.equal(await host.bridge.pf_wg_caps(128, 0), 0);
+    assert.deepEqual(Array.from(sentinel), [0xdeadbeef, 0xcafebabe]);
 });
 
 test("pf_wg_caps returns 0 gracefully when adapter is unavailable and pf_wg_link reports diagnostic", async t => {

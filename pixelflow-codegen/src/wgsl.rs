@@ -4,25 +4,10 @@ use pixelflow_ir::kind::{OpKind, OpSet};
 use pixelflow_ir::{ExprArena, ExprId};
 
 /// Guaranteed WebGPU minimum `maxUniformBufferBindingSize` (64 KiB) in `f32` scalars.
-pub const MAX_UNIFORM_FLOATS: usize = 65_536 / 4;
-
-/// Number of vertically adjacent samples evaluated per thread when multi-row runs are active.
-pub const RUN_ROWS: u32 = 4;
+pub(super) const MAX_UNIFORM_FLOATS: usize = 65_536 / 4;
 
 /// Guaranteed WebGPU minimum `maxStorageBuffersPerShaderStage`.
-pub const MIN_STORAGE_BUFFERS_PER_SHADER_STAGE: u32 = 8;
-
-/// Feature bit for WebGPU `shader-f16` (`enable f16;`), shared across the `webgpu` WASI bridge.
-pub const CAP_SHADER_F16: u32 = 1 << 0;
-
-/// Feature bit for WebGPU `subgroups` (`enable subgroups;`), shared across the `webgpu` WASI bridge.
-pub const CAP_SUBGROUPS: u32 = 1 << 1;
-
-/// Feature bit for WebGPU `bgra8unorm-storage`, shared across the `webgpu` WASI bridge.
-pub const CAP_BGRA8UNORM_STORAGE: u32 = 1 << 2;
-
-/// Flag ORed into `pf_wg_link`'s `kind` parameter when `args` falls back to `var<storage,read>`.
-pub const KIND_ARGS_STORAGE: u32 = 1 << 8;
+pub(super) const MIN_STORAGE_BUFFERS_PER_SHADER_STAGE: u32 = 8;
 
 const FRAGMENT_BODY: &str = r#"@group(0) @binding(1) var<storage,read> tables: array<u32>;
 
@@ -40,7 +25,7 @@ const FRAGMENT_BODY: &str = r#"@group(0) @binding(1) var<storage,read> tables: a
 /// block fits the guaranteed 64 KiB uniform binding size; larger argument blocks
 /// fall back to `var<storage,read> args: array<f32>`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ArgsStorage {
+pub(crate) enum ArgsStorage {
     /// Uniform buffer packed as `vec4s` (`>= 1`) four-float vectors.
     Uniform {
         /// Number of `vec4f` elements (`max(1, ceil(floats / 4))`).
@@ -53,7 +38,7 @@ pub enum ArgsStorage {
 impl ArgsStorage {
     /// Choose uniform packing when `floats` fits guaranteed uniform capacity, else storage.
     #[must_use]
-    pub const fn for_count(floats: usize) -> Self {
+    pub(crate) const fn for_count(floats: usize) -> Self {
         if floats <= MAX_UNIFORM_FLOATS {
             let vec4s = floats.div_ceil(4);
             Self::Uniform {
@@ -66,7 +51,7 @@ impl ArgsStorage {
 
     /// Emit the WGSL `@group(0) @binding(...)` declaration for `args`.
     #[must_use]
-    pub fn declaration(self, binding: u32) -> String {
+    pub(crate) fn declaration(self, binding: u32) -> String {
         match self {
             Self::Uniform { vec4s } => {
                 format!("@group(0) @binding({binding}) var<uniform> args: array<vec4f, {vec4s}>;")
@@ -79,40 +64,29 @@ impl ArgsStorage {
 
     /// Emit a WGSL expression reading scalar uniform `slot`.
     #[must_use]
-    pub fn read_slot(self, slot: usize) -> String {
+    pub(crate) fn read_slot(self, slot: usize) -> String {
         match self {
             Self::Uniform { .. } => format!("args[{}u][{}u]", slot >> 2, slot & 3),
             Self::Storage => format!("args[{slot}u]"),
         }
     }
 
-    /// Bit flag ORed into `pf_wg_link`'s `kind` parameter so host layout matches the shader.
-    #[must_use]
-    pub const fn kind_flag(self) -> u32 {
-        match self {
-            Self::Uniform { .. } => 0,
-            Self::Storage => KIND_ARGS_STORAGE,
-        }
-    }
-
     /// Whether the argument block uses `var<storage,read>` instead of `var<uniform>`.
     #[must_use]
-    pub const fn is_storage(self) -> bool {
+    pub(crate) const fn is_storage(self) -> bool {
         matches!(self, Self::Storage)
     }
 }
 
-/// Negotiated WebGPU device capabilities relevant to WGSL shader emission.
+/// Negotiated WebGPU device capabilities consumed by WGSL shader emission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WgslCaps {
+pub(crate) struct WgslCaps {
     /// Device enables WGSL `shader-f16` (`enable f16;`).
-    pub shader_f16: bool,
+    pub(crate) shader_f16: bool,
     /// Device enables WGSL `subgroups` (`enable subgroups;`).
-    pub subgroups: bool,
-    /// Device enables `bgra8unorm-storage` textures.
-    pub bgra8unorm_storage: bool,
+    pub(crate) subgroups: bool,
     /// Negotiated `maxStorageBuffersPerShaderStage` limit (at least 8).
-    pub max_storage_buffers_per_shader_stage: u32,
+    pub(crate) max_storage_buffers_per_shader_stage: u32,
 }
 
 impl Default for WgslCaps {
@@ -120,81 +94,15 @@ impl Default for WgslCaps {
         Self {
             shader_f16: false,
             subgroups: false,
-            bgra8unorm_storage: false,
             max_storage_buffers_per_shader_stage: MIN_STORAGE_BUFFERS_PER_SHADER_STAGE,
         }
     }
 }
 
 impl WgslCaps {
-    /// Decode capabilities reported across the `webgpu` WASI bridge.
-    #[must_use]
-    pub const fn from_device_caps(feature_bits: u32, max_storage_buffers: u32) -> Self {
-        let limit = if max_storage_buffers < MIN_STORAGE_BUFFERS_PER_SHADER_STAGE {
-            MIN_STORAGE_BUFFERS_PER_SHADER_STAGE
-        } else {
-            max_storage_buffers
-        };
-        Self {
-            shader_f16: (feature_bits & CAP_SHADER_F16) != 0,
-            subgroups: (feature_bits & CAP_SUBGROUPS) != 0,
-            bgra8unorm_storage: (feature_bits & CAP_BGRA8UNORM_STORAGE) != 0,
-            max_storage_buffers_per_shader_stage: limit,
-        }
-    }
-
-    /// Encode optional feature flags into the bitmask shared with `runtime.js`.
-    #[must_use]
-    pub const fn feature_bits(&self) -> u32 {
-        let mut bits = 0;
-        if self.shader_f16 {
-            bits |= CAP_SHADER_F16;
-        }
-        if self.subgroups {
-            bits |= CAP_SUBGROUPS;
-        }
-        if self.bgra8unorm_storage {
-            bits |= CAP_BGRA8UNORM_STORAGE;
-        }
-        bits
-    }
-
-    /// Enable the `shader-f16` capability (`enable f16;`).
-    #[must_use]
-    pub const fn with_f16(mut self) -> Self {
-        self.shader_f16 = true;
-        self
-    }
-
-    /// Enable the `subgroups` capability (`enable subgroups;`).
-    #[must_use]
-    pub const fn with_subgroups(mut self) -> Self {
-        self.subgroups = true;
-        self
-    }
-
-    /// Enable the `bgra8unorm-storage` capability.
-    #[must_use]
-    pub const fn with_bgra8unorm_storage(mut self) -> Self {
-        self.bgra8unorm_storage = true;
-        self
-    }
-
-    /// Set the negotiated `maxStorageBuffersPerShaderStage` limit (clamped to at least 8).
-    #[must_use]
-    pub const fn with_max_storage_buffers(mut self, limit: u32) -> Self {
-        self.max_storage_buffers_per_shader_stage = if limit < MIN_STORAGE_BUFFERS_PER_SHADER_STAGE
-        {
-            MIN_STORAGE_BUFFERS_PER_SHADER_STAGE
-        } else {
-            limit
-        };
-        self
-    }
-
     /// Emit WGSL `enable` directives for negotiated optional shader extensions.
     #[must_use]
-    pub fn directives(&self) -> String {
+    pub(crate) fn directives(&self) -> String {
         let mut out = String::new();
         if self.shader_f16 {
             out.push_str("enable f16;\n");
@@ -204,54 +112,29 @@ impl WgslCaps {
         }
         out
     }
-}
 
-/// Number of vertically adjacent samples each 2D compute invocation evaluates.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum VerticalRuns {
-    /// One sample per invocation.
-    #[default]
-    Single,
-    /// Four (`RUN_ROWS`) vertically adjacent samples per invocation, hoisting
-    /// X-invariant work when the 2D lattice height is a multiple of 4.
-    Multi,
-}
-
-impl VerticalRuns {
-    /// Target rows per 2D compute invocation.
-    #[must_use]
-    pub const fn rows(self) -> u32 {
-        match self {
-            Self::Single => 1,
-            Self::Multi => RUN_ROWS,
+    /// Check that the stage's storage-buffer binding count fits the device limit.
+    pub(crate) fn validate_storage_bindings(
+        &self,
+        bindings: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if bindings > self.max_storage_buffers_per_shader_stage as usize {
+            return Err(
+                "too many WebGPU storage buffer bindings for negotiated device limit".into(),
+            );
         }
+        Ok(())
     }
 }
 
 /// Explicit WGSL code-generation options independent of build-host platform `cfg`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct WgslOptions {
+pub(crate) struct WgslOptions {
     /// Negotiated WebGPU device capabilities.
-    pub caps: WgslCaps,
-    /// Vertical run strategy for 2D compute shaders.
-    pub runs: VerticalRuns,
+    pub(crate) caps: WgslCaps,
 }
 
 impl WgslOptions {
-    /// Set the negotiated WebGPU capabilities.
-    #[must_use]
-    pub const fn with_caps(mut self, caps: WgslCaps) -> Self {
-        self.caps = caps;
-        self
-    }
-
-    /// Set the vertical run strategy for compute shaders.
-    #[must_use]
-    pub const fn with_runs(mut self, runs: VerticalRuns) -> Self {
-        self.runs = runs;
-        self
-    }
-
     /// Emit a fullscreen triangle + fragment shader using these options.
     pub(super) fn pixels(
         &self,
@@ -266,6 +149,8 @@ impl WgslOptions {
             },
             arena,
         );
+        let storage_bindings = if dialect.args.is_storage() { 2 } else { 1 };
+        self.caps.validate_storage_bindings(storage_bindings)?;
         let directives = self.caps.directives();
         let args_decl = dialect.args.declaration(0);
         let shader = sample(arena, root, dialect, Sort::Word)?;
@@ -469,7 +354,6 @@ mod tests {
                 }
             );
             assert!(!storage.is_storage());
-            assert_eq!(storage.kind_flag(), 0);
             assert_eq!(
                 storage.declaration(0),
                 format!("@group(0) @binding(0) var<uniform> args: array<vec4f, {expected_vec4s}>;")
@@ -487,7 +371,6 @@ mod tests {
         let overflow = ArgsStorage::for_count(MAX_UNIFORM_FLOATS + 1);
         assert_eq!(overflow, ArgsStorage::Storage);
         assert!(overflow.is_storage());
-        assert_eq!(overflow.kind_flag(), KIND_ARGS_STORAGE);
         assert_eq!(
             overflow.declaration(1),
             "@group(0) @binding(1) var<storage,read> args: array<f32>;"
@@ -537,41 +420,35 @@ mod tests {
     }
 
     #[test]
-    fn wgsl_caps_round_trip_and_prepend_enable_directives() {
+    fn wgsl_caps_prepend_enable_directives_and_enforce_storage_limits() {
         let baseline = WgslCaps::default();
-        assert_eq!(baseline.feature_bits(), 0);
         assert_eq!(
             baseline.max_storage_buffers_per_shader_stage,
             MIN_STORAGE_BUFFERS_PER_SHADER_STAGE
         );
         assert_eq!(baseline.directives(), "");
+        assert!(baseline.validate_storage_bindings(8).is_ok());
+        assert!(baseline.validate_storage_bindings(9).is_err());
 
-        // Host limits below WebGPU's guaranteed minimum clamp to 8.
-        let clamped = WgslCaps::from_device_caps(CAP_SUBGROUPS, 4);
-        assert!(clamped.subgroups);
-        assert!(!clamped.shader_f16);
-        assert!(!clamped.bgra8unorm_storage);
-        assert_eq!(
-            clamped.max_storage_buffers_per_shader_stage,
-            MIN_STORAGE_BUFFERS_PER_SHADER_STAGE
-        );
-        assert_eq!(clamped.directives(), "enable subgroups;\n");
+        let subgroups_only = WgslCaps {
+            subgroups: true,
+            ..WgslCaps::default()
+        };
+        assert_eq!(subgroups_only.directives(), "enable subgroups;\n");
 
-        let full = WgslCaps::default()
-            .with_f16()
-            .with_subgroups()
-            .with_bgra8unorm_storage()
-            .with_max_storage_buffers(16);
-        assert_eq!(WgslCaps::from_device_caps(full.feature_bits(), 16), full);
+        let full = WgslCaps {
+            shader_f16: true,
+            subgroups: true,
+            max_storage_buffers_per_shader_stage: 16,
+        };
         assert_eq!(full.directives(), "enable f16;\nenable subgroups;\n");
+        assert!(full.validate_storage_bindings(16).is_ok());
+        assert!(full.validate_storage_bindings(17).is_err());
 
         let mut a = ExprArena::new();
         let x = a.push_var(0);
         let root = a.push_unary(OpKind::TruncToInt, x);
-        let wgsl = WgslOptions::default()
-            .with_caps(full)
-            .pixels(&a, root, &[])
-            .unwrap();
+        let wgsl = WgslOptions { caps: full }.pixels(&a, root, &[]).unwrap();
         assert!(
             wgsl.starts_with("enable f16;\nenable subgroups;\n@group(0) @binding(0) var<uniform>"),
             "{wgsl}"

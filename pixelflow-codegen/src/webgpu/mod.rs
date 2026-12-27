@@ -1,9 +1,8 @@
 //! Browser WebGPU compilation and execution parallel to `metal`.
-pub use crate::wgsl::{VerticalRuns, WgslCaps, WgslOptions};
 use crate::{
     backend::Backend,
-    wgsl::{ArgsStorage, TableBindings},
-    wgsl_compute::{ComputeKind, ComputeSpec},
+    wgsl::{ArgsStorage, TableBindings, WgslCaps, WgslOptions},
+    wgsl_compute::{ComputeKind, ComputeSpec, RUN_ROWS, VerticalRuns, decode_device_caps},
 };
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
 use std::ffi::CStr;
@@ -25,6 +24,7 @@ type Error = Box<dyn std::error::Error>;
 const KIND_SURFACE: u32 = 0;
 const KIND_COMPUTE_REAL: u32 = 1;
 const KIND_COMPUTE_WORD: u32 = 2;
+const KIND_ARGS_STORAGE: u32 = 1 << 8;
 const DIAGNOSTIC_BYTES: usize = 4096;
 
 #[link(wasm_import_module = "webgpu")]
@@ -75,19 +75,16 @@ fn diagnostic(message: &[u8]) -> Error {
         .into()
 }
 
-/// Query the negotiated capabilities of the browser WebGPU device.
-///
-/// Falls back to [`WgslCaps::default`] when device initialization fails;
-/// subsequent compilation reports the underlying adapter diagnostic.
-#[must_use]
-pub fn device_caps() -> WgslCaps {
+pub(crate) fn device_caps() -> Result<WgslCaps, Error> {
     let mut words = [0u32; 2];
     // SAFETY: `words` is a live writable two-word buffer for the synchronous bridge call.
     let ok = unsafe { pf_wg_caps(words.as_mut_ptr(), words.len()) };
     if ok == 0 {
-        return WgslCaps::default();
+        // Device setup failed (e.g. adapter unavailable); fall through so `pf_wg_link`
+        // reports the full host diagnostic rather than losing the error message.
+        return Ok(WgslCaps::default());
     }
-    WgslCaps::from_device_caps(words[0], words[1])
+    decode_device_caps(words[0], words[1])
 }
 
 /// WebGPU canvas presentation target owned by the browser platform driver.
@@ -147,6 +144,7 @@ struct WebGpuCompiler<'a> {
     table_words: &'a [f32],
     planes: &'a [usize],
     options: WgslOptions,
+    runs: VerticalRuns,
 }
 
 impl Backend for WebGpuCompiler<'_> {
@@ -167,7 +165,11 @@ impl Backend for WebGpuCompiler<'_> {
     }
 
     fn emit(&self, arena: &ExprArena, root: ExprId, shape: LatticeShape) -> Result<u32, Error> {
-        let args_flag = ArgsStorage::for_count(arena.uniforms().len()).kind_flag();
+        let args_flag = if ArgsStorage::for_count(arena.uniforms().len()).is_storage() {
+            KIND_ARGS_STORAGE
+        } else {
+            0
+        };
         let (kind, source) = match self.target {
             Target::Surface => (
                 KIND_SURFACE | args_flag,
@@ -188,6 +190,7 @@ impl Backend for WebGpuCompiler<'_> {
                         },
                         kind: compute_kind,
                         options: self.options,
+                        runs: self.runs,
                     }
                     .emit(arena, root)?,
                 )
@@ -528,22 +531,18 @@ impl<T> Program<T> {
             tables.push((start, len));
             table_words.extend_from_slice(data);
         }
-        let caps = device_caps();
-        let (options, workgroups) = match target {
-            Target::Surface => (
-                WgslOptions {
-                    caps,
-                    runs: VerticalRuns::Single,
-                },
-                [0, 0],
-            ),
+        let caps = device_caps()?;
+        let options = WgslOptions { caps };
+        let (runs, workgroups) = match target {
+            Target::Surface => (VerticalRuns::Single, [0, 0]),
             Target::Compute(_) => {
-                let options = WgslOptions {
-                    caps,
-                    runs: VerticalRuns::Multi,
+                let runs = if extent[1].is_multiple_of(RUN_ROWS) {
+                    VerticalRuns::Multi
+                } else {
+                    VerticalRuns::Single
                 };
-                let dispatch = crate::wgsl_compute::plan_grid(extent, options.runs)?;
-                (options, dispatch.workgroups())
+                let dispatch = crate::wgsl_compute::plan_grid(extent, runs)?;
+                (runs, dispatch.workgroups())
             }
         };
         let compiler = WebGpuCompiler {
@@ -552,6 +551,7 @@ impl<T> Program<T> {
             table_words: &table_words,
             planes: &planes,
             options,
+            runs,
         };
         let handle = compiler.compile(kernel, shape)?;
         Ok(Self {

@@ -2,8 +2,55 @@
 //! dispatched over. Apart from `webgpu`, which needs a browser, so that every
 //! host checks the source it emits.
 use crate::shader::{Sort, sample};
-use crate::wgsl::{COST_VECTOR, RUN_ROWS, TableBindings, VerticalRuns, Wgsl, WgslOptions};
+use crate::wgsl::{
+    COST_VECTOR, MIN_STORAGE_BUFFERS_PER_SHADER_STAGE, TableBindings, Wgsl, WgslCaps, WgslOptions,
+};
 use pixelflow_ir::{ExprArena, ExprId};
+
+/// Number of vertically adjacent samples evaluated per thread when multi-row runs are active.
+pub(crate) const RUN_ROWS: u32 = 4;
+
+/// Feature bit for WebGPU `shader-f16` (`enable f16;`), shared across the `webgpu` WASI bridge.
+pub(crate) const CAP_SHADER_F16: u32 = 1 << 0;
+
+/// Feature bit for WebGPU `subgroups` (`enable subgroups;`), shared across the `webgpu` WASI bridge.
+pub(crate) const CAP_SUBGROUPS: u32 = 1 << 1;
+
+/// Decode capabilities reported across the `webgpu` WASI bridge.
+///
+/// Fails loudly if `max_storage_buffers` is below WebGPU's guaranteed minimum
+/// (`8`), rather than silently clamping an invalid host reply.
+pub(crate) fn decode_device_caps(
+    feature_bits: u32,
+    max_storage_buffers: u32,
+) -> Result<WgslCaps, Box<dyn std::error::Error>> {
+    if max_storage_buffers < MIN_STORAGE_BUFFERS_PER_SHADER_STAGE {
+        return Err(format!(
+            "invalid WebGPU maxStorageBuffersPerShaderStage: {max_storage_buffers} \
+             (minimum is {MIN_STORAGE_BUFFERS_PER_SHADER_STAGE})"
+        )
+        .into());
+    }
+    Ok(WgslCaps {
+        shader_f16: (feature_bits & CAP_SHADER_F16) != 0,
+        subgroups: (feature_bits & CAP_SUBGROUPS) != 0,
+        max_storage_buffers_per_shader_stage: max_storage_buffers,
+    })
+}
+
+/// Number of vertically adjacent samples each 2D compute invocation evaluates.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum VerticalRuns {
+    /// One sample per invocation.
+    #[default]
+    Single,
+    /// Four (`RUN_ROWS`) vertically adjacent samples per invocation when the 2D
+    /// lattice height is a multiple of 4. Unlike Metal's cost-modeled
+    /// `Grid::Runs`, this lifts only the scalar `x` coordinate out of the loop;
+    /// hoisting any further x-only work inside `shader.body` relies on the GPU
+    /// shader compiler.
+    Multi,
+}
 
 #[must_use]
 pub(crate) fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
@@ -116,6 +163,7 @@ pub(super) struct ComputeSpec<'a> {
     pub(super) bindings: TableBindings<'a>,
     pub(super) kind: ComputeKind,
     pub(super) options: WgslOptions,
+    pub(super) runs: VerticalRuns,
 }
 
 impl ComputeSpec<'_> {
@@ -125,7 +173,7 @@ impl ComputeSpec<'_> {
         root: ExprId,
     ) -> Result<String, Box<dyn std::error::Error>> {
         let [w, h] = self.extent;
-        let dispatch = plan_grid(self.extent, self.options.runs)?;
+        let dispatch = plan_grid(self.extent, self.runs)?;
         let mut declarations = String::new();
         for p in 0..self.bindings.planes.len() {
             use std::fmt::Write;
@@ -141,6 +189,11 @@ impl ComputeSpec<'_> {
             ComputeKind::WordPixels => (Sort::Word, "u32", "0.5"),
         };
         let dialect = Wgsl::for_arena(self.bindings, arena);
+        let storage_bindings =
+            self.bindings.planes.len() + if dialect.args.is_storage() { 3 } else { 2 };
+        self.options
+            .caps
+            .validate_storage_bindings(storage_bindings)?;
         let directives = self.options.caps.directives();
         let args_decl = dialect.args.declaration(1);
         let shader = sample(arena, root, dialect, sort)?;
@@ -168,6 +221,8 @@ impl ComputeSpec<'_> {
                 thread_rows,
                 ..
             } => Ok(format!(
+                // Only `x` is lifted out of the row loop here; `shader.body` stays
+                // inside it, so hoisting any x-only work relies on the GPU driver.
                 "{header}@compute @workgroup_size({WORKGROUP_2D_X}, {WORKGROUP_2D_Y}) \
                  fn collapse(@builtin(global_invocation_id) gid: vec3u) {{\n\
                  if (gid.x >= {w}u || gid.y >= {thread_rows}u) {{ return; }}\n\
@@ -221,6 +276,7 @@ pub(super) fn compute(
         bindings,
         kind,
         options: WgslOptions::default(),
+        runs: VerticalRuns::Single,
     }
     .emit(arena, root)
 }
@@ -228,7 +284,7 @@ pub(super) fn compute(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wgsl::{MAX_UNIFORM_FLOATS, WgslCaps};
+    use crate::wgsl::MAX_UNIFORM_FLOATS;
     use pixelflow_ir::{
         OpKind,
         arena::{BufferDecl, BufferIdentity},
@@ -567,7 +623,6 @@ mod tests {
         let sum = a.push_binary(OpKind::Add, x, y);
         let root = a.push_unary(OpKind::TruncToInt, sum);
 
-        let multi = WgslOptions::default().with_runs(VerticalRuns::Multi);
         assert_eq!(
             plan_grid([960, 540], VerticalRuns::Multi).unwrap(),
             DispatchGrid::Grid2D {
@@ -583,7 +638,8 @@ mod tests {
                 planes: &[],
             },
             kind: ComputeKind::WordPixels,
-            options: multi,
+            options: WgslOptions::default(),
+            runs: VerticalRuns::Multi,
         }
         .emit(&a, root)
         .unwrap();
@@ -617,7 +673,8 @@ mod tests {
                 planes: &[],
             },
             kind: ComputeKind::WordPixels,
-            options: multi,
+            options: WgslOptions::default(),
+            runs: VerticalRuns::Multi,
         }
         .emit(&a, root)
         .unwrap();
@@ -732,9 +789,13 @@ mod tests {
             let u = a.push_uniform(slot);
             acc = a.push_binary(OpKind::Add, acc, u);
         }
-        let options = WgslOptions::default()
-            .with_caps(WgslCaps::default().with_f16().with_subgroups())
-            .with_runs(VerticalRuns::Multi);
+        let caps = decode_device_caps(CAP_SHADER_F16 | CAP_SUBGROUPS, 16).unwrap();
+        assert!(caps.shader_f16 && caps.subgroups);
+        assert_eq!(caps.max_storage_buffers_per_shader_stage, 16);
+        // Host reports below WebGPU's guaranteed minimum of 8 fail loudly.
+        assert!(decode_device_caps(0, 7).is_err());
+        assert!(decode_device_caps(CAP_SUBGROUPS, 0).is_err());
+
         let wgsl = ComputeSpec {
             extent: [16, 8],
             bindings: TableBindings {
@@ -742,7 +803,8 @@ mod tests {
                 planes: &[],
             },
             kind: ComputeKind::RealIndices,
-            options,
+            options: WgslOptions { caps },
+            runs: VerticalRuns::Multi,
         }
         .emit(&a, acc)
         .unwrap();
@@ -758,6 +820,51 @@ mod tests {
         );
         assert!(wgsl.contains("args[0u][3u]"), "{wgsl}");
         assert!(wgsl.contains("args[1u][1u]"), "{wgsl}");
+
+        // Exceeding negotiated storage-buffer capacity fails loudly at emission time.
+        let too_many_planes = [0, 1, 2, 3, 4, 5, 6];
+        let mut planes_arena = ExprArena::new();
+        let px = planes_arena.push_var(0);
+        let py = planes_arena.push_var(1);
+        let mut psum = px;
+        for _ in 0..too_many_planes.len() {
+            let slot = planes_arena.declare_buffer(BufferDecl {
+                id: BufferIdentity::mint(),
+                width: 4,
+                height: 2,
+            });
+            let g = planes_arena.push_gather(slot, px, py);
+            psum = planes_arena.push_binary(OpKind::Add, psum, g);
+        }
+        let plane_tables = [(0, 8); 7];
+        assert!(
+            ComputeSpec {
+                extent: [4, 2],
+                bindings: TableBindings {
+                    tables: &plane_tables,
+                    planes: &too_many_planes,
+                },
+                kind: ComputeKind::RealIndices,
+                options: WgslOptions::default(), // limit = 8; 7 planes + out + tables = 9 > 8
+                runs: VerticalRuns::Single,
+            }
+            .emit(&planes_arena, psum)
+            .is_err()
+        );
+        assert!(
+            ComputeSpec {
+                extent: [4, 2],
+                bindings: TableBindings {
+                    tables: &plane_tables,
+                    planes: &too_many_planes,
+                },
+                kind: ComputeKind::RealIndices,
+                options: WgslOptions { caps }, // limit = 16; 7 + 2 = 9 <= 16
+                runs: VerticalRuns::Single,
+            }
+            .emit(&planes_arena, psum)
+            .is_ok()
+        );
 
         // Over 64 KiB of scalar uniforms falls back to read-only storage.
         let mut large = ExprArena::new();
@@ -813,7 +920,8 @@ mod tests {
                 planes: &[],
             },
             kind: ComputeKind::RealIndices,
-            options: WgslOptions::default().with_runs(VerticalRuns::Multi),
+            options: WgslOptions::default(),
+            runs: VerticalRuns::Multi,
         }
         .emit(&a, root)
         .unwrap();

@@ -400,7 +400,6 @@ pub mod metal_bench {
 pub mod web;
 
 mod wgsl;
-pub use wgsl::{ArgsStorage, VerticalRuns, WgslCaps, WgslOptions};
 #[cfg(any(test, target_arch = "wasm32"))]
 mod wgsl_compute;
 pub use error::CompileError;
