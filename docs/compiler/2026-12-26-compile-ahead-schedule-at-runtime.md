@@ -928,10 +928,9 @@ name the verbs.
 test, no regret figure and no precision certificate. Is a default
 acceptable, and which?
 
-**J4. One form per artifact.** §5.2 chooses the extracted form once and
-reports its regret, because shipping two forms is speculative code and
-breaks L2's equality. Confirm that this is the trade you intend. R4
-measures what it costs.
+**J4. One form per artifact. Decided: yes** (JP, 2026-12-26). §5.2 chooses
+the extracted form once and reports its regret, because shipping two forms
+is speculative code and breaks L2's equality. R4 measures what it costs.
 
 **J5. The two gates of §10.5.** I recommend no loss beyond measurement
 noise for gate 1 at the reference point, and 3% for gate 2.
