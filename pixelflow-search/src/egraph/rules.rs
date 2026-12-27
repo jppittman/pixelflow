@@ -184,6 +184,7 @@ pub struct RuleSet {
     rules: Arc<Vec<Box<dyn Rewrite>>>,
     ids: Arc<Vec<RuleId>>,
     fingerprint: Fingerprint,
+    pub(super) contractions_only: bool,
 }
 
 impl RuleSet {
@@ -233,6 +234,9 @@ impl RuleSet {
         let ids: Vec<RuleId> = rules.iter().map(|r| RuleId::of(r.as_ref())).collect();
         let id_bytes: Vec<u8> = ids.iter().flat_map(|id| id.0.to_le_bytes()).collect();
         Self {
+            contractions_only: rules
+                .iter()
+                .all(|r| crate::math::laws::pointwise_contraction(r.as_ref())),
             rules: Arc::new(rules),
             ids: Arc::new(ids),
             fingerprint: Fingerprint(fnv1a64(&id_bytes)),

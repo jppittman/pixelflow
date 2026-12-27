@@ -65,6 +65,27 @@ mod tests {
     }
 
     #[test]
+    fn a_contraction_chain_spends_the_budget_on_new_proofs() {
+        let shape = LatticeShape::POINT;
+        let mut search = optimizer(SearchModel::production(), shape)
+            .budget(crate::egraph::Budget::Applications(32));
+        let mut graph = search.fresh_graph();
+        let one = graph.add(ENode::constant(1.));
+        let mut alpha = one;
+        // Each layer needs the preceding one to become one.
+        for i in 0..8 {
+            let x = graph.add(ENode::Var(i % 2));
+            let w = graph.add(ENode::apply(Sin, &[x]));
+            let delta = graph.add(ENode::apply(Sub, &[one, alpha]));
+            let weighted = graph.add(ENode::apply(Mul, &[delta, w]));
+            alpha = graph.add(ENode::apply(Add, &[alpha, weighted]));
+        }
+        let stats = explore(&mut search, &mut graph, alpha);
+        assert_eq!(graph.find(alpha), graph.find(one), "{stats:?}");
+        assert!(stats.applications <= 32);
+    }
+
+    #[test]
     fn a_guard_can_find_its_exact_arm_after_a_child_merges() {
         let shape = LatticeShape::POINT;
         let mut search = optimizer(SearchModel::production(), shape);

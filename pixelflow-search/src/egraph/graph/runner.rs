@@ -1389,8 +1389,20 @@ impl Saturation {
             {
                 return ScanStop::Refresh;
             }
+            let preview = self.graph.predict_rewrite(&proposal.action, &mut pending);
+            // In a contraction vocabulary a repeat with the very same
+            // representative is already proved. It creates no nodes and
+            // cannot unlock a later binding. Do not charge an application
+            // or record credit for it. Mixed vocabularies retain their
+            // existing event ordinals for replay and training.
+            if self.rules.contractions_only
+                && preview.minted.is_empty()
+                && preview.root == Some(self.graph.find(target.class_id))
+            {
+                return ScanStop::Completed;
+            }
             let next = estimated
-                .checked_add(self.graph.predicted_growth(&proposal.action, &mut pending))
+                .checked_add(preview.minted.len())
                 .expect("class estimate overflow");
             if next > ceilings.minted {
                 // In a joint frontier there is no next rule batch. A later

@@ -272,35 +272,37 @@ pub(crate) const LAWS: &[Law] = &[
     },
 ];
 
+/// A projection onto a matched port or zero has no new internal nodes.
+pub(crate) fn pointwise_contraction(r: &dyn Rewrite) -> bool {
+    use pixelflow_ir::{ExprData, Lit};
+    let mut a = ExprArena::new();
+    let (Some(lhs), Some(rhs)) = (r.lhs_template(&mut a), r.rhs_template(&mut a)) else {
+        // Computed rules have no declarative contraction certificate.
+        return false;
+    };
+    matches!(
+        *a.at(rhs),
+        ExprData::Var(_) | ExprData::Const(Lit::Real(0.))
+    ) && a.at(lhs).descendants().all(|n| {
+        matches!(
+            *n,
+            ExprData::Var(_) | ExprData::Const(_) | ExprData::Op(Add | Sub | Mul | If)
+        )
+    })
+}
+
 /// At frame scope a contraction may return an existing input or zero.
 /// The patterns consume only pointwise operations, so a captured term
 /// stays at its original binder depth. Use the same compiled declarations
 /// and binding guards as ordinary saturation, including symmetric ports.
 pub(crate) fn frame() -> &'static crate::egraph::RuleSet {
     use crate::egraph::RuleSet;
-    use pixelflow_ir::{ExprData, Lit};
     use std::sync::LazyLock;
 
     static FRAME: LazyLock<RuleSet> = LazyLock::new(|| {
         let rules = super::all_math_rules()
             .into_iter()
-            .filter(|r| {
-                let mut a = ExprArena::new();
-                let (Some(lhs), Some(rhs)) = (r.lhs_template(&mut a), r.rhs_template(&mut a))
-                else {
-                    // Computed rules have no declarative contraction certificate.
-                    return false;
-                };
-                matches!(
-                    *a.at(rhs),
-                    ExprData::Var(_) | ExprData::Const(Lit::Real(0.))
-                ) && a.at(lhs).descendants().all(|n| {
-                    matches!(
-                        *n,
-                        ExprData::Var(_) | ExprData::Const(_) | ExprData::Op(Add | Sub | Mul | If)
-                    )
-                })
-            })
+            .filter(|r| pointwise_contraction(r.as_ref()))
             .collect();
         RuleSet::new(rules)
     });
