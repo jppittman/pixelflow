@@ -4,7 +4,13 @@
 Verified against `fae879758` (origin/main, with #1689 and #1692 merged).
 The measurements in §3 were taken at `c092108f9`, before #1692.
 
-**Revision 2, same day.** JP's direction on the first draft is recorded in
+**Revision 3, same day.** An independent review of the first draft
+returned "adopt with changes". Its ten points are answered where they
+apply and indexed in §15. JP named the method behind "AC": the
+Ashenhurst–Curtis decomposition (§7). The largest change is §5.4:
+decisions are coupled, and the artifact represents them in groups.
+
+**Revision 2.** JP's direction on the first draft is recorded in
 §1.1. It confirms the recommendation and sharpens three things, which are
 new sections: the run-time step is a projection with a stated budget (§6),
 the ABI carries what that projection reads (§7), and the release question
@@ -57,7 +63,7 @@ JP's, until he confirms them.
 | "extraction ahead of time too" | No search of any kind at run time: no saturation, no extraction, no placement search, no emission. | Already the recommendation. §6 makes it a budget. |
 | "a kind of projection at runtime" | Scheduling is evaluation of data derived at bake against the actual shape and target, then linking. | §6 |
 | "the derivative information" | Three things, and they turn out to be one family. §6.2 | §6.2 |
-| "AC in the ABI" | Unclear from dictation. Designed for the first reading; the others are costed. | §7.3 |
+| "AC in the ABI" | Since clarified by JP: the factorization and the dependency information, derived by Ashenhurst–Curtis decomposition. | §7 |
 
 ## 2. Every path from a kernel to machine code
 
@@ -238,8 +244,8 @@ alone.
 | Noun | Meaning |
 |---|---|
 | Kernel `k` | `⟦k⟧ : D × U → T`. A function of coordinates and frame uniforms. Unchanged from [DENOTATION §1](../DENOTATION.md). |
-| Target `t` | One of the ISA tiers. Fixes the price vector `w` and the instruction semantics. |
-| Schedule point `s` | The values fixed for the life of a plan: the extent and every schedule parameter. `s = (W, H, N₁ … N_k)`. |
+| Target `t` | An ISA tier and a set of optional features. Fixes the price vector `w` and the instruction semantics. On x86-64 that is four targets today, not two: AVX2 and AVX-512, each with or without GFNI (`isa/mod.rs:182-222`, `:473-475`). |
+| Schedule point `s` | Every value fixed for the life of a plan. The extent, every schedule parameter, and the host facts known at start-up that a traversal depends on: `s = (W, H, N₁ … N_k, workers, …)`. |
 | Domain `Δ` | The set of schedule points an artifact promises to serve. A box: `W₀ ≤ W ≤ W₁`, and so on. An upper end may be unbounded. |
 | Implementation `i` | Code that computes `⟦k⟧` on any lattice of extent in `Δ`, with a price `C_i : Δ → ℕ`, a polynomial in `s`. |
 | Compiled kernel `𝒜` | A finite family `I` of implementations of the same kernel for the same target, and a selector `σ : Δ → I`. |
@@ -279,11 +285,33 @@ the reason.
 | | Law | Why it holds |
 |---|---|---|
 | L1 | `μ(bake(f ∘ g)) ≈ μ(bake(f)) ∘ μ(bake(g))` within the documented tolerance | `μ ∘ bake = ⟦·⟧` by the optimizer's soundness, and `⟦·⟧` is a homomorphism. Composing compiled kernels and compiling the composition agree because both equal the composition of the meanings. |
-| L2 | `μ(schedule(𝒜, s)) = μ(𝒜)` at `s`, for every `s ∈ Δ` | `σ` selects among members that all denote `⟦k⟧`. |
+| L2 | `μ(schedule(𝒜, s)) ≈ μ(𝒜)` at `s`, for every `s ∈ Δ`, within the documented per-operation tolerance | `σ` selects among members that each denote `⟦k⟧` within tolerance. |
+| L2′ | Within one plan, every entry that covers part of one frame is lowered from one selected expression | So no seam is visible inside a frame. This is how exact band coverage already works ([linked scenes](2026-12-24-linked-cpu-scenes.md), "Exact band coverage"). |
 | L3 | `schedule` and `collapse` never call `bake` | By type: neither takes a `Kernel`. |
 | L4 | Equal source, domain, target and compiler give equal bytes | Budgets are counts of rule applications, never wall time. Ties break by a fixed order. |
 | L5 | `link` returns an artifact or names what is missing | No path from a refused link to `bake`. |
 | L6 | Outside `Δ`, `schedule` is a named refusal | `Δ` is part of the artifact. |
+
+**L2 is a tolerance law, on purpose.** Two retained members may be
+different extracted forms, so a resize across a breakpoint can change low
+bits. The as-if contract already says two compilations agree only within
+tolerance. The alternative is to retain only pure traversal changes, which
+evaluate one form and are bit-exact. That would forbid row-moving rewrites
+such as the `sin(X+Y)` separation, which are the reason to have the
+mathematics. So the law is stated at tolerance, L2′ keeps a single frame
+seamless, and the first implementation retains traversal changes only,
+because those are all the tree produces today.
+
+**Which laws hold in code today.**
+
+| Law | Status at `fae879758` |
+|---|---|
+| L1, L2 | Hold, by the existing oracle tests. |
+| L2′ | Holds for band and tail on the JIT path. Not checked for span against point entries of a linked plan. |
+| L3 | Holds for linked plans; pinned by §12 step 0. False for live scenes. |
+| L4 | **Unproven.** `aot::compile` shares one `RowSearch` across tiers, and `PF_PRICING` is read from the build environment (`isa/named_rows.rs:16`) without entering any digest. Step 3. |
+| L5 | Holds for KernelRef objects. The scene archive loader is `unsafe` and checks nothing. Step 3. |
+| L6 | **No code.** `SpanPlan::schedule` accepts any non-zero extent (`spans.rs:304`). Step 4. |
 
 L1 is free, and that matters. It would be a strong obligation on a link-time
 operation that combined artifacts. Here it is discharged at build, by the
@@ -362,7 +390,7 @@ too much:
 
 | Decision | Why |
 |---|---|
-| Which equalities hold (saturation) | Depends on the term and the rules. The saturation cache key already excludes extent and prices (`runtime.rs:1401`). |
+| Which equalities hold (saturation) | Depends on the term and the rules. The saturation cache key excludes extent and prices (`runtime.rs:1401`). **This is invariance for a fixed term.** Producer placement chooses the terms, and it is a dependent decision (below). §3 shows the consequence: under `Automatic` a resize re-places, hands saturation 18 new terms, and misses 18 times. Saturation is schedule-invariant only after placement is fixed. |
 | Variance of every class, and so where work is hoisted | A property of the term ([DENOTATION §7](../DENOTATION.md)). The schedule changes how often a row is visited, never which row a value belongs to. |
 | Choice between forms whose `δ` passes the corner test | The theorem. This covers every choice that only removes work within a row, and every choice that moves work to a coarser row without adding any elsewhere. |
 | Derivative lowering | Symbolic, after composition. Composition is complete at bake. |
@@ -374,10 +402,11 @@ too much:
 
 | Decision | The polynomial | Where it exists today |
 |---|---|---|
+| **Producer placement:** which sub-kernels are cut out as producers at all. Every other decision, and saturation's input, is downstream of it. | The sum of the materialization rows below, over the chosen set | `Plan::frame` → `Frontier::frame`, per extent on the JIT path; once, at the reference extent, in a linked scene |
 | Evaluate a narrower-variance producer directly, or fill a strip or plane and read it | `direct = W H (b + N p)`; `strip = a + W (b + N p + t) + W H r` | `uniform_strip.rs`, one X-only fold; frame placement at bake |
 | A row-moving rewrite, such as separating `sin(X+Y)` | 1 `sin` at `XY`, against 2 `mul` at `XY` plus `sin`, `cos` at `X` and at `Y` | the separation experiment only |
 | How to cover the width remainder: points, or an overlapping span | `H·r·point + text` against `H·span` | `bands.cover`, `spans.rs:299` |
-| Band height and worker split | linear in `H` | `band_cover` `images.rs:129` |
+| Band height and worker split | Linear in `H` and in the worker count, which is a host fact in `s`. A split is a division, so it is stored with the denominator cleared: `H ≥ rows · workers`. | `band_cover` `images.rs:129` |
 
 Every dependent decision is a choice of *traversal*, or a rewrite that
 exists only to enable one. Ordinary algebra is invariant. That is the
@@ -410,25 +439,73 @@ run on the **root**, with every sharing visible, against the build's joint
 selection: for each alternative the extractor weighed, `δ` is the change in
 the whole root's price with the rest of the selection held fixed.
 
-This gives the guarantee the extractor gives today and no more: no single
-swap improves the selection, now at every `s ∈ Δ` rather than at one extent.
+**Decisions are coupled, and this is the central problem.** The first
+draft claimed that no single swap improves the selection at every `s`.
+The review refuted it. Form `a₁` wins because it reuses a term that a
+directly evaluated producer computes per pixel. When the schedule fills a
+strip instead, that term is no longer per pixel, and `a₂` wins. A decision
+classified as invariant against one state of its neighbour is not
+invariant against the other.
 
-**How large it gets.** Decisions that share no producer and no reader are
-independent: `k` of them cost `k` inequalities. But each combination of
-materialized producers needs its own residual code, so `k` independent
-binary decisions want `2^k` residuals. That is the real bound, and it is on
-code size. The treatment is the one linked scenes already use: producer
-selection is fixed at a reference extent, plus at most one guarded variant.
-The mathematics adds what was missing, a number for what freezing costs:
+So decisions are represented jointly. Let `z ∈ {0,1}^D` be the retained
+binary decisions. The root's price is a function of both `z` and `s`, and
+any such function has a unique expansion
 
 ```text
-regret(decision) = max over corners of Δ of (p_frozen − p_alternative), where positive
+P(z, s) = Σ over T ⊆ {1 … D} of  a_T(s) · Π_{i ∈ T} z_i
 ```
 
-The corner theorem makes that exact for multilinear prices. A decision is
-retained when its regret exceeds a threshold and frozen otherwise, and the
-bake reports every frozen decision with its regret. The cap on variants is a
-policy with a measured cost. It is never a silent truncation.
+with each `a_T` a polynomial in `s`. Decisions `i` and `j` **interact**
+when some `a_T` with both in `T` is not zero. The interaction graph's
+connected components are the **coupled groups**, and `P` is a sum over
+groups, so
+
+```text
+argmin over z of P(z, s)  =  the groups' own argmins, taken independently
+```
+
+That identity is exact. It is what keeps the projection closed-form:
+
+- A group of `g` decisions has `2^g` joint alternatives. The artifact
+  holds one price polynomial per joint alternative, and linked code for
+  each one that is retained.
+- At a schedule point the projection evaluates each group's polynomials
+  and takes the least. No group reads another.
+- The classification of §5.3 is applied per joint alternative: one is
+  dropped when another in its group never costs more on `Δ`, by the corner
+  test on their difference. That is sufficient to drop and never wrong. An
+  alternative that is never the least without being beaten by any single
+  rival is kept, which costs space and nothing else.
+
+**The bound.** Group size is capped at `G`, so a group costs at most `2^G`
+polynomials and code variants. `G = 3` is eight. The interaction graph is
+found without pricing every pair: two decisions can interact only if they
+share a producer, share a reader, or one lies in the other's cone, and the
+extractor's reach sets already answer that. This over-approximates the
+graph, which makes groups larger and never wrong.
+
+**What is given up.** A group larger than `G` is cut down by *freezing*
+decisions at their reference value until every remaining group fits.
+Freezing has a price, and it can be bounded exactly even though it cannot
+be computed exactly. For a frozen set, write `proj(z)` for `z` with the
+frozen decisions forced. Then at every `s`
+
+```text
+regret(s) = min over frozen z of P − min over all z of P
+          ≤ max over z of ( P(proj(z), s) − P(z, s) )
+```
+
+Each difference on the right is one polynomial, so for multilinear prices
+its maximum over `Δ` is at a corner. The bake reports that number for
+every frozen decision. The first draft's per-decision regret was a lower
+bound, as the two-strips example shows; this is an upper bound, and it is
+the one to report.
+
+The guarantee is therefore: at every `s ∈ Δ`, the projection returns the
+cheapest of the retained joint alternatives, and the selection is within
+the reported bound of the cheapest of all the alternatives the extractor
+weighed. It is not a global optimum. The extractor never promised one
+([DENOTATION §8](../DENOTATION.md), law 5).
 
 ### 5.5 What cannot be decided ahead of time
 
@@ -437,7 +514,8 @@ policy with a measured cost. It is never a silent truncation.
 | Derivative under a warp | `(Dwrt f).at(g)` means `∂(f ∘ g)`, which needs `f`'s body | Compose before baking. At a closed root this is today's behaviour and costs nothing. A unit linked opaquely refuses `Dwrt` by name (`OptimizationError::OpaqueRef` in #1692). |
 | Target-divergent folds | The build host's answer is the wrong value on the target | Leave them unfolded. A constant expression sits in row `∅`, visited once per call. The cost is a handful of instructions per frame. |
 | Host ISA | Known at process start | One set of entries per tier of the target architecture, as `aot::compile` emits now. The loader takes the host's tier or refuses. Roughly doubles text on x86-64. |
-| Run-time fold bounds | A count arrives at setup | The count is a schedule parameter. One loop serves every count; the price is a polynomial in it. Computed or triangular bounds are refused by `OperationSummary::symbolic` today. |
+| Run-time fold bounds | A count arrives at setup | The count is a schedule parameter. One loop serves every count; the price is a polynomial in it. |
+| Computed or triangular fold bounds | The trip count is a function of other values, so the price is not a polynomial in an argument. `OperationSummary::symbolic` refuses it. | The *code* is unaffected: one loop serves any count. Only the price is. The bake takes a declared estimate of the trips, every decision whose price reads it is frozen, and the bake reports them. The kernel is not refused. |
 | Extent-dependent tiling | The extent arrives at setup | Entries at a fixed span and a point; the cover is an inequality. |
 | Precision rows | An interval certificate over `X ∈ [0, W)` depends on `W` | `Δ` bounds `W`. Outside it, L6. |
 | A description that does not exist until run time: text the user types, a font or SVG loaded from disk, a level built from data | There is nothing to bake | Either the varying part is *data* (a table and a count, bound like any argument) so one baked kernel serves every instance, or the application calls `bake` itself, visibly. §13, J1. |
@@ -541,7 +619,7 @@ is held in three ways:
    `pixelflow-search`. The loop bounds above are then facts about what the
    function can reach.
 2. **By count, in CI.** §12 step 0's test: no request to either compiler
-   cache. Step 2 extends it to a real scene.
+   cache and no emission started. Step 2 extends it to a real scene.
 3. **By the clock, in a report.** Step 2's `cold_start` report: 10,000
    `schedule` calls cycling through extents, median and 99th percentile,
    and `link` over 100 fresh processes, per tier, written to
@@ -550,12 +628,65 @@ is held in three ways:
 
 ## 7. What the ABI carries, and who reads it
 
+### 7.0 The factorization is an Ashenhurst–Curtis decomposition
+
+JP's "AC" is the Ashenhurst–Curtis decomposition (Ashenhurst, *The
+Decomposition of Switching Functions*, 1957; Curtis, *A New Approach to the
+Design of Switching Circuits*, 1962). Split a function's inputs into a
+**bound set** `B` and a **free set** `F`. The function decomposes as
+
+```text
+f(B, F) = g(h(B), F)
+```
+
+exactly when its decomposition chart, with one column per assignment of
+`B` and one row per assignment of `F`, has few distinct columns. The number
+of distinct columns is the **column multiplicity** `μ`, and `h` needs only
+enough outputs to name `μ` values. Two bound assignments share a code when
+their cofactors on the free inputs agree.
+
+This is what a dependency row and a producer are. The bound set is a set
+of coordinates, `h` is the producer, its codomain is the strip or plane,
+`g` is the residual that reads it, and `μ` is the number of cells the
+plane needs. A value in row `X` is the decomposition with `B = {X}` and `h`
+the identity; a joint coordinate `x + s·y` is one with `B = {x, y}` and
+`μ ≤ W + s(H − 1)`, far fewer than `W·H`. `μ` is a function of the extent,
+so it is a polynomial in `s`, and it is the storage term of the price in
+§5.1.
+
+**What the tree builds is narrower than Ashenhurst–Curtis, and says so.**
+No decomposition chart is built and no column multiplicity is computed.
+Each implementation proves a *sufficient* cut structurally, and bounds `μ`
+from above:
+
+| Cut | Bound set, and the code `h` | Proof | Where |
+|---|---|---|---|
+| Axis projection | A subset of `{X, Y}`; `h` is the identity | Variance: the value does not read the other axis | `pixelflow-ir/src/variance.rs`; the four rows of `OperationMatrix` |
+| Joint coordinate | `{x, y}`; `h = a + b·x + c·y` with `c = s·b` | Every path into the residual crosses the code; exact arithmetic on the extended grid | [joint coordinate classes](2026-12-25-joint-coordinate-classes.md); `runtime/tiles/coordinates/` |
+| Bounded labels | `{x, y}`; at most two bounded integer labels | Every non-constant path crosses a label | `runtime/tiles/coordinates/bake/nonlinear.rs` |
+| Word keys | At most five input bits; `h` is linear over GF(2) | Exhaustive over all assignments in one packed word; tested on all 65,536 functions of four inputs | `egraph/quotient/keys.rs`; [word cofactors](2026-12-26-word-cofactors.md) |
+| Guard cofactors | Up to five predicates | Exact Boolean cofactors | `runtime/tiles/cofactor.rs` |
+
+The joint-coordinate note states the limit itself: the proof gives a
+sufficient partition, and distinct codes can still produce identical
+colours. So the tree finds decompositions Ashenhurst–Curtis would find, by
+proof rather than by chart, and misses any whose only evidence is the
+chart. Only the word-key case is exhaustive, and only up to five bits.
+
+Two neighbours are not this method and should not be called it.
+[Factoring as a port projection](2026-12-23-factoring-as-a-port-projection.md)
+is how the matcher recognises `xy + zx`; its closing paragraph separates
+itself from lattice factoring. The separation pass (`math/separation.rs`)
+finds `f(X, Y) = Σ uᵢ(X) vᵢ(Y)` from the rank of a matrix of mixed
+derivatives. That is the real-valued cousin, rank in place of column
+multiplicity, and it is an experiment under the provenance journal.
+
+### 7.1 The fields
+
 The rule: **every field below has a named reader on the run-time path or
 in a parent's bake, and a test that fails when the field is perturbed.** A
 field nothing reads is deleted, which is the state the contract's cost
 matrix was in before #1692 gave it one build-time reader.
-
-### 7.1 The fields
 
 | Field | Contents | Read by | Today |
 |---|---|---|---|
@@ -563,9 +694,9 @@ matrix was in before #1692 gave it one build-time reader.
 | Domain `Δ` | The box of extents and counts the unit serves | `schedule` (L6 refusal) | Absent. `ExtentSpec::Fixed` only. |
 | Entries | Per tier: span and point entries, producer entries, each with its entry shape | `link` (selects the host tier or refuses) | One `Collapse` entry per fixed extent. `ExtentSpec::Dynamic` reserved. |
 | Price rows | The contracted rows `c = M w` **of the emitted residual**, symbolic in the counts (`LinkedRows`), and the identity of the price checkpoint `w` | `schedule`; a parent's bake, through `LinkOracle` | A constant matrix of the *source* term, default trips baked in. The scene archive has the right thing, outside the ABI. |
-| Dependency rows | Result variance; per producer, the coordinate bits it reads | The plane cache (identity of a resident plane); a parent's bake (pullback) | `DependencySummary { variance, cofactors }`: result only. |
-| Decisions | An ordered list. Each: coefficients of `δ` in shifted variables, and the variant on each side | `schedule` | One, `bands.cover`, in the scene archive. |
-| Tables and planes | Immutable table bytes; plane shapes, demand windows, gates | `link`; the plane cache | Scene archive, and out of band for svg. |
+| **Factorization** | The decomposition of §7.0, as a list of cuts. Each cut: its bound set (which coordinate bits and fold indices `h` reads), the entry that computes `h`, its codomain size `μ` as a polynomial in `s`, its demand window and gates, and the edges by which the residual or another cut reads it. | `schedule` (plane shapes and storage price at this extent); the plane cache (a resident plane is identified by its cut and the bits of the bound coordinates); a parent's bake (pullback through an argument map) | `DependencySummary { variance, cofactors: [Variance; 2] }` (`v1alpha1.rs:575-581`): the axis projection of the *result* only. The scene archive's `ProgramLayout` has the cuts, outside the ABI. |
+| Decisions | The coupled groups of §5.4. Per group: one price polynomial per retained joint alternative, in shifted variables, and the entries each alternative uses | `schedule` | One group of one decision, `bands.cover`, in the scene archive. |
+| Tables | Immutable table bytes | `link` | Scene archive, and out of band for svg. |
 | Assumptions | Total, pure, derivatives lowered or opaque | `link`; a parent's bake (`Dwrt` across an opaque unit is refused) | Present. `NO_DWRT_REQUIRED` is defined and never read. |
 | Digest | Over text and every field above, with the ABI version | `link` | `cache_digest` over the key and checkpoint, not over the text. |
 
@@ -581,22 +712,32 @@ units a parent bake may inline. No e-graph.
 - Bind the symbolic rows at three counts; they equal the rows of the same
   residual baked with those counts as literals. (The shape of
   `keep_caller_counts_open_and_close_only_the_captured_bounds`.)
+- Change one cut's bound set from `{X}` to `{X, Y}`; the plane it
+  schedules grows from `W` cells to `W·H`, and the storage price with it.
+- Evaluate each group's polynomials at every point of a small box by brute
+  force; the projection's choice is the least at each point.
 - Narrow `Δ`; `schedule` outside it is a named refusal.
 - Flip the tier tag; `link` refuses by name.
 - Change one byte of text; `link` refuses by name.
 - Clear the "derivatives lowered" assumption on a unit; a parent bake that
   differentiates across it is refused by name.
 
-### 7.3 "AC in the ABI": the other readings
+### 7.3 What this does to link-time inlining from #1689
 
-The table in §7.1 is the reading "the cost data in the ABI". If JP meant
-something else, this is what each would add, and none conflicts with §7.1.
+#1689 and #1692 let a unit be resolved two ways: inlined from its wire
+body (`InliningLinker`) or kept as a reference to native code, with
+`LinkOracle` pricing the choice during extraction. Both are search-time
+operations and both stay, **at bake**. A parent's bake may inline a unit
+that ships a body, or keep the reference; that is the joint selection of
+§5.4 with one more alternative.
 
-| Reading | What it would add | Cost |
-|---|---|---|
-| **Algebraic normal form.** The selector as a polynomial over GF(2) in the decisions' sign bits. | Variant selection becomes one branch-free evaluation by the packed GF(2) kernel the tree already has (`pixelflow-codegen/src/packed.rs`). It also gives coupled decisions a canonical form: the cofactors of the selector say which decisions interact. | A few words per root. Worth it only once roots have more than a handful of coupled decisions (R3). |
-| **Associative-commutative normal form** of a unit's body as its identity. | `PortableKey` would identify bodies equal up to reordering, so equal units from separately baked artifacts share text and tables at link. | A canonicalization pass at bake and a wider key than today's 64-bit FNV, which the codegen judge already flagged as trusting a hash. |
-| **The contract** ("a contract in the ABI"). | Nothing: this is §7.1. | none |
+At run time neither exists. `link` resolves entries by key and tier. It
+does not inline, does not consult `LinkOracle`, and does not read a wire
+body, so a closed root need not ship one. `LinkRegistry::global()` is
+consulted by every production compile today (`pipeline.rs:188`); after
+step 7 of §12 it is consulted by `bake` and by `link`, and the second use
+is a table lookup. An opaque unit can be linked at run time only as a
+whole root, or inside a parent that was baked against it.
 
 ## 8. Why the 40 seconds is not a saturation problem
 
@@ -687,6 +828,22 @@ Reasons, in order of weight:
 What it does not do: it does not make any compile cheaper, and it does not
 help an application that builds a new description every frame.
 
+**The strongest objection: there is no frame-time evidence.** A plan made
+of 64-pixel spans and points runs constant and `Y`-row work once per span,
+where the JIT's whole-row entry runs it once per row, and it runs `X`-row
+work per row unless a cut materializes it. That is a milder form of the
+hoisting loss for which §9 rejects candidate C, and nothing in this
+document measures it. The linked path has never drawn a production frame.
+
+So the baked path does not become the only path on the strength of this
+design. It becomes the only path at step 7 of §12, and step 7 is gated on
+a measurement taken at step 2: the same scenes, baked against JIT, frame
+time at the reference extent and at two others. If baked is slower beyond
+the threshold JP sets (§13, J8), the span plan must first materialize the
+work it re-runs, which is a placement change at bake and leaves the run
+time alone. Until that gate passes, both paths exist and the JIT is the
+default.
+
 ### 10.1 The one surface
 
 ```text
@@ -722,8 +879,11 @@ shape, and a new shape is a new compile.
 | Baked linked scenes | The model. The archive becomes v1alpha units with the `ExtentSpec::Dynamic` realization that the ABI reserves: span and point entries, saved rows, the cover inequality. |
 | `compile_scene` | `bake` then `link`, in process. A resize of a live scene becomes a reschedule. |
 | Scene requests (`claude/compassionate-moser-62546c`) | The place an in-process bake runs, off the engine thread. Orthogonal, and needed for the development loop. |
-| Glyph bakes, `PixelImage` | Open. §11, R8. |
-| Metal, WebGPU | Not designed here. Their schedule is the vendor's. |
+| Glyph bakes, and the terminal's cell grid (`cell_grid.rs:656`) | Fonts load from disk, so core-term composes at run time and needs `bake` in process until glyph coverage is one kernel over a table (§11, R8; §13, J1). |
+| `Lattice::bake` | **Stays in the vocabulary until step 11.** Glyphs depend on it. It leaves when they stop, and not before. |
+| `PixelImage` | Open. It emits at load. |
+| Kernels with computed or triangular fold bounds | Baked like any other. Their price uses a declared estimate and their decisions are frozen (§5.5). |
+| Metal, WebGPU | **Not designed here, and so the "one surface" is the CPU's.** Their search moves into `bake` like the CPU's; the vendor's shader compile stays at link, where the device is. Their schedule is the vendor's, so §5 and §6 say nothing about them. Until someone designs it they keep today's path. |
 
 ### 10.3 What it removes
 
@@ -774,11 +934,14 @@ sufficient test, how much does it over-retain on the corpus, and is one
 subdivision enough in practice? Give the exact treatment of triangular
 bounds.
 
-**R3. How many decisions are dependent?** Over the corpus and the game's
-frames, with `Δ = [64, 8192]²`: the number of extractor alternatives whose
-`δ` changes sign on `Δ`, how many are coupled through a shared producer or
-reader, and the regret of freezing each at 1920×1080. This sets the variant
-cap and the threshold.
+**R3. How large are the coupled groups?** This is the question the design
+rests on. Over the corpus and the game's frames, with `Δ = [64, 8192]²`:
+the number of extractor alternatives whose price difference changes sign
+on `Δ`; the sizes of the connected components of the interaction graph of
+§5.4, both the true one (non-zero `a_T`) and the structural
+over-approximation from reach sets; and, for `G = 2, 3, 4`, the regret
+bound of what must be frozen. If typical groups exceed four, the closed
+form costs too much code and the design needs a different answer.
 
 **R4. Is one-swap classification stable?** Extract the same roots at four
 extents. Do the selections differ only at decisions §5.3 calls dependent?
@@ -802,6 +965,14 @@ schedule argument can improve. Not blocking.
 and a count, so that it is baked once and bound per glyph? What does that
 cost per glyph against the per-structure compile in `fonts/atlas.rs:176`?
 
+**R10. Does GFNI move frame time** enough to justify four x86-64 targets
+per artifact in place of two?
+
+**R11. A decomposition chart for small bound sets.** The tree proves cuts
+structurally and never computes column multiplicity (§7.0). For bound sets
+of a few bounded integers, is building the chart cheap enough at bake to
+find the cuts the structural proofs miss, and how many are there?
+
 **R9. Does macro-time saturation of `kernel!` entries still pay** once the
 root is baked? Compare bake time and frame time with `kernel!` and
 `kernel_raw!` entries on the same roots.
@@ -813,15 +984,15 @@ is the game's 40 seconds.
 
 | # | Change | Pinned by | Effect on cold start |
 |---|---|---|---|
-| 0 | **Done on this branch.** A test that scheduling and drawing a linked plan at five extents and counts makes no request to either compiler cache. | `pixelflow-core/tests/resize_is_a_reschedule.rs` | none; pins L3 |
+| 0 | **Done on this branch.** A test that scheduling and drawing a linked plan at five extents and counts makes no request to either compiler cache and starts no native emission. It first requires the build to have moved both counters. | `pixelflow-core/tests/resize_is_a_reschedule.rs` | none; pins L3 |
 | 1 | **Merged** (`fae879758`): #1692, the single linker. | its own tests | none |
-| 2 | The same law at the graphics level: `CpuField::bake` → `SceneLibrary::link` → `lattice.scene` → first frame, zero compiler requests. Add a `cold_start` report to `pixelflow-pipeline` printing saturation, extraction, placement, emission and link time for a scene. | new test; the report's output in `docs/results/` | none; makes it measurable |
-| 3 | Scene archives carry entries for every tier of the target architecture and a header (ABI version, tier, price checkpoint, digest of text). `link` checks it and refuses by name. Bake twice, compare bytes. | refusal tests; reproducibility test | none; makes a baked scene shippable |
-| 4 | The archive becomes KernelRef units with an `ExtentSpec::Dynamic` realization carrying the fields of §7.1, registered through `LinkRegistry`. Delete both archive formats, `aot::resident`, `aot::host_slot`. `schedule` and `collapse` then live where `pixelflow-search` is not a dependency. | steps 0 and 2 unchanged; `linker_object_roundtrip`; the six perturbation tests of §7.2 | none. The budget of §6.3 becomes a fact of the dependency graph. |
+| 2 | The same law at the graphics level: `CpuField::bake` → `SceneLibrary::link` → `lattice.scene` → first frame, zero compiler requests and zero emissions. Add a `cold_start` report to `pixelflow-pipeline`: saturation, extraction, placement, emission, link and schedule time for a scene, and **frame time baked against JIT** on the portrait, the sphere and the menu at three extents. | new test; the report's output in `docs/results/` | none; makes it measurable. **Its frame-time table is the gate on step 7.** |
+| 3 | Scene archives carry entries for every target of the architecture (tier and optional features, J7) and a header (ABI version, target, price checkpoint, digest of text). `link` checks it and refuses by name. `PF_PRICING` stops being a build-environment read and becomes a recorded argument of `bake`. Bake twice, and on two machines, and compare bytes. | refusal tests; reproducibility test (L4, L5) | none; makes a baked scene shippable |
+| 4 | The archive becomes KernelRef units with an `ExtentSpec::Dynamic` realization carrying the fields of §7.1, registered through `LinkRegistry`. Delete both archive formats, `aot::resident`, `aot::host_slot`. `schedule` refuses a point outside `Δ` (L6). `schedule` and `collapse` then live where `pixelflow-search` is not a dependency. | steps 0 and 2 unchanged; `linker_object_roundtrip`; the perturbation tests of §7.2 | none. The budget of §6.3 becomes a fact of the dependency graph. |
 | 5 | Build glue: one function a build script calls to bake a list of roots and write the object and the generated `link` call, with the `unsafe` inside it. First production consumer in this tree: an example, then core-term's frame. | example in CI; step 2's test on the example | **An adopting application's first frame costs a link.** The 40 seconds moves to its build. |
 | 6 | Contract rows come from the emitted residual and are symbolic in the counts. `LinkOracle` reads the same rows `schedule` reads. Delete `CostMatrix::from_term` on the source and its default trip count. | `symbolic_prices`; a test that the rows reprice to the scheduler's own total; `linker_lto_integration` | none. A parent's bake prices a unit by what it emits. |
-| 7 | `compile_scene` on a raw field is `bake` then `link` in process. Delete the live resize path. | step 0's law on a live scene | A live resize stops costing a cold compile (§3: 1.3 s and 4.9 s on the portrait), and a repeated request stops re-running placement (0.5 s on a cache hit). Cold start is unchanged for applications that do not bake at build. |
-| 8 | One decision list. `bands.cover` and `uniform_strip::Comparison` become instances of one retained inequality. The bake classifies each extractor alternative by the corner test, solves monotone decisions for their breakpoint (§6.2), and reports frozen decisions with their regret. | the theorem against brute-force enumeration over a box; the two projection laws of §6.1; `uniform_strip` unchanged | none; frame time at sizes far from the reference |
+| 7 | **Gated on step 2's frame-time table.** `compile_scene` on a raw field is `bake` then `link` in process. Delete the live resize path. | step 0's law on a live scene | A live resize stops costing a cold compile (§3: 1.3 s and 4.9 s on the portrait), and a repeated request stops re-running placement (0.5 s on a cache hit). Cold start is unchanged for applications that do not bake at build. |
+| 8 | Coupled decision groups (§5.4). `bands.cover` and `uniform_strip::Comparison` become groups of one. The bake builds the interaction graph from the extractor's reach sets, classifies joint alternatives by the corner test, solves monotone decisions for their breakpoint (§6.2), and reports frozen decisions with their regret bound. | the theorem against brute-force enumeration over a box; the two projection laws of §6.1; `uniform_strip` unchanged | none; frame time at sizes far from the reference |
 | 9 | `pfc` bakes once. Decide R9 and delete `Saturate::optimize` or keep it. | `pf_to_dylib` | build time |
 | 10 | A domain on the public verb; DENOTATION §5 and §8 updated; `bake_with_search` and the `_with_search` family folded into one verb. | signature baseline | none |
 | 11 | Glyphs and `PixelImage`, after R8. | glyph goldens | first text frame |
@@ -883,7 +1054,17 @@ the variant cap:** warn in the build output, or fail the build?
 half built on NEON. It is off the critical path and costs frame time. Park
 it, or keep it moving?
 
-**J7.** The four open items of
+**J7. Targets per artifact.** Bake for the guaranteed features of each
+tier (two x86-64 targets, as `aot::compile` does), or for every optional
+feature set (four today)? I recommend the guaranteed set until R10 says
+otherwise.
+
+**J8. The frame-time gate on step 7.** How much slower than the JIT may a
+baked scene draw before the baked path is allowed to replace it? I
+recommend none at the reference extent beyond measurement noise, and 5%
+elsewhere in `Δ`.
+
+**J9.** The four open items of
 [a reference is a call](2026-12-21-a-reference-is-a-call.md) §7 are
 unchanged by this design, and the first now matters only at build.
 
@@ -900,6 +1081,13 @@ unchanged by this design, and the first now matters only at build.
 - **#1692.** Merged and rebased onto. Its contract code was re-read at
   `fae879758`; of its tests only this branch's own test was run on top of
   it.
+- **Frame time of a baked scene against the JIT.** Not measured, for any
+  scene. This is the largest gap and it gates step 7.
+- **Group sizes** (R3). §5.4's closed form is cheap only if coupled groups
+  are small. That is an assumption taken from how linked scenes behave.
+- **L4 and L6** do not hold in code (§4).
+- **Band height and worker split** as a function of the host: taken from
+  the review; I did not trace where the worker count enters.
 - **§6.3's targets.** Only the fixture number is measured. The portrait-size
   targets are a budget, not a result.
 - **"AC" and "derivative information".** Readings, not confirmations
@@ -920,3 +1108,18 @@ unchanged by this design, and the first now matters only at build.
 
 Raw measurement output and the two probe harnesses are in the shared notes
 folder under `compile-split/`.
+
+## 15. The review of the first draft, point by point
+
+| # | Point | Answer |
+|---|---|---|
+| 1 | "Saturation is schedule-invariant" contradicts 18 misses on resize | Conceded. Invariant for a fixed term only; placement chooses the terms and is now the first dependent decision. §5.3 |
+| 2 | L2 holds only within tolerance | Conceded. L2 is a tolerance law, with L2′ for a single frame, and the reason for not restricting to traversal changes. §4 |
+| 3 | One-swap optimality is false once a decision flips; regret was a lower bound | Conceded. Decisions are grouped by interaction; the projection is exact per group; the regret reported is an upper bound. §5.4 |
+| 4 | The schedule point omits host facts | Conceded. `s` includes them; a split is stored with its denominator cleared. §4, §5.3 |
+| 5 | A target is tier plus GFNI | Conceded. Four x86-64 targets. §4; J7; R10 |
+| 6 | L6 has no code; L4 is unproven | Conceded. Status table in §4; steps 3 and 4. |
+| 7 | No frame-time evidence | Conceded, and it is now a gate on step 7. §10; step 2; J8 |
+| 8 | Cell grid, computed bounds, `Lattice::bake`, Metal and WebGPU | §10.2 and §5.5. Metal and WebGPU remain undesigned, and the document now says the one surface is the CPU's. |
+| 9 | What happens to link-time inlining from #1689 | It is a bake-time operation only. §7.3 |
+| 10 | The test pinned "no saturation request", not "no code generation" | Fixed: the test now also holds `emit::emission_count()` still, and requires the build to have moved it. |
