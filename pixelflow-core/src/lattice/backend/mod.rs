@@ -2,7 +2,85 @@
 //! itself remains composable without a device, an allocation or a schedule.
 
 use super::Lattice;
+use crate::{DiscreteArgument, DiscreteParam};
+use alloc::{sync::Arc, vec::Vec};
 use pixelflow_ir::Kernel;
+
+/// Retain the exact allocation read by a native discrete argument.
+#[derive(Clone)]
+pub(super) enum Samples {
+    Host(Arc<Vec<f32>>),
+    Shared(Arc<dyn LatticeTable>),
+}
+
+impl Samples {
+    pub(super) fn as_slice(&self) -> &[f32] {
+        match self {
+            Self::Host(v) => v,
+            Self::Shared(plane) => plane.buffer(),
+        }
+    }
+
+    pub(super) fn into_cpu_output(self) -> Vec<f32> {
+        match self {
+            Self::Host(v) => Arc::into_inner(v).expect("root retained by another stage"),
+            Self::Shared(_) => unreachable!("CPU product outputs are host allocations"),
+        }
+    }
+}
+
+impl DiscreteParam {
+    /// Bind a completed lattice to a CPU input. The producer owns any device
+    /// readback. Binding retains the resulting allocation, with no extra copy.
+    ///
+    /// # Errors
+    /// Rejects a different extent, even with an equal sample count.
+    pub fn snapshot_from<T>(self, table: T) -> Result<DiscreteArgument, &'static str>
+    where
+        T: LatticeTable,
+    {
+        if table.extent() != Some(self.extent()) {
+            return Err("wrong lattice snapshot extent");
+        }
+        Ok(DiscreteArgument::from_samples(
+            self,
+            Samples::Shared(Arc::new(table)),
+        ))
+    }
+}
+
+// Native code retains sample addresses. Only tables with stable, immutable
+// storage for the entire lifetime of the owner may implement this contract.
+mod sealed {
+    pub trait Stable {}
+}
+
+/// Immutable row-major samples at a backend boundary.
+pub trait LatticeTable:
+    sealed::Stable + Send + Sync + core::panic::RefUnwindSafe + 'static
+{
+    /// Borrow the same allocation for the lifetime of this snapshot.
+    fn buffer(&self) -> &[f32];
+    /// Dimensions of a nonempty table.
+    fn extent(&self) -> Option<[u32; 2]>;
+}
+
+impl sealed::Stable for super::DiscreteManifold {}
+
+impl LatticeTable for super::DiscreteManifold {
+    fn buffer(&self) -> &[f32] {
+        self.buffer()
+    }
+    fn extent(&self) -> Option<[u32; 2]> {
+        if self.buffer().is_empty() {
+            return None;
+        }
+        Some([
+            self.width().try_into().ok()?,
+            self.height().try_into().ok()?,
+        ])
+    }
+}
 
 /// Specialize a field once at the requested extent. Implementations retain
 /// their own binding and error types and defer execution until collapse.
@@ -63,6 +141,13 @@ pub trait Collapse<B = crate::Cpu> {
     fn collapse_on(&self, grid: Lattice<B>) -> Self::Table;
 }
 
+impl<B: super::quotient::ProductBackend> Lattice<B> {
+    /// Compile one field with open input parameters for this backend.
+    pub fn compile_stage(&self, kernel: &Kernel) -> Result<B::Program, B::Error> {
+        self.backend.stage(kernel, self.extent)
+    }
+}
+
 impl<B: LatticeBackend> Lattice<B> {
     /// Demand the entire composed field at its default uniforms. CPU lattices
     /// return a discrete manifold. Metal lattices return a fallible shared plane.
@@ -100,3 +185,27 @@ pub use metal::Metal;
 mod webgpu;
 #[cfg(target_arch = "wasm32")]
 pub use webgpu::WebGpu;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn snapshot_from_retains_storage_and_checks_both_axes() {
+        let cpu = Lattice::index2(7, 3);
+        let table = cpu.bake(&Kernel::x());
+        let address = table.buffer().as_ptr();
+        let p = DiscreteParam::new(cpu.extent);
+        assert!(
+            DiscreteParam::new([3, 7])
+                .snapshot_from(table.clone())
+                .is_err()
+        );
+        let arg = p.snapshot_from(table).unwrap();
+        assert_eq!(address, arg.binding().1.as_ptr());
+        let reader = cpu.compile(&p.nearest()).with_inputs(&[arg]);
+        assert_eq!(
+            cpu.collapse(&reader).buffer(),
+            cpu.bake(&Kernel::x()).buffer()
+        );
+    }
+}

@@ -122,13 +122,33 @@ impl Surface {
 
 /// Immutable host-accessible buffer for a completed WebGPU tabulation.
 #[derive(Debug, Default)]
-pub struct Plane(Vec<f32>);
+pub struct Plane {
+    samples: Vec<f32>,
+    extent: [u32; 2],
+}
 
 impl Plane {
+    /// Retain a completed CPU raster until the next WebGPU upload.
+    pub fn from_cpu(extent: [u32; 2], fill: impl FnOnce(&mut [f32])) -> Result<Self, Error> {
+        let len = extent[0]
+            .checked_mul(extent[1])
+            .ok_or("WebGPU plane overflow")?;
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(len as usize)?;
+        samples.resize(len as usize, 0.);
+        fill(&mut samples);
+        Ok(Self { samples, extent })
+    }
+
+    /// Dimensions of a nonempty snapshot.
+    pub fn extent(&self) -> Option<[u32; 2]> {
+        (!self.samples.is_empty()).then_some(self.extent)
+    }
+
     /// Borrow the completed scalar samples.
     #[must_use]
     pub fn buffer(&self) -> &[f32] {
-        &self.0
+        &self.samples
     }
 }
 
@@ -261,7 +281,10 @@ impl Program {
     /// Demand one complete plane, retaining its samples.
     pub fn into_plane(mut self) -> Result<Plane, Error> {
         self.collapse()?;
-        Ok(Plane(std::mem::take(&mut self.out)))
+        Ok(Plane {
+            samples: std::mem::take(&mut self.out),
+            extent: self.extent,
+        })
     }
 }
 
@@ -364,6 +387,20 @@ pub struct Staged {
 }
 
 impl Staged {
+    /// Upload CPU snapshots and read back only the completed result.
+    pub fn collapse(&mut self, inputs: &[(BufferDecl, &Plane)]) -> Result<Plane, Error> {
+        let mut batch = Batch::default();
+        let mut bindings = Vec::with_capacity(inputs.len());
+        for &(decl, plane) in inputs {
+            if plane.extent() != Some([decl.width, decl.height]) {
+                return Err("wrong WebGPU input extent".into());
+            }
+            bindings.push((decl, Input::Samples(plane.buffer())));
+        }
+        batch.push(self, &bindings)?;
+        batch.collapse()
+    }
+
     /// Compile with immutable captures and leave the other planes open.
     pub fn compile(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         let mut slots = Vec::new();
@@ -445,7 +482,10 @@ impl<'a> Batch<'a> {
         let [w, h] = self.0.last().ok_or("empty WebGPU submission")?.extent;
         let mut out = vec![0.; (w * h) as usize];
         execute(&self.0, &mut out)?;
-        Ok(Plane(out))
+        Ok(Plane {
+            samples: out,
+            extent: [w, h],
+        })
     }
 }
 

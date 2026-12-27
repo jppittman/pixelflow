@@ -150,7 +150,7 @@ pub mod quotient;
 pub use backend::Metal;
 #[cfg(target_arch = "wasm32")]
 pub use backend::WebGpu;
-pub use backend::{Borrowed, Collapse, LatticeBackend, LatticeKernel};
+pub use backend::{Borrowed, Collapse, LatticeBackend, LatticeKernel, LatticeTable};
 
 /// A finite box domain over the two coordinate axes (X, Y): the indices
 /// `[0, extent[0]) × [0, extent[1])` and nothing else.

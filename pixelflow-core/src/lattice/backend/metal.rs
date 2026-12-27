@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    DiscreteParam,
+    DiscreteParam, IndexRange, Manifold,
     lattice::quotient::{ProductBackend, Rates, Stages},
 };
 use alloc::boxed::Box;
@@ -44,6 +44,29 @@ impl LatticeBackend for Metal {
 
     fn compile_pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Pixels {
         Program::pixels(kernel, LatticeShape::new(extent))
+    }
+}
+
+/// A compiled CPU producer can write directly to its Metal consumer's storage.
+impl Collapse<Metal> for Manifold {
+    type Table = Result<Plane, Error>;
+
+    fn collapse_on(&self, grid: Lattice<Metal>) -> Self::Table {
+        Plane::from_cpu(grid.extent, |samples| {
+            let [w, h] = grid.extent.map(|x| x as usize);
+            Lattice::from_buffer(IndexRange::new(0, 0, w, h), samples).collapse(self);
+        })
+    }
+}
+
+impl sealed::Stable for Plane {}
+
+impl LatticeTable for Plane {
+    fn buffer(&self) -> &[f32] {
+        self.buffer()
+    }
+    fn extent(&self) -> Option<[u32; 2]> {
+        self.extent()
     }
 }
 
@@ -95,6 +118,44 @@ impl Stages<Staged> {
 mod tests {
     use super::*;
     use crate::{Kernel as K, lattice::quotient::ProductCost};
+
+    #[test]
+    fn shared_plane_empty_and_oversize_require_no_device() {
+        assert!(Plane::from_cpu([u32::MAX, 2], |_| panic!()).is_err());
+        let empty = Plane::from_cpu([0, 4], |samples| assert!(samples.is_empty())).unwrap();
+        assert!(DiscreteParam::new([1, 1]).snapshot_from(empty).is_err());
+    }
+
+    #[test]
+    fn shared_plane_round_trip_preserves_addresses_and_snapshots() {
+        let cpu = Lattice::index2(37, 3);
+        let gpu = cpu.on(Metal);
+        let param = DiscreteParam::new(cpu.extent);
+        let field = param.nearest().at(K::x(), K::y()).add(&K::constant(1.));
+        let source = K::x().add(&K::y().mul(&K::constant(37.)));
+        let first = gpu.collapse(&cpu.compile(&source)).unwrap();
+        let mut stage = gpu.compile_stage(&field).unwrap();
+        let output = stage.collapse(&[(param.declaration(), &first)]).unwrap();
+        drop(first);
+        let address = output.buffer().as_ptr();
+        let arg = param.snapshot_from(output).unwrap();
+        assert_eq!(arg.binding().1.as_ptr(), address);
+        let bound = cpu.compile(&field).with_inputs(&[arg]);
+        let mut writer_address = core::ptr::null();
+        let second = Plane::from_cpu(cpu.extent, |samples| {
+            writer_address = samples.as_ptr();
+            samples.fill(7.);
+        })
+        .unwrap();
+        assert_eq!(second.buffer().as_ptr(), writer_address);
+        let other = stage.collapse(&[(param.declaration(), &second)]).unwrap();
+        drop(stage);
+        assert!(DiscreteParam::new([3, 37]).snapshot_from(other).is_err());
+        assert_eq!(
+            cpu.collapse(&bound).buffer(),
+            cpu.bake(&source.add(&K::constant(2.))).buffer()
+        );
+    }
 
     #[test]
     fn metal_reuses_stages_and_keeps_previous_snapshots() {

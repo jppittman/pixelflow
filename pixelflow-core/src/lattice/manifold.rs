@@ -50,6 +50,7 @@ mod strip;
 use strip::PixelStrip;
 mod term;
 use super::EXACT_F32_INDEX;
+use super::backend::Samples;
 use super::uniform::Link;
 pub use super::uniform::{ArityMismatch, OutOfRange, UniformBlock, UnknownUniform, WrongArguments};
 use alloc::sync::Arc;
@@ -146,10 +147,7 @@ impl DiscreteParam {
             u64::from(w) * u64::from(h),
             "wrong discrete snapshot length"
         );
-        DiscreteArgument {
-            param: self,
-            samples,
-        }
+        DiscreteArgument::from_samples(self, Samples::Host(samples))
     }
 }
 
@@ -157,19 +155,23 @@ impl DiscreteParam {
 #[derive(Clone)]
 pub struct DiscreteArgument {
     param: DiscreteParam,
-    samples: Arc<Vec<f32>>,
+    samples: Samples,
 }
 
 impl DiscreteArgument {
+    pub(super) fn from_samples(param: DiscreteParam, samples: Samples) -> Self {
+        Self { param, samples }
+    }
+
     /// Borrow this snapshot together with its full binding identity.
     #[must_use]
     pub fn binding(&self) -> (BufferDecl, &[f32]) {
-        (self.param.declaration(), &self.samples)
+        (self.param.declaration(), self.samples.as_slice())
     }
 
     pub(super) fn into_table(self) -> super::DiscreteManifold {
         let [width, height] = self.param.extent;
-        let data = Arc::into_inner(self.samples).expect("root retained by another stage");
+        let data = self.samples.into_cpu_output();
         super::DiscreteManifold::new(data, width as usize, height as usize)
     }
 }
@@ -177,7 +179,7 @@ impl DiscreteArgument {
 // The JIT reads native addresses. Codes retains captured tables. For
 // changing inputs keep the owners alongside the bases, in link order.
 // Two inline entries cover the cell grid without allocating on submission.
-type Owner = Option<Arc<Vec<f32>>>;
+type Owner = Option<Samples>;
 #[derive(Clone)]
 struct Tables {
     bases: Vec<usize>,
@@ -787,12 +789,12 @@ impl Manifold {
                 .find(|v| v.param.matches(decl))
                 .expect("missing discrete argument or wrong domain");
             assert_eq!(
-                arg.samples.len(),
+                arg.samples.as_slice().len(),
                 buffer_len(decl),
                 "invalid discrete argument length"
             );
-            owners[slot] = Some(Arc::clone(&arg.samples));
-            bases[slot] = arg.samples.as_ptr().expose_provenance();
+            owners[slot] = Some(arg.samples.clone());
+            bases[slot] = arg.samples.as_slice().as_ptr().expose_provenance();
         }
         self.directory = directory;
     }

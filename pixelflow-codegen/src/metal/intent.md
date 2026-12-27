@@ -34,6 +34,12 @@
 - `into_plane` detaches an immutable output. `Staged::collapse` accepts completed planes by declaration,
   with matching extent and device. A bad binding, compile, allocation or dispatch reports an error.
 
+- On unified-memory devices, `Plane::from_cpu` and `Plane::from_words` initialize
+  shared storage in place. Only the initializer writes. Binding checks that the
+  CPU slice points at the same shared buffer the encoder reads. `Staged::packed`
+  accepts fresh GF(2) planes on each invocation. `Program::packed` and closed
+  kernel tables still copy ordinary host slices at compile time.
+
 ## Enforced by
 - [Device tests](../../tests/metal.rs) compare rebinding against CPU values, exercise partitions,
   and check mask and open-argument refusals. [Shared guard tests](../guard_tests.rs) exercise source generation.

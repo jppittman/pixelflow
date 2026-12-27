@@ -47,6 +47,28 @@ impl LatticeBackend for WebGpu {
     }
 }
 
+impl sealed::Stable for Plane {}
+
+impl LatticeTable for Plane {
+    fn buffer(&self) -> &[f32] {
+        self.buffer()
+    }
+    fn extent(&self) -> Option<[u32; 2]> {
+        self.extent()
+    }
+}
+
+impl Collapse<WebGpu> for crate::Manifold {
+    type Table = Result<Plane, Error>;
+
+    fn collapse_on(&self, grid: Lattice<WebGpu>) -> Self::Table {
+        Plane::from_cpu(grid.extent, |samples| {
+            let [w, h] = grid.extent.map(|x| x as usize);
+            Lattice::from_buffer(crate::IndexRange::new(0, 0, w, h), samples).collapse(self);
+        })
+    }
+}
+
 impl Lattice<WebGpu> {
     /// Prepare packed RGBA output for a browser-owned WebGPU canvas surface.
     pub fn compile_surface(&self, kernel: &Kernel) -> Result<Program<Surface>, Error> {
@@ -97,6 +119,26 @@ mod tests {
     use super::*;
     use crate::{DiscreteManifold, DiscreteParam, Kernel as K, Uniform};
     use alloc::{sync::Arc, vec};
+
+    #[test]
+    fn cpu_stage_round_trip_retains_the_readback() {
+        let cpu = Lattice::index2(37, 3);
+        let gpu = cpu.on(WebGpu);
+        let param = DiscreteParam::new(cpu.extent);
+        let field = param.nearest().at(K::x(), K::y()).add(&K::constant(1.));
+        let source = K::x().add(&K::y().mul(&K::constant(37.)));
+        let input = gpu.collapse(&cpu.compile(&source)).unwrap();
+        let mut stage = gpu.compile_stage(&field).unwrap();
+        let output = stage.collapse(&[(param.declaration(), &input)]).unwrap();
+        let address = output.buffer().as_ptr();
+        let arg = param.snapshot_from(output).unwrap();
+        assert_eq!(arg.binding().1.as_ptr(), address);
+        let reader = cpu.compile(&field).with_inputs(&[arg]);
+        assert_eq!(
+            cpu.collapse(&reader).buffer(),
+            cpu.bake(&source.add(&K::constant(2.))).buffer()
+        );
+    }
 
     #[test]
     fn staged_inputs_follow_identity_and_preserve_earlier_outputs() {

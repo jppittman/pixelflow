@@ -16,6 +16,27 @@ and extent to an execution target.
   Layout and slot resolution are common. Metal passes device planes between
   stages. WebGPU submits a batch with sample inputs and one final read-back.
 
+## Crossing lattice backends
+
+Changing the backend with `on` preserves the domain and moves no data.
+A CPU producer writes into the receiving lattice's storage at collapse.
+Choose `target` once. The same code works with Metal and WebGPU.
+For an open scalar parameter `p` and two kernels reading it:
+
+```rust
+let gpu = cpu.on(target);
+let input = gpu.collapse(&cpu.compile(&source))?;
+let mut stage = gpu.compile_stage(&transform)?;
+let output = stage.collapse(&[(p.declaration(), &input)])?;
+let reader = cpu.compile(&consumer).with_inputs(&[p.snapshot_from(output)?]);
+let result = cpu.collapse(&reader);
+```
+
+Metal on a unified device binds shared storage in both directions. WebGPU
+uploads host planes on submission and reads back the final result into Wasm
+memory. CPU binding retains either result without another copy. Closed tables
+and uniform arguments keep their existing behavior.
+
 ## Never
 - [Codegen](../../../../pixelflow-codegen/src/intent.md) owns the computation
   backend. Keep shader construction, compilation, device handles and dispatch

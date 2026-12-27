@@ -21,7 +21,13 @@ unsafe extern "C" {
     fn pf_compile(source: *const c_char, message: *mut c_char, capacity: usize) -> *mut c_void;
     fn pf_add_table(handle: *mut c_void, data: *const f32, bytes: usize) -> bool;
     fn pf_add_parameter(handle: *mut c_void) -> bool;
-    fn pf_bind_plane(handle: *mut c_void, slot: usize, storage: *mut c_void) -> bool;
+    fn pf_bind_plane(
+        handle: *mut c_void,
+        slot: usize,
+        storage: *mut c_void,
+        samples: *const f32,
+    ) -> bool;
+    fn pf_shared_plane(bytes: usize, samples: *mut *mut f32) -> *mut c_void;
     fn pf_take_plane(handle: *mut c_void) -> *mut c_void;
     fn pf_release(handle: *mut c_void);
     fn pf_texture(surface: *mut c_void, message: *mut c_char, capacity: usize) -> *mut c_void;
@@ -128,9 +134,16 @@ struct Storage {
     samples: NonNull<[f32]>,
     extent: [u32; 2],
 }
+// SAFETY: Metal buffers can be retained and released across threads. Storage
+// is published only after the sole writer (CPU initializer or GPU) finishes.
+// All subsequent bindings are read-only and retain the buffer.
+unsafe impl Send for Storage {}
+// SAFETY: shared references only expose immutable samples.
+unsafe impl Sync for Storage {}
+
 impl Drop for Storage {
     fn drop(&mut self) {
-        // SAFETY: pf_take_plane transferred one strong reference.
+        // SAFETY: the allocator or pf_take_plane transferred one strong reference.
         unsafe { pf_release(self.handle.as_ptr()) }
     }
 }
@@ -142,6 +155,57 @@ pub struct Plane {
 }
 
 impl Plane {
+    /// Fill a new shared Metal allocation on the CPU. The writer cannot escape
+    /// the initializer. Empty domains require no device or allocation.
+    ///
+    /// # Errors
+    /// Fails if the extent exceeds Metal indexing or the default device
+    /// cannot supply unified storage.
+    pub fn from_cpu(extent: [u32; 2], fill: impl FnOnce(&mut [f32])) -> Result<Self, Error> {
+        let [w, h] = extent;
+        let len = w
+            .checked_mul(h)
+            .ok_or("Metal plane exceeds 32-bit indexing")? as usize;
+        if len == 0 {
+            fill(&mut []);
+            return Ok(Self::default());
+        }
+        let bytes = std::alloc::Layout::array::<f32>(len)?.size();
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: the out pointer is writable. A successful call transfers
+        // one retained, zero-initialized shared buffer of exactly this size.
+        let handle = NonNull::new(unsafe { pf_shared_plane(bytes, &mut ptr) })
+            .ok_or("unified Metal storage unavailable")?;
+        let mut storage = Storage {
+            handle,
+            samples: NonNull::slice_from_raw_parts(NonNull::new(ptr).expect("Metal contents"), len),
+            extent,
+        };
+        // SAFETY: no other reference exists until fill returns. Storage also
+        // releases the buffer if the initializer unwinds.
+        fill(unsafe { storage.samples.as_mut() });
+        Ok(Self {
+            storage: Some(storage),
+        })
+    }
+
+    /// Fill the same storage with raw 32-bit words, preserving every bit pattern.
+    pub fn from_words(extent: [u32; 2], fill: impl FnOnce(&mut [u32])) -> Result<Self, Error> {
+        Self::from_cpu(extent, |samples| {
+            // SAFETY: on Metal hosts f32 and u32 have identical layout, all
+            // bit patterns are valid, and the initializer has exclusive access.
+            fill(unsafe {
+                std::slice::from_raw_parts_mut(samples.as_mut_ptr().cast(), samples.len())
+            });
+        })
+    }
+
+    /// Dimensions of a nonempty snapshot.
+    #[must_use]
+    pub fn extent(&self) -> Option<[u32; 2]> {
+        self.storage.as_ref().map(|s| s.extent)
+    }
+
     /// Borrow the completed output without copying samples to host storage.
     #[must_use]
     pub fn buffer(&self) -> &[f32] {
@@ -154,29 +218,53 @@ impl Plane {
     }
 }
 
-/// A reusable real-valued program with GPU-resident input slots. Every
+/// A reusable program with GPU-resident input slots. Every
 /// dispatch must provide all open slots. Captured tables remain fixed.
-pub struct Staged {
-    program: Program,
+pub struct Staged<T = f32> {
+    program: Program<T>,
     slots: Vec<(usize, BufferDecl)>,
 }
 impl Staged {
     /// Prepare exactly the unbound tables as plane parameters.
     pub fn compile(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+        Self::link(kernel, shape, Metal::indices())
+    }
+
+    /// Bind immutable planes and detach the completed output for reuse.
+    pub fn collapse(&mut self, inputs: &[(BufferDecl, &Plane)]) -> Result<Plane, Error> {
+        self.bind(inputs)?;
+        self.program.take_plane()
+    }
+}
+
+impl Staged<u32> {
+    /// Compile a packed GF(2) product with open, word-addressed operands.
+    /// Bind each distinct declaration once, including for a matrix square.
+    pub fn packed(product: pixelflow_ir::contraction::PackedRows) -> Result<Self, Error> {
+        Self::link(&product.kernel(), product.shape(), Metal::words())
+    }
+
+    /// Borrow the completed shared output until the next dispatch.
+    pub fn collapse(&mut self, inputs: &[(BufferDecl, &Plane)]) -> Result<&[u32], Error> {
+        self.bind(inputs)?;
+        self.program.collapse()
+    }
+}
+
+impl<T> Staged<T> {
+    fn link(kernel: &Kernel, shape: LatticeShape, target: Metal) -> Result<Self, Error> {
         let mut slots = vec![];
         let program = Program::link(
             kernel,
             shape,
-            Metal::indices(),
+            target,
             Some(&mut slots),
             Prices::run_only(metal_search_model()),
         )?;
         Ok(Self { program, slots })
     }
 
-    /// Supply one immutable snapshot per declared parameter, in any order.
-    /// The returned storage remains valid across all subsequent pulls.
-    pub fn collapse(&mut self, inputs: &[(BufferDecl, &Plane)]) -> Result<Plane, Error> {
+    fn bind(&mut self, inputs: &[(BufferDecl, &Plane)]) -> Result<(), Error> {
         if inputs.len() != self.slots.len() {
             return Err("expected one Metal plane per open parameter".into());
         }
@@ -196,12 +284,13 @@ impl Staged {
                     self.program.pipeline.0.as_ptr(),
                     slot,
                     storage.handle.as_ptr(),
+                    plane.buffer().as_ptr(),
                 )
             } {
                 return Err(format!("failed to bind Metal plane {:?}", decl.id).into());
             }
         }
-        self.program.take_plane()
+        Ok(())
     }
 }
 
@@ -274,15 +363,7 @@ impl Program<u32> {
     }
 
     fn words(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
-        Self::build(
-            kernel,
-            shape,
-            Metal {
-                sort: Sort::Word,
-                destination: Destination::Plane,
-                sampling: Sampling::Indices,
-            },
-        )
+        Self::build(kernel, shape, Metal::words())
     }
 
     /// Reference dispatch for schedule comparisons on identical inputs.
@@ -641,6 +722,13 @@ impl Backend for Metal {
 }
 
 impl Metal {
+    fn words() -> Self {
+        Self {
+            sort: Sort::Word,
+            ..Self::indices()
+        }
+    }
+
     fn indices() -> Self {
         Self {
             sort: Sort::Real,
