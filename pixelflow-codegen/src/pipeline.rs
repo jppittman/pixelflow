@@ -78,6 +78,7 @@ fn reads_a_table(op: &ScheduledOp) -> bool {
         ScheduledOp::Gather(..)
             | ScheduledOp::GatherInt(..)
             | ScheduledOp::Broadcast(..)
+            | ScheduledOp::LoadContiguous(..)
             | ScheduledOp::TableRow(..)
     )
 }
@@ -142,7 +143,9 @@ impl Pass for AttachProduct {
                 return true;
             }
             inner.schedule.iter().all(|d| match &d.op {
-                ScheduledOp::Gather(..) | ScheduledOp::GatherInt(..) => false,
+                ScheduledOp::Gather(..)
+                | ScheduledOp::GatherInt(..)
+                | ScheduledOp::LoadContiguous(..) => false,
                 op => !reads_a_table(op) || d.variance.is_invariant_in(binder.var()),
             }) && inner.analysis.arms.iter().all(|arm| {
                 let invariant = |mask| {
@@ -478,7 +481,7 @@ impl<'m> RowEmitter<'m> {
                 program.product.is_none(),
                 "product requires shape-local selection"
             );
-            return self.emit_rows(program, shape, link);
+            return self.emit_rows(program, shape.into(), link);
         }
         let selection =
             search.select_rows(row_target(self.target, shape), |candidate, _prices| {
@@ -499,7 +502,7 @@ impl<'m> RowEmitter<'m> {
             let producer = LatticeShape::new([key.keys(), 1]);
             *storage = Some(key);
             let (program, _) = selection.into_parts();
-            return self.emit_rows(&program, producer, link);
+            return self.emit_rows(&program, producer.into(), link);
         }
         let (program, narrow) = selection.into_parts();
         if let Some(narrow) = narrow {
@@ -512,7 +515,8 @@ impl<'m> RowEmitter<'m> {
             ready.schedule.folds[narrow.index].analysis.narrow = Some(Box::new(narrow.plan));
             return ready.emit(self.target);
         }
-        let machine = self.emit_rows(&program, shape, link)?;
+        let machine =
+            self.emit_rows(&program, crate::program::half::Grid { shape, origin }, link)?;
         if let Some(slot) = witness {
             assert!(
                 program.product.is_none(),
@@ -546,7 +550,7 @@ impl<'m> RowEmitter<'m> {
             return Ok(Vec::new());
         }
         let term = crate::backend::linked(&candidate.term, link);
-        let prepared = std::rc::Rc::new(self.prepare(term.0.term(term.1), grid.shape, None)?);
+        let prepared = std::rc::Rc::new(self.prepare(term.0.term(term.1), grid, None)?);
         let layouts = half::layouts(&prepared.schedule, grid, &NEON_ROUTES);
         Ok(layouts
             .into_iter()
@@ -568,7 +572,7 @@ impl<'m> RowEmitter<'m> {
     fn emit_rows(
         self,
         program: &pixelflow_search::runtime::ColumnProgram,
-        shape: LatticeShape,
+        grid: crate::program::half::Grid,
         link: crate::backend::Slots<'_>,
     ) -> Result<(emit::Machine, usize), CompileError> {
         let RowEmitter { target, model } = self;
@@ -576,9 +580,9 @@ impl<'m> RowEmitter<'m> {
         let (arena, root) = (&term.0, term.1);
         if arena.at(root).names_a_kernel() {
             assert!(program.product.is_none() && target.isa() == Isa::Neon);
-            return batch_machine(RowEmitter { target, model }, arena.term(root), shape);
+            return batch_machine(RowEmitter { target, model }, arena.term(root), grid.shape);
         }
-        self.machine(arena.term(root), shape, program.product.clone())
+        self.machine(arena.term(root), grid, program.product.clone())
     }
 }
 /// Emit a selected expression using the target instruction set and register file.
@@ -600,7 +604,7 @@ pub(crate) fn compile_term_with_schedule(
         target: isa::target(),
         model,
     }
-    .machine(term, shape, None)?;
+    .machine(term, shape.into(), None)?;
     let mut result = machine.load()?;
     result.code.tables = tables;
     Ok(result)
@@ -671,17 +675,18 @@ impl<'m> RowEmitter<'m> {
     fn machine(
         self,
         term: Term<'_>,
-        shape: LatticeShape,
+        grid: crate::program::half::Grid,
         product: Option<ProductFold>,
     ) -> Result<(emit::Machine, usize), CompileError> {
-        self.prepare(term, shape, product)?.emit(self.target)
+        self.prepare(term, grid, product)?.emit(self.target)
     }
     fn prepare(
         self,
         term: Term<'_>,
-        shape: LatticeShape,
+        grid: crate::program::half::Grid,
         product: Option<ProductFold>,
     ) -> Result<Prepared<'m>, CompileError> {
+        let shape = grid.shape;
         let model = self.model.focused("emit", term);
         let retired = term.node().retired_axis();
         assert!(
@@ -700,7 +705,7 @@ impl<'m> RowEmitter<'m> {
             crate::program::Batches::Independent(model.as_ref())
         };
         let schedule = schedule_for_batches(
-            shape,
+            grid,
             row_target(self.target, shape).lanes.get(),
             emit::native_schedule(self.target),
             batches,

@@ -70,13 +70,19 @@ fn unit(v: &[Term<'_>], values: &SideTable<Span>) -> bool {
 // For ||v||, ||n|| ≤ 1, ||v - 2n(v·n)||² =
 // ||v||² - 4(1-||n||²)(v·n)² ≤ 1. Check every ordered pair in the dot.
 pub(super) fn reflection(bounds: &Enclosures<'_>, v: Term<'_>, projected: Term<'_>) -> bool {
-    let values = &bounds.values;
-    let arena = bounds.arena;
     if projected.kind() != Mul {
         return false;
     }
-    let normal = projected.kids()[0];
-    let twice = projected.kids()[1];
+    reflection_parts(bounds, v, [projected.kids()[0], projected.kids()[1]])
+}
+
+pub(super) fn reflection_parts(
+    bounds: &Enclosures<'_>,
+    v: Term<'_>,
+    [normal, twice]: [Term<'_>; 2],
+) -> bool {
+    let values = &bounds.values;
+    let arena = bounds.arena;
     if twice.kind() != Mul || !matches!(*twice.kids()[1], ExprData::Const(Lit::Real(2.))) {
         return false;
     }

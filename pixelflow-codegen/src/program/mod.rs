@@ -85,6 +85,8 @@ pub(crate) enum ScheduledOp {
     Compare(CompareOp, ValueId, ValueId),
     /// `a·b + c`, one rounding.
     MulAdd(ValueId, ValueId, ValueId),
+    /// `c − a·b`, one rounding.
+    NegMulAdd(ValueId, ValueId, ValueId),
     /// `if mask then a else b`, the two arms second and third.
     If(ValueId, ValueId, ValueId),
     /// Bit-shift by a compile-time immediate: the value is `ValueId`, and the
@@ -114,6 +116,14 @@ pub(crate) enum ScheduledOp {
     /// `umov`/`ldr`/`ins`) into `cvttss2si` + `vbroadcastss [base + idx*4]`.
     /// Index first, base second, as `Gather`.
     Broadcast(ValueId, ValueId),
+    /// A `Gather` whose index is provably unit-stride contiguous (`i0 + lane`)
+    /// and strictly in bounds for all `L` lanes on every trip (including any
+    /// remainder batch), without clamping or crossing a row boundary. Lowered
+    /// from `RawGather(Buffer(slot), index)` in the same single walk as
+    /// [`ScheduledOp::Broadcast`]; emits one SIMD vector load (`LDR Q` /
+    /// `vmovups` / `v128.load`) starting at lane 0's truncated index.
+    /// Index first, base second, as `Gather`.
+    LoadContiguous(ValueId, ValueId),
     /// The sixteen bytes of a lookup table's row, the four words from the
     /// word index the first operand holds in lane 0, in every 128-bit lane of
     /// the vector: what [`ScheduledOp::Shuffle`] reads its entries from. The
@@ -637,6 +647,7 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         | ScheduledOp::Gather(a, _)
         | ScheduledOp::GatherInt(a, _)
         | ScheduledOp::Broadcast(a, _)
+        | ScheduledOp::LoadContiguous(a, _)
         | ScheduledOp::TableRow(a, _) => (Some(*a), None, None),
         ScheduledOp::Write { value, .. } => (Some(*value), None, None),
         ScheduledOp::Call(_, a, b)
@@ -647,6 +658,7 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         | ScheduledOp::MatrixRows(_, a, b)
         | ScheduledOp::MatrixProduct(a, b) => (Some(*a), Some(*b), None),
         ScheduledOp::MulAdd(a, b, c)
+        | ScheduledOp::NegMulAdd(a, b, c)
         | ScheduledOp::If(a, b, c)
         | ScheduledOp::LanewiseMatrixProduct(a, b, c)
         | ScheduledOp::NibbleProduct(_, a, b, c) => (Some(*a), Some(*b), Some(*c)),
@@ -663,6 +675,7 @@ pub(crate) fn pointer_operand(sop: &ScheduledOp) -> Option<ValueId> {
         ScheduledOp::Gather(_, base)
         | ScheduledOp::GatherInt(_, base)
         | ScheduledOp::Broadcast(_, base)
+        | ScheduledOp::LoadContiguous(_, base)
         | ScheduledOp::TableRow(_, base) => Some(*base),
         ScheduledOp::Uniform(base, _) => Some(*base),
         _ => None,

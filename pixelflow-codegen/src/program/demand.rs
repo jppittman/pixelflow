@@ -108,11 +108,13 @@ impl Unions {
                     ScheduledOp::Unary(..)
                         | ScheduledOp::Binary(..)
                         | ScheduledOp::MulAdd(..)
+                        | ScheduledOp::NegMulAdd(..)
                         | ScheduledOp::ShiftImm(..)
                         | ScheduledOp::Call(..)
                         | ScheduledOp::Gather(..)
                         | ScheduledOp::GatherInt(..)
                         | ScheduledOp::Broadcast(..)
+                        | ScheduledOp::LoadContiguous(..)
                         | ScheduledOp::TableRow(..)
                         | ScheduledOp::Shuffle(..)
                         | ScheduledOp::Popcount(..)
@@ -243,6 +245,7 @@ impl ArmBlock {
                 ScheduledOp::Binary(op, ..) => op.into(),
                 ScheduledOp::Compare(op, ..) => op.into(),
                 ScheduledOp::MulAdd(..) => OpKind::MulAdd,
+                ScheduledOp::NegMulAdd(..) => OpKind::NegMulAdd,
                 ScheduledOp::ShiftImm(op, ..) => op.into(),
                 ScheduledOp::If(..) => OpKind::If,
                 ScheduledOp::Shuffle(..) => OpKind::RawLookup,
@@ -261,6 +264,7 @@ impl ArmBlock {
                 | ScheduledOp::Gather(..)
                 | ScheduledOp::GatherInt(..)
                 | ScheduledOp::Broadcast(..)
+                | ScheduledOp::LoadContiguous(..)
                 | ScheduledOp::TableRow(..)
                 | ScheduledOp::Reduce { .. }
                 | ScheduledOp::Write { .. }
@@ -352,6 +356,7 @@ mod tests {
             ScheduledOp::Gather(ValueId(1), ValueId(2)),
             ScheduledOp::GatherInt(ValueId(1), ValueId(2)),
             ScheduledOp::Broadcast(ValueId(1), ValueId(2)),
+            ScheduledOp::LoadContiguous(ValueId(1), ValueId(2)),
             ScheduledOp::TableRow(ValueId(1), ValueId(2)),
         ] {
             let mem_schedule = [def(0, op)];

@@ -183,6 +183,7 @@ pub(super) fn enclose(
         Mul => a.mul(get(1)?),
         Div => a.div(get(1)?),
         MulAdd => a.mul(get(1)?)?.add(get(2)?),
+        NegMulAdd => get(2)?.add(a.mul(get(1)?)?.neg()),
         Neg => Some(a.neg()),
         Abs => Some(a.abs()),
         Sqrt => a.sqrt(),

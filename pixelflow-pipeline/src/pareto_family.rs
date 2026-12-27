@@ -108,6 +108,7 @@ pub fn node_code_size_proxy(tag: NodeTag) -> f32 {
             | OpKind::Min
             | OpKind::Max
             | OpKind::MulAdd
+            | OpKind::NegMulAdd
             | OpKind::Floor
             | OpKind::Ceil
             | OpKind::Round

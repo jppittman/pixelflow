@@ -142,19 +142,29 @@ impl<'a> GatherAnalyzer<'a> {
     }
 
     /// Analyze all reachable `RawGather` nodes in `arena` for shared gather
-    /// bases.
-    pub(super) fn scan_reachable(&mut self, reachable: &SideTable<bool>) {
+    /// bases, skipping any node that `skip_contiguous` lowers to
+    /// [`ScheduledOp::LoadContiguous`].
+    pub(super) fn scan_reachable(
+        &mut self,
+        reachable: &SideTable<bool>,
+        mut skip_contiguous: impl FnMut(pixelflow_ir::arena::BufferId, Node<'a, ExprData>) -> bool,
+    ) {
         if self.lanes <= 1 {
             return;
         }
         for n in self.arena.dag().iter().filter(|&n| reachable[n]) {
             let kids = n.kids();
-            let (ExprData::Op(OpKind::RawGather), &[_, idx]) = (n.get(), &*kids) else {
+            let (ExprData::Op(OpKind::RawGather), &[buf, idx]) = (n.get(), &*kids) else {
                 continue;
             };
             if self
                 .lane
                 .is_some_and(|l| self.variance[idx].is_invariant_in(l.var()))
+            {
+                continue;
+            }
+            if let ExprData::Buffer(buf_id) = *buf
+                && skip_contiguous(buf_id, idx)
             {
                 continue;
             }
@@ -398,7 +408,7 @@ fn match_clamped_row_col(arena: &ExprArena, idx: ExprId) -> Option<CoalescePatte
 
 #[cfg(test)]
 mod tests {
-    use super::super::lattice::SweepOrder;
+    use super::super::lattice::{Coordinates, SweepOrder};
     use super::super::lower::arena_to_schedule;
     use super::super::{BinaryOp, ScheduledOp, UnaryOp, XorLayout};
     use super::*;
@@ -409,6 +419,8 @@ mod tests {
     fn make_traversal(width: u32, height: u32, lanes: u32) -> Traversal {
         Traversal {
             order: SweepOrder::Rows,
+            coordinates: Coordinates::Flat,
+            fixed_origin: None,
             row: Binder::from_slot(0).expect("slot 0"),
             col: Binder::from_slot(1).expect("slot 1"),
             lane: Binder::from_slot(2).expect("slot 2"),
@@ -508,7 +520,9 @@ mod tests {
         let row_floor = a.push_unary(OpKind::Floor, row);
         let row_off = a.push_binary(OpKind::Mul, row_floor, width);
         let lane = a.push_var(t.lane.var());
-        let cx = a.push_unary(OpKind::Floor, lane);
+        let scale = a.push_const(1.5);
+        let scaled = a.push_binary(OpKind::Mul, lane, scale);
+        let cx = a.push_unary(OpKind::Floor, scaled);
         let zero = a.push_const(0.0);
         let max_col = a.push_const(31.0);
         let one = a.push_const(1.0);

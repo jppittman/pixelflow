@@ -29,9 +29,10 @@ type Sweep = Vec<Box<dyn Rewrite>>;
 // macro vocabulary. Validate names in order before using those indices.
 pub(crate) fn registered(rules: Sweep) -> (Sweep, Sweep) {
     let (extras, base): (Sweep, Sweep) = rules.into_iter().partition(|r| {
-        crate::math::laws::LAWS
-            .iter()
-            .any(|law| law.name == r.name())
+        r.name() == "neg-fma-fusion"
+            || crate::math::laws::LAWS
+                .iter()
+                .any(|law| law.name == r.name())
     });
     assert_eq!(base.len(), NUMERIC_FIRST_ORDER.len());
     for (r, label) in base.iter().zip(FITTED_LABELS.lines()) {

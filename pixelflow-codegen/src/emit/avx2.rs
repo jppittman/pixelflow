@@ -297,6 +297,30 @@ impl X86 for Avx2 {
             LaneOp::MulAdd(x, y, addend) => {
                 Lane::Vector(x86_64::mul_add(b, x.value(), y.value(), addend.value()))
             }
+            LaneOp::NegMulAdd(x, y, addend) => Lane::Vector(x86_64::neg_mul_add(
+                b,
+                [x.value(), y.value()],
+                addend.value(),
+            )),
+            // `a & !c`: x86 `vandnps dst, vvvv, rm` computes `(~vvvv) & rm`, so
+            // `c` goes into `vvvv` (`a`) and `a` into `rm` (`b`).
+            LaneOp::BitAndNot(a, c) => {
+                let v = x86_64::alu(b, Alu::AndNot, c.value(), a.value());
+                match (a, c) {
+                    (Lane::Mask(_), Lane::Mask(_)) => Lane::Mask(v),
+                    _ => Lane::Vector(v),
+                }
+            }
+            // `a | !c`: AVX2 has no single `ornps`, so invert `c` with all-ones and OR.
+            LaneOp::BitOrNot(a, c) => {
+                let ones = emit(b, |dst| Inst::Ones { dst });
+                let not_c = x86_64::alu(b, Alu::Xor, c.value(), ones);
+                let v = x86_64::alu(b, Alu::Or, a.value(), not_c);
+                match (a, c) {
+                    (Lane::Mask(_), Lane::Mask(_)) => Lane::Mask(v),
+                    _ => Lane::Vector(v),
+                }
+            }
             // `cond ? if_true : if_false`: one `vblendvps` when `cond` is a
             // proven canonical lane mask, else bit-by-bit `and`/`andn`/`or`.
             LaneOp::Blend {
@@ -380,6 +404,9 @@ impl X86 for Avx2 {
             }
             LaneOp::Broadcast { base, index } => {
                 Lane::Vector(x86_64::broadcast(b, base, index.value()))
+            }
+            LaneOp::LoadContiguous { base, index } => {
+                Lane::Vector(x86_64::load_contiguous(b, base, index.value()))
             }
             LaneOp::TableRow { base, index } => {
                 Lane::Vector(x86_64::table_row(b, base, index.value()))

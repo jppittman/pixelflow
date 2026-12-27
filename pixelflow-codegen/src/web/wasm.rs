@@ -88,6 +88,7 @@ impl SimdProfile {
 pub(crate) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
     pixelflow_ir::PlatformCostVector::NEUTRAL
         .with_op(OpKind::MulAdd, 9)
+        .with_op(OpKind::NegMulAdd, 9)
         .with_op(OpKind::Recip, 12)
         .with_op(OpKind::Rsqrt, 26)
         .with_op(OpKind::Gather, 12)
@@ -103,9 +104,11 @@ pub(crate) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
 
 /// Fixed-shape platform cost vector for WebAssembly Relaxed SIMD.
 ///
-/// Lowers `MulAdd` to single-instruction `f32x4.relaxed_madd` latency.
-pub(crate) const RELAXED_COST_VECTOR: pixelflow_ir::PlatformCostVector =
-    COST_VECTOR.with_op(OpKind::MulAdd, 5);
+/// Lowers `MulAdd` and `NegMulAdd` to single-instruction `f32x4.relaxed_madd` /
+/// `f32x4.relaxed_nmadd` latency.
+pub(crate) const RELAXED_COST_VECTOR: pixelflow_ir::PlatformCostVector = COST_VECTOR
+    .with_op(OpKind::MulAdd, 5)
+    .with_op(OpKind::NegMulAdd, 5);
 
 /// Fixed-shape platform cost vector for portable WebAssembly SIMD128.
 #[must_use]
@@ -762,11 +765,48 @@ impl Selection for Simd<'_> {
                     }
                 }
             }
+            LaneOp::NegMulAdd(a, b, d) => match profile {
+                SimdProfile::Baseline => {
+                    c.push(LocalGet(d.local()));
+                    c.binary(a, b, F32x4Mul);
+                    c.push(F32x4Sub);
+                }
+                SimdProfile::Relaxed => {
+                    let (first, second) = if c.is_just_saved(b.local()) {
+                        (b, a)
+                    } else {
+                        (a, b)
+                    };
+                    c.push(LocalGet(first.local()));
+                    c.push(LocalGet(second.local()));
+                    c.push(LocalGet(d.local()));
+                    c.push(F32x4RelaxedNmadd);
+                }
+            },
+            LaneOp::BitAndNot(a, b) => {
+                c.binary(a, b, V128AndNot);
+                return Ok(match (a, b) {
+                    (Lane::Mask(_), Lane::Mask(_)) => c.mask(),
+                    _ => c.lane(),
+                });
+            }
+            LaneOp::BitOrNot(a, b) => {
+                c.push(LocalGet(a.local()));
+                c.push(LocalGet(b.local()));
+                c.push(V128Not);
+                c.push(V128Or);
+                return Ok(match (a, b) {
+                    (Lane::Mask(_), Lane::Mask(_)) => c.mask(),
+                    _ => c.lane(),
+                });
+            }
             LaneOp::Gather { base, index } => c.read(base, index, LANES as u8),
             LaneOp::GatherInt { base, index } => c.read_int(base, index, LANES as u8),
             LaneOp::Broadcast { base, index } => c.read(base, index, 1),
+            LaneOp::LoadContiguous { base, index } | LaneOp::TableRow { base, index } => {
+                c.table_row(base, index)
+            }
             LaneOp::Uniform { base, element } => c.uniform(self.abi, base, element)?,
-            LaneOp::TableRow { base, index } => c.table_row(base, index),
             LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
             LaneOp::MatrixRows { .. }
             | LaneOp::MatrixProduct { .. }

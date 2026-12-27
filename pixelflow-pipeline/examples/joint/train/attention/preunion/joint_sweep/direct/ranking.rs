@@ -14,6 +14,40 @@ pub(in crate::joint::train::attention::preunion) struct Rank {
     gates: Vec<Option<Gate>>,
 }
 impl Rank {
+    /// Parse a saved `rank.json` and check its internal gate/label invariants
+    /// and that its op vocabulary and rule labels are preserved by the current
+    /// compiler (frozen op indices `0..model.vocabulary.len()` did not shift and
+    /// every saved rule label still exists). Live replay uses [`Self::load`],
+    /// which additionally requires an exact rule-set fingerprint match.
+    #[cfg(test)]
+    pub(super) fn read_saved(d: &Path) -> Self {
+        let model: Self =
+            serde_json::from_str(&read_to_string(d.join("rank.json")).unwrap()).unwrap();
+        assert!(
+            model.format.starts_with("pixel64-v2/") && model.format.ends_with("/member-port-v1"),
+            "unexpected rank format {}",
+            model.format
+        );
+        let live_vocab = vocabulary();
+        assert!(
+            live_vocab.starts_with(&model.vocabulary),
+            "saved rank vocabulary is not a prefix of live OpKind vocabulary"
+        );
+        let live_labels: BTreeSet<String> = roster().0.into_iter().collect();
+        assert_eq!(model.gates.len(), model.labels.len());
+        for (g, l) in model.gates.iter().zip(&model.labels) {
+            assert!(
+                live_labels.contains(l),
+                "saved rank rule label `{l}` disappeared from live roster"
+            );
+            if let Some(g) = g {
+                assert_eq!(&g.row, l);
+                assert_eq!(g.scope, "edit");
+            }
+        }
+        model
+    }
+
     pub(super) fn load(d: &Path) -> Arc<Self> {
         let model: Self =
             serde_json::from_str(&read_to_string(d.join("rank.json")).unwrap()).unwrap();
