@@ -34,19 +34,21 @@ fn product(a: &ExprArena, args: [ExprId; 2], fields: &BTreeSet<ExprId>) -> Vec<K
     expressions
 }
 
-impl crate::runtime::tiles::FramePrices<'_> {
+impl crate::runtime::tiles::LinkedFrame<'_> {
     /// Reconstruct a shared two-coordinate producer and its signed support
     /// for *authorized* filtering. Every preimage is checked by substitution.
     /// These calls are never admitted as exact integer coordinate tables.
     #[must_use]
     pub fn displaced(
         self,
-        a: &ExprArena,
-        root: ExprId,
-        calls: &[LinkedCall],
+        extent: [u32; 2],
         factor: impl Fn(&ExprArena, &[ExprId], [ExprId; 2]) -> (BTreeSet<ExprId>, BTreeSet<ExprId>),
     ) -> Vec<(LinkedCall, [[i64; 2]; 2])> {
-        let extent = self.extent;
+        let Self {
+            arena: a,
+            root,
+            calls,
+        } = self;
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for c in calls {
             if c.args[0] != c.args[1]

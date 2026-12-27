@@ -155,7 +155,7 @@ pub(super) fn factor(
 /// A piecewise continuous producer can use the smooth reconstruction only
 /// inside one piece. Compare the exact floor tuple at the query and the
 /// clamped texel centers. Otherwise the original formula owns this pixel.
-pub(super) fn guard(local: &Kernel, read: Kernel, origin: [f32; 2], grid: [u32; 2]) -> Kernel {
+pub(super) fn guard(local: &Kernel, read: Kernel, bounds: [[i64; 2]; 2]) -> Kernel {
     let mut a = ExprArena::new();
     let root = a.splice_term(local.term());
     let labels: Vec<_> = a
@@ -172,11 +172,12 @@ pub(super) fn guard(local: &Kernel, read: Kernel, origin: [f32; 2], grid: [u32; 
     let one = a.push_const(1.);
     let port = [a.push_var(0), a.push_var(1)];
     let taps = [0, 1].map(|axis| {
-        let offset = a.push_const(origin[axis] + 0.5);
+        let [first, last] = bounds[axis];
+        let offset = a.push_const(first as f32 + 0.5);
         let q = a.push_binary(OpKind::Sub, port[axis], offset);
         let lo = a.push_unary(OpKind::Floor, q);
         let hi = a.push_binary(OpKind::Add, lo, one);
-        let end = a.push_const((grid[axis] - 1) as f32);
+        let end = a.push_const((last - first) as f32);
         [lo, hi].map(|i| {
             let i = a.push_binary(OpKind::Max, i, zero);
             let i = a.push_binary(OpKind::Min, i, end);
@@ -216,7 +217,7 @@ mod tests {
             .min(&Kernel::constant(1.))
             .floor();
         let local = stripe.add(&Kernel::y());
-        let reader = guard(&local, Kernel::constant(42.), [-1., -1.], [6, 6]);
+        let reader = guard(&local, Kernel::constant(42.), [[-1, 4]; 2]);
         let program = Manifold::compile(&reader, [4, 4]);
         assert_eq!(program.eval_at(1., 1.), 1.);
         assert_eq!(program.eval_at(2., 1.), 42.);

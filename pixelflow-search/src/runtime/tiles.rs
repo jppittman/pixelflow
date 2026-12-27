@@ -29,7 +29,7 @@ pub use applications::{
 };
 pub use frontier::{
     BindingGuard, Candidate, Estimate, FrameInput, FramePlacement, FramePrices, Frontier,
-    LinkedCall, Order, Quote,
+    LinkedCall, LinkedFrame, Order, Quote,
 };
 use pixelflow_ir::{
     ExprArena, ExprData, ExprId, LatticeShape, Lit, Node, OpKind, Term,

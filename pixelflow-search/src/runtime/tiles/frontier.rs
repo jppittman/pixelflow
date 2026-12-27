@@ -143,6 +143,15 @@ pub struct LinkedCall {
     pub result: ExprId,
 }
 
+/// Named projections in the same frame as their readers. A projection
+/// may be filtered only if every live reader under this root permits it.
+#[derive(Clone, Copy)]
+pub struct LinkedFrame<'a> {
+    pub arena: &'a ExprArena,
+    pub root: ExprId,
+    pub calls: &'a [LinkedCall],
+}
+
 /// The extraction result. Each specialization has its own distinct rooted
 /// expression and may be evaluated under the same policy as the general one.
 pub struct FramePlacement {

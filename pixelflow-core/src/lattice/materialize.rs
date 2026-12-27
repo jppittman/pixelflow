@@ -386,7 +386,9 @@ impl<'a> Plan<'a> {
         let exact = !matches!(mode, Placement::Filtered);
         let guards = matches!(mode, Placement::Frame);
         use super::manifold::DiscreteParam;
-        use pixelflow_search::runtime::tiles::{Bake, LinkedCall, tabulation_cost_with_search};
+        use pixelflow_search::runtime::tiles::{
+            Bake, LinkedCall, LinkedFrame, tabulation_cost_with_search,
+        };
         assert!(!extent.contains(&0), "empty drawable");
         // Physical offers and their guards must refer to one certified
         // implementation. Never add a precision choice to an exact class.
@@ -459,7 +461,12 @@ impl<'a> Plan<'a> {
             };
             let words = read_as_words(field);
             let displaced = if matches!(sampling, Sampling::Inferred(_)) {
-                prices.displaced(a, root, sites, body::factor)
+                LinkedFrame {
+                    arena: a,
+                    root,
+                    calls: sites,
+                }
+                .displaced(extent, body::factor)
             } else {
                 Vec::new()
             };
@@ -635,8 +642,8 @@ impl<'a> Plan<'a> {
                 } else {
                     param.bilinear().at(x, y).linked()
                 };
-                let read = if signed.is_some() {
-                    body::guard(local, read, origin, grid)
+                let read = if let Some(bounds) = signed {
+                    body::guard(local, read, bounds)
                 } else {
                     read
                 };
