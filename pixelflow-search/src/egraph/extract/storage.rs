@@ -1017,7 +1017,7 @@ pub(crate) fn frame(
     }
     // Algebra runs only on the exact domain. Physical implementations may
     // consume the proofs, but must never feed equations back into the runner.
-    let stats = algebra::explore(&mut optimizer, &mut graph, entry, shape);
+    let stats = algebra::explore(&mut optimizer, &mut graph, entry);
     let mut graph = graph.into_graph();
     if stats.unions != 0 {
         graph.reindex_sources(arena.dag().iter().filter_map(|n| classes[n]));

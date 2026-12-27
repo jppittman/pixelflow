@@ -15,14 +15,13 @@ pub(super) fn explore(
     optimizer: &mut Optimizer,
     runner: &mut Saturation,
     root: EClassId,
-    shape: LatticeShape,
 ) -> OptimizerStats {
     let inserted = runner.num_classes();
     let stats = optimizer.saturate_root(runner, root);
     if std::env::var_os("PF_PATH_AUDIT").is_some() {
         eprintln!(
             "FRAME_ALGEBRA {:?} inserted={inserted} applications={} unions={} rounds={} classes={} stop={:?} limits={:?}",
-            shape.extent(),
+            optimizer.lattice().extent(),
             stats.applications,
             stats.unions,
             stats.iterations,
@@ -57,7 +56,7 @@ mod tests {
         let blend = g.add(ENode::apply(Add, &[weighted, left]));
         let other = g.add(ENode::apply(Sub, &[y, zero]));
         let root = g.add(ENode::apply(If, &[mask, blend, other]));
-        let stats = explore(&mut search, &mut g, root, shape);
+        let stats = explore(&mut search, &mut g, root);
         assert!(stats.applications > 0);
         assert_eq!(g.find(root), g.find(y));
         assert_eq!(g.find(weighted), g.find(zero));
@@ -75,7 +74,7 @@ mod tests {
         let value = g.add(ENode::apply(Mul, &[x, one]));
         let parent = g.add(ENode::apply(Sin, &[value]));
         let root = g.add(ENode::apply(Cos, &[parent]));
-        explore(&mut search, &mut g, root, shape);
+        explore(&mut search, &mut g, root);
         assert_eq!(g.find(value), g.find(x));
         g.reindex_sources([x, one, value, parent, root].into_iter());
         let reread = g.add(ENode::apply(Sin, &[x]));
@@ -93,7 +92,7 @@ mod tests {
         let delta = g.add(ENode::apply(Sub, &[y, z]));
         let sum = g.add(ENode::apply(Add, &[x, delta]));
         let root = g.add(ENode::apply(If, &[mask, sum, y]));
-        let stats = explore(&mut search, &mut g, root, shape);
+        let stats = explore(&mut search, &mut g, root);
         assert_eq!(stats.unions, 0);
         assert_ne!(g.find(sum), g.find(y));
         assert_ne!(g.find(root), g.find(y));
