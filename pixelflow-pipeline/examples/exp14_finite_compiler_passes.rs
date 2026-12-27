@@ -53,6 +53,7 @@ fn build_cost_lanes(g: &EGraph, bs: &BitSlicedEGraph, prior: &CostModel) -> Vec<
         let node = g.nodes(bs.orig_class[cid]).nth(local_idx).unwrap();
         let (base, op_opt) = match node {
             ENode::Op { op, .. } => (prior.cost(*op) as u32, Some(*op)),
+            ENode::Derivative { .. } => (prior.cost(OpKind::Dwrt) as u32, Some(OpKind::Dwrt)),
             _ => (0, None),
         };
         lanes[0][n] = base; // LatencyPrior

@@ -16,15 +16,38 @@
 //!
 //! The actual derivative construction lives in `EGraph::build_derivative`,
 //! reached through [`RewriteAction::Differentiate`]; this rule only recognises
-//! a `Dwrt` node, reads the variable index from its constant operand, and picks
-//! a representative of the differentiand to hand off.
+//! a derivative node and picks a representative of the differentiand to hand
+//! off.
+//!
+//! A derivative is an operator with a parameter, not a binary operation: its
+//! axis is an [`Axis`] that no rule may rewrite and no class holds
+//! ([`ENode::Derivative`]). The arena spells the axis as a `Const` operand
+//! (`Dwrt(e, Const)`), and [`spelled`] is the one reading of that spelling.
 
 use super::graph::EGraph;
 use super::node::{EClassId, ENode};
 use super::rewrite::{Rewrite, RewriteAction, RootShapes};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use pixelflow_ir::arena::Axis;
 use pixelflow_ir::kind::OpKind;
+use pixelflow_ir::{ExprData, Lit, Node};
+
+/// The operand and axis of the derivative at `n` as a term spells it,
+/// `Dwrt(e, Const)`: the operand's node, and the axis the second child's
+/// literal names. `None` if that child is not a `Const` naming an [`Axis`].
+///
+/// The one reading of the spelling, for everything that carries a term into a
+/// graph: the axis is read here and never visited, so no class is made for
+/// it.
+pub(crate) fn spelled(n: Node<'_, ExprData>) -> Option<(Node<'_, ExprData>, Axis)> {
+    let mut children = n.children();
+    let (operand, axis) = (children.next()?, children.next()?);
+    let ExprData::Const(Lit::Real(literal)) = *axis.get() else {
+        return None;
+    };
+    Some((operand, Axis::from_literal(literal)?))
+}
 
 /// The chain rule: expand `Dwrt(expr, var)` one differentiation step.
 pub struct ChainRule;
@@ -46,31 +69,22 @@ impl Rewrite for ChainRule {
     }
 
     fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
-        // Match `Dwrt(expr, var)`.
-        let &ENode::Op { op, children } = node else {
+        let &ENode::Derivative { axis, operand } = node else {
             return None;
         };
-        if op != OpKind::Dwrt || children.len() != 2 {
-            return None;
-        }
-        let expr_class = children[0];
-        let var_class = children[1];
-
-        // The differentiation variable is encoded as a constant operand.
-        let var = egraph.nodes(var_class).find_map(ENode::as_f32)? as u8;
 
         // Differentiate a representative of the differentiand. All nodes in the
         // class are equal, so any non-`Dwrt` representative gives the same
         // derivative; skipping `Dwrt` nodes avoids differentiating a pending
         // derivative back into itself.
-        let inner = egraph.nodes(expr_class).find(|n| !is_dwrt(n)).cloned()?;
+        let inner = egraph.nodes(operand).find(|n| !is_dwrt(n)).cloned()?;
 
-        Some(RewriteAction::Differentiate { inner, var })
+        Some(RewriteAction::Differentiate { inner, axis })
     }
 }
 
 fn is_dwrt(node: &ENode) -> bool {
-    matches!(node, ENode::Op { op, .. } if *op == OpKind::Dwrt)
+    matches!(node, ENode::Derivative { .. })
 }
 
 /// The differentiation rule set: just the chain rule. It only matches `Dwrt`

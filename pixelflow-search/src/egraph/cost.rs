@@ -425,6 +425,7 @@ impl CostModel {
             // Expensive, not infinite, is the distinction. The same one the
             // fold arm below makes, for the same reason.
             ENode::Op { op, .. } => self.cost(*op),
+            ENode::Derivative { .. } => self.cost(OpKind::Dwrt),
             // A shift costs its table entry whatever its count: the count is
             // an immediate, not an operand to evaluate.
             ENode::Shift { direction, .. } => self.cost(direction.op()),
@@ -1052,9 +1053,11 @@ mod cost_model_accessors {
     fn node_op_cost_prices_a_dwrt_node_dearly_but_finitely() {
         let mut egraph = EGraph::new();
         let inner = egraph.add(ENode::Var(0));
-        let axis = egraph.add(ENode::constant(0.0));
         let model = CostModel::latency_prior();
-        let node = ENode::apply(OpKind::Dwrt, &[inner, axis]);
+        let node = ENode::Derivative {
+            axis: pixelflow_ir::arena::Axis::X,
+            operand: inner,
+        };
         let cost = model.node_op_cost(&node);
         assert_eq!(cost, model.cost(OpKind::Dwrt), "priced from the table");
         assert!(cost < usize::MAX / 4, "finite, not a sentinel: {cost}");
