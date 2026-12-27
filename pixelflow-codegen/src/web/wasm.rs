@@ -462,7 +462,7 @@ impl Code {
         let Address::Table { base, last } = address else {
             panic!("expected a table")
         };
-        self.push(LocalGet(index.0));
+        self.push(LocalGet(index.local()));
         self.read_int_indices(base, last, width);
     }
     fn read_int_indices(&mut self, base: u32, last: u32, width: u8) {
