@@ -196,6 +196,7 @@ pub(crate) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
         .with_op(pixelflow_ir::OpKind::Abs, 1)
         .with_op(pixelflow_ir::OpKind::Mul, 4)
         .with_op(pixelflow_ir::OpKind::MulAdd, 4)
+        .with_op(pixelflow_ir::OpKind::NegMulAdd, 4)
         .with_op(pixelflow_ir::OpKind::Min, 4)
         .with_op(pixelflow_ir::OpKind::Max, 4)
         .with_op(pixelflow_ir::OpKind::Div, 14)
@@ -452,6 +453,39 @@ mod tests {
         assert!(
             wgsl.starts_with("enable f16;\nenable subgroups;\n@group(0) @binding(0) var<uniform>"),
             "{wgsl}"
+        );
+    }
+
+    #[test]
+    fn wgsl_emits_neg_mul_add_and_bitornot_mask_guard() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let four = a.push_const(4.0);
+        let eight = a.push_const(8.0);
+        let zero = a.push_const(0.0);
+        // `NegMulAdd(x, y, 8.0)` -> `fma(-(x), y, 8.0)` shared across a positive
+        // and negative arm (`Lt(x, 4.0)` true arm and `Lt(x, 8.0)` false arm),
+        // triggering `BitOrNot` (`|| !`) in `Selector::guard`.
+        let shared = a.push_ternary(OpKind::NegMulAdd, x, y, eight);
+        let expensive = a.push_unary(OpKind::Sqrt, shared);
+        let expensive = a.push_unary(OpKind::Sqrt, expensive);
+        let expensive = a.push_unary(OpKind::Sqrt, expensive);
+        let c1 = a.push_binary(OpKind::Lt, x, four);
+        let c2 = a.push_binary(OpKind::Lt, x, eight);
+        let s1 = a.push_ternary(OpKind::If, c1, expensive, zero);
+        let s2 = a.push_ternary(OpKind::If, c2, zero, expensive);
+        let sum = a.push_binary(OpKind::Add, s1, s2);
+        let root = a.push_unary(OpKind::TruncToInt, sum);
+
+        let wgsl = pixels(&a, root, &[]).expect("wgsl emit");
+        assert!(
+            wgsl.contains("fma(-("),
+            "expected WGSL NegMulAdd `fma(-(` in:\n{wgsl}"
+        );
+        assert!(
+            wgsl.contains(" || !"),
+            "expected WGSL BitOrNot ` || !` for mixed-polarity demand union in:\n{wgsl}"
         );
     }
 }

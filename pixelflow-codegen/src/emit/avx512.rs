@@ -41,6 +41,8 @@ use crate::program::MaskOp;
 /// `vpternlogd`'s truth table for `A ? B : C` per bit, with `A` the
 /// destination (the mask), `B` the first source and `C` the second.
 const TERNLOG_SELECT: u8 = 0xCA;
+/// `vpternlogd`'s truth table for `B | ~C` (`src1 | !src2`), independent of `dst`.
+const TERNLOG_OR_NOT: u8 = 0xDD;
 
 type Inst<S> = x86_64::Inst<S, Avx512>;
 type Op<S> = x86_64::Op<S, Avx512>;
@@ -121,12 +123,23 @@ pub(super) enum Extra<S: Stage> {
         if_true: S::Read<Vector>,
         if_false: S::Read<Vector>,
     },
-    /// `kandw`/`korw`/`kxorw dst, a, b`
+    /// `kandw`/`kandnw`/`korw`/`kxorw dst, a, b`
     KLogic {
         op: KOp,
         dst: S::Write<Opmask>,
         a: S::Read<Opmask>,
         b: S::Read<Opmask>,
+    },
+    /// `knotw dst, src`: bitwise invert of a 16-bit opmask.
+    KNot {
+        dst: S::Write<Opmask>,
+        src: S::Read<Opmask>,
+    },
+    /// `vpternlogd dst, a, b, 0xDD`: `a | !b` per bit, independent of `dst`.
+    OrNot {
+        dst: S::Write<Vector>,
+        a: S::Read<Vector>,
+        b: S::Read<Vector>,
     },
     /// `kxnorw dst, k0, k0`: all sixteen bits set. `k0` is never written, so
     /// the instruction waits on nothing, where `kxnorw k, k, k` would wait on
@@ -151,6 +164,8 @@ pub(super) enum Extra<S: Stage> {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum KOp {
     And = 0x41,
+    /// `kandnw dst, a, b`: `(~a) & b`.
+    AndNot = 0x42,
     Or = 0x45,
     Xor = 0x47,
 }
@@ -249,6 +264,8 @@ impl X86 for Avx512 {
             Extra::KMov { .. } => 0x50e_0000_0000,
             Extra::SpillMask { .. } => 0x50f_0000_0000,
             Extra::ReloadMask { .. } => 0x510_0000_0000,
+            Extra::KNot { .. } => 0x511_0000_0000,
+            Extra::OrNot { .. } => 0x512_0000_0000,
         }
     }
     type Held = Lane;
@@ -363,6 +380,15 @@ impl X86 for Avx512 {
                 a: f.read(*a),
                 b: f.read(*b),
             },
+            Extra::KNot { dst, src } => Extra::KNot {
+                dst: f.write(dst),
+                src: f.read(*src),
+            },
+            Extra::OrNot { dst, a, b } => Extra::OrNot {
+                dst: f.write(dst),
+                a: f.read(*a),
+                b: f.read(*b),
+            },
             Extra::KOnes { dst } => Extra::KOnes { dst: f.write(dst) },
             Extra::KMov { dst, src } => Extra::KMov {
                 dst: f.write(dst),
@@ -425,6 +451,8 @@ impl X86 for Avx512 {
                 if_false,
             } => Evex::m0f38_66(0x65).masked(k).rrr(dst, if_false, if_true),
             Extra::KLogic { op, dst, a, b } => Vex::m0f(*op as u8).rrr(dst, a, b),
+            Extra::KNot { dst, src } => Vex::m0f(0x44).xmm().rr(dst, src),
+            Extra::OrNot { dst, a, b } => Evex::m0f3a_66(0x25).imm(TERNLOG_OR_NOT).rrr(dst, a, b),
             Extra::KOnes { dst } => Vex::m0f(KXNOR).rrr(dst, K0, K0),
             Extra::KMov { dst, src } => Vex::m0f(0x90).xmm().rr(dst, src),
             Extra::SpillMask { src, slot } => Vex::m0f(0x91).xmm().frame(src, *slot),
@@ -479,6 +507,44 @@ impl X86 for Avx512 {
                 let (x, y, addend) = (x.vector(b), y.vector(b), addend.vector(b));
                 Lane::Vector(x86_64::mul_add(b, x, y, addend))
             }
+            LaneOp::NegMulAdd(x, y, addend) => {
+                let (x, y, addend) = (x.vector(b), y.vector(b), addend.vector(b));
+                Lane::Vector(x86_64::neg_mul_add(b, [x, y], addend))
+            }
+            // `a & !c`: `kandnw dst, kc, ka` on opmasks (`(~kc) & ka`), else `vandnps dst, c, a`.
+            LaneOp::BitAndNot(a, c) => match (a.opmask(), c.opmask()) {
+                (Some(ka), Some(kc)) => Lane::Opmask(emit(b, |dst| {
+                    Inst::Extra(Extra::KLogic {
+                        op: KOp::AndNot,
+                        dst,
+                        a: kc,
+                        b: ka,
+                    })
+                })),
+                _ => {
+                    let (a, c) = (a.vector(b), c.vector(b));
+                    Lane::Vector(x86_64::alu(b, Alu::AndNot, c, a))
+                }
+            },
+            // `a | !c`: AVX-512 has no `kornw`, so `knotw` + `korw` on opmasks;
+            // one non-destructive `vpternlogd dst, a, c, 0xDD` on vectors.
+            LaneOp::BitOrNot(a, c) => match (a.opmask(), c.opmask()) {
+                (Some(ka), Some(kc)) => {
+                    let not_c = emit(b, |dst| Inst::Extra(Extra::KNot { dst, src: kc }));
+                    Lane::Opmask(emit(b, |dst| {
+                        Inst::Extra(Extra::KLogic {
+                            op: KOp::Or,
+                            dst,
+                            a: ka,
+                            b: not_c,
+                        })
+                    }))
+                }
+                _ => {
+                    let (a, c) = (a.vector(b), c.vector(b));
+                    Lane::Vector(emit(b, |dst| Inst::Extra(Extra::OrNot { dst, a, b: c })))
+                }
+            },
             // `cond ? if_true : if_false`: `vblendmps` under a mask register,
             // else `vpternlogd` bit by bit.
             LaneOp::Blend {
@@ -537,6 +603,10 @@ impl X86 for Avx512 {
             LaneOp::Broadcast { base, index } => {
                 let index = index.vector(b);
                 Lane::Vector(x86_64::broadcast(b, base, index))
+            }
+            LaneOp::LoadContiguous { base, index } => {
+                let index = index.vector(b);
+                Lane::Vector(x86_64::load_contiguous(b, base, index))
             }
             LaneOp::TableRow { base, index } => {
                 let index = index.vector(b);
@@ -781,6 +851,13 @@ mod tests {
                 },
                 ScheduledOp::Broadcast(x_id, base),
             );
+            every(
+                LaneOp::LoadContiguous {
+                    base: entry.ctx,
+                    index: x,
+                },
+                ScheduledOp::LoadContiguous(x_id, base),
+            );
             for &(y, y_id) in &operands {
                 for op in CompareOp::ALL {
                     every(
@@ -798,6 +875,10 @@ mod tests {
                     every(
                         LaneOp::MulAdd(x, y, z),
                         ScheduledOp::MulAdd(x_id, y_id, z_id),
+                    );
+                    every(
+                        LaneOp::NegMulAdd(x, y, z),
+                        ScheduledOp::NegMulAdd(x_id, y_id, z_id),
                     );
                     every(
                         LaneOp::Blend {
@@ -836,13 +917,14 @@ mod tests {
         }
     }
 
-    /// `kandw`/`korw`/`kxorw` (`VEX.L1.0F.W0 41/45/47 /r`) against the bytes
-    /// LLVM's x86-64 assembler produces.
+    /// `kandw`/`kandnw`/`korw`/`kxorw`, `knotw`, and `vpternlogd 0xDD`
+    /// against the bytes LLVM's x86-64 assembler produces.
     #[test]
     fn klogic_encodes_as_the_assembler_says() {
         let [k1, k2, k3] = [1, 2, 3].map(Numbered);
         for (op, expected) in [
             (KOp::And, &[0xc5, 0xec, 0x41, 0xcb][..]),
+            (KOp::AndNot, &[0xc5, 0xec, 0x42, 0xcb][..]),
             (KOp::Or, &[0xc5, 0xec, 0x45, 0xcb][..]),
             (KOp::Xor, &[0xc5, 0xec, 0x47, 0xcb][..]),
         ] {
@@ -853,11 +935,86 @@ mod tests {
             );
         }
         assert_eq!(
+            Vex::m0f(KOp::AndNot as u8)
+                .rrr(Numbered(7), Numbered(5), Numbered(6))
+                .as_bytes(),
+            [0xc5, 0xd4, 0x42, 0xfe],
+            "kandnw k7, k5, k6"
+        );
+        assert_eq!(
             Vex::m0f(KOp::Xor as u8)
                 .rrr(Numbered(7), Numbered(5), Numbered(6))
                 .as_bytes(),
             [0xc5, 0xd4, 0x47, 0xfe],
             "kxorw k7, k5, k6"
+        );
+        assert_eq!(
+            Vex::m0f(0x44).xmm().rr(k1, k2).as_bytes(),
+            [0xc5, 0xf8, 0x44, 0xca],
+            "knotw k1, k2"
+        );
+        assert_eq!(
+            Vex::m0f(0x44).xmm().rr(Numbered(7), Numbered(5)).as_bytes(),
+            [0xc5, 0xf8, 0x44, 0xfd],
+            "knotw k7, k5"
+        );
+        assert_eq!(
+            Evex::m0f3a_66(0x25)
+                .imm(TERNLOG_OR_NOT)
+                .rrr(Numbered(0), Numbered(1), Numbered(2))
+                .as_bytes(),
+            [0x62, 0xf3, 0x75, 0x48, 0x25, 0xc2, 0xdd],
+            "vpternlogd zmm0, zmm1, zmm2, 0xdd"
+        );
+        assert_eq!(
+            Evex::m0f3a_66(0x25)
+                .imm(TERNLOG_OR_NOT)
+                .rrr(Numbered(20), Numbered(25), Numbered(30))
+                .as_bytes(),
+            [0x62, 0x83, 0x35, 0x40, 0x25, 0xe6, 0xdd],
+            "vpternlogd zmm20, zmm25, zmm30, 0xdd"
+        );
+    }
+
+    /// `BitAndNot` and `BitOrNot` on two opmasks stay in the opmask file
+    /// (`kandnw` and `knotw` + `korw`) without widening via `vpmovm2d`.
+    #[test]
+    fn bit_and_not_and_bit_or_not_on_masks_stay_in_opmask_file() {
+        let (mut b, _) = Builder::<Avx512>::new();
+        <Avx512 as IsaBackend>::enter(&mut b);
+        let a = <Avx512 as X86>::lane(&mut b, LaneOp::Const(Lit::Real(1.0))).expect("const");
+        let c = <Avx512 as X86>::lane(&mut b, LaneOp::Const(Lit::Real(2.0))).expect("const");
+        let m1 = <Avx512 as X86>::lane(&mut b, LaneOp::Compare(CompareOp::Lt, a, c)).expect("cmp");
+        let m2 = <Avx512 as X86>::lane(&mut b, LaneOp::Compare(CompareOp::Gt, a, c)).expect("cmp");
+        let and_not = <Avx512 as X86>::lane(&mut b, LaneOp::BitAndNot(m1, m2)).expect("and_not");
+        let or_not = <Avx512 as X86>::lane(&mut b, LaneOp::BitOrNot(m1, m2)).expect("or_not");
+        assert!(matches!(and_not, Lane::Opmask(_)));
+        assert!(matches!(or_not, Lane::Opmask(_)));
+        <Avx512 as IsaBackend>::ret(&mut b);
+
+        let f = b.finish();
+        let insts = &f.blocks[0].insts;
+        assert!(insts.iter().any(|p| matches!(
+            p.inst,
+            Op::Vector(Inst::Extra(Extra::KLogic {
+                op: KOp::AndNot,
+                ..
+            }))
+        )));
+        assert!(
+            insts
+                .iter()
+                .any(|p| matches!(p.inst, Op::Vector(Inst::Extra(Extra::KNot { .. }))))
+        );
+        assert!(insts.iter().any(|p| matches!(
+            p.inst,
+            Op::Vector(Inst::Extra(Extra::KLogic { op: KOp::Or, .. }))
+        )));
+        assert!(
+            !insts
+                .iter()
+                .any(|p| matches!(p.inst, Op::Vector(Inst::Extra(Extra::Movm2d { .. })))),
+            "opmask BitAndNot/BitOrNot must not widen via vpmovm2d"
         );
     }
 

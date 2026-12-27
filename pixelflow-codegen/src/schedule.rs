@@ -145,7 +145,7 @@ pub(crate) fn legalization<'a>(
     native: impl Into<Native>,
 ) -> impl Pass<Input = Term<'a>, Output = Factored> {
     legalization_for(
-        shape,
+        shape.into(),
         lanes,
         native,
         Batches::Independent(crate::platform_search_model()),
@@ -153,14 +153,15 @@ pub(crate) fn legalization<'a>(
 }
 
 fn legalization_for<'a, 'm>(
-    shape: LatticeShape,
+    grid: crate::program::half::Grid,
     lanes: u32,
     native: impl Into<Native>,
     batches: Batches<'m>,
 ) -> impl Pass<Input = Term<'a>, Output = Factored> {
     let domain = Domain {
-        shape,
+        shape: grid.shape,
         origin: origin(),
+        fixed_origin: grid.origin,
     };
     Front(PhantomData, batches)
         .then(Collapse {
@@ -232,13 +233,13 @@ pub(crate) fn schedule<'a>(
 }
 
 pub(crate) fn schedule_for_batches<'a, 'm>(
-    shape: LatticeShape,
+    grid: impl Into<crate::program::half::Grid>,
     lanes: u32,
     native: impl Into<Native>,
     batches: Batches<'m>,
 ) -> impl Pass<Input = Term<'a>, Output = crate::program::ScopedSchedule<crate::program::Flow>> {
     let native = native.into();
-    legalization_for(shape, lanes, native, batches)
+    legalization_for(grid.into(), lanes, native, batches)
         .then(Lower(native.xor))
         .then(BindArguments(batches))
         .then(Nest)

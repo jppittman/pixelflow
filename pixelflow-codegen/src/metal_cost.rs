@@ -12,6 +12,7 @@ const COST_VECTOR: pixelflow_ir::PlatformCostVector = pixelflow_ir::PlatformCost
     .with_op(pixelflow_ir::OpKind::Abs, 1)
     .with_op(pixelflow_ir::OpKind::Mul, 4)
     .with_op(pixelflow_ir::OpKind::MulAdd, 4)
+    .with_op(pixelflow_ir::OpKind::NegMulAdd, 4)
     .with_op(pixelflow_ir::OpKind::Min, 4)
     .with_op(pixelflow_ir::OpKind::Max, 4)
     .with_op(pixelflow_ir::OpKind::Div, 12)

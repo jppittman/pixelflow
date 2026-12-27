@@ -96,7 +96,11 @@ pub(in crate::emit) enum Alu {
     Fcmeq = 0x4E20_E400,
     AddI32 = 0x4EA0_8400,
     And = 0x4E20_1C00,
+    /// `bic dst.16b, a.16b, b.16b`: `a & !b`.
+    Bic = 0x4E60_1C00,
     Orr = 0x4EA0_1C00,
+    /// `orn dst.16b, a.16b, b.16b`: `a | !b`.
+    Orn = 0x4EE0_1C00,
     SubI32 = 0x6EA0_8400,
     /// The low half of the product.
     MulI32 = 0x4EA0_9C00,

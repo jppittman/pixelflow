@@ -306,9 +306,133 @@ op_table! {
     /// `x`: the product over the Boolean semiring. Nothing cancels, so it is
     /// the one that follows paths in a graph.
     BitMatOr = 66,
+    /// Fused negative multiply-add: `NegMulAdd(a, b, c) = c - a * b`.
+    ///
+    /// Rounds once on native FMA targets (`vfnmadd{132,213,231}ps` on
+    /// AVX2/AVX-512, `FMLS` on NEON, and `fma(-(a), b, c)` in Metal).
+    /// WGSL `fma(-(a), b, c)` and WebAssembly Relaxed SIMD
+    /// (`f32x4.relaxed_nmadd`) are each permitted by their specs to round
+    /// either once or twice depending on host hardware, and portable Wasm
+    /// SIMD128 baseline lowers to `f32x4.mul` + `f32x4.sub` (two roundings)
+    /// — the same precision contract as [`Self::MulAdd`]. Emitted by
+    /// `NegFmaFusion` and lowering.
+    NegMulAdd = 67,
+}
+
+/// One binary step in a compound [`OpKind`]'s algebraic meaning.
+///
+/// Operand slots `< arity` name the compound op's own arguments; slots
+/// `>= arity` name outputs of earlier steps in the same [`OpMeaning`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MeaningStep {
+    op: OpKind,
+    lhs: usize,
+    rhs: usize,
+}
+
+/// Pure-data algebraic meaning of a compound [`OpKind`], for reasoning passes.
+///
+/// States once what a fused op computes in terms of primitive binary ops —
+/// `MulAdd(a, b, c) = Add(Mul(a, b), c)` and
+/// `NegMulAdd(a, b, c) = Sub(c, Mul(a, b))` — so analyses, interval
+/// evaluators, and algebraic transfer functions read one definition instead of
+/// hand-spelling each fused op.
+///
+/// Strictly for **reasoning**: lowering and emission never split an
+/// already-selected compound op back into its constituent steps (doing so
+/// would change rounding and undo e-graph selection).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpMeaning {
+    arity: usize,
+    steps: &'static [MeaningStep],
+}
+
+impl OpMeaning {
+    /// True if every primitive binary operation in this definition satisfies
+    /// `pred`.
+    #[inline]
+    #[must_use]
+    pub fn all_ops(self, mut pred: impl FnMut(OpKind) -> bool) -> bool {
+        self.steps.iter().all(|step| pred(step.op))
+    }
+
+    /// Evaluate this compound op's algebraic meaning in any domain whose
+    /// binary operations are given by `apply`.
+    ///
+    /// `input(i)` supplies the domain value for operand `i` (`0..arity`).
+    /// Returns `None` if any input or primitive step returns `None`.
+    #[inline]
+    pub fn eval<T: Clone>(
+        self,
+        mut input: impl FnMut(usize) -> Option<T>,
+        mut apply: impl FnMut(OpKind, T, T) -> Option<T>,
+    ) -> Option<T> {
+        const MAX_SLOTS: usize = 8;
+        debug_assert!(self.arity + self.steps.len() <= MAX_SLOTS);
+        let mut slots: [Option<T>; MAX_SLOTS] = [const { None }; MAX_SLOTS];
+        for (i, slot) in slots.iter_mut().enumerate().take(self.arity) {
+            *slot = Some(input(i)?);
+        }
+        let mut next = self.arity;
+        for &step in self.steps {
+            let lhs = slots[step.lhs].clone()?;
+            let rhs = slots[step.rhs].clone()?;
+            slots[next] = Some(apply(step.op, lhs, rhs)?);
+            next += 1;
+        }
+        slots[next - 1].take()
+    }
 }
 
 impl OpKind {
+    /// Algebraic meaning of a fused compound op in terms of primitive binary
+    /// ops, for reasoning passes (`None` for primitive ops).
+    ///
+    /// - `MulAdd(a, b, c)` → `Add(Mul(a, b), c)`
+    /// - `NegMulAdd(a, b, c)` → `Sub(c, Mul(a, b))`
+    ///
+    /// Strictly for analysis/reasoning — never used to split an already-selected
+    /// fused op during lowering or emission.
+    #[inline]
+    #[must_use]
+    pub const fn meaning(self) -> Option<OpMeaning> {
+        const MUL_ADD: [MeaningStep; 2] = [
+            MeaningStep {
+                op: OpKind::Mul,
+                lhs: 0,
+                rhs: 1,
+            },
+            MeaningStep {
+                op: OpKind::Add,
+                lhs: 3,
+                rhs: 2,
+            },
+        ];
+        const NEG_MUL_ADD: [MeaningStep; 2] = [
+            MeaningStep {
+                op: OpKind::Mul,
+                lhs: 0,
+                rhs: 1,
+            },
+            MeaningStep {
+                op: OpKind::Sub,
+                lhs: 2,
+                rhs: 3,
+            },
+        ];
+        match self {
+            Self::MulAdd => Some(OpMeaning {
+                arity: 3,
+                steps: &MUL_ADD,
+            }),
+            Self::NegMulAdd => Some(OpMeaning {
+                arity: 3,
+                steps: &NEG_MUL_ADD,
+            }),
+            _ => None,
+        }
+    }
+
     /// Monoid identity for an op usable as a reduction combiner
     /// (`Add`→0, `Mul`→1, `Min`→+∞, `Max`→−∞, `BitOr`→false, `BitAnd`→true,
     /// and on words `IAdd`, `BitXor` and `UAddSat`→0, `UMin`→`2^32 - 1`).
@@ -533,6 +657,7 @@ impl OpKind {
             | Self::RawGather => 2,
 
             Self::MulAdd
+            | Self::NegMulAdd
             | Self::If
             | Self::Gather
             | Self::Lookup
@@ -627,6 +752,7 @@ impl OpKind {
             Self::UMin => "umin",
             Self::BitMatXor => "bitmat_xor",
             Self::BitMatOr => "bitmat_or",
+            Self::NegMulAdd => "neg_mul_add",
         }
     }
 
@@ -702,6 +828,7 @@ impl OpKind {
             "umin" => Some(Self::UMin),
             "bitmat_xor" => Some(Self::BitMatXor),
             "bitmat_or" => Some(Self::BitMatOr),
+            "neg_mul_add" => Some(Self::NegMulAdd),
             _ => None,
         }
     }
@@ -859,6 +986,7 @@ impl OpKind {
                 | Self::Const
                 | Self::Tuple
                 | Self::MulAdd
+                | Self::NegMulAdd
                 | Self::Lt
                 | Self::Le
                 | Self::Gt
@@ -1115,6 +1243,18 @@ impl OpKind {
                     return None;
                 };
                 Some(Lit::Real(libm::fmaf(x, y, z)))
+            }
+            // One rounding on native FMA targets (`vfnmadd`, `FMLS`, Metal `fma`);
+            // WGSL `fma` and Wasm Relaxed (`f32x4.relaxed_nmadd`) allow one or two
+            // roundings depending on host hardware per their specs, and portable
+            // Wasm SIMD128 baseline rounds twice (`mul` + `sub`), matching
+            // `MulAdd`'s precision contract. Folds unconditionally with
+            // `libm::fmaf`.
+            Self::NegMulAdd => {
+                let (Lit::Real(x), Lit::Real(y), Lit::Real(z)) = (x, y, z) else {
+                    return None;
+                };
+                Some(Lit::Real(libm::fmaf(-x, y, z)))
             }
             // What the bitwise blend every backend emits (`vandps`/`vandnps`/
             // `vorps` on AVX2, one `vpternlogd 0xCA` on AVX-512, `BSL` on
@@ -1836,6 +1976,7 @@ mod algebraic_properties {
         OpKind::Const,
         OpKind::Tuple,
         OpKind::MulAdd,
+        OpKind::NegMulAdd,
         OpKind::Lt,
         OpKind::Le,
         OpKind::Gt,
@@ -2005,6 +2146,7 @@ mod algebraic_properties {
                 | OpKind::RawGather => 2,
 
                 OpKind::MulAdd
+                | OpKind::NegMulAdd
                 | OpKind::If
                 | OpKind::Gather
                 | OpKind::Lookup
@@ -2416,6 +2558,18 @@ mod eval_ternary_arms {
         );
     }
 
+    #[test]
+    fn compute_z_minus_x_times_y_for_neg_mul_add() {
+        assert_eq!(
+            OpKind::NegMulAdd.eval_ternary(real(2.0), real(3.0), real(10.0)),
+            Some(real(4.0))
+        );
+        assert_eq!(
+            OpKind::NegMulAdd.eval_ternary(Lit::Mask(true), real(3.0), real(4.0)),
+            None
+        );
+    }
+
     /// A bit matrix product by hand: which byte is which column, which bit is
     /// which row, and that each byte of the operand is its own vector.
     #[test]
@@ -2569,6 +2723,22 @@ mod fold_is_platform_specific {
     }
 
     #[test]
+    fn always_fold_neg_mul_add_and_round_it_once() {
+        // Cancellation witness: `a * b` rounds to `c`, so two-rounding `c - (a*b)`
+        // collapses to 0 while single-rounding `fmaf(-a, b, c)` preserves the tail.
+        let (a, b, c) = (1.0000001f32, 4097.0, 4097.0);
+        assert_ne!(
+            libm::fmaf(-a, b, c).to_bits(),
+            (c - core::hint::black_box(a * b)).to_bits()
+        );
+        assert!(!OpKind::NegMulAdd.fold_is_platform_specific(&[a, b, c]));
+        assert_eq!(
+            OpKind::NegMulAdd.eval_ternary(Lit::Real(a), Lit::Real(b), Lit::Real(c)),
+            Some(Lit::Real(libm::fmaf(-a, b, c)))
+        );
+    }
+
+    #[test]
     fn always_decline_to_fold_recip_and_rsqrt() {
         assert!(OpKind::Recip.fold_is_platform_specific(&[2.0]));
         assert!(OpKind::Rsqrt.fold_is_platform_specific(&[4.0]));
@@ -2578,5 +2748,24 @@ mod fold_is_platform_specific {
     fn never_decline_to_fold_an_ordinary_op_like_add_or_lt() {
         assert!(!OpKind::Add.fold_is_platform_specific(&[1.0, 2.0]));
         assert!(!OpKind::Lt.fold_is_platform_specific(&[1.0, 2.0]));
+    }
+
+    #[test]
+    fn op_meaning_matches_ternary_semantics_on_exact_inputs() {
+        let inputs = [Lit::Real(3.0), Lit::Real(5.0), Lit::Real(22.0)];
+        for op in [OpKind::MulAdd, OpKind::NegMulAdd] {
+            let meaning = op.meaning().expect("compound op has a meaning");
+            assert!(meaning.all_ops(|p| matches!(p, OpKind::Add | OpKind::Sub | OpKind::Mul)));
+            let via_meaning = meaning
+                .eval(|i| Some(inputs[i]), |prim, l, r| prim.eval_binary(l, r))
+                .expect("meaning evaluates");
+            let direct = op
+                .eval_ternary(inputs[0], inputs[1], inputs[2])
+                .expect("ternary evaluates");
+            assert_eq!(via_meaning, direct, "mismatch for {op:?}");
+        }
+        assert!(OpKind::Add.meaning().is_none());
+        assert!(OpKind::Sub.meaning().is_none());
+        assert!(OpKind::Mul.meaning().is_none());
     }
 }

@@ -529,6 +529,8 @@ impl<B: X86> IsaBackend for B {
                 Inst::Broadcast { .. } => 0x211_0000_0000,
                 Inst::BroadcastIndexed { .. } => 0x212_0000_0000,
                 Inst::BroadcastRow { .. } => 0x213_0000_0000,
+                Inst::Fnma { form, .. } => 0x214_0000_0000 | *form as u64,
+                Inst::LoadBatchIndexed { .. } => 0x215_0000_0000,
                 Inst::Extra(extra) => B::extra_token(extra),
             },
         }
@@ -737,19 +739,25 @@ impl<B: X86> IsaBackend for B {
         _operands: &[Operand],
         new_tied_read: usize,
     ) -> Option<Op<Selected, B>> {
-        let Op::Vector(Inst::Fma {
-            form,
-            dst,
-            src2,
-            src3,
-        }) = inst
-        else {
-            return None;
+        let (negated, form, dst, src2, src3) = match inst {
+            Op::Vector(Inst::Fma {
+                form,
+                dst,
+                src2,
+                src3,
+            }) => (false, form, dst, src2, src3),
+            Op::Vector(Inst::Fnma {
+                form,
+                dst,
+                src2,
+                src3,
+            }) => (true, form, dst, src2, src3),
+            _ => return None,
         };
-        // Walk order of `Inst::Fma` is:
+        // Walk order of `Inst::Fma` / `Inst::Fnma` is:
         //   [0] dst.read() (Read), [1] dst.write() (Tied { read: 0 }),
         //   [2] src2 (Read), [3] src3 (Read).
-        // Decompose into canonical `(a, b, c)` representing `a * b + c`.
+        // Decompose into canonical `(a, b, c)` representing `±(a * b) + c`.
         let d = dst.read();
         let (a, b, c, new_form) = match (form, new_tied_read) {
             (FmaForm::R231, 2) => (*src2, *src3, d, FmaForm::R132),
@@ -765,11 +773,20 @@ impl<B: X86> IsaBackend for B {
             FmaForm::R213 => (b, a, c),
             FmaForm::R231 => (c, a, b),
         };
-        Some(Op::Vector(Inst::Fma {
-            form: new_form,
-            dst: dst.retie(new_read),
-            src2: new_src2,
-            src3: new_src3,
+        Some(Op::Vector(if negated {
+            Inst::Fnma {
+                form: new_form,
+                dst: dst.retie(new_read),
+                src2: new_src2,
+                src3: new_src3,
+            }
+        } else {
+            Inst::Fma {
+                form: new_form,
+                dst: dst.retie(new_read),
+                src2: new_src2,
+                src3: new_src3,
+            }
         }))
     }
 
@@ -1019,6 +1036,25 @@ pub(super) fn mul_add<B: X86>(
     result
 }
 
+/// `c − a·b`, one rounding: starts as `vfnmadd231ps` (`c` tied), and the
+/// allocator may re-tie to `vfnmadd132ps` (`a`) or `vfnmadd213ps` (`b`) when
+/// `c` stays live and another operand dies.
+pub(super) fn neg_mul_add<B: X86>(
+    b: &mut Builder<B>,
+    [x, y]: [Value<Vector>; 2],
+    addend: Value<Vector>,
+) -> Value<Vector> {
+    let dst = b.tie(addend);
+    let result = dst.write();
+    b.push(Op::Vector(Inst::Fnma {
+        form: FmaForm::R231,
+        dst,
+        src2: x,
+        src3: y,
+    }));
+    result
+}
+
 /// `src` shifted by an immediate.
 pub(super) fn shift<B: X86>(
     b: &mut Builder<B>,
@@ -1071,6 +1107,16 @@ pub(super) fn table_row<B: X86>(
 ) -> Value<Vector> {
     let index = emit(b, |dst| Inst::Cvtt { dst, src: index });
     emit(b, |dst| Inst::BroadcastRow { dst, base, index })
+}
+
+/// A full contiguous SIMD batch loaded from `[base + trunc(index[0])*4]`.
+pub(super) fn load_contiguous<B: X86>(
+    b: &mut Builder<B>,
+    base: Value<Pointer>,
+    index: Value<Vector>,
+) -> Value<Vector> {
+    let index = emit(b, |dst| Inst::Cvtt { dst, src: index });
+    emit(b, |dst| Inst::LoadBatchIndexed { dst, base, index })
 }
 
 /// Each byte of `x` replaced by that entry of `table`, a [`table_row`].
@@ -1558,6 +1604,14 @@ impl FmaForm {
             FmaForm::R132 => 0x98,
             FmaForm::R213 => 0xA8,
             FmaForm::R231 => 0xB8,
+        }
+    }
+
+    pub(super) const fn neg_opcode(self) -> u8 {
+        match self {
+            FmaForm::R132 => 0x9C,
+            FmaForm::R213 => 0xAC,
+            FmaForm::R231 => 0xBC,
         }
     }
 }
@@ -2079,6 +2133,15 @@ pub(super) enum Inst<S: Stage, T: X86> {
         src2: S::Read<Vector>,
         src3: S::Read<Vector>,
     },
+    /// `vfnmadd{132,213,231}ps dst, src2, src3`: fused negative multiply-add
+    /// (`c - a * b`), one rounding. `dst` is tied; which of `(a, b, c)` it
+    /// holds is [`FmaForm`]'s.
+    Fnma {
+        form: FmaForm,
+        dst: S::Tie<Vector>,
+        src2: S::Read<Vector>,
+        src3: S::Read<Vector>,
+    },
     /// All-ones, whatever `dst` held ([`X86::ones`]). Its reads are not
     /// operands, because the result does not depend on them.
     Ones { dst: S::Write<Vector> },
@@ -2146,6 +2209,13 @@ pub(super) enum Inst<S: Stage, T: X86> {
         base: S::Read<Pointer>,
         index: S::Read<Integer>,
     },
+    /// `vmovups dst, [base + index*4]`: one full SIMD vector loaded from a
+    /// provably contiguous in-bounds span starting at `index`.
+    LoadBatchIndexed {
+        dst: S::Write<Vector>,
+        base: S::Read<Pointer>,
+        index: S::Read<Integer>,
+    },
     /// An instruction only tier `T` has.
     Extra(T::Extra<S>),
 }
@@ -2187,6 +2257,17 @@ impl<T: X86> Inst<Selected, T> {
                 src2,
                 src3,
             } => Inst::Fma {
+                form: *form,
+                dst: f.tie(dst),
+                src2: f.read(*src2),
+                src3: f.read(*src3),
+            },
+            Inst::Fnma {
+                form,
+                dst,
+                src2,
+                src3,
+            } => Inst::Fnma {
                 form: *form,
                 dst: f.tie(dst),
                 src2: f.read(*src2),
@@ -2244,6 +2325,11 @@ impl<T: X86> Inst<Selected, T> {
                 base: f.read(*base),
                 index: f.read(*index),
             },
+            Inst::LoadBatchIndexed { dst, base, index } => Inst::LoadBatchIndexed {
+                dst: f.write(dst),
+                base: f.read(*base),
+                index: f.read(*index),
+            },
             Inst::Extra(extra) => Inst::Extra(T::walk_extra(extra, f)),
         }
     }
@@ -2272,6 +2358,12 @@ impl<'m, T: X86> Inst<Bound<'m, T>, T> {
                 src2,
                 src3,
             } => Code::<T>::m0f38_66(form.opcode()).rrr(dst, src2, src3),
+            Inst::Fnma {
+                form,
+                dst,
+                src2,
+                src3,
+            } => Code::<T>::m0f38_66(form.neg_opcode()).rrr(dst, src2, src3),
             Inst::Ones { dst } => T::ones(dst),
             Inst::Zero { dst } => Code::<T>::alu(Alu::Xor).rrr(dst, dst, dst),
             Inst::Mov { dst, src } => Code::<T>::m0f(0x28).rr(dst, src),
@@ -2290,6 +2382,9 @@ impl<'m, T: X86> Inst<Bound<'m, T>, T> {
             }
             Inst::BroadcastRow { dst, base, index } => {
                 Code::<T>::m0f38_66(0x5A).rm_scaled4(dst, base, index)
+            }
+            Inst::LoadBatchIndexed { dst, base, index } => {
+                Code::<T>::m0f(0x10).rm_scaled4(dst, base, index)
             }
             Inst::Extra(extra) => T::encode_extra(extra),
         }

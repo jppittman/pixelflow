@@ -56,6 +56,10 @@ fn affine(n: Term<'_>) -> Option<(i128, Term<'_>, i128)> {
             let (gain, t) = scaled(k[0], k[1])?;
             return Some((gain, t, literal(k[2])?));
         }
+        O::NegMulAdd => {
+            let (gain, t) = scaled(k[0], k[1])?;
+            return Some((-gain, t, literal(k[2])?));
+        }
         O::Sub => (k[0], -literal(k[1])?),
         O::Add => {
             let (v, t) = scaled(k[0], k[1])?;

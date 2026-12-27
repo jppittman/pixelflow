@@ -1,6 +1,6 @@
 //! Retain the already projected demand program. Rebuilding it would
 //! require a linked source graph on every receiving host.
-use super::{Fixed, Interval, Lit, Step, Window};
+use super::{Fixed, Interval, Lit, OpKind, Step, Window};
 use crate::lattice::manifold::archive::{Archive, Loader};
 
 impl Window {
@@ -68,8 +68,15 @@ impl Window {
                     w.word(4);
                     w.word(x)
                 }
-                Step::MulAdd(x, y, z) => {
+                Step::Compound(OpKind::MulAdd, [x, y, z]) => {
                     w.word(5);
+                    w.word(x);
+                    w.word(y);
+                    w.word(z)
+                }
+                Step::Compound(op, [x, y, z]) => {
+                    w.word(6);
+                    w.op(op);
                     w.word(x);
                     w.word(y);
                     w.word(z)
@@ -124,7 +131,8 @@ impl Window {
                         2 => Step::Binary(r.op(), r.word(), r.word()),
                         3 => Step::Floor(r.word()),
                         4 => Step::Neg(r.word()),
-                        5 => Step::MulAdd(r.word(), r.word(), r.word()),
+                        5 => Step::Compound(OpKind::MulAdd, [r.word(), r.word(), r.word()]),
+                        6 => Step::Compound(r.op(), [r.word(), r.word(), r.word()]),
                         tag => panic!("invalid spatial demand opcode {tag}"),
                     },
                 )
@@ -152,15 +160,18 @@ impl Window {
 
 #[test]
 fn archive_retains_spatial_tests_and_fixed_bindings() {
-    use super::OpKind;
     let src = Window {
         fixed: alloc::vec![
             (0, Fixed::Const(Lit::Real(-0.25))),
             (1, Fixed::Uniform(2)),
             (2, Fixed::Binary(OpKind::Add, 0, 1))
         ],
-        moving: alloc::vec![(3, Step::X), (4, Step::MulAdd(2, 3, 0))],
-        nodes: 5,
+        moving: alloc::vec![
+            (3, Step::X),
+            (4, Step::Compound(OpKind::MulAdd, [2, 3, 0])),
+            (5, Step::Compound(OpKind::NegMulAdd, [2, 3, 0])),
+        ],
+        nodes: 6,
         slots: alloc::vec![1, 2, 4],
         tests: alloc::vec![(4, Interval::point(-3.).hull(Interval::point(11.)))],
         reads: alloc::vec![[4, 3]],

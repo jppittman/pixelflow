@@ -136,6 +136,12 @@ pub(super) enum Inst<S: Stage> {
         a: S::Read<Vector>,
         b: S::Read<Vector>,
     },
+    /// `fmls acc.4s, a.4s, b.4s`: `acc -= a·b`, one rounding.
+    Fmls {
+        acc: S::Tie<Vector>,
+        a: S::Read<Vector>,
+        b: S::Read<Vector>,
+    },
     /// `op dst.4s, src.4s`
     Unary {
         op: Lanewise,
@@ -452,6 +458,11 @@ impl Inst<Selected> {
                 a: f.read(*a),
                 b: f.read(*b),
             },
+            Inst::Fmls { acc, a, b } => Inst::Fmls {
+                acc: f.tie(acc),
+                a: f.read(*a),
+                b: f.read(*b),
+            },
             Inst::Unary { op, dst, src } => Inst::Unary {
                 op: *op,
                 dst: f.write(dst),
@@ -733,6 +744,7 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
         match self {
             Inst::Alu { op, dst, a, b } => *op as u32 | rd(dst) | rn(a) | rm(b),
             Inst::Fmla { acc, a, b } => 0x4E20_CC00 | rd(acc) | rn(a) | rm(b),
+            Inst::Fmls { acc, a, b } => 0x4EA0_CC00 | rd(acc) | rn(a) | rm(b),
             Inst::Unary { op, dst, src } => *op as u32 | rd(dst) | rn(src),
             Inst::Select {
                 form,
@@ -1546,6 +1558,7 @@ impl IsaBackend for Neon {
             Inst::StpQ { .. } => 0x137_0000_0000,
             Inst::StorePairBatch { .. } => 0x138_0000_0000,
             Inst::Ld1rS { .. } => 0x139_0000_0000,
+            Inst::Fmls { .. } => 0x13a_0000_0000,
         }
     }
     type Constant = PoolEntry;
@@ -1724,6 +1737,14 @@ impl IsaBackend for Neon {
                 b.push(Inst::Fmla { acc, a: x, b: y });
                 result
             }
+            LaneOp::NegMulAdd(x, y, addend) => {
+                let acc = b.tie(addend);
+                let result = acc.write();
+                b.push(Inst::Fmls { acc, a: x, b: y });
+                result
+            }
+            LaneOp::BitAndNot(a, c) => alu(b, Alu::Bic, a, c),
+            LaneOp::BitOrNot(a, c) => alu(b, Alu::Orn, a, c),
             // `cond ? if_true : if_false`, bit by bit: starts as `bsl` (`cond`
             // tied), and the allocator may re-tie to `bit` (`if_false`) or
             // `bif` (`if_true`) when `cond` stays live and an arm dies.
@@ -1795,8 +1816,9 @@ impl IsaBackend for Neon {
                 let base = define(b, |dst| Inst::AddLsl2 { dst, base, index });
                 define(b, |dst| Inst::Ld1rS { dst, base })
             }
-            // The row's sixteen bytes, from the word lane 0 of the index names.
-            LaneOp::TableRow { base, index } => {
+            // The row's sixteen bytes, or a provably contiguous 4-lane vector
+            // load, from the word lane 0 of the index names.
+            LaneOp::TableRow { base, index } | LaneOp::LoadContiguous { base, index } => {
                 let index = scalar_index(b, index);
                 let base = define(b, |dst| Inst::AddLsl2 { dst, base, index });
                 let addr = Mem { base, offset: 0 };
@@ -2765,6 +2787,138 @@ mod tests {
                 .any(|&w| (w & !STP_REG_MASK) == (STP_Q_POST | StpImm7::new(4).field())),
             "expected stp q, q, [x], #64 in {words:#010x?}"
         );
+    }
+
+    /// `fmls Vd.4S, Vn.4S, Vm.4S` and `bic`/`orn Vd.16B, Vn.16B, Vm.16B`
+    /// assembled through `Neon::lane` -> `LinearScan` -> `Neon::encode`
+    /// (exercising `Inst::Fmls` and `Inst::Alu` directly, not duplicated opcode
+    /// literals), verified against `clang -target arm64-apple-darwin` + `objdump -d`.
+    #[test]
+    fn fmls_bic_and_orn_encode_as_the_assembler_says() {
+        use crate::emit::{asm, regalloc};
+        use crate::pass::Pass;
+        use pixelflow_search::egraph::decision::SearchModel;
+
+        // First verify the register-bitfield reference encodings from clang on
+        // low (`v0, v1, v2`) and high (`v17, v25, v9`) registers.
+        let expected_word = |base: u32, d: u32, n: u32, m: u32| {
+            base | (d & 0x1F) | ((n & 0x1F) << 5) | ((m & 0x1F) << 16)
+        };
+        assert_eq!(expected_word(0x4EA0_CC00, 0, 1, 2), 0x4ea2_cc20);
+        assert_eq!(expected_word(0x4EA0_CC00, 17, 25, 9), 0x4ea9_cf31);
+        assert_eq!(expected_word(Alu::Bic as u32, 0, 1, 2), 0x4e62_1c20);
+        assert_eq!(expected_word(Alu::Bic as u32, 17, 25, 9), 0x4e69_1f31);
+        assert_eq!(expected_word(Alu::Orn as u32, 0, 1, 2), 0x4ee2_1c20);
+        assert_eq!(expected_word(Alu::Orn as u32, 17, 25, 9), 0x4ee9_1f31);
+
+        // Now assemble real `Inst::Fmls`, `Inst::Alu(Alu::Bic)`, and
+        // `Inst::Alu(Alu::Orn)` through `Neon::encode` and verify the exact
+        // 32-bit machine words produced for the allocator-assigned registers.
+        let (mut b, entry) = Builder::<Neon>::new();
+        Neon::enter(&mut b);
+        let a = Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 0,
+            },
+        )
+        .expect("a");
+        let x = Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 1,
+            },
+        )
+        .expect("x");
+        let acc = Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 2,
+            },
+        )
+        .expect("acc");
+        let fmls = Neon::lane(&mut b, LaneOp::NegMulAdd(a, x, acc)).expect("fmls");
+        let bic = Neon::lane(&mut b, LaneOp::BitAndNot(fmls, a)).expect("bic");
+        let orn = Neon::lane(&mut b, LaneOp::BitOrNot(bic, x)).expect("orn");
+        let _ = Neon::store(&mut b, entry.out, &[orn], 4);
+        Neon::ret(&mut b);
+
+        let mut function = b.finish();
+        function.scheduled.push(0);
+        let pool = regalloc::resource::Pool::<Neon>::mint();
+        let mut frame = regalloc::resource::Frame::empty(Neon::FILE.vector_bytes());
+        let frame_bytes = regalloc::resource::FrameBytes::pending();
+        let prices = SearchModel::default();
+        let mut allocated = regalloc::LinearScan {
+            pool: &pool,
+            frame: &mut frame,
+            frame_bytes: &frame_bytes,
+            prices: &prices,
+        }
+        .run(function)
+        .expect("allocate");
+        let program = allocated.program();
+        let assembled = asm::assemble(&program, |emitted, out| Neon::encode(&emitted.inst, out));
+        let (chunks, rest) = assembled.code.as_chunks::<4>();
+        assert!(rest.is_empty(), "AArch64 instructions are 4-byte aligned");
+        let words: Vec<u32> = chunks.iter().map(|&c| u32::from_le_bytes(c)).collect();
+
+        let (mut saw_fmls, mut saw_bic, mut saw_orn) = (false, false, false);
+        for item in &program.text {
+            let asm::Item::Inst(emitted) = item else {
+                continue;
+            };
+            match &emitted.inst {
+                Inst::Fmls { acc, a, b } => {
+                    let want = expected_word(
+                        0x4EA0_CC00,
+                        u32::from(acc.number()),
+                        u32::from(a.number()),
+                        u32::from(b.number()),
+                    );
+                    assert_eq!(emitted.inst.encode(), want);
+                    assert!(words.contains(&want), "missing fmls word {want:#010x}");
+                    saw_fmls = true;
+                }
+                Inst::Alu {
+                    op: Alu::Bic,
+                    dst,
+                    a,
+                    b,
+                } => {
+                    let want = expected_word(
+                        0x4E60_1C00,
+                        u32::from(dst.number()),
+                        u32::from(a.number()),
+                        u32::from(b.number()),
+                    );
+                    assert_eq!(emitted.inst.encode(), want);
+                    assert!(words.contains(&want), "missing bic word {want:#010x}");
+                    saw_bic = true;
+                }
+                Inst::Alu {
+                    op: Alu::Orn,
+                    dst,
+                    a,
+                    b,
+                } => {
+                    let want = expected_word(
+                        0x4EE0_1C00,
+                        u32::from(dst.number()),
+                        u32::from(a.number()),
+                        u32::from(b.number()),
+                    );
+                    assert_eq!(emitted.inst.encode(), want);
+                    assert!(words.contains(&want), "missing orn word {want:#010x}");
+                    saw_orn = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_fmls && saw_bic && saw_orn);
     }
 }
 

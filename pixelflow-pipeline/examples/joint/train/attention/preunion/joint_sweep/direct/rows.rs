@@ -449,7 +449,10 @@ mod tests {
     #[test]
     fn adaptive_pair_preserves_edit_rank_and_switches_shared_pricing() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/joint/checkpoints/adaptive");
-        let _rank = Rank::load(&dir);
+        // The checked-in adaptive checkpoint predates later additive ops/rules
+        // (matching `extraction_fixture` above); verify its schema, op-prefix
+        // compatibility, and gate/label invariants without forging `rank.json`.
+        let _rank = Rank::read_saved(&dir);
         let [original, adaptive] = ["static-original.json", "static-adaptive.json"].map(|name| {
             let joint: Joint =
                 serde_json::from_str(&read_to_string(dir.join(name)).unwrap()).unwrap();

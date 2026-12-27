@@ -78,6 +78,11 @@ pub(super) fn seed(g: &mut EGraph) -> bool {
         let mut stack = vec![(body, None)];
         let mut seen = BTreeSet::new();
 
+        let is_exact_primitive = |op: O| matches!(op, O::Add | O::Sub | O::Mul | O::Min | O::Max);
+        let is_exact_op = |op: O| {
+            is_exact_primitive(op) || op.meaning().is_some_and(|m| m.all_ops(is_exact_primitive))
+        };
+
         let mut exact = BTreeMap::<Id, Exact>::new();
         let mut scratch = ExprArena::new();
         while let Some((id, done)) = stack.pop() {
@@ -89,10 +94,7 @@ pub(super) fn seed(g: &mut EGraph) -> bool {
                 let n = *choices.next().expect("empty class");
                 if choices.next().is_some()
                     || !matches!(n, ENode::Var(_) | ENode::Const(_))
-                        && !matches!(
-                            n.op(),
-                            Some(O::Add | O::Sub | O::Mul | O::Min | O::Max | O::MulAdd)
-                        )
+                        && !n.op().is_some_and(is_exact_op)
                 {
                     continue;
                 }
@@ -108,13 +110,12 @@ pub(super) fn seed(g: &mut EGraph) -> bool {
                     ENode::Var(i) if i == axis => Exact::index(i, range, a),
                     ENode::Const(Lit::Real(x)) => Exact::literal(x, a),
                     _ => match node.op() {
-                        Some(op @ (O::Add | O::Sub | O::Mul | O::Min | O::Max)) => {
+                        Some(op) if is_exact_primitive(op) => {
                             read(0).zip(read(1)).and_then(|(x, y)| x.binary(op, y, a))
                         }
-                        Some(O::MulAdd) => read(0)
-                            .zip(read(1))
-                            .zip(read(2))
-                            .and_then(|((x, y), z)| x.binary(O::Mul, y, a)?.binary(O::Add, z, a)),
+                        Some(op) => op
+                            .meaning()
+                            .and_then(|m| m.eval(read, |prim, l, r| l.binary(prim, r, a))),
                         _ => None,
                     },
                 };
@@ -273,6 +274,46 @@ mod tests {
         g.rebuild();
         assert!(g.nodes(g.find(exact)).count() > 1);
         assert_eq!(g.nodes(g.find(needs_budget)).count(), 1);
+    }
+
+    #[test]
+    fn neg_mul_add_closes_exact_index_reductions_like_sub_mul() {
+        let run = |fused: bool| {
+            let mut g = EGraph::new();
+            let i = g.add(ENode::Var(axis().var()));
+            let half = g.add(ENode::constant(0.5));
+            let four = g.add(ENode::constant(4.));
+            // `4.0 - 0.5 * i` over `i in {1, 5, 9, 13}`:
+            // values are `3.5, 1.5, -0.5, -2.5` -> SUM = 2.0, MIN = -2.5, MAX = 3.5.
+            let body = if fused {
+                g.add(ENode::apply(O::NegMulAdd, &[i, half, four]))
+            } else {
+                let prod = g.add(ENode::apply(O::Mul, &[i, half]));
+                g.add(ENode::apply(O::Sub, &[four, prod]))
+            };
+            let ids = [Monoid::SUM, Monoid::MIN, Monoid::MAX].map(|op| {
+                g.add(ENode::reduce(
+                    Fold::strided(op, axis(), 4),
+                    Bound::Lit(1),
+                    Bound::Lit(17),
+                    body,
+                ))
+            });
+            assert!(seed(&mut g));
+            g.rebuild();
+            ids.map(|id| {
+                g.nodes(g.find(id))
+                    .find_map(|n| match n.literal() {
+                        Some(Lit::Real(v)) => Some(v),
+                        _ => None,
+                    })
+                    .expect("expected closed exact literal")
+            })
+        };
+        let unfused = run(false);
+        let fused = run(true);
+        assert_eq!(unfused, [2.0, -2.5, 3.5]);
+        assert_eq!(fused, unfused);
     }
 
     #[test]
