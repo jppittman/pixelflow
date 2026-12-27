@@ -27,6 +27,14 @@ impl<C: Class> Def<C> {
     pub(super) fn value(&self) -> Value<C> {
         self.value
     }
+
+    /// Carry this definition unchanged onto an equivalent replacement
+    /// instruction built by [`IsaBackend::retie_to_read`] (for example, the
+    /// `flags` output of a retied `Gp::Add` or `Gp::Imul`). Never used to
+    /// define a value twice.
+    pub(super) fn keep(&self) -> Self {
+        Self { value: self.value }
+    }
 }
 
 /// A definition the instruction writes before it has finished reading: its

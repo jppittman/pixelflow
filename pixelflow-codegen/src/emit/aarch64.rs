@@ -10,7 +10,7 @@
 pub(super) mod projections;
 use super::asm::Encoding;
 use super::build::{Builder, Def, Spiller};
-use super::regalloc::resource::{FrameSlot, Reg};
+use super::regalloc::resource::{FrameBytes, FrameSlot, Reg};
 use super::register_file::{EntryRegisters, Members, RegisterFile};
 use super::{
     Bound, Cell, Class, ClassId, Edges, Entry, File, FrameSize, GeneralFile, IfArm, Integer,
@@ -972,6 +972,7 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
                 put(STR_XZR_SP);
             }
             Inst::Enter { size } => {
+                saved_d(size, Transfer::Save, put);
                 let mut left = frame_bytes(size);
                 while left > STACK_PAGE {
                     Self::ProbePage.words(put);
@@ -981,6 +982,7 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             }
             Inst::Ret { size } => {
                 step_sp(ADD_SP, frame_bytes(size), put);
+                saved_d(size, Transfer::Restore, put);
                 put(RET);
             }
             _ => put(self.encode()),
@@ -1028,14 +1030,26 @@ enum Transfer {
     Restore,
 }
 enum Spill {
-    General { mask: u32, offset: u32 },
-    Vector { mask: u32, offset: u32 },
+    General {
+        mask: u32,
+        offset: u32,
+    },
+    Vector {
+        mask: u32,
+        offset: u32,
+    },
+    /// 64-bit `D` registers (`d8..d15`): AAPCS64 callee-saved vector low halves.
+    Double {
+        mask: u32,
+        offset: u32,
+    },
 }
 
-fn transfer(out: &mut Encoding<'_>, direction: Transfer, spill: Spill) {
+fn transfer_words(direction: Transfer, spill: Spill, put: &mut impl FnMut(u32)) {
     let (mut mask, offset, pair, single, unit) = match spill {
         Spill::Vector { mask, offset } => (mask, offset, 0xad00_0000, 0x3d80_0000, 16),
         Spill::General { mask, offset } => (mask, offset, 0xa900_0000, 0xf900_0000, 8),
+        Spill::Double { mask, offset } => (mask, offset, 0x6d00_0000, 0xfd00_0000, 8),
     };
     assert_eq!(offset % unit, 0);
     let mut slot = offset / unit;
@@ -1045,14 +1059,46 @@ fn transfer(out: &mut Encoding<'_>, direction: Transfer, spill: Spill) {
         mask &= mask - 1;
         if mask == 0 {
             assert!(slot < 4096);
-            word(out, single | opcode | (slot << 10) | a);
+            put(single | opcode | (slot << 10) | a);
         } else {
             let b = mask.trailing_zeros();
             mask &= mask - 1;
             assert!(slot <= 63);
-            word(out, pair | opcode | (slot << 15) | (b << 10) | a);
+            put(pair | opcode | (slot << 15) | (b << 10) | a);
         }
         slot += 2;
+    }
+}
+
+fn transfer(out: &mut Encoding<'_>, direction: Transfer, spill: Spill) {
+    transfer_words(direction, spill, &mut |w| word(out, w));
+}
+
+/// Lazily save or restore the low 64 bits (`d8..d15`) of any AAPCS64
+/// callee-saved vector registers actually written by a standalone kernel.
+fn saved_d(size: &FrameBytes, direction: Transfer, put: &mut impl FnMut(u32)) {
+    let [v, g, o, f] = size.saved();
+    assert_eq!(
+        (g, o, f),
+        (0, 0, 0),
+        "NEON standalone lazy save covers callee-saved vector registers only"
+    );
+    assert_eq!(
+        v & !u64::from(OUTER_SIMD),
+        0,
+        "NEON lazy save mask {v:#x} names a non-callee-saved vector register"
+    );
+    let mask = v as u32;
+    if mask == 0 {
+        return;
+    }
+    let bytes = (8 * mask.count_ones()).next_multiple_of(16);
+    if direction == Transfer::Save {
+        step_sp(SUB_SP, bytes, put);
+    }
+    transfer_words(direction, Spill::Double { mask, offset: 0 }, put);
+    if direction == Transfer::Restore {
+        step_sp(ADD_SP, bytes, put);
     }
 }
 
@@ -2015,6 +2061,31 @@ impl IsaBackend for Neon {
         },
         16,
     );
+    // Standalone C-ABI kernels have access to all 32 vector registers, with
+    // `v8..v15` marked callee-saved so the allocator prefers volatile
+    // `v0..v7, v16..v31` first and `Enter`/`Ret` lazily emit `STP D`/`LDP D`
+    // (or `STR D`/`LDR D`) only for registers actually written.
+    const STANDALONE_FILE: RegisterFile = RegisterFile::new(
+        Members {
+            vector: &[
+                0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+                31, 8, 9, 10, 11, 12, 13, 14, 15,
+            ],
+            general: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+            opmask: &[],
+            flags: &[],
+        },
+        EntryRegisters {
+            ctx: 0,
+            out: 1,
+            pitch: 2,
+        },
+        16,
+    )
+    .with_callee_saved(Members {
+        vector: &[8, 9, 10, 11, 12, 13, 14, 15],
+        ..Members::EMPTY
+    });
     const CALLER_FILE: RegisterFile = RegisterFile::new(
         Members {
             vector: &[
@@ -2678,11 +2749,21 @@ impl IsaBackend for Neon {
         defs: &super::Definitions,
     ) {
         match inst {
-            Inst::Enter { .. } => {
+            Inst::Enter { size } => {
+                debug_assert_eq!(
+                    size.saved(),
+                    [0; 4],
+                    "CALLER_FILE preserves q8..q15 unconditionally in outer()"
+                );
                 outer(out, Transfer::Save);
                 inst.assemble(out);
             }
             Inst::Ret { size } => {
+                debug_assert_eq!(
+                    size.saved(),
+                    [0; 4],
+                    "CALLER_FILE preserves q8..q15 unconditionally in outer()"
+                );
                 step_sp(ADD_SP, frame_bytes(size), &mut |w| word(out, w));
                 outer(out, Transfer::Restore);
                 word(out, RET);
@@ -3881,6 +3962,50 @@ mod tests {
         assert_eq!(
             fabs_count, 2,
             "expected FABS only for abs_shared and cmp_neg (|x| > -1.0)"
+        );
+    }
+
+    /// `STP D`/`LDP D`/`STR D`/`LDR D` words emitted by `transfer_words` for
+    /// `Spill::Double`, verified against `clang -target arm64-apple-darwin` +
+    /// `objdump -d` across even, odd, and full `d8..d15` masks.
+    #[test]
+    fn callee_saved_double_transfers_encode_as_the_assembler_says() {
+        let emit = |direction: Transfer, mask: u32| {
+            let mut words = Vec::new();
+            transfer_words(direction, Spill::Double { mask, offset: 0 }, &mut |w| {
+                words.push(w)
+            });
+            words
+        };
+        // Full 8-register mask (`d8..d15`): four paired `stp`/`ldp d`.
+        assert_eq!(
+            emit(Transfer::Save, 0xFF << 8),
+            alloc::vec![0x6d00_27e8, 0x6d01_2fea, 0x6d02_37ec, 0x6d03_3fee]
+        );
+        assert_eq!(
+            emit(Transfer::Restore, 0xFF << 8),
+            alloc::vec![0x6d40_27e8, 0x6d41_2fea, 0x6d42_37ec, 0x6d43_3fee]
+        );
+        // Single register (`d8`): `str d8, [sp]` / `ldr d8, [sp]`.
+        assert_eq!(emit(Transfer::Save, 1 << 8), alloc::vec![0xfd00_03e8]);
+        assert_eq!(emit(Transfer::Restore, 1 << 8), alloc::vec![0xfd40_03e8]);
+        // Odd 3-register mask (`d8, d9, d10`): `stp d8, d9, [sp]; str d10, [sp, #16]`.
+        assert_eq!(
+            emit(Transfer::Save, (1 << 8) | (1 << 9) | (1 << 10)),
+            alloc::vec![0x6d00_27e8, 0xfd00_0bea]
+        );
+        assert_eq!(
+            emit(Transfer::Restore, (1 << 8) | (1 << 9) | (1 << 10)),
+            alloc::vec![0x6d40_27e8, 0xfd40_0bea]
+        );
+        // Odd 7-register mask (`d8..d13, d15`): 3 pairs + `str d15, [sp, #48]`.
+        assert_eq!(
+            emit(Transfer::Save, (0x3F << 8) | (1 << 15)),
+            alloc::vec![0x6d00_27e8, 0x6d01_2fea, 0x6d02_37ec, 0xfd00_1bef]
+        );
+        assert_eq!(
+            emit(Transfer::Restore, (0x3F << 8) | (1 << 15)),
+            alloc::vec![0x6d40_27e8, 0x6d41_2fea, 0x6d42_37ec, 0xfd40_1bef]
         );
     }
 }
