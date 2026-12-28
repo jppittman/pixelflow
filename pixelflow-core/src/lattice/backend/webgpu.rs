@@ -22,17 +22,27 @@ impl crate::lattice::quotient::BakeProduct for WebGpu {
     }
 }
 
+impl Placement for WebGpu {
+    type Table = Evaluated;
+    fn place(self, table: DiscreteManifold) -> Result<Self::Table, Error> {
+        Evaluated::place(table)
+    }
+}
+
 impl LatticeBackend for WebGpu {
-    type Baked = Result<Plane, Error>;
+    type Baked = Result<Evaluated, Error>;
 
     fn bake(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Baked {
         if extent.contains(&0) {
-            return Ok(Default::default());
+            return Ok(Evaluated::new(Plane::default(), extent));
         }
         if let Some(mut plan) = Lattice::new(extent).on(*self).once(kernel)? {
             return plan.collapse(&[]);
         }
-        self.compile(kernel, extent)?.into_plane()
+        Ok(Evaluated::new(
+            self.compile(kernel, extent)?.into_plane()?,
+            extent,
+        ))
     }
 
     type Real = Result<Program<f32>, Error>;
@@ -74,7 +84,7 @@ impl ProductBackend for WebGpu {
 
 impl Stages<Staged> {
     /// Submit all fields together. Only the demanded result leaves the device.
-    pub fn collapse(&mut self, args: &[DiscreteArgument]) -> Result<Plane, Error> {
+    pub fn collapse(&mut self, args: &[DiscreteArgument]) -> Result<Evaluated, Error> {
         let external: Vec<_> = args
             .iter()
             .map(|arg| {
@@ -88,7 +98,9 @@ impl Stages<Staged> {
                 let inputs = stage.bindings(slots, &external, |&p| p);
                 Ok::<_, Error>((stage.output.declaration(), batch.push(program, &inputs)?))
             })?;
-        batch.collapse()
+        let plane = batch.collapse()?;
+        let extent = plane.extent().ok_or("missing output extent")?;
+        Ok(Evaluated::new(plane, extent))
     }
 }
 
@@ -97,6 +109,30 @@ mod tests {
     use super::*;
     use crate::{DiscreteManifold, DiscreteParam, Kernel as K, Uniform};
     use alloc::{sync::Arc, vec};
+
+    #[test]
+    fn evaluated_placement_round_trip() {
+        let grid = Lattice::index2(37, 3);
+        let source = K::x().add(&K::y().mul(&K::constant(37.)));
+        let a = grid.bake(&source);
+        let b = a.on(WebGpu).unwrap();
+        let shared = b.buffer().as_ptr();
+        let c = b.on(Cpu).unwrap();
+        assert_eq!(c.buffer().as_ptr(), shared);
+        assert_eq!(c.buffer(), grid.bake(&source).buffer());
+        let back = c.clone().on(WebGpu).unwrap();
+        assert_eq!(back.buffer().as_ptr(), shared);
+        let device = grid.on(WebGpu).bake(&source).unwrap();
+        let ptr = device.buffer().as_ptr();
+        let host = device.on(Cpu).unwrap();
+        assert_eq!(host.buffer().as_ptr(), ptr);
+        assert_eq!(host.buffer(), c.buffer());
+        let twice = host.kernel().add(&host.clone().kernel());
+        assert_eq!(
+            grid.bake(&twice).buffer(),
+            grid.bake(&source.add(&source)).buffer()
+        );
+    }
 
     #[test]
     fn staged_inputs_follow_identity_and_preserve_earlier_outputs() {
