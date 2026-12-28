@@ -293,11 +293,11 @@ fn bind(
     let l = arena.push_var(lane.var());
     let j = arena.push_var(row.var());
 
-    // `(x0 + i)` first, then `+ l`: the inner sum reads no lane index, so it
-    // is lane-uniform and hoists to the batch scope by the same variance bit
-    // that chooses a broadcast load over a gather.
-    let x0_plus_i = arena.push_binary(OpKind::Add, x0, i);
-    let x = arena.push_binary(OpKind::Add, x0_plus_i, l);
+    // `(x0 + l)` first, then `+ i`: `x0` and `l` are both invariant in `row`
+    // and `col`, so `x0 + [0, 1, ..., L-1]` hoists once to the call prologue,
+    // leaving a single `fadd` with `i` per column batch.
+    let x0_plus_l = arena.push_binary(OpKind::Add, x0, l);
+    let x = arena.push_binary(OpKind::Add, x0_plus_l, i);
     let y = arena.push_binary(OpKind::Add, y0, j);
 
     let body = match mode {
