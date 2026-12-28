@@ -176,7 +176,86 @@ pub struct FramePlacement {
 
 use super::Bake;
 use std::collections::{BTreeMap, BTreeSet};
-type Offers = BTreeMap<ExprId, Option<Bake>>;
+type Offers = BTreeMap<ExprId, Option<FrameRead>>;
+
+/// A filtered frame alternative. A named plane allows setup and taps to
+/// participate in sharing. An arbitrary application bake stays opaque.
+pub struct FrameRead {
+    pub(crate) read: Kernel,
+    pub(crate) setup: u128,
+    pub(crate) table: Option<pixelflow_ir::arena::BufferDecl>,
+    pub(crate) agreement: Option<Kernel>,
+}
+
+impl From<Bake> for FrameRead {
+    fn from(bake: Bake) -> Self {
+        Self {
+            read: bake.read,
+            setup: bake.setup,
+            table: None,
+            agreement: None,
+        }
+    }
+}
+
+impl FrameRead {
+    /// Authorize sharing for a reconstruction that samples this plane.
+    /// A mismatched declaration cannot claim setup for an unrelated read.
+    #[must_use]
+    pub fn plane(
+        table: pixelflow_ir::arena::BufferDecl,
+        read: Kernel,
+        setup: u128,
+    ) -> Option<Self> {
+        let samples_table = read.root().descendants().any(|node| {
+            node.kind() == OpKind::Gather
+                && matches!(*node.kids()[0], ExprData::Buffer(slot)
+                    if read.buffers()[usize::from(slot.0)] == table)
+        });
+        samples_table.then_some(Self {
+            read,
+            setup,
+            table: Some(table),
+            agreement: None,
+        })
+    }
+
+    /// Use a named plane where the mask holds, and the original site elsewhere.
+    /// The caller never has to encode the direct arm or its polarity.
+    #[must_use]
+    pub fn guarded(
+        table: pixelflow_ir::arena::BufferDecl,
+        read: Kernel,
+        setup: u128,
+        agreement: Kernel,
+    ) -> Option<Self> {
+        let mut alternative = Self::plane(table, read, setup)?;
+        alternative.agreement = Some(agreement);
+        Some(alternative)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sharing_requires_a_live_tap_of_the_declared_table() {
+    use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+    let table = || BufferDecl {
+        id: BufferIdentity::mint(),
+        width: 8,
+        height: 8,
+    };
+    let mut arena = ExprArena::new();
+    let plane = table();
+    let buffer = arena.declare_buffer(plane);
+    let x = arena.push_var(0);
+    let y = arena.push_var(1);
+    let tap = arena.push_gather(buffer, x, y);
+    let blend = arena.push_ternary(OpKind::MulAdd, tap, x, y);
+    let sample = Kernel::from_parts(arena, blend);
+    assert!(FrameRead::plane(table(), sample.clone(), 1).is_none());
+    assert!(FrameRead::plane(plane, sample, 1).is_some());
+}
+
 /// The lattice and prices used for every storage alternative in a frame.
 #[derive(Clone, Copy)]
 pub struct FramePrices<'a> {
@@ -205,7 +284,7 @@ struct Cuts<'a> {
     source_unchanged: bool,
 }
 
-type Collect<'a> = dyn FnMut(&ExprArena, ExprId, &[LinkedCall]) -> Vec<(ExprId, Bake)> + 'a;
+type Collect<'a> = dyn FnMut(&ExprArena, ExprId, &[LinkedCall]) -> Vec<(ExprId, FrameRead)> + 'a;
 
 impl Applications {
     fn link(

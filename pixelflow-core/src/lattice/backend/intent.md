@@ -16,6 +16,23 @@ and extent to an execution target.
   Layout and slot resolution are common. Metal passes device planes between
   stages. WebGPU submits a batch with sample inputs and one final read-back.
 
+## Crossing lattice backends
+
+`on` before evaluation selects a backend for the domain. On a completed table
+it preserves both axes and every sample bit without evaluating the field again.
+
+```rust
+let samples = grid.bake(&source);
+let device = samples.on(target)?;
+let host = device.on(Cpu)?;
+```
+
+With Metal enabled on a unified device, direct CPU rasterization can initialize
+shared storage. A completed Metal plane stays shared when moved back to CPU.
+An ordinary host allocation needs one initialization of device storage. WebGPU
+uses host staging and reads back the final result into Wasm memory. A closed
+kernel requires an immutable host capture, cached once per shared result.
+
 ## Never
 - [Codegen](../../../../pixelflow-codegen/src/intent.md) owns the computation
   backend. Keep shader construction, compilation, device handles and dispatch

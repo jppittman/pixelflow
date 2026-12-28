@@ -28,8 +28,8 @@ pub use applications::{
     repeated, repeated_sites, repeated_with_model, repeated_with_search,
 };
 pub use frontier::{
-    BindingGuard, Candidate, Estimate, FrameInput, FramePlacement, FramePrices, Frontier,
-    LinkedCall, LinkedFrame, Order, Quote,
+    BindingGuard, Candidate, Estimate, FrameInput, FramePlacement, FramePrices, FrameRead,
+    Frontier, LinkedCall, LinkedFrame, Order, Quote,
 };
 use pixelflow_ir::{
     ExprArena, ExprData, ExprId, LatticeShape, Lit, Node, OpKind, Term,

@@ -115,6 +115,7 @@ Behavior that differs by target, because the instructions do:
 | `Round` (`-0.5 ≤ x ≤ -0.0`) | `-0.0` (sign preserved) | `-0.0` |
 | `Recip`, `Rsqrt` | `vdivps` with numerator one, after `vsqrtps` for `Rsqrt` | `FRECPE` + one `FRECPS` step |
 | `MulAdd` | **one** rounding (`vfmadd231ps`; every selectable tier has FMA3), under any register pressure | one (`FMLA`) |
+| `NegMulAdd` | **one** rounding (`vfnmadd{132,213,231}ps`; every selectable tier has FMA3), under any register pressure | one (`FMLS`) |
 | `TruncToInt` (NaN, or `x >= 2^31`) | `cvttps2dq` → **`i32::MIN`** (integer indefinite) | `FCVTZS` **saturates**; NaN → 0 |
 | `Shl`, `Shr` (count outside `0..32`) | count > 31 zeroes the **whole** destination | immediate carries into `immh` → decodes as **`.2D`**, crossing lanes |
 
@@ -122,11 +123,17 @@ The x86 tiers use hardware division here because a shared reciprocal can
 feed a cell boundary or a glyph area. A raw `rcpps` changes even `1 / 4`.
 NEON retains its refinement step. Across targets `Recip`/`Rsqrt` remain
 estimates — only ever guaranteed close, never equal — so no argument to them is
-ever foldable. `MulAdd` is the opposite case and is *not* fold-refused: an FMA
-instruction is on every selectable tier (the x86-64 floor requires FMA3),
-and the emitter always uses it, whatever the register pressure. The folder
-and the oracle round once too (`libm::fmaf`); a differential check bounds the
-product's rounding as tolerance rather than skipping the point.
+ever foldable. `MulAdd` and `NegMulAdd` are the opposite case and are *not*
+fold-refused: an FMA instruction is on every selectable native tier (the
+x86-64 floor requires FMA3 and aarch64 has `FMLA`/`FMLS`), and the native
+emitters always use it, whatever the register pressure. On WebAssembly,
+Baseline SIMD128 decomposes `MulAdd`/`NegMulAdd` into `f32x4.mul` +
+`f32x4.add`/`f32x4.sub` (two roundings), and Relaxed SIMD emits
+`f32x4.relaxed_madd`/`f32x4.relaxed_nmadd`, which (like WGSL `fma`) by spec
+may round once or twice depending on host hardware. The folder and the oracle
+round once too (`libm::fmaf`); one rounding versus two stays within the
+documented precision tolerance, so a differential check bounds the product's
+rounding as tolerance rather than skipping the point.
 
 Unifying any row costs instructions — x86 has no ties-away rounding mode, and
 NaN or signed-zero blending is a compare plus a select — so none of them are

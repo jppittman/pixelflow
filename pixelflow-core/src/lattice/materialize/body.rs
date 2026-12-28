@@ -155,7 +155,7 @@ pub(super) fn factor(
 /// A piecewise continuous producer can use the smooth reconstruction only
 /// inside one piece. Compare the exact floor tuple at the query and the
 /// clamped texel centers. Otherwise the original formula owns this pixel.
-pub(super) fn guard(local: &Kernel, read: Kernel, bounds: [[i64; 2]; 2]) -> Kernel {
+pub(super) fn agreement(local: &Kernel, bounds: [[i64; 2]; 2]) -> Option<Kernel> {
     let mut a = ExprArena::new();
     let root = a.splice_term(local.term());
     let labels: Vec<_> = a
@@ -165,7 +165,7 @@ pub(super) fn guard(local: &Kernel, read: Kernel, bounds: [[i64; 2]; 2]) -> Kern
         .map(|n| a.id_of(n))
         .collect();
     if labels.is_empty() {
-        return read;
+        return None;
     }
     let mut agreement = None::<ExprId>;
     let zero = a.push_const(0.);
@@ -196,9 +196,7 @@ pub(super) fn guard(local: &Kernel, read: Kernel, bounds: [[i64; 2]; 2]) -> Kern
             }
         }
     }
-    let sample = a.splice_term(read.term());
-    let result = a.push_ternary(OpKind::If, agreement.expect("missing labels"), sample, root);
-    Kernel::from_parts(a, result)
+    Some(Kernel::from_parts(a, agreement.expect("missing labels")))
 }
 
 #[cfg(test)]
@@ -217,7 +215,9 @@ mod tests {
             .min(&Kernel::constant(1.))
             .floor();
         let local = stripe.add(&Kernel::y());
-        let reader = guard(&local, Kernel::constant(42.), [[-1, 4]; 2]);
+        let reader = agreement(&local, [[-1, 4]; 2])
+            .unwrap()
+            .select(Kernel::constant(42.), &local);
         let program = Manifold::compile(&reader, [4, 4]);
         assert_eq!(program.eval_at(1., 1.), 1.);
         assert_eq!(program.eval_at(2., 1.), 42.);

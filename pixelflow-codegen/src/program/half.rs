@@ -559,6 +559,15 @@ pub(crate) struct Grid {
     pub origin: Option<[f32; 2]>,
 }
 
+impl From<LatticeShape> for Grid {
+    fn from(shape: LatticeShape) -> Self {
+        Self {
+            shape,
+            origin: None,
+        }
+    }
+}
+
 pub(crate) fn layouts(
     scoped: &ScopedSchedule<Flow>,
     grid: Grid,

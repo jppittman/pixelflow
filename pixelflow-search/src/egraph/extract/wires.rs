@@ -165,7 +165,11 @@ impl Work for Signed {
         let Some(consumer) = node.shape() else {
             return Self::new(prior, 0);
         };
-        let shift = matches!(node, ENode::Shift { .. }).then_some(Some(OpKind::Const));
+        // A shift's count and a derivative's axis are not classes, and the
+        // arena spells each as a `Const` on port 1: charge that wire as it
+        // is emitted.
+        let shift = matches!(node, ENode::Shift { .. } | ENode::Derivative { .. })
+            .then_some(Some(OpKind::Const));
         let mut adjustment = 0i128;
         for (port, input) in inputs.chain(shift).enumerate() {
             let Some(producer) = input else { continue };

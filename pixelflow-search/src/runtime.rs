@@ -190,6 +190,9 @@ pub enum OptimizationError {
 ///   [`ShiftCount`](pixelflow_ir::ShiftCount) (`Declined::ShiftCount`). The
 ///   count is a parameter of the shift's node, so the graph cannot hold
 ///   anything else; the emitter refuses the term as written.
+/// - A `Dwrt` whose axis is not a `Const` naming a coordinate
+///   (`Declined::DerivativeAxis`). The axis is a parameter of the
+///   derivative's node, for the same reason.
 ///
 /// `Reduce` itself *is* modelled (`ENode::Reduce`) — the graph reasons about
 /// the monoidal form directly (`egraph::fold_rules`: peeling, halving), and
@@ -2607,7 +2610,9 @@ mod congruence_gap_probe {
                                 *class = egraph.find(*class);
                             }
                         }
-                        ENode::Shift { operand, .. } => *operand = egraph.find(*operand),
+                        ENode::Shift { operand, .. } | ENode::Derivative { operand, .. } => {
+                            *operand = egraph.find(*operand);
+                        }
                         _ => {}
                     }
                     match local_memo.get(&cnode) {

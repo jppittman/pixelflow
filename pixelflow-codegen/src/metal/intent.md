@@ -7,7 +7,8 @@
 
 ## Owns
 - The Metal dialect of [shared shader selection](../shader.rs), grid coordinates, plane and texture
-  stores, table bindings and dispatch. The [Objective-C bridge](device.m) manages the device,
+  stores, table bindings and dispatch. It lowers with `LoweringTarget::GPU` for domain-guarded native
+  SFU transcendentals and direct 2D clamped gathers. The [Objective-C bridge](device.m) manages the device,
   buffers, command completion and GPU execution timing behind the Rust handles.
 - Input tables are bound as words (`uint`). A real read reinterprets the word it loaded.
 - `PixelCost` prices the frame and candidate tiles from [search](../../../pixelflow-search/src/runtime/tiles.rs).
@@ -32,6 +33,12 @@
   Output and uniforms occupy slots 0 and 1. `set` looks up the uniform identity before rebinding.
 - `into_plane` detaches an immutable output. `Staged::collapse` accepts completed planes by declaration,
   with matching extent and device. A bad binding, compile, allocation or dispatch reports an error.
+
+- On unified-memory devices, `Plane::from_cpu` and `Plane::from_words` initialize
+  shared storage in place. Only the initializer writes. Binding checks that the
+  CPU slice points at the same shared buffer the encoder reads. `Staged::packed`
+  accepts fresh GF(2) planes on each invocation. `Program::packed` and closed
+  kernel tables still copy ordinary host slices at compile time.
 
 ## Enforced by
 - [Device tests](../../tests/metal.rs) compare rebinding against CPU values, exercise partitions,

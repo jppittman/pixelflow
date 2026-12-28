@@ -218,9 +218,9 @@ impl LatencyPriorIncremental {
         for &c in &pos.active {
             if let Some(idx) = pos.extraction.choice(c)
                 && let Some(node) = pos.egraph.nodes(c).nth(idx)
-                && let ENode::Op { op, .. } = node
+                && let Some(op) = priced_op(node)
             {
-                total += self.prior.cost(*op);
+                total += self.prior.cost(op);
             }
         }
         total as f64
@@ -267,10 +267,8 @@ impl CriticalPathIncremental {
                 .extraction
                 .choice(c)
                 .and_then(|idx| pos.egraph.nodes(c).nth(idx))
-                .map_or(0, |n| match n {
-                    ENode::Op { op, .. } => self.prior.cost(*op),
-                    _ => 0,
-                });
+                .and_then(priced_op)
+                .map_or(0, |op| self.prior.cost(op));
             let max_child = pos.active_children[slot]
                 .iter()
                 .map(|&j| dp[j])
@@ -470,7 +468,7 @@ impl<'a> CircuitMatrixIncremental<'a> {
                 matvec_add(&mut pre, &self.eval.w_bc, &s);
                 matvec_add(&mut pre, &self.eval.w_prod, &p);
             }
-            (NodeTag::Op(OpKind::MulAdd), &[x, y, z]) => {
+            (NodeTag::Op(OpKind::MulAdd | OpKind::NegMulAdd), &[x, y, z]) => {
                 let hx = &class_h[x];
                 let hy = &class_h[y];
                 let hz = &class_h[z];
@@ -726,7 +724,7 @@ impl<'a> CircuitMatrixIncremental<'a> {
                 matvec_add(&mut pre, &self.eval.w_bc, &s);
                 matvec_add(&mut pre, &self.eval.w_prod, &p);
             }
-            (NodeTag::Op(OpKind::MulAdd), &[x, y, z]) => {
+            (NodeTag::Op(OpKind::MulAdd | OpKind::NegMulAdd), &[x, y, z]) => {
                 let hx = get_h(x);
                 let hy = get_h(y);
                 let hz = get_h(z);
@@ -1287,7 +1285,7 @@ impl<L: LaneStructure> DirtyCone<'_, '_, '_, L> {
                 matvec_add(&mut pre, &eval.w_bc, &s);
                 matvec_add(&mut pre, &eval.w_prod, &p);
             }
-            (NodeTag::Op(OpKind::MulAdd), &[x, y, z]) => {
+            (NodeTag::Op(OpKind::MulAdd | OpKind::NegMulAdd), &[x, y, z]) => {
                 let hx = self.forward(x);
                 let hy = self.forward(y);
                 let hz = self.forward(z);
@@ -1513,7 +1511,7 @@ impl DifferentiableEvaluator for CircuitMatrixIncremental<'_> {
                         d_h_fwd[y][d] += dbc[d] + dprod[d] * hx[d];
                     }
                 }
-                (NodeTag::Op(OpKind::MulAdd), &[x, y, z]) => {
+                (NodeTag::Op(OpKind::MulAdd | OpKind::NegMulAdd), &[x, y, z]) => {
                     let hx = &state.class_h_fwd[pos.active[x].index()];
                     let hy = &state.class_h_fwd[pos.active[y].index()];
                     let da = matvec_t(&self.eval.w_a, &d_pre);
@@ -2628,6 +2626,16 @@ pub fn run_bitsliced_differentiable_hill_climb<'g>(
     let (pos, cost, prof) =
         run_bitsliced_differentiable_hill_climb_profiled(egraph, root, evaluator, search);
     (pos, cost, prof.steps)
+}
+
+/// The op the latency prior prices `node` as: an `Op`'s own, and `Dwrt` for a
+/// derivative, which carries its axis as a parameter.
+fn priced_op(node: &ENode) -> Option<OpKind> {
+    match node {
+        ENode::Op { op, .. } => Some(*op),
+        ENode::Derivative { .. } => Some(OpKind::Dwrt),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

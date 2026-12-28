@@ -13,6 +13,7 @@ use pixelflow_ir::fold::{Bound, FoldHeader};
 use pixelflow_ir::{ExprData, Lit, Node, SideTable, Term};
 
 use super::decision::{SearchModel, Site, expansion};
+use super::derivative;
 use super::graph::EGraph;
 use super::node::{EClassId, ENode};
 use super::ops::Vocabulary;
@@ -51,6 +52,12 @@ pub enum Declined {
     /// `ShiftCount` as such, a count that is not a literal as "must be a
     /// Const".
     ShiftCount(ShiftDirection),
+    /// A derivative whose axis is not a `Const` naming an
+    /// [`Axis`](pixelflow_ir::arena::Axis).
+    ///
+    /// The axis is a parameter of the derivative, not an operand, and a
+    /// derivative node cannot hold one that is not a coordinate.
+    DerivativeAxis,
     /// An unbound scalar slot, under a [`Vocabulary`] that may not hold one.
     ///
     /// Only [`Vocabulary::Runtime`] declines it: the term then compiles as
@@ -241,6 +248,9 @@ fn validate_op(
     {
         return Err(Declined::ShiftCount(direction));
     }
+    if kind == pixelflow_ir::OpKind::Dwrt && derivative::spelled(n).is_none() {
+        return Err(Declined::DerivativeAxis);
+    }
     Ok(())
 }
 
@@ -335,6 +345,13 @@ fn insert_root(
                             tasks.push(Task::Visit(operand));
                             continue;
                         }
+                        // A derivative's axis likewise.
+                        if kind == pixelflow_ir::OpKind::Dwrt {
+                            let (operand, _) =
+                                derivative::spelled(n).expect("validated derivative");
+                            tasks.push(Task::Visit(operand));
+                            continue;
+                        }
                         // Reverse, so children pop in operand order.
                         let children: Vec<_> = n.children().collect();
                         tasks.extend(children.into_iter().rev().map(Task::Visit));
@@ -383,6 +400,16 @@ fn insert_root(
                                     count,
                                     operand,
                                 },
+                                &mut witness,
+                            )
+                        }
+                        None if kind == pixelflow_ir::OpKind::Dwrt => {
+                            let (_, axis) = derivative::spelled(n)
+                                .expect("the axis was checked when the derivative was visited");
+                            let operand = built.pop().expect("the operand was visited first");
+                            add_node_maybe_record(
+                                egraph,
+                                ENode::Derivative { axis, operand },
                                 &mut witness,
                             )
                         }
@@ -479,6 +506,11 @@ fn visit<'a>(
         match *n.get() {
             // A shift's count is read, not visited, as in `insert`.
             ExprData::Op(kind) if ShiftDirection::of(kind).is_some() => match shift::spelled(n) {
+                Some((operand, _)) => stack.push(operand),
+                None => stack.extend(n.children()),
+            },
+            // A derivative's axis likewise.
+            ExprData::Op(pixelflow_ir::OpKind::Dwrt) => match derivative::spelled(n) {
                 Some((operand, _)) => stack.push(operand),
                 None => stack.extend(n.children()),
             },
@@ -822,6 +854,79 @@ mod tests {
             "x, the shift, the literal (made by the Mul), the Mul, the Add"
         );
         assert_eq!(inserted_class_count(arena.term(both)), 5);
+    }
+
+    /// A derivative's axis is a parameter of its node: `Dwrt(e, Const(1))`
+    /// is one node over `e`'s class, and no class is made for the axis. A
+    /// literal `1.0` that is an ordinary operand elsewhere is made there,
+    /// once, and the derivative does not mention it.
+    #[test]
+    fn a_derivative_inserts_its_axis_as_a_parameter_not_a_class() {
+        use pixelflow_ir::arena::Axis;
+        let mut arena = ExprArena::new();
+        let x = arena.push_var(0);
+        let one = arena.push_const(1.0);
+        let slope = arena.push_binary(OpKind::Dwrt, x, one);
+        let mut eg = EGraph::new();
+        let class =
+            insert(arena.term(slope), &mut eg, Vocabulary::Runtime).expect("a valid derivative");
+        assert_eq!(eg.num_classes(), 2);
+        assert_eq!(inserted_class_count(arena.term(slope)), 2);
+        assert!(matches!(
+            eg.nodes(class).collect::<Vec<_>>().as_slice(),
+            [ENode::Derivative { axis: Axis::Y, .. }]
+        ));
+
+        let scaled = arena.push_binary(OpKind::Mul, x, one);
+        let both = arena.push_binary(OpKind::Add, slope, scaled);
+        let mut eg = EGraph::new();
+        insert(arena.term(both), &mut eg, Vocabulary::Runtime).expect("valid");
+        assert_eq!(
+            eg.num_classes(),
+            5,
+            "x, the derivative, the literal (made by the Mul), the Mul, the Add"
+        );
+        assert_eq!(inserted_class_count(arena.term(both)), 5);
+    }
+
+    /// Two derivatives of one operand along one axis are one node; along two
+    /// axes, two. `-0.0` names the axis `0.0` names.
+    #[test]
+    fn a_derivative_is_hash_consed_on_its_axis() {
+        let mut arena = ExprArena::new();
+        let x = arena.push_var(0);
+        let (zero, neg_zero, one) = (
+            arena.push_const(0.0),
+            arena.push_const(-0.0),
+            arena.push_const(1.0),
+        );
+        let along_x = arena.push_binary(OpKind::Dwrt, x, zero);
+        let again = arena.push_binary(OpKind::Dwrt, x, neg_zero);
+        let along_y = arena.push_binary(OpKind::Dwrt, x, one);
+        let same = arena.push_binary(OpKind::Add, along_x, again);
+        let root = arena.push_binary(OpKind::Add, same, along_y);
+        let mut eg = EGraph::new();
+        insert(arena.term(root), &mut eg, Vocabulary::Runtime).expect("valid");
+        assert_eq!(eg.num_classes(), 5, "x, two derivatives, two sums");
+    }
+
+    /// An axis that is not a literal naming a coordinate is declined, under
+    /// either vocabulary: a derivative node cannot hold it.
+    #[test]
+    fn a_derivative_whose_axis_is_not_a_coordinate_is_declined() {
+        for vocabulary in [Vocabulary::Templates, Vocabulary::Runtime] {
+            let mut arena = ExprArena::new();
+            let x = arena.push_var(0);
+            let two = arena.push_const(2.0);
+            let not_an_axis = arena.push_binary(OpKind::Dwrt, x, two);
+            let moving = arena.push_binary(OpKind::Dwrt, x, x);
+            for root in [not_an_axis, moving] {
+                assert!(matches!(
+                    insert(arena.term(root), &mut EGraph::new(), vocabulary),
+                    Err(Declined::DerivativeAxis)
+                ));
+            }
+        }
     }
 
     /// Two shifts of one operand by one count are one node; by two counts,

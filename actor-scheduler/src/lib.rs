@@ -124,22 +124,25 @@ pub mod actors;
 mod cache_padded;
 mod doorbell;
 mod error;
-pub mod host;
+mod handler;
 pub mod mealy;
 mod params;
+mod run_queue;
 pub mod sharded;
 pub mod spsc;
 
 use error::DrainStatus;
 pub use error::{HandlerError, HandlerResult, SendError};
-pub use host::{Green, GreenSender, GreenThread, Host, HostOut, RunSweep, green_channel};
+pub use handler::{Handler, Stateful};
 pub use params::SchedulerParams;
+pub use run_queue::{GreenSender, MailboxBuilder, Place, Run, RunQueue, Seat, green_channel};
 pub use spsc::TrySendError;
 
 // Re-export macros from the proc-macro crate
 pub use actor_scheduler_macros::{ports, troupe};
 
 use doorbell::{Chime, Doorbell, Ring};
+use run_queue::LastWake;
 use sharded::{InboxBuilder, ShardedInbox};
 use spsc::SpscSender;
 use std::sync::Arc;
@@ -557,11 +560,13 @@ impl<D, C, M> ActorBuilder<D, C, M> {
     /// Call this once per producer during initialization, before [`build`](Self::build).
     pub fn add_producer(&mut self) -> ActorHandle<D, C, M> {
         ActorHandle {
-            doorbell: self.doorbell_ring.clone(),
             tx_data: self.data_inbox.add_producer(),
             tx_control: self.control_inbox.add_producer(),
             tx_mgmt: self.mgmt_inbox.add_producer(),
-            wake_handler: self.wake_handler.clone(),
+            waker: LastWake(Waker(Wakes::Thread {
+                doorbell: self.doorbell_ring.clone(),
+                handler: self.wake_handler.clone(),
+            })),
             params: self.params,
         }
     }
@@ -593,76 +598,6 @@ impl<D, C, M> ActorBuilder<D, C, M> {
             management_burst_limit: self.params.management_burst_limit(),
             control_burst_limit: self.params.control_burst_limit(),
             shutdown_mode,
-        }
-    }
-
-    /// Seal the registry as a [`DedicatedThread`] instead of a classic [`ActorScheduler`].
-    ///
-    /// Same producer-facing contract as [`build`](Self::build)/[`build_with_burst`](Self::build_with_burst)
-    /// — every [`ActorHandle`] already handed out by [`add_producer`](Self::add_producer) keeps
-    /// working unchanged, because it feeds the same three sharded lanes either way. What
-    /// differs is the consumer: a [`Transducer`](mealy::Transducer) plus its
-    /// [`Wiring`](mealy::Wiring) instead of an [`Actor`] impl, run through [`Node`](mealy::Node)'s
-    /// dispatch discipline instead of `handle_data`/`handle_control`/`handle_management`.
-    ///
-    /// This is the load-bearing bridge for placement-as-a-driver-choice (design doc §5): the
-    /// same lanes an `ActorHandle` feeds can be read by either an `ActorScheduler` (this
-    /// module) or a `Node` (`mealy.rs`), because [`sharded::ShardedInbox`] implements both
-    /// `ShardedInbox::drain` (for the former) and [`mealy::Inbox`] (for the latter).
-    #[must_use]
-    pub fn build_dedicated_thread<T, W>(
-        self,
-        actor: T,
-        wiring: W,
-    ) -> DedicatedThread<T, W, ShardedInbox<D>, ShardedInbox<C>, ShardedInbox<M>>
-    where
-        T: mealy::Transducer<Input = mealy::Lane<C, M, D>>,
-        W: mealy::Wiring<Out = T::Output>,
-    {
-        self.build_routed_thread(
-            actor,
-            wiring,
-            mealy::Routes {
-                control: mealy::Lane::Control,
-                management: mealy::Lane::Management,
-                data: mealy::Lane::Data,
-            },
-        )
-    }
-    /// Schedule a machine with application-specific constructors for each input lane.
-    pub fn build_routed_thread<T, W>(
-        self,
-        actor: T,
-        wiring: W,
-        routes: mealy::Routes<C, M, D, T::Input>,
-    ) -> DedicatedThread<T, W, ShardedInbox<D>, ShardedInbox<C>, ShardedInbox<M>>
-    where
-        T: mealy::Transducer,
-        W: mealy::Wiring<Out = T::Output>,
-    {
-        // One doorbell visit's worth of lane work, mirroring the classic scheduler's
-        // per-wake burst budget (two control half-bursts + management + data).
-        let sweep_burst = (self.params.control_burst_limit()
-            + self.params.management_burst_limit()
-            + self.params.default_data_burst_limit)
-            .max(1);
-        let node = mealy::Node::routed(
-            actor,
-            mealy::Lanes {
-                control: self.control_inbox.build(),
-                management: self.mgmt_inbox.build(),
-                data: self.data_inbox.build(),
-            },
-            wiring,
-            self.params,
-            routes,
-        );
-        DedicatedThread {
-            node,
-            sweep_burst,
-            doorbell: self
-                .doorbell
-                .expect("ActorBuilder::build_dedicated_thread called twice"),
         }
     }
 }
@@ -729,18 +664,15 @@ pub struct ActorHandle<D, C, M> {
     tx_control: SpscSender<C>,
     tx_mgmt: SpscSender<M>,
     // Drop after the lanes so the last wake observes their disconnection.
-    doorbell: Ring,
-    // Optional custom wake handler for platform-specific wake mechanisms
-    wake_handler: Option<Arc<dyn WakeHandler>>,
+    waker: LastWake,
     // Tunable parameters for backoff/retry behavior
     params: SchedulerParams,
 }
 
-// Manual Debug implementation - wake_handler is opaque (trait object)
 impl<D, C, M> std::fmt::Debug for ActorHandle<D, C, M> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ActorHandle")
-            .field("has_wake_handler", &self.wake_handler.is_some())
+            .field("waker", &self.waker.0)
             .finish_non_exhaustive()
     }
 }
@@ -852,14 +784,19 @@ impl<D, C, M> ActorHandle<D, C, M> {
                 // Shutdown is a sticky latch on the doorbell, so delivery is guaranteed by
                 // construction — no blocking send, and no wake-on-both-sides dance to keep a
                 // capacity-1 slot drainable. Latch first, THEN fire the platform waker: a
-                // consumer blocked inside an OS wait (`step_os`/`handle_os`) that the waker
+                // consumer blocked inside an OS wait (`handle_os`) that the waker
                 // interrupts must find the latch already set, or it would re-enter the wait
                 // with nothing left to re-wake it.
-                if !self.doorbell.shutdown() {
-                    return Err(SendError::Disconnected);
-                }
-                if let Some(waker) = &self.wake_handler {
-                    waker.wake();
+                match &self.waker.0.0 {
+                    Wakes::Thread { doorbell, handler } => {
+                        if !doorbell.shutdown() {
+                            return Err(SendError::Disconnected);
+                        }
+                        if let Some(handler) = handler {
+                            handler.wake();
+                        }
+                    }
+                    Wakes::Mailbox(slot) => slot.evict(),
                 }
             }
         };
@@ -876,9 +813,8 @@ impl<D, C, M> ActorHandle<D, C, M> {
     /// `mealy::send_port` (via [`mealy::PortTarget`](crate::mealy::PortTarget)) is the one public
     /// path to this handle from a `Wiring::flush` — it is what parks the payload on refusal
     /// rather than leaving the choice (drop, park, panic) to whoever called `try_send`. Flush
-    /// runs inside `Node::poll` inside a `Host::sweep`, on a thread shared by every green actor
-    /// that host owns — blocking there freezes all of them, which is why a green actor may not
-    /// block at all and this cannot be [`Self::send`]. A handler pushing into another actor's
+    /// runs inside `Node::poll`, usually on a [`RunQueue`] worker that other mailboxes are
+    /// waiting for, which is why an actor there may not block at all and this cannot be [`Self::send`]. A handler pushing into another actor's
     /// inbox from outside a flush should reach for [`Self::send`] instead: its bounded backoff
     /// stops only the caller, and a loud timeout beats a silently dropped or spun-on message.
     ///
@@ -949,11 +885,17 @@ impl<D, C, M> ActorHandle<D, C, M> {
     /// sending NSEvent on macOS): state first, mechanisms second, so a
     /// consumer the mechanism rouses always finds the state already set.
     fn wake(&self) {
-        if !self.doorbell.ring() {
-            panic!("Doorbell abandoned - scheduler dropped unexpectedly");
-        }
-        if let Some(waker) = &self.wake_handler {
-            waker.wake();
+        match &self.waker.0.0 {
+            Wakes::Thread { doorbell, handler } => {
+                assert!(
+                    doorbell.ring(),
+                    "Doorbell abandoned - scheduler dropped unexpectedly"
+                );
+                if let Some(handler) = handler {
+                    handler.wake();
+                }
+            }
+            Wakes::Mailbox(slot) => slot.wake(),
         }
     }
 }
@@ -974,9 +916,8 @@ impl<D, C, M> mealy::PortTarget<Message<D, C, M>> for ActorHandle<D, C, M> {
 /// Rings an actor's doorbell without sending it a message.
 ///
 /// The scheduler blocks on its doorbell when idle, so anything that makes an actor runnable
-/// *without* going through its lanes has to ring that bell itself. The green tier is the
-/// case that needs it: a producer pushes straight into a green actor's inbox
-/// ([`GreenSender`](crate::host::GreenSender)) and then wakes the host that owns it.
+/// *without* going through its lanes has to ring that bell itself. A mailbox in a [`RunQueue`]
+/// has no doorbell: waking it puts it in the queue, which [`GreenSender`] does on every send.
 ///
 /// This is the same contract as a `Waker` in a futures runtime — "there is work for you now"
 /// — and it is deliberately *not* `ActorHandle::send`: a wake carries no payload and cannot
@@ -984,36 +925,60 @@ impl<D, C, M> mealy::PortTarget<Message<D, C, M>> for ActorHandle<D, C, M> {
 ///
 /// # Ordering
 ///
-/// **Make the work visible, then wake.** Waking first admits a lost wakeup: the host can
+/// **Make the work visible, then wake.** Waking first admits a lost wakeup: the actor can
 /// wake, find nothing, and go back to sleep before the message lands.
 #[derive(Clone)]
-pub struct Waker {
-    doorbell: Ring,
-    wake_handler: Option<Arc<dyn WakeHandler>>,
+pub struct Waker(Wakes);
+
+/// What runs the actor: a thread of its own, or whichever worker takes its mailbox next.
+#[derive(Clone)]
+enum Wakes {
+    Thread {
+        doorbell: Ring,
+        handler: Option<Arc<dyn WakeHandler>>,
+    },
+    Mailbox(Arc<run_queue::Slot>),
 }
 
 impl Waker {
+    pub(crate) fn queued(slot: Arc<run_queue::Slot>) -> Self {
+        Self(Wakes::Mailbox(slot))
+    }
+
+    /// Wake a mailbox. A thread learns that a sender is gone from its doorbell instead.
+    pub(crate) fn wake_mailbox(&self) {
+        if let Wakes::Mailbox(slot) = &self.0 {
+            slot.wake();
+        }
+    }
+
     /// Signal the actor that it has work.
     ///
     /// Never blocks and never fails. The doorbell is a level, so repeated wakes coalesce
     /// into one bit; the ring's RMW orders the caller's inbox push before the scheduler's
     /// sleep/wake decision (see `doorbell.rs`), so no fence is needed here. Unlike
-    /// `ActorHandle::wake`, a waker outliving its scheduler is ordinary — a green actor
-    /// can be fed after its host is gone. There is nobody to wake, so an abandoned
+    /// `ActorHandle::wake`, a waker outliving its scheduler is ordinary — a mailbox
+    /// can be fed after its queue is gone. There is nobody to wake, so an abandoned
     /// doorbell is ignored rather than a panic.
     pub fn wake(&self) {
-        let _ = self.doorbell.ring();
-        if let Some(waker) = &self.wake_handler {
-            waker.wake();
+        match &self.0 {
+            Wakes::Thread { doorbell, handler } => {
+                let _ = doorbell.ring();
+                if let Some(handler) = handler {
+                    handler.wake();
+                }
+            }
+            Wakes::Mailbox(slot) => slot.wake(),
         }
     }
 }
 
 impl std::fmt::Debug for Waker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Waker")
-            .field("has_wake_handler", &self.wake_handler.is_some())
-            .finish_non_exhaustive()
+        f.write_str(match &self.0 {
+            Wakes::Thread { .. } => "Waker(thread)",
+            Wakes::Mailbox(_) => "Waker(mailbox)",
+        })
     }
 }
 
@@ -1023,10 +988,7 @@ impl<D, C, M> ActorHandle<D, C, M> {
     /// Hand one to anything that can make this actor runnable without sending it a message.
     #[must_use]
     pub fn waker(&self) -> Waker {
-        Waker {
-            doorbell: self.doorbell.clone(),
-            wake_handler: self.wake_handler.clone(),
-        }
+        self.waker.0.clone()
     }
 }
 
@@ -1203,12 +1165,9 @@ impl<D, C, M> ActorScheduler<D, C, M> {
     /// Single non-blocking drain cycle, for driving an actor synchronously
     /// without a dedicated thread.
     ///
-    /// Cooperative multiplexing of multiple actors on one thread is the green
-    /// tier's job (`Host` in `host.rs`; see
-    /// `docs/runtime/actor-scheduler-mealy-transducer.md`), not this method's.
-    /// Its remaining real callers are test fixtures that need to step an
-    /// actor's message loop by hand; it is expected to leave the public API
-    /// once those callers migrate to `Host`.
+    /// Running several actors on a few threads is [`RunQueue`]'s job, not this
+    /// method's. Its remaining real callers are test fixtures that need to step
+    /// an actor's message loop by hand.
     ///
     /// Unlike [`run`], `poll_once()` never blocks:
     /// - If the doorbell is empty, it still attempts one drain pass (the actor
@@ -1301,152 +1260,6 @@ impl<D, C, M> ActorScheduler<D, C, M> {
             };
         }
         Ok(())
-    }
-}
-
-/// Runs one [`mealy::Node`] on a dedicated OS thread, blocking on a doorbell.
-///
-/// The mealy-tier mirror of [`host::GreenThread`]: same doorbell, same wake/shutdown vocabulary,
-/// same "stay awake rather than risk a lost wakeup" reasoning — but driving one actor's own
-/// thread instead of hosting many inside someone else's `handle_os`. Lives here rather than in
-/// `host.rs` so the doorbell-loop discipline it must mirror ([`ActorScheduler::run_inner`])
-/// stays on the same page as the mirror.
-///
-/// Built by [`ActorBuilder::build_dedicated_thread`], never directly: the doorbell receiver
-/// and the three sharded lanes must come from the same builder as the [`ActorHandle`]s that
-/// feed them, and `ActorBuilder` is the only thing that owns that invariant.
-pub struct DedicatedThread<
-    T,
-    W,
-    RD: mealy::Inbox,
-    RC: mealy::Inbox = mealy::NoLane<!>,
-    RM: mealy::Inbox = mealy::NoLane<!>,
-> where
-    T: mealy::Transducer,
-    W: mealy::Wiring<Out = T::Output>,
-{
-    node: mealy::Node<T, W, RD, RC, RM>,
-    /// Lane polls allowed per sweep before the driver revisits the doorbell — the same role
-    /// as the classic scheduler's per-wake burst limits. Without it, a continuously-fed lane
-    /// would keep the sweep loop from ever seeing a latched `Shutdown` or giving `step_os` a
-    /// turn.
-    sweep_burst: usize,
-    doorbell: Doorbell,
-}
-
-impl<T, W, RD, RC, RM> DedicatedThread<T, W, RD, RC, RM>
-where
-    T: mealy::Transducer,
-    W: mealy::Wiring<Out = T::Output>,
-    RD: mealy::Inbox,
-    RC: mealy::Inbox,
-    RM: mealy::Inbox,
-{
-    /// Attach the native wait operation to this driver.
-    pub fn with_os(mut self, os: mealy::OsStep<T>) -> Self {
-        self.node = self.node.with_os(os);
-        self
-    }
-    /// Route self-addressed results before delivery.
-    pub fn with_continuation(mut self, resume: fn(&mut T::Output) -> Option<T::Input>) -> Self {
-        self.node = self.node.with_continuation(resume);
-        self
-    }
-
-    /// Drain a bounded burst of lane work, then give `step_os` a turn. One "sweep" of the
-    /// doorbell loop below.
-    ///
-    /// Draining is repeated polls — `Node::poll`'s own Control/Management/Data cycle already
-    /// rotates across calls — but bounded by `sweep_burst`, for the same reason the classic
-    /// scheduler bounds each wake's drain: an unbounded "until quiet" loop under a
-    /// continuously-fed lane never revisits the doorbell, so a queued `Shutdown` is never
-    /// observed and `step_os` never runs. Budget spent with work remaining is just `Busy`.
-    ///
-    /// Lane completion (`Halted` — every lane disconnected) is *not* terminal here: an OS
-    /// bridge's external source outlives the last `ActorHandle` by design, and a retained
-    /// [`Waker`] can still ring the doorbell long after every lane is dead. The sweep only
-    /// reports whether there is work; *terminality belongs to the doorbell* — [`run`] completes
-    /// when the doorbell disconnects (no handle and no waker left anywhere) and a sweep finds
-    /// nothing to do.
-    ///
-    /// A wiring target that is gone panics inside `Node` itself (`mealy.rs`) the instant a
-    /// flush discovers it — there is no supervisor for this driver to hand the problem to, so
-    /// failing fast at the point of discovery is the whole policy.
-    ///
-    /// Returns the busy hint for the doorbell loop's `working` flag.
-    fn sweep(&mut self) -> bool {
-        let mut polls = 0usize;
-        let lane_step = loop {
-            match self.node.poll() {
-                mealy::Step::Ran => {
-                    polls += 1;
-                    if polls >= self.sweep_burst {
-                        break mealy::Step::Ran;
-                    }
-                }
-                other => break other,
-            }
-        };
-        let lanes_completed = matches!(lane_step, mealy::Step::Halted);
-
-        // Idle means the lap found every lane genuinely empty. Ran means the budget ran out
-        // with lane work remaining; Blocked means a parked outbox is deferring lane work
-        // rather than lacking it — both are the `Busy` the classic scheduler reports to
-        // `handle_os` in the same positions.
-        let system_status = if lane_step == mealy::Step::Idle || lanes_completed {
-            SystemStatus::Idle
-        } else {
-            SystemStatus::Busy
-        };
-
-        let (os_step, os_actor_status) = self.node.poll_os(system_status);
-        let os_busy =
-            matches!(os_actor_status, ActorStatus::Busy) || os_step == mealy::Step::Blocked;
-
-        let lanes_busy = !lanes_completed && lane_step != mealy::Step::Idle;
-        lanes_busy || os_busy
-    }
-
-    /// Run this node until it halts or is shut down.
-    ///
-    /// Mirrors [`ActorScheduler::run_inner`]'s doorbell loop exactly: block on the doorbell
-    /// unless the last sweep left work behind, in which case poll it non-blockingly instead
-    /// (the same `working` flag). `Message::Shutdown` still stops it immediately, because
-    /// shutdown travels the doorbell rather than a lane, same as every other actor here.
-    ///
-    /// A `Blocked` sweep is reported busy rather than idle — a parked outbox resolves by a
-    /// consumer draining, which sleeping on this doorbell cannot wait for (ring-not-full
-    /// waking — a consumer ringing this thread's doorbell the instant it drains — is not wired
-    /// yet), and there is no risk of *missing* a wake this way, only of spending CPU until it
-    /// clears. A gone wiring target panics inside `Node` rather than reaching this loop at all.
-    ///
-    /// Completion is the doorbell's to declare: it returns on `Shutdown`, or when the doorbell
-    /// disconnects — meaning no `ActorHandle` *and* no [`Waker`] exists anywhere, so nothing can
-    /// ever wake this node again — and a final drain finds nothing left. Dead lanes alone are
-    /// not completion: an idle OS bridge whose waker is still held somewhere sleeps at 0% CPU
-    /// instead of exiting, because that waker is someone's declared intent to come back.
-    pub fn run(&mut self) {
-        let mut working = false;
-
-        loop {
-            let chime = if working {
-                self.doorbell.poll()
-            } else {
-                self.doorbell.wait()
-            };
-
-            match chime {
-                Chime::Shutdown => return,
-                Chime::Work | Chime::Quiet => working = self.sweep(),
-                Chime::Orphaned => {
-                    // All handles and wakers dropped. Keep sweeping — buffered shard
-                    // messages, a parked outbox, or step_os's own work can all outlive the
-                    // last `ActorHandle` — until a sweep reports genuinely nothing left to do.
-                    while self.sweep() {}
-                    return;
-                }
-            }
-        }
     }
 }
 

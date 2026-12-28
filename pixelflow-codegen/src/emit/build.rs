@@ -27,6 +27,14 @@ impl<C: Class> Def<C> {
     pub(super) fn value(&self) -> Value<C> {
         self.value
     }
+
+    /// Carry this definition unchanged onto an equivalent replacement
+    /// instruction built by [`IsaBackend::retie_to_read`] (for example, the
+    /// `flags` output of a retied `Gp::Add` or `Gp::Imul`). Never used to
+    /// define a value twice.
+    pub(super) fn keep(&self) -> Self {
+        Self { value: self.value }
+    }
 }
 
 /// A definition the instruction writes before it has finished reading: its
@@ -255,6 +263,65 @@ impl<B: IsaBackend> Builder<B> {
         self.blocks[open].insts.push(Pushed { inst, operands });
     }
 
+    /// Insert a rematerializable definition into the entry block (`blocks[0]`),
+    /// right before its terminator if the entry block has already ended.
+    ///
+    /// Placing deferred constants and constant packs in the entry block
+    /// guarantees dominance over every block in the function and lets
+    /// `plan_carries` hoist their loads out of loops.
+    ///
+    /// # Panics
+    /// - `inst` is not rematerializable, branches, or names a frame slot;
+    /// - a read operand is not already defined in the entry block before the
+    ///   insertion point;
+    /// - a write is not minted by this builder or is already defined.
+    pub(super) fn push_entry(&mut self, inst: B::Inst<Selected>) {
+        assert!(
+            B::rematerializable(&inst),
+            "only rematerializable definitions may be hoisted to entry"
+        );
+        let operands = operands::<B>(&inst);
+        let insert_at = if ended(&self.blocks[0]) {
+            self.blocks[0].insts.len() - 1
+        } else {
+            self.blocks[0].insts.len()
+        };
+        for operand in &operands {
+            match operand {
+                Operand::Reg { value, access } if access.reads() => {
+                    let defined_before = self.blocks[0].params.contains(value)
+                        || self.blocks[0].insts[..insert_at].iter().any(|p| {
+                            p.operands.iter().any(|op| {
+                                matches!(
+                                    op,
+                                    Operand::Reg { value: v, access: a }
+                                        if !a.reads() && v == value
+                                )
+                            })
+                        });
+                    assert!(
+                        defined_before,
+                        "{value:?} is not defined in the entry block before hoisted constant"
+                    );
+                }
+                Operand::Reg { .. } => {}
+                Operand::Target(_) => panic!("hoisted entry instruction cannot branch"),
+                Operand::Frame(slot) => panic!(
+                    "selection named {slot:?}: only the instructions the allocator inserts carry a slot"
+                ),
+            }
+        }
+        for operand in &operands {
+            match operand {
+                Operand::Reg { value, access } if !access.reads() => self.define(*value),
+                Operand::Reg { .. } | Operand::Frame(_) | Operand::Target(_) => {}
+            }
+        }
+        self.blocks[0]
+            .insts
+            .insert(insert_at, Pushed { inst, operands });
+    }
+
     fn assert_defined(&self, value: ValueName) {
         assert!(
             self.defined.get(value.id as usize) == Some(&true),
@@ -329,6 +396,37 @@ impl<B: IsaBackend> Builder<B> {
         self.constants.entries.push((entry.label, k));
         self.interned.insert(k, entry);
         Ok(entry)
+    }
+
+    /// Reserve a fresh, un-interned pool entry initialized to `initial`,
+    /// returning its slot index (for [`Self::patch_constant`]) and pool address.
+    ///
+    /// Kept out of `interned` so subsequent in-place patches cannot collide
+    /// with deduplicated standalone constants.
+    ///
+    /// # Errors
+    /// [`CompileError::BudgetExceeded`] past the backend's reach.
+    pub(super) fn reserve_constant(
+        &mut self,
+        initial: B::Constant,
+    ) -> Result<(usize, Constant), CompileError> {
+        let index = self.constants.entries.len();
+        if index as u64 >= B::POOL_REACH {
+            return Err(CompileError::BudgetExceeded(
+                "the constant pool outgrew what one instruction reaches",
+            ));
+        }
+        let entry = Constant {
+            label: self.labels.mint(),
+            offset: index as u64 * size_of::<B::Constant>() as u64,
+        };
+        self.constants.entries.push((entry.label, initial));
+        Ok((index, entry))
+    }
+
+    /// Overwrite the constant value of a previously reserved pool entry.
+    pub(super) fn patch_constant(&mut self, index: usize, updated: B::Constant) {
+        self.constants.entries[index].1 = updated;
     }
 
     /// The label of the pool section.

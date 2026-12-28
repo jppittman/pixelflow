@@ -773,6 +773,14 @@ mod tests {
                          shifts than the ones recorded"
                     );
                 }
+                if which == 2 {
+                    assert!(
+                        out.dag()
+                            .iter()
+                            .any(|n| n.kind() == pixelflow_ir::OpKind::NegMulAdd),
+                        "chrome scene should fuse subtract-product into NegMulAdd"
+                    );
+                }
                 (which, shifts, program_digest(out, *out_root))
             })
             .collect();
@@ -803,14 +811,14 @@ mod tests {
     /// `(colour, shifts, digest)` in [`pinned_colours`] order, each under
     /// `RGBA` then `BGRA`: the selection the production optimizer makes for
     /// these programs.
-    // See docs/results/2026-12-25-guarded-selection.md for the program and pixel comparison.
+    // See docs/results/2026-12-26-neg-mul-add-fusion.md for the program comparison.
     const SELECTED_PACKED_DIGESTS: [(usize, [u32; 4], u64); 6] = [
         (0, RGBA, 0x1d81_d146_6fb1_7245),
         (0, BGRA, 0x6c1a_f343_6e85_cc43),
         (1, RGBA, 0xe5e3_11b4_6c97_35ac),
         (1, BGRA, 0x83ea_109e_93ce_a90c),
-        (2, RGBA, 0x52a0_f2f9_fffd_91ac),
-        (2, BGRA, 0x7c3f_1482_1e96_11b0),
+        (2, RGBA, 0x197e_49a5_8314_f083),
+        (2, BGRA, 0x04b0_0cf3_ce5a_ef9d),
     ];
 
     /// A scene whose clock is an argument at its default draws a plausible

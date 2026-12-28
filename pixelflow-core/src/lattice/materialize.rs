@@ -385,7 +385,7 @@ impl<'a> Plan<'a> {
         let guards = matches!(mode, Placement::Frame);
         use super::manifold::DiscreteParam;
         use pixelflow_search::runtime::tiles::{
-            Bake, LinkedCall, LinkedFrame, tabulation_cost_with_search,
+            FrameRead, LinkedCall, LinkedFrame, tabulation_cost_with_search,
         };
         assert!(!extent.contains(&0), "empty drawable");
         // Physical offers and their guards must refer to one certified
@@ -640,12 +640,8 @@ impl<'a> Plan<'a> {
                 } else {
                     param.bilinear().at(x, y).linked()
                 };
-                let read = if let Some(bounds) = signed {
-                    body::guard(local, read, bounds)
-                } else {
-                    read
-                };
-                Some(Bake { read, setup })
+                let agreement = signed.and_then(|bounds| body::agreement(local, bounds));
+                Some((param.declaration(), read, setup, agreement))
             };
             let mut seen = BTreeSet::new();
             let mut out = Vec::new();
@@ -657,21 +653,23 @@ impl<'a> Plan<'a> {
                 if seen.contains(&site.result) {
                     continue;
                 }
-                if let Some(bake) = offer(site, signed) {
-                    let mut local = ExprArena::new();
-                    let args = site.args.map(|p| local.splice(a, p));
-                    let r = local.splice_term(bake.read.term());
-                    let r = local.warp(r, args);
-                    let (local, r) = local.compact(r);
-                    let read = Kernel::from_parts(local, r);
+                if let Some((table, read, setup, agreement)) = offer(site, signed) {
+                    let warp = |field: Kernel| {
+                        let mut local = ExprArena::new();
+                        let args = site.args.map(|p| local.splice(a, p));
+                        let r = local.splice_term(field.term());
+                        let r = local.warp(r, args);
+                        let (local, r) = local.compact(r);
+                        Kernel::from_parts(local, r)
+                    };
+                    let sample = warp(read);
+                    let read = match agreement {
+                        Some(mask) => FrameRead::guarded(table, sample, setup, warp(mask)),
+                        None => FrameRead::plane(table, sample, setup),
+                    };
+                    let Some(read) = read else { continue };
                     seen.insert(site.result);
-                    out.push((
-                        site.result,
-                        Bake {
-                            read,
-                            setup: bake.setup,
-                        },
-                    ));
+                    out.push((site.result, read));
                 }
             }
             out

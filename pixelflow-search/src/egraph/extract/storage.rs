@@ -9,7 +9,7 @@ use crate::egraph::{
     CostFunction, CostNode, Declined, EGraph, Vocabulary,
     decision::{Extraction, SearchModel},
 };
-use crate::runtime::tiles::{Bake, cache_cost::Inputs, work::Work};
+use crate::runtime::tiles::{Bake, FrameRead, cache_cost::Inputs, work::Work};
 use pixelflow_ir::{ExprArena, ExprData, ExprId, KernelKey, KernelStore, LatticeShape, Term};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -622,7 +622,7 @@ pub(crate) struct LinkedFrame<'a> {
 }
 
 pub(crate) struct FrameOffers<'a> {
-    pub offers: &'a BTreeMap<ExprId, Option<Bake>>,
+    pub offers: &'a BTreeMap<ExprId, Option<FrameRead>>,
     pub projections: &'a BTreeMap<ExprId, Projection>,
     pub cells: &'a BTreeMap<ExprId, Projection>,
     pub persistent: &'a BTreeMap<ExprId, Projection>,
@@ -1072,22 +1072,23 @@ pub(crate) fn frame(
         } else if let Some(bake) = recipe {
             filtered += 1;
             let mut a = ExprArena::new();
-            let r = a.splice_term(bake.read.term());
-            let mut buffers = bake
-                .read
-                .buffers()
-                .iter()
-                .filter(|buf| !arena.buffers().contains(buf));
-            if let Some(&decl) = buffers.next()
-                && buffers.next().is_none()
-                && matches!(bake.read.root().kind(), OpKind::Add | OpKind::If)
-            {
+            let sample = a.splice_term(bake.read.term());
+            let guard = bake.agreement.as_ref().map(|mask| {
+                let mask = a.splice_term(mask.term());
+                let direct = a.splice_term(arena.term(id));
+                (mask, direct)
+            });
+            let r = match guard {
+                Some((mask, direct)) => a.push_ternary(OpKind::If, mask, sample, direct),
+                None => sample,
+            };
+            if let Some(decl) = bake.table {
                 // Reconstruction is authorized only in the physical phase.
                 // Keep the real read DAG so both the warp and the interpolation
                 // weights can be shared by several fields. No arithmetic rules
                 // run here and no equation escapes into saturation.
                 let (result, nodes) =
-                    crate::egraph::insert::storage_classes(bake.read.term(), &mut graph)?;
+                    crate::egraph::insert::storage_classes(a.term(r), &mut graph)?;
                 let make = |node: Node<'_, ExprData>| {
                     let args: Vec<_> = node
                         .children()
@@ -1103,18 +1104,10 @@ pub(crate) fn frame(
                 let slot = prices.tables.entry(decl).or_insert((setup, 0));
                 slot.0 = slot.0.max(setup);
                 let mut address = Vec::new();
-                let mut reader = make(bake.read.root());
+                let mut reader = make(a.at(r));
                 let mut entry = result;
-                let guarded = bake.read.root().kind() == OpKind::If;
-                if guarded {
-                    let [mask, sample, direct] = *bake.read.root().kids() else {
-                        panic!("malformed guarded reconstruction");
-                    };
-                    assert_eq!(
-                        graph.find(nodes[direct].expect("guarded formula")),
-                        graph.find(class),
-                        "guard lost the original formula"
-                    );
+                if let Some((mask, direct)) = guard {
+                    let [mask, sample, direct] = [mask, sample, direct].map(|v| a.at(v));
                     // Keep the mask and all taps in the graph. Charge the
                     // exact arm only for its work beyond the shared test.
                     let mut required = mask.dag().side_table(false);
@@ -1128,7 +1121,7 @@ pub(crate) fn frame(
                             total.checked_add(model.costs.cost(v.kind()) as u128)
                         })
                         .expect("exact arm cost overflow");
-                    let key = bake.read.term().key();
+                    let key = a.term(r).key();
                     assert!(
                         fallback.insert(key, id).is_none(),
                         "ambiguous guarded direct arm"
@@ -1162,10 +1155,10 @@ pub(crate) fn frame(
                         eprintln!("BODY_GUARD {id:?} {:?} {price}", decl.id);
                     }
                 }
-                for n in bake.read.root().descendants() {
+                for n in a.at(r).descendants() {
                     if matches!(*n, ExprData::Op(OpKind::Gather))
                         && let ExprData::Buffer(slot) = *n.kids()[0]
-                        && bake.read.buffers()[usize::from(slot.0)] == decl
+                        && a.buffers()[usize::from(slot.0)] == decl
                     {
                         address.push(
                             [n.kids()[1], n.kids()[2]]
@@ -1775,15 +1768,11 @@ mod coordinate_storage_tests {
         let b = read.push_gather(buf, j, zero);
         let t = read.push_binary(OpKind::Sub, c, i);
         let delta = read.push_binary(OpKind::Sub, b, a);
-        let offset = read.push_binary(OpKind::Mul, t, delta);
-        let r = read.push_binary(OpKind::Add, a, offset);
-        let offers = BTreeMap::from([(
-            site,
-            Some(Bake {
-                read: Kernel::from_parts(read, r),
-                setup: 1,
-            }),
-        )]);
+        // A fused blend is still a sampled plane. Pricing must not depend on Add.
+        let r = read.push_ternary(OpKind::MulAdd, t, delta, a);
+        let table = read.buffers()[0];
+        let recipe = FrameRead::plane(table, Kernel::from_parts(read, r), 1).unwrap();
+        let offers = BTreeMap::from([(site, Some(recipe))]);
 
         for (price, cached) in [(1, true), (1_000_000, false)] {
             let mut model = SearchModel::default()
@@ -1877,10 +1866,7 @@ mod coordinate_storage_tests {
                 offers
                     .insert(
                         id,
-                        Some(Bake {
-                            read: Kernel::from_parts(read, r),
-                            setup: setup * 64 * 64,
-                        })
+                        FrameRead::plane(decl, Kernel::from_parts(read, r), setup * 64 * 64)
                     )
                     .is_none()
             );

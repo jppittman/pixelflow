@@ -214,3 +214,460 @@ fn packed_rows_preserve_word_payloads() {
     let mut code = Program::packed(shape, [&[1, 1 << 31, 0x80000001], &b]).unwrap();
     assert_eq!(code.collapse().unwrap(), [b[0], b[31], b[0] ^ b[31]]);
 }
+
+#[test]
+fn shared_packed_rows_rebind_without_capturing_host_slices() {
+    use pixelflow_codegen::metal::{Plane, Staged};
+    use pixelflow_ir::{
+        arena::{BufferDecl, BufferIdentity},
+        contraction::PackedRows,
+    };
+    let left = BufferDecl {
+        id: BufferIdentity::mint(),
+        width: 1,
+        height: 3,
+    };
+    let right = BufferDecl {
+        id: BufferIdentity::mint(),
+        width: 1,
+        height: 32,
+    };
+    let mut code = Staged::packed(PackedRows::new(left, right).unwrap()).unwrap();
+    let a = Plane::from_words([1, 3], |w| w.copy_from_slice(&[1, 1 << 31, 0x80000001])).unwrap();
+    for first in [0x7fc12345, 0x80000000] {
+        let b = Plane::from_words([1, 32], |w| {
+            w.fill(0);
+            w[0] = first;
+            w[31] = u32::MAX;
+        })
+        .unwrap();
+        assert_eq!(
+            code.collapse(&[(right, &b), (left, &a)]).unwrap(),
+            [first, u32::MAX, !first]
+        );
+    }
+}
+
+/// Evaluate a 1-argument kernel at arbitrary `f32` inputs on Metal by feeding
+/// inputs from a 1D table indexed by `X`.
+fn metal_eval_1d(inputs: &[f32], build: impl FnOnce(Kernel) -> Kernel) -> Vec<f32> {
+    use pixelflow_ir::{
+        ExprArena,
+        arena::{BufferDecl, BufferIdentity},
+    };
+    let n = u32::try_from(inputs.len()).unwrap();
+    let decl = BufferDecl {
+        id: BufferIdentity::mint(),
+        width: n,
+        height: 1,
+    };
+    let mut a = ExprArena::new();
+    let slot = a.declare_buffer(decl);
+    let x = a.push_var(0);
+    let zero = a.push_const(0.0);
+    let loaded = a.push_gather(slot, x, zero);
+    let input_k =
+        Kernel::from_parts(a, loaded).with_buffer_data(decl.id, std::sync::Arc::from(inputs));
+    let kernel = build(input_k);
+    let mut gpu = Program::compile(&kernel, LatticeShape::new([n, 1])).unwrap();
+    gpu.collapse().unwrap().to_vec()
+}
+
+/// Evaluate a 2-argument kernel at arbitrary `(a, b)` pairs on Metal via two 1D tables.
+fn metal_eval_2d(pairs: &[(f32, f32)], build: impl FnOnce(Kernel, Kernel) -> Kernel) -> Vec<f32> {
+    use pixelflow_ir::{
+        ExprArena,
+        arena::{BufferDecl, BufferIdentity},
+    };
+    let n = u32::try_from(pairs.len()).unwrap();
+    let xs: Vec<f32> = pairs.iter().map(|&(a, _)| a).collect();
+    let ys: Vec<f32> = pairs.iter().map(|&(_, b)| b).collect();
+    let decl_a = BufferDecl {
+        id: BufferIdentity::mint(),
+        width: n,
+        height: 1,
+    };
+    let decl_b = BufferDecl {
+        id: BufferIdentity::mint(),
+        width: n,
+        height: 1,
+    };
+    let load_table = |decl: BufferDecl, data: Vec<f32>| {
+        let mut a = ExprArena::new();
+        let slot = a.declare_buffer(decl);
+        let x = a.push_var(0);
+        let zero = a.push_const(0.0);
+        let loaded = a.push_gather(slot, x, zero);
+        Kernel::from_parts(a, loaded).with_buffer_data(decl.id, std::sync::Arc::from(data))
+    };
+    let ka = load_table(decl_a, xs);
+    let kb = load_table(decl_b, ys);
+    let kernel = build(ka, kb);
+    let mut gpu = Program::compile(&kernel, LatticeShape::new([n, 1])).unwrap();
+    gpu.collapse().unwrap().to_vec()
+}
+
+#[test]
+fn metal_native_transcendentals_match_oracle_and_enforce_domains() {
+    use pixelflow_ir::passes::TRIG_DOMAIN;
+
+    // 1. sin / cos / tan: accuracy inside domain, strict [-1, 1] range for sin/cos,
+    //    and NaN outside |x| < TRIG_DOMAIN (including ±TRIG_DOMAIN, ±inf, NaN).
+    let mut trig_inputs: Vec<f32> = vec![
+        -1e7,
+        -TRIG_DOMAIN,
+        -TRIG_DOMAIN.next_down(),
+        -1000.0,
+        -3.0,
+        -1.0,
+        -0.25,
+        -0.0,
+        0.0,
+        0.25,
+        1.0,
+        3.0,
+        1000.0,
+        TRIG_DOMAIN.next_down(),
+        TRIG_DOMAIN,
+        1e7,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    // Add a dense sweep across [-TRIG_DOMAIN, TRIG_DOMAIN] including quadrant boundaries.
+    for i in 0..512u32 {
+        let t = (i as f64 + 0.5) / 512.0;
+        trig_inputs.push((-(TRIG_DOMAIN as f64) + t * 2.0 * (TRIG_DOMAIN as f64)) as f32);
+    }
+    for (name, build, oracle, unit_bound) in [
+        (
+            "sin",
+            (|k: Kernel| k.sin()) as fn(Kernel) -> Kernel,
+            f32::sin as fn(f32) -> f32,
+            true,
+        ),
+        ("cos", |k| k.cos(), f32::cos, true),
+        ("tan", |k| k.tan(), f32::tan, false),
+    ] {
+        let got = metal_eval_1d(&trig_inputs, build);
+        for (&x, &y) in trig_inputs.iter().zip(&got) {
+            if x.is_finite() && x.abs() < TRIG_DOMAIN {
+                assert!(!y.is_nan(), "metal {name}({x}) was NaN");
+                if unit_bound {
+                    assert!(y.abs() <= 1.0, "metal {name}({x}) = {y} left [-1, 1]");
+                }
+                if x.abs() <= 10.0 {
+                    let want = oracle(x);
+                    assert!(
+                        (y - want).abs() <= 1e-4 * want.abs().max(1.0),
+                        "metal {name}({x}): got {y}, want {want}"
+                    );
+                }
+            } else {
+                assert!(
+                    y.is_nan(),
+                    "metal {name}({x}) = {y}, expected NaN outside domain"
+                );
+            }
+        }
+    }
+
+    // 2. asin / acos: domain |x| <= 1, NaN outside.
+    let inv_trig = [
+        -2.0,
+        -1.001,
+        -1.0,
+        -0.5,
+        0.0,
+        0.5,
+        1.0,
+        1.001,
+        2.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    for (name, build, oracle) in [
+        (
+            "asin",
+            (|k: Kernel| k.asin()) as fn(Kernel) -> Kernel,
+            f32::asin as fn(f32) -> f32,
+        ),
+        ("acos", |k| k.acos(), f32::acos),
+    ] {
+        let got = metal_eval_1d(&inv_trig, build);
+        for (&x, &y) in inv_trig.iter().zip(&got) {
+            if x.is_finite() && x.abs() <= 1.0 {
+                let want = oracle(x);
+                assert!(
+                    (y - want).abs() <= 1e-4,
+                    "metal {name}({x}): got {y}, want {want}"
+                );
+            } else {
+                assert!(y.is_nan(), "metal {name}({x}) = {y}, expected NaN");
+            }
+        }
+    }
+
+    // 3. atan: finite reals + NaN propagation.
+    let atan_inputs = [-100.0, -1.0, -0.25, 0.0, 0.25, 1.0, 100.0, f32::NAN];
+    let atan_got = metal_eval_1d(&atan_inputs, |k| k.atan());
+    for (&x, &y) in atan_inputs.iter().zip(&atan_got) {
+        if x.is_nan() {
+            assert!(y.is_nan(), "metal atan(NaN) = {y}, expected NaN");
+        } else {
+            let want = x.atan();
+            assert!(
+                (y - want).abs() <= 1e-4,
+                "metal atan({x}): got {y}, want {want}"
+            );
+        }
+    }
+
+    // 4. atan2(y, x): all four quadrants + axes + (0,0)/NaN -> NaN.
+    let atan2_pairs = [
+        (1.0, 1.0),
+        (1.0, -1.0),
+        (-1.0, -1.0),
+        (-1.0, 1.0),
+        (0.0, 1.0),
+        (0.0, -1.0),
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (0.0, 0.0),
+        (-0.0, 0.0),
+        (f32::NAN, 1.0),
+        (1.0, f32::NAN),
+    ];
+    let atan2_got = metal_eval_2d(&atan2_pairs, |y, x| y.atan2(&x));
+    for (&(y, x), &got) in atan2_pairs.iter().zip(&atan2_got) {
+        if (x == 0.0 && y == 0.0) || x.is_nan() || y.is_nan() {
+            assert!(got.is_nan(), "metal atan2({y}, {x}) = {got}, expected NaN");
+        } else {
+            let want = y.atan2(x);
+            assert!(
+                (got - want).abs() <= 1e-4,
+                "metal atan2({y}, {x}): got {got}, want {want}"
+            );
+        }
+    }
+
+    // 5. exp / exp2: finite monotone saturation through clamp + NaN propagation.
+    let exp2_inputs = [
+        -1e6,
+        -200.0,
+        -127.0,
+        -126.0,
+        -1.0,
+        0.0,
+        1.0,
+        80.0,
+        126.0,
+        127.0,
+        200.0,
+        1e6,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    let exp2_got = metal_eval_1d(&exp2_inputs, |k| k.exp2());
+    let mut prev = 0.0f32;
+    for (&x, &y) in exp2_inputs.iter().zip(&exp2_got) {
+        if x.is_nan() {
+            assert!(y.is_nan(), "metal exp2(NaN) = {y}, expected NaN");
+        } else if x.is_infinite() {
+            assert!(y.is_finite() && y >= 0.0, "metal exp2({x}) = {y}");
+        } else {
+            assert!(y.is_finite() && y >= 0.0, "metal exp2({x}) = {y}");
+            assert!(y >= prev, "metal exp2 not monotone at {x}: {prev} -> {y}");
+            prev = y;
+            if x.abs() <= 125.0 {
+                let want = x.exp2();
+                assert!(
+                    ((y - want) / want).abs() <= 1e-3,
+                    "metal exp2({x}): got {y}, want {want}"
+                );
+            }
+        }
+    }
+
+    let exp_inputs = [
+        -1e6,
+        -200.0,
+        -90.0,
+        -87.0,
+        -1.0,
+        0.0,
+        1.0,
+        40.0,
+        87.0,
+        90.0,
+        200.0,
+        1e6,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    let exp_got = metal_eval_1d(&exp_inputs, |k| k.exp());
+    let mut prev = 0.0f32;
+    for (&x, &y) in exp_inputs.iter().zip(&exp_got) {
+        if x.is_nan() {
+            assert!(y.is_nan(), "metal exp(NaN) = {y}, expected NaN");
+        } else if x.is_infinite() {
+            assert!(y.is_finite() && y >= 0.0, "metal exp({x}) = {y}");
+        } else {
+            assert!(y.is_finite() && y >= 0.0, "metal exp({x}) = {y}");
+            assert!(y >= prev, "metal exp not monotone at {x}: {prev} -> {y}");
+            prev = y;
+            if x.abs() <= 87.0 {
+                let want = x.exp();
+                assert!(
+                    ((y - want) / want).abs() <= 1e-3,
+                    "metal exp({x}): got {y}, want {want}"
+                );
+            }
+        }
+    }
+
+    // 6. ln / log2 / log10: domain x > 0, NaN for x <= 0 or NaN.
+    let log_inputs = [
+        f32::NEG_INFINITY,
+        -10.0,
+        -0.0,
+        0.0,
+        0.125,
+        0.5,
+        1.0,
+        2.0,
+        10.0,
+        1000.0,
+        f32::NAN,
+    ];
+    for (name, build, oracle) in [
+        (
+            "ln",
+            (|k: Kernel| k.ln()) as fn(Kernel) -> Kernel,
+            f32::ln as fn(f32) -> f32,
+        ),
+        ("log2", |k| k.log2(), f32::log2),
+        (
+            "log10",
+            |k| {
+                let mut a = pixelflow_ir::ExprArena::new();
+                let x = a.splice_term(k.term());
+                let root = a.push_unary(pixelflow_ir::OpKind::Log10, x);
+                let mut out = Kernel::from_parts(a, root);
+                for (id, data) in k.buffer_data() {
+                    out = out.with_buffer_data(id, std::sync::Arc::clone(data));
+                }
+                out
+            },
+            f32::log10,
+        ),
+    ] {
+        let got = metal_eval_1d(&log_inputs, build);
+        for (&x, &y) in log_inputs.iter().zip(&got) {
+            if x > 0.0 {
+                let want = oracle(x);
+                assert!(
+                    (y - want).abs() <= 1e-4 * want.abs().max(1.0),
+                    "metal {name}({x}): got {y}, want {want}"
+                );
+            } else {
+                assert!(y.is_nan(), "metal {name}({x}) = {y}, expected NaN");
+            }
+        }
+    }
+
+    // 7. pow(a, b): domain a > 0, saturation on huge exponents, NaN on a <= 0 or NaN.
+    let pow_pairs = [
+        (2.0, 3.0),
+        (3.0, 0.5),
+        (10.0, -2.0),
+        (2.0, 200.0),
+        (2.0, -200.0),
+        (0.0, 2.0),
+        (-2.0, 3.0),
+        (f32::NAN, 2.0),
+        (2.0, f32::NAN),
+    ];
+    let pow_got = metal_eval_2d(&pow_pairs, |a, b| a.pow(&b));
+    for (&(a, b), &got) in pow_pairs.iter().zip(&pow_got) {
+        if a <= 0.0 || a.is_nan() || b.is_nan() {
+            assert!(got.is_nan(), "metal pow({a}, {b}) = {got}, expected NaN");
+        } else if b.abs() > 126.0 {
+            assert!(got.is_finite() && got >= 0.0, "metal pow({a}, {b}) = {got}");
+        } else {
+            let want = a.powf(b);
+            assert!(
+                ((got - want) / want.abs().max(1e-6)).abs() <= 1e-3,
+                "metal pow({a}, {b}): got {got}, want {want}"
+            );
+        }
+    }
+}
+
+#[test]
+fn metal_gather_2d_clamps_axes_independently_including_extremes() {
+    use pixelflow_ir::{
+        ExprArena,
+        arena::{BufferDecl, BufferIdentity},
+    };
+    // 5x3 table holding unique values `10 * y + x`.
+    let (w, h) = (5u32, 3u32);
+    let table_data: Vec<f32> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (10 * y + x) as f32))
+        .collect();
+    let table_decl = BufferDecl {
+        id: BufferIdentity::mint(),
+        width: w,
+        height: h,
+    };
+
+    let coords = [
+        (-10.5, -5.0),
+        (-0.001, 0.0),
+        (0.0, 0.0),
+        (0.99, 0.99),
+        (2.5, 1.7),
+        (4.9, 2.9),
+        (5.0, 1.0),
+        (100.0, -3.0),
+        (-3.0, 100.0),
+        (1e30, 1e30),
+        (f32::INFINITY, f32::NEG_INFINITY),
+        (f32::NEG_INFINITY, f32::INFINITY),
+        (f32::NAN, 1.0),
+    ];
+    let got = metal_eval_2d(&coords, |cx, cy| {
+        let mut a = ExprArena::new();
+        let slot = a.declare_buffer(table_decl);
+        let x_id = a.splice_term(cx.term());
+        let y_id = a.splice_term(cy.term());
+        let g = a.push_gather(slot, x_id, y_id);
+        let mut out = Kernel::from_parts(a, g)
+            .with_buffer_data(table_decl.id, std::sync::Arc::from(table_data.clone()));
+        for (id, data) in cx.buffer_data().chain(cy.buffer_data()) {
+            out = out.with_buffer_data(id, std::sync::Arc::clone(data));
+        }
+        out
+    });
+
+    for (&(x, y), &val) in coords.iter().zip(&got) {
+        if x.is_nan() || y.is_nan() {
+            // NaN must stay in-bounds (return some valid table element, never trap/OOB).
+            assert!(
+                table_data.contains(&val),
+                "metal gather2d({x}, {y}) returned out-of-table value {val}"
+            );
+        } else {
+            let xi = x.floor().clamp(0.0, (w - 1) as f32) as u32;
+            let yi = y.floor().clamp(0.0, (h - 1) as f32) as u32;
+            let want = (10 * yi + xi) as f32;
+            assert_eq!(
+                val, want,
+                "metal gather2d({x}, {y}): got {val}, want {want}"
+            );
+        }
+    }
+}

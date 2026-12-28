@@ -98,7 +98,23 @@ impl Span {
                     }
                     x().times(y())
                 }
-                MulAdd => x().times(y()).plus(values[k[2]]),
+                NegMulAdd if exact && norm::reflection_parts(bounds, k[2], [k[0], k[1]]) => {
+                    Self::UNIT
+                }
+                op if op.meaning().is_some() => op
+                    .meaning()
+                    .and_then(|m| {
+                        m.eval(
+                            |i| Some(values[k[i]]),
+                            |prim, l, r| match prim {
+                                Add => Some(l.plus(r)),
+                                Sub => Some(l.plus(r.neg())),
+                                Mul => Some(l.times(r)),
+                                _ => None,
+                            },
+                        )
+                    })
+                    .unwrap_or(Self::ANY),
                 Div if exact && y().0 > 0. && normalized(bounds, k[0], k[1]) => Self::UNIT,
                 Div if y().0 > 0. || y().1 < 0. => {
                     x().times(Self(y().1.recip().next_down(), y().0.recip().next_up()))
@@ -113,18 +129,29 @@ impl Span {
 // The cubic x²(3−2x) is monotone on the unit interval. Both uses must
 // refer to exactly the same argument.
 fn smooth(square: Term<'_>, linear: Term<'_>, values: &SideTable<Span>) -> bool {
-    if square.kind() != OpKind::Mul || linear.kind() != OpKind::Sub {
+    if square.kind() != OpKind::Mul {
         return false;
     }
     let x = square.kids()[0];
-    let m = linear.kids()[1];
-    x == square.kids()[1]
-        && values[x].0 >= 0.
-        && values[x].1 <= 1.
-        && matches!(*linear.kids()[0], ExprData::Const(Lit::Real(3.)))
-        && m.kind() == OpKind::Mul
-        && m.kids()[1] == x
-        && matches!(*m.kids()[0], ExprData::Const(Lit::Real(2.)))
+    if x != square.kids()[1] || values[x].0 < 0. || values[x].1 > 1. {
+        return false;
+    }
+    let is_two = |t: Term<'_>| matches!(*t, ExprData::Const(Lit::Real(2.)));
+    let is_three = |t: Term<'_>| matches!(*t, ExprData::Const(Lit::Real(3.)));
+    match linear.kind() {
+        OpKind::Sub => {
+            let m = linear.kids()[1];
+            is_three(linear.kids()[0])
+                && m.kind() == OpKind::Mul
+                && m.kids()[1] == x
+                && is_two(m.kids()[0])
+        }
+        OpKind::NegMulAdd => {
+            let k = linear.kids();
+            is_three(k[2]) && ((is_two(k[0]) && k[1] == x) || (k[0] == x && is_two(k[1])))
+        }
+        _ => false,
+    }
 }
 
 // |±x / sqrt(x² + s)| ≤ 1 for nonnegative s and a positive denominator.

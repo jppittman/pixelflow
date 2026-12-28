@@ -526,7 +526,7 @@ impl<'a> CircuitMatrixCircuitEval<'a> {
                         d_h_fwd[y.0][d] += dbc[d] + dprod[d] * hx[d];
                     }
                 }
-                (NodeTag::Op(OpKind::MulAdd), &[x, y, z]) => {
+                (NodeTag::Op(OpKind::MulAdd | OpKind::NegMulAdd), &[x, y, z]) => {
                     let hx = &state.h_fwd[x.0];
                     let hy = &state.h_fwd[y.0];
                     let da = matvec_t(&self.eval.w_a, &d_pre);
@@ -1031,7 +1031,7 @@ impl<'a> CircuitMatrixCircuitEval<'a> {
                 matvec_add(&mut pre, &self.eval.w_bc, &s);
                 matvec_add(&mut pre, &self.eval.w_prod, &p);
             }
-            (NodeTag::Op(OpKind::MulAdd), [hx, hy, hz]) => {
+            (NodeTag::Op(OpKind::MulAdd | OpKind::NegMulAdd), [hx, hy, hz]) => {
                 let mut s = [0.0f32; EMBED_DIM];
                 let mut p = [0.0f32; EMBED_DIM];
                 for d in 0..EMBED_DIM {
@@ -1424,7 +1424,7 @@ impl CircuitEvaluator for CircuitMatrixCircuitEval<'_> {
                         d_h_fwd[y.0][d] += dbc[d] + dprod[d] * hx[d];
                     }
                 }
-                (NodeTag::Op(OpKind::MulAdd), &[x, y, z]) => {
+                (NodeTag::Op(OpKind::MulAdd | OpKind::NegMulAdd), &[x, y, z]) => {
                     let hx = &state.h_fwd[x.0];
                     let hy = &state.h_fwd[y.0];
                     let da = matvec_t(&self.eval.w_a, &d_pre);

@@ -381,6 +381,9 @@ fn node_label(egraph: &EGraph, class: EClassId, idx: usize) -> String {
                 .collect();
             format!("Reduce[{header}]({})", cs.join(","))
         }
+        ENode::Derivative { axis, operand } => {
+            format!("Dwrt[{axis:?}]({})", egraph.find(*operand).index())
+        }
         ENode::Shift {
             direction,
             count,

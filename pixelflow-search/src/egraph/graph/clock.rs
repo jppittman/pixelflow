@@ -220,13 +220,15 @@ const MACRO: usize = super::super::rule_order::NUMERIC_FIRST_ORDER.len();
 const RUNTIME: usize = 68;
 const FULL: usize = 69;
 const PRODUCT: usize = FULL + 1;
-const COLUMNS: usize = PRODUCT + LAWS.len();
+const EXTRA_RULES: &[&str] = &["neg-fma-fusion"];
+const COLUMNS: usize = PRODUCT + LAWS.len() + EXTRA_RULES.len();
 
 fn names() -> impl Iterator<Item = &'static str> {
     LABELS
         .lines()
         .chain(["pair-folds"])
         .chain(LAWS.iter().map(|law| law.name))
+        .chain(EXTRA_RULES.iter().copied())
 }
 const LABELS: &str = super::super::rule_order::FITTED_LABELS;
 
@@ -271,7 +273,7 @@ fn bind(rules: &RuleSet) -> [u8; COLUMNS] {
     assert!(
         ((matches!(count, RUNTIME | FULL) || count == MACRO && !seen[FULL])
             && seen[..count].iter().all(|&found| found)
-            && (added == 0 || added == LAWS.len()))
+            && (added == 0 || added == LAWS.len() + EXTRA_RULES.len()))
             // The frame contractions are a declared vocabulary in their own
             // right, with each rule retaining its original column.
             || rules.ids() == crate::math::laws::frame().ids(),
@@ -396,7 +398,7 @@ mod tests {
         rules.reverse();
         let binding = bind(&RuleSet::new(rules));
         assert_eq!(binding[0] as usize, MACRO);
-        assert_eq!(binding[MACRO + LAWS.len() - 1], 1);
+        assert_eq!(binding[MACRO + LAWS.len() + EXTRA_RULES.len() - 1], 1);
     }
 
     #[test]
