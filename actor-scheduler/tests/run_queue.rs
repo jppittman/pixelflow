@@ -1,6 +1,6 @@
 //! Mailboxes on a shared queue: who runs, in what order, and what wakes them.
 
-use actor_scheduler::mealy::{Flush, Lanes, NoLane, Node, Transducer, Wiring, send_port};
+use actor_scheduler::mealy::{Flush, Lane, Lanes, NoLane, Node, Transducer, Wiring, send_port};
 use actor_scheduler::spsc::{SpscReceiver, spsc_channel};
 use actor_scheduler::{
     ActorHandle, GreenSender, Handler, HandlerError, MailboxBuilder, Message, RunQueue,
@@ -320,6 +320,73 @@ fn every_producer_of_a_mailbox_is_heard() {
         tx.send(Message::Data(1)).expect("seated");
     }
     assert_eq!(seen.iter().count(), 3);
+}
+
+/// Panics on its only message, and again when it is dropped.
+struct Doomed;
+
+impl Transducer for Doomed {
+    type Input = Lane<!, !, u64>;
+    type Output = Option<u64>;
+    fn step(&mut self, _: Self::Input) -> Result<Self::Output, HandlerError> {
+        panic!("this actor always fails");
+    }
+}
+
+impl Drop for Doomed {
+    fn drop(&mut self) {
+        panic!("and does not go quietly");
+    }
+}
+
+/// An actor that panics takes its own mailbox with it and nobody else's, even on one worker.
+/// Closing the queue still drops the rest.
+#[test]
+fn a_panicking_actor_leaves_alone() {
+    thread::scope(|threads| {
+        let queue = RunQueue::new(1, threads);
+        let (doomed_tx, doomed_out) = mpsc::channel();
+        let mut builder = MailboxBuilder::new(queue.place(), 4, SchedulerParams::DEFAULT);
+        let doomed: ActorHandle<u64, !, !> = builder.add_producer();
+        builder.start(Doomed, To(doomed_tx)).keep();
+        let (seen_tx, seen) = mpsc::channel();
+        let healthy = folding(&queue, 4, seen_tx);
+
+        doomed.send(Message::Data(0)).expect("seated");
+        assert_eq!(
+            doomed_out.recv_timeout(SOON),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "the failed mailbox is dropped"
+        );
+        healthy.send(5).expect("seated");
+        assert_eq!(seen.recv_timeout(SOON), Ok(fold(0, 5)));
+
+        drop(queue);
+        assert_eq!(
+            seen.recv_timeout(SOON),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "the last worker drops the healthy one"
+        );
+    });
+}
+
+/// A mailbox that panics while the last worker drops it does not save the ones after it.
+#[test]
+fn closing_drops_every_mailbox_past_a_panicking_one() {
+    thread::scope(|threads| {
+        let queue = RunQueue::new(1, threads);
+        let mut builder = MailboxBuilder::new(queue.place(), 4, SchedulerParams::DEFAULT);
+        let _doomed: ActorHandle<u64, !, !> = builder.add_producer();
+        let (doomed_tx, _doomed_out) = mpsc::channel();
+        builder.start(Doomed, To(doomed_tx)).keep();
+        let (seen_tx, seen) = mpsc::channel();
+        let _healthy = folding(&queue, 4, seen_tx);
+        drop(queue);
+        assert_eq!(
+            seen.recv_timeout(SOON),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    });
 }
 
 fn receive(rx: &mut SpscReceiver<u64>, count: u64) -> Vec<u64> {

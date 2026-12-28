@@ -15,9 +15,13 @@
 //!
 //! Nothing here preempts. A long message holds its worker until it returns, and one that blocks
 //! holds it for as long as it blocks, so an actor whose work is to block keeps its own thread.
+//!
+//! An actor that panics loses its own mailbox and nobody else's. The panic is reported as usual,
+//! and its peers find their channels closed. A build that aborts on panic stops the process.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 
@@ -212,10 +216,16 @@ impl Shared {
     }
 
     fn work(&self) {
+        let _leave = Leave(self);
         let mut unfinished = None;
         while let Some(slot) = self.next(unfinished.take()) {
             unfinished = Slot::turn(slot);
         }
+    }
+
+    /// Count a worker out. The last one drops every mailbox, which is what ends the cycle
+    /// between the queue and the slots in it.
+    fn leave(&self) {
         let mut state = self.lock();
         state.workers -= 1;
         if state.workers > 0 {
@@ -227,13 +237,28 @@ impl Shared {
         drop(ready);
         for slot in slots {
             let node = slot.node().take();
-            drop(node);
+            discard(node);
         }
     }
 
     fn retire(&self, gone: &Arc<Slot>) {
         self.lock().slots.retain(|slot| !Arc::ptr_eq(slot, gone));
     }
+}
+
+/// A worker's place in the count, given up however the worker ends.
+struct Leave<'a>(&'a Shared);
+
+impl Drop for Leave<'_> {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
+
+/// Drop a mailbox. Its actor's destructor may panic, and the worker has others to look after.
+fn discard(node: Option<Box<dyn Run>>) {
+    // The panic hook has reported it, and there is nothing left of the mailbox to repair.
+    let _reported = catch_unwind(AssertUnwindSafe(|| drop(node)));
 }
 
 const RESTING: u8 = 0;
@@ -291,7 +316,8 @@ impl Slot {
         let step = match node.as_mut() {
             None => Step::Idle,
             Some(_) if self.evicted.load(Ordering::Acquire) => Step::Halted,
-            Some(node) => node.poll(),
+            // Unwind safe because a mailbox that panicked is dropped and never polled again.
+            Some(node) => catch_unwind(AssertUnwindSafe(|| node.poll())).unwrap_or(Step::Halted),
         };
         let finished = if step == Step::Halted {
             node.take()
@@ -312,7 +338,7 @@ impl Slot {
             }
             Step::Halted => {
                 self.queue.retire(&self);
-                drop(finished);
+                discard(finished);
                 None
             }
         }

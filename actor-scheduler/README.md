@@ -214,6 +214,8 @@ returns its `Seat`, and dropping the seat evicts the mailbox. `Seat::keep` leave
 senders are gone. `MailboxBuilder` starts one that several `ActorHandle`s feed. See
 [one run queue](../docs/runtime/2026-12-24-one-run-queue.md) for what an actor there must not do.
 
+An actor that panics loses its own mailbox. The worker reports it and carries on with the others.
+
 Dropping any other `RunQueue` stops the workers after their current message and drops every mailbox.
 
 The full design and its non-goals are recorded in
