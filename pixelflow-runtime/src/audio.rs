@@ -137,6 +137,16 @@ impl AudioScene {
     }
 }
 
+/// A block held samples that are not numbers. They were drawn as silence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NotANumber;
+
+impl std::fmt::Display for NotANumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the audio signal is not a number")
+    }
+}
+
 /// One pull: the device's clock at its first sample.
 #[derive(Clone, Copy)]
 struct Span {
@@ -214,10 +224,19 @@ impl AudioTarget {
     /// # Panics
     /// Panics if the signal is not a number.
     pub fn render(&mut self, heard: Instant, output: &mut [f32]) {
-        self.render_frames(heard.into(), output, 1);
+        self.render_frames(heard.into(), output, 1)
+            .unwrap_or_else(|e| panic!("{e}"));
     }
 
-    pub(crate) fn render_frames(&mut self, heard: Moment, output: &mut [f32], channels: usize) {
+    /// Fill `output` for a device, which has to be given something to play
+    /// whatever the signal is. A callback cannot unwind into the system that
+    /// called it, so a bad sample is an error here and not a panic.
+    pub(crate) fn render_frames(
+        &mut self,
+        heard: Moment,
+        output: &mut [f32],
+        channels: usize,
+    ) -> Result<(), NotANumber> {
         assert!(
             channels > 0 && output.len().is_multiple_of(channels),
             "incomplete audio frame"
@@ -233,6 +252,7 @@ impl AudioTarget {
             },
             opened: *self.opened.get_or_insert(heard),
         };
+        let mut drawn = Ok(());
         let mut frames = output.chunks_exact_mut(channels);
         while frames.len() > 0 {
             let mut scratch = [0.; BLOCK_SAMPLES];
@@ -243,7 +263,11 @@ impl AudioTarget {
             let bound = self.signal.with_uniforms(&self.arguments);
             Lattice::collapse_row(&bound, 0, samples);
             for (&mut sample, frame) in samples.iter_mut().zip(&mut frames) {
-                assert!(!sample.is_nan(), "audio signal is not a number");
+                if sample.is_nan() {
+                    drawn = Err(NotANumber);
+                    frame.fill(0.);
+                    continue;
+                }
                 frame.fill(sample.clamp(-1., 1.));
             }
             self.cursor = self
@@ -251,6 +275,7 @@ impl AudioTarget {
                 .checked_add(count as i64)
                 .expect("audio clock overflow");
         }
+        drawn
     }
 
     /// Set every start's time at the cursor. Returns how many samples, up to

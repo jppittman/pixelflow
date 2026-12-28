@@ -43,7 +43,9 @@ impl Speaker {
 
     fn render_frames(&mut self, output: &mut [f32], channels: usize) {
         let heard = self.at(self.target.cursor + self.lag);
-        self.target.render_frames(heard.into(), output, channels);
+        self.target
+            .render_frames(heard.into(), output, channels)
+            .expect("a numeric signal");
     }
 }
 
@@ -52,6 +54,11 @@ fn once(start: &Start, seconds: f32, field: impl Into<Kernel>) -> Kernel {
     let time = start.time();
     let sounding = time.started().and(&time.seconds().lt(&seconds.into()));
     sounding.select(field, 0.)
+}
+
+/// Past the domain of `sin`.
+fn not_a_number(start: &Start) -> Kernel {
+    start.time().seconds().add(&1e9.into()).sin()
 }
 
 /// A ramp from 0 to `period`, over and over.
@@ -216,12 +223,31 @@ fn a_start_left_out_of_its_scene_is_refused() {
 
 #[test]
 #[should_panic(expected = "not a number")]
-fn a_signal_that_is_not_a_number_never_reaches_the_device() {
+fn a_signal_that_is_not_a_number_stops_an_offline_render() {
     let start = Start::whole();
-    // Past the domain of `sin`.
-    let tone = start.time().seconds().add(&1e9.into()).sin();
-    let mut sink = Speaker::open(&AudioScene::new(tone, [&start]), 8);
-    sink.render(&mut [0.; 1]);
+    let mut target = AudioScene::new(not_a_number(&start), [&start]).prepare(8.try_into().unwrap());
+    target.render(Instant::now(), &mut [0.; 1]);
+}
+
+#[test]
+fn a_device_is_given_silence_only_where_the_signal_is_not_a_number() {
+    let bad = Start::whole();
+    let mix = Kernel::constant(0.25).add(&once(&bad, 0.25, not_a_number(&bad)));
+    let mut sink = Speaker::open(&AudioScene::new(mix, [&bad]), 8);
+    bad.play_at(sink.now() + Duration::from_millis(250));
+    let mut out = [1.; 12];
+    let drawn = sink.target.render_frames(sink.now().into(), &mut out, 2);
+    assert_eq!(drawn, Err(NotANumber));
+    assert_eq!(
+        out,
+        [
+            0.25, 0.25, 0.25, 0.25, 0., 0., 0., 0., 0.25, 0.25, 0.25, 0.25
+        ]
+    );
+    // The next block is not blamed for the last.
+    let mut out = [1.; 2];
+    sink.render(&mut out);
+    assert_eq!(out, [0.25; 2]);
 }
 
 /// A loop over a baked table, and the start that plays it.

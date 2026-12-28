@@ -21,6 +21,8 @@
 - Do not advance sound by display refresh, and do not let a sink change what
   another plays. A sink reads a start's [slot](../slot.rs) and takes nothing
   from it. Lag stays between the driver and [the clock](../timeline.rs).
+- Never panic or log on a bad sample in a callback. `render_frames` draws
+  silence and returns an error, which the driver reports from another thread.
 - Never mix here. Sounds are added, scaled and repeated by the kernel.
 - Never give a kernel one `f32` of elapsed time. [Time](../start.rs) is whole
   seconds and samples, both exact, and a block ends at each whole second.

@@ -155,11 +155,19 @@ mod imp {
             let thread = thread::spawn(move || {
                 let mut target = scene.prepare(RATE);
                 let mut block = [0.; FRAMES * CHANNELS];
+                let mut reported = false;
                 while !stop.load(Ordering::Relaxed) {
-                    target.render_frames(pcm.heard(), &mut block, CHANNELS);
+                    let drawn = target.render_frames(pcm.heard(), &mut block, CHANNELS);
                     if let Err(e) = pcm.write(&block) {
                         log::error!("audio sink {} ended: {e}", id.0);
                         return;
+                    }
+                    // Once the block is queued there is time to say so.
+                    if let Err(e) = drawn
+                        && !reported
+                    {
+                        reported = true;
+                        log::error!("audio sink {} is silent where {e}", id.0);
                     }
                 }
             });
@@ -302,6 +310,27 @@ mod tests {
         drop(second);
         speakers.assert_unbroken();
         headphones.assert_unbroken();
+    }
+
+    #[test]
+    fn a_signal_that_is_not_a_number_is_silent_and_stops_no_other_sink() {
+        let start = Start::in_phase();
+        start.play();
+        let ramp = start.time().started().select(start.time() % 1., 0.);
+        // Past the domain of `sin`.
+        let bad = start.time().seconds().add(&1e9.into()).sin();
+        let [broken, working] = ["broken", "working"].map(Recording::new);
+        let first = broken.sink(1, &Arc::new(AudioScene::new(bad, [&start])));
+        let second = working.sink(2, &Arc::new(AudioScene::new(ramp, [&start])));
+        broken.wait_beyond(0);
+        // The device goes on playing after its first bad block, and so does
+        // the other one.
+        broken.wait_beyond(broken.len());
+        working.wait_beyond(working.len());
+        drop((first, second));
+        let silence = std::fs::read(&broken.0).expect("read the recording");
+        assert!(silence.iter().all(|&byte| byte == 0));
+        working.assert_unbroken();
     }
 
     #[test]

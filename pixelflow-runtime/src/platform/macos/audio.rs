@@ -11,15 +11,16 @@
 
 use super::cocoa::make_nsstring;
 use crate::api::public::SinkDescriptor;
-use crate::audio::AudioTarget;
 use crate::audio::timeline::Moment;
+use crate::audio::{AudioTarget, NotANumber};
 use crate::display::messages::Surface;
 use crate::error::RuntimeError;
 use std::ffi::c_void;
 use std::num::NonZeroU32;
 use std::ptr;
-use std::sync::mpsc::{Sender, channel};
-use std::thread::{self, JoinHandle};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 const RATE: NonZeroU32 = NonZeroU32::new(48_000).expect("non-zero sample rate");
@@ -271,9 +272,19 @@ fn device_latency(device: AudioObjectId) -> Result<Duration, RuntimeError> {
     Ok(Duration::from_secs_f64(frames / rate))
 }
 
+/// What a sink's own thread sleeps on, and wakes to handle.
+#[derive(Default)]
+struct Events {
+    closed: AtomicBool,
+    not_a_number: AtomicBool,
+}
+
 /// What the callback owns while the queue runs.
 struct Playing {
     target: AudioTarget,
+    events: Arc<Events>,
+    /// The sink's own thread, which may wait and log where the callback may not.
+    owner: Thread,
     latency: Duration,
     /// Where the next buffer starts on the queue's own timeline.
     next: f64,
@@ -302,7 +313,14 @@ extern "C" fn output_callback(user_data: *mut c_void, aq: AudioQueueRef, buf: Au
     // SAFETY: every buffer was allocated with room for `BLOCK_BYTES`.
     let block = unsafe { std::slice::from_raw_parts_mut((*buf).audio_data.cast(), SAMPLES) };
     let heard = playing.heard(aq);
-    playing.target.render_frames(heard, block, CHANNELS);
+    if playing
+        .target
+        .render_frames(heard, block, CHANNELS)
+        .is_err()
+        && !playing.events.not_a_number.swap(true, Ordering::Relaxed)
+    {
+        playing.owner.unpark();
+    }
 
     let mut start = AudioTimeStamp::default();
     // SAFETY: the buffer belongs to this queue, and is not enqueued now.
@@ -424,8 +442,7 @@ impl Drop for Queue {
 
 /// An open device and the scene playing on it. Dropping it closes the device.
 pub struct MacAudioSink {
-    /// Dropped to tell `thread` to close the queue.
-    open: Option<Sender<()>>,
+    events: Arc<Events>,
     thread: Option<JoinHandle<()>>,
     surface: Surface,
 }
@@ -442,10 +459,13 @@ impl MacAudioSink {
             None => unsafe { property(K_AUDIO_OBJECT_SYSTEM_OBJECT, DEFAULT_OUTPUT_DEVICE)? },
         };
         let latency = device_latency(device)?;
-        let (open, closed) = channel::<()>();
+        let events = Arc::<Events>::default();
+        let watched = events.clone();
         let thread = thread::spawn(move || {
             let playing = Playing {
                 target: scene.prepare(RATE),
+                events: watched.clone(),
+                owner: thread::current(),
                 latency,
                 next: 0.,
             };
@@ -453,13 +473,18 @@ impl MacAudioSink {
                 log::error!("audio sink {} ended: {e}", id.0);
                 return;
             }
-            // Nothing is ever sent. The wait ends when the sink is dropped.
-            if closed.recv().is_err() {
-                drop(queue);
+            let mut reported = false;
+            while !watched.closed.load(Ordering::Relaxed) {
+                if !reported && watched.not_a_number.load(Ordering::Relaxed) {
+                    reported = true;
+                    log::error!("audio sink {} is silent where {NotANumber}", id.0);
+                }
+                thread::park();
             }
+            drop(queue);
         });
         Ok(Self {
-            open: Some(open),
+            events,
             thread: Some(thread),
             surface: Surface {
                 id,
@@ -479,8 +504,9 @@ impl MacAudioSink {
 
 impl Drop for MacAudioSink {
     fn drop(&mut self) {
-        self.open = None;
         let thread = self.thread.take().expect("sink closed twice");
+        self.events.closed.store(true, Ordering::Relaxed);
+        thread.thread().unpark();
         if thread.join().is_err() {
             log::error!("CoreAudio playback thread panicked");
         }

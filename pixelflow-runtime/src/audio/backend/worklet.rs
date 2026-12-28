@@ -1,7 +1,7 @@
 //! Device adapter for AudioWorkletProcessors on the shared WASI heap.
-use super::super::{AudioTarget, BLOCK_SAMPLES, timeline::Moment};
+use super::super::{AudioTarget, BLOCK_SAMPLES, NotANumber, timeline::Moment};
 use crate::api::public::WindowId;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 const MILLIS_PER_SECOND: f64 = 1e3;
@@ -18,6 +18,10 @@ unsafe extern "C" {
 pub(crate) struct Device {
     /// The timeline's nanoseconds when the context's time was zero.
     zero: AtomicI64,
+    /// Set by the context's thread, which cannot log.
+    not_a_number: AtomicBool,
+    /// Whether the page has said so.
+    reported: AtomicBool,
     target: AudioTarget,
     output: [f32; BLOCK_SAMPLES],
 }
@@ -34,6 +38,8 @@ impl Device {
             sink.0,
             Box::into_raw(Box::new(Self {
                 zero: AtomicI64::new(Moment::from(Instant::now()).nanos()),
+                not_a_number: AtomicBool::new(false),
+                reported: AtomicBool::new(false),
                 target,
                 output: [0.; BLOCK_SAMPLES],
             })),
@@ -42,14 +48,26 @@ impl Device {
 }
 
 /// Record that the sample at `context` seconds is heard `lead` milliseconds
-/// from now. The page measures both, from the browser's output timestamp.
+/// from now. The page measures both, from the browser's output timestamp, and
+/// calls often enough that what the device's thread found is reported here.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn audio_clock(device: *const Device, context: f64, lead: f64) {
     let since_zero = lead / MILLIS_PER_SECOND - context;
     let zero = Moment::from(Instant::now()).nanos() + (since_zero * NANOS_PER_SECOND) as i64;
-    // SAFETY: the device lives until `audio_close`, and only its atomic is
+    // SAFETY: the device lives until `audio_close`, and only its atomics are
     // borrowed here.
-    unsafe { &(*device).zero }.store(zero, Ordering::Relaxed);
+    let (shared, not_a_number, reported) = unsafe {
+        (
+            &(*device).zero,
+            &(*device).not_a_number,
+            &(*device).reported,
+        )
+    };
+    shared.store(zero, Ordering::Relaxed);
+    if not_a_number.load(Ordering::Relaxed) && !reported.swap(true, Ordering::Relaxed) {
+        // The browser's console is this target's log.
+        eprintln!("an audio sink is silent where {NotANumber}");
+    }
 }
 
 /// Free a device whose context has closed.
@@ -70,17 +88,20 @@ extern "C" fn audio_stack() -> usize {
 /// Render the frames that start at `context` seconds of the context's time.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn audio_render(device: *mut Device, frames: usize, context: f64) -> *const f32 {
-    // SAFETY: the single processor is the only user of these two fields, and
-    // `zero` is an atomic shared with the page.
-    let (zero, target, output) = unsafe {
+    // SAFETY: the single processor is the only user of the target and output,
+    // and the other two are atomics shared with the page.
+    let (zero, not_a_number, target, output) = unsafe {
         (
             &(*device).zero,
+            &(*device).not_a_number,
             &mut (*device).target,
             &mut (&mut (*device).output)[..frames],
         )
     };
     let zero = Moment::from_nanos(zero.load(Ordering::Relaxed));
     let heard = zero + Duration::from_secs_f64(context);
-    target.render_frames(heard, output, 1);
+    if target.render_frames(heard, output, 1).is_err() {
+        not_a_number.store(true, Ordering::Relaxed);
+    }
     output.as_ptr()
 }

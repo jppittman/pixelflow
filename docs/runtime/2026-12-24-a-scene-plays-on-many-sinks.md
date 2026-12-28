@@ -199,8 +199,11 @@ What the model still renames or removes:
   compiles nothing. How fast it may bend is unmeasured.
 - **Devices that misreport their lag.** Some Bluetooth devices do. A user's
   correction would belong in the driver's settings, not in an application.
+- **A signal that is not a number.** A device plays silence in place of those
+  samples, and its driver logs an error once, from a thread that may wait. An
+  offline render panics.
 - **Losing a device.** That sink logs an error and ends, and the rest play on.
-  The application is not told yet.
+  The application is not told yet, of this or of a bad signal.
 - **Changing devices.** A macOS sink reads its device's latency once, when it
   opens. If the default output changes, the old latency is used.
 - **A sound chosen later.** Every sound a scene may play is in its kernel, so
