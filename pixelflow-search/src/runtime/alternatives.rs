@@ -239,6 +239,7 @@ mod tests {
         let term = field.term();
         let job = Job {
             term,
+            canonical: None,
             leaves: &BTreeMap::new(),
             alternatives: &[],
         };
@@ -353,6 +354,7 @@ mod tests {
         let term = field.term();
         let job = Job {
             term,
+            canonical: None,
             leaves: &BTreeMap::new(),
             alternatives: &[],
         };
@@ -424,6 +426,7 @@ mod tests {
         let term = field.term();
         let job = Job {
             term,
+            canonical: None,
             leaves: &BTreeMap::new(),
             alternatives: &[],
         };

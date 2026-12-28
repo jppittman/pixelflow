@@ -440,8 +440,10 @@ fn flat(
 ) -> Result<Vec<TilePlan>, super::OptimizationError> {
     // Use the same frozen graph and slot remapping as ordinary extraction.
     let term = frame.term();
+    let canon = term.canonical();
     let job = Job {
         term,
+        canonical: Some(&canon),
         leaves: &std::collections::BTreeMap::new(),
         alternatives: &[],
     };

@@ -68,6 +68,13 @@ impl<T> LiveTable<T> {
     pub(crate) fn from_fn(len: usize, f: impl FnMut(Live) -> T) -> Self {
         Self((0..len).map(Live).map(f).collect())
     }
+
+    pub(crate) fn fill(&mut self, value: T)
+    where
+        T: Clone,
+    {
+        self.0.fill(value);
+    }
 }
 
 impl<T> Index<Live> for LiveTable<T> {

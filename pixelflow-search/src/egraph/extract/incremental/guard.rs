@@ -3,7 +3,6 @@
 //! and proposed reach sets onto just the changed members, one bit each.
 //! Every other member makes the same contribution in both selections.
 use super::*;
-use alloc::collections::BTreeMap;
 
 #[derive(Clone, Copy, Default)]
 struct Membership {
@@ -37,8 +36,8 @@ pub(super) struct Changes<W> {
     touched: Vec<Live>,
     bits: LiveTable<u64>,
     rows: Vec<(Live, W, W)>,
-    arms: BTreeMap<Live, [W; 2]>,
-    steps: BTreeMap<Live, W>,
+    arms: LiveTable<Option<[W; 2]>>,
+    steps: LiveTable<Option<W>>,
 }
 
 impl<W: Work> Changes<W> {
@@ -50,9 +49,21 @@ impl<W: Work> Changes<W> {
             touched: Vec::new(),
             bits: LiveTable::from_fn(len, |_| 0),
             rows: Vec::with_capacity(u64::BITS as usize),
-            arms: BTreeMap::new(),
-            steps: BTreeMap::new(),
+            arms: LiveTable::from_fn(len, |_| None),
+            steps: LiveTable::from_fn(len, |_| None),
         }
+    }
+
+    pub(super) fn invalidate(&mut self, readers: impl Iterator<Item = Live>) {
+        for id in readers {
+            self.arms[id] = None;
+            self.steps[id] = None;
+        }
+    }
+
+    pub(super) fn clear_scopes(&mut self) {
+        self.arms.fill(None);
+        self.steps.fill(None);
     }
 
     fn record(&mut self, live: Live, old: W, new: W) -> Option<u64> {
@@ -122,7 +133,7 @@ impl<W: Work> Changes<W> {
         Some(self.rows.len() - 1)
     }
 
-    fn read(&self, sets: &ReachSets<W>, id: Live) -> Membership {
+    fn read(&mut self, sets: &ReachSets<W>, id: Live) -> Membership {
         if let Some(m) = self.projected[id] {
             return m;
         }
@@ -142,10 +153,12 @@ impl<W: Work> Changes<W> {
                 }
             }
         }
-        Membership {
+        let m = Membership {
             old: word,
             new: word,
-        }
+        };
+        self.save(id, m);
+        m
     }
 
     fn adjust(&self, base: W, m: Membership) -> W {
@@ -176,7 +189,7 @@ impl<W: Work> Changes<W> {
         let mut exposed = if let Some(inputs) = p.if_operands(choice, node) {
             let [kept, yes, no] = Membership::split(inputs.map(|id| self.read(&p.sets, id)));
             let prices = p.dp.costs.extraction();
-            let [a, b] = *self.arms.entry(site).or_insert_with(|| {
+            let [a, b] = *self.arms[site].get_or_insert_with(|| {
                 let [mask, left, right] = inputs;
                 p.sets.if_scope(mask, left, right, prices).2
             });
@@ -194,7 +207,7 @@ impl<W: Work> Changes<W> {
                 total.union(self.read(&p.sets, id))
             });
             if trips != 0 {
-                let step = *self.steps.entry(site).or_insert_with(|| {
+                let step = *self.steps[site].get_or_insert_with(|| {
                     p.fold_scope(choice, node, form)
                         .expect("a fold has a step")
                         .2

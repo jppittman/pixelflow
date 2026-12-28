@@ -31,6 +31,12 @@ impl Guards {
         }
     }
 
+    pub(super) fn reset(&mut self) {
+        self.enclosing.fill(None);
+        self.enclosing[self.root] = Some(self.root);
+        self.depth.fill(0);
+    }
+
     pub(super) fn parent(&self, id: Live) -> Live {
         self.enclosing[id].expect("a selected node has a reader or is the root")
     }
@@ -86,6 +92,13 @@ impl Rejections {
             proof: vec![None; graph.slot_count()],
             alternatives: graph.table(None),
         }
+    }
+
+    pub(in super::super) fn clear(&mut self) {
+        self.date = 0;
+        self.changed.fill(0);
+        self.proof.fill(None);
+        self.alternatives.fill(None);
     }
 
     pub(in super::super) fn invalidate(&mut self, readers: impl Iterator<Item = Live>) {

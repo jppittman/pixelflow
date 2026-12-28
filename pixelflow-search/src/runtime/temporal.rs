@@ -307,6 +307,7 @@ pub fn extract_with_search(
     let shape = LatticeShape::new(extent);
     let job = Job {
         term: arena.term(root),
+        canonical: None,
         leaves: &std::collections::BTreeMap::new(),
         alternatives: &[],
     };

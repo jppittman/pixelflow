@@ -347,6 +347,7 @@ struct Callees<'a> {
     linkage: Linkage,
     model: &'a SearchModel,
     oracle: Option<&'a dyn tiles::invocation::LinkOracle>,
+    canonical: Option<&'a Canonical>,
 }
 
 impl Default for Callees<'_> {
@@ -361,11 +362,17 @@ impl<'a> Callees<'a> {
             model,
             linkage: Linkage::Flat,
             oracle: None,
+            canonical: None,
         }
     }
 
     fn with_oracle(mut self, oracle: Option<&'a dyn tiles::invocation::LinkOracle>) -> Self {
         self.oracle = oracle;
+        self
+    }
+
+    fn with_canonical(mut self, canonical: Option<&'a Canonical>) -> Self {
+        self.canonical = canonical;
         self
     }
 
@@ -407,7 +414,8 @@ impl<'a> Callees<'a> {
         Program::of_with_oracle(term, self.oracle)?.optimize(
             Run::new(shape, saturated_for)
                 .with_search(self.model)
-                .with_oracle(self.oracle),
+                .with_oracle(self.oracle)
+                .with_canonical(self.canonical),
         )
     }
 }
@@ -626,6 +634,7 @@ pub struct RowSearch<'a> {
     term: Term<'a>,
     model: &'a SearchModel,
     oracle: Option<&'a dyn tiles::invocation::LinkOracle>,
+    canonical: Option<&'a Canonical>,
     shape: LatticeShape,
     ordinary: Option<Arc<(ExprArena, ExprId)>>,
 }
@@ -639,8 +648,17 @@ impl<'a> RowSearch<'a> {
             shape,
             model: SearchModel::production(),
             oracle: None,
+            canonical: None,
             ordinary: None,
         }
+    }
+
+    /// Supply a precomputed [`Canonical`] key for `term` so runtime optimization
+    /// does not re-serialize the same term.
+    #[must_use]
+    pub fn with_canonical(mut self, canonical: &'a Canonical) -> Self {
+        self.canonical = Some(canonical);
+        self
     }
 
     /// Supply a [`LinkOracle`](tiles::invocation::LinkOracle) providing ABI
@@ -807,6 +825,7 @@ impl<'a> RowSearch<'a> {
                 model,
                 linkage: Linkage::Calls(abi),
                 oracle: self.oracle,
+                canonical: self.canonical,
             };
             let term = callees.optimize(self.term, self.shape)?;
             return Ok(ColumnProgram {
@@ -836,6 +855,7 @@ impl<'a> RowSearch<'a> {
                 let term = Arc::new(
                     Callees::new(model)
                         .with_oracle(self.oracle)
+                        .with_canonical(self.canonical)
                         .optimize(self.term, self.shape)?,
                 );
                 // Model changes clear this slot. A callback has no stable
@@ -878,6 +898,7 @@ fn products(
 ) -> Result<ColumnProgram, OptimizationError> {
     let job = Job {
         term,
+        canonical: None,
         leaves: &BTreeMap::new(),
         alternatives: &[],
     };
@@ -1083,6 +1104,9 @@ impl<'a> Program<'a> {
             .collect();
         let outer = Job {
             term: self.outer.term(),
+            canonical: matches!(self.outer, Held::Borrowed(_))
+                .then_some(run.canonical)
+                .flatten(),
             alternatives: &[],
             leaves: &leaves,
         };
@@ -1102,6 +1126,7 @@ impl<'a> Program<'a> {
         let jobs: Vec<Job<'_>> = core::iter::once(outer)
             .chain(optimized_units.iter().map(|(_, u)| Job {
                 term: u.body.term(),
+                canonical: None,
                 alternatives: &[],
                 leaves: &leaves,
             }))
@@ -1255,6 +1280,7 @@ fn differentiated_refs(term: Term<'_>) -> BTreeMap<KernelKey, KernelRef> {
 /// and extraction restores the caller's owning [`KernelRef`]s.
 struct Job<'a> {
     term: Term<'a>,
+    canonical: Option<&'a Canonical>,
     leaves: &'a BTreeMap<KernelKey, (KernelRef, Variance)>,
     /// Pairs of equal nodes of `term`'s graph, unioned before it is inserted.
     alternatives: &'a [(Node<'a, ExprData>, Node<'a, ExprData>)],
@@ -1269,10 +1295,17 @@ impl Job<'_> {
         run: Run<'_>,
         unit: Option<KernelKey>,
     ) -> Result<(ExprArena, ExprId), OptimizationError> {
-        let canon = self.term.canonical();
+        let owned_canon;
+        let canon = match self.canonical {
+            Some(canon) => canon,
+            None => {
+                owned_canon = self.term.canonical();
+                &owned_canon
+            }
+        };
         // One optimizer per job: it keys the cache, saturates, and extracts.
         let mut optimizer = runtime_optimizer(run.shape).model(run.model);
-        let obtained = match (run.saturate)(self, &canon, &mut optimizer) {
+        let obtained = match (run.saturate)(self, canon, &mut optimizer) {
             Ok(obtained) => obtained,
             Err(declined) => {
                 #[cfg(feature = "saturation-telemetry")]
@@ -1294,7 +1327,7 @@ impl Job<'_> {
             saturated.stats.clone(),
             run.oracle,
         );
-        Ok(self.materialize(&obtained, &canon, optimized))
+        Ok(self.materialize(&obtained, canon, optimized))
     }
 
     fn materialize(
@@ -1322,17 +1355,41 @@ impl Job<'_> {
         extracted: ExprArena,
         extracted_root: ExprId,
     ) -> (ExprArena, ExprId) {
+        let caller_buffers = &self.term.env().buffers;
+        let caller_uniforms = &self.term.env().uniforms;
+        if extracted.buffers().is_empty()
+            && extracted.uniforms().is_empty()
+            && caller_buffers.is_empty()
+            && caller_uniforms.is_empty()
+        {
+            return (extracted, extracted_root);
+        }
         // Names. The graph's are the saturating composition's, in extraction
         // order; this caller's go in their slots, in this caller's own order.
         let (in_canonical_order, extracted_root) =
-            extracted.relink(extracted_root, &saturated.buffers, &saturated.uniforms);
+            if extracted.buffers() == saturated.buffers.as_slice()
+                && extracted.uniforms() == saturated.uniforms.as_slice()
+            {
+                (extracted, extracted_root)
+            } else {
+                extracted.relink(extracted_root, &saturated.buffers, &saturated.uniforms)
+            };
+        if canon.buffers.as_slice() == &**caller_buffers
+            && canon.uniforms.as_slice() == &**caller_uniforms
+        {
+            if in_canonical_order.buffers() == canon.buffers.as_slice()
+                && in_canonical_order.uniforms() == canon.uniforms.as_slice()
+            {
+                return (in_canonical_order, extracted_root);
+            }
+            return (
+                in_canonical_order.with_tables(canon.buffers.clone(), canon.uniforms.clone()),
+                extracted_root,
+            );
+        }
         in_canonical_order
             .with_tables(canon.buffers.clone(), canon.uniforms.clone())
-            .relink(
-                extracted_root,
-                &self.term.env().buffers,
-                &self.term.env().uniforms,
-            )
+            .relink(extracted_root, caller_buffers, caller_uniforms)
     }
 }
 
@@ -1344,12 +1401,18 @@ struct Run<'a> {
     shape: LatticeShape,
     model: &'a SearchModel,
     oracle: Option<&'a dyn tiles::invocation::LinkOracle>,
+    canonical: Option<&'a Canonical>,
     saturate: Saturate,
     workers: NonZeroUsize,
 }
 
 /// Where a run gets a term's saturated graph.
 type Saturate = fn(&Job<'_>, &Canonical, &mut Optimizer) -> Result<Obtained, Declined>;
+
+fn available_workers() -> NonZeroUsize {
+    static WORKERS: OnceLock<NonZeroUsize> = OnceLock::new();
+    *WORKERS.get_or_init(|| std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN))
+}
 
 impl<'a> Run<'a> {
     fn with_search(mut self, model: &'a SearchModel) -> Self {
@@ -1362,17 +1425,22 @@ impl<'a> Run<'a> {
         self
     }
 
+    fn with_canonical(mut self, canonical: Option<&'a Canonical>) -> Self {
+        self.canonical = canonical;
+        self
+    }
+
     /// A run with as many workers as the host has threads — one where the
     /// host cannot say, which costs time and nothing else, since the worker
     /// count cannot reach the result ([`Run::each`]).
     fn new(shape: LatticeShape, saturate: Saturate) -> Self {
-        let workers = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
         Self {
             shape,
             model: SearchModel::production(),
             oracle: None,
+            canonical: None,
             saturate,
-            workers,
+            workers: available_workers(),
         }
     }
 
@@ -1380,6 +1448,12 @@ impl<'a> Run<'a> {
     /// the next index until there is none, so which worker ran which job, and
     /// in what order, cannot reach the result.
     fn each(self, jobs: &[Job<'_>]) -> Vec<Result<(ExprArena, ExprId), OptimizationError>> {
+        if jobs.len() <= 1 {
+            return jobs
+                .iter()
+                .map(|job| job.optimize(self, None))
+                .collect();
+        }
         let results: Vec<OnceLock<Result<(ExprArena, ExprId), OptimizationError>>> =
             jobs.iter().map(|_| OnceLock::new()).collect();
         let next = AtomicUsize::new(0);
@@ -1509,9 +1583,7 @@ struct SaturationFacts {
 /// vocabulary's rules, priced against `shape`.
 #[must_use]
 pub fn runtime_optimizer(shape: LatticeShape) -> Optimizer {
-    Optimizer::production()
-        .rules(RuleSet::runtime())
-        .for_lattice(shape)
+    Optimizer::production_with_rules(RuleSet::runtime()).for_lattice(shape)
 }
 
 /// Start one scalar runtime search and retain the source correspondence.
@@ -2390,6 +2462,7 @@ mod tests {
                     shape,
                     model: SearchModel::production(),
                     oracle: None,
+                    canonical: None,
                     saturate: saturate_fresh,
                     workers: NonZeroUsize::new(workers).expect("a worker"),
                 })
@@ -4227,5 +4300,37 @@ mod production_equivalence {
             paths.len(),
             out.display()
         );
+    }
+
+    #[test]
+    fn restore_names_skips_relink_on_empty_tables() {
+        let mut input = ExprArena::new();
+        let x = input.push_var(0);
+        let y = input.push_var(1);
+        let root = input.push_binary(OpKind::Add, x, y);
+        let canon = input.term(root).canonical();
+        let leaves = BTreeMap::new();
+        let job = Job {
+            term: input.term(root),
+            canonical: Some(&canon),
+            leaves: &leaves,
+            alternatives: &[],
+        };
+        let mut opt = runtime_optimizer(LatticeShape::POINT);
+        let obtained = saturate_fresh(&job, &canon, &mut opt).expect("admitted");
+
+        // Include an unreachable node in `extracted`: `ExprArena::relink` would
+        // compact it away, so keeping it proves `restore_names` bypassed relink.
+        let mut extracted = ExprArena::new();
+        let ex = extracted.push_var(0);
+        let ey = extracted.push_var(1);
+        let _dead = extracted.push_const(42.0);
+        let eroot = extracted.push_binary(OpKind::Add, ex, ey);
+        let len_before = extracted.len();
+
+        let (restored, restored_root) =
+            job.restore_names(&obtained.saturated, &canon, extracted, eroot);
+        assert_eq!(restored.len(), len_before);
+        assert_eq!(restored_root, eroot);
     }
 }

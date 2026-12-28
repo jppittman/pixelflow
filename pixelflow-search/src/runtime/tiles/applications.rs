@@ -1194,6 +1194,7 @@ fn search_with(
     leaves.retain(|key, _| calls.contains_key(key) || inline_names.contains_key(key));
     let job = Job {
         term: caller.term(outer),
+        canonical: None,
         leaves: &leaves,
         alternatives: &alternatives,
     };

@@ -190,13 +190,13 @@ impl crate::jit_cache::Cpu {
         kernel: &pixelflow_ir::Kernel,
         shape: LatticeShape,
     ) -> Result<CompileResult, CompileError> {
+        let link = &kernel.link_signature().expanded;
         let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape)
             .with_oracle(crate::linker::LinkRegistry::global());
-        let (machine, tables) = rows_machine(
-            isa::target(),
-            &mut search,
-            &kernel.link_signature().expanded,
-        )?;
+        if !kernel.term().node().names_a_kernel() {
+            search = search.with_canonical(link);
+        }
+        let (machine, tables) = rows_machine(isa::target(), &mut search, link)?;
         let mut result = machine.load()?;
         result.code.tables = tables;
         Ok(result)
