@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    DiscreteParam, IndexRange, Manifold,
+    DiscreteParam,
     lattice::quotient::{ProductBackend, Rates, Stages},
 };
 use alloc::boxed::Box;
@@ -22,17 +22,27 @@ impl crate::lattice::quotient::BakeProduct for Metal {
     }
 }
 
+impl Placement for Metal {
+    type Table = Evaluated;
+    fn place(self, table: DiscreteManifold) -> Result<Self::Table, Error> {
+        Evaluated::place(table)
+    }
+}
+
 impl LatticeBackend for Metal {
-    type Baked = Result<pixelflow_codegen::metal::Plane, Box<dyn core::error::Error>>;
+    type Baked = Result<Evaluated, Error>;
 
     fn bake(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Baked {
         if extent.contains(&0) {
-            return Ok(Default::default());
+            return Ok(Evaluated::new(Plane::default(), extent));
         }
         if let Some(mut plan) = Lattice::new(extent).on(*self).once(kernel)? {
             return plan.collapse(&[]);
         }
-        self.compile(kernel, extent)?.into_plane()
+        Ok(Evaluated::new(
+            self.compile(kernel, extent)?.into_plane()?,
+            extent,
+        ))
     }
 
     type Real = Result<Program<f32>, Box<dyn core::error::Error>>;
@@ -47,27 +57,19 @@ impl LatticeBackend for Metal {
     }
 }
 
-/// A compiled CPU producer can write directly to its Metal consumer's storage.
-impl Collapse<Metal> for Manifold {
-    type Table = Result<Plane, Error>;
-
-    fn collapse_on(&self, grid: Lattice<Metal>) -> Self::Table {
-        Plane::from_cpu(grid.extent, |samples| {
-            let [w, h] = grid.extent.map(|x| x as usize);
-            Lattice::from_buffer(IndexRange::new(0, 0, w, h), samples).collapse(self);
-        })
-    }
-}
-
-impl sealed::Stable for Plane {}
-
-impl LatticeTable for Plane {
-    fn buffer(&self) -> &[f32] {
-        self.buffer()
-    }
-    fn extent(&self) -> Option<[u32; 2]> {
-        self.extent()
-    }
+pub(super) fn tabulate_shared(
+    range: crate::IndexRange,
+    program: &crate::Manifold,
+) -> Option<DiscreteManifold> {
+    let extent = [
+        range.width().try_into().ok()?,
+        range.rows().try_into().ok()?,
+    ];
+    let plane = Plane::from_cpu(extent, |dst| {
+        Lattice::from_buffer(range, dst).collapse(program)
+    })
+    .ok()?;
+    Some(Evaluated::new(plane, extent).into_table())
 }
 
 impl Lattice<Metal> {
@@ -100,7 +102,7 @@ impl ProductBackend for Metal {
 
 impl Stages<Staged> {
     /// Supply fresh immutable planes. No intermediate is read on the CPU.
-    pub fn collapse(&mut self, args: &[(DiscreteParam, &Plane)]) -> Result<Plane, Error> {
+    pub fn collapse(&mut self, args: &[(DiscreteParam, &Plane)]) -> Result<Evaluated, Error> {
         let (_, result) = self.layout.pull(
             self.programs.iter_mut(),
             |program, stage, slots: &[(DiscreteParam, Plane)]| {
@@ -110,7 +112,8 @@ impl Stages<Staged> {
                 Ok::<_, Error>((stage.output, output))
             },
         )?;
-        Ok(result)
+        let extent = result.extent().ok_or("missing output extent")?;
+        Ok(Evaluated::new(result, extent))
     }
 }
 
@@ -120,40 +123,36 @@ mod tests {
     use crate::{Kernel as K, lattice::quotient::ProductCost};
 
     #[test]
-    fn shared_plane_empty_and_oversize_require_no_device() {
+    fn empty_placement_preserves_both_axes_without_a_device() {
+        let a = Lattice::index2(0, 17).bake(&K::x());
+        let b = a.on(Metal).unwrap().on(Cpu).unwrap();
+        assert_eq!((b.width(), b.height()), (0, 17));
         assert!(Plane::from_cpu([u32::MAX, 2], |_| panic!()).is_err());
-        let empty = Plane::from_cpu([0, 4], |samples| assert!(samples.is_empty())).unwrap();
-        assert!(DiscreteParam::new([1, 1]).snapshot_from(empty).is_err());
     }
 
     #[test]
-    fn shared_plane_round_trip_preserves_addresses_and_snapshots() {
-        let cpu = Lattice::index2(37, 3);
-        let gpu = cpu.on(Metal);
-        let param = DiscreteParam::new(cpu.extent);
-        let field = param.nearest().at(K::x(), K::y()).add(&K::constant(1.));
+    fn evaluated_placement_round_trip() {
+        let grid = Lattice::index2(37, 3);
         let source = K::x().add(&K::y().mul(&K::constant(37.)));
-        let first = gpu.collapse(&cpu.compile(&source)).unwrap();
-        let mut stage = gpu.compile_stage(&field).unwrap();
-        let output = stage.collapse(&[(param.declaration(), &first)]).unwrap();
-        drop(first);
-        let address = output.buffer().as_ptr();
-        let arg = param.snapshot_from(output).unwrap();
-        assert_eq!(arg.binding().1.as_ptr(), address);
-        let bound = cpu.compile(&field).with_inputs(&[arg]);
-        let mut writer_address = core::ptr::null();
-        let second = Plane::from_cpu(cpu.extent, |samples| {
-            writer_address = samples.as_ptr();
-            samples.fill(7.);
-        })
-        .unwrap();
-        assert_eq!(second.buffer().as_ptr(), writer_address);
-        let other = stage.collapse(&[(param.declaration(), &second)]).unwrap();
-        drop(stage);
-        assert!(DiscreteParam::new([3, 37]).snapshot_from(other).is_err());
+        let a = grid.bake(&source);
+        let address = a.buffer().as_ptr();
+        let b = a.on(Metal).unwrap();
+        assert_eq!(b.buffer().as_ptr(), address);
+        let shared = b.buffer().as_ptr();
+        let c = b.on(Cpu).unwrap();
+        assert_eq!(c.buffer().as_ptr(), shared);
+        assert_eq!(c.buffer(), grid.bake(&source).buffer());
+        let back = c.clone().on(Metal).unwrap();
+        assert_eq!(back.buffer().as_ptr(), shared);
+        let device = grid.on(Metal).bake(&source).unwrap();
+        let ptr = device.buffer().as_ptr();
+        let host = device.on(Cpu).unwrap();
+        assert_eq!(host.buffer().as_ptr(), ptr);
+        assert_eq!(host.buffer(), c.buffer());
+        let twice = host.kernel().add(&host.clone().kernel());
         assert_eq!(
-            cpu.collapse(&bound).buffer(),
-            cpu.bake(&source.add(&K::constant(2.))).buffer()
+            grid.bake(&twice).buffer(),
+            grid.bake(&source.add(&source)).buffer()
         );
     }
 
@@ -168,7 +167,7 @@ mod tests {
         });
         let mut q = grid.prepare_product(&k).unwrap().unwrap();
         assert!(q.collapse(&[]).is_err());
-        let first = grid.bake(&K::x()).unwrap();
+        let first = grid.on(Cpu).bake(&K::x()).on(Metal).unwrap();
         let a = q.collapse(&[(p, &first)]).unwrap();
         drop(first);
         let wrong = Lattice::index2(1, n).on(Metal).bake(&K::x()).unwrap();

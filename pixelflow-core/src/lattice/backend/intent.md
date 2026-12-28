@@ -18,24 +18,20 @@ and extent to an execution target.
 
 ## Crossing lattice backends
 
-Changing the backend with `on` preserves the domain and moves no data.
-A CPU producer writes into the receiving lattice's storage at collapse.
-Choose `target` once. The same code works with Metal and WebGPU.
-For an open scalar parameter `p` and two kernels reading it:
+`on` before evaluation selects a backend for the domain. On a completed table
+it preserves both axes and every sample bit without evaluating the field again.
 
 ```rust
-let gpu = cpu.on(target);
-let input = gpu.collapse(&cpu.compile(&source))?;
-let mut stage = gpu.compile_stage(&transform)?;
-let output = stage.collapse(&[(p.declaration(), &input)])?;
-let reader = cpu.compile(&consumer).with_inputs(&[p.snapshot_from(output)?]);
-let result = cpu.collapse(&reader);
+let samples = grid.bake(&source);
+let device = samples.on(target)?;
+let host = device.on(Cpu)?;
 ```
 
-Metal on a unified device binds shared storage in both directions. WebGPU
-uploads host planes on submission and reads back the final result into Wasm
-memory. CPU binding retains either result without another copy. Closed tables
-and uniform arguments keep their existing behavior.
+With Metal enabled on a unified device, direct CPU rasterization can initialize
+shared storage. A completed Metal plane stays shared when moved back to CPU.
+An ordinary host allocation needs one initialization of device storage. WebGPU
+uses host staging and reads back the final result into Wasm memory. A closed
+kernel requires an immutable host capture, cached once per shared result.
 
 ## Never
 - [Codegen](../../../../pixelflow-codegen/src/intent.md) owns the computation

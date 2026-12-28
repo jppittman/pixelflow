@@ -96,8 +96,7 @@ pub use pixelflow_ir::{BitMatrix, Bits, Cost, Int, Kernel, Monoid, Uniform};
 pub use lattice::BilinearSampler;
 pub use lattice::exports::*;
 pub use lattice::{
-    Collapse, LatticeBackend, LatticeKernel, LatticeTable, Record, RecordField, RecordKernel,
-    RecordTable,
+    Collapse, LatticeBackend, LatticeKernel, Record, RecordField, RecordKernel, RecordTable,
 };
 pub use lattice::{Cpu, DiscreteManifold, Lattice};
 

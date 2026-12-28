@@ -22,17 +22,27 @@ impl crate::lattice::quotient::BakeProduct for WebGpu {
     }
 }
 
+impl Placement for WebGpu {
+    type Table = Evaluated;
+    fn place(self, table: DiscreteManifold) -> Result<Self::Table, Error> {
+        Evaluated::place(table)
+    }
+}
+
 impl LatticeBackend for WebGpu {
-    type Baked = Result<Plane, Error>;
+    type Baked = Result<Evaluated, Error>;
 
     fn bake(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Baked {
         if extent.contains(&0) {
-            return Ok(Default::default());
+            return Ok(Evaluated::new(Plane::default(), extent));
         }
         if let Some(mut plan) = Lattice::new(extent).on(*self).once(kernel)? {
             return plan.collapse(&[]);
         }
-        self.compile(kernel, extent)?.into_plane()
+        Ok(Evaluated::new(
+            self.compile(kernel, extent)?.into_plane()?,
+            extent,
+        ))
     }
 
     type Real = Result<Program<f32>, Error>;
@@ -44,28 +54,6 @@ impl LatticeBackend for WebGpu {
 
     fn compile_pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Pixels {
         Program::pixels(kernel, LatticeShape::new(extent))
-    }
-}
-
-impl sealed::Stable for Plane {}
-
-impl LatticeTable for Plane {
-    fn buffer(&self) -> &[f32] {
-        self.buffer()
-    }
-    fn extent(&self) -> Option<[u32; 2]> {
-        self.extent()
-    }
-}
-
-impl Collapse<WebGpu> for crate::Manifold {
-    type Table = Result<Plane, Error>;
-
-    fn collapse_on(&self, grid: Lattice<WebGpu>) -> Self::Table {
-        Plane::from_cpu(grid.extent, |samples| {
-            let [w, h] = grid.extent.map(|x| x as usize);
-            Lattice::from_buffer(crate::IndexRange::new(0, 0, w, h), samples).collapse(self);
-        })
     }
 }
 
@@ -96,7 +84,7 @@ impl ProductBackend for WebGpu {
 
 impl Stages<Staged> {
     /// Submit all fields together. Only the demanded result leaves the device.
-    pub fn collapse(&mut self, args: &[DiscreteArgument]) -> Result<Plane, Error> {
+    pub fn collapse(&mut self, args: &[DiscreteArgument]) -> Result<Evaluated, Error> {
         let external: Vec<_> = args
             .iter()
             .map(|arg| {
@@ -110,7 +98,9 @@ impl Stages<Staged> {
                 let inputs = stage.bindings(slots, &external, |&p| p);
                 Ok::<_, Error>((stage.output.declaration(), batch.push(program, &inputs)?))
             })?;
-        batch.collapse()
+        let plane = batch.collapse()?;
+        let extent = plane.extent().ok_or("missing output extent")?;
+        Ok(Evaluated::new(plane, extent))
     }
 }
 
@@ -121,22 +111,26 @@ mod tests {
     use alloc::{sync::Arc, vec};
 
     #[test]
-    fn cpu_stage_round_trip_retains_the_readback() {
-        let cpu = Lattice::index2(37, 3);
-        let gpu = cpu.on(WebGpu);
-        let param = DiscreteParam::new(cpu.extent);
-        let field = param.nearest().at(K::x(), K::y()).add(&K::constant(1.));
+    fn evaluated_placement_round_trip() {
+        let grid = Lattice::index2(37, 3);
         let source = K::x().add(&K::y().mul(&K::constant(37.)));
-        let input = gpu.collapse(&cpu.compile(&source)).unwrap();
-        let mut stage = gpu.compile_stage(&field).unwrap();
-        let output = stage.collapse(&[(param.declaration(), &input)]).unwrap();
-        let address = output.buffer().as_ptr();
-        let arg = param.snapshot_from(output).unwrap();
-        assert_eq!(arg.binding().1.as_ptr(), address);
-        let reader = cpu.compile(&field).with_inputs(&[arg]);
+        let a = grid.bake(&source);
+        let b = a.on(WebGpu).unwrap();
+        let shared = b.buffer().as_ptr();
+        let c = b.on(Cpu).unwrap();
+        assert_eq!(c.buffer().as_ptr(), shared);
+        assert_eq!(c.buffer(), grid.bake(&source).buffer());
+        let back = c.clone().on(WebGpu).unwrap();
+        assert_eq!(back.buffer().as_ptr(), shared);
+        let device = grid.on(WebGpu).bake(&source).unwrap();
+        let ptr = device.buffer().as_ptr();
+        let host = device.on(Cpu).unwrap();
+        assert_eq!(host.buffer().as_ptr(), ptr);
+        assert_eq!(host.buffer(), c.buffer());
+        let twice = host.kernel().add(&host.clone().kernel());
         assert_eq!(
-            cpu.collapse(&reader).buffer(),
-            cpu.bake(&source.add(&K::constant(2.))).buffer()
+            grid.bake(&twice).buffer(),
+            grid.bake(&source.add(&source)).buffer()
         );
     }
 

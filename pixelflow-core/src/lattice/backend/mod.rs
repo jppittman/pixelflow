@@ -1,86 +1,157 @@
 //! The backend is chosen at the point that demands the field. The field
 //! itself remains composable without a device, an allocation or a schedule.
 
-use super::Lattice;
-use crate::{DiscreteArgument, DiscreteParam};
-use alloc::{sync::Arc, vec::Vec};
+use super::{Cpu, DiscreteManifold, Lattice};
+use alloc::{boxed::Box, sync::Arc};
 use pixelflow_ir::Kernel;
 
-/// Retain the exact allocation read by a native discrete argument.
-#[derive(Clone)]
-pub(super) enum Samples {
-    Host(Arc<Vec<f32>>),
-    Shared(Arc<dyn LatticeTable>),
+/// Destination for an already evaluated lattice. No kernel is required.
+pub trait Placement: LatticeBackend {
+    /// The destination's completed scalar table.
+    type Table;
+    /// Preserve the sample bits and both dimensions.
+    fn place(self, table: DiscreteManifold) -> Result<Self::Table, Box<dyn core::error::Error>>;
 }
 
-impl Samples {
-    pub(super) fn as_slice(&self) -> &[f32] {
-        match self {
-            Self::Host(v) => v,
-            Self::Shared(plane) => plane.buffer(),
+impl Placement for Cpu {
+    type Table = DiscreteManifold;
+    fn place(self, table: DiscreteManifold) -> Result<Self::Table, Box<dyn core::error::Error>> {
+        Ok(table)
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use pixelflow_codegen::metal::Plane;
+#[cfg(target_arch = "wasm32")]
+use pixelflow_codegen::webgpu::Plane;
+
+#[cfg(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32"))]
+mod device {
+    extern crate std;
+    use super::*;
+    use std::sync::OnceLock;
+
+    #[derive(Clone)]
+    pub(crate) enum Buffer {
+        Host(Arc<[f32]>),
+        Device(Arc<Evaluated>),
+    }
+
+    impl core::fmt::Debug for Buffer {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            self.samples().fmt(f)
         }
     }
 
-    pub(super) fn into_cpu_output(self) -> Vec<f32> {
-        match self {
-            Self::Host(v) => Arc::into_inner(v).expect("root retained by another stage"),
-            Self::Shared(_) => unreachable!("CPU product outputs are host allocations"),
+    impl Buffer {
+        pub(crate) fn samples(&self) -> &[f32] {
+            match self {
+                Self::Host(values) => values,
+                Self::Device(device) => device.buffer(),
+            }
+        }
+        pub(crate) fn capture(&self) -> Arc<[f32]> {
+            match self {
+                Self::Host(a) => Arc::clone(a),
+                Self::Device(d) => Arc::clone(d.capture.get_or_init(|| Arc::from(d.buffer()))),
+            }
+        }
+    }
+
+    /// An immutable device result. Placement moves ownership of the plane.
+    #[derive(Clone)]
+    pub struct Evaluated {
+        plane: Arc<Plane>,
+        extent: [u32; 2],
+        // Closed kernels merge captures by pointer identity.
+        capture: OnceLock<Arc<[f32]>>,
+    }
+
+    impl core::ops::Deref for Evaluated {
+        type Target = Plane;
+        fn deref(&self) -> &Plane {
+            &self.plane
+        }
+    }
+
+    impl Evaluated {
+        pub(super) fn new(plane: Plane, extent: [u32; 2]) -> Self {
+            Self {
+                plane: Arc::new(plane),
+                extent,
+                capture: OnceLock::new(),
+            }
+        }
+
+        pub(super) fn place(table: DiscreteManifold) -> Result<Self, Box<dyn core::error::Error>> {
+            let extent = [
+                u32::try_from(table.width())?,
+                u32::try_from(table.height())?,
+            ];
+            match table.buffer {
+                Buffer::Device(d) => Ok(Arc::unwrap_or_clone(d)),
+                Buffer::Host(values) => {
+                    let plane = Plane::from_cpu(extent, |dst| dst.copy_from_slice(&values))?;
+                    Ok(Self::new(plane, extent))
+                }
+            }
+        }
+
+        pub(super) fn into_table(self) -> DiscreteManifold {
+            let [width, height] = self.extent.map(|x| x as usize);
+            DiscreteManifold {
+                width,
+                height,
+                id: pixelflow_ir::arena::BufferIdentity::mint(),
+                buffer: Buffer::Device(Arc::new(self)),
+            }
+        }
+
+        /// Move this evaluated table to a destination without replaying its producer.
+        pub fn on<B: Placement>(self, target: B) -> Result<B::Table, Box<dyn core::error::Error>> {
+            self.into_table().on(target)
         }
     }
 }
+#[cfg(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32"))]
+pub(super) use device::Buffer;
+#[cfg(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32"))]
+pub use device::Evaluated;
 
-impl DiscreteParam {
-    /// Bind a completed lattice to a CPU input. The producer owns any device
-    /// readback. Binding retains the resulting allocation, with no extra copy.
-    ///
-    /// # Errors
-    /// Rejects a different extent, even with an equal sample count.
-    pub fn snapshot_from<T>(self, table: T) -> Result<DiscreteArgument, &'static str>
-    where
-        T: LatticeTable,
-    {
-        if table.extent() != Some(self.extent()) {
-            return Err("wrong lattice snapshot extent");
+#[cfg(not(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32")))]
+mod host {
+    use super::*;
+    #[derive(Clone, Debug)]
+    pub(crate) enum Buffer {
+        Host(Arc<[f32]>),
+    }
+    impl Buffer {
+        pub(crate) fn samples(&self) -> &[f32] {
+            let Self::Host(values) = self;
+            values
         }
-        Ok(DiscreteArgument::from_samples(
-            self,
-            Samples::Shared(Arc::new(table)),
-        ))
-    }
-}
-
-// Native code retains sample addresses. Only tables with stable, immutable
-// storage for the entire lifetime of the owner may implement this contract.
-mod sealed {
-    pub trait Stable {}
-}
-
-/// Immutable row-major samples at a backend boundary.
-pub trait LatticeTable:
-    sealed::Stable + Send + Sync + core::panic::RefUnwindSafe + 'static
-{
-    /// Borrow the same allocation for the lifetime of this snapshot.
-    fn buffer(&self) -> &[f32];
-    /// Dimensions of a nonempty table.
-    fn extent(&self) -> Option<[u32; 2]>;
-}
-
-impl sealed::Stable for super::DiscreteManifold {}
-
-impl LatticeTable for super::DiscreteManifold {
-    fn buffer(&self) -> &[f32] {
-        self.buffer()
-    }
-    fn extent(&self) -> Option<[u32; 2]> {
-        if self.buffer().is_empty() {
-            return None;
+        pub(crate) fn capture(&self) -> Arc<[f32]> {
+            let Self::Host(values) = self;
+            Arc::clone(values)
         }
-        Some([
-            self.width().try_into().ok()?,
-            self.height().try_into().ok()?,
-        ])
     }
 }
+#[cfg(not(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32")))]
+pub(super) use host::Buffer;
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use metal::tabulate_shared;
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+mod fallback {
+    pub(super) fn tabulate_shared(
+        _: crate::IndexRange,
+        _: &crate::Manifold,
+    ) -> Option<crate::DiscreteManifold> {
+        None
+    }
+}
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+use fallback::tabulate_shared;
 
 /// Specialize a field once at the requested extent. Implementations retain
 /// their own binding and error types and defer execution until collapse.
@@ -141,13 +212,6 @@ pub trait Collapse<B = crate::Cpu> {
     fn collapse_on(&self, grid: Lattice<B>) -> Self::Table;
 }
 
-impl<B: super::quotient::ProductBackend> Lattice<B> {
-    /// Compile one field with open input parameters for this backend.
-    pub fn compile_stage(&self, kernel: &Kernel) -> Result<B::Program, B::Error> {
-        self.backend.stage(kernel, self.extent)
-    }
-}
-
 impl<B: LatticeBackend> Lattice<B> {
     /// Demand the entire composed field at its default uniforms. CPU lattices
     /// return a discrete manifold. Metal lattices return a fallible shared plane.
@@ -190,22 +254,13 @@ pub use webgpu::WebGpu;
 mod tests {
     use super::*;
     #[test]
-    fn snapshot_from_retains_storage_and_checks_both_axes() {
-        let cpu = Lattice::index2(7, 3);
-        let table = cpu.bake(&Kernel::x());
-        let address = table.buffer().as_ptr();
-        let p = DiscreteParam::new(cpu.extent);
-        assert!(
-            DiscreteParam::new([3, 7])
-                .snapshot_from(table.clone())
-                .is_err()
-        );
-        let arg = p.snapshot_from(table).unwrap();
-        assert_eq!(address, arg.binding().1.as_ptr());
-        let reader = cpu.compile(&p.nearest()).with_inputs(&[arg]);
-        assert_eq!(
-            cpu.collapse(&reader).buffer(),
-            cpu.bake(&Kernel::x()).buffer()
-        );
+    fn evaluated_cpu_placement_preserves_bits_and_shape() {
+        let a = DiscreteManifold::new(alloc::vec![f32::from_bits(0x7fc12345), -0.], 1, 2);
+        let ptr = a.buffer().as_ptr();
+        let b = a.on(Cpu).unwrap();
+        assert_eq!(b.buffer().as_ptr(), ptr);
+        assert_eq!((b.width(), b.height()), (1, 2));
+        assert_eq!(b.buffer()[0].to_bits(), 0x7fc12345);
+        assert_eq!(b.buffer()[1].to_bits(), 0x80000000);
     }
 }

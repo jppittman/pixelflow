@@ -387,20 +387,6 @@ pub struct Staged {
 }
 
 impl Staged {
-    /// Upload CPU snapshots and read back only the completed result.
-    pub fn collapse(&mut self, inputs: &[(BufferDecl, &Plane)]) -> Result<Plane, Error> {
-        let mut batch = Batch::default();
-        let mut bindings = Vec::with_capacity(inputs.len());
-        for &(decl, plane) in inputs {
-            if plane.extent() != Some([decl.width, decl.height]) {
-                return Err("wrong WebGPU input extent".into());
-            }
-            bindings.push((decl, Input::Samples(plane.buffer())));
-        }
-        batch.push(self, &bindings)?;
-        batch.collapse()
-    }
-
     /// Compile with immutable captures and leave the other planes open.
     pub fn compile(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         let mut slots = Vec::new();

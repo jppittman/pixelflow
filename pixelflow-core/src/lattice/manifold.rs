@@ -50,7 +50,6 @@ mod strip;
 use strip::PixelStrip;
 mod term;
 use super::EXACT_F32_INDEX;
-use super::backend::Samples;
 use super::uniform::Link;
 pub use super::uniform::{ArityMismatch, OutOfRange, UniformBlock, UnknownUniform, WrongArguments};
 use alloc::sync::Arc;
@@ -105,7 +104,7 @@ impl DiscreteParam {
 
     /// The binding identity and extent, independent of storage or device.
     #[must_use]
-    pub fn declaration(self) -> BufferDecl {
+    pub(super) fn declaration(self) -> BufferDecl {
         let [width, height] = self.extent;
         BufferDecl {
             id: self.id,
@@ -147,7 +146,10 @@ impl DiscreteParam {
             u64::from(w) * u64::from(h),
             "wrong discrete snapshot length"
         );
-        DiscreteArgument::from_samples(self, Samples::Host(samples))
+        DiscreteArgument {
+            param: self,
+            samples,
+        }
     }
 }
 
@@ -155,23 +157,19 @@ impl DiscreteParam {
 #[derive(Clone)]
 pub struct DiscreteArgument {
     param: DiscreteParam,
-    samples: Samples,
+    samples: Arc<Vec<f32>>,
 }
 
 impl DiscreteArgument {
-    pub(super) fn from_samples(param: DiscreteParam, samples: Samples) -> Self {
-        Self { param, samples }
-    }
-
     /// Borrow this snapshot together with its full binding identity.
     #[must_use]
     pub fn binding(&self) -> (BufferDecl, &[f32]) {
-        (self.param.declaration(), self.samples.as_slice())
+        (self.param.declaration(), &self.samples)
     }
 
     pub(super) fn into_table(self) -> super::DiscreteManifold {
         let [width, height] = self.param.extent;
-        let data = self.samples.into_cpu_output();
+        let data = Arc::into_inner(self.samples).expect("root retained by another stage");
         super::DiscreteManifold::new(data, width as usize, height as usize)
     }
 }
@@ -179,7 +177,7 @@ impl DiscreteArgument {
 // The JIT reads native addresses. Codes retains captured tables. For
 // changing inputs keep the owners alongside the bases, in link order.
 // Two inline entries cover the cell grid without allocating on submission.
-type Owner = Option<Samples>;
+type Owner = Option<Arc<Vec<f32>>>;
 #[derive(Clone)]
 struct Tables {
     bases: Vec<usize>,
@@ -789,12 +787,12 @@ impl Manifold {
                 .find(|v| v.param.matches(decl))
                 .expect("missing discrete argument or wrong domain");
             assert_eq!(
-                arg.samples.as_slice().len(),
+                arg.samples.len(),
                 buffer_len(decl),
                 "invalid discrete argument length"
             );
-            owners[slot] = Some(arg.samples.clone());
-            bases[slot] = arg.samples.as_slice().as_ptr().expose_provenance();
+            owners[slot] = Some(Arc::clone(&arg.samples));
+            bases[slot] = arg.samples.as_ptr().expose_provenance();
         }
         self.directory = directory;
     }
