@@ -31,6 +31,59 @@ pub(in crate::emit) const MAX_FRAME: u32 = 2 * 1024 * 1024;
 /// Why a frame was refused for passing [`MAX_FRAME`].
 pub(in crate::emit) const FRAME_OVERFLOW: &str = "spill frame overflow: exceeds 2MB stack limit";
 
+/// Whether a register is volatile (caller-saved) or must be moved into the
+/// frame save pool on entry and restored on exit if written.
+///
+/// Ordered `Volatile < CalleeSaved` so allocator tie-breaking prefers
+/// caller-saved registers before borrowing a callee-saved one.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum RegisterTier {
+    Volatile,
+    CalleeSaved,
+}
+
+/// The table of callee-saved registers owned by the caller's ABI for a
+/// [`Pool`]: tracks which registers require save/restore guards on entry/exit.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct CalleeSavedTable {
+    masks: super::super::RegisterMask,
+}
+
+impl CalleeSavedTable {
+    fn from_file(bank: super::super::RegisterFile) -> Self {
+        Self {
+            masks: [
+                bank.callee_saved_mask(FileId::Vector),
+                bank.callee_saved_mask(FileId::General),
+                bank.callee_saved_mask(FileId::Opmask),
+                bank.callee_saved_mask(FileId::Flags),
+            ],
+        }
+    }
+
+    pub(super) fn tier(&self, file: FileId, number: u8) -> RegisterTier {
+        if self.masks[file as usize] & (1u64 << number) != 0 {
+            RegisterTier::CalleeSaved
+        } else {
+            RegisterTier::Volatile
+        }
+    }
+
+    /// Filter the pool's written-register mask down to the callee-saved subset
+    /// that `Enter`/`Ret` must save into the frame pool and restore on return.
+    pub(super) fn save_mask(
+        &self,
+        writes: super::super::RegisterMask,
+    ) -> super::super::RegisterMask {
+        [
+            writes[FileId::Vector as usize] & self.masks[FileId::Vector as usize],
+            writes[FileId::General as usize] & self.masks[FileId::General as usize],
+            writes[FileId::Opmask as usize] & self.masks[FileId::Opmask as usize],
+            writes[FileId::Flags as usize] & self.masks[FileId::Flags as usize],
+        ]
+    }
+}
+
 /// A physical register of file `F` on backend `B`. A resource, not a name.
 ///
 /// Branded by backend, so an AVX-512 token cannot reach an AVX2 encoder, whose
@@ -39,7 +92,7 @@ pub(in crate::emit) struct Reg<B: IsaBackend, F: File> {
     number: u8,
     written: Cell<bool>,
     extended: bool,
-    callee_saved: bool,
+    tier: RegisterTier,
     _brand: PhantomData<fn() -> (B, F)>,
 }
 
@@ -56,6 +109,7 @@ impl<B: IsaBackend, F: File> Reg<B, F> {
 /// Every member of the active register file, minted. One per compile.
 pub(in crate::emit) struct Pool<B: IsaBackend> {
     pub(super) file: super::super::RegisterFile,
+    callee_saved: CalleeSavedTable,
     vector: Box<[Reg<B, VectorFile>]>,
     general: Box<[Reg<B, GeneralFile>]>,
     opmask: Box<[Reg<B, OpmaskFile>]>,
@@ -69,25 +123,34 @@ impl<B: IsaBackend> Pool<B> {
     }
 
     pub(in crate::emit) fn with_file(bank: super::super::RegisterFile) -> Self {
-        fn file<B: IsaBackend, F: File>(bank: super::super::RegisterFile) -> Box<[Reg<B, F>]> {
+        let callee_saved = CalleeSavedTable::from_file(bank);
+        fn file<B: IsaBackend, F: File>(
+            bank: super::super::RegisterFile,
+            callee_saved: CalleeSavedTable,
+        ) -> Box<[Reg<B, F>]> {
             bank.members(F::ID)
                 .iter()
                 .map(|&number| Reg {
                     number,
                     written: Cell::new(false),
                     extended: !B::FILE.members(F::ID).contains(&number),
-                    callee_saved: bank.callee_saved(F::ID).contains(&number),
+                    tier: callee_saved.tier(F::ID, number),
                     _brand: PhantomData,
                 })
                 .collect()
         }
         Self {
             file: bank,
-            vector: file(bank),
-            general: file(bank),
-            opmask: file(bank),
-            flags: file(bank),
+            callee_saved,
+            vector: file(bank, callee_saved),
+            general: file(bank, callee_saved),
+            opmask: file(bank, callee_saved),
+            flags: file(bank, callee_saved),
         }
+    }
+
+    pub(super) fn callee_saved(&self) -> CalleeSavedTable {
+        self.callee_saved
     }
 
     /// Include tied writes, copies, rematerialization and late spill addresses.
@@ -247,14 +310,13 @@ impl<B: IsaBackend> Lent<'_, B> {
         }
     }
 
-    /// Writing this register requires lazy callee-save preservation by `Enter`
-    /// and `Ret`.
-    pub(super) fn callee_saved(&self) -> bool {
+    /// Whether this register is volatile or belongs to the callee-saved table.
+    pub(super) fn tier(&self) -> RegisterTier {
         match self {
-            Lent::Vector(lease) => lease.0.callee_saved,
-            Lent::General(lease) => lease.0.callee_saved,
-            Lent::Opmask(lease) => lease.0.callee_saved,
-            Lent::Flags(lease) => lease.0.callee_saved,
+            Lent::Vector(lease) => lease.0.tier,
+            Lent::General(lease) => lease.0.tier,
+            Lent::Opmask(lease) => lease.0.tier,
+            Lent::Flags(lease) => lease.0.tier,
         }
     }
 
