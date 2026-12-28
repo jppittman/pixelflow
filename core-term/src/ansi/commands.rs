@@ -386,22 +386,6 @@ impl AnsiCommand {
         C0Control::from_byte(byte).map(AnsiCommand::C0Control)
     }
 
-    /*
-    pub(crate) fn from_c1(byte: u8) -> Option<Self> {
-        match byte {
-            0x84 => Some(AnsiCommand::Esc(EscCommand::Index)),
-            0x85 => Some(AnsiCommand::Esc(EscCommand::NextLine)),
-            0x88 => Some(AnsiCommand::Esc(EscCommand::SetTabStop)),
-            0x8D => Some(AnsiCommand::Esc(EscCommand::ReverseIndex)),
-            0x8E => Some(AnsiCommand::Esc(EscCommand::SingleShift2)),
-            0x8F => Some(AnsiCommand::Esc(EscCommand::SingleShift3)),
-            0x9C => Some(AnsiCommand::StringTerminator),
-            0x90 | 0x9B | 0x9D | 0x9E | 0x9F => None,
-            _ => Some(AnsiCommand::C1Control(byte)),
-        }
-    }
-    */
-
     /// Parses a generic escape sequence from its final character.
     pub(crate) fn from_esc(final_char: char) -> Option<Self> {
         match final_char {

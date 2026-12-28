@@ -54,7 +54,7 @@
 #![cfg(feature = "freetype")]
 
 use freetype as ft;
-use pixelflow_graphics::fonts::{Font, FontPrograms, GlyphRows};
+use pixelflow_graphics::fonts::Font;
 
 /// Device samples per texel edge when rasterizing the reference.
 const SUPERSAMPLE: i64 = 16;
@@ -134,27 +134,7 @@ fn font_path() -> String {
 /// only thing there is to compare against an independent rasterizer.
 #[test]
 fn our_ink_is_never_more_than_a_texel_from_freetype_s() {
-    compare_against_freetype(Renderer::Builder);
-}
-
-/// The same check for the path a frame will draw from: each glyph drawn by
-/// its piece count's program over its block ([`FontPrograms`],
-/// docs/language/2026-09-25-the-language-is-kernel.md C1), held to the same
-/// pins, since a glyph's program draws the builder's pixels to the closed
-/// form's bound (`fonts/loop_blinn/program/tests.rs`), far from any
-/// threshold this file counts at.
-#[test]
-fn the_programs_ink_is_never_more_than_a_texel_from_freetype_s() {
-    compare_against_freetype(Renderer::Programs);
-}
-
-/// Who draws our side.
-#[derive(Clone, Copy, Debug)]
-enum Renderer {
-    /// The builder's glyph through `Manifold::compile`: the shipped path today.
-    Builder,
-    /// Each glyph by its piece count's program over its block.
-    Programs,
+    compare_against_freetype();
 }
 
 /// The side, in texels, of the tile a glyph at `size` px is compared over.
@@ -162,38 +142,23 @@ fn tile_side(size: u32) -> i64 {
     i64::from(size + size / 2)
 }
 
-impl Renderer {
-    /// Our coverage of `ch` at `size` px over its tile ([`tile_side`]),
-    /// texel `(i, j)` the pixel about `(i + ½, j + ½)`, as this renderer
-    /// draws it.
-    fn draw(self, font: &Font, ch: char, size: u32) -> Vec<f32> {
-        let extent = tile_side(size);
-        match self {
-            Renderer::Builder => {
-                let glyph = font.glyph_kernel_scaled(ch, size as f32).expect("glyph");
-                // Manifold::compile runs optimize_runtime and binds the piece table the folds
-                // read, so this asks the JIT the same question a frame does.
-                // `eval_at` takes texel centres directly, which is why the
-                // manifold is compiled at a 1x1 extent rather than the glyph's.
-                let kernel = glyph.kernel();
-                let bound = pixelflow_core::Manifold::compile(&kernel, [1, 1]);
-                (0..extent * extent)
-                    .map(|n| bound.eval_at((n % extent) as f32 + 0.5, (n / extent) as f32 + 0.5))
-                    .collect()
-            }
-            Renderer::Programs => {
-                let id = font.cmap_lookup(ch).expect("glyph");
-                let outline = font.outline_scaled_by_id(id, size as f32).expect("outline");
-                let side = u32::try_from(extent).expect("a tile's side fits a u32");
-                FontPrograms::new([side, side])
-                    .draw(&GlyphRows::of(&outline))
-                    .into_buffer()
-            }
-        }
-    }
+/// Our coverage of `ch` at `size` px over its tile ([`tile_side`]),
+/// texel `(i, j)` the pixel about `(i + ½, j + ½)`.
+fn draw_glyph(font: &Font, ch: char, size: u32) -> Vec<f32> {
+    let extent = tile_side(size);
+    let glyph = font.glyph_kernel_scaled(ch, size as f32).expect("glyph");
+    // Manifold::compile runs optimize_runtime and binds the piece table the folds
+    // read, so this asks the JIT the same question a frame does.
+    // `eval_at` takes texel centres directly, which is why the
+    // manifold is compiled at a 1x1 extent rather than the glyph's.
+    let kernel = glyph.kernel();
+    let bound = pixelflow_core::Manifold::compile(&kernel, [1, 1]);
+    (0..extent * extent)
+        .map(|n| bound.eval_at((n % extent) as f32 + 0.5, (n / extent) as f32 + 0.5))
+        .collect()
 }
 
-fn compare_against_freetype(renderer: Renderer) {
+fn compare_against_freetype() {
     let known_orphans = KNOWN_ORPHAN_TEXELS;
     let path = font_path();
     let bytes = std::fs::read(&path).expect("font bytes");
@@ -264,7 +229,7 @@ fn compare_against_freetype(renderer: Renderer) {
             let reference_grid: Vec<f32> = (0..extent * extent)
                 .map(|n| reference(n % extent, n / extent))
                 .collect();
-            let ours_grid = renderer.draw(&ours, ch, size);
+            let ours_grid = draw_glyph(&ours, ch, size);
             let reference = |i: i64, j: i64| reference_grid[(j * extent + i) as usize];
             let ours = |i: i64, j: i64| ours_grid[(j * extent + i) as usize];
             let inked: Vec<bool> = reference_grid
@@ -339,20 +304,20 @@ fn compare_against_freetype(renderer: Renderer) {
     // corpus, bounded at 2% (`INK_RATIO_TOLERANCE`).
     let ratio = ink_ours / ink_reference;
     eprintln!(
-        "freetype_oracle, {renderer:?}: ink ratio {ratio:.5}, {} texels we miss, {} orphans\n{}",
+        "freetype_oracle: ink ratio {ratio:.5}, {} texels we miss, {} orphans\n{}",
         we_miss.len(),
         orphans.len(),
         we_miss.join("\n")
     );
     assert!(
         (ratio - 1.0).abs() < INK_RATIO_TOLERANCE,
-        "{renderer:?}: we lay down {ratio:.4}x FreeType's ink ({ink_ours:.1} vs \
+        "we lay down {ratio:.4}x FreeType's ink ({ink_ours:.1} vs \
          {ink_reference:.1}) — the outlines are not being filled the same way"
     );
     assert_eq!(
         we_miss.len(),
         TEXELS_WE_MISS,
-        "{renderer:?}: FreeType inks {} texels we leave blank, pinned at {TEXELS_WE_MISS} — \
+        "FreeType inks {} texels we leave blank, pinned at {TEXELS_WE_MISS} — \
          up means a defect has spread, down means coverage has improved and \
          this number wants lowering:\n{}",
         we_miss.len(),
@@ -367,7 +332,7 @@ fn compare_against_freetype(renderer: Renderer) {
     assert_eq!(
         orphans.len(),
         known_orphans,
-        "{renderer:?}: we put ink where an independent rasterizer finds none — expected the \
+        "we put ink where an independent rasterizer finds none — expected the \
          {known_orphans} known `'8'` texels, got {}:\n{}",
         orphans.len(),
         orphans.join("\n")

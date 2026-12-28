@@ -247,12 +247,6 @@ impl CursorController {
         };
     }
 
-    /// Returns `true` if the cursor is currently set to be visible.
-    #[must_use]
-    pub fn is_visible(&self) -> bool {
-        self.cursor.visible
-    }
-
     // --- Logical Movement Methods ---
 
     /// Moves the cursor to a new logical position `(new_x, new_y)`.
@@ -572,13 +566,13 @@ mod tests {
     #[test]
     fn it_should_start_visible_and_toggle_visibility_via_set_visible() {
         let mut controller = CursorController::new(Attributes::default());
-        assert!(controller.is_visible());
+        assert!(controller.cursor.visible);
 
         controller.set_visible(CursorVisibility::Hidden);
-        assert!(!controller.is_visible());
+        assert!(!controller.cursor.visible);
 
         controller.set_visible(CursorVisibility::Visible);
-        assert!(controller.is_visible());
+        assert!(controller.cursor.visible);
     }
 
     #[test]
@@ -601,7 +595,7 @@ mod tests {
 
         controller.reset();
 
-        assert!(controller.is_visible());
+        assert!(controller.cursor.visible);
         assert_eq!(controller.attributes(), Attributes::default());
         assert_eq!(controller.logical_pos(), (0, 0));
     }

@@ -86,12 +86,22 @@ pub enum RenderManagement {
 }
 
 /// Current renderer configuration.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct RenderConfig {
     /// Number of threads used for work-stealing parallelism.
     pub num_threads: usize,
     /// Whether rendering is paused.
     pub paused: bool,
+}
+
+impl RenderConfig {
+    /// A renderer that has just started: drawing, on at least one thread.
+    pub(crate) fn started(num_threads: usize) -> Self {
+        Self {
+            num_threads: num_threads.max(1),
+            paused: false,
+        }
+    }
 }
 
 // ============================================================================

@@ -26,7 +26,7 @@ pub(crate) use lattice::{Batches, Collapse, Domain, Factored};
 pub(crate) use layout::Layout;
 pub(crate) use lower::arena_to_schedule;
 pub(crate) use ownership::Own;
-pub(crate) use scopes::Nest;
+pub(crate) use scopes::{FusionBudget, Nest};
 
 use alloc::vec::Vec;
 
@@ -478,13 +478,32 @@ pub(crate) struct ScopeRegion<A> {
     pub(super) analysis: A,
 }
 
+/// One additional sibling reduction fused into a [`ScopeFold`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FoldOutput {
+    /// The `Reduce` def in `parent` whose result this output binds.
+    pub(crate) reduce: ValueId,
+    /// The root value in the fold's body accumulated by this output.
+    pub(crate) body: ValueId,
+    /// The reduction algebra (binder and monoid) for this output.
+    pub(crate) fold: Fold,
+}
+
 /// One surviving fold of a [`ScopedSchedule`]: a scope that opens in the
 /// middle of another scope.
+///
+/// Co-ranging independent sibling reductions may fuse into one loop; `reduce`
+/// is the anchor `Reduce` def of `parent` that opens the loop during
+/// selection, and `extra` carries the additional fused outputs in schedule
+/// order.
 pub(crate) struct ScopeFold<A> {
-    /// The scope whose schedule holds this loop's def.
+    /// The scope whose schedule holds this loop's def(s).
     pub(super) parent: Scope,
-    /// The `Reduce` def of `parent` this is the body of.
+    /// The primary `Reduce` def of `parent` that opens this loop.
     pub(super) reduce: ValueId,
+    /// Additional co-ranging sibling reductions fused into this loop, in
+    /// schedule order. Empty for sweeps and unfused reductions.
+    pub(super) extra: Vec<FoldOutput>,
     /// The fold's free variables: the values an enclosing scope computes that
     /// this fold reads, which `schedule` — only what the fold defines — does
     /// not hold.
@@ -496,6 +515,17 @@ pub(crate) struct ScopeFold<A> {
 }
 
 impl<A> ScopeFold<A> {
+    /// Every `Reduce` def in `parent` bound by this loop, anchor first.
+    pub(crate) fn reduces(&self) -> impl Iterator<Item = ValueId> + '_ {
+        core::iter::once(self.reduce).chain(self.extra.iter().map(|output| output.reduce))
+    }
+
+    /// Whether `reduce` is the anchor or an additional fused `Reduce` def of
+    /// this loop.
+    pub(crate) fn contains(&self, reduce: ValueId) -> bool {
+        self.reduce == reduce || self.extra.iter().any(|output| output.reduce == reduce)
+    }
+
     /// The ids the fold names: the ones it defines and the ones it reads
     /// from outside. Those its parent's schedule also holds are what the
     /// fold reads from there.
@@ -536,6 +566,7 @@ impl<A> ScopedSchedule<A> {
             .map(|(fold, analysis)| ScopeFold {
                 parent: fold.parent,
                 reduce: fold.reduce,
+                extra: fold.extra,
                 outer: fold.outer,
                 schedule: fold.schedule,
                 analysis,
