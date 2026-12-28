@@ -509,6 +509,9 @@ impl EGraph {
             |key| self.ref_variance(key),
             |child| self.saturation.var_fact[self.graph.columns.root(child)],
         );
+        let enclosure = super::enclosure::eval_node(&node, |child| {
+            self.saturation.enclosure_fact[self.graph.columns.root(child)]
+        });
         self.mutation_counter += 1;
         let id = self.graph.columns.push(
             &mut self.saturation,
@@ -516,6 +519,7 @@ impl EGraph {
                 node,
                 const_fact: node.literal(),
                 variance,
+                enclosure,
                 shape: node.shape(),
                 stamp: self.mutation_counter,
             },
@@ -558,6 +562,25 @@ impl EGraph {
     #[must_use]
     pub(crate) fn variance(&self, class: EClassId) -> Variance {
         self.saturation.var_fact[self.graph.columns.root(class)]
+    }
+
+    /// Sound value-and-error [`Enclosure`] proven for `class`.
+    #[must_use]
+    pub fn enclosure(&self, class: EClassId) -> super::enclosure::Enclosure {
+        self.saturation.enclosure_fact[self.graph.columns.root(class)]
+    }
+
+    /// Narrow `class`'s proven [`Enclosure`] with an external fact (e.g. a
+    /// declared input domain and error bound).
+    pub fn assert_enclosure(&mut self, class: EClassId, fact: super::enclosure::Enclosure) {
+        let root = self.graph.columns.root_mut(class);
+        self.saturation.enclosure_fact[root] = self.saturation.enclosure_fact[root].intersect(fact);
+    }
+
+    /// The literal constant `class` is known to equal, if any.
+    #[must_use]
+    pub fn const_fact(&self, class: EClassId) -> Option<Lit> {
+        self.saturation.const_fact[self.graph.columns.root(class)]
     }
 
     pub fn union(&mut self, a: EClassId, b: EClassId) -> EClassId {
@@ -633,6 +656,8 @@ impl EGraph {
         // Intersection, not a choice: see `var_fact`'s law.
         self.saturation.var_fact[parent] =
             self.saturation.var_fact[parent].intersection(self.saturation.var_fact[child]);
+        self.saturation.enclosure_fact[parent] =
+            self.saturation.enclosure_fact[parent].intersect(self.saturation.enclosure_fact[child]);
         self.graph.columns.link(child, parent);
         // `parent`'s own node list just changed (gained `child`'s nodes) —
         // see `class_is_dirty`/`DIRTY_TRACKING_MAX_DEPTH`.

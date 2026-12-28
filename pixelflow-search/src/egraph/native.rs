@@ -11,6 +11,8 @@ pub mod candidate;
 pub(crate) mod cost;
 pub mod decision;
 pub mod derivative;
+pub mod enclosure;
+pub use enclosure::{Enclosure, enclosure_rules};
 pub(crate) mod extract;
 pub mod fold_rules;
 mod graph;
