@@ -41,7 +41,7 @@
   composition, and `derivative_under_warp.rs` tests the stage.
 - **Lives:** one-pipeline §1.2, §2; the-language-is-kernel D2. Today
   `pixelflow-search/src/tier.rs` (`Tier::{Runtime, Macro}`) and
-  `pixelflow-compiler/src/lib.rs` (`macro_tier`, `DwrtFree`) still hold the
+  `pixelflow-frontend/src/lib.rs` (`macro_tier`, `DwrtFree`) still hold the
   tier split.
 
 ### Tier. Homonym
@@ -84,7 +84,7 @@
   meaning of their own (B6).
 - **Lives:** the-language-is-kernel §1.1, §1.4, §1.7–§1.8, D9. Templates are
   `arena_to_tokens`' output, or `Staged`'s for an entry taking a kernel
-  (`pixelflow-compiler/src/emit/`).
+  (`pixelflow-frontend/src/emit/`).
 
 ### Pass, legalize, Optimize
 

@@ -220,7 +220,7 @@
   register is a miscompile visible only in pixels. The coldest root, the
   outermost accumulator, goes to a slot first.
 - **Lives:** `plan_carries` (`pixelflow-codegen/src/emit/regalloc/local.rs`), the
-  per-file `type Budget = [usize; 4]` (`.../regalloc/policy.rs`); escape-hatches step 4;
+  per-file `type Budget = [usize; 4]` (`pixelflow-codegen/src/emit/regalloc/policy.rs`); escape-hatches step 4;
   collapse-is-a-fold step 2½; a-pointer-is-a-value §2.
 
 ### Back edge (head reconciliation)
