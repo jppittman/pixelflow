@@ -335,6 +335,74 @@ impl Decomposition {
     }
 }
 
+/// Compact 4-byte handle stored per e-class in `SaturationColumns`:
+/// `0 = Unknown`, `1 = Basis`, `k >= 2` indexes `DecompositionPool::forms[k - 2]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DecompositionSlot(u32);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FormData {
+    bias: f64,
+    terms: [(Monomial, f64); MAX_TERMS],
+    len: u8,
+}
+
+/// Side pool holding non-trivial [`Decomposition::Form`] payloads so leaf and
+/// unknown e-classes pay only 4 bytes in `SaturationColumns`.
+#[derive(Clone, Default)]
+pub(crate) struct DecompositionPool {
+    forms: Vec<FormData>,
+}
+
+impl DecompositionPool {
+    #[inline]
+    pub(crate) fn insert(&mut self, decomp: Decomposition) -> DecompositionSlot {
+        match decomp {
+            Decomposition::Unknown => DecompositionSlot(0),
+            Decomposition::Basis => DecompositionSlot(1),
+            Decomposition::Form { bias, terms, len } => {
+                let idx = u32::try_from(self.forms.len()).expect("decomposition pool overflow");
+                self.forms.push(FormData { bias, terms, len });
+                DecompositionSlot(idx + 2)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, slot: DecompositionSlot) -> Decomposition {
+        match slot.0 {
+            0 => Decomposition::Unknown,
+            1 => Decomposition::Basis,
+            k => {
+                let f = self.forms[(k - 2) as usize];
+                Decomposition::Form {
+                    bias: f.bias,
+                    terms: f.terms,
+                    len: f.len,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn merge(&self, a: DecompositionSlot, b: DecompositionSlot) -> DecompositionSlot {
+        match (a.0, b.0) {
+            (x, y) if x == y => a,
+            (_, 0) => a,
+            (0, _) => b,
+            (2.., 1) => a,
+            (1, 2..) => b,
+            (x, y) => {
+                if self.forms[(y - 2) as usize].len > self.forms[(x - 2) as usize].len {
+                    b
+                } else {
+                    a
+                }
+            }
+        }
+    }
+}
+
 /// Compute the initial [`Decomposition`] of an e-node from its children's facts.
 pub(crate) fn eval_node(node: &ENode, child: impl Fn(EClassId) -> Decomposition) -> Decomposition {
     let mat = |c: EClassId| child(c).materialize(c);

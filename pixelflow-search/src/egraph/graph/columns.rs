@@ -324,8 +324,10 @@ pub(crate) struct SaturationColumns {
     pub(super) var_fact: Column<Root, Variance>,
     /// Sound value-and-error enclosure for each class (see `enclosure.rs`).
     pub(super) enclosure_fact: Column<Root, super::super::enclosure::Enclosure>,
-    /// Canonical bilinear / affine decomposition for each class (see `decomposition.rs`).
-    pub(super) decomposition_fact: Column<Root, super::super::decomposition::Decomposition>,
+    /// Canonical bilinear / affine decomposition handle (4 B/class; see `decomposition.rs`).
+    pub(super) decomposition_fact: Column<Root, super::super::decomposition::DecompositionSlot>,
+    /// Side pool storing non-trivial [`Decomposition::Form`] payloads.
+    pub(super) decomposition_pool: super::super::decomposition::DecompositionPool,
     /// The mutation counter's value as of the most recent time canonical
     /// class `c`'s own node list gained content — set at creation in `add`
     /// and bumped in `union` when `c` survives as the merge's parent.
@@ -372,7 +374,8 @@ impl Columns {
         saturation.const_fact.push(birth.const_fact);
         saturation.var_fact.push(birth.variance);
         saturation.enclosure_fact.push(birth.enclosure);
-        saturation.decomposition_fact.push(birth.decomposition);
+        let decomp_slot = saturation.decomposition_pool.insert(birth.decomposition);
+        saturation.decomposition_fact.push(decomp_slot);
         saturation.last_changed.push(birth.stamp);
         let kinds = match birth.shape {
             Some(kind) => {
