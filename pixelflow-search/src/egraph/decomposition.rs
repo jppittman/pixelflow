@@ -7,18 +7,19 @@
 //! products `coeff_i · left_i · right_i`), invariant to associativity and
 //! commutativity.
 //!
-//! One denotation handles both:
+//! This layer stays strictly algebraic and width-/ISA-agnostic:
 //! 1. **Rank-1 bilinear / Ashenhurst–Curtis factorization:** when a common
 //!    factor `f` divides every term (e.g. `X * Y + X` or `(X * Z + X) + X * Y`),
 //!    factor out `f · residual` in one step without A/C tree blowup.
-//! 2. **Packed 8-bit inner product (`UDot` / `IDot` / `UIDot`):** when a 2–4
-//!    term linear form has proven 8-bit integer basis leaves (from
-//!    [`super::enclosure::Enclosure`]) and exact 8-bit integer weights, propose
-//!    the exact hardware dot-product instruction directly into the e-class.
+//! 2. **Canonical linear projection:** [`Decomposition::projection`]
+//!    exposes a discovered covector [`Projection`] (`bias + Σ w_i · x_i`)
+//!    alongside each basis class's [`super::enclosure::Enclosure`] so
+//!    lower-level representation selection and target lowering decide bit
+//!    width, packing, and instructions (e.g. `UDOT`/`SDOT` vs `FMLA`).
 
 use super::fold_rules::{HeadRef, PlanBuilder};
 use super::{EClassId, EGraph, ENode, Rewrite, RewriteAction, RootShapes};
-use pixelflow_ir::{Lit, OpKind, ShiftCount};
+use pixelflow_ir::{Lit, OpKind};
 
 /// Maximum number of canonical terms tracked in a [`Decomposition`].
 pub const MAX_TERMS: usize = 4;
@@ -70,6 +71,23 @@ impl Monomial {
             Some(r) if r == factor => Some(Some(self.left)),
             _ => None,
         }
+    }
+}
+
+/// A canonical linear projection (covector) `bias + Σ_{i < len} w_i · x_i`,
+/// sorted by basis class ID and invariant to associativity/commutativity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Projection {
+    pub bias: f64,
+    weights: [(EClassId, f64); MAX_TERMS],
+    len: u8,
+}
+
+impl Projection {
+    /// The `(basis_class, weight)` pairs of this projection.
+    #[must_use]
+    pub fn weights(&self) -> &[(EClassId, f64)] {
+        &self.weights[..usize::from(self.len)]
     }
 }
 
@@ -277,6 +295,25 @@ impl Decomposition {
         acc
     }
 
+    /// If this decomposition is a linear projection `bias + Σ w_i · x_i` (no
+    /// bilinear terms), return it as a [`Projection`] for downstream
+    /// representation selection and target lowering.
+    #[must_use]
+    pub fn projection(&self) -> Option<Projection> {
+        let Self::Form { bias, terms, len } = *self else {
+            return None;
+        };
+        let n = usize::from(len);
+        let mut weights = [(EClassId(0), 0.0); MAX_TERMS];
+        for (slot, &(m, w)) in terms[..n].iter().enumerate() {
+            if m.right.is_some() {
+                return None;
+            }
+            weights[slot] = (m.left, w);
+        }
+        Some(Projection { bias, weights, len })
+    }
+
     /// Merge two facts on `EGraph::union`: prefer a richer `Form` over `Basis`
     /// or `Unknown`.
     #[must_use]
@@ -316,13 +353,9 @@ pub(crate) fn eval_node(node: &ENode, child: impl Fn(EClassId) -> Decomposition)
     }
 }
 
-/// Factor an e-class using its canonical [`Decomposition`] and
-/// [`super::enclosure::Enclosure`]:
-///
-/// 1. **Rank-1 bilinear cut:** if `bias == 0` and a common factor `f` divides
-///    every term (`>= 2` terms, at least one bilinear), emit `f * residual`.
-/// 2. **Packed 8-bit inner product:** if 2–4 linear terms have proven 8-bit
-///    integer operands and exact 8-bit integer weights, emit `UDot`/`IDot`/`UIDot`.
+/// Factor an e-class using its canonical [`Decomposition`]: when `bias == 0`
+/// and a common factor `f` divides every term (`>= 2` terms, at least one
+/// bilinear), emit `f * residual`.
 pub struct FactorDecomposition;
 
 impl FactorDecomposition {
@@ -400,89 +433,6 @@ fn try_bilinear_cut(
     None
 }
 
-fn try_packed_dot(
-    graph: &EGraph,
-    bias: f64,
-    terms: &[(Monomial, f64)],
-) -> Option<RewriteAction> {
-    let n = terms.len();
-    if !(2..=4).contains(&n) || !bias.is_finite() {
-        return None;
-    }
-    let mut canon = [(EClassId(0), 0.0); 4];
-    let mut all_v_u8 = true;
-    let mut all_v_i8 = true;
-    let mut all_w_u8 = true;
-    let mut all_w_i8 = true;
-    for (slot, &(m, w)) in terms.iter().enumerate() {
-        if m.right.is_some() || !w.is_finite() || w.fract() != 0.0 {
-            return None;
-        }
-        let root = graph.find(m.left);
-        if canon[..slot].iter().any(|&(prev, _)| prev == root) {
-            return None;
-        }
-        let enc = graph.enclosure(root);
-        if !enc.is_finite_ordered() || !enc.integral || enc.abs_error != 0.0 {
-            return None;
-        }
-        all_v_u8 &= enc.lo >= 0.0 && enc.hi <= 255.0;
-        all_v_i8 &= enc.lo >= -128.0 && enc.hi <= 127.0;
-        all_w_u8 &= (0.0..=255.0).contains(&w);
-        all_w_i8 &= (-128.0..=127.0).contains(&w);
-        canon[slot] = (root, w);
-    }
-
-    let (dot_op, v_signed, w_signed, swap_args) = if all_v_u8 && all_w_u8 {
-        (OpKind::UDot, false, false, false)
-    } else if all_v_i8 && all_w_i8 {
-        (OpKind::IDot, true, true, false)
-    } else if all_v_u8 && all_w_i8 {
-        (OpKind::UIDot, false, true, false)
-    } else if all_v_i8 && all_w_u8 {
-        (OpKind::UIDot, true, false, true)
-    } else {
-        return None;
-    };
-
-    let mut p = PlanBuilder::default();
-    let mask_byte = v_signed.then(|| p.lit(Lit::Int(255)));
-    let mut packed_v: Option<HeadRef> = None;
-    let mut weight_bytes = [0u8; 4];
-
-    for (lane, &(class, w)) in canon[..n].iter().enumerate() {
-        weight_bytes[lane] = if w_signed { (w as i8) as u8 } else { w as u8 };
-        let mut lane_val = p.op(OpKind::TruncToInt, vec![HeadRef::Class(class)]);
-        if let Some(mask) = mask_byte {
-            lane_val = p.op(OpKind::BitAnd, vec![lane_val, mask]);
-        }
-        if lane > 0 {
-            let count = ShiftCount::from_literal((lane * 8) as f32)?;
-            lane_val = p.shl(lane_val, count);
-        }
-        packed_v = Some(match packed_v {
-            None => lane_val,
-            Some(acc) => p.op(OpKind::BitOr, vec![acc, lane_val]),
-        });
-    }
-
-    let packed_v = packed_v?;
-    let packed_w = p.lit(Lit::Int(u32::from_le_bytes(weight_bytes) as i32));
-    let zero = p.lit(Lit::Int(0));
-    let (lhs, rhs) = if swap_args {
-        (packed_w, packed_v)
-    } else {
-        (packed_v, packed_w)
-    };
-    let dot = p.op(dot_op, vec![zero, lhs, rhs]);
-    let mut root = p.op(OpKind::IntToFloat, vec![dot]);
-    if bias != 0.0 {
-        let b = p.constant(bias as f32);
-        root = p.op(OpKind::Add, vec![root, b]);
-    }
-    Some(RewriteAction::Plan(p.finish(root)))
-}
-
 impl Rewrite for FactorDecomposition {
     fn name(&self) -> &str {
         "factor-decomposition"
@@ -501,8 +451,7 @@ impl Rewrite for FactorDecomposition {
         let Decomposition::Form { bias, terms, len } = graph.decomposition(site) else {
             return None;
         };
-        let slice = &terms[..usize::from(len)];
-        try_bilinear_cut(graph, bias, slice).or_else(|| try_packed_dot(graph, bias, slice))
+        try_bilinear_cut(graph, bias, &terms[..usize::from(len)])
     }
 }
 
@@ -567,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn discovers_udot_from_unrolled_scalar_luma_in_any_order() {
+    fn discovers_canonical_inner_product_and_bounds_regardless_of_order() {
         let mut g = Saturation::over(RuleSet::new(decomposition_rules()));
         let r = g.add(ENode::Uniform(UniformDecl {
             id: UniformIdentity::of(&R_PARAM),
@@ -585,32 +534,24 @@ mod tests {
         let c184 = g.add(ENode::constant(184.0));
         let c18 = g.add(ENode::constant(18.0));
 
-        // Scrambled order and association: `(18*b + 54*r) + 184*g`.
+        // Two different parenthesizations/orders of the same linear projection.
         let tb = g.add(ENode::apply(OpKind::Mul, &[c18, b]));
         let tr = g.add(ENode::apply(OpKind::Mul, &[r, c54]));
         let tg = g.add(ENode::apply(OpKind::Mul, &[c184, g_ch]));
-        let sum1 = g.add(ENode::apply(OpKind::Add, &[tb, tr]));
-        let luma = g.add(ENode::apply(OpKind::Add, &[sum1, tg]));
+        let ab = g.add(ENode::apply(OpKind::Add, &[tb, tr]));
+        let order_a = g.add(ENode::apply(OpKind::Add, &[ab, tg]));
+        let gb = g.add(ENode::apply(OpKind::Add, &[tg, tb]));
+        let order_b = g.add(ENode::apply(OpKind::Add, &[tr, gb]));
 
-        let mut opt = Optimizer::production_with_rules(RuleSet::new(decomposition_rules()))
-            .budget(Budget::Applications(8));
-        opt.saturate_term(&mut g);
-
-        let has_udot = g.graph().nodes(g.find(luma)).any(|n| {
-            let ENode::Op {
-                op: OpKind::IntToFloat,
-                children,
-            } = n
-            else {
-                return false;
-            };
-            let &[dot_class] = children.as_ref() else {
-                return false;
-            };
-            g.graph()
-                .nodes(dot_class)
-                .any(|m| matches!(m, ENode::Op { op: OpKind::UDot, .. }))
-        });
-        assert!(has_udot, "expected FactorDecomposition to propose OpKind::UDot");
+        let proj_a = g.decomposition(order_a).projection().expect("projection");
+        let proj_b = g.decomposition(order_b).projection().expect("projection");
+        assert_eq!(proj_a, proj_b);
+        assert_eq!(proj_a.bias, 0.0);
+        assert_eq!(proj_a.weights().len(), 3);
+        // Every basis leaf retains its proven integer Enclosure for lower layers.
+        for &(class, _) in proj_a.weights() {
+            let enc = g.enclosure(class);
+            assert!(enc.integral && enc.lo == 0.0 && enc.hi == 255.0);
+        }
     }
 }

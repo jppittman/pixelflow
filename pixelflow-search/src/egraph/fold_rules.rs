@@ -185,20 +185,6 @@ impl PlanBuilder {
         self.push(HeadNode::Const(Lit::Real(value)))
     }
 
-    /// A typed literal (`Lit::Real`, `Lit::Int`, `Lit::Mask`).
-    pub(crate) fn lit(&mut self, value: Lit) -> HeadRef {
-        self.push(HeadNode::Const(value))
-    }
-
-    /// Logical left shift by a validated constant bit count.
-    pub(crate) fn shl(&mut self, operand: HeadRef, count: ShiftCount) -> HeadRef {
-        self.push(HeadNode::Shift {
-            direction: ShiftDirection::Left,
-            count,
-            operand,
-        })
-    }
-
     /// An operation over earlier entries or existing classes.
     pub(crate) fn op(&mut self, op: OpKind, children: Vec<HeadRef>) -> HeadRef {
         self.push(HeadNode::Op { op, children })
