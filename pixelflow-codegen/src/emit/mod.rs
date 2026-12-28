@@ -1033,13 +1033,41 @@ pub(crate) fn vector_bytes(isa: Isa) -> usize {
     }
 }
 
+/// Allocatable vector registers in `isa`'s backend.
+#[must_use]
+fn vector_registers(isa: Isa) -> usize {
+    match isa {
+        Isa::Avx2 => avx2::Avx2::FILE.members(FileId::Vector).len(),
+        Isa::Avx512 => avx512::Avx512::FILE.members(FileId::Vector).len(),
+        Isa::Neon => aarch64::Neon::FILE.members(FileId::Vector).len(),
+    }
+}
+
+/// Target-derived register-pressure budget for sibling reduction fusion.
+///
+/// Caps accumulators at a quarter of the allocatable vector file (4 on AVX2,
+/// 6 on NEON, 8 on AVX-512) and caps total loop-carried values
+/// (`accumulators + non-constant live inputs`) at five-eighths of the file
+/// (10 on AVX2, 15 on NEON, 20 on AVX-512), leaving headroom for the loop
+/// counter and per-iteration temporaries.
+#[must_use]
+const fn fusion_budget_for_regs(regs: usize) -> crate::program::FusionBudget {
+    let max_acc = if regs / 4 > 1 { regs / 4 } else { 1 };
+    crate::program::FusionBudget::new(Some(max_acc), Some(regs * 5 / 8))
+}
+
+#[must_use]
+fn fusion_budget(isa: Isa) -> crate::program::FusionBudget {
+    fusion_budget_for_regs(vector_registers(isa))
+}
+
 pub(crate) fn native_schedule(target: isa::Target) -> crate::schedule::Native {
     use crate::program::XorLayout;
     let xor = match target.isa() {
         Isa::Neon => XorLayout::Nibbles,
         Isa::Avx2 | Isa::Avx512 => XorLayout::Rows,
     };
-    crate::schedule::Native::cpu(native_ops(target), xor)
+    crate::schedule::Native::cpu(native_ops(target), xor).with_fusion(fusion_budget(target.isa()))
 }
 
 /// The optional word ops `target` has an instruction for: its tier's
@@ -1212,7 +1240,8 @@ mod tests {
         term: pixelflow_ir::Term<'_>,
         shape: LatticeShape,
     ) -> Result<CompileResult, CompileError> {
-        let scoped = Nest.then(Own).then(Layout);
+        let budget = fusion_budget_for_regs(B::FILE.members(FileId::Vector).len());
+        let scoped = Nest::new(budget).then(Own).then(Layout);
         let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
             .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
             .run(term)
@@ -3518,7 +3547,8 @@ mod tests {
         term: pixelflow_ir::Term<'_>,
         shape: LatticeShape,
     ) -> Result<Machine, CompileError> {
-        let scoped = Nest.then(Own).then(Layout);
+        let budget = fusion_budget_for_regs(B::FILE.members(FileId::Vector).len());
+        let scoped = Nest::new(budget).then(Own).then(Layout);
         let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
             .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
             .run(term)
