@@ -639,21 +639,7 @@ fn row_at<'a>(table: &'a Kernel, i: &'a Kernel) -> impl Fn(usize) -> Kernel + 'a
 /// `0` — and its mask depends on the row and the piece alone, uniform over
 /// a batch: an `If` a guard may lower to a jump over the whole body.
 fn piece_term(c: Coeff) -> Kernel {
-    let [x0, e0x, e1x, y0, e0y, e1y, sigma, reflect, rows_lo, rows_hi] = core::array::from_fn(c);
-    formula::piece_term(
-        x0,
-        e0x,
-        e1x,
-        y0,
-        e0y,
-        e1y,
-        sigma,
-        reflect,
-        rows_lo,
-        rows_hi,
-        formula::Scalar::sink(),
-    )
-    .0
+    formula::piece_term(core::array::from_fn(c))
 }
 
 /// `value` rounded to `f32` toward `−∞`.

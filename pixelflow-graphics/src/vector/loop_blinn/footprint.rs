@@ -58,7 +58,7 @@ pub fn coverage_with(
     rule: FillRule,
     filter: Filter,
 ) -> Kernel {
-    let Some([left, top, right, bottom]) = outline.bounds() else {
+    let Some(bounds) = outline.bounds() else {
         return k(0.0);
     };
     let mut rows = Vec::new();
@@ -86,81 +86,22 @@ pub fn coverage_with(
     }
     let count = rows.len() / 6;
     let table = DiscreteManifold::new(rows, 6, count).kernel();
-    let [a, b, c, d] = [u.dx(), u.dy(), v.dx(), v.dy()];
-    let inv = formula::inv_det(
-        a.clone(),
-        b.clone(),
-        c.clone(),
-        d.clone(),
-        formula::Scalar::sink(),
-    )
-    .0;
+    let frame = formula::Pullback::from_uv(u, v);
 
     let area = Kernel::over(
         Monoid::SUM,
         0..u32::try_from(count).expect("too many segments"),
         |i| {
-            let row = row_at(&table, i);
+            let segment = core::array::from_fn(row_at(&table, i));
             match filter {
-                Filter::Box => {
-                    formula::stokes_piece_box(
-                        row(0),
-                        row(1),
-                        row(2),
-                        row(3),
-                        row(4),
-                        row(5),
-                        u.clone(),
-                        v.clone(),
-                        a.clone(),
-                        b.clone(),
-                        c.clone(),
-                        d.clone(),
-                        inv.clone(),
-                        formula::Scalar::sink(),
-                    )
-                    .0
-                }
-                Filter::Smooth => {
-                    formula::stokes_piece_smooth(
-                        row(0),
-                        row(1),
-                        row(2),
-                        row(3),
-                        row(4),
-                        row(5),
-                        u.clone(),
-                        v.clone(),
-                        a.clone(),
-                        b.clone(),
-                        c.clone(),
-                        d.clone(),
-                        inv.clone(),
-                        formula::Scalar::sink(),
-                    )
-                    .0
-                }
+                Filter::Box => frame.stokes_piece_box(segment),
+                Filter::Smooth => frame.stokes_piece_smooth(segment),
             }
         },
     );
 
     let cov = rule.coverage(&SignedArea(area));
-    formula::mask_to_bounds(
-        cov,
-        u.clone(),
-        v.clone(),
-        a,
-        b,
-        c,
-        d,
-        left,
-        right,
-        top,
-        bottom,
-        filter.half_width(),
-        formula::Scalar::sink(),
-    )
-    .0
+    frame.mask_to_bounds(cov, bounds, filter.half_width())
 }
 
 #[cfg(test)]
