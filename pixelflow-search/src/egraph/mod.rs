@@ -32,9 +32,9 @@ pub(crate) mod native;
 pub(crate) use native::*;
 pub use native::{
     ChoiceCost, ClaimAudit, CostFunction, CostModel, CostNode, CostScale, DEFAULT_UNKNOWN_TRIPS,
-    Declined, Enclosure, ExtractionObjective, ExtractionReport, FactorCostModel, Interval,
-    OracleCostModel, RankTable, RuleId, SharedPassStats, ShiftDirection, Vocabulary, decision,
-    policy, quotient,
+    Declined, Decomposition, Enclosure, ExtractionObjective, ExtractionReport, FactorCostModel,
+    Interval, OracleCostModel, RankTable, RuleId, SharedPassStats, ShiftDirection, Vocabulary,
+    decision, policy, quotient,
 };
 
 use native::and_or::Frozen;

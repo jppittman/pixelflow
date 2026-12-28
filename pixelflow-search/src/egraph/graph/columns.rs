@@ -166,6 +166,7 @@ pub(super) struct Birth {
     pub(super) const_fact: Option<Lit>,
     pub(super) variance: Variance,
     pub(super) enclosure: super::super::enclosure::Enclosure,
+    pub(super) decomposition: super::super::decomposition::Decomposition,
     /// The node's shape, as `ENode::shape` names it: the one kind the
     /// new class starts with.
     pub(super) shape: Option<OpKind>,
@@ -323,6 +324,8 @@ pub(crate) struct SaturationColumns {
     pub(super) var_fact: Column<Root, Variance>,
     /// Sound value-and-error enclosure for each class (see `enclosure.rs`).
     pub(super) enclosure_fact: Column<Root, super::super::enclosure::Enclosure>,
+    /// Canonical bilinear / affine decomposition for each class (see `decomposition.rs`).
+    pub(super) decomposition_fact: Column<Root, super::super::decomposition::Decomposition>,
     /// The mutation counter's value as of the most recent time canonical
     /// class `c`'s own node list gained content — set at creation in `add`
     /// and bumped in `union` when `c` survives as the merge's parent.
@@ -369,6 +372,7 @@ impl Columns {
         saturation.const_fact.push(birth.const_fact);
         saturation.var_fact.push(birth.variance);
         saturation.enclosure_fact.push(birth.enclosure);
+        saturation.decomposition_fact.push(birth.decomposition);
         saturation.last_changed.push(birth.stamp);
         let kinds = match birth.shape {
             Some(kind) => {

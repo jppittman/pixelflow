@@ -31,7 +31,10 @@ pub(crate) fn registered(rules: Sweep) -> (Sweep, Sweep) {
     let (extras, base): (Sweep, Sweep) = rules.into_iter().partition(|r| {
         matches!(
             r.name(),
-            "neg-fma-fusion" | "prune-proven-compare" | "prune-constant-if"
+            "neg-fma-fusion"
+                | "prune-proven-compare"
+                | "prune-constant-if"
+                | "factor-decomposition"
         ) || crate::math::laws::LAWS
             .iter()
             .any(|law| law.name == r.name())

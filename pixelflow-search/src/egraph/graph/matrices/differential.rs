@@ -38,7 +38,7 @@ impl Implementations {
     fn runtime() -> Self {
         let generated = RuleSet::runtime();
         let reference = RuleSet::reference_runtime();
-        assert_eq!(reference.len(), 71 + crate::math::laws::LAWS.len());
+        assert_eq!(reference.len(), 72 + crate::math::laws::LAWS.len());
         assert_eq!(generated.ids(), reference.ids());
         for at in reference.indices() {
             assert_eq!(

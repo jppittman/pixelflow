@@ -224,6 +224,7 @@ const EXTRA_RULES: &[&str] = &[
     "neg-fma-fusion",
     "prune-proven-compare",
     "prune-constant-if",
+    "factor-decomposition",
 ];
 const COLUMNS: usize = PRODUCT + LAWS.len() + EXTRA_RULES.len();
 

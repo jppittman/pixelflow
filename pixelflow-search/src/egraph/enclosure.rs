@@ -26,6 +26,8 @@ pub struct Enclosure {
     pub abs_error: f64,
     /// True if NaN / unordered values cannot be ruled out.
     pub unordered: bool,
+    /// True if every value in this class is proven to be an exact integer.
+    pub integral: bool,
 }
 
 impl Enclosure {
@@ -35,6 +37,7 @@ impl Enclosure {
         hi: f64::INFINITY,
         abs_error: 0.0,
         unordered: true,
+        integral: false,
     };
 
     /// Exact finite constant (or `ALL` if non-finite).
@@ -49,6 +52,7 @@ impl Enclosure {
             hi: v,
             abs_error: 0.0,
             unordered: false,
+            integral: v.fract() == 0.0,
         }
     }
 
@@ -71,7 +75,16 @@ impl Enclosure {
             hi,
             abs_error,
             unordered: false,
+            integral: false,
         }
+    }
+
+    /// Exact integer interval `[lo, hi]` with zero error.
+    #[must_use]
+    pub fn integer(lo: f64, hi: f64) -> Self {
+        let mut e = Self::bounded(lo, hi, 0.0);
+        e.integral = true;
+        e
     }
 
     /// Whether this enclosure guarantees finite, ordered endpoints.
@@ -126,11 +139,12 @@ impl Enclosure {
         let hi_a = self.upper();
         let lo_b = other.lower();
         let hi_b = other.upper();
+        let integral = self.integral || other.integral;
         if lo_a >= lo_b && hi_a <= hi_b {
-            return self;
+            return Self { integral, ..self };
         }
         if lo_b >= lo_a && hi_b <= hi_a {
-            return other;
+            return Self { integral, ..other };
         }
         let lo = lo_a.max(lo_b);
         let hi = hi_a.min(hi_b);
@@ -140,6 +154,7 @@ impl Enclosure {
                 hi,
                 abs_error: 0.0,
                 unordered: false,
+                integral,
             }
         } else {
             // Disjoint facts (e.g. approximate vs exact rewrite): keep `self`
@@ -159,6 +174,7 @@ impl Enclosure {
             hi: self.hi.max(other.hi),
             abs_error: self.abs_error.max(other.abs_error),
             unordered: false,
+            integral: self.integral && other.integral,
         }
     }
 
@@ -179,6 +195,7 @@ impl Enclosure {
             hi,
             abs_error: self.abs_error,
             unordered: false,
+            integral: self.integral,
         }
     }
 
@@ -193,6 +210,7 @@ impl Enclosure {
             hi: self.hi.min(other.hi),
             abs_error: self.abs_error.max(other.abs_error),
             unordered: false,
+            integral: self.integral && other.integral,
         }
     }
 
@@ -207,6 +225,7 @@ impl Enclosure {
             hi: self.hi.max(other.hi),
             abs_error: self.abs_error.max(other.abs_error),
             unordered: false,
+            integral: self.integral && other.integral,
         }
     }
 
@@ -273,6 +292,7 @@ impl core::ops::Add for Enclosure {
                 hi,
                 abs_error: err,
                 unordered: false,
+                integral: self.integral && other.integral && err == 0.0,
             }
         } else {
             Self::ALL
@@ -292,6 +312,7 @@ impl core::ops::Neg for Enclosure {
             hi: -self.lo,
             abs_error: self.abs_error,
             unordered: false,
+            integral: self.integral,
         }
     }
 }
@@ -333,6 +354,7 @@ impl core::ops::Mul for Enclosure {
                 hi,
                 abs_error: err,
                 unordered: false,
+                integral: self.integral && other.integral && err == 0.0,
             }
         } else {
             Self::ALL
@@ -346,8 +368,8 @@ pub(crate) fn eval_node(node: &ENode, child: impl Fn(EClassId) -> Enclosure) -> 
         ENode::Const(Lit::Real(v)) => Enclosure::exact(v),
         ENode::Uniform(decl) => match decl.id.admits() {
             Admits::Within([lo, hi]) => Enclosure::bounded(f64::from(lo), f64::from(hi), 0.0),
-            Admits::Count([lo, hi]) => Enclosure::bounded(f64::from(lo), f64::from(hi), 0.0),
-            Admits::Whole(max) => Enclosure::bounded(0.0, f64::from(max), 0.0),
+            Admits::Count([lo, hi]) => Enclosure::integer(f64::from(lo), f64::from(hi)),
+            Admits::Whole(max) => Enclosure::integer(0.0, f64::from(max)),
             Admits::Finite => Enclosure::ALL,
         },
         ENode::Op { op, children } => match (op, children.as_ref()) {
@@ -360,6 +382,21 @@ pub(crate) fn eval_node(node: &ENode, child: impl Fn(EClassId) -> Enclosure) -> 
             (OpKind::Max, &[a, b]) => child(a).max(child(b)),
             (OpKind::MulAdd, &[a, b, c]) => child(a) * child(b) + child(c),
             (OpKind::NegMulAdd, &[a, b, c]) => child(c) - child(a) * child(b),
+            (OpKind::Floor, &[a]) => {
+                let ea = child(a);
+                if ea.is_finite_ordered() {
+                    let lo = ea.lower().floor();
+                    let hi = ea.upper().floor();
+                    if lo.is_finite() && hi.is_finite() {
+                        Enclosure::integer(lo, hi)
+                    } else {
+                        Enclosure::ALL
+                    }
+                } else {
+                    Enclosure::ALL
+                }
+            }
+            (OpKind::Sin | OpKind::Cos, &[_]) => Enclosure::bounded(-1.0, 1.0, 0.0),
             (OpKind::If, &[_, t, f]) => child(t).hull(child(f)),
             _ => Enclosure::ALL,
         },

@@ -512,6 +512,9 @@ impl EGraph {
         let enclosure = super::enclosure::eval_node(&node, |child| {
             self.saturation.enclosure_fact[self.graph.columns.root(child)]
         });
+        let decomposition = super::decomposition::eval_node(&node, |child| {
+            self.saturation.decomposition_fact[self.graph.columns.root(child)]
+        });
         self.mutation_counter += 1;
         let id = self.graph.columns.push(
             &mut self.saturation,
@@ -520,6 +523,7 @@ impl EGraph {
                 const_fact: node.literal(),
                 variance,
                 enclosure,
+                decomposition,
                 shape: node.shape(),
                 stamp: self.mutation_counter,
             },
@@ -568,6 +572,12 @@ impl EGraph {
     #[must_use]
     pub fn enclosure(&self, class: EClassId) -> super::enclosure::Enclosure {
         self.saturation.enclosure_fact[self.graph.columns.root(class)]
+    }
+
+    /// Canonical [`Decomposition`] discovered for `class`.
+    #[must_use]
+    pub fn decomposition(&self, class: EClassId) -> super::decomposition::Decomposition {
+        self.saturation.decomposition_fact[self.graph.columns.root(class)]
     }
 
     /// Narrow `class`'s proven [`Enclosure`] with an external fact (e.g. a
@@ -658,6 +668,8 @@ impl EGraph {
             self.saturation.var_fact[parent].intersection(self.saturation.var_fact[child]);
         self.saturation.enclosure_fact[parent] =
             self.saturation.enclosure_fact[parent].intersect(self.saturation.enclosure_fact[child]);
+        self.saturation.decomposition_fact[parent] = self.saturation.decomposition_fact[parent]
+            .merge(self.saturation.decomposition_fact[child]);
         self.graph.columns.link(child, parent);
         // `parent`'s own node list just changed (gained `child`'s nodes) —
         // see `class_is_dirty`/`DIRTY_TRACKING_MAX_DEPTH`.
