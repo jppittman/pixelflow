@@ -13,8 +13,6 @@ use super::{
 };
 use alloc::vec::Vec;
 
-const MAX_ROOT_SWEEPS: usize = 64;
-
 pub(super) enum Goal {
     Component,
     Root(Live),
@@ -332,14 +330,10 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
         let mut cursor = 0;
         let mut positions = graph.table(0usize);
         let mut prefix = Vec::new();
-        let mut sweeps = 0usize;
         todo.push(root);
         active[root] = true;
 
         loop {
-            if sweeps >= MAX_ROOT_SWEEPS {
-                return Some(());
-            }
             let previous = todo.len();
             let state = self.pricer.progress();
             if !self.spend(super::decision::effort::Inputs::block(todo.len())) {
@@ -386,7 +380,6 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                     prefix.clear();
                     cursor = 0;
                     first = false;
-                    sweeps += 1;
                     continue;
                 }
             }
@@ -592,7 +585,6 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                     site_idx = batch_end;
                 }
                 if any_changed {
-                    sweeps += 1;
                     continue;
                 }
             }
@@ -617,7 +609,6 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             }
             cursor = 0;
             first = false;
-            sweeps += 1;
         }
     }
 }

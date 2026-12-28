@@ -642,6 +642,8 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                     boundary.expect("dominates through a guard"),
                 );
             if !R::READERS && visited < readers.len() {
+                #[cfg(test)]
+                self.pricer.state.record_early_exit();
                 return Some(false);
             }
         }
