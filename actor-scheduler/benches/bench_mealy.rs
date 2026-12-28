@@ -166,7 +166,7 @@ fn bench_dispatch(c: &mut Criterion) {
 
                     while rx_engine.try_recv().is_ok() {}
                     while rx_write.try_recv().is_ok() {}
-                    black_box(node.steps())
+                    black_box(node.actor().seen)
                 });
             },
         );
@@ -322,7 +322,7 @@ fn bench_pipeline(c: &mut Criterion) {
                 }
 
                 while rx_out.try_recv().is_ok() {}
-                black_box(n3.steps())
+                black_box(n3.actor().seen)
             });
         });
     }

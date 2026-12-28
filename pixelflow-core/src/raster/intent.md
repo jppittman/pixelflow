@@ -4,8 +4,9 @@
 pass over a borrowed output.
 
 ## Owns
-- [Rasterizers](mod.rs) sends loans to dedicated [actor workers](../../../actor-scheduler/intent.md).
-  A shared counter hands out disjoint intervals until the pass is covered.
+- [Rasterizers](mod.rs) lends a pass to one mailbox per worker on its own
+  [run queue](../../../actor-scheduler/intent.md). Each band is a message. The
+  mailboxes' inboxes share a counter that hands out disjoint bands.
   A completion fence publishes the writes back to the lender.
 - Whole pitched bands keep padding out of the sample domain. Long single rows
   and shallow dense planes can divide into spans. `Raster::fill` recovers
@@ -38,6 +39,10 @@ and publication of deferred producers. [Native tests](native.rs) check team
 reuse when the requested size changes.
 
 ## Behind
+As of December 2026 each rendering thread has a queue of its own, apart from the
+runtime's. The caller waits for its pass, so on a shared queue a caller that is
+itself a worker could wait for bands nobody is free to draw.
+
 As of 2026-12-22 a pass waits for its last loan. The choice of dense spans
 and the minimum work for native parallel dispatch both use fixed multiples
 of `Manifold::SPAN_WORDS`. Test them together when changing partition policy.

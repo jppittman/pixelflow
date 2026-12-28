@@ -226,7 +226,7 @@ impl Frontier {
                 pending.push(choice);
             } else {
                 #[cfg(test)]
-                if pass.pricer.dp.rec.verify_rejection() {
+                if pass.pricer.state.verify_rejection() {
                     let (path, work) = pass.replay(choice);
                     let old = pass.best[pass.problem.graph().root_live()].expect("root").0;
                     assert!(
@@ -354,10 +354,9 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> SharedPricer<'_, '
     }
 
     pub(super) fn trial_price(&self, choice: Candidate, node: &ENode) -> TrialPrice<W> {
-        let twin =
-            node.literal_twin(|class| self.chosen[self.problem.egraph().find(class).index()]);
+        let twin = self.state.literal_twin(node);
         let form = twin.as_ref().unwrap_or(node);
-        let (own, critical_path, var, _) = self.local(choice, node, form);
+        let (own, critical_path, var, _) = self.state.local(choice, node, form);
         TrialPrice {
             own,
             critical_path,
@@ -372,9 +371,12 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> SharedPricer<'_, '
     /// A freshly priced scope has already put exactly the exported members
     /// in scratch. A plain candidate exposes the union of its operands.
     fn exports(&self, choice: Candidate, mut enter: impl FnMut(Live)) {
-        let graph = self.problem.graph();
+        let graph = self.state.problem.graph();
         let mut push = |m: u32| enter(Live::from_index(m as usize));
-        if self.scoped(choice, self.problem.egraph().node(graph.node_id(choice))) {
+        if self.scoped(
+            choice,
+            self.state.problem.egraph().node(graph.node_id(choice)),
+        ) {
             self.sets.scratch.iter().copied().for_each(push);
         } else {
             for child in graph.children(choice) {
@@ -458,7 +460,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                     // The step must use the same binder classification and count.
                     if price.var != self.best[choice.live()].expect("settled class").0.var
                         || self.problem.egraph().node(graph.node_id(choice)).literal()
-                            != self.pricer.chosen[choice.class().index()]
+                            != self.pricer.state.chosen_literal(choice.class())
                     {
                         return None;
                     }
@@ -529,7 +531,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             };
             if floor >= before.key {
                 #[cfg(test)]
-                if self.pricer.dp.rec.verify_increment() {
+                if self.pricer.state.verify_increment() {
                     let (actual, total) = self.replay(choice);
                     assert_eq!(work.prior(), total.prior(), "cut work vs full replay");
                     assert!(path_floor <= actual, "critical path bound exceeds replay");
@@ -539,9 +541,10 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
         }
         let old = self.chosen(choice.live());
         let old_shape = self.problem.egraph().node(graph.node_id(old)).shape();
-        if let Some(kinds) = &mut self.pricer.kinds {
-            kinds[choice.live()] = self.problem.egraph().node(graph.node_id(choice)).shape();
-        }
+        self.pricer.state.set_kind(
+            choice.live(),
+            self.problem.egraph().node(graph.node_id(choice)).shape(),
+        );
         let mut own = price.own;
         let mut cp = price.critical_path;
         let mut var = price.var;
@@ -564,19 +567,16 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                     for input in self.problem.operands(parent, node) {
                         old_max =
                             old_max.max(self.best[input].expect("settled operand").0.critical_path);
-                        new_max =
-                            new_max.max(self.pricer.critical_path[input].expect("priced operand"));
+                        new_max = new_max.max(self.pricer.state.critical_path(input));
                     }
                     own = original.own;
                     var = original.var;
                     cp = (original.critical_path - old_max).saturating_add(new_max);
                     node
                 } else {
-                    twin = node.literal_twin(|class| {
-                        self.pricer.chosen[self.problem.egraph().find(class).index()]
-                    });
+                    twin = self.pricer.state.literal_twin(node);
                     let form = twin.as_ref().unwrap_or(node);
-                    (own, cp, var, _) = self.pricer.local(parent, node, form);
+                    (own, cp, var, _) = self.pricer.state.local(parent, node, form);
                     form
                 };
                 if let Some(delta) = &mut overlay {
@@ -609,12 +609,11 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                 lost = lost.add(self.pricer.sets.own[id]);
                 gained = gained.add(own);
             }
-            self.pricer.critical_path[id] = Some(cp);
-            self.pricer.var[graph.class(id).index()] = var;
+            self.pricer.state.set_facts(id, cp, var);
             visited = idx + 1;
             if dominated && !R::READERS {
                 #[cfg(test)]
-                let verify = self.pricer.dp.rec.verify_increment();
+                let verify = self.pricer.state.verify_increment();
                 #[cfg(not(test))]
                 let verify = false;
                 if !verify {
@@ -624,12 +623,11 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
         }
         for &id in &readers[..visited] {
             let prior = self.best[id].expect("settled reader").0;
-            self.pricer.critical_path[id] = Some(prior.critical_path);
-            self.pricer.var[graph.class(id).index()] = prior.var;
+            self.pricer
+                .state
+                .set_facts(id, prior.critical_path, prior.var);
         }
-        if let Some(kinds) = &mut self.pricer.kinds {
-            kinds[choice.live()] = old_shape;
-        }
+        self.pricer.state.set_kind(choice.live(), old_shape);
         if !complete {
             return None;
         }
@@ -657,20 +655,25 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             None => before.cost.remove(lost).add(gained),
         };
         let root_choice = self.chosen(root);
-        let quote = self.pricer.dp.priced(
+        let evaluations = self
+            .pricer
+            .state
+            .dp
+            .costs
+            .evaluations(self.pricer.state.dp.shape, var);
+        let quote = self.pricer.state.priced(
             CostScale::Dag,
             root_choice,
-            self.problem,
             Estimate {
                 cost,
                 critical_path: cp,
                 own,
                 var,
-                evaluations: self.pricer.dp.costs.evaluations(self.pricer.dp.shape, var),
+                evaluations,
             },
         );
         #[cfg(test)]
-        if self.pricer.dp.rec.verify_increment() {
+        if self.pricer.state.verify_increment() {
             self.verify_trial(choice, quote);
         }
         if dominated {
@@ -705,7 +708,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                 self.chosen(id).idx()
             })
         });
-        let dp = &self.pricer.dp;
+        let dp = &self.pricer.state.dp;
         let (actual, _, dag) = picked.price_work::<W, _>(self.problem, dp.costs, |v| {
             dp.costs.evaluations(dp.shape, v)
         });

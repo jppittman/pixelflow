@@ -122,9 +122,9 @@ impl Pass for AttachProduct {
             let inner = scoped
                 .folds
                 .iter()
-                .find(|f| f.parent == Scope::Fold(j) && f.reduce == value)
+                .find(|f| f.parent == Scope::Fold(j) && f.contains(value))
                 .expect("reduction scope");
-            if !inner.schedule.iter().any(|d| d.value == body) {
+            if !inner.extra.is_empty() || !inner.schedule.iter().any(|d| d.value == body) {
                 return false;
             }
             // Product guards can share a broadcast only if its address
@@ -904,7 +904,7 @@ pub(crate) mod tests {
         use crate::program::Nest;
 
         let schedule = schedule_for(kernel.term(), TWO_BATCHES, FOUR_LANES);
-        Nest.run(schedule).expect("the schedule nests")
+        Nest::default().run(schedule).expect("the schedule nests")
     }
 
     /// The `SUM` fold the kernel wrote, as the scope it opens and the scope
@@ -963,7 +963,7 @@ pub(crate) mod tests {
         for order in [SweepOrder::Rows, SweepOrder::Columns] {
             let mut lowered = schedule_for(Kernel::x().mul(&sum).term(), TWO_BATCHES, FOUR_LANES);
             lowered.traversal.order = order;
-            let scoped = Nest.run(lowered).expect("nest the traversal");
+            let scoped = Nest::default().run(lowered).expect("nest the traversal");
 
             // Three tests of the domain (`0 <= n`, `n <= 2^24`, `floor(n) == n`) and
             // the range's (`0 < n`).
@@ -1208,7 +1208,7 @@ pub(crate) mod tests {
         assert_eq!(fold, valued[0]);
 
         let lowered = schedule_for(a.term(root), LatticeShape::new([4, 2]), FOUR_LANES);
-        let scoped = Nest.run(lowered).expect("the schedule nests");
+        let scoped = Nest::default().run(lowered).expect("the schedule nests");
         let schedule: Vec<&Def> = core::iter::once(&scoped.body)
             .map(|region| &region.schedule)
             .chain(scoped.folds.iter().map(|fold| &fold.schedule))

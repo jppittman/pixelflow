@@ -185,10 +185,14 @@ impl<W: Work> Changes<W> {
         mut own: W,
     ) -> Option<W> {
         let site = choice.live();
-        let node = p.problem.egraph().node(p.problem.graph().node_id(choice));
+        let node = p
+            .state
+            .problem
+            .egraph()
+            .node(p.state.problem.graph().node_id(choice));
         let mut exposed = if let Some(inputs) = p.if_operands(choice, node) {
             let [kept, yes, no] = Membership::split(inputs.map(|id| self.read(&p.sets, id)));
-            let prices = p.dp.costs.extraction();
+            let prices = p.state.policy();
             let [a, b] = *self.arms[site].get_or_insert_with(|| {
                 let [mask, left, right] = inputs;
                 p.sets.if_scope(mask, left, right, prices).2
@@ -199,9 +203,9 @@ impl<W: Work> Changes<W> {
             own = own.add(W::arms(prices, self.adjust(a, yes), self.adjust(b, no)));
             kept
         } else if let ENode::Reduce { header, .. } = form {
-            let trips = p.dp.costs.trips(*header);
+            let trips = p.state.dp.costs.trips(*header);
             let index = header.fold().binder().var();
-            let mut inputs = p.problem.operands(choice, node);
+            let mut inputs = p.state.problem.operands(choice, node);
             let body = inputs.next().expect("a fold has a body");
             let mut keep = inputs.fold(Membership::default(), |total, id| {
                 total.union(self.read(&p.sets, id))
@@ -218,7 +222,7 @@ impl<W: Work> Changes<W> {
                 let reach = self.read(&p.sets, body);
                 let mut varying = 0;
                 for &(live, _, _) in &self.rows {
-                    if p.var[p.problem.graph().class(live).index()].depends_on(index) {
+                    if p.state.var(live).depends_on(index) {
                         varying |= self.bits[live];
                     }
                 }
@@ -232,7 +236,8 @@ impl<W: Work> Changes<W> {
             }
             keep
         } else {
-            p.problem
+            p.state
+                .problem
                 .graph()
                 .children(choice)
                 .iter()

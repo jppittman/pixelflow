@@ -25,7 +25,7 @@ placement to [vector coverage](../vector/intent.md) and reusable coverage tables
 
 ## Contract
 [Exports](mod.rs) include `Font`, `text`, `GlyphAtlas` and the shared outline,
-`Glyph`, `Support`, `GlyphRows` and `FontPrograms` types.
+`Glyph` and `Support` types.
 [Unix and Windows loaders](loader.rs) own bytes and lend parsed views.
 [UI labels](../ui/caption.rs) bake a whole run with a transparent border.
 [Grid rendering](../render/cell_grid.rs) consumes reusable coverage and UVs.
@@ -37,8 +37,7 @@ and [atlas goldens](../../tests/glyph_atlas_golden.rs) cover distinct references
 [Atlas tests](atlas.rs) check missing glyphs, repeated lookups and growth.
 
 ## Behind
-As of 2026-12-22 per-count [programs](../vector/loop_blinn/program.rs) coexist
-with `GlyphAtlas`.
+None.
 
 ## Decided in
 [A run is a glyph](../../../docs/archive/plans/2026-09-09-a-run-is-a-glyph.md) ·

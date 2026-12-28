@@ -27,22 +27,20 @@ contours as a scalar field of pixel coverage.
   `Support`, `coverage_at`, `coverage_with`, `Filter` and `FillRule`.
 - `loop_blinn::glyph` and `run` supply a `Glyph`. `kernel_for` chooses a fill
   rule. `paint` guards a colour blend with the glyph’s support.
-- [`PathRows::of` and `PathPrograms`](loop_blinn/program.rs) prepare a block and
-  cache a compiled program per piece count at a fixed extent. `draw` returns
-  coverage. `visit_coverage` visits nonzero samples in scan order, band by band.
-  The font-facing aliases are `GlyphRows` and `FontPrograms`.
+- [Shared formulas](loop_blinn/formula.rs) keep `ROOT_FLOOR`, `monotone_root`,
+  and clamped box-area math in one `kernel!` block shared by `loop_blinn::run`
+  and `footprint::coverage_with`.
 
 ## Enforced by
-[Program tests](loop_blinn/program/tests.rs) compare clipped and reflected
-bands with an unbroken tile. [Winding tests](../../tests/loop_blinn_winding.rs),
+[Winding tests](../../tests/loop_blinn_winding.rs),
 [footprints](../../tests/glyph_footprint.rs) and [edge cases](../../tests/glyph_area_edge_cases.rs)
 check signs, maps and degenerate geometry.
 
 ## Behind
-As of 2026-12-22 the table fold buckets trip counts while uniform programs
-compile on first use. Band visits still allocate local rows and masks.
-Compare [glyph reuse](../../examples/glyph_reuse_probe.rs) and full-path
-coverage before changing how either representation is selected.
+As of 2026-12-27 the table fold buckets trip counts and shares one `kernel!`
+block with footprint coverage. Compare
+[glyph reuse](../../examples/glyph_reuse_probe.rs) and full-path coverage
+before changing how either representation is selected.
 
 ## Decided in
 [Vector artwork and text](../../../docs/MASTER_PLAN.md#vector-artwork-and-text) ·
