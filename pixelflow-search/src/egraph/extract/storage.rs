@@ -1808,8 +1808,9 @@ mod coordinate_storage_tests {
             assert_eq!(count(OpKind::Cos), 0);
             assert_eq!(count(OpKind::Sin), usize::from(!cached));
             assert_eq!(count(OpKind::Gather), if cached { 2 } else { 0 });
-            // Only the interpolation multiply survives, never X * 1.
-            assert_eq!(count(OpKind::Mul), usize::from(cached));
+            // The fused blend remains only on the sampled path. X * 1 never survives.
+            assert_eq!(count(OpKind::MulAdd), usize::from(cached));
+            assert_eq!(count(OpKind::Mul), 0);
         }
     }
 
