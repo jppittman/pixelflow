@@ -1,8 +1,166 @@
 //! The backend is chosen at the point that demands the field. The field
 //! itself remains composable without a device, an allocation or a schedule.
 
-use super::Lattice;
+use super::{Cpu, DiscreteManifold, Lattice};
+use alloc::{boxed::Box, sync::Arc};
 use pixelflow_ir::Kernel;
+
+/// Destination for an already evaluated lattice. No kernel is required.
+pub trait Placement: LatticeBackend {
+    /// The destination's completed scalar table.
+    type Table;
+    /// Preserve the sample bits and both dimensions.
+    fn place(self, table: DiscreteManifold) -> Result<Self::Table, Box<dyn core::error::Error>>;
+}
+
+impl Placement for Cpu {
+    type Table = DiscreteManifold;
+    fn place(self, table: DiscreteManifold) -> Result<Self::Table, Box<dyn core::error::Error>> {
+        Ok(table)
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use pixelflow_codegen::metal::Plane;
+#[cfg(target_arch = "wasm32")]
+use pixelflow_codegen::webgpu::Plane;
+
+#[cfg(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32"))]
+mod device {
+    extern crate std;
+    use super::*;
+    use std::sync::OnceLock;
+
+    #[derive(Clone)]
+    pub(crate) enum Buffer {
+        Host(Arc<[f32]>),
+        Device(Arc<Evaluated>),
+    }
+
+    impl core::fmt::Debug for Buffer {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            self.samples().fmt(f)
+        }
+    }
+
+    impl Buffer {
+        pub(crate) fn samples(&self) -> &[f32] {
+            match self {
+                Self::Host(values) => values,
+                Self::Device(device) => device.buffer(),
+            }
+        }
+        pub(crate) fn capture(&self) -> Arc<[f32]> {
+            match self {
+                Self::Host(a) => Arc::clone(a),
+                Self::Device(d) => Arc::clone(d.capture.get_or_init(|| Arc::from(d.buffer()))),
+            }
+        }
+    }
+
+    /// An immutable device result. Placement moves ownership of the plane.
+    #[derive(Clone)]
+    pub struct Evaluated {
+        plane: Arc<Plane>,
+        extent: [u32; 2],
+        // Closed kernels merge captures by pointer identity.
+        capture: OnceLock<Arc<[f32]>>,
+    }
+
+    impl Evaluated {
+        /// The requested lattice dimensions, even when one axis is empty.
+        #[must_use]
+        pub fn extent(&self) -> [u32; 2] {
+            self.extent
+        }
+
+        /// Borrow the samples in row-major order. May synchronize with the device.
+        #[must_use]
+        pub fn buffer(&self) -> &[f32] {
+            self.plane().buffer()
+        }
+
+        pub(super) fn plane(&self) -> &Plane {
+            &self.plane
+        }
+
+        pub(super) fn new(plane: Plane, extent: [u32; 2]) -> Self {
+            Self {
+                plane: Arc::new(plane),
+                extent,
+                capture: OnceLock::new(),
+            }
+        }
+
+        pub(super) fn place(table: DiscreteManifold) -> Result<Self, Box<dyn core::error::Error>> {
+            let extent = [
+                u32::try_from(table.width())?,
+                u32::try_from(table.height())?,
+            ];
+            match table.buffer {
+                Buffer::Device(d) => Ok(Arc::unwrap_or_clone(d)),
+                Buffer::Host(values) => {
+                    let plane = Plane::from_cpu(extent, |dst| dst.copy_from_slice(&values))?;
+                    Ok(Self::new(plane, extent))
+                }
+            }
+        }
+
+        pub(super) fn into_table(self) -> DiscreteManifold {
+            let [width, height] = self.extent.map(|x| x as usize);
+            DiscreteManifold {
+                width,
+                height,
+                id: pixelflow_ir::arena::BufferIdentity::mint(),
+                buffer: Buffer::Device(Arc::new(self)),
+            }
+        }
+
+        /// Move this evaluated table to a destination without replaying its producer.
+        pub fn on<B: Placement>(self, target: B) -> Result<B::Table, Box<dyn core::error::Error>> {
+            self.into_table().on(target)
+        }
+    }
+}
+#[cfg(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32"))]
+pub(super) use device::Buffer;
+#[cfg(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32"))]
+pub use device::Evaluated;
+
+#[cfg(not(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32")))]
+mod host {
+    use super::*;
+    #[derive(Clone, Debug)]
+    pub(crate) enum Buffer {
+        Host(Arc<[f32]>),
+    }
+    impl Buffer {
+        pub(crate) fn samples(&self) -> &[f32] {
+            let Self::Host(values) = self;
+            values
+        }
+        pub(crate) fn capture(&self) -> Arc<[f32]> {
+            let Self::Host(values) = self;
+            Arc::clone(values)
+        }
+    }
+}
+#[cfg(not(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32")))]
+pub(super) use host::Buffer;
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use metal::tabulate_shared;
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+mod fallback {
+    pub(super) fn tabulate_shared(
+        _: crate::IndexRange,
+        _: &crate::Manifold,
+    ) -> Option<crate::DiscreteManifold> {
+        None
+    }
+}
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+use fallback::tabulate_shared;
 
 /// Specialize a field once at the requested extent. Implementations retain
 /// their own binding and error types and defer execution until collapse.
@@ -100,3 +258,18 @@ pub use metal::Metal;
 mod webgpu;
 #[cfg(target_arch = "wasm32")]
 pub use webgpu::WebGpu;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn evaluated_cpu_placement_preserves_bits_and_shape() {
+        let a = DiscreteManifold::new(alloc::vec![f32::from_bits(0x7fc12345), -0.], 1, 2);
+        let ptr = a.buffer().as_ptr();
+        let b = a.on(Cpu).unwrap();
+        assert_eq!(b.buffer().as_ptr(), ptr);
+        assert_eq!((b.width(), b.height()), (1, 2));
+        assert_eq!(b.buffer()[0].to_bits(), 0x7fc12345);
+        assert_eq!(b.buffer()[1].to_bits(), 0x80000000);
+    }
+}

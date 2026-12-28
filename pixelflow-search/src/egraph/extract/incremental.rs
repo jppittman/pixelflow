@@ -22,6 +22,8 @@ use product::{Contribution, Counts, Packed, Product};
 pub(super) struct Frontier {
     pub(super) history: Option<Rejections>,
     regions: Option<Guards>,
+    uses: LiveTable<usize>,
+    ready: Vec<Candidate>,
     order: Vec<Live>,
     ends: Vec<usize>,
     scopes: Vec<Live>,
@@ -36,6 +38,19 @@ pub(super) struct Projection<W> {
     cut: LiveTable<usize>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct TrialPrice<W> {
+    pub(super) own: W,
+    pub(super) critical_path: usize,
+    pub(super) var: Variance,
+}
+
+pub(super) struct Trial<'a, W> {
+    pub(super) choice: Candidate,
+    pub(super) price: TrialPrice<W>,
+    pub(super) readers: &'a [Live],
+}
+
 impl Frontier {
     pub(super) fn new<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>(
         pass: &Settlement<'_, SharedPricer<'_, '_, C, T, R, W>>,
@@ -43,7 +58,33 @@ impl Frontier {
         history: Option<Rejections>,
     ) -> Self {
         let graph = pass.problem.graph();
-        let mut uses = graph.table(0usize);
+        let mut frontier = Self {
+            history: history.or_else(|| {
+                pass.pricer
+                    .policy()
+                    .evaluator
+                    .fixed_comparisons()
+                    .then(|| Rejections::new(graph))
+            }),
+            regions: None,
+            uses: graph.table(0usize),
+            ready: Vec::with_capacity(active.len()),
+            order: Vec::with_capacity(active.len()),
+            ends: Vec::new(),
+            scopes: Vec::new(),
+            edges: 0,
+        };
+        frontier.rebuild(pass, active);
+        frontier
+    }
+
+    pub(super) fn rebuild<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>(
+        &mut self,
+        pass: &Settlement<'_, SharedPricer<'_, '_, C, T, R, W>>,
+        active: &[Live],
+    ) {
+        let graph = pass.problem.graph();
+        self.uses.fill(0);
         let mut guarded = false;
         let mut reduction = false;
         for &id in active {
@@ -52,7 +93,7 @@ impl Frontier {
             reduction |= matches!(node, ENode::Reduce { .. });
             guarded |= node.op() == Some(OpKind::If);
             for child in graph.children(choice) {
-                uses[child.live] += 1;
+                self.uses[child.live] += 1;
             }
         }
         // Only static, nonnegative pricing is monotone in every
@@ -61,28 +102,35 @@ impl Frontier {
         // bound can exceed the budget, even during a rejected edit.
         let sets = &pass.pricer.sets;
         let dense = graph.len().saturating_mul(sets.words * size_of::<u64>());
-        let mut regions = (guarded
+        let want_regions = guarded
             && dense <= sets.budget
             && !reduction
             && !W::SIGNED
-            && pass.pricer.policy().evaluator.fixed_comparisons())
-        .then(|| Guards::new(graph));
-        let mut edges = 0;
-        let mut ready = Vec::with_capacity(active.len());
-        let mut order = Vec::with_capacity(active.len());
-        let mut ends = Vec::new();
-        let mut scopes = Vec::new();
-        ready.push(pass.chosen(graph.root_live()));
+            && pass.pricer.policy().evaluator.fixed_comparisons();
+        if want_regions {
+            match &mut self.regions {
+                Some(regions) => regions.reset(),
+                None => self.regions = Some(Guards::new(graph)),
+            }
+        } else {
+            self.regions = None;
+        }
+        self.edges = 0;
+        self.ready.clear();
+        self.order.clear();
+        self.ends.clear();
+        self.scopes.clear();
+        self.ready.push(pass.chosen(graph.root_live()));
         let mut start = 0;
-        while start < ready.len() {
+        while start < self.ready.len() {
             // Freeze the ready frontier before admitting successors. No
             // two sources of one product can depend on each other.
-            let end = ready.len();
+            let end = self.ready.len();
             for i in start..end {
-                let choice = ready[i];
+                let choice = self.ready[i];
                 let node = pass.problem.egraph().node(graph.node_id(choice));
                 let scoped = pass.pricer.scoped(choice, node);
-                if let Some(regions) = &mut regions {
+                if let Some(regions) = &mut self.regions {
                     let guard = if scoped {
                         regions.enclose(choice.live())
                     } else {
@@ -91,38 +139,24 @@ impl Frontier {
                     regions.visit(guard, graph.children(choice));
                 }
                 if scoped {
-                    scopes.push(choice.live());
-                    edges += settled(&pass.pricer.sets.reach, choice.live()).len();
+                    self.scopes.push(choice.live());
+                    self.edges += settled(&pass.pricer.sets.reach, choice.live()).len();
                 } else {
-                    order.push(choice.live());
-                    edges += graph.children(choice).len();
+                    self.order.push(choice.live());
+                    self.edges += graph.children(choice).len();
                 }
                 for child in graph.children(choice) {
-                    uses[child.live] -= 1;
-                    if uses[child.live] == 0 {
-                        ready.push(pass.chosen(child.live));
+                    self.uses[child.live] -= 1;
+                    if self.uses[child.live] == 0 {
+                        self.ready.push(pass.chosen(child.live));
                     }
                 }
             }
-            ends.push(order.len());
+            self.ends.push(self.order.len());
             start = end;
         }
-        assert_eq!(ready.len(), active.len(), "cyclic root projection");
-        scopes.reverse();
-        Self {
-            history: history.or_else(|| {
-                pass.pricer
-                    .policy()
-                    .evaluator
-                    .fixed_comparisons()
-                    .then(|| Rejections::new(graph))
-            }),
-            regions,
-            order,
-            ends,
-            edges,
-            scopes,
-        }
+        assert_eq!(self.ready.len(), active.len(), "cyclic root projection");
+        self.scopes.reverse();
     }
 
     // A guard proof can reject every alternative at a site. Choose a
@@ -130,21 +164,10 @@ impl Frontier {
     pub(super) fn schedule<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>(
         self,
         pass: &Settlement<'_, SharedPricer<'_, '_, C, T, R, W>>,
-        sites: &[(Live, Vec<Candidate>)],
+        sites: &[Live],
     ) -> Projection<W> {
         let graph = pass.problem.graph();
-        let schedule = pass.pricer.policy().demand;
-        let shape = demand::Shape {
-            active: self.order.len() + self.scopes.len(),
-            slots: graph.len(),
-            edges: self.edges,
-            sites: sites.len(),
-            reachable: sites
-                .iter()
-                .map(|(id, _)| settled(&pass.pricer.sets.reach, *id).len() as u128)
-                .sum(),
-        };
-        let plan = schedule.plan(shape);
+        let plan = self.plan(pass, sites);
         let product = match plan.traversal {
             Traversal::Incremental => {
                 Product::Delta(Counts::new(graph, &self, |id, kind, visit| {
@@ -160,6 +183,26 @@ impl Frontier {
             batch: plan.sites(),
             cut: graph.table(0),
         }
+    }
+
+    fn plan<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>(
+        &self,
+        pass: &Settlement<'_, SharedPricer<'_, '_, C, T, R, W>>,
+        sites: &[Live],
+    ) -> demand::Plan {
+        let graph = pass.problem.graph();
+        let schedule = pass.pricer.policy().demand;
+        let shape = demand::Shape {
+            active: self.order.len() + self.scopes.len(),
+            slots: graph.len(),
+            edges: self.edges,
+            sites: sites.len(),
+            reachable: sites
+                .iter()
+                .map(|id| settled(&pass.pricer.sets.reach, *id).len() as u128)
+                .sum(),
+        };
+        schedule.plan(shape)
     }
 
     pub(super) fn remaining<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>(
@@ -183,7 +226,7 @@ impl Frontier {
                 pending.push(choice);
             } else {
                 #[cfg(test)]
-                if pass.pricer.dp.rec.verify_rejection() {
+                if pass.pricer.state.verify_rejection() {
                     let (path, work) = pass.replay(choice);
                     let old = pass.best[pass.problem.graph().root_live()].expect("root").0;
                     assert!(
@@ -216,10 +259,51 @@ impl<W: Work> Projection<W> {
         self.batch
     }
 
+    pub(super) fn invalidate_readers(&mut self, readers: impl Iterator<Item = Live>) {
+        if let Some(guards) = &mut self.guards {
+            guards.invalidate(readers);
+        }
+    }
+
+    pub(super) fn clear_scopes(&mut self) {
+        if let Some(guards) = &mut self.guards {
+            guards.clear_scopes();
+        }
+    }
+
+    pub(super) fn reconfigure<C: CostFunction, T: TieBreak, R: StageRecorder>(
+        &mut self,
+        pass: &Settlement<'_, SharedPricer<'_, '_, C, T, R, W>>,
+        sites: &[Live],
+    ) {
+        let graph = pass.problem.graph();
+        let plan = self.frontier.plan(pass, sites);
+        match (&mut self.product, plan.traversal) {
+            (Product::Delta(counts), Traversal::Incremental) => {
+                counts.rebuild(graph, &self.frontier, |id, kind, visit| {
+                    pass.forward(id, kind, visit)
+                });
+            }
+            (Product::Full(packed), Traversal::Dense | Traversal::Sparse) => {
+                packed.reconfigure(graph.len(), plan);
+            }
+            (_, Traversal::Incremental) => {
+                self.product =
+                    Product::Delta(Counts::new(graph, &self.frontier, |id, kind, visit| {
+                        pass.forward(id, kind, visit)
+                    }));
+            }
+            _ => {
+                self.product = Product::Full(Packed::new(graph.len(), plan));
+            }
+        }
+        self.batch = plan.sites();
+    }
+
     pub(super) fn project<C: CostFunction, T: TieBreak, R: StageRecorder>(
         &mut self,
         pass: &Settlement<'_, SharedPricer<'_, '_, C, T, R, W>>,
-        batch: &[(Live, Vec<Candidate>)],
+        batch: &[Live],
     ) {
         let graph = pass.problem.graph();
         // If the root is scoped, every non-root trial propagates its
@@ -230,7 +314,7 @@ impl<W: Work> Projection<W> {
         assert!(!batch.is_empty() && batch.len() <= self.batch);
         match &mut self.product {
             Product::Delta(counts) => counts.cut(
-                batch[0].0,
+                batch[0],
                 |id| {
                     let choice = pass.chosen(id);
                     pass.pricer
@@ -239,9 +323,9 @@ impl<W: Work> Projection<W> {
                 |id, kind, visit| pass.forward(id, kind, visit),
             ),
             Product::Full(product) => {
-                for (i, (id, _)) in batch.iter().enumerate() {
-                    assert_eq!(self.cut[*id], 0, "duplicate trial site");
-                    self.cut[*id] = i + 1;
+                for (i, &id) in batch.iter().enumerate() {
+                    assert_eq!(self.cut[id], 0, "duplicate trial site");
+                    self.cut[id] = i + 1;
                 }
                 product.start(graph.root_live(), batch.len());
                 let mut start = 0;
@@ -256,8 +340,8 @@ impl<W: Work> Projection<W> {
                 product.push(&self.frontier.scopes, &self.cut, |id, visit| {
                     pass.forward(id, Contribution::Export, visit)
                 });
-                for (id, _) in batch {
-                    self.cut[*id] = 0;
+                for &id in batch {
+                    self.cut[id] = 0;
                 }
             }
         }
@@ -265,6 +349,21 @@ impl<W: Work> Projection<W> {
 }
 
 impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> SharedPricer<'_, '_, C, T, R, W> {
+    pub(super) fn is_scoped(&self, choice: Candidate, node: &ENode) -> bool {
+        self.scoped(choice, node)
+    }
+
+    pub(super) fn trial_price(&self, choice: Candidate, node: &ENode) -> TrialPrice<W> {
+        let twin = self.state.literal_twin(node);
+        let form = twin.as_ref().unwrap_or(node);
+        let (own, critical_path, var, _) = self.state.local(choice, node, form);
+        TrialPrice {
+            own,
+            critical_path,
+            var,
+        }
+    }
+
     fn scoped(&self, choice: Candidate, node: &ENode) -> bool {
         matches!(node, ENode::Reduce { .. }) || self.if_operands(choice, node).is_some()
     }
@@ -272,9 +371,12 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> SharedPricer<'_, '
     /// A freshly priced scope has already put exactly the exported members
     /// in scratch. A plain candidate exposes the union of its operands.
     fn exports(&self, choice: Candidate, mut enter: impl FnMut(Live)) {
-        let graph = self.problem.graph();
+        let graph = self.state.problem.graph();
         let mut push = |m: u32| enter(Live::from_index(m as usize));
-        if self.scoped(choice, self.problem.egraph().node(graph.node_id(choice))) {
+        if self.scoped(
+            choice,
+            self.state.problem.egraph().node(graph.node_id(choice)),
+        ) {
             self.sets.scratch.iter().copied().for_each(push);
         } else {
             for child in graph.children(choice) {
@@ -329,11 +431,11 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
         &mut self,
         panel: &mut Projection<W>,
         lane: usize,
-        Edit {
+        Trial {
             choice,
             price,
             readers,
-        }: Edit<'_, W>,
+        }: Trial<'_, W>,
     ) -> Option<bool> {
         let graph = self.problem.graph();
         let root = graph.root_live();
@@ -358,7 +460,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                     // The step must use the same binder classification and count.
                     if price.var != self.best[choice.live()].expect("settled class").0.var
                         || self.problem.egraph().node(graph.node_id(choice)).literal()
-                            != self.pricer.chosen[choice.class().index()]
+                            != self.pricer.state.chosen_literal(choice.class())
                     {
                         return None;
                     }
@@ -429,7 +531,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             };
             if floor >= before.key {
                 #[cfg(test)]
-                if self.pricer.dp.rec.verify_increment() {
+                if self.pricer.state.verify_increment() {
                     let (actual, total) = self.replay(choice);
                     assert_eq!(work.prior(), total.prior(), "cut work vs full replay");
                     assert!(path_floor <= actual, "critical path bound exceeds replay");
@@ -439,27 +541,24 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
         }
         let old = self.chosen(choice.live());
         let old_shape = self.problem.egraph().node(graph.node_id(old)).shape();
-        if let Some(kinds) = &mut self.pricer.kinds {
-            kinds[choice.live()] = self.problem.egraph().node(graph.node_id(choice)).shape();
-        }
+        self.pricer.state.set_kind(
+            choice.live(),
+            self.problem.egraph().node(graph.node_id(choice)).shape(),
+        );
         let mut own = price.own;
         let mut cp = price.critical_path;
         let mut var = price.var;
         let mut complete = true;
         let mut dominated = false;
-        for &id in readers {
+        let mut visited = 0;
+        for (idx, &id) in readers.iter().enumerate() {
             if id != choice.live() {
                 let parent = self.chosen(id);
                 let node = self.problem.egraph().node(graph.node_id(parent));
-                let twin = node.literal_twin(|class| {
-                    self.pricer.chosen[self.problem.egraph().find(class).index()]
-                });
-                let form = twin.as_ref().unwrap_or(node);
                 let original = self.best[id].expect("settled ancestor").0;
-                if stable
-                    && original.critical_path != usize::MAX
-                    && !self.pricer.scoped(parent, node)
-                {
+                let is_scoped = self.pricer.scoped(parent, node);
+                let twin;
+                let form = if stable && original.critical_path != usize::MAX && !is_scoped {
                     // No intrinsic cost has changed. Recover the latency of the
                     // operation from the settled max-plus path. Scoped operations
                     // include work from their arms or body, so reprice those.
@@ -468,15 +567,18 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                     for input in self.problem.operands(parent, node) {
                         old_max =
                             old_max.max(self.best[input].expect("settled operand").0.critical_path);
-                        new_max =
-                            new_max.max(self.pricer.critical_path[input].expect("priced operand"));
+                        new_max = new_max.max(self.pricer.state.critical_path(input));
                     }
                     own = original.own;
                     var = original.var;
                     cp = (original.critical_path - old_max).saturating_add(new_max);
+                    node
                 } else {
-                    (own, cp, var, _) = self.pricer.local(parent, node, form);
-                }
+                    twin = self.pricer.state.literal_twin(node);
+                    let form = twin.as_ref().unwrap_or(node);
+                    (own, cp, var, _) = self.pricer.state.local(parent, node, form);
+                    form
+                };
                 if let Some(delta) = &mut overlay {
                     let Some(updated) = delta.propagate(
                         self.pricer,
@@ -507,17 +609,25 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                 lost = lost.add(self.pricer.sets.own[id]);
                 gained = gained.add(own);
             }
-            self.pricer.critical_path[id] = Some(cp);
-            self.pricer.var[graph.class(id).index()] = var;
+            self.pricer.state.set_facts(id, cp, var);
+            visited = idx + 1;
+            if dominated && !R::READERS {
+                #[cfg(test)]
+                let verify = self.pricer.state.verify_increment();
+                #[cfg(not(test))]
+                let verify = false;
+                if !verify {
+                    break;
+                }
+            }
         }
-        for &id in readers {
+        for &id in &readers[..visited] {
             let prior = self.best[id].expect("settled reader").0;
-            self.pricer.critical_path[id] = Some(prior.critical_path);
-            self.pricer.var[graph.class(id).index()] = prior.var;
+            self.pricer
+                .state
+                .set_facts(id, prior.critical_path, prior.var);
         }
-        if let Some(kinds) = &mut self.pricer.kinds {
-            kinds[choice.live()] = old_shape;
-        }
+        self.pricer.state.set_kind(choice.live(), old_shape);
         if !complete {
             return None;
         }
@@ -531,6 +641,11 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                     graph.slot(choice),
                     boundary.expect("dominates through a guard"),
                 );
+            if !R::READERS && visited < readers.len() {
+                #[cfg(test)]
+                self.pricer.state.record_early_exit();
+                return Some(false);
+            }
         }
         if R::READERS {
             // The proof above determines the budget on subsequent sweeps.
@@ -542,20 +657,25 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             None => before.cost.remove(lost).add(gained),
         };
         let root_choice = self.chosen(root);
-        let quote = self.pricer.dp.priced(
+        let evaluations = self
+            .pricer
+            .state
+            .dp
+            .costs
+            .evaluations(self.pricer.state.dp.shape, var);
+        let quote = self.pricer.state.priced(
             CostScale::Dag,
             root_choice,
-            self.problem,
             Estimate {
                 cost,
                 critical_path: cp,
                 own,
                 var,
-                evaluations: self.pricer.dp.costs.evaluations(self.pricer.dp.shape, var),
+                evaluations,
             },
         );
         #[cfg(test)]
-        if self.pricer.dp.rec.verify_increment() {
+        if self.pricer.state.verify_increment() {
             self.verify_trial(choice, quote);
         }
         if dominated {
@@ -590,7 +710,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                 self.chosen(id).idx()
             })
         });
-        let dp = &self.pricer.dp;
+        let dp = &self.pricer.state.dp;
         let (actual, _, dag) = picked.price_work::<W, _>(self.problem, dp.costs, |v| {
             dp.costs.evaluations(dp.shape, v)
         });

@@ -217,6 +217,16 @@ impl StageRecorder for CheckEach {
     }
 }
 
+#[derive(Default)]
+struct CountEarlyExits(usize);
+impl StageRecorder for CountEarlyExits {
+    const READERS: bool = false;
+    fn candidate(&mut self, _: EClassId, _: usize, _: &Priced) {}
+    fn record_early_exit(&mut self) {
+        self.0 += 1;
+    }
+}
+
 fn compare_refinements(g: &EGraph, root: EClassId, prices: &CostModel) -> usize {
     let frozen = Frozen::new(g.as_frozen(), g.find(root));
     let problem = frozen.problem();
@@ -230,7 +240,8 @@ fn compare_refinements(g: &EGraph, root: EClassId, prices: &CostModel) -> usize 
     .unwrap();
     let mut reused_per_schedule = None;
     // Reprice the same unmodified graph. Verify both every trial and
-    // the final selection against rollback through full settlement.
+    // the final selection against rollback through full settlement,
+    // including the shipped early-exit path (verify_increment == false).
     for schedule in crate::contraction::rows::demand::controls() {
         let mut prices = prices.clone();
         prices.extraction.demand = schedule;
@@ -246,6 +257,16 @@ fn compare_refinements(g: &EGraph, root: EClassId, prices: &CostModel) -> usize 
         assert_eq!(packed.root_cost, full.root_cost);
         assert_eq!(packed.root_adjustment, full.root_adjustment);
         assert_eq!(packed.root_critical_path, full.root_critical_path);
+
+        let mut shipped_dp = Dp::new(&prices, shape, Insertion, ());
+        let shipped = shared_dag_dp_pass(problem, &mut shipped_dp, usize::MAX)
+            .outcome
+            .unwrap();
+        assert_eq!(shipped.choices, full.choices);
+        assert_eq!(shipped.selection, full.selection);
+        assert_eq!(shipped.root_cost, full.root_cost);
+        assert_eq!(shipped.root_adjustment, full.root_adjustment);
+        assert_eq!(shipped.root_critical_path, full.root_critical_path);
     }
     reused_per_schedule.expect("tested a demand schedule")
 }
@@ -434,6 +455,35 @@ fn guarded_rejections_survive_only_independent_edits() {
 }
 
 #[test]
+fn dominated_guard_early_exit_matches_full_walk() {
+    let (graph, guarded, _, prices) = guarded_sites();
+    let frozen = Frozen::new(graph.as_frozen(), graph.find(guarded));
+    let problem = frozen.problem();
+    let shape = LatticeShape::new([127, 31]);
+    let full = shared_dag_dp_pass(
+        problem,
+        &mut Dp::new(&prices, shape, Insertion, RecordReaders),
+        usize::MAX,
+    )
+    .outcome
+    .unwrap();
+    let mut dp = Dp::new(&prices, shape, Insertion, CountEarlyExits::default());
+    let early = shared_dag_dp_pass(problem, &mut dp, usize::MAX)
+        .outcome
+        .unwrap();
+    let CountEarlyExits(exits) = dp.into_recorder();
+    assert!(
+        exits > 0,
+        "shipped early-exit path must trigger on dominated guarded trials"
+    );
+    assert_eq!(early.choices, full.choices);
+    assert_eq!(early.selection, full.selection);
+    assert_eq!(early.root_cost, full.root_cost);
+    assert_eq!(early.root_adjustment, full.root_adjustment);
+    assert_eq!(early.root_critical_path, full.root_critical_path);
+}
+
+#[test]
 fn recording_rejections_preserves_the_last_extraction_credit() {
     use std::sync::{
         Arc,
@@ -480,5 +530,69 @@ fn recording_rejections_preserves_the_last_extraction_credit() {
             assert_eq!(unobserved.choices, replay.choices);
             assert_eq!(unobserved.dag_cost, replay.dag_cost);
         }
+    }
+}
+
+#[test]
+fn rejected_swap_restores_facts_before_following_quote() {
+    use crate::runtime::interactions::encode;
+
+    // `site` settles on `Abs(x)` (Variance::X). Its first alternative changes
+    // both variance (to X|Y) and critical path before being rejected; the
+    // second alternative (`Max(x, neg)`) is quoted immediately afterward and
+    // wins only when the root's shared `neg` is priced against restored facts.
+    let mut graph = EGraph::new();
+    let x = graph.add(ENode::Var(0));
+    let y = graph.add(ENode::Var(1));
+    let sub_yy = graph.add(ENode::apply(OpKind::Sub, &[y, y]));
+    let neg = graph.add(ENode::apply(OpKind::Neg, &[x]));
+    let abs = graph.add(ENode::apply(OpKind::Abs, &[x]));
+    let rejected = graph.add(ENode::apply(OpKind::Add, &[neg, sub_yy]));
+    let second = graph.add(ENode::apply(OpKind::Max, &[x, neg]));
+    let site = graph.union(abs, rejected);
+    let site = graph.union(site, second);
+    let parent = graph.add(ENode::apply(OpKind::Add, &[site, x]));
+    let root = graph.add(ENode::apply(OpKind::Add, &[parent, neg]));
+    graph.rebuild();
+
+    let mut base = costs();
+    base.set_cost(OpKind::Max, 1);
+    base.set_cost(OpKind::Sub, 1);
+
+    let signed = decision::SearchModel::from_cost_model(base.clone()).with_interactions(
+        [
+            (encode((OpKind::Abs, OpKind::Add, 0)), 3),
+            (encode((OpKind::Max, OpKind::Add, 0)), -2),
+            (encode((OpKind::Add, OpKind::Add, 0)), 5),
+        ]
+        .into_iter()
+        .collect(),
+    );
+
+    let shape = LatticeShape::new([127, 31]);
+    let frozen = Frozen::new(graph.as_frozen(), graph.find(root));
+    let problem = frozen.problem();
+
+    for prices in [&base, &signed.costs] {
+        compare_refinements(&graph, root, prices);
+        let mut dp = Dp::new(prices, shape, Insertion, CheckEach::default());
+        let outcome = shared_dag_dp_pass(problem, &mut dp, usize::MAX)
+            .outcome
+            .unwrap();
+        let CheckEach(verified_quotes, _) = dp.into_recorder();
+        assert!(
+            verified_quotes >= 2,
+            "expected both the rejected swap and the following quote to be verified, got {verified_quotes}"
+        );
+        let (arena, id) = outcome.selection.to_arena(graph.as_frozen());
+        let saw_max = outcome
+            .selection
+            .picks()
+            .any(|(_, node_id)| graph.as_frozen().node(node_id).op() == Some(OpKind::Max));
+        assert!(
+            saw_max,
+            "following quote should win after rejected swap rollback"
+        );
+        assert_eq!(arena.at(id).kind(), OpKind::Add);
     }
 }

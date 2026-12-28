@@ -1,8 +1,6 @@
 # Signatures that predate scripts/check_signatures.py: path, function, rule.
 # This list only shrinks. Fix one, then drop its line with
 # `python3 scripts/check_signatures.py --update-baseline`.
-actor-scheduler/src/mealy.rs new_with_lanes arguments
-actor-scheduler/src/mealy.rs routed arguments
 core-term/src/term/emulator/key_translator.rs translate_key_input arguments
 core-term/src/term/emulator/mouse.rs encode_sgr arguments
 core-term/src/term/screen.rs clear_line_segment like
@@ -194,22 +192,17 @@ pixelflow-graphics/src/ui/paint.rs progress_color arguments
 pixelflow-graphics/src/ui/paint.rs progress_color like
 pixelflow-graphics/src/unit.rs ramp like
 pixelflow-graphics/src/unit.rs smooth like
-pixelflow-graphics/src/vector/loop_blinn/footprint.rs box_piece arguments
 pixelflow-graphics/src/vector/loop_blinn/footprint.rs coverage_with arguments
-pixelflow-graphics/src/vector/loop_blinn/footprint.rs inv_det arguments
-pixelflow-graphics/src/vector/loop_blinn/footprint.rs inv_det like
-pixelflow-graphics/src/vector/loop_blinn/footprint.rs mask_to_bounds arguments
-pixelflow-graphics/src/vector/loop_blinn/footprint.rs mask_to_bounds like
-pixelflow-graphics/src/vector/loop_blinn/footprint.rs monotone_root like
-pixelflow-graphics/src/vector/loop_blinn/footprint.rs smooth_eval arguments
-pixelflow-graphics/src/vector/loop_blinn/footprint.rs smooth_eval like
-pixelflow-graphics/src/vector/loop_blinn/footprint.rs smooth_piece arguments
-pixelflow-graphics/src/vector/loop_blinn/footprint.rs stokes_piece_box arguments
-pixelflow-graphics/src/vector/loop_blinn/footprint.rs stokes_piece_box like
-pixelflow-graphics/src/vector/loop_blinn/footprint.rs stokes_piece_smooth arguments
-pixelflow-graphics/src/vector/loop_blinn/footprint.rs stokes_piece_smooth like
-pixelflow-graphics/src/vector/loop_blinn/program.rs monotone_root like
-pixelflow-graphics/src/vector/loop_blinn/program.rs slope_through like
+pixelflow-graphics/src/vector/loop_blinn/formula.rs inv_det arguments
+pixelflow-graphics/src/vector/loop_blinn/formula.rs inv_det like
+pixelflow-graphics/src/vector/loop_blinn/formula.rs mask_to_bounds arguments
+pixelflow-graphics/src/vector/loop_blinn/formula.rs mask_to_bounds like
+pixelflow-graphics/src/vector/loop_blinn/formula.rs piece_term arguments
+pixelflow-graphics/src/vector/loop_blinn/formula.rs piece_term like
+pixelflow-graphics/src/vector/loop_blinn/formula.rs stokes_piece_box arguments
+pixelflow-graphics/src/vector/loop_blinn/formula.rs stokes_piece_box like
+pixelflow-graphics/src/vector/loop_blinn/formula.rs stokes_piece_smooth arguments
+pixelflow-graphics/src/vector/loop_blinn/formula.rs stokes_piece_smooth like
 pixelflow-graphics/src/vector/monotone.rs split like
 pixelflow-graphics/src/vector/outline.rs cubic_to like
 pixelflow-graphics/src/vector/outline.rs push_cubic_as_quads arguments
@@ -461,7 +454,6 @@ pixelflow-search/src/nnue/mod.rs pattern_match_arena arguments
 pixelflow-search/src/nnue/mod.rs substitute_template_arena arguments
 pixelflow-search/src/representation.rs select_with arguments
 pixelflow-search/src/runtime.rs products arguments
-pixelflow-search/src/runtime.rs restore_names arguments
 pixelflow-search/src/runtime/temporal.rs extract_with_search arguments
 pixelflow-search/src/runtime/temporal.rs plane_horizon arguments
 pixelflow-search/src/runtime/tiles.rs discover_with_search arguments

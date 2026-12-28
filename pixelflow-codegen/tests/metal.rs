@@ -215,6 +215,39 @@ fn packed_rows_preserve_word_payloads() {
     assert_eq!(code.collapse().unwrap(), [b[0], b[31], b[0] ^ b[31]]);
 }
 
+#[test]
+fn shared_packed_rows_rebind_without_capturing_host_slices() {
+    use pixelflow_codegen::metal::{Plane, Staged};
+    use pixelflow_ir::{
+        arena::{BufferDecl, BufferIdentity},
+        contraction::PackedRows,
+    };
+    let left = BufferDecl {
+        id: BufferIdentity::mint(),
+        width: 1,
+        height: 3,
+    };
+    let right = BufferDecl {
+        id: BufferIdentity::mint(),
+        width: 1,
+        height: 32,
+    };
+    let mut code = Staged::packed(PackedRows::new(left, right).unwrap()).unwrap();
+    let a = Plane::from_words([1, 3], |w| w.copy_from_slice(&[1, 1 << 31, 0x80000001])).unwrap();
+    for first in [0x7fc12345, 0x80000000] {
+        let b = Plane::from_words([1, 32], |w| {
+            w.fill(0);
+            w[0] = first;
+            w[31] = u32::MAX;
+        })
+        .unwrap();
+        assert_eq!(
+            code.collapse(&[(right, &b), (left, &a)]).unwrap(),
+            [first, u32::MAX, !first]
+        );
+    }
+}
+
 /// Evaluate a 1-argument kernel at arbitrary `f32` inputs on Metal by feeding
 /// inputs from a 1D table indexed by `X`.
 fn metal_eval_1d(inputs: &[f32], build: impl FnOnce(Kernel) -> Kernel) -> Vec<f32> {

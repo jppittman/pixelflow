@@ -17,7 +17,7 @@
 //! # Status
 //!
 //! Prototype. This module proves the runtime semantics (stage → partial flush → park →
-//! resume, self-port yield, and Control/Management/Data priority) by hand, before the
+//! resume, and Control/Management/Data priority) by hand, before the
 //! `troupe!`/typed-handle macros are retargeted to generate the port structs. It is additive:
 //! the existing [`Actor`](crate::Actor) / [`ActorScheduler`](crate::ActorScheduler) path is
 //! untouched.
@@ -28,39 +28,30 @@
 //! |-------|------|
 //! | [`Transducer`] | The actor: one step per input, `(state, input) → (state, output)` |
 //! | [`Wiring`] | Where the output ports go. Delivers set ports; leaves blocked ones in place |
-//! | [`Node`] | Scheduler-side: actor + three lanes + wiring + the parked outbox |
+//! | [`Node`] | Scheduler-side: actor + inbox + wiring + the parked outbox |
 //!
 //! Splitting `Transducer` from `Wiring` is what makes the step pure: the actor produces
 //! *values* and never holds a sender, so it is table-testable with no scheduler in the loop.
 //!
 //! # Priority
 //!
-//! `Node` drains its three lanes in the same Control > Management > Data order, with the same
-//! burst-limit ratio, as [`ActorScheduler`](crate::ActorScheduler)'s `handle_wake` — ported,
-//! not redesigned, because a green actor that needs input responsiveness under load has
-//! exactly the same starvation hazard a dedicated-thread one does. The only difference is
-//! granularity: the OS-thread scheduler drains a whole burst per wake; `Node::poll` drains one
-//! message per call, so a green actor sharing a [`Host`](crate::Host) with others never holds
-//! the worker for longer than one step.
-//!
-//! # Yielding
-//!
-//! A port addressed to the actor's own inbox is the yield. Emitting a continuation to
-//! yourself and returning lets the scheduler run everyone else before feeding you your own
-//! message back. No coroutine, no `async`, no program counter — just a self-edge.
+//! Priority belongs to the inbox. [`Lanes::by_priority`] makes one [`Inbox`] of three lanes,
+//! taking Control, Management, Control, then Data, with the burst limits of
+//! [`ActorScheduler`](crate::ActorScheduler). A [`Node`] takes one message per poll, so a
+//! mailbox in a [`RunQueue`](crate::RunQueue) never holds a worker for longer than one step
+//! while others wait.
 
 use std::marker::PhantomData;
 
 use crate::HandlerError;
 use crate::SchedulerParams;
 use crate::spsc::{SpscSender, TryRecvError, TrySendError};
-use crate::{ActorStatus, SystemStatus};
 
 // ────────────────────────────────────────────────────────────────────────────
 // The actor
 // ────────────────────────────────────────────────────────────────────────────
 
-/// A Mealy machine on three priority lanes: one input symbol in, one output word out, state
+/// A Mealy machine: one input symbol in, one output word out, state
 /// mutated in place.
 ///
 /// It is Mealy rather than Moore because the output is a function of state *and* input —
@@ -122,7 +113,7 @@ impl<A: Transducer, B: Transducer<Input = A::Output>> Transducer for Then<A, B> 
     }
 }
 
-/// A scheduler can expose lane identity when a consumer explicitly requests it.
+/// A message and the lane it came in on.
 #[derive(Debug)]
 pub enum Lane<C, M, D> {
     /// High-priority input.
@@ -132,19 +123,6 @@ pub enum Lane<C, M, D> {
     /// Normal input.
     Data(D),
 }
-
-/// Map the scheduler's three independent message types into the machine's vocabulary.
-pub struct Routes<C, M, D, I> {
-    /// Lift a control message.
-    pub control: fn(C) -> I,
-    /// Lift a management message.
-    pub management: fn(M) -> I,
-    /// Lift a data message.
-    pub data: fn(D) -> I,
-}
-/// Optional native event source installed on a dedicated driver.
-pub type OsStep<T> =
-    fn(&mut T, SystemStatus) -> Result<(<T as Transducer>::Output, ActorStatus), HandlerError>;
 
 /// Whether an output word was fully delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,9 +163,13 @@ pub trait Wiring {
 /// A target a port can be delivered to: try once, hand the message back on refusal.
 ///
 /// The scheduler owns send policy — a caller names a *target* (a lane's [`SpscSender`], an
-/// [`ActorHandle`](crate::ActorHandle), a [`GreenSender`](crate::host::GreenSender)), never a
+/// [`ActorHandle`](crate::ActorHandle), a [`GreenSender`](crate::GreenSender)), never a
 /// policy — so this is one trait implemented for each transport rather than three `send_port`-shaped
 /// functions, one per target kind.
+///
+/// A mailbox whose message comes back [`Full`](TrySendError::Full) rests until the target has
+/// room. The rings of [`crate::spsc`] see to that wake. A transport of another kind that can be
+/// full must wake its sender itself.
 pub trait PortTarget<T> {
     /// Try once. Hand the message back on refusal — the target was full or gone.
     fn try_deliver(&self, msg: T) -> Result<(), TrySendError<T>>;
@@ -302,12 +284,8 @@ impl<T> Inbox for crate::spsc::SpscReceiver<T> {
 
 /// An inbox with no producer: always reports [`TryRecvError::Disconnected`].
 ///
-/// Stands in for a lane a [`Transducer`] does not use, so [`Node::new`] can wire a data-only
-/// actor without a real control or management channel. Disconnected, not merely empty, is the
-/// honest state — there is not, and will never be, a sender for this lane — and it is what
-/// makes [`Node`]'s halt condition ("every lane disconnected") correct for a single-lane actor:
-/// it reduces to exactly "the data lane disconnected," since control/management already report
-/// disconnected unconditionally.
+/// Stands in for one of the [`Lanes`] an actor does not use. Disconnected, not merely empty:
+/// there will never be a sender, so the lanes that do have one decide when the actor halts.
 pub struct NoLane<T>(PhantomData<T>);
 
 impl<T> NoLane<T> {
@@ -332,35 +310,30 @@ impl<T> Inbox for NoLane<T> {
     }
 }
 
-/// Which of the three lanes [`Node::poll`] is currently favoring, and for how long, before it
-/// rotates to the next.
-///
-/// Mirrors `ActorScheduler::handle_wake`'s exact cycle — control (half budget) → management
-/// (full budget) → control (half budget again) → data (full budget) — ported to run one
-/// message at a time across many `poll()` calls instead of batched into one call. Control gets
-/// two turns per cycle so that anything arriving while management is favored is still seen
-/// promptly, without giving control the whole cycle and starving data.
+/// Which lane is favored. Control has two turns a lap, so a control message that arrives
+/// during the management turn is seen before data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Slot {
+enum Turn {
     Control1,
     Management,
     Control2,
     Data,
 }
 
-impl Slot {
+impl Turn {
+    const PER_LAP: usize = 4;
+
     fn next(self) -> Self {
         match self {
-            Slot::Control1 => Slot::Management,
-            Slot::Management => Slot::Control2,
-            Slot::Control2 => Slot::Data,
-            Slot::Data => Slot::Control1,
+            Turn::Control1 => Turn::Management,
+            Turn::Management => Turn::Control2,
+            Turn::Control2 => Turn::Data,
+            Turn::Data => Turn::Control1,
         }
     }
 }
 
-/// The three inbox lanes a lane-aware [`Node`] reads from, bundled so
-/// [`Node::new_with_lanes`] takes one argument instead of three.
+/// Three inboxes, one for each priority.
 pub struct Lanes<RC, RM, RD> {
     /// Highest priority.
     pub control: RC,
@@ -370,134 +343,106 @@ pub struct Lanes<RC, RM, RD> {
     pub data: RD,
 }
 
-/// The scheduler side of one actor: the machine, its three lanes, its wiring, and its outbox.
-///
-/// The outbox is the entire suspension state. Because a step runs to completion, a parked
-/// actor's `self` is always consistent — there is no half-finished handler to resume, only
-/// undelivered messages to retry. That is why this design needs no coroutine machinery.
-///
-/// `RC`/`RM` default to [`NoLane`] — a data-only actor is `Node<T, W, RD>`, exactly the call
-/// shape every single-lane actor already uses. A lane-aware actor spells out all five
-/// parameters (or, in practice, just calls [`Node::new_with_lanes`] and lets inference fill
-/// them in).
-pub struct Node<
-    T: Transducer,
-    W: Wiring<Out = T::Output>,
-    RD: Inbox,
-    RC: Inbox = NoLane<!>,
-    RM: Inbox = NoLane<!>,
-> {
-    actor: T,
-    routes: Routes<RC::Item, RM::Item, RD::Item, T::Input>,
-    resume: fn(&mut T::Output) -> Option<T::Input>,
-    os: Option<OsStep<T>>,
-    control: RC,
-    management: RM,
-    data: RD,
-    wiring: W,
-    /// Undelivered ports from the last step. `Some` means parked.
-    outbox: Option<T::Output>,
-    /// The self-addressed continuation: capacity exactly one, drained before any lane.
+impl<RC: Inbox, RM: Inbox, RD: Inbox> Lanes<RC, RM, RD> {
+    /// One inbox that takes from the lanes in priority order.
     ///
-    /// This is the whole of the deadlock argument. A step consumes at most one continuation
-    /// and produces at most one (the output word has a single slot per port), and the slot is
-    /// emptied immediately before the step that could refill it — so it can never be full
-    /// when written, can never block, and can never park. A self-edge routed through a
-    /// *queue* instead would deadlock the moment that queue filled: the only actor that can
-    /// drain it is the one parked on writing to it.
-    continuation: Option<T::Input>,
-    /// Steps taken. Lets tests assert that a parked actor is genuinely not stepped.
-    steps: u64,
-    /// Current position in the control/management/control/data cycle.
-    slot: Slot,
-    /// Messages taken in the current `slot` visit, toward that slot's limit.
-    slot_progress: usize,
-    control_half_limit: usize,
+    /// Each lane keeps its turn for at most its burst limit in `params`, so no backlog starves
+    /// another lane.
+    #[must_use]
+    pub fn by_priority(self, params: SchedulerParams) -> Prioritized<RC, RM, RD> {
+        Prioritized {
+            lanes: self,
+            turn: Turn::Control1,
+            taken: 0,
+            control_limit: (params.control_burst_limit() / 2).max(1),
+            management_limit: params.management_burst_limit().max(1),
+            data_limit: params.default_data_burst_limit.max(1),
+        }
+    }
+}
+
+/// [`Lanes`] read in priority order. Made by [`Lanes::by_priority`].
+pub struct Prioritized<RC, RM, RD> {
+    lanes: Lanes<RC, RM, RD>,
+    turn: Turn,
+    /// Messages taken in this turn. Always below the turn's limit between calls: a spent turn
+    /// ends at once, so one lap in [`Inbox::take`] always looks at every lane.
+    taken: usize,
+    /// Half the control burst, because control has two turns a lap.
+    control_limit: usize,
     management_limit: usize,
     data_limit: usize,
 }
 
-impl<T, W, RD, RC, RM> Node<T, W, RD, RC, RM>
+impl<RC, RM, RD> Prioritized<RC, RM, RD> {
+    fn end_turn(&mut self) {
+        self.turn = self.turn.next();
+        self.taken = 0;
+    }
+}
+
+impl<RC: Inbox, RM: Inbox, RD: Inbox> Inbox for Prioritized<RC, RM, RD> {
+    type Item = Lane<RC::Item, RM::Item, RD::Item>;
+
+    /// Disconnected only once every lane is.
+    fn take(&mut self) -> Result<Self::Item, TryRecvError> {
+        let mut nothing = TryRecvError::Disconnected;
+        for _ in 0..Turn::PER_LAP {
+            let (limit, next) = match self.turn {
+                Turn::Control1 | Turn::Control2 => (
+                    self.control_limit,
+                    self.lanes.control.take().map(Lane::Control),
+                ),
+                Turn::Management => (
+                    self.management_limit,
+                    self.lanes.management.take().map(Lane::Management),
+                ),
+                Turn::Data => (self.data_limit, self.lanes.data.take().map(Lane::Data)),
+            };
+            match next {
+                Ok(msg) => {
+                    self.taken += 1;
+                    if self.taken >= limit {
+                        self.end_turn();
+                    }
+                    return Ok(msg);
+                }
+                Err(TryRecvError::Empty) => nothing = TryRecvError::Empty,
+                Err(TryRecvError::Disconnected) => {}
+            }
+            self.end_turn();
+        }
+        Err(nothing)
+    }
+}
+
+/// The scheduler side of one actor: the machine, its inbox, its wiring, and its outbox.
+///
+/// The outbox is the entire suspension state. Because a step runs to completion, a parked
+/// actor's `self` is always consistent — there is no half-finished handler to resume, only
+/// undelivered messages to retry. That is why this design needs no coroutine machinery.
+pub struct Node<T: Transducer, W, I> {
+    actor: T,
+    inbox: I,
+    wiring: W,
+    /// Undelivered ports from the last step. `Some` means parked.
+    outbox: Option<T::Output>,
+}
+
+impl<T, W, I> Node<T, W, I>
 where
     T: Transducer,
     W: Wiring<Out = T::Output>,
-    RD: Inbox,
-    RC: Inbox,
-    RM: Inbox,
+    I: Inbox<Item = T::Input>,
 {
-    /// Extract a self-addressed input before delivering external effects.
-    pub fn with_continuation(mut self, resume: fn(&mut T::Output) -> Option<T::Input>) -> Self {
-        self.resume = resume;
-        self
-    }
-    /// Install an OS bridge for dedicated execution. Green hosts never poll it.
-    pub fn with_os(mut self, os: OsStep<T>) -> Self {
-        self.os = Some(os);
-        self
-    }
-
-    /// Wire an actor to all three lanes, its output ports, and burst-limit config.
-    ///
-    /// Reuses [`SchedulerParams`] verbatim, including its `default_data_burst_limit` — the
-    /// same config type, the same `control_burst_limit()`/`management_burst_limit()` the
-    /// dedicated-thread scheduler uses — so a lane-aware green actor is tuned exactly like an
-    /// OS-thread one, rather than by a second, parallel set of knobs. Override the data limit
-    /// the same way any `SchedulerParams` field is overridden: `SchedulerParams { default_data_
-    /// burst_limit: n, ..SchedulerParams::DEFAULT }`.
-    pub fn new_with_lanes(
-        actor: T,
-        lanes: Lanes<RC, RM, RD>,
-        wiring: W,
-        params: SchedulerParams,
-    ) -> Self
-    where
-        T: Transducer<Input = Lane<RC::Item, RM::Item, RD::Item>>,
-    {
-        Self::routed(
-            actor,
-            lanes,
-            wiring,
-            params,
-            Routes {
-                control: Lane::Control,
-                management: Lane::Management,
-                data: Lane::Data,
-            },
-        )
-    }
-
-    /// Supply the lane mapping at the scheduling boundary.
-    pub fn routed(
-        actor: T,
-        lanes: Lanes<RC, RM, RD>,
-        wiring: W,
-        params: SchedulerParams,
-        routes: Routes<RC::Item, RM::Item, RD::Item, T::Input>,
-    ) -> Self {
+    /// Wire an actor to its inbox and its output ports.
+    pub fn new(actor: T, inbox: I, wiring: W) -> Self {
         Self {
             actor,
-            routes,
-            resume: |_| None,
-            os: None,
-            control: lanes.control,
-            management: lanes.management,
-            data: lanes.data,
+            inbox,
             wiring,
             outbox: None,
-            continuation: None,
-            steps: 0,
-            slot: Slot::Control1,
-            slot_progress: 0,
-            control_half_limit: (params.control_burst_limit() / 2).max(1),
-            management_limit: params.management_burst_limit(),
-            data_limit: params.default_data_burst_limit.max(1),
         }
-    }
-
-    /// Steps taken so far.
-    #[must_use]
-    pub fn steps(&self) -> u64 {
-        self.steps
     }
 
     /// The actor, for inspection in tests.
@@ -506,306 +451,49 @@ where
         &self.actor
     }
 
-    /// Drain the outbox, then take at most one input — from the continuation slot, or from
-    /// whichever lane the priority cycle currently favors — and step.
+    /// Deliver what the last step left behind, then take at most one input and step.
     ///
-    /// Ordering is the whole contract:
+    /// An actor whose outbox is not empty is never stepped. That is what makes backpressure
+    /// propagate: a fast producer stops until its slow consumer catches up, without spinning
+    /// and without losing a message.
     ///
-    /// 1. **Flush the outbox before consuming an input**, and never step an actor whose
-    ///    outbox is non-empty. That is what makes backpressure propagate — a fast producer
-    ///    stops advancing until its slow consumer catches up, without spinning and without
-    ///    losing a message.
-    /// 2. **Take the continuation before any lane**, so a machine finishes the work unit it
-    ///    started before accepting new work. That bounds the number of half-finished
-    ///    computations in flight at one.
-    /// 3. **Consult lanes in Control > Management > Data order**, budget-limited exactly like
-    ///    `ActorScheduler::handle_wake`, so control cannot starve data forever but does not
-    ///    wait behind it either.
-    /// 4. **Lift the continuation out of the output word before flushing**, so the self-edge
-    ///    never reaches [`Wiring`] and so the slot is empty at the moment it is written.
+    /// A step whose output parks still reports [`Step::Ran`], because an input was consumed.
+    /// The next poll reports [`Step::Blocked`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the step fails or an output's target is gone. Every build profile aborts on
+    /// panic, so nothing could recover from either. The undelivered output stays in the outbox
+    /// for a core dump to show.
     pub fn poll(&mut self) -> Step {
-        if let Some(pending) = &mut self.outbox {
-            match self.wiring.flush(pending) {
-                Flush::Blocked => return Step::Blocked,
-                // The retry target is gone for good and nobody is left to hand the finding to,
-                // so this fails fast rather than surfacing a value. The payload stays retained
-                // in `self.outbox` right up to the abort, for a core dump to show.
-                Flush::Disconnected => panic!("wiring target disconnected"),
-                Flush::Done => {}
-            }
-            self.outbox = None;
+        if self.deliver() == Flush::Blocked {
+            return Step::Blocked;
         }
-
-        if let Some(resumed) = self.continuation.take() {
-            return self.dispatch(|actor| actor.step(resumed));
-        }
-
-        // One full lap visits Control1, Management, Control2, and Data exactly once,
-        // regardless of which slot the cycle happens to be sitting on when this call starts —
-        // Slot::next() is a 4-cycle, so four steps always covers all four positions. This
-        // relies on `advance_if_exhausted` never leaving `self.slot` pointing at an
-        // already-spent slot between calls; without it, the first iteration of the *next*
-        // call would be spent discovering that instead of checking a lane, and one of the
-        // four real positions would go unchecked.
-        let mut control_disconnected = false;
-        let mut management_disconnected = false;
-        let mut data_disconnected = false;
-
-        for _ in 0..4 {
-            let limit = match self.slot {
-                Slot::Control1 | Slot::Control2 => self.control_half_limit,
-                Slot::Management => self.management_limit,
-                Slot::Data => self.data_limit,
-            };
-
-            if self.slot_progress >= limit {
-                self.slot = self.slot.next();
-                self.slot_progress = 0;
-                continue;
-            }
-
-            match self.slot {
-                Slot::Control1 | Slot::Control2 => match self.control.take() {
-                    Ok(msg) => {
-                        self.slot_progress += 1;
-                        self.advance_if_exhausted(limit);
-                        let input = (self.routes.control)(msg);
-                        return self.dispatch(|actor| actor.step(input));
-                    }
-                    Err(TryRecvError::Empty) => {
-                        self.slot = self.slot.next();
-                        self.slot_progress = 0;
-                    }
-                    Err(TryRecvError::Disconnected) => {
-                        control_disconnected = true;
-                        self.slot = self.slot.next();
-                        self.slot_progress = 0;
-                    }
-                },
-                Slot::Management => match self.management.take() {
-                    Ok(msg) => {
-                        self.slot_progress += 1;
-                        self.advance_if_exhausted(limit);
-                        let input = (self.routes.management)(msg);
-                        return self.dispatch(|actor| actor.step(input));
-                    }
-                    Err(TryRecvError::Empty) => {
-                        self.slot = self.slot.next();
-                        self.slot_progress = 0;
-                    }
-                    Err(TryRecvError::Disconnected) => {
-                        management_disconnected = true;
-                        self.slot = self.slot.next();
-                        self.slot_progress = 0;
-                    }
-                },
-                Slot::Data => match self.data.take() {
-                    Ok(msg) => {
-                        self.slot_progress += 1;
-                        self.advance_if_exhausted(limit);
-                        let input = (self.routes.data)(msg);
-                        return self.dispatch(|actor| actor.step(input));
-                    }
-                    Err(TryRecvError::Empty) => {
-                        self.slot = self.slot.next();
-                        self.slot_progress = 0;
-                    }
-                    Err(TryRecvError::Disconnected) => {
-                        data_disconnected = true;
-                        self.slot = self.slot.next();
-                        self.slot_progress = 0;
-                    }
-                },
-            }
-        }
-
-        if control_disconnected && management_disconnected && data_disconnected {
-            Step::Halted
-        } else {
-            Step::Idle
-        }
-    }
-
-    /// Roll over to the next slot the instant the current one's budget is spent.
-    ///
-    /// Load-bearing for the loop in `poll`: it visits at most 4 slots per call on the
-    /// assumption that whichever slot `self.slot` names when a call *begins* still has room
-    /// (so checking it costs one iteration, not one to discover it's exhausted and a second
-    /// to actually check the slot after it). A successful take is the only place progress
-    /// grows, so it is the only place this can be left undone — advancing lazily, only when
-    /// the *next* call finds the old slot still sitting at its limit, costs the extra
-    /// iteration that visiting all 4 slots doesn't have room for.
-    fn advance_if_exhausted(&mut self, limit: usize) {
-        if self.slot_progress >= limit {
-            self.slot = self.slot.next();
-            self.slot_progress = 0;
-        }
-    }
-
-    /// Run one step, advance the step counter, extract the continuation, and flush.
-    ///
-    /// The one path every lane and the continuation resume through, so "step, then flush,
-    /// then maybe park" is written once rather than four times. [`Self::poll_os`] shares this
-    /// same finish — the only thing that differs between a lane step and an OS-bridge step is
-    /// how the output word was produced, not what happens to it afterward.
-    ///
-    /// A handler `Err` panics here, with the message the handler gave — every build profile
-    /// sets `panic = "abort"`, so there is no recoverable outcome to translate it into.
-    fn dispatch(&mut self, step: impl FnOnce(&mut T) -> Result<T::Output, HandlerError>) -> Step {
-        match step(&mut self.actor) {
-            Ok(out) => self.finish_step(out),
-            Err(e) => e.panic(),
-        }
-    }
-
-    /// The shared tail of every step: count it, lift the continuation, flush, park on
-    /// backpressure, or panic on a gone peer. Never called with a non-empty outbox — the caller
-    /// (lane dispatch or [`Self::poll_os`]) is the one that guarantees that by flushing first.
-    ///
-    /// A step whose output merely *parks* still reports [`Step::Ran`]: an input was consumed
-    /// and the machine advanced, and that is what a driver's "did anything happen" question
-    /// (`Host::sweep`'s `ran` flag, `DedicatedThread`'s working flag) is asking. The park
-    /// surfaces on the *next* poll, when the outbox-first gate finds it — reporting it now
-    /// instead would let a host go idle over an actor that just did work and still holds an
-    /// undelivered word. A gone peer panics immediately instead: there is no later poll that
-    /// improves on a target that is never coming back.
-    fn finish_step(&mut self, mut out: T::Output) -> Step {
-        self.steps += 1;
-
-        // The slot was emptied before this step ran, so this write can never overflow.
-        self.continuation = (self.resume)(&mut out);
-
-        match self.wiring.flush(&mut out) {
-            Flush::Blocked => {
-                self.outbox = Some(out);
-                Step::Ran
-            }
-            Flush::Disconnected => {
-                // Retained, not dropped — kept in `self.outbox` right up to the abort so a core
-                // dump can still show what the target never received.
-                self.outbox = Some(out);
-                panic!("wiring target disconnected");
-            }
-            Flush::Done => Step::Ran,
-        }
-    }
-
-    /// Run one [`Node::with_os`] bridge through the same dispatch discipline as a lane: outbox
-    /// empty first, then step, lift continuation, flush, park on backpressure or panic on a
-    /// gone peer — see [`Self::dispatch`]/[`Self::finish_step`], which this shares rather than
-    /// duplicates.
-    ///
-    /// Only a dedicated-thread driver calls this, and only when the lanes are quiet — a
-    /// [`Host`](crate::Host) never does, because a green actor may not block and `step_os` is
-    /// exactly the hook that is allowed to (design doc §5).
-    ///
-    /// Returns the delivery outcome (same vocabulary as [`Node::poll`]) alongside the actor's
-    /// own busy hint. The hint is [`ActorStatus::Idle`] whenever this poll could not actually
-    /// run `step_os` because the outbox was still parked — a parked actor has nothing new to
-    /// say, so there is no fresher answer than "no". A stored continuation overrides the
-    /// actor's `Idle` the other way: the continuation is runtime-owned runnable work, so the
-    /// hint is `Busy` regardless of what the actor claimed — otherwise a driver would sleep on
-    /// its doorbell over work that only another `poll` can resume, and nothing external is
-    /// coming to ring it.
-    ///
-    /// A pending lane continuation does not block `step_os`'s turn — an actor that yields on
-    /// every lane step would otherwise starve its own OS bridge forever — but it must survive
-    /// it: the pending continuation is stashed across the OS step and restored afterward, so
-    /// `finish_step`'s slot write cannot clobber it. The one thing that cannot be honored is a
-    /// `step_os` that *itself* yields while a lane continuation is pending: the slot holds
-    /// exactly one resume payload by design, and an OS step never needs the slot to be
-    /// re-polled — returning [`ActorStatus::Busy`] already is that request. Such a yield is
-    /// dropped with a `debug_assert!`/release warning; yield from a later `step_os` turn
-    /// instead, once the lane work has drained.
-    ///
-    /// Ring-not-full waking is not wired yet (consumers don't ring producers' doorbells today),
-    /// so a driver that finds this parked has no way to be woken the instant the target drains;
-    /// it retries on its next inbound message, same as the green tier's next sweep.
-    pub fn poll_os(&mut self, status: SystemStatus) -> (Step, ActorStatus) {
-        if let Some(pending) = &mut self.outbox {
-            match self.wiring.flush(pending) {
-                Flush::Blocked => return (Step::Blocked, ActorStatus::Idle),
-                // Retained in `self.outbox` right up to the abort; see `Node::poll`.
-                Flush::Disconnected => panic!("wiring target disconnected"),
-                Flush::Done => {}
-            }
-            self.outbox = None;
-        }
-
-        // The slot must be empty when a step runs; a stashed lane continuation is restored
-        // below, after finish_step has come and gone.
-        let Some(os) = self.os else {
-            return (
-                Step::Idle,
-                if self.continuation.is_some() {
-                    ActorStatus::Busy
-                } else {
-                    ActorStatus::Idle
-                },
-            );
+        let input = match self.inbox.take() {
+            Ok(input) => input,
+            Err(TryRecvError::Empty) => return Step::Idle,
+            Err(TryRecvError::Disconnected) => return Step::Halted,
         };
-        let stashed = self.continuation.take();
-        match os(&mut self.actor, status) {
-            Ok((out, actor_status)) => {
-                let step = self.finish_step(out);
-                if let Some(lane_continuation) = stashed {
-                    debug_assert!(
-                        self.continuation.is_none(),
-                        "step_os yielded while a lane continuation was pending; an OS step \
-                         never needs the slot — return ActorStatus::Busy to be re-polled"
-                    );
-                    if self.continuation.is_some() {
-                        eprintln!(
-                            "[ActorScheduler] step_os continuation dropped: the slot still \
-                             holds a lane continuation; return ActorStatus::Busy instead"
-                        );
-                    }
-                    self.continuation = Some(lane_continuation);
-                }
-                // A continuation or a freshly parked outbox overrides the actor's `Idle` the
-                // same way and for the same reason: both are deferred work only another poll
-                // can advance, and nothing external is coming to ring the doorbell for either.
-                // Without the outbox half, a driver would sleep over — or, on lane completion,
-                // exit and *drop* — a word this very step produced and could not deliver.
-                let hint = if self.continuation.is_some() || self.outbox.is_some() {
-                    ActorStatus::Busy
-                } else {
-                    actor_status
-                };
-                (step, hint)
-            }
+        match self.actor.step(input) {
+            Ok(out) => self.outbox = Some(out),
             Err(e) => e.panic(),
         }
+        self.deliver();
+        Step::Ran
     }
-}
 
-impl<T, W, RD> Node<T, W, RD>
-where
-    T: Transducer,
-    W: Wiring<Out = T::Output>,
-    RD: Inbox<Item = T::Input>,
-{
-    /// A data-only node: no control or management lane.
-    ///
-    /// The common case, and the same three-argument call every single-lane actor already
-    /// uses — `RC`/`RM` default to [`NoLane`], so this is `new_with_lanes` with both extra
-    /// lanes disconnected and default burst parameters.
-    pub fn new(actor: T, data: RD, wiring: W) -> Self {
-        Self::routed(
-            actor,
-            Lanes {
-                control: NoLane::new(),
-                management: NoLane::new(),
-                data,
-            },
-            wiring,
-            SchedulerParams::DEFAULT,
-            Routes {
-                control: |x| x,
-                management: |x| x,
-                data: std::convert::identity,
-            },
-        )
+    /// Flush the outbox, and empty it once everything in it is delivered.
+    fn deliver(&mut self) -> Flush {
+        let Some(out) = &mut self.outbox else {
+            return Flush::Done;
+        };
+        let flush = self.wiring.flush(out);
+        match flush {
+            Flush::Blocked => {}
+            Flush::Disconnected => panic!("wiring target disconnected"),
+            Flush::Done => self.outbox = None,
+        }
+        flush
     }
 }
 
@@ -816,9 +504,9 @@ where
 /// Bounds how many messages a request edge may have outstanding, without needing a droppable
 /// port kind.
 ///
-/// A request/response pair — send a request, later receive its reply — is a cycle. [`Topology`]
-/// only accepts a cycle closed by an edge that structurally cannot block: a continuation. A
-/// blocking reply port is safe to close that cycle with anyway, *if* the ring it targets can be
+/// A request/response pair — send a request, later receive its reply — is a cycle, which
+/// [`Topology`] rejects among blocking edges. A blocking reply port is safe to close that cycle
+/// with anyway, *if* the ring it targets can be
 /// proven never to fill — which is exactly what `Credit` gives: the sender-side discipline that
 /// keeps the ring below capacity, so the port's park is unreachable rather than avoided by
 /// shedding.
@@ -922,11 +610,7 @@ impl std::error::Error for Cycle {}
 /// the cycle can be rejected at bootstrap by a topological sort — no runtime cost, no
 /// detector, no growth. The rule:
 ///
-/// > **Blocking edges must form a DAG. A cycle may only be closed by an edge that cannot
-/// > block.**
-///
-/// One such edge exists: the **continuation** (a self-edge), which has a dedicated
-/// one-message slot and so is structurally incapable of blocking — see [`Node::poll`].
+/// > **Blocking edges must form a DAG.**
 ///
 /// Request/response between two actors is therefore expressible only when the reply edge is
 /// credit-bounded: the requester never has more requests outstanding than the reply ring
@@ -954,14 +638,12 @@ impl Topology {
     ///
     /// # Panics
     ///
-    /// Panics on a self-edge: a blocking self-edge is an immediate deadlock, and a
-    /// self-addressed port must instead be a continuation
-    /// ([`Node::with_continuation`]), which cannot block.
+    /// Panics on a self-edge: an actor parked on its own full inbox is the only one that could
+    /// drain it.
     pub fn blocking_edge(&mut self, from: ActorId, to: ActorId) {
         assert!(
             from != to,
-            "blocking self-edge on {}: a self-addressed port must be a continuation \
-             (Node::with_continuation), which has a dedicated slot and cannot block",
+            "blocking self-edge on {}: only the actor itself could drain the inbox it waits on",
             self.names[from.0]
         );
         self.blocking.push((from.0, to.0));
@@ -1227,7 +909,7 @@ mod tests {
         );
 
         assert_eq!(node.poll(), Step::Idle);
-        assert_eq!(node.steps(), 0);
+        assert_eq!(node.actor().seen, 0);
         drop(tx_in);
     }
 
@@ -1265,18 +947,20 @@ mod tests {
         assert_eq!(node.poll(), Step::Blocked, "parked on the full engine port");
 
         // While parked the actor must not advance: no input consumed, no state mutated.
-        let steps_when_parked = node.steps();
         let seen_when_parked = node.actor().seen;
         for _ in 0..8 {
             assert_eq!(node.poll(), Step::Blocked);
         }
-        assert_eq!(node.steps(), steps_when_parked, "parked actor was stepped");
-        assert_eq!(node.actor().seen, seen_when_parked, "parked actor mutated");
+        assert_eq!(
+            node.actor().seen,
+            seen_when_parked,
+            "parked actor was stepped"
+        );
 
         // Drain the target: the parked outbox flushes and the actor advances again.
         while rx_engine.try_recv().is_ok() {}
         assert_eq!(node.poll(), Step::Ran, "resumed once the target drained");
-        assert!(node.steps() > steps_when_parked);
+        assert!(node.actor().seen > seen_when_parked);
 
         // Nothing was lost: every byte accepted so far reached the write port in order.
         let mut echoed = Vec::new();
@@ -1489,667 +1173,16 @@ mod tests {
         node.poll();
     }
 
-    // ── step_os / poll_os: the OS-bridge hook ────────────────────────────────
-    //
-    // `Bridge` stands in for an OS-bridge transducer (§5): its data lane is ordinary, but it
-    // also has an internal queue it can only drain from `step_os`, played by a dedicated-thread
-    // driver rather than a `Host`.
-
-    #[derive(Default)]
-    struct BridgeOut {
-        word: Option<u32>,
-        again: Option<u32>,
-    }
-
-    struct BridgeWiring {
-        out: SpscSender<u32>,
-    }
-
-    impl Wiring for BridgeWiring {
-        type Out = BridgeOut;
-
-        fn flush(&mut self, out: &mut BridgeOut) -> Flush {
-            send_port(&mut out.word, &self.out)
-        }
-    }
-
-    struct Bridge {
-        queue: Vec<u32>,
-        /// Counts `step_os` calls, so a test can prove it was *not* invoked while parked.
-        step_os_calls: u32,
-    }
-
-    impl Transducer for Bridge {
-        type Input = u32;
-        type Output = BridgeOut;
-        fn step(&mut self, msg: u32) -> Result<BridgeOut, HandlerError> {
-            Ok(BridgeOut {
-                word: Some(msg),
-                again: None,
-            })
-        }
-    }
-    impl Bridge {
-        fn step_os(
-            &mut self,
-            _status: SystemStatus,
-        ) -> Result<(BridgeOut, ActorStatus), HandlerError> {
-            self.step_os_calls += 1;
-            let Some(next) = self.queue.pop() else {
-                return Ok((BridgeOut::default(), ActorStatus::Idle));
-            };
-            let more = if self.queue.is_empty() {
-                ActorStatus::Idle
-            } else {
-                ActorStatus::Busy
-            };
-            Ok((
-                BridgeOut {
-                    word: Some(next),
-                    again: None,
-                },
-                more,
-            ))
-        }
-
-        fn take_continuation(out: &mut BridgeOut) -> Option<u32> {
-            out.again.take()
-        }
-    }
-
-    #[test]
-    fn step_os_output_flushes_through_wiring() {
-        let (_tx_in, rx_in) = spsc_channel::<u32>(4);
-        let (tx_out, mut rx_out) = spsc_channel::<u32>(4);
-
-        let mut node = Node::new(
-            Bridge {
-                queue: vec![7],
-                step_os_calls: 0,
-            },
-            rx_in,
-            BridgeWiring { out: tx_out },
-        )
-        .with_os(Bridge::step_os)
-        .with_continuation(Bridge::take_continuation);
-
-        assert_eq!(
-            node.poll_os(SystemStatus::Idle),
-            (Step::Ran, ActorStatus::Idle),
-            "one queued item, nothing left after it: Idle"
-        );
-        assert_eq!(
-            rx_out.try_recv().unwrap(),
-            7,
-            "the OS-bridge output reached the wiring"
-        );
-    }
-
-    #[test]
-    fn busy_propagates_from_step_os() {
-        let (_tx_in, rx_in) = spsc_channel::<u32>(4);
-        let (tx_out, mut rx_out) = spsc_channel::<u32>(4);
-
-        let mut node = Node::new(
-            Bridge {
-                queue: vec![2, 1],
-                step_os_calls: 0,
-            },
-            rx_in,
-            BridgeWiring { out: tx_out },
-        )
-        .with_os(Bridge::step_os)
-        .with_continuation(Bridge::take_continuation);
-
-        // Two items queued: popping the first leaves one behind, so the actor reports Busy —
-        // "re-poll me without blocking" — exactly what a dedicated-thread driver needs to keep
-        // draining a bursty OS source without going back to the doorbell.
-        assert_eq!(
-            node.poll_os(SystemStatus::Idle),
-            (Step::Ran, ActorStatus::Busy),
-            "one item left after this pop"
-        );
-        assert_eq!(rx_out.try_recv().unwrap(), 1, "queue is popped LIFO");
-
-        assert_eq!(
-            node.poll_os(SystemStatus::Idle),
-            (Step::Ran, ActorStatus::Idle),
-            "queue now empty: Idle"
-        );
-        assert_eq!(rx_out.try_recv().unwrap(), 2);
-    }
-
-    /// An OS-bridge actor whose `step_os` yields to itself, exactly the way a data-lane step
-    /// can (mealy.rs: "Yielding"). Isolates the continuation claim from `Bridge`'s output-word
-    /// claim above.
-    struct OsYield {
-        last_resumed: Option<u32>,
-    }
-
-    #[derive(Default)]
-    struct OsYieldOut {
-        again: Option<u32>,
-    }
-
-    struct OsYieldWiring;
-
-    impl Wiring for OsYieldWiring {
-        type Out = OsYieldOut;
-
-        fn flush(&mut self, out: &mut OsYieldOut) -> Flush {
-            debug_assert!(
-                out.again.is_none(),
-                "continuation must not reach the wiring"
-            );
-            Flush::Done
-        }
-    }
-
-    impl Transducer for OsYield {
-        type Input = u32;
-        type Output = OsYieldOut;
-        fn step(&mut self, n: u32) -> Result<OsYieldOut, HandlerError> {
-            self.last_resumed = Some(n);
-            Ok(OsYieldOut::default())
-        }
-    }
-    impl OsYield {
-        fn step_os(
-            &mut self,
-            _status: SystemStatus,
-        ) -> Result<(OsYieldOut, ActorStatus), HandlerError> {
-            Ok((OsYieldOut { again: Some(42) }, ActorStatus::Idle))
-        }
-
-        fn take_continuation(out: &mut OsYieldOut) -> Option<u32> {
-            out.again.take()
-        }
-    }
-
-    #[test]
-    fn step_os_continuation_lands_in_the_slot() {
-        let (_tx_in, rx_in) = spsc_channel::<u32>(4);
-        let mut node = Node::new(OsYield { last_resumed: None }, rx_in, OsYieldWiring)
-            .with_os(OsYield::step_os)
-            .with_continuation(OsYield::take_continuation);
-
-        // Busy despite the actor's own Idle: the stored continuation is runtime-owned
-        // runnable work, and nothing external will ring the doorbell to resume it.
-        assert_eq!(
-            node.poll_os(SystemStatus::Idle),
-            (Step::Ran, ActorStatus::Busy)
-        );
-
-        // It resumes before any lane is even consulted, exactly like a lane-produced one —
-        // and the slot is drained by that resume, since a second `poll` would starve rather
-        // than re-run it (the lane holds nothing else).
-        assert_eq!(node.poll(), Step::Ran);
-        assert_eq!(
-            node.actor().last_resumed,
-            Some(42),
-            "step_os's continuation lands in the same slot a lane's does, and actually \
-             reached step_data"
-        );
-    }
-
-    #[test]
-    fn a_parked_outbox_defers_step_os() {
-        let (tx_in, rx_in) = spsc_channel::<u32>(64);
-        let (tx_out, mut rx_out) = spsc_channel::<u32>(2);
-
-        let mut node = Node::new(
-            Bridge {
-                queue: vec![99],
-                step_os_calls: 0,
-            },
-            rx_in,
-            BridgeWiring { out: tx_out },
-        )
-        .with_os(Bridge::step_os)
-        .with_continuation(Bridge::take_continuation);
-
-        // Drive data steps until the small target ring backs up and the outbox parks.
-        // Capacity is a power-of-two rounding of the request (see `parks_on_full_target_...`
-        // above), so drive it by behavior rather than assuming an exact count.
-        for i in 0..8 {
-            tx_in.try_send(i).unwrap();
-        }
-        let mut polls = 0;
-        while node.poll() == Step::Ran {
-            polls += 1;
-            assert!(polls < 32, "target ring should have filled by now");
-        }
-        assert_eq!(
-            node.poll(),
-            Step::Blocked,
-            "outbox is parked going into poll_os"
-        );
-
-        assert_eq!(
-            node.poll_os(SystemStatus::Idle),
-            (Step::Blocked, ActorStatus::Idle),
-            "a parked outbox must be retried before step_os runs at all"
-        );
-        assert_eq!(
-            node.actor().step_os_calls,
-            0,
-            "step_os must not run while parked — it has nothing new to say"
-        );
-
-        // Drain the target ring (not the node's outbox — that message is still parked, waiting
-        // for room): this only frees up space for the flush `poll_os` retries next.
-        while rx_out.try_recv().is_ok() {}
-        assert_eq!(
-            node.poll_os(SystemStatus::Idle),
-            (Step::Ran, ActorStatus::Idle),
-            "outbox cleared, so this call reaches step_os and drains the queued item"
-        );
-        assert_eq!(node.actor().step_os_calls, 1);
-        let unparked = rx_out
-            .try_recv()
-            .expect("the previously parked word flushes first, in the same poll_os call");
-        assert!(
-            (0..8).contains(&unparked),
-            "that is the value that was blocked"
-        );
-        assert_eq!(
-            rx_out.try_recv().unwrap(),
-            99,
-            "then step_os's own output, flushed right after"
-        );
-    }
-
-    /// Pins the contract `finish_step`'s doc states and `Host::sweep` depends on: consuming an
-    /// input whose output parks is still a step that Ran — the machine advanced. A host that
-    /// heard `Blocked` here would count nothing as having run, go idle, and never retry the
-    /// parked word without an unrelated external wake.
+    /// Consuming an input whose output parks is still a step that ran. A queue that heard
+    /// `Blocked` here would rest the mailbox without counting the work it just did.
     #[test]
     fn a_blocked_flush_still_reports_ran_for_the_consumed_input() {
-        let (tx_in, rx_in) = spsc_channel::<u32>(4);
-        let (tx_out, mut rx_out) = spsc_channel::<u32>(2);
-        while tx_out.try_send(99).is_ok() {}
-
-        let mut node = Node::new(
-            Bridge {
-                queue: vec![],
-                step_os_calls: 0,
-            },
-            rx_in,
-            BridgeWiring { out: tx_out },
-        )
-        .with_os(Bridge::step_os)
-        .with_continuation(Bridge::take_continuation);
-
-        tx_in.try_send(7).expect("room in the lane");
-        assert_eq!(
-            node.poll(),
-            Step::Ran,
-            "the input was consumed and the machine advanced; the park is not this poll's news"
-        );
-        assert_eq!(
-            node.poll(),
-            Step::Blocked,
-            "the park surfaces on the next poll's outbox-first gate"
-        );
-
-        while rx_out.try_recv().is_ok() {}
-        assert_eq!(node.poll(), Step::Idle, "outbox flushed, lane empty");
-        assert_eq!(
-            rx_out.try_recv().unwrap(),
-            7,
-            "the parked word was delivered, not lost"
-        );
-    }
-
-    /// A `step_os` whose output parks on a full ring must come back `Busy` no matter what the
-    /// actor claimed: the freshly parked word is deferred work only another poll can retry,
-    /// and a driver that believed the actor's `Idle` would sleep over it — or, with dead
-    /// lanes, exit `Completed` and drop it.
-    #[test]
-    fn a_freshly_parked_step_os_output_reports_busy() {
-        let (_tx_in, rx_in) = spsc_channel::<u32>(4);
-        let (tx_out, mut rx_out) = spsc_channel::<u32>(2);
-        while tx_out.try_send(99).is_ok() {}
-
-        let mut node = Node::new(
-            Bridge {
-                queue: vec![7],
-                step_os_calls: 0,
-            },
-            rx_in,
-            BridgeWiring { out: tx_out },
-        )
-        .with_os(Bridge::step_os)
-        .with_continuation(Bridge::take_continuation);
-
-        // Bridge reports Idle after draining its one-item queue; the park must override it.
-        let (step, hint) = node.poll_os(SystemStatus::Idle);
-        assert_eq!(
-            step,
-            Step::Ran,
-            "the OS step consumed its item and advanced"
-        );
-        assert_eq!(
-            hint,
-            ActorStatus::Busy,
-            "a freshly parked word must keep the driver polling"
-        );
-
-        while rx_out.try_recv().is_ok() {}
-        let (step, _) = node.poll_os(SystemStatus::Idle);
-        assert_eq!(step, Step::Ran, "the retry flushed the parked word");
-        assert_eq!(rx_out.try_recv().unwrap(), 7, "delivered, not dropped");
-    }
-
-    /// An actor that yields on every lane step must not starve its own OS bridge: `poll_os`
-    /// stashes the pending continuation across the OS step and restores it after, so `step_os`
-    /// gets its turn at every burst boundary and the lane's resume payload survives intact.
-    #[test]
-    fn an_endless_self_yielder_does_not_starve_step_os() {
-        struct EndlessYield {
-            step_os_calls: u32,
-            resumed: u32,
-        }
-
-        impl Transducer for EndlessYield {
-            type Input = u32;
-            type Output = BridgeOut;
-            fn step(&mut self, n: u32) -> Result<BridgeOut, HandlerError> {
-                self.resumed = n;
-                // Always yields: the pathological-but-legal continuously running computation.
-                Ok(BridgeOut {
-                    word: None,
-                    again: Some(n + 1),
-                })
-            }
-        }
-        impl EndlessYield {
-            fn step_os(
-                &mut self,
-                _status: SystemStatus,
-            ) -> Result<(BridgeOut, ActorStatus), HandlerError> {
-                self.step_os_calls += 1;
-                Ok((BridgeOut::default(), ActorStatus::Idle))
-            }
-
-            fn take_continuation(out: &mut BridgeOut) -> Option<u32> {
-                out.again.take()
-            }
-        }
-
-        let (tx_in, rx_in) = spsc_channel::<u32>(4);
-        let (tx_out, _rx_out) = spsc_channel::<u32>(8);
-        let mut node = Node::new(
-            EndlessYield {
-                step_os_calls: 0,
-                resumed: 0,
-            },
-            rx_in,
-            BridgeWiring { out: tx_out },
-        )
-        .with_os(EndlessYield::step_os)
-        .with_continuation(EndlessYield::take_continuation);
-
-        tx_in.try_send(1).expect("room in the lane");
-        // A driver's sweep: some lane polls (the chain refills the slot every step), then the
-        // OS turn — which must actually happen, with the chain intact afterward.
-        for round in 1..=3u32 {
-            assert_eq!(node.poll(), Step::Ran);
-            let before = node.actor().resumed;
-            let (step, hint) = node.poll_os(SystemStatus::Busy);
-            assert_eq!((step, hint), (Step::Ran, ActorStatus::Busy));
-            assert_eq!(
-                node.actor().step_os_calls,
-                round,
-                "step_os runs at every burst boundary despite the endless chain"
-            );
-            assert_eq!(
-                node.actor().resumed,
-                before,
-                "the OS turn advanced no lane work"
-            );
-        }
-        // One more poll proves round 3's continuation survived its OS turn too: the lane
-        // was fed exactly one message up front, so without a surviving continuation this
-        // would starve (`Step::Idle`) instead of resuming the chain.
-        assert_eq!(
-            node.poll(),
-            Step::Ran,
-            "the chain's resume payload survived the OS turn"
-        );
-    }
-
-    /// A lane step that yields a continuation *and* an output that parks: the continuation
-    /// must survive `poll_os` running `step_os` — `finish_step` writes the slot, and without
-    /// the stash/restore the OS step's (empty) continuation would silently overwrite the
-    /// lane's pending work.
-    #[test]
-    fn a_pending_continuation_survives_step_os() {
-        struct YieldAndBlock {
-            step_os_calls: u32,
-            last_resumed: Option<u32>,
-        }
-
-        impl Transducer for YieldAndBlock {
-            type Input = u32;
-            type Output = BridgeOut;
-            fn step(&mut self, n: u32) -> Result<BridgeOut, HandlerError> {
-                self.last_resumed = Some(n);
-                Ok(BridgeOut {
-                    word: Some(n),
-                    again: Some(n + 1),
-                })
-            }
-        }
-        impl YieldAndBlock {
-            fn step_os(
-                &mut self,
-                _status: SystemStatus,
-            ) -> Result<(BridgeOut, ActorStatus), HandlerError> {
-                self.step_os_calls += 1;
-                Ok((BridgeOut::default(), ActorStatus::Idle))
-            }
-
-            fn take_continuation(out: &mut BridgeOut) -> Option<u32> {
-                out.again.take()
-            }
-        }
-
-        let (tx_in, rx_in) = spsc_channel::<u32>(4);
-        let (tx_out, mut rx_out) = spsc_channel::<u32>(2);
-        while tx_out.try_send(99).is_ok() {}
-
-        let mut node = Node::new(
-            YieldAndBlock {
-                step_os_calls: 0,
-                last_resumed: None,
-            },
-            rx_in,
-            BridgeWiring { out: tx_out },
-        )
-        .with_os(YieldAndBlock::step_os)
-        .with_continuation(YieldAndBlock::take_continuation);
-
-        tx_in.try_send(1).expect("room in the lane");
-        assert_eq!(node.poll(), Step::Ran);
-
-        // Free the ring so poll_os's outbox flush succeeds — the hazard is what happens next.
-        while rx_out.try_recv().is_ok() {}
-        assert_eq!(
-            node.poll_os(SystemStatus::Idle),
-            (Step::Ran, ActorStatus::Busy),
-            "Busy: the surviving continuation is deferred work for the next poll"
-        );
-        assert_eq!(
-            node.actor().step_os_calls,
-            1,
-            "step_os gets its turn — deferring it entirely would starve an OS bridge \
-             behind an endless self-yielder"
-        );
-
-        // The continuation survived the OS turn intact: it resumes with the lane's value
-        // (2), not `step_os`'s own (empty) output overwriting the slot.
-        assert_eq!(node.poll(), Step::Ran);
-        assert_eq!(
-            node.actor().last_resumed,
-            Some(2),
-            "the lane continuation is what resumed — nothing was overwritten"
-        );
-    }
-
-    // ── The self-port is the yield ──────────────────────────────────────────
-
-    /// Counts down, handing itself the next value each step. The long computation is chopped
-    /// into steps by a self-addressed port — which the [`Node`] routes to its continuation
-    /// slot, never to a queue.
-    struct Countdown {
-        finished: Option<u32>,
-    }
-
-    #[derive(Default)]
-    struct CountdownOut {
-        again: Option<u32>,
-        done: Option<u32>,
-    }
-
-    struct CountdownWiring {
-        done: SpscSender<u32>,
-    }
-
-    impl Wiring for CountdownWiring {
-        type Out = CountdownOut;
-
-        fn flush(&mut self, out: &mut CountdownOut) -> Flush {
-            // The self-port never reaches the wiring: `take_continuation` lifts it out first.
-            debug_assert!(
-                out.again.is_none(),
-                "continuation must not reach the wiring"
-            );
-            send_port(&mut out.done, &self.done)
-        }
-    }
-
-    impl Transducer for Countdown {
-        type Input = u32;
-        type Output = CountdownOut;
-        fn step(&mut self, n: u32) -> Result<CountdownOut, HandlerError> {
-            if n == 0 {
-                self.finished = Some(0);
-                return Ok(CountdownOut {
-                    done: Some(0),
-                    ..Default::default()
-                });
-            }
-            // Yield: hand the continuation to ourselves and return.
-            Ok(CountdownOut {
-                again: Some(n - 1),
-                ..Default::default()
-            })
-        }
-    }
-    impl Countdown {
-        fn take_continuation(out: &mut CountdownOut) -> Option<u32> {
-            out.again.take()
-        }
-    }
-
-    #[test]
-    fn a_self_addressed_port_yields_between_steps() {
-        let (tx_in, rx_in) = spsc_channel::<u32>(4);
-        let (tx_done, mut rx_done) = spsc_channel::<u32>(4);
-
-        let mut node = Node::new(
-            Countdown { finished: None },
-            rx_in,
-            CountdownWiring { done: tx_done },
-        )
-        .with_continuation(Countdown::take_continuation);
-
-        tx_in.try_send(5).unwrap();
-
-        // Each poll runs exactly one step: the loop is driven by the scheduler, not by the
-        // handler. Between any two steps the worker is free to run other actors.
-        let mut steps = 0;
-        while node.actor().finished.is_none() {
-            assert_eq!(node.poll(), Step::Ran);
-            steps += 1;
-            assert!(steps <= 8, "countdown should finish in 6 steps");
-        }
-
-        assert_eq!(steps, 6, "5,4,3,2,1,0 — one step each, yielding between");
-        assert_eq!(rx_done.try_recv().unwrap(), 0);
-    }
-
-    #[test]
-    fn the_continuation_slot_holds_at_most_one_message() {
-        // The deadlock argument, asserted: the slot is emptied before the step that refills
-        // it, so a self-edge has a hard bound of one and can never find its target full.
-        let (tx_in, rx_in) = spsc_channel::<u32>(8);
-        let (tx_done, _rx_done) = spsc_channel::<u32>(8);
-        let mut node = Node::new(
-            Countdown { finished: None },
-            rx_in,
-            CountdownWiring { done: tx_done },
-        )
-        .with_continuation(Countdown::take_continuation);
-
-        tx_in.try_send(3).unwrap();
-        let mut last = Step::Ran;
-        while last == Step::Ran {
-            last = node.poll();
-        }
-        assert_eq!(
-            last,
-            Step::Idle,
-            "the slot is empty once the machine finishes — nothing left to run"
-        );
-    }
-
-    #[test]
-    fn a_continuation_resumes_before_new_inbox_work() {
-        // Continuation-first: finish the work unit in flight before accepting new work, so
-        // the number of half-finished computations stays at one.
-        let (tx_in, rx_in) = spsc_channel::<u32>(8);
-        let (tx_done, _rx_done) = spsc_channel::<u32>(8);
-        let mut node = Node::new(
-            Countdown { finished: None },
-            rx_in,
-            CountdownWiring { done: tx_done },
-        )
-        .with_continuation(Countdown::take_continuation);
-
-        tx_in.try_send(2).unwrap();
-        tx_in.try_send(9).unwrap(); // queued behind the in-flight countdown
-
-        assert_eq!(node.poll(), Step::Ran); // 2 → continuation 1
-        assert_eq!(node.poll(), Step::Ran); // resumes 1, not the queued 9
-        assert_eq!(node.poll(), Step::Ran); // 0 → done
-        assert_eq!(
-            node.actor().finished,
-            Some(0),
-            "first unit finished first — three steps, not interleaved with the queued 9, \
-             which needs its own nine steps to reach 0"
-        );
-    }
-
-    #[test]
-    fn interleaves_a_yielding_actor_with_another_actor() {
-        // The point of yielding: a long computation does not monopolise the worker. Round
-        // robin here stands in for the real run-queue; the semantics being proven are that
-        // one poll == one step, so progress interleaves.
-        let (tx_count, rx_count) = spsc_channel::<u32>(8);
-        let (tx_done, _rx_done) = spsc_channel::<u32>(4);
-        let mut counter = Node::new(
-            Countdown { finished: None },
-            rx_count,
-            CountdownWiring { done: tx_done },
-        )
-        .with_continuation(Countdown::take_continuation);
-
-        let (tx_in, rx_in) = spsc_channel::<u8>(8);
-        let (tx_engine, _rx_engine) = spsc_channel::<Render>(8);
+        let (tx_in, rx_in) = spsc_channel::<u8>(4);
+        let (tx_engine, mut rx_engine) = spsc_channel::<Render>(2);
         let (tx_write, _rx_write) = spsc_channel::<Echo>(8);
-        let mut app = Node::new(
+        while tx_engine.try_send(Render(0)).is_ok() {}
+
+        let mut node = Node::new(
             App { seen: 0 },
             rx_in,
             AppWiring {
@@ -2158,30 +1191,36 @@ mod tests {
             },
         );
 
-        tx_count.try_send(4).unwrap();
-        for byte in b'a'..=b'c' {
-            tx_in.try_send(byte).unwrap();
-        }
+        tx_in.try_send(7).expect("room in the lane");
+        assert_eq!(node.poll(), Step::Ran, "the input was consumed");
+        assert_eq!(node.poll(), Step::Blocked, "the next poll finds the park");
 
-        // One poll each, round robin, until both are quiet.
-        for _ in 0..8 {
-            let a = counter.poll();
-            let b = app.poll();
-            if a == Step::Idle && b == Step::Idle {
-                break;
-            }
-        }
+        while rx_engine.try_recv().is_ok() {}
+        assert_eq!(node.poll(), Step::Idle, "outbox flushed, lane empty");
+        assert_eq!(
+            rx_engine.try_recv().unwrap(),
+            Render(7),
+            "the parked word was delivered, not lost"
+        );
+    }
 
-        assert_eq!(
-            counter.actor().finished,
-            Some(0),
-            "the yielding actor ran to completion"
+    #[test]
+    #[should_panic(expected = "wiring target disconnected")]
+    fn a_dead_target_panics_the_node() {
+        let (tx_in, rx_in) = spsc_channel::<u8>(4);
+        let (tx_engine, rx_engine) = spsc_channel::<Render>(2);
+        let (tx_write, _rx_write) = spsc_channel::<Echo>(8);
+        let mut node = Node::new(
+            App { seen: 0 },
+            rx_in,
+            AppWiring {
+                engine: tx_engine,
+                write: tx_write,
+            },
         );
-        assert_eq!(
-            app.actor().seen,
-            3,
-            "the other actor made progress in between — no monopolisation"
-        );
+        drop(rx_engine);
+        tx_in.try_send(7).expect("room in the lane");
+        node.poll();
     }
 
     // ── Priority lanes: ported from ActorScheduler::handle_wake ─────────────
@@ -2227,15 +1266,15 @@ mod tests {
         let (tx_m, rx_m) = spsc_channel::<()>(4);
         let (tx_d, rx_d) = spsc_channel::<()>(4);
 
-        let mut node = Node::new_with_lanes(
+        let mut node = Node::new(
             LaneLog { seen: Vec::new() },
             Lanes {
                 control: rx_c,
                 management: rx_m,
                 data: rx_d,
-            },
+            }
+            .by_priority(SchedulerParams::DEFAULT),
             NoWiring,
-            SchedulerParams::DEFAULT,
         );
 
         tx_c.try_send(()).unwrap();
@@ -2270,15 +1309,15 @@ mod tests {
         let (_tx_m, rx_m) = spsc_channel::<()>(4);
         let (tx_d, rx_d) = spsc_channel::<()>(4);
 
-        let mut node = Node::new_with_lanes(
+        let mut node = Node::new(
             LaneLog { seen: Vec::new() },
             Lanes {
                 control: rx_c,
                 management: rx_m,
                 data: rx_d,
-            },
+            }
+            .by_priority(params),
             NoWiring,
-            params,
         );
 
         for _ in 0..5 {
@@ -2313,15 +1352,15 @@ mod tests {
         let (tx_m, rx_m) = spsc_channel::<()>(64);
         let (tx_d, rx_d) = spsc_channel::<()>(4);
 
-        let mut node = Node::new_with_lanes(
+        let mut node = Node::new(
             LaneLog { seen: Vec::new() },
             Lanes {
                 control: rx_c,
                 management: rx_m,
                 data: rx_d,
-            },
+            }
+            .by_priority(params),
             NoWiring,
-            params,
         );
 
         for _ in 0..5 {
@@ -2359,15 +1398,15 @@ mod tests {
         let (_tx_m, rx_m) = spsc_channel::<()>(4);
         let (tx_d, rx_d) = spsc_channel::<()>(64);
 
-        let mut node = Node::new_with_lanes(
+        let mut node = Node::new(
             LaneLog { seen: Vec::new() },
             Lanes {
                 control: rx_c,
                 management: rx_m,
                 data: rx_d,
-            },
+            }
+            .by_priority(params),
             NoWiring,
-            params,
         );
 
         for _ in 0..3 {
@@ -2404,15 +1443,15 @@ mod tests {
         let (_tx_m, rx_m) = spsc_channel::<()>(4);
         let (_tx_d, rx_d) = spsc_channel::<()>(4);
 
-        let mut node = Node::new_with_lanes(
+        let mut node = Node::new(
             LaneLog { seen: Vec::new() },
             Lanes {
                 control: rx_c,
                 management: rx_m,
                 data: rx_d,
-            },
+            }
+            .by_priority(params),
             NoWiring,
-            params,
         );
 
         tx_c.try_send(()).unwrap();
@@ -2430,15 +1469,15 @@ mod tests {
         let (tx_m, rx_m) = spsc_channel::<()>(4);
         let (tx_d, rx_d) = spsc_channel::<()>(4);
 
-        let mut node = Node::new_with_lanes(
+        let mut node = Node::new(
             LaneLog { seen: Vec::new() },
             Lanes {
                 control: rx_c,
                 management: rx_m,
                 data: rx_d,
-            },
+            }
+            .by_priority(SchedulerParams::DEFAULT),
             NoWiring,
-            SchedulerParams::DEFAULT,
         );
 
         drop(tx_c);
@@ -2474,15 +1513,15 @@ mod tests {
         let (_tx_m, rx_m) = spsc_channel::<()>(4);
         let (tx_d, rx_d) = spsc_channel::<()>(64);
 
-        let mut node = Node::new_with_lanes(
+        let mut node = Node::new(
             LaneLog { seen: Vec::new() },
             Lanes {
                 control: rx_c,
                 management: rx_m,
                 data: rx_d,
-            },
+            }
+            .by_priority(params),
             NoWiring,
-            params,
         );
 
         const MESSAGES: usize = 50;
@@ -2578,7 +1617,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "must be a continuation")]
+    #[should_panic(expected = "blocking self-edge on solo")]
     fn a_blocking_self_edge_is_rejected_at_declaration() {
         let mut topo = Topology::new();
         let solo = topo.actor("solo");

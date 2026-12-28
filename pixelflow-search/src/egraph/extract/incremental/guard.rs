@@ -3,7 +3,6 @@
 //! and proposed reach sets onto just the changed members, one bit each.
 //! Every other member makes the same contribution in both selections.
 use super::*;
-use alloc::collections::BTreeMap;
 
 #[derive(Clone, Copy, Default)]
 struct Membership {
@@ -37,8 +36,8 @@ pub(super) struct Changes<W> {
     touched: Vec<Live>,
     bits: LiveTable<u64>,
     rows: Vec<(Live, W, W)>,
-    arms: BTreeMap<Live, [W; 2]>,
-    steps: BTreeMap<Live, W>,
+    arms: LiveTable<Option<[W; 2]>>,
+    steps: LiveTable<Option<W>>,
 }
 
 impl<W: Work> Changes<W> {
@@ -50,9 +49,21 @@ impl<W: Work> Changes<W> {
             touched: Vec::new(),
             bits: LiveTable::from_fn(len, |_| 0),
             rows: Vec::with_capacity(u64::BITS as usize),
-            arms: BTreeMap::new(),
-            steps: BTreeMap::new(),
+            arms: LiveTable::from_fn(len, |_| None),
+            steps: LiveTable::from_fn(len, |_| None),
         }
+    }
+
+    pub(super) fn invalidate(&mut self, readers: impl Iterator<Item = Live>) {
+        for id in readers {
+            self.arms[id] = None;
+            self.steps[id] = None;
+        }
+    }
+
+    pub(super) fn clear_scopes(&mut self) {
+        self.arms.fill(None);
+        self.steps.fill(None);
     }
 
     fn record(&mut self, live: Live, old: W, new: W) -> Option<u64> {
@@ -122,7 +133,7 @@ impl<W: Work> Changes<W> {
         Some(self.rows.len() - 1)
     }
 
-    fn read(&self, sets: &ReachSets<W>, id: Live) -> Membership {
+    fn read(&mut self, sets: &ReachSets<W>, id: Live) -> Membership {
         if let Some(m) = self.projected[id] {
             return m;
         }
@@ -142,10 +153,12 @@ impl<W: Work> Changes<W> {
                 }
             }
         }
-        Membership {
+        let m = Membership {
             old: word,
             new: word,
-        }
+        };
+        self.save(id, m);
+        m
     }
 
     fn adjust(&self, base: W, m: Membership) -> W {
@@ -172,11 +185,15 @@ impl<W: Work> Changes<W> {
         mut own: W,
     ) -> Option<W> {
         let site = choice.live();
-        let node = p.problem.egraph().node(p.problem.graph().node_id(choice));
+        let node = p
+            .state
+            .problem
+            .egraph()
+            .node(p.state.problem.graph().node_id(choice));
         let mut exposed = if let Some(inputs) = p.if_operands(choice, node) {
             let [kept, yes, no] = Membership::split(inputs.map(|id| self.read(&p.sets, id)));
-            let prices = p.dp.costs.extraction();
-            let [a, b] = *self.arms.entry(site).or_insert_with(|| {
+            let prices = p.state.policy();
+            let [a, b] = *self.arms[site].get_or_insert_with(|| {
                 let [mask, left, right] = inputs;
                 p.sets.if_scope(mask, left, right, prices).2
             });
@@ -186,15 +203,15 @@ impl<W: Work> Changes<W> {
             own = own.add(W::arms(prices, self.adjust(a, yes), self.adjust(b, no)));
             kept
         } else if let ENode::Reduce { header, .. } = form {
-            let trips = p.dp.costs.trips(*header);
+            let trips = p.state.dp.costs.trips(*header);
             let index = header.fold().binder().var();
-            let mut inputs = p.problem.operands(choice, node);
+            let mut inputs = p.state.problem.operands(choice, node);
             let body = inputs.next().expect("a fold has a body");
             let mut keep = inputs.fold(Membership::default(), |total, id| {
                 total.union(self.read(&p.sets, id))
             });
             if trips != 0 {
-                let step = *self.steps.entry(site).or_insert_with(|| {
+                let step = *self.steps[site].get_or_insert_with(|| {
                     p.fold_scope(choice, node, form)
                         .expect("a fold has a step")
                         .2
@@ -205,7 +222,7 @@ impl<W: Work> Changes<W> {
                 let reach = self.read(&p.sets, body);
                 let mut varying = 0;
                 for &(live, _, _) in &self.rows {
-                    if p.var[p.problem.graph().class(live).index()].depends_on(index) {
+                    if p.state.var(live).depends_on(index) {
                         varying |= self.bits[live];
                     }
                 }
@@ -219,7 +236,8 @@ impl<W: Work> Changes<W> {
             }
             keep
         } else {
-            p.problem
+            p.state
+                .problem
                 .graph()
                 .children(choice)
                 .iter()
