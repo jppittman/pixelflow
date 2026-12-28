@@ -6,7 +6,7 @@
 //! can also run a Metal scene. [`RenderResponse`] returns the frame and
 //! payload even when rendering is paused.
 //!
-//! `RenderCore` owns pause state and the CPU thread count. [`RendererActor`]
+//! `RenderCore` decides from the pause state and thread count each message carries. [`RendererActor`]
 //! handles the startup handshake and response channel.
 
 pub mod actor;

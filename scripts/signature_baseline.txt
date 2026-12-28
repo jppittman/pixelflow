@@ -1,8 +1,6 @@
 # Signatures that predate scripts/check_signatures.py: path, function, rule.
 # This list only shrinks. Fix one, then drop its line with
 # `python3 scripts/check_signatures.py --update-baseline`.
-actor-scheduler/src/mealy.rs new_with_lanes arguments
-actor-scheduler/src/mealy.rs routed arguments
 core-term/src/term/emulator/key_translator.rs translate_key_input arguments
 core-term/src/term/emulator/mouse.rs encode_sgr arguments
 core-term/src/term/screen.rs clear_line_segment like
