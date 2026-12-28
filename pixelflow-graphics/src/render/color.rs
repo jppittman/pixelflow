@@ -327,6 +327,26 @@ impl From<Bgra8> for Rgba8 {
     }
 }
 
+impl From<crate::colors::RgbaBytes> for Rgba8 {
+    #[inline]
+    fn from(bytes: crate::colors::RgbaBytes) -> Rgba8 {
+        Rgba8::new(bytes.r.get(), bytes.g.get(), bytes.b.get(), bytes.a.get())
+    }
+}
+
+impl From<Rgba8> for crate::colors::RgbaBytes {
+    #[inline]
+    fn from(px: Rgba8) -> crate::colors::RgbaBytes {
+        use crate::colors::Byte;
+        crate::colors::RgbaBytes {
+            r: Byte::of(px.r()),
+            g: Byte::of(px.g()),
+            b: Byte::of(px.b()),
+            a: Byte::of(px.a()),
+        }
+    }
+}
+
 impl From<Rgba8> for Bgra8 {
     #[inline]
     fn from(rgba: Rgba8) -> Bgra8 {

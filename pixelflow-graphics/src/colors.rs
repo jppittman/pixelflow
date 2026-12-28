@@ -9,6 +9,32 @@ fn k(v: f32) -> Kernel {
 }
 
 pixelflow_compiler::kernel! {
+    /// A normalized color channel in `[0, 1]`.
+    pub type Channel = {v in Real | 0 <= v and v <= 1};
+
+    /// An 8-bit quantized color channel in `0..=255` (compiler selects `u8`).
+    pub type Byte = {v in Count | 0 <= v and v <= 255};
+
+    /// Packed 4-channel 8-bit RGBA color (4 bytes, compiler-chosen `u8` lanes).
+    pub struct RgbaBytes {
+        pub r: Byte,
+        pub g: Byte,
+        pub b: Byte,
+        pub a: Byte,
+    }
+
+    const INV_255: f32 = 1.0 / 255.0;
+
+    /// Normalize an 8-bit channel to `[0, 1]` within half an 8-bit step.
+    pub fn channel_from_byte(b: Byte) -> Real where abs_error <= 1 / 510 {
+        (b as f32) * INV_255
+    }
+
+    /// Quantize a normalized `[0, 1]` channel to `[0, 255]` within half a step.
+    pub fn channel_to_byte(c: Channel) -> Real where abs_error <= 1 / 2 {
+        c * 255.0
+    }
+
     fn byte(value: f32) -> u32 {
         (value * 255.0).clamp(0.0, 255.0).trunc_to_int()
     }
@@ -96,7 +122,19 @@ impl Rgba {
     /// Logical 0xRRGGBBAA in all formats, including a leading zero red byte.
     #[must_use]
     pub fn from_rgba_bytes(value: u32) -> Self {
-        Self::from(value.to_be_bytes().map(|c| k(f32::from(c) / 255.)))
+        let [r, g, b, a] = value.to_be_bytes();
+        Self::from_bytes(RgbaBytes {
+            r: Byte::of(r),
+            g: Byte::of(g),
+            b: Byte::of(b),
+            a: Byte::of(a),
+        })
+    }
+
+    /// A constant color from a compiler-packed [`RgbaBytes`] record.
+    #[must_use]
+    pub fn from_bytes(bytes: RgbaBytes) -> Self {
+        Self::from([bytes.r, bytes.g, bytes.b, bytes.a].map(|c| k(f32::from(c) / 255.)))
     }
 
     /// Transparent black, also the identity for premultiplied source-over.
@@ -287,7 +325,18 @@ impl From<u32> for Rgba {
 
 impl From<[u8; 3]> for Rgba {
     fn from([r, g, b]: [u8; 3]) -> Self {
-        Self::from_rgba_bytes(u32::from_be_bytes([r, g, b, 255]))
+        Self::from_bytes(RgbaBytes {
+            r: Byte::of(r),
+            g: Byte::of(g),
+            b: Byte::of(b),
+            a: Byte::of(Byte::MAX),
+        })
+    }
+}
+
+impl From<RgbaBytes> for Rgba {
+    fn from(bytes: RgbaBytes) -> Self {
+        Self::from_bytes(bytes)
     }
 }
 
@@ -431,5 +480,24 @@ mod tests {
         let mix = [63, 127, 63, 255];
         let blue = [0, 0, 255, 255];
         assert_eq!(row::<Rgba8>(&color), [mix, mix, mix, blue, blue]);
+    }
+
+    #[test]
+    fn rgba_bytes_packs_to_four_u8_lanes_and_round_trips_through_rgba8() {
+        assert_eq!(core::mem::size_of::<Byte>(), 1);
+        assert_eq!(core::mem::size_of::<RgbaBytes>(), 4);
+        let px = Rgba8::new(0x12, 0x34, 0x56, 0x78);
+        let bytes = RgbaBytes::from(px);
+        assert_eq!(Rgba8::from(bytes), px);
+
+        let color = Rgba::from(bytes);
+        let baked = row::<Rgba8>(&color);
+        assert_eq!(baked[0], [0x12, 0x34, 0x56, 0x78]);
+
+        // Certified channel_from_byte / channel_to_byte kernels stay within half an 8-bit step.
+        let c = Lattice::eval_at(&channel_from_byte(128), 0.0, 0.0);
+        assert!((c - 128.0 / 255.0).abs() <= 1.0 / 510.0);
+        let q = Lattice::eval_at(&channel_to_byte(c), 0.0, 0.0);
+        assert!((q - 128.0).abs() <= 0.5);
     }
 }

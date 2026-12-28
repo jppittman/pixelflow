@@ -6,7 +6,7 @@ use super::arena::{arena_to_tokens, emitted};
 use super::staged::Staged;
 use crate::ast::{
     Callable, ClosureEntry, ConstItem, EnumItem, FnItem, KernelDef, Name, NumberItem, RecordItem,
-    Role,
+    RefinementItem, Role,
 };
 use crate::lower::{Expansion, Value};
 use crate::sema::{AnalyzedKernel, ConstValue, Scalar};
@@ -55,6 +55,7 @@ pub(crate) fn emit_kernel(
             Ok(emit_closure(entry, &arena_code))
         }
         KernelDef::Items {
+            refinements,
             numbers,
             enums,
             records,
@@ -62,6 +63,9 @@ pub(crate) fn emit_kernel(
             fns,
         } => {
             let mut items = TokenStream::new();
+            for item in refinements {
+                items.extend(emit_refinement(item));
+            }
             for number in numbers {
                 let range = analyzed.ranges.get(&Name::of(&number.name)).copied();
                 items.extend(emit_number(number, range));
@@ -417,7 +421,11 @@ fn emit_record(record: &RecordItem, def: &KernelDef) -> TokenStream {
     let default = record
         .fields
         .iter()
-        .all(|field| def.number_named(&field.ty).is_none() && def.enum_named(&field.ty).is_none())
+        .all(|field| {
+            def.number_named(&field.ty).is_none()
+                && def.refinement_named(&field.ty).is_none()
+                && def.enum_named(&field.ty).is_none()
+        })
         .then(|| quote!(#[derive(Default)]));
     quote! {
         #(#attrs)*
@@ -583,6 +591,170 @@ fn emit_number(number: &NumberItem, range: Option<[f32; 2]>) -> TokenStream {
         #(#attrs)*
         #[allow(unused_imports, reason = "the type may be named only in a body")]
         #vis use #module::#name;
+    }
+}
+
+/// A named refinement type's host twin: a `#[repr(transparent)]` newtype whose
+/// backing storage is chosen automatically from its domain (`u8` for `0..=255`,
+/// `i8` for `-128..=127`, `u16`/`i16`/`u32`/`i32` for wider counts, `f32` for
+/// reals).
+fn emit_refinement(item: &RefinementItem) -> TokenStream {
+    use pixelflow_ir::requirement::Domain;
+    let attrs = &item.attrs;
+    let vis = &item.vis;
+    let name = &item.name;
+    let label = name.unraw().to_string();
+    static MODULES: AtomicUsize = AtomicUsize::new(0);
+    let module = MODULES.fetch_add(1, Ordering::Relaxed);
+    let module = Ident::new(&format!("__kernel_refinement_{module}"), name.span());
+    match item.domain {
+        Domain::Count([lo, hi]) => {
+            let (repr, min_tok, max_tok) = if hi <= u32::from(u8::MAX) {
+                let (lo, hi) = (lo as u8, hi as u8);
+                (quote!(u8), quote!(#lo), quote!(#hi))
+            } else if hi <= u32::from(u16::MAX) {
+                let (lo, hi) = (lo as u16, hi as u16);
+                (quote!(u16), quote!(#lo), quote!(#hi))
+            } else {
+                (quote!(u32), quote!(#lo), quote!(#hi))
+            };
+            let which = format!("in {lo}..={hi}");
+            let refusal = format!("not a `{label}`, which is in {lo}..={hi}");
+            let summary = format!("A refined count in {lo}..={hi}.");
+            quote! {
+                mod #module {
+                    #[doc = #summary]
+                    #[repr(transparent)]
+                    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+                    pub struct #name(#repr);
+
+                    #[allow(dead_code, reason = "a caller uses the constructors it needs")]
+                    impl #name {
+                        pub const MIN: #repr = #min_tok;
+                        pub const MAX: #repr = #max_tok;
+
+                        const fn admits(__value: #repr) -> bool {
+                            __value >= Self::MIN && __value <= Self::MAX
+                        }
+
+                        #[must_use]
+                        #[track_caller]
+                        pub const fn of(__value: #repr) -> Self {
+                            ::core::assert!(Self::admits(__value), #refusal);
+                            Self(__value)
+                        }
+
+                        #[must_use]
+                        pub const fn clamp(__value: #repr) -> Self {
+                            if __value < Self::MIN {
+                                Self(Self::MIN)
+                            } else if __value > Self::MAX {
+                                Self(Self::MAX)
+                            } else {
+                                Self(__value)
+                            }
+                        }
+
+                        #[must_use]
+                        pub const fn get(self) -> #repr {
+                            self.0
+                        }
+                    }
+
+                    impl ::core::convert::TryFrom<#repr> for #name {
+                        type Error = ::pixelflow_core::OutOfRange;
+
+                        fn try_from(__value: #repr) -> ::core::result::Result<Self, Self::Error> {
+                            if Self::admits(__value) {
+                                return ::core::result::Result::Ok(Self(__value));
+                            }
+                            ::core::result::Result::Err(::pixelflow_core::OutOfRange {
+                                value: __value as f32,
+                                number: #label,
+                                which: #which,
+                            })
+                        }
+                    }
+
+                    impl ::core::convert::From<#name> for f32 {
+                        fn from(__value: #name) -> f32 {
+                            __value.0 as f32
+                        }
+                    }
+                }
+                #(#attrs)*
+                #[allow(unused_imports, reason = "the type may be named only in a signature")]
+                #vis use #module::#name;
+            }
+        }
+        Domain::Real([lo, hi]) => {
+            let which = format!("in {lo}..={hi}");
+            let refusal = format!("not a `{label}`, which is in {lo}..={hi}");
+            let nan_refusal = format!("NaN is not a `{label}`, and nothing is nearest to it");
+            let summary = format!("A refined real in {lo}..={hi}.");
+            let [lo_bits, hi_bits] = [lo, hi].map(f32::to_bits);
+            quote! {
+                mod #module {
+                    #[doc = #summary]
+                    #[repr(transparent)]
+                    #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+                    pub struct #name(f32);
+
+                    #[allow(dead_code, reason = "a caller uses the constructors it needs")]
+                    impl #name {
+                        pub const MIN: f32 = f32::from_bits(#lo_bits);
+                        pub const MAX: f32 = f32::from_bits(#hi_bits);
+
+                        const fn admits(__value: f32) -> bool {
+                            __value >= Self::MIN && __value <= Self::MAX
+                        }
+
+                        #[must_use]
+                        #[track_caller]
+                        pub const fn of(__value: f32) -> Self {
+                            ::core::assert!(Self::admits(__value), #refusal);
+                            Self(__value)
+                        }
+
+                        #[must_use]
+                        #[track_caller]
+                        pub const fn clamp(__value: f32) -> Self {
+                            ::core::assert!(!__value.is_nan(), #nan_refusal);
+                            Self(__value.clamp(Self::MIN, Self::MAX))
+                        }
+
+                        #[must_use]
+                        pub const fn get(self) -> f32 {
+                            self.0
+                        }
+                    }
+
+                    impl ::core::convert::TryFrom<f32> for #name {
+                        type Error = ::pixelflow_core::OutOfRange;
+
+                        fn try_from(__value: f32) -> ::core::result::Result<Self, Self::Error> {
+                            if Self::admits(__value) {
+                                return ::core::result::Result::Ok(Self(__value));
+                            }
+                            ::core::result::Result::Err(::pixelflow_core::OutOfRange {
+                                value: __value,
+                                number: #label,
+                                which: #which,
+                            })
+                        }
+                    }
+
+                    impl ::core::convert::From<#name> for f32 {
+                        fn from(__value: #name) -> f32 {
+                            __value.0
+                        }
+                    }
+                }
+                #(#attrs)*
+                #[allow(unused_imports, reason = "the type may be named only in a signature")]
+                #vis use #module::#name;
+            }
+        }
     }
 }
 

@@ -25,9 +25,9 @@ pub(super) fn starts_type(s: ParseStream) -> syn::Result<bool> {
 }
 
 /// Parse `VIS? type Name = {v in (Count | Real) | ...};`.
-pub(super) fn parse_type(s: ParseStream) -> syn::Result<(Ident, Domain)> {
-    let _attrs = s.call(syn::Attribute::parse_outer)?;
-    let _vis: syn::Visibility = s.parse()?;
+pub(super) fn parse_type(s: ParseStream) -> syn::Result<crate::ast::RefinementItem> {
+    let attrs = s.call(syn::Attribute::parse_outer)?;
+    let vis: syn::Visibility = s.parse()?;
     s.parse::<Token![type]>()?;
     let name: Ident = s.parse()?;
     s.parse::<Token![=]>()?;
@@ -35,7 +35,12 @@ pub(super) fn parse_type(s: ParseStream) -> syn::Result<(Ident, Domain)> {
     braced!(d in s);
     let dom = domain(&d)?;
     s.parse::<Token![;]>()?;
-    Ok((name, dom))
+    Ok(crate::ast::RefinementItem {
+        attrs,
+        vis,
+        name,
+        domain: dom,
+    })
 }
 
 pub(super) fn starts(

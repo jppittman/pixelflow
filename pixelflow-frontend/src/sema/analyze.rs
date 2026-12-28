@@ -233,6 +233,12 @@ impl AnalyzedKernel {
             let last = self.def.enumeration(id).variants.len() - 1;
             return Admits::Whole(u32::try_from(last).expect("the parser bounds an enum"));
         }
+        if let Some(id) = self.def.refinement_named(ty) {
+            return match self.def.refinement(id).domain {
+                pixelflow_ir::requirement::Domain::Count(ends) => Admits::Count(ends),
+                pixelflow_ir::requirement::Domain::Real(ends) => Admits::Within(ends),
+            };
+        }
         let range = self
             .def
             .number_named(ty)
@@ -490,6 +496,7 @@ impl<'a> Items<'a> {
             seen.push(&field.name);
             if Ty::from_syn(&field.ty) == Some(Ty::F32)
                 || self.def.number_named(&field.ty).is_some()
+                || self.def.refinement_named(&field.ty).is_some()
                 || self.def.enum_named(&field.ty).is_some()
             {
                 continue;
@@ -554,6 +561,7 @@ impl<'a> Items<'a> {
             .record_named(ty)
             .map(Ty::Record)
             .or_else(|| self.def.number_named(ty).map(Ty::Number))
+            .or_else(|| self.def.refinement_named(ty).map(|_| Ty::F32))
             .or_else(|| self.def.enum_named(ty).map(Ty::Enum))
             .or_else(|| Ty::from_syn(ty))
             .or_else(|| {

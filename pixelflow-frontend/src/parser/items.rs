@@ -83,16 +83,21 @@ fn parse_items(input: ParseStream) -> syn::Result<KernelDef> {
     }
     let (mut numbers, mut enums, mut records) = (Vec::new(), Vec::new(), Vec::new());
     let (mut consts, mut fns) = (Vec::new(), Vec::new());
+    let mut refinement_items = Vec::new();
     let mut refinements = std::collections::BTreeMap::new();
     while !input.is_empty() {
         if super::requirement::starts_type(&input.fork())? {
-            let (name, domain) = super::requirement::parse_type(input)?;
-            if refinements.insert(name.to_string(), domain).is_some() {
+            let item = super::requirement::parse_type(input)?;
+            if refinements
+                .insert(item.name.to_string(), item.domain)
+                .is_some()
+            {
                 return Err(syn::Error::new(
-                    name.span(),
-                    format!("duplicate refinement type `{name}`"),
+                    item.name.span(),
+                    format!("duplicate refinement type `{}`", item.name),
                 ));
             }
+            refinement_items.push(item);
             continue;
         }
         if is_a_tuple_struct(&input.fork()) {
@@ -116,6 +121,7 @@ fn parse_items(input: ParseStream) -> syn::Result<KernelDef> {
         }
     }
     Ok(KernelDef::Items {
+        refinements: refinement_items,
         numbers,
         enums,
         records,
