@@ -15,6 +15,8 @@ pub mod decomposition;
 pub use decomposition::{Decomposition, Projection, decomposition_rules};
 pub mod enclosure;
 pub use enclosure::{Enclosure, enclosure_rules};
+pub mod factor;
+pub use factor::{FactoredSaturation, factor_and_saturate};
 pub(crate) mod extract;
 pub mod fold_rules;
 mod graph;
