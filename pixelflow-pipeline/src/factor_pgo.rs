@@ -124,7 +124,7 @@ impl NodeTag {
                 assert_eq!(arity, 2);
                 [B, C][position]
             }
-            Self::Op(OpKind::MulAdd) => {
+            Self::Op(OpKind::MulAdd | OpKind::NegMulAdd) => {
                 assert_eq!(arity, 3);
                 [B, C, A][position]
             }
@@ -934,7 +934,7 @@ impl RecursiveDagEncoder {
                             matvec_add(&mut pre, &self.w_2, hb);
                             matvec_add(&mut pre, &self.w_prod, &p);
                         }
-                        [a, b, c] if op == OpKind::MulAdd => {
+                        [a, b, c] if matches!(op, OpKind::MulAdd | OpKind::NegMulAdd) => {
                             let ha = &h[*a];
                             let hb = &h[*b];
                             let hc = &h[*c];
@@ -1173,7 +1173,7 @@ impl RecursiveDagEncoder {
                                 d_h[*b][i] += d_hb[i] + d_p[i] * ha[i];
                             }
                         }
-                        [a, b, c] if op == OpKind::MulAdd => {
+                        [a, b, c] if matches!(op, OpKind::MulAdd | OpKind::NegMulAdd) => {
                             let ha = &cache.h[*a];
                             let hb = &cache.h[*b];
                             let hc = &cache.h[*c];

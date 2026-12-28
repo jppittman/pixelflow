@@ -1,6 +1,8 @@
 //! # Scenes and frame targets
 //!
-//! [`SceneLattice`] compiles a color field for a backend and extent.
+//! For CPU playback, [`LinkedScene::scene`] schedules a built [`SceneLibrary`]
+//! on a lattice. [`CpuField::bake`] prepares that library at build time.
+//! [`SceneLattice`] explicitly compiles a raw color field for a backend and extent.
 //! [`SceneProgram::bind`] captures the uniform values for one submission.
 //! CPU scenes write packed words directly to the destination. Workers
 //! claim horizontal bands and fill each with a row traversal or complete
@@ -65,10 +67,14 @@ mod metal {
             let field = crate::render::packed::surface_kernel(color);
             let schedule = crate::render::packed::Schedule::compile(
                 &field,
-                self.extent,
-                &params,
-                sampling,
-                |kernel, cache| {
+                crate::render::packed::FrameRequest {
+                    extent: self.extent,
+                    params: &params,
+                    sampling: sampling.map(Into::into),
+                    domains: pixelflow_core::lattice::materialize::Domains::Spatial,
+                    policy: None,
+                },
+                |kernel, cache, _| {
                     self.compile_surface(&cache.capture(kernel))
                         .map(|p| Arc::new(Mutex::new(p)))
                 },
@@ -146,10 +152,14 @@ mod webgpu {
             let field = crate::render::packed::packed_kernel(color, [0, 8, 16, 24]);
             let schedule = crate::render::packed::Schedule::compile(
                 &field,
-                self.extent,
-                &params,
-                sampling,
-                |kernel, cache| {
+                crate::render::packed::FrameRequest {
+                    extent: self.extent,
+                    params: &params,
+                    sampling: sampling.map(Into::into),
+                    domains: pixelflow_core::lattice::materialize::Domains::Spatial,
+                    policy: None,
+                },
+                |kernel, cache, _| {
                     self.compile_surface(&cache.capture(kernel))
                         .map(|p| Arc::new(Mutex::new(p)))
                 },

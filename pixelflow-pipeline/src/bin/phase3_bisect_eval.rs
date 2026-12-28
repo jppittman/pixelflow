@@ -39,7 +39,7 @@ use pixelflow_pipeline::training::guide_linear::{
     load_linear_guide, per_rule_rate_guide_from_report,
 };
 use pixelflow_pipeline::training::split::{assert_train_fence, train_fence_keys};
-use pixelflow_search::egraph::{
+use pixelflow_search::egraph::native::{
     AnytimeCurveOutput, Budget, CostModel, KeepJournal, Optimizer, RuleSet, config_for_node_count,
     run_anytime_curve,
 };
@@ -123,7 +123,7 @@ fn arm_optimizer(
 ) -> Optimizer {
     Optimizer::production()
         .cost(costs.clone())
-        .guide(guide)
+        .guide(guide.map(pixelflow_search::nnue::guide::into_policy))
         .observe(Some(Box::new(KeepJournal)))
         .budget(Budget::Explicit {
             iterations: SWEEP_SAFETY_CEILING,

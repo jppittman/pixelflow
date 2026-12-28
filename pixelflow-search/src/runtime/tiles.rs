@@ -4,11 +4,19 @@
 
 mod applications;
 pub mod cache_cost;
+mod cofactor;
+mod coordinates;
+pub use cofactor::{Arm, Gate};
+pub use coordinates::{BakedCells, CellSpans, CellUpdate, Persistent};
+pub(crate) use coordinates::{BakedOffer, UpdateOffer};
 mod frontier;
+pub(crate) mod indices;
+pub use indices::Domains;
+pub mod invocation;
 pub mod sweep;
 pub mod traversal;
 pub mod uniform_strip;
-mod work;
+pub(crate) mod work;
 use super::{Frozen, Job, Run, runtime_optimizer, saturated_for};
 use crate::egraph::{
     CostModel,
@@ -16,10 +24,13 @@ use crate::egraph::{
 };
 pub(super) use applications::frame;
 pub use applications::{
-    Application, ApplicationPlan, Bake, applications, applications_with_search, repeated,
-    repeated_sites, repeated_with_model, repeated_with_search,
+    Application, ApplicationPlan, ApplicationSearch, Bake, applications, applications_with_search,
+    repeated, repeated_sites, repeated_with_model, repeated_with_search,
 };
-pub use frontier::{BindingGuard, Candidate, Estimate, Frontier, Order, Quote};
+pub use frontier::{
+    BindingGuard, Candidate, Estimate, FrameInput, FramePlacement, FramePrices, Frontier,
+    LinkedCall, Order, Quote,
+};
 use pixelflow_ir::{
     ExprArena, ExprData, ExprId, LatticeShape, Lit, Node, OpKind, Term,
     arena::{UniformDecl, UniformIdentity},
@@ -28,6 +39,20 @@ use pixelflow_ir::{
 pub use work::{
     Frequencies, TileWork, operation_matrix, tabulation_cost, tabulation_cost_with_search,
 };
+pub(crate) use work::{JointWork, joint_price};
+
+/// Count work with the same closed fold bounds as frame placement.
+/// Only caller-supplied inputs remain symbolic in the saved price.
+pub fn scheduled_operations(
+    term: Term<'_>,
+    varies: impl Fn(&UniformDecl) -> bool,
+) -> pixelflow_ir::operations::OperationSummary {
+    let mut a = ExprArena::new();
+    let id = a.splice_term(term);
+    let mut root = pixelflow_ir::passes::expand_refs(&mut a, id);
+    indices::close_bounds(&mut a, core::slice::from_mut(&mut root), varies);
+    pixelflow_ir::operations::OperationSummary::from_linked(&a, root)
+}
 
 /// A complete tiling. Invoke the inner program at each tile's global pixel
 /// center origin, supplying the integer tile indices in block order.
@@ -54,9 +79,36 @@ fn pointwise(term: Term<'_>) -> bool {
 }
 
 fn linked_all(term: Term<'_>, predicate: impl Fn(Node<'_, ExprData>) -> bool) -> bool {
+    linked_all_with_oracle(term, None, predicate)
+}
+
+pub(super) fn linked_all_with_oracle(
+    term: Term<'_>,
+    oracle: Option<&dyn invocation::LinkOracle>,
+    predicate: impl Fn(Node<'_, ExprData>) -> bool,
+) -> bool {
     let flat = |t: Term<'_>| t.node().descendants().all(&predicate);
     if !term.node().names_a_kernel() {
         return flat(term);
+    }
+    if let Some(oracle) = oracle {
+        // Walk caller and inlineable callees without touching opaque units.
+        let mut visited = std::collections::BTreeSet::new();
+        let mut stack = vec![term];
+        while let Some(t) = stack.pop() {
+            for n in t.node().descendants() {
+                if !predicate(n) {
+                    return false;
+                }
+                if let ExprData::Ref(r) | ExprData::Apply(r) = n.get() {
+                    let inlineable = oracle.contract(r.key()).is_none_or(|c| c.inlineable);
+                    if inlineable && visited.insert(r.key()) {
+                        stack.push(r.kernel().term());
+                    }
+                }
+            }
+        }
+        return true;
     }
     // Linking builds, so it builds in an arena of its own.
     let mut linked = ExprArena::new();
@@ -103,71 +155,107 @@ pub fn pixel_tile_with_search(
     extent: [u32; 2],
     model: &SearchModel,
 ) -> Result<Option<TilePlan>, super::OptimizationError> {
-    if !extent.iter().all(|n| (1..=1 << 23).contains(n))
-        || !term
-            .node()
-            .descendants()
-            .any(|n| matches!(*n.get(), ExprData::Op(OpKind::Floor)))
-    {
-        return Ok(None);
+    super::RowPricing {
+        lanes: core::num::NonZeroU32::MIN,
+        model,
     }
-    if !pointwise(term) {
-        return Ok(None);
-    }
-    let plans = if term.node().names_a_kernel() {
-        let table = variance::table(term.node().dag());
-        let candidate = term.node().descendants().any(|n| {
-            let ExprData::Apply(_) = *n.get() else {
-                return false;
-            };
-            n.children()
-                .any(|arg| applications::partition(arg, table[arg], extent).is_some())
-        });
-        if !candidate {
+    .pixel_tile(target, term, extent)
+}
+
+impl super::RowPricing<'_> {
+    /// Select pixel tilings on a target with a known row width.
+    ///
+    /// # Errors
+    /// Propagates precision and ordinary extraction errors.
+    pub fn pixel_tile(
+        self,
+        target: &impl PixelCost,
+        term: Term<'_>,
+        extent: [u32; 2],
+    ) -> Result<Option<TilePlan>, super::OptimizationError> {
+        let model = self.model;
+        if !extent.iter().all(|n| (1..=1 << 23).contains(n))
+            || !term
+                .node()
+                .descendants()
+                .any(|n| matches!(*n.get(), ExprData::Op(OpKind::Floor)))
+        {
             return Ok(None);
         }
-        applications::search_with_model(term, extent, applications::partition, model)?
+        // Preserve the fast negative floor check. An admitted tile job must
+        // never offer approximate branches as ordinary exact alternatives.
+        let selected = term
+            .has_precision()
+            .then(|| self.optimize(term, LatticeShape::new(extent)))
+            .transpose()?;
+        let source = selected
+            .as_deref()
+            .map_or(Frame::Source(term), Frame::Selected);
+        let term = source.term();
+        if !pointwise(term) {
+            return Ok(None);
+        }
+        let plans = if term.node().names_a_kernel() {
+            let table = variance::table(term.node().dag());
+            let candidate = term.node().descendants().any(|n| {
+                let ExprData::Apply(_) = *n.get() else {
+                    return false;
+                };
+                n.children()
+                    .any(|arg| applications::partition(arg, table[arg], extent).is_some())
+            });
+            if !candidate {
+                return Ok(None);
+            }
+            applications::search_with_model(term, extent, applications::partition, model)?
+                .into_iter()
+                .map(|c| c.plan)
+                .collect()
+        } else {
+            flat(source, extent, model)?
+        };
+        if plans.len() == 1 {
+            return Ok(None);
+        }
+        // The original frame is first and wins ties. Only supported plans enter
+        // the matrix, so a learned traversal cannot select an illegal tile.
+        let mut legal = Vec::new();
+        let mut rows = Vec::new();
+        for (i, plan) in plans.into_iter().enumerate() {
+            let (site, backend, weights) = if i == 0 {
+                (
+                    Site::Frame(plan.tile),
+                    target.frame_cost(&plan),
+                    model.traversal.frame,
+                )
+            } else {
+                if plan.axes.is_empty() {
+                    continue;
+                }
+                let Some(price) = target.tile_cost(&plan) else {
+                    continue;
+                };
+                (Site::Tile(plan.tile), price, model.traversal.tile)
+            };
+            let input = traversal::Inputs::new(&plan, extent, backend);
+            let local = model.evaluator().local("traversal", &|path| {
+                crate::egraph::decision::focus::token(plan.arena.term(plan.root), path)
+            });
+            rows.push((
+                site,
+                input.row(),
+                local.row(site, traversal::COLUMNS, weights.row()),
+            ));
+            legal.push((i != 0).then_some(plan));
+        }
+        let ranks = model.evaluator().schedule(traversal::COLUMNS, &rows);
+        let (_, winner) = ranks
             .into_iter()
-            .map(|c| c.plan)
-            .collect()
-    } else {
-        flat(term, extent, model)?
-    };
-    if plans.len() == 1 {
-        return Ok(None);
+            .zip(legal)
+            .min_by_key(|(rank, _)| *rank)
+            .expect("the original frame is always legal");
+        Ok(winner)
     }
-    let price = |site, p: &TilePlan, backend, row: traversal::Weights| {
-        model.trace().price(
-            site,
-            traversal::COLUMNS,
-            traversal::Inputs::new(p, extent, backend).row(),
-            row.row(),
-        )
-    };
-    let frame = &plans[0];
-    let frame_cost = price(
-        Site::Frame(frame.tile),
-        frame,
-        target.frame_cost(frame),
-        model.traversal.frame,
-    );
-    Ok(plans
-        .into_iter()
-        .filter(|p| !p.axes.is_empty())
-        .filter_map(|p| {
-            Some((
-                price(
-                    Site::Tile(p.tile),
-                    &p,
-                    target.tile_cost(&p)?,
-                    model.traversal.tile,
-                ),
-                p,
-            ))
-        })
-        .filter(|(cost, _)| *cost < frame_cost)
-        .min_by_key(|(cost, _)| *cost)
-        .map(|(_, plan)| plan))
 }
 
 /// Recognize floor(axis * scale). Verify every coordinate instead of
@@ -263,8 +351,17 @@ impl Lowering<'_> {
 
 impl TileProgram {
     fn score(self, tiling: Tiling, costs: &CostModel) -> TilePlan {
+        self.score_with_ref_ops(tiling, costs, |_| None)
+    }
+
+    fn score_with_ref_ops(
+        self,
+        tiling: Tiling,
+        costs: &CostModel,
+        ref_ops: impl Fn(pixelflow_ir::KernelKey) -> Option<pixelflow_ir::operations::OperationMatrix>,
+    ) -> TilePlan {
         let Self { arena, root, axes } = self;
-        let work = Box::new(TileWork::from_linked(&arena, root, costs));
+        let work = Box::new(work::Inventory::new(costs, ref_ops).tile_work(&arena, root));
         let cost = work
             .price(Frequencies::rows(LatticeShape::new(tiling.tile)))
             .checked_mul(u128::from(tiling.calls()))
@@ -310,15 +407,39 @@ pub fn discover_with_search(
         )),
         "requires a flat pointwise program"
     );
-    flat(a.term(root), extent, model).expect("flat tile search admission")
+    let t = a.term(root);
+    let selected = t.has_precision().then(|| {
+        super::optimize_runtime_with_search(t, LatticeShape::new(extent), model)
+            .expect("tile precision extraction")
+    });
+    let source = selected
+        .as_deref()
+        .map_or(Frame::Source(t), Frame::Selected);
+    flat(source, extent, model).expect("flat tile search admission")
+}
+
+#[derive(Clone, Copy)]
+enum Frame<'a> {
+    Source(Term<'a>),
+    Selected(&'a (ExprArena, ExprId)),
+}
+
+impl<'a> Frame<'a> {
+    fn term(self) -> Term<'a> {
+        match self {
+            Self::Source(term) => term,
+            Self::Selected((a, root)) => a.term(*root),
+        }
+    }
 }
 
 fn flat(
-    term: Term<'_>,
+    frame: Frame<'_>,
     extent: [u32; 2],
     model: &SearchModel,
 ) -> Result<Vec<TilePlan>, super::OptimizationError> {
     // Use the same frozen graph and slot remapping as ordinary extraction.
+    let term = frame.term();
     let job = Job {
         term,
         leaves: &std::collections::BTreeMap::new(),
@@ -330,7 +451,15 @@ fn flat(
             None,
         )
     };
-    let (frame, output) = extract(extent)?;
+    // Precision has already selected and extracted the complete consumer.
+    // Keep it for the full frame. Other shapes still require repricing.
+    let fresh;
+    let (frame, output) = if let Frame::Selected(program) = frame {
+        program
+    } else {
+        fresh = extract(extent)?;
+        &fresh
+    };
     let mut widths = [vec![extent[0]], vec![extent[1]]];
     for n in frame.dag().iter() {
         if let Some((axis, step)) = quotient(n, extent)
@@ -344,8 +473,8 @@ fn flat(
         costs: &model.costs,
     };
     let mut plans = vec![lowering.plan(
-        &frame,
-        output,
+        frame,
+        *output,
         Tiling {
             extent,
             tile: extent,

@@ -161,6 +161,33 @@ mod tests {
     }
 
     #[test]
+    fn scheduler_receives_the_frame_and_legal_tiles_in_one_matrix() {
+        let k = Kernel::x().mul(&Kernel::constant(0.25)).floor().sin();
+        let mut model = SearchModel::default();
+        model.costs.set_cost(OpKind::Sin, 10);
+        let extent = [16, 8];
+        assert!(
+            pixel_tile_with_search(&Rows, k.term(), extent, &model)
+                .unwrap()
+                .is_some()
+        );
+        let model = model.with_scheduler(|batch| {
+            if matches!(batch[0].site, Site::Frame(_)) {
+                assert_eq!(batch.len(), 2);
+                assert!(matches!(batch[1].site, Site::Tile([4, 8])));
+                assert_eq!(batch[1].columns, COLUMNS);
+                return vec![0, 1];
+            }
+            batch.iter().map(|row| row.score).collect()
+        });
+        assert!(
+            pixel_tile_with_search(&Rows, k.term(), extent, &model)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn a_rejected_tile_does_not_compete_at_any_price() {
         struct FrameOnly;
         impl PixelCost for FrameOnly {

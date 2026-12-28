@@ -7,13 +7,12 @@ use std::time::Instant;
 
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
 use pixelflow_pipeline::factor_pgo::{
-    Adam, CircuitMatrices, CircuitMatrixEvaluator, FactorDag, MiniBatchAdam, NodeTag, OpVocab, Rng,
+    Adam, CircuitMatrices, CircuitMatrixEvaluator, FactorDag, MiniBatchAdam, OpVocab, Rng,
 };
 use pixelflow_pipeline::global_refinement::ProductionBaseline;
 use pixelflow_pipeline::jit_bench::BenchSession;
 use pixelflow_pipeline::shader_bench::{NAMED_KERNEL_NAMES, named_kernel, named_shadertoy_kernel};
 use pixelflow_pipeline::training::bezier_family::{self, Lcg};
-use pixelflow_search::egraph::{Extraction, IncrementalExtractor, Reranker};
 
 use super::lattice_fixtures::train_branching_cells;
 
@@ -25,51 +24,6 @@ const TRAIN_WEIGHT_DECAY: f32 = 1e-4;
 /// Reuse the training-data screen. Passing these samples alone cannot prove equivalence.
 pub(super) fn passes_screen(max_rel: f32, nonfinite_mismatches: usize) -> bool {
     nonfinite_mismatches == 0 && max_rel < 1e-2
-}
-
-struct RandomOpReranker<'a> {
-    vocab: &'a OpVocab,
-    op_weights: Vec<f32>,
-    depth_weight: f32,
-}
-
-impl<'a> RandomOpReranker<'a> {
-    fn new(vocab: &'a OpVocab, rng: &mut Rng) -> Self {
-        let op_weights = (0..vocab.len())
-            .map(|_| 1.0 + rng.next_f32(1.0).abs() * 19.0)
-            .collect();
-        let depth_weight = rng.next_f32(1.0).abs() * 15.0;
-        Self {
-            vocab,
-            op_weights,
-            depth_weight,
-        }
-    }
-}
-
-impl Reranker for RandomOpReranker<'_> {
-    fn score(&self, _extraction: &Extraction<'_>, arena: &ExprArena) -> f64 {
-        let root = arena.id_of(
-            arena
-                .dag()
-                .iter()
-                .next_back()
-                .expect("empty reranker input"),
-        );
-        let dag = FactorDag::from_arena(arena, root);
-        let mut total = 0.0f64;
-        let mut dp = vec![0.0f64; dag.nodes.len()];
-        for (i, n) in dag.nodes.iter().enumerate() {
-            let w = match n.tag {
-                NodeTag::Op(op) => f64::from(self.op_weights[self.vocab.index(op)]),
-                _ => 0.0,
-            };
-            total += w;
-            let mc = n.children.iter().map(|&j| dp[j]).fold(0.0f64, f64::max);
-            dp[i] = mc + w;
-        }
-        total + f64::from(self.depth_weight) * *dp.last().expect("empty factor DAG")
-    }
 }
 
 pub(super) fn build_training_programs() -> Vec<(String, ExprArena, ExprId)> {
@@ -125,6 +79,7 @@ pub(super) fn train_disjoint_value_model(
         let ProductionBaseline {
             graph: g,
             witness,
+            selected,
             arena: da,
             root: dr,
             ..
@@ -138,12 +93,26 @@ pub(super) fn train_disjoint_value_model(
             }
         };
         try_push(da, dr);
+        // Sample six prices on exactly the same graph as the production term.
+        // Fixed-point weights keep fractional operation and depth preferences.
         for _ in 0..6 {
-            let rr = RandomOpReranker::new(vocab, &mut rng);
-            let ext = IncrementalExtractor::with_policy(&rr, &prior.extraction);
-            let (_, ex) = ext.extract_choices_only(&g, rc);
-            let (ca, cr) = ex.to_arena();
-            try_push(ca, cr);
+            let mut prices = prior.clone();
+            for op in pixelflow_ir::OpKind::all() {
+                let weight = 1.0 + rng.next_f32(1.0).abs() * 19.0;
+                prices.set_cost(op, (weight * 256.0).round() as usize);
+            }
+            prices.extraction.member.work = 256;
+            prices.extraction.member.critical_path =
+                (rng.next_f32(1.0).abs() * 15.0 * 256.0).round() as u32;
+            let candidate = ProductionBaseline::optimizer(shape).cost(prices).extract(
+                &g,
+                rc,
+                selected.stats.clone(),
+            );
+            let (a, r) = candidate.to_arena(&g, rc);
+            let env = orig_a.term(*orig_r).env();
+            let (a, r) = a.relink(r, &env.buffers, &env.uniforms);
+            try_push(a, r);
         }
         // Only measurements from the same randomized group form a pair.
         let run = session

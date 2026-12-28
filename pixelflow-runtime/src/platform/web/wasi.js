@@ -1,3 +1,31 @@
+// Minimal valid Wasm module exercising every Relaxed SIMD opcode emitted by
+// `SimdProfile::Relaxed` (`f32x4.relaxed_madd`, `f32x4.relaxed_nmadd`,
+// `f32x4.relaxed_min`, `f32x4.relaxed_max`, `i32x4.relaxed_laneselect`,
+// `i32x4.relaxed_trunc_f32x4_s`).
+const RELAXED_SIMD_PROBE = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x08, 0x01, 0x60, 0x03, 0x7b, 0x7b, 0x7b, 0x01, 0x7b,
+    0x03, 0x02, 0x01, 0x00,
+    0x0a, 0x28, 0x01, 0x26, 0x00,
+    0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfd, 0x85, 0x02,
+    0x20, 0x00, 0x20, 0x01, 0xfd, 0x86, 0x02,
+    0x20, 0x00, 0xfd, 0x8d, 0x02,
+    0x20, 0x01, 0xfd, 0x8e, 0x02,
+    0x20, 0x02, 0x20, 0x00, 0xfd, 0x8b, 0x02,
+    0xfd, 0x81, 0x02,
+    0x0b,
+]);
+
+// Probe whether this Wasm engine validates Relaxed SIMD without trapping.
+export function probeRelaxedSimd(validate = globalThis.WebAssembly?.validate) {
+    try {
+        return typeof validate === "function"
+            && Boolean(validate.call(globalThis.WebAssembly, RELAXED_SIMD_PROBE));
+    } catch {
+        return false;
+    }
+}
+
 // The browser reactor has no environment or filesystem. Keep the WASI surface
 // small and reject unexpected services, including blocking backoff on the UI.
 export function reactorImports(memory, spawn) {
@@ -11,10 +39,14 @@ export function reactorImports(memory, spawn) {
         && self instanceof DedicatedWorkerGlobalScope
         ? new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT))
         : null;
-    let yieldStarted, lastYield;
+    let yieldStarted, lastYield, relaxedSimd;
     const programs = new Map();
     return {
         jit: {
+            supports_relaxed_simd() {
+                relaxedSimd ??= probeRelaxedSimd();
+                return relaxedSimd ? 1 : 0;
+            },
             invoke(id,ptr,len,origin,pitch,tables,args,out) {
                 let collapse=programs.get(id);
                 if (!collapse) {

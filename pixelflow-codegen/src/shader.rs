@@ -4,11 +4,15 @@
 use crate::{
     CompileError,
     pass::Pass,
-    program::{BinaryOp, CompareOp, IfArm, MaskOp, Scope, ShiftOp, UnaryOp},
-    schedule::schedule,
-    selection::{Count, LaneOp, LoopScope, Select, Selection},
+    program::{
+        BinaryOp, BinaryTranscendental, CompareOp, IfArm, MaskOp, Scope, ShiftOp, UnaryOp,
+        UnaryTranscendental,
+    },
+    schedule::{Native, schedule},
+    selection::{Count, LaneOp, LoopHeader, LoopScope, Select, Selection},
 };
 use pixelflow_ir::kind::OpSet;
+use pixelflow_ir::passes::LoweringTarget;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Lit};
 use std::fmt::Write;
 
@@ -44,11 +48,19 @@ pub(crate) trait Dialect {
     fn saturating_add(_a: String, _b: String) -> String {
         crate::selection::not_native("a saturating add")
     }
+    /// Base-10 logarithm of `x` (`log10(x)` in MSL; WGSL has no `log10` builtin
+    /// and overrides with `log2(x) * LOG10_2`).
+    fn log10(x: String) -> String {
+        format!("log10({x})")
+    }
     fn uniform(&self, slot: usize) -> String;
     /// The 32-bit word at `index`, clamped into the table. Tables are words on
     /// every dialect: a load typed `f32` may canonicalize a NaN payload, and a
     /// packed word can be one. A reader that wants a real reinterprets it.
     fn gather(&self, slot: usize, index: String) -> String;
+    /// The 32-bit word at 2D coordinates `(x, y)`, clamped independently per
+    /// axis into the table's `[width, height]` extent.
+    fn gather_2d(&self, slot: usize, x: String, y: String) -> String;
 }
 
 pub(crate) struct Sample {
@@ -69,7 +81,8 @@ pub(crate) fn sample<D: Dialect>(
         blocks: vec![0],
         output: None,
     };
-    let (body, lane) = schedule(LatticeShape::new([1, 1]), 1, Shader::<D>::NATIVE)
+    let native = Native::from(Shader::<D>::NATIVE).with_lowering(LoweringTarget::GPU);
+    let (body, lane) = schedule(LatticeShape::new([1, 1]), 1, native)
         .then(Select(target))
         .run(arena.term(root))?;
     let value = match want {
@@ -246,6 +259,31 @@ impl<D: Dialect> Selection for Shader<D> {
                     UnaryOp::IntToFloat => D::int_to_float(a.bits::<D>()),
                 }
             }
+            LaneOp::UnaryTranscendental(op, a) => {
+                self.read(a);
+                let x = a.real::<D>();
+                match op {
+                    UnaryTranscendental::Sin => format!("sin({x})"),
+                    UnaryTranscendental::Cos => format!("cos({x})"),
+                    UnaryTranscendental::Tan => format!("tan({x})"),
+                    UnaryTranscendental::Asin => format!("asin({x})"),
+                    UnaryTranscendental::Acos => format!("acos({x})"),
+                    UnaryTranscendental::Atan => format!("atan({x})"),
+                    UnaryTranscendental::Exp => format!("exp({x})"),
+                    UnaryTranscendental::Exp2 => format!("exp2({x})"),
+                    UnaryTranscendental::Ln => format!("log({x})"),
+                    UnaryTranscendental::Log2 => format!("log2({x})"),
+                    UnaryTranscendental::Log10 => D::log10(x),
+                }
+            }
+            LaneOp::BinaryTranscendental(op, a, b) => {
+                self.read(a);
+                self.read(b);
+                let (y, x) = (a.real::<D>(), b.real::<D>());
+                match op {
+                    BinaryTranscendental::Atan2 => format!("atan2({y},{x})"),
+                }
+            }
             LaneOp::Binary(op, a, b) => {
                 self.read(a);
                 self.read(b);
@@ -290,6 +328,22 @@ impl<D: Dialect> Selection for Shader<D> {
             LaneOp::Compare(op, a, b) => {
                 self.read(a);
                 self.read(b);
+                // Shader compilers (notably Metal fast-math, including WGSL
+                // lowered to MSL by Tint/Naga) fold `x == x` to `true` and
+                // `x != x` to `false`. Testing the IEEE-754 exponent/mantissa
+                // bits in unsigned integer arithmetic is exact for all 2^32
+                // `f32` patterns and immune to fast-math assumptions.
+                if a.line == b.line && matches!(op, CompareOp::Eq | CompareOp::Ne) {
+                    let cmp = match op {
+                        CompareOp::Eq => "<=",
+                        CompareOp::Ne => ">",
+                        _ => unreachable!(),
+                    };
+                    return Ok(self.define(
+                        Sort::Mask,
+                        format!("(({} & 0x7fffffffu) {cmp} 0x7f800000u)", a.bits::<D>()),
+                    ));
+                }
                 let cmp = match op {
                     CompareOp::Eq => "==",
                     CompareOp::Ne => "!=",
@@ -318,6 +372,33 @@ impl<D: Dialect> Selection for Shader<D> {
                 self.read(b);
                 self.read(c);
                 format!("fma({},{},{})", a.real::<D>(), b.real::<D>(), c.real::<D>())
+            }
+            LaneOp::NegMulAdd(a, b, c) => {
+                self.read(a);
+                self.read(b);
+                self.read(c);
+                format!(
+                    "fma(-({}),{},{})",
+                    a.real::<D>(),
+                    b.real::<D>(),
+                    c.real::<D>()
+                )
+            }
+            LaneOp::BitAndNot(a, b) => {
+                self.read(a);
+                self.read(b);
+                if let (Some(x), Some(y)) = (a.opmask(), b.opmask()) {
+                    return Ok(self.define(Sort::Mask, format!("({} && !{})", x.name(), y.name())));
+                }
+                return Ok(self.word(format!("({} & ~{})", a.bits::<D>(), b.bits::<D>())));
+            }
+            LaneOp::BitOrNot(a, b) => {
+                self.read(a);
+                self.read(b);
+                if let (Some(x), Some(y)) = (a.opmask(), b.opmask()) {
+                    return Ok(self.define(Sort::Mask, format!("({} || !{})", x.name(), y.name())));
+                }
+                return Ok(self.word(format!("({} | ~{})", a.bits::<D>(), b.bits::<D>())));
             }
             LaneOp::Blend {
                 cond,
@@ -351,12 +432,23 @@ impl<D: Dialect> Selection for Shader<D> {
                 },
                 _ => panic!("invalid uniform base"),
             },
-            LaneOp::Gather { base, index } | LaneOp::Broadcast { base, index } => {
+            LaneOp::Gather { base, index }
+            | LaneOp::Broadcast { base, index }
+            | LaneOp::LoadContiguous { base, index } => {
                 self.read(index);
                 let Address::Table(slot) = base else {
                     panic!("expected a table")
                 };
                 let word = self.dialect.gather(slot, index.real::<D>());
+                return Ok(self.word(word));
+            }
+            LaneOp::Gather2D { base, x, y } => {
+                self.read(x);
+                self.read(y);
+                let Address::Table(slot) = base else {
+                    panic!("expected a table")
+                };
+                let word = self.dialect.gather_2d(slot, x.real::<D>(), y.real::<D>());
                 return Ok(self.word(word));
             }
             LaneOp::TableRow { .. } => crate::selection::not_native("a lookup's table row"),
@@ -381,7 +473,7 @@ impl<D: Dialect> Selection for Shader<D> {
     fn constant_is_rematerializable(&self) -> bool {
         false
     }
-    fn open_arm(&mut self, _: Scope, cond: Lane, arm: IfArm) {
+    fn open_arm(&mut self, _: Scope, cond: Lane, arm: IfArm) -> Result<(), CompileError> {
         self.read(cond);
         let invert = match arm {
             IfArm::True => "",
@@ -390,27 +482,49 @@ impl<D: Dialect> Selection for Shader<D> {
         self.lines
             .push(format!("if ({invert}{}) {{", cond.mask::<D>()));
         self.blocks.push(self.lines.len());
+        Ok(())
     }
     fn close_arm(&mut self, (): ()) {
         self.lines.push("}".into());
         self.blocks.pop().expect("missing shader block");
     }
-    fn begin_sweep(&mut self, scope: LoopScope, index: u32) -> (Loop, u32) {
+    fn begin_sweep(&mut self, scope: LoopScope, index: u32) -> Result<(Loop, u32), CompileError> {
         assert_eq!(scope.count, Count::Exact(1));
-        (Loop::Sample, index)
+        Ok((Loop::Sample, index))
     }
     fn output(&mut self, row: u32, col: u32) -> Address {
         assert_eq!((row, col), (0, 0));
         Address::Output
     }
-    fn begin_columns(&mut self, scope: LoopScope, row: u32, index: u32) -> (Loop, u32, Address) {
+    fn begin_columns(
+        &mut self,
+        scope: LoopScope,
+        row: u32,
+        index: u32,
+    ) -> Result<LoopHeader<Loop, u32, Address>, CompileError> {
         assert_eq!((scope.count, row), (Count::Exact(1), 0));
-        (Loop::Sample, index, Address::Output)
+        Ok(LoopHeader {
+            head: Loop::Sample,
+            counter: index,
+            state: Address::Output,
+        })
     }
-    fn repeat(&mut self, head: Loop, step: u32, end: u32, _: Option<Address>) {
+    fn repeat(
+        &mut self,
+        head: Loop,
+        step: u32,
+        end: u32,
+        _: Option<Address>,
+    ) -> Result<(), CompileError> {
         assert!(matches!(head, Loop::Sample) && step == end);
+        Ok(())
     }
-    fn store(&mut self, out: Address, values: &[Lane], lanes: u32) -> Address {
+    fn store(
+        &mut self,
+        out: Address,
+        values: &[Lane],
+        lanes: u32,
+    ) -> Result<Address, CompileError> {
         assert!(matches!(out, Address::Output));
         assert_eq!((values.len(), lanes), (1, 1));
         self.read(values[0]);
@@ -418,9 +532,14 @@ impl<D: Dialect> Selection for Shader<D> {
             self.output.replace(values[0]).is_none(),
             "multiple shader results"
         );
-        out
+        Ok(out)
     }
-    fn begin_fold(&mut self, _: LoopScope, start: Lane, identity: Lane) -> (Loop, Lane, Lane) {
+    fn begin_fold(
+        &mut self,
+        _: LoopScope,
+        start: Lane,
+        identity: Lane,
+    ) -> Result<LoopHeader<Loop, Lane, Lane>, CompileError> {
         self.read(start);
         self.read(identity);
         let index = self.feedback(Sort::Real, start.real::<D>());
@@ -429,9 +548,19 @@ impl<D: Dialect> Selection for Shader<D> {
         let acc = self.feedback(Sort::Word, identity.bits::<D>());
         self.lines.push(D::LOOP.into());
         self.blocks.push(self.lines.len());
-        (Loop::Fold(index, acc), index, acc)
+        Ok(LoopHeader {
+            head: Loop::Fold(index, acc),
+            counter: index,
+            state: acc,
+        })
     }
-    fn next_fold(&mut self, head: Loop, done: Lane, step: Lane, sum: Lane) {
+    fn next_fold(
+        &mut self,
+        head: Loop,
+        done: Lane,
+        step: Lane,
+        sum: Lane,
+    ) -> Result<(), CompileError> {
         let Loop::Fold(index, acc) = head else {
             panic!("expected a reduction")
         };
@@ -447,6 +576,7 @@ impl<D: Dialect> Selection for Shader<D> {
             done.mask::<D>()
         ));
         self.blocks.pop().expect("missing shader block");
+        Ok(())
     }
     fn finish(self, _: Vec<u64>, _: u32) -> Self::Output {
         assert_eq!(self.blocks, [0]);
@@ -457,9 +587,36 @@ impl<D: Dialect> Selection for Shader<D> {
     }
 }
 
+/// Largest `f32` strictly below `2^32`, so float-to-unsigned conversion never
+/// overflows before the integer clamp runs.
+const MAX_U32_F32: f32 = 4_294_967_040.0;
+
+/// Format a 2D clamped linear buffer offset `yi * width + xi` where each axis
+/// is clamped independently to `[0, extent - 1]` in both float (avoiding
+/// out-of-range float-to-unsigned conversion) and unsigned integer (defending
+/// against NaN).
+pub(crate) fn clamped_2d_index(uint_ty: &str, extent: [u32; 2], [x, y]: [String; 2]) -> String {
+    let [w, h] = extent;
+    let clamp_axis = |coord: String, len: u32| -> String {
+        let last = len.checked_sub(1).expect("empty table extent");
+        let hi = literal((last as f32).min(MAX_U32_F32));
+        format!("min({uint_ty}(clamp(floor({coord}),0.0f,{hi})),{last}u)")
+    };
+    match (w, h) {
+        (1, 1) => "0u".into(),
+        (_, 1) => clamp_axis(x, w),
+        (1, _) => clamp_axis(y, h),
+        (_, _) => {
+            let yi = clamp_axis(y, h);
+            let xi = clamp_axis(x, w);
+            format!("{yi} * {w}u + {xi}")
+        }
+    }
+}
+
 // Both languages accept hexadecimal float literals. Spell the exact f32
 // significand without a decimal round trip or an integer reinterpretation.
-fn literal(v: f32) -> String {
+pub(crate) fn literal(v: f32) -> String {
     if v == 0. {
         return if v.is_sign_negative() {
             "-0.0f"

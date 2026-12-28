@@ -4,10 +4,11 @@ use crate::{
     CompileError,
     pass::Pass,
     program::{BinaryOp, CompareOp, IfArm, Scope, ShiftOp, UnaryOp},
-    schedule::schedule,
-    selection::{Count, LaneOp, LoopScope, Select, Selection},
+    schedule::{Native, schedule_for_batches},
+    selection::{Count, LaneOp, LoopHeader, LoopScope, Select, Selection},
 };
 use pixelflow_ir::kind::{OpKind, OpSet};
+use pixelflow_ir::passes::LoweringTarget;
 use pixelflow_ir::{LatticeShape, Term};
 use wasm_encoder::{Instruction::*, *};
 
@@ -20,15 +21,79 @@ pub const fn simd_bytes() -> usize {
     LANES as usize * size_of::<f32>()
 }
 
+/// WebAssembly SIMD instruction-set profile targeted by the Wasm emitter.
+///
+/// [`SimdProfile::Baseline`] emits only portable SIMD128 instructions that run
+/// on every WebAssembly SIMD engine. [`SimdProfile::Relaxed`] adds WebAssembly
+/// Relaxed SIMD instructions (`f32x4.relaxed_madd`, `f32x4.relaxed_nmadd`,
+/// `f32x4.relaxed_min`, `f32x4.relaxed_max`, `i32x4.relaxed_trunc_f32x4_s`,
+/// and `i32x4.relaxed_laneselect` for proven canonical lane masks) for hosts
+/// whose capability probe confirms Relaxed SIMD support.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum SimdProfile {
+    /// Portable WebAssembly SIMD128 (the default).
+    #[default]
+    Baseline,
+    /// WebAssembly SIMD128 plus Relaxed SIMD instructions.
+    Relaxed,
+}
+
+impl SimdProfile {
+    /// Every Wasm SIMD profile.
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 2] = [Self::Baseline, Self::Relaxed];
+
+    /// Decode the active profile from the `jit.supports_relaxed_simd` host
+    /// capability flag (`0` selects portable SIMD128; non-zero selects Relaxed
+    /// SIMD).
+    #[must_use]
+    pub(crate) const fn from_probe_flag(relaxed_supported: u32) -> Self {
+        if relaxed_supported != 0 {
+            Self::Relaxed
+        } else {
+            Self::Baseline
+        }
+    }
+
+    /// Fixed-shape platform cost vector for this profile.
+    #[must_use]
+    pub(crate) const fn cost_vector(self) -> &'static pixelflow_ir::PlatformCostVector {
+        match self {
+            Self::Baseline => &COST_VECTOR,
+            Self::Relaxed => &RELAXED_COST_VECTOR,
+        }
+    }
+
+    /// Cost model for this profile, constructed from [`Self::cost_vector`].
+    #[must_use]
+    pub(crate) fn cost_model(self) -> &'static pixelflow_search::egraph::CostModel {
+        match self {
+            Self::Baseline => baseline_cost_model(),
+            Self::Relaxed => relaxed_cost_model(),
+        }
+    }
+
+    /// Search model for this profile, pairing [`Self::cost_model`] with its
+    /// derived cache/call matrix.
+    #[must_use]
+    pub(crate) fn search_model(self) -> &'static pixelflow_search::egraph::decision::SearchModel {
+        match self {
+            Self::Baseline => baseline_search_model(),
+            Self::Relaxed => relaxed_search_model(),
+        }
+    }
+}
+
 /// Fixed-shape platform cost vector for WebAssembly SIMD128.
 ///
 /// Reflects native `i8x16.swizzle` (`Lookup`/`RawLookup` and nibble-table
 /// `BitMatOr`) and `i8x16.popcnt` + pairwise sums (`Popcount`), unfused
-/// `MulAdd` (`f32x4.mul` + `f32x4.add`), division-based `Recip`/`Rsqrt`, scalar
-/// lane loads for `Gather`, and software-emulated `UAddSat` and `BitMatXor`.
+/// `MulAdd` (`f32x4.mul` + `f32x4.add`), division-based `Recip`/`Rsqrt`, lane
+/// loads for `Gather`, and software-emulated `UAddSat` and `BitMatXor`.
 pub(crate) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
     pixelflow_ir::PlatformCostVector::NEUTRAL
         .with_op(OpKind::MulAdd, 9)
+        .with_op(OpKind::NegMulAdd, 9)
         .with_op(OpKind::Recip, 12)
         .with_op(OpKind::Rsqrt, 26)
         .with_op(OpKind::Gather, 12)
@@ -42,15 +107,21 @@ pub(crate) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
         .with_branch_cycles(16)
         .with_guard_edge_min_work(0);
 
-/// Fixed-shape platform cost vector for WebAssembly SIMD128.
+/// Fixed-shape platform cost vector for WebAssembly Relaxed SIMD.
+///
+/// Lowers `MulAdd` and `NegMulAdd` to single-instruction `f32x4.relaxed_madd` /
+/// `f32x4.relaxed_nmadd` latency.
+pub(crate) const RELAXED_COST_VECTOR: pixelflow_ir::PlatformCostVector = COST_VECTOR
+    .with_op(OpKind::MulAdd, 5)
+    .with_op(OpKind::NegMulAdd, 5);
+
+/// Fixed-shape platform cost vector for portable WebAssembly SIMD128.
 #[must_use]
 pub fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
-    &COST_VECTOR
+    SimdProfile::Baseline.cost_vector()
 }
 
-/// Cost model for WebAssembly SIMD128, constructed from [`cost_vector`].
-#[must_use]
-pub fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
+fn baseline_cost_model() -> &'static pixelflow_search::egraph::CostModel {
     static MODEL: std::sync::LazyLock<pixelflow_search::egraph::CostModel> =
         std::sync::LazyLock::new(|| {
             pixelflow_search::egraph::CostModel::from_platform_vector(COST_VECTOR)
@@ -58,13 +129,43 @@ pub fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
     &MODEL
 }
 
-/// Search model for WebAssembly SIMD128, pairing [`cost_model`] with its
+/// Cost model for portable WebAssembly SIMD128, constructed from [`cost_vector`].
+#[must_use]
+pub fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
+    SimdProfile::Baseline.cost_model()
+}
+
+fn relaxed_cost_model() -> &'static pixelflow_search::egraph::CostModel {
+    static MODEL: std::sync::LazyLock<pixelflow_search::egraph::CostModel> =
+        std::sync::LazyLock::new(|| {
+            pixelflow_search::egraph::CostModel::from_platform_vector(RELAXED_COST_VECTOR)
+        });
+    &MODEL
+}
+
+fn baseline_search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+    static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
+        std::sync::LazyLock::new(|| {
+            pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+                baseline_cost_model().clone(),
+            )
+        });
+    &MODEL
+}
+
+/// Search model for portable WebAssembly SIMD128, pairing [`cost_model`] with its
 /// derived cache/call matrix.
 #[must_use]
 pub fn search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+    SimdProfile::Baseline.search_model()
+}
+
+fn relaxed_search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
     static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
         std::sync::LazyLock::new(|| {
-            pixelflow_search::egraph::decision::SearchModel::from_cost_model(cost_model().clone())
+            pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+                relaxed_cost_model().clone(),
+            )
         });
     &MODEL
 }
@@ -83,7 +184,41 @@ pub(super) enum Abi {
 }
 
 #[derive(Clone, Copy)]
-struct Lane(u32);
+pub(super) struct Target {
+    pub(super) abi: Abi,
+    pub(super) profile: SimdProfile,
+}
+
+/// One 128-bit Wasm lane value in a virtual `v128` local.
+///
+/// Proven canonical lane masks (every 32-bit lane is all-ones or all-zeros:
+/// comparisons, [`pixelflow_ir::lit::Lit::Mask`], mask-preserving bitwise ops
+/// on two masks, and mask-conditioned blends of two masks) are tagged
+/// [`Lane::Mask`]. That lets `open_arm` emit `i32x4.all_true` + `i32.eqz`
+/// without `v128.not`, and lets [`SimdProfile::Relaxed`] lower
+/// [`LaneOp::Blend`] to `i32x4.relaxed_laneselect`, while arbitrary word-level
+/// masks keep bit-exact `v128.not` + `v128.any_true` and `v128.bitselect`.
+#[derive(Clone, Copy)]
+enum Lane {
+    Vector(u32),
+    Mask(u32),
+}
+
+impl Lane {
+    fn local(self) -> u32 {
+        match self {
+            Self::Vector(id) | Self::Mask(id) => id,
+        }
+    }
+
+    fn mask(self) -> Option<u32> {
+        match self {
+            Self::Mask(id) => Some(id),
+            Self::Vector(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Index(u32);
 #[derive(Clone, Copy)]
@@ -147,10 +282,12 @@ struct Code {
 impl Code {
     // Each virtual value has its own name during selection. A browser's
     // baseline compiler can reserve a stack slot per name, even for dead
-    // values. Reuse slots of the same Wasm type after the final use.
+    // values. Reuse slots of the same Wasm type after the final use, and
+    // elide unread locals produced by `LocalSet(v); LocalGet(v)` folding.
     fn compact_locals(&mut self) {
         let mut first = vec![usize::MAX; self.locals.len()];
         let mut last = vec![0; self.locals.len()];
+        let mut reads = vec![false; self.locals.len()];
         let mut loops = Vec::new();
         let mut ends = Vec::new();
         for (pc, op) in self.instructions.iter().enumerate().rev() {
@@ -166,6 +303,9 @@ impl Code {
                     let v = (*i - PARAMS) as usize;
                     first[v] = pc;
                     last[v] = last[v].max(pc);
+                    if matches!(op, LocalGet(_)) {
+                        reads[v] = true;
+                    }
                 }
                 _ => {}
             }
@@ -176,8 +316,9 @@ impl Code {
         let mut names = vec![0; self.locals.len()];
         let mut free = [Vec::new(), Vec::new()];
         let mut active = Vec::new();
-        for (pc, op) in self.instructions.iter_mut().enumerate() {
-            if matches!(op, Loop(_)) {
+        let mut write = 0;
+        for pc in 0..self.instructions.len() {
+            if matches!(self.instructions[pc], Loop(_)) {
                 let (start, end) = loops.pop().expect("missing loop");
                 assert_eq!(pc, start);
                 active.push((start, end, Vec::<(usize, u32)>::new()));
@@ -187,42 +328,74 @@ impl Code {
                     free[kind].push(slot);
                 }
             }
-            let (LocalGet(i) | LocalSet(i) | LocalTee(i)) = op else {
-                continue;
-            };
-            if *i < PARAMS {
-                continue;
-            }
-            let v = (*i - PARAMS) as usize;
-            let ty = self.locals[v];
-            let kind = match ty {
-                ValType::V128 => 0,
-                ValType::I32 => 1,
-                _ => unreachable!("unexpected SIMD local"),
-            };
-            let pool = &mut free[kind];
-            if first[v] == pc {
-                names[v] = pool.pop().unwrap_or_else(|| {
-                    let slot = PARAMS + u32::try_from(slots.len()).expect("local overflow");
-                    slots.push(ty);
-                    slot
-                });
-            }
-            *i = names[v];
-            if last[v] == pc {
-                if let Some((_, _, pending)) =
-                    active.iter_mut().find(|(start, _, _)| first[v] < *start)
-                {
-                    pending.push((kind, *i));
-                    continue;
+            if let Some(v) = match self.instructions[pc] {
+                LocalGet(i) | LocalSet(i) | LocalTee(i) if i >= PARAMS => {
+                    Some((i - PARAMS) as usize)
                 }
-                pool.push(*i);
+                _ => None,
+            } {
+                if !reads[v] {
+                    // Unread locals arise when `push` folded a dead
+                    // `LocalSet(v); LocalGet(v)` into `LocalTee(v)` or when a
+                    // terminal cursor write is never consumed.
+                    if matches!(self.instructions[pc], LocalTee(_)) {
+                        continue;
+                    }
+                    debug_assert!(matches!(self.instructions[pc], LocalSet(_)));
+                    self.instructions[pc] = Drop;
+                } else {
+                    let ty = self.locals[v];
+                    let kind = match ty {
+                        ValType::V128 => 0,
+                        ValType::I32 => 1,
+                        _ => unreachable!("unexpected SIMD local"),
+                    };
+                    let pool = &mut free[kind];
+                    if first[v] == pc {
+                        names[v] = pool.pop().unwrap_or_else(|| {
+                            let slot = PARAMS + u32::try_from(slots.len()).expect("local overflow");
+                            slots.push(ty);
+                            slot
+                        });
+                    }
+                    let slot = names[v];
+                    match &mut self.instructions[pc] {
+                        LocalGet(i) | LocalSet(i) | LocalTee(i) => *i = slot,
+                        _ => unreachable!(),
+                    }
+                    if last[v] == pc {
+                        if let Some((_, _, pending)) =
+                            active.iter_mut().find(|(start, _, _)| first[v] < *start)
+                        {
+                            pending.push((kind, slot));
+                        } else {
+                            pool.push(slot);
+                        }
+                    }
+                }
             }
+            if write != pc {
+                self.instructions.swap(write, pc);
+            }
+            write += 1;
         }
+        self.instructions.truncate(write);
         self.locals = slots;
     }
     fn push(&mut self, op: Instruction<'static>) {
+        // Adjacent `LocalSet(x); LocalGet(x)` folds to `LocalTee(x)` in one
+        // pass; `compact_locals` then drops `LocalTee(x)` whenever `x` has no
+        // remaining reads, leaving the value directly on the operand stack.
+        if let LocalGet(i) = op
+            && self.is_just_saved(i)
+        {
+            *self.instructions.last_mut().unwrap() = LocalTee(i);
+            return;
+        }
         self.instructions.push(op);
+    }
+    fn is_just_saved(&self, local: u32) -> bool {
+        matches!(self.instructions.last(), Some(LocalSet(last)) if *last == local)
     }
     fn save(&mut self, ty: ValType) -> u32 {
         let id = PARAMS + u32::try_from(self.locals.len()).expect("too many wasm locals");
@@ -247,40 +420,84 @@ impl Code {
         self.save(ty)
     }
     fn lane(&mut self) -> Lane {
-        Lane(self.save(ValType::V128))
+        Lane::Vector(self.save(ValType::V128))
+    }
+    fn mask(&mut self) -> Lane {
+        Lane::Mask(self.save(ValType::V128))
     }
     fn index(&mut self) -> Index {
         Index(self.save(ValType::I32))
     }
     fn binary(&mut self, a: Lane, b: Lane, op: Instruction<'static>) {
-        self.push(LocalGet(a.0));
-        self.push(LocalGet(b.0));
+        self.push(LocalGet(a.local()));
+        self.push(LocalGet(b.local()));
         self.push(op);
+    }
+    fn commutative(&mut self, a: Lane, b: Lane, op: Instruction<'static>) {
+        let (first, second) = if self.is_just_saved(b.local()) {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        self.binary(first, second, op);
+    }
+    fn compare(&mut self, op: CompareOp, a: Lane, b: Lane) {
+        let (first, second, op) = if self.is_just_saved(b.local()) {
+            let flipped = match op {
+                CompareOp::Eq => CompareOp::Eq,
+                CompareOp::Ne => CompareOp::Ne,
+                CompareOp::Lt => CompareOp::Gt,
+                CompareOp::Le => CompareOp::Ge,
+                CompareOp::Gt => CompareOp::Lt,
+                CompareOp::Ge => CompareOp::Le,
+            };
+            (b, a, flipped)
+        } else {
+            (a, b, op)
+        };
+        self.binary(
+            first,
+            second,
+            match op {
+                CompareOp::Eq => F32x4Eq,
+                CompareOp::Ne => F32x4Ne,
+                CompareOp::Lt => F32x4Lt,
+                CompareOp::Le => F32x4Le,
+                CompareOp::Gt => F32x4Gt,
+                CompareOp::Ge => F32x4Ge,
+            },
+        );
     }
     fn read(&mut self, address: Address, index: Lane, width: u8) {
         let Address::Table { base, last } = address else {
             panic!("expected a table")
         };
-        self.push(LocalGet(index.0));
+        self.push(LocalGet(index.local()));
         self.push(I32x4TruncSatF32x4U);
         self.push(I32Const(last as i32));
         self.push(I32x4Splat);
         self.push(I32x4MinU);
         let indices = self.lane();
         let address = |c: &mut Code, lane| {
-            c.push(LocalGet(base));
-            c.push(LocalGet(indices.0));
+            c.push(LocalGet(indices.local()));
             c.push(I32x4ExtractLane(lane));
             c.push(I32Const(2));
             c.push(I32Shl);
+            c.push(LocalGet(base));
             c.push(I32Add);
         };
+        // `v128.load32_lane` pops `[addr: i32, vec: v128]`, so push tail
+        // addresses deepest-first, splat lane 0, then fill lanes 1..width.
+        for lane in (1..width).rev() {
+            address(self, lane);
+        }
         address(self, 0);
         self.push(V128Load32Splat(mem(0)));
         for lane in 1..width {
-            address(self, lane);
-            self.push(I32Load(mem(0)));
-            self.push(I32x4ReplaceLane(lane));
+            self.push(V128Load32Lane {
+                memarg: mem(0),
+                lane,
+            });
         }
     }
     /// The four words from the one lane 0 of `index` names, which legalization
@@ -289,12 +506,12 @@ impl Code {
         let Address::Table { base, .. } = address else {
             panic!("expected a table")
         };
-        self.push(LocalGet(base));
-        self.push(LocalGet(index.0));
+        self.push(LocalGet(index.local()));
         self.push(I32x4TruncSatF32x4U);
         self.push(I32x4ExtractLane(0));
         self.push(I32Const(2));
         self.push(I32Shl);
+        self.push(LocalGet(base));
         self.push(I32Add);
         self.push(V128Load(mem(0)));
     }
@@ -302,7 +519,7 @@ impl Code {
     /// entry `n` is the or of the bytes `c` of `word` with bit `c` of `n` set.
     fn union_columns(&mut self, word: Lane) {
         for col in 0..4u8 {
-            self.push(LocalGet(word.0));
+            self.push(LocalGet(word.local()));
             self.push(V128Const(i128::from_le_bytes(column_selector(col))));
             self.push(I8x16Swizzle);
             if col > 0 {
@@ -314,13 +531,13 @@ impl Code {
     /// nibble tables `low` and `high`, joined by or.
     fn union_product(&mut self, low: Lane, high: Lane, x: Lane) {
         let mask = V128Const(i128::from_le_bytes(NIBBLES));
-        self.push(LocalGet(low.0));
-        self.push(LocalGet(x.0));
+        self.push(LocalGet(low.local()));
+        self.push(LocalGet(x.local()));
         self.push(mask.clone());
         self.push(V128And);
         self.push(I8x16Swizzle);
-        self.push(LocalGet(high.0));
-        self.push(LocalGet(x.0));
+        self.push(LocalGet(high.local()));
+        self.push(LocalGet(x.local()));
         self.push(I32Const(NIBBLE_BITS));
         self.push(I32x4ShrU);
         self.push(mask);
@@ -360,6 +577,7 @@ impl Code {
 struct Simd<'a> {
     code: &'a mut Code,
     abi: Abi,
+    profile: SimdProfile,
     tables: &'a [(u32, u32)],
     width: u32,
 }
@@ -380,7 +598,7 @@ impl Selection for Simd<'_> {
         .with(OpKind::BitMatOr);
 
     fn cost_vector(&self) -> &pixelflow_ir::PlatformCostVector {
-        cost_vector()
+        self.profile.cost_vector()
     }
 
     fn index(&mut self, value: u32) -> Index {
@@ -429,14 +647,21 @@ impl Selection for Simd<'_> {
 
     fn lane(&mut self, op: LaneOp<Lane, Address>) -> Result<Lane, CompileError> {
         let c = &mut self.code;
+        let profile = self.profile;
         match op {
-            LaneOp::Const(v) => c.push(vector([f32::from_bits(v.bits()); 4])),
+            LaneOp::Const(v) => {
+                c.push(vector([f32::from_bits(v.bits()); 4]));
+                return Ok(match v {
+                    pixelflow_ir::lit::Lit::Mask(_) => c.mask(),
+                    pixelflow_ir::lit::Lit::Real(_) | pixelflow_ir::lit::Lit::Int(_) => c.lane(),
+                });
+            }
             LaneOp::Lanes => c.push(vector([0., 1., 2., 3.])),
             LaneOp::Unary(op, v) => {
                 if matches!(op, UnaryOp::Recip | UnaryOp::Rsqrt) {
                     c.push(vector([1.; 4]));
                 }
-                c.push(LocalGet(v.0));
+                c.push(LocalGet(v.local()));
                 let op = match op {
                     UnaryOp::Abs => F32x4Abs,
                     UnaryOp::Neg => F32x4Neg,
@@ -444,7 +669,10 @@ impl Selection for Simd<'_> {
                     UnaryOp::Floor => F32x4Floor,
                     UnaryOp::Ceil => F32x4Ceil,
                     UnaryOp::Round => F32x4Nearest,
-                    UnaryOp::TruncToInt => I32x4TruncSatF32x4S,
+                    UnaryOp::TruncToInt => match profile {
+                        SimdProfile::Baseline => I32x4TruncSatF32x4S,
+                        SimdProfile::Relaxed => I32x4RelaxedTruncF32x4S,
+                    },
                     UnaryOp::IntToFloat => F32x4ConvertI32x4S,
                     UnaryOp::Recip => F32x4Div,
                     UnaryOp::Rsqrt => {
@@ -454,41 +682,50 @@ impl Selection for Simd<'_> {
                 };
                 c.push(op);
             }
-            LaneOp::Binary(op, a, b) => c.binary(
-                a,
-                b,
+            LaneOp::Binary(op, a, b) => {
                 match op {
-                    BinaryOp::Add => F32x4Add,
-                    BinaryOp::Sub => F32x4Sub,
-                    BinaryOp::Mul => F32x4Mul,
-                    BinaryOp::Div => F32x4Div,
-                    BinaryOp::Min => F32x4Min,
-                    BinaryOp::Max => F32x4Max,
-                    BinaryOp::IAdd => I32x4Add,
-                    BinaryOp::BitAnd => V128And,
-                    BinaryOp::BitOr => V128Or,
-                    BinaryOp::ISub => I32x4Sub,
-                    BinaryOp::IMul => I32x4Mul,
-                    BinaryOp::IMin => I32x4MinS,
-                    BinaryOp::IMax => I32x4MaxS,
-                    BinaryOp::UMin => I32x4MinU,
-                    BinaryOp::BitXor => V128Xor,
-                },
-            ),
-            LaneOp::Compare(op, a, b) => c.binary(
-                a,
-                b,
-                match op {
-                    CompareOp::Eq => F32x4Eq,
-                    CompareOp::Ne => F32x4Ne,
-                    CompareOp::Lt => F32x4Lt,
-                    CompareOp::Le => F32x4Le,
-                    CompareOp::Gt => F32x4Gt,
-                    CompareOp::Ge => F32x4Ge,
-                },
-            ),
+                    BinaryOp::Add => c.commutative(a, b, F32x4Add),
+                    BinaryOp::Sub => c.binary(a, b, F32x4Sub),
+                    BinaryOp::Mul => c.commutative(a, b, F32x4Mul),
+                    BinaryOp::Div => c.binary(a, b, F32x4Div),
+                    BinaryOp::Min => c.binary(
+                        a,
+                        b,
+                        match profile {
+                            SimdProfile::Baseline => F32x4Min,
+                            SimdProfile::Relaxed => F32x4RelaxedMin,
+                        },
+                    ),
+                    BinaryOp::Max => c.binary(
+                        a,
+                        b,
+                        match profile {
+                            SimdProfile::Baseline => F32x4Max,
+                            SimdProfile::Relaxed => F32x4RelaxedMax,
+                        },
+                    ),
+                    BinaryOp::IAdd => c.commutative(a, b, I32x4Add),
+                    BinaryOp::BitAnd => c.commutative(a, b, V128And),
+                    BinaryOp::BitOr => c.commutative(a, b, V128Or),
+                    BinaryOp::ISub => c.binary(a, b, I32x4Sub),
+                    BinaryOp::IMul => c.commutative(a, b, I32x4Mul),
+                    BinaryOp::IMin => c.commutative(a, b, I32x4MinS),
+                    BinaryOp::IMax => c.commutative(a, b, I32x4MaxS),
+                    BinaryOp::UMin => c.commutative(a, b, I32x4MinU),
+                    BinaryOp::BitXor => c.commutative(a, b, V128Xor),
+                }
+                return Ok(if op.on_masks(a.mask(), b.mask()).is_some() {
+                    c.mask()
+                } else {
+                    c.lane()
+                });
+            }
+            LaneOp::Compare(op, a, b) => {
+                c.compare(op, a, b);
+                return Ok(c.mask());
+            }
             LaneOp::Shift(op, a, n) => {
-                c.push(LocalGet(a.0));
+                c.push(LocalGet(a.local()));
                 c.push(I32Const(i32::from(n)));
                 c.push(match op {
                     ShiftOp::Shl => I32x4Shl,
@@ -501,20 +738,83 @@ impl Selection for Simd<'_> {
                 if_true,
                 if_false,
             } => {
-                c.push(LocalGet(if_true.0));
-                c.push(LocalGet(if_false.0));
-                c.push(LocalGet(cond.0));
-                c.push(V128Bitselect);
+                c.push(LocalGet(if_true.local()));
+                c.push(LocalGet(if_false.local()));
+                c.push(LocalGet(cond.local()));
+                match (profile, cond) {
+                    (SimdProfile::Relaxed, Lane::Mask(_)) => c.push(I32x4RelaxedLaneselect),
+                    _ => c.push(V128Bitselect),
+                }
+                return Ok(match (cond, if_true, if_false) {
+                    (Lane::Mask(_), Lane::Mask(_), Lane::Mask(_)) => c.mask(),
+                    _ => c.lane(),
+                });
             }
             LaneOp::MulAdd(a, b, d) => {
-                c.binary(a, b, F32x4Mul);
-                c.push(LocalGet(d.0));
-                c.push(F32x4Add);
+                let (first, second) = if c.is_just_saved(b.local()) {
+                    (b, a)
+                } else {
+                    (a, b)
+                };
+                match profile {
+                    SimdProfile::Baseline => {
+                        c.binary(first, second, F32x4Mul);
+                        c.push(LocalGet(d.local()));
+                        c.push(F32x4Add);
+                    }
+                    SimdProfile::Relaxed => {
+                        c.push(LocalGet(first.local()));
+                        c.push(LocalGet(second.local()));
+                        c.push(LocalGet(d.local()));
+                        c.push(F32x4RelaxedMadd);
+                    }
+                }
+            }
+            LaneOp::NegMulAdd(a, b, d) => match profile {
+                SimdProfile::Baseline => {
+                    c.push(LocalGet(d.local()));
+                    c.binary(a, b, F32x4Mul);
+                    c.push(F32x4Sub);
+                }
+                SimdProfile::Relaxed => {
+                    let (first, second) = if c.is_just_saved(b.local()) {
+                        (b, a)
+                    } else {
+                        (a, b)
+                    };
+                    c.push(LocalGet(first.local()));
+                    c.push(LocalGet(second.local()));
+                    c.push(LocalGet(d.local()));
+                    c.push(F32x4RelaxedNmadd);
+                }
+            },
+            LaneOp::BitAndNot(a, b) => {
+                c.binary(a, b, V128AndNot);
+                return Ok(match (a, b) {
+                    (Lane::Mask(_), Lane::Mask(_)) => c.mask(),
+                    _ => c.lane(),
+                });
+            }
+            LaneOp::BitOrNot(a, b) => {
+                c.push(LocalGet(a.local()));
+                c.push(LocalGet(b.local()));
+                c.push(V128Not);
+                c.push(V128Or);
+                return Ok(match (a, b) {
+                    (Lane::Mask(_), Lane::Mask(_)) => c.mask(),
+                    _ => c.lane(),
+                });
             }
             LaneOp::Gather { base, index } => c.read(base, index, LANES as u8),
+            LaneOp::Gather2D { .. } => crate::selection::not_native("a 2D gather"),
             LaneOp::Broadcast { base, index } => c.read(base, index, 1),
+            LaneOp::LoadContiguous { base, index } | LaneOp::TableRow { base, index } => {
+                c.table_row(base, index)
+            }
+            LaneOp::UnaryTranscendental(..) | LaneOp::BinaryTranscendental(..) => {
+                crate::selection::not_native("a native transcendental")
+            }
             LaneOp::Uniform { base, element } => c.uniform(self.abi, base, element)?,
-            LaneOp::TableRow { base, index } => c.table_row(base, index),
             LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
             LaneOp::MatrixRows { .. }
             | LaneOp::MatrixProduct { .. }
@@ -535,7 +835,7 @@ impl Selection for Simd<'_> {
             } => c.union_product(low, high, x),
             LaneOp::Shuffle { table, x } => c.binary(table, x, I8x16Swizzle),
             LaneOp::Popcount(x) => {
-                c.push(LocalGet(x.0));
+                c.push(LocalGet(x.local()));
                 c.push(I8x16Popcnt);
                 c.push(I16x8ExtAddPairwiseI8x16U);
                 c.push(I32x4ExtAddPairwiseI16x8U);
@@ -546,22 +846,38 @@ impl Selection for Simd<'_> {
     fn constant_is_rematerializable(&self) -> bool {
         false
     }
-    fn open_arm(&mut self, _: Scope, cond: Lane, arm: IfArm) {
+    fn open_arm(&mut self, _: Scope, cond: Lane, arm: IfArm) -> Result<(), CompileError> {
         let c = &mut self.code;
-        c.push(LocalGet(cond.0));
-        if arm == IfArm::False {
-            c.push(V128Not);
+        c.push(LocalGet(cond.local()));
+        match (arm, cond) {
+            (IfArm::True, _) => c.push(V128AnyTrue),
+            // A proven canonical lane mask holds only `0` or `0xFFFF_FFFF`,
+            // so `!all_true` is exact without a vector `v128.not`.
+            (IfArm::False, Lane::Mask(_)) => {
+                c.push(I32x4AllTrue);
+                c.push(I32Eqz);
+            }
+            // Arbitrary word masks may have mixed 0 and 1 bits inside a single
+            // non-zero lane, so check for any zero bit directly.
+            (IfArm::False, Lane::Vector(_)) => {
+                c.push(V128Not);
+                c.push(V128AnyTrue);
+            }
         }
-        c.push(V128AnyTrue);
         c.push(If(BlockType::Empty));
+        Ok(())
     }
     fn close_arm(&mut self, (): ()) {
         self.code.push(End);
     }
-    fn begin_sweep(&mut self, scope: LoopScope, seed: Index) -> (BackEdge, Index) {
+    fn begin_sweep(
+        &mut self,
+        scope: LoopScope,
+        seed: Index,
+    ) -> Result<(BackEdge, Index), CompileError> {
         let index = Index(self.code.copy(seed.0, ValType::I32));
         self.code.begin_loop(scope);
-        (BackEdge::Sweep(index), index)
+        Ok((BackEdge::Sweep(index), index))
     }
     fn output(&mut self, row: Index, seed: Index) -> Address {
         let c = &mut self.code;
@@ -584,16 +900,25 @@ impl Selection for Simd<'_> {
         scope: LoopScope,
         row: Index,
         seed: Index,
-    ) -> (BackEdge, Index, Address) {
+    ) -> Result<LoopHeader<BackEdge, Index, Address>, CompileError> {
         let index = Index(self.code.copy(seed.0, ValType::I32));
         let Address::Cursor(ptr) = self.output(row, seed) else {
             unreachable!("a pixel output address is a cursor")
         };
         let c = &mut self.code;
         c.begin_loop(scope);
-        (BackEdge::Columns(index, ptr), index, Address::Cursor(ptr))
+        Ok(LoopHeader {
+            head: BackEdge::Columns(index, ptr),
+            counter: index,
+            state: Address::Cursor(ptr),
+        })
     }
-    fn store(&mut self, address: Address, values: &[Lane], lanes: u32) -> Address {
+    fn store(
+        &mut self,
+        address: Address,
+        values: &[Lane],
+        lanes: u32,
+    ) -> Result<Address, CompileError> {
         let Address::Cursor(ptr) = address else {
             panic!("expected a pixel cursor")
         };
@@ -603,22 +928,30 @@ impl Selection for Simd<'_> {
         let c = &mut self.code;
         if lanes == LANES {
             c.push(LocalGet(ptr));
-            c.push(LocalGet(value.0));
+            c.push(LocalGet(value.local()));
             c.push(V128Store(mem(0)));
         } else {
             for lane in 0..lanes {
                 c.push(LocalGet(ptr));
-                c.push(LocalGet(value.0));
-                c.push(I32x4ExtractLane(lane as u8));
-                c.push(I32Store(mem(4 * lane)));
+                c.push(LocalGet(value.local()));
+                c.push(V128Store32Lane {
+                    memarg: mem(4 * lane),
+                    lane: lane as u8,
+                });
             }
         }
         c.push(LocalGet(ptr));
         c.push(I32Const((4 * lanes) as i32));
         c.push(I32Add);
-        Address::Cursor(c.save(ValType::I32))
+        Ok(Address::Cursor(c.save(ValType::I32)))
     }
-    fn repeat(&mut self, head: BackEdge, step: Index, limit: Index, cursor: Option<Address>) {
+    fn repeat(
+        &mut self,
+        head: BackEdge,
+        step: Index,
+        limit: Index,
+        cursor: Option<Address>,
+    ) -> Result<(), CompileError> {
         let c = &mut self.code;
         let index = match (head, cursor) {
             (BackEdge::Sweep(index), None) => index,
@@ -635,33 +968,45 @@ impl Selection for Simd<'_> {
         c.push(I32LtU);
         c.push(BrIf(0));
         c.push(End);
+        Ok(())
     }
     fn begin_fold(
         &mut self,
         scope: LoopScope,
         start: Lane,
         identity: Lane,
-    ) -> (BackEdge, Lane, Lane) {
+    ) -> Result<LoopHeader<BackEdge, Lane, Lane>, CompileError> {
         let c = &mut self.code;
-        let index = Lane(c.copy(start.0, ValType::V128));
-        let acc = Lane(c.copy(identity.0, ValType::V128));
+        let index = Lane::Vector(c.copy(start.local(), ValType::V128));
+        let acc = Lane::Vector(c.copy(identity.local(), ValType::V128));
         c.begin_loop(scope);
-        (BackEdge::Fold(index, acc), index, acc)
+        Ok(LoopHeader {
+            head: BackEdge::Fold(index, acc),
+            counter: index,
+            state: acc,
+        })
     }
-    fn next_fold(&mut self, head: BackEdge, done: Lane, step: Lane, sum: Lane) {
+    fn next_fold(
+        &mut self,
+        head: BackEdge,
+        done: Lane,
+        step: Lane,
+        sum: Lane,
+    ) -> Result<(), CompileError> {
         let BackEdge::Fold(index, acc) = head else {
             panic!("expected a reduction")
         };
         let c = &mut self.code;
-        c.push(LocalGet(step.0));
-        c.push(LocalSet(index.0));
-        c.push(LocalGet(sum.0));
-        c.push(LocalSet(acc.0));
-        c.push(LocalGet(done.0));
+        c.push(LocalGet(step.local()));
+        c.push(LocalSet(index.local()));
+        c.push(LocalGet(sum.local()));
+        c.push(LocalSet(acc.local()));
+        c.push(LocalGet(done.local()));
         c.push(V128AnyTrue);
         c.push(I32Eqz);
         c.push(BrIf(0));
         c.push(End);
+        Ok(())
     }
     fn finish(self, _: Vec<u64>, _: u32) {}
 }
@@ -673,8 +1018,10 @@ pub(super) fn pixels(
     term: Term<'_>,
     lattice: LatticeShape,
     tables: &[(u32, u32)],
-    abi: Abi,
+    target: Target,
+    model: &pixelflow_search::egraph::decision::SearchModel,
 ) -> Result<Vec<u8>, Error> {
+    let Target { abi, profile } = target;
     let extent = lattice.extent();
     let [w, h] = extent;
     assert!(!extent.contains(&0), "invalid SIMD image");
@@ -703,12 +1050,18 @@ pub(super) fn pixels(
     let target = Simd {
         code: &mut code,
         abi,
+        profile,
         tables,
         width: w,
     };
-    schedule(LatticeShape::new(shape), LANES, Simd::NATIVE)
-        .then(Select(target))
-        .run(term)?;
+    schedule_for_batches(
+        LatticeShape::new(shape),
+        LANES,
+        Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
+        crate::program::Batches::Independent(model),
+    )
+    .then(Select(target))
+    .run(term)?;
     if let Abi::Linear { .. } = abi {
         code.instructions.extend([
             LocalGet(OUT),
@@ -762,4 +1115,273 @@ pub(super) fn minimum_pages([w, h]: [u32; 2], words: u32, uniforms: usize) -> Re
         .and_then(|n| n.checked_mul(4))
         .ok_or("wasm32 image overflow")?;
     Ok(u64::from(bytes).div_ceil(65536))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simd_profile_invariants_and_relaxed_mul_add_cost() {
+        use pixelflow_ir::PlatformCostVector;
+
+        assert_eq!(SimdProfile::default(), SimdProfile::Baseline);
+        assert_eq!(SimdProfile::from_probe_flag(0), SimdProfile::Baseline);
+        assert_eq!(SimdProfile::from_probe_flag(1), SimdProfile::Relaxed);
+        assert_eq!(SimdProfile::from_probe_flag(u32::MAX), SimdProfile::Relaxed);
+
+        for profile in SimdProfile::ALL {
+            let vec = profile.cost_vector();
+            let model = profile.cost_model();
+            let search = profile.search_model();
+            assert_eq!(model.platform_vector(), vec);
+            assert_eq!(search.costs.platform_vector(), vec);
+            assert!(vec.branch_cycles() > 0);
+            for op in OpKind::all() {
+                if PlatformCostVector::is_priced_real_op(op) {
+                    assert!(vec.op_cost(op) > 0, "{profile:?} {op:?}");
+                } else {
+                    assert_eq!(vec.op_cost(op), 0, "{profile:?} {op:?}");
+                }
+            }
+        }
+        assert!(
+            SimdProfile::Relaxed.cost_vector().op_cost(OpKind::MulAdd)
+                < SimdProfile::Baseline.cost_vector().op_cost(OpKind::MulAdd)
+        );
+    }
+
+    #[test]
+    fn push_and_compact_elide_single_use_locals_and_keep_multi_use() {
+        let mut code = Code::default();
+        // Chain of two dead single-use temporaries: both `LocalSet; LocalGet`
+        // pairs fold to `LocalTee` and drop completely during compaction.
+        code.push(vector([1., 2., 3., 4.]));
+        let t0 = code.lane();
+        code.push(LocalGet(t0.local()));
+        code.push(F32x4Sqrt);
+        let t1 = code.lane();
+        code.push(LocalGet(t1.local()));
+        code.push(F32x4Floor);
+        // Unread terminal `LocalSet` turns into `Drop` with zero slots.
+        let _dead = code.lane();
+
+        code.compact_locals();
+
+        assert!(
+            code.locals.is_empty(),
+            "single-use chain should allocate 0 locals, got {:?}",
+            code.locals
+        );
+        assert!(
+            !code
+                .instructions
+                .iter()
+                .any(|op| matches!(op, LocalGet(_) | LocalSet(_) | LocalTee(_))),
+            "single-use chain should emit no local ops"
+        );
+        assert!(matches!(code.instructions.last(), Some(Drop)));
+    }
+
+    #[test]
+    fn push_and_compact_preserve_multi_use_tee_and_loop_and_if_liveness() {
+        let mut code = Code::default();
+        // Multi-use value defined before a loop and read inside it.
+        code.push(vector([2.; 4]));
+        let outer = code.lane();
+        // Immediate first read folds to `LocalTee`, second read inside loop
+        // keeps `outer` live until the loop exits.
+        code.push(LocalGet(outer.local()));
+        code.push(F32x4Neg);
+        let _discard = code.lane();
+
+        code.push(Loop(BlockType::Empty));
+        // Single-use temp inside loop is elided.
+        code.push(LocalGet(outer.local()));
+        code.push(F32x4Abs);
+        let inner_dead = code.lane();
+        code.push(LocalGet(inner_dead.local()));
+        // Guarded `If` arm writes a value read after `End`: must keep a slot
+        // distinct from `outer` while inside the loop.
+        code.push(V128AnyTrue);
+        code.push(If(BlockType::Empty));
+        code.push(LocalGet(outer.local()));
+        let from_if = code.lane();
+        code.push(End);
+        code.push(LocalGet(from_if.local()));
+        code.push(Drop);
+        // Parameter `< PARAMS` folds to `LocalTee` and is never elided.
+        code.push(I32Const(1));
+        code.push(LocalSet(FIRST));
+        code.push(LocalGet(FIRST));
+        code.push(BrIf(0));
+        code.push(End);
+
+        code.compact_locals();
+
+        // `outer` and `from_if` must occupy two distinct v128 slots because
+        // `outer` stays live across the back edge of the loop.
+        assert_eq!(code.locals, vec![ValType::V128, ValType::V128]);
+        assert!(
+            code.instructions
+                .iter()
+                .any(|op| matches!(op, LocalTee(FIRST))),
+            "parameter LocalSet+LocalGet must fold to LocalTee(FIRST) and stay"
+        );
+        let outer_slot = code
+            .instructions
+            .iter()
+            .find_map(|op| match *op {
+                LocalTee(slot) if slot >= PARAMS => Some(slot),
+                _ => None,
+            })
+            .expect("multi-use outer value should use LocalTee");
+        let if_slot = code
+            .instructions
+            .iter()
+            .find_map(|op| match *op {
+                LocalSet(slot) if slot >= PARAMS => Some(slot),
+                _ => None,
+            })
+            .expect("cross-If value should keep its LocalSet");
+        assert_ne!(
+            outer_slot, if_slot,
+            "inner local must not clobber outer loop-carried local"
+        );
+    }
+
+    #[test]
+    fn commutative_and_compare_ops_forward_rhs_without_extra_local() {
+        let mut code = Code::default();
+        code.push(vector([1.; 4]));
+        let lhs = code.lane();
+        code.push(vector([2.; 4]));
+        let rhs = code.lane();
+        // `rhs` is on top of stack (`LocalSet(rhs)`), so `commutative` pushes
+        // `rhs` first, folding `LocalSet(rhs); LocalGet(rhs)` and eliding `rhs`.
+        code.commutative(lhs, rhs, F32x4Add);
+        let sum = code.lane();
+        // `sum` is on top of stack; `compare(Lt, lhs, sum)` flips to `Gt(sum, lhs)`
+        // and elides `sum`.
+        code.compare(CompareOp::Lt, lhs, sum);
+        code.push(Drop);
+
+        code.compact_locals();
+
+        // Only `lhs` (used twice) needs a local slot; `rhs` and `sum` stay on stack.
+        assert_eq!(code.locals, vec![ValType::V128]);
+        assert!(code.instructions.iter().any(|op| matches!(op, F32x4Gt)));
+        assert!(!code.instructions.iter().any(|op| matches!(op, F32x4Lt)));
+    }
+
+    #[test]
+    fn emitted_instruction_stream_has_no_redundant_local_set_get_pairs() {
+        use pixelflow_ir::{ExprArena, OpKind};
+
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let c1 = a.push_const(1.0);
+        let c2 = a.push_const(2.0);
+        let c3 = a.push_const(3.0);
+        let s1 = a.push_binary(OpKind::Add, x, c1);
+        let s2 = a.push_binary(OpKind::Mul, s1, c2);
+        let s3 = a.push_binary(OpKind::Sub, s2, c3);
+        let s4 = a.push_unary(OpKind::Sqrt, s3);
+        let s5 = a.push_unary(OpKind::Floor, s4);
+        let cond = a.push_binary(OpKind::Lt, x, y);
+        let root = a.push_ternary(OpKind::If, cond, s5, y);
+
+        for profile in SimdProfile::ALL {
+            let mut code = Code::default();
+            let target = Simd {
+                code: &mut code,
+                abi: Abi::Directory,
+                profile,
+                tables: &[],
+                width: 7,
+            };
+            schedule_for_batches(
+                LatticeShape::new([7, 2]),
+                LANES,
+                Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
+                crate::program::Batches::Independent(profile.search_model()),
+            )
+            .then(Select(target))
+            .run(a.term(root))
+            .unwrap();
+            code.compact_locals();
+
+            assert!(
+                !code
+                    .instructions
+                    .windows(2)
+                    .any(|w| matches!(w, [LocalSet(dst), LocalGet(src)] if dst == src)),
+                "{profile:?}: found unelided LocalSet(k); LocalGet(k) pair"
+            );
+            // Verify the chain's intermediates stayed on the operand stack
+            // (`F32x4Sqrt` flows straight into `F32x4Floor` with no local traffic).
+            assert!(
+                code.instructions
+                    .windows(2)
+                    .any(|w| matches!(w, [F32x4Sqrt, F32x4Floor])),
+                "{profile:?}: expected F32x4Sqrt to feed F32x4Floor directly on operand stack"
+            );
+        }
+    }
+
+    #[test]
+    fn wasm_atan2_uses_exact_div_without_reciprocal_one_splat() {
+        use pixelflow_ir::{ExprArena, OpKind};
+
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let root = a.push_binary(OpKind::Atan2, y, x);
+        let one_bits = i128::from_le_bytes(
+            [1.0f32; 4]
+                .map(f32::to_le_bytes)
+                .as_flattened()
+                .try_into()
+                .unwrap(),
+        );
+
+        for profile in SimdProfile::ALL {
+            let mut code = Code::default();
+            let target = Simd {
+                code: &mut code,
+                abi: Abi::Directory,
+                profile,
+                tables: &[],
+                width: 4,
+            };
+            schedule_for_batches(
+                LatticeShape::new([4, 1]),
+                LANES,
+                Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
+                crate::program::Batches::Independent(profile.search_model()),
+            )
+            .then(Select(target))
+            .run(a.term(root))
+            .unwrap();
+            code.compact_locals();
+
+            let div_count = code
+                .instructions
+                .iter()
+                .filter(|op| matches!(op, F32x4Div))
+                .count();
+            assert_eq!(
+                div_count, 2,
+                "{profile:?}: atan2 should emit two direct f32x4.div ratios (x/y and y/x)"
+            );
+            assert!(
+                !code
+                    .instructions
+                    .windows(3)
+                    .any(|w| matches!(w, [V128Const(bits), _, F32x4Div] if *bits == one_bits)),
+                "{profile:?}: atan2 must not emit 1.0 / d reciprocal divisions"
+            );
+        }
+    }
 }

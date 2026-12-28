@@ -16,7 +16,7 @@
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
 use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
-use pixelflow_codegen::emit::compile;
+use pixelflow_codegen::lattice::compile;
 use pixelflow_ir::arena::ExprArena;
 use pixelflow_ir::{LatticeShape, OpKind};
 

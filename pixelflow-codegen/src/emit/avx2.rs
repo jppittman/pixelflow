@@ -137,6 +137,16 @@ impl Lane {
 impl X86 for Avx2 {
     type Prefix = VexPrefix;
     type Extra<S: Stage> = Extra<S>;
+    fn extra_token(inst: &Extra<Selected>) -> u64 {
+        match inst {
+            Extra::Cmp { pred, .. } => 0x401_0000_0000 | *pred as u64,
+            Extra::BlendMask { .. } => 0x402_0000_0000,
+            Extra::Gather { .. } => 0x403_0000_0000,
+            Extra::MoveMask { .. } => 0x404_0000_0000,
+            Extra::ExtractHigh { .. } => 0x405_0000_0000,
+            Extra::ExtractLane { .. } => 0x406_0000_0000,
+        }
+    }
     type Held = Lane;
 
     // AVX2 has no extended file: `ymm0-15`.
@@ -287,6 +297,30 @@ impl X86 for Avx2 {
             LaneOp::MulAdd(x, y, addend) => {
                 Lane::Vector(x86_64::mul_add(b, x.value(), y.value(), addend.value()))
             }
+            LaneOp::NegMulAdd(x, y, addend) => Lane::Vector(x86_64::neg_mul_add(
+                b,
+                [x.value(), y.value()],
+                addend.value(),
+            )),
+            // `a & !c`: x86 `vandnps dst, vvvv, rm` computes `(~vvvv) & rm`, so
+            // `c` goes into `vvvv` (`a`) and `a` into `rm` (`b`).
+            LaneOp::BitAndNot(a, c) => {
+                let v = x86_64::alu(b, Alu::AndNot, c.value(), a.value());
+                match (a, c) {
+                    (Lane::Mask(_), Lane::Mask(_)) => Lane::Mask(v),
+                    _ => Lane::Vector(v),
+                }
+            }
+            // `a | !c`: AVX2 has no single `ornps`, so invert `c` with all-ones and OR.
+            LaneOp::BitOrNot(a, c) => {
+                let ones = emit(b, |dst| Inst::Ones { dst });
+                let not_c = x86_64::alu(b, Alu::Xor, c.value(), ones);
+                let v = x86_64::alu(b, Alu::Or, a.value(), not_c);
+                match (a, c) {
+                    (Lane::Mask(_), Lane::Mask(_)) => Lane::Mask(v),
+                    _ => Lane::Vector(v),
+                }
+            }
             // `cond ? if_true : if_false`: one `vblendvps` when `cond` is a
             // proven canonical lane mask, else bit-by-bit `and`/`andn`/`or`.
             LaneOp::Blend {
@@ -359,6 +393,9 @@ impl X86 for Avx2 {
             LaneOp::Broadcast { base, index } => {
                 Lane::Vector(x86_64::broadcast(b, base, index.value()))
             }
+            LaneOp::LoadContiguous { base, index } => {
+                Lane::Vector(x86_64::load_contiguous(b, base, index.value()))
+            }
             LaneOp::TableRow { base, index } => {
                 Lane::Vector(x86_64::table_row(b, base, index.value()))
             }
@@ -367,6 +404,10 @@ impl X86 for Avx2 {
             }
             LaneOp::Popcount(_) => crate::selection::not_native("a bit count"),
             LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
+            LaneOp::UnaryTranscendental(..) | LaneOp::BinaryTranscendental(..) => {
+                crate::selection::not_native("a native transcendental")
+            }
+            LaneOp::Gather2D { .. } => crate::selection::not_native("a 2D gather"),
             LaneOp::MatrixRows { pair, m0, m1 } => {
                 Lane::Vector(x86_64::matrix_rows(b, pair, [m0.value(), m1.value()])?)
             }
@@ -460,18 +501,18 @@ impl X86 for Avx2 {
 
 /// Fixed-shape platform cost vector for baseline AVX2+FMA.
 ///
-/// Reflects native `vrcpps`/`vrsqrtps` single-instruction estimates, `vpshufb`
+/// Reflects `vdivps`/`vsqrtps` reciprocal arithmetic, `vpshufb`
 /// byte lookup (`Lookup`/`RawLookup`) and nibble-table `BitMatOr`, `vgatherdps`
 /// hardware gather, `vblendvps` mask blend, and software-emulated `Popcount`,
 /// `UAddSat`, and `BitMatXor` (optional CPU features such as GFNI override
 /// individual entries in `emit::apply_feature_cost`).
-pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
+pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector = x86_64::with_reciprocals(
     pixelflow_ir::PlatformCostVector::NEUTRAL
+        // The neutral 2:1 carry ratio was fitted on frame_bake and constant_traffic.
+        // At 8:1, packed_kernel_hot_loop regressed 12% despite fewer stack loads.
         .with_op(pixelflow_ir::OpKind::Neg, 1)
         .with_op(pixelflow_ir::OpKind::Abs, 1)
         .with_op(pixelflow_ir::OpKind::Sqrt, 14)
-        .with_op(pixelflow_ir::OpKind::Recip, 5)
-        .with_op(pixelflow_ir::OpKind::Rsqrt, 5)
         .with_op(pixelflow_ir::OpKind::Gather, 12)
         .with_op(pixelflow_ir::OpKind::RawGather, 12)
         .with_op(pixelflow_ir::OpKind::Lookup, 5)
@@ -481,7 +522,8 @@ pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
         .with_op(pixelflow_ir::OpKind::Popcount, 12)
         .with_op(pixelflow_ir::OpKind::UAddSat, 3)
         .with_branch_cycles(16)
-        .with_guard_edge_min_work(0);
+        .with_guard_edge_min_work(0),
+);
 
 #[cfg(test)]
 mod tests {

@@ -7,7 +7,6 @@ core-term/src/term/screen.rs clear_line_segment like
 core-term/src/term/screen.rs delete_chars_in_line like
 core-term/src/term/screen.rs insert_blank_chars_in_line like
 core-term/src/term/screen.rs write_ascii arguments
-pixelflow-codegen/src/aot.rs link arguments
 pixelflow-codegen/src/emit/aarch64.rs alu arguments
 pixelflow-codegen/src/emit/aarch64.rs reach arguments
 pixelflow-codegen/src/emit/aarch64.rs repeat arguments
@@ -43,13 +42,11 @@ pixelflow-codegen/src/emit/x86_64.rs vsib like
 pixelflow-codegen/src/emit/x86_64.rs vsib_scaled4 like
 pixelflow-codegen/src/emit/x86_64.rs vsib_scaled4_masked arguments
 pixelflow-codegen/src/emit/x86_64.rs vsib_scaled4_masked like
-pixelflow-codegen/src/jit_cache/linked.rs install arguments
 pixelflow-codegen/src/metal/mod.rs emit_grid arguments
 pixelflow-codegen/src/metal/mod.rs link arguments
 pixelflow-codegen/src/metal/mod.rs pf_dispatch arguments
 pixelflow-codegen/src/metal/mod.rs pf_dispatch like
 pixelflow-codegen/src/metal/mod.rs select like
-pixelflow-codegen/src/pipeline.rs machine_with_product arguments
 pixelflow-codegen/src/program/demand.rs of arguments
 pixelflow-codegen/src/program/lattice.rs collapse arguments
 pixelflow-codegen/src/program/lower.rs arena_to_schedule arguments
@@ -68,7 +65,6 @@ pixelflow-codegen/src/shader.rs next_fold like
 pixelflow-codegen/src/shader.rs repeat arguments
 pixelflow-codegen/src/shader.rs sample arguments
 pixelflow-codegen/src/shader.rs select like
-pixelflow-codegen/src/web/aot.rs link arguments
 pixelflow-codegen/src/web/executable.rs invoke arguments
 pixelflow-codegen/src/web/wasm.rs next_fold arguments
 pixelflow-codegen/src/web/wasm.rs next_fold like
@@ -82,8 +78,6 @@ pixelflow-codegen/src/webgpu/mod.rs pf_wg_render like
 pixelflow-codegen/src/webgpu/mod.rs pf_wg_submit arguments
 pixelflow-codegen/src/wgsl.rs select like
 pixelflow-codegen/src/wgsl_compute.rs compute arguments
-pixelflow-compiler/src/emit/host.rs entry_arena arguments
-pixelflow-compiler/src/lower/walk.rs lower_with arguments
 pixelflow-core/src/harmonics.rs project like
 pixelflow-core/src/lattice/backend/cpu.rs collapse_periodic arguments
 pixelflow-core/src/lattice/cell_grid.rs collapse_channel_rows arguments
@@ -127,6 +121,8 @@ pixelflow-core/src/raster/mod.rs render arguments
 pixelflow-core/src/raster/mod.rs write arguments
 pixelflow-core/src/raster/mod.rs write arguments
 pixelflow-core/src/raster/mod.rs write arguments
+pixelflow-frontend/src/emit/host.rs entry_arena arguments
+pixelflow-frontend/src/lower/walk.rs lower_with arguments
 pixelflow-graphics/src/colors.rs ColorCube arguments
 pixelflow-graphics/src/colors.rs ColorCube like
 pixelflow-graphics/src/colors.rs new arguments
@@ -141,7 +137,6 @@ pixelflow-graphics/src/noise.rs fbm_coarse like
 pixelflow-graphics/src/noise.rs gnoise like
 pixelflow-graphics/src/noise.rs grad arguments
 pixelflow-graphics/src/noise.rs grad like
-pixelflow-graphics/src/noise.rs hash like
 pixelflow-graphics/src/noise.rs lerp like
 pixelflow-graphics/src/noise.rs octave arguments
 pixelflow-graphics/src/noise.rs octave like
@@ -162,7 +157,6 @@ pixelflow-graphics/src/render/color.rs new like
 pixelflow-graphics/src/render/color.rs new like
 pixelflow-graphics/src/render/frame.rs from_memory arguments
 pixelflow-graphics/src/render/frame.rs from_memory like
-pixelflow-graphics/src/render/packed.rs compile arguments
 pixelflow-graphics/src/render/pixel.rs from_rgba arguments
 pixelflow-graphics/src/render/pixel.rs from_rgba arguments
 pixelflow-graphics/src/render/pixel.rs from_rgba arguments
@@ -240,7 +234,6 @@ pixelflow-ir/src/kind.rs eval_ternary like
 pixelflow-ir/src/library.rs select like
 pixelflow-ir/src/operations.rs reductions arguments
 pixelflow-ir/src/operations.rs visit_fold_work arguments
-pixelflow-ir/src/passes.rs expand_binary arguments
 pixelflow-ir/src/passes.rs horner_step arguments
 pixelflow-ir/src/passes.rs horner_step like
 pixelflow-ir/src/passes.rs link_roots arguments
@@ -399,13 +392,10 @@ pixelflow-search/src/egraph/and_or/interval.rs assume arguments
 pixelflow-search/src/egraph/anytime.rs run_anytime_curve arguments
 pixelflow-search/src/egraph/decision.rs own arguments
 pixelflow-search/src/egraph/decision.rs price arguments
-pixelflow-search/src/egraph/decision.rs product arguments
-pixelflow-search/src/egraph/decision.rs product like
 pixelflow-search/src/egraph/extract.rs below arguments
 pixelflow-search/src/egraph/extract.rs choices_have_cycle_through arguments
 pixelflow-search/src/egraph/extract.rs commit arguments
 pixelflow-search/src/egraph/extract.rs costed arguments
-pixelflow-search/src/egraph/extract.rs dfs arguments
 pixelflow-search/src/egraph/extract.rs extract_dag_objectives arguments
 pixelflow-search/src/egraph/extract.rs extract_dag_scoped arguments
 pixelflow-search/src/egraph/extract.rs extract_dag_shared_arm arguments
@@ -435,15 +425,11 @@ pixelflow-search/src/egraph/graph.rs power_combine_shape like
 pixelflow-search/src/egraph/graph.rs reverse_angle_addition_shape arguments
 pixelflow-search/src/egraph/graph.rs reverse_associate_shape arguments
 pixelflow-search/src/egraph/graph.rs reverse_associate_shape like
-pixelflow-search/src/egraph/graph/runner.rs sweep arguments
-pixelflow-search/src/egraph/graph/runner.rs sweep_rule arguments
 pixelflow-search/src/egraph/guided.rs advance arguments
 pixelflow-search/src/egraph/insert.rs budget_expansions arguments
 pixelflow-search/src/egraph/insert.rs insert_root arguments
 pixelflow-search/src/egraph/node.rs reduce arguments
 pixelflow-search/src/egraph/optimizer.rs product_price arguments
-pixelflow-search/src/egraph/optimizer.rs reranked arguments
-pixelflow-search/src/egraph/optimizer.rs run_bounded arguments
 pixelflow-search/src/egraph/provenance.rs derivation_ancestors arguments
 pixelflow-search/src/egraph/quotient.rs select arguments
 pixelflow-search/src/egraph/quotient.rs select like
@@ -488,8 +474,6 @@ pixelflow-search/src/runtime/tiles/applications.rs measured arguments
 pixelflow-search/src/runtime/tiles/applications.rs repeated_with_model arguments
 pixelflow-search/src/runtime/tiles/applications.rs repeated_with_search arguments
 pixelflow-search/src/runtime/tiles/applications.rs search_with_model arguments
-pixelflow-search/src/runtime/tiles/applications.rs shared_reads arguments
-pixelflow-search/src/runtime/tiles/cache_cost.rs prefers_reuse_traced arguments
 pixelflow-search/src/runtime/tiles/frontier.rs frontiers arguments
 pixelflow-search/src/runtime/tiles/frontier.rs shared_factors arguments
 pixelflow-search/src/runtime/tiles/sweep.rs for_work arguments

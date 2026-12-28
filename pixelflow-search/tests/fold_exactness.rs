@@ -25,7 +25,7 @@ use pixelflow_ir::{Lit, OpKind};
 /// on every folded `true` — the aliasing `Lit` exists to close.
 #[test]
 fn a_mask_and_the_nan_sharing_its_lane_are_two_classes() {
-    use pixelflow_search::egraph::{EGraph, ENode};
+    use pixelflow_search::egraph::native::{EGraph, ENode};
 
     let mask = Lit::Mask(true);
     let nan = Lit::Real(f32::from_bits(u32::MAX));
@@ -56,7 +56,7 @@ fn a_mask_and_the_nan_sharing_its_lane_are_two_classes() {
 /// union is a refused falsehood.
 #[test]
 fn the_words_of_the_two_zeros_are_two_classes() {
-    use pixelflow_search::egraph::{EGraph, ENode};
+    use pixelflow_search::egraph::native::{EGraph, ENode};
 
     let (zero, sign) = (Lit::Int(0), Lit::Int(i32::MIN));
     let mut eg = EGraph::new();
@@ -130,12 +130,12 @@ fn cancellation_extracts_one_consistent_constant() {
 /// The refusal is journaled: the collision is loud, not silent.
 #[test]
 fn refused_union_is_journaled() {
-    use pixelflow_search::egraph::{RuleSet, Saturation, SaturationConfig, all_rules};
+    use pixelflow_search::egraph::native::{RuleSet, Saturation, SaturationConfig, all_rules};
 
     let mut a = ExprArena::new();
     let d = cancel(&mut a);
     let mut eg = Saturation::over(RuleSet::new(all_rules()));
-    let root = pixelflow_search::egraph::insert(
+    let root = pixelflow_search::egraph::native::insert(
         a.term(d),
         &mut eg,
         pixelflow_search::egraph::Vocabulary::Templates,
@@ -177,7 +177,7 @@ fn exact_and_ordinary_folds_still_fold() {
 /// their classes — which would assert 1 = 2.
 #[test]
 fn refusal_survives_rebuild_congruence() {
-    use pixelflow_search::egraph::{EGraph, ENode, RuleSet, Saturation, all_rules};
+    use pixelflow_search::egraph::native::{EGraph, ENode, RuleSet, Saturation, all_rules};
 
     let mut eg = Saturation::over(RuleSet::new(all_rules()));
     let x = eg.add(ENode::Var(0));

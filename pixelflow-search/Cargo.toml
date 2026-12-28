@@ -58,7 +58,10 @@ saturation-telemetry = []
 # (so `cargo test -p pixelflow-search` covers the journal). MUST NOT reach
 # `pixelflow-compiler`, `pixelflow-codegen`, `pixelflow-runtime`, or
 # `core-term` — pinned by `scripts/check-provenance-journal-scope.sh` in CI.
-provenance-journal = []
+provenance-journal = ["native-api"]
+
+# Raw class IDs, rewriting and mutation are only for native graph experiments.
+native-api = []
 
 [lints]
 workspace = true

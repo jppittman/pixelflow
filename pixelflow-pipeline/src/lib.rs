@@ -17,6 +17,9 @@ pub mod bitsliced_extract;
 pub mod budget_value;
 pub mod circuit_eval;
 pub mod collapse_bench;
+// Keep training and inference on exactly the same packed head.
+pub use pixelflow_codegen::{dag_attention, dag_query};
+pub mod decision_credit;
 pub mod egraph_search;
 pub mod factor_pgo;
 pub mod finite_compiler_passes;

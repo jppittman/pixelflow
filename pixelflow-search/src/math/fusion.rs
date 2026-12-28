@@ -7,11 +7,15 @@
 //! ## FMA (Fused Multiply-Add)
 //! `a * b + c` → `muladd(a, b, c)` — single instruction on AVX2/NEON
 //!
+//! ## Negated FMA (Fused Multiply-Subtract)
+//! `c - a * b` → `neg_mul_add(a, b, c)` — single instruction (`FMLS` / `vfnmadd`)
+//!
 //! ## Reciprocal Square Root (rsqrt)
 //! `1 / sqrt(x)` → `rsqrt(x)` — fast approximate on x86 (rsqrtps/vrsqrtps)
 //!
 
 use crate::arena_pat;
+use crate::egraph::decision::binding;
 use crate::egraph::{EClassId, EGraph, ENode, Rewrite, RewriteAction, RootShapes};
 use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::{ExprArena, ExprId};
@@ -48,7 +52,20 @@ impl Rewrite for FmaFusion {
         RootShapes::kind(OpKind::Add)
     }
 
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
+            graph,
+            binding::Member { class: site, node },
+            binding::Order::FIRST,
+        )
+    }
+
+    fn scheduled(
+        &self,
+        egraph: &EGraph,
+        binding::Member { class: _, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
         // Match: Add(Mul(a, b), c)
         let &ENode::Op { op, children } = node else {
             return None;
@@ -63,19 +80,15 @@ impl Rewrite for FmaFusion {
         let left = children[0];
         let right = children[1];
 
-        // Try left = Mul(a, b), right = c
-        if let Some((a, b)) = extract_mul(egraph, left) {
-            let node = ENode::apply(OpKind::MulAdd, &[a, b, right]);
-            return Some(RewriteAction::Create(node));
-        }
-
-        // Try left = c, right = Mul(a, b)
-        if let Some((a, b)) = extract_mul(egraph, right) {
-            let node = ENode::apply(OpKind::MulAdd, &[a, b, left]);
-            return Some(RewriteAction::Create(node));
-        }
-
-        None
+        let product = |source: binding::Operand, addend| {
+            source.binary(egraph, OpKind::Mul).map(move |(row, a, b)| {
+                let fused = ENode::apply(OpKind::MulAdd, &[a, b, addend]);
+                (row, RewriteAction::Create(fused))
+            })
+        };
+        let choices = product(binding::Operand::Left(left), right)
+            .chain(product(binding::Operand::Swapped(right), left));
+        order.select(egraph, choices)
     }
 
     fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
@@ -84,6 +97,82 @@ impl Rewrite for FmaFusion {
 
     fn rhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
         Some(arena_pat!(__a, tern OpKind::MulAdd, (var 0), (var 1), (var 2)))
+    }
+}
+
+// ============================================================================
+// Negated FMA Fusion
+// ============================================================================
+
+/// Fused Negative Multiply-Add: `c - a * b` → `neg_mul_add(a, b, c)`.
+///
+/// Modern CPUs (`FMLS` on NEON, `VFNMADD231PS` on AVX2/AVX-512) and GPU
+/// shaders (`fma(-(a), b, c)`) compute `c - a * b` with one rounding and no
+/// separate negation instruction.
+pub(crate) struct NegFmaFusion;
+
+impl NegFmaFusion {
+    #[must_use]
+    pub(crate) fn new() -> Box<Self> {
+        Box::new(Self)
+    }
+}
+
+impl Default for NegFmaFusion {
+    fn default() -> Self {
+        Self
+    }
+}
+
+impl Rewrite for NegFmaFusion {
+    fn name(&self) -> &str {
+        "neg-fma-fusion"
+    }
+
+    fn root_shapes(&self) -> RootShapes {
+        RootShapes::kind(OpKind::Sub)
+    }
+
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
+            graph,
+            binding::Member { class: site, node },
+            binding::Order::FIRST,
+        )
+    }
+
+    fn scheduled(
+        &self,
+        egraph: &EGraph,
+        binding::Member { class: _, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
+        // Match: Sub(c, Mul(a, b))
+        let &ENode::Op { op, children } = node else {
+            return None;
+        };
+        if op != OpKind::Sub || children.len() != 2 {
+            return None;
+        }
+
+        let minuend = children[0];
+        let subtrahend = children[1];
+
+        let choices = binding::Operand::Right(subtrahend)
+            .binary(egraph, OpKind::Mul)
+            .map(move |(row, a, b)| {
+                let fused = ENode::apply(OpKind::NegMulAdd, &[a, b, minuend]);
+                (row, RewriteAction::Create(fused))
+            });
+        order.select(egraph, choices)
+    }
+
+    fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
+        Some(arena_pat!(__a, bin OpKind::Sub, (var 2), (bin OpKind::Mul, (var 0), (var 1))))
+    }
+
+    fn rhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
+        Some(arena_pat!(__a, tern OpKind::NegMulAdd, (var 0), (var 1), (var 2)))
     }
 }
 
@@ -119,37 +208,33 @@ impl Rewrite for RecipSqrt {
         RootShapes::kinds(&[OpKind::Div, OpKind::Recip])
     }
 
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
-        // Match: Div(1, Sqrt(x)) or Recip(Sqrt(x))
-        let &ENode::Op { op, children } = node else {
-            return None;
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
+            graph,
+            binding::Member { class: site, node },
+            binding::Order::FIRST,
+        )
+    }
+
+    fn scheduled(
+        &self,
+        graph: &EGraph,
+        binding::Member { class: _, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
+        let operand = match (node.op()?, node.children_slice()) {
+            (OpKind::Div, &[num, denom]) if is_one(graph, num) => binding::Operand::Right(denom),
+            (OpKind::Recip, &[arg]) => binding::Operand::Left(arg),
+            _ => return None,
         };
-
-        match op {
-            OpKind::Div if children.len() == 2 => {
-                // Check if numerator is 1
-                let num = children[0];
-                let denom = children[1];
-
-                if !is_one(egraph, num) {
-                    return None;
-                }
-
-                // Check if denominator is sqrt(x)
-                if let Some(x) = extract_sqrt(egraph, denom) {
-                    return Some(RewriteAction::Create(ENode::apply(OpKind::Rsqrt, &[x])));
-                }
-            }
-            OpKind::Recip if children.len() == 1 => {
-                // Check if argument is sqrt(x)
-                if let Some(x) = extract_sqrt(egraph, children[0]) {
-                    return Some(RewriteAction::Create(ENode::apply(OpKind::Rsqrt, &[x])));
-                }
-            }
-            _ => {}
-        }
-
-        None
+        let choices =
+            super::bindings::unary_operand(graph, operand, OpKind::Sqrt).map(|(row, x)| {
+                (
+                    row,
+                    RewriteAction::Create(ENode::apply(OpKind::Rsqrt, &[x])),
+                )
+            });
+        order.select(graph, choices)
     }
 
     fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
@@ -165,35 +250,11 @@ impl Rewrite for RecipSqrt {
 // Helper Functions
 // ============================================================================
 
-fn extract_mul(egraph: &EGraph, class: EClassId) -> Option<(EClassId, EClassId)> {
-    for node in egraph.nodes(class) {
-        if let &ENode::Op { op, children } = node
-            && op == OpKind::Mul
-            && children.len() == 2
-        {
-            return Some((children[0], children[1]));
-        }
-    }
-    None
-}
-
 fn is_one(egraph: &EGraph, class: EClassId) -> bool {
     egraph
         .nodes(class)
         .filter_map(ENode::as_f32)
         .any(|v| (v - 1.0).abs() < 1e-10)
-}
-
-fn extract_sqrt(egraph: &EGraph, class: EClassId) -> Option<EClassId> {
-    for node in egraph.nodes(class) {
-        if let &ENode::Op { op, children } = node
-            && op == OpKind::Sqrt
-            && children.len() == 1
-        {
-            return Some(children[0]);
-        }
-    }
-    None
 }
 
 // ============================================================================
@@ -204,8 +265,64 @@ fn extract_sqrt(egraph: &EGraph, class: EClassId) -> Option<EClassId> {
 ///
 /// These are performance optimization rules, not mathematical identities:
 /// - FMA: `a * b + c` → `muladd(a, b, c)` (FmaFusion)
+/// - NegFMA: `c - a * b` → `neg_mul_add(a, b, c)` (NegFmaFusion)
 /// - Rsqrt: `1/sqrt(x)` → `rsqrt(x)` (RecipSqrt)
 #[must_use]
 pub fn fusion_rules() -> Vec<Box<dyn Rewrite>> {
-    vec![FmaFusion::new(), RecipSqrt::new()]
+    vec![FmaFusion::new(), NegFmaFusion::new(), RecipSqrt::new()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::egraph::{Budget, EGraph, Optimizer, Rewrite};
+
+    #[test]
+    fn neg_fma_fusion_rewrites_sub_mul_and_not_mul_sub() {
+        let rule = NegFmaFusion::new();
+
+        // c - a * b -> NegMulAdd(a, b, c)
+        let mut g = EGraph::new();
+        let a = g.add(ENode::Var(0));
+        let b = g.add(ENode::Var(1));
+        let c = g.add(ENode::Var(2));
+        let prod = g.add(ENode::apply(OpKind::Mul, &[a, b]));
+        let sub = g.add(ENode::apply(OpKind::Sub, &[c, prod]));
+        let node = *g.nodes(sub).next().expect("sub node");
+        let action = rule
+            .apply(&g, sub, &node)
+            .expect("Sub(c, Mul(a, b)) must match NegFmaFusion");
+        assert!(
+            matches!(
+                action,
+                RewriteAction::Create(n) if n == ENode::apply(OpKind::NegMulAdd, &[a, b, c])
+            ),
+            "unexpected action: {action:?}"
+        );
+
+        // a * b - c must NOT match NegFmaFusion (Sub is not commutative!)
+        let rev = g.add(ENode::apply(OpKind::Sub, &[prod, c]));
+        let rev_node = *g.nodes(rev).next().expect("rev node");
+        assert!(
+            rule.apply(&g, rev, &rev_node).is_none(),
+            "Sub(Mul(a, b), c) must not match NegFmaFusion"
+        );
+    }
+
+    #[test]
+    fn extraction_prefers_neg_mul_add_over_sub_mul_and_neg_fma() {
+        let mut opt = Optimizer::production().budget(Budget::Applications(256));
+        let mut g = opt.egraph();
+        let [a, b, c] = [0, 1, 2].map(|i| g.add(ENode::Var(i)));
+        let prod = g.add(ENode::apply(OpKind::Mul, &[a, b]));
+        let root_class = g.add(ENode::apply(OpKind::Sub, &[c, prod]));
+        opt.saturate_term(&mut g);
+        let (out, out_root) = opt.extract_prefix(&g, root_class);
+        assert_eq!(
+            out.at(out_root).kind(),
+            OpKind::NegMulAdd,
+            "expected NegMulAdd to win extraction, got {}",
+            out.display(out_root)
+        );
+    }
 }

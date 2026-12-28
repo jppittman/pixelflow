@@ -11,7 +11,7 @@
 //! against [`gen_strict_labels`](../gen_strict_labels.rs)'s
 //! `strict_labels_train.jsonl` (TRAIN-family candidates only, by
 //! construction of that file — see its own module doc's "Fence check"
-//! section) to predict [`Label::LoadBearing`](pixelflow_search::egraph::Label)
+//! section) to predict [`Label::LoadBearing`](pixelflow_search::egraph::native::Label)
 //! (the strict bound: this application's output node is literally on the
 //! extracted derivation path). It reports held-out (DEV-family) ranking
 //! quality and writes a checkpoint. It does **not** wire the trained weights
@@ -34,7 +34,7 @@
 //! needs to construct one — exactly the anti-row this codebase's cost-model
 //! domain doc warns against ("build the enum, if at all, only when a
 //! concrete Phase-3 caller needs it"). This binary instead trains directly
-//! against [`CandidateFeatures`](pixelflow_search::egraph::candidate::CandidateFeatures)'s
+//! against [`CandidateFeatures`](pixelflow_search::egraph::native::candidate::CandidateFeatures)'s
 //! own field set as minted into the JSONL (rule identity, one-hop
 //! neighborhood ops, budget fraction, matched-class node count) — the same
 //! information `CandidateSummary::new` would forward into the tower, just
@@ -103,7 +103,7 @@ use pixelflow_pipeline::training::guide_linear::{
 use pixelflow_pipeline::training::stats::{
     shuffled_indices, sigmoid, spearman, weighted_bce_grad, weighted_bce_loss,
 };
-use pixelflow_search::egraph::{RuleId, RuleSet};
+use pixelflow_search::egraph::native::{RuleId, RuleSet};
 
 #[derive(Parser)]
 #[command(name = "train_guide")]
@@ -844,7 +844,7 @@ fn main() {
              (this round's measured median application count, before B was registered) — a \
              train/deploy denominator skew, caught and fixed before this checkpoint (see git \
              history for the placeholder-era numbers).",
-            pixelflow_search::egraph::REGISTERED_PRIMARY_BUDGET_APPLICATIONS
+            pixelflow_search::egraph::native::REGISTERED_PRIMARY_BUDGET_APPLICATIONS
         ),
         pos_weight,
         pos_weight_rationale,

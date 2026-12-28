@@ -34,7 +34,7 @@
 //! At another ISA tier the host can execute: `PIXELFLOW_ISA=avx2 cargo run
 //! --release ...` (the tier is decided at startup, not by build flags).
 
-use pixelflow_codegen::emit::compile;
+use pixelflow_codegen::jit_cache::FrameImages;
 use pixelflow_core::FastMathGuard;
 use pixelflow_ir::passes::{ATAN_MINIMAX, EXP2_POLY, LOG2_POLY, SIN_CHEB};
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, OpKind};
@@ -204,7 +204,9 @@ struct Emitted {
 /// whether or not `n` is a multiple of a batch — the compiled kernel handles
 /// its own remainder, so there is no group count or truncation any more.
 fn evaluate(arena: &ExprArena, root: ExprId, n: usize) -> Emitted {
-    let result = compile(arena, root, LatticeShape::new([n as u32, 1])).expect("compile");
+    let result = FrameImages::new(None)
+        .profile_extracted(arena.term(root), LatticeShape::new([n as u32, 1]))
+        .expect("compile");
     let mut out = vec![0.0f32; n];
     let origin = [0.0f32, 0.0f32];
     let ctx: [*const f32; 2] = [core::ptr::null(), origin.as_ptr()];

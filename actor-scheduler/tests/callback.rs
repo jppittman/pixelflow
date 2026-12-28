@@ -1,7 +1,7 @@
 //! Drive the scheduler only when the event loop has a pending callback.
 use actor_scheduler::{
-    Actor, ActorScheduler, ActorStatus, HandlerError, HandlerResult, Message, SystemStatus,
-    WakeHandler,
+    Actor, ActorBuilder, ActorScheduler, ActorStatus, HandlerError, HandlerResult, Message,
+    SchedulerParams, SystemStatus, WakeHandler,
 };
 use std::sync::{
     Arc,
@@ -126,4 +126,53 @@ fn disconnect_coalesced_with_the_only_message_still_finishes() {
         "a short last batch still needs a disconnect check"
     );
     assert!(scheduler.dispatch(&mut actor).is_break());
+}
+
+#[derive(Default)]
+struct LaneCounter {
+    control: usize,
+}
+
+impl Actor<(), u32, u32> for LaneCounter {
+    fn handle_data(&mut self, (): ()) -> HandlerResult {
+        Ok(())
+    }
+    fn handle_control(&mut self, _: u32) -> HandlerResult {
+        self.control += 1;
+        Ok(())
+    }
+    fn handle_management(&mut self, _: u32) -> HandlerResult {
+        Ok(())
+    }
+    fn handle_os(&mut self, _: SystemStatus) -> Result<ActorStatus, HandlerError> {
+        Ok(ActorStatus::Idle)
+    }
+}
+
+/// Lanes whose Control ring holds two messages, drained one per half-burst.
+fn two_message_bursts() -> SchedulerParams {
+    SchedulerParams {
+        control_mgmt_buffer_size: 2,
+        control_burst_multiplier: 1,
+        ..SchedulerParams::DEFAULT
+    }
+}
+
+#[test]
+fn control_backlog_past_one_burst_requests_another_callback() {
+    let events = Arc::new(EventLoop::default());
+    let mut builder = ActorBuilder::new_with_params(8, Some(events.clone()), two_message_bursts());
+    let tx = builder.add_producer();
+    let mut scheduler = builder.build();
+    let mut actor = LaneCounter::default();
+    for value in 0..2 {
+        tx.send(Message::Control(value)).unwrap();
+    }
+    assert!(events.take());
+    assert!(scheduler.dispatch(&mut actor).is_continue());
+    assert_eq!(actor.control, 2);
+    assert!(
+        events.take(),
+        "control backlog must keep the callback armed"
+    );
 }

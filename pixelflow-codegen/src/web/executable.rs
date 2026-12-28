@@ -6,6 +6,7 @@ mod call;
 use crate::CompileError;
 pub use call::CallContext;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
+use pixelflow_search::egraph::decision::SearchModel;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A shared, shape-specialized SIMD program.
@@ -19,6 +20,50 @@ pub struct CompileResult {
 }
 
 impl crate::jit_cache::Cpu {
+    // The web backend has its own optimizer and no native row witness.
+    pub(crate) fn compile_band(
+        &self,
+        kernel: &pixelflow_ir::Kernel,
+        shape: LatticeShape,
+        crate::jit_cache::Band { model, witness }: crate::jit_cache::Band<'_>,
+    ) -> Result<CompiledKernel, CompileError> {
+        assert!(
+            witness.is_none(),
+            "native row witness supplied to the web compiler"
+        );
+        let result = match model {
+            Some(model) => self.scheduled_rows(kernel, shape, model)?,
+            None => self.compile_rows(kernel, shape)?,
+        };
+        Ok(result.code)
+    }
+    pub(crate) fn scheduled_rows(
+        &self,
+        kernel: &pixelflow_ir::Kernel,
+        shape: LatticeShape,
+        model: &SearchModel,
+    ) -> Result<CompileResult, CompileError> {
+        let abi = &kernel.link_signature().expanded;
+        use crate::backend::Backend;
+        let optimized = pixelflow_search::runtime::RowPricing {
+            lanes: self.row_lanes(),
+            model,
+        }
+        .optimize(kernel.term(), shape)
+        .map_err(CompileError::Optimization)?;
+        let linked = crate::backend::linked(&optimized, abi);
+        self.scheduled_emit(linked.0.term(linked.1), shape, model)
+    }
+
+    pub(crate) fn scheduled_emit(
+        &self,
+        term: pixelflow_ir::Term<'_>,
+        shape: LatticeShape,
+        model: &SearchModel,
+    ) -> Result<CompileResult, CompileError> {
+        emit_module(term, shape, model)
+    }
+
     pub(crate) fn compile_rows(
         &self,
         kernel: &pixelflow_ir::Kernel,
@@ -34,8 +79,28 @@ pub(crate) fn compile(
     root: ExprId,
     shape: LatticeShape,
 ) -> Result<CompileResult, CompileError> {
+    emit_module(arena.term(root), shape, crate::platform_search_model())
+}
+
+#[link(wasm_import_module = "jit")]
+unsafe extern "C" {
+    // No pointers cross the boundary; the browser probes Relaxed SIMD once via
+    // `WebAssembly.validate` and returns 1 when supported or 0 otherwise.
+    safe fn supports_relaxed_simd() -> u32;
+}
+
+pub(crate) fn supports_relaxed_simd_flag() -> u32 {
+    supports_relaxed_simd()
+}
+
+fn emit_module(
+    term: pixelflow_ir::Term<'_>,
+    shape: LatticeShape,
+    model: &SearchModel,
+) -> Result<CompileResult, CompileError> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let bytes = crate::web::executable(arena, root, shape)
+    let bytes = crate::web::host_profile()
+        .executable_with_schedule(term, shape, model)
         .unwrap_or_else(|e| panic!("Wasm kernel emission failed: {e}"));
     let id = NEXT
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))

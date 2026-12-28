@@ -26,12 +26,10 @@
 //!
 //! **Tolerance.** Every op but `Div` is a correctly rounded f32 instruction or a
 //! fused multiply-add, worth 8 ulps of the result's magnitude plus `1e-6`
-//! absolute. The optimizer turns `a / b` into `a * recip(b)`, and the x86
-//! `Recip` row of AGENTS.md "Floating point at the edges" is an estimate
-//! (`rcpps`, bounded at `1.5 * 2^-12`), so the allowance also adds the
-//! result's response to a `1.5 * 2^-12` reciprocal error at each `Div`,
-//! computed from the oracle. That bound is the x86 row, which is why the file
-//! is x86-64 only.
+//! absolute. The optimizer can turn `a / b` into `a * recip(b)`. Keep the
+//! original sensitivity allowance for an estimated reciprocal at each
+//! `Div` so the oracle is comparable across the change to x86 division.
+//! A separate emitter regression checks the quotient bit for bit.
 //!
 //! **Range.** At the points that fail the conditioning test the answer is only
 //! required to be finite whenever the oracle is finite and stays inside a range
@@ -67,11 +65,7 @@ const PERTURBATION: f64 = 1e-6;
 const CONDITION_LIMIT: f64 = 64.0;
 /// Sign patterns tried per point.
 const PATTERNS: usize = 8;
-/// The relative error of the reciprocal estimate the optimizer divides by:
-/// `rcpps`, the widest tier's estimate, is "~12 bits" (AGENTS.md, "Floating
-/// point at the edges"), which the Intel manual bounds at 1.5 * 2^-12. The
-/// optimizer is free to turn `a / b` into `a * recip(b)`, so a division
-/// carries this.
+/// The original AVX2 `rcpps` bound used for the oracle's sensitivity.
 const RECIP_ERROR: f64 = 1.5 / 4096.0;
 /// Ulps of the result's magnitude the JIT may differ from the oracle by.
 const ULPS: f64 = 8.0;

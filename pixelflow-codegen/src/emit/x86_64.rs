@@ -362,8 +362,12 @@ impl<'m, B: IsaBackend> Gp<Bound<'m, B>> {
             Gp::Jcc { cond, .. } => inst.extend(&[0x0F, 0x80 | *cond as u8, 0, 0, 0, 0]),
             Gp::Jmp { .. } => inst.extend(&[0xE9, 0, 0, 0, 0]),
             Gp::Fallthrough { .. } => {}
-            Gp::Enter { size, .. } => inst = sub_rsp(frame_bytes(size)),
+            Gp::Enter { size, .. } => {
+                debug_assert_eq!(size.saved(), [0; 4], "x86-64 has no lazy callee-saved regs");
+                inst = sub_rsp(frame_bytes(size));
+            }
             Gp::Ret { size, .. } => {
+                debug_assert_eq!(size.saved(), [0; 4], "x86-64 has no lazy callee-saved regs");
                 inst = add_rsp(frame_bytes(size));
                 // `vzeroupper`: `VEX.128.0F.WIG 77`, zeroing bits 128 and up of
                 // vector registers 0–15, the sixteen a legacy-SSE instruction
@@ -388,6 +392,7 @@ impl<'m, B: IsaBackend> Gp<Bound<'m, B>> {
     /// The instruction's bytes, and the label fields in them.
     pub(super) fn assemble(&self, out: &mut Encoding<'_>) {
         if let Gp::Enter { size, .. } = self {
+            debug_assert_eq!(size.saved(), [0; 4], "x86-64 has no lazy callee-saved regs");
             return enter_probing(frame_bytes(size), out);
         }
         out.bytes(self.encode().as_bytes());
@@ -425,6 +430,7 @@ pub(super) trait X86: Sized + 'static {
     type Prefix: Scheme;
     /// The vector instructions only this tier has.
     type Extra<S: Stage>;
+    fn extra_token(inst: &Self::Extra<Selected>) -> u64;
     /// One IR lane value as this tier holds it ([`IsaBackend::Lane`]).
     type Held: Copy;
     /// The allocatable vector registers, by number.
@@ -452,10 +458,18 @@ pub(super) trait X86: Sized + 'static {
     fn rematerializable_extra(_extra: &Self::Extra<Selected>) -> bool {
         false
     }
+    /// [`IsaBackend::retie_to_read`] for an instruction only this tier has.
+    fn retie_extra(
+        _extra: &Self::Extra<Selected>,
+        _operands: &[Operand],
+        _new_tied_read: usize,
+    ) -> Option<Self::Extra<Selected>> {
+        None
+    }
 
     /// [`IsaBackend::lane`].
     fn lane(b: &mut Builder<Self>, op: LaneOp<Self::Held>) -> Result<Self::Held, CompileError>;
-    /// [`IsaBackend::lane_name`].
+    /// [`IsaBackend::materialize`].
     fn lane_name(lane: Self::Held) -> ValueName;
     /// [`IsaBackend::param_lane`].
     fn param_lane(param: ValueName) -> Self::Held;
@@ -482,6 +496,58 @@ pub(super) trait X86: Sized + 'static {
 /// tier supplies the hooks.
 impl<B: X86> IsaBackend for B {
     type Inst<S: Stage> = Op<S, B>;
+    fn opcode_token(inst: &Op<Selected, B>) -> u64 {
+        match inst {
+            Op::General(gp) => match gp {
+                Gp::Mov { .. } => 0x301_0000_0000,
+                Gp::MovInt { .. } => 0x302_0000_0000,
+                Gp::MovImm32 { .. } => 0x303_0000_0000,
+                Gp::Movabs { .. } => 0x304_0000_0000,
+                Gp::Imul { .. } => 0x305_0000_0000,
+                Gp::Add { .. } => 0x306_0000_0000,
+                Gp::Lea4 { .. } => 0x307_0000_0000,
+                Gp::MovLoad { .. } => 0x308_0000_0000,
+                Gp::SpillPtr { .. } => 0x309_0000_0000,
+                Gp::ReloadPtr { .. } => 0x30a_0000_0000,
+                Gp::SpillInt { .. } => 0x30b_0000_0000,
+                Gp::ReloadInt { .. } => 0x30c_0000_0000,
+                Gp::Bump { .. } => 0x30d_0000_0000,
+                Gp::Advance { .. } => 0x30e_0000_0000,
+                Gp::CompareIndex { .. } => 0x30f_0000_0000,
+                Gp::Test { .. } => 0x310_0000_0000,
+                Gp::CmpByte { .. } => 0x311_0000_0000,
+                Gp::Jcc { .. } => 0x312_0000_0000,
+                Gp::Jmp { .. } => 0x313_0000_0000,
+                Gp::Fallthrough { .. } => 0x314_0000_0000,
+                Gp::Enter { .. } => 0x315_0000_0000,
+                Gp::Ret { .. } => 0x316_0000_0000,
+            },
+            Op::Vector(vector) => match vector {
+                Inst::Alu { op, .. } => 0x201_0000_0000 | *op as u64,
+                Inst::Unary { op, .. } => 0x202_0000_0000 | *op as u64,
+                Inst::Round { mode, .. } => 0x203_0000_0000 | *mode as u64,
+                Inst::Shift { direction, .. } => 0x204_0000_0000 | *direction as u64,
+                Inst::Fma { form, .. } => 0x205_0000_0000 | *form as u64,
+                Inst::Ones { .. } => 0x206_0000_0000,
+                Inst::Zero { .. } => 0x207_0000_0000,
+                Inst::Mov { .. } => 0x208_0000_0000,
+                Inst::LoadConst { .. } => 0x209_0000_0000,
+                Inst::SpillVector { .. } => 0x20a_0000_0000,
+                Inst::ReloadVector { .. } => 0x20b_0000_0000,
+                Inst::IndexScalar { .. } => 0x20c_0000_0000,
+                Inst::SplatScalar { .. } => 0x20d_0000_0000,
+                Inst::Cvtt { .. } => 0x20e_0000_0000,
+                Inst::Movq { .. } => 0x20f_0000_0000,
+                Inst::StoreBatch { .. } => 0x210_0000_0000,
+                Inst::Broadcast { .. } => 0x211_0000_0000,
+                Inst::BroadcastIndexed { .. } => 0x212_0000_0000,
+                Inst::BroadcastRow { .. } => 0x213_0000_0000,
+                Inst::Fnma { form, .. } => 0x214_0000_0000 | *form as u64,
+                Inst::LoadBatchIndexed { .. } => 0x215_0000_0000,
+                Inst::Extra(extra) => B::extra_token(extra),
+            },
+        }
+    }
     type Constant = u32;
     type Anchors = ();
     type Lane = B::Held;
@@ -516,8 +582,8 @@ impl<B: X86> IsaBackend for B {
         B::lane(b, op)
     }
 
-    fn lane_name(lane: B::Held) -> ValueName {
-        B::lane_name(lane)
+    fn materialize(_b: &mut Builder<Self>, lane: B::Held) -> Result<ValueName, CompileError> {
+        Ok(B::lane_name(lane))
     }
 
     fn param_lane(param: ValueName) -> B::Held {
@@ -572,7 +638,7 @@ impl<B: X86> IsaBackend for B {
         base: Value<Pointer>,
         values: &[Self::Lane],
         lanes: u32,
-    ) -> Value<Pointer> {
+    ) -> Result<Value<Pointer>, CompileError> {
         let [value] = values else {
             unreachable!("x86 emits one vector per column trip")
         };
@@ -589,11 +655,12 @@ impl<B: X86> IsaBackend for B {
         let next = dst.write();
         let flags = b.def();
         b.push(Op::General(Gp::Bump { dst, bytes, flags }));
-        next
+        Ok(next)
     }
 
-    fn branch(b: &mut Builder<Self>, test: Test<Self>, edges: Edges) {
+    fn branch(b: &mut Builder<Self>, test: Test<Self>, edges: Edges) -> Result<(), CompileError> {
         B::branch(b, test, edges);
+        Ok(())
     }
 
     /// `jmp` to `to`, or nothing when `to` is the next block.
@@ -683,43 +750,83 @@ impl<B: X86> IsaBackend for B {
 
     fn retie_to_read(
         inst: &Op<Selected, B>,
-        _operands: &[Operand],
+        operands: &[Operand],
         new_tied_read: usize,
     ) -> Option<Op<Selected, B>> {
-        let Op::Vector(Inst::Fma {
-            form,
-            dst,
-            src2,
-            src3,
-        }) = inst
-        else {
-            return None;
-        };
-        // Walk order of `Inst::Fma` is:
-        //   [0] dst.read() (Read), [1] dst.write() (Tied { read: 0 }),
-        //   [2] src2 (Read), [3] src3 (Read).
-        // Decompose into canonical `(a, b, c)` representing `a * b + c`.
-        let d = dst.read();
-        let (a, b, c, new_form) = match (form, new_tied_read) {
-            (FmaForm::R231, 2) => (*src2, *src3, d, FmaForm::R132),
-            (FmaForm::R231, 3) => (*src2, *src3, d, FmaForm::R213),
-            (FmaForm::R132, 2) => (d, *src3, *src2, FmaForm::R231),
-            (FmaForm::R132, 3) => (d, *src3, *src2, FmaForm::R213),
-            (FmaForm::R213, 2) => (*src2, d, *src3, FmaForm::R132),
-            (FmaForm::R213, 3) => (*src2, d, *src3, FmaForm::R231),
-            _ => return None,
-        };
-        let (new_read, new_src2, new_src3) = match new_form {
-            FmaForm::R132 => (a, c, b),
-            FmaForm::R213 => (b, a, c),
-            FmaForm::R231 => (c, a, b),
-        };
-        Some(Op::Vector(Inst::Fma {
-            form: new_form,
-            dst: dst.retie(new_read),
-            src2: new_src2,
-            src3: new_src3,
-        }))
+        match inst {
+            Op::Vector(Inst::Fma {
+                form,
+                dst,
+                src2,
+                src3,
+            })
+            | Op::Vector(Inst::Fnma {
+                form,
+                dst,
+                src2,
+                src3,
+            }) => {
+                let negated = matches!(inst, Op::Vector(Inst::Fnma { .. }));
+                // Walk order of `Inst::Fma` / `Inst::Fnma` is:
+                //   [0] dst.read() (Read), [1] dst.write() (Tied { read: 0 }),
+                //   [2] src2 (Read), [3] src3 (Read).
+                // Decompose into canonical `(a, b, c)` representing `±(a * b) + c`.
+                let d = dst.read();
+                let (a, b, c, new_form) = match (form, new_tied_read) {
+                    (FmaForm::R231, 2) => (*src2, *src3, d, FmaForm::R132),
+                    (FmaForm::R231, 3) => (*src2, *src3, d, FmaForm::R213),
+                    (FmaForm::R132, 2) => (d, *src3, *src2, FmaForm::R231),
+                    (FmaForm::R132, 3) => (d, *src3, *src2, FmaForm::R213),
+                    (FmaForm::R213, 2) => (*src2, d, *src3, FmaForm::R132),
+                    (FmaForm::R213, 3) => (*src2, d, *src3, FmaForm::R231),
+                    _ => return None,
+                };
+                let (new_read, new_src2, new_src3) = match new_form {
+                    FmaForm::R132 => (a, c, b),
+                    FmaForm::R213 => (b, a, c),
+                    FmaForm::R231 => (c, a, b),
+                };
+                Some(Op::Vector(if negated {
+                    Inst::Fnma {
+                        form: new_form,
+                        dst: dst.retie(new_read),
+                        src2: new_src2,
+                        src3: new_src3,
+                    }
+                } else {
+                    Inst::Fma {
+                        form: new_form,
+                        dst: dst.retie(new_read),
+                        src2: new_src2,
+                        src3: new_src3,
+                    }
+                }))
+            }
+            Op::Vector(Inst::Extra(extra)) => {
+                B::retie_extra(extra, operands, new_tied_read).map(|e| Op::Vector(Inst::Extra(e)))
+            }
+            // Walk order of `Gp::Add` and `Gp::Imul` is:
+            //   [0] dst.read() (Read), [1] dst.write() (Tied { read: 0 }),
+            //   [2] src (Read), [3] flags (Write).
+            // Both operations and their flags are symmetric in their two
+            // register operands, so tying to `src` avoids a copy when `dst`
+            // stays live and `src` dies.
+            Op::General(Gp::Add { dst, src, flags }) if new_tied_read == 2 => {
+                Some(Op::General(Gp::Add {
+                    dst: dst.retie(*src),
+                    src: dst.read(),
+                    flags: flags.keep(),
+                }))
+            }
+            Op::General(Gp::Imul { dst, src, flags }) if new_tied_read == 2 => {
+                Some(Op::General(Gp::Imul {
+                    dst: dst.retie(*src),
+                    src: dst.read(),
+                    flags: flags.keep(),
+                }))
+            }
+            _ => None,
+        }
     }
 
     fn walk<T: Stage>(inst: &Op<Selected, B>, f: &mut impl Rebind<T>) -> Op<T, B> {
@@ -829,7 +936,20 @@ pub(super) fn iota<B: X86>(b: &mut Builder<B>, packed: Value<Vector>) -> Value<V
     })
 }
 
-/// The one instruction a unary op is.
+/// Price the dependent arithmetic emitted for a reciprocal. The shared
+/// numerator comes from the ordinary constant pool.
+pub(super) const fn with_reciprocals(
+    costs: pixelflow_ir::PlatformCostVector,
+) -> pixelflow_ir::PlatformCostVector {
+    use pixelflow_ir::OpKind;
+    let div = costs.op_cost(OpKind::Div);
+    let sqrt = costs.op_cost(OpKind::Sqrt);
+    costs
+        .with_op(OpKind::Recip, div)
+        .with_op(OpKind::Rsqrt, div + sqrt)
+}
+
+/// Lower each unary op at the tier's native vector width.
 pub(super) fn unary<B: X86>(
     b: &mut Builder<B>,
     op: UnaryOp,
@@ -842,8 +962,22 @@ pub(super) fn unary<B: X86>(
         UnaryOp::Ceil => return Ok(round(b, Rounding::Ceil, src)),
         UnaryOp::Round => return Ok(round(b, Rounding::Nearest, src)),
         UnaryOp::Sqrt => Lanewise::Sqrt,
-        UnaryOp::Rsqrt => Lanewise::Rsqrt,
-        UnaryOp::Recip => Lanewise::Recip,
+        // Extraction can share a reciprocal across several divisions.
+        // A raw estimate loses even exact powers of two on AVX2. Use the
+        // hardware quotient, including its signed zeros and infinities.
+        UnaryOp::Rsqrt | UnaryOp::Recip => {
+            let denominator = if matches!(op, UnaryOp::Rsqrt) {
+                emit(b, |dst| Inst::Unary {
+                    op: Lanewise::Sqrt,
+                    dst,
+                    src,
+                })
+            } else {
+                src
+            };
+            let one = constant(b, 1.0_f32.to_bits())?;
+            return Ok(arithmetic(b, BinaryOp::Div, one, denominator));
+        }
         // Int/float domain crossings, exactly the hardware's cvttps2dq /
         // cvtdq2ps — the primitives exp/log lower to.
         UnaryOp::TruncToInt => Lanewise::ToInt,
@@ -941,6 +1075,25 @@ pub(super) fn mul_add<B: X86>(
     result
 }
 
+/// `c − a·b`, one rounding: starts as `vfnmadd231ps` (`c` tied), and the
+/// allocator may re-tie to `vfnmadd132ps` (`a`) or `vfnmadd213ps` (`b`) when
+/// `c` stays live and another operand dies.
+pub(super) fn neg_mul_add<B: X86>(
+    b: &mut Builder<B>,
+    [x, y]: [Value<Vector>; 2],
+    addend: Value<Vector>,
+) -> Value<Vector> {
+    let dst = b.tie(addend);
+    let result = dst.write();
+    b.push(Op::Vector(Inst::Fnma {
+        form: FmaForm::R231,
+        dst,
+        src2: x,
+        src3: y,
+    }));
+    result
+}
+
 /// `src` shifted by an immediate.
 pub(super) fn shift<B: X86>(
     b: &mut Builder<B>,
@@ -993,6 +1146,16 @@ pub(super) fn table_row<B: X86>(
 ) -> Value<Vector> {
     let index = emit(b, |dst| Inst::Cvtt { dst, src: index });
     emit(b, |dst| Inst::BroadcastRow { dst, base, index })
+}
+
+/// A full contiguous SIMD batch loaded from `[base + trunc(index[0])*4]`.
+pub(super) fn load_contiguous<B: X86>(
+    b: &mut Builder<B>,
+    base: Value<Pointer>,
+    index: Value<Vector>,
+) -> Value<Vector> {
+    let index = emit(b, |dst| Inst::Cvtt { dst, src: index });
+    emit(b, |dst| Inst::LoadBatchIndexed { dst, base, index })
 }
 
 /// Each byte of `x` replaced by that entry of `table`, a [`table_row`].
@@ -1433,8 +1596,6 @@ pub(super) enum Alu {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Lanewise {
     Sqrt,
-    Rsqrt,
-    Recip,
     /// `vcvttps2dq`
     ToInt,
     /// `vcvtdq2ps`
@@ -1482,6 +1643,14 @@ impl FmaForm {
             FmaForm::R132 => 0x98,
             FmaForm::R213 => 0xA8,
             FmaForm::R231 => 0xB8,
+        }
+    }
+
+    pub(super) const fn neg_opcode(self) -> u8 {
+        match self {
+            FmaForm::R132 => 0x9C,
+            FmaForm::R213 => 0xAC,
+            FmaForm::R231 => 0xBC,
         }
     }
 }
@@ -1584,11 +1753,6 @@ impl Ext {
 pub(super) trait Scheme: Copy {
     /// The prefix at the tier's full vector width.
     const FULL: Self;
-    /// `rsqrtps` and `rcpps` are VEX's, `vrsqrt14ps` and `vrcp14ps` EVEX's: EVEX
-    /// has no `0F 52`/`0F 53`, and ~2^-14 relative error matches `Recip`'s
-    /// "approximate reciprocal" contract on every other backend.
-    const RSQRT: Opcode<Self>;
-    const RECIP: Opcode<Self>;
     /// The 128-bit form: for the few `xmm`-only instructions (`vmovq`,
     /// `vextractps`, the `k` family), which `#UD` at the wider length.
     fn xmm(self) -> Self;
@@ -1610,8 +1774,6 @@ pub(super) struct VexPrefix {
 
 impl Scheme for VexPrefix {
     const FULL: Self = Self { l256: true };
-    const RSQRT: Opcode<Self> = Opcode::m0f(0x52);
-    const RECIP: Opcode<Self> = Opcode::m0f(0x53);
 
     fn xmm(self) -> Self {
         Self { l256: false }
@@ -1653,8 +1815,6 @@ impl Scheme for EvexPrefix {
         ll: 0b10,
         aaa: None,
     };
-    const RSQRT: Opcode<Self> = Opcode::m0f38_66(0x4E);
-    const RECIP: Opcode<Self> = Opcode::m0f38_66(0x4C);
 
     fn xmm(self) -> Self {
         Self { ll: 0, ..self }
@@ -1795,8 +1955,6 @@ impl<S: Scheme> Opcode<S> {
     pub(super) const fn lanewise(op: Lanewise) -> Self {
         match op {
             Lanewise::Sqrt => Self::m0f(0x51),
-            Lanewise::Rsqrt => S::RSQRT,
-            Lanewise::Recip => S::RECIP,
             Lanewise::ToInt => Self::m0f_f3(0x5B),
             Lanewise::FromInt => Self::m0f(0x5B),
             Lanewise::WidenBytes => Self::m0f38_66(0x31),
@@ -2014,6 +2172,15 @@ pub(super) enum Inst<S: Stage, T: X86> {
         src2: S::Read<Vector>,
         src3: S::Read<Vector>,
     },
+    /// `vfnmadd{132,213,231}ps dst, src2, src3`: fused negative multiply-add
+    /// (`c - a * b`), one rounding. `dst` is tied; which of `(a, b, c)` it
+    /// holds is [`FmaForm`]'s.
+    Fnma {
+        form: FmaForm,
+        dst: S::Tie<Vector>,
+        src2: S::Read<Vector>,
+        src3: S::Read<Vector>,
+    },
     /// All-ones, whatever `dst` held ([`X86::ones`]). Its reads are not
     /// operands, because the result does not depend on them.
     Ones { dst: S::Write<Vector> },
@@ -2081,6 +2248,13 @@ pub(super) enum Inst<S: Stage, T: X86> {
         base: S::Read<Pointer>,
         index: S::Read<Integer>,
     },
+    /// `vmovups dst, [base + index*4]`: one full SIMD vector loaded from a
+    /// provably contiguous in-bounds span starting at `index`.
+    LoadBatchIndexed {
+        dst: S::Write<Vector>,
+        base: S::Read<Pointer>,
+        index: S::Read<Integer>,
+    },
     /// An instruction only tier `T` has.
     Extra(T::Extra<S>),
 }
@@ -2122,6 +2296,17 @@ impl<T: X86> Inst<Selected, T> {
                 src2,
                 src3,
             } => Inst::Fma {
+                form: *form,
+                dst: f.tie(dst),
+                src2: f.read(*src2),
+                src3: f.read(*src3),
+            },
+            Inst::Fnma {
+                form,
+                dst,
+                src2,
+                src3,
+            } => Inst::Fnma {
                 form: *form,
                 dst: f.tie(dst),
                 src2: f.read(*src2),
@@ -2179,6 +2364,11 @@ impl<T: X86> Inst<Selected, T> {
                 base: f.read(*base),
                 index: f.read(*index),
             },
+            Inst::LoadBatchIndexed { dst, base, index } => Inst::LoadBatchIndexed {
+                dst: f.write(dst),
+                base: f.read(*base),
+                index: f.read(*index),
+            },
             Inst::Extra(extra) => Inst::Extra(T::walk_extra(extra, f)),
         }
     }
@@ -2207,6 +2397,12 @@ impl<'m, T: X86> Inst<Bound<'m, T>, T> {
                 src2,
                 src3,
             } => Code::<T>::m0f38_66(form.opcode()).rrr(dst, src2, src3),
+            Inst::Fnma {
+                form,
+                dst,
+                src2,
+                src3,
+            } => Code::<T>::m0f38_66(form.neg_opcode()).rrr(dst, src2, src3),
             Inst::Ones { dst } => T::ones(dst),
             Inst::Zero { dst } => Code::<T>::alu(Alu::Xor).rrr(dst, dst, dst),
             Inst::Mov { dst, src } => Code::<T>::m0f(0x28).rr(dst, src),
@@ -2225,6 +2421,9 @@ impl<'m, T: X86> Inst<Bound<'m, T>, T> {
             }
             Inst::BroadcastRow { dst, base, index } => {
                 Code::<T>::m0f38_66(0x5A).rm_scaled4(dst, base, index)
+            }
+            Inst::LoadBatchIndexed { dst, base, index } => {
+                Code::<T>::m0f(0x10).rm_scaled4(dst, base, index)
             }
             Inst::Extra(extra) => T::encode_extra(extra),
         }

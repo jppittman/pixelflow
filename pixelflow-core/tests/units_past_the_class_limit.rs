@@ -1,14 +1,14 @@
-//! A program too big for one e-graph compiles, a unit at a time.
+//! A program too big when inlined compiles with one root per unit structure.
 //!
 //! docs/language/2026-09-25-the-language-is-kernel.md §4, O1: Noto's ASCII
 //! inlined is 169,263 classes before any rule fires, over the e-graph's hard
 //! class limit, so its saturation stops at once and the whole font is
-//! emitted as written. Each glyph is a *unit* (`Kernel::by_ref`): saturated and extracted
-//! by itself, held in the program as an opaque leaf, and linked back in after
-//! extraction. This builds a program of that kind — units over fresh
+//! emitted as written. Each glyph is a *unit* (`Kernel::by_ref`). Repeated
+//! structures can share a definition root in the caller's graph, then link
+//! the result against each unit's own inputs. This builds units over fresh
 //! uniforms, under an `if id < k` tree, more classes inlined than the limit —
-//! and pins that it compiles, that every saturation it pays is a unit's or the
-//! tree's and runs under its own cap, and that every id draws its unit. It is
+//! and pins that both definitions and the tree saturate together under
+//! the cap, and that every id draws its unit. It is
 //! a program of units under an id tree, not the font: the font is one program
 //! per piece count (that plan's §1.7).
 //!
@@ -19,7 +19,7 @@
 
 use pixelflow_core::{Kernel, Lattice, Manifold, Uniform};
 use pixelflow_ir::OpKind;
-use pixelflow_search::egraph::{EGraph, HARD_MINTED_LIMIT, Vocabulary, insert};
+use pixelflow_search::egraph::native::{EGraph, HARD_MINTED_LIMIT, Vocabulary, insert};
 
 /// How many units the program holds.
 const UNITS: usize = 64;
@@ -38,7 +38,7 @@ const FRAME: usize = 4;
 /// A unit's own value at its sample, written plainly: what the padded unit
 /// denotes, and what each id must draw.
 fn plain(index: usize, scale: &Kernel) -> Kernel {
-    // Two structures, alternating: two unit saturations, not one per unit.
+    // Two structures, alternating. Each needs its own definition root.
     match index % 2 {
         0 => Kernel::x().mul(scale),
         _ => Kernel::y().mul(scale).add(&Kernel::x()),
@@ -145,12 +145,18 @@ fn a_program_past_the_class_limit_compiles_unit_by_unit() {
         records.iter().all(|r| !r.contains("\"declined\"")),
         "nothing here is outside the e-graph's vocabulary: {records:#?}"
     );
-    assert_eq!(
-        records.len(),
-        3,
-        "one saturation per unit structure (two) and one for the id tree: {records:#?}"
-    );
+    assert_eq!(records.len(), 1, "one joint saturation: {records:#?}");
     for record in &records {
+        assert!(record.contains("\"tier\":\"runtime\""), "{record}");
+        assert_eq!(
+            field(record, "definition_roots"),
+            2,
+            "two distinct unit structures in addition to the id tree: {record}"
+        );
+        assert!(
+            field(record, "inserted_classes") >= (4 * PADDING) as u64,
+            "both padded definitions must have entered the search: {record}"
+        );
         assert!(
             field(record, "inserted_classes") < field(record, "max_classes"),
             "a unit inserts under its own cap: {record}"

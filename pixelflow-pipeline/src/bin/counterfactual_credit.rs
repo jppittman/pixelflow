@@ -14,7 +14,7 @@
 //! not recorded, so the budget slot it would have consumed is spent on
 //! whatever candidate the same rule-major scan finds next
 //! ([`EGraph::saturate_until_applications_observed`],
-//! [`pixelflow_search::egraph::ApplicationMask`]; see that method's doc and
+//! [`pixelflow_search::egraph::native::ApplicationMask`]; see that method's doc and
 //! `saturate_until_applications_observed_without_mask_matches_original_bit_for_bit`
 //! in `pixelflow-search/src/egraph/graph.rs` for the bit-identity pin this
 //! relies on).
@@ -109,8 +109,8 @@ use pixelflow_pipeline::training::guide_linear::{
     load_linear_guide, per_rule_rate_guide_from_report,
 };
 use pixelflow_pipeline::training::r2g::load_return_guide;
-use pixelflow_search::egraph::provenance::{ApplicationId, ENodeId, Origin};
-use pixelflow_search::egraph::{
+use pixelflow_search::egraph::native::provenance::{ApplicationId, ENodeId, Origin};
+use pixelflow_search::egraph::native::{
     ApplicationMask, Budget, CandidateFeatures, CostModel, EClassId, EGraph, EpisodeLabels, Firing,
     KeepJournal, Label, MaskScope, Optimizer, REGISTERED_PRIMARY_BUDGET_APPLICATIONS, RuleId,
     RuleSet, Saturation, config_for_node_count, extract_dag,
@@ -467,7 +467,7 @@ fn build_expr_context(
         })
         .hard_ceiling(SATURATE_TIMEOUT);
     let mut egraph = optimizer.egraph();
-    let root_class = pixelflow_search::egraph::insert(
+    let root_class = pixelflow_search::egraph::native::insert(
         arena.term(root),
         &mut egraph,
         pixelflow_search::egraph::Vocabulary::Templates,
@@ -479,9 +479,9 @@ fn build_expr_context(
     // DAG cost — what the emitted kernel pays (#1117).
     let cost_original = extraction.dag_cost;
 
-    let loose = EpisodeLabels::compute(&egraph, extraction.root, &extraction.choices);
-    let tight = EpisodeLabels::compute_tight(&egraph, extraction.root, &extraction.choices);
-    let strict = EpisodeLabels::compute_strict(&egraph, extraction.root, &extraction.choices);
+    let loose = EpisodeLabels::compute(&egraph, extraction.root, extraction.choices());
+    let tight = EpisodeLabels::compute_tight(&egraph, extraction.root, extraction.choices());
+    let strict = EpisodeLabels::compute_strict(&egraph, extraction.root, extraction.choices());
 
     let mut created_by: HashMap<ApplicationId, Vec<ENodeId>> = HashMap::new();
     for (node, origin) in egraph.journal().origins() {
@@ -506,7 +506,7 @@ fn build_expr_context(
         }
     }
 
-    let reachable = reachable_canonical_classes(&egraph, extraction.root, &extraction.choices);
+    let reachable = reachable_canonical_classes(&egraph, extraction.root, extraction.choices());
 
     // State-changing recorded applications with ordinal < budget: the
     // no-op re-fires (idempotent matches) that dominate a sweep have
@@ -655,7 +655,7 @@ fn masked_replay(
         })
         .hard_ceiling(SATURATE_TIMEOUT);
     let mut egraph = optimizer.egraph();
-    let root_class = pixelflow_search::egraph::insert(
+    let root_class = pixelflow_search::egraph::native::insert(
         ctx.arena.term(ctx.root),
         &mut egraph,
         pixelflow_search::egraph::Vocabulary::Templates,

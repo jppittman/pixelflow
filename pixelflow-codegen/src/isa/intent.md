@@ -13,6 +13,18 @@
 - `target()` reads the probe and `PIXELFLOW_ISA` on first use, and `detect()` is its tier. A `OnceLock` makes the result stable
   for every subsequent compile and lookup in the [process cache](../jit_cache.rs).
 
+- The target's [cost vector](../../../pixelflow-ir/src/cost.rs) supplies operation,
+  guard and carry prices. NEON and AVX2 use the neutral carry weights
+  `[2, 1, 0, 2]` for reloads, pool reads, idioms and latch stores. AVX-512
+  uses `[3, 1, 0, 3]`. Optional CPU features change operation prices only.
+  Wasm SIMD128, Metal and WebGPU keep neutral carry columns and use their
+  own storage mechanisms.
+- [SearchModel::from_cost_model](../../../pixelflow-search/src/egraph/decision.rs)
+  seeds `allocation.carry` from this vector. The native emitter reads the
+  resulting [model](../prices.rs), including any subsequent trial coefficients.
+  The tier also supplies [counter prices](mod.rs). Uncalibrated tiers keep the sample
+  counter on equal prices. The [schedule](../program/counters.rs) owns eligibility.
+
 ## Never
 - Compiler flags and build-host features cannot choose the running process's tier.
   A host below the floor, an unknown override or a request the host cannot execute triggers a diagnostic panic.

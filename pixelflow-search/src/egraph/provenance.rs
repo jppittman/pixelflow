@@ -98,8 +98,10 @@ impl ENodeId {
 /// Identifies one firing of a rewrite rule (one call to
 /// `Saturation::commit`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg(feature = "native-api")]
 pub struct ApplicationId(pub(crate) u64);
 
+#[cfg(feature = "native-api")]
 impl ApplicationId {
     /// Raw numeric value, useful for logging/debugging.
     #[must_use]
@@ -128,6 +130,8 @@ pub enum Origin {
 #[cfg(feature = "provenance-journal")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplicationRecord {
+    /// Actual binding chosen from its legal alternatives, when requested.
+    pub binding: Option<Box<super::decision::binding::Selection>>,
     /// Which rule fired, by stable identity.
     ///
     /// This is the field a consumer should key a table on. `rule_idx` names
@@ -253,6 +257,7 @@ struct ActiveApplication {
 /// What a runner knows about an application before it runs.
 #[cfg(feature = "provenance-journal")]
 pub(crate) struct Opening {
+    pub(crate) binding: Option<Box<super::decision::binding::Selection>>,
     pub(crate) rule: RuleId,
     pub(crate) rule_idx: RuleIdx,
     /// The class the rule matched against.
@@ -318,6 +323,7 @@ impl Provenance {
     #[cfg(feature = "provenance-journal")]
     pub(crate) fn open_application(&mut self, opening: Opening) -> OpenApplication {
         let id = self.record_application(ApplicationRecord {
+            binding: opening.binding,
             rule: opening.rule,
             rule_idx: opening.rule_idx,
             step: self.step,
@@ -876,6 +882,7 @@ mod tests {
             .nth(rule_idx)
             .expect("a production rule at this position");
         ApplicationRecord {
+            binding: None,
             rule: rules.id(rule_idx),
             rule_idx,
             step,

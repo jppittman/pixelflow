@@ -27,6 +27,7 @@ fn reference(
     s: &Selection,
     owns: &[usize],
     scopes: &[Scoped],
+    variance: &[Variance],
     prices: &decision::Extraction,
 ) -> usize {
     let mut rows: Vec<BTreeSet<usize>> = Vec::new();
@@ -45,12 +46,19 @@ fn reference(
                 }
                 0
             }
-            Scoped::Fold { trips } => {
+            Scoped::Fold { index, trips } => {
                 let (&body, bounds) = deps.split_first().unwrap();
                 for &bound in bounds {
                     row.extend(&rows[bound]);
                 }
-                let n = cost(&rows[body], &units) as u128 * u128::from(trips);
+                let (inside, outside): (BTreeSet<_>, BTreeSet<_>) = rows[body]
+                    .iter()
+                    .copied()
+                    .partition(|&j| variance[j].depends_on(index));
+                if trips != 0 {
+                    row.extend(outside);
+                }
+                let n = cost(&inside, &units) as u128 * u128::from(trips);
                 n.min(usize::MAX as u128) as usize
             }
             Scoped::If(demand) => {
@@ -92,6 +100,7 @@ fn final_price_matches_set_union_across_nested_scopes() {
                 3 | 4 => {
                     children.truncate(1 + next(3));
                     Scoped::Fold {
+                        index: 4,
                         trips: if run % 11 == 0 {
                             u64::MAX
                         } else {
@@ -114,10 +123,20 @@ fn final_price_matches_set_union_across_nested_scopes() {
         if run % 2 == 1 {
             prices.guard.extra = 1;
         }
-        let actual = s.dag_price(&units, &scopes, &prices);
+        let variance: Vec<_> = (0..s.len())
+            .map(|i| Variance::from_var(4 + (i % 2) as u8))
+            .collect();
+        let actual = s.dag_price(
+            &units,
+            super::Scopes {
+                shapes: &scopes,
+                variance: &variance,
+            },
+            &prices,
+        );
         assert_eq!(
             actual,
-            reference(&s, &units, &scopes, &prices),
+            reference(&s, &units, &scopes, &variance, &prices),
             "case {run}"
         );
     }
@@ -135,7 +154,10 @@ fn final_price_of_a_chain_needs_only_two_reach_rows() {
     let budget = 2 * n.div_ceil(REACH_WORD_BITS) * core::mem::size_of::<u64>();
     let total = s.price_selection(
         &alloc::vec![1;n],
-        &alloc::vec![Scoped::Plain;n],
+        super::Scopes {
+            shapes: &alloc::vec![Scoped::Plain;n],
+            variance: &alloc::vec![Variance::CONST;n],
+        },
         &decision::Extraction::default(),
         ReachSets::new(n, budget),
     );

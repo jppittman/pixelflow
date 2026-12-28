@@ -103,10 +103,14 @@ canonicalize each optimization unit
   prepares at the sample rate of the selected platform sink. The
   [browser worklet](../pixelflow-runtime/src/audio/backend/worklet.rs)
   pulls from its prepared mixer. See [audio ownership](../pixelflow-runtime/src/audio/backend/intent.md).
-- The [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) includes extent
+- [Schedule parameters](language/2026-12-23-schedule-parameters.md) separate compilation,
+  scheduling at setup or resize, and execution. The compiler must keep
+  counts symbolic until scheduling. Frame arguments cannot change the
+  selected plan or supply loop bounds.
+- The current [CPU JIT cache](../pixelflow-codegen/src/jit_cache.rs) includes extent
   and optimization boundaries. A resize can reuse saturation if the structure
   survives. Baking new constants or changing a buffer declaration can change
-  that structure. Updating a bound uniform reuses the program.
+  that structure. Updating a frame uniform reuses the program.
 - A [named unit](../pixelflow-ir/src/passes/lift.rs) can be optimized once and
   linked at several sites. That saves search work and limits which rewrites
   can cross the boundary. [The unit tests](../pixelflow-core/tests/units_past_the_class_limit.rs)
@@ -544,8 +548,13 @@ each score against its recorded inputs and weights.
 | Decision | Evidence in the tree | Question to measure |
 |---|---|---|
 | Which rewrite should spend the next unit of search budget? | The [Guide](../pixelflow-search/src/nnue/guide/mod.rs) can score [candidates](../pixelflow-search/src/egraph/guided.rs). Production leaves it off. | At equal search budget, does it discover better executable programs often enough to repay scoring time? |
-| Which equivalent program should we emit? | The earlier [NNUE extraction head](../pixelflow-search/src/nnue/factored.rs) was removed. The [Reranker interface](../pixelflow-search/src/egraph/extract.rs) can score whole selections. There is no production learned reranker. | Holding the frozen graph fixed, does measured performance distinguish alternatives the analytical price ranks incorrectly? |
+| Which equivalent program should we emit? | The earlier [NNUE extraction head](../pixelflow-search/src/nnue/factored.rs) was removed. The [shared extractor](../pixelflow-search/src/egraph/extract.rs) compares whole-root costs through the same cost function that prices alternatives. Named NEON rows can opt into signed interaction prices. | Holding the frozen graph fixed, does measured performance distinguish alternatives the analytical price ranks incorrectly? |
 | How should a backend execute that program? | **Local.** [The NEON experiment](../scripts/learn_schedule.py) fits relative timings for 4, 8 and 16 pixels per iteration using features from an eight-pixel JIT image. The [AArch64 emitter](../pixelflow-codegen/src/emit/aarch64.rs) exposes the experimental choices. | With the expression fixed, does a width policy beat the default on fresh timings and on shader families excluded from fitting? |
+
+[Rewrite rules are kernels](compiler/2026-12-23-rewrite-rules-are-kernels.md) proposes
+a shared experiment for the first two questions. Derive a cheap score
+from a matched edit, then test whether learning from later choices helps
+the search find useful intermediate steps.
 
 The [schedule cost proposal](compiler/2026-09-01-schedule-cost-model-denotation.md)
 preserves the idea of learning a residual over analytical cost. Its opening
@@ -663,7 +672,9 @@ and a consistent floating-point environment. Plane addresses stay fixed
 until the last reader drops its handle. Metal and export capture complete
 planes up front.
 A closed `Manifold` owns its table directory. Changing tables use shaped
-`DiscreteParam` snapshots. Resize recompiles at the new extent.
+`DiscreteParam` snapshots. This path currently recompiles at a new extent.
+The [resize contract](language/2026-12-23-schedule-parameters.md#compile-schedule-execute)
+requires prepared entries, including edges, and a new schedule only.
 
 Run `cargo run --release -p pixelflow-pipeline --example static_fields`
 for the 17 scalar benchmarks and the packed psychedelic field. The scores

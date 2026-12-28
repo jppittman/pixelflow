@@ -59,6 +59,7 @@ impl Unions {
         folds: &FoldReads,
         positions: &Positions,
         ownership: &Ownership,
+        tree: &crate::guards::Guards<ValueId>,
     ) -> Self {
         let owner = |i| ownership.region_of(i);
         let arms = ownership.arms();
@@ -105,11 +106,17 @@ impl Unions {
                 && matches!(
                     def.op,
                     ScheduledOp::Unary(..)
+                        | ScheduledOp::UnaryTranscendental(..)
                         | ScheduledOp::Binary(..)
+                        | ScheduledOp::BinaryTranscendental(..)
                         | ScheduledOp::MulAdd(..)
+                        | ScheduledOp::NegMulAdd(..)
                         | ScheduledOp::ShiftImm(..)
+                        | ScheduledOp::Call(..)
                         | ScheduledOp::Gather(..)
+                        | ScheduledOp::Gather2D(..)
                         | ScheduledOp::Broadcast(..)
+                        | ScheduledOp::LoadContiguous(..)
                         | ScheduledOp::TableRow(..)
                         | ScheduledOp::Shuffle(..)
                         | ScheduledOp::Popcount(..)
@@ -145,11 +152,16 @@ impl Unions {
                     } else {
                         demand[i].extend(&need);
                     }
-                } else if let Some(edge) = parent[here.0]
-                    && owner(edge.at) == owner(i)
-                {
+                } else if let Some(child) = tree.child_toward(owner(i), here) {
+                    // Every path to this read passes through that first arm.
+                    // Its mask is visible at the common owner. A deeper mask
+                    // might only be defined inside the skipped region.
+                    let edge = parent[child.0].expect("each child has an incoming select");
+                    assert_eq!(owner(edge.at), owner(i), "guard escaped its owner");
                     demand[i].include(edge.mask, edge.arm);
                 } else {
+                    // A select can read a result owned by its own arm.
+                    // Placement already accounts for that edge.
                     demand[i] = Demand::Always;
                 }
             };
@@ -232,9 +244,12 @@ impl ArmBlock {
             };
             let kind = match schedule[pos].op {
                 ScheduledOp::Unary(op, _) => op.into(),
+                ScheduledOp::UnaryTranscendental(op, _) => op.into(),
                 ScheduledOp::Binary(op, ..) => op.into(),
+                ScheduledOp::BinaryTranscendental(op, ..) => op.into(),
                 ScheduledOp::Compare(op, ..) => op.into(),
                 ScheduledOp::MulAdd(..) => OpKind::MulAdd,
+                ScheduledOp::NegMulAdd(..) => OpKind::NegMulAdd,
                 ScheduledOp::ShiftImm(op, ..) => op.into(),
                 ScheduledOp::If(..) => OpKind::If,
                 ScheduledOp::Shuffle(..) => OpKind::RawLookup,
@@ -246,10 +261,14 @@ impl ArmBlock {
                 ScheduledOp::NibbleProduct(super::NibbleJoin::Or, ..) => OpKind::BitMatOr,
                 ScheduledOp::NibbleProduct(super::NibbleJoin::Xor, ..) => OpKind::BitMatXor,
                 ScheduledOp::Const(_) | ScheduledOp::Var(_) | ScheduledOp::Lanes => OpKind::Const,
-                // Trapping table reads, loops, effects, and table/matrix
-                // setup definitions are always guarded for safety.
-                ScheduledOp::Gather(..)
+                // A call may hide a trapping table read. Keep calls and ABI
+                // loads under their guards alongside explicit memory reads.
+                ScheduledOp::Call(..)
+                | ScheduledOp::Argument(..)
+                | ScheduledOp::Gather(..)
+                | ScheduledOp::Gather2D(..)
                 | ScheduledOp::Broadcast(..)
+                | ScheduledOp::LoadContiguous(..)
                 | ScheduledOp::TableRow(..)
                 | ScheduledOp::Reduce { .. }
                 | ScheduledOp::Write { .. }
@@ -339,7 +358,9 @@ mod tests {
         let max_threshold = PlatformCostVector::NEUTRAL.with_guard_edge_min_work(usize::MAX);
         for op in [
             ScheduledOp::Gather(ValueId(1), ValueId(2)),
+            ScheduledOp::Gather2D(ValueId(1), ValueId(2), ValueId(3)),
             ScheduledOp::Broadcast(ValueId(1), ValueId(2)),
+            ScheduledOp::LoadContiguous(ValueId(1), ValueId(2)),
             ScheduledOp::TableRow(ValueId(1), ValueId(2)),
         ] {
             let mem_schedule = [def(0, op)];

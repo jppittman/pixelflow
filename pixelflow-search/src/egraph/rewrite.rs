@@ -59,8 +59,6 @@ impl TemplatePattern {
     }
 }
 
-pub type TemplateArena = TemplatePattern;
-
 impl core::fmt::Debug for TemplatePattern {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "TemplatePattern(..)")
@@ -212,14 +210,17 @@ pub enum RewriteAction {
     /// built before that fold stay, and the prediction counts them.
     Plan(super::fold_rules::Plan),
 
-    /// Differentiate: expand `Dwrt(inner, var)` one chain-rule step.
+    /// Differentiate: expand `∂inner/∂axis` one chain-rule step.
     ///
     /// `inner` is a representative node of the expression being differentiated;
-    /// `var` is the variable index it is taken with respect to. The executor
+    /// `axis` is the coordinate it is taken with respect to. The executor
     /// builds the derivative subtree, emitting fresh `Dwrt` nodes for any
     /// sub-expressions so equality saturation keeps pushing the derivative
     /// toward the leaves until it dissolves into ordinary arithmetic.
-    Differentiate { inner: ENode, var: u8 },
+    Differentiate {
+        inner: ENode,
+        axis: pixelflow_ir::arena::Axis,
+    },
 
     /// Instantiate `template`'s subtree rooted at `root` bottom-up, reading
     /// each `Var(i)` leaf as `bindings[i]` (an existing e-class — no new
@@ -304,15 +305,14 @@ impl RootShapes {
         Self::Kinds(kinds.iter().fold(OpSet::EMPTY, |set, &kind| set.with(kind)))
     }
 
-    /// Every operation node, [`ENode::Op`] whatever its op or [`ENode::Shift`]
-    /// by its direction's op: the kinds a runtime-tier graph can hold as an
-    /// operation, which [`Vocabulary::Runtime`] already states.
+    /// Every runtime operation, including shifts and the separately stored
+    /// [`ENode::Reduce`] header. A reduction has a binder and no op template.
     #[must_use]
     pub fn every_op() -> Self {
         Self::Kinds(
             OpKind::all()
                 .filter(|&kind| Vocabulary::Runtime.admits(kind))
-                .fold(OpSet::EMPTY, OpSet::with),
+                .fold(OpSet::EMPTY.with(OpKind::Reduce), OpSet::with),
         )
     }
 
@@ -340,6 +340,14 @@ pub trait Rewrite: Send + Sync {
     /// Reach for [`crate::egraph::RuleId`] whenever the answer has to survive
     /// a reordering or an insertion.
     fn name(&self) -> &str;
+
+    /// Only the compiled declaration dispatcher uses the registered occurrence
+    /// projections. A custom matcher sharing its label can add different guards.
+    #[cfg(feature = "provenance-journal")]
+    #[doc(hidden)]
+    fn uses_registered_matrix(&self) -> bool {
+        false
+    }
 
     /// Name used by [`crate::egraph::rule_label`] before appending the
     /// operator specialization. A composite preserves its operands' full
@@ -376,6 +384,23 @@ pub trait Rewrite: Send + Sync {
     /// Try to apply this rule to a node in an e-class.
     /// Returns `Some(action)` if the rule matches.
     fn apply(&self, egraph: &EGraph, id: EClassId, node: &ENode) -> Option<RewriteAction>;
+
+    /// Resolve a rule at a matched node under the runner's binding order.
+    /// Single-result rules need only implement `apply`. Multi-result rules
+    /// stream all legal alternatives to `order.select` before committing one.
+    fn scheduled(
+        &self,
+        graph: &EGraph,
+        crate::egraph::decision::binding::Member { class: site, node }: crate::egraph::decision::binding::Member<'_>,
+        _order: super::decision::binding::Order<'_>,
+    ) -> Option<RewriteAction> {
+        self.apply(graph, site, node)
+    }
+
+    /// A template declaration carries its binding predicate through compilation.
+    fn declaration(&self) -> Option<&super::template::TemplateRewrite> {
+        None
+    }
 
     /// LHS template expression (what this rule matches).
     ///

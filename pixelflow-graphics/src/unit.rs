@@ -40,6 +40,12 @@ mod fields {
             X * X * (3.0 - 2.0 * X)
         }
 
+        /// Smoothstep for an eight-bit coverage consumer.
+        pub fn smooth_coverage() -> Real where abs_error <= 1 / 510 {
+            let t = X.clamp(0, 1);
+            t * t * (3 - 2 * t)
+        }
+
         /// Beer–Lambert optical transfer `1 - exp(-max(tau, 0))` mapping `[0, ∞) → [0, 1)`.
         pub fn beer_lambert() -> f32 {
             1.0 - (-X.max(0.0)).exp()
@@ -113,6 +119,16 @@ impl Unit {
     pub fn smooth(lo: impl Into<Kernel>, hi: impl Into<Kernel>, x: impl Into<Kernel>) -> Self {
         let t = Self::ramp(lo, hi, x);
         Self(fields::smoothstep_unit().at(&t.0, 0.0))
+    }
+
+    /// Smooth a normalized coverage field for an eight-bit display.
+    ///
+    /// Clamps the input to [0, 1] and approximates the cubic smoothstep
+    /// within half a channel step before packing. Use after differentiation.
+    /// A later operation may amplify the error.
+    #[must_use]
+    pub fn smooth_coverage(t: impl Into<Kernel>) -> Self {
+        Self(fields::smooth_coverage().at(t.into(), 0.0))
     }
 
     /// Beer–Lambert optical transfer `1 - exp(-max(tau, 0))`, mapping unbounded

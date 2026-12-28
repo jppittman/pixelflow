@@ -44,6 +44,10 @@ pub(crate) struct Domain {
     pub(crate) shape: LatticeShape,
     /// `[x0, y0]`: the lattice position of sample `(0, 0)`, bound per call.
     pub(crate) origin: [UniformDecl; COORD_AXES],
+    /// Compile-time origin contract for grid-specialized entries (`compile_grid`),
+    /// where every call supplies this exact `[x0, y0]`. `None` for unrestricted
+    /// entries whose origin varies across calls.
+    pub(crate) fixed_origin: Option<[f32; COORD_AXES]>,
 }
 
 /// How the CPU walks a lattice: the binders its row, column and lane loops
@@ -52,6 +56,11 @@ pub(crate) struct Domain {
 pub(crate) struct Traversal {
     /// Outer sweep of the rectangular domain.
     pub(crate) order: SweepOrder,
+    /// Coordinate convention of this traversal (`Callee` binds `lane` to an
+    /// arbitrary caller vector rather than `[0, 1, ..., L-1]`).
+    pub(super) coordinates: Coordinates,
+    /// Fixed origin guaranteed by `compile_grid` (`None` for general collapses).
+    pub(super) fixed_origin: Option<[f32; COORD_AXES]>,
     /// The row loop's binder.
     pub(crate) row: Binder,
     /// The column loop's binder.
@@ -136,11 +145,14 @@ pub(crate) struct Factored {
 pub(crate) enum Batches<'m> {
     Independent(&'m pixelflow_search::egraph::decision::SearchModel),
     Product,
+    /// Retain elected opaque applications at this target.
+    Caller(&'m pixelflow_search::egraph::decision::SearchModel),
+    /// A single batch using the enclosing traversal's exact lane coordinates.
+    Callee,
 }
 
-/// [`collapse`] as a stage: choose the traversal's binders and spell the
-/// kernel's coordinates through them. `lanes` is the width of the tier the
-/// process chose.
+/// Choose a traversal and use [`bind`] to express the kernel's coordinates
+/// through its binders. `lanes` is the width of the selected tier.
 pub(crate) struct Collapse<'m> {
     pub(crate) batches: Batches<'m>,
     /// The extent and the origin.
@@ -156,18 +168,77 @@ impl Pass for Collapse<'_> {
     fn run(self, (mut arena, root): Self::Input) -> Result<Self::Output, CompileError> {
         assert!(self.lanes != 0, "collapse: lanes must be nonzero");
         let order = match self.batches {
-            Batches::Product => SweepOrder::Rows,
+            Batches::Product | Batches::Callee => SweepOrder::Rows,
+            Batches::Caller(model) => {
+                // The spatial work inventory needs operations from both sides.
+                // Only the quote is expanded via `InliningLinker`. Bind the original names below.
+                match crate::host_policy::inline_for_sweep_quote(&arena, root) {
+                    Some((quote, value)) => {
+                        model.sweep_order(&quote, value, self.domain.shape, self.lanes)
+                    }
+                    None => SweepOrder::Rows,
+                }
+            }
             Batches::Independent(model) => {
                 model.sweep_order(&arena, root, self.domain.shape, self.lanes)
             }
         };
-        let (root, traversal) = collapse(&mut arena, root, self.domain, self.lanes, order);
+        let mode = match self.batches {
+            Batches::Caller(_) => Coordinates::Caller,
+            Batches::Callee => Coordinates::Callee,
+            _ => Coordinates::Flat,
+        };
+        let (root, traversal) = bind(
+            &mut arena,
+            root,
+            Sweep {
+                domain: self.domain,
+                lanes: self.lanes,
+                order,
+                mode,
+            },
+        );
         Ok(Factored {
             arena,
             root,
             traversal,
         })
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Coordinates {
+    Flat,
+    Caller,
+    Callee,
+}
+
+#[cfg(test)]
+fn collapse(
+    arena: &mut ExprArena,
+    root: ExprId,
+    domain: Domain,
+    lanes: u32,
+    order: SweepOrder,
+) -> (ExprId, Traversal) {
+    bind(
+        arena,
+        root,
+        Sweep {
+            domain,
+            lanes,
+            order,
+            mode: Coordinates::Flat,
+        },
+    )
+}
+
+/// One legal sweep of a domain in its particular ABI coordinate system.
+struct Sweep {
+    domain: Domain,
+    lanes: u32,
+    order: SweepOrder,
+    mode: Coordinates,
 }
 
 /// Spell the kernel at `root` through a traversal's three binders and return
@@ -181,26 +252,24 @@ impl Pass for Collapse<'_> {
 ///
 /// # Panics
 ///
-/// - If a `Ref` or a `Dwrt` (binary or n-ary) is reachable from
-///   `root`. A `Ref` is a name:
-///   [`substitute_vars_with`](ExprArena::substitute_vars_with) copies it
-///   through without reaching the referent's `Var(0)`, so the warp below
-///   would silently never reach it. A `Dwrt` must be taken with respect to
-///   `Var(0)` before this pass substitutes that variable away, or the
-///   chain-rule factor it needs is gone. Run `expand_refs`, then
-///   `lower_dwrt`, first — see `pipeline.rs` for the order.
+/// - A caller binds each retained name to a batch. Flat rows and callee
+///   bodies require closed expressions. A derivative must be lowered before
+///   substituting its variable so its chain-rule factor survives.
 /// - If fewer than three binder slots are free — neither bound by a
 ///   reachable `Reduce` nor read by a reachable `Var` in the binder range: a
 ///   kernel already nesting three folds of its own leaves nothing for the
 ///   lattice.
-fn collapse(
+fn bind(
     arena: &mut ExprArena,
     root: ExprId,
-    domain: Domain,
-    lanes: u32,
-    order: SweepOrder,
+    Sweep {
+        domain,
+        lanes,
+        order,
+        mode,
+    }: Sweep,
 ) -> (ExprId, Traversal) {
-    let taken = reachable_taken_binders(arena, root);
+    let taken = reachable_taken_binders(arena, root, mode);
     let mut free = (0..Binder::COUNT as u8).filter(|&slot| !taken[slot as usize]);
     let mut next_binder = |which: &str| {
         let slot = free.next().unwrap_or_else(|| {
@@ -231,9 +300,34 @@ fn collapse(
     let x = arena.push_binary(OpKind::Add, x0_plus_i, l);
     let y = arena.push_binary(OpKind::Add, y0, j);
 
-    let body = arena.substitute_vars_with(root, &[(0, x), (1, y)]);
+    let body = match mode {
+        Coordinates::Flat => arena.substitute_vars_with(root, &[(0, x), (1, y)]),
+        Coordinates::Callee => {
+            assert_eq!(domain.shape.extent(), [lanes, 1]);
+            // Lower maps the lane and row binders to the two incoming
+            // vectors. Preserve the exact caller rounding and lane variance.
+            arena.substitute_vars_with(root, &[(0, l), (1, j)])
+        }
+        Coordinates::Caller => {
+            // Each definition includes its original warp. Only supply
+            // operands the definition reads to avoid false loop dependencies.
+            let zero = arena.push_const(0.);
+            let source = arena.clone();
+            let mut calls = Vec::new();
+            for n in source.at(root).descendants() {
+                if let ExprData::Ref(k) = n.get() {
+                    let [u, v] = k.variance().project_coordinates([x, y], zero);
+                    calls.push((source.id_of(n), arena.push_apply(k.clone(), u, v)));
+                }
+            }
+            let body = arena.splice_replacing(&source, root, &calls);
+            arena.substitute_vars_with(body, &[(0, x), (1, y)])
+        }
+    };
     let traversal = Traversal {
         order,
+        coordinates: mode,
+        fixed_origin: domain.fixed_origin,
         row,
         col,
         lane,
@@ -258,12 +352,14 @@ fn origin_slot(arena: &mut ExprArena, decl: UniformDecl) -> UniformId {
 const PASS_ORDER: &str = "expand_refs -> lower_dwrt -> collapse -> expand_gather \
      -> expand_transcendentals -> guard";
 
-/// Which binder slots [`collapse`] must not choose — bound by a reachable
-/// `Reduce`, or read by a reachable `Var` in the binder range — found in one
-/// walk of `root`'s reachable subgraph that also refuses, by panicking and
-/// naming [`PASS_ORDER`], any reachable `Ref` or `Dwrt` (see
-/// [`collapse`]'s own doc for why each is refused).
-fn reachable_taken_binders(arena: &ExprArena, root: ExprId) -> [bool; Binder::COUNT] {
+/// Mark the slots [`bind`] must leave to reachable `Reduce` binders and
+/// `Var` reads. This walk also checks the [`PASS_ORDER`] preconditions
+/// documented on [`bind`]. Only caller coordinates may retain references.
+fn reachable_taken_binders(
+    arena: &ExprArena,
+    root: ExprId,
+    mode: Coordinates,
+) -> [bool; Binder::COUNT] {
     let mut taken = [false; Binder::COUNT];
     let mut seen = arena.dag().side_table(false);
     let mut stack = vec![arena.at(root)];
@@ -273,7 +369,7 @@ fn reachable_taken_binders(arena: &ExprArena, root: ExprId) -> [bool; Binder::CO
         }
         let kids = n.kids();
         match (n.get(), &*kids) {
-            (ExprData::Ref(key), _) => panic!(
+            (ExprData::Ref(key), _) if mode != Coordinates::Caller => panic!(
                 "collapse: {key:?} is a Ref reachable from root — a name, \
                  and substitute_vars_with copies it through without \
                  reaching the referent's Var(0), so the coordinate warp \
@@ -325,6 +421,7 @@ mod tests {
         Domain {
             shape: LatticeShape::new(extent),
             origin: mint_origin(),
+            fixed_origin: None,
         }
     }
 
@@ -333,6 +430,8 @@ mod tests {
         let slot = |n| Binder::from_slot(n).expect("the slot exists");
         Traversal {
             order: SweepOrder::Rows,
+            coordinates: Coordinates::Flat,
+            fixed_origin: None,
             row: slot(0),
             col: slot(1),
             lane: slot(2),

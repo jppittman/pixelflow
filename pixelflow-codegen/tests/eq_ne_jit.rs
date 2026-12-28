@@ -23,8 +23,8 @@
 
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
-use pixelflow_codegen::emit::compile;
 use pixelflow_codegen::jit_cache;
+use pixelflow_codegen::jit_cache::FrameImages;
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity, ExprArena, ExprId};
 use pixelflow_ir::{Kernel, LatticeShape, OpKind};
 
@@ -126,7 +126,9 @@ fn run(path: Path, cmp: Cmp, arms: Arms, pairs: &[(f32, f32)]) -> Vec<f32> {
 
     match path {
         Path::Emitted => {
-            let code = compile(&arena, root, shape).expect("the kernel compiles");
+            let code = FrameImages::new(None)
+                .profile_extracted(arena.term(root), shape)
+                .expect("the kernel compiles");
             // Buffers in declaration order, then the uniform block, then the origin.
             let ctx: [*const f32; 4] = [
                 a_data.as_ptr(),

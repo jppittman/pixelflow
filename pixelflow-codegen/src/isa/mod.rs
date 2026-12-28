@@ -29,8 +29,30 @@
 //!
 //! See docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md.
 
+pub(crate) mod named_rows;
+
+use pixelflow_search::egraph::decision::induction;
 use std::fmt;
 use std::sync::OnceLock;
+
+// The lane latch takes add, compare, umaxv, fmov, cbnz
+// and b. Give the cross-file dependency one extra unit.
+// On M2 Max a six-word tie lost even with no table reads.
+// A direct broadcast adds the conversion back with fcvtzs.
+// An index step takes add, cmp, b.eq and b, plus dup and
+// ucvtf per coordinate. Entry costs cancel for small bounds.
+const NEON_COUNTERS: induction::Matrix = induction::Matrix {
+    sample: induction::Weights {
+        trips: 7,
+        addresses: 1,
+        ..induction::Weights::ZERO
+    },
+    index: induction::Weights {
+        trips: 4,
+        samples: 2,
+        ..induction::Weights::ZERO
+    },
+};
 
 /// Byte width of the vector the JIT emits for on this host: 64 (AVX-512), 32
 /// (AVX2) or 16 (NEON). The register width of the backend [`detect`]
@@ -57,6 +79,12 @@ pub fn platform_cost_model() -> &'static pixelflow_search::egraph::CostModel {
 #[must_use]
 pub fn platform_search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
     target().search_model()
+}
+
+/// Model for the frame graph, including named producer and read operands.
+#[must_use]
+pub fn platform_frame_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+    target().row_model(pixelflow_search::runtime::interactions::RowKind::Named)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -123,6 +151,26 @@ impl Isa {
     /// Whether a host of this tier also runs `narrower`'s code.
     fn includes(self, narrower: Self) -> bool {
         self == narrower || matches!((self, narrower), (Self::Avx512, Self::Avx2))
+    }
+}
+
+impl From<Isa> for crate::linker::IsaTag {
+    fn from(isa: Isa) -> Self {
+        match isa {
+            Isa::Avx2 => Self::Avx2,
+            Isa::Avx512 => Self::Avx512,
+            Isa::Neon => Self::Neon,
+        }
+    }
+}
+
+impl From<crate::linker::IsaTag> for Isa {
+    fn from(tag: crate::linker::IsaTag) -> Self {
+        match tag {
+            crate::linker::IsaTag::Avx2 => Self::Avx2,
+            crate::linker::IsaTag::Avx512 => Self::Avx512,
+            crate::linker::IsaTag::Neon => Self::Neon,
+        }
     }
 }
 
@@ -225,16 +273,42 @@ impl Target {
     }
 
     /// Search model for this target, pairing [`Self::cost_model`] with its
-    /// derived cache/call matrix and its register allocator's rows.
+    /// cache, call, scheduling and register allocation matrices.
     #[must_use]
     pub(crate) fn search_model(self) -> &'static pixelflow_search::egraph::decision::SearchModel {
         static MODELS: [OnceLock<pixelflow_search::egraph::decision::SearchModel>;
             Target::SLOT_COUNT] = [const { OnceLock::new() }; Target::SLOT_COUNT];
-        MODELS[self.slot_index()].get_or_init(|| pixelflow_search::egraph::decision::SearchModel {
-            allocation: crate::prices::allocation(self.isa()),
-            ..pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+        MODELS[self.slot_index()].get_or_init(|| {
+            let mut model = pixelflow_search::egraph::decision::SearchModel::from_cost_model(
                 self.cost_model().clone(),
-            )
+            );
+            // Preserve the schedule experiment as a change of priors.
+            // If four does not divide the row, a tie keeps one vector.
+            #[cfg(feature = "schedule-experiment")]
+            if self.isa() == Isa::Neon {
+                const VECTORS: u32 = match option_env!("PF_EXPERIMENT_PIXELS") {
+                    None => 2,
+                    Some(s) => match s.as_bytes() {
+                        b"4" => 1,
+                        b"8" => 2,
+                        b"16" => 4,
+                        _ => panic!("PF_EXPERIMENT_PIXELS must be 4, 8 or 16"),
+                    },
+                };
+                model.interleave.single.fixed = u32::from(VECTORS != 1);
+                model.interleave.pair.fixed = u32::from(VECTORS != 2);
+                model.interleave.quad.fixed = u32::from(VECTORS != 4);
+            }
+            model.induction = match self.isa() {
+                Isa::Neon => NEON_COUNTERS,
+                Isa::Avx2 | Isa::Avx512 => induction::Matrix::default(),
+            };
+            // M2 Max favored eliminating the repeated lane test even
+            // across long gaps. Keep the existing layout on unpriced tiers.
+            if self.isa() == Isa::Neon {
+                model.guards.separate.tests = 1;
+            }
+            model
         })
     }
 
@@ -423,6 +497,55 @@ fn runnable_on(host: Target) -> Vec<Target> {
     targets
 }
 
+/// Literal ABI work for a direct NEON batch. Two branches (BL, RET),
+/// three argument moves, two SP updates, a pair store for the inputs,
+/// a result store and a result load. The callee reads each used axis.
+pub const NEON_BATCH: pixelflow_search::runtime::tiles::invocation::Protocol = {
+    use pixelflow_search::runtime::tiles::invocation::{Inputs, Protocol};
+    Protocol {
+        fixed: Inputs {
+            body: 0,
+            branches: 2,
+            moves: 3,
+            stack: 2,
+            loads: 1,
+            stores: 2,
+            calls: 1,
+        },
+        coordinate_loads: 1,
+    }
+};
+
+/// Literal ABI work for a linked native `KernelFn(ctx, out, pitch)` call.
+pub const COLLAPSE_CALL: pixelflow_search::runtime::tiles::invocation::Protocol = {
+    use pixelflow_search::runtime::tiles::invocation::{Inputs, Protocol};
+    Protocol {
+        fixed: Inputs {
+            body: 0,
+            branches: 2,
+            moves: 3,
+            stack: 2,
+            loads: 1,
+            stores: 2,
+            calls: 1,
+        },
+        coordinate_loads: 1,
+    }
+};
+
+/// Return the static [`Protocol`](pixelflow_search::runtime::tiles::invocation::Protocol)
+/// for a native realization matching `(isa, abi)`.
+#[must_use]
+pub const fn call_protocol(
+    isa: crate::linker::IsaTag,
+    abi: crate::linker::AbiKind,
+) -> pixelflow_search::runtime::tiles::invocation::Protocol {
+    match (isa, abi) {
+        (crate::linker::IsaTag::Neon, crate::linker::AbiKind::BatchCall) => NEON_BATCH,
+        _ => COLLAPSE_CALL,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,6 +684,57 @@ mod tests {
             assert_eq!(isa.guaranteed().features().count(), 0);
         }
         assert_eq!(host().lacks(host().isa().guaranteed()), None);
+    }
+
+    #[test]
+    fn native_allocation_prices_follow_the_target_and_then_the_trial() {
+        use pixelflow_ir::PlatformCostVector;
+        use pixelflow_search::egraph::{
+            CostModel,
+            decision::{SearchModel, allocation::carry},
+        };
+
+        for tier in Isa::ALL {
+            for mask in 0..1_u64 << FEATURES.len() {
+                let target = tier.with_features(|row| mask & row.bit() != 0);
+                let vector = target.cost_vector();
+                let stock = target.search_model();
+                let stack = if tier == Isa::Avx512 { 3 } else { 2 };
+                assert_eq!(
+                    stock.allocation.carry.row(),
+                    [stack, 1, 0, stack],
+                    "{target}"
+                );
+                let mut flat = vector.to_array();
+                let names = PlatformCostVector::column_names();
+                for (i, column) in carry::COLUMNS.iter().enumerate() {
+                    let index = PlatformCostVector::LEGACY_LEN + i;
+                    assert_eq!(names[index], format!("allocation.carry.{column}"));
+                    assert_eq!(
+                        flat[index],
+                        stock.allocation.carry.row()[i] as usize,
+                        "{target}"
+                    );
+                    flat[index] = i + 7;
+                }
+                let imported = PlatformCostVector::from_array(flat);
+                let policy =
+                    SearchModel::from_cost_model(CostModel::from_platform_vector(imported));
+                assert_eq!(policy.allocation.carry.row(), [7, 8, 9, 10]);
+                let mut table = policy.coefficients();
+                let key = ("allocation.carry", "reloads");
+                assert_eq!(table.insert(key, 11), Some(7));
+                let trial = policy.reweighted(table.clone()).expect("allocator trial");
+                assert_eq!(trial.coefficients(), table);
+                let inputs = carry::Inputs {
+                    reloads: 2,
+                    ..Default::default()
+                };
+                assert_eq!(trial.carry_benefit(0, 0, inputs), 22);
+                assert_eq!(policy.carry_benefit(0, 0, inputs), 14);
+                assert_eq!(stock.carry_benefit(0, 0, inputs), 2 * u128::from(stack));
+            }
+        }
     }
 
     #[test]

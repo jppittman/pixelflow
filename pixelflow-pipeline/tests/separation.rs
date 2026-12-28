@@ -91,7 +91,7 @@ fn controls() {
         ),
         (
             x.add(&y).sin(),
-            pixelflow_search::egraph::Limits {
+            pixelflow_search::egraph::native::Limits {
                 applications: Some(0),
                 ..LIMITS
             },
@@ -99,7 +99,7 @@ fn controls() {
         ),
         (
             x.add(&y).sin(),
-            pixelflow_search::egraph::Limits {
+            pixelflow_search::egraph::native::Limits {
                 minted: 2,
                 ..LIMITS
             },

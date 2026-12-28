@@ -21,7 +21,7 @@
 
 use pixelflow_ir::arena::{ExprArena, ExprId};
 use pixelflow_ir::{OpKind, Term};
-use pixelflow_search::egraph::{Budget, EClassId, Optimized, Optimizer, Saturation};
+use pixelflow_search::egraph::native::{Budget, EClassId, Optimized, Optimizer, Saturation};
 
 /// A structural rendering of the extracted DAG, for equality comparisons —
 /// same construction as `optimizer_laws.rs::arena_shape`: the arena is
@@ -68,7 +68,7 @@ fn insert_and_run(
     if telemetry == Telemetry::Growth {
         eg.enable_growth_telemetry();
     }
-    let root_class = pixelflow_search::egraph::insert(
+    let root_class = pixelflow_search::egraph::native::insert(
         term,
         &mut eg,
         pixelflow_search::egraph::Vocabulary::Templates,

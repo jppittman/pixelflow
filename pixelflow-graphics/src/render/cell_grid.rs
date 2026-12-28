@@ -1042,6 +1042,10 @@ mod tests {
                     }
                 }
                 assert_eq!(divisions, 3);
+                assert!(
+                    out.dag().iter().any(|n| n.kind() == OpKind::NegMulAdd),
+                    "cell grid should fuse subtract-product into NegMulAdd"
+                );
                 (shifts, program_digest(out, *out_root))
             })
             .into();
@@ -1053,10 +1057,10 @@ mod tests {
 
     /// `(shifts, digest)` under `RGBA_SHIFTS` then `BGRA_SHIFTS`: the
     /// selection the production optimizer makes for the cell-grid program.
-    // Re-recorded for critical-path tie-breaking in extraction.
+    // See docs/results/2026-12-26-neg-mul-add-fusion.md for the program comparison.
     const SELECTED_CELL_GRID_DIGESTS: [([u32; 4], u64); 2] = [
-        (RGBA_SHIFTS, 0x90c1_2d8c_a780_f376),
-        (BGRA_SHIFTS, 0xa8a7_df29_0f74_96d1),
+        (RGBA_SHIFTS, 0x4fd2_3f16_7f31_c5a6),
+        (BGRA_SHIFTS, 0xcc3b_e036_6086_b327),
     ];
 
     #[test]

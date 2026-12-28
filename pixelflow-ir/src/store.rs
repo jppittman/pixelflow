@@ -65,6 +65,7 @@ pub struct StoreStats {
 struct Interned {
     key: KernelKey,
     /// Projections in this definition's coordinates, shared by all callers.
+    precision: OnceLock<bool>,
     factors: OnceLock<Factors>,
     /// The canonical form the key digests — shape bytes *and* link. Kept so
     /// a lookup can *verify* rather than trust the digest.
@@ -168,6 +169,15 @@ impl Drop for Interned {
 pub struct KernelRef(Arc<Interned>);
 
 impl KernelRef {
+    /// Whether this definition or a transitive callee needs precision extraction.
+    #[must_use]
+    pub fn has_precision(&self) -> bool {
+        *self
+            .0
+            .precision
+            .get_or_init(|| self.kernel().term().has_precision())
+    }
+
     /// The content-addressed key naming this interned kernel.
     #[must_use]
     #[inline]
@@ -369,6 +379,7 @@ fn intern_with(key: KernelKey, form: Canonical, kernel: &Kernel) -> KernelRef {
                 let entry = Arc::new(Interned {
                     key,
                     canonical: form,
+                    precision: OnceLock::new(),
                     factors: OnceLock::new(),
                     kernel: kernel.clone(),
                 });
@@ -380,6 +391,7 @@ fn intern_with(key: KernelKey, form: Canonical, kernel: &Kernel) -> KernelRef {
             let entry = Arc::new(Interned {
                 key,
                 canonical: form,
+                precision: OnceLock::new(),
                 factors: OnceLock::new(),
                 kernel: kernel.clone(),
             });

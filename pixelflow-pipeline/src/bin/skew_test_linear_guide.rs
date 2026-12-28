@@ -64,7 +64,7 @@ use clap::Parser;
 use serde::{Deserialize, Serialize};
 
 use pixelflow_ir::OpKind;
-use pixelflow_search::egraph::{RuleId, RuleSet};
+use pixelflow_search::egraph::native::{RuleId, RuleSet};
 use pixelflow_search::nnue::factored::EMBED_DIM;
 use pixelflow_search::nnue::guide::{CandidateSummary, SaturationGuide};
 

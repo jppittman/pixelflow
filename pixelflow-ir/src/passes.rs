@@ -12,8 +12,8 @@
 //! | [`expand_refs`] | front | `Ref` | the referent, spliced in |
 //! | [`lower_dwrt`] | front | `Dwrt` | arithmetic, and *re-introduces* transcendentals |
 //! | `words` (crate-private, `passes/words.rs`) | back | `Lookup`, `Popcount`, `UAddSat`, `BitMatXor`, `BitMatOr` | the target's kept form (`RawLookup`), or word arithmetic + `Gather` |
-//! | [`expand_gather`] | back | `Gather` | index arithmetic + `RawGather` |
-//! | [`expand_transcendentals`] | back | `Sin`..`Pow` | arithmetic + bit-manip atoms |
+//! | [`expand_gather`] | back | `Gather` | index arithmetic + `RawGather` (or kept 2D under `MemoryReads::Keep2D`) |
+//! | [`expand_transcendentals`] | back | `Sin`..`Pow` | arithmetic + bit-manip atoms (or domain-guarded native ops under `Transcendentals::NativeGuarded`) |
 //! | `guard` (crate-private, `passes/guard.rs`) | back | a `Reduce` with a value bound | `If(dom, If(Lt(lo, hi), Reduce, identity), NaN)`: NaN unless every value bound is a count, an integer in `0..=2²⁴`, and the identity over an empty range (L5, L2) |
 //!
 //! The order in that table is the order they must run: differentiating a `sin`
@@ -38,18 +38,17 @@
 //! **Nothing here knows what it is lowering *for*.** There is no `cfg` in this
 //! module beyond `#[cfg(test)]`, and no import outside `crate::{arena, fold,
 //! kind, variance}`. Where the legal set differs between targets — a byte
-//! shuffle or a bit count one target has and another lacks — the target says so
-//! through `legalize_back`'s `keep`, the description these passes consult,
-//! and not through a `cfg` here.
+//! shuffle or a bit count one target has and another lacks, native GPU SFU
+//! transcendentals, 2D table gathers, or exact-division ratios — the target
+//! says so through `LoweringTarget` and `keep`, pure data these passes
+//! consult, and never through a `cfg` here.
 //!
-//! On transcendentals specifically: `sin`, `cos`, `atan` have no single
-//! instruction on any target — they are *always* a polynomial — so they are not
-//! a backend's business. Expanding them here means no emitter ever contains
-//! transcendental assembly, the polynomial has one home, and precision is a
-//! property of this code rather than of whichever backend you landed on.
-//! The expansions deliberately avoid `MulAdd` and `If`, staying inside the
-//! differentiable primitive set so `lower_dwrt` can still get through them.
-//!
+//! On transcendentals specifically: CPU and Wasm targets have no single
+//! instruction for `sin`, `cos`, `atan`, `exp2`, `log2`, so `Transcendentals::Expand`
+//! lowers them here into one shared polynomial representation. GPU shader
+//! targets have hardware SFU builtins and select `Transcendentals::NativeGuarded`,
+//! keeping the transcendental op intact while emitting the same documented
+//! domain guards (`|x| < TRIG_DOMAIN`, `|x| <= 1`, `x > 0`, `[-EXP2_CLAMP, EXP2_CLAMP]`).
 //! They may use `If`. [`legalize_front`] runs `lower_dwrt` *before*
 //! [`legalize_back`] runs `expand_transcendentals` — the chain rule manufactures `Sin`/`Cos` nodes
 //! that the transcendental pass must still lower — so an expansion is only ever
@@ -104,9 +103,108 @@ pub fn legalize_front(
     lower_dwrt_owned(&arena, root)
 }
 
-/// The legalization that comes after a backend's traversal: the table ops,
-/// `expand_gather`, `expand_transcendentals`, and the guard that ends the
-/// chain.
+/// How transcendental operations (`Sin`..`Pow`) are lowered in
+/// [`LoweringTarget::legalize_back`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Transcendentals {
+    /// Expand every transcendental into primitive arithmetic and bit-manipulation
+    /// polynomials (CPU SIMD and WebAssembly SIMD).
+    Expand,
+    /// Preserve native transcendental operations for hardware SFU emission while
+    /// enforcing every documented domain contract (`TRIG_DOMAIN`, `|x| <= 1`,
+    /// `x > 0`, `[-EXP2_CLAMP, EXP2_CLAMP]` saturation, and NaN propagation).
+    NativeGuarded,
+}
+
+/// How 2D discrete table reads (`Gather`) are lowered in
+/// [`LoweringTarget::legalize_back`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MemoryReads {
+    /// Flatten `Gather(buf, x, y)` into 1D clamped index arithmetic plus
+    /// `RawGather`.
+    Flatten1D,
+    /// Keep `Gather(buf, x, y)` in 2D form so targets can emit native 2D clamped
+    /// indexing directly without a float `y * width + x` round-trip.
+    Keep2D,
+}
+
+/// How reciprocal ratios inside expanded polynomials (notably `expand_atan2`)
+/// are lowered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RecipLowering {
+    /// Emit `Mul(num, Recip(den))` (fast on ISAs with hardware reciprocal
+    /// estimates).
+    Estimate,
+    /// Emit `Div(num, den)` directly (avoids a redundant `div(1.0, den) * num`
+    /// pair on ISAs whose `Recip` lowers to exact division).
+    ExactDiv,
+}
+
+/// Target-capability description consulted by [`LoweringTarget::legalize_back`].
+///
+/// Pure data: carries no `cfg` gates and names no backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LoweringTarget {
+    /// Transcendental lowering policy.
+    pub transcendentals: Transcendentals,
+    /// Table read lowering policy.
+    pub reads: MemoryReads,
+    /// Ratio lowering policy inside expanded polynomials.
+    pub recip: RecipLowering,
+}
+
+impl LoweringTarget {
+    /// Native CPU ISAs (AVX2, AVX-512, NEON).
+    pub const CPU: Self = Self {
+        transcendentals: Transcendentals::Expand,
+        reads: MemoryReads::Flatten1D,
+        recip: RecipLowering::Estimate,
+    };
+
+    /// WebAssembly SIMD128 (`Recip` lowers to `1.0 / x`, so exact division is
+    /// strictly cheaper and more accurate).
+    pub const WASM: Self = Self {
+        transcendentals: Transcendentals::Expand,
+        reads: MemoryReads::Flatten1D,
+        recip: RecipLowering::ExactDiv,
+    };
+
+    /// GPU shader dialects (Metal MSL, WebGPU WGSL): domain-guarded native SFU
+    /// transcendentals and 2D gathers.
+    pub const GPU: Self = Self {
+        transcendentals: Transcendentals::NativeGuarded,
+        reads: MemoryReads::Keep2D,
+        recip: RecipLowering::ExactDiv,
+    };
+
+    /// The legalization that comes after a backend's traversal, parameterized
+    /// by `self`'s target capabilities: optional word ops, gathers (flattened
+    /// or kept 2D), transcendentals (expanded or domain-guarded native), and
+    /// the value-bound guard that ends the chain.
+    #[must_use]
+    pub fn legalize_back(
+        self,
+        arena: &ExprArena,
+        root: ExprId,
+        keep: &dyn Fn(crate::dag::Node<'_, ExprData>) -> bool,
+    ) -> (ExprArena, ExprId) {
+        // First, while every node is the input's: `keep` reads the input arena.
+        // The expansions read tables through `Gather`, which the next pass may lower.
+        let (arena, root) = words::expand_words_owned(arena, root, keep);
+        let (arena, root) = match self.reads {
+            MemoryReads::Flatten1D => expand_gather_owned(&arena, root),
+            MemoryReads::Keep2D => (arena, root),
+        };
+        let (arena, root) = lower_transcendentals_owned(&arena, root, self);
+        // The guard is last: nothing after it rebuilds the `If` that holds a
+        // value-bounded fold's loop, and lowering asserts that shape.
+        guard::guard_value_bounds_owned(arena, root)
+    }
+}
+
+/// The legalization that comes after a backend's traversal using
+/// [`LoweringTarget::CPU`]: the table ops, `expand_gather`,
+/// `expand_transcendentals`, and the guard that ends the chain.
 ///
 /// `keep` is the target's say over the ops it may have an instruction for,
 /// `Lookup`, `Popcount`, `UAddSat`, `BitMatXor` and `BitMatOr`, asked once for
@@ -134,14 +232,7 @@ pub fn legalize_back(
     root: ExprId,
     keep: &dyn Fn(crate::dag::Node<'_, ExprData>) -> bool,
 ) -> (ExprArena, ExprId) {
-    // First, while every node is the input's: `keep` reads the input arena.
-    // The expansions read tables through `Gather`, which the next pass lowers.
-    let (arena, root) = words::expand_words_owned(arena, root, keep);
-    let (arena, root) = expand_gather_owned(&arena, root);
-    let (arena, root) = expand_transcendentals_owned(&arena, root);
-    // The guard is last: nothing after it rebuilds the `If` that holds a
-    // value-bounded fold's loop, and lowering asserts that shape.
-    guard::guard_value_bounds_owned(arena, root)
+    LoweringTarget::CPU.legalize_back(arena, root, keep)
 }
 
 /// Whether `op` is a unary transcendental this pass expands.
@@ -181,20 +272,36 @@ fn is_transcendental_binary(op: OpKind) -> bool {
 /// Panics if a replacement does not belong to the arena or rebuilding
 /// an operation would violate its argument or binder invariants.
 #[must_use]
-pub fn rebuild_arena<F>(arena: &mut ExprArena, root: ExprId, mut lower: F) -> ExprId
+pub fn rebuild_arena<F>(arena: &mut ExprArena, mut root: ExprId, lower: F) -> ExprId
 where
     F: FnMut(&mut ExprArena, &ExprData, &[ExprId]) -> Option<ExprId>,
 {
-    let Ok(id) = try_rebuild_arena::<!, _>(arena, root, |arena, data, kids| {
-        Ok(lower(arena, data, kids))
+    rebuild_many(arena, core::slice::from_mut(&mut root), lower);
+    root
+}
+
+/// Rebuild several roots with a single substitution memo. All site
+/// identities move with their caller, including sites shared by two roots.
+///
+/// # Panics
+/// As for [`rebuild_arena`], replacement terms must belong to this arena
+/// and preserve operation and binder invariants.
+pub fn rebuild_many<F>(arena: &mut ExprArena, roots: &mut [ExprId], mut lower: F)
+where
+    F: FnMut(&mut ExprArena, &ExprData, &[ExprId]) -> Option<ExprId>,
+{
+    let Ok(()) = try_rebuild_roots::<!, _>(arena, roots, &[], |a, _, data, kids| {
+        Ok(lower(a, data, kids))
     });
-    id
 }
 
 /// [`rebuild_arena`], with the hook also told which node of the input it is
 /// rebuilding: for a pass whose decision was taken on the input arena, before
 /// anything was rebuilt.
-fn rebuild_arena_from<F>(arena: &mut ExprArena, mut root: ExprId, mut lower: F) -> ExprId
+///
+/// # Panics
+/// Same substitution and arity requirements as [`rebuild_arena`].
+pub fn rebuild_arena_from<F>(arena: &mut ExprArena, mut root: ExprId, mut lower: F) -> ExprId
 where
     F: FnMut(&mut ExprArena, ExprId, &ExprData, &[ExprId]) -> Option<ExprId>,
 {
@@ -436,6 +543,7 @@ fn copy_node(arena: &mut ExprArena, data: ExprData, kids: &[ExprId]) -> ExprId {
         (ExprData::Uniform(u), _) => arena.push_uniform(u),
         (ExprData::Ref(k), _) => arena.push_ref(k),
         (ExprData::Apply(k), &[cx, cy]) => arena.push_apply(k, cx, cy),
+        (ExprData::Precision(c), kids) => arena.push_precision(c, kids),
         (ExprData::Op(op), &[a]) => arena.push_unary(op, a),
         (ExprData::Op(op), &[a, b]) => arena.push_binary(op, a, b),
         (ExprData::Op(op), &[a, b, c]) => arena.push_ternary(op, a, b, c),
@@ -700,7 +808,7 @@ fn expanded_referent(referent: &crate::KernelRef) -> (ExprArena, ExprId) {
     (open, root)
 }
 
-/// Owned wrapper mirroring [`expand_transcendentals_owned`]: identity
+/// Owned wrapper mirroring `lower_transcendentals_owned`: identity
 /// fast-path when the arena holds no `Ref`, otherwise clone-and-expand.
 #[must_use]
 pub fn expand_refs_owned(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
@@ -715,28 +823,36 @@ pub fn expand_refs_owned(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId)
 // ───────────────────────── Transcendental expansion ──────────────────────────
 
 /// Expand every transcendental node reachable from `root` into a primitive
-/// arithmetic subgraph, returning the (possibly new) root in the same arena.
-/// Non-transcendental nodes are copied unchanged (see [`rebuild_arena`]).
+/// arithmetic subgraph (using [`LoweringTarget::CPU`]), returning the
+/// (possibly new) root in the same arena. Non-transcendental nodes are copied
+/// unchanged (see [`rebuild_arena`]).
 pub fn expand_transcendentals(arena: &mut ExprArena, root: ExprId) -> ExprId {
+    lower_transcendentals(arena, root, LoweringTarget::CPU)
+}
+
+/// Lower every transcendental node reachable from `root` according to `target`.
+fn lower_transcendentals(arena: &mut ExprArena, root: ExprId, target: LoweringTarget) -> ExprId {
     rebuild_arena(arena, root, |arena, data, kids| match (data, kids) {
         (ExprData::Op(op), &[a]) if is_transcendental_unary(*op) => {
-            Some(expand_unary(arena, *op, a))
+            Some(target.lower_unary(arena, *op, a))
         }
         (ExprData::Op(op), &[a, b]) if is_transcendental_binary(*op) => {
-            Some(expand_binary(arena, *op, a, b))
+            Some(target.lower_binary(arena, *op, [a, b]))
         }
         _ => None,
     })
 }
 
 /// Convenience wrapper for the public compile entry, which holds a
-/// shared `&ExprArena`: clone it, expand transcendentals in the clone, and
+/// shared `&ExprArena`: clone it, lower transcendentals in the clone, and
 /// return the owned arena + new root. Cheap when there are no transcendentals
-/// (the clone is two `Vec`s and the walk just copies), so every entry can call
-/// it unconditionally and be sure no backend — per-batch or collapse —
-/// ever sees a transcendental node.
+/// (identity fast-path avoids perturbing node order).
 #[must_use]
-pub(crate) fn expand_transcendentals_owned(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
+pub(crate) fn lower_transcendentals_owned(
+    arena: &ExprArena,
+    root: ExprId,
+    target: LoweringTarget,
+) -> (ExprArena, ExprId) {
     // Identity fast-path: if there is nothing to lower, return the arena
     // unchanged. The rebuild below is not bit-identical to the input (it can
     // re-order / re-dedup nodes), which would perturb register allocation for
@@ -754,7 +870,7 @@ pub(crate) fn expand_transcendentals_owned(arena: &ExprArena, root: ExprId) -> (
         return (arena.clone(), root);
     }
     let mut owned = arena.clone();
-    let new_root = expand_transcendentals(&mut owned, root);
+    let new_root = lower_transcendentals(&mut owned, root, target);
     (owned, new_root)
 }
 
@@ -776,7 +892,7 @@ pub fn expand_gather(arena: &mut ExprArena, root: ExprId) -> ExprId {
     })
 }
 
-/// Owned wrapper mirroring [`expand_transcendentals_owned`]: identity fast-path
+/// Owned wrapper mirroring [`lower_transcendentals_owned`]: identity fast-path
 /// when the arena has no `Gather`, otherwise clone-and-lower.
 #[must_use]
 pub(crate) fn expand_gather_owned(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
@@ -797,13 +913,21 @@ pub(crate) fn expand_gather_owned(arena: &ExprArena, root: ExprId) -> (ExprArena
 ///
 /// `buf`/`x`/`y` are already lowered nodes in `arena`; `buf` is a `Buffer` leaf.
 /// Produces `RawGather(buf, clamp(floor(y),0,h-1) * width + clamp(floor(x),0,w-1))`,
-/// matching `DiscreteManifold::eval`.
+/// matching `DiscreteManifold::eval`, while omitting redundant `Floor` on
+/// already-integer-valued coordinates and folding constant coordinates so
+/// sibling gathers share index subterms through `ExprArena` hash-consing.
 fn lower_gather(arena: &mut ExprArena, buf: ExprId, x: ExprId, y: ExprId) -> ExprId {
     let decl = buffer_of(arena, buf);
     let row = row_start(arena, decl, y);
     let column = clamped_index(arena, x, decl.width);
     // idx = yi * width + xi  (float; exact for indices < 2^24, as in DiscreteManifold)
-    let idx = arena.push_binary(OpKind::Add, row, column);
+    let idx = if matches!(*arena.at(row), ExprData::Const(Lit::Real(r)) if r == 0.0) {
+        column
+    } else if matches!(*arena.at(column), ExprData::Const(Lit::Real(c)) if c == 0.0) {
+        row
+    } else {
+        arena.push_binary(OpKind::Add, row, column)
+    };
     arena.push_binary(OpKind::RawGather, buf, idx)
 }
 
@@ -815,12 +939,62 @@ fn buffer_of(arena: &ExprArena, buf: ExprId) -> crate::arena::BufferDecl {
     }
 }
 
+/// Whether a primitive op maps integer-valued inputs to integer-valued outputs.
+const fn preserves_integer(op: OpKind) -> bool {
+    matches!(
+        op,
+        OpKind::Neg | OpKind::Add | OpKind::Sub | OpKind::Mul | OpKind::Min | OpKind::Max
+    )
+}
+
+/// Whether `id` in `arena` is provably integer-valued (or non-finite, where
+/// `floor(x) == x`). Iterative and visited-set guarded so deep DAGs stay linear.
+fn is_integer_valued(arena: &ExprArena, id: ExprId) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack = alloc::vec![id];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        let node = arena.at(cur);
+        match *node {
+            ExprData::Const(Lit::Real(v)) if !v.is_finite() || libm::truncf(v) == v => {}
+            ExprData::Op(OpKind::Floor | OpKind::Ceil | OpKind::Round) => {}
+            ExprData::Op(op)
+                if preserves_integer(op)
+                    || op.meaning().is_some_and(|m| m.all_ops(preserves_integer)) =>
+            {
+                stack.extend(node.children().map(|c| arena.id_of(c)));
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// `clamp(floor(i), 0, extent − 1)`, written as the min/max composition clamp
 /// denotes — there is no `Clamp` primitive to lower to.
+///
+/// Skips `Floor` when `i` is already provably integer-valued and folds finite
+/// constant coordinates directly.
 fn clamped_index(arena: &mut ExprArena, i: ExprId, extent: u32) -> ExprId {
+    let floored = if is_integer_valued(arena, i) {
+        i
+    } else if let ExprData::Const(Lit::Real(v)) = *arena.at(i)
+        && v.is_finite()
+    {
+        arena.push_const(libm::floorf(v))
+    } else {
+        arena.push_unary(OpKind::Floor, i)
+    };
+    let max_idx = extent.saturating_sub(1) as f32;
+    if let ExprData::Const(Lit::Real(v)) = *arena.at(floored)
+        && v.is_finite()
+    {
+        return arena.push_const(v.clamp(0.0, max_idx));
+    }
     let zero = arena.push_const(0.0);
-    let last = arena.push_const(extent.saturating_sub(1) as f32);
-    let floored = arena.push_unary(OpKind::Floor, i);
+    let last = arena.push_const(max_idx);
     let at_least_zero = arena.push_binary(OpKind::Max, floored, zero);
     arena.push_binary(OpKind::Min, at_least_zero, last)
 }
@@ -829,6 +1003,17 @@ fn clamped_index(arena: &mut ExprArena, i: ExprId, extent: u32) -> ExprId {
 /// `Gather` clamps it, times the width.
 fn row_start(arena: &mut ExprArena, decl: crate::arena::BufferDecl, y: ExprId) -> ExprId {
     let row = clamped_index(arena, y, decl.height);
+    if decl.width == 1 {
+        return row;
+    }
+    if let ExprData::Const(Lit::Real(r)) = *arena.at(row)
+        && r.is_finite()
+    {
+        let prod = r * decl.width as f32;
+        if prod.is_finite() {
+            return arena.push_const(prod);
+        }
+    }
     let width = arena.push_const(decl.width as f32);
     arena.push_binary(OpKind::Mul, row, width)
 }
@@ -875,7 +1060,7 @@ pub fn lower_dwrt(arena: &mut ExprArena, root: ExprId) -> Result<ExprId, &'stati
     })
 }
 
-/// Owned wrapper mirroring [`expand_transcendentals_owned`]: identity fast-path
+/// Owned wrapper mirroring `lower_transcendentals_owned`: identity fast-path
 /// when the arena has no `Dwrt`, otherwise clone-and-lower.
 pub fn lower_dwrt_owned(
     arena: &ExprArena,
@@ -996,6 +1181,62 @@ impl Rules<'_> {
     }
 }
 
+/// Prove a word is formed from quantized values by discrete arithmetic.
+/// Like floor, quantization is locally constant away from its jumps. A
+/// numeric conversion back to Real preserves that property. A bit cast
+/// of a real, or an opaque input with no such proof, is a different case.
+///
+/// Only follow the word subgraph. In particular this is independent of
+/// the coordinate variance of the values that were quantized.
+fn discrete_word(arena: &ExprArena, root: ExprId) -> bool {
+    let mut stack = alloc::vec![root];
+    let mut seen = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let n = arena.at(id);
+        match *n {
+            ExprData::Const(Lit::Int(_)) | ExprData::Op(OpKind::TruncToInt) => {}
+            // Summing a fixed number of discrete terms is discrete. The
+            // accumulator is a word until the enclosing numeric conversion.
+            ExprData::Reduce(header)
+                if header.fold().monoid() == Monoid::ISUM && header.known_range().is_some() =>
+            {
+                stack.push(arena.id_of(n.kids()[0]));
+            }
+            ExprData::Op(
+                OpKind::IAdd
+                | OpKind::ISub
+                | OpKind::IMul
+                | OpKind::IMin
+                | OpKind::IMax
+                | OpKind::BitAnd
+                | OpKind::BitOr
+                | OpKind::BitXor
+                | OpKind::Popcount
+                | OpKind::UAddSat
+                | OpKind::UMin,
+            ) => stack.extend(n.children().map(|c| arena.id_of(c))),
+            ExprData::Op(OpKind::Shl | OpKind::Shr | OpKind::Sar) => {
+                let ExprData::Const(Lit::Real(count)) = *n.kids()[1] else {
+                    return false;
+                };
+                if crate::ShiftCount::from_literal(count).is_none() {
+                    return false;
+                }
+                stack.push(arena.id_of(n.kids()[0]));
+            }
+            ExprData::Op(OpKind::If) => {
+                // As in the real selection rule, ignore the mask derivative.
+                stack.extend(n.children().skip(1).map(|c| arena.id_of(c)));
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Which children's derivatives the rule for `node` consumes. Must stay in
 /// lockstep with [`diff_node`]: a child pushed here is differentiated eagerly;
 /// a child omitted here must not be read from the memo there. Ops with no
@@ -1011,18 +1252,17 @@ fn push_deriv_children(arena: &ExprArena, id: ExprId, var: u8, stack: &mut Vec<E
             | ExprData::Buffer(_)
             | ExprData::Uniform(_)
             | ExprData::Ref(_)
+            | ExprData::Precision(_)
             | ExprData::Apply(_),
             _,
         ) => {}
         (ExprData::Op(op), &[a]) => match op {
             // d = 0 without touching the operand.
             OpKind::Floor | OpKind::Ceil | OpKind::Round => {}
+            // A real observation of a discrete word checks its proof directly.
+            OpKind::IntToFloat | OpKind::Float => {}
             // No rule: the error surfaces at the node, not its children.
-            OpKind::TruncToInt
-            | OpKind::IntToFloat
-            | OpKind::Bits
-            | OpKind::Float
-            | OpKind::Popcount => {}
+            OpKind::TruncToInt | OpKind::Bits | OpKind::Popcount => {}
             _ => stack.push(arena.id_of(a)),
         },
         (ExprData::Op(op), &[a, b]) => match op {
@@ -1042,7 +1282,7 @@ fn push_deriv_children(arena: &ExprArena, id: ExprId, var: u8, stack: &mut Vec<E
             _ => {}
         },
         (ExprData::Op(op), &[a, b, c]) => match op {
-            OpKind::MulAdd => {
+            OpKind::MulAdd | OpKind::NegMulAdd => {
                 stack.push(arena.id_of(a));
                 stack.push(arena.id_of(b));
                 stack.push(arena.id_of(c));
@@ -1086,6 +1326,7 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
     };
     match (data, &kids[..]) {
         (ExprData::Var(i), _) => Ok(arena.push_const(if i == var { 1.0 } else { 0.0 })),
+        (ExprData::Precision(_), _) => Err("a value error contract does not bound its derivative"),
         (ExprData::Placeholder(_), _) => Err("lower_dwrt: an open fold index has no derivative"),
         // Constants, scalar params (baked before evaluation) and uniforms
         // (invariant across the lattice) are coordinate-independent.
@@ -1111,10 +1352,19 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
                 OpKind::Floor | OpKind::Ceil | OpKind::Round => {
                     return Ok(arena.push_const(0.0));
                 }
-                // The conversions, and the reinterpretations: `Real → Int`
-                // and back are not `Real → Real`, so there is no derivative
-                // to take. Refused by name until the arena's types make the
-                // case unbuildable (docs/language/2026-10-17-the-arena-is-typed.md T5).
+                OpKind::IntToFloat if discrete_word(arena, a) => {
+                    return Ok(arena.push_const(0.0));
+                }
+                // A word can encode a real constant along this axis, e.g.
+                // the exponent of 2^i in d/dx (x * 2^i). Keep the primal
+                // value and differentiate only the varying factor. Never
+                // infer constancy from a bit reinterpretation alone.
+                OpKind::Float
+                    if discrete_word(arena, a) && arena.at(a).variance().is_invariant_in(var) =>
+                {
+                    return Ok(arena.push_const(0.0));
+                }
+                // Unproved raw words and bit casts have no real derivative.
                 OpKind::TruncToInt
                 | OpKind::IntToFloat
                 | OpKind::Bits
@@ -1326,6 +1576,16 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
                 let prod = d_add(arena, t1, t2);
                 Ok(d_add(arena, prod, dc))
             }
+            // d(c − a·b) = c' − (a'·b + a·b').
+            OpKind::NegMulAdd => {
+                let da = dchild(memo, a);
+                let db = dchild(memo, b);
+                let dc = dchild(memo, c);
+                let t1 = d_mul(arena, da, b);
+                let t2 = d_mul(arena, a, db);
+                let prod = d_add(arena, t1, t2);
+                Ok(d_sub(arena, dc, prod))
+            }
             // Blend the branch derivatives on the primal mask (Jet2 `If`).
             OpKind::If => {
                 let db = dchild(memo, b);
@@ -1385,8 +1645,7 @@ fn dchild(memo: &BTreeMap<ExprId, ExprId>, child: ExprId) -> ExprId {
 /// `√(1 − u²)` — shared by the asin/acos rules.
 fn sqrt_one_minus_sq(arena: &mut ExprArena, u: ExprId) -> ExprId {
     let one = arena.push_const(1.0);
-    let u2 = arena.push_binary(OpKind::Mul, u, u);
-    let t = arena.push_binary(OpKind::Sub, one, u2);
+    let t = arena.push_ternary(OpKind::NegMulAdd, u, u, one);
     arena.push_unary(OpKind::Sqrt, t)
 }
 
@@ -1447,77 +1706,242 @@ fn d_neg(arena: &mut ExprArena, a: ExprId) -> ExprId {
     arena.push_unary(OpKind::Neg, a)
 }
 
-/// Expand a single transcendental unary op applied to (already-lowered) `arg`.
-fn expand_unary(arena: &mut ExprArena, op: OpKind, arg: ExprId) -> ExprId {
-    match op {
-        OpKind::Sin => expand_sin(arena, arg),
-        // cos(x) = sin(x + π/2), with the π/2 applied to the *reduced*
-        // argument (see `expand_sin_phase`).
-        OpKind::Cos => expand_sin_phase(arena, arg, core::f32::consts::FRAC_PI_2),
-        // tan(x) = sin(x) / cos(x). Expand both so neither reaches a backend.
-        OpKind::Tan => {
-            let s = expand_sin(arena, arg);
-            let c = expand_sin_phase(arena, arg, core::f32::consts::FRAC_PI_2);
-            arena.push_binary(OpKind::Div, s, c)
+/// Natural-base clamp matching `±EXP2_CLAMP` in base 2: `87.33654 < 126 * ln(2)`,
+/// so `exp(±EXP_CLAMP)` stays finite and strictly normal (`>= f32::MIN_POSITIVE`,
+/// `<= 2^126`).
+const EXP_CLAMP: f32 = 87.336_54;
+
+impl LoweringTarget {
+    /// Lower a single unary transcendental according to `self.transcendentals`.
+    fn lower_unary(self, arena: &mut ExprArena, op: OpKind, arg: ExprId) -> ExprId {
+        match self.transcendentals {
+            Transcendentals::Expand => self.recip.expand_unary(arena, op, arg),
+            Transcendentals::NativeGuarded => guard_native_unary(arena, op, arg),
         }
-        OpKind::Exp2 => expand_exp2(arena, arg),
-        // exp(x) = 2^(x·log2 e)
-        OpKind::Exp => {
-            let log2e = arena.push_const(core::f32::consts::LOG2_E);
-            let scaled = arena.push_binary(OpKind::Mul, arg, log2e);
-            expand_exp2(arena, scaled)
+    }
+
+    /// Lower a single binary transcendental according to `self.transcendentals`.
+    fn lower_binary(self, arena: &mut ExprArena, op: OpKind, [a, b]: [ExprId; 2]) -> ExprId {
+        match self.transcendentals {
+            Transcendentals::Expand => self.recip.expand_binary(arena, op, [a, b]),
+            Transcendentals::NativeGuarded => guard_native_binary(arena, op, [a, b]),
         }
-        OpKind::Log2 => expand_log2(arena, arg),
-        // ln(x) = log2(x)·ln 2
-        OpKind::Ln => {
-            let l = expand_log2(arena, arg);
-            let ln2 = arena.push_const(core::f32::consts::LN_2);
-            arena.push_binary(OpKind::Mul, l, ln2)
-        }
-        // log10(x) = log2(x)·log10 2
-        OpKind::Log10 => {
-            let l = expand_log2(arena, arg);
-            let log10_2 = arena.push_const(core::f32::consts::LOG10_2);
-            arena.push_binary(OpKind::Mul, l, log10_2)
-        }
-        // atan(x) = atan2(x, 1)
-        OpKind::Atan => {
-            let one = arena.push_const(1.0);
-            expand_atan2(arena, arg, one)
-        }
-        // asin(x) = atan2(x, sqrt(1 - x²))
-        OpKind::Asin => {
-            let one = arena.push_const(1.0);
-            let x2 = arena.push_binary(OpKind::Mul, arg, arg);
-            let t = arena.push_binary(OpKind::Sub, one, x2);
-            let s = arena.push_unary(OpKind::Sqrt, t);
-            expand_atan2(arena, arg, s)
-        }
-        // acos(x) = atan2(sqrt(1 - x²), x)
-        OpKind::Acos => {
-            let one = arena.push_const(1.0);
-            let x2 = arena.push_binary(OpKind::Mul, arg, arg);
-            let t = arena.push_binary(OpKind::Sub, one, x2);
-            let s = arena.push_unary(OpKind::Sqrt, t);
-            expand_atan2(arena, s, arg)
-        }
-        _ => unreachable!("expand_unary called on non-transcendental {op:?}"),
     }
 }
 
-/// Expand a binary transcendental applied to (already-lowered) `a`, `b`.
-fn expand_binary(arena: &mut ExprArena, op: OpKind, a: ExprId, b: ExprId) -> ExprId {
+/// Guard a native unary transcendental with its documented domain contract so
+/// GPU SFU emission stays well-defined (no WGSL indeterminate outputs, no
+/// overflow past `±EXP2_CLAMP`, and NaN outside every restricted domain).
+fn guard_native_unary(arena: &mut ExprArena, op: OpKind, arg: ExprId) -> ExprId {
     match op {
-        OpKind::Atan2 => expand_atan2(arena, a, b),
-        // pow(a, b) = 2^(b·log2 a) — the same identity the backends' `pow`
-        // builtins each implemented by calling their own log2/exp2 bodies.
-        // Expanding here is what lets those bodies leave the assemblers.
-        OpKind::Pow => {
-            let l = expand_log2(arena, a);
-            let scaled = arena.push_binary(OpKind::Mul, b, l);
-            expand_exp2(arena, scaled)
+        OpKind::Sin | OpKind::Cos | OpKind::Tan => {
+            let limit = arena.push_const(TRIG_DOMAIN);
+            let abs_x = arena.push_unary(OpKind::Abs, arg);
+            let in_domain = arena.push_binary(OpKind::Lt, abs_x, limit);
+            let val = arena.push_unary(op, arg);
+            let nan = arena.push_const(f32::NAN);
+            arena.push_ternary(OpKind::If, in_domain, val, nan)
         }
-        _ => unreachable!("expand_binary called on non-transcendental {op:?}"),
+        OpKind::Asin | OpKind::Acos => {
+            let one = arena.push_const(1.0);
+            let abs_x = arena.push_unary(OpKind::Abs, arg);
+            let in_domain = arena.push_binary(OpKind::Le, abs_x, one);
+            let val = arena.push_unary(op, arg);
+            let nan = arena.push_const(f32::NAN);
+            arena.push_ternary(OpKind::If, in_domain, val, nan)
+        }
+        OpKind::Atan => {
+            let is_not_nan = arena.push_binary(OpKind::Eq, arg, arg);
+            let val = arena.push_unary(OpKind::Atan, arg);
+            let nan = arena.push_const(f32::NAN);
+            arena.push_ternary(OpKind::If, is_not_nan, val, nan)
+        }
+        OpKind::Exp2 => guard_native_exp(arena, OpKind::Exp2, arg),
+        OpKind::Exp => guard_native_exp(arena, OpKind::Exp, arg),
+        OpKind::Ln | OpKind::Log2 | OpKind::Log10 => {
+            let zero = arena.push_const(0.0);
+            let in_domain = arena.push_binary(OpKind::Lt, zero, arg);
+            let val = arena.push_unary(op, arg);
+            let nan = arena.push_const(f32::NAN);
+            arena.push_ternary(OpKind::If, in_domain, val, nan)
+        }
+        _ => unreachable!("guard_native_unary called on non-transcendental {op:?}"),
+    }
+}
+
+/// Clamp and NaN-guard native `Exp2` (`±EXP2_CLAMP`) or `Exp` (`±EXP_CLAMP`).
+fn guard_native_exp(arena: &mut ExprArena, op: OpKind, arg: ExprId) -> ExprId {
+    let bound = match op {
+        OpKind::Exp2 => EXP2_CLAMP,
+        OpKind::Exp => EXP_CLAMP,
+        _ => unreachable!("guard_native_exp called on {op:?}"),
+    };
+    let lo = arena.push_const(-bound);
+    let hi = arena.push_const(bound);
+    let clamped = arena.push_binary(OpKind::Max, arg, lo);
+    let clamped = arena.push_binary(OpKind::Min, clamped, hi);
+    let val = arena.push_unary(op, clamped);
+    let is_not_nan = arena.push_binary(OpKind::Eq, arg, arg);
+    let nan = arena.push_const(f32::NAN);
+    arena.push_ternary(OpKind::If, is_not_nan, val, nan)
+}
+
+/// Guard a native binary transcendental (`Atan2`, `Pow`).
+fn guard_native_binary(arena: &mut ExprArena, op: OpKind, [a, b]: [ExprId; 2]) -> ExprId {
+    match op {
+        OpKind::Atan2 => {
+            // Ordered `0 < |x| + |y|` rejects (0, 0) (indeterminate in WGSL,
+            // NaN on CPU) and propagates NaN in either operand.
+            let zero = arena.push_const(0.0);
+            let abs_y = arena.push_unary(OpKind::Abs, a);
+            let abs_x = arena.push_unary(OpKind::Abs, b);
+            let norm = arena.push_binary(OpKind::Add, abs_x, abs_y);
+            let in_domain = arena.push_binary(OpKind::Lt, zero, norm);
+            let val = arena.push_binary(OpKind::Atan2, a, b);
+            let nan = arena.push_const(f32::NAN);
+            arena.push_ternary(OpKind::If, in_domain, val, nan)
+        }
+        OpKind::Pow => {
+            // Documented domain: `a > 0`, evaluated via native SFU `exp2(b * log2(a))`
+            // so overflow saturates monotonically at `±EXP2_CLAMP` and `a <= 0`
+            // (indeterminate in WGSL) returns NaN without executing `log2`/`exp2`.
+            let zero = arena.push_const(0.0);
+            let in_domain = arena.push_binary(OpKind::Lt, zero, a);
+            let log_a = arena.push_unary(OpKind::Log2, a);
+            let scaled = arena.push_binary(OpKind::Mul, b, log_a);
+            let val = guard_native_exp(arena, OpKind::Exp2, scaled);
+            let nan = arena.push_const(f32::NAN);
+            arena.push_ternary(OpKind::If, in_domain, val, nan)
+        }
+        _ => unreachable!("guard_native_binary called on non-transcendental {op:?}"),
+    }
+}
+
+impl RecipLowering {
+    /// Expand a single transcendental unary op applied to (already-lowered) `arg`.
+    fn expand_unary(self, arena: &mut ExprArena, op: OpKind, arg: ExprId) -> ExprId {
+        match op {
+            OpKind::Sin => expand_sin(arena, arg),
+            // cos(x) = sin(x + π/2), with the π/2 applied to the *reduced*
+            // argument (see `expand_sin_phase`).
+            OpKind::Cos => expand_sin_phase(arena, arg, core::f32::consts::FRAC_PI_2),
+            // tan(x) = sin(x) / cos(x). Expand both so neither reaches a backend.
+            OpKind::Tan => {
+                let s = expand_sin(arena, arg);
+                let c = expand_sin_phase(arena, arg, core::f32::consts::FRAC_PI_2);
+                arena.push_binary(OpKind::Div, s, c)
+            }
+            OpKind::Exp2 => expand_exp2(arena, arg),
+            // exp(x) = 2^(x·log2 e)
+            OpKind::Exp => {
+                let log2e = arena.push_const(core::f32::consts::LOG2_E);
+                let scaled = arena.push_binary(OpKind::Mul, arg, log2e);
+                expand_exp2(arena, scaled)
+            }
+            OpKind::Log2 => expand_log2(arena, arg),
+            // ln(x) = log2(x)·ln 2
+            OpKind::Ln => {
+                let l = expand_log2(arena, arg);
+                let ln2 = arena.push_const(core::f32::consts::LN_2);
+                arena.push_binary(OpKind::Mul, l, ln2)
+            }
+            // log10(x) = log2(x)·log10 2
+            OpKind::Log10 => {
+                let l = expand_log2(arena, arg);
+                let log10_2 = arena.push_const(core::f32::consts::LOG10_2);
+                arena.push_binary(OpKind::Mul, l, log10_2)
+            }
+            // atan(x) = atan2(x, 1)
+            OpKind::Atan => {
+                let one = arena.push_const(1.0);
+                self.expand_atan2(arena, arg, one)
+            }
+            // asin(x) = atan2(x, sqrt(1 - x²))
+            OpKind::Asin => {
+                let s = sqrt_one_minus_sq(arena, arg);
+                self.expand_atan2(arena, arg, s)
+            }
+            // acos(x) = atan2(sqrt(1 - x²), x)
+            OpKind::Acos => {
+                let s = sqrt_one_minus_sq(arena, arg);
+                self.expand_atan2(arena, s, arg)
+            }
+            _ => unreachable!("expand_unary called on non-transcendental {op:?}"),
+        }
+    }
+
+    /// Expand a binary transcendental applied to (already-lowered) `a`, `b`.
+    fn expand_binary(self, arena: &mut ExprArena, op: OpKind, [a, b]: [ExprId; 2]) -> ExprId {
+        match op {
+            OpKind::Atan2 => self.expand_atan2(arena, a, b),
+            // pow(a, b) = 2^(b·log2 a) — the same identity the backends' `pow`
+            // builtins each implemented by calling their own log2/exp2 bodies.
+            // Expanding here is what lets those bodies leave the assemblers.
+            OpKind::Pow => {
+                let l = expand_log2(arena, a);
+                let scaled = arena.push_binary(OpKind::Mul, b, l);
+                expand_exp2(arena, scaled)
+            }
+            _ => unreachable!("expand_binary called on non-transcendental {op:?}"),
+        }
+    }
+
+    /// `atan2(y, x)` (four-quadrant) as a primitive subgraph.
+    ///
+    /// Reduces to a ratio in [-1,1] (swapping y/x when |y|>|x|), a degree-7 odd
+    /// polynomial for atan on that interval, then quadrant fix-ups via `If` on
+    /// comparison masks. Uses `Mul(num, Recip(den))` under [`Self::Estimate`]
+    /// and direct `Div(num, den)` under [`Self::ExactDiv`].
+    fn expand_atan2(self, arena: &mut ExprArena, y: ExprId, x: ExprId) -> ExprId {
+        let pi = arena.push_const(core::f32::consts::PI);
+        let half_pi = arena.push_const(core::f32::consts::FRAC_PI_2);
+        let zero = arena.push_const(0.0);
+
+        let abs_x = arena.push_unary(OpKind::Abs, x);
+        let abs_y = arena.push_unary(OpKind::Abs, y);
+
+        // swap = |y| > |x|; ratio = swap ? x/y : y/x  (keeps |ratio| <= 1).
+        let swap = arena.push_binary(OpKind::Gt, abs_y, abs_x);
+        let (x_over_y, y_over_x) = match self {
+            Self::Estimate => {
+                let recip_y = arena.push_unary(OpKind::Recip, y);
+                let recip_x = arena.push_unary(OpKind::Recip, x);
+                (
+                    arena.push_binary(OpKind::Mul, x, recip_y),
+                    arena.push_binary(OpKind::Mul, y, recip_x),
+                )
+            }
+            Self::ExactDiv => (
+                arena.push_binary(OpKind::Div, x, y),
+                arena.push_binary(OpKind::Div, y, x),
+            ),
+        };
+        let ratio = arena.push_ternary(OpKind::If, swap, x_over_y, y_over_x);
+
+        // atan(ratio) on [-1,1]: ratio · Horner(c7,c5,c3,c1)(ratio²).
+        let r2 = arena.push_binary(OpKind::Mul, ratio, ratio);
+        let mut p = arena.push_const(ATAN_MINIMAX[ATAN_MINIMAX.len() - 1]);
+        for &c in ATAN_MINIMAX.iter().rev().skip(1) {
+            let c = arena.push_const(c);
+            p = horner_step(arena, p, r2, c);
+        }
+        let atan_small = arena.push_binary(OpKind::Mul, ratio, p);
+
+        // In the steep octants, measure from the vertical axis. The sign of
+        // x/y loses the quadrant when x is zero. Use y directly, which is
+        // nonzero in this arm, and apply no further quadrant adjustment.
+        let y_neg = arena.push_binary(OpKind::Lt, y, zero);
+        let neg_half_pi = arena.push_unary(OpKind::Neg, half_pi);
+        let signed_half = arena.push_ternary(OpKind::If, y_neg, neg_half_pi, half_pi);
+        let steep = arena.push_binary(OpKind::Sub, signed_half, atan_small);
+
+        // In the shallow octants, measure from the horizontal axis.
+        let x_neg = arena.push_binary(OpKind::Lt, x, zero);
+        let neg_pi = arena.push_unary(OpKind::Neg, pi);
+        let adjust = arena.push_ternary(OpKind::If, y_neg, neg_pi, pi);
+        let adjusted = arena.push_binary(OpKind::Add, atan_small, adjust);
+        let shallow = arena.push_ternary(OpKind::If, x_neg, adjusted, atan_small);
+        arena.push_ternary(OpKind::If, swap, steep, shallow)
     }
 }
 
@@ -1532,55 +1956,6 @@ fn expand_binary(arena: &mut ExprArena, op: OpKind, a: ExprId, b: ExprId) -> Exp
 /// The fit is over `[0, 1]`, but both `atan` and an odd polynomial are odd, so
 /// the error is antisymmetric and the bound carries to `[-1, 1]` unchanged.
 pub const ATAN_MINIMAX: [f32; 4] = [0.999_268_04, -0.321_431_33, 0.146_614_41, -0.039_132_48];
-
-/// `atan2(y, x)` (four-quadrant) as a primitive subgraph.
-///
-/// Reduces to a ratio in [-1,1] (swapping y/x when |y|>|x|), a degree-7 odd
-/// polynomial for atan on that interval, then
-/// quadrant fix-ups via `If` on comparison masks. Uses `If`/`Lt`/`Gt`/
-/// `Recip` — all primitives the value path emits. (Like other If-using
-/// expansions this is value-path only; the jet path has no Ternary rule.)
-fn expand_atan2(arena: &mut ExprArena, y: ExprId, x: ExprId) -> ExprId {
-    let pi = arena.push_const(core::f32::consts::PI);
-    let half_pi = arena.push_const(core::f32::consts::FRAC_PI_2);
-    let zero = arena.push_const(0.0);
-
-    let abs_x = arena.push_unary(OpKind::Abs, x);
-    let abs_y = arena.push_unary(OpKind::Abs, y);
-
-    // swap = |y| > |x|; ratio = swap ? x/y : y/x  (keeps |ratio| <= 1).
-    let swap = arena.push_binary(OpKind::Gt, abs_y, abs_x);
-    let recip_y = arena.push_unary(OpKind::Recip, y);
-    let recip_x = arena.push_unary(OpKind::Recip, x);
-    let x_over_y = arena.push_binary(OpKind::Mul, x, recip_y);
-    let y_over_x = arena.push_binary(OpKind::Mul, y, recip_x);
-    let ratio = arena.push_ternary(OpKind::If, swap, x_over_y, y_over_x);
-
-    // atan(ratio) on [-1,1]: ratio · Horner(c7,c5,c3,c1)(ratio²).
-    let r2 = arena.push_binary(OpKind::Mul, ratio, ratio);
-    let mut p = arena.push_const(ATAN_MINIMAX[ATAN_MINIMAX.len() - 1]);
-    for &c in ATAN_MINIMAX.iter().rev().skip(1) {
-        let c = arena.push_const(c);
-        p = horner_step(arena, p, r2, c);
-    }
-    let atan_small = arena.push_binary(OpKind::Mul, ratio, p);
-
-    // In the steep octants, measure from the vertical axis. The sign of
-    // x/y loses the quadrant when x is zero. Use y directly, which is
-    // nonzero in this arm, and apply no further quadrant adjustment.
-    let y_neg = arena.push_binary(OpKind::Lt, y, zero);
-    let neg_half_pi = arena.push_unary(OpKind::Neg, half_pi);
-    let signed_half = arena.push_ternary(OpKind::If, y_neg, neg_half_pi, half_pi);
-    let steep = arena.push_binary(OpKind::Sub, signed_half, atan_small);
-
-    // In the shallow octants, measure from the horizontal axis.
-    let x_neg = arena.push_binary(OpKind::Lt, x, zero);
-    let neg_pi = arena.push_unary(OpKind::Neg, pi);
-    let adjust = arena.push_ternary(OpKind::If, y_neg, neg_pi, pi);
-    let adjusted = arena.push_binary(OpKind::Add, atan_small, adjust);
-    let shallow = arena.push_ternary(OpKind::If, x_neg, adjusted, atan_small);
-    arena.push_ternary(OpKind::If, swap, steep, shallow)
-}
 
 /// `2^x` as a primitive subgraph.
 ///
@@ -1866,12 +2241,9 @@ fn expand_sin_phase(arena: &mut ExprArena, x: ExprId, phase: f32) -> ExprId {
     let hi = arena.push_const(TAU_HI);
     let mid = arena.push_const(TAU_MID);
     let lo = arena.push_const(TAU_LO);
-    let k_hi = arena.push_binary(OpKind::Mul, k, hi);
-    let k_mid = arena.push_binary(OpKind::Mul, k, mid);
-    let k_lo = arena.push_binary(OpKind::Mul, k, lo);
-    let xx = arena.push_binary(OpKind::Sub, x, k_hi);
-    let xx = arena.push_binary(OpKind::Sub, xx, k_mid);
-    let xx = arena.push_binary(OpKind::Sub, xx, k_lo);
+    let xx = arena.push_ternary(OpKind::NegMulAdd, k, hi, x);
+    let xx = arena.push_ternary(OpKind::NegMulAdd, k, mid, xx);
+    let xx = arena.push_ternary(OpKind::NegMulAdd, k, lo, xx);
     let xx = shift(arena, xx);
 
     // t = xx / π ∈ [-1, 1]. Reduction error can push |t| to ~1.03 at the
@@ -2085,6 +2457,27 @@ mod dwrt_tests {
                 "eval_arena: unsupported node {other:?} with {} kids",
                 kids.len()
             ),
+        }
+    }
+
+    #[test]
+    fn lower_dwrt_differentiates_neg_mul_add() {
+        // d/dX (10 - (X * (X + 2))) = -(2X + 2)
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let two = a.push_const(2.0);
+        let ten = a.push_const(10.0);
+        let xp2 = a.push_binary(OpKind::Add, x, two);
+        let expr = a.push_ternary(OpKind::NegMulAdd, x, xp2, ten);
+        let wrt = a.push_const(0.0);
+        let root = a.push_binary(OpKind::Dwrt, expr, wrt);
+
+        let (lowered, lroot) = lower_dwrt_owned(&a, root).expect("lower_dwrt NegMulAdd");
+        for xv in [-3.5_f32, 0.0, 1.25, 4.0] {
+            let mut vars = BTreeMap::from([(0u8, xv)]);
+            let got = eval_arena(&lowered, lroot, &mut vars, &[]);
+            let want = -(2.0 * xv + 2.0);
+            assert!((got - want).abs() < 1e-5, "x={xv}: got {got}, want {want}");
         }
     }
 
@@ -2435,6 +2828,62 @@ mod dwrt_tests {
         assert_eq!(a.at(red).known_range(), None);
     }
 
+    #[test]
+    fn a_word_encoding_a_fold_coefficient_is_constant_along_spatial_axes() {
+        let mut a = ExprArena::new();
+        let i = a.push_var(binder().var());
+        let idx = a.push_unary(OpKind::TruncToInt, i);
+        let bias = a.push_lit(Lit::Int(127));
+        let exp = a.push_binary(OpKind::IAdd, bias, idx);
+        let shift = a.push_const(23.);
+        let bits = a.push_binary(OpKind::Shl, exp, shift);
+        let power = a.push_unary(OpKind::Float, bits);
+        let zero = a.push_const(0.);
+        let sum = a.push_reduce(
+            Fold::new(Monoid::ISUM, binder()),
+            Bound::Lit(0),
+            Bound::Lit(5),
+            idx,
+        );
+        let total = a.push_unary(OpKind::IntToFloat, sum);
+        for coefficient in [power, total] {
+            let dx = a.push_binary(OpKind::Dwrt, coefficient, zero);
+            let (out, root) = lower_dwrt_owned(&a, dx).expect("invariant coefficient");
+            assert!(matches!(*out.at(root), ExprData::Const(Lit::Real(0.0))));
+        }
+        let x = a.push_var(0);
+        let word = a.push_unary(OpKind::TruncToInt, x);
+        let moving = a.push_unary(OpKind::Float, word);
+        let dx = a.push_binary(OpKind::Dwrt, moving, zero);
+        assert!(lower_dwrt_owned(&a, dx).is_err());
+    }
+
+    #[test]
+    fn real_observation_of_a_quantized_word_is_a_step() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let zero = a.push_const(0.);
+        let literal = a.push_lit(Lit::Int(255));
+        let word = a.push_unary(OpKind::TruncToInt, x);
+        let address = a.push_binary(OpKind::BitAnd, word, literal);
+        let observed = a.push_unary(OpKind::IntToFloat, address);
+        let value = a.push_binary(OpKind::Add, observed, x);
+        let dx = a.push_binary(OpKind::Dwrt, value, zero);
+        let (out, root) = lower_dwrt_owned(&a, dx).expect("real staircase plus X");
+        assert!(matches!(*out.at(root), ExprData::Const(Lit::Real(1.0))));
+
+        let bad_shift = a.push_binary(OpKind::Shl, word, x);
+        let observed = a.push_unary(OpKind::IntToFloat, bad_shift);
+        let dx = a.push_binary(OpKind::Dwrt, observed, zero);
+        assert!(lower_dwrt_owned(&a, dx).is_err());
+
+        let raw = a.push_unary(OpKind::Bits, x);
+        let mixed = a.push_binary(OpKind::BitAnd, raw, literal);
+        let observed = a.push_unary(OpKind::IntToFloat, mixed);
+        let dx = a.push_binary(OpKind::Dwrt, observed, zero);
+        assert!(lower_dwrt_owned(&a, dx).is_err());
+    }
+
     /// `is_err()` alone can't tell a specific "no rule for this op" message
     /// apart from the generic per-arity fallback (`"no derivative rule for
     /// this {unary,binary,ternary} op"`), since both are `Err`. Assert the
@@ -2634,6 +3083,27 @@ mod dwrt_tests {
             "expected Const(0.0), got {:?}",
             *lowered.at(lroot)
         );
+    }
+
+    #[test]
+    fn rebuilding_a_caller_and_its_sites_visits_each_expression_once() {
+        let mut arena = ExprArena::new();
+        let x = arena.push_var(0);
+        let y = arena.push_var(1);
+        let site = arena.push_binary(OpKind::Sub, x, y);
+        let caller = arena.push_binary(OpKind::Mul, site, site);
+        let mut roots = [caller, site, caller, x];
+        let mut visits = 0;
+        rebuild_many(&mut arena, &mut roots, |a, data, _| {
+            visits += 1;
+            matches!(data, ExprData::Var(0)).then(|| a.push_const(7.))
+        });
+        assert_eq!(visits, 4);
+        let [caller, site, again, replaced] = roots;
+        assert_eq!(again, caller);
+        assert_ne!(x, replaced);
+        assert_eq!(&*arena.at(caller).kids(), &[arena.at(site), arena.at(site)]);
+        assert_eq!(&*arena.at(site).kids(), &[arena.at(replaced), arena.at(y)]);
     }
 
     #[test]
@@ -2886,5 +3356,265 @@ mod ref_expansion_tests {
     #[should_panic(expected = "an open term has no identity")]
     fn naming_an_open_term_is_refused() {
         let _refused = Kernel::sum_over(3, |i| i.by_ref());
+    }
+}
+
+#[cfg(test)]
+mod expand_gather_index_tests {
+    use super::*;
+    use crate::arena::{BufferDecl, BufferIdentity};
+
+    #[test]
+    fn skips_redundant_floors_and_shares_row_start_across_sibling_gathers() {
+        let mut arena = ExprArena::new();
+        let buf = arena.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 64,
+            height: 32,
+        });
+        let x = arena.push_var(0);
+        let y = arena.push_var(1);
+        let x0 = arena.push_unary(OpKind::Floor, x);
+        let y0 = arena.push_unary(OpKind::Floor, y);
+        let one = arena.push_const(1.0);
+        let x1 = arena.push_binary(OpKind::Add, x0, one);
+
+        let g0 = arena.push_gather(buf, x0, y0);
+        let g1 = arena.push_gather(buf, x1, y0);
+        let root = arena.push_binary(OpKind::Add, g0, g1);
+
+        let expanded = expand_gather(&mut arena, root);
+
+        // No redundant Floor(Floor(_)) or Floor(Add(Floor(_), 1.0)) should be
+        // created by expand_gather.
+        let mut floors = 0usize;
+        let mut raw_gather_indices = Vec::new();
+        let mut seen = arena.dag().side_table(false);
+        let mut stack = alloc::vec![arena.at(expanded)];
+        while let Some(node) = stack.pop() {
+            if seen[node] {
+                continue;
+            }
+            seen[node] = true;
+            match node.get() {
+                ExprData::Op(OpKind::Floor) => floors += 1,
+                ExprData::Op(OpKind::RawGather) => {
+                    let kids = node.kids();
+                    raw_gather_indices.push(arena.id_of(kids[1]));
+                }
+                _ => {}
+            }
+            stack.extend(node.children());
+        }
+        assert_eq!(
+            floors, 2,
+            "only the original Floor(x) and Floor(y) should remain after expand_gather"
+        );
+        assert_eq!(raw_gather_indices.len(), 2);
+        let row0 = arena.id_of(arena.at(raw_gather_indices[0]).kids()[0]);
+        let row1 = arena.id_of(arena.at(raw_gather_indices[1]).kids()[0]);
+        assert_eq!(
+            row0, row1,
+            "sibling gathers on the same row must share one row_start ExprId"
+        );
+    }
+
+    #[test]
+    fn leaves_non_gather_subtrees_untouched() {
+        let mut arena = ExprArena::new();
+        let buf = arena.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 16,
+            height: 8,
+        });
+        let x = arena.push_var(0);
+        let y = arena.push_var(1);
+        let three = arena.push_const(3.0);
+        let one = arena.push_const(1.0);
+        let two = arena.push_const(2.0);
+
+        // Deliberately non-canonical / fusable / double-floored arithmetic
+        // outside Gather: expand_gather must NOT rewrite any of it.
+        let mul = arena.push_binary(OpKind::Mul, x, three);
+        let unfused = arena.push_binary(OpKind::Add, mul, y);
+        let const_sum = arena.push_binary(OpKind::Add, one, two);
+        let inner_floor = arena.push_unary(OpKind::Floor, y);
+        let double_floor = arena.push_unary(OpKind::Floor, inner_floor);
+        let rhs_sum = arena.push_binary(OpKind::Add, const_sum, double_floor);
+        let non_gather = arena.push_binary(OpKind::Add, unfused, rhs_sum);
+
+        let g = arena.push_gather(buf, x, y);
+        let root = arena.push_binary(OpKind::Add, g, non_gather);
+
+        let expanded = expand_gather(&mut arena, root);
+        let expanded_kids = arena.at(expanded).kids();
+        assert_eq!(
+            arena.id_of(expanded_kids[1]),
+            non_gather,
+            "expand_gather must not rewrite or re-optimize nodes outside Gather"
+        );
+    }
+
+    #[test]
+    fn folds_constant_coordinates_and_elides_zero_row() {
+        let mut arena = ExprArena::new();
+        let buf = arena.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 16,
+            height: 1,
+        });
+        let x = arena.push_var(0);
+        let x0 = arena.push_unary(OpKind::Floor, x);
+        let zero = arena.push_const(0.0);
+        let g = arena.push_gather(buf, x0, zero);
+
+        let expanded = expand_gather(&mut arena, g);
+        assert!(matches!(
+            *arena.at(expanded),
+            ExprData::Op(OpKind::RawGather)
+        ));
+        let idx = arena.at(expanded).kids()[1];
+        assert!(
+            matches!(*idx, ExprData::Op(OpKind::Min)),
+            "1D gather at y=0 should elide row_start multiply and + 0.0, got {:?}",
+            *idx
+        );
+    }
+
+    #[test]
+    fn is_integer_valued_recognizes_compound_meaning_ops() {
+        let mut arena = ExprArena::new();
+        let x = arena.push_var(0);
+        let y = arena.push_var(1);
+        let ix = arena.push_unary(OpKind::Floor, x);
+        let iy = arena.push_unary(OpKind::Floor, y);
+        let two = arena.push_const(2.0);
+        let half = arena.push_const(0.5);
+
+        let fma = arena.push_ternary(OpKind::MulAdd, ix, two, iy);
+        let fnma = arena.push_ternary(OpKind::NegMulAdd, ix, two, iy);
+        let non_int = arena.push_ternary(OpKind::NegMulAdd, ix, half, iy);
+
+        assert!(is_integer_valued(&arena, fma));
+        assert!(is_integer_valued(&arena, fnma));
+        assert!(!is_integer_valued(&arena, non_int));
+    }
+
+    #[test]
+    fn is_integer_valued_handles_deep_shared_dag_in_linear_time() {
+        let mut arena = ExprArena::new();
+        let x = arena.push_var(0);
+        let y = arena.push_var(1);
+        let iy = arena.push_unary(OpKind::Floor, y);
+        let mut cx = arena.push_unary(OpKind::Floor, x);
+        // 32 rounds of shared-node doubling (2^32 tree paths, ~66 DAG nodes).
+        for _ in 0..32 {
+            let prod = arena.push_binary(OpKind::Mul, cx, iy);
+            cx = arena.push_binary(OpKind::Max, cx, prod);
+        }
+        assert!(is_integer_valued(&arena, cx));
+    }
+}
+
+#[cfg(test)]
+mod lowering_target_tests {
+    use super::*;
+    use crate::arena::{BufferDecl, BufferIdentity};
+
+    fn has_op(arena: &ExprArena, root: ExprId, target: OpKind) -> bool {
+        arena
+            .at(root)
+            .descendants()
+            .any(|n| matches!(*n, ExprData::Op(op) if op == target))
+    }
+
+    #[test]
+    fn cpu_and_wasm_expand_transcendentals_and_differ_on_atan2_division() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let root = a.push_binary(OpKind::Atan2, y, x);
+
+        let (cpu_a, cpu_root) = LoweringTarget::CPU.legalize_back(&a, root, &|_| false);
+        let (compat_a, compat_root) = legalize_back(&a, root, &|_| false);
+        assert_eq!(cpu_a.len(), compat_a.len());
+        assert_eq!(cpu_root, compat_root);
+        assert!(!has_op(&cpu_a, cpu_root, OpKind::Atan2));
+        assert!(has_op(&cpu_a, cpu_root, OpKind::Recip));
+        assert!(!has_op(&cpu_a, cpu_root, OpKind::Div));
+
+        let (wasm_a, wasm_root) = LoweringTarget::WASM.legalize_back(&a, root, &|_| false);
+        assert!(!has_op(&wasm_a, wasm_root, OpKind::Atan2));
+        assert!(!has_op(&wasm_a, wasm_root, OpKind::Recip));
+        assert!(has_op(&wasm_a, wasm_root, OpKind::Div));
+    }
+
+    #[test]
+    fn gpu_preserves_domain_guarded_transcendentals_and_2d_gathers() {
+        for op in [
+            OpKind::Sin,
+            OpKind::Cos,
+            OpKind::Tan,
+            OpKind::Asin,
+            OpKind::Acos,
+            OpKind::Atan,
+            OpKind::Exp,
+            OpKind::Exp2,
+            OpKind::Ln,
+            OpKind::Log2,
+            OpKind::Log10,
+        ] {
+            let mut a = ExprArena::new();
+            let x = a.push_var(0);
+            let root = a.push_unary(op, x);
+            let (gpu_a, gpu_root) = LoweringTarget::GPU.legalize_back(&a, root, &|_| false);
+            assert!(has_op(&gpu_a, gpu_root, op), "{op:?} must survive on GPU");
+            assert!(
+                matches!(*gpu_a.at(gpu_root), ExprData::Op(OpKind::If)),
+                "{op:?} must be domain-guarded on GPU"
+            );
+            assert!(
+                !has_op(&gpu_a, gpu_root, OpKind::Shl) && !has_op(&gpu_a, gpu_root, OpKind::Shr),
+                "{op:?} must not expand into bit-hack polynomials on GPU"
+            );
+        }
+
+        // Atan2 stays native and domain-guarded.
+        let mut a = ExprArena::new();
+        let (x, y) = (a.push_var(0), a.push_var(1));
+        let root = a.push_binary(OpKind::Atan2, y, x);
+        let (gpu_a, gpu_root) = LoweringTarget::GPU.legalize_back(&a, root, &|_| false);
+        assert!(has_op(&gpu_a, gpu_root, OpKind::Atan2));
+        assert!(matches!(*gpu_a.at(gpu_root), ExprData::Op(OpKind::If)));
+
+        // Pow lowers to guarded native Log2 + Exp2 (no polynomial shifts).
+        let mut a = ExprArena::new();
+        let (x, y) = (a.push_var(0), a.push_var(1));
+        let root = a.push_binary(OpKind::Pow, x, y);
+        let (gpu_a, gpu_root) = LoweringTarget::GPU.legalize_back(&a, root, &|_| false);
+        assert!(has_op(&gpu_a, gpu_root, OpKind::Log2));
+        assert!(has_op(&gpu_a, gpu_root, OpKind::Exp2));
+        assert!(!has_op(&gpu_a, gpu_root, OpKind::Shl));
+        assert!(!has_op(&gpu_a, gpu_root, OpKind::Shr));
+
+        // 2D Gather survives on GPU and flattens to RawGather on CPU/WASM.
+        let mut a = ExprArena::new();
+        let buf = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 5,
+            height: 3,
+        });
+        let (x, y) = (a.push_var(0), a.push_var(1));
+        let root = a.push_gather(buf, x, y);
+
+        let (gpu_a, gpu_root) = LoweringTarget::GPU.legalize_back(&a, root, &|_| false);
+        assert!(has_op(&gpu_a, gpu_root, OpKind::Gather));
+        assert!(!has_op(&gpu_a, gpu_root, OpKind::RawGather));
+
+        for target in [LoweringTarget::CPU, LoweringTarget::WASM] {
+            let (out_a, out_root) = target.legalize_back(&a, root, &|_| false);
+            assert!(!has_op(&out_a, out_root, OpKind::Gather));
+            assert!(has_op(&out_a, out_root, OpKind::RawGather));
+        }
     }
 }

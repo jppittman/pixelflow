@@ -49,3 +49,24 @@ fn exact_word_literals() {
         [0xff000001, 0x80000001, 0x80000002]
     );
 }
+
+kernel! {
+    pub fn signed_product() -> f32 {
+        X.trunc_to_int().wrapping_mul(0xffffffff).wrapping_add(1).int_to_float()
+    }
+    pub fn address() -> f32 {
+        (X.floor().trunc_to_int().wrapping_add(1) & 255).int_to_float()
+    }
+}
+
+#[test]
+fn cyclic_words_return_to_values_after_the_last_word_operation() {
+    use pixelflow_core::Manifold;
+    let signed = Manifold::compile(&signed_product(), [1, 1]);
+    let address = Manifold::compile(&address(), [1, 1]);
+    for n in -1024_i32..=1024 {
+        let x = n as f32 + 0.75;
+        assert_eq!(signed.eval_at(x, 0.), 1. - x.trunc());
+        assert_eq!(address.eval_at(x, 0.), (n + 1).rem_euclid(256) as f32);
+    }
+}

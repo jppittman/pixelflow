@@ -257,7 +257,10 @@ impl Walk {
             shape.extent()[axis as usize]
         };
         assert_eq!(bound(h), shape.extent()[1]);
-        g.nodes(col)
+        use super::decision::{Site, product};
+        let policy = optimizer.extraction();
+        let (rows, choices): (Vec<_>, Vec<_>) = g
+            .nodes(col)
             .filter_map(|n| {
                 let N::Collect {
                     axis: 0,
@@ -277,15 +280,32 @@ impl Walk {
                     Some(self.product(g, selected, body, block)?)
                 };
                 let price = optimizer.product_price(problem, selected, lanes, block);
-                // Amortize one group's startup per row. Pure work count alone
-                // always prefers the widest product, even on a one-trip row.
-                let cost = optimizer
-                    .extraction()
-                    .product(price, bound(w), width, block);
-                Some((cost, block, reduction))
+                let extent = bound(w);
+                let input = product::Inputs {
+                    work: price as u128 * u128::from(extent),
+                    startup: price as u128 * u128::from(width),
+                    groups: u128::from(extent / width),
+                    vectors: u128::from(block),
+                };
+                let site = Site::Product(block);
+                let local = policy.evaluator.candidate(g, n);
+                Some((
+                    (
+                        site,
+                        input.row(),
+                        local.row(site, product::COLUMNS, policy.product.row()),
+                    ),
+                    (block, reduction),
+                ))
             })
-            .min_by_key(|(cost, block, _)| (*cost, *block))
-            .and_then(|(_, _, fold)| fold)
+            .unzip();
+        policy
+            .evaluator
+            .schedule(product::COLUMNS, &rows)
+            .into_iter()
+            .zip(choices)
+            .min_by_key(|(score, (block, _))| (*score, *block))
+            .and_then(|(_, (_, fold))| fold)
     }
 
     fn product(

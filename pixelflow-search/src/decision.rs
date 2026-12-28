@@ -26,6 +26,12 @@ macro_rules! features {
         #[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Hash)]
         pub struct Features<T> { $(#[$doc] pub $name:T,)+ }
         impl<T> Features<T> {
+            /// Import a dense vector in the declared column order.
+            #[must_use]
+            pub fn from_row(row: [T; COLUMNS.len()]) -> Self {
+                let [$($name),+] = row;
+                Self { $($name),+ }
+            }
             /// One row for a design matrix or coefficient table.
             #[must_use]
             pub fn row(self)->[T; COLUMNS.len()] { [$(self.$name),+] }
@@ -34,6 +40,17 @@ macro_rules! features {
         pub type Inputs = Features<u128>;
         /// Nonnegative fixed-point coefficients. All competing rows share a scale.
         pub type Weights = Features<$weight>;
+
+        impl Inputs {
+            /// Apply a matrix of coefficient rows in the declared column order.
+            ///
+            /// # Panics
+            /// Every dot product must fit in a u128.
+            #[must_use]
+            pub fn project<const R: usize>(self, matrix: [Weights; R]) -> [u128; R] {
+                matrix.map(|weights| weights.dot(self))
+            }
+        }
 
         impl Weights {
             /// Useful for defining const sparse coefficient rows.

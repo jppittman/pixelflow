@@ -10,7 +10,9 @@ mod policy;
 pub(super) mod resource;
 
 pub(super) use local::LinearScan;
-pub(crate) use policy::{Eviction, Prices, Saved};
+pub(crate) use policy::{
+    Definition, Destination, Eviction, Order, Prices, Saved, Seat, SlotPool, Tie,
+};
 
 use crate::emit::asm::{AsmProgram, Item, Label, Labels};
 use crate::emit::{Block, Bound, CONST_POOL_ALIGN, Constants, Function, IsaBackend, Loop};
@@ -50,6 +52,10 @@ pub(in crate::emit) struct Allocated<'m, B: IsaBackend> {
     /// The position after the last instruction, where the data section's
     /// padding begins.
     pub(in crate::emit) text_end: Label,
+    pub(in crate::emit) writes: super::RegisterMask,
+    pub(in crate::emit) pressure: resource::Pressure,
+    /// Selected (loop, value) pairs in the allocator's carry plan.
+    pub(in crate::emit) carried: u64,
     pub(in crate::emit) frame_bytes: u64,
     /// Frame slots minted.
     pub(in crate::emit) slots: u64,

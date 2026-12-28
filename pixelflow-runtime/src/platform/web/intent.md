@@ -11,8 +11,9 @@ callbacks and WASI workers sharing one memory.
   directly to the coordinator.
 - [openRuntime](runtime.js) owns page resources, canvas presentation and
   animation callbacks. [Shared memory](shared.js), [thread startup](thread.js),
-  [WASI imports](wasi.js) and [callback instances](callback.js) host compiled
-  code. [DOM input](input.js) feeds [event translation](events.rs).
+  [WASI imports](wasi.js) (including the `jit.supports_relaxed_simd`
+  `WebAssembly.validate` capability probe) and [callback instances](callback.js)
+  host compiled code. [DOM input](input.js) feeds [event translation](events.rs).
 - [PlatformMemory](mod.rs) carries CPU pixels, a persistent [raster team](../../../../pixelflow-core/src/raster/intent.md)
   and a WebGPU surface. The driver uses one frame and returns it after
   presentation. [The audio worklet](worklet.js) pulls an independent
@@ -34,7 +35,7 @@ generation. [Foldlight](../../../examples/foldlight/web/intent.md) uses the
 ordinary `EngineTroupe` and [scene contract](../../../../pixelflow-graphics/src/render/intent.md).
 
 ## Enforced by
-[Input tests](input.test.mjs), [WASI tests](wasi.test.mjs),
+[Input tests](input.test.mjs), [WASI tests](wasi.test.mjs), [WebGPU host tests](webgpu.test.mjs),
 [browser checks](../../../../scripts/foldlight-tabs.mjs) and [offline audio](../../../examples/foldlight/web/verify.js)
 exercise distinct host boundaries. [Build packaging](build.sh) targets threaded WASI.
   [The Bazel rule](../../../../bazel/app.bzl) compiles the threaded cdylib and

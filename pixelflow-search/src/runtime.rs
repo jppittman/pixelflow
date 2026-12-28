@@ -115,6 +115,9 @@
 //! or leave it unset to see records on stderr.
 
 mod alternatives;
+pub mod interactions;
+mod precision;
+pub use precision::{resolve_frame_precision, resolve_precision};
 pub mod temporal;
 pub mod tiles;
 use crate::egraph::and_or::Frozen;
@@ -149,6 +152,9 @@ pub enum OptimizationError {
     },
     /// Symbolic differentiation could not lower the optimized program.
     Derivative(&'static str),
+    /// An operation (such as symbolic differentiation) attempted to open an
+    /// opaque reference that carries no IR body.
+    OpaqueRef(KernelKey),
 }
 
 /// Optimize a runtime-built arena via bounded e-graph saturation, through
@@ -184,6 +190,9 @@ pub enum OptimizationError {
 ///   [`ShiftCount`](pixelflow_ir::ShiftCount) (`Declined::ShiftCount`). The
 ///   count is a parameter of the shift's node, so the graph cannot hold
 ///   anything else; the emitter refuses the term as written.
+/// - A `Dwrt` whose axis is not a `Const` naming a coordinate
+///   (`Declined::DerivativeAxis`). The axis is a parameter of the
+///   derivative's node, for the same reason.
 ///
 /// `Reduce` itself *is* modelled (`ENode::Reduce`) — the graph reasons about
 /// the monoidal form directly (`egraph::fold_rules`: peeling, halving), and
@@ -279,15 +288,65 @@ pub fn optimize_runtime_with_search(
     shape: LatticeShape,
     model: &SearchModel,
 ) -> Result<Arc<(ExprArena, ExprId)>, OptimizationError> {
-    Callees::new(model).optimize(term, shape).map(Arc::new)
+    RowPricing {
+        lanes: NonZeroU32::MIN,
+        model,
+    }
+    .optimize(term, shape)
 }
 
-// One immutable definition at one projected traversal has one extraction,
-// even if several parents reach it. Keep only the extracted terms for this
-// root. The shared saturation cache has its own lifetime and byte limit.
+/// Target prices and width used to value a row of ordinary words.
+#[derive(Clone, Copy)]
+pub struct RowPricing<'a> {
+    /// Number of 32-bit SIMD lanes.
+    pub lanes: NonZeroU32,
+    /// Search, extraction, and storage policy for the target.
+    pub model: &'a SearchModel,
+}
+
+impl RowPricing<'_> {
+    /// Extract one complete consumer at this target's vector width.
+    ///
+    /// # Errors
+    /// Propagates admission and differentiation failures for each candidate.
+    pub fn optimize(
+        self,
+        term: Term<'_>,
+        shape: LatticeShape,
+    ) -> Result<Arc<(ExprArena, ExprId)>, OptimizationError> {
+        RowSearch::new(term, shape)
+            .with_search(self.model)
+            .extract_for_target(RowTarget {
+                lanes: self.lanes,
+                product: false,
+                calls: None,
+            })
+            .map(|p| p.term)
+    }
+}
+
+/// Legal row mechanisms on this target for the requested shape.
+#[derive(Clone, Copy)]
+pub struct RowTarget {
+    /// Number of 32-bit SIMD lanes, including on targets without product folds.
+    pub lanes: NonZeroU32,
+    /// Whether the backend can issue product folds at this width and shape.
+    pub product: bool,
+    /// Calling convention for retained definitions, when supported.
+    pub calls: Option<tiles::invocation::Protocol>,
+}
+
+// The caller owns one extraction. Callee bodies are candidates in that job.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Linkage {
+    Flat,
+    Calls(tiles::invocation::Protocol),
+}
+
 struct Callees<'a> {
+    linkage: Linkage,
     model: &'a SearchModel,
-    bodies: BTreeMap<(KernelKey, [u32; 2]), (ExprArena, ExprId)>,
+    oracle: Option<&'a dyn tiles::invocation::LinkOracle>,
 }
 
 impl Default for Callees<'_> {
@@ -300,8 +359,14 @@ impl<'a> Callees<'a> {
     fn new(model: &'a SearchModel) -> Self {
         Self {
             model,
-            bodies: BTreeMap::new(),
+            linkage: Linkage::Flat,
+            oracle: None,
         }
+    }
+
+    fn with_oracle(mut self, oracle: Option<&'a dyn tiles::invocation::LinkOracle>) -> Self {
+        self.oracle = oracle;
+        self
     }
 
     fn optimize(
@@ -309,37 +374,112 @@ impl<'a> Callees<'a> {
         term: Term<'_>,
         shape: LatticeShape,
     ) -> Result<(ExprArena, ExprId), OptimizationError> {
-        if let Some(result) = tiles::frame(term, shape, self) {
-            return result;
-        }
-        Program::of(term).optimize(Run::new(shape, saturated_for).with_search(self.model))
-    }
-
-    fn extract(
-        &mut self,
-        callee: &KernelRef,
-        shape: LatticeShape,
-    ) -> Result<&(ExprArena, ExprId), OptimizationError> {
-        let key = (callee.key(), shape.extent());
-        if !self.bodies.contains_key(&key) {
-            // Recursion needs the same table. Insert only completed bodies.
-            let body = self
-                .optimize(callee.kernel().term(), shape)
-                .map_err(|err| match err {
+        check_no_differentiated_opaque(term, self.oracle)?;
+        // A bare identity alias is the complete program. There is no caller
+        // operation to move across its boundary. Optimize its definition once —
+        // unless the oracle marks it opaque (no IR body), in which case keep
+        // the `Ref` intact rather than opening it.
+        if let ExprData::Ref(k) = term.node().get() {
+            if self
+                .oracle
+                .and_then(|o| o.contract(k.key()))
+                .is_some_and(|c| !c.inlineable)
+            {
+                let mut arena = ExprArena::new();
+                let root = arena.push_ref(k.clone());
+                return Ok((arena, root));
+            }
+            return self
+                .optimize(k.kernel().term(), shape)
+                .map_err(|error| match error {
                     OptimizationError::Admission { unit: None, reason } => {
                         OptimizationError::Admission {
-                            unit: Some(callee.key()),
+                            unit: Some(k.key()),
                             reason,
                         }
                     }
                     other => other,
-                })?;
-            assert!(
-                self.bodies.insert(key, body).is_none(),
-                "recursive callee {key:?}"
-            );
+                });
         }
-        Ok(&self.bodies[&key])
+        if let Some(result) = tiles::frame(term, shape, self) {
+            return result;
+        }
+        Program::of_with_oracle(term, self.oracle)?.optimize(
+            Run::new(shape, saturated_for)
+                .with_search(self.model)
+                .with_oracle(self.oracle),
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DwrtScope {
+    Outside,
+    Under,
+}
+
+/// Reject any `Dwrt` whose operand reaches an opaque reference (`!inlineable`)
+/// according to `oracle`, returning [`OptimizationError::OpaqueRef`] instead
+/// of panicking or attempting to differentiate an absent IR body.
+pub(crate) fn check_no_differentiated_opaque(
+    term: Term<'_>,
+    oracle: Option<&dyn tiles::invocation::LinkOracle>,
+) -> Result<(), OptimizationError> {
+    let Some(oracle) = oracle else {
+        return Ok(());
+    };
+    if !term.node().names_a_kernel() {
+        return Ok(());
+    }
+    OpaqueDwrtCheck {
+        oracle,
+        checked: std::collections::BTreeSet::new(),
+    }
+    .visit(term, DwrtScope::Outside)
+}
+
+struct OpaqueDwrtCheck<'a> {
+    oracle: &'a dyn tiles::invocation::LinkOracle,
+    checked: std::collections::BTreeSet<(KernelKey, DwrtScope)>,
+}
+
+impl OpaqueDwrtCheck<'_> {
+    fn visit(&mut self, term: Term<'_>, initial_scope: DwrtScope) -> Result<(), OptimizationError> {
+        let root = term.node();
+        let mut outside = root.dag().side_table(false);
+        let mut inside = root.dag().side_table(false);
+        let mut stack = vec![(root, initial_scope)];
+        while let Some((n, scope)) = stack.pop() {
+            let seen = match scope {
+                DwrtScope::Under => &mut inside,
+                DwrtScope::Outside => &mut outside,
+            };
+            if core::mem::replace(&mut seen[n], true) {
+                continue;
+            }
+            match n.get() {
+                ExprData::Ref(r) | ExprData::Apply(r) => {
+                    let is_opaque = self.oracle.contract(r.key()).is_some_and(|c| !c.inlineable);
+                    if scope == DwrtScope::Under && is_opaque {
+                        return Err(OptimizationError::OpaqueRef(r.key()));
+                    }
+                    if !is_opaque && self.checked.insert((r.key(), scope)) {
+                        self.visit(r.kernel().term(), scope)?;
+                    }
+                    // Check warp argument expressions under the same scope.
+                    stack.extend(n.children().map(|c| (c, scope)));
+                }
+                ExprData::Op(OpKind::Dwrt) if n.child_count() == 2 => {
+                    let mut children = n.children();
+                    let operand = children.next().expect("a Dwrt has an operand");
+                    let axis = children.next().expect("a Dwrt has an axis");
+                    stack.push((operand, DwrtScope::Under));
+                    stack.push((axis, scope));
+                }
+                _ => stack.extend(n.children().map(|c| (c, scope))),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -351,6 +491,119 @@ pub struct ColumnProgram {
     pub term: Arc<(ExprArena, ExprId)>,
     /// Static reduction carried across a group of adjacent vectors.
     pub product: Option<ProductFold>,
+}
+
+/// The selected row program together with the work its direct schedule
+/// will issue. Keep the price with its shape until placement is decided.
+pub struct RowSelection<L> {
+    program: ColumnProgram,
+    layout: Option<L>,
+    shape: LatticeShape,
+    lanes: NonZeroU32,
+    settled: Option<u128>,
+}
+
+/// The first sample and extent of a bound lattice.
+#[derive(Clone, Copy, Debug)]
+pub struct SamplingGrid {
+    /// Number of samples along each axis.
+    pub shape: LatticeShape,
+    /// Cartesian coordinates of the first sample.
+    pub origin: [f32; 2],
+}
+
+impl RowPricing<'_> {
+    /// Reprice the closed expression selected by the frame placement pass.
+    /// No row layout has been scheduled at this point.
+    #[must_use]
+    pub fn placed_key(
+        self,
+        field: &pixelflow_ir::Kernel,
+        SamplingGrid { shape, origin }: SamplingGrid,
+    ) -> Option<crate::representation::JointKey> {
+        if !field.buffers().is_empty() || !field.uniforms().is_empty() {
+            return None;
+        }
+        let key = crate::representation::JointKey::prove(field.term(), shape, origin)?;
+        tiles::JointWork {
+            kernel: field,
+            lanes: self.lanes,
+            settled: None,
+        }
+        .choose(key, self.model)
+    }
+}
+
+impl tiles::JointWork<'_> {
+    fn choose(
+        self,
+        key: crate::representation::JointKey,
+        model: &SearchModel,
+    ) -> Option<crate::representation::JointKey> {
+        let (direct, materialized) = tiles::joint_price(self, &key, model);
+        if std::env::var_os("PF_PATH_AUDIT").is_some() {
+            eprintln!(
+                "PIXEL_STRIP {:?} {} {} {direct} {materialized} {}",
+                key.shape().extent(),
+                key.step(),
+                key.keys(),
+                materialized < direct
+            );
+        }
+        (materialized < direct).then_some(key)
+    }
+}
+
+impl<L> RowSelection<L> {
+    /// Offer a closed grid traversal if one shared key suffices for the
+    /// whole selected expression. The shape and the bound origin scope
+    /// this proof. A tie preserves the original layout.
+    #[must_use]
+    pub fn joint_key(
+        &self,
+        origin: [f32; 2],
+        model: &SearchModel,
+    ) -> Option<crate::representation::JointKey> {
+        if self.program.product.is_some() {
+            return None;
+        }
+        let (arena, root) = self.program.term.as_ref();
+        let term = arena.term(*root);
+        if !term.env().buffers.is_empty() || !term.env().uniforms.is_empty() {
+            return None;
+        }
+        let key = crate::representation::JointKey::prove(term, self.shape, origin)?;
+        let field = pixelflow_ir::Kernel::from_parts(arena.clone(), *root);
+        let work = tiles::JointWork {
+            kernel: &field,
+            lanes: self.lanes,
+            settled: self.settled,
+        };
+        work.choose(key, model)
+    }
+
+    /// Consume the selection for emission on its original grid.
+    #[must_use]
+    pub fn into_parts(self) -> (ColumnProgram, Option<L>) {
+        (self.program, self.layout)
+    }
+}
+
+/// One legal mixed-width schedule of a settled consumer. Both matrices
+/// count the same complete groups. Partial vectors retain their original price.
+pub struct LaneLayout<L> {
+    /// Number of narrow elements per register.
+    pub lanes: NonZeroU32,
+    /// Number of complete groups along each axis.
+    pub groups: LatticeShape,
+    /// Original work displaced by the mixed-width schedule.
+    pub removed: pixelflow_ir::operations::OperationMatrix,
+    /// Work including all conversions and widening instructions.
+    pub issued: pixelflow_ir::operations::OperationMatrix,
+    /// Counts of physical layout conversions at their scheduled frequencies.
+    pub routing: crate::egraph::decision::routing::Inputs,
+    /// Exact lowering to use if selected.
+    pub layout: L,
 }
 
 /// Extract one expression and price column products on the same frozen graph.
@@ -372,6 +625,7 @@ pub fn optimize_columns(
 pub struct RowSearch<'a> {
     term: Term<'a>,
     model: &'a SearchModel,
+    oracle: Option<&'a dyn tiles::invocation::LinkOracle>,
     shape: LatticeShape,
     ordinary: Option<Arc<(ExprArena, ExprId)>>,
 }
@@ -384,7 +638,40 @@ impl<'a> RowSearch<'a> {
             term,
             shape,
             model: SearchModel::production(),
+            oracle: None,
             ordinary: None,
+        }
+    }
+
+    /// Supply a [`LinkOracle`](tiles::invocation::LinkOracle) providing ABI
+    /// contracts and call protocols for linked kernel references.
+    #[must_use]
+    pub fn with_oracle(mut self, oracle: &'a dyn tiles::invocation::LinkOracle) -> Self {
+        self.oracle = Some(oracle);
+        self.ordinary = None;
+        self
+    }
+
+    /// Replace the active [`LinkOracle`](tiles::invocation::LinkOracle),
+    /// invalidating any cached local extraction.
+    pub fn bind_oracle(&mut self, oracle: Option<&'a dyn tiles::invocation::LinkOracle>) {
+        let same = match (self.oracle, oracle) {
+            (None, None) => true,
+            (Some(a), Some(b)) => core::ptr::addr_eq(a, b),
+            _ => false,
+        };
+        if !same {
+            self.oracle = oracle;
+            self.ordinary = None;
+        }
+    }
+
+    /// Keep a fixed-policy extraction only while the model is unchanged.
+    /// A scheduler can change its priorities even with the same model.
+    pub fn bind_model(&mut self, model: &'a SearchModel) {
+        if !core::ptr::eq(self.model, model) {
+            self.model = model;
+            self.ordinary = None;
         }
     }
 
@@ -396,10 +683,104 @@ impl<'a> RowSearch<'a> {
         self
     }
 
+    /// Whether the original caller contains a named application or reference.
+    #[must_use]
+    pub fn row_kind(&self) -> interactions::RowKind {
+        if self.term.node().names_a_kernel() {
+            interactions::RowKind::Named
+        } else {
+            interactions::RowKind::Anonymous
+        }
+    }
+
+    /// Ordinary row terms describe a sample at a supplied origin. The
+    /// extent affects pricing. A product traversal can instead carry its
+    /// domain in its witness, so let each shape choose that path separately.
+    #[must_use]
+    pub fn can_share_bands(&self, lanes: Option<NonZeroU32>) -> bool {
+        !self.term.has_precision()
+            && self.model.fixed_row_policy()
+            && (lanes.is_none() || product_trips(self.term).is_none())
+    }
+
     /// The shape used for extraction and emission.
     #[must_use]
     pub fn shape(&self) -> LatticeShape {
         self.shape
+    }
+
+    /// Policy used by both extraction and target legalization.
+    #[must_use]
+    pub fn model(&self) -> &'a SearchModel {
+        self.model
+    }
+
+    /// A target with a native batch-call ABI can keep the named leaves
+    /// chosen by exact extraction. This result never enters the flat cache.
+    ///
+    /// # Errors
+    /// Propagates failures during admission, differentiation and extraction.
+    pub fn extract_with_calls(
+        &mut self,
+        abi: tiles::invocation::Protocol,
+        lanes: Option<NonZeroU32>,
+    ) -> Result<ColumnProgram, OptimizationError> {
+        self.extract_for_target(RowTarget {
+            lanes: lanes.unwrap_or(NonZeroU32::MIN),
+            product: lanes.is_some(),
+            calls: Some(abi),
+        })
+    }
+
+    /// A target can issue vectors even if it does not support product reductions.
+    /// AOT tiers may share ordinary work, but never an unpriced precision choice.
+    ///
+    /// # Errors
+    /// Propagates errors from ordinary and precision extraction.
+    pub fn extract_for_target(
+        &mut self,
+        target: RowTarget,
+    ) -> Result<ColumnProgram, OptimizationError> {
+        self.extract_layouts(target, |_, _| {
+            Ok::<_, OptimizationError>(Vec::<LaneLayout<()>>::new())
+        })
+        .map(|v| v.0)
+    }
+
+    /// Price each target-supplied layout on the very same settled expression.
+    /// Ordinary word layout comes first so exact ties preserve it.
+    ///
+    /// # Errors
+    /// Propagates both extraction errors and layout legalization failures.
+    pub fn extract_layouts<L, E: From<OptimizationError>>(
+        &mut self,
+        target: RowTarget,
+        layouts: impl FnMut(&ColumnProgram, &SearchModel) -> Result<Vec<LaneLayout<L>>, E>,
+    ) -> Result<(ColumnProgram, Option<L>), E> {
+        self.select_rows(target, layouts)
+            .map(RowSelection::into_parts)
+    }
+
+    /// Select the same row layouts and retain the direct schedule price
+    /// for a subsequent comparison on a bound grid.
+    ///
+    /// # Errors
+    /// Propagates extraction and target legalization failures.
+    pub fn select_rows<L, E: From<OptimizationError>>(
+        &mut self,
+        target: RowTarget,
+        layouts: impl FnMut(&ColumnProgram, &SearchModel) -> Result<Vec<LaneLayout<L>>, E>,
+    ) -> Result<RowSelection<L>, E> {
+        if self.term.has_precision() {
+            return self.extract_precision(target, layouts);
+        }
+        Ok(RowSelection {
+            program: self.extract_ordinary(target)?,
+            layout: None,
+            shape: self.shape,
+            lanes: target.lanes,
+            settled: None,
+        })
     }
 
     /// Request product reductions only on tiers that support them.
@@ -410,29 +791,58 @@ impl<'a> RowSearch<'a> {
         &mut self,
         lanes: Option<NonZeroU32>,
     ) -> Result<ColumnProgram, OptimizationError> {
-        if let Some(lanes) = lanes
+        self.extract_for_target(RowTarget {
+            lanes: lanes.unwrap_or(NonZeroU32::MIN),
+            product: lanes.is_some(),
+            calls: None,
+        })
+    }
+
+    fn extract_ordinary(&mut self, target: RowTarget) -> Result<ColumnProgram, OptimizationError> {
+        let model = self.model;
+        if let Some(abi) = target.calls
+            && self.row_kind() == interactions::RowKind::Named
+        {
+            let mut callees = Callees {
+                model,
+                linkage: Linkage::Calls(abi),
+                oracle: self.oracle,
+            };
+            let term = callees.optimize(self.term, self.shape)?;
+            return Ok(ColumnProgram {
+                term: Arc::new(term),
+                product: None,
+            });
+        }
+        let lanes = target.lanes;
+        if target.product
             && let Some(trips) = product_trips(self.term)
         {
             let [width, height] = self.shape.extent();
-            if self
-                .model
-                .search_columns(crate::egraph::decision::columns::Inputs {
-                    fixed: 1,
-                    width: width.into(),
-                    height: height.into(),
-                    lanes: lanes.get().into(),
-                    trips: trips.into(),
-                    ready: self.ordinary.is_some().into(),
-                })
-            {
-                return products(self.term, self.shape, lanes, self.model);
+            if model.search_columns(crate::egraph::decision::columns::Inputs {
+                fixed: 1,
+                width: width.into(),
+                height: height.into(),
+                lanes: lanes.get().into(),
+                trips: trips.into(),
+                ready: self.ordinary.is_some().into(),
+            }) {
+                return products(self.term, self.shape, lanes, model);
             }
         }
         let term = match &self.ordinary {
             Some(term) => Arc::clone(term),
             None => {
-                let term = optimize_runtime_with_search(self.term, self.shape, self.model)?;
-                self.ordinary = Some(Arc::clone(&term));
+                let term = Arc::new(
+                    Callees::new(model)
+                        .with_oracle(self.oracle)
+                        .optimize(self.term, self.shape)?,
+                );
+                // Model changes clear this slot. A callback has no stable
+                // identity, so it must never populate the slot or mark it ready.
+                if !self.model.evaluator().has_scheduler() {
+                    self.ordinary = Some(Arc::clone(&term));
+                }
                 term
             }
         };
@@ -523,6 +933,10 @@ struct Program<'a> {
     /// (`passes::lift_applies`), by the leaf's key. They are in `units` for
     /// their variance and name, and are not optimized themselves.
     applied: BTreeMap<KernelKey, (ExprArena, ExprId)>,
+    /// Units marked non-inlineable by the active [`LinkOracle`](tiles::invocation::LinkOracle):
+    /// admitted with their contract variance and left as `Ref` leaves rather
+    /// than optimized or linked away.
+    opaque: std::collections::BTreeSet<KernelKey>,
 }
 
 /// A term the unit walk reads, and whose it is: the caller's, a kernel's own,
@@ -534,6 +948,8 @@ enum Held<'a> {
     Kernel(Kernel),
     /// What `with_differentiated_refs_linked` made of a term it changed.
     Owned(ExprArena, ExprId),
+    /// Opaque unit with no IR body to optimize or inline.
+    Opaque,
 }
 
 impl Held<'_> {
@@ -542,6 +958,7 @@ impl Held<'_> {
             Held::Borrowed(term) => *term,
             Held::Kernel(kernel) => kernel.term(),
             Held::Owned(arena, root) => arena.term(*root),
+            Held::Opaque => panic!("cannot inspect IR body of an opaque unit"),
         }
     }
 }
@@ -555,35 +972,26 @@ struct Unit {
 }
 
 impl<'a> Program<'a> {
-    /// The units of `term`, walked directly from the owning [`KernelRef`]s
-    /// embedded in the graph.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a unit is not closed — its variance names a binder or a
-    /// retired axis, or it reads an index no fold in it binds, which no
-    /// rewrite outside it could substitute (Law U, step 2). `Kernel::by_ref`
-    /// refuses the open term it can see; `KernelStore::intern` and
-    /// `ExprArena::push_ref` can name anything, so the law is checked here,
-    /// where it is used.
-    ///
-    /// Two checks, because variance cannot be the whole of closedness: a fold
-    /// index that escaped its builder (a closure that kept a clone of it) is a
-    /// placeholder, and a placeholder varies with nothing
-    /// (`Variance::of_var`: it is a binder-to-be, and the question that
-    /// answer serves is L3's of
-    /// docs/language/2026-10-20-a-bound-is-a-value.md). The variance assertion
-    /// judges what the unit varies with; [`Node::free_index`] judges what
-    /// it leaves unbound, the test `Kernel::by_ref` makes.
+    #[cfg(test)]
     fn of(term: Term<'a>) -> Self {
+        Self::of_with_oracle(term, None).expect("unit walk without oracle cannot hit OpaqueRef")
+    }
+
+    fn of_with_oracle(
+        term: Term<'a>,
+        oracle: Option<&dyn tiles::invocation::LinkOracle>,
+    ) -> Result<Self, OptimizationError> {
+        check_no_differentiated_opaque(term, oracle)?;
         let mut units = BTreeMap::new();
         let mut applied = BTreeMap::new();
+        let mut opaque = std::collections::BTreeSet::new();
         if !term.node().names_a_kernel() {
-            return Self {
+            return Ok(Self {
                 outer: Held::Borrowed(term),
                 units,
                 applied,
-            };
+                opaque,
+            });
         }
         let outer = match with_differentiated_refs_linked(term, &mut applied) {
             Some((arena, root)) => Held::Owned(arena, root),
@@ -593,6 +1001,25 @@ impl<'a> Program<'a> {
         while let Some(referent) = pending.pop() {
             let key = referent.key();
             if units.contains_key(&key) {
+                continue;
+            }
+            if let Some(contract) = oracle.and_then(|o| o.contract(key))
+                && !contract.inlineable
+            {
+                let variance = contract.variance;
+                assert!(
+                    variance.without(Variance::COORDS).is_const(),
+                    "optimize_runtime: opaque unit {key:?} varies as {variance:?}"
+                );
+                opaque.insert(key);
+                units.insert(
+                    key,
+                    Unit {
+                        referent,
+                        body: Held::Opaque,
+                        variance,
+                    },
+                );
                 continue;
             }
             let kernel = referent.kernel().clone();
@@ -634,11 +1061,12 @@ impl<'a> Program<'a> {
                 },
             );
         }
-        Self {
+        Ok(Self {
             outer,
             units,
             applied,
-        }
+            opaque,
+        })
     }
 
     /// `L_s`: every unit and the term around them optimized by itself, then
@@ -664,12 +1092,12 @@ impl<'a> Program<'a> {
                 .map_err(OptimizationError::Derivative);
         }
 
-        // The term around the units first, then each unit, in key order: the
-        // order results land in, whatever order the workers finish in.
+        // The term around the units first, then each inlineable unit, in key order:
+        // the order results land in, whatever order the workers finish in.
         let optimized_units: Vec<(&KernelKey, &Unit)> = self
             .units
             .iter()
-            .filter(|(key, _)| !self.applied.contains_key(key))
+            .filter(|(key, _)| !self.applied.contains_key(key) && !self.opaque.contains(key))
             .collect();
         let jobs: Vec<Job<'_>> = core::iter::once(outer)
             .chain(optimized_units.iter().map(|(_, u)| Job {
@@ -857,28 +1285,16 @@ impl Job<'_> {
                 });
             }
         };
-        Ok(self.extract(&obtained, &canon, &optimizer))
-    }
-
-    /// Extract the graph `obtained` under `optimizer`'s lattice and hand the
-    /// term back in this job's own names and slot order — unlowered: a unit
-    /// is linked before `lower_dwrt` runs, once, over the whole program.
-    ///
-    /// With `saturation-telemetry`, the caller whose call ran the saturation
-    /// also writes its record, from the extraction production is making: a
-    /// caller that found the graph cached saturated nothing, so it records
-    /// nothing, and the record is always priced at the saturating caller's
-    /// shape.
-    fn extract(
-        &self,
-        obtained: &Obtained,
-        canon: &Canonical,
-        optimizer: &Optimizer,
-    ) -> (ExprArena, ExprId) {
+        // Extract the graph `obtained` under `optimizer`'s lattice and hand the
+        // term back in this job's own names and slot order — unlowered: a unit
+        // is linked before `lower_dwrt` runs, once, over the whole program.
         let saturated = &obtained.saturated;
-        let problem = saturated.frozen.problem();
-        let optimized = optimizer.extract_over(problem, saturated.stats.clone());
-        self.materialize(obtained, canon, optimized)
+        let optimized = optimizer.extract_over_with_oracle(
+            saturated.frozen.problem(),
+            saturated.stats.clone(),
+            run.oracle,
+        );
+        Ok(self.materialize(&obtained, &canon, optimized))
     }
 
     fn materialize(
@@ -927,6 +1343,7 @@ impl Job<'_> {
 struct Run<'a> {
     shape: LatticeShape,
     model: &'a SearchModel,
+    oracle: Option<&'a dyn tiles::invocation::LinkOracle>,
     saturate: Saturate,
     workers: NonZeroUsize,
 }
@@ -940,6 +1357,11 @@ impl<'a> Run<'a> {
         self
     }
 
+    fn with_oracle(mut self, oracle: Option<&'a dyn tiles::invocation::LinkOracle>) -> Self {
+        self.oracle = oracle;
+        self
+    }
+
     /// A run with as many workers as the host has threads — one where the
     /// host cannot say, which costs time and nothing else, since the worker
     /// count cannot reach the result ([`Run::each`]).
@@ -948,6 +1370,7 @@ impl<'a> Run<'a> {
         Self {
             shape,
             model: SearchModel::production(),
+            oracle: None,
             saturate,
             workers,
         }
@@ -992,6 +1415,8 @@ impl<'a> Run<'a> {
 
 /// A term saturated once, for every lattice it is later extracted at.
 struct Saturated {
+    /// Additional roots for repeated, independently bound implementations.
+    definitions: Vec<crate::egraph::EClassId>,
     walk: Option<crate::egraph::traversal::Walk>,
     /// The saturated graph beside what extraction needs of it that no lattice
     /// changes — the classes the root reaches, their candidates and who
@@ -1030,7 +1455,15 @@ impl Obtained {
         extracted_root: ExprId,
     ) {
         if let Some(facts) = &self.ran_here {
-            crate::telemetry::record(crate::telemetry::SaturationInvocation {
+            let caller = self.saturated.frozen.problem().root();
+            let definitions = self
+                .saturated
+                .definitions
+                .iter()
+                .copied()
+                .filter(|root| *root != caller)
+                .collect::<std::collections::BTreeSet<_>>();
+            let invocation = crate::telemetry::SaturationInvocation {
                 tier: crate::tier::Tier::Runtime,
                 inserted_classes: facts.inserted_classes,
                 extraction,
@@ -1040,7 +1473,8 @@ impl Obtained {
                 extracted_root,
                 wall_clock: facts.started.elapsed(),
                 kernel_label: None,
-            });
+            };
+            crate::telemetry::record_with_definitions(invocation, definitions.len());
         }
     }
 
@@ -1088,6 +1522,7 @@ pub fn runtime_optimizer(shape: LatticeShape) -> Optimizer {
 ///
 /// As with runtime insertion, unadmitted references and applications require
 /// the program's unit walk and are declined here.
+#[cfg(feature = "native-api")]
 pub fn seed_with_witness(
     term: Term<'_>,
     optimizer: &Optimizer,
@@ -1096,7 +1531,7 @@ pub fn seed_with_witness(
     let mut graph = optimizer.egraph();
     let mut witness = insert_with_witness(term, &mut graph, Vocabulary::Runtime)?;
     witness.root =
-        alternatives::seed_chains(&mut graph, witness.root, optimizer.exploration_policy());
+        alternatives::seed_consumers(&mut graph, witness.root, optimizer.exploration_policy());
     Ok((graph, witness))
 }
 
@@ -1108,16 +1543,20 @@ type Slot = Arc<OnceLock<Result<Arc<Saturated>, Declined>>>;
 /// configuration that saturated it.
 type CacheKey = (
     Vec<u8>,
-    Option<(KernelKey, Vec<KernelKey>, Vec<KernelKey>)>,
+    Option<(KernelKey, Vec<KernelKey>, Vec<KernelKey>, Vec<KernelKey>)>,
     SaturationKey,
 );
 
 fn cache_key_bytes(key: &CacheKey) -> usize {
     key.0.capacity()
         + key.2.heap_bytes()
-        + key.1.as_ref().map_or(0, |(_, leaves, opened)| {
-            (leaves.capacity() + opened.capacity()) * core::mem::size_of::<KernelKey>()
-        })
+        + key
+            .1
+            .as_ref()
+            .map_or(0, |(_, leaves, opened, definitions)| {
+                (leaves.capacity() + opened.capacity() + definitions.capacity())
+                    * core::mem::size_of::<KernelKey>()
+            })
 }
 
 /// Residency and cumulative activity snapshot of the runtime saturation cache.
@@ -1311,120 +1750,156 @@ fn saturated_for(
     canon: &Canonical,
     optimizer: &mut Optimizer,
 ) -> Result<Obtained, Declined> {
-    // Saturation is a deterministic function of the structure and the
-    // *optimizer configuration* — and the second term was once missing, so
-    // the claim that the first suffices became false the moment two
-    // configurations coexisted in a process (a warm-up at one budget and
-    // steady state at another). Exploration settings and alternative
-    // membership affect this graph. Prices applied only after saturation
-    // leave its key unchanged. Runtime sets neither a guide nor a mask.
-    let key = (
-        canon.key.clone(),
-        // Named alternatives can alias slots in the surrounding caller.
-        // Reuse their concrete graph only with the same binding identities.
-        // A nested application exposed under an expanded Ref can differ
-        // even when the outer expression has the same canonical form.
-        (!job.alternatives.is_empty()).then(|| {
-            (
-                KernelKey::of_canonical(canon),
-                job.leaves.keys().copied().collect(),
-                // The same names can now have different sets of inline alternatives.
-                job.alternatives
-                    .iter()
-                    .map(|(leaf, _)| {
-                        let ExprData::Ref(r) = leaf.get() else {
-                            panic!("expected a named application alternative");
-                        };
-                        r.key()
-                    })
-                    .collect(),
-            )
-        }),
-        optimizer
-            .saturation_key()
-            .expect("the runtime tier's optimizer is cacheable: it sets no guide and no mask"),
-    );
-
-    let (slot, evicted) = {
-        let mut cache = saturation_cache();
-        cache.lookup(key.clone())
-    };
-    // Drop evicted frozen graphs outside the global lock.
-    drop(evicted);
-
-    // Outside the map's lock, so distinct structures saturate concurrently;
-    // inside the slot's, so one structure saturates once.
-    let mut ran_here = false;
-    let result = slot
-        .get_or_init(|| {
-            ran_here = true;
-            saturate(job, canon, optimizer).map(Arc::new)
-        })
-        .clone();
-    if ran_here {
-        let bytes = result.as_ref().map_or(0, |sat| sat.heap_bytes);
-        let evicted = {
-            let mut cache = saturation_cache();
-            cache.record_bytes(&key, &slot, bytes)
-        };
-        drop(evicted);
-    }
-    let saturated = result?;
-    Ok(match ran_here {
-        true => Obtained::fresh(saturated),
-        false => Obtained::cached(saturated),
-    })
+    job.saturated_with_definitions(canon, optimizer, &[])
 }
 
-/// [`saturate`], uncached: the [`Saturate`] a measurement runs.
+impl Job<'_> {
+    fn saturated_with_definitions(
+        &self,
+        canon: &Canonical,
+        optimizer: &mut Optimizer,
+        definitions: &[(KernelKey, Term<'_>)],
+    ) -> Result<Obtained, Declined> {
+        // Saturation is a deterministic function of the structure and the
+        // *optimizer configuration* — and the second term was once missing, so
+        // the claim that the first suffices became false the moment two
+        // configurations coexisted in a process (a warm-up at one budget and
+        // steady state at another). Exploration settings and alternative
+        // membership affect this graph. Prices applied only after saturation
+        // leave its key unchanged. Runtime sets neither a guide nor a mask.
+        let Some(saturation_key) = optimizer.saturation_key() else {
+            // A learned traversal may change between invocations.
+            return self
+                .execute_with_definitions(canon, optimizer, definitions)
+                .map(|saturated| Obtained::fresh(Arc::new(saturated)));
+        };
+        let key = (
+            canon.key.clone(),
+            // Named alternatives can alias slots in the surrounding caller.
+            // Reuse their concrete graph only with the same binding identities.
+            // A nested application exposed under an expanded Ref can differ
+            // even when the outer expression has the same canonical form.
+            (!self.alternatives.is_empty() || !definitions.is_empty()).then(|| {
+                (
+                    KernelKey::of_canonical(canon),
+                    self.leaves.keys().copied().collect(),
+                    // The same names can now have different sets of inline alternatives.
+                    self.alternatives
+                        .iter()
+                        .map(|(leaf, _)| {
+                            let ExprData::Ref(r) = leaf.get() else {
+                                panic!("expected a named application alternative");
+                            };
+                            r.key()
+                        })
+                        .collect(),
+                    definitions.iter().map(|(key, _)| *key).collect(),
+                )
+            }),
+            saturation_key,
+        );
+
+        let (slot, evicted) = {
+            let mut cache = saturation_cache();
+            cache.lookup(key.clone())
+        };
+        // Drop evicted frozen graphs outside the global lock.
+        drop(evicted);
+
+        // Outside the map's lock, so distinct structures saturate concurrently;
+        // inside the slot's, so one structure saturates once.
+        let mut ran_here = false;
+        let result = slot
+            .get_or_init(|| {
+                ran_here = true;
+                self.execute_with_definitions(canon, optimizer, definitions)
+                    .map(Arc::new)
+            })
+            .clone();
+        if ran_here {
+            let bytes = result.as_ref().map_or(0, |sat| sat.heap_bytes);
+            let evicted = {
+                let mut cache = saturation_cache();
+                cache.record_bytes(&key, &slot, bytes)
+            };
+            drop(evicted);
+        }
+        let saturated = result?;
+        Ok(match ran_here {
+            true => Obtained::fresh(saturated),
+            false => Obtained::cached(saturated),
+        })
+    }
+}
+
+/// [`Job::execute_with_definitions`], uncached: the [`Saturate`] a measurement runs.
 #[cfg(test)]
 fn saturate_fresh(
     job: &Job<'_>,
     canon: &Canonical,
     optimizer: &mut Optimizer,
 ) -> Result<Obtained, Declined> {
-    saturate(job, canon, optimizer).map(|saturated| Obtained::fresh(Arc::new(saturated)))
+    job.execute_with_definitions(canon, optimizer, &[])
+        .map(|saturated| Obtained::fresh(Arc::new(saturated)))
 }
 
 /// Insert `job`'s term and saturate it under `optimizer`'s configuration,
 /// its units admitted as leaves.
-fn saturate(
-    job: &Job<'_>,
-    canon: &Canonical,
-    optimizer: &mut Optimizer,
-) -> Result<Saturated, Declined> {
-    let mut egraph = optimizer.egraph();
-    let root_class = alternatives::seed(job, &mut egraph, optimizer.exploration_policy())?;
-    #[cfg(feature = "saturation-telemetry")]
-    let inserted_classes = egraph.num_classes();
-    #[cfg(feature = "saturation-telemetry")]
-    let started = std::time::Instant::now();
-    let stats = optimizer.saturate_term(&mut egraph);
-
-    let walk = optimizer
-        .rule_set()
-        .product_rule()
-        .and_then(|rule| crate::egraph::traversal::derive(&mut egraph, root_class, rule));
-    let frozen = Frozen::new(egraph.into_graph().freeze(), root_class);
-    let heap_bytes = frozen.heap_bytes()
-        + walk
-            .as_ref()
-            .map_or(0, crate::egraph::traversal::Walk::heap_bytes)
-        + canon.buffers.len() * core::mem::size_of::<BufferDecl>()
-        + canon.uniforms.len() * core::mem::size_of::<UniformDecl>();
-    Ok(Saturated {
-        walk,
-        frozen,
-        heap_bytes,
-        stats,
-        buffers: canon.buffers.clone(),
-        uniforms: canon.uniforms.clone(),
+impl Job<'_> {
+    fn execute_with_definitions(
+        &self,
+        canon: &Canonical,
+        optimizer: &mut Optimizer,
+        definitions: &[(KernelKey, Term<'_>)],
+    ) -> Result<Saturated, Declined> {
+        let mut egraph = optimizer.egraph();
+        // Insert a template once for all its bindings. This is another root,
+        // never an equality between the template and an arbitrary instance.
+        let mut roots = Vec::with_capacity(definitions.len());
+        for &(_, body) in definitions {
+            roots.push(crate::egraph::insert::insert(
+                body,
+                &mut egraph,
+                crate::egraph::Vocabulary::Runtime,
+            )?);
+        }
+        let root_class = alternatives::seed(self, &mut egraph, optimizer.exploration_policy())?;
         #[cfg(feature = "saturation-telemetry")]
-        facts: SaturationFacts {
-            inserted_classes,
-            started,
-        },
-    })
+        let inserted_classes = egraph.num_classes();
+        #[cfg(feature = "saturation-telemetry")]
+        let started = std::time::Instant::now();
+        let stats = optimizer.saturate_root(&mut egraph, root_class);
+
+        let walk = optimizer
+            .rule_set()
+            .product_rule()
+            .and_then(|rule| crate::egraph::traversal::derive(&mut egraph, root_class, rule));
+        for root in &mut roots {
+            *root = egraph.find(*root);
+        }
+        let frozen = Frozen::new(egraph.into_graph().freeze(), root_class);
+        let heap_bytes = frozen.heap_bytes()
+            + roots.capacity() * core::mem::size_of::<crate::egraph::EClassId>()
+            + walk
+                .as_ref()
+                .map_or(0, crate::egraph::traversal::Walk::heap_bytes)
+            + canon.buffers.len() * core::mem::size_of::<BufferDecl>()
+            + canon.uniforms.len() * core::mem::size_of::<UniformDecl>();
+        Ok(Saturated {
+            definitions: roots,
+            walk,
+            frozen,
+            heap_bytes,
+            stats,
+            buffers: canon.buffers.clone(),
+            uniforms: canon.uniforms.clone(),
+            #[cfg(feature = "saturation-telemetry")]
+            facts: SaturationFacts {
+                inserted_classes,
+                started,
+            },
+        })
+    }
 }
 
 /// Whether the runtime tier can represent `kind` in its e-graph — i.e.,
@@ -1476,6 +1951,31 @@ mod tests {
         let mut narrower = RowSearch::new(field.term(), LatticeShape::new([32, 8]));
         let other = narrower.extract(None).expect("different extent");
         assert!(!Arc::ptr_eq(&first.term, &other.term));
+    }
+
+    #[test]
+    fn ordinary_rows_replay_the_scheduler_on_each_extraction() {
+        use crate::egraph::decision::Site;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let scheduled = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&scheduled);
+        let model = SearchModel::default().with_scheduler(move |batch| {
+            if matches!(batch[0].site, Site::Ready(_)) {
+                seen.store(true, Ordering::Relaxed);
+            }
+            batch.iter().map(|row| row.score).collect()
+        });
+        let field = Kernel::x().sin().add(&Kernel::y().cos());
+        let mut job = RowSearch::new(field.term(), LatticeShape::new([64, 8])).with_search(&model);
+        for _ in 0..2 {
+            job.extract(None).expect("ordinary rows");
+            assert!(
+                scheduled.swap(false, Ordering::Relaxed),
+                "missing ready batch"
+            );
+            assert!(job.ordinary.is_none(), "a scheduler has no cache identity");
+        }
     }
 
     #[test]
@@ -1889,6 +2389,7 @@ mod tests {
                 .optimize(Run {
                     shape,
                     model: SearchModel::production(),
+                    oracle: None,
                     saturate: saturate_fresh,
                     workers: NonZeroUsize::new(workers).expect("a worker"),
                 })
@@ -2109,7 +2610,9 @@ mod congruence_gap_probe {
                                 *class = egraph.find(*class);
                             }
                         }
-                        ENode::Shift { operand, .. } => *operand = egraph.find(*operand),
+                        ENode::Shift { operand, .. } | ENode::Derivative { operand, .. } => {
+                            *operand = egraph.find(*operand);
+                        }
                         _ => {}
                     }
                     match local_memo.get(&cnode) {
@@ -3587,7 +4090,6 @@ pub(crate) mod production_telemetry {
 /// and digest what comes out.
 ///
 /// The research levers ([`Optimizer::guide`](crate::egraph::Optimizer::guide),
-/// [`Optimizer::rerank`](crate::egraph::Optimizer::rerank),
 /// [`Optimizer::mask`](crate::egraph::Optimizer::mask)) are all
 /// `Option`s that [`Optimizer::production`](crate::egraph::Optimizer::production)
 /// leaves `None`, so adding one may not move a single production byte. L4

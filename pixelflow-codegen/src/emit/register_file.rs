@@ -15,6 +15,15 @@ pub(super) struct Members {
     pub(super) flags: &'static [u8],
 }
 
+impl Members {
+    pub(super) const EMPTY: Self = Self {
+        vector: &[],
+        general: &[],
+        opmask: &[],
+        flags: &[],
+    };
+}
+
 /// Where the ABI puts the collapse's three arguments, by hardware number:
 /// members of `general` the allocator mints and leases like any other.
 #[derive(Copy, Clone, Debug)]
@@ -39,6 +48,10 @@ pub(super) struct EntryRegisters {
 #[derive(Copy, Clone, Debug)]
 pub(super) struct RegisterFile {
     members: Members,
+    /// Members of [`Self::members`] that belong to the caller's ABI and must
+    /// be lazily preserved by `Enter`/`Ret` if written. Empty when every
+    /// member is volatile or already preserved unconditionally.
+    callee_saved: Members,
     /// The members of `general` the three arguments arrive in. This is initial
     /// ownership, not a reservation: once a parameter is dead or spilled its
     /// register is free.
@@ -70,6 +83,38 @@ const fn distinct(members: &[u8]) -> bool {
     true
 }
 
+const fn fit_mask(members: &[u8]) -> bool {
+    let mut i = 0;
+    while i < members.len() {
+        if members[i] >= 64 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn subset(sub: &[u8], sup: &[u8]) -> bool {
+    let mut i = 0;
+    while i < sub.len() {
+        if !contains(sup, sub[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn bitmask(members: &[u8]) -> u64 {
+    let mut mask = 0u64;
+    let mut i = 0;
+    while i < members.len() {
+        mask |= 1u64 << members[i];
+        i += 1;
+    }
+    mask
+}
+
 impl RegisterFile {
     /// The only way to make one, refusing a self-contradictory declaration at
     /// compile time (it is `const`, and a backend declares `FILE` with it): a
@@ -97,13 +142,55 @@ impl RegisterFile {
             "two entry arguments arrive in one register"
         );
         assert!(
+            fit_mask(members.vector)
+                && fit_mask(members.general)
+                && fit_mask(members.opmask)
+                && fit_mask(members.flags),
+            "a register number exceeds the 64-bit register mask"
+        );
+        assert!(
             vector_bytes >= 16 && vector_bytes.is_power_of_two(),
             "a vector is a power of two bytes, at least 16"
         );
         Self {
             members,
+            callee_saved: Members::EMPTY,
             entry,
             vector_bytes,
+        }
+    }
+
+    /// Declare which members of this file must be lazily preserved by
+    /// `Enter`/`Ret` whenever written by an allocation.
+    pub(super) const fn with_callee_saved(self, callee_saved: Members) -> Self {
+        assert!(
+            distinct(callee_saved.vector)
+                && distinct(callee_saved.general)
+                && distinct(callee_saved.opmask)
+                && distinct(callee_saved.flags),
+            "a callee-saved list names a member twice"
+        );
+        assert!(
+            subset(callee_saved.vector, self.members.vector)
+                && subset(callee_saved.general, self.members.general)
+                && subset(callee_saved.opmask, self.members.opmask)
+                && subset(callee_saved.flags, self.members.flags),
+            "a callee-saved register is not a member of its file"
+        );
+        assert!(
+            callee_saved.flags.is_empty(),
+            "flags cannot be callee-saved"
+        );
+        let EntryRegisters { ctx, out, pitch } = self.entry;
+        assert!(
+            !contains(callee_saved.general, ctx)
+                && !contains(callee_saved.general, out)
+                && !contains(callee_saved.general, pitch),
+            "an entry argument register cannot be callee-saved"
+        );
+        Self {
+            callee_saved,
+            ..self
         }
     }
 
@@ -115,6 +202,21 @@ impl RegisterFile {
             FileId::Opmask => self.members.opmask,
             FileId::Flags => self.members.flags,
         }
+    }
+
+    /// The numbers of the lazily callee-saved members of `file`.
+    pub(super) fn callee_saved(&self, file: FileId) -> &'static [u8] {
+        match file {
+            FileId::Vector => self.callee_saved.vector,
+            FileId::General => self.callee_saved.general,
+            FileId::Opmask => self.callee_saved.opmask,
+            FileId::Flags => self.callee_saved.flags,
+        }
+    }
+
+    /// Hardware register bitmask of [`Self::callee_saved`] for `file`.
+    pub(super) fn callee_saved_mask(&self, file: FileId) -> u64 {
+        bitmask(self.callee_saved(file))
     }
 
     pub(super) fn entry(&self) -> EntryRegisters {
@@ -226,5 +328,56 @@ mod tests {
     #[should_panic(expected = "a vector is a power of two bytes, at least 16")]
     fn a_vector_width_that_is_not_a_power_of_two_is_refused() {
         RegisterFile::new(VALID_MEMBERS, VALID_ENTRY, 48);
+    }
+
+    #[test]
+    fn valid_callee_saved_subset_reports_members_and_mask() {
+        let file = RegisterFile::new(VALID_MEMBERS, VALID_ENTRY, 16).with_callee_saved(Members {
+            vector: &[1, 2],
+            general: &[3],
+            ..Members::EMPTY
+        });
+        assert_eq!(file.callee_saved(FileId::Vector), &[1, 2]);
+        assert_eq!(file.callee_saved_mask(FileId::Vector), (1 << 1) | (1 << 2));
+        assert_eq!(file.callee_saved(FileId::General), &[3]);
+        assert_eq!(file.callee_saved_mask(FileId::General), 1 << 3);
+        assert_eq!(file.callee_saved_mask(FileId::Opmask), 0);
+        assert_eq!(file.callee_saved_mask(FileId::Flags), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "a callee-saved register is not a member of its file")]
+    fn a_callee_saved_register_outside_its_file_is_refused() {
+        RegisterFile::new(VALID_MEMBERS, VALID_ENTRY, 16).with_callee_saved(Members {
+            vector: &[9],
+            ..Members::EMPTY
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "a callee-saved list names a member twice")]
+    fn a_duplicate_callee_saved_register_is_refused() {
+        RegisterFile::new(VALID_MEMBERS, VALID_ENTRY, 16).with_callee_saved(Members {
+            vector: &[1, 1],
+            ..Members::EMPTY
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "an entry argument register cannot be callee-saved")]
+    fn an_entry_register_marked_callee_saved_is_refused() {
+        RegisterFile::new(VALID_MEMBERS, VALID_ENTRY, 16).with_callee_saved(Members {
+            general: &[0],
+            ..Members::EMPTY
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "flags cannot be callee-saved")]
+    fn flags_marked_callee_saved_are_refused() {
+        RegisterFile::new(VALID_MEMBERS, VALID_ENTRY, 16).with_callee_saved(Members {
+            flags: &[0],
+            ..Members::EMPTY
+        });
     }
 }

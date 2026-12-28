@@ -12,7 +12,7 @@
 
 use std::time::Instant;
 
-use pixelflow_codegen::emit::compile as jit_compile;
+use pixelflow_codegen::jit_cache::FrameImages;
 use pixelflow_compiler::kernel;
 use pixelflow_core::{Kernel, Uniform};
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
@@ -22,7 +22,7 @@ use pixelflow_pipeline::factor_pgo::{CircuitMatrixEvaluator, KernelSummaryCache,
 use pixelflow_pipeline::global_refinement::ProductionBaseline;
 use pixelflow_pipeline::shader_bench::named_shadertoy_kernel;
 use pixelflow_pipeline::unified_optimizer::{UnifiedOptConfig, run_unified_circuit_optimizer};
-use pixelflow_search::egraph::{CostModel, EGraph};
+use pixelflow_search::egraph::native::{CostModel, EGraph};
 
 const LATTICE_W: u32 = 64;
 const LATTICE_H: u32 = 64;
@@ -151,7 +151,7 @@ fn arena_dag_fingerprint(arena: &ExprArena, root: ExprId) -> (usize, usize, u64)
 
 fn egraph_counters(
     g: &EGraph,
-    root: pixelflow_search::egraph::EClassId,
+    root: pixelflow_search::egraph::native::EClassId,
     prior: &CostModel,
 ) -> (usize, usize, usize) {
     let minted = g.num_classes();
@@ -178,7 +178,10 @@ fn time_interleaved(
     let compiled: Vec<CompiledVar> = variants
         .iter()
         .map(|(_, arena, root)| {
-            let ck = jit_compile(arena, *root, shape).unwrap().code;
+            let ck = FrameImages::new(None)
+                .profile_extracted(arena.term(*root), shape)
+                .unwrap()
+                .code;
             let bytes = ck.as_bytes();
             let bytes_len = bytes.len();
             let bytes_hash = pixelflow_ir::key::fnv1a64(bytes);

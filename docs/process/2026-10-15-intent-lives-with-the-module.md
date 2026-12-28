@@ -57,7 +57,7 @@ Distinguish an implemented guarantee from an experiment or proposal.
 | Each directory with `mod.rs` | Beside that file | Module map, its own `mod.rs` and nearest enclosing module or crate note |
 
 The same rule covers [test support](../../core-term/tests/support/intent.md),
-[internal tests](../../pixelflow-compiler/src/tests/intent.md) and
+[internal tests](../../pixelflow-frontend/src/tests/intent.md) and
 [examples](../../pixelflow-runtime/examples/foldlight/native/intent.md).
 A crate whose entry itself uses `src/mod.rs` has both a
 [crate note](../../pixelflow-codegen/intent.md) and a [source note](../../pixelflow-codegen/src/intent.md).

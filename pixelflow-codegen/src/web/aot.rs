@@ -4,20 +4,18 @@
 //! other. This is the target's half of `crate::aot`: the same names, with
 //! the linked tiers an empty set by construction rather than by omission.
 
-use pixelflow_ir::{Kernel, LatticeShape};
-
 /// A tier of linked code. Uninhabited here: no tier is linked into a wasm
 /// binary, so a `&[LinkedTier]` is always empty.
 #[derive(Clone, Copy, Debug)]
 pub enum LinkedTier {}
 
-/// Make build-time code the compile of `kernel` at `shape`: here, nothing to
-/// make, since `tiers` is necessarily empty and the kernel is compiled at
-/// load like any other.
-pub fn link(_kernel: &Kernel, _shape: LatticeShape, _digest: u64, tiers: &'static [LinkedTier]) {
-    if let Some(&tier) = tiers.first() {
-        match tier {}
-    }
+/// Convert a build-time linked tier into a [`crate::linker::NativeImpl`].
+/// Unreachable on WebAssembly because [`LinkedTier`] is uninhabited.
+pub(crate) fn linked_tier_to_native_impl(
+    tier: LinkedTier,
+    _extent: crate::linker::ExtentSpec,
+) -> Result<crate::linker::NativeImpl, crate::linker::LinkerError> {
+    match tier {}
 }
 
 /// The target's tier seam for linked code: a wasm binary links none, so the

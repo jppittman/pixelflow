@@ -4,8 +4,8 @@
 use crate::error::CompileError;
 use crate::pass::Pass;
 use crate::program::{
-    BinaryOp, CompareOp, Def, Flow, Guard, IfArm, Item, LanePair, Looping, ScheduledOp, Scope,
-    ScopedSchedule, ValueId, legal,
+    BinaryOp, BinaryTranscendental, CompareOp, Def, Flow, Guard, IfArm, Item, LanePair, Looping,
+    ScheduledOp, Scope, ScopedSchedule, UnaryTranscendental, UseKind, ValueId, legal,
 };
 use crate::program::{ShiftOp, UnaryOp};
 use alloc::collections::BTreeMap;
@@ -28,10 +28,20 @@ pub(crate) enum LaneOp<L, P> {
     /// `[0, 1, …, L−1]`.
     Lanes,
     Unary(UnaryOp, L),
+    /// Native unary transcendental preserved for GPU SFU dialects.
+    UnaryTranscendental(UnaryTranscendental, L),
     Binary(BinaryOp, L, L),
+    /// Native binary transcendental preserved for GPU SFU dialects.
+    BinaryTranscendental(BinaryTranscendental, L, L),
     Compare(CompareOp, L, L),
-    /// Multiply and add. SIMD128 has no deterministic fused instruction.
+    /// Multiply and add: `a * b + c`, one rounding. SIMD128 has no deterministic fused instruction.
     MulAdd(L, L, L),
+    /// Negative multiply and add: `c - a * b`, one rounding.
+    NegMulAdd(L, L, L),
+    /// Bitwise `a & !b`, preserving mask representation when both operands are masks.
+    BitAndNot(L, L),
+    /// Bitwise `a | !b`, preserving mask representation when both operands are masks.
+    BitOrNot(L, L),
     /// The `If`'s select: the mask picks each lane from the two arms, after
     /// both arms' guards have run.
     Blend {
@@ -45,8 +55,20 @@ pub(crate) enum LaneOp<L, P> {
         base: P,
         index: L,
     },
+    /// 2D clamped read of `base` at `(x, y)` for targets with `MemoryReads::Keep2D`.
+    Gather2D {
+        base: P,
+        x: L,
+        y: L,
+    },
     /// `base[index]` for lane 0's index, in every lane.
     Broadcast {
+        base: P,
+        index: L,
+    },
+    /// Contiguous vector load `[base[i0], ..., base[i0 + L - 1]]` where `i0`
+    /// is lane 0's truncated index, proven in bounds for all `L` lanes.
+    LoadContiguous {
         base: P,
         index: L,
     },
@@ -57,9 +79,8 @@ pub(crate) enum LaneOp<L, P> {
         base: P,
         index: L,
     },
-    /// Each byte of `x`, every one below sixteen, replaced by that byte of
-    /// `table`, a [`LaneOp::TableRow`]. Only a target whose `NATIVE` holds
-    /// `Lookup` is handed one.
+    /// Select bytes of a register. Ordinary lookup indices are below 16.
+    /// A target projection may use the high bit to select a zero byte.
     Shuffle {
         table: L,
         x: L,
@@ -124,6 +145,22 @@ pub(crate) struct LoopScope {
     pub count: Count,
 }
 
+/// The loop handle and loop-carried state opened at a loop header.
+pub(crate) struct LoopHeader<H, C, S> {
+    pub head: H,
+    pub counter: C,
+    pub state: S,
+}
+
+pub(crate) type ColumnsLoop<S> =
+    LoopHeader<<S as Selection>::Loop, <S as Selection>::Index, <S as Selection>::Pointer>;
+pub(crate) type CountedLoop<S> =
+    LoopHeader<<S as Selection>::Loop, <S as Selection>::Index, <S as Selection>::Lane>;
+pub(crate) type FoldLoop<S> =
+    LoopHeader<<S as Selection>::Loop, <S as Selection>::Lane, <S as Selection>::Lane>;
+pub(crate) type ProductLoop<S> =
+    LoopHeader<<S as Selection>::Loop, <S as Selection>::Lane, Vec<<S as Selection>::Lane>>;
+
 /// How many times a loop's body runs, as far as the program says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Count {
@@ -144,7 +181,10 @@ pub(crate) trait Selection: Sized {
     type Pointer: Copy;
     type Arm;
     type Loop;
-    const COLUMN_BATCHES: u32 = 1;
+    /// Only a target supporting grouped stores can interleave independent batches.
+    fn column_batches(&self, _batches: u32, _definitions: usize, _arms: usize) -> u32 {
+        1
+    }
     /// The optional word ops (`Lookup`, `Popcount`, `UAddSat`, the bit matrix
     /// products) every machine this target names has an instruction for.
     /// [`Selection::lane`] is never handed one outside it, but for what a CPU's
@@ -157,12 +197,64 @@ pub(crate) trait Selection: Sized {
     fn advance(&mut self, index: Self::Index, stride: u32) -> Self::Index;
     fn context(&mut self, slot: u32) -> Result<Self::Pointer, CompileError>;
     fn table(&mut self, slot: u16) -> Result<Self::Pointer, CompileError>;
+    /// Extra loop-carried vector on a scheduled sweep. Only needed by
+    /// selectors that advertise mixed-width induction.
+    fn carry_lane(&mut self, _lane: Self::Lane) {
+        panic!("selector has no vector induction")
+    }
+    fn take_lane(&mut self) -> Self::Lane {
+        panic!("selector has no vector induction")
+    }
+    fn byte_indices(
+        &mut self,
+        _bytes: crate::packed::register_map::Mask,
+    ) -> Result<Self::Lane, CompileError> {
+        panic!("selector cannot materialize byte indices")
+    }
+    fn half(
+        &mut self,
+        _op: crate::program::half::Op,
+        _x: Self::Lane,
+        _y: Self::Lane,
+    ) -> Result<Self::Lane, CompileError> {
+        panic!("narrow schedule reached an unsupported selector")
+    }
     fn lane(&mut self, op: LaneOp<Self::Lane, Self::Pointer>) -> Result<Self::Lane, CompileError>;
+    /// Select a lane op with target-agnostic consumer information from the
+    /// schedule. Backends that defer single-use definitions override this;
+    /// others inherit [`Self::lane`].
+    fn lane_with_use(
+        &mut self,
+        op: LaneOp<Self::Lane, Self::Pointer>,
+        _use_kind: UseKind,
+    ) -> Result<Self::Lane, CompileError> {
+        self.lane(op)
+    }
+    fn call(
+        &mut self,
+        _key: pixelflow_ir::KernelKey,
+        _x: Self::Lane,
+        _y: Self::Lane,
+    ) -> Result<Self::Lane, CompileError> {
+        panic!("backend has no batch call ABI")
+    }
+    fn argument(&mut self, _axis: u8) -> Self::Lane {
+        panic!("backend has no batch argument ABI")
+    }
     fn constant_is_rematerializable(&self) -> bool;
-    fn open_arm(&mut self, scope: Scope, cond: Self::Lane, arm: IfArm) -> Self::Arm;
+    fn open_arm(
+        &mut self,
+        scope: Scope,
+        cond: Self::Lane,
+        arm: IfArm,
+    ) -> Result<Self::Arm, CompileError>;
     fn close_arm(&mut self, past: Self::Arm);
     /// An index-only loop for an outer sweep or for a strided inner store.
-    fn begin_sweep(&mut self, scope: LoopScope, index: Self::Index) -> (Self::Loop, Self::Index);
+    fn begin_sweep(
+        &mut self,
+        scope: LoopScope,
+        index: Self::Index,
+    ) -> Result<(Self::Loop, Self::Index), CompileError>;
     /// Address of one SIMD batch on a caller-supplied pitch.
     fn output(&mut self, row: Self::Index, col: Self::Index) -> Self::Pointer;
     /// Contiguous inner batches also carry the output cursor across trips.
@@ -171,29 +263,52 @@ pub(crate) trait Selection: Sized {
         scope: LoopScope,
         row: Self::Index,
         index: Self::Index,
-    ) -> (Self::Loop, Self::Index, Self::Pointer);
-    fn store(&mut self, pointer: Self::Pointer, values: &[Self::Lane], lanes: u32)
-    -> Self::Pointer;
+    ) -> Result<ColumnsLoop<Self>, CompileError>;
+    fn store(
+        &mut self,
+        pointer: Self::Pointer,
+        values: &[Self::Lane],
+        lanes: u32,
+    ) -> Result<Self::Pointer, CompileError>;
     fn repeat(
         &mut self,
         head: Self::Loop,
         step: Self::Index,
         end: Self::Index,
         cursor: Option<Self::Pointer>,
-    );
+    ) -> Result<(), CompileError>;
+    fn begin_counted(
+        &mut self,
+        _scope: LoopScope,
+        _start: Self::Index,
+        _identity: Self::Lane,
+    ) -> Result<CountedLoop<Self>, CompileError> {
+        unreachable!("target has no counted reduction")
+    }
+    fn next_counted(
+        &mut self,
+        _head: Self::Loop,
+        _remaining: core::ops::Range<Self::Index>,
+        _sum: Self::Lane,
+    ) -> Result<(), CompileError> {
+        unreachable!("target has no counted reduction")
+    }
+    fn fold_coordinate(&mut self, _index: Self::Index) -> Result<Self::Lane, CompileError> {
+        unreachable!("target has no counted reduction")
+    }
     fn begin_fold(
         &mut self,
         scope: LoopScope,
         start: Self::Lane,
         identity: Self::Lane,
-    ) -> (Self::Loop, Self::Lane, Self::Lane);
+    ) -> Result<FoldLoop<Self>, CompileError>;
     fn begin_product(
         &mut self,
         _scope: LoopScope,
         _start: Self::Lane,
         _identity: Self::Lane,
         _count: usize,
-    ) -> (Self::Loop, Self::Lane, Vec<Self::Lane>) {
+    ) -> Result<ProductLoop<Self>, CompileError> {
         unreachable!("target does not request products")
     }
     fn next_product(
@@ -202,10 +317,16 @@ pub(crate) trait Selection: Sized {
         _done: Self::Lane,
         _step: Self::Lane,
         _sums: &[Self::Lane],
-    ) {
+    ) -> Result<(), CompileError> {
         unreachable!("target does not request products")
     }
-    fn next_fold(&mut self, head: Self::Loop, done: Self::Lane, step: Self::Lane, sum: Self::Lane);
+    fn next_fold(
+        &mut self,
+        head: Self::Loop,
+        done: Self::Lane,
+        step: Self::Lane,
+        sum: Self::Lane,
+    ) -> Result<(), CompileError>;
     fn finish(self, scheduled: Vec<u64>, batches: u32) -> Self::Output;
 }
 
@@ -225,8 +346,21 @@ impl<B: Selection> Pass for Select<B> {
     ///
     /// [`CompileError::BudgetExceeded`] when the backend refuses a constant.
     fn run(self, scoped: ScopedSchedule<Flow>) -> Result<B::Output, CompileError> {
+        let mut streams = scoped
+            .folds
+            .iter()
+            .filter_map(|f| f.analysis.narrow.as_ref()?.stream.as_ref());
+        let stream = streams.next();
+        assert!(
+            streams.next().is_none(),
+            "a plane can carry only one induction stream"
+        );
         let mut selector = Selector {
+            stream,
+            current: None,
             scoped: &scoped,
+            splats: BTreeMap::new(),
+            indices: BTreeMap::new(),
             b: self.0,
             frames: Vec::new(),
             binders: Vec::new(),
@@ -234,6 +368,26 @@ impl<B: Selection> Pass for Select<B> {
             batches: 1,
             scheduled: alloc::vec![0; scoped.folds.len() + 1],
         };
+        for plan in scoped
+            .folds
+            .iter()
+            .filter_map(|f| f.analysis.narrow.as_ref())
+        {
+            for mask in plan.selectors() {
+                if let alloc::collections::btree_map::Entry::Vacant(entry) =
+                    selector.indices.entry(mask)
+                {
+                    entry.insert(selector.b.byte_indices(mask)?);
+                    selector.scheduled[scope_ix(Scope::Body)] += 1;
+                }
+            }
+            for k in plan.constants() {
+                let c = selector.constant(Lit::Int(i32::from(k)))?;
+                let s = selector.b.half(crate::program::half::Op::Broadcast, c, c)?;
+                selector.scheduled[scope_ix(Scope::Body)] += 1;
+                selector.splats.insert(k, s);
+            }
+        }
         selector.scope(Scope::Body, None)?;
         Ok(selector.b.finish(selector.scheduled, selector.batches))
     }
@@ -244,6 +398,10 @@ type BoundValue<B> = Binding<<B as Selection>::Lane, <B as Selection>::Index>;
 /// The loop nest as it is entered: one binding frame per open scope, and the
 /// binders and loops the code being selected is inside.
 struct Selector<'s, B: Selection> {
+    stream: Option<&'s crate::program::half::Induction>,
+    current: Option<B::Lane>,
+    splats: BTreeMap<u16, B::Lane>,
+    indices: BTreeMap<crate::packed::register_map::Mask, B::Lane>,
     scoped: &'s ScopedSchedule<Flow>,
     b: B,
     /// Values by name, one frame per open scope, innermost last. Sibling folds
@@ -262,6 +420,8 @@ struct Selector<'s, B: Selection> {
 #[derive(Clone, Copy)]
 enum Binding<L, I> {
     Index(I),
+    /// Exact through the final trip. A sweep index has no such guarantee.
+    FoldIndex(I),
     Sample(L),
 }
 
@@ -364,17 +524,7 @@ impl<B: Selection> Selector<'_, B> {
         Ok(match masks {
             [Some(a), None] => (a, IfArm::True),
             [None, Some(b)] => (b, IfArm::False),
-            [Some(a), Some(b)] => {
-                let ones = self.constant(Lit::Mask(true))?;
-                (
-                    self.lane(LaneOp::Blend {
-                        cond: b,
-                        if_true: a,
-                        if_false: ones,
-                    })?,
-                    IfArm::True,
-                )
-            }
+            [Some(a), Some(b)] => (self.lane(LaneOp::BitOrNot(a, b))?, IfArm::True),
             [None, None] => unreachable!("empty demand union"),
         })
     }
@@ -399,7 +549,7 @@ impl<B: Selection> Selector<'_, B> {
                 continue;
             };
             match item {
-                Item::Def(at) => self.definition(scope, &schedule[at])?,
+                Item::Def(at) => self.definition(scope, &schedule[at], flow.use_kind(at))?,
                 Item::Arm(arm) => {
                     let arm = &flow.arms[arm];
                     if !arm.needs_guard(schedule, self.b.cost_vector()) {
@@ -407,7 +557,7 @@ impl<B: Selection> Selector<'_, B> {
                         continue;
                     }
                     let (cond, polarity) = self.guard(&arm.guard, None)?;
-                    let past = self.b.open_arm(scope, cond, polarity);
+                    let past = self.b.open_arm(scope, cond, polarity)?;
                     open.push((arm.items.iter(), Some(past)));
                 }
             }
@@ -432,7 +582,7 @@ impl<B: Selection> Selector<'_, B> {
         } = group;
         let mut batches: Vec<_> = (0..factor)
             .map(|i| {
-                let column = if i == 0 {
+                let column = if i == 0 || self.stream.is_some_and(|s| !s.needs_batch_index) {
                     index
                 } else {
                     let offset = self
@@ -451,18 +601,87 @@ impl<B: Selection> Selector<'_, B> {
         if self.scoped.product.is_some() {
             self.product_body(j, binder, &mut batches)?;
         } else {
+            use crate::program::half::{Action, Input, Op};
+            let mut narrow = BTreeMap::new();
             for item in &flow.items {
-                for (column, frame) in &mut batches {
-                    self.binders.push((binder, Binding::Index(*column)));
-                    self.frames.push(core::mem::replace(frame, Frame::new()));
-                    match *item {
-                        Item::Def(at) => self.definition(scope, &fold.schedule[at])?,
-                        Item::Arm(_) => {
-                            self.items(scope, &fold.schedule, flow, core::slice::from_ref(item))?
+                let step = flow.narrow.as_ref().and_then(|plan| {
+                    let Item::Def(at) = *item else {
+                        panic!("guard in mixed-width region")
+                    };
+                    let v = fold.schedule[at].value;
+                    plan.actions.get(&v).map(|&act| (plan, v, act))
+                });
+                if matches!(step, None | Some((_, _, Action::Enter))) {
+                    for (column, frame) in &mut batches {
+                        self.binders.push((binder, Binding::Index(*column)));
+                        self.frames.push(core::mem::replace(frame, Frame::new()));
+                        match *item {
+                            Item::Def(at) => {
+                                self.definition(scope, &fold.schedule[at], flow.use_kind(at))?
+                            }
+                            Item::Arm(_) => self.items(
+                                scope,
+                                &fold.schedule,
+                                flow,
+                                core::slice::from_ref(item),
+                            )?,
+                        }
+                        *frame = self.frames.pop().expect("batch frame");
+                        self.binders.pop();
+                    }
+                }
+                if let Some((plan, v, act)) = step {
+                    assert_eq!(batches.len(), 2);
+                    let arg = |input: Input| match input {
+                        Input::Value(id) => narrow[&id],
+                        Input::Constant(k) => self.splats[&k],
+                    };
+                    let (op, x, y) = match act {
+                        Action::Induction => (
+                            Op::Min,
+                            self.current.expect("missing induction parameter"),
+                            self.splats[&plan.stream.as_ref().expect("induction plan").limit],
+                        ),
+                        Action::Fused => continue,
+                        Action::Enter => (
+                            plan.route.enter,
+                            batches[0].1.lanes[&v],
+                            batches[1].1.lanes[&v],
+                        ),
+                        Action::Scaled(input, n) => {
+                            for (_, frame) in &mut batches {
+                                let x = frame
+                                    .lanes
+                                    .get(&input)
+                                    .copied()
+                                    .unwrap_or_else(|| self.lookup(input));
+                                let word = self.b.half(Op::Quantize(n), x, x)?;
+                                self.scheduled[scope_ix(scope)] += 1;
+                                assert!(frame.lanes.insert(v, word).is_none());
+                            }
+                            (
+                                plan.route.enter,
+                                batches[0].1.lanes[&v],
+                                batches[1].1.lanes[&v],
+                            )
+                        }
+                        Action::Compute(op, x, y) => (op, arg(x), arg(y)),
+                    };
+                    let value = self.narrow(op, x, y)?;
+                    self.scheduled[scope_ix(scope)] += op.instructions();
+                    assert!(narrow.insert(v, value).is_none());
+                    if plan.exports.contains(&v) {
+                        for ((_, frame), exit) in batches.iter_mut().zip(plan.route.exit) {
+                            let high = if plan.route.with_constant {
+                                self.splats[&plan.fill[&v]]
+                            } else {
+                                value
+                            };
+                            let expanded = self.narrow(exit, value, high)?;
+                            self.scheduled[scope_ix(scope)] += exit.instructions();
+                            assert!(frame.lanes.insert(v, expanded).is_none());
                         }
                     }
-                    *frame = self.frames.pop().expect("batch frame");
-                    self.binders.pop();
                 }
             }
         }
@@ -510,17 +729,12 @@ impl<B: Selection> Selector<'_, B> {
                             (IfArm::True, Some(parent)) => {
                                 self.binary(BinaryOp::BitAnd, parent, cond)?
                             }
-                            (IfArm::False, parent) => {
-                                let zero = self.constant(Lit::Real(0.0))?;
-                                let enabled = match parent {
-                                    Some(v) => v,
-                                    None => self.constant(Lit::Mask(true))?,
-                                };
-                                self.lane(LaneOp::Blend {
-                                    cond,
-                                    if_true: zero,
-                                    if_false: enabled,
-                                })?
+                            (IfArm::False, Some(parent)) => {
+                                self.lane(LaneOp::BitAndNot(parent, cond))?
+                            }
+                            (IfArm::False, None) => {
+                                let ones = self.constant(Lit::Mask(true))?;
+                                self.lane(LaneOp::BitAndNot(ones, cond))?
                             }
                         };
                         active.push(next);
@@ -529,9 +743,9 @@ impl<B: Selection> Selector<'_, B> {
                             Some(prev) => self.binary(BinaryOp::BitOr, prev, next)?,
                         });
                     }
-                    let past = self
-                        .b
-                        .open_arm(scope, mask.expect("nonempty product"), IfArm::True);
+                    let past =
+                        self.b
+                            .open_arm(scope, mask.expect("nonempty product"), IfArm::True)?;
                     open.push((arm.items.iter(), Some(past), active));
                 }
                 Item::Def(at) => {
@@ -555,7 +769,11 @@ impl<B: Selection> Selector<'_, B> {
                         self.scheduled[scope_ix(scope)] += 1;
                         let start = self.constant(Lit::Real(lo as f32))?;
                         let identity = self.constant(source.monoid().identity())?;
-                        let (head, lane, acc) = self.b.begin_product(
+                        let LoopHeader {
+                            head,
+                            counter: lane,
+                            state: acc,
+                        } = self.b.begin_product(
                             LoopScope {
                                 fold: child,
                                 parent: scope,
@@ -564,7 +782,7 @@ impl<B: Selection> Selector<'_, B> {
                             start,
                             identity,
                             batches.len(),
-                        );
+                        )?;
                         self.binders.push((source.binder(), Binding::Sample(lane)));
                         self.product_body(child, binder, batches)?;
                         self.binders.pop();
@@ -578,12 +796,20 @@ impl<B: Selection> Selector<'_, B> {
                         let step = self.binary(BinaryOp::Add, lane, stride)?;
                         let end = self.constant(Lit::Real(hi as f32))?;
                         let done = self.lane(LaneOp::Compare(CompareOp::Ge, step, end))?;
-                        self.b.next_product(head, done, step, &sums);
+                        self.b.next_product(head, done, step, &sums)?;
 
                         continue;
                     }
                     let shared = d.variance.is_invariant_in(binder.var())
                         && !matches!(d.op, ScheduledOp::Seq(..) | ScheduledOp::Write { .. });
+                    // When one evaluation feeds multiple product batches, its
+                    // lane is copied into every batch frame and must not stay
+                    // deferred as a single-use op.
+                    let use_kind = if shared && batches.len() > 1 {
+                        UseKind::Shared
+                    } else {
+                        fold.analysis.use_kind(at)
+                    };
                     let mut common = None;
                     for (column, outer) in batches.iter_mut() {
                         if let Some(lane) = common {
@@ -592,7 +818,7 @@ impl<B: Selection> Selector<'_, B> {
                         }
                         self.binders.push((binder, Binding::Index(*column)));
                         self.frames.push(core::mem::replace(outer, Frame::new()));
-                        self.definition(scope, d)?;
+                        self.definition(scope, d, use_kind)?;
                         *outer = self.frames.pop().expect("column frame");
                         if shared {
                             common = Some(outer.lanes[&d.value]);
@@ -607,7 +833,15 @@ impl<B: Selection> Selector<'_, B> {
 
     /// Select `def`, a def of `scope`'s schedule, and bind the value it
     /// defines.
-    fn definition(&mut self, scope: Scope, def: &Def) -> Result<(), CompileError> {
+    fn definition(
+        &mut self,
+        scope: Scope,
+        def: &Def,
+        use_kind: UseKind,
+    ) -> Result<(), CompileError> {
+        if self.stream.is_some_and(|s| s.skip.contains(&def.value)) {
+            return Ok(());
+        }
         let scoped = self.scoped;
         // A sequence and a binder's alias select nothing; a `Reduce`
         // counts once it is known to open a loop; a constant counts only
@@ -656,34 +890,50 @@ impl<B: Selection> Selector<'_, B> {
             ScheduledOp::Var(binder) => match self.binder(*binder) {
                 Binding::Sample(value) => value,
                 Binding::Index(index) => self.b.coordinate(index),
+                Binding::FoldIndex(index) => self.b.fold_coordinate(index)?,
             },
             ScheduledOp::Const(value) => {
-                let lane = self.lane(LaneOp::Const(*value))?;
+                let lane = self.b.lane_with_use(LaneOp::Const(*value), use_kind)?;
                 if !self.b.constant_is_rematerializable() {
                     self.scheduled[scope_ix(scope)] += 1;
                 }
                 lane
             }
-            ScheduledOp::Lanes => self.lane(LaneOp::Lanes)?,
+            ScheduledOp::Lanes => self.b.lane_with_use(LaneOp::Lanes, use_kind)?,
             ScheduledOp::Unary(op, a) => {
                 let a = self.lookup(*a);
-                self.lane(LaneOp::Unary(*op, a))?
+                self.b.lane_with_use(LaneOp::Unary(*op, a), use_kind)?
+            }
+            ScheduledOp::UnaryTranscendental(op, a) => {
+                let a = self.lookup(*a);
+                self.b
+                    .lane_with_use(LaneOp::UnaryTranscendental(*op, a), use_kind)?
             }
             ScheduledOp::Binary(op, a, b) => {
                 let (a, b) = (self.lookup(*a), self.lookup(*b));
-                self.lane(LaneOp::Binary(*op, a, b))?
+                self.b.lane_with_use(LaneOp::Binary(*op, a, b), use_kind)?
+            }
+            ScheduledOp::BinaryTranscendental(op, a, b) => {
+                let (a, b) = (self.lookup(*a), self.lookup(*b));
+                self.b
+                    .lane_with_use(LaneOp::BinaryTranscendental(*op, a, b), use_kind)?
             }
             ScheduledOp::Compare(op, a, b) => {
                 let (a, b) = (self.lookup(*a), self.lookup(*b));
-                self.lane(LaneOp::Compare(*op, a, b))?
+                self.b.lane_with_use(LaneOp::Compare(*op, a, b), use_kind)?
             }
             ScheduledOp::ShiftImm(op, a, amount) => {
                 let a = self.lookup(*a);
-                self.lane(LaneOp::Shift(*op, a, *amount))?
+                self.b
+                    .lane_with_use(LaneOp::Shift(*op, a, *amount), use_kind)?
             }
             ScheduledOp::MulAdd(a, b, c) => {
                 let (a, b, c) = (self.lookup(*a), self.lookup(*b), self.lookup(*c));
-                self.lane(LaneOp::MulAdd(a, b, c))?
+                self.b.lane_with_use(LaneOp::MulAdd(a, b, c), use_kind)?
+            }
+            ScheduledOp::NegMulAdd(a, b, c) => {
+                let (a, b, c) = (self.lookup(*a), self.lookup(*b), self.lookup(*c));
+                self.b.lane_with_use(LaneOp::NegMulAdd(a, b, c), use_kind)?
             }
             ScheduledOp::If(cond, if_true, if_false) => {
                 let (cond, if_true, if_false) = (
@@ -691,12 +941,20 @@ impl<B: Selection> Selector<'_, B> {
                     self.lookup(*if_true),
                     self.lookup(*if_false),
                 );
-                self.lane(LaneOp::Blend {
-                    cond,
-                    if_true,
-                    if_false,
-                })?
+                self.b.lane_with_use(
+                    LaneOp::Blend {
+                        cond,
+                        if_true,
+                        if_false,
+                    },
+                    use_kind,
+                )?
             }
+            ScheduledOp::Call(key, x, y) => {
+                let (x, y) = (self.lookup(*x), self.lookup(*y));
+                self.b.call(*key, x, y)?
+            }
+            ScheduledOp::Argument(axis) => self.b.argument(*axis),
             ScheduledOp::Table(slot) => {
                 let pointer = self.b.table(*slot)?;
                 self.frame().pointers.insert(def.value, pointer);
@@ -709,68 +967,93 @@ impl<B: Selection> Selector<'_, B> {
             }
             ScheduledOp::Uniform(base, element) => {
                 let base = self.pointer(*base);
-                self.lane(LaneOp::Uniform {
-                    base,
-                    element: *element,
-                })?
+                self.b.lane_with_use(
+                    LaneOp::Uniform {
+                        base,
+                        element: *element,
+                    },
+                    use_kind,
+                )?
             }
             ScheduledOp::Gather(index, base) => {
                 let (base, index) = (self.pointer(*base), self.lookup(*index));
-                self.lane(LaneOp::Gather { base, index })?
+                self.b
+                    .lane_with_use(LaneOp::Gather { base, index }, use_kind)?
+            }
+            ScheduledOp::Gather2D(x, y, base) => {
+                let (base, x, y) = (self.pointer(*base), self.lookup(*x), self.lookup(*y));
+                self.b
+                    .lane_with_use(LaneOp::Gather2D { base, x, y }, use_kind)?
             }
             ScheduledOp::Broadcast(index, base) => {
                 let (base, index) = (self.pointer(*base), self.lookup(*index));
-                self.lane(LaneOp::Broadcast { base, index })?
+                self.b
+                    .lane_with_use(LaneOp::Broadcast { base, index }, use_kind)?
+            }
+            ScheduledOp::LoadContiguous(index, base) => {
+                let (base, index) = (self.pointer(*base), self.lookup(*index));
+                self.b
+                    .lane_with_use(LaneOp::LoadContiguous { base, index }, use_kind)?
             }
             ScheduledOp::TableRow(index, base) => {
                 let (base, index) = (self.pointer(*base), self.lookup(*index));
-                self.lane(LaneOp::TableRow { base, index })?
+                self.b
+                    .lane_with_use(LaneOp::TableRow { base, index }, use_kind)?
             }
             ScheduledOp::Shuffle(table, x) => {
                 let (table, x) = (self.lookup(*table), self.lookup(*x));
-                self.lane(LaneOp::Shuffle { table, x })?
+                self.b
+                    .lane_with_use(LaneOp::Shuffle { table, x }, use_kind)?
             }
             ScheduledOp::Popcount(x) => {
                 let x = self.lookup(*x);
-                self.lane(LaneOp::Popcount(x))?
+                self.b.lane_with_use(LaneOp::Popcount(x), use_kind)?
             }
             ScheduledOp::SaturatingAdd(a, b) => {
                 let (a, b) = (self.lookup(*a), self.lookup(*b));
-                self.lane(LaneOp::SaturatingAdd(a, b))?
+                self.b
+                    .lane_with_use(LaneOp::SaturatingAdd(a, b), use_kind)?
             }
             ScheduledOp::MatrixRows(pair, m0, m1) => {
                 let (pair, m0, m1) = (*pair, self.lookup(*m0), self.lookup(*m1));
-                self.lane(LaneOp::MatrixRows { pair, m0, m1 })?
+                self.b
+                    .lane_with_use(LaneOp::MatrixRows { pair, m0, m1 }, use_kind)?
             }
             ScheduledOp::MatrixProduct(rows, x) => {
                 let (rows, x) = (self.lookup(*rows), self.lookup(*x));
-                self.lane(LaneOp::MatrixProduct { rows, x })?
+                self.b
+                    .lane_with_use(LaneOp::MatrixProduct { rows, x }, use_kind)?
             }
             ScheduledOp::LanewiseMatrixProduct(low, high, x) => {
                 let [low, high, x] = [low, high, x].map(|&id| self.lookup(id));
-                self.lane(LaneOp::LanewiseMatrixProduct { low, high, x })?
+                self.b
+                    .lane_with_use(LaneOp::LanewiseMatrixProduct { low, high, x }, use_kind)?
             }
             ScheduledOp::NibbleColumns(join, word) => {
                 let word = self.lookup(*word);
-                self.lane(LaneOp::NibbleColumns(*join, word))?
+                self.b
+                    .lane_with_use(LaneOp::NibbleColumns(*join, word), use_kind)?
             }
             ScheduledOp::NibbleProduct(join, low, high, x) => {
                 let [low, high, x] = [low, high, x].map(|&id| self.lookup(id));
-                self.lane(LaneOp::NibbleProduct {
-                    join: *join,
-                    low,
-                    high,
-                    x,
-                })?
+                self.b.lane_with_use(
+                    LaneOp::NibbleProduct {
+                        join: *join,
+                        low,
+                        high,
+                        x,
+                    },
+                    use_kind,
+                )?
             }
         };
         self.bind(def.value, value);
         Ok(())
     }
 
-    /// Lattice sweeps count exact indices. A kernel reduction still carries
-    /// its sample-domain binder and monoidal accumulator, including when
-    /// either bound comes from a lane of an enclosing scope.
+    /// Sweeps count exact indices. Each reduction carries its monoidal
+    /// accumulator and the counter specified by its schedule. A dynamic
+    /// endpoint always retains the sample-domain binder.
     fn fold(
         &mut self,
         parent: Scope,
@@ -820,29 +1103,54 @@ impl<B: Selection> Selector<'_, B> {
                         }
                         _ => None,
                     });
+                let outer = self.current;
+                if let Some(s) = self.stream {
+                    self.b
+                        .carry_lane(outer.unwrap_or_else(|| self.indices[&s.seed]));
+                }
                 let (head, step, args) =
                     if let Some((row, _, lanes)) = store.filter(|(_, col, _)| *col == binder) {
                         let row = self.binder(row).index();
                         let batches = (end - start) / stride;
                         // The remainder has its own one-trip scope. Keep nested
                         // reductions single so their loops and feedback stay intact.
-                        let factor = if let Some(product) = &self.scoped.product {
+                        // A priced projection fixes both source vectors and the order of
+                        // their inverse projections. Ordinary columns still choose freely.
+                        let factor = if let Some(plan) = &self.scoped.folds[j].analysis.narrow {
+                            let width = plan.route.exit.len() as u32;
+                            assert!(self.scoped.product.is_none() && batches.is_multiple_of(width));
+                            width
+                        } else if let Some(product) = &self.scoped.product {
                             product.offsets().len() as u32
-                        } else if batches.is_multiple_of(B::COLUMN_BATCHES)
-                            && !self.scoped.folds[j]
-                                .schedule
-                                .iter()
-                                .any(|def| matches!(def.op, ScheduledOp::Reduce { .. }))
-                        {
-                            B::COLUMN_BATCHES
                         } else {
-                            1
+                            let fold = &self.scoped.folds[j];
+                            if batches == 1
+                                || fold
+                                    .schedule
+                                    .iter()
+                                    .any(|d| matches!(d.op, ScheduledOp::Reduce { .. }))
+                            {
+                                1
+                            } else {
+                                self.b.column_batches(
+                                    batches,
+                                    fold.schedule.len(),
+                                    fold.analysis.arms.len(),
+                                )
+                            }
                         };
-                        let (head, index, cursor) = self.b.begin_columns(
+                        let LoopHeader {
+                            head,
+                            counter: index,
+                            state: cursor,
+                        } = self.b.begin_columns(
                             scope(Count::Exact(u64::from(batches / factor))),
                             row,
                             seed,
-                        );
+                        )?;
+                        if self.stream.is_some() {
+                            self.current = Some(self.b.take_lane());
+                        }
                         let values = self.columns(
                             j,
                             body,
@@ -853,12 +1161,15 @@ impl<B: Selection> Selector<'_, B> {
                                 factor,
                             },
                         )?;
-                        let cursor = self.b.store(cursor, &values, lanes);
+                        let cursor = self.b.store(cursor, &values, lanes)?;
                         let step = self.b.advance(index, stride * factor);
                         (head, step, Some(cursor))
                     } else {
                         let trips = range.expect("literal sweep bounds").trips;
-                        let (head, index) = self.b.begin_sweep(scope(Count::Exact(trips)), seed);
+                        let (head, index) = self.b.begin_sweep(scope(Count::Exact(trips)), seed)?;
+                        if self.stream.is_some() {
+                            self.current = Some(self.b.take_lane());
+                        }
                         self.binders.push((binder, Binding::Index(index)));
                         let value = self.scope(Scope::Fold(j), store.map(|_| body))?;
                         self.binders.pop();
@@ -869,44 +1180,87 @@ impl<B: Selection> Selector<'_, B> {
                                 cursor,
                                 &[value.expect("inner row must produce a batch")],
                                 lanes,
-                            );
+                            )?;
                         }
                         let step = self.b.advance(index, stride);
                         (head, step, None)
                     };
-                self.b.repeat(head, step, limit, args);
+                if let Some(s) = self.stream {
+                    let k = self.splats[&s.step[j]];
+                    let v = self.current.expect("sweep parameter");
+                    let next = self.b.half(crate::program::half::Op::Add, v, k)?;
+                    self.scheduled[scope_ix(Scope::Fold(j))] += 1;
+                    self.b.carry_lane(next);
+                    self.current = outer;
+                }
+                self.b.repeat(head, step, limit, args)?;
                 None
             }
             Looping::Fold(fold) => {
-                let seed = self.bound(lo)?;
-                // A dynamic -0 lower bound must start at the same +0 as a literal.
-                let start = match lo {
-                    Bound::Lit(_) => seed,
-                    Bound::Value(_) => {
-                        let zero = self.constant(Lit::Real(0.0))?;
-                        self.binary(BinaryOp::Add, seed, zero)?
-                    }
+                let (head, sample, acc) = if self.scoped.folds[j].analysis.index_counter {
+                    let r = range.expect("only a literal range can carry an index");
+                    assert_eq!(r.stride, UNIT_STRIDE, "nonunit index reduction");
+                    let start =
+                        u32::try_from(lo.lit().expect("literal start")).expect("exact fold");
+                    let index = self.b.index(start);
+                    let identity = self.constant(fold.monoid().identity())?;
+                    let LoopHeader {
+                        head,
+                        counter: i,
+                        state: acc,
+                    } = self
+                        .b
+                        .begin_counted(scope(Count::Exact(r.trips)), index, identity)?;
+                    (head, Binding::FoldIndex(i), acc)
+                } else {
+                    let seed = self.bound(lo)?;
+                    // A dynamic -0 must start at the same +0 as a literal.
+                    let start = match lo {
+                        Bound::Lit(_) => seed,
+                        Bound::Value(_) => {
+                            let zero = self.constant(Lit::Real(0.0))?;
+                            self.binary(BinaryOp::Add, seed, zero)?
+                        }
+                    };
+                    let identity = self.constant(fold.monoid().identity())?;
+                    let count = match range {
+                        Some(range) => Count::Exact(range.trips),
+                        None => {
+                            Count::Unknown(FoldHeader::new(fold, lo.map(|_| ()), hi.map(|_| ())))
+                        }
+                    };
+                    let LoopHeader {
+                        head,
+                        counter: i,
+                        state: acc,
+                    } = self.b.begin_fold(scope(count), start, identity)?;
+                    (head, Binding::Sample(i), acc)
                 };
-                let identity = self.constant(fold.monoid().identity())?;
-                let count = match range {
-                    Some(range) => Count::Exact(range.trips),
-                    None => Count::Unknown(FoldHeader::new(fold, lo.map(|_| ()), hi.map(|_| ()))),
-                };
-                let (head, lane, acc) = self.b.begin_fold(scope(count), start, identity);
-                self.binders.push((fold.binder(), Binding::Sample(lane)));
+                self.binders.push((fold.binder(), sample));
                 let value = self
                     .scope(Scope::Fold(j), Some(body))?
                     .expect("reduction body");
                 self.binders.pop();
-
                 let sum = self.combine(fold, acc, value)?;
-                let stride = self.constant(Lit::Real(
-                    range.map_or(UNIT_STRIDE, |range| range.stride) as f32,
-                ))?;
-                let step = self.binary(BinaryOp::Add, lane, stride)?;
-                let end = self.bound(hi)?;
-                let done = self.lane(LaneOp::Compare(CompareOp::Ge, step, end))?;
-                self.b.next_fold(head, done, step, sum);
+                match sample {
+                    Binding::FoldIndex(i) => {
+                        let step = self.b.advance(i, 1);
+                        let end = self.b.index(
+                            u32::try_from(hi.lit().expect("literal end")).expect("exact fold"),
+                        );
+                        self.b.next_counted(head, step..end, sum)?;
+                    }
+                    Binding::Sample(lane) => {
+                        let stride = self.constant(Lit::Real(
+                            range.map_or(UNIT_STRIDE, |range| range.stride) as f32,
+                        ))?;
+                        let step = self.binary(BinaryOp::Add, lane, stride)?;
+                        let end = self.bound(hi)?;
+                        let done = self.lane(LaneOp::Compare(CompareOp::Ge, step, end))?;
+                        self.b.next_fold(head, done, step, sum)?;
+                    }
+                    Binding::Index(_) => unreachable!("sweep in a reduction"),
+                }
                 Some(sum)
             }
         };
@@ -914,6 +1268,31 @@ impl<B: Selection> Selector<'_, B> {
         Ok(accumulated)
     }
 
+    fn narrow(
+        &mut self,
+        op: crate::program::half::Op,
+        x: B::Lane,
+        y: B::Lane,
+    ) -> Result<B::Lane, CompileError> {
+        let crate::program::half::Op::Tables(t) = op else {
+            return self.b.half(op, x, y);
+        };
+        let mut acc = None;
+        for (table, mask) in [x, y].into_iter().zip(t.masks()) {
+            if let Some(mask) = mask {
+                let value = self.lane(LaneOp::Shuffle {
+                    table,
+                    x: self.indices[&mask],
+                })?;
+                acc = Some(if let Some(old) = acc {
+                    self.lane(LaneOp::Binary(BinaryOp::BitXor, old, value))?
+                } else {
+                    value
+                });
+            }
+        }
+        Ok(acc.expect("nonempty selector product"))
+    }
     fn lane(&mut self, op: LaneOp<B::Lane, B::Pointer>) -> Result<B::Lane, CompileError> {
         self.b.lane(op)
     }

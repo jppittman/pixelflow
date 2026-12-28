@@ -1,9 +1,9 @@
 //! Guided saturation: the same rewrites, in an order a
-//! [`SaturationGuide`] chooses.
+//! [`Policy`] chooses.
 //!
 //! # What a Guide is allowed to do, and why that is the whole safety argument
 //!
-//! A Guide **orders candidates**. It does not construct a
+//! A policy ranks or discards candidates. It does not construct a
 //! [`RewriteAction`](super::rewrite::RewriteAction), does not call `union`,
 //! does not touch `const_fact`, and never sees a mutable e-graph. Every
 //! mutation this loop performs goes through
@@ -38,9 +38,9 @@
 //!    re-fire of an already-installed rewrite, from rules like
 //!    `commutative`/`associative` that carry no "already applied" check).
 //! 3. Scores the survivors in ONE batched
-//!    [`SaturationGuide::score_candidates`] call (binding rule: batch per
+//!    [`Policy::evaluate`] call (binding rule: batch per
 //!    round, no incrementality work).
-//! 4. Ranks them by the guided row (descending guide score by default),
+//! 4. Drops discarded groups and ranks the rest by the guided row (descending guide score by default),
 //!    keeping enumeration order on ties. Checks budget and cap per
 //!    application — finer-grained than the unguided per-sweep check, since
 //!    one guided round can apply many more candidates before its next full
@@ -88,35 +88,32 @@ use super::EClassId;
 use super::candidate::{
     CandidateFeatures, CandidateKey, Firing, REGISTERED_PRIMARY_BUDGET_APPLICATIONS,
 };
-use super::decision::{Policy, Site, guided};
+use super::decision::{Evaluator, Exploration, Site, guided};
 use super::graph::Limits;
 use super::graph::{RewriteTarget, Saturation, SaturationStats, SaturationStop};
+use super::policy::{Candidate, Decision, Policy, SearchContext};
 use super::rules::RuleId;
-use crate::nnue::factored::EMBED_DIM;
-use crate::nnue::guide::{CandidateSummary, SaturationGuide};
-
-/// One deduplicated candidate as the guided order sees it.
-struct Contender {
-    rule: RuleId,
-    class: EClassId,
-    /// Targets sharing the candidate's key.
-    matches: usize,
-    /// Nodes in the matched class.
-    members: usize,
-}
 
 /// Turn guide output into an ordinal loss. This preserves the ordering of
 /// every finite score (including negative scores, subnormals and tied zeros)
 /// without imposing a floating-point scale on the rest of the model.
 fn guided_order(
     scores: &[f32],
-    policy: Policy<'_>,
-    details: impl Fn(usize) -> Contender,
+    super::decision::ExplorationOrder { policy, evaluator }: super::decision::ExplorationOrder<'_>,
+    details: impl Fn(
+        usize,
+    ) -> (
+        RuleId,
+        EClassId,
+        usize,
+        usize,
+        super::decision::focus::Local,
+    ),
 ) -> Vec<usize> {
     for &score in scores {
         assert!(
             score.is_finite(),
-            "SaturationGuide produced a non-finite score ({score})"
+            "Policy produced a non-finite score ({score})"
         );
     }
     let mut order: Vec<usize> = (0..scores.len()).collect();
@@ -125,50 +122,38 @@ fn guided_order(
             .partial_cmp(&scores[a])
             .expect("finite guide scores")
     });
-    if policy.exploration.guided == guided::Weights::BY_SCORE && !policy.trace.enabled() {
-        // This is already the order by the number of strictly higher scores.
-        return order;
-    }
-
-    let mut losses = vec![0; scores.len()];
+    let mut rows = Vec::with_capacity(scores.len());
     let mut ahead = 0;
     for (pos, &i) in order.iter().enumerate() {
         if pos != 0 && scores[i] != scores[order[pos - 1]] {
             ahead = pos;
         }
-        let Contender {
-            rule,
-            class,
-            matches,
-            members,
-        } = details(i);
+        let (rule, class, matches, members, local) = details(i);
         let inputs = guided::Inputs {
             ahead: ahead as u128,
             matches: matches as u128,
-            prior: u128::from(
-                policy
-                    .exploration
-                    .priorities
-                    .get(&rule)
-                    .copied()
-                    .unwrap_or_default(),
-            ),
+            prior: u128::from(policy.priorities.get(&rule).copied().unwrap_or_default()),
             members: members as u128,
         };
-        losses[i] = policy.trace.price(
-            Site::Guided(rule, class),
-            guided::COLUMNS,
+        let site = Site::Guided(rule, super::decision::Group::of(class));
+        rows.push((
+            site,
             inputs.row(),
-            policy.exploration.guided.row(),
-        );
+            local.row(site, guided::COLUMNS, policy.guided.row()),
+        ));
     }
-    // Enumeration order, even when a custom row cancels the guide's preference.
-    order.sort_unstable_by_key(|&i| (losses[i], i));
-    order
+    // Rows are in guide order. Break equal priorities in enumeration order.
+    let mut ranked: Vec<_> = evaluator
+        .schedule(guided::COLUMNS, &rows)
+        .into_iter()
+        .zip(order)
+        .collect();
+    ranked.sort_unstable();
+    ranked.into_iter().map(|(_, i)| i).collect()
 }
 
 /// One guided-saturation *episode*: the candidate-key dedup set, the
-/// episode-level feature constant, and the per-rule embedding cache, kept
+/// episode-level expression size, kept
 /// together so a caller that advances the same e-graph through several
 /// successive application budgets — an anytime curve sampled at 25, 50, 100,
 /// … applications ([`super::anytime`]) — sees ONE continuous guided run
@@ -189,10 +174,9 @@ fn guided_order(
 pub(crate) struct GuidedEpisode {
     seen_keys: HashSet<CandidateKey>,
     /// The graph's node count when the episode started, before any guided
-    /// round fired — `CandidateSummary`'s `expr_node_count`, an
+    /// round fired — the initial expression size, an
     /// episode-level constant.
     expr_node_count: Option<usize>,
-    rule_embeds: HashMap<RuleId, [f32; EMBED_DIM]>,
 }
 
 impl GuidedEpisode {
@@ -213,16 +197,17 @@ impl GuidedEpisode {
     ///
     /// # Panics
     ///
-    /// If `guide.score_candidates` returns a different number of scores than
+    /// If `guide.evaluate` returns a different number of scores than
     /// candidates given, or any non-finite score. A guide bug must not
     /// silently corrupt move ordering.
     pub(crate) fn advance(
         &mut self,
         egraph: &mut Saturation,
-        guide: &dyn SaturationGuide,
+        guide: &dyn Policy,
         limits: Limits,
-        policy: Policy<'_>,
+        (policy, evaluator): (&Exploration, &Evaluator),
     ) -> SaturationStats {
+        egraph.set_binding_order(policy, evaluator);
         let max_minted = limits.minted.min(super::graph::HARD_MINTED_LIMIT);
         let application_cap = limits
             .applications
@@ -311,38 +296,61 @@ impl GuidedEpisode {
             }
 
             // Batch-score (never one candidate at a time — binding rule).
-            let summaries: Vec<CandidateSummary> = survivors
+            let candidates: Vec<_> = survivors
                 .iter()
-                .map(|(_, features)| {
-                    let rule = features.key.rule;
-                    // One encode per rule per episode, not per candidate:
-                    // the embedding is a pure function of the rule.
-                    let rule_embed = *self
-                        .rule_embeds
-                        .entry(rule)
-                        .or_insert_with(|| guide.rule_embed(rule));
-                    CandidateSummary::new(features, rule_embed, expr_node_count)
+                .map(|(targets, features)| Candidate {
+                    graph: egraph,
+                    targets,
+                    features,
                 })
                 .collect();
-            let scores = guide.score_candidates(&summaries);
-            assert_eq!(
-                scores.len(),
-                survivors.len(),
-                "SaturationGuide::score_candidates must return exactly one score per candidate \
-                 — got {} scores for {} candidates",
-                scores.len(),
-                survivors.len()
+            let decisions = guide.evaluate(
+                SearchContext {
+                    expression_size: expr_node_count,
+                    applications: ordinal,
+                    application_cap,
+                },
+                &candidates,
             );
-            let order = guided_order(&scores, policy, |i| {
-                let (targets, features) = &survivors[i];
-                let class = targets[0].class_id;
-                Contender {
-                    rule: features.key.rule,
-                    class,
-                    matches: targets.len(),
-                    members: egraph.nodes(class).count(),
-                }
-            });
+            assert_eq!(
+                decisions.len(),
+                survivors.len(),
+                "Policy::evaluate must return one decision per candidate"
+            );
+            // Remove rejected groups before ranking. They receive no ordinal,
+            // consume no application budget, and may be reconsidered next round.
+            let mut scores = Vec::with_capacity(decisions.len());
+            let mut decisions = decisions.into_iter();
+            survivors.retain(
+                |_| match decisions.next().expect("one decision per candidate") {
+                    Decision::Discard => false,
+                    Decision::Explore(score) => {
+                        scores.push(score);
+                        true
+                    }
+                },
+            );
+            if survivors.is_empty() {
+                break SaturationStop::Quiesced;
+            }
+            let order = guided_order(
+                &scores,
+                crate::egraph::decision::ExplorationOrder { policy, evaluator },
+                |i| {
+                    let (targets, features) = &survivors[i];
+                    let class = targets[0].class_id;
+                    (
+                        features.key.rule,
+                        class,
+                        targets.len(),
+                        egraph.nodes(class).count(),
+                        evaluator.local("explore", &|path| {
+                            let graph = egraph.as_frozen();
+                            super::decision::focus::member(graph, graph.node(targets[0].tag), path)
+                        }),
+                    )
+                },
+            );
 
             for idx in order {
                 let (targets, features) = &survivors[idx];
@@ -391,12 +399,9 @@ impl GuidedEpisode {
 mod tests {
     use super::*;
     use crate::egraph::ENode;
-    use crate::egraph::decision::Exploration;
     use crate::egraph::rewrite::Rewrite;
     use crate::egraph::{RuleSet, Saturation};
     use crate::math::algebra::Commutative;
-    use crate::nnue::factored::OpEmbeddings;
-    use crate::nnue::guide::Guide;
     use alloc::boxed::Box;
     use alloc::vec::Vec;
     use pixelflow_ir::OpKind;
@@ -404,9 +409,9 @@ mod tests {
     /// Scores every candidate zero — ordering therefore falls back to the
     /// stable sort's tie-break, i.e. match-enumeration order.
     struct FlatGuide;
-    impl SaturationGuide for FlatGuide {
-        fn score_candidates(&self, candidates: &[CandidateSummary]) -> Vec<f32> {
-            alloc::vec![0.0; candidates.len()]
+    impl Policy for FlatGuide {
+        fn evaluate(&self, _: SearchContext, candidates: &[Candidate<'_>]) -> Vec<Decision> {
+            alloc::vec![Decision::Explore(0.0); candidates.len()]
         }
     }
 
@@ -415,10 +420,10 @@ mod tests {
     struct SpyGuide {
         calls: std::cell::RefCell<Vec<usize>>,
     }
-    impl SaturationGuide for SpyGuide {
-        fn score_candidates(&self, candidates: &[CandidateSummary]) -> Vec<f32> {
+    impl Policy for SpyGuide {
+        fn evaluate(&self, _: SearchContext, candidates: &[Candidate<'_>]) -> Vec<Decision> {
             self.calls.borrow_mut().push(candidates.len());
-            alloc::vec![0.0; candidates.len()]
+            alloc::vec![Decision::Explore(0.0); candidates.len()]
         }
     }
 
@@ -441,20 +446,30 @@ mod tests {
                     .map(|(x, w)| x * u128::from(*w))
                     .sum::<u128>()
             );
-            out.lock()
-                .unwrap()
-                .push((class.index(), obs.inputs.to_vec()));
+            out.lock().unwrap().push((class.0, obs.inputs.to_vec()));
         });
         let a = RuleId::from_label("a");
         let b = RuleId::from_label("b");
-        let info = |i| Contender {
-            rule: if i == 3 { a } else { b },
-            class: EClassId::from_index(i),
-            matches: [1, 1, 1, 5][i],
-            members: 7,
+        let info = |i| {
+            (
+                if i == 3 { a } else { b },
+                EClassId::from_index(i),
+                [1, 1, 1, 5][i],
+                7,
+                Default::default(),
+            )
         };
         let scores = [-0.0, f32::from_bits(1), 0.0, f32::MAX];
-        let order = |m: &SearchModel| guided_order(&scores, m.policy(), info);
+        let order = |m: &SearchModel| {
+            guided_order(
+                &scores,
+                crate::egraph::decision::ExplorationOrder {
+                    policy: &m.exploration,
+                    evaluator: m.evaluator(),
+                },
+                info,
+            )
+        };
         assert_eq!(order(SearchModel::production()), [3, 1, 0, 2]);
         assert_eq!(order(&model), [3, 1, 0, 2]);
         assert_eq!(
@@ -476,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "SaturationGuide produced a non-finite score")]
+    #[should_panic(expected = "Policy produced a non-finite score")]
     fn a_zero_guide_coefficient_cannot_hide_invalid_model_output() {
         let exploration = Exploration {
             guided: guided::Weights::ZERO,
@@ -484,9 +499,9 @@ mod tests {
         };
         guided_order(
             &[f32::NAN],
-            Policy {
-                exploration: &exploration,
-                ..Policy::DEFAULT
+            crate::egraph::decision::ExplorationOrder {
+                policy: &exploration,
+                evaluator: &Evaluator::LINEAR,
             },
             |_| unreachable!(),
         );
@@ -516,7 +531,8 @@ mod tests {
         let xy = eg.add(ENode::apply(OpKind::Add, &[x, y]));
         // Pre-existing commuted form: applying Commutative at `x+y` (or at
         // `y+x`) can only re-derive a node that is already here.
-        eg.add(ENode::apply(OpKind::Add, &[y, x]));
+        let yx = eg.add(ENode::apply(OpKind::Add, &[y, x]));
+        eg.union(xy, yx);
         let zw = eg.add(ENode::apply(OpKind::Add, &[z, w]));
         eg.union(xy, zw);
         eg.rebuild();
@@ -552,7 +568,12 @@ mod tests {
         ] {
             let guide = FlatGuide;
             let mut episode = GuidedEpisode::default();
-            let guided = episode.advance(&mut eg, &guide, generous_limits(), Policy::DEFAULT);
+            let guided = episode.advance(
+                &mut eg,
+                &guide,
+                generous_limits(),
+                (&Exploration::DEFAULT, &Evaluator::LINEAR),
+            );
             assert_eq!(
                 guided.stop,
                 SaturationStop::Quiesced,
@@ -580,7 +601,12 @@ mod tests {
             calls: std::cell::RefCell::new(Vec::new()),
         };
         let mut episode = GuidedEpisode::default();
-        let stats = episode.advance(&mut eg, &guide, generous_limits(), Policy::DEFAULT);
+        let stats = episode.advance(
+            &mut eg,
+            &guide,
+            generous_limits(),
+            (&Exploration::DEFAULT, &Evaluator::LINEAR),
+        );
         assert_eq!(stats.stop, SaturationStop::Quiesced);
         let calls = guide.calls.into_inner();
         assert!(
@@ -604,12 +630,22 @@ mod tests {
             minted: 10_000,
             applications: Some(1),
         };
-        let first = episode.advance(&mut eg, &guide, limits, Policy::DEFAULT);
+        let first = episode.advance(
+            &mut eg,
+            &guide,
+            limits,
+            (&Exploration::DEFAULT, &Evaluator::LINEAR),
+        );
         assert_eq!(first.stop, SaturationStop::ApplicationBudget);
         let after_first = eg.application_count();
         assert_eq!(after_first, 1, "one application, not one *target* count");
 
-        let second = episode.advance(&mut eg, &guide, limits, Policy::DEFAULT);
+        let second = episode.advance(
+            &mut eg,
+            &guide,
+            limits,
+            (&Exploration::DEFAULT, &Evaluator::LINEAR),
+        );
         assert_eq!(
             eg.application_count(),
             2,
@@ -618,33 +654,88 @@ mod tests {
         );
     }
 
-    /// The trait's default `rule_embed` is all-zero, so a guide that does
-    /// not encode rules (every per-rule linear model) needs no boilerplate.
-    /// An NNUE `Guide` with no attached table says the same thing — an
-    /// untrained guide has no encoding — and one with a table says what the
-    /// table says, keyed by identity, never by position.
     #[test]
-    fn rule_embed_defaults_to_zero_and_is_keyed_by_rule_identity() {
-        let rule = RuleId::from_label("commutative(Add)");
-        let other = RuleId::from_label("fma-fusion");
-        assert_eq!(FlatGuide.rule_embed(rule), [0.0; EMBED_DIM]);
-
-        let untrained = Guide::new_random(OpEmbeddings::new_random(3), 5);
-        assert_eq!(
-            untrained.rule_embed(rule),
-            [0.0; EMBED_DIM],
-            "an NNUE guide with no rule table has no encoding to offer"
+    fn template_holes_preserve_aliases_and_discard_spends_nothing() {
+        use super::super::{TemplateRewrite, policy::Change};
+        use pixelflow_ir::ExprArena;
+        struct Reject;
+        impl Policy for Reject {
+            fn evaluate(
+                &self,
+                context: SearchContext,
+                candidates: &[Candidate<'_>],
+            ) -> Vec<Decision> {
+                assert_eq!(context.applications, 0);
+                assert_eq!(candidates.len(), 1);
+                let app = candidates[0].applications().next().expect("missing match");
+                let Change::Template {
+                    pattern,
+                    substitution,
+                } = app.change
+                else {
+                    panic!("expected a template match");
+                };
+                assert_eq!(pattern.entry_at(0).kind(), OpKind::Sub);
+                assert_eq!(pattern.entry_at(1).kind(), OpKind::Add);
+                assert_eq!(substitution, [0, 0]);
+                assert_eq!(app.bindings.len(), 1);
+                vec![Decision::Discard]
+            }
+        }
+        let mut arena = ExprArena::new();
+        let a = arena.push_var(0);
+        let b = arena.push_var(1);
+        let lhs = arena.push_binary(OpKind::Sub, a, b);
+        let neg = arena.push_unary(OpKind::Neg, b);
+        let rhs = arena.push_binary(OpKind::Add, a, neg);
+        let rule = TemplateRewrite::new("sub_to_add_neg", arena, lhs, rhs);
+        let mut graph = Saturation::over(RuleSet::new(vec![Box::new(rule)]));
+        let x = graph.add(ENode::Var(0));
+        graph.add(ENode::apply(OpKind::Sub, &[x, x]));
+        let before = graph.num_classes();
+        let stats = GuidedEpisode::default().advance(
+            &mut graph,
+            &Reject,
+            generous_limits(),
+            (&Exploration::DEFAULT, &Evaluator::LINEAR),
         );
+        assert_eq!(stats.iterations, 1);
+        assert_eq!(graph.application_count(), 0);
+        assert_eq!(graph.num_classes(), before);
+    }
 
-        let mut table = alloc::collections::BTreeMap::new();
-        table.insert(rule, [0.5f32; EMBED_DIM]);
-        let trained = Guide::new_random(OpEmbeddings::new_random(3), 5).with_rule_embeds(table);
-        assert_eq!(trained.rule_embed(rule), [0.5; EMBED_DIM]);
-        assert_eq!(
-            trained.rule_embed(other),
-            [0.0; EMBED_DIM],
-            "a rule absent from the table falls back to the default, never to \
-             another rule's vector"
+    #[test]
+    fn procedural_observations_preserve_all_matches_in_a_group() {
+        use super::super::policy::Change;
+        struct Inspect;
+        impl Policy for Inspect {
+            fn evaluate(&self, _: SearchContext, batch: &[Candidate<'_>]) -> Vec<Decision> {
+                assert_eq!(batch.len(), 1);
+                let sizes: Vec<_> = batch[0]
+                    .applications()
+                    .map(|app| {
+                        let Change::Delta {
+                            matched, created, ..
+                        } = app.change
+                        else {
+                            panic!("expected procedural match")
+                        };
+                        assert_eq!(matched.op, Some(OpKind::Add));
+                        assert!(app.bindings.len() >= 2);
+                        created.len()
+                    })
+                    .collect();
+                assert_eq!(sizes, [0, 0, 1]);
+                vec![Decision::Discard]
+            }
+        }
+        let mut graph = one_class_three_matching_nodes_egraph();
+        let stats = GuidedEpisode::default().advance(
+            &mut graph,
+            &Inspect,
+            generous_limits(),
+            (&Exploration::DEFAULT, &Evaluator::LINEAR),
         );
+        assert_eq!(stats.iterations, 1);
     }
 }

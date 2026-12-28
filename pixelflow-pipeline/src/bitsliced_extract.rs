@@ -24,7 +24,7 @@
 use std::ops::Range;
 
 use pixelflow_core::{Bits, Kernel, Manifold, PlaneRegion, WordParam, WordValues};
-use pixelflow_search::egraph::{CostModel, EClassId, EGraph, ENode, Extraction};
+use pixelflow_search::egraph::native::{CostModel, EClassId, EGraph, ENode, Extraction};
 
 /// Number of `u64` words per bit-sliced lane pack (`8 × 64 = 512` parallel lanes,
 /// mapping directly to 1× AVX-512 `zmm` or 4× NEON `v128` registers).
@@ -448,6 +448,7 @@ impl BitSlicedEGraph {
                 node_children.push(c_start..children_buf.len());
                 let cost = match node {
                     ENode::Op { op, .. } => prior.cost(*op) as i32,
+                    ENode::Derivative { .. } => prior.cost(pixelflow_ir::OpKind::Dwrt) as i32,
                     _ => 0,
                 };
                 node_op_cost.push(cost);
@@ -1663,7 +1664,7 @@ mod tests {
         EGraphPosition, IncrementalEvaluator, LatencyPriorIncremental, Move,
     };
     use pixelflow_ir::{ExprArena, LatticeShape, OpKind};
-    use pixelflow_search::egraph::{Optimizer, Vocabulary, insert};
+    use pixelflow_search::egraph::native::{Optimizer, Vocabulary, insert};
 
     fn rich_saturated_egraph() -> (EGraph, EClassId) {
         let mut a = ExprArena::new();

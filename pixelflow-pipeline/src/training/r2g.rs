@@ -28,7 +28,7 @@
 
 use std::collections::HashMap;
 
-use pixelflow_search::egraph::RuleSet;
+use pixelflow_search::egraph::native::RuleSet;
 use pixelflow_search::nnue::guide::linear::{LinearReturnGuide, LinearWeights, ReturnObjective};
 use serde::Deserialize;
 
@@ -637,7 +637,7 @@ pub const BUDGET_LADDER: [usize; 6] = [100, 200, 400, 800, 1600, 3200];
 
 /// One trajectory's cost/return at one point on [`BUDGET_LADDER`], plus the
 /// TYPED stop reason the underlying `SaturationStop` reported at that
-/// checkpoint (`Debug`-formatted — `pixelflow_search::egraph::SaturationStop`
+/// checkpoint (`Debug`-formatted — `pixelflow_search::egraph::native::SaturationStop`
 /// is not itself `serde`-derived, and this module must not depend on
 /// `pixelflow-search` for a label string) — the round-3 task's "read the
 /// typed stop if the branch has it" requirement, not an inferred guess.
@@ -1298,7 +1298,7 @@ mod r2g_checkpoint_tests {
         let rules = RuleSet::production();
         let mut ckpt = ckpt_for(&rules);
         ckpt.rule_fingerprint = {
-            let mut reversed = pixelflow_search::egraph::all_rules();
+            let mut reversed = pixelflow_search::egraph::native::all_rules();
             reversed.reverse();
             format!("{}", RuleSet::new(reversed).fingerprint())
         };

@@ -34,7 +34,9 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
-use pixelflow_search::egraph::{EClassId, EGraph, ENodeId, RewriteTarget, RuleIdx, Saturation};
+use pixelflow_search::egraph::native::{
+    EClassId, EGraph, ENodeId, RewriteTarget, RuleIdx, Saturation,
+};
 
 use crate::circuit_eval::{Circuit, CircuitMatrixCircuitEval, RefreshMode};
 use crate::factor_pgo::{EMBED_DIM, Rng};

@@ -16,7 +16,7 @@
 
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use pixelflow_codegen::emit::compile;
+use pixelflow_codegen::lattice::compile;
 use pixelflow_ir::LatticeShape;
 
 mod rows {

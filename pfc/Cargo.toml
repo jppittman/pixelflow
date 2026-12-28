@@ -1,0 +1,20 @@
+[package]
+name = "pfc"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Standalone ahead-of-time compiler CLI for PixelFlow (.pf) sources"
+license = "Apache-2.0"
+
+[[bin]]
+name = "pfc"
+path = "src/main.rs"
+bench = false
+
+[lints]
+workspace = true
+
+[dependencies]
+pixelflow-frontend = { path = "../pixelflow-frontend" }
+pixelflow-codegen = { path = "../pixelflow-codegen" }
+pixelflow-ir = { path = "../pixelflow-ir" }

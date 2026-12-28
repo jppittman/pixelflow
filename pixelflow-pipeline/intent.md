@@ -77,4 +77,4 @@ ledger](../docs/results/2026-09-07-claims-ledger.md) before reusing results.
 [Optimizer laws](../docs/DENOTATION.md#8-the-optimizer-and-the-as-if-contract) ·
 [Benchmark correction](../docs/compiler/2026-09-07-benchmark-correction.md) ·
 [Harness audit](../docs/results/2026-08-05-bench-harness-integrity-audit.md) ·
-[Module index](../docs/MODULES.md)
+[Proposed rewrite scoring](../docs/compiler/2026-12-23-rewrite-rules-are-kernels.md#learn-which-directions-to-discover) · [Module index](../docs/MODULES.md)

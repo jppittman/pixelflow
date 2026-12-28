@@ -15,7 +15,8 @@
 //! x86-64 only, because it executes.
 #![cfg(target_arch = "x86_64")]
 
-use pixelflow_codegen::emit::{CompiledKernel, compile};
+use pixelflow_codegen::emit::CompiledKernel;
+use pixelflow_codegen::jit_cache::FrameImages;
 use pixelflow_ir::arena::{ExprArena, ExprId};
 use pixelflow_ir::{Lit, OpKind};
 
@@ -122,8 +123,9 @@ fn an_unspilled_muladd_rounds_once() {
     let z = arg_leaf(&mut a);
     let root = a.push_ternary(OpKind::MulAdd, x, y, z);
 
-    let result =
-        compile(&a, root, pixelflow_ir::LatticeShape::POINT).expect("compile MulAdd(X, Y, U)");
+    let result = FrameImages::new(None)
+        .profile_extracted(a.term(root), pixelflow_ir::LatticeShape::POINT)
+        .expect("compile MulAdd(X, Y, U)");
     // `result.spill_count` is not asserted: it counts the frame's slots, and is
     // nonzero for every kernel at a one-point lattice.
     // Only the fused, single-rounding form produces `fused(A, B, C)`.
@@ -216,7 +218,9 @@ fn a_spilled_muladd_rounds_once_on_every_target() {
 
     let shape = pixelflow_ir::LatticeShape::POINT;
     let (a, muladd) = scenario();
-    let result = compile(&a, muladd, shape).expect("compile spilled MulAdd");
+    let result = FrameImages::new(None)
+        .profile_extracted(a.term(muladd), shape)
+        .expect("compile spilled MulAdd");
     let got = eval_point(&result.code, HALF_A, HALF_B, &[C, 0.0]);
     assert_bits("spilled MulAdd", got, fused(A, B, C));
 }

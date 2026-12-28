@@ -6,18 +6,19 @@ use alloc::collections::BTreeMap;
 use pixelflow_ir::{Lit, arena::UniformDecl, variance};
 use pixelflow_search::egraph::Interval;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum Step {
     X,
     Y,
     Binary(OpKind, usize, usize),
     Floor(usize),
     Neg(usize),
-    MulAdd(usize, usize, usize),
+    Compound(OpKind, [usize; 3]),
 }
 
 /// A frame-wide node, read once per bind: its payload over the positions of
 /// its operands.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Fixed {
     Const(Lit),
     Uniform(usize),
@@ -28,7 +29,7 @@ enum Fixed {
     Opaque,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Window {
     fixed: Vec<(usize, Fixed)>,
     moving: Vec<(usize, Step)>,
@@ -37,6 +38,11 @@ pub(crate) struct Window {
     tests: Vec<(usize, Interval)>,
     reads: Vec<[usize; 2]>,
 }
+
+// The only intervals stored in a Window are closed crops built from
+// finite positive radii. Their endpoints cannot be NaN, so structural
+// comparison of the demand program is reflexive.
+impl Eq for Window {}
 
 fn point(x: f32) -> Option<Interval> {
     x.is_finite().then(|| Interval::point(x))
@@ -85,6 +91,7 @@ impl Window {
         let tests: Vec<(ExprId, Interval)> = bounds
             .iter()
             .map(|(&id, &limit)| {
+                assert!(limit.is_finite() && limit > 0., "invalid crop radius");
                 (
                     lower(id),
                     Interval::point(-limit).hull(Interval::point(limit)),
@@ -140,8 +147,14 @@ impl Window {
             let step = match (n.get(), &*kids) {
                 (ExprData::Var(0), _) => Step::X,
                 (ExprData::Var(1), _) => Step::Y,
-                (ExprData::Op(OpKind::MulAdd), &[l, r, c]) => {
-                    Step::MulAdd(index(l), index(r), index(c))
+                (ExprData::Op(op), &[l, r, c])
+                    if op.meaning().is_some_and(|m| {
+                        m.all_ops(|p| {
+                            matches!(p, OpKind::Add | OpKind::Sub | OpKind::Mul | OpKind::Div)
+                        })
+                    }) =>
+                {
+                    Step::Compound(*op, [index(l), index(r), index(c)])
                 }
                 (ExprData::Op(OpKind::Neg), &[i]) => Step::Neg(index(i)),
                 (ExprData::Op(OpKind::Floor), &[i]) => Step::Floor(index(i)),
@@ -228,9 +241,7 @@ impl Evaluation<'_> {
                 Step::X => axes[0],
                 Step::Y => axes[1],
                 Step::Binary(op, l, r) => binary(op, get(l)?, get(r)?)?,
-                Step::MulAdd(l, r, c) => {
-                    binary(OpKind::Add, binary(OpKind::Mul, get(l)?, get(r)?)?, get(c)?)?
-                }
+                Step::Compound(op, args) => op.meaning()?.eval(|i| get(args[i]), binary)?,
                 Step::Neg(i) => binary(OpKind::Sub, point(0.)?, get(i)?)?,
                 Step::Floor(i) => {
                     let [lo, hi] = get(i)?.endpoints()?;
@@ -342,3 +353,5 @@ impl Evaluation<'_> {
         );
     }
 }
+
+mod archive;

@@ -8,7 +8,9 @@
 
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity, UniformDecl, UniformIdentity};
 use pixelflow_ir::{ExprArena, ExprData, Kernel, KernelStore, OpKind};
-use pixelflow_search::egraph::{Declined, EGraph, Vocabulary, insert, inserted_class_count};
+use pixelflow_search::egraph::native::{
+    Declined, EGraph, Vocabulary, insert, inserted_class_count,
+};
 use pixelflow_search::runtime::optimize_runtime;
 
 /// A fresh uniform declaration with the given default.
@@ -107,7 +109,7 @@ fn gather_is_holdable_everywhere_and_nameable_nowhere() {
     assert!(Vocabulary::Templates.admits(OpKind::Gather));
     assert!(Vocabulary::Runtime.admits(OpKind::Gather));
     assert!(
-        !pixelflow_search::egraph::ops::template_may_name(OpKind::Gather),
+        !pixelflow_search::egraph::native::ops::template_may_name(OpKind::Gather),
         "a rewrite template must not be able to name Gather"
     );
 }

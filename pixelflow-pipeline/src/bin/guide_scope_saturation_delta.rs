@@ -119,7 +119,7 @@ use clap::Parser;
 
 use pixelflow_ir::ExprArena;
 use pixelflow_pipeline::training::corpus::read_corpus;
-use pixelflow_search::egraph::{EGraph, ENodeId, Limits, Origin, RuleSet, Saturation};
+use pixelflow_search::egraph::native::{EGraph, ENodeId, Limits, Origin, RuleSet, Saturation};
 use pixelflow_search::math::all_rules;
 
 #[derive(Parser)]
@@ -517,7 +517,7 @@ fn main() {
 
     for (i, (_name, arena, root)) in entries.iter().enumerate() {
         let mut egraph = Saturation::over(RuleSet::new(all_rules()));
-        let root_class = pixelflow_search::egraph::insert(
+        let root_class = pixelflow_search::egraph::native::insert(
             arena.term(*root),
             &mut egraph,
             pixelflow_search::egraph::Vocabulary::Templates,

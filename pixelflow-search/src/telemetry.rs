@@ -114,10 +114,16 @@ pub struct SaturationInvocation<'a> {
 /// Emit one JSONL telemetry record for `inv`. See the module docs for the
 /// sink and its failure behavior.
 pub fn record(inv: SaturationInvocation<'_>) {
+    record_with_definitions(inv, 0);
+}
+
+/// Count distinct definition roots in the same search, excluding the caller.
+/// Each search still contributes exactly one set of timing and budget fields.
+pub(crate) fn record_with_definitions(inv: SaturationInvocation<'_>, definition_roots: usize) {
     let cost = latency_prior_cost(inv.extracted_arena, inv.extracted_root);
     let line = format!(
         "{{\"tier\":\"{tier}\",\"inserted_classes\":{inserted_classes},\
-         \"max_iterations\":{max_iterations},\
+         \"definition_roots\":{definition_roots},\"max_iterations\":{max_iterations},\
          \"max_classes\":{max_minted},\"max_applications\":{max_applications},\
          \"stop_reason\":\"{stop_reason}\",\"iterations\":{iterations},\
          \"classes_at_stop\":{classes_at_stop},\"application_count\":{application_count},\
@@ -261,6 +267,9 @@ fn latency_prior_cost(arena: &ExprArena, root: ExprId) -> usize {
             // Priced as the node it is, which is what `CostModel` says about
             // it — see `node_op_cost`'s note on why that is a sentinel.
             ExprData::Reduce(_) => Some(pixelflow_ir::OpKind::Reduce),
+            ExprData::Precision(_) => {
+                panic!("latency_prior_cost: unresolved precision choice after extraction")
+            }
             // An `Apply`: `insert` declines one, and the runtime tier
             // expands every `Apply` before it walks its units.
             ExprData::Apply(key) => panic!(

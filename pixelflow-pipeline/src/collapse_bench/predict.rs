@@ -701,14 +701,13 @@ mod tests {
         assert!((forward - 1.0).abs() < 1e-12);
     }
 
-    /// `collapse-cost-v2` named the tier alone where a row now names the whole
-    /// target, so its rows pair with none of today's: they are refused, not
-    /// compared against nothing.
+    /// v3 lacks peak leases, copies and full rematerialization counts.
+    /// Its carried column did not track selected (loop, value) pairs.
     #[test]
     #[should_panic(expected = "row written by a different schema version")]
     fn a_row_of_an_older_schema_is_refused() {
         let row = Row {
-            schema: "collapse-cost-v2".to_string(),
+            schema: "collapse-cost-v3".to_string(),
             git_ref: "before".to_string(),
             git_sha: String::new(),
             profile: "release".to_string(),

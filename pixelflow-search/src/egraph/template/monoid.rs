@@ -58,7 +58,7 @@ impl Monoid {
 type Bag = Vec<(EClassId, u64)>;
 
 #[cfg(test)]
-use crate::egraph::occurrences::split;
+use crate::egraph::native::occurrences::split;
 fn grouped(plan: &mut PlanBuilder, bag: Bag, monoid: Monoid) -> HeadRef {
     let mut result = None;
     for (id, mut count) in bag {
@@ -274,7 +274,7 @@ impl Rewrite for MonoidRewrite {
                 }
             }
         }
-        let (shared, rests) = crate::egraph::occurrences::match_groups(
+        let (shared, rests) = crate::egraph::native::occurrences::match_groups(
             equations
                 .iter_mut()
                 .map(|e| (e.shared, std::mem::take(&mut e.terms)))

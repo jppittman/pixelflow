@@ -51,7 +51,8 @@
 //! measure them include, so each measures one definition of each row. This
 //! prints the host's own backend, through the production path.
 
-use pixelflow_codegen::emit::{CompileResult, ScopeTraffic, compile};
+use pixelflow_codegen::emit::{CompileResult, ScopeTraffic};
+use pixelflow_codegen::jit_cache::FrameImages;
 use pixelflow_codegen::jit_cache::{self, Linked};
 use pixelflow_codegen::{CompileError, fnv1a64};
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, OpKind, Uniform};
@@ -290,7 +291,7 @@ fn print_sibling_row(row: &SiblingRow) {
         shape,
     } = row;
     let production = jit_columns(&through_the_jit(arena, *root, *shape));
-    let compiled = compile(arena, *root, *shape);
+    let compiled = FrameImages::new(None).profile_extracted(arena.term(*root), *shape);
     println!("{name:<24} {} {production}", emitter_columns(&compiled));
     let Ok(r) = compiled else {
         return;
@@ -317,7 +318,8 @@ fn main() {
     // having.
     for (name, arena, root) in cases() {
         let jit = jit_columns(&through_the_jit(&arena, root, LatticeShape::POINT));
-        let compiled = compile(&arena, root, LatticeShape::POINT);
+        let compiled =
+            FrameImages::new(None).profile_extracted(arena.term(root), LatticeShape::POINT);
         println!("{name:<14} {} {jit}", emitter_columns(&compiled));
     }
     for row in sibling_cases() {

@@ -50,7 +50,7 @@ const AVX2_FLOOR: &[Cpuid] = &[x86_feature!("avx2"), x86_feature!("fma")];
 ///   encoding of everything arithmetic; `vcmpps` into a `k` register and the
 ///   `kmovw`/`kortestw` that read it (an arm's all-lanes test); `vptestmd`;
 ///   `vpternlogd` (`If`'s blend); `vrndscaleps` (`Floor`/`Round`);
-///   `vrcp14ps`/`vrsqrt14ps`; the writemasked `vmovups` store of a remainder;
+///   the writemasked `vmovups` store of a remainder;
 ///   `vgatherdps zmm`; `vpmovzxbd zmm`; and `vcvttss2si`/`vmovq` in their
 ///   EVEX forms.
 /// - `avx512dq` — `vpmovm2d`, which widens every comparison's `k` mask back

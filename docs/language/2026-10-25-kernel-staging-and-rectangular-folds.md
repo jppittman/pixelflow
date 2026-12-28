@@ -1,5 +1,10 @@
 # Kernel staging and rectangular user folds
 
+**Amended 2026-12-23.** Keep the rectangular restriction. In the
+[staged language](2026-12-23-schedule-parameters.md), a dynamic endpoint must be a
+schedule count. The uniform spelling below describes the existing API
+during migration.
+
 ## 4. Rectangular user-fold bounds
 
 A fold written through `kernel!`, `kernel_raw!`, or `Kernel::over_values` has

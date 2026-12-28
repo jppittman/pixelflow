@@ -26,7 +26,7 @@
 //! A band is written straight into the caller's plane, whose rows are however
 //! many elements apart the caller says: the code's stores address
 //! `row · pitch + col`, so a destination at any stride is filled in place —
-//! no staging plane, no per-row copy — and exactly `width` samples per row
+//! without a staging plane — and exactly `width` samples per row
 //! are written, a row's final partial batch through a masked or lane-wise
 //! store. The SIMD width is nowhere in this module.
 //!
@@ -41,8 +41,13 @@ extern crate std;
 
 mod cache;
 pub use cache::producer_shapes;
+pub mod archive;
 pub mod image;
 mod record;
+mod spans;
+pub use spans::{PageGrid, SpanSource};
+mod strip;
+use strip::PixelStrip;
 mod term;
 use super::EXACT_F32_INDEX;
 use super::uniform::Link;
@@ -50,6 +55,8 @@ pub use super::uniform::{ArityMismatch, OutOfRange, UniformBlock, UnknownUniform
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 pub use cache::PlaneCache;
+pub(super) use cache::{ProgramLayout, Reuse, Source};
+use pixelflow_search::egraph::decision::SearchModel;
 pub use record::RecordManifold;
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -70,6 +77,16 @@ pub struct DiscreteParam {
 }
 
 impl DiscreteParam {
+    /// Retain the identity assigned to a new input by schedule extraction.
+    pub(super) fn for_declaration(decl: BufferDecl) -> Self {
+        let extent = [decl.width, decl.height];
+        assert!(!extent.contains(&0), "empty discrete parameter");
+        Self {
+            id: decl.id,
+            extent,
+        }
+    }
+
     /// Declare a distinct parameter on a nonempty lattice.
     #[must_use]
     pub fn new(extent: [u32; 2]) -> Self {
@@ -175,12 +192,15 @@ enum Directory {
         owners: [Owner; 2],
     },
     Shared(Arc<Tables>),
+    /// A joined frame delegates every read to the owning page's directory.
+    Pages(Arc<spans::Pages>),
 }
 
 impl Directory {
     fn bases(&self) -> *const *const f32 {
         let words: &[usize] = match self {
             Self::Open => panic!("missing discrete arguments"),
+            Self::Pages(_) => panic!("joined frames have page-local arguments"),
             Self::Inline { bases, .. } => bases,
             Self::Shared(tables) => &tables.bases,
         };
@@ -203,6 +223,7 @@ impl Directory {
         }
         match self {
             Self::Open => unreachable!("directory was initialized above"),
+            Self::Pages(_) => panic!("bind discrete inputs before joining pages"),
             Self::Inline { bases, owners } => (bases, owners),
             Self::Shared(tables) => {
                 let t = Arc::make_mut(tables);
@@ -245,7 +266,7 @@ pub struct PlaneRegion {
     /// applies is the constructor's to decide, not the caller's to patch
     /// afterwards.
     origin: [f32; crate::lattice::AXES],
-    pixel_row: Option<usize>,
+    pixel_origin: Option<[usize; 2]>,
 }
 
 impl From<crate::IndexRange> for PlaneRegion {
@@ -262,6 +283,37 @@ impl From<crate::IndexRange> for PlaneRegion {
     }
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod grid {
+    use super::{Kernel, LatticeShape, PlaneRegion, jit_cache};
+    use jit_cache::grid::{Grid, GridRows, compile_grid};
+
+    impl PlaneRegion {
+        /// Price the kernel on this region's sampling lattice. A general
+        /// [super::Manifold] still accepts arbitrary origins at each collapse.
+        ///
+        /// # Errors
+        /// Reports native search and emission errors.
+        ///
+        /// # Panics
+        /// A zero or unrepresentable extent is a malformed grid.
+        pub fn compile(
+            self,
+            kernel: &Kernel,
+        ) -> Result<jit_cache::Linked<GridRows>, pixelflow_codegen::CompileError> {
+            let extent =
+                [self.width, self.rows].map(|n| u32::try_from(n).expect("grid extent exceeds u32"));
+            compile_grid(
+                kernel,
+                Grid {
+                    shape: LatticeShape::new(extent),
+                    origin: self.origin,
+                },
+                pixelflow_codegen::platform_search_model(),
+            )
+        }
+    }
+}
 impl PlaneRegion {
     pub(super) fn origin(self) -> [f32; 2] {
         self.origin
@@ -278,7 +330,7 @@ impl PlaneRegion {
         Self {
             width,
             rows,
-            pixel_row: (x == 0).then_some(y),
+            pixel_origin: Some([x, y]),
             origin: [x as f32 + PIXEL_CENTER, y as f32 + PIXEL_CENTER],
         }
     }
@@ -292,7 +344,7 @@ impl PlaneRegion {
         Self {
             width,
             rows,
-            pixel_row: None,
+            pixel_origin: None,
             origin: [x0 as f32, y0 as f32],
         }
     }
@@ -306,7 +358,7 @@ impl PlaneRegion {
         Self {
             width: 1,
             rows: 1,
-            pixel_row: None,
+            pixel_origin: None,
             origin: [x, y],
         }
     }
@@ -326,10 +378,10 @@ pub struct Manifold {
     /// The lattice shape this manifold was compiled for, `[x, y]`: the shape
     /// [`Lattice::collapse`](crate::Lattice::collapse) fills.
     extent: [u32; crate::lattice::AXES],
-    link: Arc<Link>,
     uniforms: Arc<Bindings>,
     directory: Directory,
     cache: Option<Arc<cache::Resident>>,
+    cover: Option<spans::Cover>,
 }
 
 impl Manifold {
@@ -379,11 +431,14 @@ impl Manifold {
         Self::regions_with(kernel, extent, regions, jit_cache::compile)
     }
 
-    fn regions_with(
+    pub(super) fn regions_with(
         kernel: &Kernel,
         extent: [u32; 2],
         regions: impl IntoIterator<Item = [u32; 2]>,
-        compile: RegionCompiler,
+        compile: impl Fn(
+            &Kernel,
+            LatticeShape,
+        ) -> Result<jit_cache::Linked, pixelflow_codegen::CompileError>,
     ) -> Self {
         assert!(!extent.contains(&0), "empty resident extent");
         let shape = LatticeShape::new(extent);
@@ -404,9 +459,35 @@ impl Manifold {
         program
     }
 
+    /// [`Self::compile_regions`] for a line pulled in blocks of any size: one
+    /// term for every region. Searching per region would let the block size
+    /// pick the form, and equal forms round differently. `x / d` is a division
+    /// in a short block and a product with a reciprocal estimate in a long one.
+    fn compile_blocks(
+        field: &Kernel,
+        extent: [u32; 2],
+        regions: impl IntoIterator<Item = [u32; 2]>,
+    ) -> Self {
+        let (arena, root) = term::extract(field, extent);
+        let term = term::capture(field, Kernel::from_parts(arena, root));
+        Self::regions_with(&term, extent, regions, |k, s| {
+            jit_cache::FrameImages::new(None).extracted(k, s)
+        })
+    }
+
     pub(super) fn compile_pixels(kernel: &Kernel, extent: [u32; 2]) -> Self {
         assert!(!extent.contains(&0), "empty pixel lattice");
         let shape = LatticeShape::new(extent);
+        if let Some(program) = Self::joint_bands(
+            kernel,
+            Bands {
+                extent,
+                rows: Self::DEFAULT_BAND_ROWS,
+            },
+            None,
+        ) {
+            return program;
+        }
         let (linked, tile) =
             jit_cache::compile_pixels(kernel, shape).expect("compile CPU pixel traversal");
         Self::from_link(kernel, shape, linked, tile)
@@ -423,19 +504,76 @@ impl Manifold {
     /// Panics on an empty extent, zero band height or compilation failure.
     #[must_use]
     pub fn compile_pixel_bands(kernel: &Kernel, extent: [u32; 2], rows: u32) -> Self {
+        Self::scheduled_bands(
+            kernel,
+            crate::lattice::manifold::Bands { extent, rows },
+            None,
+        )
+    }
+
+    /// Compile the tile, complete bands and tails with a frame's explicit
+    /// policy. Later requests for a different shape retain that policy.
+    ///
+    /// # Panics
+    /// Panics on an empty extent, zero band height or compilation failure.
+    #[must_use]
+    pub fn compile_pixel_bands_with_search(
+        kernel: &Kernel,
+        bands: Bands,
+        model: &SearchModel,
+    ) -> Self {
+        Self::scheduled_bands(kernel, bands, Some(model))
+    }
+
+    fn scheduled_bands(
+        kernel: &Kernel,
+        Bands { extent, rows }: Bands,
+        model: Option<&SearchModel>,
+    ) -> Self {
         assert!(
             !extent.contains(&0) && rows > 0,
             "empty pixel band schedule"
         );
-        let linked = jit_cache::plan_pixels(kernel, LatticeShape::new(extent))
+        let shape = LatticeShape::new(extent);
+        if let Some(program) = Self::joint_bands(kernel, Bands { extent, rows }, model) {
+            return program;
+        }
+        let images = jit_cache::FrameImages::new(model);
+        let linked = images
+            .pixels(kernel, shape)
             .expect("plan CPU pixel traversal");
-        // Tile selection needs named applications. A physical row band has
-        // no remaining tile choices. Link once before optimizing its shapes
-        // so repeated calls share the same expanded expression graph.
-        let rows_kernel = kernel.linked();
-        Self::pixel_bands(kernel, extent, rows, linked, |shape| {
-            jit_cache::compile(&rows_kernel, shape).expect("compile pixel band")
-        })
+        let mut prepared = None;
+        let mut full = None;
+        let mut band = rows;
+        if linked.kernel.is_none()
+            && let Some((short, long)) = images
+                .band_cover(kernel, extent, rows)
+                .expect("prepare band cover")
+        {
+            if long.is_none() {
+                band = extent[1] % rows;
+            }
+            prepared = Some(short);
+            full = long;
+        }
+        let mut program = Self::pixel_bands(kernel, extent, band, linked, |shape| {
+            if shape.extent() == [extent[0], extent[1] % rows]
+                && let Some(entry) = prepared.take()
+            {
+                return entry;
+            }
+            if shape.extent() == [extent[0], rows]
+                && let Some(entry) = full.take()
+            {
+                return entry;
+            }
+            images.rows(kernel, shape).expect("compile pixel band")
+        });
+        assert!(prepared.is_none() && full.is_none(), "unused prepared band");
+        Arc::get_mut(&mut program.codes)
+            .expect("fresh band entries")
+            .retain_policy(model.map(|m| Arc::new(m.clone())));
+        program
     }
 
     fn pixel_bands(
@@ -443,7 +581,7 @@ impl Manifold {
         extent: [u32; 2],
         rows: u32,
         linked: jit_cache::Linked<Option<Arc<PixelTile>>>,
-        compile: impl Fn(LatticeShape) -> jit_cache::Linked,
+        mut compile: impl FnMut(LatticeShape) -> jit_cache::Linked,
     ) -> Self {
         let [width, height] = extent;
         let band = linked.kernel.as_ref().map_or(rows, |tile| {
@@ -495,13 +633,25 @@ impl Manifold {
         linked: jit_cache::Linked<Option<Arc<PixelTile>>>,
         compiled: Vec<(LatticeShape, Arc<CompiledKernel>)>,
     ) -> Self {
+        SourceProgram::Open(kernel.clone()).bind(extent, linked, compiled)
+    }
+}
+
+impl SourceProgram {
+    fn bind(
+        self,
+        extent: [u32; 2],
+        linked: jit_cache::Linked<Option<Arc<PixelTile>>>,
+        compiled: Vec<(LatticeShape, Arc<CompiledKernel>)>,
+    ) -> Manifold {
+        let source = self;
         let tile = linked.kernel;
         let band_rows = tile
             .as_ref()
             .map_or(jit_cache::DEFAULT_BAND_ROWS as usize, |t| t.extent[1]);
 
         let defaults = Bindings::new(&linked.uniforms);
-        let values: HashMap<_, _> = kernel.buffer_data().collect();
+        let values = source.captures();
         let mut captured = Vec::with_capacity(linked.buffers.len());
         for decl in &linked.buffers {
             assert!(decl.width > 0 && decl.height > 0, "empty discrete domain");
@@ -537,27 +687,37 @@ impl Manifold {
             Directory::Open
         };
         let slots: Arc<[BufferDecl]> = linked.buffers.into();
-        let link = Arc::new(Link::new(linked.uniforms, kernel.uniforms()));
-        Self {
+        let declared = match &source {
+            SourceProgram::Open(kernel) => kernel.uniforms(),
+            SourceProgram::Linked(_) => &linked.uniforms,
+        };
+        let link = Arc::new(Link::new(linked.uniforms.clone(), declared));
+        Manifold {
             codes: Arc::new(Codes {
+                strip: None,
                 tile,
                 band_rows,
-                kernel: kernel.clone(),
+                source,
                 slots,
                 captured,
                 parameters,
-                link: Arc::clone(&link),
+                link,
                 resident: Vec::new(),
-                compiled: RwLock::new(compiled),
+                compiled: RwLock::new(ShapeCache {
+                    schedule: None,
+                    entries: compiled,
+                }),
             }),
             extent,
             directory,
             cache: None,
-            link,
+            cover: None,
             uniforms: Arc::new(defaults),
         }
     }
+}
 
+impl Manifold {
     /// The lattice extents this manifold was compiled for, `[x, y]`.
     #[must_use]
     pub fn extent(&self) -> [u32; crate::lattice::AXES] {
@@ -567,7 +727,7 @@ impl Manifold {
     /// The kernel's arguments, in the order the block holds them.
     #[must_use]
     pub fn uniforms(&self) -> &[UniformDecl] {
-        &self.link.decls
+        &self.codes.link.decls
     }
 
     /// Prepare a reusable block initialized from this manifold. Allocate
@@ -580,7 +740,7 @@ impl Manifold {
             } else {
                 Arc::new(self.uniforms.as_ref().clone())
             },
-            link: Arc::clone(&self.link),
+            link: Arc::clone(&self.codes.link),
         }
     }
 
@@ -598,24 +758,27 @@ impl Manifold {
     /// # Panics
     /// Each open parameter must receive exactly one value of its declared shape.
     pub fn set_inputs(&mut self, values: &[DiscreteArgument]) {
-        if self.cache.is_some() {
-            assert!(values.is_empty(), "cached inputs already supplied");
-            return;
-        }
+        assert!(
+            !matches!(self.directory, Directory::Pages(_)),
+            "bind page inputs before joining"
+        );
+        let cached = self.cache.as_deref();
+        let open = self.codes.parameters - cached.map_or(0, cache::Resident::count);
         if values.is_empty() {
-            assert_eq!(self.codes.parameters, 0, "missing discrete arguments");
+            assert_eq!(open, 0, "missing discrete arguments");
             return;
         }
         assert_eq!(
             values.len(),
-            self.codes.parameters,
+            open,
             "expected one value per discrete parameter"
         );
+        let fixed = cached.map_or(&self.codes.captured[..], cache::Resident::fixed);
         // On a caught panic a partially updated directory must never be callable.
         let mut directory = core::mem::replace(&mut self.directory, Directory::Open);
         let (bases, owners) = directory.writable(self.codes.slots.len());
         for (slot, decl) in self.codes.slots.iter().enumerate() {
-            if let Some(base) = self.codes.captured[slot] {
+            if let Some(base) = fixed[slot] {
                 bases[slot] = base;
                 continue;
             }
@@ -656,18 +819,55 @@ fn buffer_len(decl: &BufferDecl) -> usize {
 /// nothing. Shared between a [`Manifold`] and every [`Manifold`] made
 /// from it, so a shape one frame compiled is the next frame's hit.
 struct Codes {
+    strip: Option<PixelStrip>,
     band_rows: usize,
     captured: Vec<Option<usize>>,
     parameters: usize,
     tile: Option<Arc<PixelTile>>,
-    kernel: Kernel,
+    source: SourceProgram,
     /// The link every shape's code binds against — the same for all of
     /// them, since the link is a function of the kernel's structure alone,
     /// and checked to be when a new shape is compiled.
     slots: Arc<[BufferDecl]>,
     link: Arc<Link>,
     resident: Vec<(LatticeShape, Arc<CompiledKernel>)>,
-    compiled: RwLock<Vec<(LatticeShape, Arc<CompiledKernel>)>>,
+    compiled: RwLock<ShapeCache>,
+}
+
+/// The full extent and preferred height of each worker's row range.
+#[derive(Clone, Copy)]
+pub struct Bands {
+    /// Width and height of the output grid.
+    pub extent: [u32; 2],
+    /// Maximum rows per call.
+    pub rows: u32,
+}
+
+// Linked entries own their immutable source tables. A closed plan has no
+// fallback compiler and cannot turn a new extent into an implicit JIT.
+enum SourceProgram {
+    Open(Kernel),
+    Linked(Vec<(BufferIdentity, Arc<[f32]>)>),
+}
+impl SourceProgram {
+    fn kernel(&self) -> &Kernel {
+        match self {
+            Self::Open(k) => k,
+            Self::Linked(_) => panic!("closed scene has no source for a new compilation"),
+        }
+    }
+    fn captures(&self) -> HashMap<BufferIdentity, &Arc<[f32]>> {
+        match self {
+            Self::Open(k) => k.buffer_data().collect(),
+            Self::Linked(tables) => tables.iter().map(|(id, t)| (*id, t)).collect(),
+        }
+    }
+}
+struct ShapeCache {
+    // A new shape must use the same policy as the prepared bands. This
+    // ownership also distinguishes producer caches across model fits.
+    schedule: Option<Arc<SearchModel>>,
+    entries: Vec<(LatticeShape, Arc<CompiledKernel>)>,
 }
 
 type RegionCompiler =
@@ -682,8 +882,22 @@ impl Codes {
     }
 
     fn make_resident(&mut self) {
-        self.resident =
-            core::mem::take(self.compiled.get_mut().expect("fresh shape cache poisoned"));
+        let shapes = self.compiled.get_mut().expect("fresh shape cache poisoned");
+        self.resident = core::mem::take(&mut shapes.entries);
+    }
+
+    fn retain_policy(&mut self, policy: Option<Arc<SearchModel>>) {
+        let shapes = self.compiled.get_mut().expect("fresh shape cache poisoned");
+        shapes.schedule = policy;
+    }
+
+    fn same_policy(&self, model: Option<&Arc<SearchModel>>) -> bool {
+        let cache = self.compiled.read().expect("shape cache poisoned");
+        match (&cache.schedule, model) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 
     /// Run `f` on the code for `shape`, compiling it first on the first
@@ -692,23 +906,25 @@ impl Codes {
         if let Some((_, code)) = self.resident.iter().find(|(s, _)| *s == shape) {
             return f(code);
         }
-        {
+        let policy = {
             let table = self.compiled.read().expect("Manifold: code table poisoned");
-            if let Some((_, code)) = table.iter().find(|(s, _)| *s == shape) {
+            if let Some((_, code)) = table.entries.iter().find(|(s, _)| *s == shape) {
                 return f(code);
             }
-        }
-        let linked = pixelflow_codegen::jit_cache::compile(&self.kernel, shape)
+            table.schedule.clone()
+        };
+        let linked = jit_cache::FrameImages::new(policy.as_deref())
+            .rows(self.source.kernel(), shape)
             .expect("Manifold: kernel failed to compile at a band's shape");
         self.check_link(&linked);
         let mut table = self
             .compiled
             .write()
             .expect("Manifold: code table poisoned");
-        // Another thread may have compiled the same shape meanwhile; the
-        // global cache handed both the same code, so keeping either is right.
-        if !table.iter().any(|(s, _)| *s == shape) {
-            table.push((shape, Arc::clone(&linked.kernel)));
+        // A concurrent compiler can have published this shape under the
+        // same policy. Keep a single entry in this manifold.
+        if !table.entries.iter().any(|(s, _)| *s == shape) {
+            table.entries.push((shape, Arc::clone(&linked.kernel)));
         }
         f(&linked.kernel)
     }
@@ -718,7 +934,11 @@ impl Manifold {
     /// Code for the shapes prepared up front. A second agent can link these
     /// entries before it takes ownership of a real-time device.
     pub fn resident_entries(&self) -> impl Iterator<Item = &CompiledKernel> {
-        self.codes.resident.iter().map(|(_, code)| code.as_ref())
+        self.codes
+            .tile
+            .iter()
+            .map(|tile| &tile.code)
+            .chain(self.codes.resident.iter().map(|(_, code)| code.as_ref()))
     }
 
     /// Group multiple cache lines per ticket to amortize dispatch and kernel setup.
@@ -749,7 +969,9 @@ impl Manifold {
     }
 
     fn pixel_band(&self, region: PlaneRegion) -> Option<(&PixelTile, usize)> {
-        let y = region.pixel_row?;
+        let [0, y] = region.pixel_origin? else {
+            return None;
+        };
         let tile = self.codes.tile.as_deref()?;
         let [w, h] = tile.extent;
         (region.width <= self.extent[0] as usize
@@ -771,7 +993,11 @@ impl Manifold {
     #[must_use]
     pub fn with_uniforms(&self, block: &UniformBlock) -> Self {
         assert!(
-            Arc::ptr_eq(&block.link, &self.link),
+            !matches!(self.directory, Directory::Pages(_)),
+            "bind page arguments before joining"
+        );
+        assert!(
+            Arc::ptr_eq(&block.link, &self.codes.link),
             "Manifold::with_uniforms: the block was laid out for a different program"
         );
         // Here rather than in the collapse that would find it, which may be
@@ -794,6 +1020,10 @@ impl Manifold {
     /// [`Lattice::eval_at`](crate::Lattice::eval_at), which compiles at
     /// `[1, 1]` so every coordinate this kernel is ever asked about shares
     /// one compiled program.
+    ///
+    /// # Panics
+    /// A scheduled pixel program requires pixel centers. Use
+    /// [`Self::collapse_rows`] with [`PlaneRegion::rows`] for that case.
     #[must_use]
     pub fn eval_at(&self, x: f32, y: f32) -> f32 {
         let mut out = [0.0f32];
@@ -822,7 +1052,8 @@ impl Manifold {
     /// # Panics
     ///
     /// Panics if the region's width or row count is zero, `stride` is less
-    /// than the width, or `out` cannot hold the band.
+    /// than the width, or `out` cannot hold the band. Scheduled pixel
+    /// programs require pixel centers within the scheduled extent.
     pub fn collapse_rows(&self, region: PlaneRegion, out: &mut [f32], stride: usize) {
         self.check("collapse_rows", region, stride, out.len());
         // SAFETY: see `collapse`. `out` is an `f32` plane, which is what the
@@ -838,7 +1069,8 @@ impl Manifold {
     /// # Panics
     ///
     /// Panics if the region's width or row count is zero, `stride` is less
-    /// than the width, or `out` cannot hold the band.
+    /// than the width, or `out` cannot hold the band. Scheduled pixel
+    /// programs require pixel centers within the scheduled extent.
     pub fn collapse_int_rows(&self, region: PlaneRegion, out: &mut [u32], stride: usize) {
         self.check("collapse_int_rows", region, stride, out.len());
         // SAFETY: see `collapse`. `u32` and `f32` share size and alignment,
@@ -856,6 +1088,18 @@ impl Manifold {
     fn check(&self, what: &str, region: PlaneRegion, stride: usize, out_len: usize) {
         let (width, rows) = (region.width, region.rows);
         assert!(width > 0 && rows > 0, "{what}: empty region {width}×{rows}");
+        if self.cover.is_some() {
+            let [x, y] = region
+                .pixel_origin
+                .expect("scheduled programs require pixel centers");
+            assert!(
+                x.checked_add(width)
+                    .is_some_and(|right| right <= self.extent[0] as usize)
+                    && y.checked_add(rows)
+                        .is_some_and(|bottom| bottom <= self.extent[1] as usize),
+                "{what}: outside scheduled frame"
+            );
+        }
         assert!(
             stride >= width,
             "{what}: stride {stride} is narrower than the {width} samples a row holds"
@@ -880,14 +1124,56 @@ impl Manifold {
     /// elements — which [`Manifold::check`] asserted for the slice it
     /// came from.
     unsafe fn collapse(&self, region: PlaneRegion, out: *mut f32, stride: usize) {
+        if let Directory::Pages(pages) = &self.directory {
+            // SAFETY: every intersection is inside the checked output region.
+            unsafe {
+                pages.draw(
+                    self.extent,
+                    spans::Destination {
+                        region,
+                        out,
+                        stride,
+                    },
+                )
+            };
+            return;
+        }
         let uniforms = self
             .uniforms
             .values()
             .unwrap_or_else(|open| panic!("Manifold: {open}"));
-        let tables = self
-            .cache
-            .as_ref()
-            .map_or_else(|| self.directory.bases(), |c| c.bases(uniforms, region));
+        let tables = self.directory.bases();
+        if let Some(cache) = &self.cache {
+            cache.prepare(uniforms, region);
+        }
+        if let Some(cover) = self.cover {
+            // SAFETY: check() proved the complete output span. The cover
+            // validates each resident shape and stays inside that span.
+            unsafe {
+                cover.execute(
+                    self,
+                    spans::Destination {
+                        region,
+                        out,
+                        stride,
+                    },
+                )
+            };
+            return;
+        }
+        if let Some(strip) = &self.codes.strip
+            && let Some(rows) = strip.rows(region, self.extent)
+        {
+            for (y, row) in rows.enumerate() {
+                // SAFETY: check() established the output span. The source
+                // is held independently by this immutable program.
+                unsafe {
+                    out.add(y * stride)
+                        .copy_from_nonoverlapping(row.as_ptr(), row.len())
+                }
+            }
+            return;
+        }
         if let Some((tile, y0)) = self.pixel_band(region) {
             let [w, h] = tile.extent;
             let prefix = tile.axes.len();
@@ -991,16 +1277,13 @@ impl crate::Lattice {
         let slots = &body.link_signature().expanded;
         term::word(out, slots.key.len());
         out.extend_from_slice(&slots.key);
-        let extracted =
-            pixelflow_search::runtime::optimize_runtime(body.term(), LatticeShape::new([width, 1]))
-                .expect("extract continuous field");
-        let (arena, root) = extracted.as_ref();
-        let (arena, root) = arena.relink(*root, &slots.buffers, &slots.uniforms);
+        let (arena, root) = term::extract(body, [width, 1]);
         term::write(out, &arena, root);
     }
 
     /// Bind an optional build image and specialize every resident region
-    /// for this clock. A mismatched image is a build error.
+    /// for this clock. A mismatched image is a build error. All regions share
+    /// one extraction, so a sample does not depend on the block it is pulled in.
     pub fn compile_x(
         field: &Kernel,
         rate: core::num::NonZeroU32,
@@ -1008,14 +1291,15 @@ impl crate::Lattice {
         regions: impl IntoIterator<Item = [u32; 2]>,
         image: Option<&mut &[u8]>,
     ) -> (Manifold, Option<usize>) {
-        let compile: RegionCompiler = if image.is_some() {
-            jit_cache::compile_extracted
-        } else {
-            jit_cache::compile
-        };
+        let extent = [width, 1];
+        if image.is_none() {
+            let (sampled, period) = Self::sample_x(field, rate);
+            return (Manifold::compile_blocks(&sampled, extent, regions), period);
+        }
+        let compile: RegionCompiler = |k, s| jit_cache::FrameImages::new(None).extracted(k, s);
         let (sampled, period) = Self::sample_with(field, rate, compile, image);
         (
-            Manifold::regions_with(&sampled, [width, 1], regions, compile),
+            Manifold::regions_with(&sampled, extent, regions, compile),
             period,
         )
     }
@@ -1040,9 +1324,10 @@ impl crate::Lattice {
                 .all(|v| (1..=EXACT_F32_INDEX).contains(&v)),
             "inexact resampling extent"
         );
-        let (source, compile): (_, RegionCompiler) = match image {
-            Some(bytes) => (term::bind(&field, bytes), jit_cache::compile_extracted),
-            None => (field, jit_cache::compile),
+        let extracted = image.is_some();
+        let source = match image {
+            Some(bytes) => term::bind(&field, bytes),
+            None => field,
         };
         let (x, f) = sample_phase(width, n);
         let y = Kernel::y();
@@ -1055,10 +1340,15 @@ impl crate::Lattice {
         let a = source.at(&x, &y);
         let b = source.at(edge.select(&zero, &next), edge.select(&wrap, &y));
         let sampled = a.add(&f.mul(&b.sub(&a))).linked();
-        (
-            Manifold::regions_with(&sampled, [block, 1], regions, compile),
-            crate::IndexRange::new(0, 0, n, rows),
-        )
+        let extent = [block, 1];
+        let program = if extracted {
+            Manifold::regions_with(&sampled, extent, regions, |k, s| {
+                jit_cache::FrameImages::new(None).extracted(k, s)
+            })
+        } else {
+            Manifold::compile_blocks(&sampled, extent, regions)
+        };
+        (program, crate::IndexRange::new(0, 0, n, rows))
     }
 
     /// Sample a line at its exact period when available.
@@ -1116,6 +1406,109 @@ mod tests {
     }
 
     #[test]
+    fn explicit_bands_offer_the_original_call_and_preserve_its_argument_slots() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        let opens = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&opens);
+        let model = SearchModel::default().observe(move |event| {
+            if event.site.row() == "calls.open" {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let scale = Uniform::new(3.);
+        let add = Uniform::new(7.);
+        let input = Kernel::x().mul(&scale.kernel()).add(&Kernel::y());
+        let field = input
+            .by_ref()
+            .at(Kernel::y(), Kernel::x())
+            .add(&add.kernel());
+        // Tile planning can see the same names. Isolate the extra prices
+        // charged by row extraction after deciding against a tile.
+        let tile =
+            jit_cache::plan_pixels_with_schedule(&field, LatticeShape::new([17, 13]), &model)
+                .unwrap();
+        assert!(tile.kernel.is_none());
+        let tile_opens = opens.swap(0, Ordering::Relaxed);
+        let program = Manifold::compile_pixel_bands_with_search(
+            &field,
+            crate::lattice::manifold::Bands {
+                extent: [17, 13],
+                rows: 5,
+            },
+            &model,
+        );
+        assert!(
+            opens.load(Ordering::Relaxed) > tile_opens,
+            "row search did not receive a named call"
+        );
+        let mut block = program.block();
+        block.set(scale, 5.).unwrap();
+        block.set(add, 11.).unwrap();
+        let mut out = [0.; 17 * 3];
+        program
+            .with_uniforms(&block)
+            .collapse_rows(PlaneRegion::rows(17, 10, 3), &mut out, 17);
+        assert_eq!(out[16], 5. * 10.5 + 16.5 + 11.);
+    }
+
+    #[test]
+    fn explicit_bands_keep_the_schedule_for_a_new_shape() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        let events = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&events);
+        let model = SearchModel::default().observe(move |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+        });
+        let field = coordinate_kernel();
+        let program = Manifold::compile_pixel_bands_with_search(
+            &field,
+            crate::lattice::manifold::Bands {
+                extent: [17, 13],
+                rows: 5,
+            },
+            &model,
+        );
+        assert_eq!(program.resident_entries().count(), 2);
+        assert!(events.swap(0, Ordering::Relaxed) > 0);
+        let mut out = [0.; 5 * 17];
+        program.collapse_rows(PlaneRegion::rows(17, 0, 5), &mut out, 17);
+        assert_eq!(events.load(Ordering::Relaxed), 0);
+        program.collapse_rows(PlaneRegion::rows(17, 0, 4), &mut out, 17);
+        assert!(events.swap(0, Ordering::Relaxed) > 0);
+        program.collapse_rows(PlaneRegion::rows(17, 0, 4), &mut out, 17);
+        assert_eq!(events.load(Ordering::Relaxed), 0);
+        assert_eq!(out[0], 50.5);
+    }
+
+    #[test]
+    fn a_tail_can_cover_complete_bands_if_and_only_if_priced_to_win() {
+        let mut model = SearchModel::default();
+        let field = coordinate_kernel();
+        for (bytes, expected) in [(0, 8), (1, 4)] {
+            model.bands.cover.bytes = bytes;
+            let p = Manifold::compile_pixel_bands_with_search(
+                &field,
+                crate::lattice::manifold::Bands {
+                    extent: [17, 20],
+                    rows: 8,
+                },
+                &model,
+            );
+            assert_eq!(p.preferred_band_rows(), expected);
+            assert_eq!(p.resident_entries().count(), expected / 4);
+            let mut got = [0.; 17 * 20];
+            for y in (0..20).step_by(expected) {
+                let n = expected.min(20 - y);
+                p.collapse_rows(PlaneRegion::rows(17, y, n), &mut got[17 * y..], 17);
+            }
+            for (i, v) in got.iter().enumerate() {
+                let (x, y) = (i % 17, i / 17);
+                assert_eq!(*v, (x as f32 + 0.5) * 100. + (y as f32 + 0.5));
+            }
+        }
+    }
+
+    #[test]
     fn worker_shapes_are_resident_before_the_first_claim() {
         for (height, expected) in [(3, &[3][..]), (10, &[5][..]), (13, &[5, 3][..])] {
             let program = Manifold::compile_pixel_bands(&coordinate_kernel(), [17, height], 5);
@@ -1144,7 +1537,7 @@ mod tests {
                     assert_eq!(&row[17..], &[-1.; 2]);
                 }
             }
-            assert!(program.codes.compiled.read().unwrap().is_empty());
+            assert!(program.codes.compiled.read().unwrap().entries.is_empty());
         }
     }
 
@@ -1411,7 +1804,7 @@ mod tests {
                 );
             }
         }
-        let shapes = program.codes.compiled.read().unwrap().len();
+        let shapes = program.codes.compiled.read().unwrap().entries.len();
         assert_eq!(
             shapes, 2,
             "the frame's shape and the stripe's, and nothing else"

@@ -15,7 +15,7 @@
 //!
 //! Run: `cargo run --release -p pixelflow-pipeline --example poly_precision`
 
-use pixelflow_codegen::emit::compile;
+use pixelflow_codegen::jit_cache::FrameImages;
 use pixelflow_ir::passes::EXP2_POLY;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, OpKind};
 use pixelflow_pipeline::jit_bench::{BenchMode, BenchSession};
@@ -51,7 +51,8 @@ fn kernel(form: PolyForm, coeffs: &[f32], scale: f32) -> (ExprArena, ExprId) {
 /// group count to compute here any more.
 fn error(form: PolyForm, coeffs: &[f32], f: impl Fn(f64) -> f64) -> f64 {
     let (arena, root) = kernel(form, coeffs, 1.0 / SAMPLES as f32);
-    let code = compile(&arena, root, LatticeShape::new([SAMPLES as u32, 1]))
+    let code = FrameImages::new(None)
+        .profile_extracted(arena.term(root), LatticeShape::new([SAMPLES as u32, 1]))
         .expect("compile")
         .code;
     let mut out = vec![0.0f32; SAMPLES];

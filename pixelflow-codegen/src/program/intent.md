@@ -20,7 +20,26 @@
   [Own](ownership.rs) finds the deepest [guard region](../guards/intent.md) enclosing the reads.
   A nested loop reads its inputs at its reduction.
 - [Demand](demand.rs) combines sibling requests whose predicates are available and whose other readers permit it.
+  A nested use contributes the first mask below its owner. Deeper predicates can depend on
+  skipped work. A direct use or opposing arms of the same predicate require the value.
+- [Coordinate induction](half/induction.rs) requires a bound origin and
+  [exact index differences](../../../pixelflow-search/src/representation/indices.rs).
+  Keep the original layout eligible. Charge every step and restore any ordinary
+  readers before crediting removed conversion work.
+- [Mixed-width columns](half.rs) prove integer bounds and enumerate layouts for
+  complete groups. [Projection composition](half/route.rs) uses the [packed
+  matrix compiler](../packed.rs) to verify order and high bits, including
+  constant output bits. The [precision extractor](../../../pixelflow-search/src/runtime/precision.rs)
+  prices every legal layout and keeps its actual schedule. Narrow products
+  retain all carries up to the proven shift. Partial output uses the original store.
+- [Counter pricing](counters.rs) runs after product selection on native schedules.
+  It compares exact index and sample counters for nonempty unit-step reductions
+  with literal bounds. The [selector](../selection.rs) consumes that choice.
   [Layout](layout.rs) groups work before each select, true arm first, preserving blend and fold order.
+- [JoinGuards](join.rs) can append a later sibling on the same edge to an earlier one.
+  Predicate inputs, nested reads and effects constrain placement before the
+  [two schedule prices](../../../pixelflow-search/src/egraph/decision.rs) compare the saved test
+  and possible lifetime extension. Ties retain the original placement.
 
 ## Never
 - No physical registers, instruction encodings or device commands enter this schedule.
@@ -34,6 +53,9 @@
   Value bounds of `Reduce` are operands. The lower endpoint seeds its loop and the upper endpoint controls its latch.
 - `Nest`, `Own` and `Layout` produce `ScopedSchedule<()>`, `ScopedSchedule<Ownership>` and
   `ScopedSchedule<Flow>` respectively. `ScopeRegion` and `ScopeFold` delimit bindings and `ArmBlock` owns its items.
+  `Own` and `Layout` classify each definition's target-agnostic consumer multiplicity (`UseKind::SingleLocal`
+  iff read once by an ordinary lane op in the same flat block segment, `UseKind::Shared` otherwise) in the same
+  passes without a second walk.
 - An unresolved reference, coordinate or derivative reaching lowering indicates a bypassed pass.
   A value-bounded fold must have one reachable true-arm reader and lattice-independent bounds.
   Violating these invariants panics. A mask-valued bound returns `BoundSort`.
@@ -44,8 +66,8 @@
 ## Enforced by
 - `ScopedSchedule::assert_closed` and [lowering refusal tests](lower.rs) check input and scope invariants.
   [Boundary checks](../../../scripts/check-emit-boundary.sh) protect the schedule from emitter dependencies.
-- [Shared values](../../tests/shared_arm_value.rs), [collapse paths](../../tests/collapse_paths.rs)
-  and [value bounds](../../tests/value_bounds_jit.rs) exercise the emitted result.
+- [Shared values](../../tests/shared_arm_value.rs), [collapse paths](../pipeline/tests/collapse_paths.rs)
+  and [value bounds](../pipeline/tests/value_bounds_jit.rs) exercise the emitted result.
 
 ## Behind
 - Lattice traversal still uses `Write`, `Reduce` and `Seq` definitions. The extra branch charge is fixed.

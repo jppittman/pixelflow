@@ -2,10 +2,10 @@
 //! the enclosing reduction so two independent loops using the same binder
 //! slot cannot appear to share it.
 use crate::egraph::{CostFunction, CostModel};
-use pixelflow_ir::operations::{OperationMatrix, ROWS, visit_fold_work};
+use pixelflow_ir::operations::{MatrixError, OperationMatrix, ROWS, RowTotals, visit_fold_work};
 use pixelflow_ir::{ExprArena, ExprData, LatticeShape, Node, SideTable, Variance, variance};
 
-pub(super) struct Work<'a> {
+pub(crate) struct Work<'a> {
     shape: LatticeShape,
     costs: &'a CostModel,
     scopes: SideTable<Variance>,
@@ -13,7 +13,7 @@ pub(super) struct Work<'a> {
 }
 
 impl<'a> Work<'a> {
-    pub(super) fn new(arena: &ExprArena, shape: LatticeShape, costs: &'a CostModel) -> Self {
+    pub(crate) fn new(arena: &ExprArena, shape: LatticeShape, costs: &'a CostModel) -> Self {
         let scopes = variance::table(arena.dag());
         let loops = arena
             .dag()
@@ -28,7 +28,7 @@ impl<'a> Work<'a> {
         }
     }
 
-    pub(super) fn scope(&self, n: Node<'_, ExprData>) -> Variance {
+    pub(crate) fn scope(&self, n: Node<'_, ExprData>) -> Variance {
         self.scopes[n]
     }
 
@@ -38,12 +38,12 @@ impl<'a> Work<'a> {
             .expect("consumer work exceeds u128")
     }
 
-    pub(super) fn price(&self, n: Node<'_, ExprData>) -> u128 {
+    pub(crate) fn price(&self, n: Node<'_, ExprData>) -> u128 {
         self.on(self.shape, n)
     }
 
     // A projected producer has the same loop costs, on a smaller lattice.
-    pub(super) fn on(&self, shape: LatticeShape, n: Node<'_, ExprData>) -> u128 {
+    pub(crate) fn on(&self, shape: LatticeShape, n: Node<'_, ExprData>) -> u128 {
         let scope = self.scopes[n];
         if scope.depends_on_binder() {
             // Paid by the loop that discharges its last free index.
@@ -110,36 +110,36 @@ impl Frequencies {
     #[must_use]
     pub fn price(self, counts: &OperationMatrix, hardware: &CostModel) -> u128 {
         self.contract(row_costs(counts, hardware))
+            .expect("scheduled arithmetic cost exceeds u128")
     }
 
-    fn contract(self, rows: [u128; ROWS.len()]) -> u128 {
+    /// Reprice four bound rows at these frequencies. The rows may come
+    /// from a [specialized matrix](pixelflow_ir::operations::SymbolicRows).
+    ///
+    /// # Errors
+    /// Returns [MatrixError::Overflow] if the scheduled work exceeds u128.
+    pub fn contract(self, rows: RowTotals) -> Result<u128, MatrixError> {
         self.0
             .into_iter()
             .zip(rows)
             .try_fold(0u128, |total, (visits, units)| {
                 total.checked_add(units.checked_mul(u128::from(visits))?)
             })
-            .expect("scheduled arithmetic cost exceeds u128")
+            .ok_or(MatrixError::Overflow)
     }
 }
 
-fn row_costs(counts: &OperationMatrix, hardware: &CostModel) -> [u128; ROWS.len()] {
-    ROWS.map(|axes| {
-        counts
-            .row(axes)
-            .iter()
-            .try_fold(0u128, |sum, (op, &n)| {
-                sum.checked_add(n.checked_mul(hardware.cost(op) as u128)?)
-            })
-            .expect("operation row cost exceeds u128")
-    })
+fn row_costs(counts: &OperationMatrix, hardware: &CostModel) -> RowTotals {
+    counts
+        .contract(hardware.costs())
+        .expect("operation row cost exceeds u128")
 }
 
 /// A tile's live arithmetic and its dot products at the current operation
 /// prices. Different targets can compare traversals without another DAG walk.
 pub struct TileWork {
     counts: OperationMatrix,
-    units: [u128; ROWS.len()],
+    units: RowTotals,
 }
 
 impl TileWork {
@@ -163,15 +163,289 @@ impl TileWork {
     /// Price execution at the supplied visit frequencies.
     #[must_use]
     pub fn price(&self, visits: Frequencies) -> u128 {
-        visits.contract(self.units)
+        visits
+            .contract(self.units)
+            .expect("scheduled arithmetic cost exceeds u128")
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RowTarget {
+    /// Preserve each row's spatial scope unchanged.
+    Preserve,
+    /// Collapse every row into an enclosing fold's `axes`, scaled by `trips`.
+    Collapse { axes: Variance, trips: u128 },
+}
+
+fn add_matrix(dst: &mut OperationMatrix, src: &OperationMatrix, target: RowTarget) {
+    let scale = match target {
+        RowTarget::Preserve => 1,
+        RowTarget::Collapse { trips, .. } => trips,
+    };
+    for axes in ROWS {
+        let dest_axes = match target {
+            RowTarget::Preserve => axes,
+            RowTarget::Collapse { axes, .. } => axes,
+        };
+        for (op, &count) in src.row(axes).iter() {
+            if count != 0 {
+                let scaled = count
+                    .checked_mul(scale)
+                    .expect("scaled ref operation count overflows u128");
+                dst.record(dest_axes, op, scaled)
+                    .expect("operation count exceeds u128");
+            }
+        }
+    }
+}
+
+/// Operation-count inventory parameterized by hardware trip-count policy and
+/// optional [`OperationMatrix`] lookup for surviving `Ref`/`Apply` nodes.
+pub(super) struct Inventory<'a, F> {
+    hardware: &'a CostModel,
+    ref_ops: F,
+}
+
+impl<'a, F: Fn(pixelflow_ir::KernelKey) -> Option<OperationMatrix>> Inventory<'a, F> {
+    pub(super) fn new(hardware: &'a CostModel, ref_ops: F) -> Self {
+        Self { hardware, ref_ops }
+    }
+
+    /// Build a [`TileWork`] inventory from an arena that may still contain
+    /// opaque [`ExprData::Ref`] / [`ExprData::Apply`] nodes whose operation
+    /// counts come from `ref_ops` instead of expanding their IR bodies.
+    pub(super) fn tile_work(&self, arena: &ExprArena, root: pixelflow_ir::ExprId) -> TileWork {
+        if !arena.at(root).names_a_kernel() {
+            return TileWork::from_linked(arena, root, self.hardware);
+        }
+        let counts = self.operation_matrix(arena, root);
+        let units = row_costs(&counts, self.hardware);
+        TileWork { counts, units }
+    }
+
+    fn operation_matrix(&self, arena: &ExprArena, root: pixelflow_ir::ExprId) -> OperationMatrix {
+        let scopes = variance::table(arena.dag());
+        let mut counts = OperationMatrix::default();
+        let mut live_folds = None;
+
+        for n in arena.at(root).descendants() {
+            if let ExprData::Reduce(_) = n.get() {
+                live_folds.get_or_insert_with(|| arena.dag().side_table(false))[n] = true;
+                continue;
+            }
+            if scopes[n].depends_on_binder() {
+                continue;
+            }
+            match n.get() {
+                ExprData::Ref(k) => {
+                    if let Some(m) = (self.ref_ops)(k.key()) {
+                        add_matrix(&mut counts, &m, RowTarget::Preserve);
+                    }
+                }
+                ExprData::Apply(k) => {
+                    if let Some(m) = (self.ref_ops)(k.key()) {
+                        let mut kids = n.children();
+                        let actual = [
+                            kids.next().map_or(Variance::CONST, |c| scopes[c]),
+                            kids.next().map_or(Variance::CONST, |c| scopes[c]),
+                        ];
+                        let pulled = m.pullback(actual);
+                        add_matrix(&mut counts, &pulled, RowTarget::Preserve);
+                    }
+                }
+                _ => {
+                    counts
+                        .record(scopes[n], n.kind(), 1)
+                        .expect("operation count exceeds u128");
+                }
+            }
+        }
+
+        if let Some(live) = live_folds {
+            let mut fold_matrices: std::collections::BTreeMap<
+                pixelflow_ir::ExprId,
+                OperationMatrix,
+            > = std::collections::BTreeMap::new();
+            pixelflow_ir::operations::visit_fold_bodies(arena, &scopes, |node, header, body| {
+                if !live[node] {
+                    return;
+                }
+                let trips = self.hardware.trips(header);
+                let mut local = OperationMatrix::default();
+                if trips > 0 {
+                    let axes = scopes[node].without(Variance::BINDERS);
+                    let trips_u128 = u128::from(trips);
+                    let target = RowTarget::Collapse {
+                        axes,
+                        trips: trips_u128,
+                    };
+                    for &b in body {
+                        match b.get() {
+                            ExprData::Reduce(_) => {
+                                if let Some(child_m) = fold_matrices.get(&arena.id_of(b)) {
+                                    add_matrix(&mut local, child_m, target);
+                                }
+                            }
+                            ExprData::Ref(k) => {
+                                if let Some(m) = (self.ref_ops)(k.key()) {
+                                    add_matrix(&mut local, &m, target);
+                                }
+                            }
+                            ExprData::Apply(k) => {
+                                if let Some(m) = (self.ref_ops)(k.key()) {
+                                    add_matrix(&mut local, &m, target);
+                                }
+                            }
+                            _ => {
+                                local
+                                    .record(axes, b.kind(), trips_u128)
+                                    .expect("operation count exceeds u128");
+                            }
+                        }
+                    }
+                    if trips > 1 {
+                        local
+                            .record(axes, header.fold().combine_op(), u128::from(trips - 1))
+                            .expect("operation count exceeds u128");
+                    }
+                }
+                if !scopes[node].depends_on_binder() {
+                    add_matrix(&mut counts, &local, RowTarget::Preserve);
+                } else {
+                    fold_matrices.insert(arena.id_of(node), local);
+                }
+            });
+        }
+
+        counts
     }
 }
 
 /// Reuse the kernel's structural summary with the current trip policy.
 /// After resolving uncertain loop bounds, the matrix has no price data.
+/// A standalone summary has no extent. Select certified alternatives at
+/// one point, using the supplied operation prices. Plane pricing instead
+/// uses its actual grid and full policy.
+///
+/// # Panics
+/// A constrained implementation must be admitted for extraction.
 #[must_use]
 pub fn operation_matrix(k: &pixelflow_ir::Kernel, model: &CostModel) -> OperationMatrix {
+    if k.term().has_precision() {
+        return producer_matrix(
+            k,
+            LatticeShape::POINT.extent(),
+            &super::SearchModel::from_cost_model(model.clone()),
+        );
+    }
     k.operations().matrix(|header| model.trips(header))
+}
+
+fn producer_matrix(
+    k: &pixelflow_ir::Kernel,
+    extent: [u32; 2],
+    model: &super::SearchModel,
+) -> OperationMatrix {
+    let selected = crate::runtime::resolve_precision(k, extent, model)
+        .expect("precision selection failed while pricing a producer");
+    selected
+        .operations()
+        .matrix(|header| model.costs.trips(header))
+}
+
+/// The selected direct implementation and its equivalent row producer.
+#[derive(Clone, Copy)]
+pub(crate) struct JointWork<'a> {
+    /// Already linked, unconstrained expression evaluated on the extended row.
+    pub kernel: &'a pixelflow_ir::Kernel,
+    /// Arithmetic lanes per batch. Storage and traffic count individual words.
+    pub lanes: core::num::NonZeroU32,
+    /// Whole-root price of a selected layout, when available. A zero is binding.
+    pub settled: Option<u128>,
+}
+
+/// Compare a direct grid traversal with one fill of a proved joint strip
+/// and one full draw. Returns (direct, table). Direct wins ties.
+///
+/// The caller certifies that every output row is a contiguous window of
+/// the selected kernel on the first row extended to `keys` samples.
+/// Both programs write the same destination. The strip writes each key
+/// once and reads one contiguous source word per output sample.
+///
+/// # Panics
+/// The kernel must be selected, closed and linked. The shape and key
+/// count must describe a nonempty strip and all costs must fit in u128.
+#[must_use]
+pub(crate) fn joint_price(
+    work: JointWork<'_>,
+    key: &crate::representation::JointKey,
+    model: &super::SearchModel,
+) -> (u128, u128) {
+    use super::cache_cost::{COLUMNS, Inputs};
+    use crate::egraph::decision::Site;
+    use crate::runtime::precision::batches;
+
+    let JointWork {
+        kernel,
+        lanes,
+        settled,
+    } = work;
+    let shape = key.shape();
+    let keys = key.keys();
+    let [width, height] = shape.extent();
+    let words = u128::from(width) * u128::from(height);
+    assert!(
+        words != 0 && keys >= width && u128::from(keys) <= words,
+        "invalid joint strip"
+    );
+    assert!(
+        !kernel.root().names_a_kernel()
+            && !kernel.term().has_precision()
+            && kernel.uniforms().is_empty()
+            && kernel.buffers().is_empty(),
+        "joint pricing requires a closed, selected kernel"
+    );
+    let model = model.focused("placement", kernel.term());
+    let counts = kernel
+        .operations()
+        .matrix(|header| model.costs.trips(header));
+    let units = row_costs(&counts, &model.costs);
+    let price = |grid| {
+        Frequencies::rows(grid)
+            .contract(units)
+            .expect("joint work overflow")
+    };
+    let direct = Inputs {
+        residual: settled.unwrap_or_else(|| price(batches(shape, lanes))),
+        ..Inputs::default()
+    };
+    let stores = u128::from(keys);
+    let fill = price(batches(LatticeShape::new([keys, 1]), lanes))
+        .checked_add(stores)
+        .expect("joint fill overflow");
+    let table = Inputs {
+        removed: direct.residual,
+        // Unit-stride copies use the ordinary word traffic column. There
+        // is no per-pixel address computation or indirect gather.
+        read: words,
+        ..Inputs::plane(fill, stores)
+    };
+    let [direct, table] = model
+        .evaluator()
+        .schedule(
+            COLUMNS,
+            &[
+                (Site::Call("direct"), direct.row(), model.calls.direct.row()),
+                (
+                    Site::Call("materialize"),
+                    table.row(),
+                    model.calls.materialize.row(),
+                ),
+            ],
+        )
+        .try_into()
+        .expect("two joint schedule prices");
+    (direct, table)
 }
 
 /// Price the actual linked plane producer over its grid, including a
@@ -197,7 +471,7 @@ pub fn tabulation_cost_with_search(
 ) -> u128 {
     assert!(!grid.contains(&0), "empty tabulation grid");
     let stores = u128::from(grid[0]) * u128::from(grid[1]);
-    let operations = operation_matrix(producer, &model.costs);
+    let operations = producer_matrix(producer, grid, model);
     Frequencies::rows(LatticeShape::new(grid))
         .price(&operations, &model.costs)
         .checked_add(stores)
@@ -221,6 +495,117 @@ mod tests {
 
     fn measure(k: &Kernel, costs: &CostModel) -> u128 {
         total(k, LatticeShape::new([7, 3]), costs)
+    }
+
+    #[test]
+    fn joint_strip_charges_one_fill_and_contiguous_reads_at_a_tunable_price() {
+        use crate::{egraph::decision::SearchModel, representation::JointKey};
+
+        let shape = LatticeShape::new([960, 540]);
+        let phase = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(2.)));
+        let channel = phase.mul(&phase).trunc_to_int();
+        let field = channel.shl(8).or(&channel).into_kernel();
+        let key = JointKey::prove(field.term(), shape, [0.5; 2]).expect("shared quadratic cut");
+        assert_eq!(key.keys(), 2038);
+        let model = SearchModel::default();
+        let work = JointWork {
+            kernel: &field,
+            lanes: core::num::NonZeroU32::MIN,
+            settled: None,
+        };
+        let (direct, table) = joint_price(work, &key, &model);
+        let samples = 960 * 540u128;
+        let fill = total(&field, LatticeShape::new([key.keys(), 1]), &model.costs);
+        let stores = u128::from(key.keys());
+        let bytes = stores * 4;
+        assert_eq!(direct, total(&field, shape, &model.costs));
+        assert_eq!(table, fill + stores + bytes + samples);
+        assert!(table < direct);
+
+        // Cross the exact break-even read price without changing any other row.
+        let price = u32::try_from((direct - (table - samples)) / samples + 1).unwrap();
+        let expensive = model
+            .reweighted([(("calls.materialize", "read"), price)])
+            .unwrap();
+        let (same, higher) = joint_price(work, &key, &expensive);
+        assert_eq!(same, direct);
+        assert_eq!(higher, table + samples * u128::from(price - 1));
+        assert!(higher > direct);
+        let local = model.clone().with_fixed_focus(move |scope, probe| {
+            assert_eq!(scope, "placement");
+            assert_eq!(probe(&[0, 0]), probe(&[1]));
+            assert!(probe(&[1]).is_some());
+            vec![(("calls.materialize", "read"), price)]
+        });
+        assert_eq!(joint_price(work, &key, &local), (same, higher));
+        let reuse = model
+            .reweighted([(("calls.reuse", "bytes"), u32::MAX)])
+            .unwrap();
+        assert_eq!(joint_price(work, &key, &reuse), (direct, table));
+
+        // A partial final vector pays for its batch but only the live words.
+        let vector = JointWork {
+            lanes: core::num::NonZeroU32::new(4).unwrap(),
+            ..work
+        };
+        let (full, projected) = joint_price(vector, &key, &model);
+        assert_eq!(
+            full,
+            total(&field, LatticeShape::new([240, 540]), &model.costs)
+        );
+        assert_eq!(
+            projected,
+            total(&field, LatticeShape::new([510, 1]), &model.costs) + stores + bytes + samples
+        );
+        let narrow = JointWork {
+            settled: Some(1),
+            ..vector
+        };
+        assert_eq!(joint_price(narrow, &key, &model), (1, projected));
+    }
+
+    #[test]
+    fn joint_strip_schedules_both_proved_options_in_one_observable_batch() {
+        use crate::egraph::decision::{SearchModel, Site};
+        use crate::representation::JointKey;
+        use crate::runtime::tiles::cache_cost::Inputs;
+        use std::sync::{Arc, Mutex};
+
+        let field = Kernel::x().add(&Kernel::y()).sin();
+        let shape = LatticeShape::new([16, 8]);
+        let key = JointKey::prove(field.term(), shape, [0.; 2]).expect("diagonal cut");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&log);
+        let model = SearchModel::default()
+            .with_scheduler(|rows| {
+                let [direct, table] = rows else {
+                    panic!("expected a joint pair")
+                };
+                assert_eq!(direct.site, Site::Call("direct"));
+                assert_eq!(table.site, Site::Call("materialize"));
+                let input = Inputs::from_row(table.inputs.try_into().unwrap());
+                assert_eq!(input.removed, direct.score);
+                assert_eq!(input.read, 16 * 8);
+                assert_eq!((input.stores, input.bytes, input.planes), (23, 92, 1));
+                assert_eq!((input.x_reads, input.y_reads, input.xy_reads), (0, 0, 0));
+                vec![5, 11]
+            })
+            .observe(move |row| {
+                observed.lock().unwrap().push((row.site, row.priority));
+            });
+        let work = JointWork {
+            kernel: &field,
+            lanes: core::num::NonZeroU32::MIN,
+            settled: None,
+        };
+        assert_eq!(joint_price(work, &key, &model), (5, 11));
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                (Site::Call("direct"), Some(5)),
+                (Site::Call("materialize"), Some(11))
+            ]
+        );
     }
 
     #[test]

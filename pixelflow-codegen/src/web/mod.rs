@@ -2,6 +2,7 @@
 //! canonical argument order and contiguous, read-only f32 table image.
 mod wasm;
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, Uniform};
+pub(crate) use wasm::SimdProfile;
 pub use wasm::{cost_model, cost_vector, search_model, simd_bytes};
 type Error = Box<dyn std::error::Error>;
 
@@ -25,6 +26,7 @@ struct Graph {
     extent: [u32; 2],
     tables: Vec<(u32, u32)>,
     words: u32,
+    profile: SimdProfile,
 }
 
 impl Pixels {
@@ -34,18 +36,29 @@ impl Pixels {
         wasm::minimum_pages(g.extent, g.words, g.arena.uniforms().len())
     }
 
-    /// Emit a SIMD128 module importing shared env.memory. The exported
-    /// collapse(first_row, exclusive_end, tables, args, output) takes byte
-    /// addresses. Output begins at the first pixel of the supplied stripe.
+    /// Emit a Wasm SIMD module importing shared `env.memory`.
+    /// The exported `collapse(first_row, exclusive_end, tables, args, output)`
+    /// takes byte addresses. Output begins at the first pixel of the supplied
+    /// stripe.
     pub fn wasm(&self) -> Result<Vec<u8>, Error> {
+        self.wasm_for(self.graph.profile)
+    }
+
+    /// Emit a Wasm SIMD module for an explicit [`SimdProfile`] importing
+    /// shared `env.memory`.
+    pub(crate) fn wasm_for(&self, profile: SimdProfile) -> Result<Vec<u8>, Error> {
         let g = &self.graph;
         wasm::pixels(
             g.arena.term(g.root),
             LatticeShape::new(g.extent),
             &g.tables,
-            wasm::Abi::Linear {
-                pages: self.minimum_pages()?,
+            wasm::Target {
+                abi: wasm::Abi::Linear {
+                    pages: self.minimum_pages()?,
+                },
+                profile,
             },
+            profile.search_model(),
         )
     }
 
@@ -57,12 +70,16 @@ impl Pixels {
     }
 }
 
-struct Browser;
+struct Browser(SimdProfile);
 impl crate::backend::Backend for Browser {
     type Program = Graph;
     type Error = Error;
+    fn row_lanes(&self) -> core::num::NonZeroU32 {
+        core::num::NonZeroU32::new((wasm::simd_bytes() / size_of::<u32>()) as u32)
+            .expect("SIMD lanes")
+    }
     fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel {
-        wasm::search_model()
+        self.0.search_model()
     }
     fn emit(
         &self,
@@ -87,6 +104,7 @@ impl crate::backend::Backend for Browser {
             extent: shape.extent(),
             tables,
             words,
+            profile: self.0,
         })
     }
 }
@@ -104,43 +122,99 @@ fn slots(
         .collect()
 }
 
-/// Compile a packed-word field sampled at pixel centers. Arguments are linked by identity.
-pub fn pixels(kernel: &Kernel, extent: [u32; 2], args: &[Uniform]) -> Result<Pixels, Error> {
-    if extent.contains(&0) {
-        return Err("empty browser lattice".into());
-    }
-    let shape = LatticeShape::new(extent);
-    let plan = &kernel.link_signature().expanded;
-    let slots = slots(&plan.uniforms, args)?;
-    pixelflow_ir::OpenArguments::none_beyond(&plan.uniforms, args)?;
-    let mut tables = Vec::new();
-    for b in &plan.buffers {
-        let (_, data) = kernel
-            .buffer_data()
-            .find(|(id, _)| *id == b.id)
-            .ok_or("missing browser table")?;
-        if b.width.checked_mul(b.height) != Some(u32::try_from(data.len())?) {
-            return Err("browser table length mismatch".into());
+impl SimdProfile {
+    /// Compile a packed-word field sampled at pixel centers for this Wasm SIMD
+    /// profile. Arguments are linked by identity.
+    pub(crate) fn pixels(
+        self,
+        kernel: &Kernel,
+        extent: [u32; 2],
+        args: &[Uniform],
+    ) -> Result<Pixels, Error> {
+        if extent.contains(&0) {
+            return Err("empty browser lattice".into());
         }
-        tables.extend(data.iter().flat_map(|x| x.to_le_bytes()));
+        let shape = LatticeShape::new(extent);
+        let plan = &kernel.link_signature().expanded;
+        let slots = slots(&plan.uniforms, args)?;
+        pixelflow_ir::OpenArguments::none_beyond(&plan.uniforms, args)?;
+        let mut tables = Vec::new();
+        for b in &plan.buffers {
+            let (_, data) = kernel
+                .buffer_data()
+                .find(|(id, _)| *id == b.id)
+                .ok_or("missing browser table")?;
+            if b.width.checked_mul(b.height) != Some(u32::try_from(data.len())?) {
+                return Err("browser table length mismatch".into());
+            }
+            tables.extend(data.iter().flat_map(|x| x.to_le_bytes()));
+        }
+        let graph = crate::backend::Backend::compile(&Browser(self), kernel, shape)?;
+        Ok(Pixels {
+            graph,
+            tables,
+            slots,
+            args: pixelflow_ir::Bindings::new(&plan.uniforms),
+        })
     }
-    let graph = crate::backend::Backend::compile(&Browser, kernel, shape)?;
-    Ok(Pixels {
-        graph,
-        tables,
-        slots,
-        args: pixelflow_ir::Bindings::new(&plan.uniforms),
-    })
+
+    /// Emit the JIT entry for a table directory, sample origin and row stride
+    /// targeting this Wasm SIMD profile.
+    #[cfg(test)]
+    pub(crate) fn executable(
+        self,
+        arena: &ExprArena,
+        root: ExprId,
+        shape: LatticeShape,
+    ) -> Result<Vec<u8>, Error> {
+        self.executable_with_schedule(arena.term(root), shape, self.search_model())
+    }
+
+    pub(crate) fn executable_with_schedule(
+        self,
+        term: pixelflow_ir::Term<'_>,
+        shape: LatticeShape,
+        model: &pixelflow_search::egraph::decision::SearchModel,
+    ) -> Result<Vec<u8>, Error> {
+        let tables = term
+            .env()
+            .buffers
+            .iter()
+            .map(|b| (0, b.width.checked_mul(b.height).expect("table overflow")))
+            .collect::<Vec<_>>();
+        wasm::pixels(
+            term,
+            shape,
+            &tables,
+            wasm::Target {
+                abi: wasm::Abi::Directory,
+                profile: self,
+            },
+            model,
+        )
+    }
 }
 
-/// Emit the JIT entry for a table directory, sample origin and row stride.
+/// Active Wasm SIMD profile for this host: probed once through the `jit` WASI
+/// seam on `wasm32`, and portable baseline SIMD128 on native build hosts.
+pub(crate) fn host_profile() -> SimdProfile {
+    static PROFILE: std::sync::OnceLock<SimdProfile> = std::sync::OnceLock::new();
+    *PROFILE
+        .get_or_init(|| SimdProfile::from_probe_flag(crate::host_policy::wasm_relaxed_simd_flag()))
+}
+
+/// Compile a packed-word field sampled at pixel centers for portable Wasm
+/// SIMD128. Arguments are linked by identity.
+pub fn pixels(kernel: &Kernel, extent: [u32; 2], args: &[Uniform]) -> Result<Pixels, Error> {
+    SimdProfile::Baseline.pixels(kernel, extent, args)
+}
+
+/// Emit the JIT entry for a table directory, sample origin and row stride,
+/// targeting the active host's Wasm SIMD profile (portable SIMD128 on native
+/// build hosts, or Relaxed SIMD when confirmed by the browser probe).
 pub fn executable(arena: &ExprArena, root: ExprId, shape: LatticeShape) -> Result<Vec<u8>, Error> {
-    let tables = arena
-        .buffers()
-        .iter()
-        .map(|b| (0, b.width.checked_mul(b.height).expect("table overflow")))
-        .collect::<Vec<_>>();
-    wasm::pixels(arena.term(root), shape, &tables, wasm::Abi::Directory)
+    let profile = host_profile();
+    profile.executable_with_schedule(arena.term(root), shape, profile.search_model())
 }
 
 #[cfg(test)]
@@ -803,5 +877,447 @@ mod tests {
         linked.wasm().unwrap();
         linked.wgsl().unwrap();
         assert!(pixels(&k, [0, 2], &[]).is_err());
+    }
+
+    fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn baseline_upgrades_emit_lane_loads_lane_stores_and_all_true_false_guards() {
+        use pixelflow_ir::{
+            OpKind,
+            arena::{BufferDecl, BufferIdentity},
+        };
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_const(0.);
+        let table = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 16,
+            height: 1,
+        });
+        let gather = a.push_gather(table, x, y);
+        let four = a.push_const(4.);
+        let cond = a.push_binary(OpKind::Lt, x, four);
+        // Put the gather exclusively in the false arm so `open_arm(_, _, IfArm::False)`
+        // runs, and use partial width 7 so `store()` emits a 3-lane tail.
+        let root = a.push_ternary(OpKind::If, cond, y, gather);
+        let module = executable(&a, root, LatticeShape::new([7, 1])).unwrap();
+
+        const V128_LOAD32_LANE: [u8; 2] = [0xFD, 0x56];
+        const I32X4_REPLACE_LANE: [u8; 2] = [0xFD, 0x1C];
+        const V128_STORE32_LANE: [u8; 2] = [0xFD, 0x5A];
+        const I32X4_ALL_TRUE_EQZ: [u8; 4] = [0xFD, 0xA3, 0x01, 0x45];
+        const V128_NOT: [u8; 2] = [0xFD, 0x4D];
+
+        assert!(contains_bytes(&module, &V128_LOAD32_LANE));
+        assert!(!contains_bytes(&module, &I32X4_REPLACE_LANE));
+        assert!(contains_bytes(&module, &V128_STORE32_LANE));
+        assert!(contains_bytes(&module, &I32X4_ALL_TRUE_EQZ));
+        assert!(!contains_bytes(&module, &V128_NOT));
+    }
+
+    fn relaxed_feature_arena() -> (ExprArena, ExprId) {
+        use pixelflow_ir::{
+            OpKind,
+            arena::{BufferDecl, BufferIdentity},
+        };
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_const(0.);
+        let [ta, tb, tc] = [(); 3].map(|_| {
+            let buf = a.declare_buffer(BufferDecl {
+                id: BufferIdentity::mint(),
+                width: 16,
+                height: 1,
+            });
+            a.push_gather(buf, x, y)
+        });
+        let madd = a.push_ternary(OpKind::MulAdd, ta, tb, tc);
+        let lo = a.push_binary(OpKind::Min, madd, ta);
+        let hi = a.push_binary(OpKind::Max, lo, tb);
+        let cond = a.push_binary(OpKind::Lt, ta, tb);
+        let chosen = a.push_ternary(OpKind::If, cond, hi, tc);
+        let root = a.push_unary(OpKind::TruncToInt, chosen);
+        (a, root)
+    }
+
+    #[test]
+    fn relaxed_profile_emits_relaxed_opcodes_and_baseline_emits_none() {
+        let (a, root) = relaxed_feature_arena();
+        let shape = LatticeShape::new([7, 1]);
+        let baseline = SimdProfile::Baseline.executable(&a, root, shape).unwrap();
+        let relaxed = SimdProfile::Relaxed.executable(&a, root, shape).unwrap();
+
+        const RELAXED_TRUNC_S: [u8; 3] = [0xFD, 0x81, 0x02];
+        const RELAXED_MADD: [u8; 3] = [0xFD, 0x85, 0x02];
+        const RELAXED_LANESELECT: [u8; 3] = [0xFD, 0x8B, 0x02];
+        const RELAXED_MIN: [u8; 3] = [0xFD, 0x8D, 0x02];
+        const RELAXED_MAX: [u8; 3] = [0xFD, 0x8E, 0x02];
+
+        const BASELINE_TRUNC_S: [u8; 3] = [0xFD, 0xF8, 0x01];
+        const BASELINE_BITSELECT: [u8; 2] = [0xFD, 0x52];
+        const BASELINE_MIN: [u8; 3] = [0xFD, 0xE8, 0x01];
+        const BASELINE_MAX: [u8; 3] = [0xFD, 0xE9, 0x01];
+
+        for (name, enc) in [
+            ("i32x4.relaxed_trunc_f32x4_s", &RELAXED_TRUNC_S[..]),
+            ("f32x4.relaxed_madd", &RELAXED_MADD),
+            ("i32x4.relaxed_laneselect", &RELAXED_LANESELECT),
+            ("f32x4.relaxed_min", &RELAXED_MIN),
+            ("f32x4.relaxed_max", &RELAXED_MAX),
+        ] {
+            assert!(
+                contains_bytes(&relaxed, enc),
+                "relaxed module missing {name}"
+            );
+            assert!(
+                !contains_bytes(&baseline, enc),
+                "baseline module unexpectedly emitted {name}"
+            );
+        }
+        for (name, enc) in [
+            ("i32x4.trunc_sat_f32x4_s", &BASELINE_TRUNC_S[..]),
+            ("v128.bitselect", &BASELINE_BITSELECT),
+            ("f32x4.min", &BASELINE_MIN),
+            ("f32x4.max", &BASELINE_MAX),
+        ] {
+            assert!(
+                contains_bytes(&baseline, enc),
+                "baseline module missing {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn pixels_wasm_follows_compiled_profile_and_wasm_for_overrides() {
+        let u = Uniform::new(3.0);
+        let k = Kernel::x()
+            .mul(&Kernel::y())
+            .add(&u.kernel())
+            .min(&Kernel::constant(100.0))
+            .max(&Kernel::constant(0.0))
+            .trunc_to_int()
+            .into_kernel();
+        const RELAXED_MADD: [u8; 3] = [0xFD, 0x85, 0x02];
+        const RELAXED_MIN: [u8; 3] = [0xFD, 0x8D, 0x02];
+        const RELAXED_MAX: [u8; 3] = [0xFD, 0x8E, 0x02];
+        const RELAXED_TRUNC_S: [u8; 3] = [0xFD, 0x81, 0x02];
+
+        let base_linked = pixels(&k, [7, 2], &[u]).unwrap();
+        let base_default = base_linked.wasm().unwrap();
+        let base_as_relaxed = base_linked.wasm_for(SimdProfile::Relaxed).unwrap();
+        assert!(!contains_bytes(&base_default, &RELAXED_MIN));
+        assert!(!contains_bytes(&base_default, &RELAXED_MAX));
+        assert!(!contains_bytes(&base_default, &RELAXED_TRUNC_S));
+        assert!(contains_bytes(&base_as_relaxed, &RELAXED_MIN));
+        assert!(contains_bytes(&base_as_relaxed, &RELAXED_MAX));
+        assert!(contains_bytes(&base_as_relaxed, &RELAXED_TRUNC_S));
+
+        // Optimizing under `SimdProfile::Relaxed` prices `MulAdd` as a single
+        // instruction, so `x * y + u` fuses into `f32x4.relaxed_madd`.
+        let relaxed_linked = SimdProfile::Relaxed.pixels(&k, [7, 2], &[u]).unwrap();
+        let relaxed_default = relaxed_linked.wasm().unwrap();
+        let relaxed_as_base = relaxed_linked.wasm_for(SimdProfile::Baseline).unwrap();
+        assert!(contains_bytes(&relaxed_default, &RELAXED_MADD));
+        assert!(contains_bytes(&relaxed_default, &RELAXED_MIN));
+        assert!(contains_bytes(&relaxed_default, &RELAXED_MAX));
+        assert!(contains_bytes(&relaxed_default, &RELAXED_TRUNC_S));
+        assert!(!contains_bytes(&relaxed_as_base, &RELAXED_MADD));
+        assert!(!contains_bytes(&relaxed_as_base, &RELAXED_MIN));
+    }
+
+    #[test]
+    fn host_profile_defaults_to_baseline_on_native_and_probe_flag_switches_emission() {
+        assert_eq!(host_profile(), SimdProfile::Baseline);
+        let (a, root) = relaxed_feature_arena();
+        let shape = LatticeShape::new([7, 1]);
+        const RELAXED_MADD: [u8; 3] = [0xFD, 0x85, 0x02];
+        let from_zero = SimdProfile::from_probe_flag(0)
+            .executable(&a, root, shape)
+            .unwrap();
+        let from_one = SimdProfile::from_probe_flag(1)
+            .executable(&a, root, shape)
+            .unwrap();
+        assert!(!contains_bytes(&from_zero, &RELAXED_MADD));
+        assert!(contains_bytes(&from_one, &RELAXED_MADD));
+    }
+
+    #[test]
+    fn non_canonical_word_mask_blend_keeps_bitselect_under_relaxed_profile() {
+        use pixelflow_ir::{
+            OpKind,
+            arena::{BufferDecl, BufferIdentity},
+        };
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let zero = a.push_const(0.);
+        let [ta, tb, tm] = [(); 3].map(|_| {
+            let buf = a.declare_buffer(BufferDecl {
+                id: BufferIdentity::mint(),
+                width: 16,
+                height: 1,
+            });
+            a.push_gather(buf, x, zero)
+        });
+        let mask_word = a.push_unary(OpKind::Bits, tm);
+        let root = a.push_ternary(OpKind::If, mask_word, ta, tb);
+        let relaxed = SimdProfile::Relaxed
+            .executable(&a, root, LatticeShape::new([8, 1]))
+            .unwrap();
+        const RELAXED_LANESELECT: [u8; 3] = [0xFD, 0x8B, 0x02];
+        const BASELINE_BITSELECT: [u8; 2] = [0xFD, 0x52];
+        assert!(!contains_bytes(&relaxed, &RELAXED_LANESELECT));
+        assert!(contains_bytes(&relaxed, &BASELINE_BITSELECT));
+    }
+
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn relaxed_and_baseline_profiles_match_oracle_for_fma_minmax_trunc_and_blend() {
+        let (a, root) = relaxed_feature_arena();
+        for profile in SimdProfile::ALL {
+            let module = profile
+                .executable(&a, root, LatticeShape::new([7, 2]))
+                .unwrap();
+            let script = r#"
+                const assert = require("node:assert/strict");
+                const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+                const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+                const {collapse} = new WebAssembly.Instance(code,{env:{memory}}).exports;
+                new Uint32Array(memory.buffer,8,3).set([64,128,192]);
+                const ta = new Float32Array(memory.buffer,64,16);
+                const tb = new Float32Array(memory.buffer,128,16);
+                const tc = new Float32Array(memory.buffer,192,16);
+                const out = new Int32Array(memory.buffer,512,20).fill(-999);
+                const av = [2.0, -3.5, 1.25, 10.0, 0.5, -1.0, 4.0];
+                const bv = [3.0,  2.0, -4.0,  0.5, 6.0, -2.5, 1.5];
+                const cv = [10.0, 1.25, 20.0, -3.0, -2.5, 5.0, -8.0];
+                for (let i=0; i<7; i++) { ta[i] = av[i]; tb[i] = bv[i]; tc[i] = cv[i]; }
+                collapse(0,10,8,0,512);
+                for (let row=0; row<2; row++) {
+                    for (let i=0; i<7; i++) {
+                        const a = Math.fround(ta[i]), b = Math.fround(tb[i]), c = Math.fround(tc[i]);
+                        // Check non-symmetric a*b + c (distinct from a*c+b and b*c+a).
+                        const madd = Math.fround(Math.fround(a * b) + c);
+                        const lo = Math.min(madd, a);
+                        const hi = Math.max(lo, b);
+                        const chosen = a < b ? hi : c;
+                        const want = Math.trunc(chosen) | 0;
+                        assert.equal(out[row * 10 + i], want, `row=${row} col=${i}`);
+                    }
+                    for (let pad=7; pad<10; pad++) {
+                        assert.equal(out[row * 10 + pad], -999, `tail clobbered row=${row} pad=${pad}`);
+                    }
+                }
+            "#;
+            run_simd(&module, script);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn non_canonical_word_mask_blend_is_bit_exact_under_both_profiles() {
+        use pixelflow_ir::{
+            OpKind,
+            arena::{BufferDecl, BufferIdentity},
+        };
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let zero = a.push_const(0.);
+        let [ta, tb, tm] = [(); 3].map(|_| {
+            let buf = a.declare_buffer(BufferDecl {
+                id: BufferIdentity::mint(),
+                width: 16,
+                height: 1,
+            });
+            a.push_gather(buf, x, zero)
+        });
+        let mask_word = a.push_unary(OpKind::Bits, tm);
+        let root = a.push_ternary(OpKind::If, mask_word, ta, tb);
+        for profile in SimdProfile::ALL {
+            let module = profile
+                .executable(&a, root, LatticeShape::new([7, 1]))
+                .unwrap();
+            let script = r#"
+                const assert = require("node:assert/strict");
+                const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+                const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+                const {collapse} = new WebAssembly.Instance(code,{env:{memory}}).exports;
+                new Uint32Array(memory.buffer,8,3).set([64,128,192]);
+                const ta = new Uint32Array(memory.buffer,64,16);
+                const tb = new Uint32Array(memory.buffer,128,16);
+                const tm = new Uint32Array(memory.buffer,192,16);
+                const out = new Uint32Array(memory.buffer,512,8).fill(0xdeadbeef);
+                const masks = [0x00ff00ff, 0x0f0f0f0f, 0x7fffffff, 0x80000000, 0x55555555, 0, 0xffffffff];
+                for (let i=0; i<7; i++) {
+                    ta[i] = (0x12345678 + i * 0x11111111) >>> 0;
+                    tb[i] = (0x9abcdef0 - i * 0x01020304) >>> 0;
+                    tm[i] = masks[i] >>> 0;
+                }
+                collapse(0,8,8,0,512);
+                for (let i=0; i<7; i++) {
+                    const want = ((ta[i] & tm[i]) | (tb[i] & ~tm[i])) >>> 0;
+                    assert.equal(out[i], want, `lane ${i} mask=0x${tm[i].toString(16)}`);
+                }
+                assert.equal(out[7], 0xdeadbeef);
+            "#;
+            run_simd(&module, script);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn linear_stripe_abi_computes_exact_values_under_both_profiles() {
+        let u = Uniform::new(1.5);
+        // Exercises stripe loop, fold loop, MulAdd, Min/Max, false-arm guard,
+        // TruncToInt, and partial-width tail stores (`V128Store32Lane`).
+        let sum = Kernel::sum_over(8, |i| i.mul(&Kernel::x()).add(&u.kernel()));
+        let guarded = Kernel::x()
+            .lt(&Kernel::constant(3.0))
+            .select(Kernel::constant(10.0), sum.min(&Kernel::constant(200.0)));
+        let k = guarded
+            .max(&Kernel::constant(0.0))
+            .trunc_to_int()
+            .into_kernel();
+        for profile in SimdProfile::ALL {
+            let linked = profile.pixels(&k, [7, 3], &[u]).unwrap();
+            let module = linked.wasm().unwrap();
+            let pages = linked.minimum_pages().unwrap();
+            let script = format!(
+                r#"
+                const assert = require("node:assert/strict");
+                const memory = new WebAssembly.Memory({{initial:{pages}, maximum:65536, shared:true}});
+                const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+                const {{collapse}} = new WebAssembly.Instance(code,{{env:{{memory}}}}).exports;
+                const args = new Float32Array(memory.buffer, 64, 1);
+                args[0] = 1.5;
+                const out = new Int32Array(memory.buffer, 512, 24).fill(-1);
+                collapse(1, 3, 0, 64, 512);
+                for (let r = 0; r < 2; r++) {{
+                    for (let col = 0; col < 7; col++) {{
+                        const x = col + 0.5;
+                        let s = 0;
+                        for (let i = 0; i < 8; i++) s += i * x + 1.5;
+                        const v = x < 3.0 ? 10.0 : Math.min(s, 200.0);
+                        const want = Math.trunc(Math.max(v, 0.0)) | 0;
+                        assert.equal(out[r * 7 + col], want, `row=${{r + 1}} col=${{col}}`);
+                    }}
+                }}
+                assert.equal(out[14], -1);
+                assert.throws(() => collapse(3, 3, 0, 64, 512), WebAssembly.RuntimeError);
+                assert.throws(() => collapse(0, 4, 0, 64, 512), WebAssembly.RuntimeError);
+            "#
+            );
+            run_simd(&module, &script);
+        }
+    }
+
+    #[test]
+    fn neg_mul_add_emits_relaxed_nmadd_or_baseline_mul_sub() {
+        use pixelflow_ir::OpKind;
+
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let c = a.push_const(10.0);
+        let root = a.push_ternary(OpKind::NegMulAdd, x, y, c);
+
+        let baseline = SimdProfile::Baseline
+            .executable(&a, root, LatticeShape::new([4, 1]))
+            .expect("baseline wasm");
+        let relaxed = SimdProfile::Relaxed
+            .executable(&a, root, LatticeShape::new([4, 1]))
+            .expect("relaxed wasm");
+
+        // `f32x4.relaxed_nmadd` is SIMD opcode `0x106` -> `0xFD 0x86 0x02` in LEB128.
+        let nmadd = [0xFD, 0x86, 0x02];
+        assert!(
+            !baseline.windows(nmadd.len()).any(|w| w == nmadd),
+            "baseline Wasm must not emit relaxed_nmadd"
+        );
+        assert!(
+            relaxed.windows(nmadd.len()).any(|w| w == nmadd),
+            "relaxed Wasm must emit f32x4.relaxed_nmadd"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn neg_mul_add_matches_oracle_under_both_wasm_profiles() {
+        use pixelflow_ir::OpKind;
+
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let c = a.push_const(100.0);
+        let root = a.push_ternary(OpKind::NegMulAdd, x, y, c);
+
+        for profile in SimdProfile::ALL {
+            let module = profile
+                .executable(&a, root, LatticeShape::new([4, 2]))
+                .expect("wasm");
+            let script = r#"
+                const assert = require("node:assert/strict");
+                const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+                const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+                const {collapse} = new WebAssembly.Instance(code,{env:{memory}}).exports;
+                new Float32Array(memory.buffer, 0, 2).set([1.5, 2.5]);
+                const out = new Float32Array(memory.buffer, 512, 8);
+                collapse(0, 4, 8, 0, 512);
+                for (let r = 0; r < 2; r++) {
+                    for (let col = 0; col < 4; col++) {
+                        const x = 1.5 + col;
+                        const y = 2.5 + r;
+                        assert.equal(out[r * 4 + col], 100.0 - x * y);
+                    }
+                }
+            "#;
+            run_simd(&module, script);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn wasm_atan2_exact_div_matches_math_atan2_under_both_profiles() {
+        use pixelflow_ir::{
+            OpKind,
+            arena::{BufferDecl, BufferIdentity},
+        };
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let zero = a.push_const(0.0);
+        let [ty, tx] = [(); 2].map(|_| {
+            let buf = a.declare_buffer(BufferDecl {
+                id: BufferIdentity::mint(),
+                width: 8,
+                height: 1,
+            });
+            a.push_gather(buf, x, zero)
+        });
+        let root = a.push_binary(OpKind::Atan2, ty, tx);
+        for profile in SimdProfile::ALL {
+            let module = profile
+                .executable(&a, root, LatticeShape::new([8, 1]))
+                .unwrap();
+            let script = r#"
+                const assert = require("node:assert/strict");
+                const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+                const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+                const {collapse} = new WebAssembly.Instance(code,{env:{memory}}).exports;
+                new Uint32Array(memory.buffer,8,2).set([64,128]);
+                const ys = new Float32Array(memory.buffer,64,8);
+                const xs = new Float32Array(memory.buffer,128,8);
+                const out = new Float32Array(memory.buffer,512,8);
+                const pairs = [[1,1],[1,-1],[-1,-1],[-1,1],[0,1],[0,-1],[1,0],[-1,0]];
+                for (let i=0; i<8; i++) { ys[i] = pairs[i][0]; xs[i] = pairs[i][1]; }
+                collapse(0,8,8,0,512);
+                for (let i=0; i<8; i++) {
+                    const want = Math.atan2(ys[i], xs[i]);
+                    assert.ok(Math.abs(out[i] - want) < 2e-4, `pair ${i}: got ${out[i]}, want ${want}`);
+                }
+            "#;
+            run_simd(&module, script);
+        }
     }
 }

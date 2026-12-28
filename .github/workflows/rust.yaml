@@ -588,17 +588,20 @@ jobs:
             cargo-registry-
 
       # Compile tests first so the run step below is (mostly) pure execution.
+      # `--tests` is what Cargo tests by default. `--examples` adds the tests
+      # inside examples, which Cargo otherwise builds and never runs. Both
+      # steps need the same targets.
       - name: Build tests
         if: needs.change-scope.outputs.docs_only != 'true'
         shell: bash
-        run: cargo nextest run --workspace --all-features --no-run
+        run: cargo nextest run --workspace --tests --examples --all-features --no-run
 
       # Per-test hard cap: nextest TERMINATES any test over its budget and
       # names it in the log (see .config/nextest.toml), failing the run.
       - name: Run workspace tests
         if: needs.change-scope.outputs.docs_only != 'true'
         shell: bash
-        run: cargo nextest run --workspace --all-features --profile ci
+        run: cargo nextest run --workspace --tests --examples --all-features --profile ci
 
       # The SIMD128 emitter's value tests run its module under Node, which the
       # runner image ships, so they are `#[ignore]`d for a machine without it.

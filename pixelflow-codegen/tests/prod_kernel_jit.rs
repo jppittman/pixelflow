@@ -20,7 +20,7 @@
 //! optimizer rather than one assembled for the test. The point is the
 //! *pipeline*, end to end.
 
-use pixelflow_codegen::emit::compile;
+use pixelflow_codegen::jit_cache::FrameImages;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, OpKind};
 use pixelflow_search::runtime::optimize_runtime;
 
@@ -79,8 +79,12 @@ fn egraph_extraction_preserves_the_swirl_kernels_values_on_the_jit() {
 
     // JIT both the original and the e-graph-optimized DAG. Both paths run the
     // shared transcendental-lowering + regalloc + codegen pipeline.
-    let orig_jit = compile(&orig, orig_root, LatticeShape::POINT).expect("JIT original");
-    let opt_jit = compile(opt, *opt_root, LatticeShape::POINT).expect("JIT optimized");
+    let orig_jit = FrameImages::new(None)
+        .profile_extracted(orig.term(orig_root), LatticeShape::POINT)
+        .expect("JIT original");
+    let opt_jit = FrameImages::new(None)
+        .profile_extracted(opt.term(*opt_root), LatticeShape::POINT)
+        .expect("JIT optimized");
 
     // A grid of coordinates spanning the unit-ish disc the shader samples.
     let coords = [

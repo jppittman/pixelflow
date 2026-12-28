@@ -8,11 +8,11 @@
 //!
 //! For each sampled corpus expression this runs ONE unguided saturation
 //! (full rule library) via the shared anytime loop
-//! ([`pixelflow_search::egraph::anytime`] — the same single definition the
+//! ([`pixelflow_search::egraph::native::anytime`] — the same single definition the
 //! scoping harness and any future guided run use), sampling best extraction
 //! cost (`CostModel::latency_prior()`, deterministic, no wall-clock in any
 //! reported number) at the geometric application-count grid
-//! [`pixelflow_search::egraph::APP_CHECKPOINT_GRID`].
+//! [`pixelflow_search::egraph::native::APP_CHECKPOINT_GRID`].
 //!
 //! From those curves it reports, per production tier and per candidate
 //! budget B, the **truncation loss**: how much worse unguided-at-B (and
@@ -46,7 +46,7 @@ use pixelflow_ir::{ExprArena, ExprId};
 use pixelflow_pipeline::training::corpus::read_corpus;
 use pixelflow_pipeline::training::eval::{loss_pct, stop_name, tier_name};
 use pixelflow_pipeline::training::stats::percentile_sorted;
-use pixelflow_search::egraph::{
+use pixelflow_search::egraph::native::{
     APP_CHECKPOINT_GRID, AnytimeCurveOutput, Budget, CostModel, Optimizer, SaturationStop,
     config_for_node_count, run_anytime_curve,
 };

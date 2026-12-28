@@ -124,6 +124,7 @@ fn expr_to_egraph(arena: &ExprArena, id: ExprId, egraph: &mut EGraph) -> crate::
         (ExprData::Ref(k) | ExprData::Apply(k), _) => {
             panic!("{k:?} reached the pict rewrite tests")
         }
+        (ExprData::Precision(_), _) => panic!("unresolved precision in exact pict template"),
         (ExprData::Reduce(_), _) => panic!("a bounded fold reached the pict rewrite tests"),
         (ExprData::Op(kind), &[a]) => {
             let ca = expr_to_egraph(arena, id_of(a), egraph);

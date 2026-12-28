@@ -23,6 +23,7 @@
 use std::marker::PhantomData;
 
 use crate::arena_pat;
+use crate::egraph::decision::binding;
 use crate::egraph::{EClassId, EGraph, ENode, Rewrite, RewriteAction, RootShapes};
 use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::{ExprArena, ExprId};
@@ -106,35 +107,23 @@ impl<T: FunctionInverse> Rewrite for ForwardBackward<T> {
         RootShapes::kind(T::forward())
     }
 
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
-        // Match: forward(backward(x))
-        let &ENode::Op { op, children } = node else {
-            return None;
-        };
-        if op != T::forward() {
-            return None;
-        }
-        if children.len() != 1 {
-            return None;
-        }
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
+            graph,
+            binding::Member { class: site, node },
+            binding::Order::FIRST,
+        )
+    }
 
-        let arg = children[0];
-
-        // Check if argument is backward(x)
-        for arg_node in egraph.nodes(arg) {
-            if let &ENode::Op {
-                op: arg_op,
-                children: arg_children,
-            } = arg_node
-                && arg_op == T::backward()
-                && arg_children.len() == 1
-            {
-                let x = arg_children[0];
-                // forward(backward(x)) → x
-                return Some(RewriteAction::Union(x));
-            }
-        }
-        None
+    fn scheduled(
+        &self,
+        graph: &EGraph,
+        binding::Member { class: _, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
+        let choices = super::bindings::nested_unary(graph, node, [T::forward(), T::backward()])
+            .map(|(row, x)| (row, RewriteAction::Union(x)));
+        order.select(graph, choices)
     }
 
     fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
@@ -177,35 +166,23 @@ impl<T: FunctionInverse> Rewrite for BackwardForward<T> {
         RootShapes::kind(T::backward())
     }
 
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
-        // Match: backward(forward(x))
-        let &ENode::Op { op, children } = node else {
-            return None;
-        };
-        if op != T::backward() {
-            return None;
-        }
-        if children.len() != 1 {
-            return None;
-        }
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
+            graph,
+            binding::Member { class: site, node },
+            binding::Order::FIRST,
+        )
+    }
 
-        let arg = children[0];
-
-        // Check if argument is forward(x)
-        for arg_node in egraph.nodes(arg) {
-            if let &ENode::Op {
-                op: arg_op,
-                children: arg_children,
-            } = arg_node
-                && arg_op == T::forward()
-                && arg_children.len() == 1
-            {
-                let x = arg_children[0];
-                // backward(forward(x)) → x
-                return Some(RewriteAction::Union(x));
-            }
-        }
-        None
+    fn scheduled(
+        &self,
+        graph: &EGraph,
+        binding::Member { class: _, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
+        let choices = super::bindings::nested_unary(graph, node, [T::backward(), T::forward()])
+            .map(|(row, x)| (row, RewriteAction::Union(x)));
+        order.select(graph, choices)
     }
 
     fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
@@ -305,7 +282,20 @@ impl<T: Homomorphism> Rewrite for HomomorphismRule<T> {
         RootShapes::kind(T::func())
     }
 
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
+            graph,
+            binding::Member { class: site, node },
+            binding::Order::FIRST,
+        )
+    }
+
+    fn scheduled(
+        &self,
+        egraph: &EGraph,
+        binding::Member { class: _, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
         // Match: func(source_op(a, b))
         let &ENode::Op { op, children } = node else {
             return None;
@@ -319,27 +309,20 @@ impl<T: Homomorphism> Rewrite for HomomorphismRule<T> {
 
         let arg = children[0];
 
-        // Check if argument is source_op(a, b)
-        for arg_node in egraph.nodes(arg) {
-            if let &ENode::Op {
-                op: arg_op,
-                children: arg_children,
-            } = arg_node
-                && arg_op == T::source_op()
-                && arg_children.len() == 2
-            {
-                let a = arg_children[0];
-                let b = arg_children[1];
-                // func(source_op(a, b)) → target_op(func(a), func(b))
-                return Some(RewriteAction::Homomorphism {
-                    func: T::func(),
-                    target_op: T::target_op(),
-                    a,
-                    b,
-                });
-            }
-        }
-        None
+        let choices = binding::Operand::Left(arg)
+            .binary(egraph, T::source_op())
+            .map(|(row, a, b)| {
+                (
+                    row,
+                    RewriteAction::Homomorphism {
+                        func: T::func(),
+                        target_op: T::target_op(),
+                        a,
+                        b,
+                    },
+                )
+            });
+        order.select(egraph, choices)
     }
 
     fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
@@ -379,36 +362,46 @@ impl Rewrite for PowerCombine {
         RootShapes::kind(OpKind::Mul)
     }
 
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
-        // Match: Mul(Pow(x, a), Pow(y, b)) where x == y
-        let &ENode::Op { op, children } = node else {
-            return None;
-        };
-        if op != OpKind::Mul {
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
+            graph,
+            binding::Member { class: site, node },
+            binding::Order::FIRST,
+        )
+    }
+
+    fn scheduled(
+        &self,
+        graph: &EGraph,
+        binding::Member { class: _, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
+        if node.op() != Some(OpKind::Mul) {
             return None;
         }
-        if children.len() != 2 {
+        let (left, right) = node.binary_operands()?;
+        if !graph.may_hold(left, OpKind::Pow) || !graph.may_hold(right, OpKind::Pow) {
             return None;
         }
 
-        let left = children[0];
-        let right = children[1];
-
-        // Extract Pow(base, exp) from both sides
-        let (base_l, exp_l) = self.extract_pow(egraph, left)?;
-        let (base_r, exp_r) = self.extract_pow(egraph, right)?;
-
-        // Check if bases are the same
-        if egraph.find(base_l) == egraph.find(base_r) {
-            // x^a * x^b → x^(a+b)
-            return Some(RewriteAction::PowerCombine {
-                base: base_l,
-                exp_a: exp_l,
-                exp_b: exp_r,
+        let choices = binding::Operand::Left(left)
+            .binary(graph, OpKind::Pow)
+            .flat_map(|(left_row, base, exp_a)| {
+                let canonical = graph.find(base);
+                binding::Operand::Right(right)
+                    .binary(graph, OpKind::Pow)
+                    .filter_map(move |(right_row, other, exp_b)| {
+                        if graph.find(other) != canonical {
+                            return None;
+                        }
+                        let row = binding::Inputs {
+                            right_member: right_row.right_member,
+                            ..left_row
+                        };
+                        Some((row, RewriteAction::PowerCombine { base, exp_a, exp_b }))
+                    })
             });
-        }
-
-        None
+        order.select(graph, choices)
     }
 
     fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
@@ -419,20 +412,6 @@ impl Rewrite for PowerCombine {
 
     fn rhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
         Some(arena_pat!(__a, bin OpKind::Pow, (var 0), (bin OpKind::Add, (var 1), (var 2))))
-    }
-}
-
-impl PowerCombine {
-    fn extract_pow(&self, egraph: &EGraph, class: EClassId) -> Option<(EClassId, EClassId)> {
-        for node in egraph.nodes(class) {
-            if let &ENode::Op { op, children } = node
-                && op == OpKind::Pow
-                && children.len() == 2
-            {
-                return Some((children[0], children[1]));
-            }
-        }
-        None
     }
 }
 

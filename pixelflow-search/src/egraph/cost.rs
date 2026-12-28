@@ -37,43 +37,80 @@ pub fn latency_prior_cycles() -> OpMap<usize> {
 // Cost Function Trait
 // ============================================================================
 
-/// Trait for pluggable cost functions in e-graph extraction.
-///
-/// Implementors provide a cost estimate for ENodes, enabling different
-/// cost models (hardcoded, learned neural, domain-specific) to be used
-/// interchangeably during extraction.
-///
-/// # Contract
-///
-/// - `node_cost` returns a cost in arbitrary units (lower is better)
-/// - Leaves (Var, Const) should typically return 0
-/// - Costs should be consistent: same input → same output
-///
-/// # Example
-///
-/// ```
-/// use pixelflow_search::egraph::{CostModel, EGraph, ENode, extract};
-///
-/// let mut egraph = EGraph::new();
-/// let root = egraph.add(ENode::Var(0));
-/// let (arena, x, cost) = extract(&egraph, root, &CostModel::default());
-/// assert!(arena.dag().iter().count() == 1 && cost == 0);
-/// # let _: pixelflow_ir::ExprId = x;
-/// ```
+/// A single operation as seen by a local cost model. No class or operand IDs.
+#[derive(Clone, Copy)]
+pub struct CostNode<'a>(pub(crate) &'a ENode);
+
+impl CostNode<'_> {
+    /// Scalar operation, including leaves and reductions. References and
+    /// traversal nodes have no scalar kind.
+    #[must_use]
+    pub fn kind(self) -> Option<OpKind> {
+        self.0.shape()
+    }
+
+    #[must_use]
+    pub fn arity(self) -> usize {
+        self.0.children_slice().len()
+    }
+
+    #[must_use]
+    pub fn literal(self) -> Option<pixelflow_ir::Lit> {
+        self.0.literal()
+    }
+
+    #[must_use]
+    pub fn fold(self) -> Option<FoldHeader> {
+        match self.0 {
+            ENode::Reduce { header, .. } => Some(*header),
+            _ => None,
+        }
+    }
+}
+
+/// Local price of an operation. Extraction accounts for children and sharing.
 pub trait CostFunction {
+    /// Number of visits to a node at this variance. The default keeps
+    /// the ordinary scalar row ordering. Scheduled prices can express
+    /// either sweep without changing the kernel's coordinate identities.
+    fn evaluations(
+        &self,
+        shape: pixelflow_ir::LatticeShape,
+        variance: pixelflow_ir::Variance,
+    ) -> u64 {
+        shape.evals(variance)
+    }
+
+    /// Work and signed operand correction already integrated over the lattice.
+    /// A physical read includes its amortized setup and all its visits.
+    fn integrated(&self, _node: CostNode<'_>) -> Option<(usize, i128)> {
+        None
+    }
+
+    /// Local comparison only. Another live reader already pays this work
+    /// in the settled DAG.
+    fn retained(&self, _node: CostNode<'_>) -> (usize, i128) {
+        (0, 0)
+    }
+
+    /// Physical demand has already incorporated the guard and reuse horizon.
+    /// Keep one charge per producer across all potentially active consumers.
+    fn integrated_demand(&self) -> bool {
+        false
+    }
+
+    /// Storage can carry a signed setup correction even without operand prices.
+    fn signed_work(&self) -> bool {
+        self.extraction().interactions.is_some()
+    }
+
     /// Expression policy, shared by candidate pricing and settled replay.
     fn extraction(&self) -> &super::decision::Extraction {
         &super::decision::Extraction::DEFAULT
     }
 
-    /// Estimate the cost of a single ENode given its parent context.
-    ///
-    /// This is the atomic operation cost, NOT including children.
-    /// The extraction algorithm sums child costs separately.
-    ///
-    /// `parent` is the OpKind of the operation using this result.
-    /// This allows for 'sliding window' optimizations (e.g. FMA detection).
-    fn node_cost(&self, node: &ENode, parent: Option<OpKind>) -> usize;
+    /// Price this node alone. Lower is better.
+    fn node_cost(&self, node: CostNode<'_>) -> usize;
 
     /// How many times a fold's body is priced as running: its known range's
     /// length, else the trips this model picks for a count nothing here knows
@@ -85,11 +122,6 @@ pub trait CostFunction {
     /// supplies — changes this method's answer and no other code.
     fn trips(&self, header: FoldHeader) -> u64 {
         self.extraction().trips(header, DEFAULT_UNKNOWN_TRIPS)
-    }
-
-    /// Get the cost of an operation by OpKind (optional, for interop).
-    fn cost_by_kind(&self, _op: OpKind, _parent: Option<OpKind>) -> usize {
-        panic!("CostFunction::cost_by_kind not implemented");
     }
 }
 
@@ -171,12 +203,12 @@ pub const DEFAULT_UNKNOWN_TRIPS: u64 = 32;
 /// Cost model indexed by OpKind.
 ///
 /// Backed by a fixed-shape [`PlatformCostVector`] for O(1) per-op lookup plus
-/// target branch and guard-threshold slots.
+/// guard prices and the target's initial register carry weights.
 #[derive(Clone, Debug)]
 pub struct CostModel {
     /// Decision rows applied after op lookup.
     pub extraction: super::decision::Extraction,
-    /// Fixed-shape platform cost vector (all op costs + branch/guard slots).
+    /// Hardware priors for operations, guards and register traffic.
     platform: PlatformCostVector,
     /// Depth at which to start applying penalties.
     pub depth_threshold: usize,
@@ -342,7 +374,7 @@ impl CostModel {
 
     /// Get cost for an ENode.
     #[must_use]
-    pub fn node_op_cost(&self, node: &ENode) -> usize {
+    pub(crate) fn node_op_cost(&self, node: &ENode) -> usize {
         match node {
             ENode::Partition { .. }
             | ENode::Collect { .. }
@@ -393,6 +425,7 @@ impl CostModel {
             // Expensive, not infinite, is the distinction. The same one the
             // fold arm below makes, for the same reason.
             ENode::Op { op, .. } => self.cost(*op),
+            ENode::Derivative { .. } => self.cost(OpKind::Dwrt),
             // A shift costs its table entry whatever its count: the count is
             // an immediate, not an operand to evaluate.
             ENode::Shift { direction, .. } => self.cost(direction.op()),
@@ -508,6 +541,9 @@ impl CostModel {
                 continue;
             }
             let cp = match node.get() {
+                pixelflow_ir::ExprData::Precision(_) => {
+                    panic!("price only resolved precision alternatives")
+                }
                 pixelflow_ir::ExprData::Var(_)
                 | pixelflow_ir::ExprData::Placeholder(_)
                 | pixelflow_ir::ExprData::Const(_)
@@ -574,6 +610,88 @@ impl CostModel {
             .unwrap_or_else(|| panic!("CostModel::cost_by_name: unknown op name {name:?}"));
         self.cost(op)
     }
+
+    /// Price `node`, consulting `oracle` when `node` is an `ENode::Ref`
+    /// backed by a registered [`RefContract`](crate::runtime::tiles::invocation::RefContract)
+    /// instead of blindly returning `0`.
+    #[must_use]
+    pub fn node_cost_with_oracle(
+        &self,
+        node: CostNode<'_>,
+        oracle: Option<&dyn crate::runtime::tiles::invocation::LinkOracle>,
+    ) -> usize {
+        if let ENode::Ref { key } = node.0
+            && let Some(contract) = oracle.and_then(|o| o.contract(*key))
+        {
+            return contract.unit_price(self);
+        }
+        self.node_op_cost(node.0)
+    }
+
+    /// Price an `ENode::Ref` leaf naming `key`, consulting `oracle` for a
+    /// [`RefContract`](crate::runtime::tiles::invocation::RefContract) instead
+    /// of blindly returning `0`.
+    #[must_use]
+    pub fn ref_cost(
+        &self,
+        key: pixelflow_ir::KernelKey,
+        oracle: Option<&dyn crate::runtime::tiles::invocation::LinkOracle>,
+    ) -> usize {
+        let node = ENode::Ref { key };
+        self.node_cost_with_oracle(CostNode(&node), oracle)
+    }
+
+    /// Pair this cost model with a [`LinkOracle`](crate::runtime::tiles::invocation::LinkOracle)
+    /// so extraction prices contracted `ENode::Ref` leaves from their ABI
+    /// `OperationMatrix` + `call_overhead` rather than `0`.
+    #[must_use]
+    pub fn with_oracle<'a>(
+        &'a self,
+        oracle: &'a dyn crate::runtime::tiles::invocation::LinkOracle,
+    ) -> OracleCostModel<'a> {
+        OracleCostModel { base: self, oracle }
+    }
+}
+
+/// [`CostFunction`] adapter pairing a [`CostModel`] with a
+/// [`LinkOracle`](crate::runtime::tiles::invocation::LinkOracle) so
+/// `ENode::Ref` nodes backed by a contract are priced from their
+/// `OperationMatrix` + `call_overhead` instead of `0`.
+#[derive(Clone, Copy)]
+pub struct OracleCostModel<'a> {
+    base: &'a CostModel,
+    oracle: &'a dyn crate::runtime::tiles::invocation::LinkOracle,
+}
+
+impl OracleCostModel<'_> {
+    /// Price an `ENode::Ref` leaf naming `key` through the attached
+    /// [`LinkOracle`](crate::runtime::tiles::invocation::LinkOracle).
+    #[must_use]
+    pub fn ref_cost(&self, key: pixelflow_ir::KernelKey) -> usize {
+        self.base.ref_cost(key, Some(self.oracle))
+    }
+}
+
+impl CostFunction for OracleCostModel<'_> {
+    fn evaluations(
+        &self,
+        shape: pixelflow_ir::LatticeShape,
+        variance: pixelflow_ir::Variance,
+    ) -> u64 {
+        self.base.evaluations(shape, variance)
+    }
+
+    fn extraction(&self) -> &super::decision::Extraction {
+        self.base.extraction()
+    }
+
+    fn trips(&self, header: FoldHeader) -> u64 {
+        self.base.trips(header)
+    }
+
+    fn node_cost(&self, node: CostNode<'_>) -> usize {
+        self.base.node_cost_with_oracle(node, Some(self.oracle))
+    }
 }
 
 // ============================================================================
@@ -589,12 +707,84 @@ impl CostFunction for CostModel {
         self.extraction().trips(header, self.unknown_trips)
     }
 
-    fn node_cost(&self, node: &ENode, _parent: Option<OpKind>) -> usize {
-        self.node_op_cost(node)
+    fn node_cost(&self, node: CostNode<'_>) -> usize {
+        self.node_op_cost(node.0)
+    }
+}
+
+#[cfg(test)]
+mod oracle_cost_tests {
+    use super::{CostFunction, CostModel, CostNode};
+    use crate::egraph::ENode;
+    use crate::runtime::tiles::invocation::{LinkOracle, Protocol, RefContract};
+    use pixelflow_ir::operations::OperationMatrix;
+    use pixelflow_ir::{Kernel, KernelKey, OpKind, Variance};
+
+    struct FixedOracle {
+        key: KernelKey,
+        contract: RefContract,
     }
 
-    fn cost_by_kind(&self, op: OpKind, _parent: Option<OpKind>) -> usize {
-        self.cost(op)
+    impl LinkOracle for FixedOracle {
+        fn contract(&self, key: KernelKey) -> Option<RefContract> {
+            (key == self.key).then(|| self.contract.clone())
+        }
+
+        fn protocol(&self, _key: KernelKey) -> Option<Protocol> {
+            None
+        }
+    }
+
+    #[test]
+    fn oracle_cost_model_prices_contracted_ref_instead_of_zero() {
+        let model = CostModel::latency_prior();
+        let key = Kernel::x().term().key();
+        let other_key = Kernel::y().term().key();
+
+        let mut ops = OperationMatrix::default();
+        ops.record(Variance::X, OpKind::Sin, 3).unwrap();
+        let oracle = FixedOracle {
+            key,
+            contract: RefContract {
+                variance: Variance::X,
+                cofactors: [Variance::X, Variance::CONST],
+                operations: ops,
+                call_overhead: 25,
+                inlineable: false,
+            },
+        };
+
+        let ref_node = ENode::Ref { key };
+        let other_node = ENode::Ref { key: other_key };
+        assert_eq!(model.node_cost(CostNode(&ref_node)), 0);
+
+        let priced = model.with_oracle(&oracle);
+        let expected = 3 * model.cost(OpKind::Sin) + 25;
+        assert_eq!(priced.node_cost(CostNode(&ref_node)), expected);
+        assert_eq!(priced.ref_cost(key), expected);
+        assert_eq!(priced.node_cost(CostNode(&other_node)), 0);
+
+        // Full e-graph extraction over an admitted `ENode::Ref` sees the
+        // contracted cost (not 0), so a cheaper inline expression wins extraction.
+        let mut graph = crate::egraph::EGraph::new();
+        graph.admit_unit(key, Variance::X);
+        let x = graph.add(ENode::Var(0));
+        let cheap_inline = graph.add(ENode::apply(OpKind::Neg, &[x]));
+        let ref_leaf = graph.add(ENode::Ref { key });
+        let root = graph.union(ref_leaf, cheap_inline);
+        graph.rebuild();
+
+        let bare = crate::egraph::extract::extract_dag(&graph, root, &model);
+        assert_eq!(
+            bare.dag_cost, 0,
+            "without oracle, Ref priced at 0 beats Neg"
+        );
+        let with_oracle = crate::egraph::extract::extract_dag(&graph, root, &priced);
+        assert_eq!(
+            with_oracle.dag_cost,
+            model.cost(OpKind::Neg),
+            "with oracle, Neg beats contracted Ref cost ({expected})"
+        );
     }
 }
 
@@ -863,9 +1053,11 @@ mod cost_model_accessors {
     fn node_op_cost_prices_a_dwrt_node_dearly_but_finitely() {
         let mut egraph = EGraph::new();
         let inner = egraph.add(ENode::Var(0));
-        let axis = egraph.add(ENode::constant(0.0));
         let model = CostModel::latency_prior();
-        let node = ENode::apply(OpKind::Dwrt, &[inner, axis]);
+        let node = ENode::Derivative {
+            axis: pixelflow_ir::arena::Axis::X,
+            operand: inner,
+        };
         let cost = model.node_op_cost(&node);
         assert_eq!(cost, model.cost(OpKind::Dwrt), "priced from the table");
         assert!(cost < usize::MAX / 4, "finite, not a sentinel: {cost}");
@@ -1004,38 +1196,10 @@ mod cost_model_accessors {
 
         let model = CostModel::latency_prior();
         assert_eq!(
-            CostFunction::node_cost(&model, &node, None),
+            model.node_cost(super::CostNode(&node)),
             model.node_op_cost(&node)
         );
-        assert_ne!(CostFunction::node_cost(&model, &node, None), 0);
-    }
-
-    /// `CostFunction::cost_by_kind` has a default body (`panic!`) for
-    /// implementors that don't provide their own — documented as "not
-    /// implemented" rather than silently returning a made-up number.
-    /// `CostModel` overrides it (tested above); this exercises the trait's
-    /// own default via a minimal second implementor.
-    #[test]
-    #[should_panic(expected = "not implemented")]
-    fn cost_by_kind_default_trait_method_panics_when_not_overridden() {
-        struct NoOverride;
-        impl CostFunction for NoOverride {
-            fn node_cost(&self, _node: &ENode, _parent: Option<OpKind>) -> usize {
-                0
-            }
-        }
-
-        let _ = CostFunction::cost_by_kind(&NoOverride, OpKind::Add, None);
-    }
-
-    /// Likewise `cost_by_kind` must route to `cost`, not return a constant.
-    #[test]
-    fn cost_by_kind_trait_method_delegates_to_cost() {
-        let model = CostModel::latency_prior();
-        assert_eq!(
-            CostFunction::cost_by_kind(&model, OpKind::Log2, None),
-            model.cost(OpKind::Log2)
-        );
+        assert_ne!(model.node_cost(super::CostNode(&node)), 0);
     }
 
     /// `critical_path_cost` computes the exact max-plus DP over a shared DAG:

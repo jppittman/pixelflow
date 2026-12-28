@@ -7,8 +7,9 @@
 
 use std::sync::Arc;
 
-use pixelflow_codegen::emit::{CompiledKernel, compile};
+use pixelflow_codegen::emit::CompiledKernel;
 use pixelflow_codegen::jit_cache;
+use pixelflow_codegen::jit_cache::FrameImages;
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, OpKind};
 
@@ -71,7 +72,8 @@ fn evaluate(
     let (jit, mut ctx): (Arc<CompiledKernel>, Vec<*const f32>) = match route {
         Route::Emitted => (
             Arc::new(
-                compile(&arena, root, shape)
+                FrameImages::new(None)
+                    .profile_extracted(arena.term(root), shape)
                     .expect("the kernel compiles")
                     .code,
             ),

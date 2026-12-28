@@ -7,7 +7,6 @@ use crate::egraph::{
     extract::extract_dag,
     fold_rules::{HeadNode, HeadRef, Plan},
 };
-use pixelflow_ir::OpKind;
 
 fn primes(mut n: u32) -> impl Iterator<Item = (u32, usize)> {
     let mut p = 2;
@@ -148,8 +147,8 @@ struct Price<'a, P: ?Sized> {
     shift: u32,
 }
 impl<P: ProductCost + ?Sized> CostFunction for Price<'_, P> {
-    fn node_cost(&self, node: &N, _: Option<OpKind>) -> usize {
-        let cost = match *node {
+    fn node_cost(&self, node: crate::egraph::CostNode<'_>) -> usize {
+        let cost = match *node.0 {
             N::Extent(0) => self.policy.direct(),
             N::Partition { radix: 0, .. } => None,
             N::Partition {

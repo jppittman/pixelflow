@@ -10,6 +10,7 @@
 use std::marker::PhantomData;
 
 use crate::arena_pat;
+use crate::egraph::decision::binding;
 use crate::egraph::{EClassId, EGraph, ENode, Rewrite, RewriteAction, RootShapes};
 use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::{ExprArena, ExprId};
@@ -148,48 +149,32 @@ impl<T: Parity> Rewrite for ParityNegation<T> {
         Some(T::op())
     }
 
-    fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
-        // Match: Op(neg(x))
-        let &ENode::Op { op, children } = node else {
-            return None;
-        };
-        if op != T::op() {
-            return None;
-        }
-        if children.len() != 1 {
-            return None;
-        }
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        self.scheduled(
+            graph,
+            binding::Member { class: site, node },
+            binding::Order::FIRST,
+        )
+    }
 
-        let arg = children[0];
-
-        // Check if argument is neg(x)
-        for arg_node in egraph.nodes(arg) {
-            if let &ENode::Op {
-                op: arg_op,
-                children: arg_children,
-            } = arg_node
-                && arg_op == OpKind::Neg
-                && arg_children.len() == 1
-            {
-                let x = arg_children[0];
-
-                match T::parity() {
-                    ParityKind::Even => {
-                        // Op(neg(x)) → Op(x)
-                        return Some(RewriteAction::Create(ENode::apply(T::op(), &[x])));
-                    }
-                    ParityKind::Odd => {
-                        // Op(neg(x)) → neg(Op(x))
-                        // `add` finds or creates Op(x) when it builds neg(Op(x)).
-                        return Some(RewriteAction::OddParity {
-                            func: T::op(),
-                            inner: x,
-                        });
-                    }
-                }
-            }
-        }
-        None
+    fn scheduled(
+        &self,
+        graph: &EGraph,
+        binding::Member { class: _, node }: binding::Member<'_>,
+        order: binding::Order<'_>,
+    ) -> Option<RewriteAction> {
+        let choices =
+            super::bindings::nested_unary(graph, node, [T::op(), OpKind::Neg]).map(|(row, x)| {
+                let action = match T::parity() {
+                    ParityKind::Even => RewriteAction::Create(ENode::apply(T::op(), &[x])),
+                    ParityKind::Odd => RewriteAction::OddParity {
+                        func: T::op(),
+                        inner: x,
+                    },
+                };
+                (row, action)
+            });
+        order.select(graph, choices)
     }
 
     fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {

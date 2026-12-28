@@ -28,8 +28,7 @@ fn write(out: &mut Vec<u8>, field: &Kernel, planes: &[Recipe]) {
             // A tile and its clipped edges sample the same field. Search
             // once at the normal tile cost, then specialize only the loops.
             let shape = pixelflow_ir::LatticeShape::new(super::cache::Plane::step(*grid));
-            let extracted = pixelflow_search::runtime::optimize_runtime(body.term(), shape)
-                .expect("extract materialization kernel");
+            let extracted = super::term::rows(body, shape);
             let (arena, root) = extracted.as_ref();
             let mut optimized = Kernel::from_parts(arena.clone(), *root);
             for (id, data) in body.buffer_data() {
@@ -135,7 +134,7 @@ fn read(input: &mut &[u8], recipes: &mut Vec<Recipe>) -> Kernel {
         .fold(field, |field, (p, data)| p.capture(field, data))
 }
 
-use pixelflow_codegen::jit_cache::{self, Linked, TileShader};
+use pixelflow_codegen::jit_cache::{self, archive::Shaders};
 use pixelflow_ir::{ExprId, LatticeShape};
 
 /// Build-local scene bytes and the extracted rows used by other targets.
@@ -157,8 +156,7 @@ pub fn encode_pixels(field: &Kernel, planes: &[Recipe], extent: [u32; 2]) -> Pix
     }
     write(&mut out, field, planes);
     let link = &field.link_signature().expanded;
-    let extracted = pixelflow_search::runtime::optimize_runtime(field.term(), shape)
-        .expect("extract pixel rows");
+    let extracted = super::term::rows(field, shape);
     let (a, root) = extracted.as_ref();
     let (a, root) = a.relink(*root, &link.buffers, &link.uniforms);
     super::term::write(&mut out, &a, root);
@@ -179,82 +177,6 @@ pub fn encode_pixels(field: &Kernel, planes: &[Recipe], extent: [u32; 2]) -> Pix
     PixelImage {
         bytes: out,
         rows: (a, root),
-    }
-}
-
-struct Shaders {
-    extent: [u32; 2],
-    rows: (ExprArena, ExprId),
-    tile: Option<TileShader>,
-}
-
-impl Shaders {
-    fn read(input: &mut &[u8], field: &Kernel, extent: [u32; 2]) -> Self {
-        let link = &field.link_signature().expanded;
-        let read = |input: &mut &[u8], prefix: usize| {
-            let mut a = ExprArena::new();
-            for b in &link.buffers {
-                a.declare_buffer(*b);
-            }
-            for _ in 0..prefix {
-                a.declare_uniform(UniformDecl {
-                    id: UniformIdentity::mint(),
-                    default: None,
-                });
-            }
-            for u in &link.uniforms {
-                a.declare_uniform(*u);
-            }
-            super::term::read_arena(input, a)
-        };
-        let rows = read(input, 0);
-        let tile = match byte(input) {
-            0 => None,
-            1 => {
-                let size = [number(input), number(input)];
-                assert!(
-                    !size.contains(&0) && extent[0].is_multiple_of(size[0]) && size[1] <= extent[1],
-                    "invalid pixel tile"
-                );
-                let n = number(input);
-                assert!(n <= 2, "invalid tile rank");
-                let axes: Vec<_> = (0..n).map(|_| number(input) as usize).collect();
-                assert!(axes.iter().all(|&axis| axis < 2), "invalid tile axis");
-                let (arena, root) = read(input, axes.len());
-                Some(TileShader {
-                    arena,
-                    root,
-                    axes,
-                    extent: size,
-                })
-            }
-            _ => panic!("invalid pixel schedule"),
-        };
-        Self { extent, rows, tile }
-    }
-
-    fn compile(&self, field: &Kernel) -> Manifold {
-        let (arena, root) = &self.rows;
-        let tile = self
-            .tile
-            .as_ref()
-            .map(|tile| Arc::new(tile.emit().expect("emit pixel tile")));
-        let linked = Linked {
-            kernel: tile,
-            buffers: arena.buffers().to_vec(),
-            uniforms: arena.uniforms().to_vec(),
-        };
-        Manifold::pixel_bands(
-            field,
-            self.extent,
-            Manifold::DEFAULT_BAND_ROWS,
-            linked,
-            |shape| Linked {
-                kernel: jit_cache::emit_rows(arena, *root, shape).expect("emit pixel rows"),
-                buffers: arena.buffers().to_vec(),
-                uniforms: arena.uniforms().to_vec(),
-            },
-        )
     }
 }
 
@@ -301,9 +223,16 @@ impl Drawing {
     /// Panics when `args` is not one value per argument, or holds one its
     /// argument does not take.
     pub fn bind(&mut self, extent: [u32; 2], args: &[f32]) -> Manifold {
-        assert_eq!(self.shaders.extent, extent, "image extent changed");
+        assert_eq!(self.shaders.extent(), extent, "image extent changed");
         let (program, block) = self.simd.get_or_insert_with(|| {
-            let program = self.shaders.compile(&self.field).with_cache(&self.cache);
+            let program = Manifold::pixel_bands(
+                &self.field,
+                self.shaders.extent(),
+                Manifold::DEFAULT_BAND_ROWS,
+                self.shaders.tile().expect("emit archived tile"),
+                |shape| self.shaders.band(shape).expect("emit archived rows"),
+            )
+            .with_cache(&self.cache);
             let block = program.block();
             (program, block)
         });
@@ -313,4 +242,44 @@ impl Drawing {
         }
         program.with_uniforms(block)
     }
+}
+
+#[test]
+fn constrained_plane_archive_stores_only_the_selected_row_program() {
+    use pixelflow_ir::{
+        OpKind, Uniform,
+        requirement::{Domain, Requirement},
+    };
+    let mut source = ExprArena::new();
+    let input = Uniform::new(7.);
+    let slot = source.declare_uniform(input.decl());
+    let x = source.push_uniform(slot);
+    let sum = source.push_binary(OpKind::Add, x, x);
+    let req = Requirement {
+        inputs: alloc::vec![Domain::Count([0, 255])],
+        scheduled: 0,
+        abs_error: (0, 1.try_into().unwrap()),
+    };
+    let (a, r) = pixelflow_search::representation::defer(&source, sum, &req).unwrap();
+    let body = Kernel::from_parts(a, r).by_ref().add(&Kernel::x());
+    let grid = [37, 5];
+    let slot = DiscreteParam::new(grid);
+    let shape = LatticeShape::new(super::cache::Plane::step(grid));
+    assert!(body.term().has_precision());
+    let expected = super::term::rows(&body, shape);
+    let mut bytes = Vec::new();
+    write(&mut bytes, &slot.nearest(), &[(slot, body, grid)]);
+    let mut recipes = Vec::new();
+    let mut bytes = bytes.as_slice();
+    let _field = read(&mut bytes, &mut recipes);
+    assert!(bytes.is_empty());
+    let [(_, program, extent)] = recipes.as_slice() else {
+        panic!("missing producer")
+    };
+    assert_eq!(*extent, grid);
+    assert!(!program.term().has_precision());
+    assert_eq!(
+        program.term().canonical().key,
+        expected.0.term(expected.1).canonical().key
+    );
 }

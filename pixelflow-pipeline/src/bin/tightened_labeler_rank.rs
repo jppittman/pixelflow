@@ -66,7 +66,7 @@ use clap::Parser;
 use pixelflow_ir::ExprArena;
 use pixelflow_pipeline::training::corpus::read_corpus;
 use pixelflow_pipeline::training::stats::spearman;
-use pixelflow_search::egraph::{
+use pixelflow_search::egraph::native::{
     ApplicationId, CostModel, EpisodeLabels, Limits, RuleId, RuleSet, Saturation, SaturationStop,
     extract_dag,
 };
@@ -313,7 +313,7 @@ fn main() {
 
     for (i, (name, arena, root)) in entries.iter().enumerate() {
         let mut egraph = Saturation::over(RuleSet::new(all_rules()));
-        let root_class = pixelflow_search::egraph::insert(
+        let root_class = pixelflow_search::egraph::native::insert(
             arena.term(*root),
             &mut egraph,
             pixelflow_search::egraph::Vocabulary::Templates,
@@ -342,9 +342,9 @@ fn main() {
         }
 
         let extraction = extract_dag(&egraph, root_class, &costs);
-        let loose = EpisodeLabels::compute(&egraph, extraction.root, &extraction.choices);
-        let tight = EpisodeLabels::compute_tight(&egraph, extraction.root, &extraction.choices);
-        let strict = EpisodeLabels::compute_strict(&egraph, extraction.root, &extraction.choices);
+        let loose = EpisodeLabels::compute(&egraph, extraction.root, extraction.choices());
+        let tight = EpisodeLabels::compute_tight(&egraph, extraction.root, extraction.choices());
+        let strict = EpisodeLabels::compute_strict(&egraph, extraction.root, extraction.choices());
 
         assert!(
             tight.load_bearing.is_subset(&loose.load_bearing),

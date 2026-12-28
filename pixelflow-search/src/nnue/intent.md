@@ -16,8 +16,7 @@
 
 ## Never
 - A learned representation cannot confer an equality or mutate a saturation.
-  [Candidate guidance](guide/intent.md) ranks rewrite opportunities. [Whole-term reranking](../egraph/extract.rs)
-  is a separate interface. The [production optimizer](../egraph/optimizer.rs) enables neither by default.
+  [Candidate guidance](guide/intent.md) ranks rewrite opportunities. The [production optimizer](../egraph/optimizer.rs) uses the deterministic sweep by default.
 - Edge counts and variance histograms do not describe all scheduling costs.
   No machine selection or device allocation is performed here.
 
@@ -25,7 +24,7 @@
 - `pattern_match_arena` and `substitute_template_arena` operate on [IR arenas](../../../pixelflow-ir/src/arena.rs).
   `RuleTemplates` and `ArenaRuleTemplates` retain the rule positions, including slots without templates.
   `BwdGenConfig` and a seed configure `generate_arena` for the [corpus client](../../../pixelflow-pipeline/src/bin/corpus_gaps.rs).
-- `Extraction::chosen_variance` observes the selected expression via the four-bucket histogram.
+- Models observe variance on the materialized expression. Graph-wide facts can differ from the chosen nodes.
   [Pipeline training](../../../pixelflow-pipeline/src/training/intent.md) owns training workflows and artifacts.
 
 ## Enforced by

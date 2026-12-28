@@ -101,7 +101,8 @@ fn compare_strips(
             let mut slots = p.arena.uniforms()[..p.axes.len()].to_vec();
             slots.extend_from_slice(link.uniforms());
             let (a, r) = p.arena.relink(p.root, link.buffers(), &slots);
-            pixelflow_codegen::emit::compile(&a, r, pixelflow_ir::LatticeShape::new(tile))
+            pixelflow_codegen::jit_cache::FrameImages::new(None)
+                .profile_extracted(a.term(r), pixelflow_ir::LatticeShape::new(tile))
                 .expect("strip emission")
                 .code
         })
@@ -190,7 +191,8 @@ fn report(name: &str, k: &Kernel, (a, root): (&ExprArena, ExprId)) {
     let live = pixelflow_search::runtime::optimize_runtime(a.term(root), shape).expect("live");
     let emit = |src: &pixelflow_ir::ExprArena, id| {
         let (src, id) = src.relink(id, expanded.buffers(), expanded.uniforms());
-        pixelflow_codegen::emit::compile(&src, id, shape)
+        pixelflow_codegen::jit_cache::FrameImages::new(None)
+            .profile_extracted(src.term(id), shape)
             .expect("emission")
             .code
     };

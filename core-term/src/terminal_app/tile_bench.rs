@@ -1,7 +1,8 @@
 //! Release-only measurement of alternative traversals of a real terminal snapshot.
 use super::*;
 use crate::ansi::{AnsiCommand, commands::CsiCommand};
-use pixelflow_codegen::emit::{CompiledKernel, compile};
+use pixelflow_codegen::emit::CompiledKernel;
+use pixelflow_codegen::jit_cache::FrameImages;
 use pixelflow_graphics::render::{Frame, Pixel, color::PlatformPixel, packed::packed_kernel};
 use pixelflow_ir::{LatticeShape, OpKind};
 use pixelflow_search::runtime::tiles::{TilePlan, applications};
@@ -206,7 +207,11 @@ fn terminal_tile_search() {
                 let h = h.min(height / workers);
                 assert_eq!(height % (workers * h), 0);
                 assert_eq!(width % w, 0);
-                let emitted = compile(&p.arena, p.root, LatticeShape::new([w as u32, h as u32]))
+                let emitted = FrameImages::new(None)
+                    .profile_extracted(
+                        p.arena.term(p.root),
+                        LatticeShape::new([w as u32, h as u32]),
+                    )
                     .expect("emit tile");
                 Traversal {
                     code: emitted.code,

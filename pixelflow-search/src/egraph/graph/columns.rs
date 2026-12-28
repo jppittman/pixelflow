@@ -1,15 +1,9 @@
 //! The store's per-id columns: what an id indexes, and who may index it.
 //!
-//! Every id [`EGraph::add`](super::EGraph::add) mints owns one entry in each
-//! column, pushed together by [`Columns::push`] and by nothing else, so the
-//! columns are equally long because the type has no other way to grow them.
-//! The id is also the node's index in the arena: the node a memo miss adds is
-//! pushed at the arena's length, and the id it gets is that index.
-//!
-//! The columns are two types. [`Columns`] holds what a frozen graph keeps
-//! (`super::FrozenGraph`); [`SaturationColumns`] holds what only saturation
-//! reads (`last_changed`, the kind index, `queued`). `push` grows both, and is
-//! the only thing that grows either.
+//! Each member occupies the same index in all frozen columns. Native insertion
+//! grows them with [`Columns::push`], which also records the facts, kind index
+//! and worklist state in [`SaturationColumns`]. Importing an already explored
+//! class uses [`Columns::push_member`] and needs no saturation state.
 //!
 //! An id is read three ways, and the columns keep the readings apart by the
 //! type that indexes them:
@@ -47,8 +41,8 @@ use core::ops::{Index, IndexMut};
 use pixelflow_ir::kind::{OpKind, OpSet};
 use pixelflow_ir::{Lit, Variance};
 
-use crate::egraph::live::{ClassSet, ClassesByKind};
-use crate::egraph::node::{EClassId, ENode};
+use crate::egraph::native::live::{ClassSet, ClassesByKind};
+use crate::egraph::native::node::{EClassId, ENode};
 use crate::egraph::provenance::ENodeId;
 
 /// A class that was canonical when it was asked for: the answer of
@@ -273,6 +267,27 @@ pub(crate) struct Columns {
     /// (`keep` and `retire` cannot: a kept node is in no class until
     /// `write_back`), so it agrees with the lists by construction.
     live: ClassSet,
+}
+
+impl Columns {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.nodes.heap_bytes()
+            + self.parent.heap_bytes()
+            + self.retired.heap_bytes()
+            + self.next.heap_bytes()
+            + self.head.heap_bytes()
+            + self.tail.heap_bytes()
+            + self.live.heap_bytes()
+    }
+}
+
+/// The per-id columns only saturation reads: the stamps the scan's dirty check
+/// compares, the kind index the scan's class filter reads, and the worklist
+/// flag. Grown only by [`Columns::push`], with the columns it holds, so the two
+/// types are equally long because neither has another way to grow; dropped
+/// with the rest of saturation's state by `EGraph::freeze`.
+#[derive(Clone, Default)]
+pub(crate) struct SaturationColumns {
     /// The constant each class is known to equal, as f32 bits — maintained
     /// independently of the member list on purpose.
     /// `rebuild` detaches a class's members and only THEN performs congruence
@@ -305,29 +320,6 @@ pub(crate) struct Columns {
     ///   fact is still a superset, so a rule reading it may miss an
     ///   opportunity but can never fire wrongly; soundness needs no repair.
     pub(super) var_fact: Column<Root, Variance>,
-}
-
-impl Columns {
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.nodes.heap_bytes()
-            + self.parent.heap_bytes()
-            + self.retired.heap_bytes()
-            + self.next.heap_bytes()
-            + self.head.heap_bytes()
-            + self.tail.heap_bytes()
-            + self.live.heap_bytes()
-            + self.const_fact.heap_bytes()
-            + self.var_fact.heap_bytes()
-    }
-}
-
-/// The per-id columns only saturation reads: the stamps the scan's dirty check
-/// compares, the kind index the scan's class filter reads, and the worklist
-/// flag. Grown only by [`Columns::push`], with the columns it holds, so the two
-/// types are equally long because neither has another way to grow; dropped
-/// with the rest of saturation's state by `EGraph::freeze`.
-#[derive(Clone, Default)]
-pub(crate) struct SaturationColumns {
     /// The mutation counter's value as of the most recent time canonical
     /// class `c`'s own node list gained content — set at creation in `add`
     /// and bumped in `union` when `c` survives as the merge's parent.
@@ -368,17 +360,11 @@ impl Columns {
     }
 
     /// Mint the next id, with its entry in every column, `saturation`'s
-    /// included. The one place a column of either type grows.
+    /// included. Only live graphs allocate saturation columns.
     pub(super) fn push(&mut self, saturation: &mut SaturationColumns, birth: Birth) -> EClassId {
-        let id = EClassId::from_index(self.len());
-        self.nodes.push(birth.node);
-        self.parent.push(id);
-        self.retired.push(false);
-        self.next.push(Link::END);
-        self.head.push(Link::to(tag_of(id)));
-        self.tail.push(Link::to(tag_of(id)));
-        self.const_fact.push(birth.const_fact);
-        self.var_fact.push(birth.variance);
+        let id = self.push_member(birth.node);
+        saturation.const_fact.push(birth.const_fact);
+        saturation.var_fact.push(birth.variance);
         saturation.last_changed.push(birth.stamp);
         let kinds = match birth.shape {
             Some(kind) => {
@@ -389,6 +375,19 @@ impl Columns {
         };
         saturation.kind_mask.push(kinds);
         saturation.queued.push(false);
+        id
+    }
+
+    /// Frozen input needs only membership. Native insertion adds its own
+    /// mutable facts in `push`; an imported class has no rewrite state.
+    pub(super) fn push_member(&mut self, node: ENode) -> EClassId {
+        let id = EClassId::from_index(self.len());
+        self.nodes.push(node);
+        self.parent.push(id);
+        self.retired.push(false);
+        self.next.push(Link::END);
+        self.head.push(Link::to(tag_of(id)));
+        self.tail.push(Link::to(tag_of(id)));
         self.live.insert(id);
         id
     }

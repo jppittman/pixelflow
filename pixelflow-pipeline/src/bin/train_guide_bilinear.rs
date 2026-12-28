@@ -70,7 +70,7 @@ use pixelflow_pipeline::training::guide_linear::{
 use pixelflow_pipeline::training::stats::{
     shuffled_indices, sigmoid, weighted_bce_grad, weighted_bce_loss,
 };
-use pixelflow_search::egraph::{RuleId, RuleSet};
+use pixelflow_search::egraph::native::{RuleId, RuleSet};
 use pixelflow_search::nnue::guide::bilinear::{
     BilinearCandidateGuide, BilinearTrainer, BilinearWeights, SgdStep,
 };

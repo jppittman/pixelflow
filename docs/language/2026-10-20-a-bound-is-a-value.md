@@ -1,5 +1,11 @@
 # A bound is a value
 
+**Amended 2026-12-23.** [Schedule parameters](2026-12-23-schedule-parameters.md)
+replace the per-call uniform permission and recompile-on-resize rule.
+The bound remains a value. The producer of a dynamic user bound is now
+a schedule parameter, frozen for the plan. The text below records the
+earlier design and its implementation.
+
 **Status:** `Plan of record` (JP, 2026-10-20: "yes, write it. Then execute.").
 **Created:** 2026-10-20.
 **Verified against:** `6754e4031d4c58484fec04d22328517435745284`.
@@ -685,7 +691,7 @@ Where each CL stands is tracked in Linear (project *Typed kernel construction*, 
   `EmitTraffic::dynamic_memory_ops` is `None` over an estimate. The key's marker is a count
   field of all ones; the collapse corpus is v5 and the training corpus's schema names the
   marker; the arena dumps stay v1, because no reader parses an `R` line. The JIT tests are
-  `pixelflow-codegen/tests/value_bounds_jit.rs`; NEON runs in CI's macOS job only. The
+  `pixelflow-codegen/src/pipeline/tests/value_bounds_jit.rs`; NEON runs in CI's macOS job only. The
   extraction decision is the one above: loud, with `BoundVaries` pinned in `fold_rules.rs`
   for a class with no lawful member and for one whose cheapest member reads a coordinate
   beside a dearer lawful one.

@@ -25,6 +25,7 @@ use pixelflow_ir::{ExprData, LatticeShape, Node, ShiftCount, SideTable, Term};
 use super::and_or::Frozen;
 use super::cost::CostFunction;
 use super::decision::member;
+use super::derivative;
 use super::extract::{
     Canonical, ChoiceCost, ExtractionObjective, Insertion, Priced, Pricing, Selection,
     StageRecorder, TieBreak, extract_recorded,
@@ -126,7 +127,9 @@ impl StageRecorder for CandidateTable {
         row[idx] = own;
     }
 
-    fn settled(&mut self, class: EClassId, idx: usize) {
+    fn settled(&mut self, class: EClassId, idx: usize, price: &Priced) {
+        // Rollback restores an earlier quote without pricing the node again.
+        self.candidate(class, idx, price);
         self.settled[class.index()] = Some(idx);
     }
 }
@@ -379,6 +382,12 @@ pub fn induce(
         }
         let class_of = |c: Node<'_, ExprData>| memo[c].expect("post-order maps children first");
         let node = match n.get() {
+            ExprData::Precision(_) => {
+                return Err(TermMiss {
+                    node: "precision must be resolved before exact induction".into(),
+                    mapped,
+                });
+            }
             ExprData::Var(i) => ENode::Var(*i),
             ExprData::Const(v) => ENode::Const(*v),
             ExprData::Param(i) => ENode::Param(*i),
@@ -426,6 +435,18 @@ pub fn induce(
                         ENode::Shift {
                             direction,
                             count,
+                            operand: class_of(operand),
+                        }
+                    }
+                    None if kind == pixelflow_ir::OpKind::Dwrt => {
+                        let Some((operand, axis)) = derivative::spelled(n) else {
+                            return Err(TermMiss {
+                                node: format!("{kind:?} (its axis is not a literal 0 or 1)"),
+                                mapped,
+                            });
+                        };
+                        ENode::Derivative {
+                            axis,
                             operand: class_of(operand),
                         }
                     }
@@ -512,9 +533,16 @@ fn post_order_term(root: Node<'_, ExprData>) -> Vec<Node<'_, ExprData>> {
                         // A shift's count is a parameter of the node, as in
                         // `insert`; a shift that cannot be read that way
                         // is visited whole and missed by `induce`.
-                        let shift = ShiftDirection::of(kind).and_then(|_| shift::spelled(n));
-                        match shift {
-                            Some((operand, _)) => stack.push(Task::Visit(operand)),
+                        let shift = ShiftDirection::of(kind)
+                            .and_then(|_| shift::spelled(n))
+                            .map(|(operand, _)| operand);
+                        // A derivative's axis likewise.
+                        let derivative = (kind == pixelflow_ir::OpKind::Dwrt)
+                            .then(|| derivative::spelled(n))
+                            .flatten()
+                            .map(|(operand, _)| operand);
+                        match shift.or(derivative) {
+                            Some(operand) => stack.push(Task::Visit(operand)),
                             None => {
                                 let children: Vec<_> = n.children().collect();
                                 stack.extend(children.into_iter().rev().map(Task::Visit));
@@ -673,7 +701,7 @@ mod tests {
     fn a_skipped_member_is_not_an_infinite_tie() {
         let mut table = CandidateTable::with_classes(1);
         let c = EClassId::from_index(0);
-        table.candidate(
+        table.settled(
             c,
             1,
             &Priced {
@@ -684,7 +712,6 @@ mod tests {
                 var: pixelflow_ir::Variance::CONST,
             },
         );
-        table.settled(c, 1);
         assert_eq!(table.cost_of(c, 0), None);
         assert_eq!(table.rank_of(c, 0), None);
         assert!(!table.is_tie(c));

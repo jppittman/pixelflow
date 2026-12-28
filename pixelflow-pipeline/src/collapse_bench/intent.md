@@ -14,8 +14,12 @@ and traffic that produced its time.
   warms the code and records median, minimum, IQR and drift-corrected
   median from 15 samples, with calls per sample.
 - [Row](row.rs) keeps measurement, emitted features, target, shape and
-  build metadata together. In schema `collapse-cost-v3` its `tier` names
-  the whole target, as `avx512+gfni`. [Predictors](predict.rs) score closed-form
+  build metadata together. In schema `collapse-cost-v4` its `tier` names
+  the whole target, as `avx512+gfni`. Each row records peak physical leases by
+  file and selected loop carries. Each scope separates copies and all
+  rematerializations from the subset that read the constant pool.
+  [Allocation comparisons](../../examples/allocation_credit.rs) preserve the
+  individual scopes and pair their records with the measured native image. [Predictors](predict.rs) score closed-form
   hypotheses by rank correlation and sign agreement on paired changes.
 
 ## Never
@@ -37,7 +41,7 @@ uses the same fixture format. Session timing shares [drift normalization](../jit
   check visit permutation and compilation of a synthetic kernel.
 - [EmitTraffic](../../../pixelflow-codegen/src/emit/traffic.rs) distinguishes
   known and estimated trips. `predict::points` rejects a schema mismatch,
-  and [a test](predict.rs) holds it to refusing a `v2` row.
+  and [a test](predict.rs) holds it to refusing a `v3` row.
 
 ## Behind
 - December 2026. Despite its name, `compile_as_baked` bypasses the

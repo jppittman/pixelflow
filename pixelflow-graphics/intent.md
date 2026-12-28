@@ -10,6 +10,9 @@ a compiled scene to a destination with a known pixel layout.
   explains how to keep painter order and avoid multiplying choices.
 - [Coordinate maps](src/coord.rs), [unit fields](src/unit.rs), [SDFs](src/sdf.rs)
   and [lighting](src/lighting.rs) describe geometry and conservative support.
+  Use [bounded shader entries](../docs/language/2026-12-22-the-program-states-its-requirement.md#5-bounded-shader-entries)
+  when a consumer can specify the precision it needs. [Coverage tests](tests/coverage_contract.rs)
+  check the scalar bound and both byte orders.
   [Foldlight](../pixelflow-runtime/examples/foldlight/art.rs) uses one contour
   for materials and visibility. [Chrome Sphere](../pixelflow-runtime/examples/chrome_sphere.rs)
   composes [analytic intersections](src/scene3d.rs), reflections and a filtered checkerboard.

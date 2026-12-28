@@ -6,13 +6,22 @@
 //! scope's arms are ([`Flow`]). None of it names a register or a byte: it is what lowering
 //! produces and what allocation and emission consume, which is why it lives
 //! under neither. The stages that build it are [`Nest`], [`Own`] and [`Layout`].
+//! [`JoinGuards`] compares legal placements within a scope before selection.
 
+mod counters;
 mod demand;
+mod focus;
+pub(crate) mod half;
+mod join;
 mod lattice;
 mod layout;
 mod lower;
 mod ownership;
 mod scopes;
+pub(crate) use counters::PriceCounters;
+/// Halfword operations handed to a target after layout selection.
+pub(crate) use half::Op as HalfOp;
+pub(crate) use join::JoinGuards;
 pub(crate) use lattice::{Batches, Collapse, Domain, Factored};
 pub(crate) use layout::Layout;
 pub(crate) use lower::arena_to_schedule;
@@ -22,7 +31,7 @@ pub(crate) use scopes::Nest;
 use alloc::vec::Vec;
 
 use pixelflow_ir::Lit;
-use pixelflow_ir::fold::{Binder, Bound, Fold, KnownRange};
+use pixelflow_ir::fold::{Binder, Bound, Fold, IndexDomain, KnownRange};
 use pixelflow_ir::kind::OpKind;
 use pixelflow_ir::variance::Variance;
 
@@ -57,6 +66,10 @@ pub(crate) struct Def {
 /// Info about an operation in the schedule.
 #[derive(Debug, Clone)]
 pub(crate) enum ScheduledOp {
+    /// A selected closed implementation at the enclosing sample coordinates.
+    Call(pixelflow_ir::KernelKey, ValueId, ValueId),
+    /// One of the two vector parameters of a batch subroutine.
+    Argument(u8),
     /// A fold's binder, read as a value: the counter of the innermost
     /// enclosing loop that binds it.
     Var(Binder),
@@ -65,12 +78,20 @@ pub(crate) enum ScheduledOp {
     Const(Lit),
     /// Unary op with input value
     Unary(UnaryOp, ValueId),
+    /// Native unary transcendental preserved under
+    /// `pixelflow_ir::passes::Transcendentals::NativeGuarded`.
+    UnaryTranscendental(UnaryTranscendental, ValueId),
     /// Binary op with input values
     Binary(BinaryOp, ValueId, ValueId),
+    /// Native binary transcendental preserved under
+    /// `pixelflow_ir::passes::Transcendentals::NativeGuarded`.
+    BinaryTranscendental(BinaryTranscendental, ValueId, ValueId),
     /// A comparison: a mask, not a number.
     Compare(CompareOp, ValueId, ValueId),
     /// `a·b + c`, one rounding.
     MulAdd(ValueId, ValueId, ValueId),
+    /// `c − a·b`, one rounding.
+    NegMulAdd(ValueId, ValueId, ValueId),
     /// `if mask then a else b`, the two arms second and third.
     If(ValueId, ValueId, ValueId),
     /// Bit-shift by a compile-time immediate: the value is `ValueId`, and the
@@ -84,6 +105,10 @@ pub(crate) enum ScheduledOp {
     /// the allocator places like any other — so the index is the one vector
     /// operand and the base the one pointer operand.
     Gather(ValueId, ValueId),
+    /// 2D table gather preserved under `pixelflow_ir::passes::MemoryReads::Keep2D`:
+    /// read the buffer whose base is the third operand at 2D float coordinates
+    /// `(x, y)` (first and second operands), clamped independently per axis.
+    Gather2D(ValueId, ValueId, ValueId),
     /// A `Gather` whose index is the same in every lane: one scalar load,
     /// broadcast. The same `RawGather(Buffer(slot), index)`, split from
     /// [`ScheduledOp::Gather`] by `lower::arena_to_schedule` on the index's
@@ -95,6 +120,14 @@ pub(crate) enum ScheduledOp {
     /// `umov`/`ldr`/`ins`) into `cvttss2si` + `vbroadcastss [base + idx*4]`.
     /// Index first, base second, as `Gather`.
     Broadcast(ValueId, ValueId),
+    /// A `Gather` whose index is provably unit-stride contiguous (`i0 + lane`)
+    /// and strictly in bounds for all `L` lanes on every trip (including any
+    /// remainder batch), without clamping or crossing a row boundary. Lowered
+    /// from `RawGather(Buffer(slot), index)` in the same single walk as
+    /// [`ScheduledOp::Broadcast`]; emits one SIMD vector load (`LDR Q` /
+    /// `vmovups` / `v128.load`) starting at lane 0's truncated index.
+    /// Index first, base second, as `Gather`.
+    LoadContiguous(ValueId, ValueId),
     /// The sixteen bytes of a lookup table's row, the four words from the
     /// word index the first operand holds in lane 0, in every 128-bit lane of
     /// the vector: what [`ScheduledOp::Shuffle`] reads its entries from. The
@@ -240,27 +273,24 @@ impl Looping {
     /// The trips of the loop over `[lo, hi)`, or `None` when a bound is a
     /// value.
     pub(crate) fn range(self, lo: Bound<ValueId>, hi: Bound<ValueId>) -> Option<Counted> {
-        match self {
-            Self::Fold(fold) => KnownRange::of(fold, lo, hi).map(|range| Counted {
-                trips: range.len(),
-                stride: range.stride(),
-                empty: range.is_empty(),
-            }),
-            Self::Sweep { stride, .. } => {
-                let (lo, hi) = (lo.lit()?, hi.lit()?);
-                Some(Counted {
-                    trips: (hi - lo) / stride,
-                    stride,
-                    empty: hi <= lo,
-                })
-            }
-        }
+        let indices = match self {
+            Self::Fold(fold) => IndexDomain::from(KnownRange::of(fold, lo, hi)?),
+            Self::Sweep { stride, .. } => IndexDomain::new(lo.lit()?..hi.lit()?, stride),
+        };
+        Some(Counted {
+            trips: indices.trips(),
+            stride: indices.stride(),
+            empty: indices.trips() == 0,
+            indices,
+        })
     }
 }
 
 /// A loop whose bounds are literals, as selection reads it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Counted {
+    /// Includes wide address sweeps. Conversion to a real needs a separate proof.
+    pub(crate) indices: IndexDomain,
     /// How many times the body runs.
     pub(crate) trips: u64,
     /// The step between indices.
@@ -311,12 +341,18 @@ macro_rules! legal_ops {
 legal_ops! {
     /// One operand in, one lane out.
     UnaryOp { Neg, Abs, Sqrt, Rsqrt, Recip, Floor, Ceil, Round, TruncToInt, IntToFloat }
+    /// One operand in, one lane out: native hardware transcendental preserved
+    /// only for targets with `Transcendentals::NativeGuarded`.
+    UnaryTranscendental { Sin, Cos, Tan, Asin, Acos, Atan, Exp, Exp2, Ln, Log2, Log10 }
     /// Two lanes in, a number or a word out (from `IAdd` on, both operands are
     /// read as words).
     BinaryOp {
         Add, Sub, Mul, Div, Min, Max,
         IAdd, ISub, IMul, IMin, IMax, UMin, BitAnd, BitOr, BitXor,
     }
+    /// Two lanes in, one lane out: native hardware transcendental preserved
+    /// only for targets with `Transcendentals::NativeGuarded`.
+    BinaryTranscendental { Atan2 }
     /// Two lanes in, a mask out.
     CompareOp { Lt, Le, Gt, Ge, Eq, Ne }
     /// A lane shifted by an immediate.
@@ -522,14 +558,43 @@ pub(crate) enum IfArm {
     False,
 }
 
+/// How a scheduled definition is consumed within its scope.
+///
+/// A target selector may defer emitting a definition into its sole consumer
+/// only when [`UseKind::SingleLocal`] holds: the value has exactly one operand
+/// read in the entire nest, that consumer is an ordinary lane operation in the
+/// same flat block segment (no intervening guard, branch, or loop), and
+/// nothing else (fold, guard condition, store, call, or outer scope) reads it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UseKind {
+    SingleLocal,
+    Shared,
+}
+
 /// How a scope runs. Each `If` flushes pending work under its guard path
 /// before the blend. Later selects can reuse values from that path.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Flow {
+    /// The priced instruction schedule for this column group, when selected.
+    pub(super) narrow: Option<Box<half::Plan>>,
+    /// For a reduction only, carry its exact index instead of a sample.
+    /// Sweeps have their own fixed counter and ignore this flag.
+    pub(super) index_counter: bool,
     /// What the scope runs, outermost.
     pub(super) items: Vec<Item>,
     /// Nonempty blocks in flush order. One guard may open several blocks.
     pub(super) arms: Vec<ArmBlock>,
+    /// Per-definition consumer classification indexed by schedule position.
+    /// Empty in synthetic `Flow::default()` fixtures, where [`Flow::use_kind`]
+    /// conservatively reports [`UseKind::Shared`].
+    pub(super) use_kind: Vec<UseKind>,
+}
+
+impl Flow {
+    /// How `schedule[pos]` is consumed in this scope.
+    pub(crate) fn use_kind(&self, pos: usize) -> UseKind {
+        self.use_kind.get(pos).copied().unwrap_or(UseKind::Shared)
+    }
 }
 
 /// One step of a block.
@@ -600,6 +665,7 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
     let (a, b, c) = match sop {
         ScheduledOp::Var(_)
         | ScheduledOp::Lanes
+        | ScheduledOp::Argument(_)
         | ScheduledOp::Const(_)
         | ScheduledOp::Table(_)
         | ScheduledOp::Context(_)
@@ -609,20 +675,26 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         // A gather's base is a pointer, read through `pointer_operand`; the
         // index is its one vector operand.
         ScheduledOp::Unary(_, a)
+        | ScheduledOp::UnaryTranscendental(_, a)
         | ScheduledOp::Popcount(a)
         | ScheduledOp::NibbleColumns(_, a)
         | ScheduledOp::ShiftImm(_, a, _)
         | ScheduledOp::Gather(a, _)
         | ScheduledOp::Broadcast(a, _)
+        | ScheduledOp::LoadContiguous(a, _)
         | ScheduledOp::TableRow(a, _) => (Some(*a), None, None),
         ScheduledOp::Write { value, .. } => (Some(*value), None, None),
-        ScheduledOp::Binary(_, a, b)
+        ScheduledOp::Call(_, a, b)
+        | ScheduledOp::Binary(_, a, b)
+        | ScheduledOp::BinaryTranscendental(_, a, b)
         | ScheduledOp::Compare(_, a, b)
+        | ScheduledOp::Gather2D(a, b, _)
         | ScheduledOp::Shuffle(a, b)
         | ScheduledOp::SaturatingAdd(a, b)
         | ScheduledOp::MatrixRows(_, a, b)
         | ScheduledOp::MatrixProduct(a, b) => (Some(*a), Some(*b), None),
         ScheduledOp::MulAdd(a, b, c)
+        | ScheduledOp::NegMulAdd(a, b, c)
         | ScheduledOp::If(a, b, c)
         | ScheduledOp::LanewiseMatrixProduct(a, b, c)
         | ScheduledOp::NibbleProduct(_, a, b, c) => (Some(*a), Some(*b), Some(*c)),
@@ -637,7 +709,9 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
 pub(crate) fn pointer_operand(sop: &ScheduledOp) -> Option<ValueId> {
     match sop {
         ScheduledOp::Gather(_, base)
+        | ScheduledOp::Gather2D(_, _, base)
         | ScheduledOp::Broadcast(_, base)
+        | ScheduledOp::LoadContiguous(_, base)
         | ScheduledOp::TableRow(_, base) => Some(*base),
         ScheduledOp::Uniform(base, _) => Some(*base),
         _ => None,

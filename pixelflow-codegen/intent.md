@@ -5,6 +5,16 @@
 [Module map](../docs/MODULES.md) · [Public surface](src/mod.rs) · [Compiler stages and targets](src/intent.md)
 
 ## Owns
+- [Exact band coverage](src/jit_cache/images.rs) requests native rows
+  largest first. [Selection](src/pipeline.rs) can supply a single pointwise
+  expression to both emitters. Never share shape-specific traversal products,
+  dynamic callback decisions or a selected tail with a standalone cache slot.
+  The [band cost row](../pixelflow-search/src/egraph/decision/image.rs)
+  compares frame calls and additional resident instruction bytes.
+- [Native scene linkage](src/aot.rs) requires an exact process target match
+  (`aot::host_slot` / `aot::resident`) and wraps resident text without
+  copying or recompiling. Treat the manifest and all its entries as one
+  trusted build output. See [scene scheduling](../pixelflow-graphics/src/render/contract/archive.rs).
 - The implementation of a collapse. [Search](../pixelflow-search/intent.md) supplies an expression or traversal.
   [Scheduling](src/program/intent.md) places values, loops and guarded work. Each target supplies operations and storage.
 - [Native CPU code](src/emit/intent.md) for the process [target](src/isa/intent.md), a tier and its optional CPU features,
@@ -28,6 +38,16 @@
   `extract_tile` separates discovery from emission, and `emit_rows` accepts an extracted, linked expression.
   `linked_tile` finds a fitting linked row extent for a [plane producer](../pixelflow-core/src/lattice/manifold/cache.rs).
   The ordinary lookup still checks the full key. `stats` and `entry_count` observe cache activity.
+- Explicit frame policies use `jit_cache::compile_with_schedule`, `compile_extracted_with_schedule`
+  and `plan_pixels_with_schedule`. The same model governs source row selection, tile traversal
+  and emission, including placement and allocation on native CPUs. Extracted inputs skip search.
+  [FrameImages](src/jit_cache/images.rs) gathers legal loaded programs before compilation.
+  The [cache rows](../pixelflow-search/src/egraph/decision/image.rs) price reuse against fresh
+  compilation under both platform and explicit models. Bind the winning entry to the current
+  captures. Keep explicitly built images local to one planning context. The process-wide platform
+  cache has no identity for an arbitrary scheduling callback.
+  Wasm uses the explicit model in search and the shared loop scheduler. Native register rows
+  apply only where this backend assigns physical registers.
 - [Linked rows](src/aot.rs) are emitted for what each tier guarantees, so a host with an optional feature can link code
   that differs in bytes from its JIT's and agrees in value.
 - `jit_vector_bytes()` gives the selected CPU or Wasm width. GPU grids have their own traversal and launch rules.
@@ -41,8 +61,10 @@
 
 ## Behind
 - The ordinary cache is process-local, with a default limit of 256 keys. Live handles can outlast eviction.
-  [Linked native rows](src/jit_cache/linked.rs) have a separate lifetime. Neither mechanism writes a disk cache.
-- The low-level `emit::compile` accepts a selected expression directly. Callers needing runtime optimization use the cache path.
+  [Linked native rows](src/linker/dynamic_link.rs) live in `LinkRegistry::global()` with a separate lifetime. Neither mechanism writes a disk cache.
+- Source arenas go through `lattice::compile`. The private emitter also serves
+  `FrameImages::extracted` for selected producers. `profile_extracted` measures
+  that fresh stage in the caller's slots, retaining allocation traffic.
 
 ## Decided in
 [Backend denotation](../docs/DENOTATION.md#10-the-backend)

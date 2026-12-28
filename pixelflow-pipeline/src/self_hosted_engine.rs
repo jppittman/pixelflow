@@ -803,7 +803,9 @@ fn unpack_masks_u32(src: &[u32], rows: usize) -> Vec<BitMask> {
 mod tests {
     use super::*;
     use pixelflow_ir::{ExprArena, LatticeShape, OpKind};
-    use pixelflow_search::egraph::{CostModel, EClassId, EGraph, Optimizer, Vocabulary, insert};
+    use pixelflow_search::egraph::native::{
+        CostModel, EClassId, EGraph, Optimizer, Vocabulary, insert,
+    };
 
     use crate::egraph_search::{
         CircuitMatrixIncremental, DifferentiableEvaluator, IncrementalEvaluator,

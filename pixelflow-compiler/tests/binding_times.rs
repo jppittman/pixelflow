@@ -491,13 +491,9 @@ fn the_entrys_args_rebind_a_kernel_it_is_composed_into() {
 
 /// How far a quotient may sit from its value, relative, at every ISA tier.
 ///
-/// The optimizer may divide through `Recip`, which is an estimate whose
-/// accuracy is the tier's (AGENTS.md, "Floating point at the edges"):
-/// `rcpps`, AVX2's, is good to about 1.5·2⁻¹² and gives `3 / 4` as
-/// `0.7498169`; AVX-512's `vrcp14ps` happens to be exact on `1/4`; NEON's
-/// `FRECPE` plus one `FRECPS` step is closer than `rcpps`. A quotient pinned
-/// bit for bit is a pin on one tier. 2⁻¹¹ admits every tier's estimate and
-/// is far inside the gap between one ring count and the next.
+/// The optimizer may divide through `Recip`. NEON refines an estimate
+/// and x86 now divides one by the operand. Keep the original allowance
+/// for all tiers, far inside the gap between successive ring counts.
 const RECIP_RELATIVE_TOLERANCE: f32 = 1.0 / 2048.0;
 
 /// The macro doc's binding-times example: one call baked, and the program

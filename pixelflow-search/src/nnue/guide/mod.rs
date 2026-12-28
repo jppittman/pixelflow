@@ -1,52 +1,6 @@
-//! # Saturation Guide (Phase 3 — wiring in progress)
-//!
-//! Given a set of candidate rewrite-rule applications, produce per-candidate
-//! move-ordering scores to guide equality saturation. That sentence is the
-//! entire contract; see `docs/compiler/2026-07-07-guided-saturation-redesign.md`
-//! for the design this module exists to satisfy once training lands, purely
-//! supervised on hindsight rule-provenance labels from `crate::egraph::labeler`
-//! — no REINFORCE, no self-play.
-//!
-//! ## Contract revision, v1 -> v2 (2026-09-01, design doc §4)
-//!
-//! **Loud note, per that task's explicit instruction: this trait's shape
-//! changed.** The original contract scored a candidate against a *whole-graph*
-//! summary (`GraphSummary`, wrapping `GraphAccumulator`) plus a bare rule
-//! embedding (`RuleCandidate`). `docs/archive/plans/2026-08-31-guide-design-revision.md`
-//! §4 argues from measurement, not taste, that this is the wrong granularity:
-//! the dominant per-round cost is candidate-level deduplication (90.4% of
-//! scored candidates commit no change — §2.2), which is a property of *one
-//! rule instance at one e-class*, not of the graph as a whole; and the
-//! label-semantics gap (§3) is per-rule, not per-graph. [`SaturationGuide`]
-//! now scores [`CandidateSummary`] — rule identity + this match's own one-hop
-//! e-class neighborhood + budget state, mirroring
-//! [`crate::egraph::candidate::CandidateFeatures`] (the same object minted for
-//! the strict-label training pipeline, `gen_strict_labels`) field for field —
-//! rather than `GraphSummary`/`RuleCandidate`.
-//!
-//! The `GraphSummary`/`RuleCandidate` *wrapper types* that named the old
-//! whole-graph path as part of the public [`SaturationGuide`] contract, along
-//! with the unused whole-graph accumulator and graph tower, have been removed.
-//!
-//! **This module is still inert in production.** Nothing calls
-//! [`SaturationGuide::score_candidates`] outside this module's own tests and
-//! `egraph::saturate`'s guided-mode ordering hook's own tests — production
-//! saturation (`EGraph::saturate`, `saturate_with_limits`,
-//! `saturate_until_applications`) is unguided and untouched by this revision.
-//! The public surface below — the trait, [`CandidateSummary`], and [`Guide`]'s
-//! constructor — is deliberately the entire contract: every mask/rule-
-//! projection/candidate-tower weight and the bilinear scorer are private
-//! machinery behind it (`scoring.rs`), so a future Phase-3 trainer has one
-//! seam to fill in rather than a dozen public methods to pick from.
-//!
-//! Kept, not deleted: the 2026-08-17 disposition inventory confirmed zero
-//! non-test callers for this whole surface but a live roadmap role
-//! (ROADMAP-ADMITTED, `docs/archive/plans/2026-08-17-cost-model-domain.md` §0 row J10).
-//! The extraction head this module used to share a backbone with is gone
-//! (its shape was deleted 2026-09-01; the denotation is kept, see
-//! docs/compiler/2026-09-01-schedule-cost-model-denotation.md); what it shares now is only
-//! [`OpEmbeddings`], and the trunk that used to be "shared" is this head's
-//! own (`scoring.rs`).
+//! Neural and linear scorers for [search policies](crate::egraph::policy).
+//! The adapter encodes a batch of observations and returns priorities in
+//! the same order. Rule embeddings belong to the scorer.
 
 pub mod bilinear;
 pub mod diversity;
@@ -80,41 +34,7 @@ fn shift_by(emb: &[f32; K], amount: usize) -> [f32; K] {
     out
 }
 
-/// One candidate rewrite-rule application, as
-/// [`SaturationGuide::score_candidates`] scores it (design doc §4 — see the
-/// module doc's "Contract revision" section for what this replaced).
-///
-/// Deliberately field-for-field the same information as
-/// [`crate::egraph::candidate::CandidateFeatures`] plus a pre-encoded rule
-/// embedding, rather than that type itself: `CandidateFeatures` lives in
-/// `egraph::candidate` because it doubles as the saturation loop's dedup key
-/// (see that module's doc), and this crate's rule embeddings are an
-/// NNUE-specific encoding (`scoring::SaturationHead::encode_rule`)
-/// that `egraph::candidate` has no business knowing about — keeping them
-/// separate keeps the dedup-key module free of NNUE machinery it doesn't own.
-/// [`CandidateSummary::new`] is the single seam that combines the two, so
-/// there is exactly one place a caller can get this wrong.
-///
-/// # Extension for the linear cold-start Guide (2026-09-01, design doc §5 task 2)
-///
-/// The linear cold-start Guide deploys the same
-/// linear model `pixelflow-pipeline`'s `train_guide` trains — a per-rule
-/// bias, a bag-of-neighborhood-ops term, and a handful of scalar features
-/// keyed on the rule's identity, the matched class's node count, and the originating
-/// episode's expression size, none of which the original (tower-only)
-/// contract carried. Rather than have `LinearCandidateGuide` reconstruct
-/// those from a second computation (the anti-drift rule this module's own
-/// doc states: "there is exactly one place a caller can get this wrong"),
-/// `CandidateSummary` carries them too — additively, alongside the fields
-/// `scoring::SaturationHead`'s tower already consumed. `rule` and
-/// `match_class_node_count` come straight off `features.key` (already
-/// computed, nothing new to derive); `expr_node_count` has no home in
-/// [`CandidateFeatures`] (it's an episode-level constant, not part of any
-/// one candidate's dedup key) so [`CandidateSummary::new`] takes it as an
-/// explicit parameter from the caller, which already has it (the offline
-/// label-minting replay reads it off the arena; the live guided loop reads
-/// `EGraph::node_count()` at the episode's start — see
-/// `saturate_guided_until_applications`).
+/// Model input for one rule at one class, shared by training and inference.
 pub struct CandidateSummary {
     /// The rule's embedding in the space the saturation head scores in.
     pub rule_embed: [f32; EMBED_DIM],
@@ -148,18 +68,7 @@ pub struct CandidateSummary {
 }
 
 impl CandidateSummary {
-    /// Build a `CandidateSummary` from a candidate-local feature (see
-    /// [`crate::egraph::candidate::CandidateFeatures::observe`]) plus a
-    /// pre-encoded rule embedding and the originating episode's expression
-    /// size (see the struct doc's "Extension for the linear cold-start
-    /// Guide" section for why the latter is a parameter here rather than a
-    /// `CandidateFeatures` field).
-    ///
-    /// The rule embedding is supplied separately rather than encoded here:
-    /// its encoding (`SaturationHead::encode_rule`) is a pure
-    /// function of the rule's LHS/RHS side embeddings, independent of any e-graph
-    /// state, so a caller scoring many candidates for the same rule computes
-    /// it once per rule per episode, not once per candidate.
+    /// Encode a recorded observation for training or replay.
     #[must_use]
     pub fn new(
         features: &CandidateFeatures,
@@ -177,38 +86,65 @@ impl CandidateSummary {
     }
 }
 
-/// Given a batch of candidate rewrite-rule applications, produce per-candidate
-/// move-ordering scores.
-///
-/// The only public contract of the saturation head. See the module doc for
-/// why an implementation of this trait is, today, necessarily untrained, and
-/// for the v1->v2 contract revision this signature reflects.
-///
-/// Scoring is batched deliberately (design doc §5/binding rule: "batch per
-/// iteration, no incrementality work") — a caller collects one saturation
-/// round's surviving (post-dedup) candidates and scores them in one call,
-/// never one candidate at a time.
+/// Batched scorer for NNUE features. Higher scores run earlier.
 pub trait SaturationGuide {
     /// Score `candidates`, one score per candidate, in order.
     fn score_candidates(&self, candidates: &[CandidateSummary]) -> Vec<f32>;
 
     /// This guide's own encoding of the rule named by `rule`, for the
-    /// [`CandidateSummary::rule_embed`] field the saturation loop fills in.
+    /// [`CandidateSummary::rule_embed`] field the model adapter fills in.
     ///
     /// Defaults to all-zero, which is the honest answer for every guide that
     /// does not encode rules as vectors at all — the per-rule linear models
     /// key on [`CandidateSummary::rule`] directly and would otherwise carry
     /// a field of boilerplate zeros they had to write themselves.
     ///
-    /// The loop calls this **once per rule per episode**, not once per
-    /// candidate: an encoding is a pure function of the rule, and the
-    /// alternative (having the caller thread a positional
-    /// `rule_embeds: &[[f32; EMBED_DIM]]` array through every entry point)
-    /// is the positional-rule-key bug [`crate::egraph::rules`] exists to
-    /// prevent, in the one place a Guide would have felt it.
+    /// Encodings are shared across a batch by stable rule identity.
     fn rule_embed(&self, rule: crate::egraph::rules::RuleId) -> [f32; EMBED_DIM] {
         let _ = rule;
         [0.0; EMBED_DIM]
+    }
+}
+
+/// Convert a dynamically selected NNUE scorer at the model boundary.
+#[must_use]
+pub fn into_policy(guide: Box<dyn SaturationGuide>) -> Box<dyn crate::egraph::policy::Policy> {
+    Box::new(guide)
+}
+
+impl SaturationGuide for Box<dyn SaturationGuide> {
+    fn score_candidates(&self, candidates: &[CandidateSummary]) -> Vec<f32> {
+        (**self).score_candidates(candidates)
+    }
+    fn rule_embed(&self, rule: RuleId) -> [f32; EMBED_DIM] {
+        (**self).rule_embed(rule)
+    }
+}
+
+impl<G: SaturationGuide> crate::egraph::policy::Policy for G {
+    fn evaluate(
+        &self,
+        context: crate::egraph::policy::SearchContext,
+        candidates: &[crate::egraph::policy::Candidate<'_>],
+    ) -> Vec<crate::egraph::policy::Decision> {
+        let mut embeddings = BTreeMap::new();
+        let summaries: Vec<_> = candidates
+            .iter()
+            .map(|c| CandidateSummary {
+                rule: c.rule(),
+                rule_embed: *embeddings
+                    .entry(c.rule())
+                    .or_insert_with(|| self.rule_embed(c.rule())),
+                budget_fraction: c.budget_fraction(),
+                neighborhood_ops: c.neighborhood().to_vec(),
+                match_class_node_count: c.alternatives(),
+                expr_node_count: context.expression_size,
+            })
+            .collect();
+        self.score_candidates(&summaries)
+            .into_iter()
+            .map(crate::egraph::policy::Decision::Explore)
+            .collect()
     }
 }
 
@@ -286,6 +222,35 @@ impl SaturationGuide for Guide {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The trait's default `rule_embed` is all-zero, so a guide that does
+    /// not encode rules (every per-rule linear model) needs no boilerplate.
+    /// An NNUE `Guide` with no attached table says the same thing — an
+    /// untrained guide has no encoding — and one with a table says what the
+    /// table says, keyed by identity, never by position.
+    #[test]
+    fn rule_embed_defaults_to_zero_and_is_keyed_by_rule_identity() {
+        let rule = RuleId::from_label("commutative(Add)");
+        let other = RuleId::from_label("fma-fusion");
+
+        let untrained = Guide::new_random(OpEmbeddings::new_random(3), 5);
+        assert_eq!(
+            untrained.rule_embed(rule),
+            [0.0; EMBED_DIM],
+            "an NNUE guide with no rule table has no encoding to offer"
+        );
+
+        let mut table = alloc::collections::BTreeMap::new();
+        table.insert(rule, [0.5f32; EMBED_DIM]);
+        let trained = Guide::new_random(OpEmbeddings::new_random(3), 5).with_rule_embeds(table);
+        assert_eq!(trained.rule_embed(rule), [0.5; EMBED_DIM]);
+        assert_eq!(
+            trained.rule_embed(other),
+            [0.0; EMBED_DIM],
+            "a rule absent from the table falls back to the default, never to \
+             another rule's vector"
+        );
+    }
+
     use crate::egraph::{RuleSet, Saturation};
 
     // ========================================================================

@@ -11,7 +11,7 @@ use std::fmt;
 use pixelflow_codegen::CompileError;
 use pixelflow_codegen::emit::CompileResult;
 pub mod lattice;
-use pixelflow_codegen::emit::compile;
+use pixelflow_codegen::jit_cache::FrameImages;
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, OpKind};
 
 /// Number of timed samples per expression. Take the median.
@@ -324,9 +324,12 @@ fn assert_plausible(raw_ns: f64, op_count: usize) {
 /// folding produced the arena the caller hands us, which is what identifies
 /// legitimately-instant constant-folded expressions for the plausibility
 /// floor (audit M4).
+#[cfg(test)]
 fn op_count(arena: &ExprArena, root: ExprId) -> usize {
-    arena
-        .at(root)
+    term_op_count(arena.term(root))
+}
+fn term_op_count(term: pixelflow_ir::Term<'_>) -> usize {
+    term.node()
         .descendants()
         .filter(|n| !matches!(n.kind(), OpKind::Var | OpKind::Const | OpKind::Buffer))
         .count()
@@ -849,18 +852,28 @@ impl BenchProgram {
         root: ExprId,
         shape: LatticeShape,
     ) -> Result<Self, BenchError> {
-        if !arena.buffers().is_empty() {
-            return Err(BenchError::UnboundBuffers(arena.buffers().len()));
+        Self::prepare_lattice(arena.term(root), shape, || {
+            FrameImages::new(None).profile_extracted(arena.term(root), shape)
+        })
+    }
+
+    fn prepare_lattice(
+        term: pixelflow_ir::Term<'_>,
+        shape: LatticeShape,
+        emit: impl FnOnce() -> Result<CompileResult, CompileError>,
+    ) -> Result<Self, BenchError> {
+        if !term.env().buffers.is_empty() {
+            return Err(BenchError::UnboundBuffers(term.env().buffers.len()));
         }
         assert!(!shape.extent().contains(&0), "empty benchmark extent");
-        let image = compile(arena, root, shape).map_err(BenchError::CompileFailed)?;
-        let uniforms = pixelflow_ir::Bindings::new(arena.uniforms());
+        let image = emit().map_err(BenchError::CompileFailed)?;
+        let uniforms = pixelflow_ir::Bindings::new(&term.env().uniforms);
         let uniforms = uniforms.values().map_err(BenchError::OpenArguments)?;
         Ok(Self {
             image,
             uniforms: uniforms.to_vec(),
             shape,
-            ops: op_count(arena, root),
+            ops: term_op_count(term),
         })
     }
 
@@ -1545,8 +1558,9 @@ pub fn benchmark_compile_fresh(
     root: ExprId,
 ) -> Result<CompileCostResult, BenchError> {
     for _ in 0..COMPILE_WARMUP_ITERS {
-        let result =
-            compile(arena, root, LatticeShape::POINT).map_err(BenchError::CompileFailed)?;
+        let result = FrameImages::new(None)
+            .profile_extracted(arena.term(root), LatticeShape::POINT)
+            .map_err(BenchError::CompileFailed)?;
         std::hint::black_box(result.code.as_bytes().first());
     }
 
@@ -1554,8 +1568,9 @@ pub fn benchmark_compile_fresh(
     let mut code_bytes = 0usize;
     for t in &mut times {
         let start = nanos_now();
-        let result =
-            compile(arena, root, LatticeShape::POINT).map_err(BenchError::CompileFailed)?;
+        let result = FrameImages::new(None)
+            .profile_extracted(arena.term(root), LatticeShape::POINT)
+            .map_err(BenchError::CompileFailed)?;
         std::hint::black_box(result.code.as_bytes().first());
         code_bytes = result.code.as_bytes().len();
         drop(result); // munmap inside the timed window

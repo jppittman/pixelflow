@@ -198,59 +198,15 @@ impl Product<'_> {
         out.fill(0);
         for first in (0..self.a.width).step_by(words) {
             let end = (first + words).min(self.a.width);
-            let rhs = View {
-                data: &self.b.data[first * 32 * self.b.stride..],
-                ..self.b
-            };
-            for (i, dst) in out.chunks_exact_mut(rhs.width).enumerate() {
-                let bits = &self.a.row(i)[first..end];
-                match dst.len() {
-                    4 => rhs.accumulate::<4>(bits, dst, 0),
-                    8 => rhs.accumulate::<8>(bits, dst, 0),
-                    16 => rhs.accumulate::<16>(bits, dst, 0),
-                    32 => rhs.accumulate::<32>(bits, dst, 0),
-                    64 => rhs.accumulate::<64>(bits, dst, 0),
-                    _ => {
-                        for (j, chunk) in dst.chunks_mut(64).enumerate() {
-                            if chunk.len() == 64 {
-                                rhs.accumulate::<64>(bits, chunk, j * 64);
-                            } else {
-                                rhs.visit(bits, |row| {
-                                    for (d, x) in chunk.iter_mut().zip(&row[j * 64..]) {
-                                        *d ^= x;
-                                    }
-                                });
-                            }
-                        }
-                    }
-                }
+            let rhs = rows::Panel::new(
+                &self.b.data[first * 32 * self.b.stride..],
+                self.b.stride,
+                self.b.width,
+            );
+            for (i, dst) in out.chunks_exact_mut(self.b.width).enumerate() {
+                rhs.parity(&self.a.row(i)[first..end], dst);
             }
         }
-    }
-}
-impl View<'_> {
-    #[inline(always)]
-    fn visit(self, bits: &[u32], mut f: impl FnMut(&[u32])) {
-        for (k, &mask) in bits.iter().enumerate() {
-            let mut live = mask;
-            while live != 0 {
-                let index = 32 * k + live.trailing_zeros() as usize;
-                live &= live - 1;
-                f(self.row(index));
-            }
-        }
-    }
-    #[inline(always)]
-    fn accumulate<const W: usize>(self, bits: &[u32], dst: &mut [u32], offset: usize) {
-        let mut acc = [0; W];
-        acc.copy_from_slice(dst);
-        self.visit(bits, |row| {
-            let src = &row[offset..offset + W];
-            for i in 0..W {
-                acc[i] ^= src[i];
-            }
-        });
-        dst.copy_from_slice(&acc);
     }
 }
 
@@ -293,3 +249,140 @@ pub fn bound_kernel(
 
 #[cfg(not(target_arch = "wasm32"))]
 mod profile;
+
+/// The compiler itself runs on the host, including when emitting for another tier.
+/// Calling this explicitly prepares the frozen rewrite table once. Ordinary
+/// compilation does not request one or change its search policy.
+#[must_use]
+pub fn rewrite_ranks() -> std::sync::Arc<pixelflow_search::egraph::RankTable> {
+    use pixelflow_search::egraph::RankTable;
+    use std::sync::{Arc, OnceLock};
+    static RANKS: OnceLock<Arc<RankTable>> = OnceLock::new();
+    RANKS
+        .get_or_init(|| Arc::new(RankTable::schedule(rank_plan, run_rank_plan)))
+        .clone()
+}
+
+fn rank_plan(choices: [(PackedRows, f64); 2]) -> Plan {
+    let audit = std::env::var_os("PF_PATH_AUDIT").is_some();
+    let options = choices.map(|(product, density)| {
+        assert!((0.0..=1.0).contains(&density), "invalid checkpoint density");
+        let (plan, price, units) = match Calibration::PlatformLocal.predict(product, density) {
+            Some(frontier) => {
+                let point = frontier.pick(usize::MAX, core::time::Duration::ZERO);
+                (point.plan, point.latency.as_nanos() as f64, "ns")
+            }
+            None => {
+                assert!(
+                    crate::ROW_MODEL.is_none(),
+                    "host calibration rejected a valid density"
+                );
+                let plan = rows::select(product);
+                (plan, plan.score(), "prior")
+            }
+        };
+        if audit {
+            eprintln!(
+                "CLOCK_PRICE {:?} {density:.7} {price} {units}",
+                product.dimensions()
+            );
+        }
+        (plan, price)
+    });
+    let [(a, x), (b, y)] = options;
+    assert!(x.is_finite() && y.is_finite(), "invalid clock price");
+    if x <= y { a } else { b }
+}
+
+fn run_rank_plan(plan: Plan, inputs: [&[u32]; 2], out: &mut [u32]) {
+    if std::env::var_os("PF_PATH_AUDIT").is_some() {
+        let [m, k, n] = plan.product().dimensions();
+        eprintln!(
+            "CLOCK_SCHEDULE {m} {k} {n} {} {} {} {}",
+            n / 32,
+            plan.depth(),
+            plan.panel(),
+            plan.work().scratch_words
+        );
+    }
+    Program::from_plan(plan)
+        .execute(inputs, out)
+        .expect("rank product must fit its schedule");
+}
+
+#[cfg(test)]
+mod rank_tests {
+    use super::*;
+    use pixelflow_search::egraph::RankTable;
+
+    #[test]
+    fn host_builds_only_the_priced_product_and_reuses_it() {
+        assert!(std::sync::Arc::ptr_eq(&rewrite_ranks(), &rewrite_ranks()));
+        let mut executions = 0;
+        let mut prices = Vec::new();
+        let _table = RankTable::schedule(
+            |choices| {
+                for (product, density) in choices {
+                    if let Some(frontier) = Calibration::PlatformLocal.predict(product, density) {
+                        prices.push(frontier.pick(usize::MAX, core::time::Duration::ZERO));
+                    }
+                }
+                let plan = rank_plan(choices);
+                if crate::ROW_MODEL.is_some() {
+                    assert_eq!(prices.len(), 2);
+                    assert_eq!(plan, prices.iter().min_by_key(|p| p.latency).unwrap().plan);
+                } else {
+                    assert!(prices.is_empty());
+                }
+                plan
+            },
+            |plan, inputs, out| {
+                executions += 1;
+                run_rank_plan(plan, inputs, out);
+                assert!(out.iter().any(|&word| word != 0));
+            },
+        );
+        assert_eq!(executions, 1);
+    }
+
+    #[test]
+    #[ignore = "time the two frozen products separately on an idle host"]
+    fn measure_rank_products() {
+        use std::{hint::black_box, time::Instant};
+        for i in 0..2 {
+            let _table = RankTable::schedule(
+                |choices| {
+                    let (product, density) = choices[i];
+                    if let Some(frontier) = Calibration::PlatformLocal.predict(product, density) {
+                        frontier.pick(usize::MAX, core::time::Duration::ZERO).plan
+                    } else {
+                        rows::select(product)
+                    }
+                },
+                |plan, inputs, out| {
+                    let mut program = Program::from_plan(plan);
+                    let mut times = Vec::new();
+                    for _ in 0..51 {
+                        let start = Instant::now();
+                        for _ in 0..1000 {
+                            program
+                                .execute(black_box(inputs), black_box(out))
+                                .expect("rank product failed");
+                        }
+                        times.push(start.elapsed().as_nanos() / 1000);
+                    }
+                    times.sort_unstable();
+                    eprintln!(
+                        "CLOCK_MEASURE {:?} median={}ns",
+                        plan.product().dimensions(),
+                        times[25]
+                    );
+                },
+            );
+        }
+    }
+}
+
+/// Stateful products of a fixed bit matrix with changing operands.
+pub mod projection;
+pub(crate) mod register_map;

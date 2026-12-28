@@ -78,7 +78,7 @@ use pixelflow_pipeline::training::r2g::{
     LabelBudget, R2gCheckpoint, R2gRecord, RegressionTarget, sample_rank_pairs, target_value,
 };
 use pixelflow_pipeline::training::stats::{shuffled_indices, sigmoid, spearman};
-use pixelflow_search::egraph::{RuleId, RuleSet};
+use pixelflow_search::egraph::native::{RuleId, RuleSet};
 
 #[derive(Parser)]
 #[command(name = "train_guide_r2g")]

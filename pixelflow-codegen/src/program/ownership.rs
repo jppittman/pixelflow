@@ -62,14 +62,19 @@ impl Pass for Own {
         Ok(scoped.analyze(|nest, scope| {
             nest.assert_closed(scope);
             let (schedule, _, ()) = nest.at(scope);
-            let opened = nest
-                .folds
-                .iter()
-                .filter(|fold| fold.parent == scope)
-                .map(|fold| (fold.reduce, fold.reads().collect()))
-                .collect();
-            Ownership::of(schedule, &opened)
+            Ownership::of(schedule, &nest.opened(scope))
         }))
+    }
+}
+
+impl<A> ScopedSchedule<A> {
+    /// The same reads constrain ownership and subsequent scheduling.
+    pub(super) fn opened(&self, scope: super::Scope) -> FoldReads {
+        self.folds
+            .iter()
+            .filter(|fold| fold.parent == scope)
+            .map(|fold| (fold.reduce, fold.reads().collect()))
+            .collect()
     }
 }
 
@@ -113,6 +118,22 @@ pub(crate) struct Ownership {
     regions: usize,
     /// Every arm of every `If`, in schedule order, true arm first.
     arms: Vec<Arm>,
+    /// Dense `ValueId` -> schedule index map for this scope, retained so
+    /// [`Layout`](super::Layout) can classify intra-block single uses without
+    /// rebuilding it.
+    positions: Positions,
+    /// `Some(reader_pos)` when `schedule[pos]` has exactly one operand read
+    /// across the entire nest and that reader is an ordinary lane operation
+    /// (not `If`, `Reduce`, `Write`, `Call`, or `FoldReads`).
+    sole_reader: Vec<Option<usize>>,
+}
+
+/// Per-def reader tally accumulated during [`Ownership::of`]'s reverse walk.
+#[derive(Copy, Clone)]
+enum Reader {
+    None,
+    One(usize),
+    Many,
 }
 
 /// Where a value sits in the scope's schedule, by `ValueId`: dense, because
@@ -151,9 +172,13 @@ impl Ownership {
             region_of: alloc::vec![Region::SCOPE; schedule.len()],
             regions: 0,
             arms: Vec::new(),
+            positions,
+            sole_reader: Vec::new(),
         };
         // The region every reader of each position agrees on so far.
         let mut readers: Vec<Option<Region>> = alloc::vec![None; schedule.len()];
+        // Reader multiplicity for target-agnostic `UseKind` classification.
+        let mut reader_kind: Vec<Reader> = alloc::vec![Reader::None; schedule.len()];
 
         let mut guards = Guards::new();
         for (pos, def) in schedule.iter().enumerate().rev() {
@@ -162,14 +187,21 @@ impl Ownership {
             let here = readers[pos].unwrap_or(Region::SCOPE);
             me.region_of[pos] = here;
 
-            let mut read = |guards: &Guards<ValueId>, value: ValueId, region: Region| {
-                let Some(at) = positions.get(value) else {
+            let mut read = |guards: &Guards<ValueId>,
+                            value: ValueId,
+                            region: Region,
+                            local_reader: Option<usize>| {
+                let Some(at) = me.positions.get(value) else {
                     return;
                 };
                 readers[at] = Some(match readers[at] {
                     None => region,
                     Some(known) => guards.enclosing(known, region),
                 });
+                reader_kind[at] = match (reader_kind[at], local_reader) {
+                    (Reader::None, Some(r)) => Reader::One(r),
+                    _ => Reader::Many,
+                };
             };
 
             match &def.op {
@@ -189,13 +221,22 @@ impl Ownership {
                         arm: IfArm::True,
                         region: on_true,
                     });
-                    read(&guards, *mask, here);
-                    read(&guards, *if_true, on_true);
-                    read(&guards, *if_false, on_false);
+                    // Guards and selects read across arm/mask boundaries, so
+                    // none of their operands may defer into them.
+                    read(&guards, *mask, here, None);
+                    read(&guards, *if_true, on_true, None);
+                    read(&guards, *if_false, on_false, None);
+                }
+                ScheduledOp::Reduce { .. } | ScheduledOp::Write { .. } | ScheduledOp::Call(..) => {
+                    // Loops (bounds + `FoldReads`), stores, and calls cross
+                    // scope/effect boundaries; every operand they read is shared.
+                    for value in reads(folds, def) {
+                        read(&guards, value, here, None);
+                    }
                 }
                 _ => {
                     for value in reads(folds, def) {
-                        read(&guards, value, here);
+                        read(&guards, value, here, Some(pos));
                     }
                 }
             }
@@ -203,7 +244,14 @@ impl Ownership {
 
         me.regions = guards.len();
         me.arms.reverse();
-        me.unions = super::demand::Unions::of(schedule, folds, &positions, &me);
+        me.sole_reader = reader_kind
+            .into_iter()
+            .map(|r| match r {
+                Reader::One(reader) => Some(reader),
+                Reader::None | Reader::Many => None,
+            })
+            .collect();
+        me.unions = super::demand::Unions::of(schedule, folds, &me.positions, &me, &guards);
         me
     }
 
@@ -220,5 +268,15 @@ impl Ownership {
     /// Number of region queues needed by layout.
     pub(super) fn region_count(&self) -> usize {
         self.regions
+    }
+
+    /// The schedule index of `value` in this scope, if defined here.
+    pub(super) fn position(&self, value: ValueId) -> Option<usize> {
+        self.positions.get(value)
+    }
+
+    /// The sole ordinary lane-op consumer of `schedule[pos]`, if any.
+    pub(super) fn sole_reader(&self, pos: usize) -> Option<usize> {
+        self.sole_reader[pos]
     }
 }

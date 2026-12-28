@@ -3,12 +3,14 @@
 
 use crate::emit::{self, CompileResult};
 use crate::isa::{self, Isa, Target};
+use crate::jit_cache::grid::Grid;
 use crate::{
     error::CompileError,
     pass::Pass,
     schedule::{legalization, schedule_for_batches},
 };
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Term};
+use pixelflow_search::representation::JointKey;
 /// The term as the CPU compiles it for a lattice of `shape`, one
 /// step before scheduling: spelled through the traversal's binders at this
 /// host's lane width, every op legal. For tools that read the arena a compile would
@@ -57,7 +59,10 @@ pub fn legalize(term: Term<'_>, shape: LatticeShape) -> Result<(ExprArena, ExprI
 /// comparison, or a bitwise and/or/xor of two such: `ScheduledOp::is_mask`) is
 /// refused too, by name (`BoundSort`), at either end and on every tier alike: a
 /// mask names no count.
-pub fn compile_term(term: Term<'_>, shape: LatticeShape) -> Result<CompileResult, CompileError> {
+pub(crate) fn compile_term(
+    term: Term<'_>,
+    shape: LatticeShape,
+) -> Result<CompileResult, CompileError> {
     compile_term_with_schedule(term, shape, isa::target().search_model())
 }
 
@@ -70,7 +75,11 @@ struct AttachProduct(Option<ProductFold>);
 fn reads_a_table(op: &ScheduledOp) -> bool {
     matches!(
         op,
-        ScheduledOp::Gather(..) | ScheduledOp::Broadcast(..) | ScheduledOp::TableRow(..)
+        ScheduledOp::Gather(..)
+            | ScheduledOp::Gather2D(..)
+            | ScheduledOp::Broadcast(..)
+            | ScheduledOp::LoadContiguous(..)
+            | ScheduledOp::TableRow(..)
     )
 }
 
@@ -134,7 +143,9 @@ impl Pass for AttachProduct {
                 return true;
             }
             inner.schedule.iter().all(|d| match &d.op {
-                ScheduledOp::Gather(..) => false,
+                ScheduledOp::Gather(..)
+                | ScheduledOp::Gather2D(..)
+                | ScheduledOp::LoadContiguous(..) => false,
                 op => !reads_a_table(op) || d.variance.is_invariant_in(binder.var()),
             }) && inner.analysis.arms.iter().all(|arm| {
                 let invariant = |mask| {
@@ -156,12 +167,31 @@ impl Pass for AttachProduct {
 }
 
 impl crate::jit_cache::Cpu {
+    pub(crate) fn scheduled_rows(
+        &self,
+        kernel: &pixelflow_ir::Kernel,
+        shape: LatticeShape,
+        model: &pixelflow_search::egraph::decision::SearchModel,
+    ) -> Result<CompileResult, CompileError> {
+        compile_rows_with_schedule(kernel, shape, model)
+    }
+
+    pub(crate) fn scheduled_emit(
+        &self,
+        term: Term<'_>,
+        shape: LatticeShape,
+        model: &pixelflow_search::egraph::decision::SearchModel,
+    ) -> Result<CompileResult, CompileError> {
+        compile_term_with_schedule(term, shape, model)
+    }
+
     pub(crate) fn compile_rows(
         &self,
         kernel: &pixelflow_ir::Kernel,
         shape: LatticeShape,
     ) -> Result<CompileResult, CompileError> {
-        let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape);
+        let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape)
+            .with_oracle(crate::linker::LinkRegistry::global());
         let (machine, tables) = rows_machine(
             isa::target(),
             &mut search,
@@ -183,74 +213,513 @@ pub(crate) fn rows_machine(
     search: &mut pixelflow_search::runtime::RowSearch<'_>,
     link: &pixelflow_ir::key::Canonical,
 ) -> Result<(emit::Machine, usize), CompileError> {
-    let lanes = core::num::NonZeroU32::new((emit::vector_bytes(target.isa()) / 4) as u32)
-        .expect("SIMD width");
-    let shape = search.shape();
-    let product = target.isa() == Isa::Neon && shape.extent()[0].is_multiple_of(2 * lanes.get());
-    let program = search
-        .extract(product.then_some(lanes))
-        .map_err(CompileError::Optimization)?;
-    let term = crate::backend::linked(&program.term, link);
-    machine_with_product(
+    search.bind_model(target.row_model(search.row_kind()));
+    RowEmitter {
         target,
-        term.0.term(term.1),
-        shape,
-        program.product,
-        target.search_model(),
-    )
+        model: target.search_model(),
+    }
+    .rows(search, link.into(), RowScope::General)
 }
 
-/// Emit an already selected expression with the supplied prices: `model.sweep`
-/// for the traversal, `model.costs`' branch slots for which arms are guarded,
-/// and `model.allocation` for the register allocator. This is the same path as
-/// [compile_term], which passes the host target's own model; start from a clone
-/// of `platform_search_model()` to vary one row and hold the rest. Extraction
-/// and target instructions stay fixed. The caller is responsible for any
-/// optimization of the input.
+/// Compile one training variant through native row extraction and emission,
+/// including legal products and retained calls. The model governs both the
+/// caller and its definitions. The JIT image cache is bypassed. Use the
+/// expanded declarations of `kernel.link_signature()` for the context ABI.
+///
+/// # Errors
+/// Returns the same optimization and emission errors as native row compilation.
+///
+/// # Panics
+/// The extent and coordinate preconditions of [compile_term] apply.
+pub fn compile_rows_with_schedule(
+    kernel: &pixelflow_ir::Kernel,
+    shape: LatticeShape,
+    model: &pixelflow_search::egraph::decision::SearchModel,
+) -> Result<CompileResult, CompileError> {
+    ScheduledRows { kernel, model }.compile(shape, RowScope::General)
+}
+
+/// Explicit policies, with or without a certified sampling origin, use the
+/// same per-caller pricing, extraction and target entry generation.
+pub(crate) struct ScheduledRows<'a> {
+    pub kernel: &'a pixelflow_ir::Kernel,
+    pub model: &'a pixelflow_search::egraph::decision::SearchModel,
+}
+
+impl ScheduledRows<'_> {
+    pub(crate) fn grid(
+        self,
+        grid: Grid,
+    ) -> Result<(CompileResult, Option<JointKey>), CompileError> {
+        let mut key = None;
+        let entry = self.compile(grid.shape, RowScope::Grid(grid, &mut key))?;
+        Ok((entry, key))
+    }
+
+    fn compile(
+        self,
+        shape: LatticeShape,
+        scope: RowScope<'_>,
+    ) -> Result<CompileResult, CompileError> {
+        let Self { kernel, model } = self;
+        LatticeEntry {
+            term: kernel.term(),
+            abi: (&kernel.link_signature().expanded).into(),
+        }
+        .compile(shape, model, scope)
+    }
+}
+
+// Both the cached row compiler and open arenas use the same search, target
+// legalization and emission. The caller owns the ABI, including unused slots.
+struct LatticeEntry<'a> {
+    term: Term<'a>,
+    abi: crate::backend::Slots<'a>,
+}
+impl LatticeEntry<'_> {
+    fn compile(
+        self,
+        shape: LatticeShape,
+        model: &pixelflow_search::egraph::decision::SearchModel,
+        scope: RowScope<'_>,
+    ) -> Result<CompileResult, CompileError> {
+        let Self { term, abi } = self;
+        let search = pixelflow_search::runtime::RowSearch::new(term, shape)
+            .with_oracle(crate::linker::LinkRegistry::global());
+        let local = model.focused("row", term);
+        let model = local.as_ref();
+        let rows = model.for_rows(search.row_kind());
+        let mut search = search.with_search(&rows);
+        let (machine, tables) = RowEmitter {
+            target: isa::target(),
+            model: &rows,
+        }
+        .rows(&mut search, abi, scope)?;
+        let mut result = machine.load()?;
+        result.code.tables = tables;
+        Ok(result)
+    }
+}
+
+/// Compile a lattice with the caller's input slots and retain emission
+/// traffic for diagnostics. All entries perform production row selection.
+pub mod lattice {
+    use super::{
+        CompileError, CompileResult, ExprArena, ExprId, LatticeEntry, LatticeShape, RowScope, Term,
+        isa,
+    };
+    use pixelflow_search::egraph::decision::SearchModel;
+
+    /// Compile an open arena with the host's lattice policy.
+    ///
+    /// # Errors
+    /// Propagates search, legalization and emission failures.
+    pub fn compile(
+        a: &ExprArena,
+        r: ExprId,
+        shape: LatticeShape,
+    ) -> Result<CompileResult, CompileError> {
+        compile_term(a.term(r), shape)
+    }
+
+    /// Compile a term with the host's lattice policy.
+    ///
+    /// # Errors
+    /// Propagates search, legalization and emission failures.
+    pub fn compile_term(
+        term: Term<'_>,
+        shape: LatticeShape,
+    ) -> Result<CompileResult, CompileError> {
+        compile_term_with_schedule(term, shape, isa::target().search_model())
+    }
+
+    /// Compile with an explicit price matrix, retaining the declared ABI.
+    ///
+    /// # Errors
+    /// Propagates search, legalization and emission failures.
+    pub fn compile_term_with_schedule(
+        term: Term<'_>,
+        shape: LatticeShape,
+        model: &SearchModel,
+    ) -> Result<CompileResult, CompileError> {
+        let abi = crate::backend::Slots {
+            buffers: &term.env().buffers,
+            uniforms: &term.env().uniforms,
+        };
+        LatticeEntry { term, abi }.compile(shape, model, RowScope::General)
+    }
+}
+
+/// The target and its effective row emission prices after selection.
+#[derive(Clone, Copy)]
+struct RowEmitter<'m> {
+    target: Target,
+    model: &'m pixelflow_search::egraph::decision::SearchModel,
+}
+
+/// Only arbitrary-origin rows can share a witness across band extents.
+/// A fixed origin always prices and emits a single exact grid.
+enum RowScope<'a> {
+    General,
+    Band(&'a mut Option<pixelflow_search::runtime::ColumnProgram>),
+    Grid(Grid, &'a mut Option<JointKey>),
+}
+
+fn row_target(target: Target, shape: LatticeShape) -> pixelflow_search::runtime::RowTarget {
+    let lanes =
+        core::num::NonZeroU32::new((emit::vector_bytes(target.isa()) / size_of::<u32>()) as u32)
+            .expect("SIMD width");
+    pixelflow_search::runtime::RowTarget {
+        lanes,
+        product: target.isa() == Isa::Neon && shape.extent()[0].is_multiple_of(2 * lanes.get()),
+        calls: (target.isa() == Isa::Neon).then_some(isa::NEON_BATCH),
+    }
+}
+
+impl crate::jit_cache::Cpu {
+    /// The first cold shape chooses a scalar witness for this exact caller.
+    /// Shapes are requested largest first. Only the schedule and emission
+    /// see the next extent. A product or an arbitrary callback stays local.
+    pub(crate) fn compile_band(
+        &self,
+        kernel: &pixelflow_ir::Kernel,
+        shape: LatticeShape,
+        crate::jit_cache::Band { model, witness }: crate::jit_cache::Band<'_>,
+    ) -> Result<emit::CompiledKernel, CompileError> {
+        use pixelflow_search::runtime::RowSearch;
+        let target = isa::target();
+        let abi = &kernel.link_signature().expanded;
+        let search =
+            RowSearch::new(kernel.term(), shape).with_oracle(crate::linker::LinkRegistry::global());
+        let kind = search.row_kind();
+        let local;
+        let rows;
+        let (selection, emission) = if let Some(model) = model {
+            local = model.focused("row", kernel.term());
+            rows = local.for_rows(kind);
+            (rows.as_ref(), rows.as_ref())
+        } else {
+            (target.row_model(kind), target.search_model())
+        };
+        let mut search = search.with_search(selection);
+        let row = row_target(target, shape);
+        let share = search.can_share_bands(row.product.then_some(row.lanes));
+        let hit = witness.is_some();
+        assert!(share || !hit, "invalid band witness");
+        let (machine, tables) = RowEmitter {
+            target,
+            model: emission,
+        }
+        .rows(
+            &mut search,
+            abi.into(),
+            if share {
+                RowScope::Band(witness)
+            } else {
+                RowScope::General
+            },
+        )?;
+        if std::env::var_os("PF_PATH_AUDIT").is_some() {
+            eprintln!(
+                "BAND_EMIT {:?} shared={hit} bytes={}",
+                shape.extent(),
+                machine.code.len()
+            );
+        }
+        let mut code = machine.load()?.code;
+        code.tables = tables;
+        Ok(code)
+    }
+}
+
+// A precision quote already ran the front end. Emit exactly that schedule
+// if it wins, with its original prices and caller ABI.
+struct Prepared<'m> {
+    schedule: ScopedSchedule<Flow>,
+    model: std::borrow::Cow<'m, pixelflow_search::egraph::decision::SearchModel>,
+    tables: usize,
+}
+
+struct Narrow<'m> {
+    prepared: std::rc::Rc<Prepared<'m>>,
+    index: usize,
+    plan: crate::program::half::Plan,
+}
+
+struct Selected;
+impl Pass for Selected {
+    type Input = ScopedSchedule<Flow>;
+    type Output = Self::Input;
+    fn run(self, s: Self::Input) -> Result<Self::Output, CompileError> {
+        Ok(s)
+    }
+}
+
+impl Prepared<'_> {
+    fn emit(self, target: Target) -> Result<(emit::Machine, usize), CompileError> {
+        let machine = emit::machine(target, |_, _| Selected, self.schedule, self.model.as_ref())?;
+        Ok((machine, self.tables))
+    }
+}
+
+impl<'m> RowEmitter<'m> {
+    fn rows(
+        self,
+        search: &mut pixelflow_search::runtime::RowSearch<'_>,
+        link: crate::backend::Slots<'_>,
+        scope: RowScope<'_>,
+    ) -> Result<(emit::Machine, usize), CompileError> {
+        let shape = search.shape();
+        let (witness, bound) = match scope {
+            RowScope::General => (None, None),
+            RowScope::Band(witness) => (Some(witness), None),
+            RowScope::Grid(grid, storage) => (None, Some((grid, storage))),
+        };
+        let origin = bound.as_ref().map(|(grid, _)| grid.origin);
+        if let Some(program) = witness.as_deref().and_then(Option::as_ref) {
+            assert!(
+                program.product.is_none(),
+                "product requires shape-local selection"
+            );
+            return self.emit_rows(program, shape.into(), link);
+        }
+        let selection =
+            search.select_rows(row_target(self.target, shape), |candidate, _prices| {
+                self.layouts(
+                    candidate,
+                    crate::program::half::Grid { shape, origin },
+                    link,
+                )
+            })?;
+        // The selected scalar term is common to both traversals. Keep
+        // shape-specific fold products and the arbitrary-origin ABI out of
+        // this proof. A smaller traversal needs its own native schedule.
+        if let Some((grid, storage)) = bound
+            && link.uniforms.is_empty()
+            && link.buffers.is_empty()
+            && let Some(key) = selection.joint_key(grid.origin, self.model)
+        {
+            let producer = LatticeShape::new([key.keys(), 1]);
+            *storage = Some(key);
+            let (program, _) = selection.into_parts();
+            return self.emit_rows(&program, producer.into(), link);
+        }
+        let (program, narrow) = selection.into_parts();
+        if let Some(narrow) = narrow {
+            assert!(
+                witness.is_none() && program.product.is_none(),
+                "precision requires a shape-local schedule"
+            );
+            let mut ready = std::rc::Rc::into_inner(narrow.prepared)
+                .expect("only the winning schedule survives");
+            ready.schedule.folds[narrow.index].analysis.narrow = Some(Box::new(narrow.plan));
+            return ready.emit(self.target);
+        }
+        let machine =
+            self.emit_rows(&program, crate::program::half::Grid { shape, origin }, link)?;
+        if let Some(slot) = witness {
+            assert!(
+                program.product.is_none(),
+                "product requires shape-local selection"
+            );
+            *slot = Some(program);
+        }
+        Ok(machine)
+    }
+
+    fn layouts(
+        self,
+        candidate: &pixelflow_search::runtime::ColumnProgram,
+        grid: crate::program::half::Grid,
+        link: crate::backend::Slots<'_>,
+    ) -> Result<Vec<pixelflow_search::runtime::LaneLayout<Narrow<'m>>>, CompileError> {
+        use crate::program::half;
+        use pixelflow_search::runtime::LaneLayout;
+        use std::sync::LazyLock;
+        // NEON is the only target with this projection dictionary.
+        static NEON_ROUTES: LazyLock<Vec<half::route::Route>> =
+            LazyLock::new(|| half::route::compile(emit::half_dictionary()));
+        let root = candidate.term.0.at(candidate.term.1);
+        if !emit::supports_half(self.target, half::BATCHES)
+            || candidate.product.is_some()
+            || root.names_a_kernel()
+            || !root
+                .descendants()
+                .any(|n| n.kind() == pixelflow_ir::OpKind::TruncToInt)
+        {
+            return Ok(Vec::new());
+        }
+        let term = crate::backend::linked(&candidate.term, link);
+        let prepared = std::rc::Rc::new(self.prepare(term.0.term(term.1), grid, None)?);
+        let layouts = half::layouts(&prepared.schedule, grid, &NEON_ROUTES);
+        Ok(layouts
+            .into_iter()
+            .map(|l| LaneLayout {
+                lanes: l.lanes,
+                groups: l.groups,
+                routing: l.routing,
+                issued: l.issued,
+                removed: l.removed,
+                layout: Narrow {
+                    prepared: prepared.clone(),
+                    index: l.layout.0,
+                    plan: l.layout.1,
+                },
+            })
+            .collect())
+    }
+
+    fn emit_rows(
+        self,
+        program: &pixelflow_search::runtime::ColumnProgram,
+        grid: crate::program::half::Grid,
+        link: crate::backend::Slots<'_>,
+    ) -> Result<(emit::Machine, usize), CompileError> {
+        let RowEmitter { target, model } = self;
+        let term = crate::backend::linked(&program.term, link);
+        let (arena, root) = (&term.0, term.1);
+        if arena.at(root).names_a_kernel() {
+            assert!(program.product.is_none() && target.isa() == Isa::Neon);
+            return batch_machine(RowEmitter { target, model }, arena.term(root), grid.shape);
+        }
+        self.machine(arena.term(root), grid, program.product.clone())
+    }
+}
+/// Emit a selected expression using the target instruction set and register file.
+/// The supplied model prices traversal, batching, legal reduction counters,
+/// branch guards and register allocation. Start with `platform_search_model()`
+/// and change one row to isolate a scheduling decision.
 ///
 /// # Errors
 /// Returns the same legalization and emission errors as [compile_term].
 ///
 /// # Panics
 /// The extent and coordinate preconditions of [compile_term] apply.
-pub fn compile_term_with_schedule(
+pub(crate) fn compile_term_with_schedule(
     term: Term<'_>,
     shape: LatticeShape,
     model: &pixelflow_search::egraph::decision::SearchModel,
 ) -> Result<CompileResult, CompileError> {
-    let (machine, tables) = machine_with_product(isa::target(), term, shape, None, model)?;
+    let (machine, tables) = RowEmitter {
+        target: isa::target(),
+        model,
+    }
+    .machine(term, shape.into(), None)?;
     let mut result = machine.load()?;
     result.code.tables = tables;
     Ok(result)
 }
 
-fn machine_with_product(
-    target: Target,
+/// Compile the closed implementations selected in the caller, without
+/// revisiting either admission or extraction. All entries inherit the
+/// enclosing directory, including holes for slots used only by siblings.
+fn batch_machine(
+    RowEmitter { target, model }: RowEmitter<'_>,
     term: Term<'_>,
     shape: LatticeShape,
-    product: Option<ProductFold>,
-    model: &pixelflow_search::egraph::decision::SearchModel,
 ) -> Result<(emit::Machine, usize), CompileError> {
-    let retired = term.node().retired_axis();
-    assert!(
-        retired.is_none(),
-        "emit::compile: the term names Var({retired:?}), a coordinate axis a \
-         lattice no longer has; a per-call scalar is a Uniform"
-    );
-    assert!(
-        shape.extent().iter().all(|&e| e > 0),
-        "emit::compile: degenerate extent {:?}",
-        shape.extent()
-    );
-    let batches = match product {
-        Some(_) => crate::program::Batches::Product,
-        None => crate::program::Batches::Independent(model),
-    };
+    use crate::program::Batches;
+    use pixelflow_ir::ExprData;
+    let mut definitions = alloc::collections::BTreeMap::new();
+    for n in term.node().descendants() {
+        let ExprData::Ref(name) = n.get() else {
+            continue;
+        };
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(name.kernel().term());
+        assert!(!arena.at(root).names_a_kernel(), "a callee must be closed");
+        let (body, root) = arena.relink(root, &term.env().buffers, &term.env().uniforms);
+        let local = model.focused("definition", body.term(root));
+        let model = local.as_ref();
+
+        let front = |lanes, native| {
+            schedule_for_batches(
+                LatticeShape::new([lanes, 1]),
+                lanes,
+                native,
+                Batches::Callee,
+            )
+            .then(crate::program::JoinGuards(model))
+            .then(crate::program::PriceCounters(model))
+        };
+        let body = emit::Link::Definition.machine_linked(
+            target,
+            emit::Lowering {
+                front,
+                input: body.term(root),
+            },
+            model,
+        )?;
+        assert!(
+            definitions.insert(name.key().bits(), body).is_none(),
+            "duplicate native definition"
+        );
+    }
+    assert!(!definitions.is_empty(), "missing batch definitions");
+    let local = model.focused("caller", term);
+    let model = local.as_ref();
     let front = |lanes, native| {
-        schedule_for_batches(shape, lanes, native, batches).then(AttachProduct(product))
+        schedule_for_batches(shape, lanes, native, Batches::Caller(model))
+            .then(crate::program::JoinGuards(model))
+            .then(crate::program::PriceCounters(model))
     };
-    let machine = emit::machine(target, front, term, model)?;
-    Ok((machine, term.env().buffers.len()))
+    let entry = emit::Link::Entry(definitions).machine_linked(
+        target,
+        emit::Lowering { front, input: term },
+        model,
+    )?;
+    Ok((entry, term.env().buffers.len()))
+}
+
+impl<'m> RowEmitter<'m> {
+    fn machine(
+        self,
+        term: Term<'_>,
+        grid: crate::program::half::Grid,
+        product: Option<ProductFold>,
+    ) -> Result<(emit::Machine, usize), CompileError> {
+        self.prepare(term, grid, product)?.emit(self.target)
+    }
+    fn prepare(
+        self,
+        term: Term<'_>,
+        grid: crate::program::half::Grid,
+        product: Option<ProductFold>,
+    ) -> Result<Prepared<'m>, CompileError> {
+        let shape = grid.shape;
+        let model = self.model.focused("emit", term);
+        let retired = term.node().retired_axis();
+        assert!(
+            retired.is_none(),
+            "emit::compile: the term names Var({retired:?}), a coordinate axis a \
+         lattice no longer has; a per-call scalar is a Uniform"
+        );
+        assert!(
+            shape.extent().iter().all(|&e| e > 0),
+            "emit::compile: degenerate extent {:?}",
+            shape.extent()
+        );
+        let batches = if product.is_some() {
+            crate::program::Batches::Product
+        } else {
+            crate::program::Batches::Independent(model.as_ref())
+        };
+        let schedule = schedule_for_batches(
+            grid,
+            row_target(self.target, shape).lanes.get(),
+            emit::native_schedule(self.target),
+            batches,
+        )
+        .then(AttachProduct(product))
+        .then(crate::program::JoinGuards(model.as_ref()))
+        .then(crate::program::PriceCounters(model.as_ref()))
+        .run(term)?;
+        Ok(Prepared {
+            schedule,
+            model,
+            tables: term.env().buffers.len(),
+        })
+    }
 }
 
 /// [`compile_term`] of the term at `root` in an open arena.
@@ -262,7 +731,7 @@ fn machine_with_product(
 /// # Panics
 ///
 /// As [`compile_term`].
-pub fn compile(
+pub(crate) fn compile(
     arena: &ExprArena,
     root: ExprId,
     shape: LatticeShape,
@@ -272,6 +741,16 @@ pub fn compile(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    // Backend fixtures intentionally supply lowered nodes and inspect exact machine routes.
+    mod collapse_paths;
+    mod context_past_imm12;
+    mod empty_fold;
+    mod register_pressure;
+    mod transcendental_jit;
+    mod value_bounds_jit;
+
+    mod interleave;
+    mod native_calls;
     use super::*;
     use crate::pass::Pass;
     use crate::{
@@ -279,6 +758,134 @@ pub(crate) mod tests {
         schedule::Lower,
     };
     use pixelflow_ir::kind::OpSet;
+
+    #[test]
+    fn band_selection_leaves_static_products_shape_local() {
+        use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
+        let mut a = ExprArena::new();
+        let index = Binder::from_slot(0).unwrap();
+        let i = a.push_var(index.var());
+        let root = a.push_reduce(
+            Fold::new(Monoid::SUM, index),
+            Bound::Lit(0),
+            Bound::Lit(128),
+            i,
+        );
+        let job =
+            pixelflow_search::runtime::RowSearch::new(a.term(root), LatticeShape::new([64, 8]));
+        assert!(!job.can_share_bands(core::num::NonZeroU32::new(4)));
+        assert!(job.can_share_bands(None));
+    }
+
+    #[test]
+    fn selected_measurements_preserve_the_first_search() {
+        use crate::jit_cache::FrameImages;
+        use pixelflow_ir::Kernel;
+        use pixelflow_search::egraph::decision::Site;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let field = Kernel::x().sin().add(&Kernel::y().cos());
+        let shape = LatticeShape::new([64, 8]);
+        let visits = Arc::new(AtomicUsize::new(0));
+        let count = visits.clone();
+        let model = crate::platform_search_model().clone().observe(move |obs| {
+            if matches!(obs.site, Site::Ready(_)) {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        lattice::compile_term_with_schedule(field.term(), shape, &model).expect("source");
+        assert!(
+            visits.swap(0, Ordering::Relaxed) > 0,
+            "source skipped search"
+        );
+        let selected = pixelflow_search::runtime::optimize_runtime(field.term(), shape)
+            .expect("production selection");
+        let (arena, root) = selected.as_ref();
+        let term = arena.term(*root);
+        let image = FrameImages::new(Some(&model))
+            .profile_extracted(term, shape)
+            .expect("profile selection");
+        assert_eq!(
+            visits.load(Ordering::Relaxed),
+            0,
+            "measurement repeated search"
+        );
+        let expected =
+            super::compile_term_with_schedule(term, shape, &model).expect("backend control");
+        assert!(expected.code.as_bytes() == image.code.as_bytes());
+        assert_eq!(expected.traffic, image.traffic);
+    }
+
+    #[test]
+    fn one_band_witness_drives_two_emissions_and_never_crosses_dynamic_policies() {
+        use crate::jit_cache::Cpu;
+        use pixelflow_ir::Kernel;
+        use pixelflow_search::egraph::decision::{SearchModel, Site};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let k = Kernel::x().sin().add(&Kernel::y().cos());
+        let events = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&events);
+        let model = SearchModel::default()
+            .with_fixed_focus(|_, _| Vec::new())
+            .observe(move |row| {
+                if matches!(row.site, Site::Ready(_)) {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        let mut slot = None;
+        let primary = LatticeShape::new([32, 8]);
+        let tail = LatticeShape::new([32, 4]);
+        let first = Cpu
+            .compile_band(
+                &k,
+                primary,
+                crate::jit_cache::Band {
+                    model: Some(&model),
+                    witness: &mut slot,
+                },
+            )
+            .unwrap();
+        assert!(!first.as_bytes().is_empty());
+        let selected = Arc::clone(&slot.as_ref().expect("ordinary witness").term);
+        assert!(events.swap(0, Ordering::Relaxed) > 0);
+        let second = Cpu
+            .compile_band(
+                &k,
+                tail,
+                crate::jit_cache::Band {
+                    model: Some(&model),
+                    witness: &mut slot,
+                },
+            )
+            .unwrap();
+        assert!(!second.as_bytes().is_empty());
+        assert!(Arc::ptr_eq(&selected, &slot.unwrap().term));
+        assert_eq!(events.swap(0, Ordering::Relaxed), 0);
+        for dynamic in [
+            model.clone().with_focus(|_, _| Vec::new()),
+            model.with_scheduler(|batch| batch.iter().map(|r| r.score).collect()),
+        ] {
+            let mut slot = None;
+            for shape in [primary, tail] {
+                Cpu.compile_band(
+                    &k,
+                    shape,
+                    crate::jit_cache::Band {
+                        model: Some(&dynamic),
+                        witness: &mut slot,
+                    },
+                )
+                .unwrap();
+                assert!(slot.is_none());
+                assert!(events.swap(0, Ordering::Relaxed) > 0);
+            }
+        }
+    }
 
     /// The stages that make a schedule, at a width a test chooses: everything
     /// a compile runs before scoping.

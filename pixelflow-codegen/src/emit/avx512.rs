@@ -31,16 +31,34 @@ use super::x86_64::{
     Alu, Direction, Evex, EvexPrefix, Lanewise, Mem, NoDisp, Pred, RegField, Sign, Vex, X86, emit,
 };
 use super::{
-    Bound, ClassId, Edges, EncodedInst, Flags, Integer, LaneOp, Opmask, Pointer, Rebind, Selected,
-    Stage, Store, Test, Value, ValueName, Vector,
+    Bound, ClassId, Edges, EncodedInst, Flags, Integer, LaneOp, Operand, Opmask, Pointer, Rebind,
+    Selected, Stage, Store, Test, Value, ValueName, Vector,
 };
 use crate::error::CompileError;
 use crate::program::IfArm;
 use crate::program::MaskOp;
 
-/// `vpternlogd`'s truth table for `A ? B : C` per bit, with `A` the
-/// destination (the mask), `B` the first source and `C` the second.
-const TERNLOG_SELECT: u8 = 0xCA;
+/// `vpternlogd`'s truth table for `B | ~C` (`src1 | !src2`), independent of `dst`.
+const TERNLOG_OR_NOT: u8 = 0xDD;
+
+/// The three `vpternlogd` bitwise-select truth tables (`imm8`): all compute
+/// `(mask & if_true) | (!mask & if_false)` across all 512 bits, differing only
+/// in which operand is tied to the destination `A` (`ModRM.reg`).
+///
+/// With `A = 0xF0`, `B = 0xCC` (`EVEX.vvvv`), `C = 0xAA` (`ModRM.rm`):
+/// - [`BlendForm::Mask`] (`0xCA`): `A = mask, B = if_true, C = if_false`
+/// - [`BlendForm::True`] (`0xE2`): `A = if_true, B = mask, C = if_false`
+/// - [`BlendForm::False`] (`0xB8`): `A = if_false, B = mask, C = if_true`
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum BlendForm {
+    /// `(A & B) | (!A & C)` — `dst` is `mask`, `src2` is `if_true`, `src3` is `if_false`.
+    Mask = 0xCA,
+    /// `(B & A) | (!B & C)` — `dst` is `if_true`, `src2` is `mask`, `src3` is `if_false`.
+    True = 0xE2,
+    /// `(B & C) | (!B & A)` — `dst` is `if_false`, `src2` is `mask`, `src3` is `if_true`.
+    False = 0xB8,
+}
 
 type Inst<S> = x86_64::Inst<S, Avx512>;
 type Op<S> = x86_64::Op<S, Avx512>;
@@ -49,12 +67,14 @@ type Op<S> = x86_64::Op<S, Avx512>;
 /// VEX-encoded mask-register forms. A destination that is also a source says
 /// so with a `Tie`.
 pub(super) enum Extra<S: Stage> {
-    /// `vpternlogd dst, if_true, if_false, 0xCA`: `dst = dst ? if_true :
-    /// if_false` per bit, `dst` holding an all-ones/all-zeros mask going in.
+    /// `vpternlogd dst, src2, src3, imm8`: bitwise select
+    /// `(mask & if_true) | (!mask & if_false)`. `dst` is tied; which operand
+    /// it holds is [`BlendForm`]'s.
     Blend {
+        form: BlendForm,
         dst: S::Tie<Vector>,
-        if_true: S::Read<Vector>,
-        if_false: S::Read<Vector>,
+        src2: S::Read<Vector>,
+        src3: S::Read<Vector>,
     },
     /// `vpinsrq dst, dst, src, 1`: eight bytes into the high half of the low
     /// 128 bits.
@@ -121,12 +141,23 @@ pub(super) enum Extra<S: Stage> {
         if_true: S::Read<Vector>,
         if_false: S::Read<Vector>,
     },
-    /// `kandw`/`korw`/`kxorw dst, a, b`
+    /// `kandw`/`kandnw`/`korw`/`kxorw dst, a, b`
     KLogic {
         op: KOp,
         dst: S::Write<Opmask>,
         a: S::Read<Opmask>,
         b: S::Read<Opmask>,
+    },
+    /// `knotw dst, src`: bitwise invert of a 16-bit opmask.
+    KNot {
+        dst: S::Write<Opmask>,
+        src: S::Read<Opmask>,
+    },
+    /// `vpternlogd dst, a, b, 0xDD`: `a | !b` per bit, independent of `dst`.
+    OrNot {
+        dst: S::Write<Vector>,
+        a: S::Read<Vector>,
+        b: S::Read<Vector>,
     },
     /// `kxnorw dst, k0, k0`: all sixteen bits set. `k0` is never written, so
     /// the instruction waits on nothing, where `kxnorw k, k, k` would wait on
@@ -151,6 +182,8 @@ pub(super) enum Extra<S: Stage> {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum KOp {
     And = 0x41,
+    /// `kandnw dst, a, b`: `(~a) & b`.
+    AndNot = 0x42,
     Or = 0x45,
     Xor = 0x47,
 }
@@ -231,6 +264,28 @@ impl Lane {
 impl X86 for Avx512 {
     type Prefix = EvexPrefix;
     type Extra<S: Stage> = Extra<S>;
+    fn extra_token(inst: &Extra<Selected>) -> u64 {
+        match inst {
+            Extra::Blend { form, .. } => 0x501_0000_0000 | *form as u64,
+            Extra::InsertHigh { .. } => 0x502_0000_0000,
+            Extra::CmpK { pred, .. } => 0x503_0000_0000 | *pred as u64,
+            Extra::Movm2d { .. } => 0x504_0000_0000,
+            Extra::Popcount { .. } => 0x505_0000_0000,
+            Extra::Ptestm { .. } => 0x506_0000_0000,
+            Extra::KorTest { .. } => 0x507_0000_0000,
+            Extra::KFromGpr { .. } => 0x508_0000_0000,
+            Extra::Gather { .. } => 0x509_0000_0000,
+            Extra::StoreMasked { .. } => 0x50a_0000_0000,
+            Extra::BlendK { .. } => 0x50b_0000_0000,
+            Extra::KLogic { op, .. } => 0x50c_0000_0000 | *op as u64,
+            Extra::KOnes { .. } => 0x50d_0000_0000,
+            Extra::KMov { .. } => 0x50e_0000_0000,
+            Extra::SpillMask { .. } => 0x50f_0000_0000,
+            Extra::ReloadMask { .. } => 0x510_0000_0000,
+            Extra::KNot { .. } => 0x511_0000_0000,
+            Extra::OrNot { .. } => 0x512_0000_0000,
+        }
+    }
     type Held = Lane;
 
     // All thirty-two `zmm`. `k0` is not an opmask member: an EVEX `aaa` of 0
@@ -268,16 +323,59 @@ impl X86 for Avx512 {
         matches!(extra, Extra::KOnes { .. })
     }
 
+    fn retie_extra(
+        extra: &Extra<Selected>,
+        _operands: &[Operand],
+        new_tied_read: usize,
+    ) -> Option<Extra<Selected>> {
+        let Extra::Blend {
+            form,
+            dst,
+            src2,
+            src3,
+        } = extra
+        else {
+            return None;
+        };
+        // Walk order of `Extra::Blend` is:
+        //   [0] dst.read() (Read), [1] dst.write() (Tied { read: 0 }),
+        //   [2] src2 (Read), [3] src3 (Read).
+        // Decompose into canonical `(mask, if_true, if_false)`.
+        let d = dst.read();
+        let (mask, if_true, if_false, new_form) = match (form, new_tied_read) {
+            (BlendForm::Mask, 2) => (d, *src2, *src3, BlendForm::True),
+            (BlendForm::Mask, 3) => (d, *src2, *src3, BlendForm::False),
+            (BlendForm::True, 2) => (*src2, d, *src3, BlendForm::Mask),
+            (BlendForm::True, 3) => (*src2, d, *src3, BlendForm::False),
+            (BlendForm::False, 2) => (*src2, *src3, d, BlendForm::Mask),
+            (BlendForm::False, 3) => (*src2, *src3, d, BlendForm::True),
+            _ => return None,
+        };
+        let (new_read, new_src2, new_src3) = match new_form {
+            BlendForm::Mask => (mask, if_true, if_false),
+            BlendForm::True => (if_true, mask, if_false),
+            BlendForm::False => (if_false, mask, if_true),
+        };
+        Some(Extra::Blend {
+            form: new_form,
+            dst: dst.retie(new_read),
+            src2: new_src2,
+            src3: new_src3,
+        })
+    }
+
     fn walk_extra<To: Stage>(extra: &Extra<Selected>, f: &mut impl Rebind<To>) -> Extra<To> {
         match extra {
             Extra::Blend {
+                form,
                 dst,
-                if_true,
-                if_false,
+                src2,
+                src3,
             } => Extra::Blend {
+                form: *form,
                 dst: f.tie(dst),
-                if_true: f.read(*if_true),
-                if_false: f.read(*if_false),
+                src2: f.read(*src2),
+                src3: f.read(*src3),
             },
             Extra::InsertHigh { dst, src } => Extra::InsertHigh {
                 dst: f.tie(dst),
@@ -343,6 +441,15 @@ impl X86 for Avx512 {
                 a: f.read(*a),
                 b: f.read(*b),
             },
+            Extra::KNot { dst, src } => Extra::KNot {
+                dst: f.write(dst),
+                src: f.read(*src),
+            },
+            Extra::OrNot { dst, a, b } => Extra::OrNot {
+                dst: f.write(dst),
+                a: f.read(*a),
+                b: f.read(*b),
+            },
             Extra::KOnes { dst } => Extra::KOnes { dst: f.write(dst) },
             Extra::KMov { dst, src } => Extra::KMov {
                 dst: f.write(dst),
@@ -362,12 +469,11 @@ impl X86 for Avx512 {
     fn encode_extra(extra: &Extra<Bound<'_, Self>>) -> EncodedInst {
         match extra {
             Extra::Blend {
+                form,
                 dst,
-                if_true,
-                if_false,
-            } => Evex::m0f3a_66(0x25)
-                .imm(TERNLOG_SELECT)
-                .rrr(dst, if_true, if_false),
+                src2,
+                src3,
+            } => Evex::m0f3a_66(0x25).imm(*form as u8).rrr(dst, src2, src3),
             Extra::InsertHigh { dst, src } => {
                 Evex::m0f3a_66(0x22).w1().xmm().imm(1).rrr(dst, dst, src)
             }
@@ -405,6 +511,8 @@ impl X86 for Avx512 {
                 if_false,
             } => Evex::m0f38_66(0x65).masked(k).rrr(dst, if_false, if_true),
             Extra::KLogic { op, dst, a, b } => Vex::m0f(*op as u8).rrr(dst, a, b),
+            Extra::KNot { dst, src } => Vex::m0f(0x44).xmm().rr(dst, src),
+            Extra::OrNot { dst, a, b } => Evex::m0f3a_66(0x25).imm(TERNLOG_OR_NOT).rrr(dst, a, b),
             Extra::KOnes { dst } => Vex::m0f(KXNOR).rrr(dst, K0, K0),
             Extra::KMov { dst, src } => Vex::m0f(0x90).xmm().rr(dst, src),
             Extra::SpillMask { src, slot } => Vex::m0f(0x91).xmm().frame(src, *slot),
@@ -459,6 +567,44 @@ impl X86 for Avx512 {
                 let (x, y, addend) = (x.vector(b), y.vector(b), addend.vector(b));
                 Lane::Vector(x86_64::mul_add(b, x, y, addend))
             }
+            LaneOp::NegMulAdd(x, y, addend) => {
+                let (x, y, addend) = (x.vector(b), y.vector(b), addend.vector(b));
+                Lane::Vector(x86_64::neg_mul_add(b, [x, y], addend))
+            }
+            // `a & !c`: `kandnw dst, kc, ka` on opmasks (`(~kc) & ka`), else `vandnps dst, c, a`.
+            LaneOp::BitAndNot(a, c) => match (a.opmask(), c.opmask()) {
+                (Some(ka), Some(kc)) => Lane::Opmask(emit(b, |dst| {
+                    Inst::Extra(Extra::KLogic {
+                        op: KOp::AndNot,
+                        dst,
+                        a: kc,
+                        b: ka,
+                    })
+                })),
+                _ => {
+                    let (a, c) = (a.vector(b), c.vector(b));
+                    Lane::Vector(x86_64::alu(b, Alu::AndNot, c, a))
+                }
+            },
+            // `a | !c`: AVX-512 has no `kornw`, so `knotw` + `korw` on opmasks;
+            // one non-destructive `vpternlogd dst, a, c, 0xDD` on vectors.
+            LaneOp::BitOrNot(a, c) => match (a.opmask(), c.opmask()) {
+                (Some(ka), Some(kc)) => {
+                    let not_c = emit(b, |dst| Inst::Extra(Extra::KNot { dst, src: kc }));
+                    Lane::Opmask(emit(b, |dst| {
+                        Inst::Extra(Extra::KLogic {
+                            op: KOp::Or,
+                            dst,
+                            a: ka,
+                            b: not_c,
+                        })
+                    }))
+                }
+                _ => {
+                    let (a, c) = (a.vector(b), c.vector(b));
+                    Lane::Vector(emit(b, |dst| Inst::Extra(Extra::OrNot { dst, a, b: c })))
+                }
+            },
             // `cond ? if_true : if_false`: `vblendmps` under a mask register,
             // else `vpternlogd` bit by bit.
             LaneOp::Blend {
@@ -480,9 +626,10 @@ impl X86 for Avx512 {
                         let dst = b.tie(mask);
                         let blended = dst.write();
                         b.push(Op::Vector(Inst::Extra(Extra::Blend {
+                            form: BlendForm::Mask,
                             dst,
-                            if_true,
-                            if_false,
+                            src2: if_true,
+                            src3: if_false,
                         })));
                         blended
                     }
@@ -518,6 +665,10 @@ impl X86 for Avx512 {
                 let index = index.vector(b);
                 Lane::Vector(x86_64::broadcast(b, base, index))
             }
+            LaneOp::LoadContiguous { base, index } => {
+                let index = index.vector(b);
+                Lane::Vector(x86_64::load_contiguous(b, base, index))
+            }
             LaneOp::TableRow { base, index } => {
                 let index = index.vector(b);
                 Lane::Vector(x86_64::table_row(b, base, index))
@@ -532,6 +683,10 @@ impl X86 for Avx512 {
                 Lane::Vector(emit(b, |dst| Inst::Extra(Extra::Popcount { dst, src })))
             }
             LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
+            LaneOp::UnaryTranscendental(..) | LaneOp::BinaryTranscendental(..) => {
+                crate::selection::not_native("a native transcendental")
+            }
+            LaneOp::Gather2D { .. } => crate::selection::not_native("a 2D gather"),
             LaneOp::MatrixRows { pair, m0, m1 } => {
                 let columns = [m0.vector(b), m1.vector(b)];
                 Lane::Vector(x86_64::matrix_rows(b, pair, columns)?)
@@ -658,19 +813,24 @@ impl X86 for Avx512 {
 
 /// Fixed-shape platform cost vector for baseline AVX-512 (F+DQ+BW).
 ///
-/// Reflects native `vrcp14ps`/`vrsqrt14ps` estimates, 512-bit `vdivps`/`vsqrtps`
+/// Reflects 512-bit `vdivps`/`vsqrtps` including reciprocal arithmetic
 /// and `vgatherdps` latencies, native `vpshufb` lookup and `BitMatOr`, and
 /// software-emulated `Popcount`, `UAddSat`, and `BitMatXor` (optional CPU
 /// features such as GFNI and VPOPCNTDQ override individual entries in
 /// `emit::apply_feature_cost`).
-pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
+pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector = x86_64::with_reciprocals(
     pixelflow_ir::PlatformCostVector::NEUTRAL
+        // A zmm spill is twice as wide as on AVX2. A vbroadcastss still
+        // reads four bytes, so the carry prior favors avoiding stack traffic.
+        .with_carry(pixelflow_ir::cost::CarryPrices {
+            reloads: 3,
+            latch_stores: 3,
+            ..pixelflow_ir::PlatformCostVector::NEUTRAL.carry()
+        })
         .with_op(pixelflow_ir::OpKind::Neg, 1)
         .with_op(pixelflow_ir::OpKind::Abs, 1)
         .with_op(pixelflow_ir::OpKind::Div, 13)
         .with_op(pixelflow_ir::OpKind::Sqrt, 15)
-        .with_op(pixelflow_ir::OpKind::Recip, 5)
-        .with_op(pixelflow_ir::OpKind::Rsqrt, 5)
         .with_op(pixelflow_ir::OpKind::Gather, 16)
         .with_op(pixelflow_ir::OpKind::RawGather, 16)
         .with_op(pixelflow_ir::OpKind::Lookup, 5)
@@ -680,7 +840,8 @@ pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
         .with_op(pixelflow_ir::OpKind::Popcount, 12)
         .with_op(pixelflow_ir::OpKind::UAddSat, 3)
         .with_branch_cycles(16)
-        .with_guard_edge_min_work(0);
+        .with_guard_edge_min_work(0),
+);
 
 #[cfg(test)]
 mod tests {
@@ -755,6 +916,13 @@ mod tests {
                 },
                 ScheduledOp::Broadcast(x_id, base),
             );
+            every(
+                LaneOp::LoadContiguous {
+                    base: entry.ctx,
+                    index: x,
+                },
+                ScheduledOp::LoadContiguous(x_id, base),
+            );
             for &(y, y_id) in &operands {
                 for op in CompareOp::ALL {
                     every(
@@ -772,6 +940,10 @@ mod tests {
                     every(
                         LaneOp::MulAdd(x, y, z),
                         ScheduledOp::MulAdd(x_id, y_id, z_id),
+                    );
+                    every(
+                        LaneOp::NegMulAdd(x, y, z),
+                        ScheduledOp::NegMulAdd(x_id, y_id, z_id),
                     );
                     every(
                         LaneOp::Blend {
@@ -810,13 +982,14 @@ mod tests {
         }
     }
 
-    /// `kandw`/`korw`/`kxorw` (`VEX.L1.0F.W0 41/45/47 /r`) against the bytes
-    /// LLVM's x86-64 assembler produces.
+    /// `kandw`/`kandnw`/`korw`/`kxorw`, `knotw`, and `vpternlogd 0xDD`
+    /// against the bytes LLVM's x86-64 assembler produces.
     #[test]
     fn klogic_encodes_as_the_assembler_says() {
         let [k1, k2, k3] = [1, 2, 3].map(Numbered);
         for (op, expected) in [
             (KOp::And, &[0xc5, 0xec, 0x41, 0xcb][..]),
+            (KOp::AndNot, &[0xc5, 0xec, 0x42, 0xcb][..]),
             (KOp::Or, &[0xc5, 0xec, 0x45, 0xcb][..]),
             (KOp::Xor, &[0xc5, 0xec, 0x47, 0xcb][..]),
         ] {
@@ -827,11 +1000,86 @@ mod tests {
             );
         }
         assert_eq!(
+            Vex::m0f(KOp::AndNot as u8)
+                .rrr(Numbered(7), Numbered(5), Numbered(6))
+                .as_bytes(),
+            [0xc5, 0xd4, 0x42, 0xfe],
+            "kandnw k7, k5, k6"
+        );
+        assert_eq!(
             Vex::m0f(KOp::Xor as u8)
                 .rrr(Numbered(7), Numbered(5), Numbered(6))
                 .as_bytes(),
             [0xc5, 0xd4, 0x47, 0xfe],
             "kxorw k7, k5, k6"
+        );
+        assert_eq!(
+            Vex::m0f(0x44).xmm().rr(k1, k2).as_bytes(),
+            [0xc5, 0xf8, 0x44, 0xca],
+            "knotw k1, k2"
+        );
+        assert_eq!(
+            Vex::m0f(0x44).xmm().rr(Numbered(7), Numbered(5)).as_bytes(),
+            [0xc5, 0xf8, 0x44, 0xfd],
+            "knotw k7, k5"
+        );
+        assert_eq!(
+            Evex::m0f3a_66(0x25)
+                .imm(TERNLOG_OR_NOT)
+                .rrr(Numbered(0), Numbered(1), Numbered(2))
+                .as_bytes(),
+            [0x62, 0xf3, 0x75, 0x48, 0x25, 0xc2, 0xdd],
+            "vpternlogd zmm0, zmm1, zmm2, 0xdd"
+        );
+        assert_eq!(
+            Evex::m0f3a_66(0x25)
+                .imm(TERNLOG_OR_NOT)
+                .rrr(Numbered(20), Numbered(25), Numbered(30))
+                .as_bytes(),
+            [0x62, 0x83, 0x35, 0x40, 0x25, 0xe6, 0xdd],
+            "vpternlogd zmm20, zmm25, zmm30, 0xdd"
+        );
+    }
+
+    /// `BitAndNot` and `BitOrNot` on two opmasks stay in the opmask file
+    /// (`kandnw` and `knotw` + `korw`) without widening via `vpmovm2d`.
+    #[test]
+    fn bit_and_not_and_bit_or_not_on_masks_stay_in_opmask_file() {
+        let (mut b, _) = Builder::<Avx512>::new();
+        <Avx512 as IsaBackend>::enter(&mut b);
+        let a = <Avx512 as X86>::lane(&mut b, LaneOp::Const(Lit::Real(1.0))).expect("const");
+        let c = <Avx512 as X86>::lane(&mut b, LaneOp::Const(Lit::Real(2.0))).expect("const");
+        let m1 = <Avx512 as X86>::lane(&mut b, LaneOp::Compare(CompareOp::Lt, a, c)).expect("cmp");
+        let m2 = <Avx512 as X86>::lane(&mut b, LaneOp::Compare(CompareOp::Gt, a, c)).expect("cmp");
+        let and_not = <Avx512 as X86>::lane(&mut b, LaneOp::BitAndNot(m1, m2)).expect("and_not");
+        let or_not = <Avx512 as X86>::lane(&mut b, LaneOp::BitOrNot(m1, m2)).expect("or_not");
+        assert!(matches!(and_not, Lane::Opmask(_)));
+        assert!(matches!(or_not, Lane::Opmask(_)));
+        <Avx512 as IsaBackend>::ret(&mut b);
+
+        let f = b.finish();
+        let insts = &f.blocks[0].insts;
+        assert!(insts.iter().any(|p| matches!(
+            p.inst,
+            Op::Vector(Inst::Extra(Extra::KLogic {
+                op: KOp::AndNot,
+                ..
+            }))
+        )));
+        assert!(
+            insts
+                .iter()
+                .any(|p| matches!(p.inst, Op::Vector(Inst::Extra(Extra::KNot { .. }))))
+        );
+        assert!(insts.iter().any(|p| matches!(
+            p.inst,
+            Op::Vector(Inst::Extra(Extra::KLogic { op: KOp::Or, .. }))
+        )));
+        assert!(
+            !insts
+                .iter()
+                .any(|p| matches!(p.inst, Op::Vector(Inst::Extra(Extra::Movm2d { .. })))),
+            "opmask BitAndNot/BitOrNot must not widen via vpmovm2d"
         );
     }
 
@@ -912,5 +1160,80 @@ mod tests {
             !has_vpmovm2d,
             "mask BitXor + If on AVX-512 must not widen via vpmovm2d"
         );
+    }
+
+    /// Exhaustive 8-entry truth-table law: all three `BlendForm` variants
+    /// compute `(mask & if_true) | (!mask & if_false)` across every bit tuple.
+    #[test]
+    fn vpternlogd_blend_forms_preserve_select_truth_table() {
+        let eval_ternlog = |imm8: u8, a: u8, b: u8, c: u8| -> u8 {
+            let idx = ((a & 1) << 2) | ((b & 1) << 1) | (c & 1);
+            (imm8 >> idx) & 1
+        };
+        for mask in 0..=1u8 {
+            for if_true in 0..=1u8 {
+                for if_false in 0..=1u8 {
+                    let want = (mask & if_true) | ((mask ^ 1) & if_false);
+                    assert_eq!(
+                        eval_ternlog(BlendForm::Mask as u8, mask, if_true, if_false),
+                        want,
+                        "BlendForm::Mask({mask}, {if_true}, {if_false})"
+                    );
+                    assert_eq!(
+                        eval_ternlog(BlendForm::True as u8, if_true, mask, if_false),
+                        want,
+                        "BlendForm::True({mask}, {if_true}, {if_false})"
+                    );
+                    assert_eq!(
+                        eval_ternlog(BlendForm::False as u8, if_false, mask, if_true),
+                        want,
+                        "BlendForm::False({mask}, {if_true}, {if_false})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `vpternlogd` for all three `BlendForm` truth tables (`0xCA`/`0xE2`/`0xB8`),
+    /// on both low and extended `zmm` registers, verified against
+    /// `clang -target x86_64-apple-darwin -mavx512f` + `objdump -d`.
+    #[test]
+    fn vpternlogd_blend_forms_encode_as_the_assembler_says() {
+        let [r0, r1, r2] = [0, 1, 2].map(Numbered);
+        let [r17, r25, r9] = [17, 25, 9].map(Numbered);
+        for (form, low, high) in [
+            (
+                BlendForm::Mask,
+                [0x62, 0xf3, 0x75, 0x48, 0x25, 0xc2, 0xca],
+                [0x62, 0xc3, 0x35, 0x40, 0x25, 0xc9, 0xca],
+            ),
+            (
+                BlendForm::True,
+                [0x62, 0xf3, 0x75, 0x48, 0x25, 0xc2, 0xe2],
+                [0x62, 0xc3, 0x35, 0x40, 0x25, 0xc9, 0xe2],
+            ),
+            (
+                BlendForm::False,
+                [0x62, 0xf3, 0x75, 0x48, 0x25, 0xc2, 0xb8],
+                [0x62, 0xc3, 0x35, 0x40, 0x25, 0xc9, 0xb8],
+            ),
+        ] {
+            assert_eq!(
+                Evex::m0f3a_66(0x25)
+                    .imm(form as u8)
+                    .rrr(r0, r1, r2)
+                    .as_bytes(),
+                low,
+                "low {form:?}"
+            );
+            assert_eq!(
+                Evex::m0f3a_66(0x25)
+                    .imm(form as u8)
+                    .rrr(r17, r25, r9)
+                    .as_bytes(),
+                high,
+                "high {form:?}"
+            );
+        }
     }
 }

@@ -4,7 +4,7 @@
 
 use pixelflow_compiler::kernel;
 use pixelflow_core::{Kernel, Uniform};
-use pixelflow_pipeline::shader_bench::named_shadertoy_kernel;
+use pixelflow_pipeline::shader_bench::held_shader_64;
 
 kernel! {
     const PI: f32 = 3.1415927;
@@ -263,9 +263,15 @@ fn big_psychedelic_fused() -> Kernel {
 /// All evaluation kernels, including the original eight and the four new
 /// holdouts. A missing name must stop the run before training or reporting.
 pub fn evaluation() -> [(&'static str, &'static str, Kernel); 12] {
-    let shader = |name: &'static str| {
-        let k = named_shadertoy_kernel(name)
-            .unwrap_or_else(|| panic!("unknown held-out shader {name}"));
+    evaluation_with(held_shader_64)
+}
+
+/// Explicit adapter for replaying pre-viewport timing archives.
+pub fn evaluation_with(
+    mut build: impl FnMut(&str) -> Option<Kernel>,
+) -> [(&'static str, &'static str, Kernel); 12] {
+    let mut shader = |name: &'static str| {
+        let k = build(name).unwrap_or_else(|| panic!("unknown held-out shader {name}"));
         (name, "Exp12", k)
     };
     [

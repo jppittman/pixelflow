@@ -14,11 +14,12 @@ use pixelflow_ir::OpKind;
 /// build here until someone decides which side of the line it is on.
 ///
 /// - Leaves (`Var`, `Const`, `Buffer`, `Uniform`, `Param`) are not operations.
-/// - `Dwrt(expr, var)` is the single autodiff operator. It exists only inside
-///   the e-graph: chain-rule rewrites push it toward the leaves until it
-///   dissolves into ordinary arithmetic. A surviving `Dwrt` after saturation is
-///   the jet fallback (not yet wired) and carries a prohibitive cost so the
-///   extractor never prefers it.
+/// - `Dwrt` is the single autodiff operator, held as `ENode::Derivative`,
+///   which carries the axis as a parameter; it is not an operation over
+///   operand classes, so no rule could name one. Chain-rule rewrites push it
+///   toward the leaves until it dissolves into ordinary arithmetic. One that
+///   survives saturation is priced dearly and lowered by `lower_dwrt` after
+///   extraction.
 /// - `Gather` is representable (`ENode::Buffer` carries the full `BufferDecl`)
 ///   but stays unnameable: its semantics depend on bound memory, so no
 ///   algebraic rule, and no constant fold, may look through it. Denying every
@@ -58,6 +59,7 @@ pub fn template_may_name(kind: OpKind) -> bool {
         | OpKind::Min
         | OpKind::Max
         | OpKind::MulAdd
+        | OpKind::NegMulAdd
         | OpKind::Floor
         | OpKind::Ceil
         | OpKind::Round
@@ -80,9 +82,9 @@ pub fn template_may_name(kind: OpKind) -> bool {
         | OpKind::Ge
         | OpKind::Eq
         | OpKind::Ne
-        | OpKind::If
-        | OpKind::Dwrt => true,
-        OpKind::Var
+        | OpKind::If => true,
+        OpKind::Dwrt
+        | OpKind::Var
         | OpKind::Const
         | OpKind::Buffer
         | OpKind::Uniform
@@ -156,7 +158,8 @@ impl Vocabulary {
     ///   shares its subterms only if they are held. So does `Lookup`, a table read over words, held
     ///   opaque like `Gather`: no fold can see through its table.
     ///
-    /// No rewrite rule targets any of them, but admission is not fold-opacity:
+    /// Runtime seeding can expose an exact integer alternative to a real
+    /// conversion followed by quantization. Admission also permits folding:
     /// `ConstantFold` reads any `ENode::Op` or `ENode::Shift`, so every admitted
     /// op folds and each needs its own answer to "does this fold agree with
     /// what the backends emit?" `OpKind::fold_is_platform_specific` is where
@@ -198,8 +201,9 @@ impl Vocabulary {
             );
         // Opaque in both: representable as structure (two gathers hash-cons
         // into one e-class iff buffer identity and all three operands match),
-        // never nameable by a template.
-        kind == OpKind::Gather || runtime_extra || template_may_name(kind)
+        // never nameable by a template. A derivative is held in both as
+        // `ENode::Derivative`.
+        matches!(kind, OpKind::Gather | OpKind::Dwrt) || runtime_extra || template_may_name(kind)
     }
 }
 
@@ -223,6 +227,7 @@ mod tests {
         OpKind::Min,
         OpKind::Max,
         OpKind::MulAdd,
+        OpKind::NegMulAdd,
         OpKind::Recip,
         OpKind::Floor,
         OpKind::Ceil,
@@ -247,7 +252,6 @@ mod tests {
         OpKind::Eq,
         OpKind::Ne,
         OpKind::If,
-        OpKind::Dwrt,
     ];
 
     const RUNTIME_ONLY: [OpKind; 21] = [
@@ -277,6 +281,7 @@ mod tests {
     fn frozen(vocabulary: Vocabulary) -> Vec<OpKind> {
         let mut kinds = NAMEABLE.to_vec();
         kinds.push(OpKind::Gather);
+        kinds.push(OpKind::Dwrt);
         if vocabulary == Vocabulary::Runtime {
             kinds.extend(RUNTIME_ONLY);
         }
@@ -315,7 +320,7 @@ mod tests {
         for vocabulary in [Vocabulary::Templates, Vocabulary::Runtime] {
             for kind in OpKind::all().filter(|&kind| vocabulary.admits(kind)) {
                 assert!(
-                    (1..=crate::egraph::node::MAX_OPERANDS).contains(&kind.arity()),
+                    (1..=crate::egraph::native::node::MAX_OPERANDS).contains(&kind.arity()),
                     "{vocabulary:?} admits {kind:?}, arity {}",
                     kind.arity()
                 );

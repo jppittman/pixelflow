@@ -11,6 +11,11 @@
   [RowSearch](../../pixelflow-search/src/runtime.rs) and the same `linked` step.
   AOT reuses the ordinary extraction across tiers. NEON can request a product for a width divisible
   by two vectors. The native pipeline checks the selected reduction and memory guards before use.
+- [Packed host execution](packed.rs) owns the plan and its scratch storage.
+  The [row product](../../pixelflow-search/src/contraction/rows/panel.rs) also
+  runs inside [incremental extraction](../../pixelflow-search/src/egraph/extract/incremental/product.rs).
+  Keep host calibration here. The shared loop receives packed words and
+  a compile-time join operation, with no dependency on a target ISA.
 - [Scheduling](schedule.rs) legalizes the term, chooses a collapse, legalizes reads and guards,
   then runs `Lower → Nest → Own → Layout`. The [program](program/intent.md) records scopes and
   uses [guard paths](guards/intent.md) to place computations demanded by conditional arms.
@@ -48,3 +53,10 @@
 [Shared search and target decisions](../../docs/MASTER_PLAN.md#shared-search-and-target-decisions)
 · [Factorization](../../docs/DENOTATION.md#7-variance-is-factorization-the-schedule-is-a-factorization-of-the-domain)
 · [Backend boundaries](../../docs/language/2026-10-15-kernels-evaluate-kernels.md)
+
+## Bound coordinate classes
+
+The [joint coordinate proof](../../docs/compiler/2026-12-25-joint-coordinate-classes.md)
+belongs to a single selected program, origin and extent. The row compiler
+emits the winning traversal once. A materialized grid owns the immutable
+values and copies only the active width on each call.

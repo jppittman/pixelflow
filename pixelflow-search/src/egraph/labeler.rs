@@ -371,8 +371,8 @@ pub fn run_episode(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::egraph::graph::Limits;
-    use crate::egraph::node::ENode;
+    use crate::egraph::native::graph::Limits;
+    use crate::egraph::native::node::ENode;
     use crate::egraph::provenance::Origin;
     use crate::math::algebra::Commutative;
     use pixelflow_ir::OpKind;

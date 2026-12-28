@@ -367,7 +367,7 @@ impl AndOrGraph {
     }
 
     /// The candidates of live class `live`, in e-node order.
-    pub(crate) fn candidates(&self, live: Live) -> impl Iterator<Item = Candidate> + '_ {
+    pub(crate) fn candidates(&self, live: Live) -> impl ExactSizeIterator<Item = Candidate> + '_ {
         let count = self.first_candidate[live.0 + 1] - self.first_candidate[live.0];
         (0..count).map(move |idx| Candidate {
             class: self.classes[live.0],
@@ -386,6 +386,11 @@ impl AndOrGraph {
     /// per-candidate state.
     pub(crate) fn slot(&self, candidate: Candidate) -> usize {
         self.first_candidate[candidate.live.0] + candidate.idx
+    }
+
+    /// Same order as the per-candidate tables in a settlement.
+    pub(super) fn member_id(&self, slot: usize) -> ENodeId {
+        self.node_of_slot[slot]
     }
 
     /// The node `candidate` is, by id.

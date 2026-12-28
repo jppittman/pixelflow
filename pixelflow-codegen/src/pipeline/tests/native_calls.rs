@@ -1,0 +1,270 @@
+//! Native row calls, including their search and binding contracts.
+use super::super::{batch_machine, compile_term};
+use crate::{
+    aot, emit,
+    isa::{self, Isa},
+    jit_cache,
+};
+use pixelflow_ir::{ExprArena, Kernel, LatticeShape, Uniform};
+use pixelflow_search::runtime::RowSearch;
+
+fn instruction_words(text: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    let (words, remaining) = text.as_chunks::<4>();
+    assert!(remaining.is_empty(), "truncated AArch64 instruction");
+    words.iter().copied().map(u32::from_le_bytes)
+}
+
+#[cfg(feature = "schedule-model")]
+#[test]
+fn scheduled_rows_use_the_measurement_model_from_search_through_allocation() {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    let gain = Uniform::new(3.);
+    let body = Kernel::x().mul(&gain.kernel()).add(&Kernel::y());
+    let kernel = body.by_ref().at(Kernel::y(), Kernel::x()).sin();
+    let shape = LatticeShape::new([64, 8]);
+    let observed = Arc::new(Mutex::new(BTreeSet::new()));
+    let rows = observed.clone();
+    let stock = crate::platform_search_model();
+    let model = stock.clone().observe(move |row| {
+        rows.lock()
+            .expect("row log poisoned")
+            .insert(row.site.row());
+    });
+    let run = |m| emit::compile_rows_with_schedule(&kernel, shape, m).expect("training row");
+    let measured = run(&model);
+    let control = run(stock);
+    assert_eq!(measured.code.as_bytes(), control.code.as_bytes());
+    let rows = observed.lock().expect("row log poisoned");
+    for row in [
+        "calls.open",
+        "costs.extraction.ready",
+        "sweep.rows",
+        "allocation.vector_reserve",
+    ] {
+        assert!(rows.contains(row), "missing {row} from {rows:?}");
+    }
+}
+
+#[test]
+fn only_extraction_can_erase_a_held_reference() {
+    let body = Kernel::x().add(&Kernel::y()).sin();
+    let caller = body.by_ref().mul(&Kernel::constant(7.));
+    let shape = LatticeShape::new([13, 3]);
+    let ordinary = Isa::Neon.guaranteed().search_model();
+    let mut held = ordinary.clone();
+    held.boundary.invoke = pixelflow_search::runtime::tiles::invocation::Weights::ZERO;
+    let held = held
+        .reweighted([(("boundary.invoke", "calls"), 1)])
+        .unwrap();
+    let pricey = held
+        .reweighted([(("boundary.invoke", "calls"), 1000)])
+        .unwrap();
+    let mut row = RowSearch::new(caller.term(), shape);
+    for (policy, expected) in [(&pricey, false), (&held, true), (&pricey, false)] {
+        row.bind_model(policy);
+        let program = row
+            .extract_with_calls(crate::isa::NEON_BATCH, None)
+            .expect("closed row");
+        assert_eq!(program.term.0.at(program.term.1).names_a_kernel(), expected);
+        assert!(!row.extract(None).expect("flat row").term.0.names_a_kernel());
+    }
+    // When the whole term disappears there is no more call to price.
+    let cancellation = body.by_ref().sub(&body);
+    let mut row = RowSearch::new(cancellation.term(), shape).with_search(&held);
+    let program = row
+        .extract_with_calls(crate::isa::NEON_BATCH, None)
+        .unwrap();
+    assert!(!program.term.0.at(program.term.1).names_a_kernel());
+}
+
+#[test]
+fn aot_and_jit_keep_batch_calls_over_updated_captures() {
+    let k = Uniform::new(5.);
+    let x = Kernel::x();
+    let y = Kernel::y();
+    let body = Kernel::sum_over(64, |i| i.mul(&x).add(&k.kernel()));
+    let caller = body.by_ref().at(y.add(&Kernel::constant(1.)), &x).add(&x);
+    let extent = [16, 2];
+    let shape = LatticeShape::new(extent);
+    let term = RowSearch::new(caller.term(), shape)
+        .with_search(Isa::Neon.guaranteed().search_model())
+        .extract_with_calls(crate::isa::NEON_BATCH, None)
+        .unwrap()
+        .term;
+    assert!(term.0.at(term.1).names_a_kernel());
+    let image = aot::compile(&caller, extent).unwrap();
+    let neon = image
+        .tiers
+        .iter()
+        .find(|(isa, _)| *isa == Isa::Neon)
+        .unwrap();
+    // A direct BL in the outer function must land on a page-aligned
+    // definition inside this very image.
+    let calls = instruction_words(&neon.1)
+        .take(1024)
+        .enumerate()
+        .filter_map(|(at, word)| {
+            if word >> 26 != 0b100101 {
+                return None;
+            }
+            let pc = at * 4;
+            let target = pc
+                .checked_add_signed((((word as i32) << 6) >> 4) as isize)
+                .unwrap();
+            assert!(target > pc && target < neon.1.len() && target.is_multiple_of(4096));
+            Some(target)
+        })
+        .collect::<Vec<_>>();
+    assert!(!calls.is_empty());
+    // The outer boundary alone owns x19..x28, LR, and q8..q15.
+    // The ten transfers at entry must be undone before RET. A leaf
+    // receives an independent argument area, not another outer frame.
+    let words: Vec<_> = instruction_words(&neon.1[..calls[0]]).collect();
+    assert_eq!(words[0], 0xd10003ff | (224 << 10));
+    let ret = words
+        .iter()
+        .position(|&op| op == 0xd65f03c0)
+        .expect("outer ret");
+    assert_eq!(words[ret - 1], 0x910003ff | (224 << 10));
+    for i in 0..10 {
+        let op = words[1 + i];
+        assert_eq!(words[ret - 11 + i], op | (1 << 22));
+        let reg = op & 31;
+        match i {
+            0..=4 => assert_eq!(
+                (reg, (op >> 10) & 31),
+                (19 + 2 * i as u32, 20 + 2 * i as u32)
+            ),
+            5 => assert_eq!(reg, 30),
+            _ => assert_eq!(
+                (reg, (op >> 10) & 31),
+                (8 + 2 * (i - 6) as u32, 9 + 2 * (i - 6) as u32)
+            ),
+        }
+    }
+    assert!(
+        !words.contains(&(0xd10003ff | (576 << 10))),
+        "fixed save-all frame"
+    );
+    if crate::isa::detect() != Isa::Neon {
+        return; // All hosts check the NEON image. Execute only on its own tier.
+    }
+    let link = jit_cache::compile(&caller, shape).unwrap();
+    assert_eq!(link.kernel.as_bytes(), neon.1);
+    for gain in [5.0_f32, -13.0] {
+        let block = [gain];
+        let origin = [3.0_f32, 6.0];
+        let ctx = [block.as_ptr(), origin.as_ptr()];
+        let mut result = [0_f32; 32];
+        assert_eq!(link.uniforms, [k.decl()]);
+        assert!(link.buffers.is_empty());
+        // SAFETY: context and output match the checked two-slot ABI.
+        unsafe {
+            link.kernel.call(ctx.as_ptr(), result.as_mut_ptr(), 16);
+        }
+        for (i, v) in result.into_iter().enumerate() {
+            let expected = 2016.0 * (7 + i / 16) as f32 + 64.0 * gain + (3 + i % 16) as f32;
+            assert_eq!(v, expected);
+        }
+    }
+}
+
+#[test]
+fn repeated_bindings_keep_both_choices_in_the_template() {
+    use pixelflow_search::runtime::tiles::invocation::Weights;
+    use std::sync::{Arc, Mutex};
+    let a = Uniform::new(3.);
+    let b = Uniform::new(7.);
+    let f = |v: &Uniform| Kernel::x().add(&v.kernel()).sin().by_ref();
+    let caller = f(&a).sub(&f(&b));
+    let shape = LatticeShape::new([13, 3]);
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let log = observed.clone();
+    let mut policy = Isa::Neon
+        .guaranteed()
+        .search_model()
+        .clone()
+        .observe(move |obs| {
+            let row = obs.site.row();
+            if row == "boundary.template" || row == "boundary.separate" {
+                log.lock().unwrap().push((row, obs.score));
+            }
+        });
+    policy.boundary.invoke = Weights::ZERO;
+    let mut row = RowSearch::new(caller.term(), shape);
+    let pricey = policy
+        .reweighted([(("boundary.invoke", "calls"), 1000)])
+        .unwrap();
+    for (model, expected) in [(&policy, true), (&pricey, false)] {
+        row.bind_model(model);
+        let program = row
+            .extract_with_calls(crate::isa::NEON_BATCH, None)
+            .unwrap();
+        assert_eq!(program.term.0.at(program.term.1).names_a_kernel(), expected);
+    }
+    let scores = observed.lock().unwrap();
+    assert_eq!(scores.len(), 4);
+    for pair in scores.as_chunks::<2>().0 {
+        assert_eq!(
+            (pair[0].0, pair[1].0),
+            ("boundary.template", "boundary.separate")
+        );
+        assert!(pair[0].1 < pair[1].1);
+    }
+}
+
+/// Execute the same input through batch subroutines and a flat entry.
+/// A fractional origin and a partial final batch catch coordinate mistakes.
+#[test]
+fn batch_calls_preserve_inputs_lanes_and_the_caller() {
+    let x = Kernel::x();
+    let y = Kernel::y();
+    let width = 13usize;
+    let height = 3usize;
+    let shape = LatticeShape::new([width as u32, height as u32]);
+    let u = Uniform::new(3.0);
+    let v = Uniform::new(7.0);
+    let a = x.mul(&x).add(&y).add(&u.kernel());
+    let b = y.mul(&v.kernel());
+    let c = Kernel::sum_over(5, |i| x.add(i).mul(&y));
+    let caller = a.by_ref().add(&b.by_ref()).mul(&c.by_ref()).add(&x);
+    let flat = caller.linked();
+    let mut arena = ExprArena::new();
+    let r = arena.splice_term(caller.term());
+    let (arena, r) = arena.relink(r, flat.buffers(), flat.uniforms());
+    let target = Isa::Neon.guaranteed();
+    let (image, _) = batch_machine(
+        super::super::RowEmitter {
+            target,
+            model: target.search_model(),
+        },
+        arena.term(r),
+        shape,
+    )
+    .unwrap();
+    assert!(instruction_words(&image.code).any(|word| word >> 26 == 0b100101));
+    if isa::detect() != Isa::Neon {
+        return; // The image was checked above. Only execute it on a matching host.
+    }
+    let code = image.load().unwrap().code;
+    let reference = compile_term(flat.term(), shape).unwrap().code;
+    for origin in [[0.25_f32, -7.5], [-16.3, 1.25]] {
+        let block = flat
+            .uniforms()
+            .iter()
+            .map(|d| d.default.unwrap())
+            .collect::<Vec<_>>();
+        let ctx = [block.as_ptr(), origin.as_ptr()];
+        let run = |entry: &emit::CompiledKernel| {
+            let mut dst = vec![f32::NAN; (width + 3) * height];
+            // SAFETY: two live context entries, no tables and padded pitch.
+            unsafe {
+                entry.call(ctx.as_ptr(), dst.as_mut_ptr(), width + 3);
+            }
+            dst.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+        };
+        assert_eq!(run(&code), run(&reference));
+    }
+}

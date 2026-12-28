@@ -62,9 +62,11 @@ use crate::error::CompileError;
 use pixelflow_ir::LatticeShape;
 use pixelflow_ir::arena::{BufferDecl, UniformDecl};
 
-// Linked code exists only where native tiers do (`crate::aot`).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) mod linked;
+/// Decoding build-local, already selected lattice programs.
+pub mod archive;
+mod images;
+pub(crate) use images::Band;
+pub use images::{FrameImages, Padding};
 
 // Only callers of the same entry wait for compilation. A failed attempt
 // returns its error and leaves the slot available for a retry.
@@ -123,10 +125,6 @@ struct Resident {
 
 struct Cache {
     entries: HashMap<CacheKey, Resident>,
-    /// Code linked into the binary at build time (`crate::aot::link`), by the key it is
-    /// the row entry of. Never evicted: it costs no memory the binary does
-    /// not already hold, and an entry admitted for its key starts with it.
-    linked: HashMap<CacheKey, Arc<CompiledKernel>>,
     capacity: NonZeroUsize,
     clock: u64,
     misses: usize,
@@ -137,7 +135,6 @@ impl Cache {
     fn new(capacity: NonZeroUsize) -> Self {
         Self {
             entries: HashMap::new(),
-            linked: HashMap::new(),
             capacity,
             clock: 0,
             misses: 0,
@@ -190,9 +187,10 @@ impl Cache {
                 .expect("missing least recently used JIT entry")
                 .1
         });
+        let linked = crate::linker::LinkRegistry::global().lookup_compiled(&key);
         let entry = Arc::new(CpuEntry {
             code_bytes: AtomicUsize::new(0),
-            rows: Slot(Mutex::new(self.linked.get(&key).cloned())),
+            rows: Slot(Mutex::new(linked)),
             extracted: Slot(Mutex::new(None)),
             pixels: Slot(Mutex::new(None)),
         });
@@ -235,6 +233,24 @@ pub fn stats() -> CacheStats {
     cache().stats()
 }
 
+/// If `key` is already resident in the process-wide compile cache with an empty
+/// row slot, seed that slot with the linked `code` installed in
+/// [`crate::linker::LinkRegistry::global`].
+pub(crate) fn seed_resident_rows(key: &CacheKey, code: &Arc<CompiledKernel>) {
+    if let Some(cache_lock) = CACHE.get() {
+        let cache = cache_lock.lock().expect("jit_cache: lock poisoned");
+        if let Some(resident) = cache.entries.get(key) {
+            let mut rows = resident
+                .entry
+                .rows
+                .0
+                .lock()
+                .expect("jit_cache: poisoned compilation slot");
+            rows.get_or_insert_with(|| Arc::clone(code));
+        }
+    }
+}
+
 /// Inner CPU loop for complete aligned rectangles on the compiled pixel grid.
 /// Buffer slots follow the row program. Tile indices precede caller uniforms.
 pub struct PixelTile {
@@ -265,22 +281,25 @@ pub struct Linked<T = Arc<CompiledKernel>> {
 
 use pixelflow_ir::{ExprArena, ExprId, Kernel};
 
-use pixelflow_search::runtime::tiles::{PixelCost, TilePlan, pixel_tile};
+use pixelflow_search::egraph::decision::SearchModel;
+use pixelflow_search::runtime::tiles::{PixelCost, TilePlan};
 
 use crate::backend::Backend;
 pub(crate) trait Schedule: PixelCost {
     // Both backends bind a private quotient prefix followed by the same
     // caller ABI as the frame. Only the target knows where indices live.
-    fn schedule(
+    fn schedule_with_search(
         &self,
         kernel: &Kernel,
         shape: LatticeShape,
+        pricing: pixelflow_search::runtime::RowPricing<'_>,
     ) -> Result<Option<TilePlan>, CompileError>
     where
         Self: Sized,
     {
-        let Some(mut plan) =
-            pixel_tile(self, kernel.term(), shape.extent()).map_err(CompileError::Optimization)?
+        let Some(mut plan) = pricing
+            .pixel_tile(self, kernel.term(), shape.extent())
+            .map_err(CompileError::Optimization)?
         else {
             return Ok(None);
         };
@@ -304,6 +323,10 @@ impl PixelCost for Cpu {
 impl Backend for Cpu {
     type Program = emit::CompileResult;
     type Error = CompileError;
+    fn row_lanes(&self) -> core::num::NonZeroU32 {
+        core::num::NonZeroU32::new((crate::jit_vector_bytes() / size_of::<u32>()) as u32)
+            .expect("SIMD lanes")
+    }
     fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel {
         crate::platform_search_model()
     }
@@ -313,14 +336,14 @@ impl Backend for Cpu {
         root: ExprId,
         shape: LatticeShape,
     ) -> Result<Self::Program, CompileError> {
-        emit::compile(arena, root, shape)
+        crate::host_policy::compile(arena, root, shape)
     }
 }
 
 pub(crate) struct Plan {
     pub buffers: Vec<BufferDecl>,
     pub uniforms: Vec<UniformDecl>,
-    key: CacheKey,
+    pub(crate) key: CacheKey,
 }
 
 pub(crate) fn plan(kernel: &Kernel, shape: LatticeShape) -> Plan {
@@ -332,6 +355,7 @@ pub(crate) fn plan(kernel: &Kernel, shape: LatticeShape) -> Plan {
             expanded: signature.expanded.key.clone(),
             shape,
             as_written: signature.composition.clone(),
+            row_checkpoint: crate::host_policy::checkpoint(kernel),
         },
     }
 }
@@ -348,7 +372,7 @@ pub(crate) fn plan(kernel: &Kernel, shape: LatticeShape) -> Plan {
 ///
 /// # Errors
 ///
-/// Whatever optimization or [`emit::compile`] reports.
+/// Whatever optimization or the lattice emitter reports.
 ///
 /// # Panics
 ///
@@ -359,7 +383,7 @@ pub(crate) fn plan(kernel: &Kernel, shape: LatticeShape) -> Plan {
 /// either end on every tier, since a mask names no count.
 /// `Kernel::over_values` takes no such bound, but a kernel adopted with
 /// `Kernel::from_parts` can carry one. The assertions live one layer down, in
-/// [`emit::compile`], because that is the boundary every route to machine code
+/// the lattice emitter, because that is the boundary every route to machine code
 /// passes through and this is only one of them.
 pub fn compile(kernel: &pixelflow_ir::Kernel, shape: LatticeShape) -> Result<Linked, CompileError> {
     rows(lookup(kernel, shape), kernel, shape)
@@ -385,23 +409,220 @@ pub fn compile_contraction<A: pixelflow_ir::contraction::Algebra>(
     compile(&selected.kernel, product.shape())
 }
 
+// Sharing an image never shares the request's input identities.
+fn explicit<T>(kernel: &Kernel, program: T) -> Linked<T> {
+    let abi = &kernel.link_signature().expanded;
+    Linked {
+        kernel: program,
+        buffers: abi.buffers.clone(),
+        uniforms: abi.uniforms.clone(),
+    }
+}
+
+/// Price compatible row code and fresh search with the frame policy.
+///
+/// # Errors
+/// Returns the optimizer or target emission error.
+pub fn compile_with_schedule(
+    kernel: &Kernel,
+    shape: LatticeShape,
+    model: &SearchModel,
+) -> Result<Linked, CompileError> {
+    FrameImages::new(Some(model)).rows(kernel, shape)
+}
+
+pub use pixelflow_search::runtime::SamplingGrid as Grid;
+
+/// Price a shared strip before splitting an already selected pixel field
+/// into worker bands. The backend supplies the width for this target.
+#[must_use]
+pub fn placed_key(
+    field: &Kernel,
+    grid: Grid,
+    model: &SearchModel,
+) -> Option<pixelflow_search::representation::JointKey> {
+    pixelflow_search::runtime::RowPricing {
+        lanes: Cpu.row_lanes(),
+        model,
+    }
+    .placed_key(field, grid)
+}
+
+/// Native row programs specialized to an exact sampling grid.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub mod grid {
+    use super::{CompileError, CompiledKernel, Kernel, Linked, SearchModel, emit, explicit};
+    use pixelflow_search::representation::JointKey;
+
+    pub use super::Grid;
+
+    /// Dynamic inputs of a grid entry. The origin is fixed by compilation.
+    #[derive(Clone, Copy, Debug)]
+    pub struct GridInputs {
+        /// One base pointer per buffer slot, in slot order.
+        pub tables: *const *const f32,
+        /// Pointer to the uniform block in declaration order.
+        pub uniforms: *const f32,
+    }
+
+    /// Native rows bound to one lattice region. Keeping the origin with
+    /// the executable prevents calling specialized rows at a different grid.
+    pub struct GridRows {
+        code: CompiledKernel,
+        grid: Grid,
+        strip: Option<Strip>,
+    }
+
+    /// The immutable word for each reachable code, in increasing order.
+    struct Strip {
+        key: JointKey,
+        words: Box<[u32]>,
+    }
+
+    impl Strip {
+        fn fill(key: JointKey, producer: &CompiledKernel, grid: Grid) -> Self {
+            assert_eq!(producer.tables, 0, "a joint producer cannot read a table");
+            let count = key.keys() as usize;
+            let mut words = vec![0_u32; count].into_boxed_slice();
+            let ctx = emit::CallContext {
+                tables: core::ptr::null(),
+                uniforms: core::ptr::null(),
+                origin: grid.origin.as_ptr(),
+            };
+            // SAFETY: the selected field has no captures. The same bound
+            // origin is live here and the emitted producer writes count
+            // words in a single row, including any partial final vector.
+            unsafe { producer.call_tables(ctx, words.as_mut_ptr().cast(), count) }
+            Self { key, words }
+        }
+    }
+
+    impl GridRows {
+        /// The selected joint projection, or None for direct execution.
+        /// A projected entry has already computed one output word per key.
+        #[must_use]
+        pub fn joint_key(&self) -> Option<&JointKey> {
+            self.strip.as_ref().map(|s| &s.key)
+        }
+
+        /// The selected implementation, including its constant pool.
+        /// For a materialized grid these are the one-row producer bytes.
+        /// Use [Self::call] to render the complete grid in either case.
+        #[must_use]
+        pub fn as_bytes(&self) -> &[u8] {
+            self.code.as_bytes()
+        }
+
+        /// Run on the bound region.
+        ///
+        /// # Safety
+        /// The table and uniform requirements of [CompiledKernel::call_tables]
+        /// apply. The entry supplies its bound origin. For the original W by H
+        /// grid, `out` must be writable for (H − 1) × pitch + W aligned words.
+        /// Pitch is in f32 elements, including any row padding.
+        pub unsafe fn call(&self, inputs: GridInputs, out: *mut f32, pitch: usize) {
+            if let Some(strip) = &self.strip {
+                let [width, height] = self.grid.shape.extent().map(|n| n as usize);
+                for y in 0..height {
+                    let offset = y * strip.key.step() as usize;
+                    let row = &strip.words[offset..offset + width];
+                    // SAFETY: the caller supplies each writable row. The
+                    // source belongs to this grid and cannot alias that
+                    // output. Only the active words are copied.
+                    unsafe {
+                        out.add(y * pitch)
+                            .cast::<u32>()
+                            .copy_from_nonoverlapping(row.as_ptr(), width);
+                    }
+                }
+                return;
+            }
+            let ctx = emit::CallContext {
+                tables: inputs.tables,
+                uniforms: inputs.uniforms,
+                origin: self.grid.origin.as_ptr(),
+            };
+            // SAFETY: the origin lives through the synchronous call. The
+            // remaining pointers are covered by the caller's contract.
+            unsafe { self.code.call_tables(ctx, out, pitch) }
+        }
+    }
+
+    /// Price a row implementation on one sampling grid. The same model and
+    /// extraction as unrestricted rows apply. A constant induction seed would
+    /// be invalid at another origin, so this entry stays out of the general cache.
+    ///
+    /// # Errors
+    /// Reports the same failures as [super::compile].
+    ///
+    /// # Panics
+    /// Panics if either extent is zero or either origin coordinate is nonfinite.
+    pub fn compile_grid(
+        kernel: &Kernel,
+        grid: Grid,
+        model: &SearchModel,
+    ) -> Result<Linked<GridRows>, CompileError> {
+        assert!(!grid.shape.extent().contains(&0), "empty sampling grid");
+        assert!(
+            grid.origin.into_iter().all(f32::is_finite),
+            "nonfinite sampling origin"
+        );
+        let (result, key) = crate::pipeline::ScheduledRows { kernel, model }.grid(grid)?;
+        let strip = key.map(|key| Strip::fill(key, &result.code, grid));
+        Ok(explicit(
+            kernel,
+            GridRows {
+                code: result.code,
+                grid,
+                strip,
+            },
+        ))
+    }
+}
+
+/// Price selected code and fresh emission without reopening search.
+///
+/// # Errors
+/// Returns the target emission error.
+#[cfg(test)]
+fn compile_extracted_with_schedule(
+    kernel: &Kernel,
+    shape: LatticeShape,
+    model: &SearchModel,
+) -> Result<Linked, CompileError> {
+    FrameImages::new(Some(model)).extracted(kernel, shape)
+}
+
+fn selected_rows(
+    kernel: &Kernel,
+    shape: LatticeShape,
+    model: &SearchModel,
+) -> Result<Arc<CompiledKernel>, CompileError> {
+    let abi = &kernel.link_signature().expanded;
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(kernel.linked().term());
+    let (arena, root) = arena.relink(root, &abi.buffers, &abi.uniforms);
+    Ok(Arc::new(
+        FrameImages::new(Some(model))
+            .profile_extracted(arena.term(root), shape)?
+            .code,
+    ))
+}
+
 /// Specialize a previously extracted expression without repeating search.
 ///
 /// # Errors
 /// Returns the target emitter's error.
-pub fn compile_extracted(kernel: &Kernel, shape: LatticeShape) -> Result<Linked, CompileError> {
+fn compile_extracted(kernel: &Kernel, shape: LatticeShape) -> Result<Linked, CompileError> {
     let Linked {
         kernel: entry,
         buffers,
         uniforms,
     } = lookup(kernel, shape);
     let code = entry.extracted.get(|| {
-        let mut arena = ExprArena::new();
-        let root = arena.splice_term(kernel.linked().term());
-        let (arena, root) = arena.relink(root, &buffers, &uniforms);
-        let code = Cpu.emit(&arena, root, shape)?.code;
+        let code = selected_rows(kernel, shape, Cpu.search_model())?;
         entry.record(&code);
-        Ok(Arc::new(code))
+        Ok(code)
     })?;
     Ok(Linked {
         kernel: code,
@@ -437,20 +658,7 @@ fn rows(
 /// still verifies the full key including the chosen shape.
 #[must_use]
 pub fn linked_tile(kernel: &Kernel, limit: [u32; 2]) -> Option<[u32; 2]> {
-    let sig = kernel.link_signature();
-    let cache = cache();
-    cache
-        .linked
-        .keys()
-        .filter(|k| {
-            let [w, h] = k.shape.extent();
-            w <= limit[0]
-                && h <= limit[1]
-                && k.expanded == sig.expanded.key
-                && k.as_written == sig.composition
-        })
-        .map(|k| k.shape.extent())
-        .max_by_key(|&[w, h]| (u64::from(w) * u64::from(h), w, h))
+    crate::linker::LinkRegistry::global().linked_tile(kernel, limit)
 }
 
 fn lookup(kernel: &Kernel, shape: LatticeShape) -> Linked<Arc<CpuEntry>> {
@@ -510,6 +718,18 @@ pub fn plan_pixels(
     })
 }
 
+/// Price compatible tile code and fresh traversal with the frame policy.
+///
+/// # Errors
+/// Returns the optimizer or target emission error.
+pub fn plan_pixels_with_schedule(
+    kernel: &Kernel,
+    shape: LatticeShape,
+    model: &SearchModel,
+) -> Result<Linked<Option<Arc<PixelTile>>>, CompileError> {
+    FrameImages::new(Some(model)).pixels(kernel, shape)
+}
+
 fn pixel_tile_for(
     link: &Linked<Arc<CpuEntry>>,
     kernel: &Kernel,
@@ -535,9 +755,17 @@ pub struct TileShader {
 }
 impl TileShader {
     /// Compile the already selected traversal with its private uniform prefix.
-    pub fn emit(&self) -> Result<PixelTile, CompileError> {
+    fn emit(&self) -> Result<PixelTile, CompileError> {
+        self.emit_with_schedule(Cpu.search_model())
+    }
+
+    fn emit_with_schedule(&self, model: &SearchModel) -> Result<PixelTile, CompileError> {
         let code = Cpu
-            .emit(&self.arena, self.root, LatticeShape::new(self.extent))?
+            .scheduled_emit(
+                self.arena.term(self.root),
+                LatticeShape::new(self.extent),
+                model,
+            )?
             .code;
         Ok(PixelTile {
             code,
@@ -552,7 +780,19 @@ pub fn extract_tile(
     kernel: &Kernel,
     shape: LatticeShape,
 ) -> Result<Option<TileShader>, CompileError> {
-    Ok(Cpu.schedule(kernel, shape)?.map(|p| {
+    selected_tile(kernel, shape, SearchModel::production())
+}
+
+fn selected_tile(
+    kernel: &Kernel,
+    shape: LatticeShape,
+    model: &SearchModel,
+) -> Result<Option<TileShader>, CompileError> {
+    let pricing = pixelflow_search::runtime::RowPricing {
+        lanes: Cpu.row_lanes(),
+        model,
+    };
+    Ok(Cpu.schedule_with_search(kernel, shape, pricing)?.map(|p| {
         let mut extent = p.tile;
         // A vertical strip has no Y quotient. Split it into worker claims.
         if !p.axes.contains(&1) {
@@ -568,7 +808,7 @@ pub fn extract_tile(
 }
 
 /// Emit an extracted row expression in an already linked slot order.
-pub fn emit_rows(
+fn emit_rows(
     arena: &ExprArena,
     root: ExprId,
     shape: LatticeShape,
@@ -593,18 +833,39 @@ pub const DEFAULT_BAND_ROWS: u32 = 8;
 /// Applied bodies are keyed structurally. Their expanded key already
 /// contains the slot layout, including sharing across the call boundary.
 /// Explicit bare references retain their content identity.
+/// Query parameters for matching linked tile keys in [`crate::linker::LinkRegistry`].
+pub(crate) struct TileQuery<'a> {
+    pub(crate) expanded: &'a [u8],
+    pub(crate) as_written: Option<&'a [u8]>,
+    pub(crate) checkpoint: Option<u64>,
+    pub(crate) limit: [u32; 2],
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct CacheKey {
+pub(crate) struct CacheKey {
     expanded: Vec<u8>,
     shape: LatticeShape,
     as_written: Option<Vec<u8>>,
+    /// Only the opt-in learned named row path carries a checkpoint.
+    row_checkpoint: Option<u64>,
 }
 
 impl CacheKey {
+    /// If this key matches `query` and fits within `query.limit`, return its extent.
+    pub(crate) fn matches_tile(&self, query: &TileQuery<'_>) -> Option<[u32; 2]> {
+        let [w, h] = self.shape.extent();
+        (w <= query.limit[0]
+            && h <= query.limit[1]
+            && self.expanded.as_slice() == query.expanded
+            && self.as_written.as_deref() == query.as_written
+            && self.row_checkpoint == query.checkpoint)
+            .then_some([w, h])
+    }
+
     /// A digest of the key, the same in every process that builds the same
     /// kernel at the same shape: what a build records beside code it links,
     /// so the process that links it can check the code is this kernel's.
-    fn digest(&self) -> u64 {
+    pub(crate) fn digest(&self) -> u64 {
         let mut bytes = Vec::with_capacity(
             self.expanded.len() + self.as_written.as_ref().map_or(0, Vec::len) + 9,
         );
@@ -619,12 +880,16 @@ impl CacheKey {
             }
             None => bytes.push(0),
         }
+        if let Some(key) = self.row_checkpoint {
+            bytes.extend_from_slice(b"named-neon-rows-v1");
+            bytes.extend_from_slice(&key.to_le_bytes());
+        }
         crate::fnv1a64(&bytes)
     }
 }
 
 /// The digest of the compile cache's key for `kernel` at `shape`: what
-/// `crate::aot::link` checks linked code against.
+/// [`crate::linker::LinkRegistry::install_compiled`] checks linked code against.
 #[must_use]
 pub fn key_digest(kernel: &Kernel, shape: LatticeShape) -> u64 {
     plan(kernel, shape).key.digest()
@@ -647,6 +912,250 @@ mod tests {
     use pixelflow_ir::kind::OpKind;
 
     const TEST_SHAPE: LatticeShape = LatticeShape::new([64, 64]);
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    mod native {
+        use super::*;
+
+        #[test]
+        #[should_panic(expected = "nonfinite sampling origin")]
+        fn reject_nonfinite_grid_before_selection() {
+            grid::compile_grid(
+                &Kernel::x(),
+                grid::Grid {
+                    shape: TEST_SHAPE,
+                    origin: [0., f32::NAN],
+                },
+                crate::platform_search_model(),
+            )
+            .expect("expected a grid precondition failure");
+        }
+
+        #[test]
+        #[should_panic(expected = "empty sampling grid")]
+        fn reject_empty_grid_before_selection() {
+            grid::compile_grid(
+                &Kernel::x(),
+                grid::Grid {
+                    shape: LatticeShape::new([0, 4]),
+                    origin: [0.; 2],
+                },
+                crate::platform_search_model(),
+            )
+            .expect("expected a grid precondition failure");
+        }
+
+        #[test]
+        fn a_joint_coordinate_cannot_cover_a_second_reader_or_a_capture() {
+            let x = Kernel::x();
+            let y = Kernel::y();
+            let cut = x.add(&y.mul(&Kernel::constant(3.))).sin();
+            let model = crate::platform_search_model();
+            let grid = grid::Grid {
+                shape: TEST_SHAPE,
+                origin: [0.; 2],
+            };
+            let compile = |k: &Kernel| grid::compile_grid(k, grid, model).unwrap().kernel;
+            let shared = compile(&cut);
+            let key = shared
+                .joint_key()
+                .expect("one coordinate supplies the entire sine");
+            assert_eq!((key.step(), key.keys()), (3, 253));
+            let independent = cut.add(&x);
+            assert!(compile(&independent).joint_key().is_none());
+            let live = pixelflow_ir::Uniform::new(2.);
+            assert!(compile(&cut.add(&live.kernel())).joint_key().is_none());
+        }
+
+        #[test]
+        fn named_row_policy_separates_resident_keys_and_linked_digests() {
+            let kernel = Kernel::x().sin().by_ref().add(&Kernel::y());
+            let mut prior = plan(&kernel, TEST_SHAPE).key;
+            assert_eq!(
+                prior.row_checkpoint.is_some(),
+                option_env!("PF_PRICING") == Some("learned")
+            );
+            assert_eq!(prior.digest(), key_digest(&kernel, TEST_SHAPE));
+            prior.row_checkpoint = None;
+            let mut first = prior.clone();
+            first.row_checkpoint = Some(7);
+            let mut second = first.clone();
+            second.row_checkpoint = Some(8);
+            assert!(prior != first && first != second);
+            assert_ne!(prior.digest(), first.digest());
+            assert_ne!(first.digest(), second.digest());
+        }
+
+        #[test]
+        fn fresh_price_rejects_a_warm_image_and_runs_the_requested_schedule() {
+            use std::collections::BTreeSet;
+            let x = Kernel::x();
+            let y = Kernel::y();
+            let field = x.lt(&y).select(x.add(&y), x.mul(&y));
+            let shape = LatticeShape::new([67, 5]);
+            let prior = crate::platform_search_model();
+            let original = compile(&field, shape).unwrap();
+            let selected = compile_extracted(&field, shape).unwrap();
+            let mut bytes = BTreeSet::new();
+            for vectors in [1, 4] {
+                let visited = Arc::new(Mutex::new(BTreeSet::new()));
+                let log = visited.clone();
+                let model = prior
+                    .reweighted([
+                        (("calls.reuse", "bytes"), 1),
+                        (("interleave.single", "fixed"), u32::from(vectors != 1)),
+                        (("interleave.pair", "fixed"), 1),
+                        (("interleave.quad", "fixed"), u32::from(vectors != 4)),
+                    ])
+                    .unwrap()
+                    .observe(move |o| {
+                        log.lock().unwrap().insert(o.site.row());
+                    });
+                let changed = compile_with_schedule(&field, shape, &model).unwrap();
+                assert!(!Arc::ptr_eq(&changed.kernel, &original.kernel));
+                let visits = core::mem::take(&mut *visited.lock().unwrap());
+                assert!(visits.contains("costs.extraction.ready"));
+                assert!(visits.contains("allocation.vector_reserve"));
+                let extracted = compile_extracted_with_schedule(&field, shape, &model).unwrap();
+                assert!(!Arc::ptr_eq(&extracted.kernel, &selected.kernel));
+                let visits = visited.lock().unwrap();
+                assert!(!visits.contains("costs.extraction.ready"));
+                assert!(visits.contains("allocation.vector_reserve"));
+                bytes.insert(extracted.kernel.as_bytes().to_vec());
+            }
+            let neon = crate::isa::target().isa() == crate::isa::Isa::Neon;
+            assert_eq!(bytes.len(), if neon { 2 } else { 1 });
+            assert!(Arc::ptr_eq(
+                &original.kernel,
+                &compile(&field, shape).unwrap().kernel
+            ));
+            assert!(Arc::ptr_eq(
+                &selected.kernel,
+                &compile_extracted(&field, shape).unwrap().kernel
+            ));
+        }
+
+        #[test]
+        fn explicit_frames_price_the_traversal_and_the_winning_tile() {
+            use pixelflow_search::runtime::tiles::traversal::Weights;
+            use std::collections::BTreeSet;
+            let u = pixelflow_ir::Uniform::new(2.);
+            let cell = Kernel::x().mul(&Kernel::constant(0.0625)).floor();
+            let field = cell.cos().mul(&Kernel::y()).add(&u.kernel());
+            let shape = LatticeShape::new([96, 64]);
+            let cached = plan_pixels(&field, shape).unwrap();
+            for tile in [true, false, true] {
+                let visited = Arc::new(Mutex::new(BTreeSet::new()));
+                let log = visited.clone();
+                let mut model = crate::platform_search_model().clone().observe(move |o| {
+                    log.lock().unwrap().insert(o.site.row());
+                });
+                model.calls.reuse.bytes = 1;
+                if tile {
+                    model.traversal.tile = Weights::ZERO;
+                } else {
+                    model.traversal.frame = Weights::ZERO;
+                }
+                let linked = plan_pixels_with_schedule(&field, shape, &model).unwrap();
+                assert_eq!(linked.kernel.is_some(), tile);
+                assert_eq!(linked.uniforms, cached.uniforms);
+                assert_eq!(linked.buffers, cached.buffers);
+                let visits = visited.lock().unwrap();
+                assert!(visits.contains("traversal.frame") && visits.contains("traversal.tile"));
+                assert_eq!(visits.contains("allocation.vector_reserve"), tile);
+            }
+        }
+
+        fn applied_kernel() -> Kernel {
+            Kernel::x().sub(&Kernel::y()).at(Kernel::y(), Kernel::x())
+        }
+
+        #[test]
+        fn named_rows_reuse_identical_links_but_never_the_expansion() {
+            const SHAPE: LatticeShape = LatticeShape::new([32, 3]);
+            let mut cache = Cache::new(NonZeroUsize::new(4).unwrap());
+            let mut compile = |kernel: &Kernel| {
+                let Plan {
+                    buffers,
+                    uniforms,
+                    key,
+                } = plan(kernel, SHAPE);
+                let (entry, evicted) = cache.lookup(key);
+                assert!(evicted.is_none());
+                rows(
+                    Linked {
+                        kernel: entry,
+                        buffers,
+                        uniforms,
+                    },
+                    kernel,
+                    SHAPE,
+                )
+                .expect("compile the row entry")
+                .kernel
+            };
+            for (first, second) in [
+                (applied_kernel(), applied_kernel()),
+                (Kernel::x().sin().by_ref(), Kernel::x().sin().by_ref()),
+            ] {
+                let flat = first.linked();
+                let named = plan(&first, SHAPE).key;
+                let plain = plan(&flat, SHAPE).key;
+                assert_eq!(named.expanded, plain.expanded);
+                assert!(named.as_written.is_some() && plain.as_written.is_none());
+                assert_eq!(plain.row_checkpoint, None);
+                assert_eq!(
+                    named.row_checkpoint.is_some(),
+                    option_env!("PF_PRICING") == Some("learned")
+                );
+                let artifact =
+                    crate::aot::compile(&first, SHAPE.extent()).expect("compile all tiers");
+                assert_eq!(artifact.digest, key_digest(&second, SHAPE));
+                assert_ne!(artifact.digest, key_digest(&flat, SHAPE));
+                let code = compile(&first);
+                assert!(Arc::ptr_eq(&code, &compile(&second)));
+                assert!(!Arc::ptr_eq(&code, &compile(&flat)));
+            }
+            assert_eq!((cache.stats().hits, cache.stats().misses), (2, 4));
+        }
+
+        #[test]
+        #[should_panic(expected = "different kernel or pricing checkpoint")]
+        fn named_link_refuses_the_other_pricing_mode_before_loading_code() {
+            const SHAPE: LatticeShape = LatticeShape::new([32, 3]);
+            let kernel = applied_kernel();
+            let mut other = plan(&kernel, SHAPE).key;
+            other.row_checkpoint = match other.row_checkpoint {
+                Some(_) => None,
+                None => Some(crate::isa::named_rows::test_checkpoints().0),
+            };
+            crate::linker::LinkRegistry::new().install_compiled(
+                crate::linker::CompiledSlot {
+                    kernel: &kernel,
+                    shape: SHAPE,
+                    digest: other.digest(),
+                },
+                |_| panic!("loaded stale code"),
+            );
+        }
+
+        #[test]
+        #[should_panic(expected = "different kernel or pricing checkpoint")]
+        fn named_link_refuses_a_different_checkpoint_before_loading_code() {
+            const SHAPE: LatticeShape = LatticeShape::new([32, 3]);
+            let kernel = applied_kernel();
+            let mut other = plan(&kernel, SHAPE).key;
+            other.row_checkpoint = Some(crate::isa::named_rows::test_checkpoints().1);
+            crate::linker::LinkRegistry::new().install_compiled(
+                crate::linker::CompiledSlot {
+                    kernel: &kernel,
+                    shape: SHAPE,
+                    digest: other.digest(),
+                },
+                |_| panic!("loaded stale code"),
+            );
+        }
+    }
 
     #[test]
     fn lru_refreshes_hits_and_releases_only_the_cache_reference() {
