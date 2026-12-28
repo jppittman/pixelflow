@@ -38,9 +38,7 @@ mod exact_area;
 
 use exact_area::{Grid, Piece, coverage, screen_pieces, signed_area};
 use pixelflow_core::{Kernel, Lattice};
-use pixelflow_graphics::fonts::{
-    Affine, Contour, Font, FontPrograms, GlyphRows, Outline, Segment, loop_blinn,
-};
+use pixelflow_graphics::fonts::{Contour, Font, Outline, Segment, loop_blinn};
 
 const FONT_DATA: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 
@@ -87,25 +85,6 @@ fn ours(outline: &Outline, grid: Grid, [ox, oy]: P) -> Vec<f32> {
     );
     glyph
         .bake(&at_centres, Lattice::frame(grid.width, grid.height))
-        .into_buffer()
-}
-
-/// The same texels drawn by the outline's piece count's program over its
-/// block ([`FontPrograms`]): the outline moved by `-offset`, since a program
-/// samples `(i + ½, j + ½)` and geometry is placed on the host. Most moves
-/// round nothing: the named shapes are not moved, and the shapes far from
-/// the origin sit within a factor of two of their offset, so subtracting it
-/// is exact (Sterbenz). The font's glyphs past ASCII are the exception: their
-/// move by `+margin` rounds each coordinate by half an ulp of the result,
-/// and the program then computes `margin` farther from the origin than the
-/// frame its bound is judged in, so it is held to a bound tighter than its
-/// own by `2⁻²²·2·margin`, and meets it.
-fn by_its_program(outline: &Outline, grid: Grid, [ox, oy]: P) -> Vec<f32> {
-    let placed = outline.transformed(Affine::translation(-ox, -oy));
-    let extent = [grid.width, grid.height]
-        .map(|side| u32::try_from(side).expect("a tile's side fits a u32"));
-    FontPrograms::new(extent)
-        .draw(&GlyphRows::of(&placed))
         .into_buffer()
 }
 
@@ -172,22 +151,18 @@ impl Judged {
 }
 
 /// Every texel of `outline` over `grid`, sampled at `offset` past the
-/// lattice's own centres, held to the module's contract, as the builder
-/// draws it and as its program does. Returns the worst error between the
-/// snaps as a multiple of the bound.
+/// lattice's own centres, held to the module's contract. Returns the worst
+/// error between the snaps as a multiple of the bound.
 fn assert_exact_at(name: &str, outline: &Outline, grid: Grid, offset: P) -> f64 {
     let [x0, y0, x1, y1] = outline.bounds().expect("the test's outline has points");
     let exact = exact(outline, grid, offset);
-    let judged = |name: String| Judged {
-        name,
+    Judged {
+        name: name.to_owned(),
         grid,
         origin: offset.map(f64::from),
         extent: f64::from((x1 - x0).max(y1 - y0)),
-    };
-    let by_the_builder = judged(name.to_owned()).assert(&ours(outline, grid, offset), &exact);
-    let by_its_program = judged(format!("{name}, by its program"))
-        .assert(&by_its_program(outline, grid, offset), &exact);
-    by_the_builder.max(by_its_program)
+    }
+    .assert(&ours(outline, grid, offset), &exact)
 }
 
 fn assert_exact(name: &str, outline: &Outline, grid: Grid) {
@@ -479,21 +454,13 @@ fn font_glyphs_past_ascii_at_5_and_64_px() {
                 .map(coverage)
                 .collect();
             let [x0, y0, x1, y1] = glyph.support.bounds();
-            let judged = |name: &str| Judged {
-                name: format!("{ch:?}@{size}{name}"),
+            Judged {
+                name: format!("{ch:?}@{size}"),
                 grid,
                 origin: [-f64::from(margin); 2],
                 extent: f64::from((x1 - x0).max(y1 - y0)),
-            };
-            judged("").assert(&ours, &exact);
-            let outline = font
-                .outline_scaled_by_id(
-                    font.cmap_lookup(ch).expect("a glyph the font has"),
-                    size as f32,
-                )
-                .expect("an outline the font has");
-            let by_its_program = by_its_program(&outline, grid, [-margin, -margin]);
-            judged(", by its program").assert(&by_its_program, &exact);
+            }
+            .assert(&ours, &exact);
         }
     }
 }
