@@ -225,11 +225,10 @@ impl FrameRead {
     #[must_use]
     pub fn guarded(
         table: pixelflow_ir::arena::BufferDecl,
-        read: Kernel,
-        setup: u128,
+        bake: Bake,
         agreement: Kernel,
     ) -> Option<Self> {
-        let mut alternative = Self::plane(table, read, setup)?;
+        let mut alternative = Self::plane(table, bake.read, bake.setup)?;
         alternative.agreement = Some(agreement);
         Some(alternative)
     }
