@@ -288,7 +288,7 @@ These points are particularly relevant when working with or generating code usin
 
 Scattered on an individual `fn`, `struct`, `impl` or field inside an otherwise platform-agnostic file, the platform split becomes `grep -r cfg` instead of a file boundary, and the two halves drift back into each other's file. Put the platform-specific code in its own file and select it once, at the seam.
 
-`scripts/check-cfg-encapsulation.sh` (CI job `cfg-encapsulation`) enforces this against `scripts/cfg_encapsulation_baseline.txt`: new violations fail, old ones are tracked. Which files may select a target at all is a harder rule, in `AGENTS.md` under "Platform boundary".
+`scripts/check-cfg-encapsulation.sh` (CI job `cfg-encapsulation`) enforces this against `scripts/cfg_encapsulation_baseline.txt`: new violations fail, old ones are tracked. The baseline only shrinks: a line that no longer matches anything fails, and so does a line the base branch does not have. Which files may select a target at all is a harder rule, in `AGENTS.md` under "Platform boundary", held by `scripts/check-platform-seams.sh` (CI job `Platform seams`) against `scripts/platform_seam_allowlist.txt`, which shrinks the same way.
 
 ## Lint suppressions
 

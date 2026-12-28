@@ -64,6 +64,8 @@ Do **not** write platform-gnostic code, platform-specific forks, or new `target_
 - **No single-platform files or crates**: Do not add a web-only (or any single-OS) crate, file, or API without an existing parallel for Linux **and** macOS unless a human explicitly authorizes it. All browser host glue belongs inside `pixelflow-runtime/src/platform/web/`.
 - **Never exclude the JIT or threads**: Do not add `cfg` gates that compile out the JIT, threads, rasterizer, or shared graphics/runtime modules on a target. Every target runs the same lattice, JIT, and scheduler architecture behind the three seams.
 
+The seams are enforced by `scripts/check-platform-seams.sh` (CI job `Platform seams`): a platform `cfg` in a non-test file outside them fails. The cfgs that were already outside when the check was written are listed in `scripts/platform_seam_allowlist.txt`, which only shrinks: adding a line to it fails the same check, so the way to get a new one past CI is to put it in a seam.
+
 ### Floating point at the edges
 
 **Rust already ships reasonably fast IEEE-754 arithmetic.** `f32::min`,
@@ -390,6 +392,17 @@ And the corollary to that: **when a bug ships green, the retrospective is about
 the gate, not the author.** "Should have looked harder" is not a finding.
 "This class of bug is invisible to every job we run" is one, and it has a fix.
 
+The checks that hold a written principle (platform seams, cfg encapsulation,
+signatures, module intent, emit boundary, the ISA matrix and the rest) report
+through one job, `Charter checks`, which fails when any of them failed, was
+cancelled, or was skipped on a CL that is not docs-only. That is the one name
+branch protection needs for all of them; requiring it is a repository setting,
+not something this file can do. A new job in `rust.yaml` is either added to
+that job's `needs:` or listed in `scripts/check_charter_jobs.py` with the
+reason it does not gate a merge, and the job fails until it is one or the
+other. A baseline or allow-list beside a check only shrinks
+(`scripts/baseline_ratchet.py`): a dead line fails and so does an added one.
+
 A CL that touches only `docs/` and Markdown skips the build-and-test jobs
 (`scripts/ci-change-scope.sh` classifies the diff; the four metadata jobs still
 run). The skip is a job-level `if`, so the required checks report "skipped" and
@@ -536,8 +549,9 @@ and the examples. Change a style rule there; this is its table of contents.
   builder.
 - **Trait first.** A second way of doing something is a second `impl`.
 - **Platform `cfg` is encapsulation, not sprinkle.** It gates a whole file or
-  module, or selects one in `mod.rs` (`scripts/check-cfg-encapsulation.sh`). See
-  also "Platform boundary" above.
+  module, or selects one in `mod.rs` (`scripts/check-cfg-encapsulation.sh`). Which
+  files may hold one at all is "Platform boundary" above
+  (`scripts/check-platform-seams.sh`).
 - **`#[expect(lint, reason = "...")]`**, never `#[allow]`.
 
 ## Common Patterns

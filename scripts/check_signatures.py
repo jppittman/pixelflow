@@ -26,13 +26,17 @@ and are skipped too.
 `signature_baseline.txt` lists what was there before the rule. A violation it
 does not list fails, and so does a line in it that is no longer true, so the
 list only shrinks: `--update-baseline` drops fixed lines and never adds one.
-A function that moved keeps its line, edited by hand to the new path.
+A line the merge base does not have fails too (baseline_ratchet.py), so one
+cannot be added by hand either. A function that moved keeps its line, edited
+by hand to the new path.
 """
 import re
 import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
+
+import baseline_ratchet as ratchet
 
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE = Path(__file__).resolve().parent / "signature_baseline.txt"
@@ -168,7 +172,7 @@ def tracked_sources(root):
 
 
 def read_baseline(text):
-    return Counter(l for l in text.splitlines() if l and not l.startswith("#"))
+    return ratchet.entries(text)
 
 
 def main(argv):
@@ -194,7 +198,8 @@ def main(argv):
         print(f"FAIL [fixed] {key}: drop it from the baseline (--update-baseline)")
     if any(key.endswith((" arguments", " like")) for key in new):
         print(DENOTE)
-    if new or fixed:
+    grown = ratchet.report_growth(ROOT, BASELINE, " ")
+    if new or fixed or grown:
         print("\nThe rules, and what to do instead, are in scripts/check_signatures.py.")
         return 1
     rules = Counter(key.rsplit(" ", 1)[1] for key in baseline.elements())

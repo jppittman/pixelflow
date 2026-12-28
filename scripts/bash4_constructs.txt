@@ -1,0 +1,14 @@
+# Constructs that need bash 4 or later, read by check-script-portability.sh.
+# Format: <name>\t<extended regex>
+mapfile	(^|[;&|(]|[[:space:]])mapfile([[:space:]]|$)
+readarray	(^|[;&|(]|[[:space:]])readarray([[:space:]]|$)
+associative array	(declare|local|typeset)[[:space:]]+-[a-zA-Z]*A
+nameref	(declare|local|typeset)[[:space:]]+-[a-zA-Z]*n[a-zA-Z]*[[:space:]]
+declare -g	(declare|typeset)[[:space:]]+-[a-zA-Z]*g
+case-changing expansion	\$\{[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?(,,?|\^\^?)[^}]*\}
+|& pipe	\|&
+&>> redirect	&>>
+coproc	(^|[;&|(]|[[:space:]])coproc[[:space:]]
+globstar	shopt[[:space:]]+-s[[:space:]]+.*(globstar|lastpipe)
+wait -n	wait[[:space:]]+-n
+negative array index	\[-[0-9]+\]\}

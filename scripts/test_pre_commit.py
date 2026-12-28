@@ -22,6 +22,8 @@ PRE_COMMIT_HOOK = REPO_ROOT / ".githooks" / "pre-commit"
 CHECK_BIN_DECL = REPO_ROOT / "scripts" / "check-bin-declarations.sh"
 CHECK_CFG_ENCAP_SH = REPO_ROOT / "scripts" / "check-cfg-encapsulation.sh"
 CHECK_CFG_ENCAP_PY = REPO_ROOT / "scripts" / "check_cfg_encapsulation.py"
+BASELINE_RATCHET_PY = REPO_ROOT / "scripts" / "baseline_ratchet.py"
+BASELINE_RATCHET_TEST = REPO_ROOT / "scripts" / "test_baseline_ratchet.py"
 BASH = shutil.which("bash")
 
 
@@ -31,6 +33,8 @@ def run(
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     merged_env = os.environ.copy()
+    # These repos have no origin/main; the baseline ratchet compares with HEAD.
+    merged_env["CHARTER_BASE"] = "HEAD"
     if env:
         merged_env.update(env)
     return subprocess.run(
@@ -79,6 +83,8 @@ class PreCommitIndexSnapshotTests(unittest.TestCase):
         shutil.copy2(CHECK_BIN_DECL, self.repo / "scripts" / "check-bin-declarations.sh")
         shutil.copy2(CHECK_CFG_ENCAP_SH, self.repo / "scripts" / "check-cfg-encapsulation.sh")
         shutil.copy2(CHECK_CFG_ENCAP_PY, self.repo / "scripts" / "check_cfg_encapsulation.py")
+        shutil.copy2(BASELINE_RATCHET_PY, self.repo / "scripts" / "baseline_ratchet.py")
+        shutil.copy2(BASELINE_RATCHET_TEST, self.repo / "scripts" / "test_baseline_ratchet.py")
         (self.repo / "scripts" / "cfg_encapsulation_baseline.txt").write_text(
             "", encoding="utf-8"
         )
@@ -88,6 +94,9 @@ class PreCommitIndexSnapshotTests(unittest.TestCase):
             "check-emit-boundary.sh",
             "check-doc-paths.sh",
             "check-signatures.sh",
+            "check-platform-seams.sh",
+            "check-script-portability.sh",
+            "check-charter-jobs.sh",
         ):
             p = self.repo / "scripts" / stub
             p.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")

@@ -49,7 +49,10 @@ fi
 #   failed commands:
 #       <crate>:
 #           `.../cargo check --manifest-path <crate>/Cargo.toml --no-default-features [--features <f>]`
-mapfile -t failed_lines < <(
+failed_lines=()
+while IFS= read -r failed_line; do
+  failed_lines+=("$failed_line")
+done < <(
   awk '
     /^failed commands:/ { in_block = 1; next }
     !in_block { next }
@@ -80,7 +83,8 @@ for entry in "${failed_lines[@]}"; do
   normalized="${normalized# }"
 
   is_known=0
-  for known in "${KNOWN_BROKEN[@]}"; do
+  # `${a+"${a[@]}"}`: bash 3.2 calls an empty array unbound under `set -u`.
+  for known in ${KNOWN_BROKEN+"${KNOWN_BROKEN[@]}"}; do
     known_crate="${known%%|*}"
     known_features="${known#*|}"
     if [[ "$crate" == "$known_crate" && "$normalized" == "$known_features" ]]; then
