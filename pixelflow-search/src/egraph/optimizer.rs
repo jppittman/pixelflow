@@ -405,9 +405,13 @@ impl Optimizer {
     /// (everything weighted by one), no observer.
     #[must_use]
     pub fn production() -> Self {
+        Self::production_with_rules(RuleSet::production())
+    }
+
+    pub(crate) fn production_with_rules(rules: RuleSet) -> Self {
         let model = SearchModel::production();
         Self {
-            rules: RuleSet::production(),
+            rules,
             budget: Budget::Production,
             exploration: model.exploration.clone(),
             cost: model.costs.clone(),

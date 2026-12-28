@@ -2063,6 +2063,8 @@ pub(crate) trait StageRecorder {
     fn verify_rejection(&mut self) -> bool {
         false
     }
+    #[cfg(test)]
+    fn record_early_exit(&mut self) {}
     /// Physical work and the ordered pair of member scores.
     fn candidate(&mut self, class: EClassId, idx: usize, price: &Priced);
     /// The winning quote, including a saved quote restored on rollback.
@@ -2520,6 +2522,11 @@ impl<'a, 'c, C: CostFunction, T: TieBreak, R: StageRecorder> PricerState<'a, 'c,
     #[cfg(test)]
     fn verify_rejection(&mut self) -> bool {
         self.dp.rec.verify_rejection()
+    }
+
+    #[cfg(test)]
+    fn record_early_exit(&mut self) {
+        self.dp.rec.record_early_exit();
     }
 
     fn record_pick(&mut self, candidate: Candidate) -> &'a ENode {

@@ -441,7 +441,7 @@ fn flat(
     // Use the same frozen graph and slot remapping as ordinary extraction.
     let term = frame.term();
     let job = Job {
-        term,
+        input: super::Prepared::new(term),
         leaves: &std::collections::BTreeMap::new(),
         alternatives: &[],
     };
