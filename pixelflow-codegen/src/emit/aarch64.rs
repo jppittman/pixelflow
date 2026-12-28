@@ -2458,24 +2458,58 @@ impl IsaBackend for Neon {
                     materialize(b, a_op)?,
                     materialize(b, b_op)?,
                 );
-                let acc = b.tie(acc_v);
-                let out = acc.write();
-                b.push(match kind {
-                    crate::program::DotKind::Signed => Inst::Sdot {
-                        acc,
-                        a: a_v,
-                        b: b_v,
-                    },
-                    crate::program::DotKind::Unsigned => Inst::Udot {
-                        acc,
-                        a: a_v,
-                        b: b_v,
-                    },
-                    crate::program::DotKind::UnsignedSigned => {
-                        crate::selection::not_native("a mixed u8×i8 byte dot product")
+                match kind {
+                    crate::program::DotKind::Signed => {
+                        let acc = b.tie(acc_v);
+                        let out = acc.write();
+                        b.push(Inst::Sdot {
+                            acc,
+                            a: a_v,
+                            b: b_v,
+                        });
+                        NeonLane::Reg(out)
                     }
-                });
-                NeonLane::Reg(out)
+                    crate::program::DotKind::Unsigned => {
+                        let acc = b.tie(acc_v);
+                        let out = acc.write();
+                        b.push(Inst::Udot {
+                            acc,
+                            a: a_v,
+                            b: b_v,
+                        });
+                        NeonLane::Reg(out)
+                    }
+                    // `u8 × i8` via `SDOT`:
+                    //   a_k = (a_k ^ 0x80)_i8 + 128
+                    //   UIDot(acc, a, b) = SDOT(acc, a ^ 0x8080_8080, b)
+                    //                    + (SDOT(0, 0x0101_0101, b) << 7)
+                    crate::program::DotKind::UnsignedSigned => {
+                        let bias = materialize(b, NeonLane::ScalarConst(0x8080_8080))?;
+                        let ones = materialize(b, NeonLane::ScalarConst(0x0101_0101))?;
+                        let zero = materialize(b, NeonLane::Zero)?;
+                        let a_signed = alu(b, Alu::Eor, a_v, bias);
+                        let acc = b.tie(acc_v);
+                        let t0 = acc.write();
+                        b.push(Inst::Sdot {
+                            acc,
+                            a: a_signed,
+                            b: b_v,
+                        });
+                        let z_tie = b.tie(zero);
+                        let sum_b = z_tie.write();
+                        b.push(Inst::Sdot {
+                            acc: z_tie,
+                            a: ones,
+                            b: b_v,
+                        });
+                        let corr = define(b, |dst| Inst::Shl {
+                            dst,
+                            src: sum_b,
+                            amount: 7,
+                        });
+                        NeonLane::Reg(alu(b, Alu::AddI32, t0, corr))
+                    }
+                }
             }
         })
     }

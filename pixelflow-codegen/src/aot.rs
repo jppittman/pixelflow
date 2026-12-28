@@ -403,6 +403,12 @@ mod tests {
                 Some(Feature::DotProd),
                 holds_udot as _,
             ),
+            (
+                OpKind::UIDot,
+                dot_kernel(OpKind::UIDot),
+                Some(Feature::DotProd),
+                holds_sdot as _,
+            ),
         ];
         for matrix in [Matrix::ByRow, Matrix::ByLane] {
             let [xor, or] = [XOR.0, OR.0].map(|product| product_kernel(matrix, product));
