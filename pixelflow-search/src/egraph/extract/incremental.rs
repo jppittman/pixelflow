@@ -183,7 +183,7 @@ impl Frontier {
                 pending.push(choice);
             } else {
                 #[cfg(test)]
-                if pass.pricer.state.dp.rec.verify_rejection() {
+                if pass.pricer.state.verify_rejection() {
                     let (path, work) = pass.replay(choice);
                     let old = pass.best[pass.problem.graph().root_live()].expect("root").0;
                     assert!(
@@ -361,7 +361,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                     // The step must use the same binder classification and count.
                     if price.var != self.best[choice.live()].expect("settled class").0.var
                         || self.problem.egraph().node(graph.node_id(choice)).literal()
-                            != self.pricer.state.chosen[choice.class().index()]
+                            != self.pricer.state.chosen_literal(choice.class())
                     {
                         return None;
                     }
@@ -432,7 +432,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             };
             if floor >= before.key {
                 #[cfg(test)]
-                if self.pricer.state.dp.rec.verify_increment() {
+                if self.pricer.state.verify_increment() {
                     let (actual, total) = self.replay(choice);
                     assert_eq!(work.prior(), total.prior(), "cut work vs full replay");
                     assert!(path_floor <= actual, "critical path bound exceeds replay");
@@ -442,9 +442,10 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
         }
         let old = self.chosen(choice.live());
         let old_shape = self.problem.egraph().node(graph.node_id(old)).shape();
-        if let Some(kinds) = &mut self.pricer.state.kinds {
-            kinds[choice.live()] = self.problem.egraph().node(graph.node_id(choice)).shape();
-        }
+        self.pricer.state.set_kind(
+            choice.live(),
+            self.problem.egraph().node(graph.node_id(choice)).shape(),
+        );
         let mut own = price.own;
         let mut cp = price.critical_path;
         let mut var = price.var;
@@ -469,8 +470,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                     for input in self.problem.operands(parent, node) {
                         old_max =
                             old_max.max(self.best[input].expect("settled operand").0.critical_path);
-                        new_max = new_max
-                            .max(self.pricer.state.critical_path[input].expect("priced operand"));
+                        new_max = new_max.max(self.pricer.state.critical_path(input));
                     }
                     own = original.own;
                     var = original.var;
@@ -508,17 +508,15 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                 lost = lost.add(self.pricer.sets.own[id]);
                 gained = gained.add(own);
             }
-            self.pricer.state.critical_path[id] = Some(cp);
-            self.pricer.state.var[graph.class(id).index()] = var;
+            self.pricer.state.set_facts(id, cp, var);
         }
         for &id in readers {
             let prior = self.best[id].expect("settled reader").0;
-            self.pricer.state.critical_path[id] = Some(prior.critical_path);
-            self.pricer.state.var[graph.class(id).index()] = prior.var;
+            self.pricer
+                .state
+                .set_facts(id, prior.critical_path, prior.var);
         }
-        if let Some(kinds) = &mut self.pricer.state.kinds {
-            kinds[choice.live()] = old_shape;
-        }
+        self.pricer.state.set_kind(choice.live(), old_shape);
         if !complete {
             return None;
         }
@@ -561,7 +559,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             },
         );
         #[cfg(test)]
-        if self.pricer.state.dp.rec.verify_increment() {
+        if self.pricer.state.verify_increment() {
             self.verify_trial(choice, quote);
         }
         if dominated {

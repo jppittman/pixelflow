@@ -209,7 +209,7 @@ impl<W: Work> Changes<W> {
                 let reach = self.read(&p.sets, body);
                 let mut varying = 0;
                 for &(live, _, _) in &self.rows {
-                    if p.state.var[p.state.problem.graph().class(live).index()].depends_on(index) {
+                    if p.state.var(live).depends_on(index) {
                         varying |= self.bits[live];
                     }
                 }

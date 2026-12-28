@@ -2489,21 +2489,51 @@ impl<'a, 'c, C: CostFunction, T: TieBreak, R: StageRecorder> PricerState<'a, 'c,
         self.dp.priced(scale, candidate, self.problem, estimate)
     }
 
+    fn chosen_literal(&self, class: EClassId) -> Option<Lit> {
+        self.chosen[class.index()]
+    }
+
+    fn critical_path(&self, id: Live) -> usize {
+        self.critical_path[id].expect("priced operand")
+    }
+
+    fn var(&self, id: Live) -> Variance {
+        self.var[self.problem.graph().class(id).index()]
+    }
+
+    fn set_kind(&mut self, id: Live, shape: Option<OpKind>) {
+        if let Some(kinds) = &mut self.kinds {
+            kinds[id] = shape;
+        }
+    }
+
+    fn set_facts(&mut self, id: Live, critical_path: usize, var: Variance) {
+        self.critical_path[id] = Some(critical_path);
+        self.var[self.problem.graph().class(id).index()] = var;
+    }
+
+    #[cfg(test)]
+    fn verify_increment(&mut self) -> bool {
+        self.dp.rec.verify_increment()
+    }
+
+    #[cfg(test)]
+    fn verify_rejection(&mut self) -> bool {
+        self.dp.rec.verify_rejection()
+    }
+
     fn record_pick(&mut self, candidate: Candidate) -> &'a ENode {
         let picked = self
             .problem
             .egraph()
             .node(self.problem.graph().node_id(candidate));
         self.chosen[candidate.class().index()] = picked.literal();
-        if let Some(kinds) = &mut self.kinds {
-            kinds[candidate.live()] = picked.shape();
-        }
+        self.set_kind(candidate.live(), picked.shape());
         picked
     }
 
     fn finish_settle<W: Work>(&mut self, candidate: Candidate, priced: Priced<W>) {
-        self.critical_path[candidate.live()] = Some(priced.critical_path);
-        self.var[candidate.class().index()] = priced.var;
+        self.set_facts(candidate.live(), priced.critical_path, priced.var);
         self.dp
             .rec
             .settled(candidate.class(), candidate.idx(), &priced.physical());
@@ -2973,9 +3003,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> SharedPricer<'_, '
                     .chain(bounds.iter().copied())
                     .map(entry),
                 self.state.dp.costs.trips(*header),
-                |live| {
-                    self.state.var[self.state.problem.graph().class(live).index()].depends_on(index)
-                },
+                |live| self.state.var(live).depends_on(index),
             ),
         )
     }
