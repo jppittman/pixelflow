@@ -513,9 +513,9 @@ impl EGraph {
             self.saturation.enclosure_fact[self.graph.columns.root(child)]
         });
         let decomposition = super::decomposition::eval_node(&node, |child| {
-            self.saturation.decomposition_pool.get(
-                self.saturation.decomposition_fact[self.graph.columns.root(child)],
-            )
+            self.saturation
+                .decomposition_pool
+                .get(self.saturation.decomposition_fact[self.graph.columns.root(child)])
         });
         self.mutation_counter += 1;
         let id = self.graph.columns.push(

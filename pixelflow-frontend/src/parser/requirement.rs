@@ -43,10 +43,7 @@ pub(super) fn parse_type(s: ParseStream) -> syn::Result<crate::ast::RefinementIt
     })
 }
 
-pub(super) fn starts(
-    s: ParseStream,
-    refinements: &BTreeMap<String, Domain>,
-) -> syn::Result<bool> {
+pub(super) fn starts(s: ParseStream, refinements: &BTreeMap<String, Domain>) -> syn::Result<bool> {
     s.call(syn::Attribute::parse_outer)?;
     s.parse::<syn::Visibility>()?;
     if !s.peek(Token![fn]) {
@@ -88,10 +85,7 @@ pub(super) fn starts(
     }))
 }
 
-pub(super) fn parse(
-    s: ParseStream,
-    refinements: &BTreeMap<String, Domain>,
-) -> syn::Result<FnItem> {
+pub(super) fn parse(s: ParseStream, refinements: &BTreeMap<String, Domain>) -> syn::Result<FnItem> {
     let attrs = s.call(syn::Attribute::parse_outer)?;
     let vis: syn::Visibility = s.parse()?;
     if matches!(vis, syn::Visibility::Inherited) {
@@ -114,10 +108,7 @@ pub(super) fn parse(
             } else {
                 let alias: Ident = args.parse()?;
                 *refinements.get(&alias.to_string()).ok_or_else(|| {
-                    syn::Error::new(
-                        alias.span(),
-                        format!("unknown refinement type `{alias}`"),
-                    )
+                    syn::Error::new(alias.span(), format!("unknown refinement type `{alias}`"))
                 })?
             };
             let ty = match domain {

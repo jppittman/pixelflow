@@ -1096,11 +1096,18 @@ fn transfer_words(direction: Transfer, spill: Spill, put: &mut impl FnMut(u32)) 
         let a = mask.trailing_zeros();
         mask &= mask - 1;
         if mask == 0 {
-            put(encode_single(single, a, SP_RN, Imm12::new(slot)));
+            put(encode_single(
+                single,
+                a,
+                SingleBase {
+                    rn: SP_RN,
+                    slot: Imm12::new(slot),
+                },
+            ));
         } else {
             let b = mask.trailing_zeros();
             mask &= mask - 1;
-            put(encode_pair(pair, a, b, SP_RN, slot));
+            put(encode_pair(pair, [a, b], PairBase { rn: SP_RN, slot }));
         }
         slot += 2;
     }
@@ -4219,7 +4226,7 @@ const CBNZ_SKIPS_B: u32 = 2;
         reason = "assembler-only primitive, not yet selected by upstream"
     )
 )]
-fn encode_ext_16b(dst: u32, a: u32, b: u32, imm4: u8) -> u32 {
+fn encode_ext_16b(dst: u32, [a, b]: [u32; 2], imm4: u8) -> u32 {
     assert!(imm4 < 16, "ext imm4 must be in 0..16, got {imm4}");
     0x6E00_0000 | (u32::from(imm4) << 11) | ((b & 0x1F) << 16) | ((a & 0x1F) << 5) | (dst & 0x1F)
 }
@@ -4256,8 +4263,8 @@ mod disp_field_tests {
 
         assert_eq!(rrr(Alu::Tbx, 0, 1, 2), 0x4e02_1020);
         assert_eq!(rrr(Alu::Tbx, 17, 25, 9), 0x4e09_1331);
-        assert_eq!(encode_ext_16b(0, 1, 2, 7), 0x6e02_3820);
-        assert_eq!(encode_ext_16b(17, 25, 9, 15), 0x6e09_7b31);
+        assert_eq!(encode_ext_16b(0, [1, 2], 7), 0x6e02_3820);
+        assert_eq!(encode_ext_16b(17, [25, 9], 15), 0x6e09_7b31);
         assert_eq!(rr(Lanewise::Rev32B, 0, 2), 0x6e20_0840);
         assert_eq!(rr(Lanewise::Rev64B, 0, 2), 0x4e20_0840);
         assert_eq!(rr(Lanewise::Rev64S, 0, 2), 0x4ea0_0840);

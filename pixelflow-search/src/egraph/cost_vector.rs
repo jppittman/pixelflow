@@ -166,7 +166,10 @@ impl<T> CostMatrix<T> {
     pub fn matmul(&self, schedules: &[TripVector]) -> Contraction<Real> {
         let m = u32::try_from(self.entries.len()).expect("candidate count overflow");
         let n = u32::try_from(schedules.len()).expect("schedule count overflow");
-        assert!(m > 0 && n > 0, "CostMatrix::matmul requires non-empty inputs");
+        assert!(
+            m > 0 && n > 0,
+            "CostMatrix::matmul requires non-empty inputs"
+        );
 
         let costs_buffer = BufferDecl {
             id: BufferIdentity::mint(),
@@ -260,13 +263,19 @@ mod tests {
         assert_eq!(*winner_no_strip, "exp(X+Y)");
 
         // At 64x64 row-major WITH X-strip: exp(X)*exp(Y) wins (6,720 vs 24,576)!
-        let (winner_strip, score_strip) = matrix
-            .select(TripVector::row_major_with_x_strip(
-                LatticeShape::new([64, 64]),
-                4,
-            ))
-            .unwrap();
+        let s_strip = TripVector::row_major_with_x_strip(LatticeShape::new([64, 64]), 4);
+        let (winner_strip, score_strip) = matrix.select(s_strip).unwrap();
         assert_eq!(*winner_strip, "exp(X)*exp(Y)");
         assert_eq!(score_strip, 20 * 64 + 20 * 16 + 5 * 1024);
+
+        // Col-major trip vector and zero cost vector.
+        let s_col = TripVector::col_major(LatticeShape::new([64, 64]), 4);
+        assert_eq!(s_col, TripVector([1, 1024, 16, 1024]));
+        assert_eq!(CostVector::ZERO.price(s_col), 0);
+
+        // Self-hosted matmul contraction builds cleanly with bound cost & trip buffers.
+        let mm = matrix.matmul(&[s_strip, s_col]);
+        let kernel = mm.canonical();
+        assert!(!kernel.dag().is_empty());
     }
 }

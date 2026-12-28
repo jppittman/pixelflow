@@ -293,7 +293,9 @@ fn byte_dot_product_contractions_match_exact_arithmetic() {
         unsigned_term.wrapping_mul(inner as i32)
     );
     assert_eq!(
-        run(&Contraction::<DotUnsignedSigned>::contract(domain, lhs, rhs)),
+        run(&Contraction::<DotUnsignedSigned>::contract(
+            domain, lhs, rhs
+        )),
         mixed_term.wrapping_mul(inner as i32)
     );
 }
@@ -363,9 +365,27 @@ fn packed_bytes_matmul_handles_arbitrary_odd_shapes_for_all_three_algebras() {
         out.into_iter().map(|v| v.to_bits() as i32).collect()
     }
 
-    let got_s = run_buf(&Contraction::<DotSigned>::packed_bytes(a, b).unwrap(), a, b, &left, &right);
-    let got_u = run_buf(&Contraction::<DotUnsigned>::packed_bytes(a, b).unwrap(), a, b, &left, &right);
-    let got_us = run_buf(&Contraction::<DotUnsignedSigned>::packed_bytes(a, b).unwrap(), a, b, &left, &right);
+    let got_s = run_buf(
+        &Contraction::<DotSigned>::packed_bytes(a, b).unwrap(),
+        a,
+        b,
+        &left,
+        &right,
+    );
+    let got_u = run_buf(
+        &Contraction::<DotUnsigned>::packed_bytes(a, b).unwrap(),
+        a,
+        b,
+        &left,
+        &right,
+    );
+    let got_us = run_buf(
+        &Contraction::<DotUnsignedSigned>::packed_bytes(a, b).unwrap(),
+        a,
+        b,
+        &left,
+        &right,
+    );
 
     for i in 0..M {
         for j in 0..N {
@@ -374,7 +394,8 @@ fn packed_bytes_matmul_handles_arbitrary_odd_shapes_for_all_three_algebras() {
                 let aw = left[i * K + k].to_bits().to_le_bytes();
                 let bw = right[k * N + j].to_bits().to_le_bytes();
                 for lane in 0..4 {
-                    exp_s = exp_s.wrapping_add(i32::from(aw[lane] as i8) * i32::from(bw[lane] as i8));
+                    exp_s =
+                        exp_s.wrapping_add(i32::from(aw[lane] as i8) * i32::from(bw[lane] as i8));
                     exp_u = exp_u.wrapping_add(i32::from(aw[lane]) * i32::from(bw[lane]));
                     exp_us = exp_us.wrapping_add(i32::from(aw[lane]) * i32::from(bw[lane] as i8));
                 }

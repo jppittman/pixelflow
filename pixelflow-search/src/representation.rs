@@ -1040,4 +1040,46 @@ mod tests {
             signedness: Signedness::Unsigned,
         }));
     }
+
+    #[test]
+    fn lower_projection_selects_packed_u8_dot_or_binary32_fallback() {
+        use crate::egraph::enclosure::Enclosure;
+
+        let u8_terms = [
+            ProjectionTerm {
+                kernel: pixelflow_ir::Kernel::x(),
+                enclosure: Enclosure::integer(0.0, 255.0),
+                weight: 54.0,
+            },
+            ProjectionTerm {
+                kernel: pixelflow_ir::Kernel::y(),
+                enclosure: Enclosure::integer(0.0, 255.0),
+                weight: 183.0,
+            },
+        ];
+        let (enc, kernel) = lower_projection(0.0, &u8_terms);
+        assert_eq!(
+            enc,
+            Encoding::Packed {
+                bits: 8,
+                signedness: Signedness::Unsigned,
+            }
+        );
+        assert!(!kernel.dag().is_empty());
+
+        let f32_terms = [
+            ProjectionTerm {
+                kernel: pixelflow_ir::Kernel::x(),
+                enclosure: Enclosure::integer(0.0, 255.0),
+                weight: 0.25,
+            },
+            ProjectionTerm {
+                kernel: pixelflow_ir::Kernel::y(),
+                enclosure: Enclosure::integer(0.0, 255.0),
+                weight: 0.75,
+            },
+        ];
+        let (enc_f32, _) = lower_projection(1.0, &f32_terms);
+        assert_eq!(enc_f32, Encoding::Binary32);
+    }
 }

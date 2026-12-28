@@ -414,7 +414,9 @@ pub(crate) fn eval_node(node: &ENode, child: impl Fn(EClassId) -> Decomposition)
             (OpKind::Sub, &[a, b]) => mat(a).add_forms(mat(b).scale(-1.0)),
             (OpKind::Mul, &[a, b]) => mat(a).mul_forms(mat(b)),
             (OpKind::MulAdd, &[a, b, c]) => mat(a).mul_forms(mat(b)).add_forms(mat(c)),
-            (OpKind::NegMulAdd, &[a, b, c]) => mat(c).add_forms(mat(a).mul_forms(mat(b)).scale(-1.0)),
+            (OpKind::NegMulAdd, &[a, b, c]) => {
+                mat(c).add_forms(mat(a).mul_forms(mat(b)).scale(-1.0))
+            }
             _ => Decomposition::Basis,
         },
         _ => Decomposition::Basis,
@@ -439,11 +441,7 @@ impl Default for FactorDecomposition {
     }
 }
 
-fn try_bilinear_cut(
-    graph: &EGraph,
-    bias: f64,
-    terms: &[(Monomial, f64)],
-) -> Option<RewriteAction> {
+fn try_bilinear_cut(graph: &EGraph, bias: f64, terms: &[(Monomial, f64)]) -> Option<RewriteAction> {
     if bias != 0.0 || terms.len() < 2 {
         return None;
     }
@@ -507,12 +505,7 @@ impl Rewrite for FactorDecomposition {
     }
 
     fn root_shapes(&self) -> RootShapes {
-        RootShapes::kinds(&[
-            OpKind::Add,
-            OpKind::Sub,
-            OpKind::MulAdd,
-            OpKind::NegMulAdd,
-        ])
+        RootShapes::kinds(&[OpKind::Add, OpKind::Sub, OpKind::MulAdd, OpKind::NegMulAdd])
     }
 
     fn apply(&self, graph: &EGraph, site: EClassId, _node: &ENode) -> Option<RewriteAction> {

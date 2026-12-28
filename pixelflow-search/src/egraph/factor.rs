@@ -43,21 +43,25 @@ fn is_trivial_leaf(data: &ExprData) -> bool {
     )
 }
 
-/// Saturate `(arena, root)` using the production optimizer for `shape`,
+/// Expression to factor and saturate.
+#[derive(Copy, Clone)]
+pub(crate) struct FactorTarget<'a> {
+    pub(crate) arena: &'a ExprArena,
+    pub(crate) root: ExprId,
+}
+
+/// Saturate `target` using the production optimizer for `shape`,
 /// cutting maximal `inner`-invariant non-leaf factors `g_i` and saturating
 /// each independently with cross-cut [`Enclosure`] propagation.
 ///
 /// # Errors
 /// Propagates [`Declined`] if insertion of any factor or `H` is declined.
-pub fn factor_and_saturate(
-    arena: &ExprArena,
-    root: ExprId,
+pub(crate) fn factor_and_saturate(
+    target: FactorTarget<'_>,
     inner: Variance,
     shape: pixelflow_ir::LatticeShape,
 ) -> Result<FactoredSaturation, Declined> {
-    factor_and_saturate_with(arena, root, inner, || {
-        Optimizer::production().for_lattice(shape)
-    })
+    factor_and_saturate_with(target, inner, || Optimizer::production().for_lattice(shape))
 }
 
 fn find_invariant_cuts(arena: &ExprArena, root: ExprId, inner: Variance) -> Vec<ExprId> {
@@ -116,85 +120,86 @@ fn find_invariant_cuts(arena: &ExprArena, root: ExprId, inner: Variance) -> Vec<
 /// # Errors
 /// Propagates [`Declined`] if insertion of any factor or `H` is declined.
 pub(crate) fn factor_and_saturate_with(
-    arena: &ExprArena,
-    root: ExprId,
+    target: FactorTarget<'_>,
     inner: Variance,
     make_optimizer: impl Fn() -> Optimizer,
 ) -> Result<FactoredSaturation, Declined> {
+    let FactorTarget { arena, root } = target;
     let cut_ids = find_invariant_cuts(arena, root, inner);
 
-    let (recomposed_arena, recomposed_root, first_factors, factor_enclosures) = if cut_ids.is_empty()
-    {
-        let (opt_arena, opt_root, _enc, _lit) = saturate_one(arena, root, &[], &make_optimizer)?;
-        (opt_arena, opt_root, 0, Vec::new())
-    } else {
-        // 1. Saturate each independent factor `g_i` and export its proven Enclosure
-        //    and any proven constant literal (`Lit::Real`, `Lit::Mask`, `Lit::Int`).
-        let mut opt_factors: Vec<(ExprArena, ExprId, Option<pixelflow_ir::Lit>)> =
-            Vec::with_capacity(cut_ids.len());
-        let mut factor_enclosures: Vec<Enclosure> = Vec::with_capacity(cut_ids.len());
-        for &cut_id in &cut_ids {
-            let mut factor_arena = ExprArena::new();
-            let factor_root = factor_arena.splice(arena, cut_id);
-            let (opt_f, opt_f_root, enc, const_lit) =
-                saturate_one(&factor_arena, factor_root, &[], &make_optimizer)?;
-            opt_factors.push((opt_f, opt_f_root, const_lit));
-            factor_enclosures.push(enc);
-        }
-
-        // 2. Abstract `root` into `H(u_0, ..., u_{k-1})` with fresh port uniforms
-        //    (or directly splice proven constant literals like `Lit::Mask(true)`).
-        let mut h_arena = ExprArena::new();
-        let mut port_decls: Vec<Option<UniformDecl>> = Vec::with_capacity(cut_ids.len());
-        let mut replacements: Vec<(ExprId, ExprId)> = Vec::with_capacity(cut_ids.len());
-        for (idx, &cut_id) in cut_ids.iter().enumerate() {
-            if let Some(lit) = opt_factors[idx].2 {
-                let lit_expr = h_arena.push_lit(lit);
-                port_decls.push(None);
-                replacements.push((cut_id, lit_expr));
-            } else {
-                let decl = UniformDecl {
-                    id: UniformIdentity::mint(),
-                    default: None,
-                };
-                let slot = h_arena.declare_uniform(decl);
-                let port_expr = h_arena.push_uniform(slot);
-                port_decls.push(Some(decl));
-                replacements.push((cut_id, port_expr));
+    let (recomposed_arena, recomposed_root, first_factors, factor_enclosures) =
+        if cut_ids.is_empty() {
+            let (opt_arena, opt_root, _enc, _lit) =
+                saturate_one(arena.term(root), &[], &make_optimizer)?;
+            (opt_arena, opt_root, 0, Vec::new())
+        } else {
+            // 1. Saturate each independent factor `g_i` and export its proven Enclosure
+            //    and any proven constant literal (`Lit::Real`, `Lit::Mask`, `Lit::Int`).
+            let mut opt_factors: Vec<(ExprArena, ExprId, Option<pixelflow_ir::Lit>)> =
+                Vec::with_capacity(cut_ids.len());
+            let mut factor_enclosures: Vec<Enclosure> = Vec::with_capacity(cut_ids.len());
+            for &cut_id in &cut_ids {
+                let mut factor_arena = ExprArena::new();
+                let factor_root = factor_arena.splice(arena, cut_id);
+                let (opt_f, opt_f_root, enc, const_lit) =
+                    saturate_one(factor_arena.term(factor_root), &[], &make_optimizer)?;
+                opt_factors.push((opt_f, opt_f_root, const_lit));
+                factor_enclosures.push(enc);
             }
-        }
-        let h_root = h_arena.splice_replacing(arena, root, &replacements);
 
-        // 3. Saturate `H` independently, seeding each port uniform with its factor's Enclosure.
-        let port_facts: Vec<(UniformDecl, Enclosure)> = port_decls
-            .iter()
-            .zip(factor_enclosures.iter().copied())
-            .filter_map(|(decl, enc)| decl.map(|d| (d, enc)))
-            .collect();
-        let (opt_h, opt_h_root, _, _) =
-            saturate_one(&h_arena, h_root, &port_facts, &make_optimizer)?;
+            // 2. Abstract `root` into `H(u_0, ..., u_{k-1})` with fresh port uniforms
+            //    (or directly splice proven constant literals like `Lit::Mask(true)`).
+            let mut h_arena = ExprArena::new();
+            let mut port_decls: Vec<Option<UniformDecl>> = Vec::with_capacity(cut_ids.len());
+            let mut replacements: Vec<(ExprId, ExprId)> = Vec::with_capacity(cut_ids.len());
+            for (idx, &cut_id) in cut_ids.iter().enumerate() {
+                if let Some(lit) = opt_factors[idx].2 {
+                    let lit_expr = h_arena.push_lit(lit);
+                    port_decls.push(None);
+                    replacements.push((cut_id, lit_expr));
+                } else {
+                    let decl = UniformDecl {
+                        id: UniformIdentity::mint(),
+                        default: None,
+                    };
+                    let slot = h_arena.declare_uniform(decl);
+                    let port_expr = h_arena.push_uniform(slot);
+                    port_decls.push(Some(decl));
+                    replacements.push((cut_id, port_expr));
+                }
+            }
+            let h_root = h_arena.splice_replacing(arena, root, &replacements);
 
-        // 4. Recompose: splice each optimized `g_i` back into `opt_h`.
-        let mut mid_arena = ExprArena::new();
-        let mut back_replacements: Vec<(ExprId, ExprId)> = Vec::new();
-        let h_uniforms = opt_h.uniforms();
-        for n in opt_h.dag().iter() {
-            let ExprData::Uniform(slot) = *n.get() else {
-                continue;
-            };
-            let decl = h_uniforms[slot.0 as usize];
-            if let Some(factor_idx) = port_decls
+            // 3. Saturate `H` independently, seeding each port uniform with its factor's Enclosure.
+            let port_facts: Vec<(UniformDecl, Enclosure)> = port_decls
                 .iter()
-                .position(|d| d.is_some_and(|p| p.id == decl.id))
-            {
-                let (ref f_arena, f_root, _) = opt_factors[factor_idx];
-                let spliced_factor = mid_arena.splice(f_arena, f_root);
-                back_replacements.push((opt_h.id_of(n), spliced_factor));
+                .zip(factor_enclosures.iter().copied())
+                .filter_map(|(decl, enc)| decl.map(|d| (d, enc)))
+                .collect();
+            let (opt_h, opt_h_root, _, _) =
+                saturate_one(h_arena.term(h_root), &port_facts, &make_optimizer)?;
+
+            // 4. Recompose: splice each optimized `g_i` back into `opt_h`.
+            let mut mid_arena = ExprArena::new();
+            let mut back_replacements: Vec<(ExprId, ExprId)> = Vec::new();
+            let h_uniforms = opt_h.uniforms();
+            for n in opt_h.dag().iter() {
+                let ExprData::Uniform(slot) = *n.get() else {
+                    continue;
+                };
+                let decl = h_uniforms[slot.0 as usize];
+                if let Some(factor_idx) = port_decls
+                    .iter()
+                    .position(|d| d.is_some_and(|p| p.id == decl.id))
+                {
+                    let (ref f_arena, f_root, _) = opt_factors[factor_idx];
+                    let spliced_factor = mid_arena.splice(f_arena, f_root);
+                    back_replacements.push((opt_h.id_of(n), spliced_factor));
+                }
             }
-        }
-        let mid_root = mid_arena.splice_replacing(&opt_h, opt_h_root, &back_replacements);
-        (mid_arena, mid_root, cut_ids.len(), factor_enclosures)
-    };
+            let mid_root = mid_arena.splice_replacing(&opt_h, opt_h_root, &back_replacements);
+            (mid_arena, mid_root, cut_ids.len(), factor_enclosures)
+        };
 
     // 5. Second factor & recompose pass: saturate any newly exposed maximal
     //    `inner`-invariant factors (e.g. `exp(log(Y))` created when `H` expanded
@@ -216,7 +221,7 @@ pub(crate) fn factor_and_saturate_with(
         let mut factor_arena = ExprArena::new();
         let factor_root = factor_arena.splice(&recomposed_arena, cut_id);
         let (opt_f, opt_f_root, enc, const_lit) =
-            saturate_one(&factor_arena, factor_root, &[], &make_optimizer)?;
+            saturate_one(factor_arena.term(factor_root), &[], &make_optimizer)?;
         let replacement = match const_lit {
             Some(lit) => final_arena.push_lit(lit),
             None => final_arena.splice(&opt_f, opt_f_root),
@@ -238,14 +243,13 @@ pub(crate) fn factor_and_saturate_with(
 }
 
 fn saturate_one(
-    arena: &ExprArena,
-    root: ExprId,
+    term: pixelflow_ir::Term<'_>,
     port_facts: &[(UniformDecl, Enclosure)],
     make_optimizer: &impl Fn() -> Optimizer,
 ) -> Result<(ExprArena, ExprId, Enclosure, Option<pixelflow_ir::Lit>), Declined> {
     let mut opt = make_optimizer();
     let mut sat = Saturation::over(RuleSet::new(crate::math::all_rules()));
-    let root_class = insert::insert(arena.term(root), &mut sat, Vocabulary::Runtime)?;
+    let root_class = insert::insert(term, &mut sat, Vocabulary::Runtime)?;
     for &(decl, enc) in port_facts {
         let port_class = sat.add(ENode::Uniform(decl));
         sat.assert_enclosure(port_class, enc);
@@ -289,7 +293,7 @@ mod tests {
         let sum = a.push_binary(OpKind::Add, x, g);
         let root = a.push_ternary(OpKind::If, cond, sum, zero);
 
-        let res = factor_and_saturate_with(&a, root, Variance::X, || {
+        let res = factor_and_saturate_with(FactorTarget { arena: &a, root }, Variance::X, || {
             Optimizer::production().budget(Budget::Applications(64))
         })
         .expect("factored saturation succeeds");
@@ -328,7 +332,7 @@ mod tests {
         let root = a.push_binary(OpKind::Add, p1, p2);
 
         let shape = pixelflow_ir::LatticeShape::new([64, 64]);
-        let res = factor_and_saturate(&a, root, Variance::X, shape)
+        let res = factor_and_saturate(FactorTarget { arena: &a, root }, Variance::X, shape)
             .expect("two-pass factored saturation succeeds");
 
         // The recomposed expression has at most one X-varying multiply!

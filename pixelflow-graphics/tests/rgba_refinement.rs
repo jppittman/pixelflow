@@ -3,7 +3,9 @@
 
 use pixelflow_core::{Bits, Cost, Kernel, Lattice, contraction, inner_product};
 use pixelflow_graphics::Rgba8;
-use pixelflow_graphics::colors::{Byte, Channel, Rgba, RgbaBytes, channel_from_byte, channel_to_byte};
+use pixelflow_graphics::colors::{
+    Byte, Channel, Rgba, RgbaBytes, channel_from_byte, channel_to_byte,
+};
 
 #[test]
 fn rgba_bytes_packs_to_four_u8_lanes_and_round_trips() {
@@ -17,7 +19,10 @@ fn rgba_bytes_packs_to_four_u8_lanes_and_round_trips() {
 
     let color = Rgba::from(bytes);
     let frame = Lattice::frame(4, 1).bake(&color.packed_for::<Rgba8>());
-    assert_eq!(frame.buffer()[0].to_bits().to_le_bytes(), [0x12, 0x34, 0x56, 0x78]);
+    assert_eq!(
+        frame.buffer()[0].to_bits().to_le_bytes(),
+        [0x12, 0x34, 0x56, 0x78]
+    );
 }
 
 #[test]
@@ -53,7 +58,10 @@ fn generic_inner_product_across_semirings_and_packed_rgba_luma() {
         |k| k.add(&Kernel::constant(10.0)).trunc_to_int().cost(),
         |_| Cost::constant(5),
     );
-    assert_eq!(Lattice::eval_at(&tropical.bits().into_kernel(), 0.0, 0.0).to_bits(), 15);
+    assert_eq!(
+        Lattice::eval_at(&tropical.bits().into_kernel(), 0.0, 0.0).to_bits(),
+        15
+    );
 
     // 3. Packed unsigned 8-bit dot product (`UDOT`): Rec. 709 luma of packed RgbaBytes
     //    with fixed-point weights [54, 184, 18, 0] (sum = 256).

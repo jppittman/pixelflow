@@ -61,7 +61,7 @@ impl Enclosure {
     /// # Panics
     /// If endpoints are non-finite, `lo > hi`, or `abs_error` is negative/non-finite.
     #[must_use]
-    pub fn bounded(lo: f64, hi: f64, abs_error: f64) -> Self {
+    pub fn bounded([lo, hi]: [f64; 2], abs_error: f64) -> Self {
         assert!(
             lo.is_finite() && hi.is_finite() && lo <= hi,
             "invalid enclosure bounds [{lo}, {hi}]"
@@ -82,7 +82,7 @@ impl Enclosure {
     /// Exact integer interval `[lo, hi]` with zero error.
     #[must_use]
     pub fn integer(lo: f64, hi: f64) -> Self {
-        let mut e = Self::bounded(lo, hi, 0.0);
+        let mut e = Self::bounded([lo, hi], 0.0);
         e.integral = true;
         e
     }
@@ -367,7 +367,7 @@ pub(crate) fn eval_node(node: &ENode, child: impl Fn(EClassId) -> Enclosure) -> 
     match *node {
         ENode::Const(Lit::Real(v)) => Enclosure::exact(v),
         ENode::Uniform(decl) => match decl.id.admits() {
-            Admits::Within([lo, hi]) => Enclosure::bounded(f64::from(lo), f64::from(hi), 0.0),
+            Admits::Within([lo, hi]) => Enclosure::bounded([f64::from(lo), f64::from(hi)], 0.0),
             Admits::Count([lo, hi]) => Enclosure::integer(f64::from(lo), f64::from(hi)),
             Admits::Whole(max) => Enclosure::integer(0.0, f64::from(max)),
             Admits::Finite => Enclosure::ALL,
@@ -396,7 +396,7 @@ pub(crate) fn eval_node(node: &ENode, child: impl Fn(EClassId) -> Enclosure) -> 
                     Enclosure::ALL
                 }
             }
-            (OpKind::Sin | OpKind::Cos, &[_]) => Enclosure::bounded(-1.0, 1.0, 0.0),
+            (OpKind::Sin | OpKind::Cos, &[_]) => Enclosure::bounded([-1.0, 1.0], 0.0),
             (OpKind::If, &[_, t, f]) => child(t).hull(child(f)),
             _ => Enclosure::ALL,
         },
@@ -556,7 +556,7 @@ mod tests {
         let mut g = Saturation::over(RuleSet::new(enclosure_rules()));
         let x = g.add(ENode::Var(0));
         // Input x in [0, 255] with absolute error 1/1000.
-        g.assert_enclosure(x, Enclosure::bounded(0.0, 255.0, 1.0 / 1000.0));
+        g.assert_enclosure(x, Enclosure::bounded([0.0, 255.0], 1.0 / 1000.0));
 
         let two = g.add(ENode::constant(2.0));
         let y = g.add(ENode::apply(OpKind::Mul, &[x, two]));

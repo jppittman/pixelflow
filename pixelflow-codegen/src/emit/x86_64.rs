@@ -2097,13 +2097,13 @@ impl<S: Scheme> Opcode<S> {
             reason = "assembler-only primitive, not yet selected by upstream"
         )
     )]
-    pub(super) fn rrm<D: DispIn<S>>(
+    pub(super) fn rrm<B: RegField, D: DispIn<S>>(
         self,
         reg: impl RegField,
         src: impl RegField,
-        base: impl RegField,
-        disp: D,
+        mem: (B, D),
     ) -> EncodedInst {
+        let (base, disp) = mem;
         let ext = Ext {
             b: bit(base, 3),
             ..Ext::reg(reg).vvvv(src)
@@ -3269,7 +3269,7 @@ mod tests {
         assert_eq!(
             Evex::alu(Alu::Add)
                 .broadcast()
-                .rrm(r0, r1, rax, NoDisp)
+                .rrm(r0, r1, (rax, NoDisp))
                 .as_bytes(),
             [0x62, 0xf1, 0x74, 0x58, 0x58, 0x00]
         );
@@ -3353,8 +3353,9 @@ mod tests {
         // Full-width EVEX vector frame spills/reloads compress to Disp8N when
         // 64-byte aligned and in i8 * 64 range, and fall back to Imm32 past it.
         let evex_frame = |opcode, reg, disp| {
-            Evex::m0f(opcode)
-                .encode(Ext::reg(reg), |inst| write_evex_vector_frame_disp(inst, reg, disp))
+            Evex::m0f(opcode).encode(Ext::reg(reg), |inst| {
+                write_evex_vector_frame_disp(inst, reg, disp)
+            })
         };
         assert_eq!(
             evex_frame(0x10, r0, 0x40).as_bytes(),
@@ -3370,7 +3371,9 @@ mod tests {
         );
         assert_eq!(
             evex_frame(0x11, r17, 0x2000).as_bytes(),
-            [0x62, 0xe1, 0x7c, 0x48, 0x11, 0x8c, 0x24, 0x00, 0x20, 0x00, 0x00]
+            [
+                0x62, 0xe1, 0x7c, 0x48, 0x11, 0x8c, 0x24, 0x00, 0x20, 0x00, 0x00
+            ]
         );
     }
 }

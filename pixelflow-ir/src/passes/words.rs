@@ -100,15 +100,48 @@ pub(super) fn expand_words_owned(
             (ExprData::Op(OpKind::BitMatOr), &[m0, m1, x]) if !kept => {
                 Some(bit_matrix_in_words(arena, [m0, m1, x], OpKind::BitOr))
             }
-            (ExprData::Op(OpKind::IDot), &[acc, a, b]) if !kept => {
-                Some(dot_in_words(arena, [acc, a, b], DotSign::Signed, DotSign::Signed))
-            }
-            (ExprData::Op(OpKind::UDot), &[acc, a, b]) if !kept => {
-                Some(dot_in_words(arena, [acc, a, b], DotSign::Unsigned, DotSign::Unsigned))
-            }
-            (ExprData::Op(OpKind::UIDot), &[acc, a, b]) if !kept => {
-                Some(dot_in_words(arena, [acc, a, b], DotSign::Unsigned, DotSign::Signed))
-            }
+            (ExprData::Op(OpKind::IDot), &[acc, a, b]) if !kept => Some(dot_in_words(
+                arena,
+                acc,
+                [
+                    ByteOperand {
+                        word: a,
+                        sign: DotSign::Signed,
+                    },
+                    ByteOperand {
+                        word: b,
+                        sign: DotSign::Signed,
+                    },
+                ],
+            )),
+            (ExprData::Op(OpKind::UDot), &[acc, a, b]) if !kept => Some(dot_in_words(
+                arena,
+                acc,
+                [
+                    ByteOperand {
+                        word: a,
+                        sign: DotSign::Unsigned,
+                    },
+                    ByteOperand {
+                        word: b,
+                        sign: DotSign::Unsigned,
+                    },
+                ],
+            )),
+            (ExprData::Op(OpKind::UIDot), &[acc, a, b]) if !kept => Some(dot_in_words(
+                arena,
+                acc,
+                [
+                    ByteOperand {
+                        word: a,
+                        sign: DotSign::Unsigned,
+                    },
+                    ByteOperand {
+                        word: b,
+                        sign: DotSign::Signed,
+                    },
+                ],
+            )),
             _ => None,
         }
     });
@@ -151,12 +184,18 @@ enum DotSign {
     Unsigned,
 }
 
-/// Extract byte `k` of `w` as an unsigned or sign-extended 32-bit word.
+#[derive(Copy, Clone)]
+struct ByteOperand {
+    word: ExprId,
+    sign: DotSign,
+}
+
+/// Extract byte `k` of `operand.word` as an unsigned or sign-extended 32-bit word.
 /// Sign extension uses `(b ^ 0x80) - 0x80`, which works identically for
 /// logical and arithmetic right shifts.
-fn dot_byte(arena: &mut ExprArena, w: ExprId, k: u32, sign: DotSign) -> ExprId {
-    let raw = byte(arena, w, k);
-    match sign {
+fn dot_byte(arena: &mut ExprArena, operand: ByteOperand, k: u32) -> ExprId {
+    let raw = byte(arena, operand.word, k);
+    match operand.sign {
         DotSign::Unsigned => raw,
         DotSign::Signed => {
             let bias = word(arena, 0x80);
@@ -168,15 +207,10 @@ fn dot_byte(arena: &mut ExprArena, w: ExprId, k: u32, sign: DotSign) -> ExprId {
 
 /// Exact 4-byte dot product accumulated into `acc` using word arithmetic:
 /// `acc + sum_{k=0..4} extend(a_k) * extend(b_k)`.
-fn dot_in_words(
-    arena: &mut ExprArena,
-    [acc, a, b]: [ExprId; 3],
-    a_sign: DotSign,
-    b_sign: DotSign,
-) -> ExprId {
+fn dot_in_words(arena: &mut ExprArena, acc: ExprId, [a, b]: [ByteOperand; 2]) -> ExprId {
     (0..BYTES).fold(acc, |sum, k| {
-        let ba = dot_byte(arena, a, k, a_sign);
-        let bb = dot_byte(arena, b, k, b_sign);
+        let ba = dot_byte(arena, a, k);
+        let bb = dot_byte(arena, b, k);
         let prod = arena.push_binary(OpKind::IMul, ba, bb);
         arena.push_binary(OpKind::IAdd, sum, prod)
     })
@@ -407,7 +441,20 @@ mod tests {
                 let acc_id = arena.push_lit(Lit::Int(acc));
                 let a_id = arena.push_lit(Lit::Int(a));
                 let b_id = arena.push_lit(Lit::Int(b));
-                let expanded = dot_in_words(&mut arena, [acc_id, a_id, b_id], a_sign, b_sign);
+                let expanded = dot_in_words(
+                    &mut arena,
+                    acc_id,
+                    [
+                        ByteOperand {
+                            word: a_id,
+                            sign: a_sign,
+                        },
+                        ByteOperand {
+                            word: b_id,
+                            sign: b_sign,
+                        },
+                    ],
+                );
                 let got = eval_expr(&arena, expanded);
                 let want = match op.eval_ternary(Lit::Int(acc), Lit::Int(a), Lit::Int(b)) {
                     Some(Lit::Int(v)) => v,

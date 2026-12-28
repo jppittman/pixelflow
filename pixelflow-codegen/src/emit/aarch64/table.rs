@@ -570,23 +570,38 @@ pub(in crate::emit) enum SingleOp {
     LdrD = 0xFD40_0000,
 }
 
+/// Base register and unsigned scaled 7-bit slot offset for `stp`/`ldp`.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct PairBase {
+    pub(super) rn: u32,
+    pub(super) slot: u32,
+}
+
+/// Base register and unsigned scaled 12-bit slot offset for `str`/`ldr`.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct SingleBase {
+    pub(super) rn: u32,
+    pub(super) slot: Imm12,
+}
+
 /// Encode a paired load/store `stp`/`ldp t1, t2, [rn, #slot * unit]` with an
 /// unsigned 7-bit scaled slot offset (`0..=63`).
 ///
 /// # Panics
 ///
-/// If `slot > 63` (bit 6 would set the sign bit of signed `imm7`).
-pub(super) fn encode_pair(op: PairOp, first: u32, second: u32, base_rn: u32, slot: u32) -> u32 {
+/// If `base.slot > 63` (bit 6 would set the sign bit of signed `imm7`).
+pub(super) fn encode_pair(op: PairOp, [first, second]: [u32; 2], base: PairBase) -> u32 {
     assert!(
-        slot <= 63,
-        "paired transfer imm7 holds at most 63 unsigned slots, not {slot}"
+        base.slot <= 63,
+        "paired transfer imm7 holds at most 63 unsigned slots, not {}",
+        base.slot
     );
-    op as u32 | (slot << 15) | ((second & 0x1F) << 10) | base_rn | (first & 0x1F)
+    op as u32 | (base.slot << 15) | ((second & 0x1F) << 10) | base.rn | (first & 0x1F)
 }
 
 /// Encode an unsigned scaled-immediate load/store `str`/`ldr rt, [rn, #imm12 * unit]`.
-pub(super) fn encode_single(op: SingleOp, reg: u32, base_rn: u32, slot: Imm12) -> u32 {
-    op as u32 | (slot.bits() << 10) | base_rn | (reg & 0x1F)
+pub(super) fn encode_single(op: SingleOp, reg: u32, base: SingleBase) -> u32 {
+    op as u32 | (base.slot.bits() << 10) | base.rn | (reg & 0x1F)
 }
 
 /// Bytes moved by a `q` (128-bit vector) access — also the scale of its offset.
