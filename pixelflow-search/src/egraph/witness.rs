@@ -25,6 +25,7 @@ use pixelflow_ir::{ExprData, LatticeShape, Node, ShiftCount, SideTable, Term};
 use super::and_or::Frozen;
 use super::cost::CostFunction;
 use super::decision::member;
+use super::derivative;
 use super::extract::{
     Canonical, ChoiceCost, ExtractionObjective, Insertion, Priced, Pricing, Selection,
     StageRecorder, TieBreak, extract_recorded,
@@ -437,6 +438,18 @@ pub fn induce(
                             operand: class_of(operand),
                         }
                     }
+                    None if kind == pixelflow_ir::OpKind::Dwrt => {
+                        let Some((operand, axis)) = derivative::spelled(n) else {
+                            return Err(TermMiss {
+                                node: format!("{kind:?} (its axis is not a literal 0 or 1)"),
+                                mapped,
+                            });
+                        };
+                        ENode::Derivative {
+                            axis,
+                            operand: class_of(operand),
+                        }
+                    }
                     None => {
                         let operands: Vec<EClassId> = n.children().map(class_of).collect();
                         ENode::apply(kind, &operands)
@@ -520,9 +533,16 @@ fn post_order_term(root: Node<'_, ExprData>) -> Vec<Node<'_, ExprData>> {
                         // A shift's count is a parameter of the node, as in
                         // `insert`; a shift that cannot be read that way
                         // is visited whole and missed by `induce`.
-                        let shift = ShiftDirection::of(kind).and_then(|_| shift::spelled(n));
-                        match shift {
-                            Some((operand, _)) => stack.push(Task::Visit(operand)),
+                        let shift = ShiftDirection::of(kind)
+                            .and_then(|_| shift::spelled(n))
+                            .map(|(operand, _)| operand);
+                        // A derivative's axis likewise.
+                        let derivative = (kind == pixelflow_ir::OpKind::Dwrt)
+                            .then(|| derivative::spelled(n))
+                            .flatten()
+                            .map(|(operand, _)| operand);
+                        match shift.or(derivative) {
+                            Some(operand) => stack.push(Task::Visit(operand)),
                             None => {
                                 let children: Vec<_> = n.children().collect();
                                 stack.extend(children.into_iter().rev().map(Task::Visit));

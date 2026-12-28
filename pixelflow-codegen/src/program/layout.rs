@@ -23,7 +23,9 @@ use alloc::vec::Vec;
 use crate::error::CompileError;
 use crate::pass::Pass;
 use crate::program::ownership::Ownership;
-use crate::program::{ArmBlock, Def, Flow, Guard, Item, ScopedSchedule};
+use crate::program::{
+    ArmBlock, Def, Flow, Guard, Item, ScheduledOp, ScopedSchedule, UseKind, all_operands,
+};
 
 /// Every scope's [`Flow`], from its [`Ownership`]: the last stage before
 /// selection, which walks what it makes.
@@ -46,6 +48,21 @@ impl Flow {
     fn of(schedule: &[Def], own: &Ownership) -> Self {
         let mut items = alloc::vec![Vec::new(); own.region_count()];
         let mut arms = Vec::new();
+        // Flat straight-line segment ids for each open region queue and each
+        // demand-union arm block. Any flushed arm or loop splits a segment so
+        // `UseKind::SingleLocal` holds only when a def and its sole consumer
+        // sit in the exact same flat block segment.
+        let mut region_seg: Vec<u32> = (0..own.region_count() as u32).collect();
+        let mut arm_seg: Vec<u32> = Vec::new();
+        let mut next_seg = own.region_count() as u32;
+        let mut seg_of = alloc::vec![u32::MAX; schedule.len()];
+        let mut use_kind = alloc::vec![UseKind::Shared; schedule.len()];
+        let mut bump = || {
+            let seg = next_seg;
+            next_seg += 1;
+            seg
+        };
+
         let mut pending = own.arms().iter().peekable();
         for slot in 0..schedule.len() {
             let pos = match own.unions.order.as_slice() {
@@ -63,23 +80,48 @@ impl Flow {
                     guard: Guard::Edge(arm.mask, arm.arm),
                     items: work,
                 });
+                arm_seg.push(0);
+                // Split both the enclosing region (around the branch) and the
+                // flushed arm region (so later sibling flushes start fresh).
+                region_seg[here] = bump();
+                region_seg[arm.region.0] = bump();
             }
-            let Some(paths) = own.unions.guards.get(&pos) else {
+            let active_seg = if let Some(paths) = own.unions.guards.get(&pos) {
+                if let Some(&Item::Arm(index)) = items[here].last()
+                    && let Guard::Any(previous) = &arms[index].guard
+                    && previous == paths
+                {
+                    arms[index].items.push(Item::Def(pos));
+                    &mut arm_seg[index]
+                } else {
+                    region_seg[here] = bump();
+                    let union_seg = bump();
+                    items[here].push(Item::Arm(arms.len()));
+                    arms.push(ArmBlock {
+                        guard: Guard::Any(paths.clone()),
+                        items: alloc::vec![Item::Def(pos)],
+                    });
+                    arm_seg.push(union_seg);
+                    arm_seg.last_mut().expect("just pushed")
+                }
+            } else {
                 items[here].push(Item::Def(pos));
-                continue;
+                &mut region_seg[here]
             };
-            if let Some(&Item::Arm(index)) = items[here].last()
-                && let Guard::Any(previous) = &arms[index].guard
-                && previous == paths
-            {
-                arms[index].items.push(Item::Def(pos));
-                continue;
+
+            let seg = *active_seg;
+            for value in all_operands(&schedule[pos].op) {
+                if let Some(def_pos) = own.position(value)
+                    && own.sole_reader(def_pos) == Some(pos)
+                    && seg_of[def_pos] == seg
+                {
+                    use_kind[def_pos] = UseKind::SingleLocal;
+                }
             }
-            items[here].push(Item::Arm(arms.len()));
-            arms.push(ArmBlock {
-                guard: Guard::Any(paths.clone()),
-                items: alloc::vec![Item::Def(pos)],
-            });
+            seg_of[pos] = seg;
+            if matches!(schedule[pos].op, ScheduledOp::Reduce { .. }) {
+                *active_seg = bump();
+            }
         }
         assert!(pending.next().is_none(), "every arm is spliced at its If");
         let mut blocks = items.into_iter();
@@ -90,6 +132,7 @@ impl Flow {
             arms,
             narrow: None,
             index_counter: false,
+            use_kind,
         }
     }
 }
@@ -242,5 +285,102 @@ mod tests {
             nested.items[..],
             [Item::Def(0), Item::Arm(_), Item::Arm(_), Item::Def(3)]
         ));
+    }
+
+    #[test]
+    fn use_kind_marks_single_flat_block_consumers_and_keeps_boundaries_shared() {
+        use crate::program::{BinaryOp, CompareOp, Looping, UnaryOp};
+        use ScheduledOp::{Binary, Compare, Gather, If, MulAdd, Reduce, Unary, Write};
+        use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
+
+        // 1. Straight-line single consumer -> SingleLocal; duplicate operand,
+        //    multiple readers, or Write -> Shared.
+        let straight = flow([
+            Binary(BinaryOp::Sub, V(10), V(11)), // 0: sole reader is 1 -> SingleLocal
+            Unary(UnaryOp::Abs, V(0)),           // 1: sole reader is 2 (Write) -> Shared
+            Write {
+                row: Binder::from_slot(0).unwrap(),
+                col: Binder::from_slot(1).unwrap(),
+                lane: Binder::from_slot(2).unwrap(),
+                lanes: 4,
+                value: V(1),
+            },
+            Unary(UnaryOp::Abs, V(10)), // 3: read twice by 4 -> Shared
+            Binary(BinaryOp::Mul, V(3), V(3)), // 4: 0 readers -> Shared
+            Unary(UnaryOp::Abs, V(11)), // 5: read by 6 and 7 -> Shared
+            Binary(BinaryOp::Add, V(5), V(10)), // 6
+            Binary(BinaryOp::Add, V(5), V(11)), // 7
+        ]);
+        assert_eq!(straight.use_kind(0), UseKind::SingleLocal);
+        assert_eq!(straight.use_kind(1), UseKind::Shared);
+        assert_eq!(straight.use_kind(3), UseKind::Shared);
+        assert_eq!(straight.use_kind(4), UseKind::Shared);
+        assert_eq!(straight.use_kind(5), UseKind::Shared);
+
+        // 2. Def and sole consumer inside the same If arm -> SingleLocal;
+        //    def consumed directly by If (arm or mask) -> Shared;
+        //    def before an ArmBlock whose sole consumer is after it -> Shared.
+        let arms = flow([
+            Binary(BinaryOp::Sub, V(10), V(11)), // 0: in outer before Arm, read at 5 after Arm -> Shared
+            Binary(BinaryOp::Sub, V(12), V(13)), // 1: inside True arm, sole reader is 2 in same Arm -> SingleLocal
+            Unary(UnaryOp::Abs, V(1)),           // 2: inside True arm, read by If(4) -> Shared
+            Compare(CompareOp::Gt, V(10), V(11)), // 3: mask of If(4) -> Shared
+            If(V(3), V(2), V(14)),               // 4: flushes True arm [1, 2]
+            Unary(UnaryOp::Abs, V(0)),           // 5: outer after Arm
+        ]);
+        assert_eq!(arms.use_kind(0), UseKind::Shared);
+        assert_eq!(arms.use_kind(1), UseKind::SingleLocal);
+        assert_eq!(arms.use_kind(2), UseKind::Shared);
+        assert_eq!(arms.use_kind(3), UseKind::Shared);
+
+        // 3. Sibling Ifs sharing one mask: def in first flush, sole consumer in
+        //    second flush -> Shared (different ArmBlocks!).
+        let mask = V(20);
+        let sibling_flushes = flow([
+            Binary(BinaryOp::Sub, V(10), V(11)), // 0: False(mask), flushed in Arm 0
+            If(mask, V(12), V(0)),               // 1: reads 0 -> Shared anyway; test indirect!
+            MulAdd(V(0), V(1), V(13)),           // 2
+            If(mask, V(1), V(2)),                // 3
+        ]);
+        assert_eq!(sibling_flushes.use_kind(0), UseKind::Shared);
+
+        // Same region, two flushes, single reader ONLY in second flush:
+        // pos 0 is flushed into Arm 0 before pos 2 (first If on mask), while
+        // pos 3 (sole reader of 0) is flushed into Arm 1 before pos 4 (second If).
+        let split_sibling = flow([
+            Binary(BinaryOp::Sub, V(10), V(11)), // 0: False(mask), flushed in Arm 0
+            Gather(V(12), V(13)),                // 1: False(mask), read by If 2
+            If(mask, V(14), V(1)),               // 2: flushes Arm 0 = [0, 1]
+            Unary(UnaryOp::Abs, V(0)),           // 3: False(mask), flushed in Arm 1
+            If(mask, V(15), V(3)),               // 4: flushes Arm 1 = [3]
+        ]);
+        assert_eq!(split_sibling.use_kind(0), UseKind::Shared);
+
+        // 4. FoldReads and intervening Reduce split flat segments -> Shared.
+        let fold = Fold::new(Monoid::SUM, Binder::from_slot(0).unwrap());
+        let schedule: Vec<_> = [
+            Binary(BinaryOp::Sub, V(10), V(11)), // 0: read across Reduce(2) by 3 -> Shared
+            Unary(UnaryOp::Abs, V(12)),          // 1: read by FoldReads of Reduce(2) -> Shared
+            Reduce {
+                looping: Looping::Fold(fold),
+                lo: Bound::Lit(0),
+                hi: Bound::Lit(4),
+                body: V(99),
+            },
+            Unary(UnaryOp::Abs, V(0)), // 3: after Reduce(2)
+        ]
+        .into_iter()
+        .zip(0..)
+        .map(|(op, id)| Def {
+            value: V(id),
+            op,
+            variance: Variance::X,
+        })
+        .collect();
+        let mut folds = FoldReads::new();
+        folds.insert(V(2), alloc::vec![V(1)]);
+        let with_fold = Flow::of(&schedule, &Ownership::of(&schedule, &folds));
+        assert_eq!(with_fold.use_kind(0), UseKind::Shared);
+        assert_eq!(with_fold.use_kind(1), UseKind::Shared);
     }
 }

@@ -7,7 +7,8 @@
 
 ## Owns
 - The Metal dialect of [shared shader selection](../shader.rs), grid coordinates, plane and texture
-  stores, table bindings and dispatch. The [Objective-C bridge](device.m) manages the device,
+  stores, table bindings and dispatch. It lowers with `LoweringTarget::GPU` for domain-guarded native
+  SFU transcendentals and direct 2D clamped gathers. The [Objective-C bridge](device.m) manages the device,
   buffers, command completion and GPU execution timing behind the Rust handles.
 - Input tables are bound as words (`uint`). A real read reinterprets the word it loaded.
 - `PixelCost` prices the frame and candidate tiles from [search](../../../pixelflow-search/src/runtime/tiles.rs).

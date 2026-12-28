@@ -138,6 +138,11 @@ pub enum HeadNode {
         count: ShiftCount,
         operand: HeadRef,
     },
+    /// A derivative, its axis carried as the parameter it is.
+    Derivative {
+        axis: pixelflow_ir::arena::Axis,
+        operand: HeadRef,
+    },
 }
 
 /// A rule's right-hand side: the nodes it adds, in build order, and which of
@@ -615,6 +620,7 @@ fn peel_token<'a>(egraph: &'a EGraph, mut node: &'a ENode, path: &[u16]) -> Opti
     Some(match node {
         ENode::Op { op, .. } => 0x100 + u64::from(op.marshal().to_bytes()[0]),
         ENode::Shift { direction, .. } => 0x100 + u64::from(direction.op().marshal().to_bytes()[0]),
+        ENode::Derivative { .. } => 0x100 + u64::from(OpKind::Dwrt.marshal().to_bytes()[0]),
         ENode::Reduce { header, .. } => {
             0x200 + u64::from(header.fold().combine_op().marshal().to_bytes()[0])
         }
@@ -922,6 +928,10 @@ fn rebuild(node: &ENode, kids: &[Done]) -> Option<HeadNode> {
             count: *count,
             operand: kids.first()?.at,
         }),
+        ENode::Derivative { axis, .. } => Some(HeadNode::Derivative {
+            axis: *axis,
+            operand: kids.first()?.at,
+        }),
         // Leaves never reach here: `Task::Build` is scheduled only for a node
         // with children.
         _ => None,
@@ -1166,6 +1176,51 @@ mod tests {
             "the unshifted half is the body itself: a binder the body never reads shifts to \
              the identity, and hash-consing says so — `body` first, matching `b ⊕ b[binder:=binder+s]`"
         );
+    }
+
+    /// **A derivative in a fold body is copied with its axis.** The body reads
+    /// the binder, so a peel and a halving both rebuild the derivative over
+    /// the substituted operand, along the same axis.
+    #[test]
+    fn a_derivative_in_a_fold_body_is_copied_with_its_axis() {
+        use pixelflow_ir::arena::Axis;
+        for (range, rule) in [
+            (0..3, &PeelFold as &dyn Rewrite),
+            (0..4, &HalveFold as &dyn Rewrite),
+        ] {
+            let mut a = ExprArena::new();
+            let (y, i) = (a.push_var(1), a.push_var(binder(0).var()));
+            let axis = a.push_const(Axis::Y.literal());
+            let product = a.push_binary(OpKind::Mul, y, i);
+            let slope = a.push_binary(OpKind::Dwrt, product, axis);
+            let root = a.push_reduce(
+                Fold::new(Monoid::SUM, binder(0)),
+                Bound::Lit(range.start),
+                Bound::Lit(range.end),
+                slope,
+            );
+
+            let mut eg = Saturation::over(RuleSet::new(fold_rules()));
+            let class = insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
+            let node = *eg.nodes(class).next().expect("a fold");
+
+            let Some(RewriteAction::Plan(plan)) = rule.apply(&eg, class, &node) else {
+                panic!("{range:?}: {} did not plan", rule.name());
+            };
+            let copies: Vec<_> = plan
+                .nodes
+                .iter()
+                .filter_map(|n| match n {
+                    HeadNode::Derivative { axis, operand } => Some((*axis, *operand)),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                matches!(copies.as_slice(), [(Axis::Y, HeadRef::Plan(_))]),
+                "{range:?}: {} planned {copies:?}",
+                rule.name()
+            );
+        }
     }
 
     /// **A shift in a fold body is copied with its direction and count.** The

@@ -109,6 +109,12 @@ mod host_policy {
     pub use super::isa::{platform_frame_model, platform_search_model};
     pub(crate) use super::pipeline::compile;
 
+    // Native build hosts cross-compile portable Wasm SIMD128 artifacts rather
+    // than probing a browser engine for Relaxed SIMD.
+    pub(crate) const fn wasm_relaxed_simd_flag() -> u32 {
+        0
+    }
+
     /// Host CPU ISA tag for the running native process.
     pub(crate) fn host_isa() -> Option<super::linker::IsaTag> {
         Some(super::linker::IsaTag::from(super::isa::detect()))
@@ -192,22 +198,47 @@ mod host_policy {
             .map(|value| (quote, value))
     }
 }
+#[cfg(target_arch = "wasm32")]
+pub use host_policy::platform_cost_model;
+#[cfg(target_arch = "wasm32")]
+pub use host_policy::platform_cost_vector;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use pipeline::lattice;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use pipeline::legalize;
 #[cfg(target_arch = "wasm32")]
-pub use web::cost_model as platform_cost_model;
-#[cfg(target_arch = "wasm32")]
-pub use web::cost_vector as platform_cost_vector;
-#[cfg(target_arch = "wasm32")]
 pub use web::simd_bytes as jit_vector_bytes;
 #[cfg(target_arch = "wasm32")]
 mod host_policy {
     pub(crate) use super::emit::compile;
-    pub use super::web::{
-        search_model as platform_search_model, search_model as platform_frame_model,
-    };
+
+    /// Cost model for the probed Wasm SIMD host profile.
+    #[must_use]
+    pub fn platform_cost_model() -> &'static pixelflow_search::egraph::CostModel {
+        super::web::host_profile().cost_model()
+    }
+
+    /// Fixed-shape platform cost vector for the probed Wasm SIMD host profile.
+    #[must_use]
+    pub fn platform_cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
+        super::web::host_profile().cost_vector()
+    }
+
+    /// Search model for the probed Wasm SIMD host profile.
+    #[must_use]
+    pub fn platform_search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+        super::web::host_profile().search_model()
+    }
+
+    /// Frame model for the probed Wasm SIMD host profile.
+    #[must_use]
+    pub fn platform_frame_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+        super::web::host_profile().search_model()
+    }
+
+    pub(crate) fn wasm_relaxed_simd_flag() -> u32 {
+        super::emit::supports_relaxed_simd_flag()
+    }
 
     // The portable compiler has no native CPU ISA.
     pub(crate) fn host_isa() -> Option<super::linker::IsaTag> {

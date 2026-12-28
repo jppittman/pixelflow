@@ -660,7 +660,8 @@ impl Selection {
     ///
     /// One node per class, in pick order, so a class reached twice is one
     /// `ExprId` used twice. A shift is written the way the arena spells it,
-    /// its count as a `Const` second operand emitted just before it.
+    /// its count as a `Const` second operand emitted just before it, and a
+    /// derivative likewise, with its axis.
     pub(crate) fn to_arena(&self, egraph: &FrozenGraph) -> (ExprArena, ExprId) {
         self.to_arena_with_refs(egraph, |key| {
             panic!(
@@ -725,6 +726,10 @@ impl Selection {
                 } => {
                     operand_ids.push(arena.push_lit(Lit::Real(count.literal())));
                     push_op(&mut arena, direction.op(), &operand_ids)
+                }
+                ENode::Derivative { axis, .. } => {
+                    operand_ids.push(arena.push_lit(Lit::Real(axis.literal())));
+                    push_op(&mut arena, pixelflow_ir::OpKind::Dwrt, &operand_ids)
                 }
                 ENode::Reduce { header, .. } => {
                     let (lo, hi) = header.attach(operand_ids[1..].iter().copied());
@@ -2473,6 +2478,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
             | ENode::Partition { .. }
             | ENode::Op { .. }
             | ENode::Shift { .. }
+            | ENode::Derivative { .. }
             | ENode::Reduce { .. } => {
                 let graph = self.problem.graph();
                 let operands = self.problem.operands(candidate, node);
@@ -3485,7 +3491,10 @@ mod tests {
                     | ENode::Uniform(_)
                     | ENode::Param(_)
                     | ENode::Ref { .. } => own,
-                    ENode::Op { .. } | ENode::Shift { .. } | ENode::Reduce { .. } => {
+                    ENode::Op { .. }
+                    | ENode::Shift { .. }
+                    | ENode::Derivative { .. }
+                    | ENode::Reduce { .. } => {
                         let children = node.children_slice();
                         if children.iter().any(|&c| egraph.find(c) == canonical) {
                             CYCLE_COST
@@ -4433,7 +4442,10 @@ mod tests {
                     unreachable!("a collection cannot occur inside a scalar expression")
                 }
                 ENode::Var(_) => VAR_ABOVE_TWO_NEGS,
-                ENode::Op { .. } | ENode::Shift { .. } | ENode::Reduce { .. } => 1,
+                ENode::Op { .. }
+                | ENode::Shift { .. }
+                | ENode::Derivative { .. }
+                | ENode::Reduce { .. } => 1,
                 ENode::Const(_)
                 | ENode::Buffer(_)
                 | ENode::Uniform(_)
@@ -4755,6 +4767,41 @@ mod tests {
         );
     }
 
+    /// A derivative reaches the arena as the arena spells it, its axis a
+    /// `Const` emitted at the derivative, whatever else the class of that
+    /// number holds.
+    #[test]
+    fn a_derivative_materializes_with_its_axis_as_a_literal() {
+        use pixelflow_ir::arena::Axis;
+        use pixelflow_ir::{ExprArena, OpKind};
+
+        // root = Add(Dwrt_y(x), Mul(y, one)): `one` is an ordinary operand
+        // later, and an axis first.
+        let mut eg = EGraph::new();
+        let x = eg.add(ENode::Var(0));
+        let y = eg.add(ENode::Var(1));
+        let one = eg.add(ENode::constant(1.0));
+        let slope = eg.add(ENode::Derivative {
+            axis: Axis::Y,
+            operand: x,
+        });
+        let product = eg.add(ENode::apply(OpKind::Mul, &[y, one]));
+        let root = eg.add(ENode::apply(OpKind::Add, &[slope, product]));
+
+        let extraction = Extraction::from_backfill(&eg, root, alloc::vec![None; eg.num_classes()]);
+        let (arena, arena_root) = extraction.to_selection().to_arena(eg.as_frozen());
+
+        let mut expected = ExprArena::new();
+        let ex = expected.push_var(0);
+        let e1 = expected.push_const(1.0);
+        let eslope = expected.push_binary(OpKind::Dwrt, ex, e1);
+        let ey = expected.push_var(1);
+        let emul = expected.push_binary(OpKind::Mul, ey, e1);
+        let eroot = expected.push_binary(OpKind::Add, eslope, emul);
+        assert_eq!(arena_root, eroot);
+        assert_eq!(nodes_of(&arena), nodes_of(&expected));
+    }
+
     /// A shift under a fold body materializes with its count too, and a
     /// literal the fold's sibling names is the same arena node.
     #[test]
@@ -5070,7 +5117,10 @@ mod tests {
                     unreachable!("a collection cannot occur inside a scalar expression")
                 }
                 ENode::Op { op, .. } if *op == pixelflow_ir::OpKind::Sin => usize::MAX / 2,
-                ENode::Op { .. } | ENode::Shift { .. } | ENode::Reduce { .. } => 1,
+                ENode::Op { .. }
+                | ENode::Shift { .. }
+                | ENode::Derivative { .. }
+                | ENode::Reduce { .. } => 1,
                 ENode::Var(_)
                 | ENode::Const(_)
                 | ENode::Buffer(_)

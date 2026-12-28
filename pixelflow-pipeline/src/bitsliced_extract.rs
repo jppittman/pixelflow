@@ -448,6 +448,7 @@ impl BitSlicedEGraph {
                 node_children.push(c_start..children_buf.len());
                 let cost = match node {
                     ENode::Op { op, .. } => prior.cost(*op) as i32,
+                    ENode::Derivative { .. } => prior.cost(pixelflow_ir::OpKind::Dwrt) as i32,
                     _ => 0,
                 };
                 node_op_cost.push(cost);

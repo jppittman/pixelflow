@@ -20,7 +20,9 @@
   that index for an address. A transformed sample still undergoes ordinary conversion.
   [Differential tests](tests/induction.rs) check exact bits for both choices.
 - [AVX2](avx2.rs) and [AVX-512](avx512.rs) share [x86 encoding](x86_64.rs).
-  [AArch64](aarch64.rs) supplies NEON. `IsaBackend::NATIVE` names the optional word
+  [AArch64](aarch64.rs) supplies NEON. Its single-pass `Selection` lane representation defers pure constant
+  leaves and `UseKind::SingleLocal` `Abs`/`Sub` definitions to emit 4-scalar `ConstPack` indexed-element
+  `FMUL`/`FMLA`/`FMLS`, `#0.0` immediate compares, `FABD`, and `FACGT`/`FACGE` without a second pass. `IsaBackend::NATIVE` names the optional word
   operations a tier has instructions for: `Lookup` and `BitMatOr` (as two `vpshufb` on x86 and two `tbl` on NEON
   over the ors of its columns) on every tier, plus `Popcount` and `UAddSat` on NEON. `native_ops(target)` adds what `feature_ops` gives each of the target's
   optional features: `BitMatXor` for GFNI (`vgf2p8affineqb`) and `Popcount` for VPOPCNTDQ (`vpopcntd`, AVX-512 only). [Executable storage](executable.rs) owns native page lifetimes.

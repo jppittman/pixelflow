@@ -4,10 +4,11 @@ use crate::{
     CompileError,
     pass::Pass,
     program::{BinaryOp, CompareOp, IfArm, Scope, ShiftOp, UnaryOp},
-    schedule::schedule_for_batches,
-    selection::{Count, LaneOp, LoopScope, Select, Selection},
+    schedule::{Native, schedule_for_batches},
+    selection::{Count, LaneOp, LoopHeader, LoopScope, Select, Selection},
 };
 use pixelflow_ir::kind::{OpKind, OpSet};
+use pixelflow_ir::passes::LoweringTarget;
 use pixelflow_ir::{LatticeShape, Term};
 use wasm_encoder::{Instruction::*, *};
 
@@ -24,12 +25,12 @@ pub const fn simd_bytes() -> usize {
 ///
 /// [`SimdProfile::Baseline`] emits only portable SIMD128 instructions that run
 /// on every WebAssembly SIMD engine. [`SimdProfile::Relaxed`] adds WebAssembly
-/// Relaxed SIMD instructions (`f32x4.relaxed_madd`, `f32x4.relaxed_min`,
-/// `f32x4.relaxed_max`, `i32x4.relaxed_trunc_f32x4_s`, and
-/// `i32x4.relaxed_laneselect` for proven canonical lane masks) for hosts whose
-/// capability probe confirms Relaxed SIMD support.
+/// Relaxed SIMD instructions (`f32x4.relaxed_madd`, `f32x4.relaxed_nmadd`,
+/// `f32x4.relaxed_min`, `f32x4.relaxed_max`, `i32x4.relaxed_trunc_f32x4_s`,
+/// and `i32x4.relaxed_laneselect` for proven canonical lane masks) for hosts
+/// whose capability probe confirms Relaxed SIMD support.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum SimdProfile {
+pub(crate) enum SimdProfile {
     /// Portable WebAssembly SIMD128 (the default).
     #[default]
     Baseline,
@@ -39,20 +40,24 @@ pub enum SimdProfile {
 
 impl SimdProfile {
     /// Every Wasm SIMD profile.
-    pub const ALL: [Self; 2] = [Self::Baseline, Self::Relaxed];
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 2] = [Self::Baseline, Self::Relaxed];
 
-    /// Canonical profile name (`"simd128"` or `"simd128+relaxed"`).
+    /// Decode the active profile from the `jit.supports_relaxed_simd` host
+    /// capability flag (`0` selects portable SIMD128; non-zero selects Relaxed
+    /// SIMD).
     #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Baseline => "simd128",
-            Self::Relaxed => "simd128+relaxed",
+    pub(crate) const fn from_probe_flag(relaxed_supported: u32) -> Self {
+        if relaxed_supported != 0 {
+            Self::Relaxed
+        } else {
+            Self::Baseline
         }
     }
 
     /// Fixed-shape platform cost vector for this profile.
     #[must_use]
-    pub const fn cost_vector(self) -> &'static pixelflow_ir::PlatformCostVector {
+    pub(crate) const fn cost_vector(self) -> &'static pixelflow_ir::PlatformCostVector {
         match self {
             Self::Baseline => &COST_VECTOR,
             Self::Relaxed => &RELAXED_COST_VECTOR,
@@ -61,9 +66,9 @@ impl SimdProfile {
 
     /// Cost model for this profile, constructed from [`Self::cost_vector`].
     #[must_use]
-    pub fn cost_model(self) -> &'static pixelflow_search::egraph::CostModel {
+    pub(crate) fn cost_model(self) -> &'static pixelflow_search::egraph::CostModel {
         match self {
-            Self::Baseline => cost_model(),
+            Self::Baseline => baseline_cost_model(),
             Self::Relaxed => relaxed_cost_model(),
         }
     }
@@ -71,9 +76,9 @@ impl SimdProfile {
     /// Search model for this profile, pairing [`Self::cost_model`] with its
     /// derived cache/call matrix.
     #[must_use]
-    pub fn search_model(self) -> &'static pixelflow_search::egraph::decision::SearchModel {
+    pub(crate) fn search_model(self) -> &'static pixelflow_search::egraph::decision::SearchModel {
         match self {
-            Self::Baseline => search_model(),
+            Self::Baseline => baseline_search_model(),
             Self::Relaxed => relaxed_search_model(),
         }
     }
@@ -113,17 +118,21 @@ pub(crate) const RELAXED_COST_VECTOR: pixelflow_ir::PlatformCostVector = COST_VE
 /// Fixed-shape platform cost vector for portable WebAssembly SIMD128.
 #[must_use]
 pub fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
-    &COST_VECTOR
+    SimdProfile::Baseline.cost_vector()
 }
 
-/// Cost model for portable WebAssembly SIMD128, constructed from [`cost_vector`].
-#[must_use]
-pub fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
+fn baseline_cost_model() -> &'static pixelflow_search::egraph::CostModel {
     static MODEL: std::sync::LazyLock<pixelflow_search::egraph::CostModel> =
         std::sync::LazyLock::new(|| {
             pixelflow_search::egraph::CostModel::from_platform_vector(COST_VECTOR)
         });
     &MODEL
+}
+
+/// Cost model for portable WebAssembly SIMD128, constructed from [`cost_vector`].
+#[must_use]
+pub fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
+    SimdProfile::Baseline.cost_model()
 }
 
 fn relaxed_cost_model() -> &'static pixelflow_search::egraph::CostModel {
@@ -134,15 +143,21 @@ fn relaxed_cost_model() -> &'static pixelflow_search::egraph::CostModel {
     &MODEL
 }
 
+fn baseline_search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+    static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
+        std::sync::LazyLock::new(|| {
+            pixelflow_search::egraph::decision::SearchModel::from_cost_model(
+                baseline_cost_model().clone(),
+            )
+        });
+    &MODEL
+}
+
 /// Search model for portable WebAssembly SIMD128, pairing [`cost_model`] with its
 /// derived cache/call matrix.
 #[must_use]
 pub fn search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
-    static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
-        std::sync::LazyLock::new(|| {
-            pixelflow_search::egraph::decision::SearchModel::from_cost_model(cost_model().clone())
-        });
-    &MODEL
+    SimdProfile::Baseline.search_model()
 }
 
 fn relaxed_search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
@@ -791,9 +806,13 @@ impl Selection for Simd<'_> {
                 });
             }
             LaneOp::Gather { base, index } => c.read(base, index, LANES as u8),
+            LaneOp::Gather2D { .. } => crate::selection::not_native("a 2D gather"),
             LaneOp::Broadcast { base, index } => c.read(base, index, 1),
             LaneOp::LoadContiguous { base, index } | LaneOp::TableRow { base, index } => {
                 c.table_row(base, index)
+            }
+            LaneOp::UnaryTranscendental(..) | LaneOp::BinaryTranscendental(..) => {
+                crate::selection::not_native("a native transcendental")
             }
             LaneOp::Uniform { base, element } => c.uniform(self.abi, base, element)?,
             LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
@@ -827,7 +846,7 @@ impl Selection for Simd<'_> {
     fn constant_is_rematerializable(&self) -> bool {
         false
     }
-    fn open_arm(&mut self, _: Scope, cond: Lane, arm: IfArm) {
+    fn open_arm(&mut self, _: Scope, cond: Lane, arm: IfArm) -> Result<(), CompileError> {
         let c = &mut self.code;
         c.push(LocalGet(cond.local()));
         match (arm, cond) {
@@ -846,14 +865,19 @@ impl Selection for Simd<'_> {
             }
         }
         c.push(If(BlockType::Empty));
+        Ok(())
     }
     fn close_arm(&mut self, (): ()) {
         self.code.push(End);
     }
-    fn begin_sweep(&mut self, scope: LoopScope, seed: Index) -> (BackEdge, Index) {
+    fn begin_sweep(
+        &mut self,
+        scope: LoopScope,
+        seed: Index,
+    ) -> Result<(BackEdge, Index), CompileError> {
         let index = Index(self.code.copy(seed.0, ValType::I32));
         self.code.begin_loop(scope);
-        (BackEdge::Sweep(index), index)
+        Ok((BackEdge::Sweep(index), index))
     }
     fn output(&mut self, row: Index, seed: Index) -> Address {
         let c = &mut self.code;
@@ -876,16 +900,25 @@ impl Selection for Simd<'_> {
         scope: LoopScope,
         row: Index,
         seed: Index,
-    ) -> (BackEdge, Index, Address) {
+    ) -> Result<LoopHeader<BackEdge, Index, Address>, CompileError> {
         let index = Index(self.code.copy(seed.0, ValType::I32));
         let Address::Cursor(ptr) = self.output(row, seed) else {
             unreachable!("a pixel output address is a cursor")
         };
         let c = &mut self.code;
         c.begin_loop(scope);
-        (BackEdge::Columns(index, ptr), index, Address::Cursor(ptr))
+        Ok(LoopHeader {
+            head: BackEdge::Columns(index, ptr),
+            counter: index,
+            state: Address::Cursor(ptr),
+        })
     }
-    fn store(&mut self, address: Address, values: &[Lane], lanes: u32) -> Address {
+    fn store(
+        &mut self,
+        address: Address,
+        values: &[Lane],
+        lanes: u32,
+    ) -> Result<Address, CompileError> {
         let Address::Cursor(ptr) = address else {
             panic!("expected a pixel cursor")
         };
@@ -910,9 +943,15 @@ impl Selection for Simd<'_> {
         c.push(LocalGet(ptr));
         c.push(I32Const((4 * lanes) as i32));
         c.push(I32Add);
-        Address::Cursor(c.save(ValType::I32))
+        Ok(Address::Cursor(c.save(ValType::I32)))
     }
-    fn repeat(&mut self, head: BackEdge, step: Index, limit: Index, cursor: Option<Address>) {
+    fn repeat(
+        &mut self,
+        head: BackEdge,
+        step: Index,
+        limit: Index,
+        cursor: Option<Address>,
+    ) -> Result<(), CompileError> {
         let c = &mut self.code;
         let index = match (head, cursor) {
             (BackEdge::Sweep(index), None) => index,
@@ -929,20 +968,31 @@ impl Selection for Simd<'_> {
         c.push(I32LtU);
         c.push(BrIf(0));
         c.push(End);
+        Ok(())
     }
     fn begin_fold(
         &mut self,
         scope: LoopScope,
         start: Lane,
         identity: Lane,
-    ) -> (BackEdge, Lane, Lane) {
+    ) -> Result<LoopHeader<BackEdge, Lane, Lane>, CompileError> {
         let c = &mut self.code;
         let index = Lane::Vector(c.copy(start.local(), ValType::V128));
         let acc = Lane::Vector(c.copy(identity.local(), ValType::V128));
         c.begin_loop(scope);
-        (BackEdge::Fold(index, acc), index, acc)
+        Ok(LoopHeader {
+            head: BackEdge::Fold(index, acc),
+            counter: index,
+            state: acc,
+        })
     }
-    fn next_fold(&mut self, head: BackEdge, done: Lane, step: Lane, sum: Lane) {
+    fn next_fold(
+        &mut self,
+        head: BackEdge,
+        done: Lane,
+        step: Lane,
+        sum: Lane,
+    ) -> Result<(), CompileError> {
         let BackEdge::Fold(index, acc) = head else {
             panic!("expected a reduction")
         };
@@ -956,6 +1006,7 @@ impl Selection for Simd<'_> {
         c.push(I32Eqz);
         c.push(BrIf(0));
         c.push(End);
+        Ok(())
     }
     fn finish(self, _: Vec<u64>, _: u32) {}
 }
@@ -1006,7 +1057,7 @@ pub(super) fn pixels(
     schedule_for_batches(
         LatticeShape::new(shape),
         LANES,
-        Simd::NATIVE,
+        Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
         crate::program::Batches::Independent(model),
     )
     .then(Select(target))
@@ -1075,8 +1126,9 @@ mod tests {
         use pixelflow_ir::PlatformCostVector;
 
         assert_eq!(SimdProfile::default(), SimdProfile::Baseline);
-        assert_eq!(SimdProfile::Baseline.name(), "simd128");
-        assert_eq!(SimdProfile::Relaxed.name(), "simd128+relaxed");
+        assert_eq!(SimdProfile::from_probe_flag(0), SimdProfile::Baseline);
+        assert_eq!(SimdProfile::from_probe_flag(1), SimdProfile::Relaxed);
+        assert_eq!(SimdProfile::from_probe_flag(u32::MAX), SimdProfile::Relaxed);
 
         for profile in SimdProfile::ALL {
             let vec = profile.cost_vector();
@@ -1252,7 +1304,7 @@ mod tests {
             schedule_for_batches(
                 LatticeShape::new([7, 2]),
                 LANES,
-                Simd::NATIVE,
+                Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
                 crate::program::Batches::Independent(profile.search_model()),
             )
             .then(Select(target))
@@ -1274,6 +1326,61 @@ mod tests {
                     .windows(2)
                     .any(|w| matches!(w, [F32x4Sqrt, F32x4Floor])),
                 "{profile:?}: expected F32x4Sqrt to feed F32x4Floor directly on operand stack"
+            );
+        }
+    }
+
+    #[test]
+    fn wasm_atan2_uses_exact_div_without_reciprocal_one_splat() {
+        use pixelflow_ir::{ExprArena, OpKind};
+
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let root = a.push_binary(OpKind::Atan2, y, x);
+        let one_bits = i128::from_le_bytes(
+            [1.0f32; 4]
+                .map(f32::to_le_bytes)
+                .as_flattened()
+                .try_into()
+                .unwrap(),
+        );
+
+        for profile in SimdProfile::ALL {
+            let mut code = Code::default();
+            let target = Simd {
+                code: &mut code,
+                abi: Abi::Directory,
+                profile,
+                tables: &[],
+                width: 4,
+            };
+            schedule_for_batches(
+                LatticeShape::new([4, 1]),
+                LANES,
+                Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
+                crate::program::Batches::Independent(profile.search_model()),
+            )
+            .then(Select(target))
+            .run(a.term(root))
+            .unwrap();
+            code.compact_locals();
+
+            let div_count = code
+                .instructions
+                .iter()
+                .filter(|op| matches!(op, F32x4Div))
+                .count();
+            assert_eq!(
+                div_count, 2,
+                "{profile:?}: atan2 should emit two direct f32x4.div ratios (x/y and y/x)"
+            );
+            assert!(
+                !code
+                    .instructions
+                    .windows(3)
+                    .any(|w| matches!(w, [V128Const(bits), _, F32x4Div] if *bits == one_bits)),
+                "{profile:?}: atan2 must not emit 1.0 / d reciprocal divisions"
             );
         }
     }

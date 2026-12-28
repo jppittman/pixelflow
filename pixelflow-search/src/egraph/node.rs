@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
-use pixelflow_ir::arena::{BufferDecl, UniformDecl};
+use pixelflow_ir::arena::{Axis, BufferDecl, UniformDecl};
 use pixelflow_ir::fold::{Bound, Fold, FoldHeader, KnownRange};
 use pixelflow_ir::{KernelKey, Lit, OpKind, ShiftCount, Variance};
 
@@ -122,7 +122,7 @@ impl Operands {
     /// If `classes` is not exactly `op.arity()` long, or `op` is not an
     /// operation over one to `MAX_OPERANDS` operands (a leaf kind, or a
     /// `Tuple`, has none to hold), or is a shift, whose count is a parameter
-    /// and not an operand. An operation applied to the wrong number of
+    /// and not an operand, or a derivative, whose axis is one too. An operation applied to the wrong number of
     /// operands is not a node, and a rule that builds one has a bug to find,
     /// not a graph to carry it.
     #[must_use]
@@ -130,6 +130,10 @@ impl Operands {
         assert!(
             ShiftDirection::of(op).is_none(),
             "{op:?} is a shift: its count is a parameter of ENode::Shift, not an operand class",
+        );
+        assert!(
+            op != OpKind::Dwrt,
+            "a derivative's axis is a parameter of ENode::Derivative, not an operand class",
         );
         assert!(
             (1..=MAX_OPERANDS).contains(&op.arity()) && classes.len() == op.arity(),
@@ -297,6 +301,23 @@ pub enum ENode {
         /// By how many.
         count: ShiftCount,
         /// The class being shifted.
+        operand: EClassId,
+    },
+    /// The derivative of one operand along a coordinate axis: `∂operand/∂axis`.
+    ///
+    /// The axis is a parameter of the operator, as a [`ENode::Shift`]'s count
+    /// is, and for the same reason. It names a coordinate and is not a value
+    /// of the program. As a child class it would be the class of every
+    /// expression equal to `0.0` or `1.0`, and extraction could hand back any
+    /// member of that class for it, which `lower_dwrt` cannot read.
+    ///
+    /// The arena spells a derivative `Dwrt(e, Const(axis))`;
+    /// [`insert`](fn@super::insert) reads the axis off that literal without
+    /// visiting it, and extraction writes the literal back.
+    Derivative {
+        /// The coordinate differentiated along.
+        axis: Axis,
+        /// The class being differentiated.
         operand: EClassId,
     },
     /// A bounded fold: `⊕_{k} body[binder := k]`, `k` ranging over the visited
@@ -486,13 +507,15 @@ impl ENode {
         Some(ENode::reduce(fold, lo, hi, body))
     }
 
-    /// The operation this node performs, if it is one: an `Op`'s own, or the
-    /// shift a [`ENode::Shift`] names.
+    /// The operation this node performs, if it is one: an `Op`'s own, the
+    /// shift a [`ENode::Shift`] names, or [`OpKind::Dwrt`] for a
+    /// [`ENode::Derivative`].
     #[must_use]
     pub fn op(&self) -> Option<OpKind> {
         match self {
             ENode::Op { op, .. } => Some(*op),
             ENode::Shift { direction, .. } => Some(direction.op()),
+            ENode::Derivative { .. } => Some(OpKind::Dwrt),
             _ => None,
         }
     }
@@ -511,7 +534,7 @@ impl ENode {
             ENode::Uniform(_) => Some(OpKind::Uniform),
             ENode::Param(_) => Some(OpKind::Param),
             ENode::Reduce { .. } => Some(OpKind::Reduce),
-            ENode::Op { .. } | ENode::Shift { .. } => self.op(),
+            ENode::Op { .. } | ENode::Shift { .. } | ENode::Derivative { .. } => self.op(),
             ENode::Partition { .. }
             | ENode::Extent(_)
             | ENode::Collect { .. }
@@ -572,7 +595,9 @@ impl ENode {
             | ENode::Param(_)
             | ENode::Ref { .. } => &[],
             ENode::Op { children, .. } | ENode::Reduce { children, .. } => children,
-            ENode::Shift { operand, .. } => core::slice::from_ref(operand),
+            ENode::Shift { operand, .. } | ENode::Derivative { operand, .. } => {
+                core::slice::from_ref(operand)
+            }
         }
     }
 
@@ -592,7 +617,9 @@ impl ENode {
             | ENode::Param(_)
             | ENode::Ref { .. } => &mut [],
             ENode::Op { children, .. } | ENode::Reduce { children, .. } => children,
-            ENode::Shift { operand, .. } => core::slice::from_mut(operand),
+            ENode::Shift { operand, .. } | ENode::Derivative { operand, .. } => {
+                core::slice::from_mut(operand)
+            }
         }
     }
 
@@ -657,7 +684,7 @@ impl ENode {
             ENode::Op { children, .. } => children
                 .iter()
                 .fold(Variance::CONST, |acc, &c| acc.union(child(c))),
-            ENode::Shift { operand, .. } => child(*operand),
+            ENode::Shift { operand, .. } | ENode::Derivative { operand, .. } => child(*operand),
             // The one node that *shrinks* the set: its index is bound, so it
             // is not free in the result. Its value bounds are read outside
             // that binding (L3), so what they read is free in the fold,
@@ -718,6 +745,29 @@ mod tests {
     #[should_panic(expected = "Shl is a shift")]
     fn a_shift_is_not_an_operation_over_operand_classes() {
         let _refused = ENode::apply(OpKind::Shl, &classes(2));
+    }
+
+    /// A derivative's axis is a parameter of [`ENode::Derivative`], so no
+    /// operand list is a derivative's: an axis class cannot be built.
+    #[test]
+    #[should_panic(expected = "a derivative's axis is a parameter")]
+    fn a_derivative_is_not_an_operation_over_operand_classes() {
+        let _refused = ENode::apply(OpKind::Dwrt, &classes(2));
+    }
+
+    /// A derivative has its one operand as its only child, its op is `Dwrt`,
+    /// and its axis is part of its identity.
+    #[test]
+    fn a_derivative_has_one_child_and_its_axis_is_its_identity() {
+        let along = |axis| ENode::Derivative {
+            axis,
+            operand: EClassId(3),
+        };
+        assert_eq!(along(Axis::X).children_slice(), [EClassId(3)]);
+        assert_eq!(along(Axis::X).op(), Some(OpKind::Dwrt));
+        assert_eq!(along(Axis::X).shape(), Some(OpKind::Dwrt));
+        assert_eq!(along(Axis::X).binary_operands(), None);
+        assert_ne!(along(Axis::X), along(Axis::Y));
     }
 
     /// A shift has its one operand as its only child, and its op is the one

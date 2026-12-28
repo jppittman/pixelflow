@@ -218,9 +218,9 @@ impl LatencyPriorIncremental {
         for &c in &pos.active {
             if let Some(idx) = pos.extraction.choice(c)
                 && let Some(node) = pos.egraph.nodes(c).nth(idx)
-                && let ENode::Op { op, .. } = node
+                && let Some(op) = priced_op(node)
             {
-                total += self.prior.cost(*op);
+                total += self.prior.cost(op);
             }
         }
         total as f64
@@ -267,10 +267,8 @@ impl CriticalPathIncremental {
                 .extraction
                 .choice(c)
                 .and_then(|idx| pos.egraph.nodes(c).nth(idx))
-                .map_or(0, |n| match n {
-                    ENode::Op { op, .. } => self.prior.cost(*op),
-                    _ => 0,
-                });
+                .and_then(priced_op)
+                .map_or(0, |op| self.prior.cost(op));
             let max_child = pos.active_children[slot]
                 .iter()
                 .map(|&j| dp[j])
@@ -2628,6 +2626,16 @@ pub fn run_bitsliced_differentiable_hill_climb<'g>(
     let (pos, cost, prof) =
         run_bitsliced_differentiable_hill_climb_profiled(egraph, root, evaluator, search);
     (pos, cost, prof.steps)
+}
+
+/// The op the latency prior prices `node` as: an `Op`'s own, and `Dwrt` for a
+/// derivative, which carries its axis as a parameter.
+fn priced_op(node: &ENode) -> Option<OpKind> {
+    match node {
+        ENode::Op { op, .. } => Some(*op),
+        ENode::Derivative { .. } => Some(OpKind::Dwrt),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
