@@ -360,6 +360,42 @@ impl Contraction<Gf2> {
     }
 }
 
+impl<A> Contraction<A>
+where
+    A: Algebra<Left = Bits, Right = Bits, Output = Int>,
+{
+    /// Multiply two matrices of 4-byte-packed words (`M × K_words` by
+    /// `K_words × N`, inner byte dimension `4 * K_words`). Shapes are in words
+    /// and may be any non-zero dimensions up to `2^24` elements; the
+    /// contraction scheduler picks the grouping (`Group::One..Eight`) and emits
+    /// an exact epilogue for any remainder.
+    #[must_use]
+    pub fn packed_bytes(a: BufferDecl, b: BufferDecl) -> Option<Self> {
+        if a.width != b.height
+            || a.width == 0
+            || a.height == 0
+            || b.width == 0
+            || (a.id == b.id && a != b)
+        {
+            return None;
+        }
+        for (m, n) in [
+            (a.width, a.height),
+            (b.width, b.height),
+            (a.height, b.width),
+        ] {
+            if m.checked_mul(n)? > 1 << 24 {
+                return None;
+            }
+        }
+        Some(Self::matmul(
+            [a.height, a.width, b.width],
+            |row, i| read(a, i, row),
+            |i, col| read(b, col, i),
+        ))
+    }
+}
+
 fn read(buffer: BufferDecl, x: &Kernel, y: &Kernel) -> Bits {
     let mut arena = ExprArena::new();
     let id = arena.declare_buffer(buffer);
