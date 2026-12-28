@@ -9,9 +9,11 @@ use alloc::collections::{BTreeSet, BinaryHeap};
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 
+use pixelflow_ir::PlatformCostVector;
 use pixelflow_ir::fold::{Binder, Bound, FoldHeader};
 use pixelflow_ir::variance::Variance;
 
+use super::demand::scheduled_op_cost;
 use super::lattice::{SweepOrder, Traversal};
 use super::ownership::{FoldReads, Ownership, Positions, reads};
 use super::{
@@ -106,16 +108,34 @@ impl Default for FusionBudget {
 /// The factorization is the first thing `Nest` does: the lattice's row, column
 /// and lane loops are written around the kernel's value
 /// ([`write_traversal`]), so the carving below sees them as it sees any fold.
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug)]
 pub(crate) struct Nest {
     fusion: FusionBudget,
+    costs: PlatformCostVector,
+}
+
+impl Default for Nest {
+    fn default() -> Self {
+        Self::new(FusionBudget::UNBOUNDED)
+    }
 }
 
 impl Nest {
     /// Construct a scoping pass with the target-supplied sibling fusion budget.
     #[must_use]
     pub(crate) const fn new(fusion: FusionBudget) -> Self {
-        Self { fusion }
+        Self {
+            fusion,
+            costs: PlatformCostVector::NEUTRAL,
+        }
+    }
+
+    /// Supply the target's [`PlatformCostVector`] used to price fused vs.
+    /// unfused sibling reductions.
+    #[must_use]
+    pub(crate) const fn with_costs(mut self, costs: PlatformCostVector) -> Self {
+        self.costs = costs;
+        self
     }
 }
 
@@ -138,7 +158,7 @@ impl Pass for Nest {
         for def in &schedule {
             variance[def.value.0 as usize] = def.variance;
         }
-        let (body, pending) = extract_folds(schedule, &variance, self.fusion);
+        let (body, pending) = extract_folds(schedule, &variance, self);
         let mut scoped = ScopedSchedule {
             product: None,
             body: ScopeRegion {
@@ -186,6 +206,26 @@ impl<A> ScopedSchedule<A> {
                     defined.get(read).is_some() || read_from_outside(read),
                     "{:?} reads {read:?}, which {scope:?} neither defines nor reads from outside",
                     def.value
+                );
+            }
+        }
+
+        for fold in &self.folds {
+            if fold.parent != scope {
+                continue;
+            }
+            let anchor = defined
+                .get(fold.reduce)
+                .unwrap_or_else(|| panic!("anchor {:?} missing from {scope:?}", fold.reduce));
+            for output in &fold.extra {
+                let pos = defined
+                    .get(output.reduce)
+                    .unwrap_or_else(|| panic!("fused {:?} missing from {scope:?}", output.reduce));
+                assert!(
+                    anchor < pos,
+                    "fused reduction {:?} at {pos} precedes anchor {:?} at {anchor} in {scope:?}",
+                    output.reduce,
+                    fold.reduce,
                 );
             }
         }
@@ -367,7 +407,7 @@ impl CandidateFold {
 fn extract_folds(
     schedule: Vec<Def>,
     variance: &[pixelflow_ir::variance::Variance],
-    budget: FusionBudget,
+    nest: Nest,
 ) -> (Vec<Def>, Vec<PendingFold>) {
     let top = alloc::vec![false; variance.len()];
     extract_folds_bound_by(
@@ -375,7 +415,7 @@ fn extract_folds(
         variance,
         pixelflow_ir::variance::Variance::CONST,
         &top,
-        budget,
+        nest,
     )
 }
 
@@ -411,7 +451,7 @@ fn extract_folds_bound_by(
     variance: &[pixelflow_ir::variance::Variance],
     bound: pixelflow_ir::variance::Variance,
     placeholder: &[bool],
-    budget: FusionBudget,
+    nest: Nest,
 ) -> (Vec<Def>, Vec<PendingFold>) {
     use pixelflow_ir::variance::Variance;
 
@@ -540,11 +580,12 @@ fn extract_folds_bound_by(
         .cloned()
         .collect();
 
-    if candidates.len() >= 2 && budget.allows_fusion() {
+    if candidates.len() >= 2 && nest.fusion.allows_fusion() {
         SiblingFusion {
             schedule: &schedule,
             hoisted: &hoisted,
-            budget,
+            budget: nest.fusion,
+            costs: nest.costs,
         }
         .run(&mut remaining, &mut candidates);
     }
@@ -562,7 +603,7 @@ fn extract_folds_bound_by(
             variance,
             inside,
             &candidate.placeholder_here,
-            budget,
+            nest,
         );
         // What the parent computes is read, not recomputed: the closure's
         // hoisted values leave the fold's schedule and become its `outer`.
@@ -581,12 +622,13 @@ fn extract_folds_bound_by(
 }
 
 /// Fuses co-ranging, independent sibling reductions in one parent scope when
-/// they share computed binder-dependent work, live in identical guard regions,
-/// and fit within the target-supplied [`FusionBudget`].
+/// they live in identical guard regions, fit within the target-supplied
+/// [`FusionBudget`], and reduce per-trip op cost under [`PlatformCostVector`].
 struct SiblingFusion<'a, F> {
     schedule: &'a [Def],
     hoisted: &'a F,
     budget: FusionBudget,
+    costs: PlatformCostVector,
 }
 
 impl<F: Fn(ValueId) -> bool> SiblingFusion<'_, F> {
@@ -640,6 +682,7 @@ impl<F: Fn(ValueId) -> bool> SiblingFusion<'_, F> {
         state: &FusionState<'_>,
         candidates: &[CandidateFold],
     ) -> Option<(usize, usize)> {
+        let mut best: Option<((usize, usize), usize)> = None;
         for i in 0..candidates.len() {
             if candidates[i].key.is_none() {
                 continue;
@@ -648,16 +691,18 @@ impl<F: Fn(ValueId) -> bool> SiblingFusion<'_, F> {
                 if !self.is_legal_pair(state, &candidates[i], &candidates[j]) {
                     continue;
                 }
-                if !self.shares_binder_work(&candidates[i], &candidates[j]) {
-                    continue;
-                }
                 if !self.within_budget(&candidates[i], &candidates[j]) {
                     continue;
                 }
-                return Some((i, j));
+                let Some(savings) = self.fusion_savings(&candidates[i], &candidates[j]) else {
+                    continue;
+                };
+                if best.is_none_or(|(_, best_savings)| savings > best_savings) {
+                    best = Some(((i, j), savings));
+                }
             }
         }
-        None
+        best.map(|(pair, _)| pair)
     }
 
     /// Fusion legality: identical loop domain, identical guard region and
@@ -706,15 +751,35 @@ impl<F: Fn(ValueId) -> bool> SiblingFusion<'_, F> {
             .count()
     }
 
-    /// Whether `a` and `b` share at least one computed binder-dependent definition.
-    fn shares_binder_work(&self, a: &CandidateFold, b: &CandidateFold) -> bool {
-        self.schedule.iter().any(|d| {
-            let idx = d.value.0 as usize;
-            a.mark[idx]
-                && b.mark[idx]
-                && !(self.hoisted)(d.value)
-                && !matches!(d.op, ScheduledOp::Var(_) | ScheduledOp::Const(_))
-        })
+    fn body_cost(&self, mark: &[bool]) -> usize {
+        self.schedule
+            .iter()
+            .filter(|d| mark[d.value.0 as usize] && !(self.hoisted)(d.value))
+            .fold(0usize, |acc, d| {
+                acc.saturating_add(scheduled_op_cost(&d.op, &self.costs))
+            })
+    }
+
+    fn fused_body_cost(&self, a: &CandidateFold, b: &CandidateFold) -> usize {
+        self.schedule
+            .iter()
+            .filter(|d| {
+                let idx = d.value.0 as usize;
+                (a.mark[idx] || b.mark[idx]) && !(self.hoisted)(d.value)
+            })
+            .fold(0usize, |acc, d| {
+                acc.saturating_add(scheduled_op_cost(&d.op, &self.costs))
+            })
+    }
+
+    /// Net per-trip cycle savings from fusing `a` and `b` under [`Self::costs`]:
+    /// `Some(unfused - fused)` when `fused < unfused`, `None` otherwise.
+    fn fusion_savings(&self, a: &CandidateFold, b: &CandidateFold) -> Option<usize> {
+        let unfused = self
+            .body_cost(&a.mark)
+            .saturating_add(self.body_cost(&b.mark));
+        let fused = self.fused_body_cost(a, b);
+        (fused < unfused).then(|| unfused - fused)
     }
 }
 
@@ -926,11 +991,15 @@ mod tests {
     }
 
     fn run_extract_with_budget(schedule: Vec<Def>, budget: FusionBudget) -> ScopedSchedule<()> {
+        run_extract_with_nest(schedule, Nest::new(budget))
+    }
+
+    fn run_extract_with_nest(schedule: Vec<Def>, nest: Nest) -> ScopedSchedule<()> {
         let mut variance = alloc::vec![Variance::ALL; schedule.len()];
         for d in &schedule {
             variance[d.value.0 as usize] = d.variance;
         }
-        let (body, pending) = extract_folds(schedule, &variance, budget);
+        let (body, pending) = extract_folds(schedule, &variance, nest);
         let mut scoped = ScopedSchedule {
             product: None,
             body: ScopeRegion {
@@ -1535,5 +1604,203 @@ mod tests {
             pos_outer < pos_anchor,
             "intervening outer def must be reordered ahead of the fused anchor"
         );
+    }
+
+    #[test]
+    fn cost_model_selects_higher_savings_pair_under_tight_budget() {
+        use pixelflow_ir::OpKind;
+
+        let b = Binder::from_slot(0).unwrap();
+        let bv = Variance::from_var(b.var());
+        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+
+        // Three siblings under max_accumulators = 2:
+        // - Fold 0 (Reduce 5) uses both `shared_add` (2) and `shared_div` (3)
+        // - Fold 1 (Reduce 6) shares `shared_add` (2) with Fold 0
+        // - Fold 2 (Reduce 7) shares `shared_div` (3) with Fold 0
+        let schedule = vec![
+            def(0, ScheduledOp::Const(Lit::Real(2.0)), Variance::CONST),
+            def(1, ScheduledOp::Var(b), bv),
+            def(
+                2,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(1), ValueId(0)),
+                bv,
+            ),
+            def(
+                3,
+                ScheduledOp::Binary(BinaryOp::Div, ValueId(1), ValueId(0)),
+                bv,
+            ),
+            def(
+                4,
+                ScheduledOp::Binary(BinaryOp::Mul, ValueId(2), ValueId(3)),
+                bv,
+            ),
+            def(
+                5,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(5),
+                    body: ValueId(4),
+                },
+                Variance::CONST,
+            ),
+            def(
+                6,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(5),
+                    body: ValueId(2),
+                },
+                Variance::CONST,
+            ),
+            def(
+                7,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(5),
+                    body: ValueId(3),
+                },
+                Variance::CONST,
+            ),
+        ];
+
+        let budget = FusionBudget::new(Some(2), None);
+
+        // When Div (11) > Add (4), Fold 0 must fuse with Fold 2 (ValueId(7)).
+        let div_expensive = PlatformCostVector::NEUTRAL
+            .with_op(OpKind::Add, 4)
+            .with_op(OpKind::Div, 11);
+        let scoped_div = run_extract_with_nest(
+            schedule.clone(),
+            Nest::new(budget).with_costs(div_expensive),
+        );
+        assert_eq!(scoped_div.folds.len(), 2);
+        assert!(
+            scoped_div
+                .folds
+                .iter()
+                .any(|f| f.reduce == ValueId(5) && f.contains(ValueId(7))),
+            "higher Div cost should fuse Reduce(5) with Reduce(7)"
+        );
+
+        // When Add (20) > Div (2), Fold 0 must fuse with Fold 1 (ValueId(6)).
+        let add_expensive = PlatformCostVector::NEUTRAL
+            .with_op(OpKind::Add, 20)
+            .with_op(OpKind::Div, 2);
+        let scoped_add =
+            run_extract_with_nest(schedule, Nest::new(budget).with_costs(add_expensive));
+        assert_eq!(scoped_add.folds.len(), 2);
+        assert!(
+            scoped_add
+                .folds
+                .iter()
+                .any(|f| f.reduce == ValueId(5) && f.contains(ValueId(6))),
+            "higher Add cost should fuse Reduce(5) with Reduce(6)"
+        );
+    }
+
+    #[test]
+    fn zero_cost_shared_ops_do_not_fuse() {
+        use pixelflow_ir::OpKind;
+
+        let b = Binder::from_slot(0).unwrap();
+        let bv = Variance::from_var(b.var());
+        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+
+        let schedule = vec![
+            def(0, ScheduledOp::Const(Lit::Real(2.0)), Variance::CONST),
+            def(1, ScheduledOp::Var(b), bv),
+            def(
+                2,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(1), ValueId(0)),
+                bv,
+            ),
+            def(
+                3,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(5),
+                    body: ValueId(2),
+                },
+                Variance::CONST,
+            ),
+            def(
+                4,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(5),
+                    body: ValueId(2),
+                },
+                Variance::CONST,
+            ),
+        ];
+
+        let free_add = PlatformCostVector::NEUTRAL.with_op(OpKind::Add, 0);
+        let scoped = run_extract_with_nest(
+            schedule,
+            Nest::new(FusionBudget::UNBOUNDED).with_costs(free_add),
+        );
+        assert_eq!(
+            scoped.folds.len(),
+            2,
+            "shared op priced at 0 yields no savings and must not fuse"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "precedes anchor")]
+    fn assert_closed_rejects_extra_before_anchor() {
+        let b = Binder::from_slot(0).unwrap();
+        let sum = Fold::new(Monoid::SUM, b);
+        let looping = Looping::Fold(sum);
+
+        let scoped = ScopedSchedule {
+            product: None,
+            body: ScopeRegion {
+                schedule: vec![
+                    def(
+                        1,
+                        ScheduledOp::Reduce {
+                            looping,
+                            lo: Bound::Lit(0),
+                            hi: Bound::Lit(5),
+                            body: ValueId(0),
+                        },
+                        Variance::CONST,
+                    ),
+                    def(
+                        2,
+                        ScheduledOp::Reduce {
+                            looping,
+                            lo: Bound::Lit(0),
+                            hi: Bound::Lit(5),
+                            body: ValueId(0),
+                        },
+                        Variance::CONST,
+                    ),
+                ],
+                analysis: (),
+            },
+            folds: vec![ScopeFold {
+                parent: Scope::Body,
+                reduce: ValueId(2),
+                extra: vec![FoldOutput {
+                    reduce: ValueId(1),
+                    body: ValueId(0),
+                    fold: sum,
+                }],
+                outer: Vec::new(),
+                schedule: vec![def(0, ScheduledOp::Var(b), Variance::from_var(b.var()))],
+                analysis: (),
+            }],
+        };
+
+        scoped.assert_closed(Scope::Body);
     }
 }

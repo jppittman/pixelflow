@@ -666,6 +666,11 @@ trait IsaBackend: Sized + 'static {
     /// The allocatable registers, by number, and where the ABI puts the
     /// arguments.
     const FILE: RegisterFile;
+    /// Allocatable vector registers in [`Self::FILE`].
+    const VECTOR_REGISTERS: usize = Self::FILE.members(FileId::Vector).len();
+    /// Register-pressure budget for sibling reduction fusion on this backend.
+    const FUSION_BUDGET: crate::program::FusionBudget =
+        fusion_budget_for_regs(Self::VECTOR_REGISTERS);
     /// Maximum additional simultaneous general registers that this backend
     /// needs to address a vector spill outside the immediate range.
     const VECTOR_SPILL_GPRS: usize = 0;
@@ -1033,16 +1038,6 @@ pub(crate) fn vector_bytes(isa: Isa) -> usize {
     }
 }
 
-/// Allocatable vector registers in `isa`'s backend.
-#[must_use]
-fn vector_registers(isa: Isa) -> usize {
-    match isa {
-        Isa::Avx2 => avx2::Avx2::FILE.members(FileId::Vector).len(),
-        Isa::Avx512 => avx512::Avx512::FILE.members(FileId::Vector).len(),
-        Isa::Neon => aarch64::Neon::FILE.members(FileId::Vector).len(),
-    }
-}
-
 /// Target-derived register-pressure budget for sibling reduction fusion.
 ///
 /// Caps accumulators at a quarter of the allocatable vector file (4 on AVX2,
@@ -1058,7 +1053,11 @@ const fn fusion_budget_for_regs(regs: usize) -> crate::program::FusionBudget {
 
 #[must_use]
 fn fusion_budget(isa: Isa) -> crate::program::FusionBudget {
-    fusion_budget_for_regs(vector_registers(isa))
+    match isa {
+        Isa::Avx2 => avx2::Avx2::FUSION_BUDGET,
+        Isa::Avx512 => avx512::Avx512::FUSION_BUDGET,
+        Isa::Neon => aarch64::Neon::FUSION_BUDGET,
+    }
 }
 
 pub(crate) fn native_schedule(target: isa::Target) -> crate::schedule::Native {
@@ -1067,7 +1066,9 @@ pub(crate) fn native_schedule(target: isa::Target) -> crate::schedule::Native {
         Isa::Neon => XorLayout::Nibbles,
         Isa::Avx2 | Isa::Avx512 => XorLayout::Rows,
     };
-    crate::schedule::Native::cpu(native_ops(target), xor).with_fusion(fusion_budget(target.isa()))
+    crate::schedule::Native::cpu(native_ops(target), xor)
+        .with_fusion(fusion_budget(target.isa()))
+        .with_costs(*cost_vector(target))
 }
 
 /// The optional word ops `target` has an instruction for: its tier's
@@ -1240,8 +1241,7 @@ mod tests {
         term: pixelflow_ir::Term<'_>,
         shape: LatticeShape,
     ) -> Result<CompileResult, CompileError> {
-        let budget = fusion_budget_for_regs(B::FILE.members(FileId::Vector).len());
-        let scoped = Nest::new(budget).then(Own).then(Layout);
+        let scoped = Nest::new(B::FUSION_BUDGET).then(Own).then(Layout);
         let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
             .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
             .run(term)
@@ -3547,8 +3547,7 @@ mod tests {
         term: pixelflow_ir::Term<'_>,
         shape: LatticeShape,
     ) -> Result<Machine, CompileError> {
-        let budget = fusion_budget_for_regs(B::FILE.members(FileId::Vector).len());
-        let scoped = Nest::new(budget).then(Own).then(Layout);
+        let scoped = Nest::new(B::FUSION_BUDGET).then(Own).then(Layout);
         let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
             .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
             .run(term)

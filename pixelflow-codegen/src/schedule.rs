@@ -8,7 +8,7 @@ use crate::program::{
 use core::marker::PhantomData;
 use pixelflow_ir::arena::{ExprArena, ExprId, UniformDecl, UniformId, UniformIdentity};
 use pixelflow_ir::kind::{OpKind, OpSet};
-use pixelflow_ir::{ExprData, LatticeShape, Node, Term};
+use pixelflow_ir::{ExprData, LatticeShape, Node, PlatformCostVector, Term};
 
 /// The two per-call scalars every collapse reads: where the lattice's sample
 /// `(0, 0)` lies, `x0` then `y0`.
@@ -93,6 +93,7 @@ pub(crate) struct Native {
     pub xor: crate::program::XorLayout,
     pub lowering: pixelflow_ir::passes::LoweringTarget,
     pub fusion: FusionBudget,
+    pub costs: PlatformCostVector,
 }
 
 impl Native {
@@ -102,6 +103,7 @@ impl Native {
             xor,
             lowering: pixelflow_ir::passes::LoweringTarget::CPU,
             fusion: FusionBudget::UNBOUNDED,
+            costs: PlatformCostVector::NEUTRAL,
         }
     }
 
@@ -115,6 +117,11 @@ impl Native {
 
     pub(crate) const fn with_fusion(mut self, fusion: FusionBudget) -> Self {
         self.fusion = fusion;
+        self
+    }
+
+    pub(crate) const fn with_costs(mut self, costs: PlatformCostVector) -> Self {
+        self.costs = costs;
         self
     }
 }
@@ -268,7 +275,7 @@ pub(crate) fn schedule_for_batches<'a, 'm>(
     legalization_for(grid.into(), lanes, native, batches)
         .then(Lower(native.xor))
         .then(BindArguments(batches))
-        .then(Nest::new(native.fusion))
+        .then(Nest::new(native.fusion).with_costs(native.costs))
         .then(Own)
         .then(Layout)
 }

@@ -195,7 +195,7 @@ impl RegisterFile {
     }
 
     /// The numbers of the members of `file`.
-    pub(super) fn members(&self, file: FileId) -> &'static [u8] {
+    pub(super) const fn members(&self, file: FileId) -> &'static [u8] {
         match file {
             FileId::Vector => self.members.vector,
             FileId::General => self.members.general,

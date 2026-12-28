@@ -870,7 +870,15 @@ impl<B: Selection> Selector<'_, B> {
                     .unwrap_or_else(|| panic!("{:?} opens no fold in its scope", def.value));
                 if scoped.folds[j].reduce != def.value {
                     // Emitted as part of the fused loop opened by `reduce`,
-                    // which already bound every member's result in this frame.
+                    // which must already have bound every member in this frame.
+                    assert!(
+                        self.frames
+                            .last()
+                            .is_some_and(|frame| frame.lanes.contains_key(&def.value)),
+                        "non-anchor fused reduction {:?} visited before anchor {:?}",
+                        def.value,
+                        scoped.folds[j].reduce,
+                    );
                     return Ok(());
                 }
                 self.scheduled[scope_ix(scope)] += 1;
