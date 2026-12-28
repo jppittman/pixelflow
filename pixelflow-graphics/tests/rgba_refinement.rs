@@ -123,3 +123,57 @@ fn representation_lowers_bounded_projection_to_packed_u8_udot_and_falls_back_for
     assert_eq!(format!("{enc_f32:?}"), "Binary32");
     assert!((Lattice::eval_at(&kernel_f32, 0.0, 0.0) - (100.0 * 0.21 + 200.0 * 0.72)).abs() < 1e-3);
 }
+
+#[test]
+fn factor_and_saturate_matches_jit_output_across_test_cases() {
+    use pixelflow_core::Lattice;
+    use pixelflow_search::egraph::factor_and_saturate;
+
+    let shape = pixelflow_core::__macro::ir::LatticeShape::new([16, 16]);
+    let var_x = pixelflow_core::__macro::ir::Variance::X;
+
+    let check = |name: &str, k: &Kernel| {
+        let mut arena = pixelflow_core::__macro::ir::ExprArena::new();
+        let root = arena.splice_term(k.term());
+        let factored = factor_and_saturate(&arena, root, var_x, shape)
+            .unwrap_or_else(|e| panic!("{name}: factor_and_saturate failed: {e:?}"));
+        let opt_kernel = Kernel::from_parts(factored.arena, factored.root);
+        let ref_frame = Lattice::frame(16, 16).bake(k);
+        let opt_frame = Lattice::frame(16, 16).bake(&opt_kernel);
+        for (i, (&a, &b)) in ref_frame
+            .buffer()
+            .iter()
+            .zip(opt_frame.buffer().iter())
+            .enumerate()
+        {
+            assert!(
+                (a - b).abs() <= 1e-3,
+                "{name}: pixel {i} mismatch: ref={a}, factored={b}"
+            );
+        }
+    };
+
+    let x = Kernel::x();
+    let y = Kernel::y();
+    let c = Kernel::constant;
+
+    // 1. Bilinear sum exposing a new X-invariant factor `(Y + 1) + (Y + 2)` on Pass 2.
+    let bilinear = x.mul(&y.add(&c(1.0))).add(&x.mul(&y.add(&c(2.0))));
+    check("bilinear_two_pass", &bilinear);
+
+    // 2. Transcendental with X-invariant factor that collapses to 0.
+    let exp_zero = x.mul(&c(0.05)).add(&y.mul(&c(0.0))).exp();
+    check("exp_zero_factor", &exp_zero);
+
+    // 3. Nonlinear shader expression (radial + trig + exp, psychedelic-style).
+    let nx = x.sub(&c(8.0)).mul(&c(0.125));
+    let ny = y.sub(&c(8.0)).mul(&c(0.125));
+    let r_sq = nx.mul(&nx).add(&ny.mul(&ny));
+    let shader = ny
+        .mul(&c(2.0))
+        .add(&c(0.5))
+        .sin()
+        .mul(&r_sq.mul(&c(-0.5)).exp())
+        .add(&ny.mul(&ny));
+    check("nonlinear_shader", &shader);
+}
