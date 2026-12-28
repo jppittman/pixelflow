@@ -184,7 +184,7 @@ pub struct FrameRead {
     pub(crate) read: Kernel,
     pub(crate) setup: u128,
     pub(crate) table: Option<pixelflow_ir::arena::BufferDecl>,
-    pub(crate) agreement: Option<Kernel>,
+    pub(crate) guard: Option<(Kernel, super::Arm)>,
 }
 
 impl From<Bake> for FrameRead {
@@ -193,7 +193,7 @@ impl From<Bake> for FrameRead {
             read: bake.read,
             setup: bake.setup,
             table: None,
-            agreement: None,
+            guard: None,
         }
     }
 }
@@ -216,21 +216,23 @@ impl FrameRead {
             read,
             setup,
             table: Some(table),
-            agreement: None,
+            guard: None,
         })
     }
 
-    /// Use a named plane where the mask holds, and the original site elsewhere.
-    /// The caller never has to encode the direct arm or its polarity.
+    /// Permit the sample on one side of a selection and the bound site on the other.
+    ///
+    /// # Panics
+    /// Only a validated plane can be guarded. Replacing its guard would discard a permission.
     #[must_use]
-    pub fn guarded(
-        table: pixelflow_ir::arena::BufferDecl,
-        bake: Bake,
-        agreement: Kernel,
-    ) -> Option<Self> {
-        let mut alternative = Self::plane(table, bake.read, bake.setup)?;
-        alternative.agreement = Some(agreement);
-        Some(alternative)
+    pub fn guarded(mut self, mask: Kernel, sample_on: super::Arm) -> Self {
+        assert!(
+            self.table.is_some(),
+            "a guarded sample needs a declared plane"
+        );
+        assert!(self.guard.is_none(), "filtered sample already guarded");
+        self.guard = Some((mask, sample_on));
+        self
     }
 }
 
@@ -245,6 +247,8 @@ fn sharing_requires_a_live_tap_of_the_declared_table() {
     };
     let mut arena = ExprArena::new();
     let plane = table();
+    let unused = table();
+    let _unused_slot = arena.declare_buffer(unused);
     let buffer = arena.declare_buffer(plane);
     let x = arena.push_var(0);
     let y = arena.push_var(1);
@@ -252,6 +256,7 @@ fn sharing_requires_a_live_tap_of_the_declared_table() {
     let blend = arena.push_ternary(OpKind::MulAdd, tap, x, y);
     let sample = Kernel::from_parts(arena, blend);
     assert!(FrameRead::plane(table(), sample.clone(), 1).is_none());
+    assert!(FrameRead::plane(unused, sample.clone(), 1).is_none());
     assert!(FrameRead::plane(plane, sample, 1).is_some());
 }
 

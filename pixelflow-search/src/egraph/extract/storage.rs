@@ -9,7 +9,7 @@ use crate::egraph::{
     CostFunction, CostNode, Declined, EGraph, Vocabulary,
     decision::{Extraction, SearchModel},
 };
-use crate::runtime::tiles::{Bake, FrameRead, cache_cost::Inputs, work::Work};
+use crate::runtime::tiles::{Arm, Bake, FrameRead, cache_cost::Inputs, work::Work};
 use pixelflow_ir::{ExprArena, ExprData, ExprId, KernelKey, KernelStore, LatticeShape, Term};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -854,6 +854,73 @@ impl crate::runtime::tiles::FramePrices<'_> {
     }
 }
 
+/// The same polarity orders the reader, its charges and the exact leaf.
+struct BoundGuard {
+    mask: ExprId,
+    direct: ExprId,
+    sample_on: Arm,
+}
+
+impl BoundGuard {
+    // Swapping is its own inverse. Convert sample/direct to yes/no and back.
+    fn order<T>(&self, left: T, right: T) -> [T; 2] {
+        match self.sample_on {
+            Arm::Then => [left, right],
+            Arm::Else => [right, left],
+        }
+    }
+
+    fn exact_leaf(&self, reader: &mut ENode, exact: EClassId) {
+        let [_, yes, no] = reader.children_slice_mut() else {
+            panic!("malformed guarded reconstruction");
+        };
+        let [_, direct] = self.order(yes, no);
+        *direct = exact;
+    }
+
+    /// Reduce only the private work of the exact arm by the guard estimate.
+    /// The mask and taps already participate in shared physical pricing.
+    fn exact_price(&self, arena: &ExprArena, model: &SearchModel) -> usize {
+        let mask = arena.at(self.mask);
+        let mut required = mask.dag().side_table(false);
+        for node in mask.descendants() {
+            required[node] = true;
+        }
+        let cost = arena
+            .at(self.direct)
+            .descendants()
+            .filter(|&node| !required[node])
+            .try_fold(0usize, |total, node| {
+                total.checked_add(model.costs.cost(node.kind()))
+            })
+            .expect("exact arm cost overflow");
+        let [yes, no] = self.order(0, cost);
+        usize::try_from(model.materialization_cost(Inputs {
+            residual: model.costs.extraction().arms(yes, no) as u128,
+            ..Inputs::default()
+        }))
+        .expect("exact arm price overflow")
+    }
+}
+
+impl FrameRead {
+    /// Only the bound site can supply the original expression and its captures.
+    fn bind(&self, arena: &mut ExprArena, source: Term<'_>) -> (ExprId, Option<BoundGuard>) {
+        let sample = arena.splice_term(self.read.term());
+        let Some((mask, sample_on)) = &self.guard else {
+            return (sample, None);
+        };
+        let guard = BoundGuard {
+            mask: arena.splice_term(mask.term()),
+            direct: arena.splice_term(source),
+            sample_on: *sample_on,
+        };
+        let [yes, no] = guard.order(sample, guard.direct);
+        let root = arena.push_ternary(OpKind::If, guard.mask, yes, no);
+        (root, Some(guard))
+    }
+}
+
 /// One physical projection is incident to two shared resources. Other
 /// projections at this address reuse the taps' coordinates. Other addresses
 /// reading this declaration reuse the table, including its setup.
@@ -1072,16 +1139,7 @@ pub(crate) fn frame(
         } else if let Some(bake) = recipe {
             filtered += 1;
             let mut a = ExprArena::new();
-            let sample = a.splice_term(bake.read.term());
-            let guard = bake.agreement.as_ref().map(|mask| {
-                let mask = a.splice_term(mask.term());
-                let direct = a.splice_term(arena.term(id));
-                (mask, direct)
-            });
-            let r = match guard {
-                Some((mask, direct)) => a.push_ternary(OpKind::If, mask, sample, direct),
-                None => sample,
-            };
+            let (r, guard) = bake.bind(&mut a, arena.term(id));
             if let Some(decl) = bake.table {
                 // Reconstruction is authorized only in the physical phase.
                 // Keep the real read DAG so both the warp and the interpolation
@@ -1106,50 +1164,20 @@ pub(crate) fn frame(
                 let mut address = Vec::new();
                 let mut reader = make(a.at(r));
                 let mut entry = result;
-                if let Some((mask, direct)) = guard {
-                    let [mask, sample, direct] = [mask, sample, direct].map(|v| a.at(v));
-                    // Keep the mask and all taps in the graph. Charge the
-                    // exact arm only for its work beyond the shared test.
-                    let mut required = mask.dag().side_table(false);
-                    for v in mask.descendants() {
-                        required[v] = true;
-                    }
-                    let units = direct
-                        .descendants()
-                        .filter(|&v| !required[v])
-                        .try_fold(0u128, |total, v| {
-                            total.checked_add(model.costs.cost(v.kind()) as u128)
-                        })
-                        .expect("exact arm cost overflow");
+                if let Some(g) = guard {
                     let key = a.term(r).key();
                     assert!(
                         fallback.insert(key, id).is_none(),
                         "ambiguous guarded direct arm"
                     );
-                    // Physical extraction sums integrated charges from both
-                    // arms. Apply the existing guard estimate to this private
-                    // work before integrating it. The shared test and taps
-                    // remain fully charged, even when another use needs them.
-                    let residual = usize::try_from(units).expect("exact arm work overflow");
-                    let price = usize::try_from(model.materialization_cost(Inputs {
-                        residual: model.costs.extraction().arms(0, residual) as u128,
-                        ..Inputs::default()
-                    }))
-                    .expect("exact arm price overflow");
+                    let price = g.exact_price(&a, model);
                     assert!(
                         prices.fallback.insert(key, price).is_none(),
                         "duplicate exact arm"
                     );
                     graph.admit_unit(key, scope);
                     let exact = graph.add(ENode::Ref { key });
-                    reader = ENode::apply(
-                        OpKind::If,
-                        &[
-                            nodes[mask].expect("guard"),
-                            nodes[sample].expect("blend"),
-                            exact,
-                        ],
-                    );
+                    g.exact_leaf(&mut reader, exact);
                     entry = graph.add(reader);
                     if std::env::var_os("PF_PATH_AUDIT").is_some() {
                         eprintln!("BODY_GUARD {id:?} {:?} {price}", decl.id);
@@ -1174,7 +1202,7 @@ pub(crate) fn frame(
                             ..Inputs::default()
                         });
                         taps.push((
-                            make(n),
+                            if n == a.at(r) { reader } else { make(n) },
                             usize::try_from(cost).expect("filtered read price overflow"),
                         ));
                     }
@@ -1814,6 +1842,91 @@ mod coordinate_storage_tests {
         }
     }
 
+    #[test]
+    fn reversed_guards_keep_the_same_demand_exact_arm_and_eligibility() {
+        use crate::runtime::tiles::Gate;
+        use pixelflow_ir::Uniform;
+        let clock = Uniform::new(0.);
+        let shift = clock.kernel();
+        let row = Kernel::y().sub(&shift);
+        let direct = Kernel::x().atan2(&row).sin();
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(direct.term());
+        let decl = BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 64,
+            height: 64,
+        };
+        let mut a = ExprArena::new();
+        let buffer = a.declare_buffer(decl);
+        let x = a.push_var(0);
+        let y = a.splice_term(row.term());
+        let tap = a.push_gather(buffer, x, y);
+        let sample = Kernel::from_parts(a, tap);
+        let compare = |mask: Kernel, side: Arm, model: &SearchModel| {
+            let read = FrameRead::plane(decl, sample.clone(), 1)
+                .expect("declared sample")
+                .guarded(mask, side);
+            frame(
+                LinkedFrame {
+                    arena: &arena,
+                    root,
+                    edges: &Edges::new(&arena, model),
+                },
+                FramePrices {
+                    extent: [64, 64],
+                    frames: core::num::NonZeroU32::MIN,
+                    model,
+                },
+                FrameOffers {
+                    offers: &BTreeMap::from([(root, Some(read))]),
+                    projections: &BTreeMap::new(),
+                    cells: &BTreeMap::new(),
+                    persistent: &BTreeMap::new(),
+                    baked: &[],
+                    updates: &[],
+                },
+            )
+            .expect("guarded frame")
+        };
+        for (price, cached) in [(1, true), (1_000_000, false)] {
+            let mut model = SearchModel::default()
+                .reweighted([(("calls.materialize", "read"), price)])
+                .expect("registered read price");
+            model.costs.set_cost(OpKind::Sin, 10_000);
+            model.costs.set_cost(OpKind::Gt, 1);
+            model.costs.set_cost(OpKind::Le, 1);
+            let zero = Kernel::constant(0.);
+            let normal = compare(shift.gt(&zero), Arm::Then, &model);
+            let reversed = compare(shift.le(&zero), Arm::Else, &model);
+            assert_eq!(normal.rank, reversed.rank);
+            for (choice, side) in [(normal, Arm::Then), (reversed, Arm::Else)] {
+                assert_eq!(choice.selected.contains(&Storage::Plane(root)), cached);
+                assert!(choice.slots.is_empty());
+                let term = choice.arena.term(choice.root);
+                if !cached {
+                    assert_eq!(term.canonical(), direct.term().canonical());
+                    continue;
+                }
+                assert_eq!(term.node().kind(), OpKind::If);
+                let [mask, yes, no] = *term.node().kids() else {
+                    panic!("guard arity")
+                };
+                let (sampled, exact) = match side {
+                    Arm::Then => (yes, no),
+                    Arm::Else => (no, yes),
+                };
+                assert_eq!(term.at(sampled).canonical(), sample.term().canonical());
+                assert_eq!(term.at(exact).canonical(), direct.term().canonical());
+                let gate =
+                    Gate::project(term.at(mask), side, &[clock.decl()]).expect("sample demand");
+                for time in [-1., 0., 1.] {
+                    assert_eq!(gate.admits(&[time]), time > 0.);
+                }
+            }
+        }
+    }
+
     enum SharedResource {
         Plane,
         Producer,
@@ -1821,7 +1934,7 @@ mod coordinate_storage_tests {
 
     /// Compare two mapped uses of a shared plane, or two projections that
     /// share a direct producer. These have opposite coordinated improvements.
-    fn filtered_pair(shared: SharedResource, setup: u128, enabled: [bool; 2]) -> usize {
+    fn filtered_pair(shared: SharedResource, setup: u128, enabled: [bool; 2]) -> FrameChoice {
         let declaration = || BufferDecl {
             id: BufferIdentity::mint(),
             width: 128,
@@ -1861,8 +1974,13 @@ mod coordinate_storage_tests {
             let b = read.push_gather(slot, j, zero);
             let t = read.push_binary(OpKind::Sub, c, i);
             let delta = read.push_binary(OpKind::Sub, b, a);
-            let offset = read.push_binary(OpKind::Mul, t, delta);
-            let r = read.push_binary(OpKind::Add, a, offset);
+            // Both spellings must keep the same backing resource live.
+            let r = if roots.len() == 1 {
+                let offset = read.push_binary(OpKind::Mul, t, delta);
+                read.push_binary(OpKind::Add, a, offset)
+            } else {
+                read.push_ternary(OpKind::MulAdd, t, delta, a)
+            };
             assert!(
                 offers
                     .insert(
@@ -1875,6 +1993,7 @@ mod coordinate_storage_tests {
         let root = arena.push_binary(OpKind::Add, roots[0], roots[1]);
         let mut model = SearchModel::default();
         for op in [
+            OpKind::MulAdd,
             OpKind::Mul,
             OpKind::Add,
             OpKind::Sub,
@@ -1886,9 +2005,7 @@ mod coordinate_storage_tests {
             model.costs.set_cost(op, 1);
         }
         model.costs.set_cost(OpKind::Sin, 100);
-        let FrameChoice {
-            selected: choices, ..
-        } = frame(
+        let result = frame(
             LinkedFrame {
                 arena: &arena,
                 root,
@@ -1909,24 +2026,43 @@ mod coordinate_storage_tests {
             },
         )
         .expect("filtered choices");
-        choices.len()
+        assert!(
+            result.slots.is_empty(),
+            "plane readers must expose their taps"
+        );
+        if result.selected.len() == 2 && matches!(shared, SharedResource::Plane) {
+            let nodes = || result.arena.at(result.root).descendants();
+            assert_eq!(nodes().filter(|n| n.kind() == OpKind::Gather).count(), 4);
+            assert_eq!(nodes().filter(|n| n.kind() == OpKind::MulAdd).count(), 1);
+            assert_eq!(result.arena.buffers(), &[first]);
+        }
+        result
     }
 
     #[test]
     fn two_warps_share_one_filtered_setup_only_when_both_switch() {
         // 150 is more than one direct evaluation (100), less than two.
         for one in [[true, false], [false, true]] {
-            assert_eq!(filtered_pair(SharedResource::Plane, 150, one), 0);
+            assert!(
+                filtered_pair(SharedResource::Plane, 150, one)
+                    .selected
+                    .is_empty()
+            );
         }
-        assert_eq!(filtered_pair(SharedResource::Plane, 150, [true; 2]), 2);
-        assert_eq!(filtered_pair(SharedResource::Plane, 250, [true; 2]), 0);
+        let both = |price| filtered_pair(SharedResource::Plane, price, [true; 2]);
+        let [a, b] = [150, 151].map(both);
+        assert_eq!(a.selected.len(), 2);
+        assert_eq!(b.selected.len(), 2);
+        assert_eq!(b.rank - a.rank, 64 * 64 * SCALE as u128, "one plane setup");
+        assert!(both(250).selected.is_empty());
     }
 
     #[test]
     fn material_outputs_can_recover_their_shared_direct_producer() {
         // A single setup of 70 beats the shared sine, but two setups
         // cost more than recomputing the sine once for both outputs.
-        assert_eq!(filtered_pair(SharedResource::Producer, 70, [true; 2]), 0);
-        assert_eq!(filtered_pair(SharedResource::Producer, 20, [true; 2]), 2);
+        let both = |price| filtered_pair(SharedResource::Producer, price, [true; 2]);
+        assert!(both(70).selected.is_empty());
+        assert_eq!(both(20).selected.len(), 2);
     }
 }

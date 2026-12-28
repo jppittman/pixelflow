@@ -184,7 +184,9 @@ The direct path uses the same operation and operand prices as row search. Physic
 
 A guarded specialization is a distinct root. It wins on strictly lower cost even when folding removed every table. The schedule keeps its selected residual and recipes together. [Binding](../pixelflow-graphics/src/render/packed.rs) checks the guard once per frame. Independent producers and the residual still have separate executable row jobs. The explicit frontier quotation and low-level application APIs remain available to their callers. The packed scene path does not run them to revise the frame decision.
 
-The score is an estimate. A filtered read includes its own coordinate work and setup. Different coordinates reading the same plane can each be charged setup even though the runtime allocates one plane. Outside demand is measured on the original graph, so jointly dropping several outside readers can release more work than a local comparison predicts.
+[FrameRead](../pixelflow-search/src/runtime/tiles/frontier.rs) names the backing plane and a live sample. The producer may restrict sampling to either side of a mask. [Physical extraction](../pixelflow-search/src/egraph/extract/storage.rs) supplies the exact arm from the bound site, keeps the actual tap DAG and charges setup once on the shared buffer. Two addresses can share that setup even when one blend is fused. An opaque application quote grants no permission to decompose its expression.
+
+Setup uses the largest amortized price proposed for a declaration. Outside demand is measured on the original graph, so jointly dropping several outside readers can release more work than a local comparison predicts.
 
 Exact producers retain partial edge tiles. Only local reconstruction recipes can extend their grid at a tile boundary. When a single plan selects both, each recipe uses its own edge contract. The explicit temporal API still extracts temporal alternatives. The packed frame path evaluates guard candidates on the linked expression and compares complete plans.
 

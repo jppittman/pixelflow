@@ -385,7 +385,7 @@ impl<'a> Plan<'a> {
         let guards = matches!(mode, Placement::Frame);
         use super::manifold::DiscreteParam;
         use pixelflow_search::runtime::tiles::{
-            Bake, FrameRead, LinkedCall, LinkedFrame, tabulation_cost_with_search,
+            Arm, FrameRead, LinkedCall, LinkedFrame, tabulation_cost_with_search,
         };
         assert!(!extent.contains(&0), "empty drawable");
         // Physical offers and their guards must refer to one certified
@@ -662,19 +662,12 @@ impl<'a> Plan<'a> {
                         let (local, r) = local.compact(r);
                         Kernel::from_parts(local, r)
                     };
-                    let sample = warp(read);
+                    let read = FrameRead::plane(table, warp(read), setup)
+                        .expect("filtered sample lost its declared plane");
                     let read = match agreement {
-                        Some(mask) => FrameRead::guarded(
-                            table,
-                            Bake {
-                                read: sample,
-                                setup,
-                            },
-                            warp(mask),
-                        ),
-                        None => FrameRead::plane(table, sample, setup),
+                        Some(mask) => read.guarded(warp(mask), Arm::Then),
+                        None => read,
                     };
-                    let Some(read) = read else { continue };
                     seen.insert(site.result);
                     out.push((site.result, read));
                 }
