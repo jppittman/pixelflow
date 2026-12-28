@@ -39,7 +39,7 @@ main actor on a dedicated thread.
 [In-module integration tests](mod.rs) run child output and exit,
 round-trip data, pre-bind resize and writes, and blocked-reader shutdown.
 [Actor probes](../../../tests/actor_roundtrip_tests.rs) assert resize
-priority and multi-producer delivery. See the [lane rule](../../../../desloppify/rules/actor-lane-choice.json).
+priority and multi-producer delivery.
 
 ## Behind
 December 2026. Shutdown is immediate and can leave writes undelivered.
