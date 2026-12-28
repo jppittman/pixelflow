@@ -92,6 +92,12 @@ pub enum MinPlus {}
 pub enum Gf2 {}
 /// OR of ANDs, independently for every bit in the word.
 pub enum Boolean {}
+/// Signed 4-byte dot-product contraction (`i8 × i8 → i32`, ARM `SDOT`).
+pub enum DotSigned {}
+/// Unsigned 4-byte dot-product contraction (`u8 × u8 → u32`, ARM `UDOT`).
+pub enum DotUnsigned {}
+/// Mixed unsigned×signed 4-byte dot-product contraction (`u8 × i8 → i32`, x86 `VPDPBUSD`).
+pub enum DotUnsignedSigned {}
 /// Eight shared indices per term. The left operand holds eight columns,
 /// the right operand four independent eight-bit vectors.
 pub struct Blocks<A>(PhantomData<A>);
@@ -119,6 +125,20 @@ algebra!(
     true,
     BitMatrix::or_of_ands
 );
+
+fn idot_term(a: &Bits, b: &Bits) -> Int {
+    a.idot(b, &Int::constant(0))
+}
+fn udot_term(a: &Bits, b: &Bits) -> Int {
+    a.udot(b, &Int::constant(0))
+}
+fn uidot_term(a: &Bits, b: &Bits) -> Int {
+    a.uidot(b, &Int::constant(0))
+}
+
+algebra!(DotSigned, Bits, Bits, Int, ISUM, true, idot_term);
+algebra!(DotUnsigned, Bits, Bits, Int, ISUM, true, udot_term);
+algebra!(DotUnsignedSigned, Bits, Bits, Int, ISUM, true, uidot_term);
 
 /// Number of consecutive terms in one body of the shared-index loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

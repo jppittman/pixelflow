@@ -236,3 +236,64 @@ fn procedural_matmul_composes_without_a_buffer() {
         }
     }
 }
+
+#[test]
+fn byte_dot_product_contractions_match_exact_arithmetic() {
+    use pixelflow_ir::contraction::{Domain, DotSigned, DotUnsigned, DotUnsignedSigned};
+    use pixelflow_ir::{Bits, Kernel, LatticeShape};
+
+    let a_word: u32 = 0xFF80_7F01;
+    let b_word: u32 = 0xFE81_80FF;
+    let inner = 7u32;
+
+    let domain = Domain {
+        shape: LatticeShape::POINT,
+        inner,
+    };
+    let lhs = |_: &Kernel| Bits::constant(a_word);
+    let rhs = |_: &Kernel| Bits::constant(b_word);
+
+    fn run<A: pixelflow_ir::contraction::Algebra>(c: &Contraction<A>) -> i32 {
+        let linked = jit_cache::compile_contraction(c).unwrap();
+        let origin = [0f32; 2];
+        let ctx = [origin.as_ptr(), origin.as_ptr()];
+        let mut out = [0f32; 1];
+        // SAFETY: no parameters, two origin values, 1x1 point output.
+        unsafe {
+            linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
+        }
+        out[0].to_bits() as i32
+    }
+
+    let signed_term: i32 = a_word
+        .to_le_bytes()
+        .into_iter()
+        .zip(b_word.to_le_bytes())
+        .map(|(a, b)| i32::from(a as i8) * i32::from(b as i8))
+        .sum();
+    let unsigned_term: i32 = a_word
+        .to_le_bytes()
+        .into_iter()
+        .zip(b_word.to_le_bytes())
+        .map(|(a, b)| i32::from(a) * i32::from(b))
+        .sum();
+    let mixed_term: i32 = a_word
+        .to_le_bytes()
+        .into_iter()
+        .zip(b_word.to_le_bytes())
+        .map(|(a, b)| i32::from(a) * i32::from(b as i8))
+        .sum();
+
+    assert_eq!(
+        run(&Contraction::<DotSigned>::contract(domain, lhs, rhs)),
+        signed_term.wrapping_mul(inner as i32)
+    );
+    assert_eq!(
+        run(&Contraction::<DotUnsigned>::contract(domain, lhs, rhs)),
+        unsigned_term.wrapping_mul(inner as i32)
+    );
+    assert_eq!(
+        run(&Contraction::<DotUnsignedSigned>::contract(domain, lhs, rhs)),
+        mixed_term.wrapping_mul(inner as i32)
+    );
+}
