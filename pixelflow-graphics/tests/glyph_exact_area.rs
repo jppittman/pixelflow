@@ -4,14 +4,10 @@
 //! outline's control points, the area of each texel the glyph covers —
 //! `min(|∫∫_texel w|, 1)` for the non-zero winding number `w`, FreeType's
 //! coverage (see that module for why the clamp is the accepted meaning where
-//! contours overlap). This file measures two renderers against it: the
-//! path a frame draws from today, [`GlyphAtlas`] tiles baked at texel
-//! centres, and the one it will draw from, each glyph drawn by its piece
-//! count's program over its block ([`FontPrograms`],
-//! docs/language/2026-09-25-the-language-is-kernel.md C1). Every check of a
-//! renderer below runs on both. The units test
-//! ([`a_program_of_glyph_units_draws_each_glyph`]) checks neither: it pins
-//! the optimizer's units through a program of glyphs that is not a font.
+//! contours overlap). This file measures the production path a frame draws
+//! from: [`GlyphAtlas`] tiles baked at texel centres via `loop_blinn::glyph`.
+//! The units test ([`a_program_of_glyph_units_draws_each_glyph`]) pins the
+//! optimizer's units through a program of glyphs.
 //!
 //! ## The statistic
 //!
@@ -92,9 +88,7 @@ mod exact_area;
 
 use exact_area::{Grid, Piece, Point, coverage, screen_pieces, signed_area};
 use pixelflow_core::{Kernel, Lattice, Manifold, Uniform};
-use pixelflow_graphics::fonts::{
-    Contour, Font, FontPrograms, GlyphAtlas, GlyphRows, Outline, Segment, loop_blinn,
-};
+use pixelflow_graphics::fonts::{Contour, Font, GlyphAtlas, Outline, Segment, loop_blinn};
 use std::sync::OnceLock;
 
 const FONT_DATA: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
@@ -216,30 +210,15 @@ fn measure(ours: &[f64], exact: &[f64], width: usize) -> Stat {
     stat
 }
 
-/// Who draws the tiles measured.
-#[derive(Clone, Copy, Debug)]
-enum Renderer {
-    /// [`GlyphAtlas`] tiles: what a frame draws from today.
-    Atlas,
-    /// Each glyph by its piece count's program over its block
-    /// ([`FontPrograms`]): what a frame will draw from.
-    Programs,
-}
-
-/// Every printable ASCII glyph at every size, as `renderer` draws it,
+/// Every printable ASCII glyph at every size, as [`GlyphAtlas`] draws it,
 /// measured once per process.
-fn measurements(renderer: Renderer) -> &'static [(char, usize, Stat)] {
+fn measurements() -> &'static [(char, usize, Stat)] {
     static BY_THE_ATLAS: OnceLock<Vec<(char, usize, Stat)>> = OnceLock::new();
-    static BY_THE_PROGRAMS: OnceLock<Vec<(char, usize, Stat)>> = OnceLock::new();
-    let measured = match renderer {
-        Renderer::Atlas => &BY_THE_ATLAS,
-        Renderer::Programs => &BY_THE_PROGRAMS,
-    };
-    measured.get_or_init(|| {
+    BY_THE_ATLAS.get_or_init(|| {
         let font = Font::parse(FONT_DATA).expect("parse font");
         let mut out = Vec::new();
         for size in SIZES {
-            let mut draw = tiles(renderer, &font, size);
+            let mut draw = tiles(&font, size);
             for ch in ' '..='~' {
                 let ours = draw(ch);
                 let pieces = screen_pieces(&font, ch, size as f64);
@@ -259,45 +238,19 @@ fn measurements(renderer: Renderer) -> &'static [(char, usize, Stat)] {
     })
 }
 
-/// `renderer`'s tile of each glyph at `size` px, in texel order.
-fn tiles<'f>(
-    renderer: Renderer,
-    font: &'f Font,
-    size: usize,
-) -> Box<dyn FnMut(char) -> Vec<f64> + 'f> {
-    match renderer {
-        Renderer::Atlas => {
-            let mut atlas = GlyphAtlas::new(size as f32, 1.0, 128);
-            assert_eq!(atlas.tile_px(), size, "a tile is one texel per pixel");
-            atlas.warm(font, ' '..='~');
-            let buffer = atlas.buffer();
-            Box::new(move |ch| {
-                let (u, v) = atlas.uv(font, ch);
-                let (u, v) = (u as usize, v as usize);
-                (0..size * size)
-                    .map(|k| f64::from(buffer[(v + k / size) * atlas.width() + u + k % size]))
-                    .collect()
-            })
-        }
-        Renderer::Programs => {
-            let side = u32::try_from(size).expect("a tile's side fits a u32");
-            let mut programs = FontPrograms::new([side, side]);
-            Box::new(move |ch| {
-                let id = font
-                    .cmap_lookup(ch)
-                    .unwrap_or_else(|| panic!("the font has no glyph for {ch:?}"));
-                let outline = font
-                    .outline_scaled_by_id(id, size as f32)
-                    .unwrap_or_else(|| panic!("the font has no outline for {ch:?}"));
-                programs
-                    .draw(&GlyphRows::of(&outline))
-                    .into_buffer()
-                    .into_iter()
-                    .map(f64::from)
-                    .collect()
-            })
-        }
-    }
+/// [`GlyphAtlas`]'s tile of each glyph at `size` px, in texel order.
+fn tiles<'f>(font: &'f Font, size: usize) -> Box<dyn FnMut(char) -> Vec<f64> + 'f> {
+    let mut atlas = GlyphAtlas::new(size as f32, 1.0, 128);
+    assert_eq!(atlas.tile_px(), size, "a tile is one texel per pixel");
+    atlas.warm(font, ' '..='~');
+    let buffer = atlas.buffer();
+    Box::new(move |ch| {
+        let (u, v) = atlas.uv(font, ch);
+        let (u, v) = (u as usize, v as usize);
+        (0..size * size)
+            .map(|k| f64::from(buffer[(v + k / size) * atlas.width() + u + k % size]))
+            .collect()
+    })
 }
 
 /// The statistic is over the tile, so ink the tile clips would be error
@@ -555,16 +508,11 @@ fn the_renderer_and_the_reference_share_a_pixel() {
     let ours = glyph
         .bake(&centred, Lattice::frame(width, height))
         .into_buffer();
-    let by_its_program = FontPrograms::new(
-        [width, height].map(|side| u32::try_from(side).expect("a tile's side fits a u32")),
-    )
-    .draw(&GlyphRows::of(&outline))
-    .into_buffer();
     let exact = signed_area(
         &exact_area::pieces(&outline, |[x, y]| [f64::from(x), f64::from(y)]),
         Grid { width, height },
     );
-    for (k, ((&o, &p), &e)) in ours.iter().zip(&by_its_program).zip(&exact).enumerate() {
+    for (k, (&o, &e)) in ours.iter().zip(&exact).enumerate() {
         let (i, j) = (k % width, k / width);
         assert!(
             e == 0.0 || e == 1.0,
@@ -573,10 +521,6 @@ fn the_renderer_and_the_reference_share_a_pixel() {
         assert!(
             f64::from(o) == e,
             "texel ({i}, {j}): renderer {o}, exact {e}"
-        );
-        assert!(
-            f64::from(p) == e,
-            "texel ({i}, {j}): its program {p}, exact {e}"
         );
     }
 }
@@ -597,29 +541,9 @@ fn the_renderer_and_the_reference_share_a_pixel() {
 /// 12% at 32 px, and no texel outside them misses its end.
 #[test]
 fn between_the_snaps_every_texel_is_its_area() {
-    assert_between_the_snaps_every_texel_is_its_area(Renderer::Atlas);
-}
-
-/// Everything the atlas's tiles are held to above and below, for the texels
-/// each glyph's program draws: the bound between the snaps, the ratchet, held
-/// to the same rows since a glyph's program draws the builder's pixels to the
-/// closed form's bound (`fonts/loop_blinn/program/tests.rs`), far inside
-/// [`PLATFORM_NOISE`], and where the ink is.
-///
-/// One test, not one per claim: they read one set of measurements, which
-/// costs a compile per piece count and size, and nextest runs each `#[test]`
-/// in a process of its own, where three tests measured it three times.
-#[test]
-fn the_programs_draw_what_the_atlas_is_held_to() {
-    assert_between_the_snaps_every_texel_is_its_area(Renderer::Programs);
-    assert_no_worse_than_the_baseline(Renderer::Programs);
-    assert_agree_on_where_the_ink_is(Renderer::Programs);
-}
-
-fn assert_between_the_snaps_every_texel_is_its_area(renderer: Renderer) {
     let mut failures = Vec::new();
     let mut worst = SIZES.map(|size| (0.0f64, ' ', size));
-    for &(ch, size, stat) in measurements(renderer) {
+    for &(ch, size, stat) in measurements() {
         let at_size = worst
             .iter_mut()
             .find(|w| w.2 == size)
@@ -629,30 +553,27 @@ fn assert_between_the_snaps_every_texel_is_its_area(renderer: Renderer) {
         }
         if stat.between_snaps > 1.0 {
             failures.push(format!(
-                "{renderer:?}, {ch:?}@{size}: a texel between the snaps is off by {:.2}× the \
+                "{ch:?}@{size}: a texel between the snaps is off by {:.2}× the \
                  closed form's bound",
                 stat.between_snaps
             ));
         }
         if stat.unsnapped_ends > 0 {
             failures.push(format!(
-                "{renderer:?}, {ch:?}@{size}: {} texel(s) clear of a snap read neither 0 nor 1",
+                "{ch:?}@{size}: {} texel(s) clear of a snap read neither 0 nor 1",
                 stat.unsnapped_ends
             ));
         }
     }
     for (ratio, ch, size) in worst {
-        eprintln!(
-            "{renderer:?}, {size} px: worst texel between the snaps {ratio:.3}× the bound ({ch:?})"
-        );
+        eprintln!("{size} px: worst texel between the snaps {ratio:.3}× the bound ({ch:?})");
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// `glyphs` under a balanced tree of `if id < k`, `first` being the id of
 /// `glyphs[0]`: a program of units to pin units by (§4 O1 of
-/// docs/language/2026-09-25-the-language-is-kernel.md). The font itself is
-/// not one: it is one program per piece count ([`FontPrograms`]).
+/// docs/language/2026-09-25-the-language-is-kernel.md).
 fn id_tree(id: &Kernel, glyphs: &[Kernel], first: usize) -> Kernel {
     if glyphs.len() == 1 {
         return glyphs[0].clone();
@@ -751,11 +672,7 @@ fn a_program_of_glyph_units_draws_each_glyph() {
 /// The ratchet. See the module docs.
 #[test]
 fn todays_renderer_is_no_worse_than_its_baseline() {
-    assert_no_worse_than_the_baseline(Renderer::Atlas);
-}
-
-fn assert_no_worse_than_the_baseline(renderer: Renderer) {
-    let measured = measurements(renderer);
+    let measured = measurements();
     let mut worse = Vec::new();
     let mut table = String::new();
     for &(ch, size, stat) in measured {
@@ -785,10 +702,10 @@ fn assert_no_worse_than_the_baseline(renderer: Renderer) {
             ));
         }
     }
-    eprintln!("{renderer:?}, measured (glyph, size, E_max, E_mean, N₀.₁):\n{table}");
+    eprintln!("measured (glyph, size, E_max, E_mean, N₀.₁):\n{table}");
     assert!(
         worse.is_empty(),
-        "{renderer:?}: coverage got worse against the exact area:\n{}",
+        "coverage got worse against the exact area:\n{}",
         worse.join("\n")
     );
 }
@@ -803,14 +720,10 @@ fn assert_no_worse_than_the_baseline(renderer: Renderer) {
 /// thirty and ten times above the measurement: a half-texel slip reads 0.5.
 #[test]
 fn the_renderer_and_the_reference_agree_on_where_the_ink_is() {
-    assert_agree_on_where_the_ink_is(Renderer::Atlas);
-}
-
-fn assert_agree_on_where_the_ink_is(renderer: Renderer) {
     const SYSTEMATIC: f64 = 0.001;
     const ANY_GLYPH: f64 = 0.01;
     for size in SIZES {
-        let inked: Vec<Stat> = measurements(renderer)
+        let inked: Vec<Stat> = measurements()
             .iter()
             .filter(|(_, s, stat)| *s == size && stat.inked > 0)
             .map(|&(_, _, stat)| stat)
@@ -822,20 +735,20 @@ fn assert_agree_on_where_the_ink_is(renderer: Renderer) {
             .iter()
             .map(|s| s.centroid_shift[0].abs().max(s.centroid_shift[1].abs()))
             .fold(0.0, f64::max);
-        eprintln!("{renderer:?}, {size} px: mean centroid shift {mean:?}, worst glyph {worst}");
+        eprintln!("{size} px: mean centroid shift {mean:?}, worst glyph {worst}");
         for (axis, mean) in mean.into_iter().enumerate() {
             assert!(
                 mean.abs() <= SYSTEMATIC,
-                "{renderer:?}, {size} px: ink sits {mean} px off the reference's on axis {axis}, on average"
+                "{size} px: ink sits {mean} px off the reference's on axis {axis}, on average"
             );
         }
-        for (ch, s, stat) in measurements(renderer) {
+        for (ch, s, stat) in measurements() {
             let shift = stat.centroid_shift[0]
                 .abs()
                 .max(stat.centroid_shift[1].abs());
             assert!(
                 *s != size || shift <= ANY_GLYPH,
-                "{renderer:?}, {ch:?}@{size}: ink sits {shift} px off the reference's"
+                "{ch:?}@{size}: ink sits {shift} px off the reference's"
             );
         }
     }

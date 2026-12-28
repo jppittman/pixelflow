@@ -473,47 +473,10 @@ pub fn troupe(input: TokenStream) -> TokenStream {
 // ports! — the output word and its wiring
 // ────────────────────────────────────────────────────────────────────────────
 
-/// How one output port is delivered.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PortKind {
-    /// Parks the actor when the target is full. The only kind that reaches the wiring — every
-    /// port parks, so this is also every port's default.
-    Blocking,
-    /// Addressed to the actor itself. Never reaches the wiring — the scheduler lifts it into
-    /// the continuation slot.
-    SelfPort,
-}
-
-/// One declared port: field name, message type, delivery.
+/// One declared port: field name, message type.
 struct Port {
     name: String,
     ty: String,
-    kind: PortKind,
-}
-
-/// Parse `[self]`, defaulting to a blocking port.
-///
-/// `[drop]` is a named, deliberate compile-time panic rather than silently accepted or a
-/// confusing parse error: droppable ports have no production user, the one real shedding
-/// instance in the runtime was a bypass of this very macro (a hand-rolled `try_send`, not a
-/// declared `[drop]` port), and every port now parks (see
-/// `docs/runtime/actor-scheduler-mealy-transducer.md` §7.2).
-fn parse_port_kind(group_str: &str, port: &str) -> PortKind {
-    let mut kind = PortKind::Blocking;
-    for part in group_str.split(',') {
-        match part.trim() {
-            "drop" => panic!(
-                "ports! `{port}`: droppable ports are gone; every port parks. \
-                 See docs/runtime/actor-scheduler-mealy-transducer.md §7.2."
-            ),
-            "self" => kind = PortKind::SelfPort,
-            "" => {}
-            other => {
-                panic!("unknown port attribute `{other}` on port `{port}` (expected `self`)")
-            }
-        }
-    }
-    kind
 }
 
 /// Generates an actor's output word and the wiring that delivers it.
@@ -529,9 +492,8 @@ fn parse_port_kind(group_str: &str, port: &str) -> PortKind {
 /// ```text
 /// ports! {
 ///     App {
-///         engine: Render,        // parks the actor when full — the only delivery kind
+///         engine: Render,
 ///         write: Echo,
-///         again: u32 [self],     // continuation: goes to the slot, not the wiring
 ///     }
 /// }
 /// ```
@@ -540,18 +502,15 @@ fn parse_port_kind(group_str: &str, port: &str) -> PortKind {
 ///
 /// - `pub struct AppOut` — one `Option<T>` per port, `#[derive(Default)]` for the silent
 ///   transition.
-/// - `pub struct AppWiring` — one `SpscSender<T>` per *deliverable* port. A `[self]` port has
-///   no field here, because it never travels through the wiring.
+/// - `pub struct AppWiring` — one `SpscSender<T>` per port. Every port parks the actor when its
+///   target is full.
 /// - `impl Wiring for AppWiring` — `flush` delivering each port via `mealy::send_port` and
 ///   combining the outcomes, so a partial flush falls out: the ports that fit go now, the rest
 ///   wait.
-/// - `impl AppOut::take_continuation` when a `[self]` port is declared, for the scheduler's
-///   `Node::with_continuation` hook.
 ///
 /// # Panics
 ///
-/// At expansion time, on malformed syntax, an unknown port attribute, or more than one
-/// `[self]` port — the continuation slot holds exactly one message.
+/// At expansion time, on malformed syntax or a port attribute. Ports have none.
 #[proc_macro]
 pub fn ports(input: TokenStream) -> TokenStream {
     let mut tokens = input.into_iter().peekable();
@@ -568,20 +527,10 @@ pub fn ports(input: TokenStream) -> TokenStream {
 
     let ports = parse_ports(body, &base);
 
-    let self_ports: Vec<&Port> = ports
-        .iter()
-        .filter(|p| p.kind == PortKind::SelfPort)
-        .collect();
-    assert!(
-        self_ports.len() <= 1,
-        "ports!: `{base}` declares {} `[self]` ports, but the continuation slot holds exactly one",
-        self_ports.len()
-    );
-
-    render_ports(&base, &ports, self_ports.first().copied())
+    render_ports(&base, &ports)
 }
 
-/// Parse the `name: Type [attrs],` list inside the braces.
+/// Parse the `name: Type,` list inside the braces.
 fn parse_ports(body: TokenStream, base: &str) -> Vec<Port> {
     let mut ports: Vec<Port> = Vec::new();
     let mut tokens = body.into_iter().peekable();
@@ -621,15 +570,13 @@ fn parse_ports(body: TokenStream, base: &str) -> Vec<Port> {
             "ports! `{base}`: expected a type after `{name}:`"
         );
 
-        let mut kind = PortKind::Blocking;
-        if let Some(TokenTree::Group(g)) = tokens.peek()
-            && g.delimiter() == Delimiter::Bracket
-        {
-            kind = parse_port_kind(&g.stream().to_string(), &name);
-            tokens.next();
+        if let Some(TokenTree::Group(g)) = tokens.peek() {
+            panic!(
+                "ports! `{base}`: `{name}` has {g}, but ports take no attributes; every port parks"
+            );
         }
 
-        ports.push(Port { name, ty, kind });
+        ports.push(Port { name, ty });
     }
 
     assert!(!ports.is_empty(), "ports! `{base}`: declares no ports");
@@ -637,7 +584,7 @@ fn parse_ports(body: TokenStream, base: &str) -> Vec<Port> {
 }
 
 /// Emit the output word, the wiring, and their impls.
-fn render_ports(base: &str, ports: &[Port], self_port: Option<&Port>) -> TokenStream {
+fn render_ports(base: &str, ports: &[Port]) -> TokenStream {
     let out_name = format!("{base}Out");
     let wiring_name = format!("{base}Wiring");
 
@@ -652,12 +599,7 @@ fn render_ports(base: &str, ports: &[Port], self_port: Option<&Port>) -> TokenSt
         .collect::<Vec<_>>()
         .join("\n");
 
-    let deliverable: Vec<&Port> = ports
-        .iter()
-        .filter(|p| p.kind != PortKind::SelfPort)
-        .collect();
-
-    let wiring_fields = deliverable
+    let wiring_fields = ports
         .iter()
         .map(|p| {
             format!(
@@ -668,7 +610,7 @@ fn render_ports(base: &str, ports: &[Port], self_port: Option<&Port>) -> TokenSt
         .collect::<Vec<_>>()
         .join("\n");
 
-    let sends = deliverable
+    let sends = ports
         .iter()
         .map(|p| {
             format!(
@@ -678,35 +620,6 @@ fn render_ports(base: &str, ports: &[Port], self_port: Option<&Port>) -> TokenSt
         })
         .collect::<Vec<_>>()
         .join("\n");
-
-    // A continuation must have been lifted into the slot before the wiring runs. Assert it
-    // rather than silently delivering nowhere.
-    let self_guard = self_port.map_or_else(String::new, |p| {
-        format!(
-            "        debug_assert!(\n            out.{}.is_none(),\n            \"the `{}` port is a continuation and must not reach the wiring\"\n        );\n",
-            p.name, p.name
-        )
-    });
-
-    let continuation_impl = self_port.map_or_else(String::new, |p| {
-        format!(
-            r#"
-impl {out_name} {{
-    /// Take the `{port}` continuation, for `Node::with_continuation`.
-    ///
-    /// The scheduler calls this before the wiring runs, so a self-addressed message never
-    /// touches a queue and can never block.
-    #[must_use]
-    pub fn take_continuation(&mut self) -> ::core::option::Option<{ty}> {{
-        self.{port}.take()
-    }}
-}}
-"#,
-            out_name = out_name,
-            port = p.name,
-            ty = p.ty
-        )
-    });
 
     format!(
         r#"
@@ -727,12 +640,12 @@ impl ::actor_scheduler::mealy::Wiring for {wiring_name} {{
     type Out = {out_name};
 
     fn flush(&mut self, out: &mut {out_name}) -> ::actor_scheduler::mealy::Flush {{
-{self_guard}        ::actor_scheduler::mealy::all([
+        ::actor_scheduler::mealy::all([
 {sends}
         ])
     }}
 }}
-{continuation_impl}"#,
+"#,
     )
     .parse()
     .expect("ports!: failed to parse generated code")
