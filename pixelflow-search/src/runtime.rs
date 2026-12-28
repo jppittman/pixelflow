@@ -343,28 +343,66 @@ enum Linkage {
     Calls(tiles::invocation::Protocol),
 }
 
-/// A term paired with an optional precomputed [`Canonical`] derived from
-/// the exact same IR value.
-#[derive(Clone, Copy)]
-struct BoundTerm<'a> {
-    term: Term<'a>,
-    canonical: Option<&'a Canonical>,
-}
+// Only this module can attach a cached canonical form to a term. Every
+// client, including the tile and product searches, passes the two together.
+mod bound {
+    use super::{Canonical, Kernel, Term};
+    use std::borrow::Cow;
 
-impl<'a> BoundTerm<'a> {
-    fn new(term: Term<'a>) -> Self {
-        Self {
-            term,
-            canonical: None,
+    #[derive(Clone, Copy)]
+    pub(super) struct BoundTerm<'a> {
+        term: Term<'a>,
+        cached: Option<&'a Canonical>,
+    }
+
+    impl<'a> BoundTerm<'a> {
+        pub(super) fn new(term: Term<'a>) -> Self {
+            Self { term, cached: None }
+        }
+
+        pub(super) fn from_kernel(kernel: &'a Kernel) -> Self {
+            let term = kernel.term();
+            let cached = (!term.node().names_a_kernel()).then(|| &kernel.link_signature().expanded);
+            Self { term, cached }
+        }
+
+        pub(super) fn term(self) -> Term<'a> {
+            self.term
+        }
+
+        pub(super) fn prepare(self) -> Prepared<'a> {
+            let key = match self.cached {
+                Some(key) => Cow::Borrowed(key),
+                None => Cow::Owned(self.term.canonical()),
+            };
+            Prepared {
+                term: self.term,
+                key,
+            }
         }
     }
 
-    fn from_kernel(kernel: &'a Kernel) -> Self {
-        let term = kernel.term();
-        let canonical = (!term.node().names_a_kernel()).then(|| &kernel.link_signature().expanded);
-        Self { term, canonical }
+    /// A job retains this association across every shape it prices.
+    pub(super) struct Prepared<'a> {
+        term: Term<'a>,
+        key: Cow<'a, Canonical>,
+    }
+
+    impl<'a> Prepared<'a> {
+        pub(super) fn new(term: Term<'a>) -> Self {
+            BoundTerm::new(term).prepare()
+        }
+
+        pub(super) fn term(&self) -> Term<'a> {
+            self.term
+        }
+
+        pub(super) fn canonical(&self) -> &Canonical {
+            &self.key
+        }
     }
 }
+use bound::{BoundTerm, Prepared};
 
 struct Callees<'a> {
     linkage: Linkage,
@@ -405,7 +443,7 @@ impl<'a> Callees<'a> {
         input: BoundTerm<'_>,
         shape: LatticeShape,
     ) -> Result<(ExprArena, ExprId), OptimizationError> {
-        let term = input.term;
+        let term = input.term();
         check_no_differentiated_opaque(term, self.oracle)?;
         // A bare identity alias is the complete program. There is no caller
         // operation to move across its boundary. Optimize its definition once —
@@ -733,7 +771,7 @@ impl<'a> RowSearch<'a> {
     /// Whether the original caller contains a named application or reference.
     #[must_use]
     pub fn row_kind(&self) -> interactions::RowKind {
-        if self.input.term.node().names_a_kernel() {
+        if self.input.term().node().names_a_kernel() {
             interactions::RowKind::Named
         } else {
             interactions::RowKind::Anonymous
@@ -745,9 +783,9 @@ impl<'a> RowSearch<'a> {
     /// domain in its witness, so let each shape choose that path separately.
     #[must_use]
     pub fn can_share_bands(&self, lanes: Option<NonZeroU32>) -> bool {
-        !self.input.term.has_precision()
+        !self.input.term().has_precision()
             && self.model.fixed_row_policy()
-            && (lanes.is_none() || product_trips(self.input.term).is_none())
+            && (lanes.is_none() || product_trips(self.input.term()).is_none())
     }
 
     /// The shape used for extraction and emission.
@@ -818,7 +856,7 @@ impl<'a> RowSearch<'a> {
         target: RowTarget,
         layouts: impl FnMut(&ColumnProgram, &SearchModel) -> Result<Vec<LaneLayout<L>>, E>,
     ) -> Result<RowSelection<L>, E> {
-        if self.input.term.has_precision() {
+        if self.input.term().has_precision() {
             return self.extract_precision(target, layouts);
         }
         Ok(RowSelection {
@@ -863,7 +901,7 @@ impl<'a> RowSearch<'a> {
         }
         let lanes = target.lanes;
         if target.product
-            && let Some(trips) = product_trips(self.input.term)
+            && let Some(trips) = product_trips(self.input.term())
         {
             let [width, height] = self.shape.extent();
             if model.search_columns(crate::egraph::decision::columns::Inputs {
@@ -924,23 +962,14 @@ fn products(
     model: &SearchModel,
 ) -> Result<ColumnProgram, OptimizationError> {
     let job = Job {
-        term: input.term,
-        canonical: input.canonical,
+        input: input.prepare(),
         leaves: &BTreeMap::new(),
         alternatives: &[],
-    };
-    let owned_canon;
-    let canon = match input.canonical {
-        Some(canon) => canon,
-        None => {
-            owned_canon = input.term.canonical();
-            &owned_canon
-        }
     };
     let mut optimizer = runtime_optimizer(shape)
         .model(model)
         .rules(RuleSet::products());
-    let obtained = saturated_for(&job, canon, &mut optimizer)
+    let obtained = saturated_for(&job, &mut optimizer)
         .map_err(|reason| OptimizationError::Admission { unit: None, reason })?;
     let saturated = &obtained.saturated;
     let problem = saturated.frozen.problem();
@@ -949,7 +978,7 @@ fn products(
         .walk
         .as_ref()
         .and_then(|walk| walk.choose(problem, &selected, &optimizer, lanes.get()));
-    let (arena, root) = job.materialize(&obtained, canon, selected);
+    let (arena, root) = job.materialize(&obtained, selected);
     let linked = pixelflow_ir::passes::lower_dwrt_owned(&arena, root)
         .map_err(OptimizationError::Derivative)?;
     Ok(ColumnProgram {
@@ -1011,17 +1040,17 @@ enum Held<'a> {
 impl Held<'_> {
     fn term(&self) -> Term<'_> {
         match self {
-            Held::Borrowed(bound) => bound.term,
+            Held::Borrowed(bound) => bound.term(),
             Held::Kernel(kernel) => kernel.term(),
             Held::Owned(arena, root) => arena.term(*root),
             Held::Opaque => panic!("cannot inspect IR body of an opaque unit"),
         }
     }
 
-    fn canonical(&self) -> Option<&Canonical> {
+    fn input(&self) -> BoundTerm<'_> {
         match self {
-            Held::Borrowed(bound) => bound.canonical,
-            Held::Kernel(_) | Held::Owned(..) | Held::Opaque => None,
+            Held::Borrowed(bound) => *bound,
+            _ => BoundTerm::new(self.term()),
         }
     }
 }
@@ -1045,7 +1074,7 @@ impl<'a> Program<'a> {
         input: BoundTerm<'a>,
         oracle: Option<&dyn tiles::invocation::LinkOracle>,
     ) -> Result<Self, OptimizationError> {
-        let term = input.term;
+        let term = input.term();
         check_no_differentiated_opaque(term, oracle)?;
         let mut units = BTreeMap::new();
         let mut applied = BTreeMap::new();
@@ -1147,8 +1176,7 @@ impl<'a> Program<'a> {
             .map(|(k, u)| (*k, (u.referent.clone(), u.variance)))
             .collect();
         let outer = Job {
-            term: self.outer.term(),
-            canonical: self.outer.canonical(),
+            input: self.outer.input().prepare(),
             alternatives: &[],
             leaves: &leaves,
         };
@@ -1167,8 +1195,7 @@ impl<'a> Program<'a> {
             .collect();
         let jobs: Vec<Job<'_>> = core::iter::once(outer)
             .chain(optimized_units.iter().map(|(_, u)| Job {
-                term: u.body.term(),
-                canonical: None,
+                input: u.body.input().prepare(),
                 alternatives: &[],
                 leaves: &leaves,
             }))
@@ -1321,8 +1348,7 @@ fn differentiated_refs(term: Term<'_>) -> BTreeMap<KernelKey, KernelRef> {
 /// keys and variances (so the saturation cache holds no owning references),
 /// and extraction restores the caller's owning [`KernelRef`]s.
 struct Job<'a> {
-    term: Term<'a>,
-    canonical: Option<&'a Canonical>,
+    input: Prepared<'a>,
     leaves: &'a BTreeMap<KernelKey, (KernelRef, Variance)>,
     /// Pairs of equal nodes of `term`'s graph, unioned before it is inserted.
     alternatives: &'a [(Node<'a, ExprData>, Node<'a, ExprData>)],
@@ -1337,17 +1363,9 @@ impl Job<'_> {
         run: Run<'_>,
         unit: Option<KernelKey>,
     ) -> Result<(ExprArena, ExprId), OptimizationError> {
-        let owned_canon;
-        let canon = match self.canonical {
-            Some(canon) => canon,
-            None => {
-                owned_canon = self.term.canonical();
-                &owned_canon
-            }
-        };
         // One optimizer per job: it keys the cache, saturates, and extracts.
         let mut optimizer = runtime_optimizer(run.shape).model(run.model);
-        let obtained = match (run.saturate)(self, canon, &mut optimizer) {
+        let obtained = match (run.saturate)(self, &mut optimizer) {
             Ok(obtained) => obtained,
             Err(declined) => {
                 #[cfg(feature = "saturation-telemetry")]
@@ -1369,13 +1387,12 @@ impl Job<'_> {
             saturated.stats.clone(),
             run.oracle,
         );
-        Ok(self.materialize(&obtained, canon, optimized))
+        Ok(self.materialize(&obtained, optimized))
     }
 
     fn materialize(
         &self,
         obtained: &Obtained,
-        canon: &Canonical,
         optimized: crate::egraph::optimizer::Optimized,
     ) -> (ExprArena, ExprId) {
         let saturated = &obtained.saturated;
@@ -1387,18 +1404,18 @@ impl Job<'_> {
         #[cfg(feature = "saturation-telemetry")]
         obtained.record(optimized.extraction, &extracted, extracted_root);
 
-        self.restore_names(saturated, canon, extracted, extracted_root)
+        self.restore_names(saturated, extracted, extracted_root)
     }
 
     fn restore_names(
         &self,
         saturated: &Saturated,
-        canon: &Canonical,
         extracted: ExprArena,
         extracted_root: ExprId,
     ) -> (ExprArena, ExprId) {
-        let caller_buffers = &self.term.env().buffers;
-        let caller_uniforms = &self.term.env().uniforms;
+        let canon = self.input.canonical();
+        let caller_buffers = &self.input.term().env().buffers;
+        let caller_uniforms = &self.input.term().env().uniforms;
         if extracted.buffers().is_empty()
             && extracted.uniforms().is_empty()
             && caller_buffers.is_empty()
@@ -1448,7 +1465,7 @@ struct Run<'a> {
 }
 
 /// Where a run gets a term's saturated graph.
-type Saturate = fn(&Job<'_>, &Canonical, &mut Optimizer) -> Result<Obtained, Declined>;
+type Saturate = fn(&Job<'_>, &mut Optimizer) -> Result<Obtained, Declined>;
 
 fn available_workers() -> NonZeroUsize {
     static WORKERS: OnceLock<NonZeroUsize> = OnceLock::new();
@@ -1838,7 +1855,7 @@ pub fn saturation_cache_stats() -> SaturationCacheStats {
     saturation_cache().stats()
 }
 
-/// The saturated graph for `canon`'s structure, saturating `job`'s term if
+/// The saturated graph for `job`'s structure, saturating `job`'s term if
 /// this process has not seen the structure before. The decline is memoized
 /// like a result.
 ///
@@ -1849,21 +1866,17 @@ pub fn saturation_cache_stats() -> SaturationCacheStats {
 /// entry count and a byte budget (default 256 keys / 24 MiB, tunable via
 /// `PF_SATURATION_CAPACITY` and `PF_SATURATION_BYTES`); eviction releases only
 /// the cache reference while live callers keep their `Arc<Saturated>`.
-fn saturated_for(
-    job: &Job<'_>,
-    canon: &Canonical,
-    optimizer: &mut Optimizer,
-) -> Result<Obtained, Declined> {
-    job.saturated_with_definitions(canon, optimizer, &[])
+fn saturated_for(job: &Job<'_>, optimizer: &mut Optimizer) -> Result<Obtained, Declined> {
+    job.saturated_with_definitions(optimizer, &[])
 }
 
 impl Job<'_> {
     fn saturated_with_definitions(
         &self,
-        canon: &Canonical,
         optimizer: &mut Optimizer,
         definitions: &[(KernelKey, Term<'_>)],
     ) -> Result<Obtained, Declined> {
+        let canon = self.input.canonical();
         // Saturation is a deterministic function of the structure and the
         // *optimizer configuration* — and the second term was once missing, so
         // the claim that the first suffices became false the moment two
@@ -1874,7 +1887,7 @@ impl Job<'_> {
         let Some(saturation_key) = optimizer.saturation_key() else {
             // A learned traversal may change between invocations.
             return self
-                .execute_with_definitions(canon, optimizer, definitions)
+                .execute_with_definitions(optimizer, definitions)
                 .map(|saturated| Obtained::fresh(Arc::new(saturated)));
         };
         let key = (
@@ -1916,7 +1929,7 @@ impl Job<'_> {
         let result = slot
             .get_or_init(|| {
                 ran_here = true;
-                self.execute_with_definitions(canon, optimizer, definitions)
+                self.execute_with_definitions(optimizer, definitions)
                     .map(Arc::new)
             })
             .clone();
@@ -1938,12 +1951,8 @@ impl Job<'_> {
 
 /// [`Job::execute_with_definitions`], uncached: the [`Saturate`] a measurement runs.
 #[cfg(test)]
-fn saturate_fresh(
-    job: &Job<'_>,
-    canon: &Canonical,
-    optimizer: &mut Optimizer,
-) -> Result<Obtained, Declined> {
-    job.execute_with_definitions(canon, optimizer, &[])
+fn saturate_fresh(job: &Job<'_>, optimizer: &mut Optimizer) -> Result<Obtained, Declined> {
+    job.execute_with_definitions(optimizer, &[])
         .map(|saturated| Obtained::fresh(Arc::new(saturated)))
 }
 
@@ -1952,7 +1961,6 @@ fn saturate_fresh(
 impl Job<'_> {
     fn execute_with_definitions(
         &self,
-        canon: &Canonical,
         optimizer: &mut Optimizer,
         definitions: &[(KernelKey, Term<'_>)],
     ) -> Result<Saturated, Declined> {
@@ -1982,6 +1990,7 @@ impl Job<'_> {
             *root = egraph.find(*root);
         }
         let frozen = Frozen::new(egraph.into_graph().freeze(), root_class);
+        let canon = self.input.canonical();
         let heap_bytes = frozen.heap_bytes()
             + roots.capacity() * core::mem::size_of::<crate::egraph::EClassId>()
             + walk
@@ -4339,16 +4348,14 @@ mod production_equivalence {
         let x = input.push_var(0);
         let y = input.push_var(1);
         let root = input.push_binary(OpKind::Add, x, y);
-        let canon = input.term(root).canonical();
         let leaves = BTreeMap::new();
         let job = Job {
-            term: input.term(root),
-            canonical: Some(&canon),
+            input: Prepared::new(input.term(root)),
             leaves: &leaves,
             alternatives: &[],
         };
         let mut opt = runtime_optimizer(LatticeShape::POINT);
-        let obtained = saturate_fresh(&job, &canon, &mut opt).expect("admitted");
+        let obtained = saturate_fresh(&job, &mut opt).expect("admitted");
 
         // Include an unreachable node in `extracted`: `ExprArena::relink` would
         // compact it away, so keeping it proves `restore_names` bypassed relink.
@@ -4359,10 +4366,23 @@ mod production_equivalence {
         let eroot = extracted.push_binary(OpKind::Add, ex, ey);
         let len_before = extracted.len();
 
-        let (restored, restored_root) =
-            job.restore_names(&obtained.saturated, &canon, extracted, eroot);
+        let (restored, restored_root) = job.restore_names(&obtained.saturated, extracted, eroot);
         assert_eq!(restored.len(), len_before);
         assert_eq!(restored_root, eroot);
+    }
+
+    #[test]
+    fn prepared_terms_borrow_only_their_own_flat_kernel_key() {
+        let field = Kernel::x().add(&Kernel::constant(2.0));
+        let input = BoundTerm::from_kernel(&field).prepare();
+        assert!(core::ptr::eq(
+            input.canonical(),
+            &field.link_signature().expanded
+        ));
+        let named = field.by_ref();
+        let alias = BoundTerm::from_kernel(&named).prepare();
+        assert_eq!(alias.canonical(), &named.term().canonical());
+        assert_ne!(alias.canonical(), input.canonical());
     }
 
     #[test]
@@ -4409,29 +4429,17 @@ mod production_equivalence {
             .extract(None)
             .expect("warm inner_e");
         let via_alias_f = Callees::default()
-            .optimize_bound(
-                BoundTerm {
-                    term: alias_f.term(),
-                    canonical: Some(&inner_e.link_signature().expanded),
-                },
-                shape,
-            )
+            .optimize_bound(BoundTerm::from_kernel(&alias_f), shape)
             .expect("optimize alias_f");
         assert_eq!(canonical_of(&via_alias_f), inner_f.term().canonical());
 
-        // Cold-miss order for recursive `Ref`: inserting `alias_h` with an
-        // outer canonical from `inner_g` must not poison `inner_g`'s cache key.
+        // Cold-miss order for recursive `Ref`: inserting `alias_h`
+        // must not poison `inner_g`'s cache key.
         let inner_g = Kernel::x().add(&Kernel::constant(773.25));
         let inner_h = Kernel::x().add(&Kernel::constant(887.5));
         let alias_h = inner_h.by_ref();
         let via_alias_h = Callees::default()
-            .optimize_bound(
-                BoundTerm {
-                    term: alias_h.term(),
-                    canonical: Some(&inner_g.link_signature().expanded),
-                },
-                shape,
-            )
+            .optimize_bound(BoundTerm::from_kernel(&alias_h), shape)
             .expect("optimize alias_h on cold miss");
         let opt_g = RowSearch::for_kernel(&inner_g, shape)
             .extract(None)

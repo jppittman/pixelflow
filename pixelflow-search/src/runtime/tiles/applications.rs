@@ -1193,12 +1193,11 @@ fn search_with(
     calls.retain(|_, call| reached[caller.at(call.leaf)]);
     leaves.retain(|key, _| calls.contains_key(key) || inline_names.contains_key(key));
     let job = Job {
-        term: caller.term(outer),
-        canonical: None,
+        input: crate::runtime::Prepared::new(caller.term(outer)),
         leaves: &leaves,
         alternatives: &alternatives,
     };
-    let canon = job.term.canonical();
+    let canon = job.input.canonical();
     // A family of independent, held identity calls can share the
     // implementation of one canonical definition. Keep its root separate
     // from the caller: each binding has distinct input identities. An
@@ -1220,7 +1219,7 @@ fn search_with(
     let mut size = if groups.is_empty() {
         0
     } else {
-        job.term.node().descendants().count()
+        job.input.term().node().descendants().count()
     };
     let groups: Vec<_> = groups
         .into_values()
@@ -1268,7 +1267,7 @@ fn search_with(
             None
         }
         Opening::Selective(_) => Some(
-            job.saturated_with_definitions(&canon, &mut optimizer, &definitions)
+            job.saturated_with_definitions(&mut optimizer, &definitions)
                 .map_err(|reason| OptimizationError::Admission { unit: None, reason })?,
         ),
     };
@@ -1527,7 +1526,7 @@ fn search_with(
                     }
                 }
                 if !any_protocol {
-                    for (key, price) in prices.shared_quotes(job.term, &links, shape) {
+                    for (key, price) in prices.shared_quotes(job.input.term(), &links, shape) {
                         if !contracted_keys.contains(&key) {
                             prices.calls.insert(key, price);
                         }
@@ -1549,7 +1548,7 @@ fn search_with(
                 {
                     (out, r)
                 } else {
-                    job.restore_names(frozen, &canon, out, r)
+                    job.restore_names(frozen, out, r)
                 };
                 let result = if inline_names.is_empty() {
                     result

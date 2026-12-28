@@ -306,16 +306,14 @@ pub fn extract_with_search(
 ) -> Result<(ExprArena, ExprId), OptimizationError> {
     let shape = LatticeShape::new(extent);
     let job = Job {
-        term: arena.term(root),
-        canonical: None,
+        input: crate::runtime::Prepared::new(arena.term(root)),
         leaves: &std::collections::BTreeMap::new(),
         alternatives: &[],
     };
-    let canon = job.term.canonical();
-    let obtained = saturated_for(&job, &canon, &mut runtime_optimizer(shape).model(model))
+    let obtained = saturated_for(&job, &mut runtime_optimizer(shape).model(model))
         .map_err(|reason| OptimizationError::Admission { unit: None, reason })?;
     let problem = obtained.saturated.frozen.problem();
-    let demand = model.focused_demand(job.term);
+    let demand = model.focused_demand(job.input.term());
     let dag = extract_dag_over(
         problem,
         &Pricing {
@@ -326,7 +324,7 @@ pub fn extract_with_search(
     let (a, r) = dag.to_arena(problem.egraph());
     #[cfg(feature = "saturation-telemetry")]
     obtained.record(dag.report, &a, r);
-    Ok(job.restore_names(&obtained.saturated, &canon, a, r))
+    Ok(job.restore_names(&obtained.saturated, a, r))
 }
 
 /// Rank keys by the distinct spatial work they could make reusable. This

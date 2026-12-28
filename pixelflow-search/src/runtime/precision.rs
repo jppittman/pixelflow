@@ -293,7 +293,7 @@ impl RowSearch<'_> {
             settled: EGraph::new(),
             trial: 0,
         };
-        Implementations::new(self.input.term, None)?
+        Implementations::new(self.input.term(), None)?
             .sweep(|live, root| problem.evaluate(&mut layouts, live.term(root)))
     }
 }
