@@ -402,9 +402,9 @@
   (`pixelflow-ir/src/arena.rs`), `Binder(u8)` (`pixelflow-ir/src/fold.rs`),
   `FrameSlot` and `SlotName` (`pixelflow-codegen/src/emit/regalloc/resource.rs`):
   a `FrameSlot` is minted only by `Frame`, not `Copy`, at an offset fixed for
-  its life. The legacy `Slot` (`emit/storage.rs`) and `NestAllocation::{parks,
-  accumulator_slots, binder_slots}` were deleted with the legacy allocator
-  (D1). `FrameLayout` was deleted 2026-10-06 ("The allocator lays the frame
+  its life. The legacy `Slot` and its `emit/storage.rs` are deleted, as are
+  `NestAllocation::{parks, accumulator_slots, binder_slots}`, with the legacy
+  allocator (D1). `FrameLayout` was deleted 2026-10-06 ("The allocator lays the frame
   out itself").
 
 ### Frame. Homonym
@@ -697,8 +697,10 @@
   reads: a tier and its CPU extensions (GFNI) are the `Target`, and a bare
   tier name in `PIXELFLOW_ISA` means no extension.
 - **Follows:** an AVX-512 host and an AVX2 host emit different code by
-  design. "Target" is finer than architecture (`Recip` is about 12 bits on
-  one tier and about 14 on another). `xtask isa-matrix` runs both x86 tiers
+  design. "Target" is finer than architecture: the two x86 tiers differ in
+  width (8 lanes against 16) and in the registers available (16 against 32,
+  `zmm16..31` through EVEX), though not in `Recip`, which is a `vdivps` on
+  both. `xtask isa-matrix` runs both x86 tiers
   from one build. The tier must be an input to P.
 - **Lives:** `pixelflow_codegen::isa::{Isa, detect}`, `jit_vector_bytes`
   (`pixelflow-codegen/src/isa/mod.rs`), `emit::native`

@@ -16,7 +16,7 @@ Check this catalog **before** writing any SDF primitive, curve, unit clamp, coor
 | Cloud / smoke rim lighting without finite differences | `-DY(fbm)` / `fbm.dy().neg()` → `Unit::smooth(lo, hi, ...)` (`LowerDwrt` differentiates `SUM` folds natively) |
 | Arbitrary curves, runes, crescents, ribbons, icons under warps | `vector::Outline::builder()...build().coverage().at(&map)` (or `.coverage_with(rule, filter).at(&map)`) |
 | Multi-layer vector art, gradients, icons from `.svg` | `svg::Drawing` / `pixelflow_svg::include_svg!` |
-| Wet floor / water reflections, refraction, Fresnel glazing (Fixed Observer, no `Camera`) | `scene3d::{Ray::{through_screen, reflected, refracted, pinhole_to_screen}, Plane::{at_height, at_depth}, height_normal, fresnel}` |
+| Wet floor / water reflections, refraction, Fresnel glazing (Fixed Observer; there is no `Camera`) | `scene3d::{Ray::{through_screen, reflected, refracted, pinhole_to_screen}, Plane::{at_height, at_depth}, height_normal, fresnel}` |
 | SDF AA, bloom, unit segments, guarded surfaces | `sdf::{aa, bloom, paint_bloom, unit_segment, segment_frame, Point::surface, Shape}` |
 | Tileable hashes, value/gradient noise, fBm, domain warp | `noise::{cell_hash, value_noise, gradient_noise, fbm_noise, warped_noise, value_fbm2}` |
 | Screen-space shake/swirl post-warps, luma, vignette, chromatic aberration | `warp::{Warp, luma, vignette, Chromatic}` |
@@ -125,7 +125,7 @@ let soft: Unit = rune.coverage_with(FillRule::EvenOdd, Filter::Smooth).at(&place
 
 ## 4. `scene3d` — Fixed-Observer Analytic 3-D Optics & Materials
 
-**What it denotes:** Closed-form analytic ray intersections and optics under the **Fixed Observer invariant** (observer is always fixed at the origin — **never** invent a `Camera` struct). Symbolic derivatives provide exact surface footprints (`Hit::footprint`) and physical heightfield normals (`height_normal`).
+**What it denotes:** Closed-form analytic ray intersections and optics under the **Fixed Observer invariant** (observer is always fixed at the origin; there is no `Camera` struct). Symbolic derivatives provide exact surface footprints (`Hit::footprint`) and physical heightfield normals (`height_normal`).
 
 | Category | Item | Semantics |
 |---|---|---|

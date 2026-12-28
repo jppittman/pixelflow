@@ -15,13 +15,19 @@ graphics README, and fails on two things:
    from the document's own directory, or as a suffix of a tracked path that
    starts on a component boundary. A basename match is not enough.
 
-2. A name, in the kernel-author skill only. `module::item` and
-   `module::{a, b}` must be public items of that `pixelflow-graphics` module.
-   `Type::item` must be defined in a file that defines or implements `Type`,
-   for the types the skill teaches.
+2. A name, in the kernel-author skill only:
+   - `module::item` and `module::{a, b}` must be public items of that
+     `pixelflow-graphics` module. A type that exists in some other module does
+     not count.
+   - `Type::item` must be defined in a file that defines or implements `Type`.
+     A `Type` that no author crate defines fails, unless one of the skill's own
+     code samples declares it.
+   - A bare CamelCase name must occur somewhere in the author crates or in one
+     of the skill's code samples.
 
-Prose that says the thing is gone ("deleted", "retired", "there is no") in
-the same paragraph is correct, and is skipped, as in check-doc-paths.sh.
+A line that itself says the thing is gone ("deleted", "retired", "there is
+no") is correct prose and is skipped. The line, not the paragraph: a wider
+window let a dead name stand next to the sentence that buried another one.
 
 Names are checked by reading source text, not by compiling. A snippet that
 names real items in a way that does not type-check still passes; compiling the
@@ -150,8 +156,7 @@ def path_candidates(line: str) -> list[str]:
 
 
 def says_absent(lines: list[str], index: int) -> bool:
-    window = lines[max(0, index - 2): index + 3]
-    return any(DECLARES_ABSENCE.search(text) for text in window)
+    return bool(DECLARES_ABSENCE.search(lines[index]))
 
 
 # --- names ------------------------------------------------------------------
@@ -172,10 +177,47 @@ def source_files(roots: list[str]) -> dict[Path, str]:
     return files
 
 
+FENCE = re.compile(r"^\s*```")
+SAMPLE_DECLARATION = re.compile(
+    r"\b(?:struct|enum|trait|type|fn|const|use [A-Za-z0-9_:{}, ]*\bas)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def split_fences(text: str) -> tuple[list[tuple[int, str]], str]:
+    """Prose lines with their 1-based numbers, and the fenced code as one text."""
+    prose, code, fenced = [], [], False
+    for number, line in enumerate(text.splitlines(), 1):
+        if FENCE.match(line):
+            fenced = not fenced
+            continue
+        if fenced:
+            code.append(line)
+        else:
+            prose.append((number, line))
+    return prose, "\n".join(code)
+
+
+def sample_declarations(code: str) -> set[str]:
+    """Names the skill's own code samples declare, and the `Args` struct each
+    entry generates (`pub fn band` gives `BandArgs`)."""
+    declared = set(SAMPLE_DECLARATION.findall(code))
+    for entry in re.findall(r"\bfn\s+([a-z_][a-z0-9_]*)", code):
+        declared.add("".join(part.capitalize() for part in entry.split("_")) + "Args")
+    return declared
+
+
 class Names:
-    def __init__(self) -> None:
+    def __init__(self, declared_in_samples: set[str]) -> None:
         self.sources = source_files(AUTHOR_CRATES)
         self.type_files: dict[str, list[str]] = {}
+        self.declared_in_samples = declared_in_samples
+        self.words: set[str] = set()
+        for text in self.sources.values():
+            self.words.update(WORD.findall(text))
+
+    def known_bare(self, name: str) -> bool:
+        return name in self.words or name in self.declared_in_samples or name in NOT_OURS
 
     def module_text(self, module: str) -> str | None:
         single, directory = GRAPHICS / f"{module}.rs", GRAPHICS / module
@@ -203,7 +245,7 @@ class Names:
         return self.type_files[type_name]
 
     def type_has(self, type_name: str, item: str) -> bool | None:
-        """None when `type_name` is not a type of the author crates."""
+        """None when no author crate defines `type_name`."""
         files = self.files_of(type_name)
         if not files:
             return None
@@ -216,8 +258,19 @@ class Names:
 
 
 QUALIFIED = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)::(\{[^`]*\}|[A-Za-z_][A-Za-z0-9_]*)")
-# Heads that are the language's own or a placeholder in a signature template.
-NOT_OURS = {"f32", "i32", "u32", "usize", "std", "core", "Self", "Duration", "Arc"}
+# A CamelCase word: an identifier, not a mnemonic (`FRECPE`) or a constant.
+CAMEL = re.compile(r"(?<![A-Za-z0-9_:.<])([A-Z][a-z][A-Za-z0-9]*)(?![A-Za-z0-9_]|::)")
+# Names that are Rust's, the standard library's, the `kernel!` language's own
+# vocabulary, or a placeholder in a signature template. Everything else a
+# skill names must be found in source or declared by one of its samples.
+NOT_OURS = {
+    "f32", "i32", "u32", "usize", "std", "core", "Self", "Duration", "Arc",
+    "Vec", "Box", "Result", "Option", "Some", "None", "Into", "From", "Fn", "Copy",
+    # `kernel!` surface types and the template words the reference uses for them.
+    "Real", "Count", "Record", "LibraryField", "Entry", "Args", "UpperCamelCaseEntry",
+    # Prose in backticks: IEEE and hardware vocabulary, file formats.
+    "NaN", "Schlick", "Beer", "Lambert", "Stokes", "Gauss", "Legendre", "Snell", "Householder",
+}
 
 
 def qualified_names(line: str) -> list[tuple[str, str]]:
@@ -227,22 +280,36 @@ def qualified_names(line: str) -> list[tuple[str, str]]:
             if head in NOT_OURS or len(head) == 1:
                 continue
             rest = re.sub(r"\([^)]*\)", "", rest)
-            # `a::{B::{c, d}, e}`: the nested head is checked by its own match.
-            rest = re.sub(r"[A-Za-z_][A-Za-z0-9_]*::\{[^}]*\}", "", rest)
+            # `a::{B::{c, d}, B::e, f}`: a nested head is an item of `a`, and
+            # what follows it is checked by its own match.
+            rest = re.sub(r"([A-Za-z_][A-Za-z0-9_]*)::(?:\{[^}]*\}|[A-Za-z_][A-Za-z0-9_]*)", r"\1", rest)
             for item in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", rest):
                 pairs.append((head, item))
     return pairs
 
 
+def bare_names(line: str) -> list[str]:
+    names = []
+    for span in re.findall(r"`([^`]+)`", line):
+        names += CAMEL.findall(re.sub(r'"[^"]*"', "", span))  # not a string literal's text
+    return names
+
+
 def main() -> int:
     tracked = tracked_paths()
     tree = Tree(tracked)
-    names = Names()
+    docs = documents(tracked)
+    skill_docs = [d for d in docs if d.startswith(AUTHOR_SKILL + "/")]
+    if not skill_docs:
+        fail_loudly(f"no document under {AUTHOR_SKILL}; update AUTHOR_SKILL")
+    declared: set[str] = set()
+    for doc in skill_docs:
+        declared |= sample_declarations(split_fences((ROOT / doc).read_text())[1])
+    names = Names(declared)
     baseline = read_baseline()
     used_baseline: set[tuple[str, str]] = set()
     failures: list[str] = []
     paths_checked = names_checked = 0
-    docs = documents(tracked)
 
     def report(doc: str, number: int, name: str, why: str) -> None:
         if (doc, name) in baseline:
@@ -251,28 +318,41 @@ def main() -> int:
         failures.append(f"FAIL: {doc}:{number} names `{name}`, {why}")
 
     for doc in docs:
-        lines = (ROOT / doc).read_text().splitlines()
+        text = (ROOT / doc).read_text()
+        lines = text.splitlines()
         check_names = doc.startswith(AUTHOR_SKILL + "/")
+        prose_numbers = {number - 1 for number, _ in split_fences(text)[0]}
+        fenced = set(range(len(lines))) - prose_numbers
         for index, line in enumerate(lines):
             for path in path_candidates(line):
                 paths_checked += 1
                 if not tree.has(path, doc) and not says_absent(lines, index):
                     report(doc, index + 1, path, "which is not a path in the tree")
-            if not check_names:
+            if not check_names or index in fenced:
                 continue
+            absent = says_absent(lines, index)
             for head, item in qualified_names(line):
-                if names.module_text(head) is not None and head[0].islower():
+                if head[0].islower():
+                    if names.module_text(head) is None:
+                        continue  # a crate path, `std`, or a nested module
                     names_checked += 1
-                    if not names.module_has(head, item) and names.type_has(item, item) is None \
-                            and not says_absent(lines, index):
+                    if not names.module_has(head, item) and not absent:
                         report(doc, index + 1, f"{head}::{item}", f"which `pixelflow-graphics` `{head}` does not export")
                     continue
-                known = names.type_has(head, item)
-                if known is None or not head[0].isupper():
+                if head in names.declared_in_samples:
                     continue
                 names_checked += 1
-                if not known and not says_absent(lines, index):
+                known = names.type_has(head, item)
+                if absent:
+                    continue
+                if known is None:
+                    report(doc, index + 1, f"{head}::{item}", f"but no author crate defines `{head}`")
+                elif not known:
                     report(doc, index + 1, f"{head}::{item}", f"which no file defining `{head}` defines")
+            for name in bare_names(line):
+                names_checked += 1
+                if not names.known_bare(name) and not absent:
+                    report(doc, index + 1, name, "which no author crate and no sample in the skill mentions")
 
     stale = sorted(baseline - used_baseline)
     for doc, name in stale:

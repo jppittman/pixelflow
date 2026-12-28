@@ -48,11 +48,11 @@ stroke, a fold, and what a frame should cost.
 2. **Never write imperative pixel/sample loops or hand-rolled SIMD.**
    Evaluate fields via `Lattice` / `SceneLattice` / `AudioScene`, never scalar
    `for y .. for x ..` loops or platform `#[cfg]` SIMD intrinsics.
-3. **Never reach for retired APIs or invent a `Camera` struct.**
-   `Field`, `Manifold::eval_raw`, `Fix`, `Jet2`/`Jet3`, `Z`/`W` axes,
-   `BoundManifold`, and `materialize` are **deleted**. In 3-D, PixelFlow obeys
-   the **Fixed Observer** invariant (observer at the origin; see `scene3d` below)
-   — never invent a `Camera` struct.
+3. **Never reach for retired APIs, and there is no `Camera` struct.**
+   Deleted: `Field`, `Manifold::eval_raw`, `Fix`, `Jet2`/`Jet3`, `Z`/`W` axes.
+   Deleted too: `BoundManifold` and `materialize`.
+   In 3-D, PixelFlow obeys the **Fixed Observer** invariant (observer at the
+   origin; see `scene3d` below), so nothing takes a camera.
 4. **Stay in the kernel-author lane.**
    Depend on `pixelflow-compiler`, `pixelflow-core`, `pixelflow-graphics`, and
    `pixelflow-runtime` — **never** `pixelflow-ir`, `pixelflow-search`, or
@@ -132,7 +132,7 @@ Full catalog & recipes: [references/graphics-index.md](./references/graphics-ind
 | Procedural noise, fBm, domain warping | `noise::{cell_hash, value_noise, gradient_noise, fbm_noise, warped_noise, value_fbm2}` |
 | Screen post-warps, luma, vignette, chromatic | `warp::{Warp, luma, vignette, Chromatic}` (`Chromatic { .. }.disperse(..)`) |
 | 2-D/3-D falloffs, glints, SH diffuse, shadows | `lighting::{DiffuseSh, CutoutLight, diffuse, lift, radial_falloff, floor_falloff, star8}` |
-| Fixed-Observer 3-D optics (NO `Camera` struct!) | `scene3d::{Ray::{through_screen, reflected, refracted, pinhole, pinhole_to_screen}, Plane::{at_height, at_depth}, Sphere, fresnel, height_normal, Rgba}` |
+| Fixed-Observer 3-D optics (there is no `Camera` struct) | `scene3d::{Ray::{through_screen, reflected, refracted, pinhole, pinhole_to_screen}, Plane::{at_height, at_depth}, Sphere, fresnel, height_normal, Rgba}` |
 | Rigid 2-D joint rigs, interactive UI, text | `space::Space`, `ui::Surface`, `fonts::text` (a text kernel is built at its pixel size and placed by **translation only**) |
 
 ### 5. Don't cargo-cult 1-op `kernel!` wrappers
@@ -194,7 +194,7 @@ let place = Map::translate(cx, cy).then(Map::rotate(tilt)).then(Map::scale(r, r)
 let cov: Unit = moon.coverage().at(&place);      // or .coverage_with(EvenOdd, Smooth)
 ```
 
-### 4. Inventing a `Camera` struct vs. Fixed-Observer `scene3d` optics
+### 4. A `Camera` struct (there is no such type) vs. Fixed-Observer `scene3d` optics
 ```rust
 // RIGHT — observer stays at the origin; Ray, Plane, height_normal, fresnel compose
 let ray = Ray::through_screen(w, h);
