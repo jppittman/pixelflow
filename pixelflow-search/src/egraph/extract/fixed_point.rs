@@ -471,41 +471,42 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                             // For non-scoped candidates, `trial` only needs local
                             // (own, critical_path, var) — defer the full reach-set
                             // union in `price` until an edit passes the trial check.
-                            let (prediction, full_price) =
-                                if !changed && !R::READERS && !self.pricer.is_scoped(candidate, node)
-                                {
-                                    let local = self.pricer.trial_price(candidate, node);
-                                    let pred = self.trial(
+                            let (prediction, full_price) = if !changed
+                                && !R::READERS
+                                && !self.pricer.is_scoped(candidate, node)
+                            {
+                                let local = self.pricer.trial_price(candidate, node);
+                                let pred = self.trial(
+                                    proj,
+                                    lane,
+                                    Trial {
+                                        choice: candidate,
+                                        price: local,
+                                        readers: &readers,
+                                    },
+                                );
+                                (pred, None)
+                            } else {
+                                let price = self.pricer.price(candidate, node);
+                                let pred = if changed {
+                                    None
+                                } else {
+                                    self.trial(
                                         proj,
                                         lane,
                                         Trial {
                                             choice: candidate,
-                                            price: local,
+                                            price: TrialPrice {
+                                                own: price.own,
+                                                critical_path: price.critical_path,
+                                                var: price.var,
+                                            },
                                             readers: &readers,
                                         },
-                                    );
-                                    (pred, None)
-                                } else {
-                                    let price = self.pricer.price(candidate, node);
-                                    let pred = if changed {
-                                        None
-                                    } else {
-                                        self.trial(
-                                            proj,
-                                            lane,
-                                            Trial {
-                                                choice: candidate,
-                                                price: TrialPrice {
-                                                    own: price.own,
-                                                    critical_path: price.critical_path,
-                                                    var: price.var,
-                                                },
-                                                readers: &readers,
-                                            },
-                                        )
-                                    };
-                                    (pred, Some(price))
+                                    )
                                 };
+                                (pred, Some(price))
+                            };
                             if prediction.is_some() {
                                 let state = self.pricer.progress();
                                 state.deltas.set(state.deltas.get() + 1);

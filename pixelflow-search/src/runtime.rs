@@ -1366,14 +1366,14 @@ impl Job<'_> {
         }
         // Names. The graph's are the saturating composition's, in extraction
         // order; this caller's go in their slots, in this caller's own order.
-        let (in_canonical_order, extracted_root) =
-            if extracted.buffers() == saturated.buffers.as_slice()
-                && extracted.uniforms() == saturated.uniforms.as_slice()
-            {
-                (extracted, extracted_root)
-            } else {
-                extracted.relink(extracted_root, &saturated.buffers, &saturated.uniforms)
-            };
+        let (in_canonical_order, extracted_root) = if extracted.buffers()
+            == saturated.buffers.as_slice()
+            && extracted.uniforms() == saturated.uniforms.as_slice()
+        {
+            (extracted, extracted_root)
+        } else {
+            extracted.relink(extracted_root, &saturated.buffers, &saturated.uniforms)
+        };
         if canon.buffers.as_slice() == &**caller_buffers
             && canon.uniforms.as_slice() == &**caller_uniforms
         {
@@ -1449,10 +1449,7 @@ impl<'a> Run<'a> {
     /// in what order, cannot reach the result.
     fn each(self, jobs: &[Job<'_>]) -> Vec<Result<(ExprArena, ExprId), OptimizationError>> {
         if jobs.len() <= 1 {
-            return jobs
-                .iter()
-                .map(|job| job.optimize(self, None))
-                .collect();
+            return jobs.iter().map(|job| job.optimize(self, None)).collect();
         }
         let results: Vec<OnceLock<Result<(ExprArena, ExprId), OptimizationError>>> =
             jobs.iter().map(|_| OnceLock::new()).collect();

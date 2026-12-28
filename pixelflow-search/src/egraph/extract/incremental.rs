@@ -288,9 +288,10 @@ impl<W: Work> Projection<W> {
                 packed.reconfigure(graph.len(), plan);
             }
             (_, Traversal::Incremental) => {
-                self.product = Product::Delta(Counts::new(graph, &self.frontier, |id, kind, visit| {
-                    pass.forward(id, kind, visit)
-                }));
+                self.product =
+                    Product::Delta(Counts::new(graph, &self.frontier, |id, kind, visit| {
+                        pass.forward(id, kind, visit)
+                    }));
             }
             _ => {
                 self.product = Product::Full(Packed::new(graph.len(), plan));
