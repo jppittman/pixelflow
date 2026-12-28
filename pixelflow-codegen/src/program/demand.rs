@@ -197,66 +197,6 @@ impl Unions {
     }
 }
 
-/// Map a pure lane [`ScheduledOp`] to its [`OpKind`] for cost pricing, or
-/// `None` for memory reads, calls, control flow, and ABI leaves that
-/// [`ArmBlock::needs_guard`] must keep guarded unconditionally.
-pub(super) fn pure_op_kind(op: &ScheduledOp) -> Option<OpKind> {
-    match op {
-        ScheduledOp::Unary(op, _) => Some((*op).into()),
-        ScheduledOp::UnaryTranscendental(op, _) => Some((*op).into()),
-        ScheduledOp::Binary(op, ..) => Some((*op).into()),
-        ScheduledOp::BinaryTranscendental(op, ..) => Some((*op).into()),
-        ScheduledOp::Compare(op, ..) => Some((*op).into()),
-        ScheduledOp::MulAdd(..) => Some(OpKind::MulAdd),
-        ScheduledOp::NegMulAdd(..) => Some(OpKind::NegMulAdd),
-        ScheduledOp::ShiftImm(op, ..) => Some((*op).into()),
-        ScheduledOp::If(..) => Some(OpKind::If),
-        ScheduledOp::Shuffle(..) => Some(OpKind::RawLookup),
-        ScheduledOp::Popcount(_) => Some(OpKind::Popcount),
-        ScheduledOp::SaturatingAdd(..) => Some(OpKind::UAddSat),
-        ScheduledOp::MatrixProduct(..) | ScheduledOp::LanewiseMatrixProduct(..) => {
-            Some(OpKind::BitMatXor)
-        }
-        ScheduledOp::NibbleProduct(super::NibbleJoin::Or, ..) => Some(OpKind::BitMatOr),
-        ScheduledOp::NibbleProduct(super::NibbleJoin::Xor, ..) => Some(OpKind::BitMatXor),
-        ScheduledOp::Const(_) | ScheduledOp::Var(_) | ScheduledOp::Lanes => Some(OpKind::Const),
-        ScheduledOp::Call(..)
-        | ScheduledOp::Argument(..)
-        | ScheduledOp::Gather(..)
-        | ScheduledOp::Gather2D(..)
-        | ScheduledOp::Broadcast(..)
-        | ScheduledOp::LoadContiguous(..)
-        | ScheduledOp::TableRow(..)
-        | ScheduledOp::Reduce { .. }
-        | ScheduledOp::Write { .. }
-        | ScheduledOp::Seq(..)
-        | ScheduledOp::Uniform(..)
-        | ScheduledOp::Table(..)
-        | ScheduledOp::Context(..)
-        | ScheduledOp::MatrixRows(..)
-        | ScheduledOp::NibbleColumns(..) => None,
-    }
-}
-
-/// Target cycle cost of one scheduled definition under `costs`.
-pub(super) fn scheduled_op_cost(op: &ScheduledOp, costs: &PlatformCostVector) -> usize {
-    if let Some(kind) = pure_op_kind(op) {
-        return costs.op_cost(kind);
-    }
-    match op {
-        ScheduledOp::Gather(..)
-        | ScheduledOp::Gather2D(..)
-        | ScheduledOp::Broadcast(..)
-        | ScheduledOp::LoadContiguous(..)
-        | ScheduledOp::TableRow(..)
-        | ScheduledOp::Call(..) => costs.op_cost(OpKind::RawGather),
-        ScheduledOp::MatrixRows(..) | ScheduledOp::NibbleColumns(..) => {
-            costs.op_cost(OpKind::BitMatXor)
-        }
-        _ => 0,
-    }
-}
-
 impl ArmBlock {
     /// Decide whether this guarded block warrants emitting a branch under the
     /// target's [`PlatformCostVector`].
@@ -302,10 +242,42 @@ impl ArmBlock {
             let Item::Def(pos) = item else {
                 return true;
             };
-            // A call may hide a trapping table read. Keep calls, memory reads,
-            // control flow, and ABI loads under their guards unconditionally.
-            let Some(kind) = pure_op_kind(&schedule[pos].op) else {
-                return true;
+            let kind = match schedule[pos].op {
+                ScheduledOp::Unary(op, _) => op.into(),
+                ScheduledOp::UnaryTranscendental(op, _) => op.into(),
+                ScheduledOp::Binary(op, ..) => op.into(),
+                ScheduledOp::BinaryTranscendental(op, ..) => op.into(),
+                ScheduledOp::Compare(op, ..) => op.into(),
+                ScheduledOp::MulAdd(..) => OpKind::MulAdd,
+                ScheduledOp::NegMulAdd(..) => OpKind::NegMulAdd,
+                ScheduledOp::ShiftImm(op, ..) => op.into(),
+                ScheduledOp::If(..) => OpKind::If,
+                ScheduledOp::Shuffle(..) => OpKind::RawLookup,
+                ScheduledOp::Popcount(_) => OpKind::Popcount,
+                ScheduledOp::SaturatingAdd(..) => OpKind::UAddSat,
+                ScheduledOp::MatrixProduct(..) | ScheduledOp::LanewiseMatrixProduct(..) => {
+                    OpKind::BitMatXor
+                }
+                ScheduledOp::NibbleProduct(super::NibbleJoin::Or, ..) => OpKind::BitMatOr,
+                ScheduledOp::NibbleProduct(super::NibbleJoin::Xor, ..) => OpKind::BitMatXor,
+                ScheduledOp::Const(_) | ScheduledOp::Var(_) | ScheduledOp::Lanes => OpKind::Const,
+                // A call may hide a trapping table read. Keep calls and ABI
+                // loads under their guards alongside explicit memory reads.
+                ScheduledOp::Call(..)
+                | ScheduledOp::Argument(..)
+                | ScheduledOp::Gather(..)
+                | ScheduledOp::Gather2D(..)
+                | ScheduledOp::Broadcast(..)
+                | ScheduledOp::LoadContiguous(..)
+                | ScheduledOp::TableRow(..)
+                | ScheduledOp::Reduce { .. }
+                | ScheduledOp::Write { .. }
+                | ScheduledOp::Seq(..)
+                | ScheduledOp::Uniform(..)
+                | ScheduledOp::Table(..)
+                | ScheduledOp::Context(..)
+                | ScheduledOp::MatrixRows(..)
+                | ScheduledOp::NibbleColumns(..) => return true,
             };
             work = work.saturating_add(costs.op_cost(kind));
             if work > overhead {

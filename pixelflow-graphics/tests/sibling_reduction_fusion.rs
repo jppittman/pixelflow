@@ -4,6 +4,8 @@
 
 use std::time::Instant;
 
+use pixelflow_codegen::aot;
+use pixelflow_codegen::isa::Isa;
 use pixelflow_codegen::jit_cache;
 use pixelflow_core::Kernel;
 use pixelflow_graphics::coord::Map;
@@ -14,6 +16,9 @@ use pixelflow_ir::LatticeShape;
 
 const W: u32 = 256;
 const H: u32 = 256;
+/// Non-reduction scopes in every native 2D lattice kernel: body, row fold,
+/// and column fold.
+const LATTICE_SCAFFOLD_SCOPES: usize = 3;
 
 fn fbm_field() -> Kernel {
     noise::fbm_noise(1.5).at(
@@ -22,7 +27,14 @@ fn fbm_field() -> Kernel {
     )
 }
 
-fn benchmark_kernels() -> Vec<(&'static str, Kernel)> {
+fn warped_field() -> Kernel {
+    noise::warped_noise(1.25, 0.6, 2.0).at(
+        Kernel::x().mul(&Kernel::constant(0.02)),
+        Kernel::y().mul(&Kernel::constant(0.02)),
+    )
+}
+
+fn benchmark_kernels() -> Vec<(&'static str, usize, Kernel)> {
     let fbm = fbm_field();
 
     let curl = Map::curl(&fbm, 10.0);
@@ -38,12 +50,26 @@ fn benchmark_kernels() -> Vec<(&'static str, Kernel)> {
 
     let aa_kernel = sdf::aa(&fbm);
 
+    let warped = warped_field();
+    let w_curl = Map::curl(&warped, 10.0);
+    let w_curl_kernel = w_curl.u().add(w_curl.v());
+    let w_refract = Map::refract(&warped, 10.0);
+    let w_refract_kernel = w_refract.u().add(w_refract.v());
+    let w_normal = scene3d::height_normal(&warped, &hit);
+    let w_height_normal_kernel = w_normal[0].add(&w_normal[1]).add(&w_normal[2]);
+    let w_aa_kernel = sdf::aa(&warped);
+
     vec![
-        ("fbm", fbm),
-        ("Map::curl(fbm)", curl_kernel),
-        ("Map::refract(fbm)", refract_kernel),
-        ("height_normal(fbm)", height_normal_kernel),
-        ("sdf::aa(fbm)", aa_kernel),
+        ("fbm", 1, fbm),
+        ("Map::curl(fbm)", 1, curl_kernel),
+        ("Map::refract(fbm)", 1, refract_kernel),
+        ("height_normal(fbm)", 1, height_normal_kernel),
+        ("sdf::aa(fbm)", 1, aa_kernel),
+        ("warped", 2, warped),
+        ("Map::curl(warped)", 2, w_curl_kernel),
+        ("Map::refract(warped)", 2, w_refract_kernel),
+        ("height_normal(warped)", 2, w_height_normal_kernel),
+        ("sdf::aa(warped)", 2, w_aa_kernel),
     ]
 }
 
@@ -108,15 +134,44 @@ fn wgsl_loop_count(kernel: &Kernel) -> usize {
     wgsl.matches("loop {").count()
 }
 
+fn native_reduction_loops(artifact: &aot::Artifact, isa: Isa) -> usize {
+    let traffic = artifact
+        .tier_traffic(isa)
+        .unwrap_or_else(|| panic!("missing EmitTraffic for {}", isa.name()));
+    traffic
+        .scopes
+        .len()
+        .checked_sub(LATTICE_SCAFFOLD_SCOPES)
+        .unwrap_or_else(|| {
+            panic!(
+                "expected at least {LATTICE_SCAFFOLD_SCOPES} lattice scopes on {}, got {}",
+                isa.name(),
+                traffic.scopes.len()
+            )
+        })
+}
+
 #[test]
-fn derivative_fbm_kernels_fuse_into_single_loop() {
-    for (name, kernel) in benchmark_kernels() {
+fn derivative_noise_kernels_fuse_on_all_native_tiers_and_web() {
+    for (name, expected_loops, kernel) in benchmark_kernels() {
+        let artifact = aot::compile(&kernel, [W, H])
+            .unwrap_or_else(|e| panic!("aot::compile failed for {name}: {e}"));
+        for isa in Isa::ALL {
+            let native_loops = native_reduction_loops(&artifact, isa);
+            assert_eq!(
+                native_loops,
+                expected_loops,
+                "{name} on {} should emit {expected_loops} native reduction loop(s), got {native_loops}",
+                isa.name()
+            );
+        }
+
         let pixels = pixelflow_codegen::web::pixels(&kernel, [W, H], &[]).expect("web pixels");
         let wgsl = pixels.wgsl().expect("wgsl");
         let loops = wgsl.matches("loop {").count();
         assert_eq!(
-            loops, 1,
-            "{name} should emit exactly 1 fused reduction loop in WGSL, got {loops}"
+            loops, expected_loops,
+            "{name} should emit {expected_loops} fused reduction loop(s) in WGSL, got {loops}"
         );
         // Verify WebAssembly SIMD128 emission also succeeds for fused multi-accumulator loops.
         let wasm = pixels.wasm().expect("wasm");
@@ -144,20 +199,34 @@ fn sdf_aa_and_map_curl_jit_output_is_finite_and_in_range() {
         curl_out.iter().all(|&v| v.is_finite()),
         "Map::curl(fbm) output must be finite"
     );
+
+    let warped = warped_field();
+    let warped_aa = sdf::aa(&warped);
+    let (warped_aa_out, _, _, _, _, _) = eval_jit(&warped_aa);
+    assert!(
+        warped_aa_out
+            .iter()
+            .all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)),
+        "sdf::aa(warped) coverage must be finite and in [0, 1]"
+    );
 }
 
 #[test]
 #[ignore = "release JIT benchmark (run with --release -- --ignored --nocapture)"]
 fn bench_sibling_reduction_fusion() {
     println!(
-        "{:<20} {:>5} {:>10} {:>10} {:>10} {:>10} {:>18}",
-        "kernel", "loops", "code_bytes", "compile_ms", "median_ms", "min_ms", "chk"
+        "{:<22} {:>4} {:>7} {:>7} {:>7} {:>10} {:>10} {:>10} {:>18}",
+        "kernel", "wgsl", "avx2_l", "a512_l", "neon_l", "code_bytes", "median_ms", "min_ms", "chk"
     );
-    for (name, kernel) in benchmark_kernels() {
-        let loops = wgsl_loop_count(&kernel);
-        let (_out, code_bytes, compile_ms, median_ms, min_ms, chk) = eval_jit(&kernel);
+    for (name, _expected_loops, kernel) in benchmark_kernels() {
+        let artifact = aot::compile(&kernel, [W, H]).expect("aot compile");
+        let avx2_loops = native_reduction_loops(&artifact, Isa::Avx2);
+        let avx512_loops = native_reduction_loops(&artifact, Isa::Avx512);
+        let neon_loops = native_reduction_loops(&artifact, Isa::Neon);
+        let wgsl_loops = wgsl_loop_count(&kernel);
+        let (_out, code_bytes, _compile_ms, median_ms, min_ms, chk) = eval_jit(&kernel);
         println!(
-            "{name:<20} {loops:>5} {code_bytes:>10} {compile_ms:>10.3} {median_ms:>10.3} {min_ms:>10.3} {chk:#018x}"
+            "{name:<22} {wgsl_loops:>4} {avx2_loops:>7} {avx512_loops:>7} {neon_loops:>7} {code_bytes:>10} {median_ms:>10.3} {min_ms:>10.3} {chk:#018x}"
         );
     }
 }
