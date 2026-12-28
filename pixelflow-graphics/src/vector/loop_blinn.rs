@@ -26,7 +26,7 @@
 //! `A_p` is a polynomial in the arc's own parameter, read between four
 //! square roots: where the arc enters and leaves the pixel's rows, and
 //! where it reaches the pixel's left and right edges
-//! (`RisingArc::pixel_area`, which carries the derivation). It is the
+//! (`formula.rs`, `clamped_box_area`, which carries the derivation). It is the
 //! trapezoid-and-cover accumulation of FreeType and font-rs, per pixel and
 //! exact on a curve. A line is the arc whose bend is zero, so every piece
 //! has the same term, and a glyph is **one fold with one body** over a table
@@ -46,7 +46,7 @@
 //! quadrature have since been deleted from the IR and the e-graph: there is
 //! nothing left to write a glyph with but its formula.
 //!
-//! `τ` is `Rise::monotone_root`, the one definition.
+//! `τ` is `formula.rs`'s `monotone_root`, the one definition.
 //! Each control-polygon step is floored at `0` in the kernel — the
 //! certificate that makes the arc rise for *any* number a table holds, so
 //! the closed form's case analysis holds whatever the row. The host's split
@@ -460,12 +460,6 @@ impl Piece {
             rows: [p0[1].min(p2[1]), p0[1].max(p2[1])],
         })
     }
-}
-
-/// How many oriented monotone arc pieces [`glyph`] splits `outline` into.
-#[must_use]
-pub fn piece_count(outline: &Outline) -> usize {
-    pieces(outline).len()
 }
 
 /// `outline` as oriented monotone arcs, every contour's in order.

@@ -12,6 +12,8 @@
 //! rows and receive [`Kernel`] directly.
 
 use pixelflow_core::Kernel;
+use pixelflow_ir::ExprData;
+use pixelflow_ir::arena::{ExprArena, ExprId};
 
 pub(super) use staged::PIXEL_HALF;
 
@@ -21,21 +23,56 @@ pub(super) use staged::PIXEL_HALF;
 /// Expects the 10-column piece row `[x0, e0x, e1x, y0, e0y, e1y, sigma,
 /// reflect, rows_lo, rows_hi]`.
 pub(super) fn piece_term(row: [Kernel; super::PIECE_ROW_COLS]) -> Kernel {
-    let [x0, e0x, e1x, y0, e0y, e1y, sigma, reflect, rows_lo, rows_hi] = row;
-    staged::piece_term(
-        x0,
-        e0x,
-        e1x,
-        y0,
-        e0y,
-        e1y,
-        sigma,
-        reflect,
-        rows_lo,
-        rows_hi,
-        staged::Scalar::sink(),
-    )
-    .0
+    let template = staged::piece_term(staged::PieceRow::default());
+    bind_uniforms(&template, &row)
+}
+
+/// Substitute `template`'s declared uniform slots `0..values.len()` with the
+/// corresponding [`Kernel`] expressions, preserving open fold binders and
+/// captured table buffers without minting uniform slots.
+fn bind_uniforms(template: &Kernel, values: &[Kernel]) -> Kernel {
+    let term = template.term();
+    debug_assert_eq!(term.env().uniforms.len(), values.len());
+    let mut arena = ExprArena::new();
+    let spliced: Vec<ExprId> = values
+        .iter()
+        .map(|value| arena.splice_term(value.term()))
+        .collect();
+    let root = term.node();
+    let dag = root.dag();
+    let mut reached = dag.side_table(false);
+    for n in root.descendants() {
+        reached[n] = true;
+    }
+    let mut built = dag.side_table(None);
+    for n in dag.iter().filter(|&n| reached[n]) {
+        let children: Vec<ExprId> = n
+            .children()
+            .map(|c| built[c].expect("bind_uniforms: child built before parent"))
+            .collect();
+        let id = match n.get() {
+            ExprData::Var(i) => arena.push_var(*i),
+            ExprData::Const(lit) => arena.push_lit(*lit),
+            ExprData::Uniform(u) => spliced[u.0 as usize],
+            ExprData::Precision(c) => arena.push_precision(c.clone(), &children),
+            ExprData::Op(op) => match *children.as_slice() {
+                [a] => arena.push_unary(*op, a),
+                [a, b] => arena.push_binary(*op, a, b),
+                [a, b, c] => arena.push_ternary(*op, a, b, c),
+                _ => arena.push_nary(*op, &children),
+            },
+            other => unreachable!("unexpected IR node in staged piece_term template: {other:?}"),
+        };
+        built[n] = Some(id);
+    }
+    let out_root = built[root].expect("bind_uniforms: root reached");
+    let mut out = Kernel::from_parts(arena, out_root);
+    for value in values {
+        for (id, data) in value.buffer_data() {
+            out = out.with_buffer_data(id, data.clone());
+        }
+    }
+    out
 }
 
 /// Local tangent pullback of a coordinate map `(u, v)` — sample position,
@@ -205,6 +242,21 @@ mod staged {
             pub end: f32,
         }
 
+        /// One piece's table row: the oriented rising arc and row band read
+        /// from the fold's table.
+        pub struct PieceRow {
+            pub x0: f32,
+            pub e0x: f32,
+            pub e1x: f32,
+            pub y0: f32,
+            pub e0y: f32,
+            pub e1y: f32,
+            pub sigma: f32,
+            pub reflect: f32,
+            pub rows_lo: f32,
+            pub rows_hi: f32,
+        }
+
         /// Half the pixel's side: the pixel about `(x, y)` is
         /// `[x − ½, x + ½) × [y − ½, y + ½)`.
         pub const PIXEL_HALF: f32 = 0.5;
@@ -230,10 +282,45 @@ mod staged {
         pub const ROOT_FLOOR: f32 = 1.0 / 1_267_650_600_228_229_401_496_703_205_376.0;
 
         /// `τ(δ) = δ / max(step + √max(step² + bend·δ, 0), ROOT_FLOOR)`: the
-        /// increasing root of `t·(2·step + bend·t) = δ`, exact at `bend = 0`.
+        /// parameter at which the rise reaches `δ`, exact at `bend = 0`.
         ///
-        /// Emitted as `delta * (1.0 / ...)` so the optimizer preserves an exact
-        /// quotient rather than lowering to an approximate `Recip` estimate.
+        /// **Law.** `q(t) = δ` is `bend·t² + 2·step·t − δ = 0`, whose increasing
+        /// root `(√(step² + bend·δ) − step)/bend` is, rationalized, `τ(δ)` — a
+        /// form that holds at `bend = 0` too, and loses nothing to cancellation.
+        /// For a certified rise, and up to the floor below:
+        /// - on `[0, q(1)]`, `τ` is `q`'s inverse, so `τ(q(t)) = t`;
+        /// - below it `τ < 0` (a negative numerator over a positive
+        ///   denominator), and above it `τ > 1` — past the arc's end the
+        ///   increasing root is past `1`, and past the height a falling parabola
+        ///   (`bend < 0`) peaks at, the radicand's floor leaves `δ/step`, which is
+        ///   past `1` there because the peak, at `t = −step/bend ≥ 1`, is at least
+        ///   `step` high;
+        /// - so `[0 ≤ τ(δ) < 1]` is `[0 ≤ δ < q(1)]`: the arc's band.
+        ///
+        /// **The floors.** The radicand's (`0.0`) is active only off the band,
+        /// where no real root exists. The denominator's, [`ROOT_FLOOR`], is
+        /// active only where `step + √(step² + bend·δ)` is below it; inside the
+        /// band the true root `t*` is then at least `δ/ROOT_FLOOR`, so
+        /// `δ ≤ ROOT_FLOOR`. The root is exact at every height the band holds
+        /// but a sliver of `2⁻¹⁰⁰` at its start, and never divides by zero.
+        ///
+        /// **Floating point.** The product, the sum, the square root, the
+        /// reciprocal and the product by it each round once, so `τ` is good to a
+        /// few ulps of itself away from the band's start; the parameter's
+        /// absolute resolution is `2⁻²⁴` near `1`, which is what an arc's length
+        /// multiplies (`clamped_box_area`). The floor is normal, so
+        /// `1/denominator ≤ 2¹²⁶` is finite and `δ` times it is never `0·∞`.
+        ///
+        /// **Emitted as `δ·(1/d)`**, the reciprocal an exact `Div`, not as `δ/d`.
+        /// Where `d` does not vary — the bend is zero, so the radicand drops `δ` —
+        /// the e-graph's `MulRecip` canonicalization turns `δ/d` into
+        /// `δ·recip(d)`, computed once and priced below a quotient per sample;
+        /// and `recip` is an *estimate* (AGENTS.md, "Floating point at the
+        /// edges"). Spelled with `1/d`, the reciprocal's class holds the exact
+        /// quotient too, which the latency prior prices below `Recip`, so the one
+        /// computed once is exact. Measured, a line read through one step column
+        /// with `δ/d` extracted a `recip`: `3.9e-2` of coverage wrong at AVX2,
+        /// `3.5e-3` at AVX-512 (`adversarial`'s one-step-column case pins it).
         fn monotone_root(rise: Rise, delta: f32) -> f32 {
             delta * (1.0 / (rise.step + (rise.step * rise.step + rise.bend * delta).max(0.0).sqrt()).max(ROOT_FLOOR))
         }
@@ -244,11 +331,87 @@ mod staged {
             rise.step + rise.step + rise.bend * s
         }
 
-        /// Exact area of the unit pixel about `(x, y)` left of a certified rising
-        /// arc within its band of rows, in closed form:
+        /// **The area of the pixel about `(x, y)` left of the arc, within the
+        /// arc's band of rows**, in closed form.
         ///
-        /// `∫_{t₀}^{t₁} clamp(x(t) − (x − ½), 0, 1) · y′(t) dt`
-        ///   `= Δ_y(t_R, t₁) + ½·(x̂(t_L) + x̂(t_R))·Δ_y(t_L, t_R) + ⅓·(β·a − b·α)·(t_R − t_L)³`.
+        /// ## Derivation
+        ///
+        /// The arc is `x(t) = x₀ + q_x(t)`, `y(t) = y₀ + q_y(t)` for
+        /// `t ∈ [0, 1]`, both rising ([`Rise`]). The pixel is
+        /// `[L, L + 1) × [y − ½, y + ½)`, `L = x − ½`. Each of its rows the arc
+        /// crosses is ink from `L` to the arc, `clamp(x_arc − L, 0, 1)` of the
+        /// row, and a row the arc does not cross holds none of this piece's
+        /// ink. So the area is an integral over the rows the pixel and the band
+        /// share, and with `v = y(t)`, `dv = y′(t)·dt` it runs along the arc:
+        ///
+        /// ```text
+        /// A = ∫_{t₀}^{t₁} clamp(x(t) − L, 0, 1)·y′(t) dt
+        ///
+        /// t₀ = clamp(τ_y(y − ½ − y₀), 0, 1)      t₁ = clamp(τ_y(y + ½ − y₀), 0, 1)
+        /// ```
+        ///
+        /// `τ` is a rise's inverse (`monotone_root`), so `t₀` and
+        /// `t₁` are where the arc enters and leaves the pixel's rows, held to
+        /// the arc. `x` rises, so the clamp is `0` until the arc reaches the
+        /// pixel's left edge, `1` once it has passed the right one, and
+        /// `x(t) − L` between — three pieces:
+        ///
+        /// ```text
+        /// t_L = clamp(τ_x(L − x₀), t₀, t₁)      t_R = clamp(τ_x(L + 1 − x₀), t₀, t₁)
+        ///
+        /// A = ∫_{t_R}^{t₁} y′(t) dt + ∫_{t_L}^{t_R} (x(t) − L)·y′(t) dt
+        ///   = Δ_y(t_R, t₁)          + F(t_R) − F(t_L)
+        /// ```
+        ///
+        /// `Δ_y(s, t) = q_y(t) − q_y(s)` is the rows the arc climbs from `s` to
+        /// `t`: the first term is the rows where the arc is right of the pixel,
+        /// wholly inked. `F` is an antiderivative of `(x(t) − L)·y′(t)`, a
+        /// quartic, and `F(t_R) − F(t_L)` is not evaluated as two values and
+        /// their difference — each is the size of the arc's whole moment about
+        /// `L`, which its extent sets, while the difference is at most a
+        /// pixel — but as what it is, the area left of the sub-arc from `t_L`
+        /// to `t_R` over the rows it climbs: its chord's trapezoid, plus the
+        /// region between the sub-arc and its chord, which for a quadratic
+        /// depends on nothing but the span `w = t_R − t_L`, its second
+        /// derivative being the same everywhere:
+        ///
+        /// ```text
+        /// F(t_R) − F(t_L) = ½·(x̂(t_L) + x̂(t_R))·Δ_y(t_L, t_R) + K·w³
+        ///
+        /// x̂(t) = x(t) − L = q_x(t) − (L − x₀)      K = (β·a − b·α)/3
+        /// ```
+        ///
+        /// with `b`, `a` the `y` rise's step and bend and `β`, `α` the `x`
+        /// rise's. Expanded in `w` about `t_L`, the two sides agree in `w`, `w²`
+        /// and `w⁴`; in `w³` they differ by `(x′(t_L)·a − α·y′(t_L))/6`, which
+        /// is `2·(β·a − b·α)/6` wherever `t_L` is.
+        ///
+        /// No case needs an arm of its own. An arc left of the pixel has
+        /// `t_L = t_R = t₁`, one right of it `t_L = t_R = t₀`, and a band that
+        /// misses the pixel's rows `t₀ = t₁`; a horizontal arc (`b = a = 0`)
+        /// climbs nothing, and a vertical one (`β = α = 0`) divides by the
+        /// root's floor and saturates to `t₀` or `t₁`. Each lands on the
+        /// formula through a clamp, and where its area is `0` it is exactly `0`:
+        /// every term is then a product with an empty span's `t − s`.
+        ///
+        /// ## Floating point
+        ///
+        /// - `x − x₀` and `y − y₀` are taken before the pixel's `±½`, so where
+        ///   the pixel is relative to the arc is a difference of the two
+        ///   coordinates, exact when they are close, rather than a rounded edge
+        ///   less a coordinate.
+        /// - The only quotients are the roots', `δ·(1/d)` with `d` floored at a
+        ///   positive literal (`monotone_root`, "Emitted as `δ·(1/d)`"): never a
+        ///   `Recip` estimate, whatever the algebra proves about `d`. `⅓` and `½`
+        ///   are products by literals.
+        /// - The parameters resolve to about `2⁻²⁴`, and a parameter moved by
+        ///   `ε` moves a height by at most `ε·y′`: the error grows with the
+        ///   arc's extent, and a pixel wholly inside a region sums to `1` only
+        ///   to a few ulps (`COVERAGE_SNAP`). Measured within
+        ///   `2⁻²²·(1 + |X| + |Y| + 2·extent)` per texel of a glyph
+        ///   (`tests/glyph_exact_area.rs`, `tests/glyph_area_edge_cases.rs`),
+        ///   and within `2⁻²⁰·(1 + extent)` arc by arc (`loop_blinn`'s
+        ///   `adversarial` tests, which use a quarter of it).
         fn clamped_box_area(arc: RisingArc, x: f32, y: f32) -> f32 {
             let rx = Rise { step: arc.rx_step, bend: arc.rx_bend };
             let ry = Rise { step: arc.ry_step, bend: arc.ry_bend };
@@ -274,33 +437,21 @@ mod staged {
 
         /// One piece's signed area term `σ·A(X, S·Y)`, cut to the rows the piece
         /// reaches: `0` outside `(rows_lo, rows_hi)`.
-        pub fn piece_term(
-            x0: f32,
-            e0x: f32,
-            e1x: f32,
-            y0: f32,
-            e0y: f32,
-            e1y: f32,
-            sigma: f32,
-            reflect: f32,
-            rows_lo: f32,
-            rows_hi: f32,
-            out: Scalar,
-        ) -> Scalar {
-            let rx_step = e0x.max(0.0);
-            let rx_bend = e1x.max(0.0) - rx_step;
-            let ry_step = e0y.max(0.0);
-            let ry_bend = e1y.max(0.0) - ry_step;
+        pub fn piece_term(row: PieceRow) -> f32 {
+            let rx_step = row.e0x.max(0.0);
+            let rx_bend = row.e1x.max(0.0) - rx_step;
+            let ry_step = row.e0y.max(0.0);
+            let ry_bend = row.e1y.max(0.0) - ry_step;
             let arc = RisingArc {
-                x0,
-                y0,
+                x0: row.x0,
+                y0: row.y0,
                 rx_step,
                 rx_bend,
                 ry_step,
                 ry_bend,
             };
-            let signed = sigma * clamped_box_area(arc, X, reflect * Y);
-            out.at(if (Y > rows_lo) & (Y < rows_hi) { signed } else { 0.0 }, 0.0)
+            let signed = row.sigma * clamped_box_area(arc, X, row.reflect * Y);
+            if (Y > row.rows_lo) & (Y < row.rows_hi) { signed } else { 0.0 }
         }
 
         /// Exact reciprocal determinant `1 / (a·d − b·c)`, evaluated once outside the fold.

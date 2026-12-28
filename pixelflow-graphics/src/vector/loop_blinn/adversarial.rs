@@ -22,7 +22,7 @@
 //!   integral's closing — each root's denominator stopped varying, and
 //!   `δ/d` extracted as a hoisted `δ·recip(d)`, `3.9e-2` of coverage wrong
 //!   at AVX2 — is the one the closed form's quotients are spelled against
-//!   (`Rise::monotone_root`, "Emitted as `δ·(1/d)`").
+//!   (`formula.rs`, `monotone_root`, "Emitted as `δ·(1/d)`").
 //! - **A glyph is one fold over a table**, of closed contours whose pieces
 //!   are hundreds of pixels long, and of lines read through one step column.
 //! - **Chords.** Lines of slope `0` to `10⁸` either way, through bands
