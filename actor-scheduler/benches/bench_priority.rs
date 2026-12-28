@@ -73,7 +73,7 @@ fn drain_data_under_control_flood(data_messages: u64) -> u64 {
     }
     drop(tx_m); // no management traffic in this demo
 
-    let mut node = Node::new_with_lanes(
+    let mut node = Node::new(
         Counter {
             control_seen: 0,
             data_seen: 0,
@@ -82,9 +82,9 @@ fn drain_data_under_control_flood(data_messages: u64) -> u64 {
             control: rx_c,
             management: rx_m,
             data: rx_d,
-        },
+        }
+        .by_priority(contention_params()),
         NoWiring,
-        contention_params(),
     );
 
     let mut polls = 0u64;
@@ -121,7 +121,7 @@ fn drain_data_uncontended(data_messages: u64) -> u64 {
         tx_d.try_send(()).unwrap();
     }
 
-    let mut node = Node::new_with_lanes(
+    let mut node = Node::new(
         Counter {
             control_seen: 0,
             data_seen: 0,
@@ -130,9 +130,9 @@ fn drain_data_uncontended(data_messages: u64) -> u64 {
             control: rx_c,
             management: rx_m,
             data: rx_d,
-        },
+        }
+        .by_priority(contention_params()),
         NoWiring,
-        contention_params(),
     );
 
     let mut polls = 0u64;

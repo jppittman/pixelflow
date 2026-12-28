@@ -58,7 +58,7 @@
 //!   grid and padded with spaces; anything outside printable ASCII becomes a
 //!   space, so the atlas stays what core-term warms at startup.
 //! - `heaviest`: every cell is the font's glyph with the most pieces
-//!   (`GlyphRows::pieces`), found by scanning every code point the cmap maps
+//!   (`loop_blinn::piece_count`), found by scanning every code point the cmap maps
 //!   (U+0000 through U+10FFFF) at the cell height.
 //!
 //! Tints come from a four-entry palette by `(row + col) % 4`. Today's path
@@ -109,7 +109,7 @@ use std::time::Instant;
 
 use pixelflow_codegen::fnv1a64;
 use pixelflow_core::{CELL_STRIDE, CellGridMetrics, CellGridShape};
-use pixelflow_graphics::fonts::{Font, GlyphAtlas, GlyphRows};
+use pixelflow_graphics::fonts::{Font, GlyphAtlas, loop_blinn};
 use pixelflow_graphics::render::Frame;
 use pixelflow_graphics::render::cell_grid::{CellGridPackedManifold, CellGridPackedParams};
 use pixelflow_graphics::render::color::PlatformPixel;
@@ -525,7 +525,7 @@ fn cpu_topology() -> String {
 fn pieces(font: &Font, ch: char, size: f32) -> Option<usize> {
     let id = font.cmap_lookup(ch).filter(|&id| id != 0)?;
     let outline = font.outline_scaled_by_id(id, size)?;
-    Some(GlyphRows::of(&outline).pieces())
+    Some(loop_blinn::piece_count(&outline))
 }
 
 /// What the piece counts of one font at one size come to.
@@ -817,7 +817,7 @@ fn print_header(font_path: &str, font_bytes: &[u8]) {
 /// Piece counts at one cell height, as header comments.
 fn print_piece_counts(counts: &PieceCounts, height: u32) {
     println!(
-        "# ascii_pieces@{height} {} (sum of GlyphRows::pieces over ' '..='~' at {height} px)",
+        "# ascii_pieces@{height} {} (sum of loop_blinn::piece_count over ' '..='~' at {height} px)",
         counts.ascii_total
     );
     println!(

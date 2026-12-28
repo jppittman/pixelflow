@@ -56,17 +56,7 @@ use alloc::vec::Vec;
 /// `index(collapse(f)) = f` (up to discretization).
 #[derive(Clone, Debug)]
 pub struct DiscreteManifold {
-    /// Raw value buffer, row-major (y * width + x). `Arc<[f32]>`, not
-    /// `Vec<f32>`: the buffer is write-once (no mutable accessor exists), so
-    /// every clone of a `DiscreteManifold` — and every [`Self::kernel`] built
-    /// from it — shares this one allocation. That is load-bearing for
-    /// `Kernel::with_buffer_data`'s merge, not only an optimization: two
-    /// kernels that read this manifold twice (a repeated glyph in a run, a
-    /// texture sampled from two places) must carry the *same* `Arc` pointer
-    /// under their shared `BufferIdentity`, or the merge's `Arc::ptr_eq`
-    /// check — the one it can afford, at every composition — reads two
-    /// honest tabulations as if they had drifted apart.
-    pub(crate) buffer: Arc<[f32]>,
+    buffer: backend::Buffer,
     /// Width of the grid (X dimension).
     pub(crate) width: usize,
     /// Height of the grid (Y dimension).
@@ -78,6 +68,15 @@ pub struct DiscreteManifold {
 }
 
 impl DiscreteManifold {
+    /// Place these evaluated samples on another backend without evaluating
+    /// their kernel again. The destination chooses whether storage can be shared.
+    pub fn on<B: Placement>(
+        self,
+        backend: B,
+    ) -> Result<B::Table, alloc::boxed::Box<dyn core::error::Error>> {
+        backend.place(self)
+    }
+
     /// Create a DiscreteManifold from a pre-filled buffer.
     ///
     /// # Panics
@@ -95,7 +94,7 @@ impl DiscreteManifold {
             width * height,
         );
         Self {
-            buffer: Arc::from(buffer),
+            buffer: backend::Buffer::Host(Arc::from(buffer)),
             width,
             height,
             id: pixelflow_ir::arena::BufferIdentity::mint(),
@@ -117,7 +116,7 @@ impl DiscreteManifold {
     /// Read-only access to the underlying buffer (row-major).
     #[must_use]
     pub fn buffer(&self) -> &[f32] {
-        &self.buffer
+        self.buffer.samples()
     }
 
     /// Consume the DiscreteManifold and return the buffer, copied out of the
@@ -126,7 +125,7 @@ impl DiscreteManifold {
     /// even when this is the last one.
     #[must_use]
     pub fn into_buffer(self) -> Vec<f32> {
-        self.buffer.to_vec()
+        self.buffer().to_vec()
     }
 }
 
@@ -150,7 +149,7 @@ pub mod quotient;
 pub use backend::Metal;
 #[cfg(target_arch = "wasm32")]
 pub use backend::WebGpu;
-pub use backend::{Borrowed, Collapse, LatticeBackend, LatticeKernel};
+pub use backend::{Borrowed, Collapse, LatticeBackend, LatticeKernel, Placement};
 
 /// A finite box domain over the two coordinate axes (X, Y): the indices
 /// `[0, extent[0]) × [0, extent[1])` and nothing else.
@@ -398,9 +397,8 @@ impl BilinearSampler {
     /// This sampler's blend as a composable fragment, its own texture
     /// seeded into the result ([`Kernel::with_buffer_data`](pixelflow_ir::Kernel::with_buffer_data)) — the data
     /// travels with the value from here, so a caller composing this into a
-    /// larger kernel never gathers a binding for it separately. A refcount
-    /// clone of [`DiscreteManifold`]'s own `Arc`, not a copy, and the same
-    /// pointer every call — which is what lets two reads of one texture
+    /// larger kernel never gathers a binding for it separately. Device storage is captured once. Reusing the same
+    /// pointer on every call lets two reads of one texture
     /// merge by `Arc::ptr_eq` instead of by comparing contents.
     ///
     /// # Panics
@@ -413,7 +411,7 @@ impl BilinearSampler {
             u32::try_from(self.tex.width).expect("buffer width exceeds u32"),
             u32::try_from(self.tex.height).expect("buffer height exceeds u32"),
         )
-        .with_buffer_data(self.tex.id, Arc::clone(&self.tex.buffer))
+        .with_buffer_data(self.tex.id, self.tex.buffer.capture())
     }
 }
 
@@ -452,9 +450,8 @@ impl DiscreteManifold {
     /// ([`Kernel::with_buffer_data`](pixelflow_ir::Kernel::with_buffer_data)) — the data travels with the value
     /// from here, so a caller composing this into a larger kernel never
     /// gathers a binding for it separately (see the underlying gather for
-    /// the shape-only fragment this builds on). A refcount clone of this
-    /// manifold's own `Arc`, not a copy, and the same pointer every call —
-    /// which is what lets two reads of one buffer (a repeated glyph in a
+    /// the shape-only fragment this builds on). Device storage is captured
+    /// once. Reusing the same pointer lets two reads of one buffer (a repeated glyph in a
     /// run) merge by `Arc::ptr_eq` instead of by comparing contents.
     ///
     /// # Panics
@@ -467,7 +464,7 @@ impl DiscreteManifold {
             u32::try_from(self.width).expect("buffer width exceeds u32"),
             u32::try_from(self.height).expect("buffer height exceeds u32"),
         )
-        .with_buffer_data(self.id, Arc::clone(&self.buffer))
+        .with_buffer_data(self.id, self.buffer.capture())
     }
 
     /// Wrap this buffer in a [`BilinearSampler`].
@@ -486,7 +483,7 @@ impl DiscreteManifold {
     #[must_use]
     pub fn bilinear(self) -> BilinearSampler {
         assert!(
-            !self.buffer.is_empty(),
+            !self.buffer().is_empty(),
             "DiscreteManifold::bilinear on an empty buffer ({}x{})",
             self.width,
             self.height,

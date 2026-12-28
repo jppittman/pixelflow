@@ -48,6 +48,21 @@ void *pf_compile(const char *source, char *message, size_t capacity) {
     }
 }
 
+// Only the initializer may write this buffer. Once published it is an input.
+void *pf_shared_plane(size_t bytes, float **samples) {
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (!device.hasUnifiedMemory || bytes > device.maxBufferLength) return NULL;
+        id<MTLBuffer> buffer = [device newBufferWithLength:bytes
+                                                 options:MTLResourceStorageModeShared];
+        *samples = buffer.contents;
+        if (!*samples) return NULL;
+        // Rust exposes a safe mutable slice, including to partial writers.
+        memset(*samples, 0, bytes);
+        return (__bridge_retained void *)buffer;
+    }
+}
+
 bool pf_add_table(void *handle, const float *data, size_t bytes) {
     @autoreleasepool {
         PFProgram *program = (__bridge PFProgram *)handle;
@@ -68,13 +83,14 @@ bool pf_add_parameter(void *handle) {
     return true;
 }
 
-bool pf_bind_plane(void *handle, size_t slot, void *storage) {
+const float *pf_bind_plane(void *handle, size_t slot, void *storage) {
     PFProgram *program = (__bridge PFProgram *)handle;
     id<MTLBuffer> table = (__bridge id<MTLBuffer>)storage;
-    if (slot >= program.tables.count || !table || table.device != program.queue.device)
-        return false;
+    if (slot >= program.tables.count || !table || table.device != program.queue.device ||
+        table.storageMode != MTLStorageModeShared)
+        return NULL;
     program.tables[slot] = table;
-    return true;
+    return table.contents;
 }
 
 // Transfer the completed buffer. Future dispatches of this program allocate
