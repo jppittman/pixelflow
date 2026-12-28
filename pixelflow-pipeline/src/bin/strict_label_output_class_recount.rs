@@ -179,6 +179,11 @@ fn render_chosen(eg: &EGraph, choices: &[Option<usize>], class: EClassId) -> Str
                 .collect();
             format!("Reduce[{header}]({})", kids.join(", "))
         }
+        ENode::Derivative { axis, operand } => format!(
+            "Dwrt({}, {})",
+            render_chosen(eg, choices, *operand),
+            axis.literal()
+        ),
         ENode::Shift {
             direction,
             count,

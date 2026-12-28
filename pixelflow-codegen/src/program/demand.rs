@@ -106,12 +106,17 @@ impl Unions {
                 && matches!(
                     def.op,
                     ScheduledOp::Unary(..)
+                        | ScheduledOp::UnaryTranscendental(..)
                         | ScheduledOp::Binary(..)
+                        | ScheduledOp::BinaryTranscendental(..)
                         | ScheduledOp::MulAdd(..)
+                        | ScheduledOp::NegMulAdd(..)
                         | ScheduledOp::ShiftImm(..)
                         | ScheduledOp::Call(..)
                         | ScheduledOp::Gather(..)
+                        | ScheduledOp::Gather2D(..)
                         | ScheduledOp::Broadcast(..)
+                        | ScheduledOp::LoadContiguous(..)
                         | ScheduledOp::TableRow(..)
                         | ScheduledOp::Shuffle(..)
                         | ScheduledOp::Popcount(..)
@@ -239,9 +244,12 @@ impl ArmBlock {
             };
             let kind = match schedule[pos].op {
                 ScheduledOp::Unary(op, _) => op.into(),
+                ScheduledOp::UnaryTranscendental(op, _) => op.into(),
                 ScheduledOp::Binary(op, ..) => op.into(),
+                ScheduledOp::BinaryTranscendental(op, ..) => op.into(),
                 ScheduledOp::Compare(op, ..) => op.into(),
                 ScheduledOp::MulAdd(..) => OpKind::MulAdd,
+                ScheduledOp::NegMulAdd(..) => OpKind::NegMulAdd,
                 ScheduledOp::ShiftImm(op, ..) => op.into(),
                 ScheduledOp::If(..) => OpKind::If,
                 ScheduledOp::Shuffle(..) => OpKind::RawLookup,
@@ -258,7 +266,9 @@ impl ArmBlock {
                 ScheduledOp::Call(..)
                 | ScheduledOp::Argument(..)
                 | ScheduledOp::Gather(..)
+                | ScheduledOp::Gather2D(..)
                 | ScheduledOp::Broadcast(..)
+                | ScheduledOp::LoadContiguous(..)
                 | ScheduledOp::TableRow(..)
                 | ScheduledOp::Reduce { .. }
                 | ScheduledOp::Write { .. }
@@ -348,7 +358,9 @@ mod tests {
         let max_threshold = PlatformCostVector::NEUTRAL.with_guard_edge_min_work(usize::MAX);
         for op in [
             ScheduledOp::Gather(ValueId(1), ValueId(2)),
+            ScheduledOp::Gather2D(ValueId(1), ValueId(2), ValueId(3)),
             ScheduledOp::Broadcast(ValueId(1), ValueId(2)),
+            ScheduledOp::LoadContiguous(ValueId(1), ValueId(2)),
             ScheduledOp::TableRow(ValueId(1), ValueId(2)),
         ] {
             let mem_schedule = [def(0, op)];

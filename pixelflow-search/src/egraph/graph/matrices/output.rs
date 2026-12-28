@@ -212,6 +212,6 @@ mod tests {
                 assert_eq!(actual.minted, reference.minted, "{}", rule.name());
             }
         }
-        assert_eq!(paired, 59 + crate::math::laws::LAWS.len());
+        assert_eq!(paired, 60 + crate::math::laws::LAWS.len());
     }
 }

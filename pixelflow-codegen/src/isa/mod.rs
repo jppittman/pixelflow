@@ -154,6 +154,26 @@ impl Isa {
     }
 }
 
+impl From<Isa> for crate::linker::IsaTag {
+    fn from(isa: Isa) -> Self {
+        match isa {
+            Isa::Avx2 => Self::Avx2,
+            Isa::Avx512 => Self::Avx512,
+            Isa::Neon => Self::Neon,
+        }
+    }
+}
+
+impl From<crate::linker::IsaTag> for Isa {
+    fn from(tag: crate::linker::IsaTag) -> Self {
+        match tag {
+            crate::linker::IsaTag::Avx2 => Self::Avx2,
+            crate::linker::IsaTag::Avx512 => Self::Avx512,
+            crate::linker::IsaTag::Neon => Self::Neon,
+        }
+    }
+}
+
 /// A CPU feature that some hosts of a tier have and others lack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Feature {
@@ -495,6 +515,36 @@ pub const NEON_BATCH: pixelflow_search::runtime::tiles::invocation::Protocol = {
         coordinate_loads: 1,
     }
 };
+
+/// Literal ABI work for a linked native `KernelFn(ctx, out, pitch)` call.
+pub const COLLAPSE_CALL: pixelflow_search::runtime::tiles::invocation::Protocol = {
+    use pixelflow_search::runtime::tiles::invocation::{Inputs, Protocol};
+    Protocol {
+        fixed: Inputs {
+            body: 0,
+            branches: 2,
+            moves: 3,
+            stack: 2,
+            loads: 1,
+            stores: 2,
+            calls: 1,
+        },
+        coordinate_loads: 1,
+    }
+};
+
+/// Return the static [`Protocol`](pixelflow_search::runtime::tiles::invocation::Protocol)
+/// for a native realization matching `(isa, abi)`.
+#[must_use]
+pub const fn call_protocol(
+    isa: crate::linker::IsaTag,
+    abi: crate::linker::AbiKind,
+) -> pixelflow_search::runtime::tiles::invocation::Protocol {
+    match (isa, abi) {
+        (crate::linker::IsaTag::Neon, crate::linker::AbiKind::BatchCall) => NEON_BATCH,
+        _ => COLLAPSE_CALL,
+    }
+}
 
 #[cfg(test)]
 mod tests {

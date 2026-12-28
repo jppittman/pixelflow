@@ -8,7 +8,7 @@ use crate::egraph::{
     decision::{SearchModel, Site},
 };
 use pixelflow_ir::{
-    Kernel, Variance,
+    Kernel, KernelKey, Variance,
     operations::{OperationMatrix, OperationSummary, ROWS},
 };
 
@@ -49,6 +49,104 @@ impl Protocol {
     }
 }
 
+/// Semantic and cost contract for a linked kernel reference.
+///
+/// Enables O(1) variance pullback, e-graph extraction pricing, and inlineability
+/// gating without walking the referent's IR body (and without depending on
+/// `pixelflow-codegen`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefContract {
+    /// Free coordinate dependencies of the callee's output.
+    pub variance: Variance,
+    /// Per-axis cofactor masks (`[X_cofactor, Y_cofactor]`): which coordinates
+    /// the callee actually reads when warped.
+    pub cofactors: [Variance; 2],
+    /// Unweighted operation counts in constant, X, Y, and XY rows.
+    pub operations: OperationMatrix,
+    /// Fixed per-call overhead (in abstract cost units) carried by the ABI contract.
+    pub call_overhead: u32,
+    /// Whether an IR body is available for static inlining (`false` for opaque `.o`/`.so` units).
+    pub inlineable: bool,
+}
+
+impl RefContract {
+    /// Pull back this contract's output dependencies through a coordinate warp `[cx, cy]`.
+    #[must_use]
+    pub const fn pullback_variance(&self, warp: [Variance; 2]) -> Variance {
+        let mut pulled = self.variance.without(Variance::COORDS);
+        if !self.cofactors[0].is_const() {
+            pulled = pulled.union(warp[0]);
+        }
+        if !self.cofactors[1].is_const() {
+            pulled = pulled.union(warp[1]);
+        }
+        pulled
+    }
+
+    /// Build a pulled-back [`Profile`] directly from `self.operations` without
+    /// walking any IR body.
+    #[must_use]
+    pub fn profile(&self, actual: [Variance; 2]) -> Profile {
+        Profile {
+            operations: self.operations.pullback(actual),
+            scope: self.pullback_variance(actual),
+        }
+    }
+
+    /// Price one evaluation of this contracted reference under `costs` plus
+    /// `self.call_overhead`.
+    #[must_use]
+    pub fn unit_price(&self, costs: &CostModel) -> usize {
+        let body = Frequencies([1; ROWS.len()]).price(&self.operations, costs);
+        let total = body.saturating_add(u128::from(self.call_overhead));
+        usize::try_from(total.min(usize::MAX as u128)).expect("bounded contract price")
+    }
+}
+
+/// Seam providing linked-unit semantic contracts and target call protocols to
+/// `pixelflow-search` without introducing a dependency on `pixelflow-codegen`.
+pub trait LinkOracle: Send + Sync {
+    /// Return the semantic/cost contract for a linked kernel reference, if known.
+    fn contract(&self, key: KernelKey) -> Option<RefContract>;
+
+    /// Return the native call [`Protocol`] for a linked kernel reference, if any.
+    fn protocol(&self, key: KernelKey) -> Option<Protocol>;
+}
+
+/// Trivial [`LinkOracle`] that knows no external contracts or call protocols.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoLinkOracle;
+
+impl LinkOracle for NoLinkOracle {
+    fn contract(&self, _key: KernelKey) -> Option<RefContract> {
+        None
+    }
+
+    fn protocol(&self, _key: KernelKey) -> Option<Protocol> {
+        None
+    }
+}
+
+impl<T: LinkOracle + ?Sized> LinkOracle for &T {
+    fn contract(&self, key: KernelKey) -> Option<RefContract> {
+        (**self).contract(key)
+    }
+
+    fn protocol(&self, key: KernelKey) -> Option<Protocol> {
+        (**self).protocol(key)
+    }
+}
+
+impl<T: LinkOracle> LinkOracle for Option<T> {
+    fn contract(&self, key: KernelKey) -> Option<RefContract> {
+        self.as_ref().and_then(|oracle| oracle.contract(key))
+    }
+
+    fn protocol(&self, key: KernelKey) -> Option<Protocol> {
+        self.as_ref().and_then(|oracle| oracle.protocol(key))
+    }
+}
+
 /// A closed definition specialized to its argument map. Operation counts
 /// are kept separate from both price and spatial visit frequency.
 pub struct Profile {
@@ -58,6 +156,18 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// Construct a [`Profile`] directly from an [`OperationMatrix`] and output [`Variance`].
+    #[must_use]
+    pub const fn from_parts(operations: OperationMatrix, scope: Variance) -> Self {
+        Self { operations, scope }
+    }
+
+    /// Output dependency scope of this profile.
+    #[must_use]
+    pub const fn scope(&self) -> Variance {
+        self.scope
+    }
+
     /// Reuse the immutable kernel's structural inventory.
     #[must_use]
     pub fn of(k: &Kernel, costs: &CostModel) -> Self {
@@ -108,6 +218,16 @@ impl Profile {
             model.boundary.invoke.row(),
         );
         usize::try_from(score.min(usize::MAX as u128)).expect("bounded invocation price")
+    }
+
+    pub(in crate::runtime) fn price_with_overhead(
+        &self,
+        abi: Protocol,
+        call_overhead: u32,
+        model: &SearchModel,
+    ) -> usize {
+        self.price(abi, model)
+            .saturating_add(call_overhead as usize)
     }
 }
 
@@ -234,5 +354,42 @@ mod tests {
             )
             .expect("registered invocation columns");
         assert!(ones.boundary.invoke.row().iter().all(|&n| n == 1));
+    }
+
+    #[test]
+    fn ref_contract_pullback_and_unit_price_avoid_body_walks() {
+        let costs = CostModel::latency_prior();
+        let mut ops = OperationMatrix::default();
+        ops.record(Variance::X, pixelflow_ir::OpKind::Sin, 2)
+            .unwrap();
+        ops.record(Variance::CONST, pixelflow_ir::OpKind::Add, 1)
+            .unwrap();
+        let contract = RefContract {
+            variance: Variance::X,
+            cofactors: [Variance::X, Variance::CONST],
+            operations: ops,
+            call_overhead: 17,
+            inlineable: false,
+        };
+        assert_eq!(
+            contract.pullback_variance([Variance::Y, Variance::COORDS]),
+            Variance::Y
+        );
+        let profile = contract.profile([Variance::Y, Variance::CONST]);
+        assert_eq!(profile.scope(), Variance::Y);
+        assert_eq!(
+            profile.operations.row(Variance::Y)[pixelflow_ir::OpKind::Sin],
+            2
+        );
+        let expected_unit =
+            2 * costs.cost(pixelflow_ir::OpKind::Sin) + costs.cost(pixelflow_ir::OpKind::Add) + 17;
+        assert_eq!(contract.unit_price(&costs), expected_unit);
+
+        let key = Kernel::x().term().key();
+        assert!(NoLinkOracle.contract(key).is_none());
+        assert!(NoLinkOracle.protocol(key).is_none());
+        let none_oracle: Option<&dyn LinkOracle> = None;
+        assert!(none_oracle.contract(key).is_none());
+        assert!(none_oracle.protocol(key).is_none());
     }
 }

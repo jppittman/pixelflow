@@ -385,7 +385,9 @@ impl<'a> Plan<'a> {
         let exact = !matches!(mode, Placement::Filtered);
         let guards = matches!(mode, Placement::Frame);
         use super::manifold::DiscreteParam;
-        use pixelflow_search::runtime::tiles::{Bake, LinkedCall, tabulation_cost_with_search};
+        use pixelflow_search::runtime::tiles::{
+            FrameRead, LinkedCall, tabulation_cost_with_search,
+        };
         assert!(!extent.contains(&0), "empty drawable");
         // Physical offers and their guards must refer to one certified
         // implementation. Never add a precision choice to an exact class.
@@ -600,7 +602,7 @@ impl<'a> Plan<'a> {
                     Kernel::constant(0.),
                 );
                 let read = param.bilinear().at(x, y).linked();
-                Some(Bake { read, setup })
+                Some((param.declaration(), read, setup))
             };
             let mut seen = BTreeSet::new();
             let mut out = Vec::new();
@@ -612,21 +614,20 @@ impl<'a> Plan<'a> {
                 if seen.contains(&site.result) {
                     continue;
                 }
-                if let Some(bake) = offer(site, signed) {
-                    let mut local = ExprArena::new();
-                    let args = site.args.map(|p| local.splice(a, p));
-                    let r = local.splice_term(bake.read.term());
-                    let r = local.warp(r, args);
-                    let (local, r) = local.compact(r);
-                    let read = Kernel::from_parts(local, r);
+                if let Some((table, read, setup)) = offer(site, signed) {
+                    let warp = |field: Kernel| {
+                        let mut local = ExprArena::new();
+                        let args = site.args.map(|p| local.splice(a, p));
+                        let r = local.splice_term(field.term());
+                        let r = local.warp(r, args);
+                        let (local, r) = local.compact(r);
+                        Kernel::from_parts(local, r)
+                    };
+                    let Some(read) = FrameRead::plane(table, warp(read), setup) else {
+                        continue;
+                    };
                     seen.insert(site.result);
-                    out.push((
-                        site.result,
-                        Bake {
-                            read,
-                            setup: bake.setup,
-                        },
-                    ));
+                    out.push((site.result, read));
                 }
             }
             out

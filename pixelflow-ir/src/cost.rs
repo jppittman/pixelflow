@@ -81,7 +81,7 @@ const fn neutral_op_cost(op: OpKind) -> usize {
         OpKind::Abs => 3,
         OpKind::Min => 3,
         OpKind::Max => 3,
-        OpKind::MulAdd => 5,
+        OpKind::MulAdd | OpKind::NegMulAdd => 5,
 
         // Extended math.
         OpKind::Recip => 16,

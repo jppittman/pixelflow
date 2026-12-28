@@ -40,6 +40,12 @@ fn enode_to_tag(node: &ENode) -> NodeTag {
         ENode::Const(pixelflow_ir::Lit::Int(v)) => NodeTag::Int(*v),
         ENode::Const(pixelflow_ir::Lit::Mask(b)) => NodeTag::Mask(*b),
         ENode::Op { op, .. } => NodeTag::Op(*op),
+        // A circuit node has no place for an axis, and a `Dwrt` tag over the
+        // one operand would be a different node from the circuit's own
+        // `Dwrt(e, Const(axis))`.
+        ENode::Derivative { axis, .. } => {
+            panic!("the unified optimizer's circuit cannot represent a derivative along {axis:?}")
+        }
         ENode::Ref { key } => NodeTag::Kernel(*key),
         _ => NodeTag::Op(OpKind::Var),
     }

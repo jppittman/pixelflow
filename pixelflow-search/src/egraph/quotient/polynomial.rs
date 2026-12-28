@@ -138,18 +138,54 @@ impl Polynomial {
                     }
                 }
                 (ExprData::Op(OpKind::Mul), [x, y]) => out = times(&table[*x], &table[*y], m)?,
-                (ExprData::Op(OpKind::MulAdd), [x, y, z]) => {
-                    out = times(&table[*x], &table[*y], m)?;
-                    for (&key, &v) in &table[*z] {
-                        add(
-                            &mut out,
-                            Monomial {
-                                powers: key,
-                                count: v,
+                (ExprData::Op(op), args)
+                    if op.meaning().is_some_and(|m| {
+                        m.all_ops(|p| matches!(p, OpKind::Add | OpKind::Sub | OpKind::Mul))
+                    }) =>
+                {
+                    let mut error: Option<&'static str> = None;
+                    let computed = op.meaning().and_then(|meaning| {
+                        meaning.eval(
+                            |i| args.get(i).map(|&kid| table[kid].clone()),
+                            |prim, mut lhs, rhs| {
+                                let res = match prim {
+                                    OpKind::Add | OpKind::Sub => {
+                                        for (&key, &v) in &rhs {
+                                            if let Err(e) = add(
+                                                &mut lhs,
+                                                Monomial {
+                                                    powers: key,
+                                                    count: if prim == OpKind::Add {
+                                                        v
+                                                    } else {
+                                                        m - v
+                                                    },
+                                                },
+                                                m,
+                                            ) {
+                                                error = Some(e);
+                                                return None;
+                                            }
+                                        }
+                                        Ok(lhs)
+                                    }
+                                    OpKind::Mul => times(&lhs, &rhs, m),
+                                    _ => unreachable!(),
+                                };
+                                match res {
+                                    Ok(v) => Some(v),
+                                    Err(e) => {
+                                        error = Some(e);
+                                        None
+                                    }
+                                }
                             },
-                            m,
-                        )?;
+                        )
+                    });
+                    if let Some(e) = error {
+                        return Err(e);
                     }
+                    out = computed.expect("compound polynomial op evaluated");
                 }
                 _ => return Err("expected an integral polynomial in X and Y"),
             }

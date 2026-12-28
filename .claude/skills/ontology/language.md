@@ -680,7 +680,7 @@
   there is still one variant "stored as f32 bits". The split is unbuilt, so
   the code stopped at the first link. `library::derivative`
   (`pixelflow-ir/src/library.rs`) still passes `Dwrt`'s axis as a `Const`
-  operand.
+  operand in the arena. The e-graph no longer holds it as one: see `Dwrt`.
 
 ### Dwrt (derivative)
 
@@ -706,8 +706,13 @@
   - The order is `lower_dwrt`, then `expand_transcendentals` (d sin = cos),
     then `collapse`. `collapse` refuses a reachable `Dwrt`.
   - The derivative of a select is a select of the derivatives.
-  - Moving the axis off a `Const(f32)` touches the public `Kernel::dwrt(u8)`
-    and needs JP's permission.
+  - In the e-graph the axis is a parameter of the node, `ENode::Derivative
+    { axis, operand }`, as a shift's count is. No class holds it, so no rule
+    rewrites it and extraction cannot hand back another expression for it.
+    Insertion reads it off the arena's literal and extraction writes the
+    literal back (`pixelflow-search/tests/derivative_axis_is_not_a_value.rs`).
+  - The arena still spells the axis `Const(f32)`. Moving that touches the
+    public `Kernel::dwrt(u8)` and needs JP's permission.
 - **Lives:** `OpKind::Dwrt` (`pixelflow-ir/src/kind.rs`),
   `passes::lower_dwrt` (`pixelflow-ir/src/passes.rs`), `library::derivative`
   (`pixelflow-ir/src/library.rs`), `ChainRule`

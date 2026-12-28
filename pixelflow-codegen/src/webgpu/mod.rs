@@ -1,5 +1,9 @@
 //! Browser WebGPU compilation and execution parallel to `metal`.
-use crate::{backend::Backend, wgsl_compute::ComputeKind};
+use crate::{
+    backend::Backend,
+    wgsl::{ArgsStorage, TableBindings, WgslCaps, WgslOptions},
+    wgsl_compute::{ComputeKind, ComputeSpec, RUN_ROWS, VerticalRuns, decode_device_caps},
+};
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
 use std::ffi::CStr;
 
@@ -20,10 +24,12 @@ type Error = Box<dyn std::error::Error>;
 const KIND_SURFACE: u32 = 0;
 const KIND_COMPUTE_REAL: u32 = 1;
 const KIND_COMPUTE_WORD: u32 = 2;
+const KIND_ARGS_STORAGE: u32 = 1 << 8;
 const DIAGNOSTIC_BYTES: usize = 4096;
 
 #[link(wasm_import_module = "webgpu")]
 unsafe extern "C" {
+    fn pf_wg_caps(out: *mut u32, words: usize) -> u32;
     fn pf_wg_link(
         kind: u32,
         source: *const u8,
@@ -69,6 +75,18 @@ fn diagnostic(message: &[u8]) -> Error {
         .into()
 }
 
+pub(crate) fn device_caps() -> Result<WgslCaps, Error> {
+    let mut words = [0u32; 2];
+    // SAFETY: `words` is a live writable two-word buffer for the synchronous bridge call.
+    let ok = unsafe { pf_wg_caps(words.as_mut_ptr(), words.len()) };
+    if ok == 0 {
+        // Device setup failed (e.g. adapter unavailable); fall through so `pf_wg_link`
+        // reports the full host diagnostic rather than losing the error message.
+        return Ok(WgslCaps::default());
+    }
+    decode_device_caps(words[0], words[1])
+}
+
 /// WebGPU canvas presentation target owned by the browser platform driver.
 #[derive(Debug, Default)]
 pub struct Surface {
@@ -104,13 +122,33 @@ impl Surface {
 
 /// Immutable host-accessible buffer for a completed WebGPU tabulation.
 #[derive(Debug, Default)]
-pub struct Plane(Vec<f32>);
+pub struct Plane {
+    samples: Vec<f32>,
+    extent: [u32; 2],
+}
 
 impl Plane {
+    /// Retain a completed CPU raster until the next WebGPU upload.
+    pub fn from_cpu(extent: [u32; 2], fill: impl FnOnce(&mut [f32])) -> Result<Self, Error> {
+        let len = extent[0]
+            .checked_mul(extent[1])
+            .ok_or("WebGPU plane overflow")?;
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(len as usize)?;
+        samples.resize(len as usize, 0.);
+        fill(&mut samples);
+        Ok(Self { samples, extent })
+    }
+
+    /// Dimensions of a nonempty snapshot.
+    pub fn extent(&self) -> Option<[u32; 2]> {
+        (!self.samples.is_empty()).then_some(self.extent)
+    }
+
     /// Borrow the completed scalar samples.
     #[must_use]
     pub fn buffer(&self) -> &[f32] {
-        &self.0
+        &self.samples
     }
 }
 
@@ -125,6 +163,8 @@ struct WebGpuCompiler<'a> {
     tables: &'a [(u32, u32)],
     table_words: &'a [f32],
     planes: &'a [usize],
+    options: WgslOptions,
+    runs: VerticalRuns,
 }
 
 impl Backend for WebGpuCompiler<'_> {
@@ -145,25 +185,34 @@ impl Backend for WebGpuCompiler<'_> {
     }
 
     fn emit(&self, arena: &ExprArena, root: ExprId, shape: LatticeShape) -> Result<u32, Error> {
+        let args_flag = if ArgsStorage::for_count(arena.uniforms().len()).is_storage() {
+            KIND_ARGS_STORAGE
+        } else {
+            0
+        };
         let (kind, source) = match self.target {
-            Target::Surface => (KIND_SURFACE, crate::wgsl::pixels(arena, root, self.tables)?),
+            Target::Surface => (
+                KIND_SURFACE | args_flag,
+                self.options.pixels(arena, root, self.tables)?,
+            ),
             Target::Compute(compute_kind) => {
-                let kind = match compute_kind {
+                let base_kind = match compute_kind {
                     ComputeKind::RealIndices => KIND_COMPUTE_REAL,
                     ComputeKind::WordPixels | ComputeKind::WordIndices => KIND_COMPUTE_WORD,
                 };
                 (
-                    kind,
-                    crate::wgsl_compute::compute(
-                        arena,
-                        root,
-                        shape.extent(),
-                        crate::wgsl::Wgsl {
+                    base_kind | args_flag,
+                    ComputeSpec {
+                        extent: shape.extent(),
+                        bindings: TableBindings {
                             tables: self.tables,
                             planes: self.planes,
                         },
-                        compute_kind,
-                    )?,
+                        kind: compute_kind,
+                        options: self.options,
+                        runs: self.runs,
+                    }
+                    .emit(arena, root)?,
                 )
             }
         };
@@ -194,6 +243,7 @@ pub struct Program<T = f32> {
     output: std::marker::PhantomData<T>,
     handle: u32,
     extent: [u32; 2],
+    workgroups: [u32; 2],
     identities: Vec<pixelflow_ir::arena::UniformIdentity>,
     args: pixelflow_ir::Bindings,
     out: Vec<T>,
@@ -231,7 +281,10 @@ impl Program {
     /// Demand one complete plane, retaining its samples.
     pub fn into_plane(mut self) -> Result<Plane, Error> {
         self.collapse()?;
-        Ok(Plane(std::mem::take(&mut self.out)))
+        Ok(Plane {
+            samples: std::mem::take(&mut self.out),
+            extent: self.extent,
+        })
     }
 }
 
@@ -318,6 +371,7 @@ impl<T: Copy + Default> Program<T> {
         let dispatch = Dispatch {
             handle: self.handle,
             extent: self.extent,
+            workgroups: self.workgroups,
             args: self.args.values()?,
             inputs: Vec::new(),
         };
@@ -359,6 +413,7 @@ pub enum Input<'a> {
 struct Dispatch<'a> {
     handle: u32,
     extent: [u32; 2],
+    workgroups: [u32; 2],
     args: &'a [f32],
     inputs: Vec<Input<'a>>,
 }
@@ -401,6 +456,7 @@ impl<'a> Batch<'a> {
         self.0.push(Dispatch {
             handle: program.handle,
             extent: program.extent,
+            workgroups: program.workgroups,
             args: program.args.values()?,
             inputs: ordered,
         });
@@ -412,7 +468,10 @@ impl<'a> Batch<'a> {
         let [w, h] = self.0.last().ok_or("empty WebGPU submission")?.extent;
         let mut out = vec![0.; (w * h) as usize];
         execute(&self.0, &mut out)?;
-        Ok(Plane(out))
+        Ok(Plane {
+            samples: out,
+            extent: [w, h],
+        })
     }
 }
 
@@ -421,7 +480,7 @@ fn execute<T>(steps: &[Dispatch<'_>], out: &mut [T]) -> Result<(), Error> {
     // length denotes an earlier output. Captures stay bound at compilation.
     let mut commands = Vec::new();
     for step in steps {
-        let [cols, rows] = crate::wgsl_compute::grid(step.extent)?;
+        let [cols, rows] = step.workgroups;
         commands.extend([
             step.handle,
             cols,
@@ -498,17 +557,34 @@ impl<T> Program<T> {
             tables.push((start, len));
             table_words.extend_from_slice(data);
         }
+        let caps = device_caps()?;
+        let options = WgslOptions { caps };
+        let (runs, workgroups) = match target {
+            Target::Surface => (VerticalRuns::Single, [0, 0]),
+            Target::Compute(_) => {
+                let runs = if extent[1].is_multiple_of(RUN_ROWS) {
+                    VerticalRuns::Multi
+                } else {
+                    VerticalRuns::Single
+                };
+                let dispatch = crate::wgsl_compute::plan_grid(extent, runs)?;
+                (runs, dispatch.workgroups())
+            }
+        };
         let compiler = WebGpuCompiler {
             target,
             tables: &tables,
             table_words: &table_words,
             planes: &planes,
+            options,
+            runs,
         };
         let handle = compiler.compile(kernel, shape)?;
         Ok(Self {
             output: std::marker::PhantomData,
             handle,
             extent,
+            workgroups,
             identities: plan.uniforms.iter().map(|u| u.id).collect(),
             args: pixelflow_ir::Bindings::new(&plan.uniforms),
             out: Vec::new(),

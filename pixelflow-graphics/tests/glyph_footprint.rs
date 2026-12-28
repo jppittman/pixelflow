@@ -4,10 +4,7 @@
 mod exact_area;
 use pixelflow_core::{Kernel, Lattice, Manifold, PlaneRegion, Uniform};
 use pixelflow_graphics::fonts::{Affine, Contour, Font, Outline, Segment, loop_blinn};
-use pixelflow_graphics::{
-    fonts::{FontPrograms, GlyphRows},
-    space::Space,
-};
+use pixelflow_graphics::space::Space;
 use std::time::Instant;
 
 const N: usize = 64;
@@ -160,19 +157,6 @@ fn compare() {
             .bilinear()
             .kernel();
         let index = |p: &Kernel| p.mul(&Kernel::constant(4.)).add(&Kernel::constant(127.5));
-        let mut fonts = FontPrograms::new([N as u32; 2]);
-        let draw = || GlyphRows::of(&placed(&path, ROTATE));
-        let start = Instant::now();
-        let pixels = fonts.draw(&draw()).into_buffer();
-        let first = start.elapsed();
-        let time = median_us(|| {
-            std::hint::black_box(fonts.draw(&draw()));
-        });
-        eprintln!(
-            "{} edges FontPrograms incl. placement+output: compile+first {first:?}, median {time:.2} us, max {:.6}",
-            path.segments().count(),
-            max_error(&screen, &pixels)
-        );
         for (name, k) in [
             ("fixed", loop_blinn::glyph(&screen).kernel()),
             ("plain warp", loop_blinn::glyph(&path).kernel().at(u, v)),

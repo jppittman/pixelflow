@@ -186,6 +186,6 @@ mod tests {
     #[test]
     fn all_rules_count() {
         assert_eq!(all_math_rules().len(), 59 + laws::LAWS.len());
-        assert_eq!(all_rules().len(), all_math_rules().len() + 3);
+        assert_eq!(all_rules().len(), all_math_rules().len() + 4);
     }
 }

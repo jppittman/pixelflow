@@ -7,16 +7,19 @@ use crate::egraph::{
     CostFunction, CostNode, Declined, EGraph, Vocabulary,
     decision::{Extraction, SearchModel},
 };
-use crate::runtime::tiles::{Bake, cache_cost::Inputs, work::Work};
+use crate::runtime::tiles::{Bake, FrameRead, cache_cost::Inputs, work::Work};
 use pixelflow_ir::{ExprArena, ExprData, ExprId, KernelKey, KernelStore, LatticeShape, Term};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::egraph::CostModel;
-pub(crate) struct Prices {
+use crate::runtime::tiles::invocation::LinkOracle;
+
+pub(crate) struct Prices<'o> {
     pub(crate) base: CostModel,
     pub(crate) calls: BTreeMap<KernelKey, usize>,
+    pub(crate) oracle: Option<&'o dyn LinkOracle>,
 }
-impl CostFunction for Prices {
+impl CostFunction for Prices<'_> {
     fn trips(&self, header: pixelflow_ir::FoldHeader) -> u64 {
         self.base.trips(header)
     }
@@ -27,7 +30,13 @@ impl CostFunction for Prices {
 
     fn node_cost(&self, node: CostNode<'_>) -> usize {
         match node.0 {
-            ENode::Ref { key } => self.calls[key],
+            ENode::Ref { key } => {
+                if let Some(&price) = self.calls.get(key) {
+                    price
+                } else {
+                    self.base.node_cost_with_oracle(node, self.oracle)
+                }
+            }
             _ => self.base.node_cost(node),
         }
     }
@@ -297,6 +306,7 @@ impl Applications<'_> {
             let mut charges = Prices {
                 base: costs.clone(),
                 calls: live.iter().map(|&key| (key, 0)).collect(),
+                oracle: None,
             };
             for s in &sites {
                 let old = if sampled { s.read } else { s.body };
@@ -589,7 +599,7 @@ pub(crate) struct LinkedFrame<'a> {
 }
 
 pub(crate) struct FrameOffers<'a> {
-    pub offers: &'a BTreeMap<ExprId, Option<Bake>>,
+    pub offers: &'a BTreeMap<ExprId, Option<FrameRead>>,
     pub projections: &'a BTreeMap<ExprId, Projection>,
     pub cells: &'a BTreeMap<ExprId, Projection>,
     pub persistent: &'a BTreeMap<ExprId, Projection>,
@@ -881,22 +891,15 @@ pub(crate) fn frame(
         } else if let Some(bake) = recipe {
             filtered += 1;
             let mut a = ExprArena::new();
-            let r = a.splice_term(bake.read.term());
-            let mut buffers = bake
-                .read
-                .buffers()
-                .iter()
-                .filter(|buf| !arena.buffers().contains(buf));
-            if let Some(&decl) = buffers.next()
-                && buffers.next().is_none()
-                && bake.read.root().kind() == OpKind::Add
-            {
+            let sample = a.splice_term(bake.read.term());
+            let r = sample;
+            if let Some(decl) = bake.table {
                 // In this physical-only graph the caller authorizes reconstruction.
                 // Keep the real read DAG so both the warp and the interpolation
                 // weights can be shared by several fields. No arithmetic rules
                 // run here and no equation escapes into saturation.
                 let (result, nodes) =
-                    crate::egraph::insert::storage_classes(bake.read.term(), &mut graph)?;
+                    crate::egraph::insert::storage_classes(a.term(r), &mut graph)?;
                 let make = |node: Node<'_, ExprData>| {
                     let args: Vec<_> = node
                         .children()
@@ -911,7 +914,7 @@ pub(crate) fn frame(
                 let setup = usize::try_from(setup).expect("filtered setup exceeds usize");
                 let slot = prices.tables.entry(decl).or_insert((setup, 0));
                 slot.0 = slot.0.max(setup);
-                for n in bake.read.root().descendants() {
+                for n in a.at(r).descendants() {
                     if let ExprData::Op(op) = *n
                         && let Some(class) = nodes[n]
                         && class.0 as usize >= source_count
@@ -926,7 +929,7 @@ pub(crate) fn frame(
                         ));
                     }
                 }
-                blended.push((make(bake.read.root()), id));
+                blended.push((make(a.at(r)), id));
                 graph.union(class, result);
                 assert_eq!(
                     graph.find(class),

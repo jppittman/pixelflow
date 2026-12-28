@@ -60,6 +60,9 @@ pub(crate) fn member<'a>(
     Some(match node {
         ENode::Op { op, .. } => 0x100 + u64::from(op.marshal().to_bytes()[0]),
         ENode::Shift { direction, .. } => 0x100 + u64::from(direction.op().marshal().to_bytes()[0]),
+        ENode::Derivative { .. } => {
+            0x100 + u64::from(pixelflow_ir::OpKind::Dwrt.marshal().to_bytes()[0])
+        }
         ENode::Reduce { header, .. } => {
             0x200 + u64::from(header.fold().combine_op().marshal().to_bytes()[0])
         }

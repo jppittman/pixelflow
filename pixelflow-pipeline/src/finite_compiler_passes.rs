@@ -1770,6 +1770,9 @@ mod tests {
             let node = g.nodes(orig_c).nth(local_idx).unwrap();
             let op_cost = match node {
                 pixelflow_search::egraph::native::ENode::Op { op, .. } => prior.cost(*op) as u32,
+                pixelflow_search::egraph::native::ENode::Derivative { .. } => {
+                    prior.cost(pixelflow_ir::OpKind::Dwrt) as u32
+                }
                 _ => 0,
             };
             c_prior[n] = op_cost;
@@ -1816,6 +1819,9 @@ mod tests {
             let node = g.nodes(canon).nth(nidx).unwrap();
             let mut cost = match node {
                 pixelflow_search::egraph::native::ENode::Op { op, .. } => prior.cost(*op) as u32,
+                pixelflow_search::egraph::native::ENode::Derivative { .. } => {
+                    prior.cost(pixelflow_ir::OpKind::Dwrt) as u32
+                }
                 _ => 0,
             };
             for ch in node.children() {
@@ -1863,6 +1869,9 @@ mod tests {
                     match node {
                         pixelflow_search::egraph::native::ENode::Op { op, .. } => {
                             prior.cost(*op) as u32
+                        }
+                        pixelflow_search::egraph::native::ENode::Derivative { .. } => {
+                            prior.cost(pixelflow_ir::OpKind::Dwrt) as u32
                         }
                         _ => 0,
                     }

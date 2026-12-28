@@ -95,6 +95,9 @@ impl SearchModel {
     /// Each site retains its normal tie rule. Return the row scores unchanged
     /// for schedules that the model does not specialize. Each nonempty batch
     /// has a single column layout. A mismatched output length panics at the site.
+    /// On the single Refresh row the result is the number of admissions
+    /// before reconsidering the frontier. Zero retains the ordinary cadence.
+    /// This cannot change the total application, time or growth allowances.
     /// The scheduler never replaces the extraction cost function.
     ///
     /// A scheduler may be called concurrently. It has no graph access or
@@ -1936,12 +1939,17 @@ impl ExplorationOrder<'_> {
         &self,
         inputs: refresh::Inputs,
     ) -> Option<core::num::NonZeroU64> {
-        let count = self.evaluator.price(
-            Site::Refresh,
-            refresh::COLUMNS,
-            inputs.row(),
-            self.policy.refresh.row(),
-        );
+        let weights = self.policy.refresh.row();
+        let row = inputs.row();
+        // The policy may vary batch size as its allowance is consumed.
+        // The runner enforces the original hard limits for every batch.
+        let count = if self.evaluator.scheduler.is_some() {
+            self.evaluator
+                .priorities([Site::Refresh], row, Columns(refresh::COLUMNS, [weights]))[0]
+        } else {
+            self.evaluator
+                .price(Site::Refresh, refresh::COLUMNS, row, weights)
+        };
         // No frontier can consume more than the representable application count.
         core::num::NonZeroU64::new(count.min(u128::from(u64::MAX)) as u64)
     }

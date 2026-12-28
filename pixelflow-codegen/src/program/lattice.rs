@@ -44,6 +44,10 @@ pub(crate) struct Domain {
     pub(crate) shape: LatticeShape,
     /// `[x0, y0]`: the lattice position of sample `(0, 0)`, bound per call.
     pub(crate) origin: [UniformDecl; COORD_AXES],
+    /// Compile-time origin contract for grid-specialized entries (`compile_grid`),
+    /// where every call supplies this exact `[x0, y0]`. `None` for unrestricted
+    /// entries whose origin varies across calls.
+    pub(crate) fixed_origin: Option<[f32; COORD_AXES]>,
 }
 
 /// How the CPU walks a lattice: the binders its row, column and lane loops
@@ -52,6 +56,11 @@ pub(crate) struct Domain {
 pub(crate) struct Traversal {
     /// Outer sweep of the rectangular domain.
     pub(crate) order: SweepOrder,
+    /// Coordinate convention of this traversal (`Callee` binds `lane` to an
+    /// arbitrary caller vector rather than `[0, 1, ..., L-1]`).
+    pub(super) coordinates: Coordinates,
+    /// Fixed origin guaranteed by `compile_grid` (`None` for general collapses).
+    pub(super) fixed_origin: Option<[f32; COORD_AXES]>,
     /// The row loop's binder.
     pub(crate) row: Binder,
     /// The column loop's binder.
@@ -162,9 +171,13 @@ impl Pass for Collapse<'_> {
             Batches::Product | Batches::Callee => SweepOrder::Rows,
             Batches::Caller(model) => {
                 // The spatial work inventory needs operations from both sides.
-                // Only the quote is expanded. Bind the original names below.
-                let (quote, value) = pixelflow_ir::passes::expand_refs_owned(&arena, root);
-                model.sweep_order(&quote, value, self.domain.shape, self.lanes)
+                // Only the quote is expanded via `InliningLinker`. Bind the original names below.
+                match crate::host_policy::inline_for_sweep_quote(&arena, root) {
+                    Some((quote, value)) => {
+                        model.sweep_order(&quote, value, self.domain.shape, self.lanes)
+                    }
+                    None => SweepOrder::Rows,
+                }
             }
             Batches::Independent(model) => {
                 model.sweep_order(&arena, root, self.domain.shape, self.lanes)
@@ -193,8 +206,8 @@ impl Pass for Collapse<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Coordinates {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Coordinates {
     Flat,
     Caller,
     Callee,
@@ -313,6 +326,8 @@ fn bind(
     };
     let traversal = Traversal {
         order,
+        coordinates: mode,
+        fixed_origin: domain.fixed_origin,
         row,
         col,
         lane,
@@ -406,6 +421,7 @@ mod tests {
         Domain {
             shape: LatticeShape::new(extent),
             origin: mint_origin(),
+            fixed_origin: None,
         }
     }
 
@@ -414,6 +430,8 @@ mod tests {
         let slot = |n| Binder::from_slot(n).expect("the slot exists");
         Traversal {
             order: SweepOrder::Rows,
+            coordinates: Coordinates::Flat,
+            fixed_origin: None,
             row: slot(0),
             col: slot(1),
             lane: slot(2),

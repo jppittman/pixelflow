@@ -10,7 +10,7 @@
 pub(super) mod projections;
 use super::asm::Encoding;
 use super::build::{Builder, Def, Spiller};
-use super::regalloc::resource::{FrameSlot, Reg};
+use super::regalloc::resource::{FrameBytes, FrameSlot, Reg};
 use super::register_file::{EntryRegisters, Members, RegisterFile};
 use super::{
     Bound, Cell, Class, ClassId, Edges, Entry, File, FrameSize, GeneralFile, IfArm, Integer,
@@ -18,7 +18,8 @@ use super::{
     Stage, Target, Test, Value, ValueName, Vector, frame_bytes, slot_disp,
 };
 use crate::error::CompileError;
-use crate::program::{BinaryOp, CompareOp, ShiftOp, UnaryOp};
+use crate::program::{BinaryOp, CompareOp, ShiftOp, UnaryOp, UseKind};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use pixelflow_ir::kind::{OpKind, OpSet};
 
@@ -52,7 +53,8 @@ fn rm<B: IsaBackend, F: File>(reg: &Reg<B, F>) -> u32 {
     rd(reg) << 16
 }
 
-/// `Ra`: the addend field of a multiply-add, at bit 10.
+/// `Ra`/`Rt2`: the third register field, at bit 10 (the addend of `madd` or
+/// the second register of `stp`/`ldp`).
 fn ra<B: IsaBackend, F: File>(reg: &Reg<B, F>) -> u32 {
     rd(reg) << 10
 }
@@ -94,7 +96,7 @@ fn imm5_lane(lane: u8) -> u32 {
 ///
 /// Generic over what its operands are ([`Stage`]); a field is declared by the
 /// class of what it holds and by what the instruction does to it, so
-/// `ldr w`'s index is an `Integer` and its base a `Pointer`. Every
+/// `ldr s`'s index is an `Integer` and its base a `Pointer`. Every
 /// instruction is one 32-bit word, except [`Inst::Index`] (one or two),
 /// [`Inst::Repeat`] (three), [`Inst::Coordinate`], [`Inst::CbzFar`],
 /// [`Inst::AdrpAdd`] and [`Inst::ProbePage`], which are two, and the frame's
@@ -130,6 +132,36 @@ pub(super) enum Inst<S: Stage> {
         acc: S::Tie<Vector>,
         a: S::Read<Vector>,
         b: S::Read<Vector>,
+    },
+    /// `fmls acc.4s, a.4s, b.4s`: `acc -= a·b`, one rounding.
+    Fmls {
+        acc: S::Tie<Vector>,
+        a: S::Read<Vector>,
+        b: S::Read<Vector>,
+    },
+    /// `fmul dst.4s, a.4s, table.s[lane]`: multiply by one lane of a packed
+    /// 4-scalar constant vector.
+    FmulElem {
+        dst: S::Write<Vector>,
+        a: S::Read<Vector>,
+        table: S::Read<Vector>,
+        lane: ElemLane,
+    },
+    /// `fmla acc.4s, a.4s, table.s[lane]`: `acc += a * table.s[lane]`, one
+    /// rounding.
+    FmlaElem {
+        acc: S::Tie<Vector>,
+        a: S::Read<Vector>,
+        table: S::Read<Vector>,
+        lane: ElemLane,
+    },
+    /// `fmls acc.4s, a.4s, table.s[lane]`: `acc -= a * table.s[lane]`, one
+    /// rounding.
+    FmlsElem {
+        acc: S::Tie<Vector>,
+        a: S::Read<Vector>,
+        table: S::Read<Vector>,
+        lane: ElemLane,
     },
     /// `op dst.4s, src.4s`
     Unary {
@@ -197,24 +229,10 @@ pub(super) enum Inst<S: Stage> {
         src: S::Read<Vector>,
         lane: u8,
     },
-    /// `ins dst.s[0], src.w`: the first lane of a vector the gather builds.
-    /// The other three lanes are not defined by it.
-    InsFirst {
-        dst: S::Write<Vector>,
-        src: S::Read<Integer>,
-    },
-    /// `ins v.s[lane], src.w`: one more lane of a vector under construction.
-    InsLane {
-        v: S::Tie<Vector>,
-        lane: u8,
-        src: S::Read<Integer>,
-    },
     /// `mvn w, w`: the register inverted in place.
     MvnW { dst: S::Tie<Integer> },
-    /// `movi dst.4s, #0`
-    Zero { dst: S::Write<Vector> },
-    /// `fmov dst.4s, #imm8`: the 8-bit floating-point immediate.
-    FmovImm { dst: S::Write<Vector>, imm8: u8 },
+    /// `movi`/`mvni`/`fmov dst.4s, #imm`: one zero-memory modified immediate.
+    ModImm { dst: S::Write<Vector>, imm: ModImm },
     /// Materialize an unsigned lattice bound with MOVZ and an optional MOVK.
     Index { dst: S::Write<Integer>, value: u32 },
     Advance {
@@ -247,11 +265,26 @@ pub(super) enum Inst<S: Stage> {
         base: S::Read<Pointer>,
         index: S::Read<Integer>,
     },
-    /// `str q, [base], #bytes`: commit the first vector and advance past the group.
+    /// `str q, [base], #bytes`: commit one vector and advance past it.
     StoreBatch {
         base: S::Tie<Pointer>,
         src: S::Read<Vector>,
         bytes: u8,
+    },
+    /// `stp first, second, [base], #advance*16`: commit the first two vectors
+    /// and advance past the whole column group in one instruction.
+    StorePairBatch {
+        base: S::Tie<Pointer>,
+        first: S::Read<Vector>,
+        second: S::Read<Vector>,
+        advance: StpImm7,
+    },
+    /// `stp first, second, [base, #offset]`: store an aligned pair of vectors
+    /// at a positive 16-byte-scaled offset (`offset <= 1008`).
+    StpQ {
+        first: S::Read<Vector>,
+        second: S::Read<Vector>,
+        addr: Mem<S>,
     },
     /// `st1 {src.s}[lane], [base], #4`: one lane stored, the address moving
     /// past it.
@@ -334,13 +367,14 @@ pub(super) enum Inst<S: Stage> {
     },
     /// `ldr s<dst>, [base, #offset]`
     LdrS { dst: S::Write<Vector>, addr: Mem<S> },
-    /// `ldr w<dst>, [base, w<index>, uxtw #2]`
-    LdrW {
-        dst: S::Write<Integer>,
-        addr: MemIndexed<S>,
+    /// `ld1r {dst.4s}, [base]`: load one 32-bit element and replicate to all
+    /// four lanes.
+    Ld1rS {
+        dst: S::Write<Vector>,
+        base: S::Read<Pointer>,
     },
     /// `ldr s<dst>, [base, w<index>, uxtw #2]`: one element of a plane of
-    /// `f32`s straight into lane 0, where a `dup` can spread it.
+    /// `f32`s straight into lane 0, where a `zip1` tree gathers four of them.
     LdrSIndexed {
         dst: S::Write<Vector>,
         addr: MemIndexed<S>,
@@ -445,6 +479,44 @@ impl Inst<Selected> {
                 a: f.read(*a),
                 b: f.read(*b),
             },
+            Inst::Fmls { acc, a, b } => Inst::Fmls {
+                acc: f.tie(acc),
+                a: f.read(*a),
+                b: f.read(*b),
+            },
+            Inst::FmulElem {
+                dst,
+                a,
+                table,
+                lane,
+            } => Inst::FmulElem {
+                dst: f.write(dst),
+                a: f.read(*a),
+                table: f.read(*table),
+                lane: *lane,
+            },
+            Inst::FmlaElem {
+                acc,
+                a,
+                table,
+                lane,
+            } => Inst::FmlaElem {
+                acc: f.tie(acc),
+                a: f.read(*a),
+                table: f.read(*table),
+                lane: *lane,
+            },
+            Inst::FmlsElem {
+                acc,
+                a,
+                table,
+                lane,
+            } => Inst::FmlsElem {
+                acc: f.tie(acc),
+                a: f.read(*a),
+                table: f.read(*table),
+                lane: *lane,
+            },
             Inst::Unary { op, dst, src } => Inst::Unary {
                 op: *op,
                 dst: f.write(dst),
@@ -504,20 +576,10 @@ impl Inst<Selected> {
                 src: f.read(*src),
                 lane: *lane,
             },
-            Inst::InsFirst { dst, src } => Inst::InsFirst {
-                dst: f.write(dst),
-                src: f.read(*src),
-            },
-            Inst::InsLane { v, lane, src } => Inst::InsLane {
-                v: f.tie(v),
-                lane: *lane,
-                src: f.read(*src),
-            },
             Inst::MvnW { dst } => Inst::MvnW { dst: f.tie(dst) },
-            Inst::Zero { dst } => Inst::Zero { dst: f.write(dst) },
-            Inst::FmovImm { dst, imm8 } => Inst::FmovImm {
+            Inst::ModImm { dst, imm } => Inst::ModImm {
                 dst: f.write(dst),
-                imm8: *imm8,
+                imm: *imm,
             },
             Inst::Madd { dst, a, b, addend } => Inst::Madd {
                 dst: f.write(dst),
@@ -534,6 +596,26 @@ impl Inst<Selected> {
                 base: f.tie(base),
                 src: f.read(*src),
                 bytes: *bytes,
+            },
+            Inst::StorePairBatch {
+                base,
+                first,
+                second,
+                advance,
+            } => Inst::StorePairBatch {
+                base: f.tie(base),
+                first: f.read(*first),
+                second: f.read(*second),
+                advance: *advance,
+            },
+            Inst::StpQ {
+                first,
+                second,
+                addr,
+            } => Inst::StpQ {
+                first: f.read(*first),
+                second: f.read(*second),
+                addr: addr.walk(f),
             },
             Inst::St1Lane { base, src, lane } => Inst::St1Lane {
                 base: f.tie(base),
@@ -653,9 +735,9 @@ impl Inst<Selected> {
                 dst: f.write(dst),
                 addr: addr.walk(f),
             },
-            Inst::LdrW { dst, addr } => Inst::LdrW {
+            Inst::Ld1rS { dst, base } => Inst::Ld1rS {
                 dst: f.write(dst),
-                addr: addr.walk(f),
+                base: f.read(*base),
             },
             Inst::LdrSIndexed { dst, addr } => Inst::LdrSIndexed {
                 dst: f.write(dst),
@@ -716,6 +798,25 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
         match self {
             Inst::Alu { op, dst, a, b } => *op as u32 | rd(dst) | rn(a) | rm(b),
             Inst::Fmla { acc, a, b } => 0x4E20_CC00 | rd(acc) | rn(a) | rm(b),
+            Inst::Fmls { acc, a, b } => 0x4EA0_CC00 | rd(acc) | rn(a) | rm(b),
+            Inst::FmulElem {
+                dst,
+                a,
+                table,
+                lane,
+            } => FMUL_ELEM_4S | lane.field() | rm(table) | rn(a) | rd(dst),
+            Inst::FmlaElem {
+                acc,
+                a,
+                table,
+                lane,
+            } => FMLA_ELEM_4S | lane.field() | rm(table) | rn(a) | rd(acc),
+            Inst::FmlsElem {
+                acc,
+                a,
+                table,
+                lane,
+            } => FMLS_ELEM_4S | lane.field() | rm(table) | rn(a) | rd(acc),
             Inst::Unary { op, dst, src } => *op as u32 | rd(dst) | rn(src),
             Inst::Select {
                 form,
@@ -757,16 +858,8 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             Inst::UmovW { dst, src, lane } => {
                 0x0E00_3C00 | (imm5_lane(*lane) << 16) | rn(src) | rd(dst)
             }
-            Inst::InsFirst { dst, src } => 0x4E00_1C00 | (imm5_lane(0) << 16) | rn(src) | rd(dst),
-            Inst::InsLane { v, lane, src } => {
-                0x4E00_1C00 | (imm5_lane(*lane) << 16) | rn(src) | rd(v)
-            }
             Inst::MvnW { dst } => MVN_W | XZR_RN | rm(dst) | rd(dst),
-            Inst::Zero { dst } => 0x4F00_0400 | rd(dst),
-            Inst::FmovImm { dst, imm8 } => {
-                let (abc, defgh) = (u32::from(*imm8 >> 5), u32::from(*imm8 & 0x1F));
-                0x4F00_F400 | (abc << 16) | (defgh << 5) | rd(dst)
-            }
+            Inst::ModImm { dst, imm } => imm.word() | rd(dst),
             Inst::Madd { dst, a, b, addend } => 0x9B00_0000 | rm(b) | ra(addend) | rn(a) | rd(dst),
             Inst::AddLsl2 { dst, base, index } => {
                 0x8B00_0000 | rm(index) | (2 << 10) | rn(base) | rd(dst)
@@ -775,6 +868,20 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             // low bit in `S`.
             Inst::StoreBatch { base, src, bytes } => {
                 0x3c80_0400 | (u32::from(*bytes) << 12) | rn(base) | rd(src)
+            }
+            Inst::StorePairBatch {
+                base,
+                first,
+                second,
+                advance,
+            } => STP_Q_POST | advance.field() | ra(second) | rn(base) | rd(first),
+            Inst::StpQ {
+                first,
+                second,
+                addr,
+            } => {
+                let imm7 = StpImm7::new(addr.scaled(Q_BYTES));
+                STP_Q_OFFSET | imm7.field() | ra(second) | rn(&addr.base) | rd(first)
             }
             Inst::St1Lane { base, src, lane } => {
                 assert!(
@@ -815,7 +922,7 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             Inst::ReloadInt { dst, slot } => frame(0xF940_0000, rd(dst), *slot, X_BYTES),
             Inst::LdrX { dst, addr } => transfer(0xF940_0000, rd(dst), addr, X_BYTES),
             Inst::LdrS { dst, addr } => transfer(0xBD40_0000, rd(dst), addr, S_BYTES),
-            Inst::LdrW { dst, addr } => 0xB860_5800 | rm(&addr.index) | rn(&addr.base) | rd(dst),
+            Inst::Ld1rS { dst, base } => LD1R_4S | rn(base) | rd(dst),
             Inst::LdrSIndexed { dst, addr } => {
                 0xBC60_5800 | rm(&addr.index) | rn(&addr.base) | rd(dst)
             }
@@ -865,6 +972,7 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
                 put(STR_XZR_SP);
             }
             Inst::Enter { size } => {
+                saved_d(size, Transfer::Save, put);
                 let mut left = frame_bytes(size);
                 while left > STACK_PAGE {
                     Self::ProbePage.words(put);
@@ -874,6 +982,7 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             }
             Inst::Ret { size } => {
                 step_sp(ADD_SP, frame_bytes(size), put);
+                saved_d(size, Transfer::Restore, put);
                 put(RET);
             }
             _ => put(self.encode()),
@@ -921,14 +1030,26 @@ enum Transfer {
     Restore,
 }
 enum Spill {
-    General { mask: u32, offset: u32 },
-    Vector { mask: u32, offset: u32 },
+    General {
+        mask: u32,
+        offset: u32,
+    },
+    Vector {
+        mask: u32,
+        offset: u32,
+    },
+    /// 64-bit `D` registers (`d8..d15`): AAPCS64 callee-saved vector low halves.
+    Double {
+        mask: u32,
+        offset: u32,
+    },
 }
 
-fn transfer(out: &mut Encoding<'_>, direction: Transfer, spill: Spill) {
+fn transfer_words(direction: Transfer, spill: Spill, put: &mut impl FnMut(u32)) {
     let (mut mask, offset, pair, single, unit) = match spill {
         Spill::Vector { mask, offset } => (mask, offset, 0xad00_0000, 0x3d80_0000, 16),
         Spill::General { mask, offset } => (mask, offset, 0xa900_0000, 0xf900_0000, 8),
+        Spill::Double { mask, offset } => (mask, offset, 0x6d00_0000, 0xfd00_0000, 8),
     };
     assert_eq!(offset % unit, 0);
     let mut slot = offset / unit;
@@ -938,14 +1059,46 @@ fn transfer(out: &mut Encoding<'_>, direction: Transfer, spill: Spill) {
         mask &= mask - 1;
         if mask == 0 {
             assert!(slot < 4096);
-            word(out, single | opcode | (slot << 10) | a);
+            put(single | opcode | (slot << 10) | a);
         } else {
             let b = mask.trailing_zeros();
             mask &= mask - 1;
             assert!(slot <= 63);
-            word(out, pair | opcode | (slot << 15) | (b << 10) | a);
+            put(pair | opcode | (slot << 15) | (b << 10) | a);
         }
         slot += 2;
+    }
+}
+
+fn transfer(out: &mut Encoding<'_>, direction: Transfer, spill: Spill) {
+    transfer_words(direction, spill, &mut |w| word(out, w));
+}
+
+/// Lazily save or restore the low 64 bits (`d8..d15`) of any AAPCS64
+/// callee-saved vector registers actually written by a standalone kernel.
+fn saved_d(size: &FrameBytes, direction: Transfer, put: &mut impl FnMut(u32)) {
+    let [v, g, o, f] = size.saved();
+    assert_eq!(
+        (g, o, f),
+        (0, 0, 0),
+        "NEON standalone lazy save covers callee-saved vector registers only"
+    );
+    assert_eq!(
+        v & !u64::from(OUTER_SIMD),
+        0,
+        "NEON lazy save mask {v:#x} names a non-callee-saved vector register"
+    );
+    let mask = v as u32;
+    if mask == 0 {
+        return;
+    }
+    let bytes = (8 * mask.count_ones()).next_multiple_of(16);
+    if direction == Transfer::Save {
+        step_sp(SUB_SP, bytes, put);
+    }
+    transfer_words(direction, Spill::Double { mask, offset: 0 }, put);
+    if direction == Transfer::Restore {
+        step_sp(ADD_SP, bytes, put);
     }
 }
 
@@ -1127,55 +1280,6 @@ fn patch_adrp_add(code: &mut [u8], at: usize, target: usize) {
 }
 
 // =============================================================================
-// Constants
-// =============================================================================
-
-/// Try to encode an f32 as an ARM64 FMOV (vector, immediate) 8-bit value.
-///
-/// An f32 is FMOV-encodable when its bit pattern matches:
-///   `[a] [NOT(b)] [bbbbb] [cdefgh] [19 zeros]`
-/// producing imm8 = `abcdefgh`.
-///
-/// This covers values of the form `(-1)^a * 2^n * (1.0 + frac/64)`
-/// where n is in [-3, +4] and frac is in [0, 63].
-/// Common examples: 1.0, -1.0, 0.5, -0.5, 2.0, -2.0, 0.25, 1.5, etc.
-///
-/// Returns `None` for non-encodable values (including ±0.0, denormals, NaN, Inf).
-#[must_use]
-fn try_encode_fmov_imm8(val: f32) -> Option<u8> {
-    let bits = val.to_bits();
-
-    // Low 19 bits must be zero
-    if bits & 0x7_FFFF != 0 {
-        return None;
-    }
-
-    // ±0.0 is not FMOV-encodable (would require b=0 giving exp=0 which is denormal)
-    if bits & 0x7FFF_FFFF == 0 {
-        return None;
-    }
-
-    // bits[29:25] must all equal b, where NOT(b) = bit[30]
-    let not_b = (bits >> 30) & 1;
-    let b = not_b ^ 1;
-    let rep5 = if b == 1 { 0x1F } else { 0x00 };
-    let actual = (bits >> 25) & 0x1F;
-    if actual != rep5 {
-        return None;
-    }
-
-    let a = (bits >> 31) & 1;
-    let c = (bits >> 24) & 1;
-    let d = (bits >> 23) & 1;
-    let e = (bits >> 22) & 1;
-    let f = (bits >> 21) & 1;
-    let g = (bits >> 20) & 1;
-    let h = (bits >> 19) & 1;
-    let imm8 = (a << 7) | (b << 6) | (c << 5) | (d << 4) | (e << 3) | (f << 2) | (g << 1) | h;
-    Some(imm8 as u8)
-}
-
-// =============================================================================
 // Constant Pool Support
 // =============================================================================
 
@@ -1305,6 +1409,53 @@ fn unary(b: &mut Builder<Neon>, op: UnaryOp, src: Value<Vector>) -> Value<Vector
 /// The NEON machine, as the selection pipeline sees it.
 pub(in crate::emit) enum Neon {}
 
+/// One IR lane value during single-pass NEON instruction selection.
+///
+/// Pure constant leaves (`Zero`, `ScalarConst`) emit nothing until consumed,
+/// enabling `#0.0` compares and 4-scalar `ConstPack` indexed-element
+/// `FMUL`/`FMLA`/`FMLS` without a second pass. `PendingAbs` and `PendingSub`
+/// are deferred ONLY when `use_kind == UseKind::SingleLocal` (guaranteed one
+/// consumer in the exact same flat block segment), enabling `FABD` and
+/// `FACGT`/`FACGE` with zero duplication or cross-block leakage.
+#[derive(Copy, Clone, Debug)]
+pub(super) enum NeonLane {
+    /// Already materialized in a vector register value.
+    Reg(Value<Vector>),
+    /// Deferred exact `+0.0f` / `0u32` (`0x0000_0000`).
+    Zero,
+    /// Deferred non-zero 32-bit scalar constant.
+    ScalarConst(u32),
+    /// Deferred `fabs(x)`, valid only for `UseKind::SingleLocal`.
+    PendingAbs(Value<Vector>),
+    /// Deferred `fsub(a, b)`, valid only for `UseKind::SingleLocal`.
+    PendingSub(Value<Vector>, Value<Vector>),
+}
+
+/// One 4-scalar constant pool entry packed for indexed-element `FMUL.S[i]`,
+/// `FMLA.S[i]`, and `FMLS.S[i]`. Its `LoadConst` lives in the entry block
+/// (`blocks[0]`), so it dominates every block and `plan_carries` can keep 4
+/// constants in one vector register across loops.
+struct ConstPack {
+    pool_index: usize,
+    value: Value<Vector>,
+    lanes: PoolEntry,
+    len: u8,
+}
+
+/// Per-function state kept by NEON selection across the single `Select` walk.
+#[derive(Default)]
+pub(super) struct NeonAnchors {
+    /// The constant pool's base address (`AdrpAdd`), defined by `Neon::enter`.
+    pool_base: Option<Value<Pointer>>,
+    /// Deduplicated full-vector constants (`ModImm` or `[bits; 4]` `LoadConst`),
+    /// each hoisted into the entry block (`blocks[0]`).
+    splats: BTreeMap<u32, Value<Vector>>,
+    /// 4-scalar constant packs for indexed-element `FMUL`/`FMLA`/`FMLS`.
+    packs: Vec<ConstPack>,
+    /// Lookup from non-ModImm scalar constant bits to its `(pack_vector, lane)`.
+    packed: BTreeMap<u32, (Value<Vector>, ElemLane)>,
+}
+
 /// Define a value of class `C` with `make`, which builds the instruction that
 /// writes it.
 fn define<C: Class>(
@@ -1314,6 +1465,17 @@ fn define<C: Class>(
     let dst = b.def();
     let value = dst.value();
     b.push(make(dst));
+    value
+}
+
+/// Define a rematerializable value of class `C` in the entry block (`blocks[0]`).
+fn define_entry<C: Class>(
+    b: &mut Builder<Neon>,
+    make: impl FnOnce(Def<C>) -> Inst<Selected>,
+) -> Value<C> {
+    let dst = b.def();
+    let value = dst.value();
+    b.push_entry(make(dst));
     value
 }
 
@@ -1328,7 +1490,10 @@ fn lanewise(b: &mut Builder<Neon>, op: Lanewise, src: Value<Vector>) -> Value<Ve
 /// `entry` of the constant pool as a register: one load through the pool's
 /// base.
 fn pooled(b: &mut Builder<Neon>, entry: PoolEntry) -> Result<Value<Vector>, CompileError> {
-    let base = b.anchors().expect("enter defines the pool's base");
+    let base = b
+        .anchors()
+        .pool_base
+        .expect("enter defines the pool's base");
     let at = b.constant(entry)?;
     let addr = Mem {
         base,
@@ -1337,13 +1502,295 @@ fn pooled(b: &mut Builder<Neon>, entry: PoolEntry) -> Result<Value<Vector>, Comp
     Ok(define(b, |dst| Inst::LoadConst { dst, addr }))
 }
 
-/// `value` in every lane: zero, an `fmov` immediate, or a pool entry.
+/// `bits` in every lane: a modified immediate (`movi`, `mvni`, or `fmov`),
+/// or a pool entry, emitted into the current block.
 fn splat(b: &mut Builder<Neon>, bits: u32) -> Result<Value<Vector>, CompileError> {
-    match (bits, try_encode_fmov_imm8(f32::from_bits(bits))) {
-        (0, _) => Ok(define(b, |dst| Inst::Zero { dst })),
-        (_, Some(imm8)) => Ok(define(b, |dst| Inst::FmovImm { dst, imm8 })),
-        (bits, None) => pooled(b, [bits; 4]),
+    match ModImm::from_u32(bits) {
+        Some(imm) => Ok(define(b, |dst| Inst::ModImm { dst, imm })),
+        None => pooled(b, [bits; 4]),
     }
+}
+
+/// `bits` in every lane, deduplicated per function and emitted into the entry
+/// block (`blocks[0]`) so `plan_carries` can carry it across loops.
+fn splat_entry(b: &mut Builder<Neon>, bits: u32) -> Result<Value<Vector>, CompileError> {
+    if let Some(&cached) = b.anchors().splats.get(&bits) {
+        return Ok(cached);
+    }
+    let value = match ModImm::from_u32(bits) {
+        Some(imm) => define_entry(b, |dst| Inst::ModImm { dst, imm }),
+        None => {
+            let base = b
+                .anchors()
+                .pool_base
+                .expect("enter defines the pool's base");
+            let at = b.constant([bits; 4])?;
+            let addr = Mem {
+                base,
+                offset: u32::try_from(at.offset).expect("POOL_REACH bounds a pool offset"),
+            };
+            define_entry(b, |dst| Inst::LoadConst { dst, addr })
+        }
+    };
+    b.anchors().splats.insert(bits, value);
+    Ok(value)
+}
+
+/// Place non-ModImm scalar constant `bits` in a 4-scalar `ConstPack` (reusing
+/// an existing lane if already packed, or filling/opening a pack in Block 0).
+fn pack_scalar(
+    b: &mut Builder<Neon>,
+    bits: u32,
+) -> Result<(Value<Vector>, ElemLane), CompileError> {
+    if let Some(&hit) = b.anchors().packed.get(&bits) {
+        return Ok(hit);
+    }
+    if let Some(pack) = b.anchors().packs.last_mut()
+        && pack.len < 4
+    {
+        let idx = pack.len;
+        let lane = ElemLane::from_index(idx);
+        pack.lanes[usize::from(idx)] = bits;
+        pack.len += 1;
+        let pool_index = pack.pool_index;
+        let updated = pack.lanes;
+        let value = pack.value;
+        b.anchors().packed.insert(bits, (value, lane));
+        b.patch_constant(pool_index, updated);
+        return Ok((value, lane));
+    }
+    let base = b
+        .anchors()
+        .pool_base
+        .expect("enter defines the pool's base");
+    let lanes = [bits, 0, 0, 0];
+    let (pool_index, at) = b.reserve_constant(lanes)?;
+    let addr = Mem {
+        base,
+        offset: u32::try_from(at.offset).expect("POOL_REACH bounds a pool offset"),
+    };
+    let value = define_entry(b, |dst| Inst::LoadConst { dst, addr });
+    let lane = ElemLane::S0;
+    b.anchors().packs.push(ConstPack {
+        pool_index,
+        value,
+        lanes,
+        len: 1,
+    });
+    b.anchors().packed.insert(bits, (value, lane));
+    Ok((value, lane))
+}
+
+/// Force a possibly deferred [`NeonLane`] into a concrete vector register value.
+fn materialize(b: &mut Builder<Neon>, lane: NeonLane) -> Result<Value<Vector>, CompileError> {
+    match lane {
+        NeonLane::Reg(v) => Ok(v),
+        NeonLane::Zero => splat_entry(b, 0),
+        NeonLane::ScalarConst(bits) => splat_entry(b, bits),
+        NeonLane::PendingAbs(src) => Ok(lanewise(b, Lanewise::Fabs, src)),
+        NeonLane::PendingSub(a, c) => Ok(alu(b, Alu::Fsub, a, c)),
+    }
+}
+
+/// Return `Some(bits)` when `lane` is a scalar constant eligible for 4-scalar
+/// `ConstPack` packing (non-zero, non-`ModImm`, and not already materialized
+/// as a full-vector splat).
+fn packable_const(b: &mut Builder<Neon>, lane: NeonLane) -> Option<u32> {
+    let NeonLane::ScalarConst(bits) = lane else {
+        return None;
+    };
+    if ModImm::from_u32(bits).is_some() || b.anchors().splats.contains_key(&bits) {
+        return None;
+    }
+    Some(bits)
+}
+
+/// If either factor of a commutative multiply is a packable scalar constant,
+/// return `(other_factor, const_bits)`.
+fn split_packable_mul(b: &mut Builder<Neon>, factors: [NeonLane; 2]) -> Option<(NeonLane, u32)> {
+    let [a, c] = factors;
+    if let Some(bits) = packable_const(b, c) {
+        return Some((a, bits));
+    }
+    if let Some(bits) = packable_const(b, a) {
+        return Some((c, bits));
+    }
+    None
+}
+
+fn select_mul(b: &mut Builder<Neon>, factors: [NeonLane; 2]) -> Result<NeonLane, CompileError> {
+    if let Some((vec_op, bits)) = split_packable_mul(b, factors) {
+        let lhs = materialize(b, vec_op)?;
+        if let Some(&splat_val) = b.anchors().splats.get(&bits) {
+            return Ok(NeonLane::Reg(alu(b, Alu::Fmul, lhs, splat_val)));
+        }
+        let (table, lane) = pack_scalar(b, bits)?;
+        return Ok(NeonLane::Reg(define(b, |dst| Inst::FmulElem {
+            dst,
+            a: lhs,
+            table,
+            lane,
+        })));
+    }
+    let lhs = materialize(b, factors[0])?;
+    let rhs = materialize(b, factors[1])?;
+    Ok(NeonLane::Reg(alu(b, Alu::Fmul, lhs, rhs)))
+}
+
+#[derive(Copy, Clone)]
+enum FmaKind {
+    Add,
+    Sub,
+}
+
+impl FmaKind {
+    fn select(
+        self,
+        b: &mut Builder<Neon>,
+        factors: [NeonLane; 2],
+        addend: NeonLane,
+    ) -> Result<NeonLane, CompileError> {
+        let acc_val = materialize(b, addend)?;
+        let emit_reg = |b: &mut Builder<Neon>, a: Value<Vector>, rhs: Value<Vector>| {
+            let acc = b.tie(acc_val);
+            let result = acc.write();
+            b.push(match self {
+                Self::Add => Inst::Fmla { acc, a, b: rhs },
+                Self::Sub => Inst::Fmls { acc, a, b: rhs },
+            });
+            NeonLane::Reg(result)
+        };
+        if let Some((vec_op, bits)) = split_packable_mul(b, factors) {
+            let lhs = materialize(b, vec_op)?;
+            if let Some(&splat_val) = b.anchors().splats.get(&bits) {
+                return Ok(emit_reg(b, lhs, splat_val));
+            }
+            let (table, lane) = pack_scalar(b, bits)?;
+            let acc = b.tie(acc_val);
+            let result = acc.write();
+            b.push(match self {
+                Self::Add => Inst::FmlaElem {
+                    acc,
+                    a: lhs,
+                    table,
+                    lane,
+                },
+                Self::Sub => Inst::FmlsElem {
+                    acc,
+                    a: lhs,
+                    table,
+                    lane,
+                },
+            });
+            return Ok(NeonLane::Reg(result));
+        }
+        let lhs = materialize(b, factors[0])?;
+        let rhs = materialize(b, factors[1])?;
+        Ok(emit_reg(b, lhs, rhs))
+    }
+}
+
+fn flip_compare(op: CompareOp) -> CompareOp {
+    match op {
+        CompareOp::Lt => CompareOp::Gt,
+        CompareOp::Le => CompareOp::Ge,
+        CompareOp::Gt => CompareOp::Lt,
+        CompareOp::Ge => CompareOp::Le,
+        CompareOp::Eq => CompareOp::Eq,
+        CompareOp::Ne => CompareOp::Ne,
+    }
+}
+
+fn compare_zero(b: &mut Builder<Neon>, op: CompareOp, src: Value<Vector>) -> Value<Vector> {
+    let (lanewise_op, inverted) = match op {
+        CompareOp::Gt => (Lanewise::FcmgtZero, false),
+        CompareOp::Ge => (Lanewise::FcmgeZero, false),
+        CompareOp::Eq => (Lanewise::FcmeqZero, false),
+        CompareOp::Le => (Lanewise::FcmleZero, false),
+        CompareOp::Lt => (Lanewise::FcmltZero, false),
+        CompareOp::Ne => (Lanewise::FcmeqZero, true),
+    };
+    let result = lanewise(b, lanewise_op, src);
+    if inverted {
+        lanewise(b, Lanewise::Not, result)
+    } else {
+        result
+    }
+}
+
+/// True iff `bits` is an IEEE-754 `f32` in `[+0.0, +Inf]` (non-negative and
+/// not NaN), so `|f32::from_bits(bits)| == f32::from_bits(bits)`.
+fn is_non_negative_non_nan(bits: u32) -> bool {
+    bits <= 0x7F80_0000
+}
+
+fn compare_abs(b: &mut Builder<Neon>, op: CompareOp, pair: [Value<Vector>; 2]) -> Value<Vector> {
+    let [a, c] = pair;
+    match op {
+        CompareOp::Gt => alu(b, Alu::Facgt, a, c),
+        CompareOp::Ge => alu(b, Alu::Facge, a, c),
+        CompareOp::Lt => alu(b, Alu::Facgt, c, a),
+        CompareOp::Le => alu(b, Alu::Facge, c, a),
+        CompareOp::Eq | CompareOp::Ne => unreachable!("FAC* handles ordered inequalities only"),
+    }
+}
+
+fn select_compare(
+    b: &mut Builder<Neon>,
+    op: CompareOp,
+    pair: [NeonLane; 2],
+) -> Result<NeonLane, CompileError> {
+    let [a, c] = pair;
+    match (a, c) {
+        (lhs, NeonLane::Zero) => {
+            let src = materialize(b, lhs)?;
+            return Ok(NeonLane::Reg(compare_zero(b, op, src)));
+        }
+        (NeonLane::Zero, rhs) => {
+            let src = materialize(b, rhs)?;
+            return Ok(NeonLane::Reg(compare_zero(b, flip_compare(op), src)));
+        }
+        _ => {}
+    }
+    if matches!(
+        op,
+        CompareOp::Gt | CompareOp::Ge | CompareOp::Lt | CompareOp::Le
+    ) {
+        match (a, c) {
+            (NeonLane::PendingAbs(x), NeonLane::PendingAbs(y)) => {
+                return Ok(NeonLane::Reg(compare_abs(b, op, [x, y])));
+            }
+            (NeonLane::PendingAbs(x), NeonLane::ScalarConst(bits))
+                if is_non_negative_non_nan(bits) =>
+            {
+                let rhs = splat_entry(b, bits)?;
+                return Ok(NeonLane::Reg(compare_abs(b, op, [x, rhs])));
+            }
+            (NeonLane::ScalarConst(bits), NeonLane::PendingAbs(y))
+                if is_non_negative_non_nan(bits) =>
+            {
+                let lhs = splat_entry(b, bits)?;
+                return Ok(NeonLane::Reg(compare_abs(b, op, [lhs, y])));
+            }
+            _ => {}
+        }
+    }
+    let a = materialize(b, a)?;
+    let c = materialize(b, c)?;
+    let CompareForm {
+        op,
+        swapped,
+        inverted,
+    } = compare_form(op);
+    let (a, c) = match swapped {
+        true => (c, a),
+        false => (a, c),
+    };
+    let result = alu(b, op, a, c);
+    Ok(NeonLane::Reg(match inverted {
+        true => lanewise(b, Lanewise::Not, result),
+        false => result,
+    }))
 }
 
 /// The [`Alu::Tbl`] index that picks no byte: the result is zero.
@@ -1531,11 +1978,8 @@ impl IsaBackend for Neon {
             Inst::Mov { .. } => 0x10a_0000_0000,
             Inst::DupLane0 { .. } => 0x10b_0000_0000,
             Inst::UmovW { .. } => 0x10c_0000_0000,
-            Inst::InsFirst { .. } => 0x10d_0000_0000,
-            Inst::InsLane { .. } => 0x10e_0000_0000,
             Inst::MvnW { .. } => 0x10f_0000_0000,
-            Inst::Zero { .. } => 0x110_0000_0000,
-            Inst::FmovImm { .. } => 0x111_0000_0000,
+            Inst::ModImm { imm, .. } => 0x110_0000_0000 | imm.form() as u64,
             Inst::Index { .. } => 0x112_0000_0000,
             Inst::Advance { .. } => 0x113_0000_0000,
             Inst::Coordinate { .. } => 0x114_0000_0000,
@@ -1561,7 +2005,6 @@ impl IsaBackend for Neon {
             Inst::ReloadInt { .. } => 0x128_0000_0000,
             Inst::LdrX { .. } => 0x129_0000_0000,
             Inst::LdrS { .. } => 0x12a_0000_0000,
-            Inst::LdrW { .. } => 0x12b_0000_0000,
             Inst::LdrSIndexed { .. } => 0x12c_0000_0000,
             Inst::B { .. } => 0x12d_0000_0000,
             Inst::CbzFar { .. } => 0x12e_0000_0000,
@@ -1573,12 +2016,19 @@ impl IsaBackend for Neon {
             Inst::FcvtzsScaled { .. } => 0x134_0000_0000,
             Inst::Shrn { .. } => 0x135_0000_0000,
             Inst::Shrn2 { .. } => 0x136_0000_0000,
+            Inst::StpQ { .. } => 0x137_0000_0000,
+            Inst::StorePairBatch { .. } => 0x138_0000_0000,
+            Inst::Ld1rS { .. } => 0x139_0000_0000,
+            Inst::Fmls { .. } => 0x13a_0000_0000,
+            Inst::FmulElem { .. } => 0x13b_0000_0000,
+            Inst::FmlaElem { .. } => 0x13c_0000_0000,
+            Inst::FmlsElem { .. } => 0x13d_0000_0000,
         }
     }
     type Constant = PoolEntry;
-    /// The pool's base, once `enter` has defined it.
-    type Anchors = Option<Value<Pointer>>;
-    type Lane = Value<Vector>;
+    /// Pool base, entry-hoisted constant splat cache, and 4-scalar `ConstPack`s.
+    type Anchors = NeonAnchors;
+    type Lane = NeonLane;
     /// `TBL` against a row one `ldr q` hoisted: a lookup. `CNT` and two
     /// pairwise sums: a bit count. `UQADD`: a saturating add. Two `TBL`s over
     /// nibble tables of column ORs or XORs.
@@ -1611,6 +2061,31 @@ impl IsaBackend for Neon {
         },
         16,
     );
+    // Standalone C-ABI kernels have access to all 32 vector registers, with
+    // `v8..v15` marked callee-saved so the allocator prefers volatile
+    // `v0..v7, v16..v31` first and `Enter`/`Ret` lazily emit `STP D`/`LDP D`
+    // (or `STR D`/`LDR D`) only for registers actually written.
+    const STANDALONE_FILE: RegisterFile = RegisterFile::new(
+        Members {
+            vector: &[
+                0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+                31, 8, 9, 10, 11, 12, 13, 14, 15,
+            ],
+            general: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+            opmask: &[],
+            flags: &[],
+        },
+        EntryRegisters {
+            ctx: 0,
+            out: 1,
+            pitch: 2,
+        },
+        16,
+    )
+    .with_callee_saved(Members {
+        vector: &[8, 9, 10, 11, 12, 13, 14, 15],
+        ..Members::EMPTY
+    });
     const CALLER_FILE: RegisterFile = RegisterFile::new(
         Members {
             vector: &[
@@ -1639,45 +2114,62 @@ impl IsaBackend for Neon {
         b: &mut Builder<Self>,
         super::Callee { ctx, symbol }: super::Callee,
         [x, y]: [Self::Lane; 2],
-    ) -> Self::Lane {
-        define(b, |dst| Inst::Call {
+    ) -> Result<Self::Lane, CompileError> {
+        let x = materialize(b, x)?;
+        let y = materialize(b, y)?;
+        Ok(NeonLane::Reg(define(b, |dst| Inst::Call {
             live: None,
             dst,
             ctx,
             x,
             y,
             symbol,
-        })
+        })))
     }
 
     fn argument(b: &mut Builder<Self>, base: Value<Pointer>, axis: u8) -> Self::Lane {
-        define(b, |dst| Inst::Argument { dst, base, axis })
+        NeonLane::Reg(define(b, |dst| Inst::Argument { dst, base, axis }))
     }
 
     fn byte_indices(
         b: &mut Builder<Self>,
         bytes: crate::packed::register_map::Mask,
-    ) -> Result<Value<Vector>, CompileError> {
-        pooled(
+    ) -> Result<NeonLane, CompileError> {
+        Ok(NeonLane::Reg(pooled(
             b,
             core::array::from_fn(|i| {
                 u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().expect("word"))
             }),
-        )
+        )?))
     }
     fn half(
         b: &mut Builder<Self>,
         op: crate::program::HalfOp,
-        operands: [Value<Vector>; 2],
-    ) -> Result<Value<Vector>, CompileError> {
+        operands: [NeonLane; 2],
+    ) -> Result<NeonLane, CompileError> {
         use crate::program::HalfOp as Op;
-        let [x, y] = operands;
-        Ok(match op {
+        let [lx, ly] = operands;
+        // Unary `HalfOp`s pass `(x, x)`; materialize `y` only in binary arms
+        // so a single-use deferred lane is never materialized twice.
+        let x = materialize(b, lx)?;
+        Ok(NeonLane::Reg(match op {
             Op::Tables(_) => unreachable!("matrix lookups use the common shuffle selector"),
-            Op::ZipLow => alu(b, Alu::ZipLow, x, y),
-            Op::ZipHigh => alu(b, Alu::ZipHigh, x, y),
-            Op::Gather => alu(b, Alu::UzpH, x, y),
-            Op::Transpose => alu(b, Alu::TrnH, x, y),
+            Op::ZipLow => {
+                let y = materialize(b, ly)?;
+                alu(b, Alu::ZipLow, x, y)
+            }
+            Op::ZipHigh => {
+                let y = materialize(b, ly)?;
+                alu(b, Alu::ZipHigh, x, y)
+            }
+            Op::Gather => {
+                let y = materialize(b, ly)?;
+                alu(b, Alu::UzpH, x, y)
+            }
+            Op::Transpose => {
+                let y = materialize(b, ly)?;
+                alu(b, Alu::TrnH, x, y)
+            }
             Op::Lower => lanewise(b, Lanewise::Extend, x),
             Op::Upper => lanewise(b, Lanewise::Extend2, x),
             Op::Even => {
@@ -1690,11 +2182,26 @@ impl IsaBackend for Neon {
                 amount: 16,
             }),
             Op::Broadcast => lanewise(b, Lanewise::DupH, x),
-            Op::Add => alu(b, Alu::AddH, x, y),
-            Op::Sub => alu(b, Alu::SubH, x, y),
-            Op::Min => alu(b, Alu::MinH, x, y),
-            Op::Max => alu(b, Alu::MaxH, x, y),
-            Op::High => alu(b, Alu::Sqdmulh, x, y),
+            Op::Add => {
+                let y = materialize(b, ly)?;
+                alu(b, Alu::AddH, x, y)
+            }
+            Op::Sub => {
+                let y = materialize(b, ly)?;
+                alu(b, Alu::SubH, x, y)
+            }
+            Op::Min => {
+                let y = materialize(b, ly)?;
+                alu(b, Alu::MinH, x, y)
+            }
+            Op::Max => {
+                let y = materialize(b, ly)?;
+                alu(b, Alu::MaxH, x, y)
+            }
+            Op::High => {
+                let y = materialize(b, ly)?;
+                alu(b, Alu::Sqdmulh, x, y)
+            }
             Op::Copy => x,
             Op::Quantize(amount) => define(b, |dst| Inst::FcvtzsScaled {
                 dst,
@@ -1702,6 +2209,7 @@ impl IsaBackend for Neon {
                 amount,
             }),
             Op::Product(amount) => {
+                let y = materialize(b, ly)?;
                 let lo = alu(b, Alu::Umull, x, y);
                 let hi = alu(b, Alu::Umull2, x, y);
                 let low = define(b, |dst| Inst::Shrn {
@@ -1718,38 +2226,68 @@ impl IsaBackend for Neon {
                 });
                 result
             }
-        })
+        }))
     }
-    fn lane(
+    fn lane(b: &mut Builder<Self>, op: LaneOp<NeonLane>) -> Result<NeonLane, CompileError> {
+        Self::lane_with_use(b, op, UseKind::Shared)
+    }
+
+    fn lane_with_use(
         b: &mut Builder<Self>,
-        op: LaneOp<Value<Vector>>,
-    ) -> Result<Value<Vector>, CompileError> {
+        op: LaneOp<NeonLane>,
+        use_kind: UseKind,
+    ) -> Result<NeonLane, CompileError> {
         Ok(match op {
-            LaneOp::Const(value) => splat(b, value.bits())?,
-            LaneOp::Lanes => pooled(b, IOTA)?,
-            LaneOp::Unary(op, src) => unary(b, op, src),
-            LaneOp::Binary(op, a, c) => alu(b, arithmetic_alu(op), a, c),
-            LaneOp::Compare(op, a, c) => {
-                let CompareForm {
-                    op,
-                    swapped,
-                    inverted,
-                } = compare_form(op);
-                let (a, c) = match swapped {
-                    true => (c, a),
-                    false => (a, c),
-                };
-                let result = alu(b, op, a, c);
-                match inverted {
-                    true => lanewise(b, Lanewise::Not, result),
-                    false => result,
+            LaneOp::Const(value) => {
+                let bits = value.bits();
+                if bits == 0 {
+                    NeonLane::Zero
+                } else {
+                    NeonLane::ScalarConst(bits)
                 }
             }
-            LaneOp::MulAdd(x, y, addend) => {
-                let acc = b.tie(addend);
-                let result = acc.write();
-                b.push(Inst::Fmla { acc, a: x, b: y });
-                result
+            LaneOp::Lanes => NeonLane::Reg(pooled(b, IOTA)?),
+            LaneOp::Unary(UnaryOp::Abs, NeonLane::PendingSub(a, c)) => {
+                NeonLane::Reg(alu(b, Alu::Fabd, a, c))
+            }
+            LaneOp::Unary(UnaryOp::Abs, NeonLane::PendingAbs(src)) => match use_kind {
+                UseKind::SingleLocal => NeonLane::PendingAbs(src),
+                UseKind::Shared => NeonLane::Reg(lanewise(b, Lanewise::Fabs, src)),
+            },
+            LaneOp::Unary(UnaryOp::Abs, src) => {
+                let src = materialize(b, src)?;
+                match use_kind {
+                    UseKind::SingleLocal => NeonLane::PendingAbs(src),
+                    UseKind::Shared => NeonLane::Reg(lanewise(b, Lanewise::Fabs, src)),
+                }
+            }
+            LaneOp::Unary(op, src) => {
+                let src = materialize(b, src)?;
+                NeonLane::Reg(unary(b, op, src))
+            }
+            LaneOp::Binary(BinaryOp::Sub, a, c) if use_kind == UseKind::SingleLocal => {
+                let a = materialize(b, a)?;
+                let c = materialize(b, c)?;
+                NeonLane::PendingSub(a, c)
+            }
+            LaneOp::Binary(BinaryOp::Mul, a, c) => select_mul(b, [a, c])?,
+            LaneOp::Binary(op, a, c) => {
+                let a = materialize(b, a)?;
+                let c = materialize(b, c)?;
+                NeonLane::Reg(alu(b, arithmetic_alu(op), a, c))
+            }
+            LaneOp::Compare(op, a, c) => select_compare(b, op, [a, c])?,
+            LaneOp::MulAdd(x, y, addend) => FmaKind::Add.select(b, [x, y], addend)?,
+            LaneOp::NegMulAdd(x, y, addend) => FmaKind::Sub.select(b, [x, y], addend)?,
+            LaneOp::BitAndNot(a, c) => {
+                let a = materialize(b, a)?;
+                let c = materialize(b, c)?;
+                NeonLane::Reg(alu(b, Alu::Bic, a, c))
+            }
+            LaneOp::BitOrNot(a, c) => {
+                let a = materialize(b, a)?;
+                let c = materialize(b, c)?;
+                NeonLane::Reg(alu(b, Alu::Orn, a, c))
             }
             // `cond ? if_true : if_false`, bit by bit: starts as `bsl` (`cond`
             // tied), and the allocator may re-tie to `bit` (`if_false`) or
@@ -1759,6 +2297,9 @@ impl IsaBackend for Neon {
                 if_true,
                 if_false,
             } => {
+                let cond = materialize(b, cond)?;
+                let if_true = materialize(b, if_true)?;
+                let if_false = materialize(b, if_false)?;
                 let dst = b.tie(cond);
                 let result = dst.write();
                 b.push(Inst::Select {
@@ -1767,91 +2308,127 @@ impl IsaBackend for Neon {
                     src1: if_true,
                     src2: if_false,
                 });
-                result
+                NeonLane::Reg(result)
             }
             // Neither right shift can say 0, which is the identity.
-            LaneOp::Shift(ShiftOp::Shr | ShiftOp::Sar, src, 0) => src,
+            LaneOp::Shift(ShiftOp::Shr | ShiftOp::Sar, src, 0) => {
+                NeonLane::Reg(materialize(b, src)?)
+            }
             LaneOp::Shift(ShiftOp::Shl, src, amount) => {
-                define(b, |dst| Inst::Shl { dst, src, amount })
+                let src = materialize(b, src)?;
+                NeonLane::Reg(define(b, |dst| Inst::Shl { dst, src, amount }))
             }
             LaneOp::Shift(ShiftOp::Shr, src, amount) => {
-                define(b, |dst| Inst::Ushr { dst, src, amount })
+                let src = materialize(b, src)?;
+                NeonLane::Reg(define(b, |dst| Inst::Ushr { dst, src, amount }))
             }
             LaneOp::Shift(ShiftOp::Sar, src, amount) => {
-                define(b, |dst| Inst::Sshr { dst, src, amount })
+                let src = materialize(b, src)?;
+                NeonLane::Reg(define(b, |dst| Inst::Sshr { dst, src, amount }))
             }
-            // `ldr s, [block, #4·element]`, then spread.
+            // At zero displacement, `ld1r` loads and replicates in one
+            // instruction; otherwise `ldr s, [block, #4·element]` then `dup`.
             LaneOp::Uniform { base, element } => {
                 let addr = reach(b, base, element, S_BYTES)?;
+                if addr.offset == 0 {
+                    return Ok(NeonLane::Reg(define(b, |dst| Inst::Ld1rS {
+                        dst,
+                        base: addr.base,
+                    })));
+                }
                 let loaded = define(b, |dst| Inst::LdrS { dst, addr });
-                define(b, |dst| Inst::DupLane0 { dst, src: loaded })
+                NeonLane::Reg(define(b, |dst| Inst::DupLane0 { dst, src: loaded }))
             }
-            // Four scalar loads: NEON has no gather. The indices are floats,
-            // so they are truncated first, and each lane is extracted,
-            // loaded and inserted.
+            // Four scalar loads straight into vector `s` registers, combined in
+            // a `zip1` tree so loaded values never cross through GP registers.
             LaneOp::Gather { base, index } => {
+                let index = materialize(b, index)?;
                 let indices = lanewise(b, Lanewise::Fcvtzs, index);
-                let mut gathered = None;
-                for lane in 0..4 {
+                let load_lane = |b: &mut Builder<Neon>, lane| {
                     let at = define(b, |dst| Inst::UmovW {
                         dst,
                         src: indices,
                         lane,
                     });
                     let addr = MemIndexed { base, index: at };
-                    let word = define(b, |dst| Inst::LdrW { dst, addr });
-                    gathered = Some(match gathered {
-                        None => define(b, |dst| Inst::InsFirst { dst, src: word }),
-                        Some(so_far) => {
-                            let v = b.tie(so_far);
-                            let result = v.write();
-                            b.push(Inst::InsLane { v, lane, src: word });
-                            result
-                        }
-                    });
-                }
-                gathered.expect("a gather has four lanes")
+                    define(b, |dst| Inst::LdrSIndexed { dst, addr })
+                };
+                let s0 = load_lane(b, 0);
+                let s1 = load_lane(b, 1);
+                let lo = alu(b, Alu::Zip1S, s0, s1);
+                let s2 = load_lane(b, 2);
+                let s3 = load_lane(b, 3);
+                let hi = alu(b, Alu::Zip1S, s2, s3);
+                NeonLane::Reg(alu(b, Alu::Zip1D, lo, hi))
             }
             // One element, the same in every lane: the index is lane 0,
-            // truncated.
+            // truncated, added scaled into an element address and replicated by
+            // `ld1r`.
             LaneOp::Broadcast { base, index } => {
-                let at = scalar_index(b, index);
-                let addr = MemIndexed { base, index: at };
-                let loaded = define(b, |dst| Inst::LdrSIndexed { dst, addr });
-                define(b, |dst| Inst::DupLane0 { dst, src: loaded })
+                let index = materialize(b, index)?;
+                let index = scalar_index(b, index);
+                let base = define(b, |dst| Inst::AddLsl2 { dst, base, index });
+                NeonLane::Reg(define(b, |dst| Inst::Ld1rS { dst, base }))
             }
-            // The row's sixteen bytes, from the word lane 0 of the index names.
-            LaneOp::TableRow { base, index } => {
+            // The row's sixteen bytes, or a provably contiguous 4-lane vector
+            // load, from the word lane 0 of the index names.
+            LaneOp::TableRow { base, index } | LaneOp::LoadContiguous { base, index } => {
+                let index = materialize(b, index)?;
                 let index = scalar_index(b, index);
                 let base = define(b, |dst| Inst::AddLsl2 { dst, base, index });
                 let addr = Mem { base, offset: 0 };
-                define(b, |dst| Inst::LdrQ { dst, addr })
+                NeonLane::Reg(define(b, |dst| Inst::LdrQ { dst, addr }))
             }
-            LaneOp::SaturatingAdd(x, y) => alu(b, Alu::Uqadd, x, y),
+            LaneOp::SaturatingAdd(x, y) => {
+                let x = materialize(b, x)?;
+                let y = materialize(b, y)?;
+                NeonLane::Reg(alu(b, Alu::Uqadd, x, y))
+            }
+            LaneOp::UnaryTranscendental(..) | LaneOp::BinaryTranscendental(..) => {
+                crate::selection::not_native("a native transcendental")
+            }
+            LaneOp::Gather2D { .. } => crate::selection::not_native("a 2D gather"),
             LaneOp::MatrixRows { .. }
             | LaneOp::MatrixProduct { .. }
             | LaneOp::LanewiseMatrixProduct { .. } => {
                 crate::selection::not_native("a bit matrix product")
             }
-            LaneOp::NibbleColumns(join, word) => nibble_table(join, b, word)?,
-            LaneOp::NibbleProduct { join, low, high, x } => {
-                join.nibble_product(b, [low, high], x)?
+            LaneOp::NibbleColumns(join, word) => {
+                let word = materialize(b, word)?;
+                NeonLane::Reg(nibble_table(join, b, word)?)
             }
-            LaneOp::Shuffle { table, x } => alu(b, Alu::Tbl, table, x),
+            LaneOp::NibbleProduct { join, low, high, x } => {
+                let low = materialize(b, low)?;
+                let high = materialize(b, high)?;
+                let x = materialize(b, x)?;
+                NeonLane::Reg(join.nibble_product(b, [low, high], x)?)
+            }
+            LaneOp::Shuffle { table, x } => {
+                let table = materialize(b, table)?;
+                let x = materialize(b, x)?;
+                NeonLane::Reg(alu(b, Alu::Tbl, table, x))
+            }
             LaneOp::Popcount(x) => {
+                let x = materialize(b, x)?;
                 let bytes = lanewise(b, Lanewise::Cnt, x);
                 let halves = lanewise(b, Lanewise::UaddlpBytes, bytes);
-                lanewise(b, Lanewise::UaddlpHalves, halves)
+                NeonLane::Reg(lanewise(b, Lanewise::UaddlpHalves, halves))
             }
         })
     }
 
-    fn lane_name(lane: Value<Vector>) -> ValueName {
-        lane.name()
+    fn constant_is_rematerializable(_b: &Builder<Self>) -> bool {
+        // Every NEON constant is deferred until consumed, and if materialized
+        // becomes a rematerializable `ModImm` or `LoadConst`.
+        true
     }
 
-    fn param_lane(param: ValueName) -> Value<Vector> {
-        param.typed()
+    fn materialize(b: &mut Builder<Self>, lane: NeonLane) -> Result<ValueName, CompileError> {
+        Ok(materialize(b, lane)?.name())
+    }
+
+    fn param_lane(param: ValueName) -> NeonLane {
+        NeonLane::Reg(param.typed())
     }
 
     fn context(
@@ -1868,7 +2445,7 @@ impl IsaBackend for Neon {
     }
 
     fn coordinate(b: &mut Builder<Self>, src: Value<Integer>) -> Self::Lane {
-        define(b, |dst| Inst::Coordinate { dst, src })
+        NeonLane::Reg(define(b, |dst| Inst::Coordinate { dst, src }))
     }
 
     fn advance(b: &mut Builder<Self>, src: Value<Integer>, stride: u32) -> Value<Integer> {
@@ -1911,32 +2488,56 @@ impl IsaBackend for Neon {
         base: Value<Pointer>,
         values: &[Self::Lane],
         lanes: u32,
-    ) -> Value<Pointer> {
-        let (&value, rest) = values
+    ) -> Result<Value<Pointer>, CompileError> {
+        let materialized: Vec<Value<Vector>> = values
+            .iter()
+            .map(|&lane| materialize(b, lane))
+            .collect::<Result<_, _>>()?;
+        let (&first, rest) = materialized
             .split_first()
             .expect("a column writes at least one vector");
         if u64::from(lanes) == Self::FILE.vector_bytes() / u64::from(S_BYTES) {
+            let Some((&second, tail)) = rest.split_first() else {
+                let base = b.tie(base);
+                let next = base.write();
+                b.push(Inst::StoreBatch {
+                    base,
+                    src: first,
+                    bytes: Q_BYTES as u8,
+                });
+                return Ok(next);
+            };
+            let advance =
+                StpImm7::new(u32::try_from(materialized.len()).expect("batch count fits u32"));
             // All stores are disjoint. Address later vectors by displacement,
-            // so only one instruction reads and updates the loop cursor.
-            for (offset, &src) in (1..).zip(rest) {
+            // pairing adjacent ones into `stp`, so only one instruction reads
+            // and updates the loop cursor. Since `advance` fits `StpImm7`
+            // (<= 63 vectors), every pair offset fits `StpImm7` as well.
+            let (pairs, remainder) = tail.as_chunks::<2>();
+            let mut offset = 2 * Q_BYTES;
+            for &[a, c] in pairs {
+                b.push(Inst::StpQ {
+                    first: a,
+                    second: c,
+                    addr: Mem { base, offset },
+                });
+                offset += 2 * Q_BYTES;
+            }
+            if let &[last] = remainder {
                 b.push(Inst::StrQ {
-                    src,
-                    addr: Mem {
-                        base,
-                        offset: offset * Q_BYTES,
-                    },
+                    src: last,
+                    addr: Mem { base, offset },
                 });
             }
-            let bytes = u8::try_from(values.len() * Q_BYTES as usize)
-                .expect("positive post-index fits imm9");
             let base = b.tie(base);
             let next = base.write();
-            b.push(Inst::StoreBatch {
+            b.push(Inst::StorePairBatch {
                 base,
-                src: value,
-                bytes,
+                first,
+                second,
+                advance,
             });
-            return next;
+            return Ok(next);
         }
         assert!(rest.is_empty(), "a partial vector must be the only store");
         let mut next = base;
@@ -1945,22 +2546,23 @@ impl IsaBackend for Neon {
             next = base.write();
             b.push(Inst::St1Lane {
                 base,
-                src: value,
+                src: first,
                 lane,
             });
         }
-        next
+        Ok(next)
     }
 
     /// `umaxv` (a dead `True` arm: no lane is set) or `uminv` then `mvn` (a
     /// dead `False` arm: every lane is), `fmov` to a general register, and
     /// `cbz` on it.
-    fn branch(b: &mut Builder<Self>, test: Test<Self>, edges: Edges) {
+    fn branch(b: &mut Builder<Self>, test: Test<Self>, edges: Edges) -> Result<(), CompileError> {
+        let cond = materialize(b, test.cond)?;
         let reduce = match test.dead {
             IfArm::True => Lanewise::Umaxv,
             IfArm::False => Lanewise::Uminv,
         };
-        let reduced = lanewise(b, reduce, test.cond);
+        let reduced = lanewise(b, reduce, cond);
         let bits = define(b, |dst| Inst::FmovToGp { dst, src: reduced });
         let bits = match test.dead {
             IfArm::True => bits,
@@ -1980,6 +2582,7 @@ impl IsaBackend for Neon {
             taken: edges.taken,
             next,
         });
+        Ok(())
     }
 
     fn jump(b: &mut Builder<Self>, to: Target, next: Label) {
@@ -1996,7 +2599,7 @@ impl IsaBackend for Neon {
         b.push(Inst::Enter { size: FrameSize });
         let to = b.pool();
         let pool = define(b, |dst| Inst::AdrpAdd { dst, to });
-        *b.anchors() = Some(pool);
+        b.anchors().pool_base = Some(pool);
     }
 
     fn ret(b: &mut Builder<Self>) {
@@ -2070,10 +2673,7 @@ impl IsaBackend for Neon {
     fn rematerializable(inst: &Inst<Selected>) -> bool {
         matches!(
             inst,
-            Inst::Zero { .. }
-                | Inst::FmovImm { .. }
-                | Inst::LoadConst { .. }
-                | Inst::AdrpAdd { .. }
+            Inst::ModImm { .. } | Inst::LoadConst { .. } | Inst::AdrpAdd { .. }
         )
     }
 
@@ -2083,7 +2683,7 @@ impl IsaBackend for Neon {
 
     fn reread(inst: &Inst<Selected>) -> Reread {
         match inst {
-            Inst::Zero { .. } | Inst::FmovImm { .. } => Reread::Idiom,
+            Inst::ModImm { .. } => Reread::Idiom,
             Inst::LoadConst { .. } => Reread::Pool,
             // Recomputable, and priced as a reload all the same: every pool
             // load reads the pool's base, so it stays carried across loops.
@@ -2153,11 +2753,21 @@ impl IsaBackend for Neon {
         defs: &super::Definitions,
     ) {
         match inst {
-            Inst::Enter { .. } => {
+            Inst::Enter { size } => {
+                debug_assert_eq!(
+                    size.saved(),
+                    [0; 4],
+                    "CALLER_FILE preserves q8..q15 unconditionally in outer()"
+                );
                 outer(out, Transfer::Save);
                 inst.assemble(out);
             }
             Inst::Ret { size } => {
+                debug_assert_eq!(
+                    size.saved(),
+                    [0; 4],
+                    "CALLER_FILE preserves q8..q15 unconditionally in outer()"
+                );
                 step_sp(ADD_SP, frame_bytes(size), &mut |w| word(out, w));
                 outer(out, Transfer::Restore);
                 word(out, RET);
@@ -2206,27 +2816,28 @@ mod tests {
         // Encodable values — imm8 derived from ARM ARM bit layout:
         //   f32 = [a][NOT(b)][bbbbb][cdefgh][19 zeros]
         //   imm8 = a:b:c:d:e:f:g:h
-        assert_eq!(try_encode_fmov_imm8(2.0), Some(0x00)); // 0x40000000
-        assert_eq!(try_encode_fmov_imm8(0.5), Some(0x60)); // 0x3F000000
-        assert_eq!(try_encode_fmov_imm8(1.0), Some(0x70)); // 0x3F800000
-        assert_eq!(try_encode_fmov_imm8(1.5), Some(0x78)); // 0x3FC00000
-        assert_eq!(try_encode_fmov_imm8(-1.0), Some(0xF0)); // 0xBF800000
-        assert_eq!(try_encode_fmov_imm8(-0.5), Some(0xE0)); // 0xBF000000
-        assert_eq!(try_encode_fmov_imm8(-2.0), Some(0x80)); // 0xC0000000
-        assert_eq!(try_encode_fmov_imm8(4.0), Some(0x10)); // 0x40800000
+        let encode = |v: f32| try_encode_fmov_imm8(v.to_bits());
+        assert_eq!(encode(2.0), Some(0x00)); // 0x40000000
+        assert_eq!(encode(0.5), Some(0x60)); // 0x3F000000
+        assert_eq!(encode(1.0), Some(0x70)); // 0x3F800000
+        assert_eq!(encode(1.5), Some(0x78)); // 0x3FC00000
+        assert_eq!(encode(-1.0), Some(0xF0)); // 0xBF800000
+        assert_eq!(encode(-0.5), Some(0xE0)); // 0xBF000000
+        assert_eq!(encode(-2.0), Some(0x80)); // 0xC0000000
+        assert_eq!(encode(4.0), Some(0x10)); // 0x40800000
 
         // More encodable values
-        assert_eq!(try_encode_fmov_imm8(3.0), Some(0x08)); // 0x40400000
-        assert_eq!(try_encode_fmov_imm8(0.25), Some(0x50)); // 0x3E800000
-        assert_eq!(try_encode_fmov_imm8(0.125), Some(0x40)); // 0x3E000000
+        assert_eq!(encode(3.0), Some(0x08)); // 0x40400000
+        assert_eq!(encode(0.25), Some(0x50)); // 0x3E800000
+        assert_eq!(encode(0.125), Some(0x40)); // 0x3E000000
 
         // Non-encodable values
-        assert_eq!(try_encode_fmov_imm8(0.0), None);
-        assert_eq!(try_encode_fmov_imm8(-0.0), None);
-        assert_eq!(try_encode_fmov_imm8(0.1), None);
-        assert_eq!(try_encode_fmov_imm8(f32::NAN), None);
-        assert_eq!(try_encode_fmov_imm8(f32::INFINITY), None);
-        assert_eq!(try_encode_fmov_imm8(100.0), None);
+        assert_eq!(encode(0.0), None);
+        assert_eq!(encode(-0.0), None);
+        assert_eq!(encode(0.1), None);
+        assert_eq!(encode(f32::NAN), None);
+        assert_eq!(encode(f32::INFINITY), None);
+        assert_eq!(encode(100.0), None);
     }
 
     #[test]
@@ -2248,7 +2859,7 @@ mod tests {
             // bits[18:0] = 0
 
             let val = f32::from_bits(bits);
-            let result = try_encode_fmov_imm8(val);
+            let result = try_encode_fmov_imm8(bits);
             assert_eq!(
                 result,
                 Some(imm8),
@@ -2270,6 +2881,1136 @@ mod tests {
         assert_eq!(encode(SelectForm::Bsl, 17, 25, 9), 0x6e69_1f31);
         assert_eq!(encode(SelectForm::Bit, 17, 25, 9), 0x6ea9_1f31);
         assert_eq!(encode(SelectForm::Bif, 17, 25, 9), 0x6ee9_1f31);
+    }
+
+    /// Every `MOVI`/`MVNI` modified-immediate form verified against
+    /// `clang -target arm64-apple-darwin` + `objdump -d`.
+    #[test]
+    fn mod_imm_forms_encode_as_the_assembler_says() {
+        let cases: &[(u32, u32, u32)] = &[
+            // (lane_bits, rd, expected_word)
+            (0x0000_0000, 0, 0x4f00_0400),  // movi.4s v0, #0x0
+            (0x0000_007F, 0, 0x4f03_07e0),  // movi.4s v0, #0x7f
+            (0x0000_AB00, 3, 0x4f05_2563),  // movi.4s v3, #0xab, lsl #8
+            (0x00CD_0000, 17, 0x4f06_45b1), // movi.4s v17, #0xcd, lsl #16
+            (0xFF00_0000, 31, 0x4f07_67ff), // movi.4s v31, #0xff, lsl #24
+            (0x0000_FEFF, 5, 0x4f07_c7c5),  // movi.4s v5, #0xfe, msl #8
+            (0x007F_FFFF, 7, 0x4f03_d7e7),  // movi.4s v7, #0x7f, msl #16
+            (0xFFFF_FFFF, 0, 0x6f00_0400),  // mvni.4s v0, #0x0
+            (0x7FFF_FFFF, 2, 0x6f04_6402),  // mvni.4s v2, #0x80, lsl #24
+            (0xFFFF_EDFF, 4, 0x6f00_2644),  // mvni.4s v4, #0x12, lsl #8
+            (0xFFCB_FFFF, 6, 0x6f01_4686),  // mvni.4s v6, #0x34, lsl #16
+            (0xFFFF_0000, 8, 0x6f07_c7e8),  // mvni.4s v8, #0xff, msl #8
+            (0xFF80_0000, 9, 0x6f03_d7e9),  // mvni.4s v9, #0x7f, msl #16
+            (0x0F0F_0F0F, 10, 0x4f00_e5ea), // movi.16b v10, #0x0f
+            (0x00AA_00AA, 11, 0x4f05_854b), // movi.8h v11, #0xaa
+            (0xBB00_BB00, 12, 0x4f05_a76c), // movi.8h v12, #0xbb, lsl #8
+            (0xFF55_FF55, 13, 0x6f05_854d), // mvni.8h v13, #0xaa
+            (0x44FF_44FF, 14, 0x6f05_a76e), // mvni.8h v14, #0xbb, lsl #8
+            (0xFF00_00FF, 15, 0x6f04_e72f), // movi.2d v15, #0xff0000ffff0000ff
+            (0x00FF_FF00, 16, 0x6f03_e4d0), // movi.2d v16, #0x00ffff0000ffff00
+        ];
+        for &(bits, reg, expected) in cases {
+            let imm = ModImm::from_u32(bits)
+                .unwrap_or_else(|| panic!("{bits:#010x} should encode as ModImm"));
+            assert_eq!(imm.lane_bits(), bits, "{bits:#010x} decoded mismatch");
+            assert_eq!(
+                imm.word() | reg,
+                expected,
+                "bits={bits:#010x} rd={reg} form={:?}",
+                imm.form()
+            );
+        }
+        // Non-encodable patterns must fall back to the constant pool.
+        for bits in [
+            0x1234_5678,
+            1.234_567_f32.to_bits(),
+            f32::INFINITY.to_bits(),
+            f32::NAN.to_bits(),
+            0x0102_0304,
+        ] {
+            assert_eq!(
+                ModImm::from_u32(bits),
+                None,
+                "{bits:#010x} should require constant pool"
+            );
+        }
+    }
+
+    /// Exhaustive roundtrip law: every valid `(ModImmForm, imm8)` pair decodes
+    /// to a 32-bit lane value that `ModImm::from_u32` re-encodes to an
+    /// equivalent `ModImm` with the exact same `lane_bits()`.
+    #[test]
+    fn mod_imm_exhaustive_roundtrip() {
+        const ALL_FORMS: [ModImmForm; 18] = [
+            ModImmForm::MoviLsl0,
+            ModImmForm::MoviLsl8,
+            ModImmForm::MoviLsl16,
+            ModImmForm::MoviLsl24,
+            ModImmForm::MoviH0,
+            ModImmForm::MoviH8,
+            ModImmForm::MoviMsl8,
+            ModImmForm::MoviMsl16,
+            ModImmForm::MoviByte,
+            ModImmForm::Fmov,
+            ModImmForm::MvniLsl0,
+            ModImmForm::MvniLsl8,
+            ModImmForm::MvniLsl16,
+            ModImmForm::MvniLsl24,
+            ModImmForm::MvniH0,
+            ModImmForm::MvniH8,
+            ModImmForm::MvniMsl8,
+            ModImmForm::MvniMsl16,
+        ];
+        for form in ALL_FORMS {
+            for imm8 in 0..=255u8 {
+                let original = ModImm::from_parts(form, imm8);
+                let bits = original.lane_bits();
+                let reencoded = ModImm::from_u32(bits).unwrap_or_else(|| {
+                    panic!("{form:?} imm8={imm8:#04x} -> {bits:#010x} failed to re-encode")
+                });
+                assert_eq!(
+                    reencoded.lane_bits(),
+                    bits,
+                    "{form:?} imm8={imm8:#04x} -> {bits:#010x} re-encoded to {reencoded:?}"
+                );
+            }
+        }
+        for nibble in 0..16u8 {
+            let imm8 = nibble | (nibble << 4);
+            let original = ModImm::from_parts(ModImmForm::MoviMask64, imm8);
+            let bits = original.lane_bits();
+            let reencoded = ModImm::from_u32(bits)
+                .unwrap_or_else(|| panic!("MoviMask64 imm8={imm8:#04x} failed to re-encode"));
+            assert_eq!(reencoded.lane_bits(), bits);
+        }
+    }
+
+    /// `STP Q` (post-index and signed-offset), `LD1R {Vt.4S}, [Xn]`, and
+    /// `ZIP1 .4S`/`.2D` verified against `clang -target arm64-apple-darwin` +
+    /// `objdump -d` on both low and high registers.
+    #[test]
+    fn stp_ld1r_and_zip1_encode_as_the_assembler_says() {
+        let stp_post = |t1: u32, t2: u32, n: u32, vectors: u32| {
+            STP_Q_POST | StpImm7::new(vectors).field() | (t2 << 10) | (n << 5) | t1
+        };
+        let stp_off = |t1: u32, t2: u32, n: u32, offset: u32| {
+            let imm7 = StpImm7::new(scaled(offset, Q_BYTES));
+            STP_Q_OFFSET | imm7.field() | (t2 << 10) | (n << 5) | t1
+        };
+        assert_eq!(stp_post(0, 1, 0, 2), 0xac81_0400); // stp q0, q1, [x0], #32
+        assert_eq!(stp_post(17, 25, 9, 4), 0xac82_6531); // stp q17, q25, [x9], #64
+        assert_eq!(stp_post(2, 3, 1, 2), 0xac81_0c22); // stp q2, q3, [x1], #32
+        assert_eq!(stp_off(2, 3, 1, 32), 0xad01_0c22); // stp q2, q3, [x1, #32]
+        assert_eq!(stp_off(2, 3, 1, 1008), 0xad1f_8c22); // stp q2, q3, [x1, #1008]
+
+        let ld1r = |t: u32, n: u32| LD1R_4S | (n << 5) | t;
+        assert_eq!(ld1r(0, 0), 0x4d40_c800); // ld1r {v0.4s}, [x0]
+        assert_eq!(ld1r(17, 9), 0x4d40_c931); // ld1r {v17.4s}, [x9]
+        assert_eq!(ld1r(31, 17), 0x4d40_ca3f); // ld1r {v31.4s}, [x17]
+
+        let alu_word = |op: Alu, d: u32, n: u32, m: u32| op as u32 | d | (n << 5) | (m << 16);
+        assert_eq!(alu_word(Alu::Zip1S, 0, 1, 2), 0x4e82_3820);
+        assert_eq!(alu_word(Alu::Zip1S, 17, 25, 9), 0x4e89_3b31);
+        assert_eq!(alu_word(Alu::Zip1D, 0, 1, 2), 0x4ec2_3820);
+        assert_eq!(alu_word(Alu::Zip1D, 17, 25, 9), 0x4ec9_3b31);
+    }
+
+    #[test]
+    #[should_panic(expected = "an STP positive imm7 holds at most 63 vectors")]
+    fn stp_imm7_refuses_overflow_into_sign_bit() {
+        let _ = StpImm7::new(64);
+    }
+
+    /// `splat()` materializes bit/int immediates via `Inst::ModImm` with zero
+    /// pool entries, `rematerializable == true`, `reads_pool == false`, and
+    /// `reread == Reread::Idiom`.
+    #[test]
+    fn splat_movi_mvni_constants_are_zero_memory_rematerializable_idioms() {
+        let (mut b, _) = Builder::<Neon>::new();
+        Neon::enter(&mut b);
+        let immediate_bits = [
+            0x0000_0000u32,
+            0xFFFF_FFFF,
+            127,
+            0x007F_FFFF,
+            0xFF00_0000,
+            0x8000_0000,
+            0x7FFF_FFFF,
+            0x0000_FFFF,
+            0x0F0F_0F0F,
+            0xFFFF_0000,
+            0xFF80_0000,
+            0xFF00_00FF,
+            0x00FF_FF00,
+        ];
+        for bits in immediate_bits {
+            let _ = splat(&mut b, bits).expect("splat");
+            assert!(
+                b.ends_rematerializable(),
+                "{bits:#010x} must be rematerializable"
+            );
+        }
+        Neon::ret(&mut b);
+        let f = b.finish();
+        assert!(
+            f.constants.entries.is_empty(),
+            "MOVI/MVNI immediates must not allocate constant pool entries"
+        );
+        let insts = &f.blocks[0].insts;
+        // [0]=Enter, [1]=AdrpAdd, [2..2+N]=ModImm, last=Ret
+        for (i, &bits) in immediate_bits.iter().enumerate() {
+            let inst = &insts[2 + i].inst;
+            assert!(
+                matches!(inst, Inst::ModImm { imm, .. } if imm.lane_bits() == bits),
+                "expected ModImm for {bits:#010x}"
+            );
+            assert!(Neon::rematerializable(inst));
+            assert!(!Neon::reads_pool(inst));
+            assert_eq!(Neon::reread(inst), Reread::Idiom);
+        }
+    }
+
+    /// `Neon::store` emits `StoreBatch` for 1 vector, post-indexed `STP` for 2,
+    /// `StrQ` + post-indexed `STP` for 3, and paired `StpQ` + post-indexed
+    /// `STP` for 4 and 5.
+    #[test]
+    fn store_pairs_full_vector_batches_cleanly() {
+        let build_store = |count: usize| {
+            let (mut b, entry) = Builder::<Neon>::new();
+            Neon::enter(&mut b);
+            let mut vals = Vec::new();
+            for i in 0..count {
+                vals.push(NeonLane::Reg(splat(&mut b, i as u32).expect("const")));
+            }
+            let _ = Neon::store(&mut b, entry.out, &vals, 4).expect("store");
+            Neon::ret(&mut b);
+            b.finish()
+        };
+
+        let f1 = build_store(1);
+        let s1 = &f1.blocks[0].insts[3..f1.blocks[0].insts.len() - 1];
+        assert_eq!(s1.len(), 1);
+        assert!(matches!(s1[0].inst, Inst::StoreBatch { bytes: 16, .. }));
+
+        let f2 = build_store(2);
+        let s2 = &f2.blocks[0].insts[4..f2.blocks[0].insts.len() - 1];
+        assert_eq!(s2.len(), 1);
+        assert!(matches!(
+            s2[0].inst,
+            Inst::StorePairBatch { advance, .. } if advance == StpImm7::new(2)
+        ));
+
+        let f3 = build_store(3);
+        let s3 = &f3.blocks[0].insts[5..f3.blocks[0].insts.len() - 1];
+        assert_eq!(s3.len(), 2);
+        assert!(matches!(
+            s3[0].inst,
+            Inst::StrQ {
+                addr: Mem { offset: 32, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            s3[1].inst,
+            Inst::StorePairBatch { advance, .. } if advance == StpImm7::new(3)
+        ));
+
+        let f4 = build_store(4);
+        let s4 = &f4.blocks[0].insts[6..f4.blocks[0].insts.len() - 1];
+        assert_eq!(s4.len(), 2);
+        assert!(matches!(
+            s4[0].inst,
+            Inst::StpQ {
+                addr: Mem { offset: 32, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            s4[1].inst,
+            Inst::StorePairBatch { advance, .. } if advance == StpImm7::new(4)
+        ));
+
+        let f5 = build_store(5);
+        let s5 = &f5.blocks[0].insts[7..f5.blocks[0].insts.len() - 1];
+        assert_eq!(s5.len(), 3);
+        assert!(matches!(
+            s5[0].inst,
+            Inst::StpQ {
+                addr: Mem { offset: 32, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            s5[1].inst,
+            Inst::StrQ {
+                addr: Mem { offset: 64, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            s5[2].inst,
+            Inst::StorePairBatch { advance, .. } if advance == StpImm7::new(5)
+        ));
+    }
+
+    /// `LaneOp::Uniform` emits `Ld1rS` whenever `addr.offset == 0` (element 0
+    /// and page-aligned offsets past `MAX_IMM12`), and `LdrS` + `DupLane0`
+    /// otherwise; `LaneOp::Broadcast` emits `AddLsl2` + `Ld1rS`; `LaneOp::Gather`
+    /// loads directly into vector `S` regs and combines via a `Zip1S`/`Zip1D` tree.
+    #[test]
+    fn uniform_broadcast_and_gather_select_expected_neon_sequences() {
+        let build_op = |make: fn(&mut Builder<Neon>, Entry)| {
+            let (mut b, entry) = Builder::<Neon>::new();
+            Neon::enter(&mut b);
+            make(&mut b, entry);
+            Neon::ret(&mut b);
+            b.finish()
+        };
+
+        let fu0 = build_op(|b, entry| {
+            let _ = Neon::lane(
+                b,
+                LaneOp::Uniform {
+                    base: entry.ctx,
+                    element: 0,
+                },
+            )
+            .expect("u0");
+        });
+        let u0 = &fu0.blocks[0].insts[2..fu0.blocks[0].insts.len() - 1];
+        assert_eq!(u0.len(), 1);
+        assert!(matches!(u0[0].inst, Inst::Ld1rS { .. }));
+
+        let fu1 = build_op(|b, entry| {
+            let _ = Neon::lane(
+                b,
+                LaneOp::Uniform {
+                    base: entry.ctx,
+                    element: 1,
+                },
+            )
+            .expect("u1");
+        });
+        let u1 = &fu1.blocks[0].insts[2..fu1.blocks[0].insts.len() - 1];
+        assert_eq!(u1.len(), 2);
+        assert!(matches!(
+            u1[0].inst,
+            Inst::LdrS {
+                addr: Mem { offset: 4, .. },
+                ..
+            }
+        ));
+        assert!(matches!(u1[1].inst, Inst::DupLane0 { .. }));
+
+        let fu4096 = build_op(|b, entry| {
+            let _ = Neon::lane(
+                b,
+                LaneOp::Uniform {
+                    base: entry.ctx,
+                    element: 4096,
+                },
+            )
+            .expect("u4096");
+        });
+        let u4096 = &fu4096.blocks[0].insts[2..fu4096.blocks[0].insts.len() - 1];
+        assert_eq!(u4096.len(), 2);
+        assert!(matches!(u4096[0].inst, Inst::AddImmHi { .. }));
+        assert!(matches!(u4096[1].inst, Inst::Ld1rS { .. }));
+
+        let fbcast = build_op(|b, entry| {
+            let idx = NeonLane::Reg(splat(b, 0).expect("idx"));
+            let _ = Neon::lane(
+                b,
+                LaneOp::Broadcast {
+                    base: entry.ctx,
+                    index: idx,
+                },
+            )
+            .expect("bcast");
+        });
+        let bcast = &fbcast.blocks[0].insts[2..fbcast.blocks[0].insts.len() - 1];
+        // [0]=ModImm(0), [1]=FcvtzsX, [2]=AddLsl2, [3]=Ld1rS
+        assert_eq!(bcast.len(), 4);
+        assert!(matches!(bcast[1].inst, Inst::FcvtzsX { .. }));
+        assert!(matches!(bcast[2].inst, Inst::AddLsl2 { .. }));
+        assert!(matches!(bcast[3].inst, Inst::Ld1rS { .. }));
+
+        let fgather = build_op(|b, entry| {
+            let idx = NeonLane::Reg(splat(b, 0).expect("idx"));
+            let _ = Neon::lane(
+                b,
+                LaneOp::Gather {
+                    base: entry.ctx,
+                    index: idx,
+                },
+            )
+            .expect("gather");
+        });
+        let gather = &fgather.blocks[0].insts[2..fgather.blocks[0].insts.len() - 1];
+        // [0]=ModImm(0), [1]=Fcvtzs, then 4*(UmovW+LdrSIndexed) + 2*Zip1S + Zip1D = 12 gather insts
+        assert_eq!(gather.len(), 13);
+        let ldr_s_indexed = gather
+            .iter()
+            .filter(|p| matches!(p.inst, Inst::LdrSIndexed { .. }))
+            .count();
+        let zip1_s = gather
+            .iter()
+            .filter(|p| matches!(p.inst, Inst::Alu { op: Alu::Zip1S, .. }))
+            .count();
+        let zip1_d = gather
+            .iter()
+            .filter(|p| matches!(p.inst, Inst::Alu { op: Alu::Zip1D, .. }))
+            .count();
+        assert_eq!(ldr_s_indexed, 4);
+        assert_eq!(zip1_s, 2);
+        assert_eq!(zip1_d, 1);
+    }
+
+    /// Run `LinearScan` + `asm::assemble` on a hand-built `Function<Neon>` that
+    /// exercises `ModImm`, `Ld1rS`, `AddLsl2` + `Ld1rS`, `Gather` (`LdrSIndexed`
+    /// with `Zip1S` and `Zip1D`), `StpQ` (signed offset), and `StorePairBatch`
+    /// (post-index), and verify the actual assembled 32-bit machine words
+    /// emitted by `Inst::encode` (not just the bitfield helpers).
+    #[test]
+    fn assembled_machine_words_match_arm64_encodings() {
+        use crate::emit::{asm, regalloc};
+        use crate::pass::Pass;
+        use pixelflow_search::egraph::decision::SearchModel;
+
+        let (mut b, entry) = Builder::<Neon>::new();
+        Neon::enter(&mut b);
+        let mask = NeonLane::Reg(splat(&mut b, 0x007F_FFFF).expect("msl16"));
+        let ones = NeonLane::Reg(splat(&mut b, 0xFFFF_FFFF).expect("mvni0"));
+        let u0 = Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 0,
+            },
+        )
+        .expect("u0");
+        let bcast = Neon::lane(
+            &mut b,
+            LaneOp::Broadcast {
+                base: entry.ctx,
+                index: mask,
+            },
+        )
+        .expect("bcast");
+        let gath = Neon::lane(
+            &mut b,
+            LaneOp::Gather {
+                base: entry.ctx,
+                index: ones,
+            },
+        )
+        .expect("gather");
+        let sum = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Add, u0, bcast)).expect("sum");
+        // Store 4 vectors so both `StpQ` (+32) and `StorePairBatch` (+64) emit.
+        let _ = Neon::store(&mut b, entry.out, &[u0, bcast, gath, sum], 4).expect("store");
+        Neon::ret(&mut b);
+
+        let mut function = b.finish();
+        function.scheduled.push(0);
+        let pool = regalloc::resource::Pool::<Neon>::mint();
+        let mut frame = regalloc::resource::Frame::empty(Neon::FILE.vector_bytes());
+        let frame_bytes = regalloc::resource::FrameBytes::pending();
+        let prices = SearchModel::default();
+        let mut allocated = regalloc::LinearScan {
+            pool: &pool,
+            frame: &mut frame,
+            frame_bytes: &frame_bytes,
+            prices: &prices,
+        }
+        .run(function)
+        .expect("allocate");
+        let program = allocated.program();
+        let assembled = asm::assemble(&program, |emitted, out| Neon::encode(&emitted.inst, out));
+
+        let (chunks, rest) = assembled.code.as_chunks::<4>();
+        assert!(rest.is_empty(), "AArch64 instructions are 4-byte aligned");
+        let words: Vec<u32> = chunks.iter().map(|&c| u32::from_le_bytes(c)).collect();
+
+        const RD_MASK: u32 = 0x1F;
+        const TWO_REG_MASK: u32 = 0x03FF;
+        const THREE_REG_MASK: u32 = 0x001F_03FF;
+        const STP_REG_MASK: u32 = 0x0000_7FFF;
+
+        // `movi.4s v, #0x7f, msl #16` and `mvni.4s v, #0`
+        assert!(words.iter().any(|&w| (w & !RD_MASK) == 0x4f03_d7e0));
+        assert!(words.iter().any(|&w| (w & !RD_MASK) == 0x6f00_0400));
+        // `ld1r.4s {v}, [x]` (both Uniform offset 0 and Broadcast)
+        assert_eq!(
+            words
+                .iter()
+                .filter(|&&w| (w & !TWO_REG_MASK) == LD1R_4S)
+                .count(),
+            2
+        );
+        // `ldr s, [x, w, uxtw #2]`, `zip1.4s`, `zip1.2d`
+        assert_eq!(
+            words
+                .iter()
+                .filter(|&&w| (w & !THREE_REG_MASK) == 0xBC60_5800)
+                .count(),
+            4
+        );
+        assert_eq!(
+            words
+                .iter()
+                .filter(|&&w| (w & !THREE_REG_MASK) == Alu::Zip1S as u32)
+                .count(),
+            2
+        );
+        assert_eq!(
+            words
+                .iter()
+                .filter(|&&w| (w & !THREE_REG_MASK) == Alu::Zip1D as u32)
+                .count(),
+            1
+        );
+        // `stp q, q, [x, #32]` (imm7 = 2 -> 0xad01_0000) and
+        // `stp q, q, [x], #64` (imm7 = 4 -> 0xac82_0000)
+        assert!(
+            words
+                .iter()
+                .any(|&w| (w & !STP_REG_MASK) == (STP_Q_OFFSET | StpImm7::new(2).field())),
+            "expected stp q, q, [x, #32] in {words:#010x?}"
+        );
+        assert!(
+            words
+                .iter()
+                .any(|&w| (w & !STP_REG_MASK) == (STP_Q_POST | StpImm7::new(4).field())),
+            "expected stp q, q, [x], #64 in {words:#010x?}"
+        );
+    }
+
+    /// `fmls Vd.4S, Vn.4S, Vm.4S` and `bic`/`orn Vd.16B, Vn.16B, Vm.16B`
+    /// assembled through `Neon::lane` -> `LinearScan` -> `Neon::encode`
+    /// (exercising `Inst::Fmls` and `Inst::Alu` directly, not duplicated opcode
+    /// literals), verified against `clang -target arm64-apple-darwin` + `objdump -d`.
+    #[test]
+    fn fmls_bic_and_orn_encode_as_the_assembler_says() {
+        use crate::emit::{asm, regalloc};
+        use crate::pass::Pass;
+        use pixelflow_search::egraph::decision::SearchModel;
+
+        // First verify the register-bitfield reference encodings from clang on
+        // low (`v0, v1, v2`) and high (`v17, v25, v9`) registers.
+        let expected_word = |base: u32, d: u32, n: u32, m: u32| {
+            base | (d & 0x1F) | ((n & 0x1F) << 5) | ((m & 0x1F) << 16)
+        };
+        assert_eq!(expected_word(0x4EA0_CC00, 0, 1, 2), 0x4ea2_cc20);
+        assert_eq!(expected_word(0x4EA0_CC00, 17, 25, 9), 0x4ea9_cf31);
+        assert_eq!(expected_word(Alu::Bic as u32, 0, 1, 2), 0x4e62_1c20);
+        assert_eq!(expected_word(Alu::Bic as u32, 17, 25, 9), 0x4e69_1f31);
+        assert_eq!(expected_word(Alu::Orn as u32, 0, 1, 2), 0x4ee2_1c20);
+        assert_eq!(expected_word(Alu::Orn as u32, 17, 25, 9), 0x4ee9_1f31);
+
+        // Now assemble real `Inst::Fmls`, `Inst::Alu(Alu::Bic)`, and
+        // `Inst::Alu(Alu::Orn)` through `Neon::encode` and verify the exact
+        // 32-bit machine words produced for the allocator-assigned registers.
+        let (mut b, entry) = Builder::<Neon>::new();
+        Neon::enter(&mut b);
+        let a = Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 0,
+            },
+        )
+        .expect("a");
+        let x = Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 1,
+            },
+        )
+        .expect("x");
+        let acc = Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 2,
+            },
+        )
+        .expect("acc");
+        let fmls = Neon::lane(&mut b, LaneOp::NegMulAdd(a, x, acc)).expect("fmls");
+        let bic = Neon::lane(&mut b, LaneOp::BitAndNot(fmls, a)).expect("bic");
+        let orn = Neon::lane(&mut b, LaneOp::BitOrNot(bic, x)).expect("orn");
+        let _ = Neon::store(&mut b, entry.out, &[orn], 4).expect("store");
+        Neon::ret(&mut b);
+
+        let mut function = b.finish();
+        function.scheduled.push(0);
+        let pool = regalloc::resource::Pool::<Neon>::mint();
+        let mut frame = regalloc::resource::Frame::empty(Neon::FILE.vector_bytes());
+        let frame_bytes = regalloc::resource::FrameBytes::pending();
+        let prices = SearchModel::default();
+        let mut allocated = regalloc::LinearScan {
+            pool: &pool,
+            frame: &mut frame,
+            frame_bytes: &frame_bytes,
+            prices: &prices,
+        }
+        .run(function)
+        .expect("allocate");
+        let program = allocated.program();
+        let assembled = asm::assemble(&program, |emitted, out| Neon::encode(&emitted.inst, out));
+        let (chunks, rest) = assembled.code.as_chunks::<4>();
+        assert!(rest.is_empty(), "AArch64 instructions are 4-byte aligned");
+        let words: Vec<u32> = chunks.iter().map(|&c| u32::from_le_bytes(c)).collect();
+
+        let (mut saw_fmls, mut saw_bic, mut saw_orn) = (false, false, false);
+        for item in &program.text {
+            let asm::Item::Inst(emitted) = item else {
+                continue;
+            };
+            match &emitted.inst {
+                Inst::Fmls { acc, a, b } => {
+                    let want = expected_word(
+                        0x4EA0_CC00,
+                        u32::from(acc.number()),
+                        u32::from(a.number()),
+                        u32::from(b.number()),
+                    );
+                    assert_eq!(emitted.inst.encode(), want);
+                    assert!(words.contains(&want), "missing fmls word {want:#010x}");
+                    saw_fmls = true;
+                }
+                Inst::Alu {
+                    op: Alu::Bic,
+                    dst,
+                    a,
+                    b,
+                } => {
+                    let want = expected_word(
+                        0x4E60_1C00,
+                        u32::from(dst.number()),
+                        u32::from(a.number()),
+                        u32::from(b.number()),
+                    );
+                    assert_eq!(emitted.inst.encode(), want);
+                    assert!(words.contains(&want), "missing bic word {want:#010x}");
+                    saw_bic = true;
+                }
+                Inst::Alu {
+                    op: Alu::Orn,
+                    dst,
+                    a,
+                    b,
+                } => {
+                    let want = expected_word(
+                        0x4EE0_1C00,
+                        u32::from(dst.number()),
+                        u32::from(a.number()),
+                        u32::from(b.number()),
+                    );
+                    assert_eq!(emitted.inst.encode(), want);
+                    assert!(words.contains(&want), "missing orn word {want:#010x}");
+                    saw_orn = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_fmls && saw_bic && saw_orn);
+    }
+
+    /// Every new NEON fusion encoding (`FMUL`/`FMLA`/`FMLS` by-element across
+    /// lanes `0..4` and high registers `v16..v31`, all 5 `#0.0` compares,
+    /// `FABD`, `FACGT`, `FACGE`) verified bit-for-bit against
+    /// `clang -target arm64-apple-darwin` + `objdump -d`.
+    #[test]
+    fn neon_fuse_encodings_match_clang_objdump() {
+        let elem = |base: u32, d: u32, n: u32, m: u32, lane: ElemLane| {
+            base | lane.field() | ((m & 0x1F) << 16) | ((n & 0x1F) << 5) | (d & 0x1F)
+        };
+        // FMUL Vd.4S, Vn.4S, Vm.S[i] — low regs + high regs including vm >= 16!
+        assert_eq!(elem(FMUL_ELEM_4S, 0, 1, 2, ElemLane::S0), 0x4f82_9020);
+        assert_eq!(elem(FMUL_ELEM_4S, 0, 1, 2, ElemLane::S1), 0x4fa2_9020);
+        assert_eq!(elem(FMUL_ELEM_4S, 0, 1, 2, ElemLane::S2), 0x4f82_9820);
+        assert_eq!(elem(FMUL_ELEM_4S, 0, 1, 2, ElemLane::S3), 0x4fa2_9820);
+        assert_eq!(elem(FMUL_ELEM_4S, 17, 25, 16, ElemLane::S0), 0x4f90_9331);
+        assert_eq!(elem(FMUL_ELEM_4S, 17, 25, 31, ElemLane::S1), 0x4fbf_9331);
+        assert_eq!(elem(FMUL_ELEM_4S, 31, 0, 20, ElemLane::S2), 0x4f94_981f);
+        assert_eq!(elem(FMUL_ELEM_4S, 5, 18, 29, ElemLane::S3), 0x4fbd_9a45);
+
+        // FMLA Vd.4S, Vn.4S, Vm.S[i] — low regs + high regs including vm >= 16!
+        assert_eq!(elem(FMLA_ELEM_4S, 0, 1, 2, ElemLane::S0), 0x4f82_1020);
+        assert_eq!(elem(FMLA_ELEM_4S, 0, 1, 2, ElemLane::S1), 0x4fa2_1020);
+        assert_eq!(elem(FMLA_ELEM_4S, 0, 1, 2, ElemLane::S2), 0x4f82_1820);
+        assert_eq!(elem(FMLA_ELEM_4S, 0, 1, 2, ElemLane::S3), 0x4fa2_1820);
+        assert_eq!(elem(FMLA_ELEM_4S, 17, 25, 16, ElemLane::S0), 0x4f90_1331);
+        assert_eq!(elem(FMLA_ELEM_4S, 17, 25, 31, ElemLane::S1), 0x4fbf_1331);
+        assert_eq!(elem(FMLA_ELEM_4S, 31, 0, 20, ElemLane::S2), 0x4f94_181f);
+        assert_eq!(elem(FMLA_ELEM_4S, 5, 18, 29, ElemLane::S3), 0x4fbd_1a45);
+
+        // FMLS Vd.4S, Vn.4S, Vm.S[i] — low regs + high regs including vm >= 16!
+        assert_eq!(elem(FMLS_ELEM_4S, 0, 1, 2, ElemLane::S0), 0x4f82_5020);
+        assert_eq!(elem(FMLS_ELEM_4S, 0, 1, 2, ElemLane::S1), 0x4fa2_5020);
+        assert_eq!(elem(FMLS_ELEM_4S, 0, 1, 2, ElemLane::S2), 0x4f82_5820);
+        assert_eq!(elem(FMLS_ELEM_4S, 0, 1, 2, ElemLane::S3), 0x4fa2_5820);
+        assert_eq!(elem(FMLS_ELEM_4S, 17, 25, 16, ElemLane::S0), 0x4f90_5331);
+        assert_eq!(elem(FMLS_ELEM_4S, 17, 25, 31, ElemLane::S1), 0x4fbf_5331);
+        assert_eq!(elem(FMLS_ELEM_4S, 31, 0, 20, ElemLane::S2), 0x4f94_581f);
+        assert_eq!(elem(FMLS_ELEM_4S, 5, 18, 29, ElemLane::S3), 0x4fbd_5a45);
+
+        // Compare against `#0.0` — low and high registers.
+        let un = |op: Lanewise, d: u32, n: u32| op as u32 | ((n & 0x1F) << 5) | (d & 0x1F);
+        assert_eq!(un(Lanewise::FcmgtZero, 0, 1), 0x4ea0_c820);
+        assert_eq!(un(Lanewise::FcmgeZero, 0, 1), 0x6ea0_c820);
+        assert_eq!(un(Lanewise::FcmeqZero, 0, 1), 0x4ea0_d820);
+        assert_eq!(un(Lanewise::FcmleZero, 0, 1), 0x6ea0_d820);
+        assert_eq!(un(Lanewise::FcmltZero, 0, 1), 0x4ea0_e820);
+        assert_eq!(un(Lanewise::FcmgtZero, 17, 25), 0x4ea0_cb31);
+        assert_eq!(un(Lanewise::FcmgeZero, 17, 25), 0x6ea0_cb31);
+        assert_eq!(un(Lanewise::FcmeqZero, 17, 25), 0x4ea0_db31);
+        assert_eq!(un(Lanewise::FcmleZero, 17, 25), 0x6ea0_db31);
+        assert_eq!(un(Lanewise::FcmltZero, 17, 25), 0x4ea0_eb31);
+
+        // FABD, FACGT, FACGE — low and high registers.
+        let bin = |op: Alu, d: u32, n: u32, m: u32| {
+            op as u32 | ((m & 0x1F) << 16) | ((n & 0x1F) << 5) | d
+        };
+        assert_eq!(bin(Alu::Fabd, 0, 1, 2), 0x6ea2_d420);
+        assert_eq!(bin(Alu::Fabd, 17, 25, 31), 0x6ebf_d731);
+        assert_eq!(bin(Alu::Facgt, 0, 1, 2), 0x6ea2_ec20);
+        assert_eq!(bin(Alu::Facge, 0, 1, 2), 0x6e22_ec20);
+        assert_eq!(bin(Alu::Facgt, 17, 25, 31), 0x6ebf_ef31);
+        assert_eq!(bin(Alu::Facge, 17, 25, 31), 0x6e3f_ef31);
+
+        // Assemble real `FmulElem`, `FmlaElem`, `FmlsElem`, `Fabd`, `Facgt`,
+        // `Facge`, and `#0.0` compares through `LinearScan` -> `Neon::encode`
+        // so `Inst::encode` itself is verified on every host ISA.
+        use crate::emit::{asm, regalloc};
+        use crate::pass::Pass;
+        use pixelflow_ir::Lit;
+        use pixelflow_search::egraph::decision::SearchModel;
+
+        let (mut b, entry) = Builder::<Neon>::new();
+        Neon::enter(&mut b);
+        let x = Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 0,
+            },
+        )
+        .expect("x");
+        let y = Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 1,
+            },
+        )
+        .expect("y");
+        let c0 = Neon::lane(&mut b, LaneOp::Const(Lit::Real(0.13579))).expect("c0");
+        let c1 = Neon::lane(&mut b, LaneOp::Const(Lit::Real(0.24681))).expect("c1");
+        let c2 = Neon::lane(&mut b, LaneOp::Const(Lit::Real(0.35791))).expect("c2");
+        let zero = Neon::lane(&mut b, LaneOp::Const(Lit::Real(0.0))).expect("0");
+        let m0 = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Mul, x, c0)).expect("fmul_elem");
+        let m1 = Neon::lane(&mut b, LaneOp::MulAdd(y, c1, m0)).expect("fmla_elem");
+        let m2 = Neon::lane(&mut b, LaneOp::NegMulAdd(x, c2, m1)).expect("fmls_elem");
+        let d = Neon::lane_with_use(
+            &mut b,
+            LaneOp::Binary(BinaryOp::Sub, m2, y),
+            UseKind::SingleLocal,
+        )
+        .expect("sub");
+        let abd = Neon::lane(&mut b, LaneOp::Unary(UnaryOp::Abs, d)).expect("fabd");
+        let ax = Neon::lane_with_use(&mut b, LaneOp::Unary(UnaryOp::Abs, x), UseKind::SingleLocal)
+            .expect("ax");
+        let ay = Neon::lane_with_use(&mut b, LaneOp::Unary(UnaryOp::Abs, y), UseKind::SingleLocal)
+            .expect("ay");
+        let acgt = Neon::lane(&mut b, LaneOp::Compare(CompareOp::Gt, ax, ay)).expect("facgt");
+        let ax2 = Neon::lane_with_use(&mut b, LaneOp::Unary(UnaryOp::Abs, x), UseKind::SingleLocal)
+            .expect("ax2");
+        let ay2 = Neon::lane_with_use(&mut b, LaneOp::Unary(UnaryOp::Abs, y), UseKind::SingleLocal)
+            .expect("ay2");
+        let acge = Neon::lane(&mut b, LaneOp::Compare(CompareOp::Ge, ax2, ay2)).expect("facge");
+        let gt0 = Neon::lane(&mut b, LaneOp::Compare(CompareOp::Gt, abd, zero)).expect("gt0");
+        let combined = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::BitOr, acgt, acge)).expect("or");
+        let out = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::BitOr, combined, gt0)).expect("out");
+        let _ = Neon::store(&mut b, entry.out, &[out], 4).expect("store");
+        Neon::ret(&mut b);
+
+        let mut function = b.finish();
+        function.scheduled.push(0);
+        let pool = regalloc::resource::Pool::<Neon>::mint();
+        let mut frame = regalloc::resource::Frame::empty(Neon::FILE.vector_bytes());
+        let frame_bytes = regalloc::resource::FrameBytes::pending();
+        let prices = SearchModel::default();
+        let mut allocated = regalloc::LinearScan {
+            pool: &pool,
+            frame: &mut frame,
+            frame_bytes: &frame_bytes,
+            prices: &prices,
+        }
+        .run(function)
+        .expect("allocate");
+        let program = allocated.program();
+        let assembled = asm::assemble(&program, |emitted, out| Neon::encode(&emitted.inst, out));
+        let (chunks, rest) = assembled.code.as_chunks::<4>();
+        assert!(rest.is_empty());
+        let words: Vec<u32> = chunks.iter().map(|&c| u32::from_le_bytes(c)).collect();
+
+        let (mut saw_fmul, mut saw_fmla, mut saw_fmls) = (false, false, false);
+        let (mut saw_fabd, mut saw_facgt, mut saw_facge, mut saw_gt0) =
+            (false, false, false, false);
+        for item in &program.text {
+            let asm::Item::Inst(emitted) = item else {
+                continue;
+            };
+            match &emitted.inst {
+                Inst::FmulElem {
+                    dst,
+                    a,
+                    table,
+                    lane,
+                } => {
+                    let want = elem(
+                        FMUL_ELEM_4S,
+                        u32::from(dst.number()),
+                        u32::from(a.number()),
+                        u32::from(table.number()),
+                        *lane,
+                    );
+                    assert_eq!(emitted.inst.encode(), want);
+                    assert!(words.contains(&want));
+                    saw_fmul = true;
+                }
+                Inst::FmlaElem {
+                    acc,
+                    a,
+                    table,
+                    lane,
+                } => {
+                    let want = elem(
+                        FMLA_ELEM_4S,
+                        u32::from(acc.number()),
+                        u32::from(a.number()),
+                        u32::from(table.number()),
+                        *lane,
+                    );
+                    assert_eq!(emitted.inst.encode(), want);
+                    assert!(words.contains(&want));
+                    saw_fmla = true;
+                }
+                Inst::FmlsElem {
+                    acc,
+                    a,
+                    table,
+                    lane,
+                } => {
+                    let want = elem(
+                        FMLS_ELEM_4S,
+                        u32::from(acc.number()),
+                        u32::from(a.number()),
+                        u32::from(table.number()),
+                        *lane,
+                    );
+                    assert_eq!(emitted.inst.encode(), want);
+                    assert!(words.contains(&want));
+                    saw_fmls = true;
+                }
+                Inst::Alu {
+                    op: op @ (Alu::Fabd | Alu::Facgt | Alu::Facge),
+                    dst,
+                    a,
+                    b,
+                } => {
+                    let want = bin(
+                        *op,
+                        u32::from(dst.number()),
+                        u32::from(a.number()),
+                        u32::from(b.number()),
+                    );
+                    assert_eq!(emitted.inst.encode(), want);
+                    assert!(words.contains(&want));
+                    match op {
+                        Alu::Fabd => saw_fabd = true,
+                        Alu::Facgt => saw_facgt = true,
+                        Alu::Facge => saw_facge = true,
+                        _ => {}
+                    }
+                }
+                Inst::Unary {
+                    op: Lanewise::FcmgtZero,
+                    dst,
+                    src,
+                } => {
+                    let want = un(
+                        Lanewise::FcmgtZero,
+                        u32::from(dst.number()),
+                        u32::from(src.number()),
+                    );
+                    assert_eq!(emitted.inst.encode(), want);
+                    assert!(words.contains(&want));
+                    saw_gt0 = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_fmul && saw_fmla && saw_fmls && saw_fabd && saw_facgt && saw_facge && saw_gt0,
+            "missing assembled NEON fusion insts: \
+             fmul={saw_fmul} fmla={saw_fmla} fmls={saw_fmls} \
+             fabd={saw_fabd} facgt={saw_facgt} facge={saw_facge} gt0={saw_gt0}"
+        );
+    }
+
+    /// Single-pass `Neon::lane_with_use` selects `FmulElem`/`FmlaElem`/
+    /// `FmlsElem` with 4-scalar `ConstPack` packing + dedup (excluding
+    /// `ModImm`), `#0.0` compares in both operand orders, `FABD`, and
+    /// `FACGT`/`FACGE` (while refusing negative constants and never
+    /// duplicating `Shared` defs).
+    #[test]
+    fn single_pass_neon_selector_fuses_packs_fabd_fac_and_zero_compares() {
+        use pixelflow_ir::Lit;
+
+        let (mut b, entry) = Builder::<Neon>::new();
+        Neon::enter(&mut b);
+        let x = Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 0,
+            },
+        )
+        .expect("x");
+        let y = Neon::lane(
+            &mut b,
+            LaneOp::Uniform {
+                base: entry.ctx,
+                element: 1,
+            },
+        )
+        .expect("y");
+
+        // 6 distinct non-ModImm constants + duplicates + 1 ModImm (2.0).
+        let c0 = Neon::lane(&mut b, LaneOp::Const(Lit::Real(0.111_111))).expect("c0");
+        let c1 = Neon::lane(&mut b, LaneOp::Const(Lit::Real(0.222_222))).expect("c1");
+        let c2 = Neon::lane(&mut b, LaneOp::Const(Lit::Real(0.333_333))).expect("c2");
+        let c3 = Neon::lane(&mut b, LaneOp::Const(Lit::Real(0.444_444))).expect("c3");
+        let c4 = Neon::lane(&mut b, LaneOp::Const(Lit::Real(0.555_555))).expect("c4");
+        let c5 = Neon::lane(&mut b, LaneOp::Const(Lit::Real(0.666_666))).expect("c5");
+        let two = Neon::lane(&mut b, LaneOp::Const(Lit::Real(2.0))).expect("2.0");
+        let zero = Neon::lane(&mut b, LaneOp::Const(Lit::Real(0.0))).expect("0.0");
+        let neg_one = Neon::lane(&mut b, LaneOp::Const(Lit::Real(-1.0))).expect("-1.0");
+
+        let p0 = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Mul, x, c0)).expect("p0");
+        let p1 = Neon::lane(&mut b, LaneOp::MulAdd(c1, x, p0)).expect("p1");
+        let p2 = Neon::lane(&mut b, LaneOp::MulAdd(x, c2, p1)).expect("p2");
+        let p3 = Neon::lane(&mut b, LaneOp::MulAdd(c3, x, p2)).expect("p3");
+        let p4 = Neon::lane(&mut b, LaneOp::MulAdd(x, c0, p3)).expect("p4 dedup");
+        let p5 = Neon::lane(&mut b, LaneOp::MulAdd(x, c4, p4)).expect("p5 pack2");
+        let p6 = Neon::lane(&mut b, LaneOp::NegMulAdd(c5, x, p5)).expect("p6 fmls pack2");
+        let p7 = Neon::lane(&mut b, LaneOp::NegMulAdd(x, c1, p6)).expect("p7 fmls dedup");
+        let p8 = Neon::lane(&mut b, LaneOp::NegMulAdd(x, two, p7)).expect("p8 fmls modimm");
+        let p9 = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Mul, p8, two)).expect("p9 modimm");
+
+        // FABD: SingleLocal Sub -> Abs.
+        let sub_local = Neon::lane_with_use(
+            &mut b,
+            LaneOp::Binary(BinaryOp::Sub, x, y),
+            UseKind::SingleLocal,
+        )
+        .expect("sub_local");
+        let abd = Neon::lane(&mut b, LaneOp::Unary(UnaryOp::Abs, sub_local)).expect("abd");
+
+        // Shared Sub must emit FSUB eagerly, NOT FABD.
+        let sub_shared =
+            Neon::lane_with_use(&mut b, LaneOp::Binary(BinaryOp::Sub, x, y), UseKind::Shared)
+                .expect("sub_shared");
+        let abs_shared =
+            Neon::lane(&mut b, LaneOp::Unary(UnaryOp::Abs, sub_shared)).expect("abs_shared");
+
+        // FACGT / FACGE on two PendingAbs, and PendingAbs vs positive ModImm,
+        // vs negative constant (must NOT fuse to FAC*).
+        let ax1 = Neon::lane_with_use(&mut b, LaneOp::Unary(UnaryOp::Abs, x), UseKind::SingleLocal)
+            .expect("ax1");
+        let ay1 = Neon::lane_with_use(&mut b, LaneOp::Unary(UnaryOp::Abs, y), UseKind::SingleLocal)
+            .expect("ay1");
+        let acgt = Neon::lane(&mut b, LaneOp::Compare(CompareOp::Gt, ax1, ay1)).expect("acgt");
+        let ax2 = Neon::lane_with_use(&mut b, LaneOp::Unary(UnaryOp::Abs, x), UseKind::SingleLocal)
+            .expect("ax2");
+        let acle_pos = Neon::lane(&mut b, LaneOp::Compare(CompareOp::Le, ax2, two)).expect("acle");
+        let ax3 = Neon::lane_with_use(&mut b, LaneOp::Unary(UnaryOp::Abs, x), UseKind::SingleLocal)
+            .expect("ax3");
+        let cmp_neg =
+            Neon::lane(&mut b, LaneOp::Compare(CompareOp::Gt, ax3, neg_one)).expect("cmp_neg");
+
+        // Compare against `#0.0` in both operand orders (Zero never materialized!).
+        let gt_z = Neon::lane(&mut b, LaneOp::Compare(CompareOp::Gt, x, zero)).expect("x > 0");
+        let z_lt = Neon::lane(&mut b, LaneOp::Compare(CompareOp::Lt, zero, y)).expect("0 < y");
+        let ne_z = Neon::lane(&mut b, LaneOp::Compare(CompareOp::Ne, x, zero)).expect("x != 0");
+
+        let _ = (
+            p9, abd, abs_shared, acgt, acle_pos, cmp_neg, gt_z, z_lt, ne_z,
+        );
+        Neon::ret(&mut b);
+        let f = b.finish();
+        let insts = &f.blocks[0].insts;
+
+        // Exactly 2 packed pool entries: [c0, c1, c2, c3] and [c4, c5, 0, 0].
+        assert_eq!(f.constants.entries.len(), 2);
+        assert_eq!(
+            f.constants.entries[0].1,
+            [
+                0.111_111_f32.to_bits(),
+                0.222_222_f32.to_bits(),
+                0.333_333_f32.to_bits(),
+                0.444_444_f32.to_bits(),
+            ]
+        );
+        assert_eq!(
+            f.constants.entries[1].1,
+            [0.555_555_f32.to_bits(), 0.666_666_f32.to_bits(), 0, 0]
+        );
+
+        let fmul_elem = insts
+            .iter()
+            .filter(|p| matches!(p.inst, Inst::FmulElem { .. }))
+            .count();
+        let fmla_elem = insts
+            .iter()
+            .filter(|p| matches!(p.inst, Inst::FmlaElem { .. }))
+            .count();
+        let fmls_elem = insts
+            .iter()
+            .filter(|p| matches!(p.inst, Inst::FmlsElem { .. }))
+            .count();
+        let fmls_plain = insts
+            .iter()
+            .filter(|p| matches!(p.inst, Inst::Fmls { .. }))
+            .count();
+        let fmul_plain = insts
+            .iter()
+            .filter(|p| matches!(p.inst, Inst::Alu { op: Alu::Fmul, .. }))
+            .count();
+        let fabd = insts
+            .iter()
+            .filter(|p| matches!(p.inst, Inst::Alu { op: Alu::Fabd, .. }))
+            .count();
+        let fsub = insts
+            .iter()
+            .filter(|p| matches!(p.inst, Inst::Alu { op: Alu::Fsub, .. }))
+            .count();
+        let facgt = insts
+            .iter()
+            .filter(|p| matches!(p.inst, Inst::Alu { op: Alu::Facgt, .. }))
+            .count();
+        let facge = insts
+            .iter()
+            .filter(|p| matches!(p.inst, Inst::Alu { op: Alu::Facge, .. }))
+            .count();
+        let fcmgt_zero = insts
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p.inst,
+                    Inst::Unary {
+                        op: Lanewise::FcmgtZero,
+                        ..
+                    }
+                )
+            })
+            .count();
+        let fcmeq_zero = insts
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p.inst,
+                    Inst::Unary {
+                        op: Lanewise::FcmeqZero,
+                        ..
+                    }
+                )
+            })
+            .count();
+        let zero_modimm = insts
+            .iter()
+            .filter(|p| matches!(p.inst, Inst::ModImm { imm, .. } if imm.lane_bits() == 0))
+            .count();
+        let fabs_count = insts
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p.inst,
+                    Inst::Unary {
+                        op: Lanewise::Fabs,
+                        ..
+                    }
+                )
+            })
+            .count();
+
+        assert_eq!(fmul_elem, 1);
+        assert_eq!(fmla_elem, 5); // c1, c2, c3, dedup c0, c4
+        assert_eq!(fmls_elem, 2); // c5 (pack2 lane 1) + dedup c1 (pack1 lane 1)
+        assert_eq!(fmls_plain, 1); // ModImm 2.0 stayed plain Fmls
+        assert_eq!(fmul_plain, 1); // ModImm 2.0 stayed plain Fmul
+        assert_eq!(fabd, 1);
+        assert_eq!(fsub, 1); // only sub_shared
+        assert_eq!(facgt, 1); // |x| > |y|
+        assert_eq!(facge, 1); // |x| <= 2.0 -> FACGE(2.0, x)
+        assert_eq!(fcmgt_zero, 2); // x > 0 AND 0 < y
+        assert_eq!(fcmeq_zero, 1); // x != 0 -> FCMEQ #0.0 + NOT
+        assert_eq!(
+            zero_modimm, 0,
+            "Zero must never be materialized for #0.0 compares"
+        );
+        assert_eq!(
+            fabs_count, 2,
+            "expected FABS only for abs_shared and cmp_neg (|x| > -1.0)"
+        );
+    }
+
+    /// `STP D`/`LDP D`/`STR D`/`LDR D` words emitted by `transfer_words` for
+    /// `Spill::Double`, verified against `clang -target arm64-apple-darwin` +
+    /// `objdump -d` across even, odd, and full `d8..d15` masks.
+    #[test]
+    fn callee_saved_double_transfers_encode_as_the_assembler_says() {
+        let emit = |direction: Transfer, mask: u32| {
+            let mut words = Vec::new();
+            transfer_words(direction, Spill::Double { mask, offset: 0 }, &mut |w| {
+                words.push(w)
+            });
+            words
+        };
+        // Full 8-register mask (`d8..d15`): four paired `stp`/`ldp d`.
+        assert_eq!(
+            emit(Transfer::Save, 0xFF << 8),
+            alloc::vec![0x6d00_27e8, 0x6d01_2fea, 0x6d02_37ec, 0x6d03_3fee]
+        );
+        assert_eq!(
+            emit(Transfer::Restore, 0xFF << 8),
+            alloc::vec![0x6d40_27e8, 0x6d41_2fea, 0x6d42_37ec, 0x6d43_3fee]
+        );
+        // Single register (`d8`): `str d8, [sp]` / `ldr d8, [sp]`.
+        assert_eq!(emit(Transfer::Save, 1 << 8), alloc::vec![0xfd00_03e8]);
+        assert_eq!(emit(Transfer::Restore, 1 << 8), alloc::vec![0xfd40_03e8]);
+        // Odd 3-register mask (`d8, d9, d10`): `stp d8, d9, [sp]; str d10, [sp, #16]`.
+        assert_eq!(
+            emit(Transfer::Save, (1 << 8) | (1 << 9) | (1 << 10)),
+            alloc::vec![0x6d00_27e8, 0xfd00_0bea]
+        );
+        assert_eq!(
+            emit(Transfer::Restore, (1 << 8) | (1 << 9) | (1 << 10)),
+            alloc::vec![0x6d40_27e8, 0xfd40_0bea]
+        );
+        // Odd 7-register mask (`d8..d13, d15`): 3 pairs + `str d15, [sp, #48]`.
+        assert_eq!(
+            emit(Transfer::Save, (0x3F << 8) | (1 << 15)),
+            alloc::vec![0x6d00_27e8, 0x6d01_2fea, 0x6d02_37ec, 0xfd00_1bef]
+        );
+        assert_eq!(
+            emit(Transfer::Restore, (0x3F << 8) | (1 << 15)),
+            alloc::vec![0x6d40_27e8, 0x6d41_2fea, 0x6d42_37ec, 0xfd40_1bef]
+        );
     }
 }
 

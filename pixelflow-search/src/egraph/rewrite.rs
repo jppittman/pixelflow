@@ -210,14 +210,17 @@ pub enum RewriteAction {
     /// built before that fold stay, and the prediction counts them.
     Plan(super::fold_rules::Plan),
 
-    /// Differentiate: expand `Dwrt(inner, var)` one chain-rule step.
+    /// Differentiate: expand `∂inner/∂axis` one chain-rule step.
     ///
     /// `inner` is a representative node of the expression being differentiated;
-    /// `var` is the variable index it is taken with respect to. The executor
+    /// `axis` is the coordinate it is taken with respect to. The executor
     /// builds the derivative subtree, emitting fresh `Dwrt` nodes for any
     /// sub-expressions so equality saturation keeps pushing the derivative
     /// toward the leaves until it dissolves into ordinary arithmetic.
-    Differentiate { inner: ENode, var: u8 },
+    Differentiate {
+        inner: ENode,
+        axis: pixelflow_ir::arena::Axis,
+    },
 
     /// Instantiate `template`'s subtree rooted at `root` bottom-up, reading
     /// each `Var(i)` leaf as `bindings[i]` (an existing e-class — no new

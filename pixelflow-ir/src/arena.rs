@@ -79,7 +79,7 @@ const _: () = assert!(Binder::COUNT >= COLLAPSE_BINDERS);
 /// The one numbering of the axes: `Kernel::x`/`y` and `kernel!`'s `X`/`Y`
 /// read them by it, and a derivative names its axis by it
 /// ([`library::derivative`](crate::library::derivative)).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 #[repr(u8)]
 pub enum Axis {
     /// `Var(0)`: the column.
@@ -96,6 +96,21 @@ impl Axis {
     #[must_use]
     pub const fn var(self) -> u8 {
         self as u8
+    }
+
+    /// The axis a derivative's second operand spells: the literal
+    /// [`library::derivative`](crate::library::derivative) writes, `0.0` for
+    /// `X` and `1.0` for `Y`. `None` for any other number. `-0.0` is the
+    /// integer 0, so it names `X`.
+    #[must_use]
+    pub fn from_literal(literal: f32) -> Option<Self> {
+        Self::ALL.into_iter().find(|axis| axis.literal() == literal)
+    }
+
+    /// The literal that spells this axis as a derivative's second operand.
+    #[must_use]
+    pub fn literal(self) -> f32 {
+        f32::from(self.var())
     }
 }
 

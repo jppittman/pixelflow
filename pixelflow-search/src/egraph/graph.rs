@@ -1236,8 +1236,8 @@ impl RewriteAction {
             } => Some(log_power_shape(sink, log_op, base, exponent)),
             RewriteAction::ExpandSquare { a, b } => Some(expand_square_shape(sink, a, b)),
             RewriteAction::DiffOfSquares { a, b } => Some(diff_of_squares_shape(sink, a, b)),
-            RewriteAction::Differentiate { inner, var } => {
-                Some(derivative_shape(sink, &inner, var))
+            RewriteAction::Differentiate { inner, axis } => {
+                Some(derivative_shape(sink, &inner, axis))
             }
             RewriteAction::Plan(ref plan) => plan_shape(sink, plan),
         }
@@ -1797,19 +1797,28 @@ fn plan_shape<S: NodeSink>(sink: &mut S, plan: &super::fold_rules::Plan) -> Opti
                 count: *count,
                 operand: resolve(*operand, &planned),
             }),
+            HeadNode::Derivative { axis, operand } => sink.make(ENode::Derivative {
+                axis: *axis,
+                operand: resolve(*operand, &planned),
+            }),
         };
         planned.push(id);
     }
     Some(resolve(plan.root, &planned))
 }
 
-/// Build the e-class of the derivative of `inner` with respect to variable
-/// `var`, one chain-rule step deep. Sub-expressions are wrapped in fresh
+/// Build the e-class of the derivative of `inner` along `axis`, one
+/// chain-rule step deep. Sub-expressions are wrapped in fresh
 /// `Dwrt` nodes so equality saturation continues the expansion; the leaf
 /// cases (`Var`, `Const`) terminate it. Operators whose derivative is not
 /// (yet) known reconstruct the original `Dwrt`, leaving it to survive
 /// saturation as the jet fallback.
-fn derivative_shape<S: NodeSink>(sink: &mut S, inner: &ENode, var: u8) -> EClassId {
+fn derivative_shape<S: NodeSink>(
+    sink: &mut S,
+    inner: &ENode,
+    axis: pixelflow_ir::arena::Axis,
+) -> EClassId {
+    let var = axis.var();
     let (op, children) = match inner {
         ENode::Partition { .. }
         | ENode::Collect { .. }
@@ -1846,9 +1855,8 @@ fn derivative_shape<S: NodeSink>(sink: &mut S, inner: &ENode, var: u8) -> EClass
             if !sink.graph().ref_variance(*key).depends_on(var) {
                 return sink.make(ENode::constant(0.0));
             }
-            let var_const = sink.make(ENode::constant(var as f32));
-            let inner = sink.make(*inner);
-            return sink.make(ENode::apply(OpKind::Dwrt, &[inner, var_const]));
+            let operand = sink.make(*inner);
+            return sink.make(ENode::Derivative { axis, operand });
         }
         ENode::Op { op, children } => (*op, *children),
         // `d(⊕_k f) = ⊕_k d(f)` is linearity, which holds for `Σ` and for
@@ -1857,16 +1865,19 @@ fn derivative_shape<S: NodeSink>(sink: &mut S, inner: &ENode, var: u8) -> EClass
         // so the `Dwrt` is reconstructed below and survives as the fallback,
         // exactly as `Gather` does. A shift has no derivative rule either
         // (it moves bits, which have no slope), and is kept the same way.
-        ENode::Reduce { .. } | ENode::Shift { .. } => {
-            let var_const = sink.make(ENode::constant(var as f32));
-            let inner = sink.make(*inner);
-            return sink.make(ENode::apply(OpKind::Dwrt, &[inner, var_const]));
+        //
+        // A pending derivative is never handed over: the chain rule picks a
+        // representative that is not one. If a caller does, the second
+        // derivative is kept as written, for `lower_dwrt` to resolve
+        // innermost first.
+        ENode::Reduce { .. } | ENode::Shift { .. } | ENode::Derivative { .. } => {
+            let operand = sink.make(*inner);
+            return sink.make(ENode::Derivative { axis, operand });
         }
     };
 
-    let var_const = sink.make(ENode::constant(var as f32));
-    // d(child)/dvar as a fresh Dwrt node (saturation expands it later).
-    let dwrt = |s: &mut S, c: EClassId| s.make(ENode::apply(OpKind::Dwrt, &[c, var_const]));
+    // d(child)/dvar as a fresh derivative node (saturation expands it later).
+    let dwrt = |s: &mut S, c: EClassId| s.make(ENode::Derivative { axis, operand: c });
     let op2 = |s: &mut S, o: OpKind, a: EClassId, b: EClassId| s.make(ENode::apply(o, &[a, b]));
     let un = |s: &mut S, o: OpKind, a: EClassId| s.make(ENode::apply(o, &[a]));
     let cst = |s: &mut S, v: f32| s.make(ENode::constant(v));
@@ -1901,6 +1912,17 @@ fn derivative_shape<S: NodeSink>(sink: &mut S, inner: &ENode, var: u8) -> EClass
             let t2 = op2(sink, OpKind::Mul, a, db);
             let prod = op2(sink, OpKind::Add, t1, t2);
             op2(sink, OpKind::Add, prod, dc)
+        }
+        // Fused negative multiply-add c - a*b: D = D(c) - (D(a)*b + a*D(b)).
+        OpKind::NegMulAdd => {
+            let (a, b, c) = (children[0], children[1], children[2]);
+            let da = dwrt(sink, a);
+            let db = dwrt(sink, b);
+            let dc = dwrt(sink, c);
+            let t1 = op2(sink, OpKind::Mul, da, b);
+            let t2 = op2(sink, OpKind::Mul, a, db);
+            let prod = op2(sink, OpKind::Add, t1, t2);
+            op2(sink, OpKind::Sub, dc, prod)
         }
         // Quotient rule: D(a/b) = (D(a)*b - a*D(b)) / (b*b).
         OpKind::Div => {
