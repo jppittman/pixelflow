@@ -171,8 +171,7 @@
   `pack(L)` is the CPU module's pass that takes L (§3).
 - **Lives:** `ScheduledOp::Lanes` (`pixelflow-codegen/src/program/mod.rs`),
   `jit_vector_bytes()` (`pixelflow-codegen/src/isa/mod.rs`); AGENTS.md "SIMD
-  is an implementation detail"; collapse-is-a-fold §1a, §2.2;
-  `desloppify/rules/simd-is-codegens.json`.
+  is an implementation detail"; collapse-is-a-fold §1a, §2.2.
 
 ### pack (strip-mine)
 

@@ -47,7 +47,7 @@ For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLA
 
   So: **when you extend a type's meaning, extend its type.** The escape hatch — "reinterpret is free", "this operand must be a literal", "these coordinates are in the caller's space" — is the moment to pay. Afterwards it is a bug hunt rather than a refactor, and the fix arrives as a runtime guard defending what a type should have made unrepresentable. Prioritize by whether a wrong value would be *silently* representable: a domain confusion produces plausible pixels and deserves a type; an out-of-range index that panics on the next line does not.
 
-  The procedure is `.claude/skills/denotational-design/SKILL.md`: the problem in plain English (Abbott), a meaning and a law for each of its nouns and verbs (Elliott), then code in which the algebra is invisible (Pike). Run it forward before building anything new, and backward when symptoms converge — a desloppify review's roots each carry the brief it starts from, and a `/simplify` run that keeps meeting the same recurring parameters or name family is the same signal.
+  The procedure is `.claude/skills/denotational-design/SKILL.md`: the problem in plain English (Abbott), a meaning and a law for each of its nouns and verbs (Elliott), then code in which the algebra is invisible (Pike). Run it forward before building anything new, and backward when symptoms converge — a `/simplify` run that keeps meeting the same recurring parameters or name family is the same signal.
 
 ### Platform boundary
 
@@ -228,7 +228,6 @@ Cargo workspace with 17 member crates:
 | `actor-scheduler-macros` | Procedural macros for actor system. |
 | `core-term` | Terminal application: PTY management, ANSI processing, terminal emulator, key translation. |
 | `xtask` | Build tooling: macOS app bundling (`bundle-run`), codegen tasks. |
-| `desloppify` | Review tooling: per-rule code review over a unit, the diagnosis and synthesis passes over its findings, and the model backends behind them. Not part of the rendering pipeline. |
 
 Each crate and each `mod.rs` directory carries an `intent.md`: what the module
 is, owns, never does, and is behind on (`docs/process/2026-10-15-intent-lives-with-the-module.md`).

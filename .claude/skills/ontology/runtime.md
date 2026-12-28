@@ -17,8 +17,7 @@
 - **Lives:** `actor_scheduler::Message<D, C, M>`, `ActorHandle::send`,
   `ActorScheduler` (`actor-scheduler/src/lib.rs`), `SendError::Timeout`
   (`actor-scheduler/src/error.rs`), `doorbell.rs`, `spsc.rs`; AGENTS.md
-  "Actor Model"; `docs/runtime/actor-scheduler-mealy-transducer.md`;
-  `desloppify/rules/actor-lane-choice.json`. Today
+  "Actor Model"; `docs/runtime/actor-scheduler-mealy-transducer.md`. Today
   `.claude/agents/actor-scheduler.md` says Control "Never" blocks and has an
   "Unbounded buffer", which contradicts AGENTS.md and the crate's
   `SendError::Timeout`. The crate's own `Message` doc table says Control and

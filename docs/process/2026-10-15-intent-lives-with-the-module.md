@@ -78,15 +78,8 @@ explains the module to everyone who works on it.
 
 ## 4. Machine-actionable
 
-[Review context](../../desloppify/src/review/intent.md) and the CI check
-use the same notes for different purposes.
-
-- A rule requesting `module_intent` reads the nearest note up to and
-  including the crate root. [Lookup](../../desloppify/src/review/module.rs)
-  numbers its lines for the reviewer. [Crate-wide groups](../../desloppify/src/review/plan.rs)
-  currently omit that context. The [module contract](../../desloppify/rules/mod-rs-is-a-contract.json)
-  and [allocator ownership](../../desloppify/rules/registers-come-from-the-allocator.json)
-  rules show which questions use it.
+The CI check reads these notes. (`desloppify/` and its review-context hook
+have been removed.)
 - Run `bash scripts/check-intent.sh` at the repository root. This [CI entry](../../scripts/check-intent.sh)
   runs [isolated regression cases](../../scripts/test_check_intent.py) and
   [the checker](../../scripts/check_intent.py). It uses Git and Python 3.11+
@@ -110,10 +103,9 @@ exist and each cited test exercises the claimed behavior.
 ## 5. What shrinks
 
 [Workspace instructions](../../AGENTS.md) cover shared constraints and
-point to the local notes. The [review skills](../../desloppify/src/skills/intent.md)
-provide shorter architecture and style guidance to rules that request it.
-Keep those summaries consistent with the [style guide](STYLE.md).
-The [ontology](../../.claude/skills/ontology/SKILL.md) is shared by symlink.
+point to the local notes. The [style guide](STYLE.md) holds shared style
+conventions, and the [ontology](../../.claude/skills/ontology/SKILL.md)
+holds shared terminology.
 
 ## 6. Order
 
