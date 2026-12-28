@@ -12,7 +12,7 @@ pub(crate) mod cost;
 pub mod decision;
 pub mod derivative;
 pub mod decomposition;
-pub use decomposition::{Decomposition, decomposition_rules};
+pub use decomposition::{Decomposition, Projection, decomposition_rules};
 pub mod enclosure;
 pub use enclosure::{Enclosure, enclosure_rules};
 pub(crate) mod extract;

@@ -72,3 +72,54 @@ fn generic_inner_product_across_semirings_and_packed_rgba_luma() {
     let raw = Lattice::eval_at(&luma_256.bits().into_kernel(), 0.0, 0.0).to_bits();
     assert_eq!(raw, 100 * 54 + 200 * 184 + 50 * 18);
 }
+
+#[test]
+fn representation_lowers_bounded_projection_to_packed_u8_udot_and_falls_back_for_f32() {
+    use pixelflow_search::egraph::Enclosure;
+    use pixelflow_search::representation::{ProjectionTerm, lower_projection};
+
+    let byte_enc = Enclosure::integer(0.0, 255.0);
+    let terms = [
+        ProjectionTerm {
+            kernel: Kernel::constant(100.0),
+            enclosure: byte_enc,
+            weight: 54.0,
+        },
+        ProjectionTerm {
+            kernel: Kernel::constant(200.0),
+            enclosure: byte_enc,
+            weight: 184.0,
+        },
+        ProjectionTerm {
+            kernel: Kernel::constant(50.0),
+            enclosure: byte_enc,
+            weight: 18.0,
+        },
+    ];
+    let (enc, kernel) = lower_projection(0.0, &terms);
+    assert_eq!(
+        format!("{enc:?}"),
+        "Packed { bits: 8, signedness: Unsigned }"
+    );
+    assert_eq!(
+        Lattice::eval_at(&kernel, 0.0, 0.0),
+        (100 * 54 + 200 * 184 + 50 * 18) as f32
+    );
+
+    // Non-integer weights stay in Binary32.
+    let float_terms = [
+        ProjectionTerm {
+            kernel: Kernel::constant(100.0),
+            enclosure: byte_enc,
+            weight: 0.21,
+        },
+        ProjectionTerm {
+            kernel: Kernel::constant(200.0),
+            enclosure: byte_enc,
+            weight: 0.72,
+        },
+    ];
+    let (enc_f32, kernel_f32) = lower_projection(0.0, &float_terms);
+    assert_eq!(format!("{enc_f32:?}"), "Binary32");
+    assert!((Lattice::eval_at(&kernel_f32, 0.0, 0.0) - (100.0 * 0.21 + 200.0 * 0.72)).abs() < 1e-3);
+}

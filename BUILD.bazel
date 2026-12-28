@@ -162,7 +162,7 @@ rust_test(
 rust_test(
     name = "rgba_refinement_test",
     srcs = ["pixelflow-graphics/tests/rgba_refinement.rs"],
-    deps = [":pixelflow_core", ":pixelflow_graphics"],
+    deps = [":pixelflow_core", ":pixelflow_graphics", ":pixelflow_search"],
 )
 
 rust_test(
