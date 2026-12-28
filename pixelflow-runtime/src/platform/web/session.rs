@@ -56,7 +56,9 @@ impl Sinks {
             sinks.insert(id, Opening::Waiting(scene));
             Ok(())
         })?;
-        let device = device.unwrap_or_default();
+        // The page lists no device without a name, so an empty one is free to
+        // mean the default.
+        let device = device.as_ref().map_or("", |device| &device.name);
         // SAFETY: the page copies the name before returning.
         unsafe { open_sink(id.0, device.as_ptr(), device.len()) };
         Ok(())

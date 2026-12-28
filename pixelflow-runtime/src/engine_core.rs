@@ -181,6 +181,11 @@ impl EngineCore {
                     scale,
                 }));
             }
+            DisplayEvent::AudioDevices { devices } => {
+                out.app = Some(EngineEvent::Management(
+                    EngineEventManagement::AudioDevices(devices),
+                ));
+            }
             DisplayEvent::SinkCreated { surface } => {
                 log::debug!(
                     "SinkCreated: id={}, frames={}, channels={}, rate={}",
@@ -321,6 +326,9 @@ impl EngineCore {
             AppManagement::CreateSink(settings) => {
                 out.driver_mgmt = Some(DisplayMgmt::CreateSink { settings });
             }
+            AppManagement::RequestAudioDevices => {
+                out.driver_mgmt = Some(DisplayMgmt::RequestAudioDevices);
+            }
             AppManagement::DestroySink(id) => {
                 out.driver_mgmt = Some(DisplayMgmt::Destroy { id });
             }
@@ -342,7 +350,7 @@ mod tests {
     //! input produce the right `CoordinatorData` on the `coordinator` port.
 
     use super::*;
-    use crate::api::public::SinkDescriptor;
+    use crate::api::public::{AudioDevice, SinkDescriptor};
     use crate::display::messages::{Generation, Surface, Window, WindowMeta};
     use crate::input::{Modifiers, MouseButton};
     use std::time::{Duration, Instant};
@@ -495,12 +503,38 @@ mod tests {
     fn audio_sinks_open_and_close_by_message() {
         const HEADPHONES: WindowId = WindowId(2);
         let mut core = EngineCore::new();
+        let out = core
+            .step(EngineInput::Application(AppManagement::RequestAudioDevices))
+            .unwrap();
+        assert!(matches!(
+            out.driver_mgmt,
+            Some(DisplayMgmt::RequestAudioDevices)
+        ));
+        let offered = AudioDevice {
+            name: "hw:1".into(),
+            label: "Headphones".into(),
+        };
+        let out = core
+            .step(EngineInput::Event(EngineData::FromDriver(
+                DisplayEvent::AudioDevices {
+                    devices: vec![offered.clone()],
+                },
+            )))
+            .unwrap();
+        let Some(EngineEvent::Management(EngineEventManagement::AudioDevices(devices))) = out.app
+        else {
+            panic!("the application was not told its devices");
+        };
+        assert_eq!(devices, [offered]);
+        assert_eq!(devices[0].label(), "Headphones");
+        assert!(!format!("{devices:?}").contains("hw:1"));
+
         let scene = std::sync::Arc::new(crate::audio::AudioScene::default());
         let out = core
             .step(EngineInput::Application(AppManagement::CreateSink(
                 SinkDescriptor {
                     id: HEADPHONES,
-                    device: Some("headphones".into()),
+                    device: devices.first().cloned(),
                     scene: scene.clone(),
                 },
             )))
@@ -509,7 +543,7 @@ mod tests {
             panic!("the driver was not asked to open the sink");
         };
         assert_eq!(settings.id, HEADPHONES);
-        assert_eq!(settings.device.as_deref(), Some("headphones"));
+        assert_eq!(settings.device.as_ref(), devices.first());
         assert!(std::sync::Arc::ptr_eq(&settings.scene, &scene));
 
         let out = core

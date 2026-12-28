@@ -9,8 +9,8 @@
     reason = "minimal FFI bindings directly mirroring AudioToolbox/AudioQueue.h"
 )]
 
-use super::cocoa::make_nsstring;
-use crate::api::public::SinkDescriptor;
+use super::cocoa::{make_nsstring, nsstring_to_string};
+use crate::api::public::{AudioDevice, SinkDescriptor};
 use crate::audio::timeline::Moment;
 use crate::audio::{AudioTarget, NotANumber};
 use crate::display::messages::Surface;
@@ -73,6 +73,10 @@ impl AudioObjectPropertyAddress {
 
 const DEFAULT_OUTPUT_DEVICE: AudioObjectPropertyAddress =
     AudioObjectPropertyAddress::global(b"dOut");
+const DEVICES: AudioObjectPropertyAddress = AudioObjectPropertyAddress::global(b"dev#");
+const OUTPUT_STREAMS: AudioObjectPropertyAddress = AudioObjectPropertyAddress::output(b"stm#");
+const DEVICE_UID: AudioObjectPropertyAddress = AudioObjectPropertyAddress::global(b"uid ");
+const DEVICE_NAME: AudioObjectPropertyAddress = AudioObjectPropertyAddress::global(b"lnam");
 const DEVICE_FROM_UID: AudioObjectPropertyAddress = AudioObjectPropertyAddress::global(b"uidd");
 const NOMINAL_SAMPLE_RATE: AudioObjectPropertyAddress = AudioObjectPropertyAddress::global(b"nsrt");
 const DEVICE_LATENCY: AudioObjectPropertyAddress = AudioObjectPropertyAddress::output(b"ltnc");
@@ -173,6 +177,13 @@ unsafe extern "C" {
 
 #[link(name = "CoreAudio", kind = "framework")]
 unsafe extern "C" {
+    fn AudioObjectGetPropertyDataSize(
+        object: AudioObjectId,
+        address: *const AudioObjectPropertyAddress,
+        qualifier_size: u32,
+        qualifier: *const c_void,
+        data_size: *mut u32,
+    ) -> OSStatus;
     fn AudioObjectGetPropertyData(
         object: AudioObjectId,
         address: *const AudioObjectPropertyAddress,
@@ -197,15 +208,34 @@ fn check(call: &str, status: OSStatus) -> Result<(), RuntimeError> {
     )))
 }
 
-/// A device's UID as the `CFString` that CoreAudio takes.
-struct Uid(*const c_void);
+/// An owned `CFString`, which is how CoreAudio passes text.
+struct CfString(*const c_void);
 
-impl Uid {
-    fn new(uid: &str) -> Self {
+impl CfString {
+    fn new(text: &str) -> Self {
         // `NSString` and `CFString` are the same object, owned here.
-        Self(make_nsstring(uid).cast_const().cast())
+        Self(make_nsstring(text).cast_const().cast())
     }
 
+    /// Read a text property.
+    fn property(
+        object: AudioObjectId,
+        address: AudioObjectPropertyAddress,
+    ) -> Result<Self, RuntimeError> {
+        // SAFETY: a text property holds one `CFStringRef`, which the caller
+        // then owns.
+        let text = unsafe { property(object, address, ptr::null::<c_void>())? };
+        if text.is_null() {
+            return Err(RuntimeError::InitError("CoreAudio gave no text".into()));
+        }
+        Ok(Self(text))
+    }
+
+    fn text(&self) -> String {
+        nsstring_to_string(self.0.cast_mut().cast())
+    }
+
+    /// The device whose UID this is.
     fn device(&self) -> Result<AudioObjectId, RuntimeError> {
         let mut device: AudioObjectId = 0;
         let mut size = size_of::<AudioObjectId>() as u32;
@@ -228,22 +258,22 @@ impl Uid {
     }
 }
 
-impl Drop for Uid {
+impl Drop for CfString {
     fn drop(&mut self) {
-        // SAFETY: `make_nsstring` returned an owned reference.
+        // SAFETY: this holds an owned reference that is not null.
         unsafe { CFRelease(self.0) };
     }
 }
 
-/// Read a property whose type is `T`.
+/// Read a property over `value`.
 ///
 /// # Safety
-/// `T` must be the plain number the property is documented to hold.
-unsafe fn property<T: Copy + Default>(
+/// `T` must be the number or pointer the property is documented to hold.
+unsafe fn property<T: Copy>(
     object: AudioObjectId,
     address: AudioObjectPropertyAddress,
+    mut value: T,
 ) -> Result<T, RuntimeError> {
-    let mut value = T::default();
     let mut size = size_of::<T>() as u32;
     // SAFETY: the output is as large as `size` says.
     let status = unsafe {
@@ -260,13 +290,67 @@ unsafe fn property<T: Copy + Default>(
     Ok(value)
 }
 
+/// How many ids a property lists.
+fn count(
+    object: AudioObjectId,
+    address: AudioObjectPropertyAddress,
+) -> Result<usize, RuntimeError> {
+    let mut size = 0;
+    // SAFETY: `size` is a valid out pointer.
+    let status =
+        unsafe { AudioObjectGetPropertyDataSize(object, &address, 0, ptr::null(), &mut size) };
+    check("AudioObjectGetPropertyDataSize", status)?;
+    Ok(size as usize / size_of::<AudioObjectId>())
+}
+
+/// The output devices CoreAudio has now.
+pub fn devices() -> Result<Vec<AudioDevice>, RuntimeError> {
+    let mut ids: Vec<AudioObjectId> = vec![0; count(K_AUDIO_OBJECT_SYSTEM_OBJECT, DEVICES)?];
+    let mut size = size_of_val(ids.as_slice()) as u32;
+    // SAFETY: the output is as large as `size` says.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &DEVICES,
+            0,
+            ptr::null(),
+            &mut size,
+            ids.as_mut_ptr().cast(),
+        )
+    };
+    check("AudioObjectGetPropertyData(devices)", status)?;
+    // One may have gone since they were counted.
+    ids.truncate(size as usize / size_of::<AudioObjectId>());
+    let mut devices = Vec::new();
+    for id in ids {
+        match offered(id) {
+            Ok(device) => devices.extend(device),
+            // Or since they were listed, which is no reason to hide the rest.
+            Err(e) => log::warn!("skipping audio device {id}: {e}"),
+        }
+    }
+    Ok(devices)
+}
+
+/// The device `id`, unless it only records.
+fn offered(id: AudioObjectId) -> Result<Option<AudioDevice>, RuntimeError> {
+    if count(id, OUTPUT_STREAMS)? == 0 {
+        return Ok(None);
+    }
+    let [uid, name] = [DEVICE_UID, DEVICE_NAME].map(|text| CfString::property(id, text));
+    Ok(Some(AudioDevice {
+        name: uid?.text(),
+        label: name?.text(),
+    }))
+}
+
 /// How long `device` holds a sample after the queue hands it over.
 fn device_latency(device: AudioObjectId) -> Result<Duration, RuntimeError> {
     // SAFETY: these properties are two frame counts and a rate.
     let (frames, rate) = unsafe {
-        let latency: u32 = property(device, DEVICE_LATENCY)?;
-        let safety: u32 = property(device, SAFETY_OFFSET)?;
-        let rate: f64 = property(device, NOMINAL_SAMPLE_RATE)?;
+        let latency: u32 = property(device, DEVICE_LATENCY, 0)?;
+        let safety: u32 = property(device, SAFETY_OFFSET, 0)?;
+        let rate: f64 = property(device, NOMINAL_SAMPLE_RATE, 0.)?;
         (f64::from(latency) + f64::from(safety), rate)
     };
     Ok(Duration::from_secs_f64(frames / rate))
@@ -358,7 +442,7 @@ struct Queue {
 unsafe impl Send for Queue {}
 
 impl Queue {
-    fn open(device: Option<&Uid>) -> Result<Self, RuntimeError> {
+    fn open(device: Option<&CfString>) -> Result<Self, RuntimeError> {
         let bytes_per_frame = (CHANNELS * size_of::<f32>()) as u32;
         let format = AudioStreamBasicDescription {
             sample_rate: f64::from(RATE.get()),
@@ -451,12 +535,12 @@ impl MacAudioSink {
     /// Open the device, then compile and start the scene on another thread.
     pub fn open(settings: SinkDescriptor) -> Result<Self, RuntimeError> {
         let SinkDescriptor { id, device, scene } = settings;
-        let uid = device.as_deref().map(Uid::new);
+        let uid = device.map(|device| CfString::new(&device.name));
         let queue = Queue::open(uid.as_ref())?;
         let device = match &uid {
             Some(uid) => uid.device()?,
             // SAFETY: the property is one object id.
-            None => unsafe { property(K_AUDIO_OBJECT_SYSTEM_OBJECT, DEFAULT_OUTPUT_DEVICE)? },
+            None => unsafe { property(K_AUDIO_OBJECT_SYSTEM_OBJECT, DEFAULT_OUTPUT_DEVICE, 0)? },
         };
         let latency = device_latency(device)?;
         let events = Arc::<Events>::default();
@@ -509,6 +593,21 @@ impl Drop for MacAudioSink {
         thread.thread().unpark();
         if thread.join().is_err() {
             log::error!("CoreAudio playback thread panicked");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listed_devices_have_labels_and_are_found_again() {
+        for device in devices().expect("list the output devices") {
+            assert!(!device.label().is_empty());
+            CfString::new(&device.name)
+                .device()
+                .expect("find a listed device");
         }
     }
 }

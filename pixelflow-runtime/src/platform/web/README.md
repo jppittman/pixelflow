@@ -64,7 +64,9 @@ from the shared heap.
 Send `AppManagement::CreateSink` to play the scene, as on Linux and macOS.
 Each sink has its own `AudioContext`, which the page opens after the first
 gesture. The tune has been playing since `play`, so it joins part way through.
-`device` is a `deviceId` from `enumerateDevices` and needs `setSinkId`. The
+`RequestAudioDevices` lists what `enumerateDevices` shows this page, which is
+nothing until the browser has granted it access to devices, and nothing where
+an `AudioContext` has no `setSinkId`. The default device always works. The
 page measures each context with `getOutputTimestamp` once a second, because the
 audio thread has no system clock.
 

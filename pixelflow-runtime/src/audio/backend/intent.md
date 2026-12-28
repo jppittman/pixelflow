@@ -8,7 +8,8 @@
   `AudioScene` is one kernel and the starts it reads.
 - [ALSA](../../platform/linux/audio.rs) and
   [AudioQueue](../../platform/macos/audio.rs) sinks open on a `CreateSink`
-  message. Each prepares the scene off the driver's thread and measures when
+  message, on the default device or one that `RequestAudioDevices` listed. Only
+  they read the platform's name for it. Each prepares the scene off the driver's thread and measures when
   the samples it pulls are heard.
 - [The browser session](../../platform/web/session.rs) receives each context's rate.
   [Device::publish](worklet.rs) sends the signal's resident modules to

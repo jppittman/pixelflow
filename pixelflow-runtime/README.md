@@ -131,6 +131,11 @@ Open speakers or headphones by sending the engine a message, as for a window.
 `device` is `None` for the system default. Send it again with another id to play
 the same scene elsewhere, and `DestroySink(id)` to close one sink.
 
+To offer a choice, send `RequestAudioDevices`. The answer is an
+`EngineEventManagement::AudioDevices` event. Show each `AudioDevice`'s `label()`
+and put the chosen one in `device`. How the platform names it stays inside the
+runtime.
+
 ```rust
 engine.send(Message::Management(AppManagement::CreateSink(SinkDescriptor {
     id: WindowId(1),

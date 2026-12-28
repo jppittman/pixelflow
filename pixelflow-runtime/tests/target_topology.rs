@@ -89,6 +89,8 @@ fn the_target_engine_mesh_is_a_dag() {
     // engine -> driver: RequestPaste, driver -> engine: PasteData — not declared to `Topology`;
     // safe because a lost request/reply here costs nothing worse than a paste the user retries.
 
+    // RequestAudioDevices / AudioDevices: the same shape as a paste, and safe for the same reason.
+
     // vsync-tick -> RequestFrame relay: unchanged, still routed through engine. Out of scope
     // for this slice (§7.4's remaining-work note).
     //

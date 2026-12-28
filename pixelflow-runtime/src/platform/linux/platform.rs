@@ -297,6 +297,9 @@ impl PlatformOps for LinuxOps {
             }
             // Answered by `PlatformActor` from its keeper; the ops hold no buffer.
             DisplayMgmt::RequestWindow => {}
+            DisplayMgmt::RequestAudioDevices => out.event(DisplayEvent::AudioDevices {
+                devices: super::audio::devices(),
+            }),
             DisplayMgmt::CreateSink { settings } => {
                 let id = settings.id;
                 if id == WindowId::PRIMARY || self.sinks.contains_key(&id) {

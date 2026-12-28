@@ -7,7 +7,7 @@
 
 #[cfg(feature = "audio")]
 mod imp {
-    use crate::api::public::SinkDescriptor;
+    use crate::api::public::{AudioDevice, SinkDescriptor};
     use crate::audio::timeline::Moment;
     use crate::display::messages::Surface;
     use crate::error::RuntimeError;
@@ -27,6 +27,8 @@ mod imp {
     const CHANNELS: usize = 2;
     const FRAMES: usize = 512;
     const LATENCY: Duration = Duration::from_millis(50);
+
+    const DEFAULT: &str = "default";
 
     type SndPcm = c_void;
 
@@ -51,6 +53,81 @@ mod imp {
         fn snd_pcm_writei(pcm: *mut SndPcm, buffer: *const c_void, size: c_ulong) -> c_long;
         fn snd_pcm_recover(pcm: *mut SndPcm, err: c_int, silent: c_int) -> c_int;
         fn snd_pcm_delay(pcm: *mut SndPcm, delay: *mut c_long) -> c_int;
+        fn snd_device_name_hint(
+            card: c_int,
+            interface: *const c_char,
+            hints: *mut *mut *mut c_void,
+        ) -> c_int;
+        fn snd_device_name_get_hint(hint: *const c_void, id: *const c_char) -> *mut c_char;
+        fn snd_device_name_free_hint(hints: *mut *mut c_void) -> c_int;
+    }
+
+    /// One text field of an ALSA hint, which may lack it.
+    ///
+    /// # Safety
+    /// `hint` must be an entry of a list that has not been freed.
+    unsafe fn hint_text(hint: *const c_void, field: &CStr) -> Option<String> {
+        // SAFETY: the hint is live and the field's name ends in NUL.
+        let text = unsafe { snd_device_name_get_hint(hint, field.as_ptr()) };
+        if text.is_null() {
+            return None;
+        }
+        // SAFETY: ALSA returned an owned string that ends in NUL.
+        unsafe {
+            let owned = CStr::from_ptr(text).to_string_lossy().into_owned();
+            libc::free(text.cast());
+            Some(owned)
+        }
+    }
+
+    /// The device that `hint` describes, if a sink could be given it.
+    ///
+    /// # Safety
+    /// `hint` must be an entry of a list that has not been freed.
+    unsafe fn offered(hint: *const c_void) -> Option<AudioDevice> {
+        // SAFETY: the caller's promise.
+        let text = |field| unsafe { hint_text(hint, field) };
+        // A device for both directions has no direction.
+        if text(c"IOID").is_some_and(|direction| direction != "Output") {
+            return None;
+        }
+        // The first is what no choice means, and the other plays to nobody.
+        let name = text(c"NAME").filter(|name| name != DEFAULT && name != "null")?;
+        // ALSA puts the card and what the device does on separate lines.
+        let label = text(c"DESC").map(|label| label.replace('\n', ", "));
+        let label = label.filter(|label| !label.is_empty());
+        Some(AudioDevice {
+            label: label.unwrap_or_else(|| name.clone()),
+            name,
+        })
+    }
+
+    /// The devices ALSA has now.
+    #[must_use]
+    pub fn devices() -> Vec<AudioDevice> {
+        const EVERY_CARD: c_int = -1;
+        let mut hints = ptr::null_mut();
+        // SAFETY: `hints` is a valid out pointer and the name ends in NUL.
+        let err = unsafe { snd_device_name_hint(EVERY_CARD, c"pcm".as_ptr(), &mut hints) };
+        if err < 0 || hints.is_null() {
+            log::error!("ALSA could not list its devices: {err}");
+            return Vec::new();
+        }
+        let mut devices = Vec::new();
+        // SAFETY: the list ends in a null entry and is freed once, after its
+        // last use.
+        unsafe {
+            let mut entry = hints;
+            while !(*entry).is_null() {
+                devices.extend(offered(*entry));
+                entry = entry.add(1);
+            }
+            let err = snd_device_name_free_hint(hints);
+            if err < 0 {
+                log::warn!("snd_device_name_free_hint failed: {err}");
+            }
+        }
+        devices
     }
 
     /// An open playback stream.
@@ -147,7 +224,7 @@ mod imp {
         /// Open the device, then compile and play the scene on its own thread.
         pub fn open(settings: SinkDescriptor) -> Result<Self, RuntimeError> {
             let SinkDescriptor { id, device, scene } = settings;
-            let device = CString::new(device.unwrap_or_else(|| "default".into()))
+            let device = CString::new(device.as_ref().map_or(DEFAULT, |device| &device.name))
                 .map_err(|e| RuntimeError::InitError(format!("ALSA device name: {e}")))?;
             let pcm = Pcm::open(&device)?;
             let closed = Arc::new(AtomicBool::new(false));
@@ -204,9 +281,15 @@ mod imp {
 
 #[cfg(not(feature = "audio"))]
 mod imp {
-    use crate::api::public::SinkDescriptor;
+    use crate::api::public::{AudioDevice, SinkDescriptor};
     use crate::display::messages::Surface;
     use crate::error::RuntimeError;
+
+    /// None, since no sink can be opened.
+    #[must_use]
+    pub fn devices() -> Vec<AudioDevice> {
+        Vec::new()
+    }
 
     /// Stub Linux audio sink used when `pixelflow-runtime` is built without
     /// the `audio` feature, avoiding an unconditional `-lasound` link.
@@ -226,12 +309,12 @@ mod imp {
     }
 }
 
-pub use imp::LinuxAudioSink;
+pub use imp::{LinuxAudioSink, devices};
 
 #[cfg(all(test, feature = "audio"))]
 mod tests {
     use super::*;
-    use crate::api::public::{SinkDescriptor, WindowId};
+    use crate::api::public::{AudioDevice, SinkDescriptor, WindowId};
     use crate::audio::{AudioScene, Start};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -247,9 +330,13 @@ mod tests {
         }
 
         fn sink(&self, id: u64, scene: &Arc<AudioScene>) -> LinuxAudioSink {
+            let name = format!("file:FILE={},FORMAT=raw", self.0.display());
             LinuxAudioSink::open(SinkDescriptor {
                 id: WindowId(id),
-                device: Some(format!("file:FILE={},FORMAT=raw", self.0.display())),
+                device: Some(AudioDevice {
+                    name,
+                    label: "a recording".into(),
+                }),
                 scene: scene.clone(),
             })
             .expect("open ALSA's file device")
@@ -334,10 +421,21 @@ mod tests {
     }
 
     #[test]
+    fn listed_devices_have_labels_and_leave_out_the_default() {
+        for device in devices() {
+            assert!(!device.label().is_empty() && !device.label().contains('\n'));
+            assert!(!["", "default", "null"].contains(&device.name.as_str()));
+        }
+    }
+
+    #[test]
     fn a_device_that_does_not_exist_is_an_error() {
         let opened = LinuxAudioSink::open(SinkDescriptor {
             id: WindowId(1),
-            device: Some("pixelflow-no-such-device".into()),
+            device: Some(AudioDevice {
+                name: "pixelflow-no-such-device".into(),
+                label: "unplugged".into(),
+            }),
             scene: Arc::default(),
         });
         assert!(opened.is_err());

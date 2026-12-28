@@ -491,6 +491,9 @@ export async function openRuntime({mount,signal,fail,platformInit,browserInput=f
             sinks.set(id,sink);
             if (activated) openSink(sink).catch(fail);
         },
+        list_audio_devices() {
+            listAudioDevices().catch(fail);
+        },
         close_sink(id) {
             const sink=sinks.get(id);
             sinks.delete(id);
@@ -555,6 +558,32 @@ export async function openRuntime({mount,signal,fail,platformInit,browserInput=f
         // Nothing has been heard yet.
         const latency=context.outputLatency || context.baseLatency || 0;
         app.audio_clock(device,context.currentTime,latency*1000);
+    }
+    // The browser hides ids and labels until the page may use a microphone or
+    // the user has picked an output. What has no id cannot be opened by name.
+    async function audioDevices() {
+        if (!AudioContext.prototype.setSinkId || !navigator.mediaDevices) return [];
+        const found=await navigator.mediaDevices.enumerateDevices().catch(error=>{
+            console.error("The browser could not list its audio devices",error);
+            return [];
+        });
+        return found.filter(({kind,deviceId})=>
+            kind==="audiooutput" && deviceId && deviceId!=="default");
+    }
+    async function listAudioDevices() {
+        const encoder=new TextEncoder();
+        const found=await audioDevices();
+        if (signal.aborted) return;
+        for (const [i,{deviceId,label}] of found.entries()) {
+            const name=encoder.encode(deviceId);
+            const shown=encoder.encode(label || "Audio output "+(i+1));
+            const address=app.audio_device_text(name.length+shown.length) >>> 0;
+            const text=new Uint8Array(memory.buffer,address,name.length+shown.length);
+            text.set(name);
+            text.set(shown,name.length);
+            app.audio_device(name.length);
+        }
+        app.audio_devices_listed();
     }
     async function openSink(sink) {
         const context=new AudioContext();

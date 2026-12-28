@@ -1,5 +1,5 @@
 pub use crate::api::private::WindowId;
-use crate::api::public::{CursorIcon, SinkDescriptor, WindowDescriptor};
+use crate::api::public::{AudioDevice, CursorIcon, SinkDescriptor, WindowDescriptor};
 use crate::input::{KeySymbol, Modifiers, MouseButton, Selection};
 use crate::pixel::PlatformFrame;
 
@@ -418,6 +418,13 @@ pub enum DisplayMgmt {
     /// A sink whose id is in use, or whose device cannot be opened, is an error.
     CreateSink { settings: SinkDescriptor },
 
+    /// Ask which devices a sink may be opened on.
+    ///
+    /// The receiver emits exactly one [`DisplayEvent::AudioDevices`]. It is
+    /// empty when the platform offers no choice or cannot list its devices, so
+    /// every request is answered.
+    RequestAudioDevices,
+
     /// Ask for the window buffer, if it is free.
     ///
     /// # Contract
@@ -471,6 +478,10 @@ pub enum DisplayEvent {
     /// `height_px` = channels, `scale` = sample rate). No sample buffer travels on this edge.
     SinkCreated {
         surface: Surface,
+    },
+    /// The answer to one [`DisplayMgmt::RequestAudioDevices`].
+    AudioDevices {
+        devices: Vec<AudioDevice>,
     },
     /// Window was resized (by user or programmatically).
     ///

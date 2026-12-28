@@ -233,6 +233,14 @@ impl PlatformOps for MetalOps {
             }
             // Answered by `PlatformActor` from its keeper; the ops hold no buffer.
             DisplayMgmt::RequestWindow => {}
+            DisplayMgmt::RequestAudioDevices => {
+                // Every request is answered, so an application never waits.
+                let devices = super::audio::devices().unwrap_or_else(|e| {
+                    log::error!("CoreAudio could not list its devices: {e}");
+                    Vec::new()
+                });
+                out.event(DisplayEvent::AudioDevices { devices });
+            }
             DisplayMgmt::CreateSink { settings } => {
                 let id = settings.id;
                 if id == WindowId::PRIMARY || self.sinks.contains_key(&id) {

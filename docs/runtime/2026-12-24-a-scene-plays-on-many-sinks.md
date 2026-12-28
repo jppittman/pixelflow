@@ -88,6 +88,12 @@ optimizer may regroup an `f32` sum and break law 3.
 the messages for windows. Each platform implements them. There is no call that
 opens a device.
 
+**The platform names its devices, and the application does not.** ALSA, CoreAudio
+and a browser each identify a device differently. An application sends
+`RequestAudioDevices` and is sent a list of `AudioDevice`s, as it is for a paste.
+Each shows a label and keeps the platform's name private, so only a device the
+runtime offered can be asked for.
+
 **Playing cannot fail.** A start is a moment whether or not anyone is
 listening, so losing a device is the driver's news.
 
