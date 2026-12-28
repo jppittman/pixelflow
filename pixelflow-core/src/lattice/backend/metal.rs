@@ -57,21 +57,6 @@ impl LatticeBackend for Metal {
     }
 }
 
-pub(super) fn tabulate_shared(
-    range: crate::IndexRange,
-    program: &crate::Manifold,
-) -> Option<DiscreteManifold> {
-    let extent = [
-        range.width().try_into().ok()?,
-        range.rows().try_into().ok()?,
-    ];
-    let plane = Plane::from_cpu(extent, |dst| {
-        Lattice::from_buffer(range, dst).collapse(program)
-    })
-    .ok()?;
-    Some(Evaluated::new(plane, extent).into_table())
-}
-
 impl Lattice<Metal> {
     /// Prepare packed BGRA output for a platform-owned texture.
     pub fn compile_surface(
@@ -138,13 +123,33 @@ mod tests {
     }
 
     #[test]
+    fn cpu_tabulation_stays_on_the_host_until_it_is_placed() {
+        let grid = Lattice::index2(37, 3);
+        let source = K::x().add(&K::y().mul(&K::constant(37.)));
+        let host = grid.bake(&source);
+        let address = host.buffer().as_ptr();
+        // Placement initializes device storage once: the bake did not.
+        let placed = host.clone().on(Metal).unwrap();
+        assert_ne!(placed.buffer().as_ptr(), address);
+        assert_eq!(placed.extent(), [37, 3]);
+        assert_eq!(placed.buffer(), host.buffer());
+    }
+
+    #[test]
+    fn refused_placement_is_an_error() {
+        let oversized = DiscreteManifold {
+            width: usize::MAX,
+            ..DiscreteManifold::new(Vec::new(), 0, 0)
+        };
+        assert!(oversized.on(Metal).is_err());
+    }
+
+    #[test]
     fn evaluated_placement_round_trip() {
         let grid = Lattice::index2(37, 3);
         let source = K::x().add(&K::y().mul(&K::constant(37.)));
         let a = grid.bake(&source);
-        let address = a.buffer().as_ptr();
         let b = a.on(Metal).unwrap();
-        assert_eq!(b.buffer().as_ptr(), address);
         let shared = b.buffer().as_ptr();
         let c = b.on(Cpu).unwrap();
         assert_eq!(c.buffer().as_ptr(), shared);

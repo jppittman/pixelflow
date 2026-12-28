@@ -148,20 +148,6 @@ mod host {
 #[cfg(not(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32")))]
 pub(super) use host::Buffer;
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
-use metal::tabulate_shared;
-#[cfg(not(all(feature = "metal", target_os = "macos")))]
-mod fallback {
-    pub(super) fn tabulate_shared(
-        _: crate::IndexRange,
-        _: &crate::Manifold,
-    ) -> Option<crate::DiscreteManifold> {
-        None
-    }
-}
-#[cfg(not(all(feature = "metal", target_os = "macos")))]
-use fallback::tabulate_shared;
-
 /// Specialize a field once at the requested extent. Implementations retain
 /// their own binding and error types and defer execution until collapse.
 pub trait LatticeBackend {
