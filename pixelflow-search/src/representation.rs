@@ -767,27 +767,22 @@ fn candidates(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<Vec<Se
     }
 }
 
-/// One basis term of a [`crate::egraph::Projection`] handed to lower-level
-/// representation selection: the basis expression, its proven [`Enclosure`], and
-/// its projection weight.
+/// One basis term of a [`crate::egraph::decomposition::Projection`] handed to
+/// lower-level representation selection: the basis expression, its proven
+/// [`crate::egraph::enclosure::Enclosure`], and its projection weight.
+#[cfg(test)]
 #[derive(Clone)]
-pub struct ProjectionTerm {
-    pub kernel: pixelflow_ir::Kernel,
-    pub enclosure: crate::egraph::Enclosure,
-    pub weight: f64,
+pub(crate) struct ProjectionTerm {
+    pub(crate) kernel: pixelflow_ir::Kernel,
+    pub(crate) enclosure: crate::egraph::enclosure::Enclosure,
+    pub(crate) weight: f64,
 }
 
 /// Lower a linear projection `bias + Σ term.weight * term.kernel` using the
-/// proven [`crate::egraph::Enclosure`] on each basis leaf.
-///
-/// Representation selection happens here (not in the e-graph): when 2–4
-/// integral basis leaves and exact integer weights fit in 8-bit packed lanes,
-/// this selects `Encoding::Packed { bits: 8, .. }` and lowers through the
-/// generic [`pixelflow_ir::contraction::inner_product`] (`DotUnsigned`,
-/// `DotSigned`, or `DotUnsignedSigned`); otherwise it falls back to
-/// `Encoding::Binary32`.
+/// proven [`crate::egraph::enclosure::Enclosure`] on each basis leaf.
+#[cfg(test)]
 #[must_use]
-pub fn lower_projection(
+pub(crate) fn lower_projection(
     bias: f64,
     terms: &[ProjectionTerm],
 ) -> (Encoding, pixelflow_ir::Kernel) {

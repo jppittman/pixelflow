@@ -11,12 +11,14 @@ pub mod candidate;
 pub(crate) mod cost;
 pub mod decision;
 pub mod derivative;
-pub mod decomposition;
-pub use decomposition::{Decomposition, Projection, decomposition_rules};
-pub mod enclosure;
-pub use enclosure::{Enclosure, enclosure_rules};
-pub mod factor;
-pub use factor::{FactoredSaturation, factor_and_saturate};
+#[cfg(test)]
+pub(crate) mod cost_vector;
+pub(crate) mod decomposition;
+pub(crate) use decomposition::decomposition_rules;
+pub(crate) mod enclosure;
+pub(crate) use enclosure::enclosure_rules;
+#[cfg(test)]
+pub(crate) mod factor;
 pub(crate) mod extract;
 pub mod fold_rules;
 mod graph;
