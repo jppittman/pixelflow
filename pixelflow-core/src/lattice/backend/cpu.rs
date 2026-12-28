@@ -191,6 +191,9 @@ impl IndexRange {
             .width()
             .checked_mul(self.rows())
             .expect("dense raster length overflow");
+        if let Some(table) = super::tabulate_shared(self, program) {
+            return table;
+        }
         let mut buffer = vec![0.0f32; len];
         Lattice::from_buffer(self, &mut buffer).collapse(program);
         DiscreteManifold::new(buffer, self.width(), self.rows())
