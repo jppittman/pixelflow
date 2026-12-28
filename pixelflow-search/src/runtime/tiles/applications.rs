@@ -62,11 +62,42 @@ fn sample(n: Node<'_, ExprData>, axis: u8, x: f32) -> Option<Lit> {
         _ => None,
     }
 }
-pub(super) fn partition(
-    n: Node<'_, ExprData>,
+/// A coordinate argument whose dependence on its sole coordinate axis factors
+/// through one or more exact quotient subnodes of the same `(axis, step)`.
+pub(super) struct Partition<'a> {
+    pub(super) axis: usize,
+    pub(super) step: u32,
+    cuts: Vec<Node<'a, ExprData>>,
+}
+
+fn exact_quotient(n: Node<'_, ExprData>, axis: usize, extent: [u32; 2]) -> Option<u32> {
+    let len = extent[axis];
+    let at = |i: u32| {
+        sample(n, axis as u8, i as f32 + 0.5)?
+            .real()
+            .map(f32::to_bits)
+    };
+    if len < 2 || at(0) != Some(0f32.to_bits()) || at(1) != Some(0f32.to_bits()) {
+        return None;
+    }
+    let step = (2..len).find(|&i| at(i) != Some(0f32.to_bits()))?;
+    if !len.is_multiple_of(step) {
+        return None;
+    }
+    (step..len)
+        .all(|i| at(i) == Some(((i / step) as f32).to_bits()))
+        .then_some(step)
+}
+
+fn no_partition<'a>(_: Node<'a, ExprData>, _: Variance, _: [u32; 2]) -> Option<Partition<'a>> {
+    None
+}
+
+pub(super) fn partition<'a>(
+    n: Node<'a, ExprData>,
     v: Variance,
     extent: [u32; 2],
-) -> Option<(usize, u32)> {
+) -> Option<Partition<'a>> {
     let axis = if v == Variance::X {
         0
     } else if v == Variance::Y {
@@ -74,19 +105,55 @@ pub(super) fn partition(
     } else {
         return None;
     };
-    let len = extent[axis];
-    let at = |i: u32| {
-        sample(n, axis as u8, i as f32 + 0.5)?
-            .real()
-            .map(f32::to_bits)
-    };
-    let step = (1..len).find(|&i| at(i) != Some(0f32.to_bits()))?;
-    if step < 2 || !len.is_multiple_of(step) {
+    if let Some(step) = exact_quotient(n, axis, extent) {
+        return Some(Partition {
+            axis,
+            step,
+            cuts: vec![n],
+        });
+    }
+    if !n
+        .descendants()
+        .any(|d| matches!(*d.get(), ExprData::Op(OpKind::Floor)))
+    {
         return None;
     }
-    (0..len)
-        .all(|i| at(i) == Some(((i / step) as f32).to_bits()))
-        .then_some((axis, step))
+    let mut seen = n.dag().side_table(false);
+    let mut step = None;
+    let mut cuts = Vec::new();
+    let mut stack = vec![n];
+    while let Some(cur) = stack.pop() {
+        if seen[cur] {
+            continue;
+        }
+        seen[cur] = true;
+        match *cur.get() {
+            ExprData::Const(_) | ExprData::Uniform(_) | ExprData::Param(_) => continue,
+            ExprData::Var(var) => {
+                if var == axis as u8 {
+                    return None;
+                }
+                continue;
+            }
+            ExprData::Ref(_)
+            | ExprData::Apply(_)
+            | ExprData::Reduce(_)
+            | ExprData::Op(OpKind::Dwrt) => return None,
+            _ => {}
+        }
+        if let Some(s) = exact_quotient(cur, axis, extent) {
+            if step.replace(s).is_some_and(|old| old != s) {
+                return None;
+            }
+            cuts.push(cur);
+            continue;
+        }
+        if cur.child_count() == 0 {
+            return None;
+        }
+        stack.extend(cur.children());
+    }
+    step.map(|step| Partition { axis, step, cuts })
 }
 
 struct Call {
@@ -388,7 +455,7 @@ fn closed_calls_with_oracle(
 fn search(
     term: Term<'_>,
     extent: [u32; 2],
-    factor: impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
+    factor: impl for<'a> Fn(Node<'a, ExprData>, Variance, [u32; 2]) -> Option<Partition<'a>>,
 ) -> Result<Vec<ApplicationPlan>, OptimizationError> {
     search_with_model(term, extent, factor, SearchModel::production())
 }
@@ -396,7 +463,7 @@ fn search(
 pub(super) fn search_with_model(
     term: Term<'_>,
     extent: [u32; 2],
-    factor: impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
+    factor: impl for<'a> Fn(Node<'a, ExprData>, Variance, [u32; 2]) -> Option<Partition<'a>>,
     model: &SearchModel,
 ) -> Result<Vec<ApplicationPlan>, OptimizationError> {
     Callees::new(model).search_applications(term, extent, factor)
@@ -407,7 +474,7 @@ impl Callees<'_> {
         &mut self,
         term: Term<'_>,
         extent: [u32; 2],
-        factor: impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
+        factor: impl for<'a> Fn(Node<'a, ExprData>, Variance, [u32; 2]) -> Option<Partition<'a>>,
     ) -> Result<Vec<ApplicationPlan>, OptimizationError> {
         super::super::check_no_differentiated_opaque(term, self.oracle)?;
         exact(
@@ -422,7 +489,7 @@ impl Callees<'_> {
 fn exact(
     sites: Sites,
     extent: [u32; 2],
-    factor: impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
+    factor: impl for<'a> Fn(Node<'a, ExprData>, Variance, [u32; 2]) -> Option<Partition<'a>>,
     callees: &mut Callees<'_>,
 ) -> Result<Vec<ApplicationPlan>, OptimizationError> {
     search_with(
@@ -749,7 +816,7 @@ impl Sites {
             self,
             extent,
             Hooks {
-                factor: |_: Node<'_, ExprData>, _: Variance, _: [u32; 2]| None,
+                factor: no_partition,
                 offer,
                 opening: Opening::Storage,
                 model,
@@ -840,7 +907,7 @@ fn search_with(
     extent: [u32; 2],
     hooks: Hooks<
         '_,
-        impl Fn(Node<'_, ExprData>, Variance, [u32; 2]) -> Option<(usize, u32)>,
+        impl for<'a> Fn(Node<'a, ExprData>, Variance, [u32; 2]) -> Option<Partition<'a>>,
         impl FnMut(Application<'_>) -> Option<Bake>,
     >,
 ) -> Result<Vec<ApplicationPlan>, OptimizationError> {
@@ -1272,22 +1339,34 @@ fn search_with(
         ),
     };
     // Several sites can share a coordinate. Expand it once across all
-    // schedules, even when the coordinate itself contains applications.
+    // schedules, even when the coordinate itself contains applications, then
+    // recognize quotient partitions directly in the expanded coordinate arena.
     let mut expanded = a.clone();
+    let raw_args: Vec<_> = calls
+        .values()
+        .flat_map(|c| c.args)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut args = raw_args.clone();
+    expand_inlineable_refs(&mut expanded, &mut args, oracle);
+    let coordinates: BTreeMap<_, _> = raw_args.iter().copied().zip(args).collect();
+    let expanded_var = variance::table(expanded.dag());
     let mut partitions = BTreeMap::new();
     let mut widths = [vec![extent[0]], vec![extent[1]]];
-    for arg in calls.values().flat_map(|c| c.args).collect::<BTreeSet<_>>() {
-        let proof = factor(a.at(arg), var[a.at(arg)], extent);
-        if let Some((axis, d)) = proof
-            && !widths[axis].contains(&d)
+    for &arg in &raw_args {
+        let coord = coordinates[&arg];
+        let proof = factor(expanded.at(coord), expanded_var[expanded.at(coord)], extent).map(|p| {
+            let cuts: Vec<_> = p.cuts.into_iter().map(|n| expanded.id_of(n)).collect();
+            (p.axis, p.step, cuts)
+        });
+        if let Some((axis, d, _)) = &proof
+            && !widths[*axis].contains(d)
         {
-            widths[axis].push(d);
+            widths[*axis].push(*d);
         }
         partitions.insert(arg, proof);
     }
-    let mut args: Vec<_> = partitions.keys().copied().collect();
-    expand_inlineable_refs(&mut expanded, &mut args, oracle);
-    let coordinates: BTreeMap<_, _> = partitions.keys().copied().zip(args).collect();
     let mut plans = vec![];
     for &w in &widths[0] {
         for &h in &widths[1] {
@@ -1351,15 +1430,17 @@ fn search_with(
                 let local = call.local.as_ref()?;
                 let mut body = ExprArena::new();
                 let args = call.args.map(|arg| {
-                    if let Some((axis, step)) = partitions[&arg]
-                        && tile[axis] == step
+                    if let Some((axis, step, cuts)) = &partitions[&arg]
+                        && tile[*axis] == *step
                     {
-                        let decl = *blocks.entry(axis).or_insert_with(|| UniformDecl {
+                        let decl = *blocks.entry(*axis).or_insert_with(|| UniformDecl {
                             id: UniformIdentity::mint(),
                             default: Some(0.),
                         });
                         let slot = body.declare_uniform(decl);
-                        return body.push_uniform(slot);
+                        let block = body.push_uniform(slot);
+                        let replacements: Vec<_> = cuts.iter().map(|&cut| (cut, block)).collect();
+                        return body.splice_replacing(&expanded, coordinates[&arg], &replacements);
                     }
                     body.splice(&expanded, coordinates[&arg])
                 });
@@ -1379,8 +1460,8 @@ fn search_with(
                     let mut actual = [Variance::CONST; 2];
                     let mut partitioned = [false; 2];
                     for (i, &arg) in call.args.iter().enumerate() {
-                        if let Some((axis, step)) = partitions[&arg]
-                            && tile[axis] == step
+                        if let Some((axis, step, _)) = &partitions[&arg]
+                            && tile[*axis] == *step
                         {
                             partitioned[i] = true;
                             actual[i] = Variance::CONST;
@@ -2541,5 +2622,60 @@ mod tests {
         assert_eq!(&cell.plan.arena.uniforms()[2..], arena.uniforms());
         assert!(cell.plan.cost < plans[0].plan.cost);
         assert!(!cell.plan.arena.names_a_kernel());
+    }
+
+    #[test]
+    fn composed_cell_grid_warp_still_exposes_coordinate_quotient() {
+        let mut a = ExprArena::new();
+        let slot = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 160,
+            height: 8,
+        });
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let r = a.push_gather(slot, x, y);
+        let cells = Kernel::from_parts(a, r);
+        let bucket = |k: Kernel, n| k.div(&Kernel::constant(n)).floor();
+        // Cell-grid shape: inner affine stride/offset composed with outer
+        // quantized cell coordinates (`cells.at(x * 10 + 3, y).at(col, row)`).
+        let stride = Kernel::x()
+            .mul(&Kernel::constant(10.))
+            .add(&Kernel::constant(3.));
+        let call = cells
+            .at(&stride, Kernel::y())
+            .at(bucket(Kernel::x(), 7.), bucket(Kernel::y(), 3.));
+        let call = pixelflow_ir::Uniform::new(3.).kernel().add(&call);
+        let mut arena = ExprArena::new();
+        let root = arena.splice_term(call.term());
+        let plans = applications(&arena, root, [112, 24]);
+        let cell = plans
+            .iter()
+            .find(|p| p.plan.tile == [7, 3])
+            .expect("composed cell-grid coordinate partition");
+        assert_eq!(cell.held, 1);
+        assert_eq!(cell.plan.arena.buffers().len(), 1);
+        assert_eq!(cell.plan.axes.len(), 2);
+        assert_eq!(&cell.plan.arena.uniforms()[2..], arena.uniforms());
+        assert!(cell.plan.cost < plans[0].plan.cost);
+        assert!(!cell.plan.arena.names_a_kernel());
+
+        // Un-quotiented dependence on the same axis (`floor(x / 7) + x`) must
+        // NOT falsely partition on X.
+        let mixed = cells.at(
+            bucket(Kernel::x(), 7.).add(&Kernel::x()),
+            bucket(Kernel::y(), 3.),
+        );
+        let mut mixed_arena = ExprArena::new();
+        let mixed_root = mixed_arena.splice_term(mixed.term());
+        let mixed_plans = applications(&mixed_arena, mixed_root, [112, 24]);
+        assert!(
+            mixed_plans.iter().all(|p| p.plan.tile[0] == 112),
+            "mixed floor(x/7) + x must not partition along X"
+        );
+        assert!(
+            mixed_plans.iter().any(|p| p.plan.tile == [112, 3]),
+            "Y axis should still partition independently"
+        );
     }
 }
