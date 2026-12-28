@@ -558,6 +558,51 @@ pub(super) const FMLA_ELEM_4S: u32 = 0x4F80_1000;
 /// `fmls vd.4s, vn.4s, vm.s[i]`: register and `H:L` fields clear.
 pub(super) const FMLS_ELEM_4S: u32 = 0x4F80_5000;
 
+/// Paired signed-offset load/store opcodes (`[base, #imm7 * unit]`).
+/// The discriminant is the instruction word with `imm7`, `Rt2`, `Rn`, and `Rt` clear.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(in crate::emit) enum PairOp {
+    StpQ = 0xAD00_0000,
+    LdpQ = 0xAD40_0000,
+    StpX = 0xA900_0000,
+    LdpX = 0xA940_0000,
+    StpD = 0x6D00_0000,
+    LdpD = 0x6D40_0000,
+}
+
+/// Unsigned scaled-immediate load/store opcodes (`[base, #imm12 * unit]`).
+/// The discriminant is the instruction word with `imm12`, `Rn`, and `Rt` clear.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(in crate::emit) enum SingleOp {
+    StrQ = 0x3D80_0000,
+    LdrQ = 0x3DC0_0000,
+    StrX = 0xF900_0000,
+    LdrX = 0xF940_0000,
+    StrD = 0xFD00_0000,
+    LdrD = 0xFD40_0000,
+}
+
+/// Encode a paired load/store `stp`/`ldp t1, t2, [rn, #slot * unit]` with an
+/// unsigned 7-bit scaled slot offset (`0..=63`).
+///
+/// # Panics
+///
+/// If `slot > 63` (bit 6 would set the sign bit of signed `imm7`).
+pub(super) fn encode_pair(op: PairOp, first: u32, second: u32, base_rn: u32, slot: u32) -> u32 {
+    assert!(
+        slot <= 63,
+        "paired transfer imm7 holds at most 63 unsigned slots, not {slot}"
+    );
+    op as u32 | (slot << 15) | ((second & 0x1F) << 10) | base_rn | (first & 0x1F)
+}
+
+/// Encode an unsigned scaled-immediate load/store `str`/`ldr rt, [rn, #imm12 * unit]`.
+pub(super) fn encode_single(op: SingleOp, reg: u32, base_rn: u32, slot: Imm12) -> u32 {
+    op as u32 | (slot.bits() << 10) | base_rn | (reg & 0x1F)
+}
+
 /// Bytes moved by a `q` (128-bit vector) access — also the scale of its offset.
 pub(super) const Q_BYTES: u32 = 16;
 /// Bytes moved by an `x` (64-bit general/pointer) access.

@@ -1046,25 +1046,37 @@ enum Spill {
 }
 
 fn transfer_words(direction: Transfer, spill: Spill, put: &mut impl FnMut(u32)) {
-    let (mut mask, offset, pair, single, unit) = match spill {
-        Spill::Vector { mask, offset } => (mask, offset, 0xad00_0000, 0x3d80_0000, 16),
-        Spill::General { mask, offset } => (mask, offset, 0xa900_0000, 0xf900_0000, 8),
-        Spill::Double { mask, offset } => (mask, offset, 0x6d00_0000, 0xfd00_0000, 8),
+    let (mut mask, offset, pair, single, unit) = match (direction, spill) {
+        (Transfer::Save, Spill::Vector { mask, offset }) => {
+            (mask, offset, PairOp::StpQ, SingleOp::StrQ, Q_BYTES)
+        }
+        (Transfer::Restore, Spill::Vector { mask, offset }) => {
+            (mask, offset, PairOp::LdpQ, SingleOp::LdrQ, Q_BYTES)
+        }
+        (Transfer::Save, Spill::General { mask, offset }) => {
+            (mask, offset, PairOp::StpX, SingleOp::StrX, X_BYTES)
+        }
+        (Transfer::Restore, Spill::General { mask, offset }) => {
+            (mask, offset, PairOp::LdpX, SingleOp::LdrX, X_BYTES)
+        }
+        (Transfer::Save, Spill::Double { mask, offset }) => {
+            (mask, offset, PairOp::StpD, SingleOp::StrD, X_BYTES)
+        }
+        (Transfer::Restore, Spill::Double { mask, offset }) => {
+            (mask, offset, PairOp::LdpD, SingleOp::LdrD, X_BYTES)
+        }
     };
     assert_eq!(offset % unit, 0);
     let mut slot = offset / unit;
-    let opcode = SP_RN | (u32::from(direction == Transfer::Restore) << 22);
     while mask != 0 {
         let a = mask.trailing_zeros();
         mask &= mask - 1;
         if mask == 0 {
-            assert!(slot < 4096);
-            put(single | opcode | (slot << 10) | a);
+            put(encode_single(single, a, SP_RN, Imm12::new(slot)));
         } else {
             let b = mask.trailing_zeros();
             mask &= mask - 1;
-            assert!(slot <= 63);
-            put(pair | opcode | (slot << 15) | (b << 10) | a);
+            put(encode_pair(pair, a, b, SP_RN, slot));
         }
         slot += 2;
     }
@@ -4011,6 +4023,29 @@ mod tests {
         assert_eq!(
             emit(Transfer::Restore, (0x3F << 8) | (1 << 15)),
             alloc::vec![0x6d40_27e8, 0x6d41_2fea, 0x6d42_37ec, 0xfd40_1bef]
+        );
+    }
+
+    #[test]
+    fn vector_pair_transfers_encode_through_table_ops() {
+        let emit = |direction, mask, offset| {
+            let mut words = Vec::new();
+            transfer_words(direction, Spill::Vector { mask, offset }, &mut |w| {
+                words.push(w)
+            });
+            words
+        };
+        // `stp q0, q1, [sp, #32]` / `ldp q0, q1, [sp, #32]`
+        assert_eq!(emit(Transfer::Save, 0b11, 32), alloc::vec![0xad01_07e0]);
+        assert_eq!(emit(Transfer::Restore, 0b11, 32), alloc::vec![0xad41_07e0]);
+        // Odd 3-register spill: `stp q0, q1, [sp]; str q2, [sp, #32]`.
+        assert_eq!(
+            emit(Transfer::Save, 0b111, 0),
+            alloc::vec![0xad00_07e0, 0x3d80_0be2]
+        );
+        assert_eq!(
+            emit(Transfer::Restore, 0b111, 0),
+            alloc::vec![0xad40_07e0, 0x3dc0_0be2]
         );
     }
 }
