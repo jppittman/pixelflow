@@ -128,7 +128,7 @@ impl TerminalSnapshot {
         if p.x >= term_width || p.y >= term_height {
             return None;
         }
-        self.lines.get(p.y)?.cells.get(p.x).copied()
+        Some(self.lines[p.y][p.x])
     }
 }
 
