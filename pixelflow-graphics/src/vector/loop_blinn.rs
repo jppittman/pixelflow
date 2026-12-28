@@ -462,6 +462,12 @@ impl Piece {
     }
 }
 
+/// How many oriented monotone arc pieces [`glyph`] splits `outline` into.
+#[must_use]
+pub fn piece_count(outline: &Outline) -> usize {
+    pieces(outline).len()
+}
+
 /// `outline` as oriented monotone arcs, every contour's in order.
 ///
 /// A line is the quadratic whose control point is its midpoint — monotone

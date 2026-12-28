@@ -12,8 +12,6 @@
 //! rows and receive [`Kernel`] directly.
 
 use pixelflow_core::Kernel;
-use pixelflow_ir::ExprData;
-use pixelflow_ir::arena::{ExprArena, ExprId};
 
 pub(super) use staged::PIXEL_HALF;
 
@@ -23,56 +21,21 @@ pub(super) use staged::PIXEL_HALF;
 /// Expects the 10-column piece row `[x0, e0x, e1x, y0, e0y, e1y, sigma,
 /// reflect, rows_lo, rows_hi]`.
 pub(super) fn piece_term(row: [Kernel; super::PIECE_ROW_COLS]) -> Kernel {
-    let template = staged::piece_term(staged::PieceRow::default());
-    bind_uniforms(&template, &row)
-}
-
-/// Substitute `template`'s declared uniform slots `0..values.len()` with the
-/// corresponding [`Kernel`] expressions, preserving open fold binders and
-/// captured table buffers without minting uniform slots.
-fn bind_uniforms(template: &Kernel, values: &[Kernel]) -> Kernel {
-    let term = template.term();
-    debug_assert_eq!(term.env().uniforms.len(), values.len());
-    let mut arena = ExprArena::new();
-    let spliced: Vec<ExprId> = values
-        .iter()
-        .map(|value| arena.splice_term(value.term()))
-        .collect();
-    let root = term.node();
-    let dag = root.dag();
-    let mut reached = dag.side_table(false);
-    for n in root.descendants() {
-        reached[n] = true;
-    }
-    let mut built = dag.side_table(None);
-    for n in dag.iter().filter(|&n| reached[n]) {
-        let children: Vec<ExprId> = n
-            .children()
-            .map(|c| built[c].expect("bind_uniforms: child built before parent"))
-            .collect();
-        let id = match n.get() {
-            ExprData::Var(i) => arena.push_var(*i),
-            ExprData::Const(lit) => arena.push_lit(*lit),
-            ExprData::Uniform(u) => spliced[u.0 as usize],
-            ExprData::Precision(c) => arena.push_precision(c.clone(), &children),
-            ExprData::Op(op) => match *children.as_slice() {
-                [a] => arena.push_unary(*op, a),
-                [a, b] => arena.push_binary(*op, a, b),
-                [a, b, c] => arena.push_ternary(*op, a, b, c),
-                _ => arena.push_nary(*op, &children),
-            },
-            other => unreachable!("unexpected IR node in staged piece_term template: {other:?}"),
-        };
-        built[n] = Some(id);
-    }
-    let out_root = built[root].expect("bind_uniforms: root reached");
-    let mut out = Kernel::from_parts(arena, out_root);
-    for value in values {
-        for (id, data) in value.buffer_data() {
-            out = out.with_buffer_data(id, data.clone());
-        }
-    }
-    out
+    let [x0, e0x, e1x, y0, e0y, e1y, sigma, reflect, rows_lo, rows_hi] = row;
+    staged::piece_term(
+        x0,
+        e0x,
+        e1x,
+        y0,
+        e0y,
+        e1y,
+        sigma,
+        reflect,
+        rows_lo,
+        rows_hi,
+        staged::Scalar::sink(),
+    )
+    .0
 }
 
 /// Local tangent pullback of a coordinate map `(u, v)` — sample position,
@@ -240,21 +203,6 @@ mod staged {
         pub struct Span {
             pub start: f32,
             pub end: f32,
-        }
-
-        /// One piece's table row: the oriented rising arc and row band read
-        /// from the fold's table.
-        pub struct PieceRow {
-            pub x0: f32,
-            pub e0x: f32,
-            pub e1x: f32,
-            pub y0: f32,
-            pub e0y: f32,
-            pub e1y: f32,
-            pub sigma: f32,
-            pub reflect: f32,
-            pub rows_lo: f32,
-            pub rows_hi: f32,
         }
 
         /// Half the pixel's side: the pixel about `(x, y)` is
@@ -437,21 +385,33 @@ mod staged {
 
         /// One piece's signed area term `σ·A(X, S·Y)`, cut to the rows the piece
         /// reaches: `0` outside `(rows_lo, rows_hi)`.
-        pub fn piece_term(row: PieceRow) -> f32 {
-            let rx_step = row.e0x.max(0.0);
-            let rx_bend = row.e1x.max(0.0) - rx_step;
-            let ry_step = row.e0y.max(0.0);
-            let ry_bend = row.e1y.max(0.0) - ry_step;
+        pub fn piece_term(
+            x0: f32,
+            e0x: f32,
+            e1x: f32,
+            y0: f32,
+            e0y: f32,
+            e1y: f32,
+            sigma: f32,
+            reflect: f32,
+            rows_lo: f32,
+            rows_hi: f32,
+            out: Scalar,
+        ) -> Scalar {
+            let rx_step = e0x.max(0.0);
+            let rx_bend = e1x.max(0.0) - rx_step;
+            let ry_step = e0y.max(0.0);
+            let ry_bend = e1y.max(0.0) - ry_step;
             let arc = RisingArc {
-                x0: row.x0,
-                y0: row.y0,
+                x0,
+                y0,
                 rx_step,
                 rx_bend,
                 ry_step,
                 ry_bend,
             };
-            let signed = row.sigma * clamped_box_area(arc, X, row.reflect * Y);
-            if (Y > row.rows_lo) & (Y < row.rows_hi) { signed } else { 0.0 }
+            let signed = sigma * clamped_box_area(arc, X, reflect * Y);
+            out.at(if (Y > rows_lo) & (Y < rows_hi) { signed } else { 0.0 }, 0.0)
         }
 
         /// Exact reciprocal determinant `1 / (a·d − b·c)`, evaluated once outside the fold.

@@ -57,8 +57,8 @@
 //! - `typical`: this crate's `glyph_compile_report.rs`, hard-wrapped to the
 //!   grid and padded with spaces; anything outside printable ASCII becomes a
 //!   space, so the atlas stays what core-term warms at startup.
-//! - `heaviest`: every cell is the font's glyph with the most monotone pieces
-//!   (`outline_piece_count`), found by scanning every code point the cmap maps
+//! - `heaviest`: every cell is the font's glyph with the most pieces
+//!   (`loop_blinn::piece_count`), found by scanning every code point the cmap maps
 //!   (U+0000 through U+10FFFF) at the cell height.
 //!
 //! Tints come from a four-entry palette by `(row + col) % 4`. Today's path
@@ -109,12 +109,11 @@ use std::time::Instant;
 
 use pixelflow_codegen::fnv1a64;
 use pixelflow_core::{CELL_STRIDE, CellGridMetrics, CellGridShape};
-use pixelflow_graphics::fonts::{Font, GlyphAtlas};
+use pixelflow_graphics::fonts::{Font, GlyphAtlas, loop_blinn};
 use pixelflow_graphics::render::Frame;
 use pixelflow_graphics::render::cell_grid::{CellGridPackedManifold, CellGridPackedParams};
 use pixelflow_graphics::render::color::PlatformPixel;
 use pixelflow_graphics::render::scene::{Scene, compile_platform_cell_grid};
-use pixelflow_graphics::vector::{Outline, Segment};
 
 struct Counting;
 
@@ -522,80 +521,11 @@ fn cpu_topology() -> String {
     }
 }
 
-/// Count the non-horizontal monotone arc pieces of `outline` directly from its
-/// public segment iterator (matching `loop_blinn`'s splitting rules).
-fn outline_piece_count(outline: &Outline) -> usize {
-    const ZERO_LENGTH: f64 = 1e-12;
-    const SPLIT_MARGIN: f64 = 1.0 / 4_294_967_296.0;
-
-    fn split_t(p0: f64, p1: f64, p2: f64) -> Option<f64> {
-        let s0 = p1 - p0;
-        let s1 = p2 - p1;
-        ((s0 > 0.0 && s1 < 0.0) || (s0 < 0.0 && s1 > 0.0)).then(|| s0 / (s0 - s1))
-    }
-
-    fn eval_y(y0: f64, y1: f64, y2: f64, t: f64) -> f64 {
-        let u = 1.0 - t;
-        u * u * y0 + 2.0 * u * t * y1 + t * t * y2
-    }
-
-    let mut count = 0;
-    for segment in outline.segments() {
-        let (p0, p1, p2) = match segment {
-            Segment::Line { from, to } => {
-                let a = [f64::from(from[0]), f64::from(from[1])];
-                let b = [f64::from(to[0]), f64::from(to[1])];
-                (a, [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])], b)
-            }
-            Segment::Quad { from, control, to } => (
-                [f64::from(from[0]), f64::from(from[1])],
-                [f64::from(control[0]), f64::from(control[1])],
-                [f64::from(to[0]), f64::from(to[1])],
-            ),
-        };
-        if (p2[0] - p0[0]).hypot(p2[1] - p0[1]) < ZERO_LENGTH {
-            continue;
-        }
-        let mut ts = [0.0f64; 4];
-        let mut n = 1;
-        let tx = split_t(p0[0], p1[0], p2[0]);
-        let ty = split_t(p0[1], p1[1], p2[1]);
-        let mut raw = [None, None];
-        match (tx, ty) {
-            (Some(a), Some(b)) if (a - b).abs() < SPLIT_MARGIN => raw[0] = Some(0.5 * (a + b)),
-            (Some(a), Some(b)) => {
-                raw[0] = Some(a.min(b));
-                raw[1] = Some(a.max(b));
-            }
-            (Some(a), None) | (None, Some(a)) => raw[0] = Some(a),
-            (None, None) => {}
-        }
-        let mut done = 0.0;
-        for t in raw.into_iter().flatten() {
-            let local = (t - done) / (1.0 - done);
-            if (SPLIT_MARGIN..=1.0 - SPLIT_MARGIN).contains(&local) {
-                ts[n] = t;
-                n += 1;
-                done = t;
-            }
-        }
-        ts[n] = 1.0;
-        for w in ts[..=n].windows(2) {
-            let y_start = eval_y(p0[1], p1[1], p2[1], w[0]);
-            let y_end = eval_y(p0[1], p1[1], p2[1], w[1]);
-            if y_start != y_end {
-                count += 1;
-            }
-        }
-    }
-    count
-}
-
 /// The piece count of `ch` at `size` pixels, if the font draws it.
 fn pieces(font: &Font, ch: char, size: f32) -> Option<usize> {
     let id = font.cmap_lookup(ch).filter(|&id| id != 0)?;
     let outline = font.outline_scaled_by_id(id, size)?;
-    Some(outline_piece_count(&outline))
+    Some(loop_blinn::piece_count(&outline))
 }
 
 /// What the piece counts of one font at one size come to.
@@ -887,7 +817,7 @@ fn print_header(font_path: &str, font_bytes: &[u8]) {
 /// Piece counts at one cell height, as header comments.
 fn print_piece_counts(counts: &PieceCounts, height: u32) {
     println!(
-        "# ascii_pieces@{height} {} (sum of outline_piece_count over ' '..='~' at {height} px)",
+        "# ascii_pieces@{height} {} (sum of loop_blinn::piece_count over ' '..='~' at {height} px)",
         counts.ascii_total
     );
     println!(
