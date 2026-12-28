@@ -140,6 +140,25 @@ algebra!(DotSigned, Bits, Bits, Int, ISUM, true, idot_term);
 algebra!(DotUnsigned, Bits, Bits, Int, ISUM, true, udot_term);
 algebra!(DotUnsignedSigned, Bits, Bits, Int, ISUM, true, uidot_term);
 
+/// Generic inner product over any [`Algebra`] (semiring):
+/// `⊕_{k ∈ 0..extent} (left(k) ⊗ right(k))`.
+///
+/// Works for every semiring in [`Algebra`]: [`Real`] `(+, *)`, [`Wrapping`],
+/// [`MinPlus`] `(min, +_sat)`, [`Gf2`] `(xor, and)`, [`Boolean`] `(or, and)`,
+/// [`DotSigned`] (`SDOT`), [`DotUnsigned`] (`UDOT`), and
+/// [`DotUnsignedSigned`] (`UIDot`).
+#[must_use]
+pub fn inner_product<A: Algebra>(
+    extent: u32,
+    left: impl FnOnce(&Kernel) -> A::Left,
+    right: impl FnOnce(&Kernel) -> A::Right,
+) -> A::Output {
+    let folded = Kernel::over(A::SUM, 0..extent, |k| {
+        A::product(left(k), right(k)).encode()
+    });
+    A::Output::decode(folded)
+}
+
 /// Number of consecutive terms in one body of the shared-index loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Group {

@@ -13,7 +13,7 @@
 //! `EGraph::assert_enclosure` from declared input refinements.
 
 use super::{EClassId, EGraph, ENode, Rewrite, RewriteAction, RootShapes};
-use pixelflow_ir::{Lit, OpKind};
+use pixelflow_ir::{Lit, OpKind, arena::Admits};
 
 /// Sound scalar interval plus non-negative absolute error bound for an e-class.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -344,6 +344,12 @@ impl core::ops::Mul for Enclosure {
 pub(crate) fn eval_node(node: &ENode, child: impl Fn(EClassId) -> Enclosure) -> Enclosure {
     match *node {
         ENode::Const(Lit::Real(v)) => Enclosure::exact(v),
+        ENode::Uniform(decl) => match decl.id.admits() {
+            Admits::Within([lo, hi]) => Enclosure::bounded(f64::from(lo), f64::from(hi), 0.0),
+            Admits::Count([lo, hi]) => Enclosure::bounded(f64::from(lo), f64::from(hi), 0.0),
+            Admits::Whole(max) => Enclosure::bounded(0.0, f64::from(max), 0.0),
+            Admits::Finite => Enclosure::ALL,
+        },
         ENode::Op { op, children } => match (op, children.as_ref()) {
             (OpKind::Neg, &[a]) => -child(a),
             (OpKind::Abs, &[a]) => child(a).abs(),
@@ -509,5 +515,36 @@ mod tests {
 
         // `select_510` is NOT proven true because error could push y above 510.
         assert_ne!(g.find(select_510), g.find(y));
+    }
+
+    #[test]
+    fn bounded_uniform_seeds_enclosure_automatically() {
+        use pixelflow_ir::arena::{Parameter, UniformDecl, UniformIdentity};
+
+        static BYTE_PARAM: Parameter = Parameter {
+            of: "test",
+            name: "b",
+            admits: Admits::Count([0, 255]),
+        };
+
+        let mut g = Saturation::over(RuleSet::new(enclosure_rules()));
+        let u = g.add(ENode::Uniform(UniformDecl {
+            id: UniformIdentity::of(&BYTE_PARAM),
+            default: None,
+        }));
+        let two = g.add(ENode::constant(2.0));
+        let y = g.add(ENode::apply(OpKind::Mul, &[u, two]));
+        assert_eq!(g.enclosure(y).lo, 0.0);
+        assert_eq!(g.enclosure(y).hi, 510.0);
+
+        let c530 = g.add(ENode::constant(530.0));
+        let zero = g.add(ENode::constant(0.0));
+        let cond = g.add(ENode::apply(OpKind::Lt, &[y, c530]));
+        let select = g.add(ENode::apply(OpKind::If, &[cond, y, zero]));
+
+        let mut opt = Optimizer::production_with_rules(RuleSet::new(enclosure_rules()))
+            .budget(Budget::Applications(32));
+        opt.saturate_term(&mut g);
+        assert_eq!(g.find(select), g.find(y));
     }
 }

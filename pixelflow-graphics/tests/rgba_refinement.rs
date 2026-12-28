@@ -1,7 +1,7 @@
 //! Integration tests for `pixelflow-graphics`'s refined RGBA primitives
 //! (`Channel`, `Byte`, `RgbaBytes`, `channel_from_byte`, `channel_to_byte`).
 
-use pixelflow_core::Lattice;
+use pixelflow_core::{Bits, Cost, Kernel, Lattice, contraction, inner_product};
 use pixelflow_graphics::Rgba8;
 use pixelflow_graphics::colors::{Byte, Channel, Rgba, RgbaBytes, channel_from_byte, channel_to_byte};
 
@@ -35,4 +35,40 @@ fn certified_channel_conversions_stay_within_half_step() {
             "channel_to_byte({c}) = {q}, expected {b}"
         );
     }
+}
+
+#[test]
+fn generic_inner_product_across_semirings_and_packed_rgba_luma() {
+    // 1. Real inner product: Σ_{k=0..4} (k + 1) * 2 = 2 + 4 + 6 + 8 = 20.
+    let real = inner_product::<contraction::Real>(
+        4,
+        |k| k.add(&Kernel::constant(1.0)),
+        |_| Kernel::constant(2.0),
+    );
+    assert_eq!(Lattice::eval_at(&real, 0.0, 0.0), 20.0);
+
+    // 2. Tropical (MinPlus) inner product: min_{k=0..3} (10 + k + 5) = 15.
+    let tropical = inner_product::<contraction::MinPlus>(
+        3,
+        |k| k.add(&Kernel::constant(10.0)).trunc_to_int().cost(),
+        |_| Cost::constant(5),
+    );
+    assert_eq!(Lattice::eval_at(&tropical.bits().into_kernel(), 0.0, 0.0).to_bits(), 15);
+
+    // 3. Packed unsigned 8-bit dot product (`UDOT`): Rec. 709 luma of packed RgbaBytes
+    //    with fixed-point weights [54, 184, 18, 0] (sum = 256).
+    let px = Rgba8::from(RgbaBytes {
+        r: Byte::of(100),
+        g: Byte::of(200),
+        b: Byte::of(50),
+        a: Byte::of(255),
+    });
+    let weights = u32::from_le_bytes([54, 184, 18, 0]);
+    let luma_256 = inner_product::<contraction::DotUnsigned>(
+        1,
+        |_| Bits::constant(px.0),
+        |_| Bits::constant(weights),
+    );
+    let raw = Lattice::eval_at(&luma_256.bits().into_kernel(), 0.0, 0.0).to_bits();
+    assert_eq!(raw, 100 * 54 + 200 * 184 + 50 * 18);
 }
