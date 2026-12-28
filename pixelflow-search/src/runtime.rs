@@ -343,11 +343,33 @@ enum Linkage {
     Calls(tiles::invocation::Protocol),
 }
 
+/// A term paired with an optional precomputed [`Canonical`] derived from
+/// the exact same IR value.
+#[derive(Clone, Copy)]
+struct BoundTerm<'a> {
+    term: Term<'a>,
+    canonical: Option<&'a Canonical>,
+}
+
+impl<'a> BoundTerm<'a> {
+    fn new(term: Term<'a>) -> Self {
+        Self {
+            term,
+            canonical: None,
+        }
+    }
+
+    fn from_kernel(kernel: &'a Kernel) -> Self {
+        let term = kernel.term();
+        let canonical = (!term.node().names_a_kernel()).then(|| &kernel.link_signature().expanded);
+        Self { term, canonical }
+    }
+}
+
 struct Callees<'a> {
     linkage: Linkage,
     model: &'a SearchModel,
     oracle: Option<&'a dyn tiles::invocation::LinkOracle>,
-    canonical: Option<&'a Canonical>,
 }
 
 impl Default for Callees<'_> {
@@ -362,7 +384,6 @@ impl<'a> Callees<'a> {
             model,
             linkage: Linkage::Flat,
             oracle: None,
-            canonical: None,
         }
     }
 
@@ -371,16 +392,20 @@ impl<'a> Callees<'a> {
         self
     }
 
-    fn with_canonical(mut self, canonical: Option<&'a Canonical>) -> Self {
-        self.canonical = canonical;
-        self
-    }
-
     fn optimize(
         &mut self,
         term: Term<'_>,
         shape: LatticeShape,
     ) -> Result<(ExprArena, ExprId), OptimizationError> {
+        self.optimize_bound(BoundTerm::new(term), shape)
+    }
+
+    fn optimize_bound(
+        &mut self,
+        input: BoundTerm<'_>,
+        shape: LatticeShape,
+    ) -> Result<(ExprArena, ExprId), OptimizationError> {
+        let term = input.term;
         check_no_differentiated_opaque(term, self.oracle)?;
         // A bare identity alias is the complete program. There is no caller
         // operation to move across its boundary. Optimize its definition once —
@@ -396,6 +421,8 @@ impl<'a> Callees<'a> {
                 let root = arena.push_ref(k.clone());
                 return Ok((arena, root));
             }
+            // Recursing into another term drops any cached canonical form from
+            // the outer input.
             return self
                 .optimize(k.kernel().term(), shape)
                 .map_err(|error| match error {
@@ -411,11 +438,10 @@ impl<'a> Callees<'a> {
         if let Some(result) = tiles::frame(term, shape, self) {
             return result;
         }
-        Program::of_with_oracle(term, self.oracle)?.optimize(
+        Program::of_bound_with_oracle(input, self.oracle)?.optimize(
             Run::new(shape, saturated_for)
                 .with_search(self.model)
-                .with_oracle(self.oracle)
-                .with_canonical(self.canonical),
+                .with_oracle(self.oracle),
         )
     }
 }
@@ -631,10 +657,9 @@ pub fn optimize_columns(
 /// a single build. Ordinary extraction depends only on the traversal.
 /// Product reductions also depend on the requested vector width.
 pub struct RowSearch<'a> {
-    term: Term<'a>,
+    input: BoundTerm<'a>,
     model: &'a SearchModel,
     oracle: Option<&'a dyn tiles::invocation::LinkOracle>,
-    canonical: Option<&'a Canonical>,
     shape: LatticeShape,
     ordinary: Option<Arc<(ExprArena, ExprId)>>,
 }
@@ -644,21 +669,25 @@ impl<'a> RowSearch<'a> {
     #[must_use]
     pub fn new(term: Term<'a>, shape: LatticeShape) -> Self {
         Self {
-            term,
+            input: BoundTerm::new(term),
             shape,
             model: SearchModel::production(),
             oracle: None,
-            canonical: None,
             ordinary: None,
         }
     }
 
-    /// Supply a precomputed [`Canonical`] key for `term` so runtime optimization
-    /// does not re-serialize the same term.
+    /// Search a finished [`Kernel`], deriving both the term and its cached
+    /// canonical form from the same IR value when the kernel is flat.
     #[must_use]
-    pub fn with_canonical(mut self, canonical: &'a Canonical) -> Self {
-        self.canonical = Some(canonical);
-        self
+    pub fn for_kernel(kernel: &'a Kernel, shape: LatticeShape) -> Self {
+        Self {
+            input: BoundTerm::from_kernel(kernel),
+            shape,
+            model: SearchModel::production(),
+            oracle: None,
+            ordinary: None,
+        }
     }
 
     /// Supply a [`LinkOracle`](tiles::invocation::LinkOracle) providing ABI
@@ -704,7 +733,7 @@ impl<'a> RowSearch<'a> {
     /// Whether the original caller contains a named application or reference.
     #[must_use]
     pub fn row_kind(&self) -> interactions::RowKind {
-        if self.term.node().names_a_kernel() {
+        if self.input.term.node().names_a_kernel() {
             interactions::RowKind::Named
         } else {
             interactions::RowKind::Anonymous
@@ -716,9 +745,9 @@ impl<'a> RowSearch<'a> {
     /// domain in its witness, so let each shape choose that path separately.
     #[must_use]
     pub fn can_share_bands(&self, lanes: Option<NonZeroU32>) -> bool {
-        !self.term.has_precision()
+        !self.input.term.has_precision()
             && self.model.fixed_row_policy()
-            && (lanes.is_none() || product_trips(self.term).is_none())
+            && (lanes.is_none() || product_trips(self.input.term).is_none())
     }
 
     /// The shape used for extraction and emission.
@@ -789,7 +818,7 @@ impl<'a> RowSearch<'a> {
         target: RowTarget,
         layouts: impl FnMut(&ColumnProgram, &SearchModel) -> Result<Vec<LaneLayout<L>>, E>,
     ) -> Result<RowSelection<L>, E> {
-        if self.term.has_precision() {
+        if self.input.term.has_precision() {
             return self.extract_precision(target, layouts);
         }
         Ok(RowSelection {
@@ -825,9 +854,8 @@ impl<'a> RowSearch<'a> {
                 model,
                 linkage: Linkage::Calls(abi),
                 oracle: self.oracle,
-                canonical: self.canonical,
             };
-            let term = callees.optimize(self.term, self.shape)?;
+            let term = callees.optimize_bound(self.input, self.shape)?;
             return Ok(ColumnProgram {
                 term: Arc::new(term),
                 product: None,
@@ -835,7 +863,7 @@ impl<'a> RowSearch<'a> {
         }
         let lanes = target.lanes;
         if target.product
-            && let Some(trips) = product_trips(self.term)
+            && let Some(trips) = product_trips(self.input.term)
         {
             let [width, height] = self.shape.extent();
             if model.search_columns(crate::egraph::decision::columns::Inputs {
@@ -846,7 +874,7 @@ impl<'a> RowSearch<'a> {
                 trips: trips.into(),
                 ready: self.ordinary.is_some().into(),
             }) {
-                return products(self.term, self.shape, lanes, model);
+                return products(self.input, self.shape, lanes, model);
             }
         }
         let term = match &self.ordinary {
@@ -855,8 +883,7 @@ impl<'a> RowSearch<'a> {
                 let term = Arc::new(
                     Callees::new(model)
                         .with_oracle(self.oracle)
-                        .with_canonical(self.canonical)
-                        .optimize(self.term, self.shape)?,
+                        .optimize_bound(self.input, self.shape)?,
                 );
                 // Model changes clear this slot. A callback has no stable
                 // identity, so it must never populate the slot or mark it ready.
@@ -891,22 +918,29 @@ fn product_trips(term: Term<'_>) -> Option<u64> {
 }
 
 fn products(
-    term: Term<'_>,
+    input: BoundTerm<'_>,
     shape: LatticeShape,
     lanes: NonZeroU32,
     model: &SearchModel,
 ) -> Result<ColumnProgram, OptimizationError> {
     let job = Job {
-        term,
-        canonical: None,
+        term: input.term,
+        canonical: input.canonical,
         leaves: &BTreeMap::new(),
         alternatives: &[],
     };
-    let canon = term.canonical();
+    let owned_canon;
+    let canon = match input.canonical {
+        Some(canon) => canon,
+        None => {
+            owned_canon = input.term.canonical();
+            &owned_canon
+        }
+    };
     let mut optimizer = runtime_optimizer(shape)
         .model(model)
         .rules(RuleSet::products());
-    let obtained = saturated_for(&job, &canon, &mut optimizer)
+    let obtained = saturated_for(&job, canon, &mut optimizer)
         .map_err(|reason| OptimizationError::Admission { unit: None, reason })?;
     let saturated = &obtained.saturated;
     let problem = saturated.frozen.problem();
@@ -915,7 +949,7 @@ fn products(
         .walk
         .as_ref()
         .and_then(|walk| walk.choose(problem, &selected, &optimizer, lanes.get()));
-    let (arena, root) = job.materialize(&obtained, &canon, selected);
+    let (arena, root) = job.materialize(&obtained, canon, selected);
     let linked = pixelflow_ir::passes::lower_dwrt_owned(&arena, root)
         .map_err(OptimizationError::Derivative)?;
     Ok(ColumnProgram {
@@ -963,8 +997,9 @@ struct Program<'a> {
 /// A term the unit walk reads, and whose it is: the caller's, a kernel's own,
 /// or an open arena a pass built because it had to change the term.
 enum Held<'a> {
-    /// The caller's term, read in place.
-    Borrowed(Term<'a>),
+    /// The caller's term, read in place, with any cached canonical form derived
+    /// from the same IR value.
+    Borrowed(BoundTerm<'a>),
     /// A referent the store resolved, read through its own layout.
     Kernel(Kernel),
     /// What `with_differentiated_refs_linked` made of a term it changed.
@@ -976,10 +1011,17 @@ enum Held<'a> {
 impl Held<'_> {
     fn term(&self) -> Term<'_> {
         match self {
-            Held::Borrowed(term) => *term,
+            Held::Borrowed(bound) => bound.term,
             Held::Kernel(kernel) => kernel.term(),
             Held::Owned(arena, root) => arena.term(*root),
             Held::Opaque => panic!("cannot inspect IR body of an opaque unit"),
+        }
+    }
+
+    fn canonical(&self) -> Option<&Canonical> {
+        match self {
+            Held::Borrowed(bound) => bound.canonical,
+            Held::Kernel(_) | Held::Owned(..) | Held::Opaque => None,
         }
     }
 }
@@ -995,20 +1037,22 @@ struct Unit {
 impl<'a> Program<'a> {
     #[cfg(test)]
     fn of(term: Term<'a>) -> Self {
-        Self::of_with_oracle(term, None).expect("unit walk without oracle cannot hit OpaqueRef")
+        Self::of_bound_with_oracle(BoundTerm::new(term), None)
+            .expect("unit walk without oracle cannot hit OpaqueRef")
     }
 
-    fn of_with_oracle(
-        term: Term<'a>,
+    fn of_bound_with_oracle(
+        input: BoundTerm<'a>,
         oracle: Option<&dyn tiles::invocation::LinkOracle>,
     ) -> Result<Self, OptimizationError> {
+        let term = input.term;
         check_no_differentiated_opaque(term, oracle)?;
         let mut units = BTreeMap::new();
         let mut applied = BTreeMap::new();
         let mut opaque = std::collections::BTreeSet::new();
         if !term.node().names_a_kernel() {
             return Ok(Self {
-                outer: Held::Borrowed(term),
+                outer: Held::Borrowed(input),
                 units,
                 applied,
                 opaque,
@@ -1016,7 +1060,7 @@ impl<'a> Program<'a> {
         }
         let outer = match with_differentiated_refs_linked(term, &mut applied) {
             Some((arena, root)) => Held::Owned(arena, root),
-            None => Held::Borrowed(term),
+            None => Held::Borrowed(BoundTerm::new(term)),
         };
         let mut pending = refs_reachable(outer.term());
         while let Some(referent) = pending.pop() {
@@ -1104,9 +1148,7 @@ impl<'a> Program<'a> {
             .collect();
         let outer = Job {
             term: self.outer.term(),
-            canonical: matches!(self.outer, Held::Borrowed(_))
-                .then_some(run.canonical)
-                .flatten(),
+            canonical: self.outer.canonical(),
             alternatives: &[],
             leaves: &leaves,
         };
@@ -1401,7 +1443,6 @@ struct Run<'a> {
     shape: LatticeShape,
     model: &'a SearchModel,
     oracle: Option<&'a dyn tiles::invocation::LinkOracle>,
-    canonical: Option<&'a Canonical>,
     saturate: Saturate,
     workers: NonZeroUsize,
 }
@@ -1425,11 +1466,6 @@ impl<'a> Run<'a> {
         self
     }
 
-    fn with_canonical(mut self, canonical: Option<&'a Canonical>) -> Self {
-        self.canonical = canonical;
-        self
-    }
-
     /// A run with as many workers as the host has threads — one where the
     /// host cannot say, which costs time and nothing else, since the worker
     /// count cannot reach the result ([`Run::each`]).
@@ -1438,7 +1474,6 @@ impl<'a> Run<'a> {
             shape,
             model: SearchModel::production(),
             oracle: None,
-            canonical: None,
             saturate,
             workers: available_workers(),
         }
@@ -2459,7 +2494,6 @@ mod tests {
                     shape,
                     model: SearchModel::production(),
                     oracle: None,
-                    canonical: None,
                     saturate: saturate_fresh,
                     workers: NonZeroUsize::new(workers).expect("a worker"),
                 })
@@ -4329,5 +4363,80 @@ mod production_equivalence {
             job.restore_names(&obtained.saturated, &canon, extracted, eroot);
         assert_eq!(restored.len(), len_before);
         assert_eq!(restored_root, eroot);
+    }
+
+    #[test]
+    fn for_kernel_binds_canonical_cache_key_in_both_orders() {
+        let shape = LatticeShape::new([16, 16]);
+        let canonical_of =
+            |optimized: &(ExprArena, ExprId)| optimized.0.term(optimized.1).canonical();
+
+        // Warm-hit order: warm the cache with `a`, then search `b` at the same
+        // shape and model via `RowSearch::for_kernel`.
+        let a = Kernel::x().add(&Kernel::constant(113.25));
+        let b = Kernel::x().add(&Kernel::constant(227.5));
+        let opt_a = RowSearch::for_kernel(&a, shape)
+            .extract(None)
+            .expect("optimize a");
+        let opt_b = RowSearch::for_kernel(&b, shape)
+            .extract(None)
+            .expect("optimize b");
+        let opt_a_again = RowSearch::for_kernel(&a, shape)
+            .extract(None)
+            .expect("optimize a on warm hit");
+        assert_eq!(canonical_of(&opt_a.term), a.term().canonical());
+        assert_eq!(canonical_of(&opt_b.term), b.term().canonical());
+        assert_eq!(canonical_of(&opt_a_again.term), a.term().canonical());
+
+        // Cold-miss order (reverse): search `d` first on a cold cache, then `c`.
+        let c = Kernel::x().add(&Kernel::constant(331.25));
+        let d = Kernel::x().add(&Kernel::constant(443.5));
+        let opt_d = RowSearch::for_kernel(&d, shape)
+            .extract(None)
+            .expect("optimize d on cold miss");
+        let opt_c = RowSearch::for_kernel(&c, shape)
+            .extract(None)
+            .expect("optimize c");
+        assert_eq!(canonical_of(&opt_d.term), d.term().canonical());
+        assert_eq!(canonical_of(&opt_c.term), c.term().canonical());
+
+        // Recursive `Ref` alias drops any outer cached canonical in both cache
+        // orders: warm-hit order first.
+        let inner_e = Kernel::x().add(&Kernel::constant(557.25));
+        let inner_f = Kernel::x().add(&Kernel::constant(661.5));
+        let alias_f = inner_f.by_ref();
+        let _ = RowSearch::for_kernel(&inner_e, shape)
+            .extract(None)
+            .expect("warm inner_e");
+        let via_alias_f = Callees::default()
+            .optimize_bound(
+                BoundTerm {
+                    term: alias_f.term(),
+                    canonical: Some(&inner_e.link_signature().expanded),
+                },
+                shape,
+            )
+            .expect("optimize alias_f");
+        assert_eq!(canonical_of(&via_alias_f), inner_f.term().canonical());
+
+        // Cold-miss order for recursive `Ref`: inserting `alias_h` with an
+        // outer canonical from `inner_g` must not poison `inner_g`'s cache key.
+        let inner_g = Kernel::x().add(&Kernel::constant(773.25));
+        let inner_h = Kernel::x().add(&Kernel::constant(887.5));
+        let alias_h = inner_h.by_ref();
+        let via_alias_h = Callees::default()
+            .optimize_bound(
+                BoundTerm {
+                    term: alias_h.term(),
+                    canonical: Some(&inner_g.link_signature().expanded),
+                },
+                shape,
+            )
+            .expect("optimize alias_h on cold miss");
+        let opt_g = RowSearch::for_kernel(&inner_g, shape)
+            .extract(None)
+            .expect("optimize inner_g after alias_h");
+        assert_eq!(canonical_of(&via_alias_h), inner_h.term().canonical());
+        assert_eq!(canonical_of(&opt_g.term), inner_g.term().canonical());
     }
 }

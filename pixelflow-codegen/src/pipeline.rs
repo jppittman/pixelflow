@@ -191,11 +191,8 @@ impl crate::jit_cache::Cpu {
         shape: LatticeShape,
     ) -> Result<CompileResult, CompileError> {
         let link = &kernel.link_signature().expanded;
-        let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape)
+        let mut search = pixelflow_search::runtime::RowSearch::for_kernel(kernel, shape)
             .with_oracle(crate::linker::LinkRegistry::global());
-        if !kernel.term().node().names_a_kernel() {
-            search = search.with_canonical(link);
-        }
         let (machine, tables) = rows_machine(isa::target(), &mut search, link)?;
         let mut result = machine.load()?;
         result.code.tables = tables;
@@ -390,7 +387,7 @@ impl crate::jit_cache::Cpu {
         let target = isa::target();
         let abi = &kernel.link_signature().expanded;
         let search =
-            RowSearch::new(kernel.term(), shape).with_oracle(crate::linker::LinkRegistry::global());
+            RowSearch::for_kernel(kernel, shape).with_oracle(crate::linker::LinkRegistry::global());
         let kind = search.row_kind();
         let local;
         let rows;

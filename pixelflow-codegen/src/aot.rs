@@ -133,7 +133,7 @@ impl std::error::Error for AotError {}
 /// On a zero extent, which has no sample to compute.
 pub fn compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Artifact, AotError> {
     let shape = LatticeShape::new(extent);
-    let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape)
+    let mut search = pixelflow_search::runtime::RowSearch::for_kernel(kernel, shape)
         .with_oracle(crate::linker::LinkRegistry::global());
     let tiers = Isa::ALL
         .into_iter()
