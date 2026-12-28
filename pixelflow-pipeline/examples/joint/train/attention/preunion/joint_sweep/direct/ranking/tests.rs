@@ -1,7 +1,7 @@
 use super::*;
 use pixelflow_search::egraph::native::{Limits, Saturation, all_rules, fold_rules};
 
-const ADDED: [&str; 5] = [
+const FRAME_RULES: [&str; 5] = [
     "subtract-self",
     "subtract-zero",
     "add-difference",
@@ -22,16 +22,21 @@ fn extending_the_roster_preserves_every_historical_gate_by_name() {
     let current = Rank::load(&dir);
     let mut historical = all_rules();
     historical.extend(fold_rules());
-    historical.retain(|r| !ADDED.contains(&r.name()));
+    historical.retain(|r| !FRAME_RULES.contains(&r.name()) && r.name() != "neg-fma-fusion");
     let old = RuleSet::new(historical);
     assert_eq!(
         saved.format,
         format!("pixel64-v2/{}/member-port-v1", old.fingerprint())
     );
-    assert_eq!(saved.vocabulary, current.vocabulary);
+    assert!(current.vocabulary.starts_with(&saved.vocabulary));
+    assert_eq!(
+        &current.vocabulary[saved.vocabulary.len()..],
+        ["323=NegMulAdd"]
+    );
     assert_eq!(saved.gates.len(), old.len());
     assert_eq!(saved.labels.len(), old.len());
-    assert_eq!(old.len() + ADDED.len(), current.labels.len());
+    let unfitted = FRAME_RULES.into_iter().chain(["neg-fma-fusion"]);
+    assert_eq!(old.len() + unfitted.clone().count(), current.labels.len());
     for i in old.indices() {
         let label = &saved.labels[i.get()];
         assert_eq!(*label, old.label_of(i.get()).unwrap());
@@ -43,7 +48,7 @@ fn extending_the_roster_preserves_every_historical_gate_by_name() {
             "{name}"
         );
     }
-    for label in ADDED.into_iter().chain(["pair-folds"]) {
+    for label in unfitted.chain(["pair-folds"]) {
         let (name, gate) = current.row(RuleId::from_label(label));
         assert_eq!(name, label);
         assert!(gate.is_none(), "{name} was never fitted");
@@ -62,9 +67,9 @@ fn a_reordered_subset_gets_neutral_scores_and_its_own_trace_labels() {
     for trace in [false, true] {
         let mut rank = Rank::load(&checkpoint());
         let mut subset = all_rules();
-        subset.retain(|r| ADDED.contains(&r.name()));
+        subset.retain(|r| FRAME_RULES.contains(&r.name()));
         subset.reverse();
-        assert_eq!(subset.len(), ADDED.len());
+        assert_eq!(subset.len(), FRAME_RULES.len());
         let mut graph = Saturation::over(RuleSet::new(subset));
         let [x, y] = [0, 1].map(|i| graph.add(ENode::Var(i)));
         let zero = graph.add(ENode::constant(0.0));
@@ -88,7 +93,7 @@ fn a_reordered_subset_gets_neutral_scores_and_its_own_trace_labels() {
         graph.saturate_budgeted(Limits {
             iterations: 1,
             minted: 32,
-            applications: Some(ADDED.len() as u64),
+            applications: Some(FRAME_RULES.len() as u64),
         });
         for (site, value) in [
             (diff, zero),
@@ -101,8 +106,8 @@ fn a_reordered_subset_gets_neutral_scores_and_its_own_trace_labels() {
         }
         if let Some(counts) = counts {
             let rows = counts.lock().unwrap();
-            assert_eq!(rows.len(), ADDED.len());
-            for name in ADDED {
+            assert_eq!(rows.len(), FRAME_RULES.len());
+            for name in FRAME_RULES {
                 assert_eq!(rows[name], [1, 0, 0, 0], "{name}");
             }
         }

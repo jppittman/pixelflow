@@ -509,10 +509,10 @@ pub fn resident_step(length: u32, limit: u32) -> u32 {
         let scale = arena.push_const(step as f32);
         let q = arena.push_binary(OpKind::Div, x, scale);
         let bucket = arena.push_unary(OpKind::Floor, q);
-        if let Some((_, size)) =
+        if let Some(part) =
             applications::partition(arena.at(bucket), variance::Variance::X, [length, 1])
         {
-            return size;
+            return part.step;
         }
     }
     limit
