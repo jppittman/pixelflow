@@ -186,6 +186,7 @@ pub(in crate::representation) fn direct(
         encoding: Encoding::Binary32,
         error: (1, 1024),
         max_magnitude: u64::MAX,
+        signedness: pixelflow_ir::requirement::Signedness::Signed,
     })
 }
 

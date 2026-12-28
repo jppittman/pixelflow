@@ -4,7 +4,7 @@
 use pixelflow_ir::{
     Binder, Bound, ExprArena, ExprData, ExprId, KnownRange, Lit, Node, OpKind as O,
     dyadic::Dyadic,
-    requirement::{Domain, Requirement},
+    requirement::{Domain, Requirement, Signedness},
 };
 use std::collections::BTreeMap;
 
@@ -35,6 +35,50 @@ pub struct Selection {
     /// Proven upper bound on the integer magnitude (in units of `2^-frac` for
     /// `Fixed`, or integer units for `Binary32`).
     pub max_magnitude: u64,
+    /// Signedness of the proven output range.
+    pub signedness: Signedness,
+}
+
+impl Selection {
+    /// Narrowest packed integer encoding (`u1`, `u4`/`i4` nibble, `u8`/`i8`,
+    /// `u16`/`i16`) certified by this selection when it is an exact integer
+    /// (`Fixed { fractional_bits: 0 }`).
+    #[must_use]
+    pub const fn packed_encoding(&self) -> Option<Encoding> {
+        if !matches!(self.encoding, Encoding::Fixed { fractional_bits: 0 }) {
+            return None;
+        }
+        let bits = match self.signedness {
+            Signedness::Unsigned => {
+                if self.max_magnitude <= 1 {
+                    1
+                } else if self.max_magnitude <= 15 {
+                    4
+                } else if self.max_magnitude <= 255 {
+                    8
+                } else if self.max_magnitude <= 65_535 {
+                    16
+                } else {
+                    return None;
+                }
+            }
+            Signedness::Signed => {
+                if self.max_magnitude <= 7 {
+                    4
+                } else if self.max_magnitude <= 127 {
+                    8
+                } else if self.max_magnitude <= 32_767 {
+                    16
+                } else {
+                    return None;
+                }
+            }
+        };
+        Some(Encoding::Packed {
+            bits,
+            signedness: self.signedness,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -445,6 +489,20 @@ fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Sele
         return Err("absolute error bound exceeded");
     }
     let root = decode(&mut a, x.id, x.frac);
+    let all_unsigned = req.inputs.iter().all(|d| match *d {
+        Domain::Count(_) => true,
+        Domain::Real([lo, _]) => lo >= 0.0,
+    }) && src.dag().iter().all(|n| match n.get() {
+        ExprData::Op(O::Sub | O::Neg) => false,
+        ExprData::Const(Lit::Real(v)) => *v >= 0.0,
+        ExprData::Const(Lit::Int(v)) => *v >= 0,
+        _ => true,
+    });
+    let signedness = if all_unsigned {
+        Signedness::Unsigned
+    } else {
+        Signedness::Signed
+    };
     Ok(Selection {
         arena: a,
         root,
@@ -453,6 +511,7 @@ fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Sele
         },
         error: (err, 1u64 << (x.frac + 1)),
         max_magnitude: x.mag,
+        signedness,
     })
 }
 
@@ -545,6 +604,7 @@ fn native(src: &ExprArena, root: ExprId, req: &Requirement) -> Option<Selection>
         encoding: Encoding::Binary32,
         error: (result.err, 1 << 23),
         max_magnitude: result.mag,
+        signedness: Signedness::Signed,
     })
 }
 
@@ -600,7 +660,7 @@ pub fn defer(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<(ExprAr
         if seen.insert(id) {
             kids.push(id);
             alternatives.push(Certificate {
-                encoding: c.encoding,
+                encoding: c.packed_encoding().unwrap_or(c.encoding),
                 error: c.error,
             });
         }
@@ -687,6 +747,7 @@ fn candidates(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<Vec<Se
                         encoding: c.encoding,
                         error: c.error,
                         max_magnitude: c.max_magnitude,
+                        signedness: c.signedness,
                     });
                     c.root = routed;
                 }
@@ -797,5 +858,43 @@ mod tests {
         let exact = select_with(&a, add, &req, word).unwrap();
         assert_eq!(exact.encoding, Encoding::Fixed { fractional_bits: 0 });
         assert_eq!(exact.error.0, 0);
+    }
+
+    #[test]
+    fn defer_certifies_nibble_and_u8_packed_encodings_from_range_bounds() {
+        let mut a = ExprArena::new();
+        let slot = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let x = a.push_uniform(slot);
+        let sum = a.push_binary(O::Add, x, x);
+
+        let inspect = |hi: u32| {
+            let req = Requirement {
+                inputs: vec![Domain::Count([0, hi])],
+                scheduled: 0,
+                abs_error: (1, 1.try_into().unwrap()),
+            };
+            let (arena, root) = defer(&a, sum, &req).unwrap();
+            let ExprData::Precision(p) = arena.at(root).get() else {
+                panic!("expected Precision node");
+            };
+            p.alternatives
+                .iter()
+                .map(|c| c.encoding)
+                .collect::<Vec<_>>()
+        };
+
+        // 0..=5 doubled -> 0..=10 -> certified 4-bit unsigned nibble (8 per word).
+        assert!(inspect(5).contains(&Encoding::Packed {
+            bits: 4,
+            signedness: Signedness::Unsigned,
+        }));
+        // 0..=120 doubled -> 0..=240 -> certified 8-bit unsigned byte (4 per word).
+        assert!(inspect(120).contains(&Encoding::Packed {
+            bits: 8,
+            signedness: Signedness::Unsigned,
+        }));
     }
 }
