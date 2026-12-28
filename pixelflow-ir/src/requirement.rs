@@ -22,6 +22,163 @@ pub struct Requirement {
     pub abs_error: (u64, NonZeroU64),
 }
 
+/// Whether a packed integer encoding is unsigned (`0..=2^bits - 1`) or
+/// two's-complement signed (`-2^(bits-1)..=2^(bits-1) - 1`).
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum Signedness {
+    Unsigned,
+    Signed,
+}
+
+/// Semantic range and error contract for one scalar output channel.
+///
+/// The compiler derives the tightest legal storage/compute width from
+/// `[min, max]` and `abs_error`: for example `0..=10` packs into 4-bit nibbles
+/// (8 per 32-bit word, directly indexable into `Lookup` / NEON `TBL`),
+/// `0..=255` packs into `u8` (4 per word, e.g. `Rgba8` / `UDOT`), and
+/// `-128..=127` packs into `i8` (`SDOT`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ChannelSpec {
+    /// Inclusive lower bound of legal outputs.
+    pub min: i64,
+    /// Inclusive upper bound of legal outputs.
+    pub max: i64,
+    /// Maximum absolute output error as an exact rational `(num, den)`.
+    pub abs_error: (u64, NonZeroU64),
+}
+
+impl ChannelSpec {
+    /// Signedness implied by the output range.
+    #[must_use]
+    pub const fn signedness(&self) -> Signedness {
+        if self.min < 0 {
+            Signedness::Signed
+        } else {
+            Signedness::Unsigned
+        }
+    }
+
+    /// Smallest power-of-two packed bit width (`1`, `4`, `8`, `16`, or `32`)
+    /// that holds every integer in `[self.min, self.max]`.
+    #[must_use]
+    pub const fn packed_bits(&self) -> u8 {
+        match self.signedness() {
+            Signedness::Unsigned => {
+                if self.max <= 1 {
+                    1
+                } else if self.max <= 15 {
+                    4
+                } else if self.max <= 255 {
+                    8
+                } else if self.max <= 65_535 {
+                    16
+                } else {
+                    32
+                }
+            }
+            Signedness::Signed => {
+                if self.min >= -8 && self.max <= 7 {
+                    4
+                } else if self.min >= -128 && self.max <= 127 {
+                    8
+                } else if self.min >= -32_768 && self.max <= 32_767 {
+                    16
+                } else {
+                    32
+                }
+            }
+        }
+    }
+
+    /// How many channels of this width pack into one 32-bit word (`32 / bits`).
+    #[must_use]
+    pub const fn lanes_per_word(&self) -> u32 {
+        32 / (self.packed_bits() as u32)
+    }
+
+    /// Tightest `Encoding` for an exact integral output satisfying this spec.
+    #[must_use]
+    pub const fn packed_encoding(&self) -> Encoding {
+        let bits = self.packed_bits();
+        if bits < 32 {
+            Encoding::Packed {
+                bits,
+                signedness: self.signedness(),
+            }
+        } else {
+            Encoding::Fixed { fractional_bits: 0 }
+        }
+    }
+
+    /// Maximum unsigned magnitude representable by `self.packed_bits()`.
+    #[must_use]
+    pub const fn max_magnitude(&self) -> u64 {
+        let lo = self.min.unsigned_abs();
+        let hi = self.max.unsigned_abs();
+        if lo > hi { lo } else { hi }
+    }
+}
+
+/// Type-class declaring the semantic output contract of a kernel's result.
+///
+/// Users name a semantic type (`Rgba8`, `Nibble`, `SignedByte`, `Unorm16`)
+/// instead of raw machine widths; the compiler derives legal packed encodings
+/// (`u4` nibble, `u8`, `i8`, `u16`, `Fixed`, `Binary32`) and picks the
+/// cheapest certified one for the active target.
+pub trait OutputType {
+    /// Per-channel range and error contracts.
+    const CHANNELS: &'static [ChannelSpec];
+}
+
+const ONE: NonZeroU64 = match NonZeroU64::new(1) {
+    Some(v) => v,
+    None => unreachable!(),
+};
+
+/// Four 8-bit unsigned color channels (`0..=255`, tolerance `1`): packs 4
+/// channels into one 32-bit word (`u8` / `UDOT` / `UQADD`).
+pub struct Rgba8;
+impl OutputType for Rgba8 {
+    const CHANNELS: &'static [ChannelSpec] = &[
+        ChannelSpec { min: 0, max: 255, abs_error: (1, ONE) },
+        ChannelSpec { min: 0, max: 255, abs_error: (1, ONE) },
+        ChannelSpec { min: 0, max: 255, abs_error: (1, ONE) },
+        ChannelSpec { min: 0, max: 255, abs_error: (1, ONE) },
+    ];
+}
+
+/// Small unsigned integer (`0..=15`, exact): packs 8 nibbles per 32-bit word
+/// and indexes directly into 16-entry `Lookup` / NEON `TBL` tables.
+pub struct Nibble;
+impl OutputType for Nibble {
+    const CHANNELS: &'static [ChannelSpec] = &[ChannelSpec {
+        min: 0,
+        max: 15,
+        abs_error: (1, ONE),
+    }];
+}
+
+/// Signed byte (`-128..=127`, tolerance `1`): packs 4 bytes per word (`SDOT`).
+pub struct SignedByte;
+impl OutputType for SignedByte {
+    const CHANNELS: &'static [ChannelSpec] = &[ChannelSpec {
+        min: -128,
+        max: 127,
+        abs_error: (1, ONE),
+    }];
+}
+
+/// 16-bit unsigned normalized integer (`0..=65535`, tolerance `1`): packs 2
+/// halfwords per word (NEON `AddH`/`SubH`/`Umull`).
+pub struct Unorm16;
+impl OutputType for Unorm16 {
+    const CHANNELS: &'static [ChannelSpec] = &[ChannelSpec {
+        min: 0,
+        max: 65_535,
+        abs_error: (1, ONE),
+    }];
+}
+
 /// Representation of a certified scalar before its boundary conversion.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum Encoding {
@@ -31,6 +188,15 @@ pub enum Encoding {
     Fixed {
         /// Bits below the binary point.
         fractional_bits: u32,
+    },
+    /// Narrow packed integer (`bits` in `{1, 4, 8, 16}`): enables multi-lane
+    /// packing inside a 32-bit word (e.g. 4-bit nibbles for `TBL`, `u8`/`i8`
+    /// for `UDOT`/`SDOT`, `u16`/`i16` for halfword ops).
+    Packed {
+        /// Storage width in bits (`1`, `4`, `8`, or `16`).
+        bits: u8,
+        /// Unsigned or two's-complement signed interpretation.
+        signedness: Signedness,
     },
 }
 
@@ -102,6 +268,14 @@ impl Precision {
                     out.push(1);
                     out.extend_from_slice(&fractional_bits.to_le_bytes());
                 }
+                Encoding::Packed { bits, signedness } => {
+                    out.push(2);
+                    out.push(bits);
+                    out.push(match signedness {
+                        Signedness::Unsigned => 0,
+                        Signedness::Signed => 1,
+                    });
+                }
             }
             out.extend_from_slice(&c.error.0.to_le_bytes());
             out.extend_from_slice(&c.error.1.to_le_bytes());
@@ -152,6 +326,19 @@ impl Precision {
                     [1] => Encoding::Fixed {
                         fractional_bits: u32::from_le_bytes(take(input)),
                     },
+                    [2] => {
+                        let [bits] = take(input);
+                        assert!(
+                            matches!(bits, 1 | 4 | 8 | 16),
+                            "invalid packed bit width {bits}"
+                        );
+                        let signedness = match take(input) {
+                            [0] => Signedness::Unsigned,
+                            [1] => Signedness::Signed,
+                            _ => panic!("unknown packed signedness"),
+                        };
+                        Encoding::Packed { bits, signedness }
+                    }
                     _ => panic!("unknown precision encoding"),
                 };
                 Certificate {
@@ -263,5 +450,60 @@ mod tests {
     #[should_panic(expected = "missing precision certificate")]
     fn refuses_partial_certificates() {
         proof().check(3);
+    }
+
+    #[test]
+    fn channel_specs_derive_nibble_byte_and_halfword_packing() {
+        let small = ChannelSpec {
+            min: 0,
+            max: 10,
+            abs_error: (1, ONE),
+        };
+        assert_eq!(small.packed_bits(), 4);
+        assert_eq!(small.lanes_per_word(), 8);
+        assert_eq!(
+            small.packed_encoding(),
+            Encoding::Packed {
+                bits: 4,
+                signedness: Signedness::Unsigned,
+            }
+        );
+
+        assert_eq!(Rgba8::CHANNELS.len(), 4);
+        assert_eq!(Rgba8::CHANNELS[0].packed_bits(), 8);
+        assert_eq!(Rgba8::CHANNELS[0].lanes_per_word(), 4);
+        assert_eq!(
+            Rgba8::CHANNELS[0].packed_encoding(),
+            Encoding::Packed {
+                bits: 8,
+                signedness: Signedness::Unsigned,
+            }
+        );
+
+        assert_eq!(
+            SignedByte::CHANNELS[0].packed_encoding(),
+            Encoding::Packed {
+                bits: 8,
+                signedness: Signedness::Signed,
+            }
+        );
+        assert_eq!(
+            Unorm16::CHANNELS[0].packed_encoding(),
+            Encoding::Packed {
+                bits: 16,
+                signedness: Signedness::Unsigned,
+            }
+        );
+
+        // Wire round-trip for Encoding::Packed.
+        let mut p = proof();
+        p.alternatives[0].encoding = Encoding::Packed {
+            bits: 4,
+            signedness: Signedness::Unsigned,
+        };
+        let mut bytes = Vec::new();
+        p.write(&mut bytes);
+        let mut rest = bytes.as_slice();
+        assert_eq!(Precision::read(&mut rest), p);
     }
 }

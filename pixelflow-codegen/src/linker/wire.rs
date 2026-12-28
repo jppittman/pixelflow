@@ -697,6 +697,18 @@ fn read_precision(cur: &mut Cursor<'_>, node_offset: usize) -> Result<Precision,
             1 => Encoding::Fixed {
                 fractional_bits: cur.read_u32()?,
             },
+            2 => {
+                let bits = cur.read_u8()?;
+                if !matches!(bits, 1 | 4 | 8 | 16) {
+                    return Err(invalid());
+                }
+                let signedness = match cur.read_u8()? {
+                    0 => pixelflow_ir::requirement::Signedness::Unsigned,
+                    1 => pixelflow_ir::requirement::Signedness::Signed,
+                    _ => return Err(invalid()),
+                };
+                Encoding::Packed { bits, signedness }
+            }
             _ => return Err(invalid()),
         };
         let p = cur.read_u64()?;
