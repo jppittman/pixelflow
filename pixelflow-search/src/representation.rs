@@ -456,39 +456,6 @@ fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Sele
     })
 }
 
-/// Select the cheapest certified representation for a typed output channel
-/// contract (`OutputType` + channel index). When the expression is proven
-/// integral (`fractional_bits == 0`) and its magnitude fits inside the
-/// channel's packed bit width (e.g. `0..=15` nibble, `0..=255` `u8`,
-/// `-128..=127` `i8`, `0..=65535` `u16`), the certificate records the tight
-/// `Encoding::Packed` width directly.
-///
-/// # Errors
-/// Propagates invalid domains and unsatisfied precision requirements.
-pub fn select_for_channel<T: pixelflow_ir::requirement::OutputType>(
-    src: &ExprArena,
-    root: ExprId,
-    channel: usize,
-    req: &Requirement,
-    price_of: impl Fn(O) -> usize,
-) -> Result<Selection> {
-    let spec = T::CHANNELS
-        .get(channel)
-        .ok_or("channel index out of range for OutputType")?;
-    let channel_req = Requirement {
-        inputs: req.inputs.clone(),
-        scheduled: req.scheduled,
-        abs_error: spec.abs_error,
-    };
-    let mut best = select_with(src, root, &channel_req, price_of)?;
-    if best.encoding == (Encoding::Fixed { fractional_bits: 0 })
-        && best.max_magnitude <= spec.max_magnitude()
-    {
-        best.encoding = spec.packed_encoding();
-    }
-    Ok(best)
-}
-
 // An integral enclosure holds both the real and rounded values. Every
 // endpoint through 2^24 is exactly representable, so monotone rounding
 // cannot move a result outside that enclosure. Errors use units of 2^-23.
@@ -830,49 +797,5 @@ mod tests {
         let exact = select_with(&a, add, &req, word).unwrap();
         assert_eq!(exact.encoding, Encoding::Fixed { fractional_bits: 0 });
         assert_eq!(exact.error.0, 0);
-    }
-
-    #[test]
-    fn output_type_certifies_nibble_and_rgba8_packing_and_refuses_overflow() {
-        use pixelflow_ir::requirement::{Nibble, Rgba8, Signedness};
-
-        let mut a = ExprArena::new();
-        let slot = a.declare_uniform(UniformDecl {
-            id: UniformIdentity::mint(),
-            default: None,
-        });
-        let x = a.push_uniform(slot);
-        let sum = a.push_binary(O::Add, x, x);
-        let word = |op: O| if op == O::Add { 1000 } else { op.default_cost() };
-
-        let req = |hi| Requirement {
-            inputs: vec![Domain::Count([0, hi])],
-            scheduled: 0,
-            abs_error: (1, 1.try_into().unwrap()),
-        };
-
-        // Input in 0..=5 -> sum in 0..=10 -> fits Nibble (4-bit unsigned, 8 per word).
-        let nib = select_for_channel::<Nibble>(&a, sum, 0, &req(5), word).unwrap();
-        assert_eq!(
-            nib.encoding,
-            Encoding::Packed {
-                bits: 4,
-                signedness: Signedness::Unsigned,
-            }
-        );
-
-        // Input in 0..=120 -> sum in 0..=240 -> fits Rgba8 channel (8-bit unsigned, 4 per word).
-        let r = select_for_channel::<Rgba8>(&a, sum, 0, &req(120), word).unwrap();
-        assert_eq!(
-            r.encoding,
-            Encoding::Packed {
-                bits: 8,
-                signedness: Signedness::Unsigned,
-            }
-        );
-
-        // Input in 0..=20 -> sum in 0..=40 -> exceeds Nibble (15), stays 32-bit Fixed.
-        let wide = select_for_channel::<Nibble>(&a, sum, 0, &req(20), word).unwrap();
-        assert_eq!(wide.encoding, Encoding::Fixed { fractional_bits: 0 });
     }
 }
