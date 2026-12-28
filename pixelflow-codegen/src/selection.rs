@@ -388,7 +388,7 @@ impl<B: Selection> Pass for Select<B> {
                 selector.splats.insert(k, s);
             }
         }
-        selector.scope(Scope::Body, None)?;
+        selector.scope(Scope::Body, &[])?;
         Ok(selector.b.finish(selector.scheduled, selector.batches))
     }
 }
@@ -471,33 +471,11 @@ impl<B: Selection> Frame<B> {
 }
 
 impl<B: Selection> Selector<'_, B> {
-    /// Select `scope`'s schedule, and return the lane of `root`, the value it
-    /// computes: `None` when it computes an effect (a store, a sequence, a
-    /// fold over the unit monoid) and not a value. A fold's root may be a
-    /// value an enclosing scope computed, which its schedule does not hold.
-    fn scope(
-        &mut self,
-        scope: Scope,
-        root: Option<ValueId>,
-    ) -> Result<Option<B::Lane>, CompileError> {
-        let scoped = self.scoped;
-        let (schedule, flow) = match scope {
-            Scope::Body => (&scoped.body.schedule, &scoped.body.analysis),
-            Scope::Fold(j) => (&scoped.folds[j].schedule, &scoped.folds[j].analysis),
-        };
-        self.frames.push(Frame::new());
-        self.items(scope, schedule, flow, &flow.items)?;
-        let result = root.map(|root| self.lookup(root));
-        self.frames.pop();
-        Ok(result)
-    }
-
-    /// Select `scope`'s schedule and return the lane of every root in `roots`.
-    fn scope_roots(
-        &mut self,
-        scope: Scope,
-        roots: &[ValueId],
-    ) -> Result<Vec<B::Lane>, CompileError> {
+    /// Select `scope`'s schedule and return the lane of every root in `roots`
+    /// (zero for an effect-only scope, one for a single-output loop, or many
+    /// for a fused reduction). A fold's root may be a value an enclosing scope
+    /// computed, which its schedule does not hold.
+    fn scope(&mut self, scope: Scope, roots: &[ValueId]) -> Result<Vec<B::Lane>, CompileError> {
         let scoped = self.scoped;
         let (schedule, flow) = match scope {
             Scope::Body => (&scoped.body.schedule, &scoped.body.analysis),
@@ -890,8 +868,8 @@ impl<B: Selection> Selector<'_, B> {
                     .iter()
                     .position(|f| f.parent == scope && f.contains(def.value))
                     .unwrap_or_else(|| panic!("{:?} opens no fold in its scope", def.value));
-                if scoped.folds[j].anchor() != def.value {
-                    // Emitted as part of the fused loop opened by `anchor()`,
+                if scoped.folds[j].reduce != def.value {
+                    // Emitted as part of the fused loop opened by `reduce`,
                     // which already bound every member's result in this frame.
                     return Ok(());
                 }
@@ -906,7 +884,7 @@ impl<B: Selection> Selector<'_, B> {
                         body,
                     },
                 )? {
-                    for (&reduce_vid, lane) in scoped.folds[j].reduces.iter().zip(results) {
+                    for (reduce_vid, lane) in scoped.folds[j].reduces().zip(results) {
                         self.bind(reduce_vid, lane);
                     }
                 }
@@ -1196,16 +1174,14 @@ impl<B: Selection> Selector<'_, B> {
                             self.current = Some(self.b.take_lane());
                         }
                         self.binders.push((binder, Binding::Index(index)));
-                        let value = self.scope(Scope::Fold(j), store.map(|_| body))?;
+                        let root = store.map(|_| body);
+                        let values = self.scope(Scope::Fold(j), root.as_slice())?;
                         self.binders.pop();
                         if let Some((row, col, lanes)) = store {
                             assert_eq!(row, binder);
+                            assert_eq!(values.len(), 1, "inner row must produce a batch");
                             let cursor = self.b.output(index, self.binder(col).index());
-                            self.b.store(
-                                cursor,
-                                &[value.expect("inner row must produce a batch")],
-                                lanes,
-                            )?;
+                            self.b.store(cursor, &values, lanes)?;
                         }
                         let step = self.b.advance(index, stride);
                         (head, step, None)
@@ -1222,29 +1198,11 @@ impl<B: Selection> Selector<'_, B> {
                 None
             }
             Looping::Fold(fold) => {
-                let parent_schedule = self.scoped.at(parent).0;
-                let outputs: Vec<(Fold, ValueId)> = self.scoped.folds[j]
-                    .reduces
-                    .iter()
-                    .map(|&reduce_vid| {
-                        let def = parent_schedule
-                            .iter()
-                            .find(|d| d.value == reduce_vid)
-                            .expect("fused reduction must exist in parent schedule");
-                        let ScheduledOp::Reduce {
-                            looping: Looping::Fold(f),
-                            body,
-                            ..
-                        } = def.op
-                        else {
-                            panic!("fused fold member is not a reduction");
-                        };
-                        (f, body)
-                    })
-                    .collect();
-                let mut identities = Vec::with_capacity(outputs.len());
-                for &(f, _) in &outputs {
-                    identities.push(self.constant(f.monoid().identity())?);
+                let extra = &self.scoped.folds[j].extra;
+                let mut identities = Vec::with_capacity(1 + extra.len());
+                identities.push(self.constant(fold.monoid().identity())?);
+                for output in extra {
+                    identities.push(self.constant(output.fold.monoid().identity())?);
                 }
                 let (head, sample, accs) = if self.scoped.folds[j].analysis.index_counter {
                     let r = range.expect("only a literal range can carry an index");
@@ -1283,12 +1241,15 @@ impl<B: Selection> Selector<'_, B> {
                     } = self.b.begin_fold(scope(count), start, &identities)?;
                     (head, Binding::Sample(i), accs)
                 };
-                let roots: Vec<ValueId> = outputs.iter().map(|&(_, b)| b).collect();
+                let mut roots = Vec::with_capacity(1 + extra.len());
+                roots.push(body);
+                roots.extend(extra.iter().map(|output| output.body));
                 self.binders.push((fold.binder(), sample));
-                let values = self.scope_roots(Scope::Fold(j), &roots)?;
+                let values = self.scope(Scope::Fold(j), &roots)?;
                 self.binders.pop();
-                let mut sums = Vec::with_capacity(outputs.len());
-                for ((&(f, _), acc), value) in outputs.iter().zip(accs).zip(values) {
+                let folds = core::iter::once(fold).chain(extra.iter().map(|output| output.fold));
+                let mut sums = Vec::with_capacity(1 + extra.len());
+                for ((f, acc), value) in folds.zip(accs).zip(values) {
                     sums.push(self.combine(f, acc, value)?);
                 }
                 match sample {

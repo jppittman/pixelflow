@@ -15,8 +15,8 @@ use pixelflow_ir::variance::Variance;
 use super::lattice::{SweepOrder, Traversal};
 use super::ownership::{FoldReads, Ownership, Positions, reads};
 use super::{
-    Def, Looping, Lowered, ScheduledOp, Scope, ScopeFold, ScopeRegion, ScopedSchedule, ValueId,
-    all_operands, structural_children,
+    Def, FoldOutput, Looping, Lowered, ScheduledOp, Scope, ScopeFold, ScopeRegion, ScopedSchedule,
+    ValueId, all_operands, structural_children,
 };
 use crate::error::CompileError;
 use crate::pass::Pass;
@@ -219,10 +219,11 @@ fn lane_binders(schedule: &[Def]) -> pixelflow_ir::variance::Variance {
 /// its position: everything the body's closure computed, in topological
 /// order, ending at the value(s) the `Reduce`(s) combine each iteration.
 struct PendingFold {
-    /// The `Reduce` def(s) in the parent schedule fused into this loop, in
-    /// schedule order. Always non-empty; `reduces[0]` is the anchor that
-    /// opens the loop during selection.
-    reduces: Vec<ValueId>,
+    /// The primary `Reduce` def in the parent schedule that opens this loop.
+    reduce: ValueId,
+    /// Additional co-ranging sibling `Reduce` defs fused into this loop, in
+    /// schedule order. Empty for sweeps and unfused reductions.
+    extra: Vec<FoldOutput>,
     /// The fold's own per-iteration computation, in topological order,
     /// ending at each body's root unless that root is read from `outer`.
     schedule: Vec<Def>,
@@ -260,12 +261,24 @@ fn fold_key(looping: Looping, lo: Bound<ValueId>, hi: Bound<ValueId>) -> Option<
 
 /// A pre-recursion fold closure in the current scope, before sibling fusion.
 struct CandidateFold {
-    reduces: Vec<ValueId>,
+    reduce: ValueId,
+    body: ValueId,
     looping: Looping,
+    extra: Vec<FoldOutput>,
     key: Option<FoldKey>,
     mark: Vec<bool>,
     placeholder_here: Vec<bool>,
     outer: Vec<ValueId>,
+}
+
+impl CandidateFold {
+    fn output_count(&self) -> usize {
+        1 + self.extra.len()
+    }
+
+    fn reduces(&self) -> impl Iterator<Item = ValueId> + '_ {
+        core::iter::once(self.reduce).chain(self.extra.iter().map(|output| output.reduce))
+    }
 }
 
 /// Carve every surviving `Reduce`'s body out of `schedule`.
@@ -426,8 +439,10 @@ fn extract_folds_bound_by(
             .map(|d| d.value)
             .collect();
         candidates.push(CandidateFold {
-            reduces: alloc::vec![def.value],
+            reduce: def.value,
+            body: body_vid,
             looping,
+            extra: Vec::new(),
             key: fold_key(looping, lo, hi),
             mark,
             placeholder_here,
@@ -470,7 +485,8 @@ fn extract_folds_bound_by(
         let (outer, fold_schedule): (Vec<Def>, Vec<Def>) =
             fold_schedule.into_iter().partition(|d| hoisted(d.value));
         pending.push(PendingFold {
-            reduces: candidate.reduces,
+            reduce: candidate.reduce,
+            extra: candidate.extra,
             schedule: fold_schedule,
             outer: outer.into_iter().map(|d| d.value).collect(),
             children,
@@ -503,8 +519,16 @@ impl<F: Fn(ValueId) -> bool> SiblingFusion<'_, F> {
                 break;
             };
             let absorbed = candidates.remove(j);
+            let Looping::Fold(absorbed_fold) = absorbed.looping else {
+                unreachable!("only Looping::Fold candidates fuse");
+            };
             let target = &mut candidates[i];
-            target.reduces.extend(absorbed.reduces);
+            target.extra.push(FoldOutput {
+                reduce: absorbed.reduce,
+                body: absorbed.body,
+                fold: absorbed_fold,
+            });
+            target.extra.extend(absorbed.extra);
             for (dst, src) in target.mark.iter_mut().zip(absorbed.mark) {
                 *dst |= src;
             }
@@ -535,25 +559,25 @@ impl<F: Fn(ValueId) -> bool> SiblingFusion<'_, F> {
             let Some(key_i) = candidates[i].key else {
                 continue;
             };
-            if candidates[i].reduces.len() >= MAX_FUSED_ACCUMULATORS {
+            if candidates[i].output_count() >= MAX_FUSED_ACCUMULATORS {
                 continue;
             }
             let pos_i = state
                 .own
-                .position(candidates[i].reduces[0])
+                .position(candidates[i].reduce)
                 .expect("candidate fold in parent schedule");
             for j in (i + 1)..candidates.len() {
                 if candidates[j].key != Some(key_i) {
                     continue;
                 }
-                if candidates[i].reduces.len() + candidates[j].reduces.len()
+                if candidates[i].output_count() + candidates[j].output_count()
                     > MAX_FUSED_ACCUMULATORS
                 {
                     continue;
                 }
                 let pos_j = state
                     .own
-                    .position(candidates[j].reduces[0])
+                    .position(candidates[j].reduce)
                     .expect("candidate fold in parent schedule");
                 if state.own.region_of(pos_i) != state.own.region_of(pos_j)
                     || state.own.unions.guards.get(&pos_i) != state.own.unions.guards.get(&pos_j)
@@ -563,7 +587,7 @@ impl<F: Fn(ValueId) -> bool> SiblingFusion<'_, F> {
                 if !self.shares_binder_work(&candidates[i], &candidates[j]) {
                     continue;
                 }
-                if !state.are_independent(&candidates[i].reduces, &candidates[j].reduces) {
+                if !state.are_independent(&candidates[i], &candidates[j]) {
                     continue;
                 }
                 return Some((i, j));
@@ -587,7 +611,7 @@ impl<F: Fn(ValueId) -> bool> SiblingFusion<'_, F> {
 fn build_fold_reads(candidates: &[CandidateFold]) -> FoldReads {
     let mut folds = FoldReads::new();
     for c in candidates {
-        for &vid in &c.reduces {
+        for vid in c.reduces() {
             folds.insert(vid, c.outer.clone());
         }
     }
@@ -604,21 +628,21 @@ struct FusionState<'a> {
 impl FusionState<'_> {
     /// Whether no member of `group_a` reaches `group_b` and no member of
     /// `group_b` reaches `group_a` in `remaining`.
-    fn are_independent(&self, group_a: &[ValueId], group_b: &[ValueId]) -> bool {
+    fn are_independent(&self, group_a: &CandidateFold, group_b: &CandidateFold) -> bool {
         !self.reaches(group_a, group_b) && !self.reaches(group_b, group_a)
     }
 
     /// Whether any value in `sources` reaches any value in `targets` in `remaining`.
-    fn reaches(&self, sources: &[ValueId], targets: &[ValueId]) -> bool {
+    fn reaches(&self, sources: &CandidateFold, targets: &CandidateFold) -> bool {
         let mut is_source = alloc::vec![false; self.remaining.len()];
-        for &src in sources {
+        for src in sources.reduces() {
             if let Some(pos) = self.positions.get(src) {
                 is_source[pos] = true;
             }
         }
         let mut visited = alloc::vec![false; self.remaining.len()];
         let mut stack: Vec<usize> = Vec::new();
-        for &dst in targets {
+        for dst in targets.reduces() {
             if let Some(pos) = self.positions.get(dst)
                 && !visited[pos]
             {
@@ -651,20 +675,40 @@ fn reorder_grouped(remaining: &mut Vec<Def>, candidates: &mut [CandidateFold], f
     let positions = Positions::of(remaining);
     let mut group: Vec<usize> = (0..m).collect();
     for c in candidates.iter_mut() {
-        if c.reduces.len() <= 1 {
+        if c.extra.is_empty() {
             continue;
         }
-        let mut member_positions: Vec<(usize, ValueId)> = c
-            .reduces
-            .iter()
-            .map(|&vid| (positions.get(vid).expect("fused reduce in parent"), vid))
-            .collect();
+        let Looping::Fold(anchor_fold) = c.looping else {
+            unreachable!("only Looping::Fold candidates have extra outputs");
+        };
+        let mut member_positions: Vec<(usize, FoldOutput)> = Vec::with_capacity(c.output_count());
+        member_positions.push((
+            positions.get(c.reduce).expect("fused reduce in parent"),
+            FoldOutput {
+                reduce: c.reduce,
+                body: c.body,
+                fold: anchor_fold,
+            },
+        ));
+        for output in c.extra.drain(..) {
+            member_positions.push((
+                positions
+                    .get(output.reduce)
+                    .expect("fused reduce in parent"),
+                output,
+            ));
+        }
         member_positions.sort_unstable_by_key(|&(pos, _)| pos);
         let leader = member_positions[0].0;
         for &(pos, _) in &member_positions {
             group[pos] = leader;
         }
-        c.reduces = member_positions.into_iter().map(|(_, vid)| vid).collect();
+        let mut ordered_members = member_positions.into_iter().map(|(_, output)| output);
+        let anchor = ordered_members.next().expect("non-empty fused group");
+        c.reduce = anchor.reduce;
+        c.body = anchor.body;
+        c.looping = Looping::Fold(anchor.fold);
+        c.extra = ordered_members.collect();
     }
 
     let mut members: Vec<Vec<usize>> = alloc::vec![Vec::new(); m];
@@ -732,7 +776,8 @@ fn attach_folds(scoped: &mut ScopedSchedule<()>, pending: Vec<PendingFold>) {
 /// the frame layout both walk the tree in.
 fn attach_fold(scoped: &mut ScopedSchedule<()>, fold: PendingFold, parent: Scope) {
     let PendingFold {
-        reduces,
+        reduce,
+        extra,
         schedule,
         outer,
         children,
@@ -740,7 +785,8 @@ fn attach_fold(scoped: &mut ScopedSchedule<()>, fold: PendingFold, parent: Scope
     let index = scoped.folds.len();
     scoped.folds.push(ScopeFold {
         parent,
-        reduces,
+        reduce,
+        extra,
         outer,
         schedule,
         analysis: (),
@@ -793,7 +839,8 @@ mod tests {
                     .iter()
                     .map(|f| ScopeFold {
                         parent: f.parent,
-                        reduces: f.reduces.clone(),
+                        reduce: f.reduce,
+                        extra: f.extra.clone(),
                         outer: f.outer.clone(),
                         schedule: f.schedule.clone(),
                         analysis: (),
@@ -860,7 +907,15 @@ mod tests {
 
         let scoped = run_extract(schedule);
         assert_eq!(scoped.folds.len(), 1, "siblings must fuse into 1 loop");
-        assert_eq!(scoped.folds[0].reduces, [ValueId(5), ValueId(7)]);
+        assert_eq!(scoped.folds[0].reduce, ValueId(5));
+        assert_eq!(
+            scoped.folds[0].extra,
+            [FoldOutput {
+                reduce: ValueId(7),
+                body: ValueId(6),
+                fold: Fold::new(Monoid::SUM, b),
+            }]
+        );
         // Shared def ValueId(3) must appear exactly once in the fused body.
         assert_eq!(
             scoped.folds[0]
@@ -920,7 +975,15 @@ mod tests {
 
         let scoped = run_extract(schedule);
         assert_eq!(scoped.folds.len(), 1);
-        assert_eq!(scoped.folds[0].reduces, [ValueId(3), ValueId(5)]);
+        assert_eq!(scoped.folds[0].reduce, ValueId(3));
+        assert_eq!(
+            scoped.folds[0].extra,
+            [FoldOutput {
+                reduce: ValueId(5),
+                body: ValueId(4),
+                fold: Fold::new(Monoid::MAX, b),
+            }]
+        );
     }
 
     #[test]
@@ -1139,7 +1202,10 @@ mod tests {
             1,
             "siblings in the same If arm should fuse"
         );
-        assert_eq!(scoped.folds[0].reduces, [ValueId(5), ValueId(7)]);
+        assert_eq!(
+            scoped.folds[0].reduces().collect::<Vec<_>>(),
+            [ValueId(5), ValueId(7)]
+        );
     }
 
     #[test]
@@ -1193,8 +1259,8 @@ mod tests {
 
         let scoped = run_extract(schedule);
         assert_eq!(scoped.folds.len(), 2, "5 siblings must split into 4 + 1");
-        assert_eq!(scoped.folds[0].reduces.len(), MAX_FUSED_ACCUMULATORS);
-        assert_eq!(scoped.folds[1].reduces.len(), 1);
+        assert_eq!(scoped.folds[0].reduces().count(), MAX_FUSED_ACCUMULATORS);
+        assert_eq!(scoped.folds[1].reduces().count(), 1);
     }
 
     #[test]

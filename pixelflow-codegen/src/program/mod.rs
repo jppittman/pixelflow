@@ -478,18 +478,32 @@ pub(crate) struct ScopeRegion<A> {
     pub(super) analysis: A,
 }
 
+/// One additional sibling reduction fused into a [`ScopeFold`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FoldOutput {
+    /// The `Reduce` def in `parent` whose result this output binds.
+    pub(crate) reduce: ValueId,
+    /// The root value in the fold's body accumulated by this output.
+    pub(crate) body: ValueId,
+    /// The reduction algebra (binder and monoid) for this output.
+    pub(crate) fold: Fold,
+}
+
 /// One surviving fold of a [`ScopedSchedule`]: a scope that opens in the
 /// middle of another scope.
 ///
-/// Co-ranging independent sibling reductions may fuse into one loop; `reduces`
-/// lists every fused `Reduce` def of `parent` in schedule order, with
-/// `reduces[0]` as the anchor that opens the loop during selection.
+/// Co-ranging independent sibling reductions may fuse into one loop; `reduce`
+/// is the anchor `Reduce` def of `parent` that opens the loop during
+/// selection, and `extra` carries the additional fused outputs in schedule
+/// order.
 pub(crate) struct ScopeFold<A> {
     /// The scope whose schedule holds this loop's def(s).
     pub(super) parent: Scope,
-    /// The `Reduce` def(s) of `parent` this is the body of, in schedule order.
-    /// Always non-empty.
-    pub(super) reduces: Vec<ValueId>,
+    /// The primary `Reduce` def of `parent` that opens this loop.
+    pub(super) reduce: ValueId,
+    /// Additional co-ranging sibling reductions fused into this loop, in
+    /// schedule order. Empty for sweeps and unfused reductions.
+    pub(super) extra: Vec<FoldOutput>,
     /// The fold's free variables: the values an enclosing scope computes that
     /// this fold reads, which `schedule` — only what the fold defines — does
     /// not hold.
@@ -501,14 +515,15 @@ pub(crate) struct ScopeFold<A> {
 }
 
 impl<A> ScopeFold<A> {
-    /// The primary `Reduce` def in `parent` that opens this loop.
-    pub(crate) fn anchor(&self) -> ValueId {
-        self.reduces[0]
+    /// Every `Reduce` def in `parent` bound by this loop, anchor first.
+    pub(crate) fn reduces(&self) -> impl Iterator<Item = ValueId> + '_ {
+        core::iter::once(self.reduce).chain(self.extra.iter().map(|output| output.reduce))
     }
 
-    /// Whether `reduce` is one of the `Reduce` defs fused into this loop.
+    /// Whether `reduce` is the anchor or an additional fused `Reduce` def of
+    /// this loop.
     pub(crate) fn contains(&self, reduce: ValueId) -> bool {
-        self.reduces.contains(&reduce)
+        self.reduce == reduce || self.extra.iter().any(|output| output.reduce == reduce)
     }
 
     /// The ids the fold names: the ones it defines and the ones it reads
@@ -523,7 +538,7 @@ impl<A> ScopeFold<A> {
 impl<A> ScopedSchedule<A> {
     /// What `scope` holds: its defs, the ids it reads from outside (none for
     /// the body) and its analysis.
-    pub(crate) fn at(&self, scope: Scope) -> (&[Def], &[ValueId], &A) {
+    fn at(&self, scope: Scope) -> (&[Def], &[ValueId], &A) {
         match scope {
             Scope::Body => (&self.body.schedule, &[], &self.body.analysis),
             Scope::Fold(j) => {
@@ -550,7 +565,8 @@ impl<A> ScopedSchedule<A> {
             .zip(analyses)
             .map(|(fold, analysis)| ScopeFold {
                 parent: fold.parent,
-                reduces: fold.reduces,
+                reduce: fold.reduce,
+                extra: fold.extra,
                 outer: fold.outer,
                 schedule: fold.schedule,
                 analysis,

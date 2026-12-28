@@ -124,7 +124,7 @@ impl Pass for AttachProduct {
                 .iter()
                 .find(|f| f.parent == Scope::Fold(j) && f.contains(value))
                 .expect("reduction scope");
-            if inner.reduces.len() != 1 || !inner.schedule.iter().any(|d| d.value == body) {
+            if !inner.extra.is_empty() || !inner.schedule.iter().any(|d| d.value == body) {
                 return false;
             }
             // Product guards can share a broadcast only if its address
@@ -924,7 +924,7 @@ pub(crate) mod tests {
         };
         let mut written = scoped.folds.iter().filter(|fold| {
             sits_in(fold).iter().any(|def| {
-                def.value == fold.anchor()
+                def.value == fold.reduce
                     && matches!(def.op, ScheduledOp::Reduce { looping, .. } if looping.accumulation().is_some_and(|fold| fold.monoid() == Monoid::SUM))
             })
         });
@@ -1037,10 +1037,7 @@ pub(crate) mod tests {
                 _ => None,
             })
             .expect("the outer `If` of the guard");
-        let lattice = scoped
-            .folds
-            .iter()
-            .filter(|f| f.anchor() != written.anchor());
+        let lattice = scoped.folds.iter().filter(|f| f.reduce != written.reduce);
         let reads: Vec<_> = lattice
             .flat_map(|fold| fold.outer.iter().copied())
             .collect();
@@ -1049,7 +1046,7 @@ pub(crate) mod tests {
             "the lattice's folds read the outer `If`"
         );
         assert!(
-            !reads.contains(&written.anchor()),
+            !reads.contains(&written.reduce),
             "and never the `Reduce`: it is read by its guard alone"
         );
     }

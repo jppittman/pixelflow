@@ -73,9 +73,10 @@ impl<A> ScopedSchedule<A> {
         let mut reads = FoldReads::new();
         for fold in self.folds.iter().filter(|fold| fold.parent == scope) {
             let values: Vec<ValueId> = fold.reads().collect();
-            for &reduce in &fold.reduces {
-                reads.insert(reduce, values.clone());
+            for output in &fold.extra {
+                reads.insert(output.reduce, values.clone());
             }
+            reads.insert(fold.reduce, values);
         }
         reads
     }
