@@ -77,10 +77,9 @@ mod device {
         /// Borrow the samples in row-major order. May synchronize with the device.
         #[must_use]
         pub fn buffer(&self) -> &[f32] {
-            self.plane.buffer()
+            self.plane().buffer()
         }
 
-        #[cfg(all(feature = "metal", target_os = "macos"))]
         pub(super) fn plane(&self) -> &Plane {
             &self.plane
         }
