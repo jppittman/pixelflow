@@ -683,6 +683,7 @@ impl X86 for Avx512 {
                 Lane::Vector(emit(b, |dst| Inst::Extra(Extra::Popcount { dst, src })))
             }
             LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
+            LaneOp::Dot(..) => crate::selection::not_native("a byte dot product"),
             LaneOp::UnaryTranscendental(..) | LaneOp::BinaryTranscendental(..) => {
                 crate::selection::not_native("a native transcendental")
             }

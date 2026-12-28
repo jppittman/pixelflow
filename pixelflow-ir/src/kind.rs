@@ -317,6 +317,18 @@ op_table! {
     /// — the same precision contract as [`Self::MulAdd`]. Emitted by
     /// `NegFmaFusion` and lowering.
     NegMulAdd = 67,
+    /// Signed 4-byte dot product accumulated into a 32-bit word:
+    /// `IDot(acc, a, b) = acc + sum_{k=0..4} (a_k as i8 as i32) * (b_k as i8 as i32)`.
+    /// Native on ARM `FEAT_DotProd` (`SDOT`); emulated in word arithmetic elsewhere.
+    IDot = 68,
+    /// Unsigned 4-byte dot product accumulated into a 32-bit word:
+    /// `UDot(acc, a, b) = acc + sum_{k=0..4} (a_k as u8 as i32) * (b_k as u8 as i32)`.
+    /// Native on ARM `FEAT_DotProd` (`UDOT`); emulated in word arithmetic elsewhere.
+    UDot = 69,
+    /// Mixed unsigned×signed 4-byte dot product accumulated into a 32-bit word:
+    /// `UIDot(acc, a, b) = acc + sum_{k=0..4} (a_k as u8 as i32) * (b_k as i8 as i32)`.
+    /// Native on x86 AVX-VNNI (`VPDPBUSD`); emulated in word arithmetic elsewhere.
+    UIDot = 70,
 }
 
 /// One binary step in a compound [`OpKind`]'s algebraic meaning.
@@ -670,7 +682,10 @@ impl OpKind {
             | Self::Lookup
             | Self::RawLookup
             | Self::BitMatXor
-            | Self::BitMatOr => 3,
+            | Self::BitMatOr
+            | Self::IDot
+            | Self::UDot
+            | Self::UIDot => 3,
 
             // The body. The algebra, the binder and a known bound are the
             // node's own metadata ([`FoldHeader`](crate::FoldHeader)) rather
@@ -760,6 +775,9 @@ impl OpKind {
             Self::BitMatXor => "bitmat_xor",
             Self::BitMatOr => "bitmat_or",
             Self::NegMulAdd => "neg_mul_add",
+            Self::IDot => "idot",
+            Self::UDot => "udot",
+            Self::UIDot => "uidot",
         }
     }
 
@@ -836,6 +854,9 @@ impl OpKind {
             "bitmat_xor" => Some(Self::BitMatXor),
             "bitmat_or" => Some(Self::BitMatOr),
             "neg_mul_add" => Some(Self::NegMulAdd),
+            "idot" => Some(Self::IDot),
+            "udot" => Some(Self::UDot),
+            "uidot" => Some(Self::UIDot),
             _ => None,
         }
     }
@@ -1020,6 +1041,9 @@ impl OpKind {
                 | Self::UMin
                 | Self::BitMatXor
                 | Self::BitMatOr
+                | Self::IDot
+                | Self::UDot
+                | Self::UIDot
         )
     }
 
@@ -1114,6 +1138,9 @@ impl OpKind {
                 | Self::UMin
                 | Self::BitMatXor
                 | Self::BitMatOr
+                | Self::IDot
+                | Self::UDot
+                | Self::UIDot
         )
     }
 
@@ -1273,9 +1300,36 @@ impl OpKind {
             }
             Self::BitMatXor => bit_matrix_product([x, y, z], |a, b| a ^ b),
             Self::BitMatOr => bit_matrix_product([x, y, z], |a, b| a | b),
+            Self::IDot => byte_dot_product([x, y, z], DotSign::Signed, DotSign::Signed),
+            Self::UDot => byte_dot_product([x, y, z], DotSign::Unsigned, DotSign::Unsigned),
+            Self::UIDot => byte_dot_product([x, y, z], DotSign::Unsigned, DotSign::Signed),
             _ => None,
         }
     }
+}
+
+#[derive(Copy, Clone)]
+enum DotSign {
+    Signed,
+    Unsigned,
+}
+
+fn byte_dot_product([acc, a, b]: [Lit; 3], a_sign: DotSign, b_sign: DotSign) -> Option<Lit> {
+    let (Lit::Int(acc), Lit::Int(a), Lit::Int(b)) = (acc, a, b) else {
+        return None;
+    };
+    let extend = |byte: u8, sign: DotSign| match sign {
+        DotSign::Signed => i32::from(byte as i8),
+        DotSign::Unsigned => i32::from(byte),
+    };
+    let sum = a
+        .to_le_bytes()
+        .into_iter()
+        .zip(b.to_le_bytes())
+        .fold(acc, |acc, (ba, bb)| {
+            acc.wrapping_add(extend(ba, a_sign).wrapping_mul(extend(bb, b_sign)))
+        });
+    Some(Lit::Int(sum))
 }
 
 /// `x`'s four bytes through the 8×8 bit matrix `(m0, m1)`, the columns a byte
@@ -2010,6 +2064,9 @@ mod algebraic_properties {
         OpKind::UMin,
         OpKind::BitMatXor,
         OpKind::BitMatOr,
+        OpKind::IDot,
+        OpKind::UDot,
+        OpKind::UIDot,
     ];
 
     #[test]
@@ -2052,6 +2109,9 @@ mod algebraic_properties {
         OpKind::UMin,
         OpKind::BitMatXor,
         OpKind::BitMatOr,
+        OpKind::IDot,
+        OpKind::UDot,
+        OpKind::UIDot,
     ];
 
     #[test]
@@ -2159,7 +2219,10 @@ mod algebraic_properties {
                 | OpKind::Lookup
                 | OpKind::RawLookup
                 | OpKind::BitMatXor
-                | OpKind::BitMatOr => 3,
+                | OpKind::BitMatOr
+                | OpKind::IDot
+                | OpKind::UDot
+                | OpKind::UIDot => 3,
 
                 OpKind::Reduce => 1,
             };

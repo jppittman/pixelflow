@@ -121,6 +121,7 @@ impl Unions {
                         | ScheduledOp::Shuffle(..)
                         | ScheduledOp::Popcount(..)
                         | ScheduledOp::SaturatingAdd(..)
+                        | ScheduledOp::Dot(..)
                         | ScheduledOp::MatrixRows(..)
                         | ScheduledOp::MatrixProduct(..)
                         | ScheduledOp::LanewiseMatrixProduct(..)
@@ -255,6 +256,7 @@ impl ArmBlock {
                 ScheduledOp::Shuffle(..) => OpKind::RawLookup,
                 ScheduledOp::Popcount(_) => OpKind::Popcount,
                 ScheduledOp::SaturatingAdd(..) => OpKind::UAddSat,
+                ScheduledOp::Dot(kind, ..) => kind.op_kind(),
                 ScheduledOp::MatrixProduct(..) | ScheduledOp::LanewiseMatrixProduct(..) => {
                     OpKind::BitMatXor
                 }

@@ -739,6 +739,24 @@ pub(crate) fn arena_to_schedule(
             (ExprData::Op(OpKind::UAddSat), &[a, b]) => {
                 ScheduledOp::SaturatingAdd(map_child(a), map_child(b))
             }
+            (ExprData::Op(OpKind::IDot), &[acc, a, b]) => ScheduledOp::Dot(
+                super::DotKind::Signed,
+                map_child(acc),
+                map_child(a),
+                map_child(b),
+            ),
+            (ExprData::Op(OpKind::UDot), &[acc, a, b]) => ScheduledOp::Dot(
+                super::DotKind::Unsigned,
+                map_child(acc),
+                map_child(a),
+                map_child(b),
+            ),
+            (ExprData::Op(OpKind::UIDot), &[acc, a, b]) => ScheduledOp::Dot(
+                super::DotKind::UnsignedSigned,
+                map_child(acc),
+                map_child(a),
+                map_child(b),
+            ),
             // A bit matrix product the target keeps is what reads the matrix
             // alone, in defs of their own, and then the product: the first are
             // placed out of every loop the matrix is the same in.

@@ -1384,7 +1384,7 @@ fn unary(b: &mut Builder<Neon>, op: UnaryOp, src: Value<Vector>) -> Value<Vector
         UnaryOp::Sqrt => Lanewise::Fsqrt,
         UnaryOp::Floor => Lanewise::Frintm,
         UnaryOp::Ceil => Lanewise::Frintp,
-        UnaryOp::Round => Lanewise::Frinta,
+        UnaryOp::Round => Lanewise::Frintn,
         UnaryOp::TruncToInt => Lanewise::Fcvtzs,
         UnaryOp::IntToFloat => Lanewise::Scvtf,
         UnaryOp::Rsqrt => {
@@ -2414,6 +2414,7 @@ impl IsaBackend for Neon {
                 let halves = lanewise(b, Lanewise::UaddlpBytes, bytes);
                 NeonLane::Reg(lanewise(b, Lanewise::UaddlpHalves, halves))
             }
+            LaneOp::Dot(..) => crate::selection::not_native("a byte dot product"),
         })
     }
 
@@ -4086,6 +4087,24 @@ const CB_OP_NONZERO: u32 = 1 << 24;
 /// that follows it, to the instruction after the pair.
 const CBNZ_SKIPS_B: u32 = 2;
 
+/// Encode `ext Vd.16B, Vn.16B, Vm.16B, #imm4`.
+///
+/// # Panics
+///
+/// If `imm4` is 16 or greater (the 4-bit immediate field would spill into
+/// adjacent encoding bits).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "assembler-only primitive, not yet selected by upstream"
+    )
+)]
+fn encode_ext_16b(dst: u32, a: u32, b: u32, imm4: u8) -> u32 {
+    assert!(imm4 < 16, "ext imm4 must be in 0..16, got {imm4}");
+    0x6E00_0000 | (u32::from(imm4) << 11) | ((b & 0x1F) << 16) | ((a & 0x1F) << 5) | (dst & 0x1F)
+}
+
 #[cfg(test)]
 mod disp_field_tests {
     use super::*;
@@ -4104,5 +4123,29 @@ mod disp_field_tests {
     fn an_unaligned_displacement_is_a_bug() {
         let mut code = alloc::vec![0u8; 4];
         DispField::IMM26.write(&mut code, 0, 2);
+    }
+
+    /// `tbx`, `ext`, `rev32`/`rev64`, `frintn`, `sdot`, and `udot` verified
+    /// against `clang -target aarch64-unknown-linux-gnu -march=armv8.2-a+dotprod`
+    /// + `objdump -d`.
+    #[test]
+    fn neon_extended_primitives_encode_as_the_assembler_says() {
+        let rrr = |op: Alu, d: u32, n: u32, m: u32| {
+            op as u32 | (d & 0x1F) | ((n & 0x1F) << 5) | ((m & 0x1F) << 16)
+        };
+        let rr = |op: Lanewise, d: u32, n: u32| op as u32 | (d & 0x1F) | ((n & 0x1F) << 5);
+
+        assert_eq!(rrr(Alu::Tbx, 0, 1, 2), 0x4e02_1020);
+        assert_eq!(rrr(Alu::Tbx, 17, 25, 9), 0x4e09_1331);
+        assert_eq!(encode_ext_16b(0, 1, 2, 7), 0x6e02_3820);
+        assert_eq!(encode_ext_16b(17, 25, 9, 15), 0x6e09_7b31);
+        assert_eq!(rr(Lanewise::Rev32B, 0, 2), 0x6e20_0840);
+        assert_eq!(rr(Lanewise::Rev64B, 0, 2), 0x4e20_0840);
+        assert_eq!(rr(Lanewise::Rev64S, 0, 2), 0x4ea0_0840);
+        assert_eq!(rr(Lanewise::Frintn, 0, 2), 0x4e21_8840);
+        assert_eq!(rrr(Alu::Sdot, 0, 1, 2), 0x4e82_9420);
+        assert_eq!(rrr(Alu::Udot, 0, 1, 2), 0x6e82_9420);
+        assert_eq!(rrr(Alu::Sdot, 17, 25, 9), 0x4e89_9731);
+        assert_eq!(rrr(Alu::Udot, 17, 25, 9), 0x6e89_9731);
     }
 }

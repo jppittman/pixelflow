@@ -53,6 +53,9 @@ fn is_optional(node: Node<'_, ExprData>) -> bool {
                 | OpKind::UAddSat
                 | OpKind::BitMatXor
                 | OpKind::BitMatOr
+                | OpKind::IDot
+                | OpKind::UDot
+                | OpKind::UIDot
         )
     )
 }
@@ -97,6 +100,15 @@ pub(super) fn expand_words_owned(
             (ExprData::Op(OpKind::BitMatOr), &[m0, m1, x]) if !kept => {
                 Some(bit_matrix_in_words(arena, [m0, m1, x], OpKind::BitOr))
             }
+            (ExprData::Op(OpKind::IDot), &[acc, a, b]) if !kept => {
+                Some(dot_in_words(arena, [acc, a, b], DotSign::Signed, DotSign::Signed))
+            }
+            (ExprData::Op(OpKind::UDot), &[acc, a, b]) if !kept => {
+                Some(dot_in_words(arena, [acc, a, b], DotSign::Unsigned, DotSign::Unsigned))
+            }
+            (ExprData::Op(OpKind::UIDot), &[acc, a, b]) if !kept => {
+                Some(dot_in_words(arena, [acc, a, b], DotSign::Unsigned, DotSign::Signed))
+            }
             _ => None,
         }
     });
@@ -131,6 +143,43 @@ fn raw_lookup(arena: &mut ExprArena, [buf, row, x]: [ExprId; 3]) -> ExprId {
     let start = row_start(arena, decl, row);
     let nibbles = masked(arena, x, NIBBLES);
     arena.push_ternary(OpKind::RawLookup, buf, start, nibbles)
+}
+
+#[derive(Copy, Clone)]
+enum DotSign {
+    Signed,
+    Unsigned,
+}
+
+/// Extract byte `k` of `w` as an unsigned or sign-extended 32-bit word.
+/// Sign extension uses `(b ^ 0x80) - 0x80`, which works identically for
+/// logical and arithmetic right shifts.
+fn dot_byte(arena: &mut ExprArena, w: ExprId, k: u32, sign: DotSign) -> ExprId {
+    let raw = byte(arena, w, k);
+    match sign {
+        DotSign::Unsigned => raw,
+        DotSign::Signed => {
+            let bias = word(arena, 0x80);
+            let shifted = arena.push_binary(OpKind::BitXor, raw, bias);
+            arena.push_binary(OpKind::ISub, shifted, bias)
+        }
+    }
+}
+
+/// Exact 4-byte dot product accumulated into `acc` using word arithmetic:
+/// `acc + sum_{k=0..4} extend(a_k) * extend(b_k)`.
+fn dot_in_words(
+    arena: &mut ExprArena,
+    [acc, a, b]: [ExprId; 3],
+    a_sign: DotSign,
+    b_sign: DotSign,
+) -> ExprId {
+    (0..BYTES).fold(acc, |sum, k| {
+        let ba = dot_byte(arena, a, k, a_sign);
+        let bb = dot_byte(arena, b, k, b_sign);
+        let prod = arena.push_binary(OpKind::IMul, ba, bb);
+        arena.push_binary(OpKind::IAdd, sum, prod)
+    })
 }
 
 /// Byte `k` of `word`, alone in the low byte.
@@ -309,6 +358,62 @@ mod tests {
                     })
                 });
                 assert_eq!(sum, a.saturating_add(b), "{a} + {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn dot_products_expand_to_exact_word_arithmetic() {
+        fn eval_expr(arena: &ExprArena, id: ExprId) -> i32 {
+            let node = arena.at(id);
+            let kids: alloc::vec::Vec<ExprId> =
+                node.children().map(|child| arena.id_of(child)).collect();
+            match (node.get(), kids.as_slice()) {
+                (ExprData::Const(Lit::Int(v)), _) => *v,
+                (ExprData::Const(Lit::Real(v)), _) => *v as i32,
+                (ExprData::Op(op), &[a]) => match op.eval_unary(Lit::Int(eval_expr(arena, a))) {
+                    Some(Lit::Int(v)) => v,
+                    other => panic!("unexpected unary result for {op:?}: {other:?}"),
+                },
+                (ExprData::Op(op), &[a, b]) => {
+                    let va = Lit::Int(eval_expr(arena, a));
+                    let vb = match op {
+                        OpKind::Shr | OpKind::Shl => Lit::Real(eval_expr(arena, b) as f32),
+                        _ => Lit::Int(eval_expr(arena, b)),
+                    };
+                    match op.eval_binary(va, vb) {
+                        Some(Lit::Int(v)) => v,
+                        other => panic!("unexpected binary result for {op:?}: {other:?}"),
+                    }
+                }
+                other => panic!("unexpected node in dot expansion: {other:?}"),
+            }
+        }
+
+        let cases = [
+            (0i32, 0x0102_0304u32 as i32, 0x0506_0708u32 as i32),
+            (100, 0xFF80_7F01u32 as i32, 0xFE81_80FFu32 as i32),
+            (-50, 0x8080_8080u32 as i32, 0x7F7F_7F7Fu32 as i32),
+            (i32::MAX, 0xFFFF_FFFFu32 as i32, 0xFFFF_FFFFu32 as i32),
+        ];
+
+        for (op, a_sign, b_sign) in [
+            (OpKind::IDot, DotSign::Signed, DotSign::Signed),
+            (OpKind::UDot, DotSign::Unsigned, DotSign::Unsigned),
+            (OpKind::UIDot, DotSign::Unsigned, DotSign::Signed),
+        ] {
+            for (acc, a, b) in cases {
+                let mut arena = ExprArena::new();
+                let acc_id = arena.push_lit(Lit::Int(acc));
+                let a_id = arena.push_lit(Lit::Int(a));
+                let b_id = arena.push_lit(Lit::Int(b));
+                let expanded = dot_in_words(&mut arena, [acc_id, a_id, b_id], a_sign, b_sign);
+                let got = eval_expr(&arena, expanded);
+                let want = match op.eval_ternary(Lit::Int(acc), Lit::Int(a), Lit::Int(b)) {
+                    Some(Lit::Int(v)) => v,
+                    other => panic!("unexpected eval_ternary for {op:?}: {other:?}"),
+                };
+                assert_eq!(got, want, "{op:?}({acc}, {a:#x}, {b:#x})");
             }
         }
     }

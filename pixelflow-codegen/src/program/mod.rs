@@ -64,6 +64,27 @@ pub(crate) struct Def {
 }
 
 /// Info about an operation in the schedule.
+/// Byte signedness for a 4-byte dot product (`IDot`, `UDot`, `UIDot`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DotKind {
+    /// `i8 × i8 → i32` (ARM `SDOT`).
+    Signed,
+    /// `u8 × u8 → u32` (ARM `UDOT`).
+    Unsigned,
+    /// `u8 × i8 → i32` (x86 `VPDPBUSD`).
+    UnsignedSigned,
+}
+
+impl DotKind {
+    pub(crate) const fn op_kind(self) -> pixelflow_ir::OpKind {
+        match self {
+            Self::Signed => pixelflow_ir::OpKind::IDot,
+            Self::Unsigned => pixelflow_ir::OpKind::UDot,
+            Self::UnsignedSigned => pixelflow_ir::OpKind::UIDot,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ScheduledOp {
     /// A selected closed implementation at the enclosing sample coordinates.
@@ -148,6 +169,11 @@ pub(crate) enum ScheduledOp {
     /// smaller, on a target that has the instruction; elsewhere `legalize_back`
     /// left word arithmetic, as for `Popcount`.
     SaturatingAdd(ValueId, ValueId),
+    /// A 4-byte dot product accumulated into the first operand:
+    /// `IDot` (`i8×i8`), `UDot` (`u8×u8`), or `UIDot` (`u8×i8`).
+    /// On targets without a native dot-product instruction, `legalize_back`
+    /// expands these to word arithmetic before lowering.
+    Dot(DotKind, ValueId, ValueId, ValueId),
     /// The matrix `(m0, m1)` of a `BitMatXor` in the layout the target's
     /// product reads, for two lanes of each four. Its own def so that it is
     /// placed by the matrix's variance and not the operand's.
@@ -727,6 +753,7 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         ScheduledOp::MulAdd(a, b, c)
         | ScheduledOp::NegMulAdd(a, b, c)
         | ScheduledOp::If(a, b, c)
+        | ScheduledOp::Dot(_, a, b, c)
         | ScheduledOp::LanewiseMatrixProduct(a, b, c)
         | ScheduledOp::NibbleProduct(_, a, b, c) => (Some(*a), Some(*b), Some(*c)),
     };

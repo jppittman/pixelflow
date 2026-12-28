@@ -1593,7 +1593,7 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
                 Ok(arena.push_ternary(OpKind::If, a, db, dc))
             }
             OpKind::Gather => rules.tabulation(arena, &[b, c]),
-            OpKind::BitMatXor | OpKind::BitMatOr => {
+            OpKind::BitMatXor | OpKind::BitMatOr | OpKind::IDot | OpKind::UDot | OpKind::UIDot => {
                 Err("lower_dwrt: cannot differentiate integer/bit-manipulation ops")
             }
             _ => Err("lower_dwrt: no derivative rule for this ternary op"),
