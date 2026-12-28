@@ -28,21 +28,23 @@ stroke, a fold, and what a frame should cost.
 
 ## Scope & Hard Guardrails
 
-1. **Write shape math in `kernel!`; compose library values on the host.**
+1. **Write equations in `kernel!`; compose finished values on the host.**
    Geometry (distances, angles, local frames, folds) goes in `kernel!` and
    comes out as `f32`, a record of `f32`s, or a `bool` mask. Coverage and
    colour are host values: `Unit`, `Rgba`, `Map`, `sdf::paint`, `colors::tint`,
    `Outline`, `sdf::Point::surface`, `scene3d` do not exist inside the block
    (an `Rgba` there can only be chosen, placed, or written as a literal), so a
-   scene is normally a few `kernel!` entries plus host lines that paint and
-   place them. That host composition is the intended form, not a violation.
-   What to avoid is arithmetic spelled `Kernel::x().sub(...).mul(...)`: it
-   hides equations in borrow noise and bypasses mask type checking. For a
-   coordinate or a uniform on the host, `Map::translate(cx, cy).u()` and
-   `uniform.kernel()` give you the kernel without it. (Parts of the `foldlight/` example
-   predate this rule and use the builder for math; do not copy that.
-   `chrome_sphere.rs` is the scene exemplar: library values composed on the
-   host, with `Kernel::constant` as its only builder call.)
+   scene is a few `kernel!` entries plus host lines that paint and place them.
+   The `Kernel` methods (`.at`, `.select`, `.mul`, `.sub`, `.min`,
+   `.mul_add`, `Kernel::constant`) are that host layer, and `AGENTS.md`, the
+   `pixelflow-graphics` README and both exemplars use them:
+   `pixelflow-runtime/examples/chrome_sphere.rs` is library values composed on
+   the host, and `pixelflow-runtime/examples/foldlight/art.rs` is `kernel!`
+   entries for the formulas with `Kernel` methods joining them to light and
+   paint. The rule of thumb is length: one or two operations that connect
+   existing kernels are host glue; a formula with a shape of its own is a
+   `kernel!` entry, where it reads as an equation, masks are type checked,
+   and scalar entries get an `<Entry>Args` struct.
 2. **Never write imperative pixel/sample loops or hand-rolled SIMD.**
    Evaluate fields via `Lattice` / `SceneLattice` / `AudioScene`, never scalar
    `for y .. for x ..` loops or platform `#[cfg]` SIMD intrinsics.
@@ -81,6 +83,13 @@ coords, stage centers, lengths, or squash into a primitive; place it by pullback
   hand-rolling trig warps.
 - **Coordinate discipline:** `X`/`Y` (and `with`) are legal only in `pub fn`
   entries & closures; private `fn` helpers take explicit `(x: f32, y: f32)`.
+- **One exception, text:** `fonts::text(..).kernel()` and `Glyph::paint` hold
+  the exact area of a unit pixel in the frame the glyph was built in. Pick the
+  size on the host (`text(&font, s, size_px)`) and place the result with a
+  translation. A scaling or rotating `.at` / `Map` reads a pixel of the wrong
+  size and gives wrong coverage with no error. For a shape that must scale or
+  warp, use `Outline::coverage().at(&map)`, which carries the pixel footprint
+  through the map.
 
 ### 2. Symbolic derivatives (`DX`, `DY`, `DXX`, `DXY`, `DYY`) — never hand-differentiate
 - **Never** hand-compute curve slopes, warped gradients, or finite-difference
@@ -96,7 +105,7 @@ coords, stage centers, lengths, or squash into a primitive; place it by pullback
   plateaus. Differentiate signed residual `e = Y - f(X)` *before* `.abs()`, and
   differentiate before crossing `Real → Unit`.
 
-### 3. Cross `Real → Unit` once — zero `.clamp(0.0, 1.0)` spam
+### 3. Cross `Real → Unit` once on the host
 `pixelflow_graphics::unit::Unit` denotes a `[0, 1]` scalar field (coverage,
 opacity, mask, reflectance):
 - **Cross from `Real → Unit` once** via `Unit::ramp(lo, hi, x)`,
@@ -105,6 +114,10 @@ opacity, mask, reflectance):
 - **Inside `Unit`, every op is closed with zero clamps:** `*`, `mul`, `invert`,
   `screen`, `mix`, `min`, `max`, `sqrt`, `pow`, `select`, `at(&map)`, `at_xy`.
   Exit via `lerp(lo, hi)` or pass directly into `colors::tint` (`Into<Kernel>`).
+- `Unit` is a host type. Inside `kernel!` a `[0, 1]` ramp is written
+  `.clamp(0.0, 1.0)`, as `foldlight/art.rs` does; that is correct. What `Unit`
+  removes is the second and third clamp of a value already in range as it
+  passes between host functions.
 
 ### 4. Use `pixelflow-graphics` before writing primitives (no ad-hoc curves or cameras)
 Full catalog & recipes: [references/graphics-index.md](./references/graphics-index.md).
@@ -117,10 +130,10 @@ Full catalog & recipes: [references/graphics-index.md](./references/graphics-ind
 | Multi-layer vector art & `.svg` icons | `svg::Drawing` / `pixelflow_svg::include_svg!` |
 | SDF AA, bloom, unit segments, guarded surfaces | `sdf::{paint, bloom, paint_bloom, aa, unit_segment, segment_frame, Point::surface, Shape}` |
 | Procedural noise, fBm, domain warping | `noise::{cell_hash, value_noise, gradient_noise, fbm_noise, warped_noise, value_fbm2}` |
-| Screen post-warps, luma, vignette, chromatic | `warp::{Warp, luma, vignette, chromatic}` |
+| Screen post-warps, luma, vignette, chromatic | `warp::{Warp, luma, vignette, Chromatic}` (`Chromatic { .. }.disperse(..)`) |
 | 2-D/3-D falloffs, glints, SH diffuse, shadows | `lighting::{DiffuseSh, CutoutLight, diffuse, lift, radial_falloff, floor_falloff, star8}` |
 | Fixed-Observer 3-D optics (NO `Camera` struct!) | `scene3d::{Ray::{through_screen, reflected, refracted, pinhole, pinhole_to_screen}, Plane::{at_height, at_depth}, Sphere, fresnel, height_normal, Rgba}` |
-| Rigid 2-D joint rigs, interactive UI, text | `space::Space`, `ui::Surface`, `fonts::text` |
+| Rigid 2-D joint rigs, interactive UI, text | `space::Space`, `ui::Surface`, `fonts::text` (a text kernel is built at its pixel size and placed by **translation only**) |
 
 ### 5. Don't cargo-cult 1-op `kernel!` wrappers
 Every `f32` param on a `pub fn` entry mints a uniform slot and blocks constant
@@ -153,7 +166,7 @@ kernel! {
 }
 ```
 
-### 2. Defensive `.clamp(0.0, 1.0)` spam & finite differences vs. `Unit`, `Map`, and `DX`/`DY`
+### 2. Repeated host clamps & finite differences vs. `Unit`, `Map`, and `DX`/`DY`
 ```rust
 // WRONG — finite differences on fBm, hand-rolled swirl trig, repeated clamps
 let rim = (fbm.at(&x, &y.sub(&k(0.01))).sub(&fbm)).mul(&k(100.0)).clamp(&k(0.0), &k(1.0));
@@ -230,7 +243,7 @@ let refl_k: Unit = scene3d::fresnel(0.02, &ray, &n);     // Schlick Fresnel in [
   setting chosen at setup, not a per-frame value, and reaching it from a
   colour scene is a workaround with limits. See recipe 4.
 - **Product records & library fields:** return `struct` of `f32`s (`RecordKernel<R>`;
-  dead fields vanish on `.project(R::FIELD)`), or `Rgba` / `ui::Surface` directly.
+  dead fields vanish on `.project(..)` with the record's generated field selector), or `Rgba` / `ui::Surface` directly.
 
 ---
 

@@ -19,12 +19,12 @@ Check this catalog **before** writing any SDF primitive, curve, unit clamp, coor
 | Wet floor / water reflections, refraction, Fresnel glazing (Fixed Observer, no `Camera`) | `scene3d::{Ray::{through_screen, reflected, refracted, pinhole_to_screen}, Plane::{at_height, at_depth}, height_normal, fresnel}` |
 | SDF AA, bloom, unit segments, guarded surfaces | `sdf::{aa, bloom, paint_bloom, unit_segment, segment_frame, Point::surface, Shape}` |
 | Tileable hashes, value/gradient noise, fBm, domain warp | `noise::{cell_hash, value_noise, gradient_noise, fbm_noise, warped_noise, value_fbm2}` |
-| Screen-space shake/swirl post-warps, luma, vignette, chromatic aberration | `warp::{Warp, luma, vignette, chromatic}` |
+| Screen-space shake/swirl post-warps, luma, vignette, chromatic aberration | `warp::{Warp, luma, vignette, Chromatic}` |
 | 2-D/3-D falloffs, glints, SH diffuse, SDF cast shadows | `lighting::{DiffuseSh, CutoutLight, diffuse, lift, radial_falloff, floor_falloff, star8}` |
 | Rigid 2-D frames & hierarchical joint rigs | `space::{Space, rotate}` |
 | Continuous RGBA trees, blending, grading, textures, packing | `colors::{Rgba, tint, Texture, color_cube_for}` |
 | Interactive menus/HUDs with unified paint + hit-testing | `ui::Surface` |
-| Analytical TTF text & cached glyph atlases | `fonts::{Font, text, GlyphAtlas, GlyphCache, CachedText}` |
+| Analytical TTF text & a baked glyph atlas (translation only) | `fonts::{Font, text, Glyph, GlyphAtlas}` |
 
 ---
 
@@ -212,7 +212,8 @@ let color = moon.select(&sky);
 
 **Key items:**
 - `Warp::{shake, punch, shockwave, swirl, then, pull}`, `Offset`.
-- `luma`, `vignette`, `chromatic`.
+- `luma(&r, &g, &b)`, `vignette(..)`.
+- `Chromatic { center, amount, half_w, scale }.disperse([&x, &y], &world)`: radial RGB dispersion about `center`. It is a struct with one method; there is no `chromatic` function.
 
 ---
 
@@ -260,11 +261,14 @@ let color = moon.select(&sky);
 
 ---
 
-## 13. `fonts` — Analytical TrueType Text & Cached Glyph Atlases
+## 13. `fonts` — Analytical TrueType Text & the Glyph Atlas
 
-**What it denotes:** Exact-area quadratic Bézier coverage for TrueType fonts (`Font::parse`), either evaluated analytically (`text`) or cached at pixel centers in a float atlas (`GlyphAtlas` / `GlyphCache` / `CachedText`).
+**What it denotes:** Exact-area quadratic Bézier coverage for TrueType fonts (`Font::parse`), either evaluated analytically (`text`) or baked once per glyph into a float atlas of square tiles (`GlyphAtlas`).
+
+**Placement is translation only.** A glyph's coverage is the area of the frame's unit pixel under ink, written in closed form in the frame the glyph was built in. Choose the size on the host (`text(&font, s, size_px)`, `GlyphAtlas::new(size_pt, ..)`) and move the result with a translation. A scaling, rotating or warping `.at` / `Map` covers a pixel of the wrong size, silently. For an outline that must scale or warp, use `vector::Outline::coverage().at(&map)` (section 3).
 
 **Key items:**
-- Loading & parsing: `Font::parse(bytes)`, `LoadedFont`, `DataSource`, `EmbeddedSource`, `MmapSource`.
-- Analytical text: `text(&font, "Hello", size_px) -> Glyph` (`.kernel()`, `.paint(...)`).
-- Cached text & grids: `GlyphAtlas`, `GlyphCache`, `CachedGlyph`, `CachedText::new(&font, &mut cache, s, size, scale)`.
+- Loading & parsing: `Font::parse(bytes)`; `LoadedFont::new(source)` over a `FontSource` (in-memory bytes or `MmapSource::open(path)`); `FALLBACK_MONO` (embedded monospaced face).
+- Analytical text: `text(&font, "Hello", size_px) -> Glyph` (`.kernel()`, `.paint(ink, paper)`).
+- Baked glyphs: `GlyphAtlas::new(size_pt, density, capacity)`, `atlas.warm(&font, chars)`, `atlas.uv(&font, ch)`, `atlas.blank_uv()`. To cache one run yourself: `lattice.bake_pixels(&glyph.kernel())`.
+- There is no `GlyphCache`, `CachedGlyph` or `CachedText`; those types were deleted, and `GlyphAtlas` is the cache.

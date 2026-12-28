@@ -1,7 +1,8 @@
 # `kernel!` Language Reference
 
-Verified against `pixelflow-compiler` (`src/parser/`, `src/sema/`, `src/ast/name.rs`)
-and `pixelflow-ir` (`src/kind.rs`).
+Verified against `pixelflow-frontend` (`src/parser/`, `src/sema/`, `src/ast/name.rs`),
+which the `pixelflow-compiler` proc-macro crate delegates to, and `pixelflow-ir`
+(`src/kind.rs`).
 
 ## Two Forms
 
@@ -104,8 +105,8 @@ Every method advertised by `pixelflow-compiler`:
 | **Unary Math** | `.neg()` | 0 | Same as `-x` |
 | | `.abs()` | 0 | |
 | | `.sqrt()` | 0 | |
-| | `.rsqrt()` | 0 | Fast reciprocal square root estimate (`1 / sqrt(x)`) |
-| | `.recip()` | 0 | Fast reciprocal estimate (~12–14 bits; never constant-folded) |
+| | `.rsqrt()` | 0 | `1 / sqrt(x)`: a square root and a division on x86-64 and Wasm, an estimate with one refinement step on NEON (never constant-folded) |
+| | `.recip()` | 0 | `1 / x`: a hardware division on x86-64 and Wasm, an estimate with one refinement step on NEON (never constant-folded) |
 | | `.floor()`, `.ceil()`, `.round()` | 0 | `round` tie mode is hardware-native (see numeric contract) |
 | | `.fract()` | 0 | Library composition: `x - x.floor()` |
 | **Trig** | `.sin()`, `.cos()`, `.tan()` | 0 | Defined for `\|x\| < 2²⁰`; NaN outside |

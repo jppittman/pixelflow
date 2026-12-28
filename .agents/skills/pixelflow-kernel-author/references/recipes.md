@@ -24,8 +24,10 @@ Inside `kernel!` an `Rgba` can only be chosen (`if` / `.select`), placed
 them into coverage and colour. Host code that wires library values together
 (`Map::translate(..).pull(&rgba)`, `paint(..)`, `uniform.kernel()`) is the
 intended form, and so is one scaling of a uniform on its way into a library
-call (`Map::rotate(clock.kernel().mul(&0.5.into()))`). What does not belong on the host is shape arithmetic spelled
-with `Kernel::x().sub(..).mul(..)`.
+call (`Map::rotate(clock.kernel().mul(&0.5.into()))`). A formula with a shape of its own reads better as a
+`kernel!` entry than as a chain of `Kernel::x().sub(..).mul(..)`; a step or
+two of `Kernel` methods joining existing kernels is ordinary host glue, as in
+`pixelflow-runtime/examples/foldlight/art.rs`.
 
 ## 1. A scene that animates: uniforms into `compile_scene`
 
