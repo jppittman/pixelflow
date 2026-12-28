@@ -166,22 +166,8 @@ pub(in crate::emit) enum Alu {
     )]
     Tbx = 0x4E00_1000,
     /// `sdot dst.4s, a.16b, b.16b`: signed byte dot product (FEAT_DotProd).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "assembler-only primitive, not yet selected by upstream"
-        )
-    )]
     Sdot = 0x4E80_9400,
     /// `udot dst.4s, a.16b, b.16b`: unsigned byte dot product (FEAT_DotProd).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "assembler-only primitive, not yet selected by upstream"
-        )
-    )]
     Udot = 0x6E80_9400,
 }
 

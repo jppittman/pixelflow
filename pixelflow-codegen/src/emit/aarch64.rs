@@ -139,6 +139,18 @@ pub(super) enum Inst<S: Stage> {
         a: S::Read<Vector>,
         b: S::Read<Vector>,
     },
+    /// `sdot acc.4s, a.16b, b.16b`: signed 4-byte dot product accumulate (`FEAT_DotProd`).
+    Sdot {
+        acc: S::Tie<Vector>,
+        a: S::Read<Vector>,
+        b: S::Read<Vector>,
+    },
+    /// `udot acc.4s, a.16b, b.16b`: unsigned 4-byte dot product accumulate (`FEAT_DotProd`).
+    Udot {
+        acc: S::Tie<Vector>,
+        a: S::Read<Vector>,
+        b: S::Read<Vector>,
+    },
     /// `fmul dst.4s, a.4s, table.s[lane]`: multiply by one lane of a packed
     /// 4-scalar constant vector.
     FmulElem {
@@ -484,6 +496,16 @@ impl Inst<Selected> {
                 a: f.read(*a),
                 b: f.read(*b),
             },
+            Inst::Sdot { acc, a, b } => Inst::Sdot {
+                acc: f.tie(acc),
+                a: f.read(*a),
+                b: f.read(*b),
+            },
+            Inst::Udot { acc, a, b } => Inst::Udot {
+                acc: f.tie(acc),
+                a: f.read(*a),
+                b: f.read(*b),
+            },
             Inst::FmulElem {
                 dst,
                 a,
@@ -799,6 +821,8 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             Inst::Alu { op, dst, a, b } => *op as u32 | rd(dst) | rn(a) | rm(b),
             Inst::Fmla { acc, a, b } => 0x4E20_CC00 | rd(acc) | rn(a) | rm(b),
             Inst::Fmls { acc, a, b } => 0x4EA0_CC00 | rd(acc) | rn(a) | rm(b),
+            Inst::Sdot { acc, a, b } => Alu::Sdot as u32 | rd(acc) | rn(a) | rm(b),
+            Inst::Udot { acc, a, b } => Alu::Udot as u32 | rd(acc) | rn(a) | rm(b),
             Inst::FmulElem {
                 dst,
                 a,
@@ -2032,6 +2056,8 @@ impl IsaBackend for Neon {
             Inst::StorePairBatch { .. } => 0x138_0000_0000,
             Inst::Ld1rS { .. } => 0x139_0000_0000,
             Inst::Fmls { .. } => 0x13a_0000_0000,
+            Inst::Sdot { .. } => 0x13f_0000_0000,
+            Inst::Udot { .. } => 0x140_0000_0000,
             Inst::FmulElem { .. } => 0x13b_0000_0000,
             Inst::FmlaElem { .. } => 0x13c_0000_0000,
             Inst::FmlsElem { .. } => 0x13d_0000_0000,
@@ -2426,7 +2452,31 @@ impl IsaBackend for Neon {
                 let halves = lanewise(b, Lanewise::UaddlpBytes, bytes);
                 NeonLane::Reg(lanewise(b, Lanewise::UaddlpHalves, halves))
             }
-            LaneOp::Dot(..) => crate::selection::not_native("a byte dot product"),
+            LaneOp::Dot(kind, acc_op, a_op, b_op) => {
+                let (acc_v, a_v, b_v) = (
+                    materialize(b, acc_op)?,
+                    materialize(b, a_op)?,
+                    materialize(b, b_op)?,
+                );
+                let acc = b.tie(acc_v);
+                let out = acc.write();
+                b.push(match kind {
+                    crate::program::DotKind::Signed => Inst::Sdot {
+                        acc,
+                        a: a_v,
+                        b: b_v,
+                    },
+                    crate::program::DotKind::Unsigned => Inst::Udot {
+                        acc,
+                        a: a_v,
+                        b: b_v,
+                    },
+                    crate::program::DotKind::UnsignedSigned => {
+                        crate::selection::not_native("a mixed u8×i8 byte dot product")
+                    }
+                });
+                NeonLane::Reg(out)
+            }
         })
     }
 

@@ -93,16 +93,7 @@ pub(crate) enum LaneOp<L, P> {
     SaturatingAdd(L, L),
     /// A 4-byte dot product accumulated into `acc`. Only a target whose
     /// `NATIVE` holds the matching `OpKind` (`IDot`/`UDot`/`UIDot`) is handed one.
-    Dot(
-        #[expect(
-            dead_code,
-            reason = "read once runtime FEAT_DotProd / AVX-VNNI probing selects native dot ops"
-        )]
-        crate::program::DotKind,
-        L,
-        L,
-        L,
-    ),
+    Dot(crate::program::DotKind, L, L, L),
     /// The matrix `(m0, m1)`, columns, in the layout this target's product
     /// reads, for two lanes of each four. This and the two products after it
     /// are for a target whose native ops hold `BitMatXor`.

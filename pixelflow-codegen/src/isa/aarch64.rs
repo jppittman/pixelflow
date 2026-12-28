@@ -9,6 +9,18 @@ pub(super) fn widest() -> Result<Isa, &'static str> {
     Ok(Isa::Neon)
 }
 
+/// An AArch64 optional feature by name, probed safely via OS/runtime
+/// feature detection (sysctl on macOS, HWCAP/getauxval on Linux).
+macro_rules! arm_feature {
+    ($name:tt) => {
+        $crate::isa::Cpuid {
+            name: $name,
+            present: || std::arch::is_aarch64_feature_detected!($name),
+        }
+    };
+}
+pub(super) use arm_feature;
+
 /// An x86-64 feature by name, which no aarch64 host has.
 macro_rules! x86_feature {
     ($name:tt) => {

@@ -1010,6 +1010,10 @@ const fn apply_feature_cost(
         Feature::Gfni => vec.with_op(OpKind::BitMatXor, 5),
         // `vpopcntd` computes 16-lane Popcount in one 512-bit vector instruction.
         Feature::Vpopcntdq => vec.with_op(OpKind::Popcount, 3),
+        // `sdot`/`udot` compute 4-byte dot-product accumulate in one instruction.
+        Feature::DotProd => vec
+            .with_op(OpKind::IDot, 4)
+            .with_op(OpKind::UDot, 4),
     }
 }
 
@@ -1096,6 +1100,7 @@ const fn feature_ops(feature: Feature) -> OpSet {
         // function of parities, so it is not here.
         Feature::Gfni => OpSet::EMPTY.with(OpKind::BitMatXor),
         Feature::Vpopcntdq => OpSet::EMPTY.with(OpKind::Popcount),
+        Feature::DotProd => OpSet::EMPTY.with(OpKind::IDot).with(OpKind::UDot),
     }
 }
 
