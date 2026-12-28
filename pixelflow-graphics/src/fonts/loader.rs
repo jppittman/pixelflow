@@ -1,8 +1,10 @@
 //! Generic font loading abstraction.
 //!
 //! This module provides a trait-based approach to loading font data via
-//! [`FontSource`], with [`MmapSource`] memory-mapping font files for zero-copy
-//! access and [`LoadedFont`] owning the source to lend parsed `Font` views.
+//! [`FontSource`], with built-in implementations for standard in-memory byte
+//! containers (`&[u8]`, `&[u8; N]`, `Vec<u8>`, `Box<[u8]>`) as well as
+//! [`MmapSource`] for zero-copy memory-mapped files. [`LoadedFont`] owns the
+//! source and lends parsed `Font` views.
 //!
 //! # Example
 //!
@@ -11,9 +13,21 @@
 //! # const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/DejaVuSansMono-Fallback.ttf");
 //!
 //! # fn main() -> std::io::Result<()> {
+//! // Compiled into the binary: static byte arrays/slices implement `FontSource`.
+//! let embedded = LoadedFont::new(include_bytes!(concat!(
+//!     env!("CARGO_MANIFEST_DIR"),
+//!     "/assets/DejaVuSansMono-Fallback.ttf"
+//! )))
+//! .expect("a valid font");
+//!
+//! // Owned bytes: `Vec<u8>` (and `Box<[u8]>`) implement `FontSource`.
+//! let owned = LoadedFont::new(std::fs::read(PATH)?).expect("a valid font");
+//!
 //! // Mapped from disk: a large font doesn't bloat the binary.
 //! let mapped = LoadedFont::new(MmapSource::open(PATH)?).expect("a valid font");
 //!
+//! assert!(embedded.font().glyph_kernel_scaled('A', 16.0).is_some());
+//! assert!(owned.font().glyph_kernel_scaled('A', 16.0).is_some());
 //! assert!(mapped.font().glyph_kernel_scaled('A', 16.0).is_some());
 //! # Ok(())
 //! # }
@@ -33,14 +47,40 @@ use std::os::unix::io::AsRawFd;
 
 /// A source of font data.
 ///
-/// This trait abstracts over backing storage for font bytes, such as
-/// memory-mapped files ([`MmapSource`]).
+/// This trait abstracts over backing storage for font bytes:
+/// - Borrowed or static byte slices/arrays (`&[u8]`, `&[u8; N]`, e.g. from `include_bytes!()`)
+/// - Owned byte buffers (`Vec<u8>`, `Box<[u8]>`)
+/// - Memory-mapped files ([`MmapSource`])
 ///
 /// All implementations must provide a contiguous byte slice that remains
 /// valid for the lifetime of the source.
 pub trait FontSource {
     /// Returns the font data as a byte slice.
     fn as_bytes(&self) -> &[u8];
+}
+
+impl FontSource for &[u8] {
+    fn as_bytes(&self) -> &[u8] {
+        self
+    }
+}
+
+impl<const N: usize> FontSource for &[u8; N] {
+    fn as_bytes(&self) -> &[u8] {
+        *self
+    }
+}
+
+impl FontSource for Vec<u8> {
+    fn as_bytes(&self) -> &[u8] {
+        self
+    }
+}
+
+impl FontSource for Box<[u8]> {
+    fn as_bytes(&self) -> &[u8] {
+        self
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -276,30 +316,49 @@ mod tests {
     // Use fallback font checked into git (LFS Noto Sans may not be available)
     const FONT_DATA: &[u8] = include_bytes!("../../assets/DejaVuSansMono-Fallback.ttf");
 
-    struct SliceSource(&'static [u8]);
+    #[test]
+    fn byte_slice_source() {
+        assert_eq!(FONT_DATA.as_bytes().len(), FONT_DATA.len());
 
-    impl FontSource for SliceSource {
-        fn as_bytes(&self) -> &[u8] {
-            self.0
-        }
+        let loaded = LoadedFont::new(FONT_DATA).expect("should parse font");
+        assert!(loaded.font().units_per_em > 0);
+    }
+
+    #[test]
+    fn include_bytes_array_source() {
+        let embedded = LoadedFont::new(include_bytes!("../../assets/DejaVuSansMono-Fallback.ttf"))
+            .expect("should parse font");
+        assert!(embedded.font().glyph_kernel_scaled('A', 16.0).is_some());
+    }
+
+    #[test]
+    fn vec_and_boxed_slice_sources() {
+        let vec_source = FONT_DATA.to_vec();
+        assert_eq!(vec_source.as_bytes().len(), FONT_DATA.len());
+        let from_vec = LoadedFont::new(vec_source).expect("should parse font");
+        assert!(from_vec.font().glyph_kernel_scaled('A', 16.0).is_some());
+
+        let boxed_source: Box<[u8]> = FONT_DATA.into();
+        assert_eq!(boxed_source.as_bytes().len(), FONT_DATA.len());
+        let from_box = LoadedFont::new(boxed_source).expect("should parse font");
+        assert!(from_box.font().glyph_kernel_scaled('A', 16.0).is_some());
     }
 
     #[test]
     fn invalid_font_returns_none() {
-        let source = SliceSource(&[0, 1, 2, 3]);
-        assert!(LoadedFont::new(source).is_none());
+        assert!(LoadedFont::new(vec![0, 1, 2, 3]).is_none());
+        assert!(LoadedFont::new(&[0u8, 1, 2, 3]).is_none());
     }
 
     #[test]
     fn empty_data_returns_none() {
-        let source = SliceSource(&[]);
-        assert!(LoadedFont::new(source).is_none());
+        assert!(LoadedFont::new(Vec::new()).is_none());
+        assert!(LoadedFont::new(&[][..]).is_none());
     }
 
     #[test]
     fn glyph_access_through_loaded_font() {
-        let source = SliceSource(FONT_DATA);
-        let loaded = LoadedFont::new(source).expect("should parse font");
+        let loaded = LoadedFont::new(FONT_DATA).expect("should parse font");
 
         let font = loaded.font();
         let glyph = font.glyph_kernel_scaled('A', 16.0);

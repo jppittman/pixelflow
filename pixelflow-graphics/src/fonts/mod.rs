@@ -47,7 +47,8 @@
 //!
 //! ## Layer 1: Font Loading (`loader` module)
 //!
-//! Font bytes come from a [`FontSource`], such as [`MmapSource`]
+//! Font bytes come from a [`FontSource`]: in-memory byte containers
+//! (`&[u8]`, `&[u8; N]`, `Vec<u8>`, `Box<[u8]>`) or [`MmapSource`]
 //! (zero-copy memory-mapped file). [`LoadedFont`] owns the source and
 //! lends out parsed [`Font`] views.
 //!
