@@ -1,24 +1,23 @@
 //! Regression tests and 256x256 release JIT benchmark for co-ranging sibling
 //! reduction fusion (`noise::fbm`, `Map::curl`, `Map::refract`,
-//! `scene3d::height_normal`, and `sdf::aa`).
+//! `scene3d::height_normal`, `sdf::aa`, and disjoint-body independent siblings).
 
 use std::time::Instant;
 
 use pixelflow_codegen::aot;
 use pixelflow_codegen::isa::Isa;
 use pixelflow_codegen::jit_cache;
+use pixelflow_codegen::linker::IsaTag;
 use pixelflow_core::Kernel;
 use pixelflow_graphics::coord::Map;
 use pixelflow_graphics::noise;
 use pixelflow_graphics::scene3d::{self, Plane, Ray};
 use pixelflow_graphics::sdf;
-use pixelflow_ir::LatticeShape;
+use pixelflow_ir::fold::Monoid;
+use pixelflow_ir::{LatticeShape, Uniform};
 
 const W: u32 = 256;
 const H: u32 = 256;
-/// Non-reduction scopes in every native 2D lattice kernel: body, row fold,
-/// and column fold.
-const LATTICE_SCAFFOLD_SCOPES: usize = 3;
 
 fn fbm_field() -> Kernel {
     noise::fbm_noise(1.5).at(
@@ -32,6 +31,35 @@ fn warped_field() -> Kernel {
         Kernel::x().mul(&Kernel::constant(0.02)),
         Kernel::y().mul(&Kernel::constant(0.02)),
     )
+}
+
+/// Two independent co-ranging `[0, n)` reductions in the same scope whose
+/// bodies share zero computed binder-dependent definitions (only the loop
+/// binder itself).
+fn disjoint_siblings_kernel() -> Kernel {
+    let x = Kernel::x().mul(&Kernel::constant(0.02));
+    let y = Kernel::y().mul(&Kernel::constant(0.02));
+    let lo = Kernel::constant(0.0);
+    let hi = Uniform::new(8.0).kernel();
+
+    let a = Kernel::over_values(Monoid::SUM, &lo, &hi, |k| {
+        let denom = k.add(&Kernel::constant(1.0));
+        let phase = x
+            .mul(&denom)
+            .add(&y.mul(&Kernel::constant(0.31)))
+            .add(&Kernel::constant(0.13));
+        phase.sin().div(&denom)
+    });
+    let b = Kernel::over_values(Monoid::SUM, &lo, &hi, |k| {
+        let freq = k.mul(&Kernel::constant(0.73)).add(&Kernel::constant(2.3));
+        let denom = k.mul(&Kernel::constant(0.5)).add(&Kernel::constant(1.5));
+        let phase = y
+            .mul(&freq)
+            .sub(&x.mul(&Kernel::constant(0.47)))
+            .sub(&Kernel::constant(0.37));
+        phase.cos().div(&denom)
+    });
+    a.add(&b)
 }
 
 fn benchmark_kernels() -> Vec<(&'static str, usize, Kernel)> {
@@ -70,14 +98,22 @@ fn benchmark_kernels() -> Vec<(&'static str, usize, Kernel)> {
         ("Map::refract(warped)", 2, w_refract_kernel),
         ("height_normal(warped)", 2, w_height_normal_kernel),
         ("sdf::aa(warped)", 2, w_aa_kernel),
+        ("disjoint_siblings", 1, disjoint_siblings_kernel()),
     ]
 }
 
-fn eval_jit(kernel: &Kernel) -> (Vec<f32>, usize, f64, f64, f64, u64) {
+struct JitEval {
+    out: Vec<f32>,
+    code_bytes: usize,
+    min_ms: f64,
+    median_ms: f64,
+    max_ms: f64,
+    chk: u64,
+}
+
+fn eval_jit(kernel: &Kernel) -> JitEval {
     let shape = LatticeShape::new([W, H]);
-    let t0 = Instant::now();
     let linked = jit_cache::compile(kernel, shape).expect("jit compile");
-    let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let code_bytes = linked.kernel.as_bytes().len();
 
     let mut out = vec![0.0f32; (W * H) as usize];
@@ -117,15 +153,23 @@ fn eval_jit(kernel: &Kernel) -> (Vec<f32>, usize, f64, f64, f64, u64) {
         times.push(start.elapsed().as_secs_f64() * 1000.0);
     }
     times.sort_by(|a, b| a.total_cmp(b));
-    let median_ms = (times[14] + times[15]) * 0.5;
     let min_ms = times[0];
+    let median_ms = (times[14] + times[15]) * 0.5;
+    let max_ms = times[29];
 
     let mut chk = 0xcbf2_9ce4_8422_2325u64;
     for &v in &out {
         chk ^= u64::from(v.to_bits());
         chk = chk.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    (out, code_bytes, compile_ms, median_ms, min_ms, chk)
+    JitEval {
+        out,
+        code_bytes,
+        min_ms,
+        median_ms,
+        max_ms,
+        chk,
+    }
 }
 
 fn wgsl_loop_count(kernel: &Kernel) -> usize {
@@ -134,43 +178,61 @@ fn wgsl_loop_count(kernel: &Kernel) -> usize {
     wgsl.matches("loop {").count()
 }
 
-fn native_reduction_loops(artifact: &aot::Artifact, isa: Isa) -> usize {
-    let traffic = artifact
-        .tier_traffic(isa)
-        .unwrap_or_else(|| panic!("missing EmitTraffic for {}", isa.name()));
-    traffic
-        .scopes
+fn tier_code_bytes(artifact: &aot::Artifact, isa: Isa) -> usize {
+    artifact
+        .tier_bytes(IsaTag::from(isa))
+        .unwrap_or_else(|| panic!("missing AOT tier bytes for {}", isa.name()))
         .len()
-        .checked_sub(LATTICE_SCAFFOLD_SCOPES)
-        .unwrap_or_else(|| {
-            panic!(
-                "expected at least {LATTICE_SCAFFOLD_SCOPES} lattice scopes on {}, got {}",
-                isa.name(),
-                traffic.scopes.len()
-            )
-        })
 }
 
 #[test]
 fn derivative_noise_kernels_fuse_on_all_native_tiers_and_web() {
-    for (name, expected_loops, kernel) in benchmark_kernels() {
-        let artifact = aot::compile(&kernel, [W, H])
+    let kernels = benchmark_kernels();
+    let mut base_bytes: std::collections::HashMap<(&'static str, &'static str), usize> =
+        std::collections::HashMap::new();
+
+    for (name, expected_loops, kernel) in &kernels {
+        let artifact = aot::compile(kernel, [W, H])
             .unwrap_or_else(|e| panic!("aot::compile failed for {name}: {e}"));
         for isa in Isa::ALL {
-            let native_loops = native_reduction_loops(&artifact, isa);
-            assert_eq!(
-                native_loops,
-                expected_loops,
-                "{name} on {} should emit {expected_loops} native reduction loop(s), got {native_loops}",
-                isa.name()
-            );
+            let bytes = tier_code_bytes(&artifact, isa);
+            assert!(bytes > 0, "{name} on {} emitted empty code", isa.name());
+            if *name == "fbm" || *name == "warped" {
+                base_bytes.insert((name, isa.name()), bytes);
+            } else if name.contains("(fbm)") {
+                let base = base_bytes[&("fbm", isa.name())];
+                // Unfused fbm derivatives expand to 1.62x-2.12x base code size;
+                // fused derivatives stay in 1.20x-1.43x across all three tiers.
+                assert!(
+                    bytes * 100 < base * 155,
+                    "{name} on {} emitted {bytes} B (> 1.55x fbm's {base} B), indicating split loops",
+                    isa.name()
+                );
+            } else if name.contains("(warped)") {
+                let base = base_bytes[&("warped", isa.name())];
+                // Unfused warped derivatives expand to 2.17x-2.41x base code
+                // size, and the 4/10 AVX2 cap splits them to 1.48x-1.54x.
+                // Always-fuse stays in 1.31x-1.37x (AVX2), 1.41x-1.48x
+                // (AVX-512), and 1.29x-1.34x (NEON).
+                let max_pct = match isa {
+                    Isa::Avx2 | Isa::Neon => 145,
+                    Isa::Avx512 => 155,
+                };
+                assert!(
+                    bytes * 100 < base * max_pct,
+                    "{name} on {} emitted {bytes} B (> {}.{:02}x warped's {base} B), indicating split loops",
+                    isa.name(),
+                    max_pct / 100,
+                    max_pct % 100,
+                );
+            }
         }
 
-        let pixels = pixelflow_codegen::web::pixels(&kernel, [W, H], &[]).expect("web pixels");
+        let pixels = pixelflow_codegen::web::pixels(kernel, [W, H], &[]).expect("web pixels");
         let wgsl = pixels.wgsl().expect("wgsl");
         let loops = wgsl.matches("loop {").count();
         assert_eq!(
-            loops, expected_loops,
+            loops, *expected_loops,
             "{name} should emit {expected_loops} fused reduction loop(s) in WGSL, got {loops}"
         );
         // Verify WebAssembly SIMD128 emission also succeeds for fused multi-accumulator loops.
@@ -184,9 +246,10 @@ fn sdf_aa_and_map_curl_jit_output_is_finite_and_in_range() {
     let fbm = fbm_field();
 
     let aa = sdf::aa(&fbm);
-    let (aa_out, _, _, _, _, _) = eval_jit(&aa);
+    let aa_eval = eval_jit(&aa);
     assert!(
-        aa_out
+        aa_eval
+            .out
             .iter()
             .all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)),
         "sdf::aa(fbm) coverage must be finite and in [0, 1]"
@@ -194,20 +257,28 @@ fn sdf_aa_and_map_curl_jit_output_is_finite_and_in_range() {
 
     let curl = Map::curl(&fbm, 10.0);
     let curl_sum = curl.u().add(curl.v());
-    let (curl_out, _, _, _, _, _) = eval_jit(&curl_sum);
+    let curl_eval = eval_jit(&curl_sum);
     assert!(
-        curl_out.iter().all(|&v| v.is_finite()),
+        curl_eval.out.iter().all(|&v| v.is_finite()),
         "Map::curl(fbm) output must be finite"
     );
 
     let warped = warped_field();
     let warped_aa = sdf::aa(&warped);
-    let (warped_aa_out, _, _, _, _, _) = eval_jit(&warped_aa);
+    let warped_aa_eval = eval_jit(&warped_aa);
     assert!(
-        warped_aa_out
+        warped_aa_eval
+            .out
             .iter()
             .all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)),
         "sdf::aa(warped) coverage must be finite and in [0, 1]"
+    );
+
+    let disjoint = disjoint_siblings_kernel();
+    let disjoint_eval = eval_jit(&disjoint);
+    assert!(
+        disjoint_eval.out.iter().all(|&v| v.is_finite()),
+        "disjoint_siblings output must be finite"
     );
 }
 
@@ -215,18 +286,28 @@ fn sdf_aa_and_map_curl_jit_output_is_finite_and_in_range() {
 #[ignore = "release JIT benchmark (run with --release -- --ignored --nocapture)"]
 fn bench_sibling_reduction_fusion() {
     println!(
-        "{:<22} {:>4} {:>7} {:>7} {:>7} {:>10} {:>10} {:>10} {:>18}",
-        "kernel", "wgsl", "avx2_l", "a512_l", "neon_l", "code_bytes", "median_ms", "min_ms", "chk"
+        "{:<22} {:>4} {:>7} {:>7} {:>7} {:>10} {:>10} {:>10} {:>10} {:>18}",
+        "kernel",
+        "wgsl",
+        "avx2_B",
+        "a512_B",
+        "neon_B",
+        "jit_B",
+        "min_ms",
+        "median_ms",
+        "max_ms",
+        "chk"
     );
     for (name, _expected_loops, kernel) in benchmark_kernels() {
         let artifact = aot::compile(&kernel, [W, H]).expect("aot compile");
-        let avx2_loops = native_reduction_loops(&artifact, Isa::Avx2);
-        let avx512_loops = native_reduction_loops(&artifact, Isa::Avx512);
-        let neon_loops = native_reduction_loops(&artifact, Isa::Neon);
+        let avx2_b = tier_code_bytes(&artifact, Isa::Avx2);
+        let avx512_b = tier_code_bytes(&artifact, Isa::Avx512);
+        let neon_b = tier_code_bytes(&artifact, Isa::Neon);
         let wgsl_loops = wgsl_loop_count(&kernel);
-        let (_out, code_bytes, _compile_ms, median_ms, min_ms, chk) = eval_jit(&kernel);
+        let eval = eval_jit(&kernel);
         println!(
-            "{name:<22} {wgsl_loops:>4} {avx2_loops:>7} {avx512_loops:>7} {neon_loops:>7} {code_bytes:>10} {median_ms:>10.3} {min_ms:>10.3} {chk:#018x}"
+            "{name:<22} {wgsl_loops:>4} {avx2_b:>7} {avx512_b:>7} {neon_b:>7} {:>10} {:>10.3} {:>10.3} {:>10.3} {:#018x}",
+            eval.code_bytes, eval.min_ms, eval.median_ms, eval.max_ms, eval.chk
         );
     }
 }

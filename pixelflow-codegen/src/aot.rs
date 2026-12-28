@@ -32,7 +32,6 @@ use std::fmt;
 
 use pixelflow_ir::{Kernel, LatticeShape};
 
-use crate::emit::EmitTraffic;
 use crate::error::CompileError;
 use crate::isa::Isa;
 use crate::linker::{
@@ -56,7 +55,6 @@ pub struct Artifact {
     /// One `KernelFn` per tier, as position-independent bytes that must be
     /// placed on a 4 KiB boundary.
     pub tiers: Vec<(Isa, Vec<u8>)>,
-    traffic: Vec<(Isa, EmitTraffic)>,
 }
 
 impl Artifact {
@@ -75,14 +73,6 @@ impl Artifact {
         self.tiers
             .iter()
             .find_map(|(tier, bytes)| (*tier == target).then_some(bytes.as_slice()))
-    }
-
-    /// Look up the emitted native [`EmitTraffic`] for `isa`, if present.
-    #[must_use]
-    pub fn tier_traffic(&self, isa: Isa) -> Option<&EmitTraffic> {
-        self.traffic
-            .iter()
-            .find_map(|(tier, traffic)| (*tier == isa).then_some(traffic))
     }
 
     /// Extract all tiers compatible with `arch` as [`ObjectCodeEntry`] records
@@ -145,28 +135,27 @@ pub fn compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Artifact, AotError> 
     let shape = LatticeShape::new(extent);
     let mut search = pixelflow_search::runtime::RowSearch::for_kernel(kernel, shape)
         .with_oracle(crate::linker::LinkRegistry::global());
-    let mut tiers = Vec::with_capacity(Isa::ALL.len());
-    let mut traffic = Vec::with_capacity(Isa::ALL.len());
-    for isa in Isa::ALL {
-        let (machine, tables) = crate::pipeline::rows_machine(
-            isa.guaranteed(),
-            &mut search,
-            &kernel.link_signature().expanded,
-        )
-        .map_err(|error| AotError { isa, error })?;
-        assert_eq!(
-            tables,
-            kernel.link_signature().expanded.buffers.len(),
-            "the row entry reads the tables its link declares"
-        );
-        tiers.push((isa, machine.code));
-        traffic.push((isa, machine.traffic));
-    }
+    let tiers = Isa::ALL
+        .into_iter()
+        .map(|isa| {
+            let (machine, tables) = crate::pipeline::rows_machine(
+                isa.guaranteed(),
+                &mut search,
+                &kernel.link_signature().expanded,
+            )
+            .map_err(|error| AotError { isa, error })?;
+            assert_eq!(
+                tables,
+                kernel.link_signature().expanded.buffers.len(),
+                "the row entry reads the tables its link declares"
+            );
+            Ok((isa, machine.code))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Artifact {
         extent,
         digest: crate::jit_cache::key_digest(kernel, shape),
         tiers,
-        traffic,
     })
 }
 

@@ -1161,7 +1161,7 @@ pub(crate) struct Machine {
     spill_count: u64,
     frame_bytes: u64,
     hoisted_values: u64,
-    pub(crate) traffic: EmitTraffic,
+    traffic: EmitTraffic,
 }
 
 impl AsRef<[u8]> for Machine {
@@ -4843,5 +4843,49 @@ mod tests {
                 assert!(!words.iter().any(|&w| is_d_save(w) || is_d_restore(w)));
             },
         );
+    }
+
+    #[test]
+    fn six_siblings_fuse_to_one_loop_on_every_native_tier() {
+        use pixelflow_ir::Kernel;
+        use pixelflow_ir::fold::Monoid;
+
+        let lo = Kernel::constant(0.0);
+        let hi = Kernel::constant(8.0);
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let mut kernel: Option<Kernel> = None;
+        for i in 0..6 {
+            let scale = Kernel::constant((i + 1) as f32);
+            let offset = Kernel::constant((i as f32) * 0.37);
+            let red = Kernel::over_values(Monoid::SUM, &lo, &hi, |k| {
+                k.mul(&scale).add(&x).add(&y).add(&offset).sin()
+            });
+            kernel = Some(match kernel {
+                Some(acc) => acc.add(&red),
+                None => red,
+            });
+        }
+        let kernel = kernel.unwrap();
+        let shape = LatticeShape::new([16, 16]);
+        let mut search = pixelflow_search::runtime::RowSearch::for_kernel(&kernel, shape)
+            .with_oracle(crate::linker::LinkRegistry::global());
+
+        for isa in Isa::ALL {
+            let (machine, _) = crate::pipeline::rows_machine(
+                isa.guaranteed(),
+                &mut search,
+                &kernel.link_signature().expanded,
+            )
+            .unwrap_or_else(|e| panic!("rows_machine failed on {}: {e:?}", isa.name()));
+            // 3 lattice scaffold scopes (body, row fold, column fold) + 1 fused reduction loop.
+            let reduction_loops = machine.traffic.scopes.len().saturating_sub(3);
+            assert_eq!(
+                reduction_loops,
+                1,
+                "6 co-ranging siblings on {} must emit 1 native reduction loop, got {reduction_loops}",
+                isa.name()
+            );
+        }
     }
 }

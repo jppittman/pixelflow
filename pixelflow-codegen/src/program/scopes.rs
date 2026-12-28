@@ -1391,4 +1391,61 @@ mod tests {
 
         scoped.assert_closed(Scope::Body);
     }
+
+    #[test]
+    fn disjoint_body_siblings_fuse_into_single_loop() {
+        let b = Binder::from_slot(0).unwrap();
+        let bv = Variance::from_var(b.var());
+        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+        // Two co-ranging reductions whose bodies share zero computed
+        // binder-dependent definitions (only the loop binder `Var(b)`).
+        let schedule = alloc::vec![
+            def(0, ScheduledOp::Var(b), bv),
+            def(1, ScheduledOp::Argument(0), Variance::CONST),
+            def(2, ScheduledOp::Argument(1), Variance::CONST),
+            def(
+                3,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(0), ValueId(1)),
+                bv,
+            ),
+            def(
+                4,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(8),
+                    body: ValueId(3),
+                },
+                Variance::CONST,
+            ),
+            def(
+                5,
+                ScheduledOp::Binary(BinaryOp::Mul, ValueId(0), ValueId(2)),
+                bv,
+            ),
+            def(
+                6,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(8),
+                    body: ValueId(5),
+                },
+                Variance::CONST,
+            ),
+            def(
+                7,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(4), ValueId(6)),
+                Variance::CONST,
+            ),
+        ];
+
+        let scoped = run_extract(schedule);
+        assert_eq!(
+            scoped.folds.len(),
+            1,
+            "independent co-ranging siblings with disjoint bodies must fuse into 1 loop"
+        );
+        assert_eq!(scoped.folds[0].reduces().count(), 2);
+    }
 }
