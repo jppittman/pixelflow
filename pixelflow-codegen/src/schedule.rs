@@ -178,6 +178,165 @@ pub(crate) fn legalization<'a>(
     )
 }
 
+/// Post-`Collapse` variance-guided affine hoisting across the column loop:
+/// reassociates `col`-invariant addends out of `inv + var` sums and distributes
+/// `col`-invariant scales across single-use `inv + var` sums so the invariant
+/// part hoists to the row or call prologue.
+struct HoistAffine;
+
+impl Pass for HoistAffine {
+    type Input = Factored;
+    type Output = Factored;
+
+    fn run(self, mut factored: Self::Input) -> Result<Self::Output, CompileError> {
+        let col = factored.traversal.col.var();
+        let arena = &mut factored.arena;
+        let (is_inv, nodes, root_idx) = {
+            let dag = arena.dag();
+            let variance = pixelflow_ir::variance::table(dag);
+            let mut live = dag.side_table(false);
+            let mut readers = dag.side_table(0u32);
+            let mut pos = dag.side_table(0usize);
+            for (idx, n) in dag.iter().enumerate() {
+                pos[n] = idx;
+            }
+            let root_node = arena.at(factored.root);
+            live[root_node] = true;
+            for n in dag.iter().rev() {
+                if !live[n] {
+                    continue;
+                }
+                for c in n.children() {
+                    live[c] = true;
+                    readers[c] += 1;
+                }
+            }
+            let mut is_inv = Vec::with_capacity(dag.len());
+            let mut nodes = Vec::with_capacity(dag.len());
+            for n in dag.iter() {
+                is_inv.push(variance[n].is_invariant_in(col));
+                let kids: Vec<usize> = n.children().map(|c| pos[c]).collect();
+                let op = match *n.get() {
+                    ExprData::Op(op) => Some(op),
+                    _ => None,
+                };
+                nodes.push((arena.id_of(n), live[n], readers[n], op, kids));
+            }
+            (is_inv, nodes, pos[root_node])
+        };
+
+        let mut mapped: Vec<ExprId> = nodes.iter().map(|&(id, ..)| id).collect();
+        let mut split: Vec<Option<(ExprId, ExprId)>> = vec![None; nodes.len()];
+        let mut changed = false;
+
+        for (idx, &(orig_id, is_live, _r, op, ref kids)) in nodes.iter().enumerate() {
+            if !is_live {
+                continue;
+            }
+            let kid_changed = kids.iter().any(|&k| mapped[k] != nodes[k].0);
+            let Some(op) = op else {
+                if kid_changed {
+                    // Non-Op parent (e.g. Reduce/Ref/Apply) cannot be rebuilt
+                    // via push_op; keep original arena unchanged for soundness.
+                    return Ok(factored);
+                }
+                continue;
+            };
+            match (op, kids.as_slice()) {
+                (OpKind::Add, &[a, b]) => {
+                    let (ma, mb) = (mapped[a], mapped[b]);
+                    if is_inv[a] && !is_inv[b] {
+                        if let Some((inv_b, var_b)) = split[b] {
+                            let inv = arena.push_binary(OpKind::Add, ma, inv_b);
+                            let res = arena.push_binary(OpKind::Add, inv, var_b);
+                            mapped[idx] = res;
+                            split[idx] = Some((inv, var_b));
+                            changed = true;
+                        } else {
+                            if kid_changed {
+                                mapped[idx] = arena.push_binary(OpKind::Add, ma, mb);
+                            }
+                            split[idx] = Some((ma, mb));
+                        }
+                    } else if is_inv[b] && !is_inv[a] {
+                        if let Some((inv_a, var_a)) = split[a] {
+                            let inv = arena.push_binary(OpKind::Add, inv_a, mb);
+                            let res = arena.push_binary(OpKind::Add, inv, var_a);
+                            mapped[idx] = res;
+                            split[idx] = Some((inv, var_a));
+                            changed = true;
+                        } else {
+                            if kid_changed {
+                                mapped[idx] = arena.push_binary(OpKind::Add, ma, mb);
+                            }
+                            split[idx] = Some((mb, ma));
+                        }
+                    } else if kid_changed {
+                        mapped[idx] = arena.push_binary(OpKind::Add, ma, mb);
+                    }
+                }
+                (OpKind::Sub, &[a, b]) => {
+                    let (ma, mb) = (mapped[a], mapped[b]);
+                    if is_inv[b] && !is_inv[a] {
+                        if let Some((inv_a, var_a)) = split[a] {
+                            let inv = arena.push_binary(OpKind::Sub, inv_a, mb);
+                            let res = arena.push_binary(OpKind::Add, inv, var_a);
+                            mapped[idx] = res;
+                            split[idx] = Some((inv, var_a));
+                            changed = true;
+                        } else if kid_changed {
+                            mapped[idx] = arena.push_binary(OpKind::Sub, ma, mb);
+                        }
+                    } else if kid_changed {
+                        mapped[idx] = arena.push_binary(OpKind::Sub, ma, mb);
+                    }
+                }
+                (OpKind::Mul, &[a, b]) => {
+                    let (ma, mb) = (mapped[a], mapped[b]);
+                    if is_inv[a] && !is_inv[b] && nodes[b].2 == 1 {
+                        if let Some((inv_b, var_b)) = split[b] {
+                            let inv = arena.push_binary(OpKind::Mul, ma, inv_b);
+                            let var = arena.push_binary(OpKind::Mul, ma, var_b);
+                            let res = arena.push_binary(OpKind::Add, inv, var);
+                            mapped[idx] = res;
+                            split[idx] = Some((inv, var));
+                            changed = true;
+                        } else if kid_changed {
+                            mapped[idx] = arena.push_binary(OpKind::Mul, ma, mb);
+                        }
+                    } else if is_inv[b] && !is_inv[a] && nodes[a].2 == 1 {
+                        if let Some((inv_a, var_a)) = split[a] {
+                            let inv = arena.push_binary(OpKind::Mul, inv_a, mb);
+                            let var = arena.push_binary(OpKind::Mul, var_a, mb);
+                            let res = arena.push_binary(OpKind::Add, inv, var);
+                            mapped[idx] = res;
+                            split[idx] = Some((inv, var));
+                            changed = true;
+                        } else if kid_changed {
+                            mapped[idx] = arena.push_binary(OpKind::Mul, ma, mb);
+                        }
+                    } else if kid_changed {
+                        mapped[idx] = arena.push_binary(OpKind::Mul, ma, mb);
+                    }
+                }
+                _ if kid_changed => {
+                    let new_kids: Vec<ExprId> = kids.iter().map(|&k| mapped[k]).collect();
+                    let new_id = arena.push_nary(op, &new_kids);
+                    mapped[idx] = new_id;
+                }
+                _ => {
+                    let _ = orig_id;
+                }
+            }
+        }
+
+        if changed {
+            factored.root = mapped[root_idx];
+        }
+        Ok(factored)
+    }
+}
+
 fn legalization_for<'a, 'm>(
     grid: crate::program::half::Grid,
     lanes: u32,
@@ -195,6 +354,7 @@ fn legalization_for<'a, 'm>(
             lanes,
             batches,
         })
+        .then(HoistAffine)
         .then(Back {
             native: native.into(),
         })

@@ -400,6 +400,52 @@ pub(crate) fn eval_node(node: &ENode, child: impl Fn(EClassId) -> Enclosure) -> 
             (OpKind::If, &[_, t, f]) => child(t).hull(child(f)),
             _ => Enclosure::ALL,
         },
+        ENode::Reduce { header, children } => {
+            use pixelflow_ir::Monoid;
+            let Some(&body) = children.as_ref().first() else {
+                return Enclosure::ALL;
+            };
+            let body_enc = child(body);
+            let Some(range) = header.known_range() else {
+                return Enclosure::ALL;
+            };
+            let trips = range.len();
+            if trips == 0 {
+                return match header.fold().monoid() {
+                    Monoid::SUM => Enclosure::exact(0.0),
+                    Monoid::PRODUCT => Enclosure::exact(1.0),
+                    _ => Enclosure::ALL,
+                };
+            }
+            if !body_enc.is_finite_ordered() {
+                return Enclosure::ALL;
+            }
+            match header.fold().monoid() {
+                Monoid::MIN | Monoid::MAX => body_enc,
+                Monoid::SUM => {
+                    let t = trips as f64;
+                    let lo = body_enc.lo * t;
+                    let hi = body_enc.hi * t;
+                    let err = if body_enc.abs_error == 0.0 {
+                        0.0
+                    } else {
+                        (body_enc.abs_error * t).next_up()
+                    };
+                    if lo.is_finite() && hi.is_finite() && err.is_finite() {
+                        Enclosure {
+                            lo,
+                            hi,
+                            abs_error: err,
+                            unordered: false,
+                            integral: body_enc.integral && err == 0.0,
+                        }
+                    } else {
+                        Enclosure::ALL
+                    }
+                }
+                _ => Enclosure::ALL,
+            }
+        }
         _ => Enclosure::ALL,
     }
 }
