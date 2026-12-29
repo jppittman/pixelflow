@@ -2063,6 +2063,8 @@ pub(crate) trait StageRecorder {
     fn verify_rejection(&mut self) -> bool {
         false
     }
+    #[cfg(test)]
+    fn record_early_exit(&mut self) {}
     /// Physical work and the ordered pair of member scores.
     fn candidate(&mut self, class: EClassId, idx: usize, price: &Priced);
     /// The winning quote, including a saved quote restored on rollback.
@@ -2383,59 +2385,71 @@ fn tree_dp_pass_with<W: Work, C: CostFunction, T: TieBreak, R: StageRecorder>(
     dp: &mut Dp<'_, C, T, R>,
 ) -> DpOutcome {
     let mut pricer = TreePricer::<_, _, _, W> {
-        kinds: W::SIGNED.then(|| problem.graph().table(None)),
-        problem,
-        dp,
+        state: PricerState::new::<W>(problem, dp),
         cost: problem.graph().table(None),
-        critical_path: problem.graph().table(None),
-        // The variance of the form chosen for each class, which is what its
-        // scope — and so its weight — is read from. Carried in the same DP
-        // as the cost because the two determine each other: a child's
-        // variance sets its parent's weight, and a parent's weight is part
-        // of what makes one child's form worth choosing over another's.
-        var: alloc::vec![Variance::CONST; problem.egraph().num_classes()],
-        chosen: alloc::vec![None; problem.egraph().num_classes()],
     };
     fold_components(problem, &mut pricer).expect("the tree pass has no budget and never abandons")
 }
 
-/// [`tree_dp_pass`]'s pricing: a candidate costs its own weighted cost plus
-/// its children's settled costs, combined as [`below`] says.
-struct TreePricer<'a, 'c, C, T, R, W> {
+/// State and scoring helpers shared by [`TreePricer`] and [`SharedPricer`].
+struct PricerState<'a, 'c, C, T, R> {
     kinds: Option<LiveTable<Option<OpKind>>>,
     problem: Problem<'a>,
     dp: &'a mut Dp<'c, C, T, R>,
-    /// The settled cost of each live class.
-    cost: LiveTable<Option<W>>,
     /// The settled critical-path latency of each live class.
     critical_path: LiveTable<Option<usize>>,
-    /// By e-class id, the table `node_variance` reads.
+    /// By e-class id, the table `node_variance` reads. Carried in the same DP
+    /// as the cost because the two determine each other: a child's variance
+    /// sets its parent's weight, and a parent's weight is part of what makes
+    /// one child's form worth choosing over another's.
     var: Vec<Variance>,
     /// By e-class id, the literal each settled class was chosen as: what a
     /// fold whose bound is that class is priced by.
     chosen: Vec<Option<Lit>>,
 }
 
-impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
-    for TreePricer<'_, '_, C, T, R, W>
-{
-    type Work = W;
-    fn refine(_: &mut Settlement<'_, Self>, _: &mut LiveTable<bool>) -> Option<()> {
-        Some(())
+impl<'a, 'c, C: CostFunction, T: TieBreak, R: StageRecorder> PricerState<'a, 'c, C, T, R> {
+    fn new<W: Work>(problem: Problem<'a>, dp: &'a mut Dp<'c, C, T, R>) -> Self {
+        let classes = problem.egraph().num_classes();
+        Self {
+            kinds: W::SIGNED.then(|| problem.graph().table(None)),
+            problem,
+            dp,
+            critical_path: problem.graph().table(None),
+            var: alloc::vec![Variance::CONST; classes],
+            chosen: alloc::vec![None; classes],
+        }
     }
 
     fn policy(&self) -> &decision::Extraction {
         self.dp.costs.extraction()
     }
+
     fn progress(&self) -> &Progress {
         &self.dp.progress
     }
 
-    fn price(&mut self, candidate: Candidate, node: &ENode) -> Priced<W> {
+    fn prefer(&self, class: EClassId, incumbent: usize, challenger: usize) -> bool {
+        self.dp
+            .ties
+            .prefer(self.problem.egraph(), class, incumbent, challenger)
+    }
+
+    fn literal_twin(&self, node: &ENode) -> Option<ENode> {
+        let egraph = self.problem.egraph();
+        node.literal_twin(|class| self.chosen[egraph.find(class).index()])
+    }
+
+    /// The physical row shared by tree settlement, shared settlement, and
+    /// incremental reader updates.
+    fn local<W: Work>(
+        &self,
+        candidate: Candidate,
+        node: &ENode,
+        form: &ENode,
+    ) -> (W, usize, Variance, u64) {
         let egraph = self.problem.egraph();
         let var = node_variance(egraph, node, &self.var, candidate.class());
-        let twin = node.literal_twin(|class| self.chosen[egraph.find(class).index()]);
-        let form = twin.as_ref().unwrap_or(node);
         let evaluations = self.dp.costs.evaluations(self.dp.shape, var);
         let (prior, cp_own) = Frequency {
             variance: var,
@@ -2461,7 +2475,106 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
                 .map(|live| self.kinds.as_ref().expect("wire producer kinds")[live]),
             self.dp.costs,
         );
-        let (cost, critical_path) = match node {
+        let settled_cp = self.problem.operands(candidate, node).map(|live| {
+            self.critical_path[live].expect("a priced candidate's children are settled")
+        });
+        let critical_path = cp_own.saturating_add(critical_path_below(form, settled_cp));
+        (own, critical_path, var, evaluations)
+    }
+
+    fn priced<W: Work>(
+        &mut self,
+        scale: CostScale,
+        candidate: Candidate,
+        estimate: Estimate<W>,
+    ) -> Priced<W> {
+        self.dp.priced(scale, candidate, self.problem, estimate)
+    }
+
+    fn chosen_literal(&self, class: EClassId) -> Option<Lit> {
+        self.chosen[class.index()]
+    }
+
+    fn critical_path(&self, id: Live) -> usize {
+        self.critical_path[id].expect("priced operand")
+    }
+
+    fn var(&self, id: Live) -> Variance {
+        self.var[self.problem.graph().class(id).index()]
+    }
+
+    fn set_kind(&mut self, id: Live, shape: Option<OpKind>) {
+        if let Some(kinds) = &mut self.kinds {
+            kinds[id] = shape;
+        }
+    }
+
+    fn set_facts(&mut self, id: Live, critical_path: usize, var: Variance) {
+        self.critical_path[id] = Some(critical_path);
+        self.var[self.problem.graph().class(id).index()] = var;
+    }
+
+    #[cfg(test)]
+    fn verify_increment(&mut self) -> bool {
+        self.dp.rec.verify_increment()
+    }
+
+    #[cfg(test)]
+    fn verify_rejection(&mut self) -> bool {
+        self.dp.rec.verify_rejection()
+    }
+
+    #[cfg(test)]
+    fn record_early_exit(&mut self) {
+        self.dp.rec.record_early_exit();
+    }
+
+    fn record_pick(&mut self, candidate: Candidate) -> &'a ENode {
+        let picked = self
+            .problem
+            .egraph()
+            .node(self.problem.graph().node_id(candidate));
+        self.chosen[candidate.class().index()] = picked.literal();
+        self.set_kind(candidate.live(), picked.shape());
+        picked
+    }
+
+    fn finish_settle<W: Work>(&mut self, candidate: Candidate, priced: Priced<W>) {
+        self.set_facts(candidate.live(), priced.critical_path, priced.var);
+        self.dp
+            .rec
+            .settled(candidate.class(), candidate.idx(), &priced.physical());
+    }
+}
+
+/// [`tree_dp_pass`]'s pricing: a candidate costs its own weighted cost plus
+/// its children's settled costs, combined as [`below`] says.
+struct TreePricer<'a, 'c, C, T, R, W> {
+    state: PricerState<'a, 'c, C, T, R>,
+    /// The settled cost of each live class.
+    cost: LiveTable<Option<W>>,
+}
+
+impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
+    for TreePricer<'_, '_, C, T, R, W>
+{
+    type Work = W;
+    fn refine(_: &mut Settlement<'_, Self>, _: &mut LiveTable<bool>) -> Option<()> {
+        Some(())
+    }
+
+    fn policy(&self) -> &decision::Extraction {
+        self.state.policy()
+    }
+    fn progress(&self) -> &Progress {
+        self.state.progress()
+    }
+
+    fn price(&mut self, candidate: Candidate, node: &ENode) -> Priced<W> {
+        let twin = self.state.literal_twin(node);
+        let form = twin.as_ref().unwrap_or(node);
+        let (own, critical_path, var, evaluations) = self.state.local::<W>(candidate, node, form);
+        let cost = match node {
             ENode::At { .. } | ENode::Pair(_) | ENode::Lift { .. } => {
                 unreachable!("a collection cannot occur inside a scalar expression")
             }
@@ -2471,7 +2584,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
             | ENode::Buffer(_)
             | ENode::Uniform(_)
             | ENode::Param(_)
-            | ENode::Ref { .. } => (own, cp_own),
+            | ENode::Ref { .. } => own,
             // Saturating: a child's own cost can already sit at the ceiling, so
             // a node with several such children overflows a plain `usize` sum.
             ENode::Collect { .. }
@@ -2480,28 +2593,21 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
             | ENode::Shift { .. }
             | ENode::Derivative { .. }
             | ENode::Reduce { .. } => {
-                let graph = self.problem.graph();
-                let operands = self.problem.operands(candidate, node);
-                let settled = operands.clone().map(|live| {
+                let graph = self.state.problem.graph();
+                let settled = self.state.problem.operands(candidate, node).map(|live| {
                     self.cost[live].expect("a priced candidate's children are settled")
                 });
-                let settled_cp = operands.map(|live| {
-                    self.critical_path[live].expect("a priced candidate's children are settled")
-                });
-                let total = own.add(below(
-                    self.dp.costs,
+                own.add(below(
+                    self.state.dp.costs,
                     form,
                     graph.demand(graph.node_id(candidate)),
                     settled,
-                ));
-                let cp = cp_own.saturating_add(critical_path_below(form, settled_cp));
-                (total, cp)
+                ))
             }
         };
-        self.dp.priced(
+        self.state.priced(
             CostScale::Tree,
             candidate,
-            self.problem,
             Estimate {
                 cost,
                 critical_path,
@@ -2513,26 +2619,13 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
     }
 
     fn prefer(&self, class: EClassId, incumbent: usize, challenger: usize) -> bool {
-        self.dp
-            .ties
-            .prefer(self.problem.egraph(), class, incumbent, challenger)
+        self.state.prefer(class, incumbent, challenger)
     }
 
     fn settle(&mut self, candidate: Candidate, priced: Priced<W>) -> bool {
-        let picked = self
-            .problem
-            .egraph()
-            .node(self.problem.graph().node_id(candidate));
-        self.chosen[candidate.class().index()] = picked.literal();
-        if let Some(kinds) = &mut self.kinds {
-            kinds[candidate.live()] = picked.shape();
-        }
+        self.state.record_pick(candidate);
         self.cost[candidate.live()] = Some(priced.cost);
-        self.critical_path[candidate.live()] = Some(priced.critical_path);
-        self.var[candidate.class().index()] = priced.var;
-        self.dp
-            .rec
-            .settled(candidate.class(), candidate.idx(), &priced.physical());
+        self.state.finish_settle(candidate, priced);
         true
     }
 }
@@ -2583,15 +2676,9 @@ fn shared_dag_dp_pass_with<W: Work, C: CostFunction, T: TieBreak, R: StageRecord
     dp: &mut Dp<'_, C, T, R>,
     budget: usize,
 ) -> SharedPassOutcome {
-    let graph = problem.graph();
-    let live = graph.len();
+    let live = problem.graph().len();
     let mut pricer = SharedPricer::<_, _, _, W> {
-        kinds: W::SIGNED.then(|| problem.graph().table(None)),
-        problem,
-        dp,
-        critical_path: graph.table(None),
-        var: alloc::vec![Variance::CONST; problem.egraph().num_classes()],
-        chosen: alloc::vec![None; problem.egraph().num_classes()],
+        state: PricerState::new::<W>(problem, dp),
         sets: ReachSets::new(live, budget),
     };
     let outcome = fold_components(problem, &mut pricer);
@@ -2895,55 +2982,11 @@ fn settled(reach: &LiveTable<Option<Reach>>, live: Live) -> &Reach {
 
 /// [`shared_dag_dp_pass`]'s pricing.
 struct SharedPricer<'a, 'c, C, T, R, W> {
-    kinds: Option<LiveTable<Option<OpKind>>>,
-    problem: Problem<'a>,
-    dp: &'a mut Dp<'c, C, T, R>,
-    /// The settled critical-path latency of each live class.
-    critical_path: LiveTable<Option<usize>>,
-    var: Vec<Variance>,
-    /// By e-class id, the literal each settled class was chosen as: what a
-    /// fold whose bound is that class is priced by.
-    chosen: Vec<Option<Lit>>,
+    state: PricerState<'a, 'c, C, T, R>,
     sets: ReachSets<W>,
 }
 
 impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> SharedPricer<'_, '_, C, T, R, W> {
-    /// The physical row shared by full settlement and incremental reader updates.
-    fn local(&self, candidate: Candidate, node: &ENode, form: &ENode) -> (W, usize, Variance, u64) {
-        let egraph = self.problem.egraph();
-        let var = node_variance(egraph, node, &self.var, candidate.class());
-        let evaluations = self.dp.costs.evaluations(self.dp.shape, var);
-        let (prior, cp_own) = Frequency {
-            variance: var,
-            evaluations,
-        }
-        .focused_prices(self.dp.costs, form, || {
-            let policy = self.dp.costs.extraction();
-            if core::ptr::eq(node, form) {
-                self.dp.progress.local(self.problem, policy, candidate)
-            } else {
-                policy.evaluator.candidate(egraph, form)
-            }
-        });
-        let own = W::charge(
-            wires::Charge {
-                prior,
-                node,
-                form,
-                visits: evaluations,
-            },
-            self.problem
-                .operands(candidate, node)
-                .map(|live| self.kinds.as_ref().expect("wire producer kinds")[live]),
-            self.dp.costs,
-        );
-        let settled_cp = self.problem.operands(candidate, node).map(|live| {
-            self.critical_path[live].expect("a priced candidate's children are settled")
-        });
-        let critical_path = cp_own.saturating_add(critical_path_below(form, settled_cp));
-        (own, critical_path, var, evaluations)
-    }
-
     /// Keep the original bound operands even when the chosen literals
     /// supply a more precise trip count for the header.
     fn fold_scope(
@@ -2959,22 +3002,22 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> SharedPricer<'_, '
             .children_slice()
             .split_first()
             .expect("a fold has a body");
-        let entry = |class| self.problem.child(candidate, class).live;
+        let entry = |class| self.state.problem.child(candidate, class).live;
         let index = header.fold().binder().var();
         Some(
             self.sets.fold_scope(
                 core::iter::once(body)
                     .chain(bounds.iter().copied())
                     .map(entry),
-                self.dp.costs.trips(*header),
-                |live| self.var[self.problem.graph().class(live).index()].depends_on(index),
+                self.state.dp.costs.trips(*header),
+                |live| self.state.var(live).depends_on(index),
             ),
         )
     }
 
     /// An `If`'s mask, true arm and false arm, as live classes.
     fn if_operands(&self, candidate: Candidate, node: &ENode) -> Option<[Live; 3]> {
-        let graph = self.problem.graph();
+        let graph = self.state.problem.graph();
         let ENode::Op {
             op: OpKind::If,
             children,
@@ -2982,12 +3025,12 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> SharedPricer<'_, '
         else {
             return None;
         };
-        let live_of = |class| self.problem.child(candidate, class).live;
+        let live_of = |class| self.state.problem.child(candidate, class).live;
         let [mask, if_true, if_false] = children.as_ref() else {
             unreachable!("an If has a mask and two arms")
         };
         let demand = graph.demand(graph.node_id(candidate));
-        if both_arms(self.dp.costs, demand) {
+        if both_arms(self.state.dp.costs, demand) {
             return None;
         }
         let (yes, no) = demand.arms(*if_true, *if_false);
@@ -3004,38 +3047,36 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
     }
 
     fn policy(&self) -> &decision::Extraction {
-        self.dp.costs.extraction()
+        self.state.policy()
     }
     fn progress(&self) -> &Progress {
-        &self.dp.progress
+        self.state.progress()
     }
 
     fn price(&mut self, candidate: Candidate, node: &ENode) -> Priced<W> {
-        let twin =
-            node.literal_twin(|class| self.chosen[self.problem.egraph().find(class).index()]);
+        let twin = self.state.literal_twin(node);
         let form = twin.as_ref().unwrap_or(node);
-        let (own, critical_path, var, evaluations) = self.local(candidate, node, form);
+        let (own, critical_path, var, evaluations) = self.state.local::<W>(candidate, node, form);
         let (own, below) = match self.if_operands(candidate, node) {
             Some([mask, if_true, if_false]) => {
                 let (half, kept, _) =
                     self.sets
-                        .if_scope(mask, if_true, if_false, self.dp.costs.extraction());
+                        .if_scope(mask, if_true, if_false, self.state.policy());
                 (own.add(half), kept)
             }
             None => match self.fold_scope(candidate, node, form) {
                 None => (
                     own,
                     self.sets
-                        .cost_below(self.problem.graph().children(candidate)),
+                        .cost_below(self.state.problem.graph().children(candidate)),
                 ),
                 Some((work, kept, _)) => (own.add(work), kept),
             },
         };
         let cost = own.add(below);
-        self.dp.priced(
+        self.state.priced(
             CostScale::Dag,
             candidate,
-            self.problem,
             Estimate {
                 cost,
                 critical_path,
@@ -3047,20 +3088,11 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
     }
 
     fn prefer(&self, class: EClassId, incumbent: usize, challenger: usize) -> bool {
-        self.dp
-            .ties
-            .prefer(self.problem.egraph(), class, incumbent, challenger)
+        self.state.prefer(class, incumbent, challenger)
     }
 
     fn settle(&mut self, candidate: Candidate, priced: Priced<W>) -> bool {
-        let picked = self
-            .problem
-            .egraph()
-            .node(self.problem.graph().node_id(candidate));
-        self.chosen[candidate.class().index()] = picked.literal();
-        if let Some(kinds) = &mut self.kinds {
-            kinds[candidate.live()] = picked.shape();
-        }
+        let picked = self.state.record_pick(candidate);
         // Rebuild the winner's union rather than carrying one per class in
         // flight: the driver prices candidates for many unsettled classes
         // before any of them settles, so a stored winner set would be a
@@ -3068,16 +3100,15 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
         let me = candidate.live();
         let largest = match self.if_operands(candidate, picked) {
             Some([mask, yes, no]) => {
-                self.sets
-                    .if_scope(mask, yes, no, self.dp.costs.extraction());
+                self.sets.if_scope(mask, yes, no, self.state.policy());
                 None
             }
             None => {
-                let twin = picked
-                    .literal_twin(|class| self.chosen[self.problem.egraph().find(class).index()]);
+                let twin = self.state.literal_twin(picked);
                 match self.fold_scope(candidate, picked, twin.as_ref().unwrap_or(picked)) {
                     None => self.sets.residue(
-                        self.problem
+                        self.state
+                            .problem
                             .graph()
                             .children(candidate)
                             .iter()
@@ -3090,11 +3121,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
         if !self.sets.commit(me, largest, priced.own, priced.cost) {
             return false;
         }
-        self.critical_path[me] = Some(priced.critical_path);
-        self.var[candidate.class().index()] = priced.var;
-        self.dp
-            .rec
-            .settled(candidate.class(), candidate.idx(), &priced.physical());
+        self.state.finish_settle(candidate, priced);
         true
     }
 }

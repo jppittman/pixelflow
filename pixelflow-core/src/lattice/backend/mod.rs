@@ -67,14 +67,23 @@ mod device {
         capture: OnceLock<Arc<[f32]>>,
     }
 
-    impl core::ops::Deref for Evaluated {
-        type Target = Plane;
-        fn deref(&self) -> &Plane {
+    impl Evaluated {
+        /// The requested lattice dimensions, even when one axis is empty.
+        #[must_use]
+        pub fn extent(&self) -> [u32; 2] {
+            self.extent
+        }
+
+        /// Borrow the samples in row-major order. May synchronize with the device.
+        #[must_use]
+        pub fn buffer(&self) -> &[f32] {
+            self.plane().buffer()
+        }
+
+        pub(super) fn plane(&self) -> &Plane {
             &self.plane
         }
-    }
 
-    impl Evaluated {
         pub(super) fn new(plane: Plane, extent: [u32; 2]) -> Self {
             Self {
                 plane: Arc::new(plane),

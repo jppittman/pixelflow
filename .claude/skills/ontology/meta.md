@@ -21,8 +21,8 @@
 - **Lives:** `.claude/skills/denotational-design/SKILL.md` (pass 2, step 7,
   "Refuse exceptions", and pass 4's "Signs it is not");
   `docs/archive/plans/2026-09-01-register-allocation-escape-hatches.md` ("a list of
-  invariants a person maintains that a type could maintain instead");
-  `desloppify/rules/carve-out.json`. Exceptions known to be live today:
+  invariants a person maintains that a type could maintain instead").
+  Exceptions known to be live today:
   - Effects (`Write`, `Seq`) as `Def`s that define no value.
   - The selector's fold (`emit/select.rs`) branching on
     `monoid != SEQ`, and `Fold::combine_op` (`pixelflow-ir/src/fold.rs`) as
@@ -45,7 +45,7 @@
   and a label kept unique by naming convention. (`Args` bound by position was
   one until 2026-12-21.)
 - **Lives:** AGENTS.md, "Denote before you build" and "Subtract before you
-  add"; `desloppify/rules/invariant-in-comment.json`.
+  add".
 
 ### Control plane and data plane
 
@@ -61,8 +61,8 @@
   limit on what the language can say. `Fold`'s `u16` ends "capped a
   reduction at 65,535 terms … tuned on a psychedelic shader and broke on a
   glyph".
-- **Lives:** AGENTS.md, "The control plane is 64-bit"; #1328;
-  `desloppify/rules/control-plane-64-bit.json`. Today these are narrower than
+- **Lives:** AGENTS.md, "The control plane is 64-bit"; #1328.
+  Today these are narrower than
   64 bits with no profiler reason:
   - `ExprId(pub u32)`, `BufferId(pub u16)`, `BufferIdentity(u32)` (justified
     as "on the way out") and `Var(u8)` (`pixelflow-ir/src/arena.rs`).

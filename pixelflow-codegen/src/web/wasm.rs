@@ -231,7 +231,7 @@ enum Address {
 enum BackEdge {
     Sweep(Index),
     Columns(Index, u32),
-    Fold(Lane, Lane),
+    Fold(Lane, Vec<Lane>),
 }
 
 fn mem(offset: u32) -> MemArg {
@@ -974,16 +974,19 @@ impl Selection for Simd<'_> {
         &mut self,
         scope: LoopScope,
         start: Lane,
-        identity: Lane,
-    ) -> Result<LoopHeader<BackEdge, Lane, Lane>, CompileError> {
+        identities: &[Lane],
+    ) -> Result<LoopHeader<BackEdge, Lane, Vec<Lane>>, CompileError> {
         let c = &mut self.code;
         let index = Lane::Vector(c.copy(start.local(), ValType::V128));
-        let acc = Lane::Vector(c.copy(identity.local(), ValType::V128));
+        let accs: Vec<Lane> = identities
+            .iter()
+            .map(|&identity| Lane::Vector(c.copy(identity.local(), ValType::V128)))
+            .collect();
         c.begin_loop(scope);
         Ok(LoopHeader {
-            head: BackEdge::Fold(index, acc),
+            head: BackEdge::Fold(index, accs.clone()),
             counter: index,
-            state: acc,
+            state: accs,
         })
     }
     fn next_fold(
@@ -991,16 +994,19 @@ impl Selection for Simd<'_> {
         head: BackEdge,
         done: Lane,
         step: Lane,
-        sum: Lane,
+        sums: &[Lane],
     ) -> Result<(), CompileError> {
-        let BackEdge::Fold(index, acc) = head else {
+        let BackEdge::Fold(index, accs) = head else {
             panic!("expected a reduction")
         };
+        assert_eq!(accs.len(), sums.len(), "accumulator count mismatch");
         let c = &mut self.code;
         c.push(LocalGet(step.local()));
         c.push(LocalSet(index.local()));
-        c.push(LocalGet(sum.local()));
-        c.push(LocalSet(acc.local()));
+        for (&acc, &sum) in accs.iter().zip(sums) {
+            c.push(LocalGet(sum.local()));
+            c.push(LocalSet(acc.local()));
+        }
         c.push(LocalGet(done.local()));
         c.push(V128AnyTrue);
         c.push(I32Eqz);

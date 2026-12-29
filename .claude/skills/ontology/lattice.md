@@ -34,8 +34,7 @@
   COORD_AXES = 2` (`pixelflow-core/src/lattice/mod.rs`);
   `pixelflow_ir::LatticeShape` (`pixelflow-ir/src/variance.rs`). Decided in
   lattice-is-the-index "The shape", §1, §7 (L1 #1194, L2 #1196),
-  collapse-is-a-fold §2, and one-pipeline §4. Today
-  `.claude/agents/pixelflow-core.md` still lists `origin: [f32; 2]`.
+  collapse-is-a-fold §2, and one-pipeline §4.
   `Lattice::eval_at` compiles at `[1, 1]` and places the point through the
   band's origin (`PlaneRegion::at_point`), not through a contramap.
 
@@ -171,8 +170,7 @@
   `pack(L)` is the CPU module's pass that takes L (§3).
 - **Lives:** `ScheduledOp::Lanes` (`pixelflow-codegen/src/program/mod.rs`),
   `jit_vector_bytes()` (`pixelflow-codegen/src/isa/mod.rs`); AGENTS.md "SIMD
-  is an implementation detail"; collapse-is-a-fold §1a, §2.2;
-  `desloppify/rules/simd-is-codegens.json`.
+  is an implementation detail"; collapse-is-a-fold §1a, §2.2.
 
 ### pack (strip-mine)
 
@@ -219,9 +217,9 @@
   font's programs and are deleted (D10).
 - **Lives:** `DiscreteManifold`, `BilinearSampler`
   (`pixelflow-core/src/lattice/mod.rs`); kernel-with-a-lattice S4b-1;
-  composition-is-linking §2. Today `CachedGlyph`, `CachedText`
-  (`pixelflow-graphics/src/fonts/cache.rs`), `GlyphAtlas` (`fonts/atlas.rs`)
-  and `BilinearSampler` are all live.
+  composition-is-linking §2. Today `CachedGlyph` and `CachedText` are
+  deleted, with their `cache.rs`; `GlyphAtlas`
+  (`pixelflow-graphics/src/fonts/atlas.rs`) and `BilinearSampler` are live.
 
 ### Origin
 

@@ -60,6 +60,32 @@ impl Packed {
         }
     }
 
+    pub(super) fn reconfigure(&mut self, len: usize, plan: demand::Plan) {
+        let words = plan.words;
+        let want_block = match plan.traversal {
+            Traversal::Sparse => false,
+            Traversal::Dense => true,
+            Traversal::Incremental => unreachable!("incremental demand uses counts"),
+        };
+        if want_block {
+            if let Some(block) = &mut self.block {
+                block.targets.clear();
+            } else {
+                self.block = Some(Block {
+                    left: LiveTable::from_fn(len, |_| 0),
+                    targets: Vec::with_capacity(len),
+                });
+            }
+        } else {
+            self.block = None;
+        }
+        let height = if want_block { WORD } else { 1 };
+        let data_len = len.checked_mul(words).expect("demand matrix overflow");
+        self.words = words;
+        self.data.resize(data_len, 0);
+        self.right.resize(height * words, 0);
+    }
+
     pub(super) fn start(&mut self, root: Live, trials: usize) {
         self.data.fill(0);
         let start = root.index() * self.words;
@@ -146,29 +172,52 @@ impl Counts {
     pub(super) fn new(
         graph: &AndOrGraph,
         frontier: &Frontier,
-        mut edges: impl FnMut(Live, Contribution, &mut dyn FnMut(Live)),
+        edges: impl FnMut(Live, Contribution, &mut dyn FnMut(Live)),
     ) -> Self {
         let len = graph.len();
-        let mut rows = graph.table(Row::default());
-        rows[graph.root_live()].base[0] = 1;
+        let mut counts = Self {
+            rows: graph.table(Row::default()),
+            changed: Vec::with_capacity(len),
+            stack: Vec::with_capacity(len),
+        };
+        counts.populate(graph, frontier, edges);
+        counts
+    }
+
+    pub(super) fn rebuild(
+        &mut self,
+        graph: &AndOrGraph,
+        frontier: &Frontier,
+        edges: impl FnMut(Live, Contribution, &mut dyn FnMut(Live)),
+    ) {
+        self.rows.fill(Row::default());
+        self.changed.clear();
+        self.stack.clear();
+        self.populate(graph, frontier, edges);
+    }
+
+    fn populate(
+        &mut self,
+        graph: &AndOrGraph,
+        frontier: &Frontier,
+        mut edges: impl FnMut(Live, Contribution, &mut dyn FnMut(Live)),
+    ) {
+        self.rows[graph.root_live()].base[0] = 1;
         let sources = [
             (Contribution::Reader, &frontier.order),
             (Contribution::Export, &frontier.scopes),
         ];
         for (kind, list) in sources {
             for &id in list {
-                if rows[id].base[0] != 0 {
-                    edges(id, kind, &mut |child| rows[child].base[kind as usize] += 1);
+                if self.rows[id].base[0] != 0 {
+                    edges(id, kind, &mut |child| {
+                        self.rows[child].base[kind as usize] += 1;
+                    });
                 }
             }
         }
         for &id in frontier.order.iter().chain(&frontier.scopes) {
-            rows[id].now = rows[id].base;
-        }
-        Self {
-            rows,
-            changed: Vec::with_capacity(len),
-            stack: Vec::with_capacity(len),
+            self.rows[id].now = self.rows[id].base;
         }
     }
 

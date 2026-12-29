@@ -16,15 +16,15 @@ Check this catalog **before** writing any SDF primitive, curve, unit clamp, coor
 | Cloud / smoke rim lighting without finite differences | `-DY(fbm)` / `fbm.dy().neg()` → `Unit::smooth(lo, hi, ...)` (`LowerDwrt` differentiates `SUM` folds natively) |
 | Arbitrary curves, runes, crescents, ribbons, icons under warps | `vector::Outline::builder()...build().coverage().at(&map)` (or `.coverage_with(rule, filter).at(&map)`) |
 | Multi-layer vector art, gradients, icons from `.svg` | `svg::Drawing` / `pixelflow_svg::include_svg!` |
-| Wet floor / water reflections, refraction, Fresnel glazing (Fixed Observer, no `Camera`) | `scene3d::{Ray::{through_screen, reflected, refracted, pinhole_to_screen}, Plane::{at_height, at_depth}, height_normal, fresnel}` |
+| Wet floor / water reflections, refraction, Fresnel glazing (Fixed Observer; there is no `Camera`) | `scene3d::{Ray::{through_screen, reflected, refracted, pinhole_to_screen}, Plane::{at_height, at_depth}, height_normal, fresnel}` |
 | SDF AA, bloom, unit segments, guarded surfaces | `sdf::{aa, bloom, paint_bloom, unit_segment, segment_frame, Point::surface, Shape}` |
 | Tileable hashes, value/gradient noise, fBm, domain warp | `noise::{cell_hash, value_noise, gradient_noise, fbm_noise, warped_noise, value_fbm2}` |
-| Screen-space shake/swirl post-warps, luma, vignette, chromatic aberration | `warp::{Warp, luma, vignette, chromatic}` |
+| Screen-space shake/swirl post-warps, luma, vignette, chromatic aberration | `warp::{Warp, luma, vignette, Chromatic}` |
 | 2-D/3-D falloffs, glints, SH diffuse, SDF cast shadows | `lighting::{DiffuseSh, CutoutLight, diffuse, lift, radial_falloff, floor_falloff, star8}` |
 | Rigid 2-D frames & hierarchical joint rigs | `space::{Space, rotate}` |
 | Continuous RGBA trees, blending, grading, textures, packing | `colors::{Rgba, tint, Texture, color_cube_for}` |
 | Interactive menus/HUDs with unified paint + hit-testing | `ui::Surface` |
-| Analytical TTF text & cached glyph atlases | `fonts::{Font, text, GlyphAtlas, GlyphCache, CachedText}` |
+| Analytical TTF text & a baked glyph atlas (translation only) | `fonts::{Font, text, Glyph, GlyphAtlas}` |
 
 ---
 
@@ -125,7 +125,7 @@ let soft: Unit = rune.coverage_with(FillRule::EvenOdd, Filter::Smooth).at(&place
 
 ## 4. `scene3d` — Fixed-Observer Analytic 3-D Optics & Materials
 
-**What it denotes:** Closed-form analytic ray intersections and optics under the **Fixed Observer invariant** (observer is always fixed at the origin — **never** invent a `Camera` struct). Symbolic derivatives provide exact surface footprints (`Hit::footprint`) and physical heightfield normals (`height_normal`).
+**What it denotes:** Closed-form analytic ray intersections and optics under the **Fixed Observer invariant** (observer is always fixed at the origin; there is no `Camera` struct). Symbolic derivatives provide exact surface footprints (`Hit::footprint`) and physical heightfield normals (`height_normal`).
 
 | Category | Item | Semantics |
 |---|---|---|
@@ -162,6 +162,13 @@ let scene = floor.select(&wet_floor, &sky(&ray));
 - **Coverage, AA & bloom:** `crisp`, `aa` (gradient-normalized AA via `DX`/`DY`), `bloom`, `paint_bloom`, `paint(material, &distance, &back)`.
 - **Bounded `Shape` combinators:** `circle`, `ellipse`, `diamond`, `capsule`, `rectangle`, `petal`, plus `.at`, `.mirrored`, `.union`, `.excluding`, `.expand`, `.metric`, `.indexed`, `.stroke`, `.above`, `.below`, `.left_of`, `.flutter`.
 - **Guarded evaluation:** `Point::new(&x, &y, scale).surface(|p| ...)`, `Samples::{hit, glow}`, `Hit::{weighted, over}`, `Surface::select(&background)` — skips all shaded material outside the combined AA + glow bounding box.
+
+**Read before choosing a shape:**
+- `paint(material, &d, &back)` and `crisp(&d)` are `(0.5 - d).clamp(0, 1)`: a one-pixel edge **only** when `d` is a pixel-space Euclidean distance. `aa(&d)` divides by the gradient length first; use it for any scaled, squashed or warped distance.
+- `circle`, `capsule` are true distances. `ellipse(radius, y_scale)` is a circle with `Y` scaled (`hypot(x, y·y_scale) − radius`): its edge ramp and its `glow` radius are stretched by `1/y_scale` along `Y`. `rectangle` is a max-norm field: gradient length 1 along its edges, not Euclidean outside the corners. `diamond` is an L1 field (`|x| + |y|·y_scale − r`): its gradient length is at least √2 everywhere, so `paint` gives an edge narrower than a pixel; use `aa`.
+- There is no rounded rectangle. `rectangle(..).expand(r)` grows the box and leaves the corners square. Write the closed form in `kernel!` ([recipes.md](./recipes.md) recipe 3) or union a `rectangle` with two `capsule`s.
+- `Point::surface` bounds come only from `Shape`s. A `kernel!` distance or an `Outline` coverage cannot be passed to `p.hit` and does not widen the box.
+- `union` is `min` of distances: a glow around a union shows a crease where the two shapes meet.
 
 ```rust
 use pixelflow_graphics::sdf::{Point, circle};
@@ -205,7 +212,8 @@ let color = moon.select(&sky);
 
 **Key items:**
 - `Warp::{shake, punch, shockwave, swirl, then, pull}`, `Offset`.
-- `luma`, `vignette`, `chromatic`.
+- `luma(&r, &g, &b)`, `vignette(..)`.
+- `Chromatic { center, amount, half_w, scale }.disperse([&x, &y], &world)`: radial RGB dispersion about `center`. It is a struct with one method; there is no `chromatic` function.
 
 ---
 
@@ -253,11 +261,14 @@ let color = moon.select(&sky);
 
 ---
 
-## 13. `fonts` — Analytical TrueType Text & Cached Glyph Atlases
+## 13. `fonts` — Analytical TrueType Text & the Glyph Atlas
 
-**What it denotes:** Exact-area quadratic Bézier coverage for TrueType fonts (`Font::parse`), either evaluated analytically (`text`) or cached at pixel centers in a float atlas (`GlyphAtlas` / `GlyphCache` / `CachedText`).
+**What it denotes:** Exact-area quadratic Bézier coverage for TrueType fonts (`Font::parse`), either evaluated analytically (`text`) or baked once per glyph into a float atlas of square tiles (`GlyphAtlas`).
+
+**Placement is translation only.** A glyph's coverage is the area of the frame's unit pixel under ink, written in closed form in the frame the glyph was built in. Choose the size on the host (`text(&font, s, size_px)`, `GlyphAtlas::new(size_pt, ..)`) and move the result with a translation. A scaling, rotating or warping `.at` / `Map` covers a pixel of the wrong size, silently. For an outline that must scale or warp, use `vector::Outline::coverage().at(&map)` (section 3).
 
 **Key items:**
-- Loading & parsing: `Font::parse(bytes)`, `LoadedFont`, `DataSource`, `EmbeddedSource`, `MmapSource`.
-- Analytical text: `text(&font, "Hello", size_px) -> Glyph` (`.kernel()`, `.paint(...)`).
-- Cached text & grids: `GlyphAtlas`, `GlyphCache`, `CachedGlyph`, `CachedText::new(&font, &mut cache, s, size, scale)`.
+- Loading & parsing: `Font::parse(bytes)`; `LoadedFont::new(source)` over a `FontSource` (in-memory bytes or `MmapSource::open(path)`); `FALLBACK_MONO` (embedded monospaced face).
+- Analytical text: `text(&font, "Hello", size_px) -> Glyph` (`.kernel()`, `.paint(ink, paper)`).
+- Baked glyphs: `GlyphAtlas::new(size_pt, density, capacity)`, `atlas.warm(&font, chars)`, `atlas.uv(&font, ch)`, `atlas.blank_uv()`. To cache one run yourself: `lattice.bake_pixels(&glyph.kernel())`.
+- There is no `GlyphCache`, `CachedGlyph` or `CachedText`; those types were deleted, and `GlyphAtlas` is the cache.

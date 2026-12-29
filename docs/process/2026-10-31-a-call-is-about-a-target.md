@@ -1,9 +1,10 @@
 # A call is about a target
 
-**Status:** denotation, 2026-10-31. Forward pass of
+**Status:** Historical — `desloppify/` has been removed from the repository.
+Originally a denotation, 2026-10-31. Forward pass of
 `.claude/skills/denotational-design` from root R1 of a desloppify review of
 `desloppify/src/review` (20 findings, 5 things, 2 roots; the brief is quoted
-in pass 1). Not built yet; the implementation is obliged to this page.
+in pass 1).
 
 Passes 1 and 2 were written from the brief before the code was reread. Pass
 4 is where the code comes back in.

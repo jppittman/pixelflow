@@ -26,6 +26,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use std::sync::OnceLock;
 
 use pixelflow_ir::key::fnv1a64;
 
@@ -191,7 +192,8 @@ impl RuleSet {
     /// order.
     #[must_use]
     pub fn production() -> Self {
-        Self::new(super::all_rules())
+        static CACHE: OnceLock<RuleSet> = OnceLock::new();
+        CACHE.get_or_init(|| Self::new(super::all_rules())).clone()
     }
 
     /// [`RuleSet::production`] plus the bounded-fold decompositions.
@@ -206,7 +208,10 @@ impl RuleSet {
     /// whether extraction is priced against a lattice).
     #[must_use]
     pub fn runtime() -> Self {
-        Self::new(Self::runtime_rules())
+        static CACHE: OnceLock<RuleSet> = OnceLock::new();
+        CACHE
+            .get_or_init(|| Self::new(Self::runtime_rules()))
+            .clone()
     }
 
     fn runtime_rules() -> Vec<Box<dyn Rewrite>> {
@@ -221,9 +226,14 @@ impl RuleSet {
     }
 
     pub(crate) fn products() -> Self {
-        let mut rules = Self::runtime_rules();
-        rules.push(Box::new(super::traversal::PairFolds));
-        Self::new(rules)
+        static CACHE: OnceLock<RuleSet> = OnceLock::new();
+        CACHE
+            .get_or_init(|| {
+                let mut rules = Self::runtime_rules();
+                rules.push(Box::new(super::traversal::PairFolds));
+                Self::new(rules)
+            })
+            .clone()
     }
 
     /// A rule set over an explicit vector — the research harnesses that
@@ -411,5 +421,20 @@ mod tests {
             let label = set.label_of(idx).expect("label");
             assert_eq!(RuleId::from_label(&label), set.id_of(idx).expect("id"));
         }
+    }
+
+    /// Repeated calls to `RuleSet::runtime()` and `RuleSet::production()` reuse
+    /// the same cached backing `Arc`s instead of rebuilding and rehashing rules.
+    #[test]
+    fn runtime_and_production_share_backing_arc() {
+        let rt_a = RuleSet::runtime();
+        let rt_b = RuleSet::runtime();
+        assert!(Arc::ptr_eq(&rt_a.rules, &rt_b.rules));
+        assert!(Arc::ptr_eq(&rt_a.ids, &rt_b.ids));
+
+        let prod_a = RuleSet::production();
+        let prod_b = RuleSet::production();
+        assert!(Arc::ptr_eq(&prod_a.rules, &prod_b.rules));
+        assert!(Arc::ptr_eq(&prod_a.ids, &prod_b.ids));
     }
 }

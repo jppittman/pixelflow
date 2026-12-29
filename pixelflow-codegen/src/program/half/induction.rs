@@ -325,6 +325,7 @@ mod tests {
                 ScopeFold {
                     parent: Scope::Body,
                     reduce: V(20),
+                    extra: vec![],
                     outer: vec![],
                     schedule: vec![def(19, sweep(col, 4, 8, 18))],
                     analysis: Flow::default(),
@@ -332,6 +333,7 @@ mod tests {
                 ScopeFold {
                     parent: Scope::Fold(0),
                     reduce: V(19),
+                    extra: vec![],
                     outer: vec![V(0), V(1), V(2), V(3)],
                     schedule: columns,
                     analysis: Flow::default(),

@@ -101,12 +101,16 @@ impl ProductBackend for Metal {
 }
 
 impl Stages<Staged> {
-    /// Supply fresh immutable planes. No intermediate is read on the CPU.
-    pub fn collapse(&mut self, args: &[(DiscreteParam, &Plane)]) -> Result<Evaluated, Error> {
+    /// Bind evaluated tables. No intermediate is read on the CPU.
+    pub fn collapse(&mut self, args: &[(DiscreteParam, &Evaluated)]) -> Result<Evaluated, Error> {
+        let planes: Vec<_> = args
+            .iter()
+            .map(|(param, table)| (*param, table.plane()))
+            .collect();
         let (_, result) = self.layout.pull(
             self.programs.iter_mut(),
             |program, stage, slots: &[(DiscreteParam, Plane)]| {
-                let buffers = stage.bindings(slots, args, |(param, plane)| (*param, plane));
+                let buffers = stage.bindings(slots, &planes, |(param, plane)| (*param, plane));
                 let inputs: Vec<_> = buffers.iter().map(|(p, v)| (p.declaration(), *v)).collect();
                 let output = program.collapse(&inputs)?;
                 Ok::<_, Error>((stage.output, output))
@@ -125,7 +129,10 @@ mod tests {
     #[test]
     fn empty_placement_preserves_both_axes_without_a_device() {
         let a = Lattice::index2(0, 17).bake(&K::x());
-        let b = a.on(Metal).unwrap().on(Cpu).unwrap();
+        let placed = a.on(Metal).unwrap();
+        assert_eq!(placed.extent(), [0, 17]);
+        assert!(placed.buffer().is_empty());
+        let b = placed.on(Cpu).unwrap();
         assert_eq!((b.width(), b.height()), (0, 17));
         assert!(Plane::from_cpu([u32::MAX, 2], |_| panic!()).is_err());
     }
@@ -178,7 +185,8 @@ mod tests {
             q.collapse(&[(DiscreteParam::new([n as u32, 1]), &second)])
                 .is_err()
         );
-        assert!(q.collapse(&[(p, &Plane::default())]).is_err());
+        let empty = Lattice::index2(0, n).on(Metal).bake(&K::x()).unwrap();
+        assert!(q.collapse(&[(p, &empty)]).is_err());
         let b = q.collapse(&[(p, &second)]).unwrap();
         drop(q);
         for x in 0..n {
