@@ -29,9 +29,9 @@ events and lends buffers that the X server can show.
   Keep any second window protocol behind a separate `PlatformOps` implementation.
 
 ## Contract
-[Exports](mod.rs) include `LinuxOps`, `set_shared_waker`, `LinuxAudioSink` and
-`PlatformMemory`. [Launch](../../engine_troupe/launch/linux.rs) installs the
-[X11 waker](../waker.rs) before the ops target exists. `PlatformOps::FRAMES`
+[Exports](mod.rs) include `LinuxOps`, `LinuxAudioSink` and `PlatformMemory`.
+`LinuxOps::new` takes the [X11 waker](../waker.rs) the troupe rings.
+[Launch](../../engine_troupe/launch/linux.rs) hands it over and refuses a second engine. `PlatformOps::FRAMES`
 is two. `allocate` uses physical dimensions. `handle_os` drains input and releases.
 
 ## Enforced by
@@ -41,8 +41,8 @@ completion ABI. [Layout tests](screen_format.rs) reject incompatible servers.
 [Build selection](../../../build.rs) links X11 and Xext and gates display tests.
 
 ## Behind
-As of 2026-12-22 `set_shared_waker` discards a second installation result.
-A second engine needs explicit lifetime and error handling. The X11 driver
+As of 2026-12-27 a second engine in one process panics at launch, because the
+waker hand-off holds one. The X11 driver
 displays sRGB values without converting for a monitor profile.
 
 ## Decided in

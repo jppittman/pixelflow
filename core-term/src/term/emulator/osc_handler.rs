@@ -27,20 +27,20 @@ impl TerminalEmulator {
             }
         };
 
-        // Attempt to parse Ps, default to 0 if parsing fails (e.g., "Implicit Title")
-        // Using u32::MAX as a sentinel for unhandled 'ps' codes later is fine,
-        // but for the default when parsing "text" as 'ps', '0' is more appropriate
-        // as per the test's expectation for implicit title setting.
-        let ps = ps_str.parse::<u32>().unwrap_or(0);
+        // Ps is a number. A sequence whose Ps is not one names no command, so
+        // it is ignored, as xterm ignores it: guessing "set the title" would
+        // let any malformed sequence rename the window.
+        let Ok(ps) = ps_str.parse::<u32>() else {
+            debug!(
+                "Ignoring OSC with a non-numeric command code: Ps='{}', Pt='{}'",
+                ps_str, content_str
+            );
+            return None;
+        };
 
         match ps {
-            0 | 2 => {
-                // OSC Set Icon Name (0) or Set Window Title (2)
-                // For Ps=0 where ps_str was unparseable (like "Implicit Title"),
-                // content_str will be "" as set above.
-                // For Ps=0 where ps_str was "0", content_str will be from parts[1] or "".
-                Some(EmulatorAction::SetTitle(content_str.to_string()))
-            }
+            // OSC Set Icon Name (0) or Set Window Title (2)
+            0 | 2 => Some(EmulatorAction::SetTitle(content_str.to_string())),
             OSC_SELECTION => set_selection(content_str),
             _ => {
                 debug!(
@@ -126,6 +126,24 @@ mod tests {
         };
         assert_eq!(selection, Selection::Primary);
         assert_eq!(report.reply(""), b"\x1b]52;p;\x1b\\".to_vec());
+    }
+
+    #[test]
+    fn it_should_ignore_an_osc_whose_command_code_is_not_a_number() {
+        assert_eq!(osc("5x2;hello"), None);
+        assert_eq!(osc("title;hello"), None);
+        assert_eq!(osc(";hello"), None);
+        assert_eq!(osc("Implicit Title"), None, "no code and no semicolon");
+        assert_eq!(osc("-0;hello"), None);
+    }
+
+    #[test]
+    fn it_should_set_the_title_only_for_osc_0_and_osc_2() {
+        let title = |text: &str| Some(EmulatorAction::SetTitle(text.to_string()));
+        assert_eq!(osc("0;hello"), title("hello"));
+        assert_eq!(osc("2;hello"), title("hello"));
+        assert_eq!(osc("2"), title(""), "a code with no text is an empty title");
+        assert_eq!(osc("1;hello"), None, "icon name alone is not the title");
     }
 
     #[test]

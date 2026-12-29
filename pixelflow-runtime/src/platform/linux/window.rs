@@ -102,6 +102,8 @@ pub struct X11Window {
     /// Held, not borrowed from the ops: the window's own teardown needs the display open, and
     /// frames attached through it may outlive the window.
     connection: Arc<Connection>,
+    /// The engine's waker, targeted at this window for as long as it exists.
+    waker: X11Waker,
     pub screen: c_int,
     pub window: xlib::Window,
     pub gc: xlib::GC,
@@ -230,6 +232,7 @@ impl X11Window {
 
             Ok(Self {
                 connection: Arc::clone(connection),
+                waker: waker.clone(),
                 screen,
                 window,
                 gc,
@@ -505,9 +508,7 @@ impl Drop for X11Window {
     fn drop(&mut self) {
         // Clear waker first - prevents BadWindow errors from XSendEvent
         // after we destroy the window below.
-        if let Some(w) = super::platform::SHARED_WAKER.get() {
-            w.clear_target()
-        }
+        self.waker.clear_target();
 
         unsafe {
             if let Some(xrm_db) = self.xrm_db {
