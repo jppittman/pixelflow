@@ -261,6 +261,13 @@ impl PlatformOps for LinuxOps {
                 if self.sinks.remove(&id).is_some() {
                     return Ok(());
                 }
+                if self
+                    .window
+                    .as_ref()
+                    .is_none_or(|w| WindowId(w.window) != id)
+                {
+                    return Err(HandlerError::new(format!("X11: {id:?} is not open")));
+                }
                 // Drop the window to close it, then collect every frame still being read: the
                 // sync is the input after which every completion for a put already sent is
                 // queued, and with no window there is no event pump to wait for them.

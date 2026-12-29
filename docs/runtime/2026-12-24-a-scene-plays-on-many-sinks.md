@@ -209,10 +209,16 @@ What the model still renames or removes:
   samples, and its driver logs an error once, from a thread that may wait. An
   offline render panics.
 - **Losing a device.** That sink logs an error and ends, and the rest play on.
-  The application is not told yet, of this or of a bad signal.
+  The application is not told yet, of this or of a bad signal. On macOS the sink
+  ends when its queue refuses a buffer. A device that only stops asking for them
+  is not noticed.
 - **Changing devices.** A macOS sink reads its device's latency once, when it
   opens. If the default output changes, the old latency is used.
-- **A sound chosen later.** Every sound a scene may play is in its kernel, so
+- **Sampled windows.** A `SampledWindow` takes clips an application computes
+  while it runs. It does not keep law 1: each sink begins a clip at its own next
+  pull, and one opened later does not hear it. Stamping a clip like a start would
+  fix that.
+- **A sound chosen later.** Every other sound a scene may play is in its kernel, so
   adding one means compiling again. A window has the same limit.
 - **Live inputs to sound.** A scene reads only starts. An input that steps
   between blocks clicks, so sound may need its inputs interpolated, where a

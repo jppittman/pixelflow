@@ -456,7 +456,7 @@ pub enum DisplayMgmt {
     /// # Invariants
     ///
     /// - It must have been created with `Create` or `CreateSink`
-    /// - Destroying a non-existent window is an error
+    /// - Destroying a window or sink that is not open is an error
     /// - After destruction, using the same ID is invalid until recreated
     Destroy { id: WindowId },
 }

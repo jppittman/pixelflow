@@ -19,7 +19,7 @@ use std::ffi::c_void;
 use std::num::NonZeroU32;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
@@ -361,6 +361,8 @@ fn device_latency(device: AudioObjectId) -> Result<Duration, RuntimeError> {
 struct Events {
     closed: AtomicBool,
     not_a_number: AtomicBool,
+    /// Why the queue refused a buffer, or zero. It is not offered again.
+    refused: AtomicI32,
 }
 
 /// What the callback owns while the queue runs.
@@ -386,6 +388,32 @@ impl Playing {
         let queued = (self.next - current).max(0.) / f64::from(RATE.get());
         Moment::from(Instant::now()) + self.latency + Duration::from_secs_f64(queued)
     }
+
+    /// Queue `buf` to play next.
+    ///
+    /// # Safety
+    /// `buf` must belong to `aq`, hold `BLOCK_BYTES`, and not be queued now.
+    unsafe fn enqueue(&mut self, aq: AudioQueueRef, buf: AudioQueueBufferRef) -> OSStatus {
+        let mut start = AudioTimeStamp::default();
+        // SAFETY: the caller vouches for the buffer.
+        let status = unsafe {
+            (*buf).audio_data_byte_size = BLOCK_BYTES;
+            AudioQueueEnqueueBufferWithParameters(
+                aq,
+                buf,
+                0,
+                ptr::null(),
+                0,
+                0,
+                0,
+                ptr::null(),
+                ptr::null(),
+                &mut start,
+            )
+        };
+        self.next = start.sample().unwrap_or(self.next) + FRAMES as f64;
+        status
+    }
 }
 
 extern "C" fn output_callback(user_data: *mut c_void, aq: AudioQueueRef, buf: AudioQueueBufferRef) {
@@ -405,30 +433,12 @@ extern "C" fn output_callback(user_data: *mut c_void, aq: AudioQueueRef, buf: Au
     {
         playing.owner.unpark();
     }
-
-    let mut start = AudioTimeStamp::default();
-    // SAFETY: the buffer belongs to this queue, and is not enqueued now.
-    let status = unsafe {
-        (*buf).audio_data_byte_size = BLOCK_BYTES;
-        AudioQueueEnqueueBufferWithParameters(
-            aq,
-            buf,
-            0,
-            ptr::null(),
-            0,
-            0,
-            0,
-            ptr::null(),
-            ptr::null(),
-            &mut start,
-        )
-    };
+    // SAFETY: the queue just gave this buffer back.
+    let status = unsafe { playing.enqueue(aq, buf) };
     if status != 0 {
-        // The queue refuses buffers while it is being stopped.
-        log::debug!("AudioQueue refused a buffer: OSStatus {status}");
-        return;
+        playing.events.refused.store(status, Ordering::Relaxed);
+        playing.owner.unpark();
     }
-    playing.next = start.sample().unwrap_or(playing.next) + FRAMES as f64;
 }
 
 /// An AudioQueue and the state its callback uses.
@@ -489,13 +499,24 @@ impl Queue {
 
     fn start(&self, playing: Playing) -> Result<(), RuntimeError> {
         // SAFETY: the queue has not started, so nothing else uses `playing`.
-        unsafe { *self.playing = Some(playing) };
+        let playing = unsafe { (*self.playing).insert(playing) };
+        // A device takes a while to start, and until then nothing says when a
+        // sample will be heard. So it starts on silence, and the scene's first
+        // sample is drawn once the queue has a clock.
         for _ in 0..BUFFER_COUNT {
             let mut buf: AudioQueueBufferRef = ptr::null_mut();
             // SAFETY: the queue is alive and `buf` is a valid out pointer.
             let status = unsafe { AudioQueueAllocateBuffer(self.queue, BLOCK_BYTES, &mut buf) };
             check("AudioQueueAllocateBuffer", status)?;
-            output_callback(self.playing.cast(), self.queue, buf);
+            // SAFETY: the new buffer has room for `BLOCK_BYTES`.
+            let status = unsafe {
+                (*buf)
+                    .audio_data
+                    .cast::<u8>()
+                    .write_bytes(0, BLOCK_BYTES as usize);
+                playing.enqueue(self.queue, buf)
+            };
+            check("AudioQueueEnqueueBuffer", status)?;
         }
         // SAFETY: the queue is alive.
         check("AudioQueueStart", unsafe {
@@ -559,6 +580,14 @@ impl MacAudioSink {
             }
             let mut reported = false;
             while !watched.closed.load(Ordering::Relaxed) {
+                let refused = watched.refused.load(Ordering::Relaxed);
+                if refused != 0 {
+                    log::error!(
+                        "audio sink {} ended: AudioQueue refused a buffer: OSStatus {refused}",
+                        id.0
+                    );
+                    return;
+                }
                 if !reported && watched.not_a_number.load(Ordering::Relaxed) {
                     reported = true;
                     log::error!("audio sink {} is silent where {NotANumber}", id.0);

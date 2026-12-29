@@ -331,7 +331,7 @@ impl PlatformOps for WebOps {
             DisplayMgmt::CreateSink { settings } => session::Sinks::open(settings)?,
             // The page answers later, through `events`.
             DisplayMgmt::RequestAudioDevices => events::request_audio_devices(),
-            DisplayMgmt::Destroy { id } => session::Sinks::close(id),
+            DisplayMgmt::Destroy { id } => session::Sinks::close(id)?,
             other => panic!("unexpected Web management {other:?}"),
         }
         Ok(())

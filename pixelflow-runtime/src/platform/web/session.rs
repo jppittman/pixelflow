@@ -64,13 +64,12 @@ impl Sinks {
         Ok(())
     }
 
-    pub(super) fn close(id: WindowId) {
-        if SINKS
+    pub(super) fn close(id: WindowId) -> Result<(), HandlerError> {
+        SINKS
             .with_borrow_mut(|Sinks(sinks)| sinks.remove(&id))
-            .is_some()
-        {
-            close_sink(id.0);
-        }
+            .ok_or_else(|| HandlerError::new(format!("Web: {id:?} is not open")))?;
+        close_sink(id.0);
+        Ok(())
     }
 
     /// Hand every scene that has finished compiling to its context.

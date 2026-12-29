@@ -194,6 +194,10 @@ fn only_accepted_hops_emit_a_complete_jump() {
 fn balanced_phrases_match_linear_selection_through_the_silent_tail() {
     use pixelflow_core::Lattice;
 
+    // The two forms may round differently. A phase near 2^11 radians has an
+    // ulp of 2^-13 or more, which moves a chime by up to a few 1e-5. The wrong
+    // note differs by as much as 0.1.
+    const ROUNDING: f32 = 1e-4;
     for notes in [A, B] {
         let mut end = 4.;
         let mut linear = Kernel::constant(0.);
@@ -210,7 +214,7 @@ fn balanced_phrases_match_linear_selection_through_the_silent_tail() {
         let actual = sample(phrase(notes));
         let expected = sample(linear);
         for (i, (&x, &y)) in actual.buffer().iter().zip(expected.buffer()).enumerate() {
-            assert_eq!(x.to_bits(), y.to_bits(), "sample {i}");
+            assert!((x - y).abs() < ROUNDING, "sample {i}: {x} against {y}");
         }
     }
 }

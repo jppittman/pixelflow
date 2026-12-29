@@ -42,9 +42,10 @@ server, including pinned surfaces, resize, release and teardown.
 ## Behind
 As of 2026-12-22 main-thread placement relies on troupe wiring. A failed
 `MacWindow::new` prints an error but sends no failure to the engine.
-[AudioQueue callbacks](audio.rs) only log a refused buffer.
-Both paths need an observable failed state for the owner. An audio sink reads
-its device's latency once, so changing the default output leaves it stale.
+An [audio sink](audio.rs) ends with an error if its queue refuses a buffer, but
+a device that only stops asking for them is not noticed. The owner is told of
+neither, and needs an observable failed state. A sink reads its device's
+latency once, so changing the default output leaves it stale.
 
 ## Decided in
 [Surface ownership](../../../../docs/runtime/2026-12-11-zero-copy-presentation.md) ·

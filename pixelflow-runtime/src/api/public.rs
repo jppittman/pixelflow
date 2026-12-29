@@ -428,6 +428,7 @@ pub enum AppManagement {
     /// `EngineEventManagement::AudioDevices`.
     RequestAudioDevices,
     /// Close the audio sink with this id. Its scene carries on elsewhere.
+    /// Closing one that is not open is an error, which stops the engine.
     DestroySink(WindowId),
     SetTitle(String),
     ResizeRequest(u32, u32),

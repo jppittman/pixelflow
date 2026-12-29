@@ -199,6 +199,21 @@ fn the_newest_request_wins_however_many_go_unread() {
 }
 
 #[test]
+fn an_earlier_stop_replaces_the_stop_and_not_the_play() {
+    let hit = Start::whole();
+    let time = hit.time();
+    let scene = AudioScene::new(time.started().select(0.5, 0.), [&hit]);
+    let mut sink = Speaker::open(&scene, 8);
+    let after = |samples: u32| sink.now() + std::time::Duration::from_secs(1) * samples / 8;
+    hit.play_at(after(1));
+    hit.stop_at(after(5));
+    hit.stop_at(after(3));
+    let mut out = [1.; 6];
+    sink.render(&mut out);
+    assert_eq!(out, [0., 0.5, 0.5, 0., 0., 0.]);
+}
+
+#[test]
 fn two_starts_of_one_sound_keep_their_own_time() {
     let [a, b] = [Start::in_phase(), Start::in_phase()];
     let scene = AudioScene::new(ramp(&a, 0.5).add(&ramp(&b, 0.5)), [&a, &b]);

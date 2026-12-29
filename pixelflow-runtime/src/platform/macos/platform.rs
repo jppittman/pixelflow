@@ -226,8 +226,9 @@ impl PlatformOps for MetalOps {
                 if let Some(mut win) = self.windows.remove(&id) {
                     win.hide();
                     self.window_map.remove(&(win.window.0 as usize));
+                } else if self.sinks.remove(&id).is_none() {
+                    return Err(HandlerError::new(format!("macOS: {id:?} is not open")));
                 }
-                self.sinks.remove(&id);
             }
             // Answered by `PlatformActor` from its keeper; the ops hold no buffer.
             DisplayMgmt::RequestWindow => {}

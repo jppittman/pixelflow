@@ -45,14 +45,13 @@ impl Request {
         }
     };
 
-    /// The later request wins, so a start earlier than one still to come
-    /// takes that one's place.
+    /// The later request wins. A start takes the place of every one still to
+    /// come after it, and leaves the one in force before it.
     fn then(self, start: Start) -> Self {
-        let before = if start.at >= self.latest.at {
-            self.latest
-        } else {
-            start
-        };
+        let before = [self.latest, self.before]
+            .into_iter()
+            .find(|earlier| earlier.at <= start.at)
+            .unwrap_or(start);
         Self {
             before,
             latest: start,
@@ -204,7 +203,12 @@ mod tests {
         let request = Request::NONE.then(start(1, 10)).then(start(2, 30));
         assert_eq!(request.before, start(1, 10));
         let request = request.then(start(3, 20));
-        assert_eq!([request.before, request.latest], [start(3, 20); 2]);
+        assert_eq!(
+            [request.before, request.latest],
+            [start(1, 10), start(3, 20)]
+        );
+        let request = request.then(start(4, 5));
+        assert_eq!([request.before, request.latest], [start(4, 5); 2]);
     }
 
     #[test]
