@@ -12,12 +12,11 @@
 //! recorded application `a` at ordinal `t_a`, `τ \ a` is the deterministic
 //! masked replay of the identical trajectory with `a` skipped — not applied,
 //! not recorded, so the budget slot it would have consumed is spent on
-//! whatever candidate the same rule-major scan finds next
-//! ([`EGraph::saturate_until_applications_observed`],
-//! [`pixelflow_search::egraph::native::ApplicationMask`]; see that method's doc and
-//! `saturate_until_applications_observed_without_mask_matches_original_bit_for_bit`
-//! in `pixelflow-search/src/egraph/graph.rs` for the bit-identity pin this
-//! relies on).
+//! whatever candidate the same scan finds next (`Optimizer::mask` with a
+//! [`pixelflow_search::egraph::native::ApplicationMask`]; see that type's doc,
+//! and `a_mask_whose_ordinal_never_fires_changes_nothing` in
+//! `pixelflow-search/src/egraph/graph/runner.rs` for the pin that a mask
+//! which skips nothing leaves the run unchanged).
 //!
 //! `Δ_a = ln(cost(τ\a, B)) − ln(cost(τ, B))`. This is exactly the plan's
 //! `R(τ\a,B) − R(τ,B)` log-regret difference
@@ -121,8 +120,9 @@ use pixelflow_search::nnue::guide::linear::{
 };
 use pixelflow_search::nnue::guide::{CandidateSummary, SaturationGuide};
 
-/// Per-run safety ceiling for ONE `saturate_until_applications[_observed]`
-/// call. This is a correctness guard (offline measurement must fail loud
+/// Per-run safety ceiling for ONE `Optimizer::run` call, masked or not
+/// (`Optimizer::hard_ceiling`). This is a correctness guard (offline
+/// measurement must fail loud
 /// rather than silently truncate one replay), not the outer sampling
 /// ceiling below — see the module doc.
 const SATURATE_TIMEOUT: Duration = Duration::from_secs(30);

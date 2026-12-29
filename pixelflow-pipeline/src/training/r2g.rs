@@ -558,17 +558,16 @@ mod tests {
 ///
 /// Purely a labeling/recipe type. Building the actual
 /// `pixelflow_search::nnue::guide::SaturationGuide` this recipe names (or,
-/// for `Unguided`, skipping a Guide entirely and calling
-/// `EGraph::saturate_until_applications` directly, so the unguided
-/// trajectory is byte-for-byte the production path — see
-/// `bin/gen_r2g_trajectories.rs`'s equivalence test against
-/// `egraph::run_anytime_curve`'s cost at B) is the minter binary's job: that
+/// for `Unguided`, leaving `Optimizer::guide` unset, so `Optimizer::run`
+/// takes its unguided sweep and the trajectory matches
+/// `egraph::run_anytime_curve`'s cost at B — see
+/// `bin/gen_r2g_trajectories.rs`'s equivalence test) is the minter binary's
+/// job: that
 /// is where the NNUE-guide-shaped dependency belongs, and every other type
 /// in this module stays free of it.
 #[derive(Clone, Debug)]
 pub enum OrderingPolicy {
-    /// The rule-major sweep, no dedup: `EGraph::saturate_until_applications`
-    /// verbatim, unmodified.
+    /// The unguided sweep, no dedup: `Optimizer::run` with no guide set.
     Unguided,
     /// `PerRuleRateGuide` — the zero-candidate-local-information control.
     PerRuleRate,
@@ -644,12 +643,14 @@ pub const BUDGET_LADDER: [usize; 6] = [100, 200, 400, 800, 1600, 3200];
 #[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub struct CheckpointRow {
     pub budget: usize,
-    /// Cumulative recorded applications at this checkpoint (may overshoot
-    /// `budget` — see `EGraph::saturate_until_applications`'s doc).
+    /// Cumulative applications at this checkpoint
+    /// (`Saturation::application_count`). Never more than `budget`: the
+    /// application cap is checked before each application. Less when the run
+    /// ended first.
     pub app_actual: u64,
     pub cost: u64,
     /// `format!("{:?}", SaturationStop)` — `"Quiesced"`, `"ApplicationBudget"`,
-    /// `"MintedCap"`, `"IterationCeiling"`, or `"Timeout"`.
+    /// `"MintedCap"`, or `"IterationCeiling"`.
     pub stop: String,
     /// `R(τ, budget)` (§1.2) — `None` when `expr_best_cost == 0` for this
     /// expression (the registration's zero-best exclusion convention).
@@ -676,9 +677,9 @@ pub struct TrajectoryRow {
     /// existed (`#[serde(default)]`).
     #[serde(default)]
     pub expr_node_count: usize,
-    /// Cumulative recorded applications at the B=100 checkpoint (may
-    /// overshoot 100 for the unguided sweep, which checks the budget
-    /// between rules — see `EGraph::saturate_until_applications`'s doc).
+    /// Cumulative applications at the B=100 checkpoint
+    /// (`Saturation::application_count`). Never more than 100: the
+    /// application cap is checked before each application.
     pub app_actual_b100: u64,
     pub cost_b100: u64,
     pub app_actual_b200: u64,

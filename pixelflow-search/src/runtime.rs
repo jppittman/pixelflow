@@ -2997,12 +2997,14 @@ mod congruence_gap_probe {
         extracted_nodes: usize,
     }
 
-    /// Run the production regime — `Optimizer::production()`, the entry
-    /// point `optimize_runtime_uncached` calls — under rule order
-    /// `order`, and extract. Every probe in this module goes through here:
-    /// a second transcription of the production call sequence is a future
-    /// divergence, and the whole point of these measurements is that they
-    /// measure production.
+    /// Run `Optimizer::production()` under rule order `order`, and extract.
+    /// That is the production budget with `RuleSet::production()`, priced at
+    /// `LatticeShape::POINT`. It is not what `optimize_runtime` runs: the
+    /// runtime tier ([`runtime_optimizer`]) adds the compiled fusions and the
+    /// fold rules to that rule set and prices at the lattice's shape, so its
+    /// stop reasons and costs can differ from the ones measured here. Every
+    /// probe in this module goes through here, so they all measure one
+    /// configuration.
     fn run_production(
         name: &str,
         order: RuleOrder,
@@ -3022,13 +3024,13 @@ mod congruence_gap_probe {
         let (arena, root) = pixelflow_ir::passes::expand_refs_owned(arena, root);
         let node_count = crate::egraph::inserted_class_count(arena.term(root));
 
-        // THE production regime, through the one entry point
-        // `optimize_runtime_uncached` itself now calls
-        // (pixelflow-search#1108, "one optimizer entry point"):
-        // `Optimizer::production()` bundles the rule set, `Budget::Production`
-        // (== `config_for_node_count`'s tiers), `CostModel::latency_prior`,
-        // and the extractor. `order` swaps only the rule set — everything
-        // else stays exactly production's configuration.
+        // `Optimizer::production()` bundles `RuleSet::production()`,
+        // `Budget::Production` (the tier `config_for_input` picks from the
+        // inserted class count), `CostModel::latency_prior` at point pricing,
+        // and the extractor. `order` swaps only the rule set. The term is
+        // inserted with the runtime vocabulary, but the runtime tier's extra
+        // rules (the compiled fusions and the fold rules) are not in either
+        // set.
         let mut optimizer = match order {
             RuleOrder::Production => Optimizer::production(),
             other => Optimizer::production().rules(RuleSet::new(build_rule_set(other))),
@@ -3639,12 +3641,15 @@ mod congruence_gap_probe {
             writeln!(out, "# Missing congruence measurement (issue #1106)\n").unwrap();
             writeln!(
                 out,
-                "Read-only offline probe: after production saturation \
-             (`Optimizer::production()`, the entry point \
-             `optimize_runtime_uncached` calls), clone the e-graph and \
+                "Read-only offline probe: after saturation under \
+             `Optimizer::production()` (the production budget with \
+             `RuleSet::production()`, priced at a point), clone the e-graph and \
              run a full upward-congruence-closure sweep to fixpoint. Reports how \
-             much congruence production's `union`/`rebuild_budgeted` missed \
-             because no e-node parent list exists.\n"
+             much congruence that run's `union`/`rebuild_budgeted` missed \
+             because no e-node parent list exists. The runtime tier \
+             (`optimize_runtime`) also has the compiled fusions and the fold \
+             rules and prices at the lattice's shape, so its numbers can \
+             differ.\n"
             )
             .unwrap();
             writeln!(
@@ -3899,11 +3904,13 @@ pub(crate) mod production_telemetry {
         }
     }
 
-    /// The production sequence of `optimize_runtime_uncached`
-    /// (`runtime.rs:106-137`) from the e-graph build onward, with the budget
-    /// as parameters so the same function runs the production tier and both
-    /// generous runs. `lower_dwrt_owned` (`:120`) and `config_for_node_count`
-    /// (`:126-127`) run once in the caller since they are budget-independent.
+    /// Insert, saturate under `Optimizer::production()` and extract, with the
+    /// caps as parameters so the same function runs the production tier's
+    /// caps and both generous runs. The caller lowers `Dwrt` and reads the
+    /// tier's caps from `config_for_node_count` once, since neither depends on
+    /// the budget. The rule set is `RuleSet::production()` and pricing is at
+    /// a point: the runtime tier's compiled fusions, fold rules and lattice
+    /// pricing are not part of this run.
     fn run(
         arena: &ExprArena,
         root: ExprId,
@@ -4085,10 +4092,11 @@ pub(crate) mod production_telemetry {
             let (name, raw_arena, raw_root) = load_arena(path);
             let group = name.split(':').next().expect("group prefix").to_string();
 
-            // runtime.rs:120
+            // `Dwrt` is lowered before insertion here, so the graph never
+            // sees one.
             let (arena, root) = pixelflow_ir::passes::lower_dwrt_owned(&raw_arena, raw_root)
                 .unwrap_or_else(|e| panic!("{name}: lower_dwrt failed: {e:?}"));
-            // runtime.rs:126-127
+            // The production tier's caps for an input of this size.
             let node_count = crate::egraph::inserted_class_count(arena.term(root));
             let config = crate::egraph::saturate::config_for_node_count(node_count);
 

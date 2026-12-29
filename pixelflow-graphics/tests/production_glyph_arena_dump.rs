@@ -1,9 +1,10 @@
 //! Production saturation telemetry, stage 1 of 2
 //! (docs/results/2026-09-01-production-saturation-telemetry.md): write the
 //! glyph arenas core-term actually bakes, so the measurer in
-//! `pixelflow-search/src/runtime.rs` (`production_telemetry`) can replay
-//! `optimize_runtime`'s calls on them and keep the `SaturationStats`
-//! production discards.
+//! `pixelflow-search/src/runtime.rs` (`production_telemetry`) can run
+//! `Optimizer::production()` on them under the production tier's caps and
+//! read the `OptimizerStats` (`Optimized::stats`) that `optimize_runtime`
+//! does not return.
 //!
 //! What core-term bakes (`core-term/src/terminal_app.rs`):
 //! - font: `FONT_FILENAME = "NotoSansMono-Regular.ttf"` (`:54`), the asset in

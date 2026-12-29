@@ -6,6 +6,8 @@ from hashlib import sha256
 import json
 import sys
 
+from compare import require_stop
+
 ARMS = ("main", "stock", "learned")
 
 
@@ -35,7 +37,7 @@ def report(folder):
                 check(obs["arm"] == policy and obs.get("slot", a) == a, "wrong checkpoint slot")
                 check(len(obs["samples_ns"]) == 31 and obs["reps"] == 32, "timing protocol")
                 check(obs["ns_output"] == median(obs["samples_ns"])/(32*4096), "sample mismatch")
-                check(obs["stop"] != "Timeout", "saturation timeout")
+                require_stop(obs["stop"])
                 for k, expected in obs["sha256"].items():
                     digest = sha256((folder / obs["directory"] / k).read_bytes()).hexdigest()
                     check(digest == expected, f"{k} digest changed")
