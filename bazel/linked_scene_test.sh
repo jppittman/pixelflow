@@ -1,3 +1,3 @@
 #!/usr/bin/env bash
 set -eu
-exec node bazel/linked_scene_test.mjs web_dist
+exec "$1" bazel/linked_scene_test.mjs web_dist

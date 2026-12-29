@@ -1,10 +1,28 @@
 import {installInput,replaceCanvas} from "./input.js";
 import {PlatformInitPort,runShared} from "./shared.js";
 
-async function asset(path) {
-    const response = await fetch(path);
+function asset(path, response) {
     if (!response.ok) throw Error(path+" HTTP "+response.status);
     return response;
+}
+
+// Cargo serves the module directly and existing sites negotiate gzip at this
+// same URL. A static Bazel distribution exposes the compressed file itself.
+export async function loadReactor(request = fetch) {
+    const response = await request("play.wasm");
+    if (response.status !== 404) {
+        return WebAssembly.compileStreaming(asset("play.wasm", response));
+    }
+    const packed = asset("play.wasm.gz", await request("play.wasm.gz"));
+    // Fetch has already decoded any HTTP content encoding. A bare gzip file
+    // still needs decompression before the browser can compile its stream.
+    const encoded = packed.headers.get("Content-Encoding") ?? "";
+    const body = /\bgzip\b/i.test(encoded)
+        ? packed.body
+        : packed.body.pipeThrough(new DecompressionStream("gzip"));
+    return WebAssembly.compileStreaming(new Response(body, {
+        headers: {"Content-Type": "application/wasm"},
+    }));
 }
 
 export const OPTIONAL_FEATURES = Object.freeze([
@@ -477,10 +495,9 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
 
 // One page owns one reactor and one outstanding frame loan.
 export async function openRuntime({mount,signal,fail,platformInit,browserInput=false,onRenderer=()=>{}}) {
-    const manifest=asset("layout.json").then(r=>r.json());
     const [layout,module] = await Promise.all([
-        manifest,
-        WebAssembly.compileStreaming(asset("play.wasm")),
+        fetch("layout.json").then(r => asset("layout.json", r).json()),
+        loadReactor(),
     ]);
     const init = new PlatformInitPort();
     if (layout.platformInit !== undefined) init.send(layout.platformInit);

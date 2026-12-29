@@ -2,14 +2,24 @@
 
 load("@rules_rust//rust:defs.bzl", "rust_library")
 
+_NODE = Label("@rules_nodejs//nodejs:toolchain_type")
+
+def _node(ctx):
+    binary = ctx.toolchains[_NODE].nodeinfo.node
+    return [DefaultInfo(files = depset([binary]), runfiles = ctx.runfiles(files = [binary]))]
+
+scene_node = rule(
+    implementation = _node,
+    toolchains = [_NODE],
+)
+
 def _bake(ctx):
-    if ctx.target_platform_has_constraint(ctx.attr._wasi[platform_common.ConstraintValueInfo]):
-        ctx.actions.run_shell(
+    if ctx.file.node:
+        ctx.actions.run(
+            executable = ctx.file.node,
             inputs = [ctx.executable.exporter, ctx.file._runner, ctx.file._imports],
             outputs = [ctx.outputs.source, ctx.outputs.image, ctx.outputs.text],
             arguments = [ctx.file._runner.path, ctx.executable.exporter.path, ctx.outputs.source.path],
-            command = 'exec node "$@"',
-            use_default_shell_env = True,
             mnemonic = "PixelFlowSceneWasi",
         )
         return
@@ -26,7 +36,7 @@ def _bake(ctx):
 _scene = rule(
     implementation = _bake,
     attrs = {
-        "_wasi": attr.label(default = Label("@platforms//os:wasi")),
+        "node": attr.label(allow_single_file = True, cfg = "exec"),
         "_runner": attr.label(default = Label("//:bazel/scene.mjs"), allow_single_file = True),
         "_imports": attr.label(default = Label("//:pixelflow-runtime/src/platform/web/wasi.js"), allow_single_file = True),
         "exporter": attr.label(executable = True, cfg = "target", mandatory = True),
@@ -44,6 +54,10 @@ def pixelflow_scene(name, exporter, visibility = None):
     _scene(
         name = name + "_bake",
         exporter = exporter,
+        node = select({
+            Label("@platforms//os:wasi"): Label("//:scene_node"),
+            "//conditions:default": None,
+        }),
         source = source,
         image = image,
         text = text,

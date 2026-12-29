@@ -3,10 +3,22 @@
 The [browser session](session.rs) drives the same `EngineTroupe` API
 (`EngineTroupe::with_config`, `register_transducer`, `play`, and
 `play_with_audio`) as Linux and macOS. Keep the application constructor in
-shared Rust. Compile scenes with `SceneLattice` using `Lattice::new(extent)`
-for Wasm SIMD or `Lattice::new(extent).on(pixelflow_core::WebGpu)` for WebGPU.
+shared Rust.
 
-## Build an example
+## Build with Bazel
+
+Use the [same linked scene dependency](../../../../BAZEL.md#linked-scenes)
+in the native binary and `pixelflow_web`. The [example application](../../../../bazel/linked_scene_app.rs)
+links its scene at startup, schedules it for the window, and binds values
+on each frame request. The canvas driver installs the packaged WebGPU
+program on first use when available. It can present the same bound frame
+through Wasm SIMD when no device is available.
+
+Serve `web_dist` with cross-origin isolation for shared memory. The runtime
+supports both a `play.wasm` endpoint with WebAssembly MIME type and the
+bundled `play.wasm.gz` file on a static host.
+
+## Build a Cargo example
 
 1. Optional: if your application uses `AudioScene::export()`, generate `audio.pfl`
    in `--web <directory>` (as in [Foldlight](../../../examples/foldlight.rs)).
