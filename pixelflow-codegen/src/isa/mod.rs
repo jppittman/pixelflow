@@ -574,6 +574,114 @@ mod tests {
         assert_eq!(host().lacks(target()), None);
     }
 
+    /// The op kinds kept at a 64x64 lattice, under `target`'s own prices, by
+    /// a kernel the `kernel!` step expanded and its caller then composed.
+    struct Composed<K, C> {
+        /// What the macro saw.
+        kernel: K,
+        /// What the caller built around the macro's result.
+        around: C,
+    }
+
+    impl<K, C> Composed<K, C>
+    where
+        K: FnOnce(&mut pixelflow_ir::ExprArena) -> pixelflow_ir::ExprId,
+        C: FnOnce(&mut pixelflow_ir::ExprArena, pixelflow_ir::ExprId) -> pixelflow_ir::ExprId,
+    {
+        fn kinds(self, target: Target) -> Vec<pixelflow_ir::OpKind> {
+            use pixelflow_ir::optimize::Optimize;
+            use pixelflow_ir::{ExprArena, ExprData, LatticeShape};
+
+            let mut source = ExprArena::new();
+            let root = (self.kernel)(&mut source);
+            let (mut expanded, root) = pixelflow_search::Saturate::macro_tier()
+                .optimize(&source, root)
+                .into_changed()
+                .unwrap_or((source, root));
+            let root = (self.around)(&mut expanded, root);
+            let optimized = pixelflow_search::runtime::optimize_runtime_with_search(
+                expanded.term(root),
+                LatticeShape::new([64, 64]),
+                target.search_model(),
+            )
+            .unwrap_or_else(|e| panic!("{target}: {e:?}"));
+            let (arena, root) = &*optimized;
+            let (mut pending, mut seen, mut kinds) = (vec![*root], Vec::new(), Vec::new());
+            while let Some(id) = pending.pop() {
+                if seen.contains(&id) {
+                    continue;
+                }
+                seen.push(id);
+                let node = arena.at(id);
+                if let ExprData::Op(kind) = node.get() {
+                    kinds.push(*kind);
+                }
+                pending.extend(node.children().map(|child| arena.id_of(child)));
+            }
+            kinds
+        }
+    }
+
+    /// x86 has no instruction for an absolute fusion, so there the op is its
+    /// steps, and taking it when something else already reads those steps
+    /// repeats them. The `kernel!` step sees neither the target nor what its
+    /// caller will read, and nothing undoes a fusion, so a kernel must reach
+    /// the runtime tier unfused for an x86 target's prices to keep the
+    /// shared steps.
+    #[test]
+    fn an_x86_target_keeps_the_steps_a_kernel_shares_with_its_caller() {
+        use pixelflow_ir::OpKind;
+
+        let fused = [
+            OpKind::AbsDiff,
+            OpKind::AbsLt,
+            OpKind::AbsLe,
+            OpKind::AbsGt,
+            OpKind::AbsGe,
+        ];
+        for target in [Isa::Avx2, Isa::Avx512].map(Isa::guaranteed) {
+            // `kernel!(|| (X - Y).abs())` times `X - Y`.
+            let shared_difference = Composed {
+                kernel: |a: &mut pixelflow_ir::ExprArena| {
+                    let (x, y) = (a.push_var(0), a.push_var(1));
+                    let difference = a.push_binary(OpKind::Sub, x, y);
+                    a.push_unary(OpKind::Abs, difference)
+                },
+                around: |a: &mut pixelflow_ir::ExprArena, magnitude| {
+                    let (x, y) = (a.push_var(0), a.push_var(1));
+                    let difference = a.push_binary(OpKind::Sub, x, y);
+                    a.push_binary(OpKind::Mul, magnitude, difference)
+                },
+            }
+            .kinds(target);
+            // `kernel!(|| if X.abs() < 1.5 { Y } else { X })` times `|X|`.
+            let shared_magnitude = Composed {
+                kernel: |a: &mut pixelflow_ir::ExprArena| {
+                    let (x, y) = (a.push_var(0), a.push_var(1));
+                    let magnitude = a.push_unary(OpKind::Abs, x);
+                    let bound = a.push_const(1.5);
+                    let inside = a.push_binary(OpKind::Lt, magnitude, bound);
+                    a.push_ternary(OpKind::If, inside, y, x)
+                },
+                around: |a: &mut pixelflow_ir::ExprArena, chosen| {
+                    let x = a.push_var(0);
+                    let magnitude = a.push_unary(OpKind::Abs, x);
+                    a.push_binary(OpKind::Mul, chosen, magnitude)
+                },
+            }
+            .kinds(target);
+            for (name, kinds) in [
+                ("a shared difference", shared_difference),
+                ("a shared magnitude", shared_magnitude),
+            ] {
+                assert!(
+                    !kinds.iter().any(|kind| fused.contains(kind)),
+                    "{target}, {name}: {kinds:?}"
+                );
+            }
+        }
+    }
+
     /// A host has the features its CPU reports, and of those only the ones
     /// its tier can have.
     #[test]

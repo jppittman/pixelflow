@@ -55,7 +55,7 @@
   `ScopedSchedule<Flow>` respectively. `ScopeRegion` and `ScopeFold` delimit bindings and `ArmBlock` owns its items.
   `Own` and `Layout` classify each definition's target-agnostic consumer multiplicity (`UseKind::SingleLocal`
   iff read once by an ordinary lane op in the same flat block segment, `UseKind::Shared` otherwise) in the same
-  passes without a second walk.
+  passes without a second walk. No backend reads it now (the e-graph chooses `AbsDiff`); it is due for removal.
 - An unresolved reference, coordinate or derivative reaching lowering indicates a bypassed pass.
   A value-bounded fold must have one reachable true-arm reader and lattice-independent bounds.
   Violating these invariants panics. A mask-valued bound returns `BoundSort`.

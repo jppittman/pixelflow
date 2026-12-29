@@ -2050,9 +2050,25 @@ fn derivative_shape<S: NodeSink>(
         | OpKind::Ge
         | OpKind::Eq
         | OpKind::Ne
+        | OpKind::AbsLt
+        | OpKind::AbsLe
+        | OpKind::AbsGt
+        | OpKind::AbsGe
         | OpKind::Floor
         | OpKind::Ceil
         | OpKind::Round => sink.make(ENode::constant(0.0)),
+        // d(|a - b|) = ((a - b) / |a - b|) * (a' - b'): `Abs`'s sign form on
+        // the difference.
+        OpKind::AbsDiff => {
+            let (a, b) = (children[0], children[1]);
+            let da = dwrt(sink, a);
+            let db = dwrt(sink, b);
+            let du = op2(sink, OpKind::Sub, da, db);
+            let diff = op2(sink, OpKind::Sub, a, b);
+            let magnitude = op2(sink, OpKind::AbsDiff, a, b);
+            let sign = op2(sink, OpKind::Div, diff, magnitude);
+            op2(sink, OpKind::Mul, sign, du)
+        }
         // d(sin u) = cos(u) * u'.
         OpKind::Sin => {
             let u = children[0];

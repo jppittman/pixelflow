@@ -64,6 +64,12 @@ fn terms(a: &mut ExprArena) -> Vec<ExprId> {
     let xz = bin(a, OpKind::Mul, x, z);
     let mut roots = Vec::new();
 
+    // A comparison of two magnitudes, once per predicate.
+    let [abs_x, abs_y] = [x, y].map(|operand| un(a, OpKind::Abs, operand));
+    for compare in [OpKind::Lt, OpKind::Le, OpKind::Gt, OpKind::Ge] {
+        roots.push(bin(a, compare, abs_x, abs_y));
+    }
+
     // Algebra: distribution, factoring, commutation, association.
     let lhs = bin(a, OpKind::Mul, sq, diff);
     let twice = bin(a, OpKind::Add, xy, yx);

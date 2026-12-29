@@ -113,9 +113,9 @@ pub(super) fn seed(g: &mut EGraph) -> bool {
                         Some(op) if is_exact_primitive(op) => {
                             read(0).zip(read(1)).and_then(|(x, y)| x.binary(op, y, a))
                         }
-                        Some(op) => op
-                            .meaning()
-                            .and_then(|m| m.eval(read, |prim, l, r| l.binary(prim, r, a))),
+                        Some(op) => op.meaning().and_then(|m| {
+                            m.eval(read, |_, _| None, |prim, l, r| l.binary(prim, r, a))
+                        }),
                         _ => None,
                     },
                 };
@@ -314,6 +314,40 @@ mod tests {
         let fused = run(true);
         assert_eq!(unfused, [2.0, -2.5, 3.5]);
         assert_eq!(fused, unfused);
+    }
+
+    #[test]
+    fn abs_diff_is_read_through_its_meaning_like_abs_of_a_difference() {
+        // The exact index domain has no reading of `Abs`, so a reduction over
+        // `|i - 4|` stays open. `AbsDiff(i, 4)` means the same and must get
+        // the same answer: neither closed by a wrong reading of the op, nor
+        // treated differently from the two ops it means.
+        let run = |fused: bool| {
+            let mut g = EGraph::new();
+            let i = g.add(ENode::Var(axis().var()));
+            let four = g.add(ENode::constant(4.));
+            let body = if fused {
+                g.add(ENode::apply(O::AbsDiff, &[i, four]))
+            } else {
+                let difference = g.add(ENode::apply(O::Sub, &[i, four]));
+                g.add(ENode::apply(O::Abs, &[difference]))
+            };
+            let ids = [Monoid::SUM, Monoid::MIN, Monoid::MAX].map(|op| {
+                g.add(ENode::reduce(
+                    Fold::strided(op, axis(), 4),
+                    Bound::Lit(1),
+                    Bound::Lit(17),
+                    body,
+                ))
+            });
+            let changed = seed(&mut g);
+            g.rebuild();
+            let closed = ids.map(|id| g.nodes(g.find(id)).find_map(|n| n.literal()));
+            (changed, closed)
+        };
+        let unfused = run(false);
+        assert_eq!(unfused, (false, [None, None, None]));
+        assert_eq!(run(true), unfused);
     }
 
     #[test]

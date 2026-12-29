@@ -330,26 +330,55 @@ op_table! {
     /// No target has an instruction for it yet: one with `IDot` gets two of
     /// those (`passes::MixedDot::ThroughSigned`), every other word arithmetic.
     UIDot = 70,
+
+    // --- Absolute-value fusions ---
+    // Each is its meaning ([`OpKind::meaning`]) as one op, offered by a
+    // rewrite rule and priced per target: one instruction on aarch64, the
+    // meaning's own instructions everywhere else.
+    /// Absolute difference: `AbsDiff(a, b) = |a - b|` (`FABD` on aarch64).
+    AbsDiff = 71,
+    /// `AbsLt(a, b) = |a| < |b|`: a mask, ordered like [`Self::Lt`], so false
+    /// for a NaN on every target (`FACGT` with its operands swapped on
+    /// aarch64).
+    AbsLt = 72,
+    /// `AbsLe(a, b) = |a| <= |b|`: a mask, ordered like [`Self::Le`]
+    /// (`FACGE` with its operands swapped on aarch64).
+    AbsLe = 73,
+    /// `AbsGt(a, b) = |a| > |b|`: a mask. A NaN operand answers as
+    /// [`Self::Gt`]'s does on the same target: true on x86, false on aarch64
+    /// (`FACGT`).
+    AbsGt = 74,
+    /// `AbsGe(a, b) = |a| >= |b|`: a mask, with [`Self::Ge`]'s answer for a
+    /// NaN on the same target (`FACGE` on aarch64).
+    AbsGe = 75,
 }
 
-/// One binary step in a compound [`OpKind`]'s algebraic meaning.
+/// One primitive step in a compound [`OpKind`]'s algebraic meaning.
 ///
 /// Operand slots `< arity` name the compound op's own arguments; slots
 /// `>= arity` name outputs of earlier steps in the same [`OpMeaning`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct MeaningStep {
-    op: OpKind,
-    lhs: usize,
-    rhs: usize,
+enum MeaningStep {
+    Unary { op: OpKind, arg: usize },
+    Binary { op: OpKind, lhs: usize, rhs: usize },
+}
+
+impl MeaningStep {
+    const fn op(self) -> OpKind {
+        match self {
+            Self::Unary { op, .. } | Self::Binary { op, .. } => op,
+        }
+    }
 }
 
 /// Pure-data algebraic meaning of a compound [`OpKind`], for reasoning passes.
 ///
-/// States once what a fused op computes in terms of primitive binary ops —
-/// `MulAdd(a, b, c) = Add(Mul(a, b), c)` and
-/// `NegMulAdd(a, b, c) = Sub(c, Mul(a, b))` — so analyses, interval
-/// evaluators, and algebraic transfer functions read one definition instead of
-/// hand-spelling each fused op.
+/// States once what a fused op computes in terms of primitive unary and
+/// binary ops — `MulAdd(a, b, c) = Add(Mul(a, b), c)`,
+/// `NegMulAdd(a, b, c) = Sub(c, Mul(a, b))`, `AbsDiff(a, b) = Abs(Sub(a, b))`
+/// and `AbsGt(a, b) = Gt(Abs(a), Abs(b))` with its three siblings — so
+/// analyses, interval evaluators, and algebraic transfer functions read one
+/// definition instead of hand-spelling each fused op.
 ///
 /// Strictly for **reasoning**: lowering and emission never split an
 /// already-selected compound op back into its constituent steps (doing so
@@ -361,24 +390,38 @@ pub struct OpMeaning {
 }
 
 impl OpMeaning {
-    /// True if every primitive binary operation in this definition satisfies
-    /// `pred`.
+    /// True if every primitive operation in this definition satisfies `pred`.
     #[inline]
     #[must_use]
     pub fn all_ops(self, mut pred: impl FnMut(OpKind) -> bool) -> bool {
-        self.steps.iter().all(|step| pred(step.op))
+        self.steps.iter().all(|step| pred(step.op()))
+    }
+
+    /// What this meaning's steps cost together under `prices`: the price of
+    /// the compound op on a target that has no instruction for it and emits
+    /// the steps.
+    pub(crate) const fn steps_price(self, prices: &OpMap<usize>) -> usize {
+        let mut total = 0;
+        let mut i = 0;
+        while i < self.steps.len() {
+            total += prices.get(self.steps[i].op());
+            i += 1;
+        }
+        total
     }
 
     /// Evaluate this compound op's algebraic meaning in any domain whose
-    /// binary operations are given by `apply`.
+    /// primitive operations are given by `unary` and `binary`.
     ///
     /// `input(i)` supplies the domain value for operand `i` (`0..arity`).
-    /// Returns `None` if any input or primitive step returns `None`.
+    /// Returns `None` if any input or primitive step returns `None`: a domain
+    /// with no reading of a step's op has none of the compound op either.
     #[inline]
     pub fn eval<T: Clone>(
         self,
         mut input: impl FnMut(usize) -> Option<T>,
-        mut apply: impl FnMut(OpKind, T, T) -> Option<T>,
+        mut unary: impl FnMut(OpKind, T) -> Option<T>,
+        mut binary: impl FnMut(OpKind, T, T) -> Option<T>,
     ) -> Option<T> {
         const MAX_SLOTS: usize = 8;
         debug_assert!(self.arity + self.steps.len() <= MAX_SLOTS);
@@ -388,9 +431,13 @@ impl OpMeaning {
         }
         let mut next = self.arity;
         for &step in self.steps {
-            let lhs = slots[step.lhs].clone()?;
-            let rhs = slots[step.rhs].clone()?;
-            slots[next] = Some(apply(step.op, lhs, rhs)?);
+            let value = match step {
+                MeaningStep::Unary { op, arg } => unary(op, slots[arg].clone()?)?,
+                MeaningStep::Binary { op, lhs, rhs } => {
+                    binary(op, slots[lhs].clone()?, slots[rhs].clone()?)?
+                }
+            };
+            slots[next] = Some(value);
             next += 1;
         }
         slots[next - 1].take()
@@ -398,11 +445,14 @@ impl OpMeaning {
 }
 
 impl OpKind {
-    /// Algebraic meaning of a fused compound op in terms of primitive binary
-    /// ops, for reasoning passes (`None` for primitive ops).
+    /// Algebraic meaning of a fused compound op in terms of primitive ops,
+    /// for reasoning passes (`None` for primitive ops).
     ///
     /// - `MulAdd(a, b, c)` → `Add(Mul(a, b), c)`
     /// - `NegMulAdd(a, b, c)` → `Sub(c, Mul(a, b))`
+    /// - `AbsDiff(a, b)` → `Abs(Sub(a, b))`
+    /// - `AbsLt(a, b)` → `Lt(Abs(a), Abs(b))`, and likewise `AbsLe`/`Le`,
+    ///   `AbsGt`/`Gt`, `AbsGe`/`Ge`
     ///
     /// Strictly for analysis/reasoning — never used to split an already-selected
     /// fused op during lowering or emission.
@@ -410,29 +460,65 @@ impl OpKind {
     #[must_use]
     pub const fn meaning(self) -> Option<OpMeaning> {
         const MUL_ADD: [MeaningStep; 2] = [
-            MeaningStep {
+            MeaningStep::Binary {
                 op: OpKind::Mul,
                 lhs: 0,
                 rhs: 1,
             },
-            MeaningStep {
+            MeaningStep::Binary {
                 op: OpKind::Add,
                 lhs: 3,
                 rhs: 2,
             },
         ];
         const NEG_MUL_ADD: [MeaningStep; 2] = [
-            MeaningStep {
+            MeaningStep::Binary {
                 op: OpKind::Mul,
                 lhs: 0,
                 rhs: 1,
             },
-            MeaningStep {
+            MeaningStep::Binary {
                 op: OpKind::Sub,
                 lhs: 2,
                 rhs: 3,
             },
         ];
+        const ABS_DIFF: [MeaningStep; 2] = [
+            MeaningStep::Binary {
+                op: OpKind::Sub,
+                lhs: 0,
+                rhs: 1,
+            },
+            MeaningStep::Unary {
+                op: OpKind::Abs,
+                arg: 2,
+            },
+        ];
+        /// `compare(Abs(a), Abs(b))`.
+        const fn abs_compare(compare: OpKind) -> [MeaningStep; 3] {
+            [
+                MeaningStep::Unary {
+                    op: OpKind::Abs,
+                    arg: 0,
+                },
+                MeaningStep::Unary {
+                    op: OpKind::Abs,
+                    arg: 1,
+                },
+                MeaningStep::Binary {
+                    op: compare,
+                    lhs: 2,
+                    rhs: 3,
+                },
+            ]
+        }
+        const ABS_LT: [MeaningStep; 3] = abs_compare(OpKind::Lt);
+        const ABS_LE: [MeaningStep; 3] = abs_compare(OpKind::Le);
+        const ABS_GT: [MeaningStep; 3] = abs_compare(OpKind::Gt);
+        const ABS_GE: [MeaningStep; 3] = abs_compare(OpKind::Ge);
+        const fn binary(steps: &'static [MeaningStep]) -> Option<OpMeaning> {
+            Some(OpMeaning { arity: 2, steps })
+        }
         match self {
             Self::MulAdd => Some(OpMeaning {
                 arity: 3,
@@ -442,6 +528,11 @@ impl OpKind {
                 arity: 3,
                 steps: &NEG_MUL_ADD,
             }),
+            Self::AbsDiff => binary(&ABS_DIFF),
+            Self::AbsLt => binary(&ABS_LT),
+            Self::AbsLe => binary(&ABS_LE),
+            Self::AbsGt => binary(&ABS_GT),
+            Self::AbsGe => binary(&ABS_GE),
             _ => None,
         }
     }
@@ -486,6 +577,9 @@ impl OpKind {
     ///   — `-0.0 == 0.0` — but `1.0 / x` turns it into `+inf` vs `-inf`.
     /// - `Gt`/`Ge` with a NaN operand: x86 uses the unordered predicates
     ///   (imm8 6/5), TRUE for NaN; aarch64 `FCMGT`/`FCMGE` are ordered, FALSE.
+    ///   `AbsGt`/`AbsGe` are those two on magnitudes and diverge the same way
+    ///   (`FACGT`/`FACGE` are ordered). `AbsLt`/`AbsLe` and `AbsDiff` have one
+    ///   answer everywhere.
     /// - `Recip`/`Rsqrt` **always**. Both x86 tiers divide one by the operand
     ///   or its square root. NEON refines a hardware estimate. Equality
     ///   with the host folder is never guaranteed across targets.
@@ -527,7 +621,10 @@ impl OpKind {
                 [a, b] => a.is_nan() || b.is_nan() || (a == b && a.to_bits() != b.to_bits()),
                 _ => false,
             },
-            Self::Gt | Self::Ge => args.iter().any(|a| a.is_nan()),
+            // `AbsGt`/`AbsGe` are `Gt`/`Ge` of two magnitudes, and a NaN's
+            // magnitude is a NaN: unordered `vcmpps` on x86, ordered
+            // `FACGT`/`FACGE` on aarch64.
+            Self::Gt | Self::Ge | Self::AbsGt | Self::AbsGe => args.iter().any(|a| a.is_nan()),
             // A build host cannot replace a target's estimate with an
             // exact quotient even when the host emitter would divide.
             Self::Recip | Self::Rsqrt => true,
@@ -662,7 +759,12 @@ impl OpKind {
             | Self::UAddSat
             | Self::UMin
             | Self::Dwrt
-            | Self::RawGather => 2,
+            | Self::RawGather
+            | Self::AbsDiff
+            | Self::AbsLt
+            | Self::AbsLe
+            | Self::AbsGt
+            | Self::AbsGe => 2,
 
             Self::MulAdd
             | Self::NegMulAdd
@@ -767,6 +869,11 @@ impl OpKind {
             Self::IDot => "idot",
             Self::UDot => "udot",
             Self::UIDot => "uidot",
+            Self::AbsDiff => "abs_diff",
+            Self::AbsLt => "abs_lt",
+            Self::AbsLe => "abs_le",
+            Self::AbsGt => "abs_gt",
+            Self::AbsGe => "abs_ge",
         }
     }
 
@@ -846,6 +953,11 @@ impl OpKind {
             "idot" => Some(Self::IDot),
             "udot" => Some(Self::UDot),
             "uidot" => Some(Self::UIDot),
+            "abs_diff" => Some(Self::AbsDiff),
+            "abs_lt" => Some(Self::AbsLt),
+            "abs_le" => Some(Self::AbsLe),
+            "abs_gt" => Some(Self::AbsGt),
+            "abs_ge" => Some(Self::AbsGe),
             _ => None,
         }
     }
@@ -986,7 +1098,8 @@ impl OpKind {
     /// Excludes:
     /// - Var/Const (leaves, not ops)
     /// - Tuple (structural, not computational)
-    /// - MulAdd (fused — should only arise from rewrite rules)
+    /// - MulAdd, NegMulAdd, AbsDiff, AbsLt..AbsGe (fused — should only arise
+    ///   from rewrite rules)
     /// - Lt/Le/Gt/Ge/Eq/Ne (return masks, not floats — type-invalid in arithmetic)
     /// - If (needs mask input — only valid composed with a comparison)
     /// - Buffer/Gather (memory ops — require a bound buffer, not synthesizable)
@@ -1004,6 +1117,11 @@ impl OpKind {
                 | Self::Tuple
                 | Self::MulAdd
                 | Self::NegMulAdd
+                | Self::AbsDiff
+                | Self::AbsLt
+                | Self::AbsLe
+                | Self::AbsGt
+                | Self::AbsGe
                 | Self::Lt
                 | Self::Le
                 | Self::Gt
@@ -1129,6 +1247,10 @@ impl OpKind {
                 | Self::IDot
                 | Self::UDot
                 | Self::UIDot
+                | Self::AbsLt
+                | Self::AbsLe
+                | Self::AbsGt
+                | Self::AbsGe
         )
     }
 
@@ -1145,6 +1267,16 @@ impl OpKind {
     /// it is a [`ShiftCount`]: any other has no one answer across targets.
     #[must_use]
     pub fn eval_binary(self, x: Lit, y: Lit) -> Option<Lit> {
+        // A fused binary op folds as its meaning does, step by step: none of
+        // them rounds differently from its steps, so there is one definition
+        // and the folder reads it.
+        if let Some(meaning) = self.meaning() {
+            return meaning.eval(
+                |i| [x, y].get(i).copied(),
+                Self::eval_unary,
+                Self::eval_binary,
+            );
+        }
         let (x, y) = match (x, y) {
             (Lit::Mask(a), Lit::Mask(b)) => {
                 return match self {
@@ -2026,6 +2158,11 @@ mod algebraic_properties {
         OpKind::Tuple,
         OpKind::MulAdd,
         OpKind::NegMulAdd,
+        OpKind::AbsDiff,
+        OpKind::AbsLt,
+        OpKind::AbsLe,
+        OpKind::AbsGt,
+        OpKind::AbsGe,
         OpKind::Lt,
         OpKind::Le,
         OpKind::Gt,
@@ -2100,6 +2237,10 @@ mod algebraic_properties {
         OpKind::IDot,
         OpKind::UDot,
         OpKind::UIDot,
+        OpKind::AbsLt,
+        OpKind::AbsLe,
+        OpKind::AbsGt,
+        OpKind::AbsGe,
     ];
 
     #[test]
@@ -2198,7 +2339,12 @@ mod algebraic_properties {
                 | OpKind::UAddSat
                 | OpKind::UMin
                 | OpKind::Dwrt
-                | OpKind::RawGather => 2,
+                | OpKind::RawGather
+                | OpKind::AbsDiff
+                | OpKind::AbsLt
+                | OpKind::AbsLe
+                | OpKind::AbsGt
+                | OpKind::AbsGe => 2,
 
                 OpKind::MulAdd
                 | OpKind::NegMulAdd
@@ -2828,7 +2974,11 @@ mod fold_is_platform_specific {
             let meaning = op.meaning().expect("compound op has a meaning");
             assert!(meaning.all_ops(|p| matches!(p, OpKind::Add | OpKind::Sub | OpKind::Mul)));
             let via_meaning = meaning
-                .eval(|i| Some(inputs[i]), |prim, l, r| prim.eval_binary(l, r))
+                .eval(
+                    |i| Some(inputs[i]),
+                    |prim, v| prim.eval_unary(v),
+                    |prim, l, r| prim.eval_binary(l, r),
+                )
                 .expect("meaning evaluates");
             let direct = op
                 .eval_ternary(inputs[0], inputs[1], inputs[2])
@@ -2838,5 +2988,122 @@ mod fold_is_platform_specific {
         assert!(OpKind::Add.meaning().is_none());
         assert!(OpKind::Sub.meaning().is_none());
         assert!(OpKind::Mul.meaning().is_none());
+    }
+
+    const SAMPLES: [f32; 9] = [
+        0.0,
+        -0.0,
+        1.5,
+        -1.5,
+        3.0,
+        -7.25,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+
+    /// `Lit`'s equality is a real's, so a NaN is unequal to itself: compare
+    /// folds by their bits.
+    fn bits(lit: Option<Lit>) -> Option<u32> {
+        lit.map(Lit::bits)
+    }
+
+    #[test]
+    fn abs_diff_folds_as_the_magnitude_of_the_difference() {
+        for a in SAMPLES {
+            for b in SAMPLES {
+                let difference = OpKind::Sub.eval_binary(Lit::Real(a), Lit::Real(b));
+                let want = difference.and_then(|d| OpKind::Abs.eval_unary(d));
+                let got = OpKind::AbsDiff.eval_binary(Lit::Real(a), Lit::Real(b));
+                assert_eq!(bits(got), bits(want), "|{a} - {b}|");
+            }
+        }
+        assert_eq!(
+            OpKind::AbsDiff.eval_binary(Lit::Real(3.0), Lit::Real(5.0)),
+            Some(Lit::Real(2.0))
+        );
+        // A real op: neither a mask nor a word is an operand.
+        assert_eq!(
+            OpKind::AbsDiff.eval_binary(Lit::Mask(true), Lit::Real(1.0)),
+            None
+        );
+        assert_eq!(OpKind::AbsDiff.eval_binary(Lit::Int(3), Lit::Int(5)), None);
+    }
+
+    #[test]
+    fn a_magnitude_comparison_folds_as_the_comparison_of_two_magnitudes() {
+        for (fused, plain) in [
+            (OpKind::AbsLt, OpKind::Lt),
+            (OpKind::AbsLe, OpKind::Le),
+            (OpKind::AbsGt, OpKind::Gt),
+            (OpKind::AbsGe, OpKind::Ge),
+        ] {
+            for a in SAMPLES {
+                for b in SAMPLES {
+                    let want = plain.eval_binary(Lit::Real(a.abs()), Lit::Real(b.abs()));
+                    let got = fused.eval_binary(Lit::Real(a), Lit::Real(b));
+                    assert_eq!(got, want, "{fused:?}({a}, {b})");
+                    assert!(
+                        matches!(got, Some(Lit::Mask(_))),
+                        "{fused:?} answers a mask, never a number"
+                    );
+                }
+            }
+            assert_eq!(fused.eval_binary(Lit::Mask(true), Lit::Real(1.0)), None);
+        }
+        // The sign of an operand is not read: -3 is the greater magnitude.
+        assert_eq!(
+            OpKind::AbsGt.eval_binary(Lit::Real(-3.0), Lit::Real(2.0)),
+            Some(Lit::Mask(true))
+        );
+        assert_eq!(
+            OpKind::AbsLt.eval_binary(Lit::Real(-3.0), Lit::Real(2.0)),
+            Some(Lit::Mask(false))
+        );
+    }
+
+    #[test]
+    fn decline_to_fold_a_magnitude_gt_or_ge_with_a_nan_and_fold_the_rest() {
+        for op in [OpKind::AbsGt, OpKind::AbsGe] {
+            assert!(op.fold_is_platform_specific(&[f32::NAN, 1.0]));
+            assert!(op.fold_is_platform_specific(&[1.0, f32::NAN]));
+            assert!(!op.fold_is_platform_specific(&[-1.0, 2.0]));
+            assert!(!op.fold_is_platform_specific(&[-0.0, 0.0]));
+        }
+        // Ordered on every target, like `Lt`/`Le`: a NaN answers false.
+        for op in [OpKind::AbsLt, OpKind::AbsLe] {
+            assert!(!op.fold_is_platform_specific(&[f32::NAN, 1.0]));
+            assert_eq!(
+                op.eval_binary(Lit::Real(f32::NAN), Lit::Real(1.0)),
+                Some(Lit::Mask(false))
+            );
+        }
+        // `FABD` and a subtract then a cleared sign bit agree everywhere.
+        assert!(!OpKind::AbsDiff.fold_is_platform_specific(&[f32::NAN, 1.0]));
+        assert!(!OpKind::AbsDiff.fold_is_platform_specific(&[-0.0, 0.0]));
+    }
+
+    #[test]
+    fn the_absolute_fusions_state_their_meaning_in_unary_and_binary_steps() {
+        let seen = |op: OpKind| {
+            let mut steps = alloc::vec::Vec::new();
+            assert!(op.meaning().expect("a meaning").all_ops(|p| {
+                steps.push(p);
+                true
+            }));
+            steps
+        };
+        assert_eq!(seen(OpKind::AbsDiff), [OpKind::Sub, OpKind::Abs]);
+        assert_eq!(seen(OpKind::AbsLt), [OpKind::Abs, OpKind::Abs, OpKind::Lt]);
+        assert_eq!(seen(OpKind::AbsLe), [OpKind::Abs, OpKind::Abs, OpKind::Le]);
+        assert_eq!(seen(OpKind::AbsGt), [OpKind::Abs, OpKind::Abs, OpKind::Gt]);
+        assert_eq!(seen(OpKind::AbsGe), [OpKind::Abs, OpKind::Abs, OpKind::Ge]);
+        // A domain with no reading of a step has none of the op.
+        let unreadable = OpKind::AbsDiff.meaning().expect("a meaning").eval(
+            |_| Some(1u8),
+            |_, _| None,
+            |_, a, _| Some(a),
+        );
+        assert_eq!(unreadable, None);
     }
 }

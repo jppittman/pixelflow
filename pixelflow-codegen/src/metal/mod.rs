@@ -1203,6 +1203,36 @@ fn metal_emits_native_popcount_and_addsat() {
     assert!(body.contains("addsat("), "{body}");
 }
 
+/// MSL has no builtin for an absolute difference or a comparison of
+/// magnitudes, so each op is written as its meaning.
+#[test]
+fn metal_writes_the_absolute_fusions_as_their_meaning() {
+    use pixelflow_ir::OpKind;
+    let mut a = ExprArena::new();
+    let x = a.push_var(0);
+    let y = a.push_var(1);
+    let zero = a.push_const(0.0);
+    let mask = a.push_binary(OpKind::AbsGe, x, y);
+    let distance = a.push_binary(OpKind::AbsDiff, x, y);
+    let chosen = a.push_ternary(OpKind::If, mask, distance, zero);
+    let root = a.push_unary(OpKind::TruncToInt, chosen);
+    let dialect = Msl {
+        arena: &a,
+        axes: &[],
+    };
+    let body = sample(&a, root, dialect, Sort::Word).unwrap().body;
+    assert!(
+        body.lines()
+            .any(|line| line.contains("abs(") && line.contains(" - ")),
+        "{body}"
+    );
+    assert!(
+        body.lines()
+            .any(|line| line.matches("abs(").count() == 2 && line.contains(") >= abs(")),
+        "{body}"
+    );
+}
+
 #[test]
 fn run_height_reweights_only_complete_vertical_partitions() {
     use pixelflow_search::egraph::decision::Site;

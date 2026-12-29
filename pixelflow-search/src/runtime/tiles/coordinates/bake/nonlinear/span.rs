@@ -46,6 +46,10 @@ impl Span {
         Self(lo, a.max(b).next_up())
     }
 
+    fn abs(self) -> Self {
+        Self(0., (-self.0).max(self.1))
+    }
+
     fn infer(n: Term<'_>, bounds: &Enclosures<'_>) -> Self {
         let values = &bounds.values;
         let extent = bounds.extent;
@@ -61,7 +65,7 @@ impl Span {
                 Sub if norm::reflection(bounds, k[0], k[1]) => Self::UNIT,
                 Sub => x().plus(y().neg()),
                 Neg => x().neg(),
-                Abs => Self(0., (-x().0).max(x().1)),
+                Abs => x().abs(),
                 Min => Self(x().0.min(y().0), x().1.min(y().1)),
                 Max => Self(x().0.max(y().0), x().1.max(y().1)),
                 If => Self(y().0.min(values[k[2]].0), y().1.max(values[k[2]].1)),
@@ -96,6 +100,10 @@ impl Span {
                     .and_then(|m| {
                         m.eval(
                             |i| Some(values[k[i]]),
+                            |prim, v| match prim {
+                                Abs => Some(v.abs()),
+                                _ => None,
+                            },
                             |prim, l, r| match prim {
                                 Add => Some(l.plus(r)),
                                 Sub => Some(l.plus(r.neg())),

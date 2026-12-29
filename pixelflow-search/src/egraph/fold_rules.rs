@@ -2870,6 +2870,7 @@ mod tests {
         assert_eq!(rules.last().expect("fold rules").name(), "unique-fiber");
 
         let mut before = crate::egraph::all_rules();
+        before.extend(RuleSet::compiled_runtime_fusions());
         before.extend([
             Box::new(HalveFold) as Box<dyn Rewrite>,
             Box::new(PeelFold),

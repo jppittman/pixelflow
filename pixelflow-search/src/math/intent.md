@@ -37,8 +37,9 @@
 - Integer and even exponent guards require exact integer values. Taking the square root of a square
   returns the magnitude. Quotient cancellation assumes the original denominator is defined and nonzero.
   A bound inferred from a particular tile belongs only to the specialized graph for that tile.
-- The ordered base collection includes the math declarations, two fusion rules and one derivative rule.
-  `RuleSet::runtime` adds [finite-fold rewrites](../egraph/fold_rules.rs) separately.
+- The ordered base collection includes the math declarations, three fusion rules and one derivative rule.
+  `RuleSet::runtime` adds the absolute fusions (`absolute_fusion_rules`), which need a target's prices,
+  and the [finite-fold rewrites](../egraph/fold_rules.rs) separately.
   A model using the base vocabulary must verify its rule identities before scoring.
 
 ## Enforced by
