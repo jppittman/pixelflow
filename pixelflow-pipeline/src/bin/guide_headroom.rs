@@ -154,7 +154,7 @@ struct ExprMeasurement {
     strict_load_bearing: usize,
     /// Latency-prior **DAG** cost of the extracted term — each distinct
     /// chosen e-class priced once, which is what the emitted kernel pays.
-    extracted_cost: usize,
+    extracted_cost: u64,
     /// See module docs' "Quiescence diagnostic" section: `true` means the
     /// run stopped before exhausting either the iteration or class-count
     /// cap — i.e. truly converged, now that `SATURATE_TIMEOUT` is a

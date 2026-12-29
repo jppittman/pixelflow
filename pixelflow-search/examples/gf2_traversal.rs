@@ -197,7 +197,10 @@ fn run(kernel: &Kernel, prices: [u32; 2], policy: Policy) -> Outcome {
         .filter_map(|n| n.op())
         .map(|op| model.costs.cost(op))
         .sum();
-    assert_eq!(recount, result.cost.dag, "recount the materialized DAG");
+    assert_eq!(
+        recount as u64, result.cost.dag,
+        "recount the materialized DAG"
+    );
     Outcome {
         first,
         priorities: trace

@@ -25,16 +25,16 @@ fn empty() -> Selection {
 
 fn reference(
     s: &Selection,
-    owns: &[usize],
+    owns: &[u64],
     scopes: &[Scoped],
     variance: &[Variance],
     prices: &decision::Extraction,
-) -> usize {
+) -> u64 {
     let mut rows: Vec<BTreeSet<usize>> = Vec::new();
     let mut units = Vec::new();
-    fn cost(set: &BTreeSet<usize>, units: &[usize]) -> usize {
+    fn cost(set: &BTreeSet<usize>, units: &[u64]) -> u64 {
         set.iter()
-            .fold(0usize, |subtotal, &i| subtotal.saturating_add(units[i]))
+            .fold(0u64, |subtotal, &i| subtotal.saturating_add(units[i]))
     }
     for (i, &scope) in scopes.iter().enumerate() {
         let mut row = BTreeSet::from([i]);
@@ -59,7 +59,7 @@ fn reference(
                     row.extend(outside);
                 }
                 let n = cost(&inside, &units) as u128 * u128::from(trips);
-                n.min(usize::MAX as u128) as usize
+                n.min(u64::MAX as u128) as u64
             }
             Scoped::If(demand) => {
                 let &[mask, yes, no] = deps else {
@@ -91,7 +91,7 @@ fn final_price_matches_set_union_across_nested_scopes() {
     for run in 0..90 {
         let mut s = empty();
         append(&mut s, &[]);
-        let mut units = alloc::vec![1usize];
+        let mut units = alloc::vec![1u64];
         let mut scopes = alloc::vec![Scoped::Plain];
         for i in 1..(64 + run) {
             let mut children = alloc::vec![i - 1, next(i), next(i)];
@@ -116,7 +116,7 @@ fn final_price_matches_set_union_across_nested_scopes() {
             let slot = next(children.len());
             children.swap(0, slot);
             append(&mut s, &children);
-            units.push(next(128));
+            units.push(next(128) as u64);
             scopes.push(scope);
         }
         let mut prices = decision::Extraction::default();
@@ -161,5 +161,5 @@ fn final_price_of_a_chain_needs_only_two_reach_rows() {
         &decision::Extraction::default(),
         ReachSets::new(n, budget),
     );
-    assert_eq!(total, n);
+    assert_eq!(total, n as u64);
 }

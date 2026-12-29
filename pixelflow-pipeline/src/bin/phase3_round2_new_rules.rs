@@ -97,7 +97,7 @@ struct ExprCurve {
     origin: &'static str,
     tier: &'static str,
     node_count: usize,
-    cost_at: Vec<usize>,
+    cost_at: Vec<u64>,
     apps_at: Vec<usize>,
     ended: SaturationStop,
     ended_at_apps: usize,
@@ -106,7 +106,7 @@ struct ExprCurve {
     /// that quiesced/capped before the grid's top; for a run still live at
     /// the grid's top, this is cost@204800 (the grid ceiling), reported as
     /// such, never silently mislabeled as true quiescence.
-    quiescence_cost: usize,
+    quiescence_cost: u64,
 }
 
 fn median(vals: &[f64]) -> f64 {

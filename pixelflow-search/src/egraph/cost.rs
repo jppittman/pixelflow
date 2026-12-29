@@ -83,13 +83,13 @@ pub trait CostFunction {
 
     /// Work and signed operand correction already integrated over the lattice.
     /// A physical read includes its amortized setup and all its visits.
-    fn integrated(&self, _node: CostNode<'_>) -> Option<(usize, i128)> {
+    fn integrated(&self, _node: CostNode<'_>) -> Option<(u64, i128)> {
         None
     }
 
     /// Local comparison only. Another live reader already pays this work
     /// in the settled DAG.
-    fn retained(&self, _node: CostNode<'_>) -> (usize, i128) {
+    fn retained(&self, _node: CostNode<'_>) -> (u64, i128) {
         (0, 0)
     }
 
@@ -750,7 +750,7 @@ mod oracle_cost_tests {
         let with_oracle = crate::egraph::extract::extract_dag(&graph, root, &priced);
         assert_eq!(
             with_oracle.dag_cost,
-            model.cost(OpKind::Neg),
+            model.cost(OpKind::Neg) as u64,
             "with oracle, Neg beats contracted Ref cost ({expected})"
         );
     }
@@ -1041,7 +1041,7 @@ mod cost_model_accessors {
         let cost = dag.total_cost;
 
         let body_cost = model.cost(OpKind::Sub) + model.cost(OpKind::Abs);
-        assert_eq!(cost, model.fold_cost(fold, 40, body_cost));
+        assert_eq!(cost, model.fold_cost(fold, 40, body_cost) as u64);
         assert_eq!(
             model.node_op_cost(&ENode::reduce(fold, Bound::Lit(0), Bound::Lit(40), class)),
             model.fold_cost(fold, 40, 0),
@@ -1096,7 +1096,7 @@ mod cost_model_accessors {
         let dag = extract_dag(&egraph, class, &model);
         assert_eq!(
             dag.total_cost,
-            model.fold_cost(fold, DEFAULT_UNKNOWN_TRIPS, body_cost)
+            model.fold_cost(fold, DEFAULT_UNKNOWN_TRIPS, body_cost) as u64
         );
     }
 

@@ -204,7 +204,7 @@ impl Graph {
 struct Term {
     a: ExprArena,
     r: ExprId,
-    dag: usize,
+    dag: u64,
 }
 impl Term {
     fn key(&self) -> u64 {
