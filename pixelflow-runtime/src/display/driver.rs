@@ -1,26 +1,6 @@
 use super::messages::{DisplayControl, DisplayData, DisplayMgmt};
 use super::platform::Platform;
-use crate::api::private::{DriverCommand, EngineActorHandle as EngineSender};
-use crate::error::RuntimeError;
 use actor_scheduler::{Actor, ActorStatus, HandlerError, HandlerResult, SystemStatus};
-use pixelflow_graphics::Pixel;
-
-/// Legacy DisplayDriver trait for backward compatibility with old X11 driver code.
-///
-/// DEPRECATED: New drivers should implement PlatformOps instead.
-pub trait DisplayDriver: Clone + Send {
-    /// The pixel type for this driver.
-    type Pixel: Pixel;
-
-    /// Create a new driver with the given engine sender.
-    fn new(engine_tx: EngineSender) -> Result<Self, RuntimeError>;
-
-    /// Send a command to the driver.
-    fn send(&self, cmd: DriverCommand) -> Result<(), RuntimeError>;
-
-    /// Run the driver event loop (blocking).
-    fn run(&self) -> Result<(), RuntimeError>;
-}
 
 /// The Driver Actor - wraps a Platform implementation as an Actor.
 ///
