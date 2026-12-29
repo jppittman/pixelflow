@@ -709,6 +709,15 @@ test("bind group cache invalidates when args, input, output, or chained buffers 
 });
 
 test("SharedArrayBuffer uploads fall back to reusable non-shared scratch when writeBuffer throws TypeError", async t => {
+    const warnings = [];
+    const origWarn = console.warn;
+    console.warn = (...args) => {
+        warnings.push(args);
+    };
+    t.after(() => {
+        console.warn = origWarn;
+    });
+
     const {gpu, records} = mockWebGpu({rejectSharedWriteBuffer: true});
     installWebGpuGlobals(t, gpu);
     const memory = new WebAssembly.Memory({initial: 2, maximum: 2, shared: true});
@@ -732,10 +741,14 @@ test("SharedArrayBuffer uploads fall back to reusable non-shared scratch when wr
     const cmdPtr = 4096;
     const outPtr = 8192;
 
-    // 1. pf_wg_link table upload hits TypeError once, remembers fallback mode, and succeeds via scratch.
+    // 1. pf_wg_link table upload hits TypeError once, logs warning once, remembers fallback mode, and succeeds via scratch.
     const handle = await host.bridge.pf_wg_link(1, srcPtr, srcLen, tablePtr, 4, 1, msgPtr, 256);
     assert.equal(handle, 1);
     assert.equal(records.writeAttempts.filter(w => w.shared).length, 1);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0][0], /SharedArrayBuffer/);
+    assert.match(warnings[0][0], /SharedArrayBuffer view not allowed in writeBuffer/);
+    assert.ok(warnings[0][1] instanceof TypeError);
     assert.equal(records.writes.length, 1);
     assert.equal(records.writes[0].shared, false);
     const firstScratchBuf = records.writes[0].data.buffer;
@@ -751,6 +764,7 @@ test("SharedArrayBuffer uploads fall back to reusable non-shared scratch when wr
     ]);
     assert.equal(await host.bridge.pf_wg_submit(cmdPtr, 9, outPtr, 32, msgPtr, 256), 1);
     assert.equal(records.writeAttempts.filter(w => w.shared).length, 1);
+    assert.equal(warnings.length, 1);
     assert.equal(records.writes.length, 3);
     assert.equal(records.writes[1].data.buffer, firstScratchBuf);
     assert.deepEqual(
@@ -764,11 +778,12 @@ test("SharedArrayBuffer uploads fall back to reusable non-shared scratch when wr
         [7, 8, 9, 10, 11, 12],
     );
 
-    // 3. Another submit reuses grownScratchBuf for both args and plane.
+    // 3. Another submit reuses grownScratchBuf for both args and plane without logging again.
     assert.equal(await host.bridge.pf_wg_submit(cmdPtr, 9, outPtr, 32, msgPtr, 256), 1);
     assert.equal(records.writes[3].data.buffer, grownScratchBuf);
     assert.equal(records.writes[4].data.buffer, grownScratchBuf);
     assert.equal(records.writeAttempts.filter(w => w.shared).length, 1);
+    assert.equal(warnings.length, 1);
 
     host.bridge.pf_wg_release(handle);
 });

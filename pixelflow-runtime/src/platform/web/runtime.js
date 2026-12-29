@@ -180,6 +180,12 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                     throw error;
                 }
                 copySharedUploads = true;
+                console.warn(
+                    "WebGPU queue.writeBuffer rejected SharedArrayBuffer view (" +
+                        (error.message || error) +
+                        "); falling back to scratch copy for this session",
+                    error,
+                );
             }
         }
         if (!uploadScratch || uploadScratch.length < count) {
