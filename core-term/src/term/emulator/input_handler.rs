@@ -8,6 +8,7 @@ use crate::term::{
     snapshot::{Point, SelectionMode},
 };
 use log::{debug, trace};
+use pixelflow_runtime::geometry::{LogicalPoint, LogicalSize};
 
 const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
 const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
@@ -50,11 +51,9 @@ pub(super) fn process_user_input_action(
                 text,
             },
         ),
-        UserInputAction::StartSelection { x_px, y_px } => {
-            handle_start_selection(emulator, x_px, y_px)
-        }
-        UserInputAction::ExtendSelection { x_px, y_px } => {
-            handle_extend_selection(emulator, x_px, y_px)
+        UserInputAction::StartSelection { position } => handle_start_selection(emulator, position),
+        UserInputAction::ExtendSelection { position } => {
+            handle_extend_selection(emulator, position)
         }
         UserInputAction::ApplySelectionClear => {
             emulator.apply_selection_clear();
@@ -92,13 +91,13 @@ pub(super) fn process_user_input_action(
 
 /// Resizes the grid to fill a window of the given logical size at the
 /// current cell size, and has the PTY follow so the program hears SIGWINCH.
-fn fit_to_window(emulator: &mut TerminalEmulator, width_px: u16, height_px: u16) -> EmulatorAction {
-    let (cols, rows) = emulator.layout.grid_for_window(width_px, height_px);
+fn fit_to_window(emulator: &mut TerminalEmulator, size: LogicalSize) -> EmulatorAction {
+    let (cols, rows) = emulator.layout.grid_for_window(size);
     let cols = cols.max(MIN_GRID_DIMENSION);
     let rows = rows.max(MIN_GRID_DIMENSION);
     trace!(
         "TerminalEmulator: fitting {}x{} cells to {}x{} logical px",
-        cols, rows, width_px, height_px
+        cols, rows, size.width, size.height
     );
     emulator.resize(cols, rows);
     EmulatorAction::ResizePty {
@@ -112,8 +111,8 @@ fn zoom(emulator: &mut TerminalEmulator, change: Zoom) -> Option<EmulatorAction>
     if !emulator.layout.zoom(change) {
         return None;
     }
-    match emulator.layout.window_px() {
-        Some((width_px, height_px)) => Some(fit_to_window(emulator, width_px, height_px)),
+    match emulator.layout.window_size() {
+        Some(size) => Some(fit_to_window(emulator, size)),
         // No window yet: nothing to refit; the first resize will use the new size.
         None => Some(EmulatorAction::RequestRedraw),
     }
@@ -157,10 +156,9 @@ fn handle_key_input(emulator: &mut TerminalEmulator, input: KeyInput) -> Option<
 
 fn handle_start_selection(
     emulator: &mut TerminalEmulator,
-    x_px: u16,
-    y_px: u16,
+    position: LogicalPoint,
 ) -> Option<EmulatorAction> {
-    if let Some((col, row)) = emulator.layout.pixels_to_cells(x_px, y_px) {
+    if let Some((col, row)) = emulator.layout.pixels_to_cells(position) {
         emulator.start_selection(Point { x: col, y: row }, SelectionMode::Cell);
         Some(EmulatorAction::RequestRedraw)
     } else {
@@ -170,10 +168,9 @@ fn handle_start_selection(
 
 fn handle_extend_selection(
     emulator: &mut TerminalEmulator,
-    x_px: u16,
-    y_px: u16,
+    position: LogicalPoint,
 ) -> Option<EmulatorAction> {
-    if let Some((col, row)) = emulator.layout.pixels_to_cells(x_px, y_px) {
+    if let Some((col, row)) = emulator.layout.pixels_to_cells(position) {
         emulator.extend_selection(Point { x: col, y: row });
         Some(EmulatorAction::RequestRedraw)
     } else {
@@ -239,13 +236,9 @@ pub(super) fn process_control_event(
             trace!("TerminalEmulator: RequestSnapshot event received.");
             None
         }
-        ControlEvent::Resize {
-            width_px,
-            height_px,
-        } => {
-            // width_px and height_px are in logical pixels (engine handles scaling)
-            emulator.layout.set_window_px(width_px, height_px);
-            Some(fit_to_window(emulator, width_px, height_px))
+        ControlEvent::Resize { size } => {
+            emulator.layout.set_window_size(size);
+            Some(fit_to_window(emulator, size))
         }
         ControlEvent::PtyDataReady => {
             // Orchestrator wake-up signal, ignored by emulator
@@ -376,8 +369,7 @@ mod tests {
         // Default cell size is 10x16 (from config)
         // Resize to 1000x800 -> 100x50 cells
         let resize_event = ControlEvent::Resize {
-            width_px: 1000,
-            height_px: 800,
+            size: LogicalSize::new(1000, 800),
         };
 
         let result = emu.interpret_input(EmulatorInput::Control(resize_event));
@@ -407,8 +399,7 @@ mod tests {
 
         // Very small resize (should clamp to MIN_GRID_DIMENSION)
         let resize_event = ControlEvent::Resize {
-            width_px: 1,
-            height_px: 1,
+            size: LogicalSize::new(1, 1),
         };
 
         let result = emu.interpret_input(EmulatorInput::Control(resize_event));
@@ -554,8 +545,7 @@ mod tests {
     fn it_should_scale_the_cells_and_refit_the_grid_to_the_window_on_zoom() {
         let mut emu = create_test_emu_for_input();
         let resize = EmulatorInput::Control(ControlEvent::Resize {
-            width_px: 800,
-            height_px: 480,
+            size: LogicalSize::new(800, 480),
         });
         let before = emu.interpret_input(resize);
         let cell = |emu: &mut TerminalEmulator| {

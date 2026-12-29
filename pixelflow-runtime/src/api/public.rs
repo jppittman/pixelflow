@@ -1,3 +1,4 @@
+pub use crate::geometry::{LogicalPoint, LogicalSize, PhysicalSize};
 use crate::input::{KeySymbol, Modifiers, MouseButton, Selection};
 // use pixelflow_render::Frame;
 
@@ -57,15 +58,13 @@ pub enum EngineEventControl {
     /// # Arguments
     ///
     /// - `id`: Window identifier for future references
-    /// - `width_px`: Logical width in points — what the app lays out and hit-tests in
-    /// - `height_px`: Logical height in points
-    /// - `frame_extent`: Actual [width, height] in device pixels for scene compilation
+    /// - `logical`: Logical layout size in density-independent points
+    /// - `physical`: Authoritative framebuffer extent in device pixels for scene compilation
     /// - `scale`: DPI scale factor
     WindowCreated {
         id: WindowId,
-        width_px: u32,
-        height_px: u32,
-        frame_extent: [u32; 2],
+        logical: LogicalSize,
+        physical: PhysicalSize,
         scale: f64,
     },
 
@@ -81,14 +80,12 @@ pub enum EngineEventControl {
     /// # Arguments
     ///
     /// - `id`: Window identifier
-    /// - `width_px`: Logical width in points — what the app lays out and hit-tests in
-    /// - `height_px`: Logical height in points
-    /// - `frame_extent`: Actual [width, height] in device pixels for scene compilation
+    /// - `logical`: Logical layout size in density-independent points
+    /// - `physical`: Authoritative framebuffer extent in device pixels for scene compilation
     Resized {
         id: WindowId,
-        width_px: u32,
-        height_px: u32,
-        frame_extent: [u32; 2],
+        logical: LogicalSize,
+        physical: PhysicalSize,
     },
 
     /// User requested to close the window.
@@ -155,9 +152,12 @@ pub enum EngineEventManagement {
     ///
     /// # Arguments
     ///
-    /// - `x`, `y`: Click position in logical pixels
+    /// - `position`: Click position in logical points
     /// - `button`: Platform-independent identity of the button pressed
-    MouseClick { x: u32, y: u32, button: MouseButton },
+    MouseClick {
+        position: LogicalPoint,
+        button: MouseButton,
+    },
 
     /// Mouse button released.
     ///
@@ -169,9 +169,12 @@ pub enum EngineEventManagement {
     ///
     /// # Arguments
     ///
-    /// - `x`, `y`: Release position in logical pixels
+    /// - `position`: Release position in logical points
     /// - `button`: Platform-independent identity of the button released
-    MouseRelease { x: u32, y: u32, button: MouseButton },
+    MouseRelease {
+        position: LogicalPoint,
+        button: MouseButton,
+    },
 
     /// Mouse moved.
     ///
@@ -184,9 +187,12 @@ pub enum EngineEventManagement {
     ///
     /// # Arguments
     ///
-    /// - `x`, `y`: New position in logical pixels
+    /// - `position`: New position in logical points
     /// - `mods`: Current modifier key state
-    MouseMove { x: u32, y: u32, mods: Modifiers },
+    MouseMove {
+        position: LogicalPoint,
+        mods: Modifiers,
+    },
 
     /// Mouse wheel or trackpad scrolled.
     ///
@@ -199,12 +205,11 @@ pub enum EngineEventManagement {
     ///
     /// # Arguments
     ///
-    /// - `x`, `y`: Cursor position at time of scroll (logical pixels)
+    /// - `position`: Cursor position at time of scroll (logical points)
     /// - `dx`, `dy`: Scroll delta (touchpad may report fine-grained values)
     /// - `mods`: Modifier key state (Shift, Ctrl for alternate scroll behavior)
     MouseScroll {
-        x: u32,
-        y: u32,
+        position: LogicalPoint,
         dx: f32,
         dy: f32,
         mods: Modifiers,

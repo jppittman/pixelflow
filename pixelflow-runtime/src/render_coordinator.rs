@@ -352,10 +352,8 @@ mod tests {
         let mut keeper = WindowKeeper::new(FRAMES);
         let surface = Surface {
             id: WindowId(1),
-            width_px: logical.0,
-            height_px: logical.1,
-            frame_width: frame.0,
-            frame_height: frame.1,
+            logical: crate::geometry::LogicalSize::new(logical.0, logical.1),
+            physical: crate::geometry::PhysicalSize::new(frame.0, frame.1),
             scale,
         };
         keeper.surface_changed(surface, frame_at);
@@ -629,8 +627,7 @@ mod tests {
         let Completed { present, .. } = coord.completed(drawn(request));
         let (window, _) = present.expect("a drawn buffer comes back to be presented");
 
-        assert_eq!(window.width_px, sent.width_px);
-        assert_eq!(window.height_px, sent.height_px);
+        assert_eq!(window.logical, sent.logical);
         assert_eq!(window.generation, sent.generation);
     }
 
