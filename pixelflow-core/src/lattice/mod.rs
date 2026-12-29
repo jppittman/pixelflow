@@ -509,6 +509,7 @@ pub(crate) mod exports {
         ArityMismatch, OutOfRange, UniformBlock, UnknownUniform, WrongArguments,
     };
     pub use super::union::IndexRange;
+    pub use pixelflow_ir::arena::{Admits, Parameter};
     pub use pixelflow_ir::{Inadmissible, OpenArguments};
 }
 

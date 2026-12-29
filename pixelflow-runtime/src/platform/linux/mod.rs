@@ -1,4 +1,3 @@
-#[cfg(feature = "audio")]
 pub mod audio;
 mod connection;
 pub mod events;
@@ -8,7 +7,6 @@ mod refresh;
 mod screen_format;
 pub mod window;
 
-#[cfg(feature = "audio")]
 pub use audio::LinuxAudioSink;
 pub use platform::LinuxOps;
 

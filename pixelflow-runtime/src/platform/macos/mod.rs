@@ -1,6 +1,5 @@
 //! macOS platform support.
 
-#[cfg(feature = "audio")]
 pub mod audio;
 pub mod cocoa;
 mod display_link;
@@ -10,7 +9,6 @@ mod surface;
 pub mod sys;
 pub mod window;
 
-#[cfg(feature = "audio")]
 pub use audio::MacAudioSink;
 pub use platform::MetalOps;
 pub use window::Presentation;

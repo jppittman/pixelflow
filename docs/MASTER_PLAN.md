@@ -82,27 +82,16 @@ canonicalize each optimization unit
 - **Local.** [Audio](../pixelflow-runtime/src/audio.rs) pulls one-row
   rectangles through the same [bound manifold](../pixelflow-core/src/lattice/manifold.rs)
   traversal as graphics. Known region shapes can be compiled before demand.
-  An exact whole-sample [X period](../pixelflow-ir/src/kernel.rs) permits
-  integer wraparound. Small cycles become discrete manifolds whose kernels
-  use the same traversal as live fields.
-  Sampled loops use a row per second. The [resampling field](../pixelflow-core/src/lattice/manifold.rs)
-  keeps the source tap and fractional phase separate. [Periodic pulls](../pixelflow-core/src/lattice/backend/cpu.rs)
-  use the existing raster fill for partial rows and cycle boundaries.
-  Crossfade windows pull complementary gain fields on the same clock.
-  A replacement received during a fade starts on its end sample.
-  An [audio window](../pixelflow-runtime/src/audio.rs) receives bound sounds
-  through an ordered SPSC port. Each device pull snapshots pending presentations
-  per window. The latest one establishes a new origin on the sample clock.
-  Windows mix in creation order. An active overlay scales the accumulated
-  samples by its local gain before adding its own field. Even a silent overlay
-  can attenuate earlier windows. Expired overlays leave the mix unchanged.
-  Multiple windows can traverse one prepared field at independent offsets.
-  The [time domain](../pixelflow-runtime/src/audio/domain.rs) becomes a
-  half-open sample range at device preparation. Each pull clips to that
-  range before wrapping the kernel's phase. [Native playback](../pixelflow-runtime/src/audio/device.rs)
-  prepares at the sample rate of the selected platform sink. The
-  [browser worklet](../pixelflow-runtime/src/audio/backend/worklet.rs)
-  pulls from its prepared mixer. See [audio ownership](../pixelflow-runtime/src/audio/backend/intent.md).
+  An [audio scene](../pixelflow-runtime/src/audio.rs) is one kernel, so mixing,
+  gain and looping are kernel algebra. It reads the time since each
+  [start](../pixelflow-runtime/src/audio/start.rs) as exact whole seconds and
+  samples. A start is stamped in absolute time and held in a
+  [slot](../pixelflow-runtime/src/audio/slot.rs) that is replaced and never
+  fills. Each device's clock places it on one of that device's samples.
+  [Row pulls](../pixelflow-core/src/lattice/backend/cpu.rs) use the existing
+  raster fill for blocks of any length. The sample rate is an argument, so one
+  extraction serves every device. The [browser worklet](../pixelflow-runtime/src/audio/backend/worklet.rs)
+  pulls the same target. See [audio ownership](../pixelflow-runtime/src/audio/backend/intent.md).
 - [Schedule parameters](language/2026-12-23-schedule-parameters.md) separate compilation,
   scheduling at setup or resize, and execution. The compiler must keep
   counts symbolic until scheduling. Frame arguments cannot change the
@@ -228,24 +217,20 @@ The [WASI driver](../pixelflow-runtime/src/platform/web/mod.rs) drives the main
 actor from browser callbacks (`WebWaker`) and launches the same `troupe!`
 topology machinery as native applications (`WebWorkers`). The
 [browser host](../pixelflow-runtime/src/platform/web/README.md) runs scenes compiled through
-`Lattice<Cpu>` or `Lattice<WebGpu>` and optional audio windows, running Foldlight
+`Lattice<Cpu>` or `Lattice<WebGpu>` and optional audio, running Foldlight
 through the same EngineTroupe, simulation, draw transducer, window keeper and
 coordinator. Native and WASI use the same [persistent raster transducers](../pixelflow-core/src/raster/mod.rs)
 to claim bands and populate PlaneCache tiles on demand. Single-row packed frames claim contiguous spans of 1024 words, preserving global X and excluding padding. WebGPU captures
 complete tables from that cache for its first upload. The browser principal submits WebGPU commands. Both platforms skip
-unchanged scene bindings. An AudioWorklet pulls the shared Rust mixer at
-the device rate and evaluates finite effects and repeating music as SIMD fields.
-Audio sources keep their kernels and captured inputs until the device rate
-is known. The browser starts a short-lived Rust worker at device open.
+unchanged scene bindings. An AudioWorklet pulls the scene's kernel at the
+device rate. The browser starts a short-lived Rust worker at device open.
 It returns the prepared target over an SPSC queue and wakes the principal.
-The host can extract each continuous field once with `AudioScene::export`.
-The build image stores linked expressions and their source signatures.
-`Lattice::compile_x` binds the application's tables and uniforms, specializes
-the clock and emits resident regions without repeating search. Scenes
-without an image use ordinary JIT optimization. A short exact
-cycle becomes a table-backed kernel. The [worklet driver](../pixelflow-runtime/src/audio/backend/worklet.rs)
+The host can extract the signal once with `AudioScene::export`.
+The build image stores the linked expression and its source signature.
+`Lattice::compile_row` binds the application's tables and uniforms and emits
+resident regions without repeating search. Scenes
+without an image use ordinary JIT optimization. The [worklet driver](../pixelflow-runtime/src/audio/backend/worklet.rs)
 links every resident shape against the shared heap before the first pull.
-The mixer reads the same table directory for live and tabulated fields.
 Browser graphics still use build-time specializations at a fixed extent.
 
 ## Extracting alternative traversals

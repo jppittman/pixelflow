@@ -56,8 +56,7 @@ fn main() -> anyhow::Result<()> {
             .expect("--web needs an output directory")
             .into();
         std::fs::create_dir_all(&dir)?;
-        let mut audio = pixelflow_runtime::audio::AudioScene::default();
-        let _playback = sound::windows(&mut audio).map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        let (audio, _playback) = sound::mix();
         std::fs::write(dir.join("audio.pfl"), audio.export())?;
         let (color, params) = field(SIZE);
         let cpu = pixelflow_graphics::render::scene::compile_packed_for::<
