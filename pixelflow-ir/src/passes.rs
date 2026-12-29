@@ -213,7 +213,7 @@ impl LoweringTarget {
     ) -> (ExprArena, ExprId) {
         // First, while every node is the input's: `keep` reads the input arena.
         // The expansions read tables through `Gather`, which the next pass may lower.
-        let (arena, root) = words::expand_words_owned(arena, root, self.mixed_dot, keep);
+        let (arena, root) = self.expand_words_owned(arena, root, keep);
         let (arena, root) = match self.reads {
             MemoryReads::Flatten1D => expand_gather_owned(&arena, root),
             MemoryReads::Keep2D => (arena, root),

@@ -27,7 +27,7 @@
 
 use alloc::collections::BTreeSet;
 
-use super::{MixedDot, buffer_of, rebuild_arena_from, row_start};
+use super::{LoweringTarget, MixedDot, buffer_of, rebuild_arena_from, row_start};
 use crate::arena::{ExprArena, ExprId};
 use crate::dag::Node;
 use crate::expr::ExprData;
@@ -66,77 +66,66 @@ fn is_optional(node: Node<'_, ExprData>) -> bool {
     )
 }
 
-/// Every optional op of `arena`, each kept where `keep` says the target has an
-/// instruction for it and written in word arithmetic where it does not. The
-/// identity when the arena holds none.
-pub(super) fn expand_words_owned(
-    arena: &ExprArena,
-    root: ExprId,
-    mixed_dot: MixedDot,
-    keep: &dyn Fn(Node<'_, ExprData>) -> bool,
-) -> (ExprArena, ExprId) {
-    if !arena.dag().iter().any(is_optional) {
-        return (arena.clone(), root);
-    }
-    let kept: BTreeSet<ExprId> = arena
-        .dag()
-        .iter()
-        .filter(|&node| is_optional(node) && keep(node))
-        .map(|node| arena.id_of(node))
-        .collect();
-    let mut owned = arena.clone();
-    let root = rebuild_arena_from(&mut owned, root, |arena, id, data, kids| {
-        let kept = kept.contains(&id);
-        match (data, kids) {
-            (ExprData::Op(OpKind::Lookup), &[buf, row, x]) if kept => {
-                Some(raw_lookup(arena, [buf, row, x]))
-            }
-            (ExprData::Op(OpKind::Lookup), &[buf, row, x]) => {
-                Some(lookup_in_words(arena, [buf, row, x]))
-            }
-            (ExprData::Op(OpKind::Popcount), &[x]) if !kept => Some(popcount_in_words(arena, x)),
-            (ExprData::Op(OpKind::UAddSat), &[a, b]) if !kept => {
-                let ones = word(arena, !0);
-                let push = |op, a, b| Ok::<_, !>(arena.push_binary(op, a, b));
-                let Ok(sum) = saturating_add_in_words([a, b], ones, push);
-                Some(sum)
-            }
-            (ExprData::Op(OpKind::BitMatXor), &[m0, m1, x]) if !kept => {
-                Some(bit_matrix_in_words(arena, [m0, m1, x], OpKind::BitXor))
-            }
-            (ExprData::Op(OpKind::BitMatOr), &[m0, m1, x]) if !kept => {
-                Some(bit_matrix_in_words(arena, [m0, m1, x], OpKind::BitOr))
-            }
-            (ExprData::Op(OpKind::IDot), &[acc, a, b]) if !kept => Some(dot_in_words(
-                arena,
-                acc,
-                [
-                    ByteOperand {
-                        word: a,
-                        sign: DotSign::Signed,
-                    },
-                    ByteOperand {
-                        word: b,
-                        sign: DotSign::Signed,
-                    },
-                ],
-            )),
-            (ExprData::Op(OpKind::UDot), &[acc, a, b]) if !kept => Some(dot_in_words(
-                arena,
-                acc,
-                [
-                    ByteOperand {
-                        word: a,
-                        sign: DotSign::Unsigned,
-                    },
-                    ByteOperand {
-                        word: b,
-                        sign: DotSign::Unsigned,
-                    },
-                ],
-            )),
-            (ExprData::Op(OpKind::UIDot), &[acc, a, b]) if !kept => Some(match mixed_dot {
-                MixedDot::Words => dot_in_words(
+impl LoweringTarget {
+    /// Every optional op of `arena`, each kept where `keep` says the target has an
+    /// instruction for it and written in word arithmetic where it does not. The
+    /// identity when the arena holds none.
+    pub(super) fn expand_words_owned(
+        self,
+        arena: &ExprArena,
+        root: ExprId,
+        keep: &dyn Fn(Node<'_, ExprData>) -> bool,
+    ) -> (ExprArena, ExprId) {
+        let mixed_dot = self.mixed_dot;
+        if !arena.dag().iter().any(is_optional) {
+            return (arena.clone(), root);
+        }
+        let kept: BTreeSet<ExprId> = arena
+            .dag()
+            .iter()
+            .filter(|&node| is_optional(node) && keep(node))
+            .map(|node| arena.id_of(node))
+            .collect();
+        let mut owned = arena.clone();
+        let root = rebuild_arena_from(&mut owned, root, |arena, id, data, kids| {
+            let kept = kept.contains(&id);
+            match (data, kids) {
+                (ExprData::Op(OpKind::Lookup), &[buf, row, x]) if kept => {
+                    Some(raw_lookup(arena, [buf, row, x]))
+                }
+                (ExprData::Op(OpKind::Lookup), &[buf, row, x]) => {
+                    Some(lookup_in_words(arena, [buf, row, x]))
+                }
+                (ExprData::Op(OpKind::Popcount), &[x]) if !kept => {
+                    Some(popcount_in_words(arena, x))
+                }
+                (ExprData::Op(OpKind::UAddSat), &[a, b]) if !kept => {
+                    let ones = word(arena, !0);
+                    let push = |op, a, b| Ok::<_, !>(arena.push_binary(op, a, b));
+                    let Ok(sum) = saturating_add_in_words([a, b], ones, push);
+                    Some(sum)
+                }
+                (ExprData::Op(OpKind::BitMatXor), &[m0, m1, x]) if !kept => {
+                    Some(bit_matrix_in_words(arena, [m0, m1, x], OpKind::BitXor))
+                }
+                (ExprData::Op(OpKind::BitMatOr), &[m0, m1, x]) if !kept => {
+                    Some(bit_matrix_in_words(arena, [m0, m1, x], OpKind::BitOr))
+                }
+                (ExprData::Op(OpKind::IDot), &[acc, a, b]) if !kept => Some(dot_in_words(
+                    arena,
+                    acc,
+                    [
+                        ByteOperand {
+                            word: a,
+                            sign: DotSign::Signed,
+                        },
+                        ByteOperand {
+                            word: b,
+                            sign: DotSign::Signed,
+                        },
+                    ],
+                )),
+                (ExprData::Op(OpKind::UDot), &[acc, a, b]) if !kept => Some(dot_in_words(
                     arena,
                     acc,
                     [
@@ -146,16 +135,32 @@ pub(super) fn expand_words_owned(
                         },
                         ByteOperand {
                             word: b,
-                            sign: DotSign::Signed,
+                            sign: DotSign::Unsigned,
                         },
                     ],
-                ),
-                MixedDot::ThroughSigned => mixed_dot_through_signed(arena, [acc, a, b]),
-            }),
-            _ => None,
-        }
-    });
-    (owned, root)
+                )),
+                (ExprData::Op(OpKind::UIDot), &[acc, a, b]) if !kept => Some(match mixed_dot {
+                    MixedDot::Words => dot_in_words(
+                        arena,
+                        acc,
+                        [
+                            ByteOperand {
+                                word: a,
+                                sign: DotSign::Unsigned,
+                            },
+                            ByteOperand {
+                                word: b,
+                                sign: DotSign::Signed,
+                            },
+                        ],
+                    ),
+                    MixedDot::ThroughSigned => mixed_dot_through_signed(arena, [acc, a, b]),
+                }),
+                _ => None,
+            }
+        });
+        (owned, root)
+    }
 }
 
 /// A literal word.
@@ -520,7 +525,11 @@ mod tests {
             let mut arena = ExprArena::new();
             let [acc, a, b] = [1, 2, 3].map(|v| arena.push_lit(Lit::Int(v)));
             let root = arena.push_ternary(OpKind::UIDot, acc, a, b);
-            let (out, root) = expand_words_owned(&arena, root, mixed_dot, &|_| false);
+            let target = LoweringTarget {
+                mixed_dot,
+                ..LoweringTarget::CPU
+            };
+            let (out, root) = target.expand_words_owned(&arena, root, &|_| false);
             let mut ops = alloc::vec::Vec::new();
             ops_under(&out, root, &mut ops);
             ops

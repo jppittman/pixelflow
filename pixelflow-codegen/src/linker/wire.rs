@@ -1085,18 +1085,18 @@ mod tests {
             })
         );
 
-        let mut v1_alpha3 = valid;
-        let alpha3_tag = AbiVersion {
+        let mut v1_alpha2 = valid;
+        let alpha2_tag = AbiVersion {
             major: 1,
-            stage: AbiStage::Alpha(3),
+            stage: AbiStage::Alpha(2),
         }
         .to_u32();
-        v1_alpha3[4..8].copy_from_slice(&alpha3_tag.to_le_bytes());
+        v1_alpha2[4..8].copy_from_slice(&alpha2_tag.to_le_bytes());
         assert_eq!(
-            WireIr::from_bytes(&v1_alpha3),
+            WireIr::from_bytes(&v1_alpha2),
             Err(LinkerError::VersionMismatch {
                 expected: ABI_VERSION,
-                found_raw: alpha3_tag,
+                found_raw: alpha2_tag,
             })
         );
     }

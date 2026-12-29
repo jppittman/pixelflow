@@ -1491,15 +1491,15 @@ mod tests {
             })
         );
 
-        let v1_alpha3 = AbiVersion {
+        let v1_alpha2 = AbiVersion {
             major: 1,
-            stage: AbiStage::Alpha(3),
+            stage: AbiStage::Alpha(2),
         };
         assert_eq!(
-            ABI_VERSION.check(v1_alpha3),
+            ABI_VERSION.check(v1_alpha2),
             Err(LinkerError::VersionMismatch {
                 expected: ABI_VERSION,
-                found_raw: v1_alpha3.to_u32(),
+                found_raw: v1_alpha2.to_u32(),
             })
         );
 
