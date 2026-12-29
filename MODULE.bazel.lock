@@ -19,6 +19,7 @@
     "https://bcr.bazel.build/modules/bazel_features/1.17.0/MODULE.bazel": "039de32d21b816b47bd42c778e0454217e9c9caac4a3cf8e15c7231ee3ddee4d",
     "https://bcr.bazel.build/modules/bazel_features/1.18.0/MODULE.bazel": "1be0ae2557ab3a72a57aeb31b29be347bcdc5d2b1eb1e70f39e3851a7e97041a",
     "https://bcr.bazel.build/modules/bazel_features/1.19.0/MODULE.bazel": "59adcdf28230d220f0067b1f435b8537dd033bfff8db21335ef9217919c7fb58",
+    "https://bcr.bazel.build/modules/bazel_features/1.21.0/MODULE.bazel": "675642261665d8eea09989aa3b8afb5c37627f1be178382c320d1b46afba5e3b",
     "https://bcr.bazel.build/modules/bazel_features/1.27.0/MODULE.bazel": "621eeee06c4458a9121d1f104efb80f39d34deff4984e778359c60eaf1a8cb65",
     "https://bcr.bazel.build/modules/bazel_features/1.28.0/MODULE.bazel": "4b4200e6cbf8fa335b2c3f43e1d6ef3e240319c33d43d60cc0fbd4b87ece299d",
     "https://bcr.bazel.build/modules/bazel_features/1.30.0/MODULE.bazel": "a14b62d05969a293b80257e72e597c2da7f717e1e69fa8b339703ed6731bec87",
@@ -46,6 +47,8 @@
     "https://bcr.bazel.build/modules/googletest/1.14.0.bcr.1/MODULE.bazel": "22c31a561553727960057361aa33bf20fb2e98584bc4fec007906e27053f80c6",
     "https://bcr.bazel.build/modules/googletest/1.14.0.bcr.1/source.json": "41e9e129f80d8c8bf103a7acc337b76e54fad1214ac0a7084bf24f4cd924b8b4",
     "https://bcr.bazel.build/modules/googletest/1.14.0/MODULE.bazel": "cfbcbf3e6eac06ef9d85900f64424708cc08687d1b527f0ef65aa7517af8118f",
+    "https://bcr.bazel.build/modules/hermetic_cc_toolchain/4.3.0/MODULE.bazel": "4157d273074a1876fa674deca1e551bad66f06b87da1603dd856244e97b7ced8",
+    "https://bcr.bazel.build/modules/hermetic_cc_toolchain/4.3.0/source.json": "ce6a4b5621b88b8707e362419d9972cc9669d5c24cec2a7610483a94be8fa4ae",
     "https://bcr.bazel.build/modules/jsoncpp/1.9.5/MODULE.bazel": "31271aedc59e815656f5736f282bb7509a97c7ecb43e927ac1a37966e0578075",
     "https://bcr.bazel.build/modules/jsoncpp/1.9.5/source.json": "4108ee5085dd2885a341c7fab149429db457b3169b86eb081fa245eadf69169d",
     "https://bcr.bazel.build/modules/libpfm/4.11.0/MODULE.bazel": "45061ff025b301940f1e30d2c16bea596c25b176c8b6b3087e92615adbd52902",
@@ -86,9 +89,10 @@
     "https://bcr.bazel.build/modules/rules_cc/0.0.8/MODULE.bazel": "964c85c82cfeb6f3855e6a07054fdb159aced38e99a5eecf7bce9d53990afa3e",
     "https://bcr.bazel.build/modules/rules_cc/0.0.9/MODULE.bazel": "836e76439f354b89afe6a911a7adf59a6b2518fafb174483ad78a2a2fde7b1c5",
     "https://bcr.bazel.build/modules/rules_cc/0.1.1/MODULE.bazel": "2f0222a6f229f0bf44cd711dc13c858dad98c62d52bd51d8fc3a764a83125513",
+    "https://bcr.bazel.build/modules/rules_cc/0.2.14/MODULE.bazel": "353c99ed148887ee89c54a17d4100ae7e7e436593d104b668476019023b58df8",
+    "https://bcr.bazel.build/modules/rules_cc/0.2.14/source.json": "55d0a4587c5592fad350f6e698530f4faf0e7dd15e69d43f8d87e220c78bea54",
     "https://bcr.bazel.build/modules/rules_cc/0.2.8/MODULE.bazel": "f1df20f0bf22c28192a794f29b501ee2018fa37a3862a1a2132ae2940a23a642",
     "https://bcr.bazel.build/modules/rules_cc/0.2.9/MODULE.bazel": "34263f1dca62ea664265438cef714d7db124c03e1ed55ebb4f1dc860164308d1",
-    "https://bcr.bazel.build/modules/rules_cc/0.2.9/source.json": "4e49b40effcbd14fbfb233eb929de42dfff7b66538b4ffda310ad501638e7986",
     "https://bcr.bazel.build/modules/rules_foreign_cc/0.9.0/MODULE.bazel": "c9e8c682bf75b0e7c704166d79b599f93b72cfca5ad7477df596947891feeef6",
     "https://bcr.bazel.build/modules/rules_fuzzing/0.5.2/MODULE.bazel": "40c97d1144356f52905566c55811f13b299453a14ac7769dfba2ac38192337a8",
     "https://bcr.bazel.build/modules/rules_fuzzing/0.5.2/source.json": "c8b1e2c717646f1702290959a3302a178fb639d987ab61d548105019f11e527e",
@@ -155,7 +159,7 @@
   "moduleExtensions": {
     "//:bazel/crates.bzl%crates": {
       "general": {
-        "bzlTransitiveDigest": "Qwmgl6u0pL0U+nHldrv5WFpMiqXvS0kfduIQEZ0vmCU=",
+        "bzlTransitiveDigest": "ap7lXTaip5ZEL7N9vL4HiWIjA1btETBxAdnMLPb5p1w=",
         "usagesDigest": "/CSoOMwH9mVszTMezH7E8VCCHPjbzNajAfaV//Ecfao=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
@@ -245,6 +249,30 @@
               "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"bytemuck\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2018\",\n    crate_features = [],\n    version = \"1.25.2\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
             }
           },
+          "pf_cfg_if": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/cfg-if/cfg-if-1.0.5.crate"
+              ],
+              "sha256": "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600",
+              "strip_prefix": "cfg-if-1.0.5",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"cfg_if\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2018\",\n    crate_features = [],\n    version = \"1.0.5\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_crc32fast": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/crc32fast/crc32fast-1.5.0.crate"
+              ],
+              "sha256": "9481c1c90cbf2ac953f07c8d4a58aa3945c425b7185c9154d67a65e4230da511",
+              "strip_prefix": "crc32fast-1.5.0",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nload(\"@rules_rust//cargo:defs.bzl\", \"cargo_build_script\")\ncargo_build_script(\n    name = \"build_script\",\n    srcs = glob([\"*.rs\"]),\n    crate_root = \"build.rs\",\n    data = glob([\"src/**\", \"build/**\", \"Cargo.toml\"], allow_empty = True),\n    edition = \"2021\",\n    crate_features = [\"std\"],\n    pkg_name = \"crc32fast\",\n    version = \"1.5.0\",\n    deps = [],\n)\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"crc32fast\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"std\"],\n    version = \"1.5.0\",\n    deps = [\"@pf_cfg_if//:lib\", \":build_script\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
           "pf_data_url": {
             "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
             "attributes": {
@@ -267,6 +295,18 @@
               "strip_prefix": "enum_dispatch-0.3.13",
               "type": "tar.gz",
               "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_proc_macro\")\n\nrust_proc_macro(\n    name = \"lib\",\n    crate_name = \"enum_dispatch\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2018\",\n    crate_features = [],\n    version = \"0.3.13\",\n    deps = [\"@pf_once_cell//:lib\", \"@pf_proc_macro2//:lib\", \"@pf_quote//:lib\", \"@pf_syn//:lib\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_equivalent": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/equivalent/equivalent-1.0.2.crate"
+              ],
+              "sha256": "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f",
+              "strip_prefix": "equivalent-1.0.2",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"equivalent\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2015\",\n    crate_features = [],\n    version = \"1.0.2\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
             }
           },
           "pf_euclid": {
@@ -305,6 +345,18 @@
               "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"float_cmp\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2018\",\n    crate_features = [\"std\"],\n    version = \"0.9.0\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
             }
           },
+          "pf_foldhash_0_1": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/foldhash/foldhash-0.1.5.crate"
+              ],
+              "sha256": "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2",
+              "strip_prefix": "foldhash-0.1.5",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"foldhash\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [],\n    version = \"0.1.5\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
           "pf_foldhash": {
             "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
             "attributes": {
@@ -315,6 +367,18 @@
               "strip_prefix": "foldhash-0.2.0",
               "type": "tar.gz",
               "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"foldhash\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [],\n    version = \"0.2.0\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_hashbrown_0_15": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/hashbrown/hashbrown-0.15.5.crate"
+              ],
+              "sha256": "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1",
+              "strip_prefix": "hashbrown-0.15.5",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"hashbrown\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"default-hasher\"],\n    version = \"0.15.5\",\n    deps = [\"@pf_foldhash_0_1//:lib\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
             }
           },
           "pf_hashbrown": {
@@ -329,6 +393,18 @@
               "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"hashbrown\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"default-hasher\"],\n    version = \"0.16.1\",\n    deps = [\"@pf_foldhash//:lib\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
             }
           },
+          "pf_hashbrown_0_17": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/hashbrown/hashbrown-0.17.1.crate"
+              ],
+              "sha256": "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a",
+              "strip_prefix": "hashbrown-0.17.1",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"hashbrown\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [],\n    version = \"0.17.1\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
           "pf_imagesize": {
             "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
             "attributes": {
@@ -339,6 +415,18 @@
               "strip_prefix": "imagesize-0.15.0",
               "type": "tar.gz",
               "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"imagesize\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"aesprite\", \"astc\", \"atc\", \"bmp\", \"dds\", \"default\", \"eac\", \"etc2\", \"exr\", \"farbfeld\", \"gif\", \"hdr\", \"heif\", \"ico\", \"ilbm\", \"jpeg\", \"jxl\", \"ktx2\", \"mod\", \"png\", \"pnm\", \"psd\", \"pvrtc\", \"qoi\", \"tga\", \"tiff\", \"vtf\", \"webp\"],\n    version = \"0.15.0\",\n    deps = [],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_indexmap": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/indexmap/indexmap-2.14.2.crate"
+              ],
+              "sha256": "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855",
+              "strip_prefix": "indexmap-2.14.2",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"indexmap\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"std\"],\n    version = \"2.14.2\",\n    deps = [\"@pf_equivalent//:lib\", \"@pf_hashbrown_0_17//:lib\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
             }
           },
           "pf_itoa": {
@@ -447,6 +535,18 @@
               "strip_prefix": "num-traits-0.2.19",
               "type": "tar.gz",
               "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nload(\"@rules_rust//cargo:defs.bzl\", \"cargo_build_script\")\ncargo_build_script(\n    name = \"build_script\",\n    srcs = glob([\"*.rs\"]),\n    crate_root = \"build.rs\",\n    data = glob([\"src/**\", \"build/**\", \"Cargo.toml\"], allow_empty = True),\n    edition = \"2021\",\n    crate_features = [\"std\"],\n    pkg_name = \"num-traits\",\n    version = \"0.2.19\",\n    deps = [\"@pf_autocfg//:lib\"],\n)\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"num_traits\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2021\",\n    crate_features = [\"std\"],\n    version = \"0.2.19\",\n    deps = [\":build_script\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
+            }
+          },
+          "pf_object": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "urls": [
+                "https://static.crates.io/crates/object/object-0.37.3.crate"
+              ],
+              "sha256": "ff76201f031d8863c38aa7f905eca4f53abbfa15f609db4277d44cd8938f33fe",
+              "strip_prefix": "object-0.37.3",
+              "type": "tar.gz",
+              "build_file_content": "load(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\nload(\"@rules_rust//cargo:defs.bzl\", \"cargo_build_script\")\ncargo_build_script(\n    name = \"build_script\",\n    srcs = glob([\"*.rs\"]),\n    crate_root = \"build.rs\",\n    data = glob([\"src/**\", \"build/**\", \"Cargo.toml\"], allow_empty = True),\n    edition = \"2018\",\n    crate_features = [\"alloc\", \"elf\", \"macho\", \"write_core\"],\n    pkg_name = \"object\",\n    version = \"0.37.3\",\n    deps = [],\n)\n\nrust_library(\n    name = \"lib\",\n    crate_name = \"object\",\n    srcs = glob([\"src/**/*.rs\"]),\n    compile_data = glob([\"src/**\", \"*.md\", \"Cargo.toml\"], allow_empty = True),\n    crate_root = \"src/lib.rs\",\n    edition = \"2018\",\n    crate_features = [\"alloc\", \"elf\", \"macho\", \"write_core\"],\n    version = \"0.37.3\",\n    deps = [\"@pf_crc32fast//:lib\", \"@pf_hashbrown_0_15//:lib\", \"@pf_indexmap//:lib\", \"@pf_memchr//:lib\", \":build_script\"],\n    proc_macro_deps = [],\n    rustc_flags = [],\n    visibility = [\"//visibility:public\"],\n)\n"
             }
           },
           "pf_once_cell": {

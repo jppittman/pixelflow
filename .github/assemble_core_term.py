@@ -3,7 +3,6 @@ import hashlib
 import os
 from pathlib import Path
 import plistlib
-import re
 import stat
 import subprocess
 import zipfile
@@ -28,8 +27,7 @@ def assemble(root, data):
     contents = root / "CoreTerm.app/Contents"
     (contents / "MacOS").mkdir(parents=True)
     (contents / "Resources").mkdir()
-    source = Path("core-term/build.rs").read_text()
-    plist, = re.findall(r'let plist_content = r#"(.*?)"#;', source, re.S)
+    plist = Path("core-term/Info.plist").read_text()
     info = plistlib.loads(plist.encode())
     if (info["CFBundleExecutable"] != "CoreTerm"
             or info["CFBundleIdentifier"] != "com.core-term.terminal"
