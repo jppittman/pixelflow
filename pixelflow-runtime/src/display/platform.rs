@@ -154,9 +154,8 @@ impl<Ops: PlatformOps> PlatformActor<Ops> {
 
 impl<Ops: PlatformOps> Actor<DisplayData, DisplayControl, DisplayMgmt> for PlatformActor<Ops> {
     fn handle_data(&mut self, msg: DisplayData) -> HandlerResult {
-        match msg {
-            DisplayData::Present { window } => self.apply(WindowInput::Present(window))?,
-        }
+        let DisplayData::Present { window } = msg;
+        self.apply(WindowInput::Present(window))?;
         self.flush()
     }
     fn handle_control(&mut self, msg: DisplayControl) -> HandlerResult {

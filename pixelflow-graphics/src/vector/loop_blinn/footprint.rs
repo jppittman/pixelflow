@@ -372,4 +372,139 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn coverage_with_sheared_frame_matches_oracle() {
+        let (w, h) = (48, 48);
+        let outline = quad_disk(0.0, 0.0, 10.0);
+
+        // Asymmetric affine shear: J = [[1.0, 0.8], [-0.25, 1.0]], det(J) = 1.2.
+        // Distinct off-diagonal entries (du/dy = 0.8, dv/dx = -0.25) ensure
+        // swapping the off-diagonal Jacobian terms fails loudly on both filters.
+        let b_shear = 0.8f32;
+        let c_shear = -0.25f32;
+
+        let x = Kernel::x().sub(&k(24.0));
+        let y = Kernel::y().sub(&k(24.0));
+        let u = x.add(&y.mul(&k(b_shear)));
+        let v = x.mul(&k(c_shear)).add(&y);
+
+        let map_f64 = |px: f64, py: f64| -> (f64, f64) {
+            let x = px - 24.0;
+            let y = py - 24.0;
+            (x + f64::from(b_shear) * y, f64::from(c_shear) * x + y)
+        };
+        let inside_quad_disk = |uu: f64, vv: f64| -> bool {
+            let r = 10.0f64;
+            let ax = uu.abs();
+            let ay = vv.abs();
+            if ax > r || ay > r {
+                return false;
+            }
+            let t = 1.0 - (1.0 - ay / r).max(0.0).sqrt();
+            let x_edge = r * (1.0 - t * t);
+            ax < x_edge
+        };
+
+        let transposed_map_f64 = |px: f64, py: f64| -> (f64, f64) {
+            let x = px - 24.0;
+            let y = py - 24.0;
+            (x + f64::from(c_shear) * y, f64::from(b_shear) * x + y)
+        };
+
+        // 1. Box filter on [-0.5, 0.5]^2.
+        let actual_box = bake(
+            &coverage_with(&outline, [&u, &v], FillRule::NonZero, Filter::Box),
+            w,
+            h,
+        );
+        let sub_box = 16usize;
+        let inv_n2 = 1.0 / ((sub_box * sub_box) as f64);
+        let mut max_box_err = 0.0f64;
+        let mut max_box_transposed_diff = 0.0f64;
+        for py in 0..h {
+            for px in 0..w {
+                let mut hits = 0usize;
+                let mut transposed_hits = 0usize;
+                for sy_i in 0..sub_box {
+                    let y_s = py as f64 - 0.5 + (sy_i as f64 + 0.5) / sub_box as f64;
+                    for sx_i in 0..sub_box {
+                        let x_s = px as f64 - 0.5 + (sx_i as f64 + 0.5) / sub_box as f64;
+                        let (uu, vv) = map_f64(x_s, y_s);
+                        if inside_quad_disk(uu, vv) {
+                            hits += 1;
+                        }
+                        let (tu, tv) = transposed_map_f64(x_s, y_s);
+                        if inside_quad_disk(tu, tv) {
+                            transposed_hits += 1;
+                        }
+                    }
+                }
+                let expected = hits as f64 * inv_n2;
+                let transposed = transposed_hits as f64 * inv_n2;
+                let got = f64::from(actual_box[py * w + px]);
+                assert!(got.is_finite());
+                max_box_err = max_box_err.max((got - expected).abs());
+                max_box_transposed_diff = max_box_transposed_diff.max((got - transposed).abs());
+            }
+        }
+        assert!(
+            max_box_err < 0.02,
+            "sheared Box coverage max error vs 16x16 f64 oracle: {max_box_err}"
+        );
+        assert!(
+            max_box_transposed_diff > 0.5,
+            "sheared Box test should distinguish transposed Jacobian: {max_box_transposed_diff}"
+        );
+
+        // 2. Smooth filter on [-1, 1]^2 with separable weight 3/4 * (1 - d^2).
+        let actual_smooth = bake(
+            &coverage_with(&outline, [&u, &v], FillRule::NonZero, Filter::Smooth),
+            w,
+            h,
+        );
+        let sub_smooth = 24usize;
+        let mut max_smooth_err = 0.0f64;
+        let mut max_smooth_transposed_diff = 0.0f64;
+        for py in 0..h {
+            for px in 0..w {
+                let mut weight_hit = 0.0f64;
+                let mut weight_transposed = 0.0f64;
+                let mut weight_total = 0.0f64;
+                for sy_i in 0..sub_smooth {
+                    let dy = -1.0 + 2.0 * (sy_i as f64 + 0.5) / sub_smooth as f64;
+                    let wy = 0.75 * (1.0 - dy * dy);
+                    let y_s = py as f64 + dy;
+                    for sx_i in 0..sub_smooth {
+                        let dx = -1.0 + 2.0 * (sx_i as f64 + 0.5) / sub_smooth as f64;
+                        let wx = 0.75 * (1.0 - dx * dx);
+                        let w_xy = wx * wy;
+                        weight_total += w_xy;
+                        let (uu, vv) = map_f64(px as f64 + dx, y_s);
+                        if inside_quad_disk(uu, vv) {
+                            weight_hit += w_xy;
+                        }
+                        let (tu, tv) = transposed_map_f64(px as f64 + dx, y_s);
+                        if inside_quad_disk(tu, tv) {
+                            weight_transposed += w_xy;
+                        }
+                    }
+                }
+                let expected = weight_hit / weight_total;
+                let transposed = weight_transposed / weight_total;
+                let got = f64::from(actual_smooth[py * w + px]);
+                assert!(got.is_finite());
+                max_smooth_err = max_smooth_err.max((got - expected).abs());
+                max_smooth_transposed_diff =
+                    max_smooth_transposed_diff.max((got - transposed).abs());
+            }
+        }
+        assert!(
+            max_smooth_err < 0.08,
+            "sheared Smooth coverage max error vs 24x24 f64 oracle: {max_smooth_err}"
+        );
+        assert!(
+            max_smooth_transposed_diff > 0.5,
+            "sheared Smooth test should distinguish transposed Jacobian: {max_smooth_transposed_diff}"
+        );
+    }
 }

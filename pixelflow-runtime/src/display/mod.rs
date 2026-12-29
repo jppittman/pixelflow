@@ -1,7 +1,9 @@
 // src/display/mod.rs
 //! Channel-based display system.
 //!
-//! - DisplayDriver: Platform-specific driver (Cocoa, X11, etc.)
+//! - `PlatformOps`: Platform-specific display backend operations (Metal, X11, Web)
+//! - `PlatformActor`: Drives `PlatformOps`, pacing, and buffer loans
+//! - `DriverActor`: Wraps a `Platform` implementation as a troupe actor
 //! - Messages: Display events and render snapshots
 
 // pub mod generic;

@@ -41,6 +41,8 @@ const COST_VECTOR: pixelflow_ir::PlatformCostVector = pixelflow_ir::PlatformCost
     .with_op(pixelflow_ir::OpKind::UAddSat, 1)
     .with_op(pixelflow_ir::OpKind::BitMatXor, 40)
     .with_op(pixelflow_ir::OpKind::BitMatOr, 40)
+    // `abs(a - b)` and `abs(a) > abs(b)`: MSL has no single builtin.
+    .with_absolute_fusions_as_steps()
     .with_branch_cycles(20)
     .with_guard_edge_min_work(0);
 

@@ -2310,29 +2310,15 @@ fn it_should_handle_osc_sequence_without_semicolon_for_title_setting_if_supporte
         Some(EmulatorAction::SetTitle(title_std.to_string()))
     );
 
-    // Test what happens if only "title" is sent, assuming code might default or be implicit.
-    // The AnsiCommand::Osc(Vec<u8>) is the full string *after* OSC and *before* ST.
-    // So, if PTY sends "OSC 2;MyTitle", then Vec<u8> is "2;MyTitle".
-    // If PTY sends "OSC MyOtherTitle", then Vec<u8> is "MyOtherTitle".
-    // The osc_handler.rs splits the Vec<u8> by ';'.
-    // If no ';', then `parts[0]` is the whole string. `code_str` becomes `parts[0]`.
-    // `code = code_str.parse::<u8>().unwrap_or(0);`
-    // If `code_str` is "MyOtherTitle", parse fails, code becomes 0.
-    // Then `content` becomes empty. So it would try to set title to "" via OSC 0.
-
-    let title_implicit = "Implicit Title";
-    let osc_implicit_bytes = title_implicit.to_string().into_bytes(); // No "0;" or "2;" prefix
+    // "OSC Implicit Title ST" carries no command code at all. It names no
+    // command, so it does nothing; it used to be read as OSC 0 with an empty
+    // title, which blanked the window title.
+    let osc_implicit_bytes = "Implicit Title".to_string().into_bytes();
     let action_implicit =
         term.interpret_input(EmulatorInput::Ansi(AnsiCommand::Osc(osc_implicit_bytes)));
-
-    // Based on osc_handler.rs logic:
-    // code_str = "Implicit Title" -> parse to u8 fails -> code = 0
-    // content = "" (because no data after the first part if no ';')
-    // Expected: SetTitle("") due to OSC 0
     assert_eq!(
-        action_implicit,
-        Some(EmulatorAction::SetTitle("".to_string())),
-        "OSC with implicit code '0' and no content (due to parsing) should set empty title."
+        action_implicit, None,
+        "an OSC with no numeric command code must be ignored"
     );
 }
 

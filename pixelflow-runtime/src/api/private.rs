@@ -1,48 +1,10 @@
 use actor_scheduler::{ActorHandle, ActorScheduler};
 use std::sync::Arc;
 
-use crate::api::public::CursorIcon;
-use crate::pixel::PlatformFrame;
-// use crate::input::MouseButton;
-
 // Re-export WindowId from public API for backward compatibility
 pub use crate::api::public::WindowId;
 
 use crate::display::messages::{DisplayEvent, Window};
-
-/// Commands sent to the Display Driver.
-#[derive(Debug)]
-pub enum DriverCommand {
-    CreateWindow {
-        id: WindowId,
-        width: u32,
-        height: u32,
-        title: String,
-    },
-    DestroyWindow {
-        id: WindowId,
-    },
-    Shutdown,
-    Present {
-        id: WindowId,
-        frame: PlatformFrame,
-    },
-    SetTitle {
-        id: WindowId,
-        title: String,
-    },
-    SetSize {
-        id: WindowId,
-        width: u32,
-        height: u32,
-    },
-    CopyToClipboard(String),
-    RequestPaste,
-    Bell,
-    SetCursorIcon {
-        icon: CursorIcon,
-    },
-}
 
 // Engine data message (high throughput, frame timing)
 pub enum EngineData {

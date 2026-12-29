@@ -47,7 +47,6 @@ size and pid operations. [Traits](traits.rs) defines `EventSource` and
 ## Behind
 December 2026. The [entry point](../main.rs) serializes startup by
 construction. `spawn_with_config` itself permits concurrent callers.
-`FdWaker::drain` treats any read error as the end of pending bytes.
 
 ## Decided in
 [PTY troupe design](../../../docs/archive/designs/pty-actor-troupe.md) ·

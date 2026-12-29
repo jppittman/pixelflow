@@ -29,7 +29,6 @@ pixelflow-codegen/src/emit/x86_64.rs mul_add arguments
 pixelflow-codegen/src/emit/x86_64.rs mul_add like
 pixelflow-codegen/src/emit/x86_64.rs repeat arguments
 pixelflow-codegen/src/emit/x86_64.rs rm_scaled4 like
-pixelflow-codegen/src/emit/x86_64.rs rrr like
 pixelflow-codegen/src/emit/x86_64.rs rrrr arguments
 pixelflow-codegen/src/emit/x86_64.rs rrrr like
 pixelflow-codegen/src/emit/x86_64.rs scaled4_operand_into arguments
@@ -407,7 +406,6 @@ pixelflow-search/src/egraph/quotient.rs visit arguments
 pixelflow-search/src/egraph/quotient/pricing.rs factor like
 pixelflow-search/src/egraph/quotient/pricing.rs factor_quote like
 pixelflow-search/src/egraph/saturate.rs config arguments
-pixelflow-search/src/egraph/saturate.rs saturate_with_full_budget arguments
 pixelflow-search/src/egraph/template.rs bind_var arguments
 pixelflow-search/src/egraph/template.rs match_class arguments
 pixelflow-search/src/egraph/template.rs match_op arguments

@@ -97,7 +97,7 @@ struct ExprCurve {
     origin: &'static str,
     tier: &'static str,
     node_count: usize,
-    cost_at: Vec<usize>,
+    cost_at: Vec<u64>,
     apps_at: Vec<usize>,
     ended: SaturationStop,
     ended_at_apps: usize,
@@ -106,7 +106,7 @@ struct ExprCurve {
     /// that quiesced/capped before the grid's top; for a run still live at
     /// the grid's top, this is cost@204800 (the grid ceiling), reported as
     /// such, never silently mislabeled as true quiescence.
-    quiescence_cost: usize,
+    quiescence_cost: u64,
 }
 
 fn median(vals: &[f64]) -> f64 {
@@ -473,12 +473,11 @@ fn main() {
             apps.sort_by(|a, b| a.partial_cmp(b).unwrap());
             md.push_str(&format!(
                 "- ended ({label}, n={n}): quiesced={} class_cap={} grid_exhausted={} \
-                 sweep_ceiling={} timeout={} | ended_at_apps median={:.0} p90={:.0}\n",
+                 sweep_ceiling={} | ended_at_apps median={:.0} p90={:.0}\n",
                 count(SaturationStop::Quiesced),
                 count(SaturationStop::MintedCap),
                 count(SaturationStop::ApplicationBudget),
                 count(SaturationStop::IterationCeiling),
-                count(SaturationStop::Timeout),
                 percentile_sorted(&apps, 0.5),
                 percentile_sorted(&apps, 0.9),
             ));
@@ -487,16 +486,17 @@ fn main() {
     }
 
     md.push_str("### Per-arm stop-reason detail (raw, ALL tiers combined)\n\n");
-    md.push_str("| arm | quiesced | class_cap | grid_exhausted | sweep_ceiling | timeout |\n|---|---|---|---|---|---|\n");
+    md.push_str(
+        "| arm | quiesced | class_cap | grid_exhausted | sweep_ceiling |\n|---|---|---|---|---|\n",
+    );
     for (label, curves) in [("base (|R|=62)", &base_curves), ("+batch", &batch_curves)] {
         let count = |s: SaturationStop| curves.iter().filter(|c| c.ended == s).count();
         md.push_str(&format!(
-            "| {label} | {} | {} | {} | {} | {} |\n",
+            "| {label} | {} | {} | {} | {} |\n",
             count(SaturationStop::Quiesced),
             count(SaturationStop::MintedCap),
             count(SaturationStop::ApplicationBudget),
             count(SaturationStop::IterationCeiling),
-            count(SaturationStop::Timeout),
         ));
     }
     md.push('\n');

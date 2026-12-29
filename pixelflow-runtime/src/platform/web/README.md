@@ -70,6 +70,11 @@ an `AudioContext` has no `setSinkId`. The default device always works. The
 page measures each context with `getOutputTimestamp` once a second, because the
 audio thread has no system clock.
 
+For finite sampled audio, create a window with `AudioScene::sampled_window` at
+the source rate before opening a sink. Send a whole clip with `present` or
+interrupt it with `stop`. Each sink begins a clip at its next pull. The worklet
+uses the same audio target and sample clock as native output.
+
 ## Mount the page
 
 Serve the directory over HTTPS or localhost. Use the included

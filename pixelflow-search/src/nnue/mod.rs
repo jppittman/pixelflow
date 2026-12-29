@@ -1,6 +1,6 @@
 //! # Learned components of the e-graph optimizer
 //!
-//! Op embeddings and the typed edge stream (`factored`), the saturation Guide
+//! Op embeddings (`factored`), the saturation Guide
 //! (`guide`), and the backward expression generator (`BwdGenerator`) that
 //! mints rewrite-pair corpora.
 
@@ -23,7 +23,7 @@ use pixelflow_ir::{ExprData, Node, SideTable};
 pub use pixelflow_ir::{ExprArena, ExprId, OpKind};
 
 /// Re-export key types from factored module.
-pub use factored::{CostEdge, EdgeTrace, OpEmbeddings, PeSlot};
+pub use factored::OpEmbeddings;
 
 /// Re-export shared embedding-space constants and rule-template types.
 ///

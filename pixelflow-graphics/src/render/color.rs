@@ -327,6 +327,26 @@ impl From<Bgra8> for Rgba8 {
     }
 }
 
+impl From<crate::colors::RgbaBytes> for Rgba8 {
+    #[inline]
+    fn from(bytes: crate::colors::RgbaBytes) -> Rgba8 {
+        Rgba8::new(bytes.r.get(), bytes.g.get(), bytes.b.get(), bytes.a.get())
+    }
+}
+
+impl From<Rgba8> for crate::colors::RgbaBytes {
+    #[inline]
+    fn from(px: Rgba8) -> crate::colors::RgbaBytes {
+        use crate::colors::Byte;
+        crate::colors::RgbaBytes {
+            r: Byte::of(px.r()),
+            g: Byte::of(px.g()),
+            b: Byte::of(px.b()),
+            a: Byte::of(px.a()),
+        }
+    }
+}
+
 impl From<Rgba8> for Bgra8 {
     #[inline]
     fn from(rgba: Rgba8) -> Bgra8 {
@@ -354,11 +374,13 @@ impl Pixel for Rgba8 {
     }
     #[inline]
     fn from_rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
-        let r = (r * 255.0).clamp(0.0, 255.0) as u8;
-        let g = (g * 255.0).clamp(0.0, 255.0) as u8;
-        let b = (b * 255.0).clamp(0.0, 255.0) as u8;
-        let a = (a * 255.0).clamp(0.0, 255.0) as u8;
-        Self::new(r, g, b, a)
+        use crate::colors::quantize_clamped_truncating;
+        Self::new(
+            quantize_clamped_truncating(r).get(),
+            quantize_clamped_truncating(g).get(),
+            quantize_clamped_truncating(b).get(),
+            quantize_clamped_truncating(a).get(),
+        )
     }
 }
 
@@ -378,11 +400,13 @@ impl Pixel for Bgra8 {
     }
     #[inline]
     fn from_rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
-        let r = (r * 255.0).clamp(0.0, 255.0) as u8;
-        let g = (g * 255.0).clamp(0.0, 255.0) as u8;
-        let b = (b * 255.0).clamp(0.0, 255.0) as u8;
-        let a = (a * 255.0).clamp(0.0, 255.0) as u8;
-        Self::new(b, g, r, a)
+        use crate::colors::quantize_clamped_truncating;
+        Self::new(
+            quantize_clamped_truncating(b).get(),
+            quantize_clamped_truncating(g).get(),
+            quantize_clamped_truncating(r).get(),
+            quantize_clamped_truncating(a).get(),
+        )
     }
 }
 
@@ -422,6 +446,8 @@ mod tests {
     #[test]
     fn packed_shifts_agree_with_pixel_from_rgba() {
         fn pack(shifts: [u32; 4], r: f32, g: f32, b: f32, a: f32) -> u32 {
+            // Written out, not read from `colors`: an oracle that calls the
+            // function under test pins nothing.
             let q = |x: f32| (x * 255.0).clamp(0.0, 255.0) as u32;
             (q(r) << shifts[0]) | (q(g) << shifts[1]) | (q(b) << shifts[2]) | (q(a) << shifts[3])
         }

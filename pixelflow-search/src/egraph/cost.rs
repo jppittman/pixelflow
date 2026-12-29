@@ -83,13 +83,13 @@ pub trait CostFunction {
 
     /// Work and signed operand correction already integrated over the lattice.
     /// A physical read includes its amortized setup and all its visits.
-    fn integrated(&self, _node: CostNode<'_>) -> Option<(usize, i128)> {
+    fn integrated(&self, _node: CostNode<'_>) -> Option<(u64, i128)> {
         None
     }
 
     /// Local comparison only. Another live reader already pays this work
     /// in the settled DAG.
-    fn retained(&self, _node: CostNode<'_>) -> (usize, i128) {
+    fn retained(&self, _node: CostNode<'_>) -> (u64, i128) {
         (0, 0)
     }
 
@@ -210,10 +210,6 @@ pub struct CostModel {
     pub extraction: super::decision::Extraction,
     /// Hardware priors for operations, guards and register traffic.
     platform: PlatformCostVector,
-    /// Depth at which to start applying penalties.
-    pub depth_threshold: usize,
-    /// Penalty per depth level beyond threshold.
-    pub depth_penalty: usize,
     /// Trips a fold with a value bound is priced at; see [`CostFunction::trips`].
     unknown_trips: u64,
 }
@@ -243,8 +239,6 @@ impl CostModel {
     pub fn from_platform_vector(platform: PlatformCostVector) -> Self {
         Self {
             platform,
-            depth_threshold: 1024, // Effectively disabled
-            depth_penalty: 0,
             unknown_trips: DEFAULT_UNKNOWN_TRIPS,
             extraction: super::decision::Extraction::DEFAULT,
         }
@@ -296,16 +290,6 @@ impl CostModel {
         Self::from_platform_vector(PlatformCostVector::ZERO)
     }
 
-    /// Create with aggressive depth penalty for complex kernels.
-    #[must_use]
-    pub fn shallow() -> Self {
-        Self {
-            depth_threshold: 16,
-            depth_penalty: 500,
-            ..Self::new()
-        }
-    }
-
     // =========================================================================
     // Accessors
     // =========================================================================
@@ -354,22 +338,6 @@ impl CostModel {
     /// Get mutable reference to costs array.
     pub fn costs_mut(&mut self) -> &mut OpMap<usize> {
         self.platform.ops_mut()
-    }
-
-    /// Calculate the hinge penalty for a given depth.
-    #[inline]
-    #[must_use]
-    pub fn depth_cost(&self, depth: usize) -> usize {
-        // `>` is an equivalent mutant to `>=` under cargo-mutants: at
-        // `depth == self.depth_threshold` the multiplier `(depth -
-        // self.depth_threshold)` is 0 either way, so both branches return the
-        // same 0. No test can distinguish them — left as `>` to match the
-        // "strictly past the threshold" reading of a hinge penalty.
-        if depth > self.depth_threshold {
-            (depth - self.depth_threshold) * self.depth_penalty
-        } else {
-            0
-        }
     }
 
     /// Get cost for an ENode.
@@ -782,7 +750,7 @@ mod oracle_cost_tests {
         let with_oracle = crate::egraph::extract::extract_dag(&graph, root, &priced);
         assert_eq!(
             with_oracle.dag_cost,
-            model.cost(OpKind::Neg),
+            model.cost(OpKind::Neg) as u64,
             "with oracle, Neg beats contracted Ref cost ({expected})"
         );
     }
@@ -983,39 +951,6 @@ mod cost_model_accessors {
         assert_eq!(model.cost(OpKind::Div), 321);
     }
 
-    /// `shallow()` keeps the latency-prior op costs (it only overrides the
-    /// depth penalty fields), and its depth parameters must differ from
-    /// `new()`'s effectively-disabled defaults or the two constructors
-    /// would be indistinguishable.
-    #[test]
-    fn shallow_keeps_latency_prior_op_costs_but_tightens_the_depth_penalty() {
-        let shallow = CostModel::shallow();
-        let latency_prior = CostModel::latency_prior();
-
-        assert_eq!(shallow.cost(OpKind::Sin), latency_prior.cost(OpKind::Sin));
-        assert_eq!(shallow.depth_threshold, 16);
-        assert_eq!(shallow.depth_penalty, 500);
-        assert_ne!(shallow.depth_threshold, CostModel::new().depth_threshold);
-    }
-
-    /// At or below the threshold, depth carries no penalty at all.
-    #[test]
-    fn depth_cost_is_zero_at_and_below_the_threshold() {
-        let model = CostModel::shallow(); // depth_threshold=16, depth_penalty=500
-        assert_eq!(model.depth_cost(16), 0);
-        assert_eq!(model.depth_cost(10), 0);
-    }
-
-    /// Past the threshold, the penalty scales linearly with how far past —
-    /// picked so `+`/`-`/`*`/`/` substitutions on either operator each
-    /// produce a different, wrong number instead of coincidentally
-    /// agreeing with `(depth - threshold) * penalty`.
-    #[test]
-    fn depth_cost_charges_penalty_per_level_past_the_threshold() {
-        let model = CostModel::shallow(); // depth_threshold=16, depth_penalty=500
-        assert_eq!(model.depth_cost(18), 1000); // (18 - 16) * 500
-    }
-
     /// `Var`/`Const`/`Buffer` are leaves; the cost of reading a `Buffer` is
     /// charged to the `Gather` that consumes it, so all three price at
     /// zero regardless of what the op-cost table says.
@@ -1106,7 +1041,7 @@ mod cost_model_accessors {
         let cost = dag.total_cost;
 
         let body_cost = model.cost(OpKind::Sub) + model.cost(OpKind::Abs);
-        assert_eq!(cost, model.fold_cost(fold, 40, body_cost));
+        assert_eq!(cost, model.fold_cost(fold, 40, body_cost) as u64);
         assert_eq!(
             model.node_op_cost(&ENode::reduce(fold, Bound::Lit(0), Bound::Lit(40), class)),
             model.fold_cost(fold, 40, 0),
@@ -1161,7 +1096,7 @@ mod cost_model_accessors {
         let dag = extract_dag(&egraph, class, &model);
         assert_eq!(
             dag.total_cost,
-            model.fold_cost(fold, DEFAULT_UNKNOWN_TRIPS, body_cost)
+            model.fold_cost(fold, DEFAULT_UNKNOWN_TRIPS, body_cost) as u64
         );
     }
 

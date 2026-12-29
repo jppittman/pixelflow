@@ -196,7 +196,12 @@ impl RuleSet {
         CACHE.get_or_init(|| Self::new(super::all_rules())).clone()
     }
 
-    /// [`RuleSet::production`] plus the bounded-fold decompositions.
+    /// [`RuleSet::production`] plus the absolute fusions and the bounded-fold
+    /// decompositions.
+    ///
+    /// An absolute fusion is a choice between an instruction one target has
+    /// and its steps everywhere else, so it waits for the tier that prices
+    /// against a target (`crate::math::fusion::absolute_fusion_rules`).
     ///
     /// The runtime tier's set, and only its: the macro tier's set holds no
     /// fold rule, so a `kernel!` fold reaches the runtime tier as the one
@@ -216,6 +221,7 @@ impl RuleSet {
 
     fn runtime_rules() -> Vec<Box<dyn Rewrite>> {
         let mut rules = super::all_rules();
+        rules.extend(Self::compiled_runtime_fusions());
         rules.extend(super::fold_rules::fold_rules());
         rules
     }

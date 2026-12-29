@@ -27,9 +27,9 @@ let device = samples.on(target)?;
 let host = device.on(Cpu)?;
 ```
 
-With Metal enabled on a unified device, direct CPU rasterization can initialize
-shared storage. A completed Metal plane stays shared when moved back to CPU.
-An ordinary host allocation needs one initialization of device storage. WebGPU
+A CPU lattice tabulates into host memory and never tries a device. Placing
+that host allocation initializes device storage once, and a refusal is the
+caller's error. A completed Metal plane stays shared when moved back to CPU. WebGPU
 uses host staging and reads back the final result into Wasm memory. A closed
 kernel requires an immutable host capture, cached once per shared result.
 

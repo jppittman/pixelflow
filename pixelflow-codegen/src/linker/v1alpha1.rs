@@ -1,4 +1,4 @@
-//! Pre-release `v1alpha2` KernelRef ABI and host discovery types.
+//! Pre-release `v1alpha3` KernelRef ABI and host discovery types.
 //!
 //! This module defines the explicit, versioned binary and semantic interface
 //! between PixelFlow's IR, static/dynamic linkers, AOT `.o`/`.a`/`.so`/`.dylib`
@@ -6,8 +6,8 @@
 //!
 //! ## Release-switch versioning
 //!
-//! [`ABI_VERSION`] is currently `AbiVersion { major: 1, stage: AbiStage::Alpha(2) }`
-//! (`v1alpha2`). Exact version equality is enforced at every wire and C-ABI
+//! [`ABI_VERSION`] is currently `AbiVersion { major: 1, stage: AbiStage::Alpha(3) }`
+//! (`v1alpha3`). Exact version equality is enforced at every wire and C-ABI
 //! boundary:
 //! - During `Alpha(n)`, breaking schema changes bump `n` and reject older alpha
 //!   artifacts loudly with [`LinkerError::VersionMismatch`].
@@ -41,7 +41,7 @@ pub const ABI_MAGIC: [u8; 4] = *b"PFLK";
 ///
 /// On Mach-O, object writers prepend `_` automatically so `dlsym(handle, MANIFEST_SYMBOL)`
 /// resolves directly to this symbol.
-pub const MANIFEST_SYMBOL: &str = "pixelflow_manifest_v1alpha2";
+pub const MANIFEST_SYMBOL: &str = "pixelflow_manifest_v1alpha3";
 
 /// Required byte alignment for every emitted native [`KernelFn`] code blob
 /// (4 KiB, required by AArch64 `AdrpAdd` constant-pool page-delta patching).
@@ -180,14 +180,18 @@ impl fmt::Display for AbiVersion {
     }
 }
 
-/// Active ABI version: `v1alpha2` (bumped from `v1alpha1` when `CostMatrixEntry::count`
-/// widened from `u32` to `u128` to match `OperationMatrix`).
+/// Active ABI version: `v1alpha3`. `v1alpha2` came when
+/// `CostMatrixEntry::count` widened from `u32` to `u128` to match
+/// `OperationMatrix`; `v1alpha3` when a uniform's schema, its canonical node
+/// and the object metadata gained the set of values it admits. Bytes written
+/// before that hold no such field, and read as the new layout they would be
+/// taken apart at the wrong offsets, so they are refused by version.
 ///
 /// Flipping `stage` to [`AbiStage::Stable`] is the single release switch that
 /// promotes the ABI to frozen `v1` and rejects all pre-release artifacts.
 pub const ABI_VERSION: AbiVersion = AbiVersion {
     major: 1,
-    stage: AbiStage::Alpha(2),
+    stage: AbiStage::Alpha(3),
 };
 
 /// Compact `u32` representation of [`ABI_VERSION`] for `#[repr(C)]` descriptors.
@@ -422,6 +426,8 @@ pub struct UniformSchema {
     /// Optional default value bound when no caller block supplies one; `None`
     /// when a caller block must provide a value.
     pub default: Option<f32>,
+    /// Portable admitted value set for this uniform slot.
+    pub admits: pixelflow_ir::arena::Admits,
 }
 
 impl UniformSchema {
@@ -431,6 +437,7 @@ impl UniformSchema {
         Self {
             sort: UniformSort::Real,
             default,
+            admits: pixelflow_ir::arena::Admits::Finite,
         }
     }
 
@@ -440,13 +447,28 @@ impl UniformSchema {
         Self {
             sort: UniformSort::Count,
             default,
+            admits: pixelflow_ir::arena::Admits::Finite,
         }
     }
 
-    /// Project a process-local [`UniformDecl`] into a portable schema.
+    /// Project a process-local [`UniformDecl`] into a portable schema,
+    /// preserving its admitted domain without any process-local identity.
     #[must_use]
-    pub const fn from_decl(decl: UniformDecl) -> Self {
-        Self::real(decl.default)
+    pub fn from_decl(decl: UniformDecl) -> Self {
+        let admits = decl.id.admits();
+        let sort = match admits {
+            pixelflow_ir::arena::Admits::Count(_) | pixelflow_ir::arena::Admits::Whole(_) => {
+                UniformSort::Count
+            }
+            pixelflow_ir::arena::Admits::Finite | pixelflow_ir::arena::Admits::Within(_) => {
+                UniformSort::Real
+            }
+        };
+        Self {
+            sort,
+            default: decl.default,
+            admits,
+        }
     }
 
     const fn default_bits(self) -> Option<u32> {
@@ -459,7 +481,9 @@ impl UniformSchema {
 
 impl PartialEq for UniformSchema {
     fn eq(&self, other: &Self) -> bool {
-        self.sort == other.sort && self.default_bits() == other.default_bits()
+        self.sort == other.sort
+            && self.default_bits() == other.default_bits()
+            && self.admits.canonical_bits() == other.admits.canonical_bits()
     }
 }
 
@@ -476,6 +500,11 @@ impl Ord for UniformSchema {
         self.sort
             .cmp(&other.sort)
             .then_with(|| self.default_bits().cmp(&other.default_bits()))
+            .then_with(|| {
+                self.admits
+                    .canonical_bits()
+                    .cmp(&other.admits.canonical_bits())
+            })
     }
 }
 
@@ -483,6 +512,7 @@ impl Hash for UniformSchema {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.sort.hash(state);
         self.default_bits().hash(state);
+        self.admits.canonical_bits().hash(state);
     }
 }
 
@@ -618,7 +648,7 @@ impl DependencySummary {
 
 /// One non-zero entry `M[projection, op] = count` in a sparse [`CostMatrix`].
 ///
-/// Strictly the sparse `v1alpha2` wire representation of one cell of
+/// Strictly the sparse `v1alpha3` wire representation of one cell of
 /// [`pixelflow_ir::operations::OperationMatrix`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CostMatrixEntry {
@@ -630,7 +660,7 @@ pub struct CostMatrixEntry {
     pub count: u128,
 }
 
-/// Sparse `v1alpha2` wire representation of [`OperationMatrix`] plus native call overhead.
+/// Sparse `v1alpha3` wire representation of [`OperationMatrix`] plus native call overhead.
 ///
 /// Mirrors `docs/compiler/2026-12-22-expression-cost-is-a-matrix.md`: lets
 /// extraction price a `Ref` as `vᵀ M w` (plus call overhead) for any lattice
@@ -646,7 +676,7 @@ pub struct CostMatrix {
 
 impl CostMatrix {
     /// Losslessly convert a dense [`OperationMatrix`] plus `call_overhead` into
-    /// its canonical sparse `v1alpha2` [`CostMatrix`] representation.
+    /// its canonical sparse `v1alpha3` [`CostMatrix`] representation.
     #[must_use]
     pub fn from_operation_matrix(matrix: &OperationMatrix, call_overhead: u32) -> Self {
         let mut entries = Vec::new();
@@ -971,40 +1001,41 @@ impl Contract {
     }
 }
 
+/// The sort of one scalar a node produces: a mask for every comparison, a
+/// word for the integer ops, a real otherwise.
+fn scalar_sort(node: &ExprData) -> FieldSort {
+    match node {
+        ExprData::Const(Lit::Mask(_))
+        | ExprData::Op(
+            OpKind::Lt
+            | OpKind::Le
+            | OpKind::Gt
+            | OpKind::Ge
+            | OpKind::Eq
+            | OpKind::Ne
+            | OpKind::AbsLt
+            | OpKind::AbsLe
+            | OpKind::AbsGt
+            | OpKind::AbsGe,
+        ) => FieldSort::Mask,
+        ExprData::Const(Lit::Int(_))
+        | ExprData::Op(
+            OpKind::TruncToInt | OpKind::IAdd | OpKind::Shl | OpKind::Shr | OpKind::Bits,
+        ) => FieldSort::Int,
+        _ => FieldSort::Real,
+    }
+}
+
 /// Infer a conservative [`RangeSort`] from the root node of `term`.
 fn infer_range_sort(term: Term<'_>) -> RangeSort {
     let root = term.node();
-    match root.get() {
-        ExprData::Const(Lit::Mask(_)) => RangeSort::Mask,
-        ExprData::Const(Lit::Int(_)) => RangeSort::Int,
-        ExprData::Op(
-            OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge | OpKind::Eq | OpKind::Ne,
-        ) => RangeSort::Mask,
-        ExprData::Op(
-            OpKind::TruncToInt | OpKind::IAdd | OpKind::Shl | OpKind::Shr | OpKind::Bits,
-        ) => RangeSort::Int,
-        ExprData::Op(OpKind::Tuple) => {
-            let fields = root
-                .children()
-                .map(|c| match c.get() {
-                    ExprData::Const(Lit::Mask(_))
-                    | ExprData::Op(
-                        OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge | OpKind::Eq | OpKind::Ne,
-                    ) => FieldSort::Mask,
-                    ExprData::Const(Lit::Int(_))
-                    | ExprData::Op(
-                        OpKind::TruncToInt
-                        | OpKind::IAdd
-                        | OpKind::Shl
-                        | OpKind::Shr
-                        | OpKind::Bits,
-                    ) => FieldSort::Int,
-                    _ => FieldSort::Real,
-                })
-                .collect();
-            RangeSort::Record(fields)
-        }
-        _ => RangeSort::Real,
+    if let ExprData::Op(OpKind::Tuple) = root.get() {
+        return RangeSort::Record(root.children().map(|c| scalar_sort(c.get())).collect());
+    }
+    match scalar_sort(root.get()) {
+        FieldSort::Real => RangeSort::Real,
+        FieldSort::Int => RangeSort::Int,
+        FieldSort::Mask => RangeSort::Mask,
     }
 }
 
@@ -1172,7 +1203,7 @@ unsafe impl Sync for CParamDesc {}
 pub struct ExternalKernelDesc {
     /// Must equal [`ABI_MAGIC`] (`*b"PFLK"`).
     pub magic: [u8; 4],
-    /// Must equal [`ABI_VERSION_TAG`] (`0x0001_8002` for `v1alpha2`).
+    /// Must equal [`ABI_VERSION_TAG`] (`0x0001_8003` for `v1alpha3`).
     pub abi_version: u32,
     /// Feature bits ([`FLAG_HAS_IR_BODY`], [`FLAG_HAS_COST_MATRIX`]).
     pub flags: u32,
@@ -1209,7 +1240,7 @@ pub struct ExternalKernelDesc {
 unsafe impl Sync for ExternalKernelDesc {}
 
 /// `#[repr(C)]` bulk manifest exported as the static data symbol
-/// [`MANIFEST_SYMBOL`] (`pixelflow_manifest_v1alpha2`).
+/// [`MANIFEST_SYMBOL`] (`pixelflow_manifest_v1alpha3`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CManifest {
@@ -1265,6 +1296,10 @@ pub enum WireErrorKind {
     InvalidUniformSort(u8),
     /// Uniform default presence byte not recognized (expected `0` or `1`).
     InvalidUniformDefault(u8),
+    /// Uniform admitted domain encoding is malformed or default is inadmissible.
+    InvalidUniformAdmits,
+    /// Caller's uniform domain is not a subset of the callee's assumed domain.
+    IncompatibleUniformDomain(u64),
     /// `FoldHeader::from_bits` rejected the encoded header or fold bounds violated L3.
     InvalidFoldHeader,
     /// `Precision` proof record failed structural or error-budget validation.
@@ -1300,6 +1335,15 @@ impl fmt::Display for WireErrorKind {
             Self::InvalidUniformSort(s) => write!(f, "invalid uniform sort byte {s}"),
             Self::InvalidUniformDefault(b) => {
                 write!(f, "invalid uniform default flag byte {b} (expected 0 or 1)")
+            }
+            Self::InvalidUniformAdmits => {
+                f.write_str("malformed uniform admitted domain or inadmissible default")
+            }
+            Self::IncompatibleUniformDomain(s) => {
+                write!(
+                    f,
+                    "caller uniform slot {s} domain is wider than callee requires"
+                )
             }
             Self::InvalidFoldHeader => f.write_str("invalid FoldHeader or fold bound"),
             Self::InvalidPrecision => f.write_str("invalid Precision proof or certificate"),
@@ -1414,11 +1458,59 @@ mod tests {
         unsafe { core::mem::transmute::<usize, KernelFn>(pages * KERNEL_CODE_ALIGN) }
     }
 
+    /// The folder is the independent witness of which ops answer with a
+    /// mask, so an op added later cannot fall through to `Real` unnoticed.
+    #[test]
+    fn every_comparison_is_a_mask_at_the_root_and_as_a_record_field() {
+        let masks: Vec<OpKind> = OpKind::all()
+            .filter(|op| op.takes(2))
+            .filter(|op| {
+                matches!(
+                    op.eval_binary(Lit::Real(1.0), Lit::Real(2.0)),
+                    Some(Lit::Mask(_))
+                )
+            })
+            .collect();
+        for expected in [
+            OpKind::Lt,
+            OpKind::Le,
+            OpKind::Gt,
+            OpKind::Ge,
+            OpKind::Eq,
+            OpKind::Ne,
+            OpKind::AbsLt,
+            OpKind::AbsLe,
+            OpKind::AbsGt,
+            OpKind::AbsGe,
+        ] {
+            assert!(
+                masks.contains(&expected),
+                "{expected:?} did not fold to a mask"
+            );
+        }
+        for op in masks {
+            let mut a = ExprArena::new();
+            let (x, y) = (a.push_var(0), a.push_var(1));
+            let compare = a.push_binary(op, x, y);
+            assert_eq!(
+                infer_range_sort(a.term(compare)),
+                RangeSort::Mask,
+                "{op:?} at the root"
+            );
+            let record = a.push_nary(OpKind::Tuple, &[x, compare]);
+            assert_eq!(
+                infer_range_sort(a.term(record)),
+                RangeSort::Record(vec![FieldSort::Real, FieldSort::Mask]),
+                "{op:?} as a record field"
+            );
+        }
+    }
+
     #[test]
     fn abi_version_release_switch_enforces_exact_match() {
         assert_eq!(ABI_VERSION.major, 1);
-        assert_eq!(ABI_VERSION.stage, AbiStage::Alpha(2));
-        assert_eq!(ABI_VERSION.to_u32(), 0x0001_8002);
+        assert_eq!(ABI_VERSION.stage, AbiStage::Alpha(3));
+        assert_eq!(ABI_VERSION.to_u32(), 0x0001_8003);
         assert_eq!(AbiVersion::from_u32(ABI_VERSION_TAG), Some(ABI_VERSION));
         assert!(ABI_VERSION.check(ABI_VERSION).is_ok());
 
@@ -1448,15 +1540,15 @@ mod tests {
             })
         );
 
-        let v1_alpha3 = AbiVersion {
+        let v1_alpha2 = AbiVersion {
             major: 1,
-            stage: AbiStage::Alpha(3),
+            stage: AbiStage::Alpha(2),
         };
         assert_eq!(
-            ABI_VERSION.check(v1_alpha3),
+            ABI_VERSION.check(v1_alpha2),
             Err(LinkerError::VersionMismatch {
                 expected: ABI_VERSION,
-                found_raw: v1_alpha3.to_u32(),
+                found_raw: v1_alpha2.to_u32(),
             })
         );
 

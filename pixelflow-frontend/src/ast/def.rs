@@ -22,6 +22,9 @@ pub(crate) enum KernelDef {
     /// items — a host struct per record, a host `const` per `pub const`, and
     /// per entry a host `fn` and, when it has parameters, its `Args` record.
     Items {
+        /// The block's named refinement types, in declaration order:
+        /// [`RefinementId`] indexes this.
+        refinements: Vec<RefinementItem>,
         /// The block's number types, in declaration order: [`NumberId`]
         /// indexes this.
         numbers: Vec<NumberItem>,
@@ -39,6 +42,32 @@ pub(crate) enum KernelDef {
 }
 
 impl KernelDef {
+    /// The block's named refinement types, in declaration order.
+    pub(crate) fn refinements(&self) -> &[RefinementItem] {
+        match self {
+            KernelDef::Closure(_) => &[],
+            KernelDef::Items { refinements, .. } => refinements,
+        }
+    }
+
+    /// The named refinement type a declared type names, if any.
+    pub(crate) fn refinement_named(&self, ty: &Type) -> Option<RefinementId> {
+        self.refinement_id(bare_name(ty)?)
+    }
+
+    /// Resolve a name in a type or record field to a named refinement type.
+    pub(crate) fn refinement_id(&self, name: &Ident) -> Option<RefinementId> {
+        self.refinements()
+            .iter()
+            .position(|item| same_name(&item.name, name))
+            .map(RefinementId)
+    }
+
+    /// The named refinement type `id` names.
+    pub(crate) fn refinement(&self, id: RefinementId) -> &RefinementItem {
+        &self.refinements()[id.0]
+    }
+
     /// The block's number types, in declaration order.
     pub(crate) fn numbers(&self) -> &[NumberItem] {
         match self {
@@ -189,6 +218,22 @@ impl<'a> Callable<'a> {
             .filter(|param| param.is_kernel())
             .map(|param| &param.name)
     }
+}
+
+/// Which of the block's named refinement types a type is: an index into
+/// [`KernelDef::refinements`], in declaration order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct RefinementId(usize);
+
+/// `type Byte = {v in Count | 0 <= v and v <= 255};` or
+/// `type Channel = {v in Real | 0 <= v and v <= 1};`: a named numeric
+/// refinement type whose backing representation is chosen by the compiler.
+#[derive(Debug, Clone)]
+pub(crate) struct RefinementItem {
+    pub(crate) attrs: Vec<syn::Attribute>,
+    pub(crate) vis: syn::Visibility,
+    pub(crate) name: Ident,
+    pub(crate) domain: pixelflow_ir::requirement::Domain,
 }
 
 /// Which of the block's number types a type is: an index into

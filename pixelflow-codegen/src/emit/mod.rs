@@ -1010,6 +1010,14 @@ const fn apply_feature_cost(
         Feature::Gfni => vec.with_op(OpKind::BitMatXor, 5),
         // `vpopcntd` computes 16-lane Popcount in one 512-bit vector instruction.
         Feature::Vpopcntdq => vec.with_op(OpKind::Popcount, 3),
+        // `sdot`/`udot` accumulate a 4-byte dot product in one instruction.
+        // The mixed product has none: `legalize_back` writes it as two signed
+        // ones, an exclusive or, a shift and an add (`MixedDot::ThroughSigned`),
+        // and this is what those cost.
+        Feature::DotProd => vec
+            .with_op(OpKind::IDot, 4)
+            .with_op(OpKind::UDot, 4)
+            .with_op(OpKind::UIDot, 11),
     }
 }
 
@@ -1033,41 +1041,13 @@ pub(crate) fn vector_bytes(isa: Isa) -> usize {
     }
 }
 
-/// Allocatable vector registers in `isa`'s backend.
-#[must_use]
-fn vector_registers(isa: Isa) -> usize {
-    match isa {
-        Isa::Avx2 => avx2::Avx2::FILE.members(FileId::Vector).len(),
-        Isa::Avx512 => avx512::Avx512::FILE.members(FileId::Vector).len(),
-        Isa::Neon => aarch64::Neon::FILE.members(FileId::Vector).len(),
-    }
-}
-
-/// Target-derived register-pressure budget for sibling reduction fusion.
-///
-/// Caps accumulators at a quarter of the allocatable vector file (4 on AVX2,
-/// 6 on NEON, 8 on AVX-512) and caps total loop-carried values
-/// (`accumulators + non-constant live inputs`) at five-eighths of the file
-/// (10 on AVX2, 15 on NEON, 20 on AVX-512), leaving headroom for the loop
-/// counter and per-iteration temporaries.
-#[must_use]
-const fn fusion_budget_for_regs(regs: usize) -> crate::program::FusionBudget {
-    let max_acc = if regs / 4 > 1 { regs / 4 } else { 1 };
-    crate::program::FusionBudget::new(Some(max_acc), Some(regs * 5 / 8))
-}
-
-#[must_use]
-fn fusion_budget(isa: Isa) -> crate::program::FusionBudget {
-    fusion_budget_for_regs(vector_registers(isa))
-}
-
 pub(crate) fn native_schedule(target: isa::Target) -> crate::schedule::Native {
     use crate::program::XorLayout;
     let xor = match target.isa() {
         Isa::Neon => XorLayout::Nibbles,
         Isa::Avx2 | Isa::Avx512 => XorLayout::Rows,
     };
-    crate::schedule::Native::cpu(native_ops(target), xor).with_fusion(fusion_budget(target.isa()))
+    crate::schedule::Native::cpu(native_ops(target), xor)
 }
 
 /// The optional word ops `target` has an instruction for: its tier's
@@ -1096,6 +1076,9 @@ const fn feature_ops(feature: Feature) -> OpSet {
         // function of parities, so it is not here.
         Feature::Gfni => OpSet::EMPTY.with(OpKind::BitMatXor),
         Feature::Vpopcntdq => OpSet::EMPTY.with(OpKind::Popcount),
+        // No `UIDot`: `FEAT_DotProd` has no unsigned by signed product
+        // (`USDOT` is `FEAT_I8MM`, which no row here probes).
+        Feature::DotProd => OpSet::EMPTY.with(OpKind::IDot).with(OpKind::UDot),
     }
 }
 
@@ -1240,8 +1223,7 @@ mod tests {
         term: pixelflow_ir::Term<'_>,
         shape: LatticeShape,
     ) -> Result<CompileResult, CompileError> {
-        let budget = fusion_budget_for_regs(B::FILE.members(FileId::Vector).len());
-        let scoped = Nest::new(budget).then(Own).then(Layout);
+        let scoped = Nest.then(Own).then(Layout);
         let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
             .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
             .run(term)
@@ -1275,6 +1257,47 @@ mod tests {
                     costs.op_cost(op),
                     neutral.op_cost(op),
                 );
+            }
+        }
+    }
+
+    /// An absolute-value fusion is priced as what the target emits for it: one
+    /// instruction on NEON (`FABD`, `FACGT`, `FACGE`), so strictly cheaper
+    /// than its meaning's steps there, and the steps themselves on every
+    /// other target, so the e-graph is indifferent where nothing is saved.
+    /// Wasm's two profiles are checked beside their tables (`web`).
+    #[test]
+    fn an_absolute_fusion_is_priced_as_its_instruction_or_as_its_steps() {
+        const FUSIONS: [OpKind; 5] = [
+            OpKind::AbsDiff,
+            OpKind::AbsLt,
+            OpKind::AbsLe,
+            OpKind::AbsGt,
+            OpKind::AbsGe,
+        ];
+        let prices = |costs: &pixelflow_ir::PlatformCostVector, op| {
+            (costs.op_cost(op), costs.with_meaning_price(op).op_cost(op))
+        };
+        for (_, name) in isa::PROFILES {
+            let target = isa::Target::parse(name).expect("a target");
+            for op in FUSIONS {
+                let (fused, steps) = prices(cost_vector(target), op);
+                match target.isa() {
+                    Isa::Neon => assert!(fused < steps, "{name}: {op:?} {fused} >= {steps}"),
+                    Isa::Avx2 | Isa::Avx512 => {
+                        assert_eq!(fused, steps, "{name}: {op:?} has no instruction")
+                    }
+                }
+            }
+        }
+        let elsewhere = [
+            ("metal", crate::metal_cost::cost_vector()),
+            ("wgsl", crate::wgsl::cost_vector()),
+        ];
+        for (name, costs) in elsewhere {
+            for op in FUSIONS {
+                let (fused, steps) = prices(costs, op);
+                assert_eq!(fused, steps, "{name}: {op:?} has no instruction");
             }
         }
     }
@@ -3547,8 +3570,7 @@ mod tests {
         term: pixelflow_ir::Term<'_>,
         shape: LatticeShape,
     ) -> Result<Machine, CompileError> {
-        let budget = fusion_budget_for_regs(B::FILE.members(FileId::Vector).len());
-        let scoped = Nest::new(budget).then(Own).then(Layout);
+        let scoped = Nest.then(Own).then(Layout);
         let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
             .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
             .run(term)
@@ -4198,6 +4220,8 @@ mod tests {
                 self.0
             }
         }
+        impl x86_64::ReadField for R {}
+        impl x86_64::WriteField for R {}
 
         // VEX `vfnmadd{132,213,231}ps ymm0, ymm1, ymm2`
         assert_eq!(
@@ -4873,5 +4897,170 @@ mod tests {
                 assert!(!words.iter().any(|&w| is_d_save(w) || is_d_restore(w)));
             },
         );
+    }
+
+    #[test]
+    fn six_siblings_fuse_to_one_loop_on_every_native_tier() {
+        use pixelflow_ir::Kernel;
+        use pixelflow_ir::fold::Monoid;
+
+        let lo = Kernel::constant(0.0);
+        let hi = Kernel::constant(8.0);
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let mut kernel: Option<Kernel> = None;
+        for i in 0..6 {
+            let scale = Kernel::constant((i + 1) as f32);
+            let offset = Kernel::constant((i as f32) * 0.37);
+            let red = Kernel::over_values(Monoid::SUM, &lo, &hi, |k| {
+                k.mul(&scale).add(&x).add(&y).add(&offset).sin()
+            });
+            kernel = Some(match kernel {
+                Some(acc) => acc.add(&red),
+                None => red,
+            });
+        }
+        let kernel = kernel.unwrap();
+        let shape = LatticeShape::new([16, 16]);
+        let mut search = pixelflow_search::runtime::RowSearch::for_kernel(&kernel, shape)
+            .with_oracle(crate::linker::LinkRegistry::global());
+
+        for isa in Isa::ALL {
+            let (machine, _) = crate::pipeline::rows_machine(
+                isa.guaranteed(),
+                &mut search,
+                &kernel.link_signature().expanded,
+            )
+            .unwrap_or_else(|e| panic!("rows_machine failed on {}: {e:?}", isa.name()));
+            // 3 lattice scaffold scopes (body, row fold, column fold) + 1 fused reduction loop.
+            let reduction_loops = machine.traffic.scopes.len().saturating_sub(3);
+            assert_eq!(
+                reduction_loops,
+                1,
+                "6 co-ranging siblings on {} must emit 1 native reduction loop, got {reduction_loops}",
+                isa.name()
+            );
+        }
+    }
+
+    /// Instruction selection for x86-64 `coordinate` must emit `Inst::Zero`
+    /// and wire it into `Inst::IndexScalar.merge`, so `LinearScan` places
+    /// full-width `vxorps` immediately before `vcvtsi2ss` on both `Avx2` and
+    /// `Avx512` (including in a real 2D sweep loop), breaking the false
+    /// register dependency without requiring AVX-512VL.
+    #[test]
+    fn x86_coordinate_zeroes_merge_operand_in_instruction_selection() {
+        use crate::emit::x86_64::{Inst, Op, X86};
+        use crate::program::{Layout, Nest, Own};
+        use pixelflow_ir::{Kernel, LatticeShape};
+
+        fn check_backend<B: X86>() {
+            // 1. Direct instruction selection check: `B::coordinate` itself
+            // emits `Inst::Zero` feeding `Inst::IndexScalar.merge`.
+            let (mut b, entry) = build::Builder::<B>::new();
+            B::enter(&mut b);
+            let idx = B::index(&mut b, 7);
+            let coord = B::coordinate(&mut b, idx);
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[coord], lanes_of::<B>())
+                .expect("store");
+            B::ret(&mut b);
+            let function = b.finish();
+
+            let selected_insts = &function.blocks[0].insts;
+            let zero_idx = selected_insts
+                .iter()
+                .position(|p| matches!(p.inst, Op::Vector(Inst::Zero { .. })))
+                .expect("instruction selection must emit Inst::Zero for coordinate");
+            let index_idx = selected_insts
+                .iter()
+                .position(|p| matches!(p.inst, Op::Vector(Inst::IndexScalar { .. })))
+                .expect("instruction selection must emit Inst::IndexScalar for coordinate");
+            assert_eq!(
+                index_idx,
+                zero_idx + 1,
+                "Inst::Zero must immediately precede Inst::IndexScalar in selected IR"
+            );
+            let zero_val = match &selected_insts[zero_idx].inst {
+                Op::Vector(Inst::Zero { dst }) => dst.value(),
+                _ => unreachable!(),
+            };
+            let merge_val = match &selected_insts[index_idx].inst {
+                Op::Vector(Inst::IndexScalar { merge, .. }) => *merge,
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                merge_val.name(),
+                zero_val.name(),
+                "Inst::IndexScalar.merge must read the Inst::Zero value"
+            );
+
+            // 2. Register allocation + assembly check on the direct function.
+            allocate_and_inspect(function, |alloc, _machine| {
+                let mut seen = 0usize;
+                for block in &alloc.blocks {
+                    for pair in block.insts.windows(2) {
+                        if let Op::Vector(Inst::IndexScalar { merge, .. }) = &pair[1].inst {
+                            seen += 1;
+                            let Op::Vector(Inst::Zero { dst: zero_dst }) = &pair[0].inst else {
+                                panic!("expected Inst::Zero immediately before Inst::IndexScalar");
+                            };
+                            assert_eq!(
+                                zero_dst.number(),
+                                merge.number(),
+                                "vxorps must zero the exact merge register read by vcvtsi2ss"
+                            );
+                        }
+                    }
+                }
+                assert_eq!(seen, 1);
+            });
+
+            // 3. End-to-end 2D sweep loop check: every `IndexScalar` in the
+            // compiled kernel (including inside the inner column loop) must be
+            // immediately preceded by `Inst::Zero` targeting its `merge` reg.
+            let kernel = Kernel::x().add(&Kernel::y());
+            let shape = LatticeShape::new([64, 8]);
+            let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
+                .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
+                .run(kernel.term())
+                .expect("legalize");
+            let selected = Nest
+                .then(Own)
+                .then(Layout)
+                .then(crate::selection::Select(select::Native::<B, _>::new(
+                    model_for::<B>(),
+                )))
+                .run(lowered)
+                .expect("select");
+            allocate_and_inspect(selected, |alloc, _machine| {
+                let mut seen = 0usize;
+                for block in &alloc.blocks {
+                    for (i, emitted) in block.insts.iter().enumerate() {
+                        if let Op::Vector(Inst::IndexScalar { merge, .. }) = &emitted.inst {
+                            seen += 1;
+                            assert!(i > 0, "Inst::IndexScalar cannot be first in block");
+                            let Op::Vector(Inst::Zero { dst: zero_dst }) = &block.insts[i - 1].inst
+                            else {
+                                panic!(
+                                    "expected Inst::Zero immediately before Inst::IndexScalar in sweep kernel"
+                                );
+                            };
+                            assert_eq!(
+                                zero_dst.number(),
+                                merge.number(),
+                                "vxorps must zero the exact merge register read by vcvtsi2ss"
+                            );
+                        }
+                    }
+                }
+                assert!(
+                    seen >= 2,
+                    "expected both X and Y coordinates to emit IndexScalar, saw {seen}"
+                );
+            });
+        }
+
+        check_backend::<avx2::Avx2>();
+        check_backend::<avx512::Avx512>();
     }
 }

@@ -115,13 +115,20 @@ impl FdWaker {
 
     /// Empty the pipe. A wake racing with this may leave a stray byte behind,
     /// which only costs one spurious poll return — never a lost wakeup.
+    ///
+    /// # Panics
+    ///
+    /// When the read fails for any reason but an empty pipe. Bytes left in
+    /// the pipe keep it readable, so every later poll would return at once.
     fn drain(&self) {
         let mut buf = [0u8; 64];
         loop {
             match nix::unistd::read(&self.read, &mut buf) {
-                Ok(0) => return,   // write end closed
-                Ok(_) => continue, // keep draining
-                Err(_) => return,  // EAGAIN: pipe is empty
+                Ok(0) => return,                   // write end closed
+                Ok(_) => continue,                 // keep draining
+                Err(nix::Error::EAGAIN) => return, // pipe is empty
+                Err(nix::Error::EINTR) => continue,
+                Err(e) => panic!("FdWaker: failed to drain the wake pipe: {e}"),
             }
         }
     }
@@ -145,7 +152,9 @@ impl WakeHandler for FdWaker {
             Ok(_) => {}
             // Pipe full: a wake is already pending, which is all we need.
             Err(nix::Error::EAGAIN) => {}
-            Err(e) => log::warn!("FdWaker: failed to write wake byte: {}", e),
+            // The actor is blocked with no timeout and this byte was its only
+            // way out: without it the message just sent is never handled.
+            Err(e) => panic!("FdWaker: failed to write the wake byte: {e}"),
         }
     }
 }
@@ -219,6 +228,33 @@ mod tests {
         // With the pending flag consumed, arming now succeeds.
         assert!(waker.arm(), "second arm should succeed");
         waker.disarm();
+    }
+
+    /// A waker whose two ends are the wrong way round: its "read" end cannot
+    /// be read and its "write" end cannot be written, so both calls fail with
+    /// `EBADF`.
+    fn broken_waker() -> FdWaker {
+        let (read, write) = nix::unistd::pipe().expect("pipe");
+        FdWaker {
+            read: write,
+            write: read,
+            polling: AtomicBool::new(false),
+            pending: AtomicBool::new(false),
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "FdWaker: failed to write the wake byte")]
+    fn it_should_stop_when_the_wake_byte_for_a_blocked_actor_cannot_be_written() {
+        let waker = broken_waker();
+        assert!(waker.arm());
+        waker.wake();
+    }
+
+    #[test]
+    #[should_panic(expected = "FdWaker: failed to drain the wake pipe")]
+    fn it_should_stop_when_the_wake_pipe_cannot_be_drained() {
+        broken_waker().disarm();
     }
 
     #[test]

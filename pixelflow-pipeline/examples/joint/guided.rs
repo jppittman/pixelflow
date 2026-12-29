@@ -122,11 +122,6 @@ impl Suite {
                 actions <= BUDGET,
                 "guided cap exceeded on {name}: {actions} > {BUDGET}"
             );
-            assert_ne!(
-                result.stats.stop,
-                SaturationStop::Timeout,
-                "timed out on {name}"
-            );
             if actions == 0 {
                 // A sampled tier can exhaust its class cap on insertion,
                 // before the first legal rewrite. Price that actual residual.

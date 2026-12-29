@@ -139,8 +139,13 @@ impl Plan<()> {
                         _ => unreachable!(),
                     };
                     let args = [x, y, z];
-                    op.meaning()
-                        .and_then(|m| m.eval(|i| get(args[i]), |prim, a, b| a.binary(prim, b)))
+                    op.meaning().and_then(|m| {
+                        m.eval(
+                            |i| get(args[i]),
+                            |_, _| None,
+                            |prim, a, b| a.binary(prim, b),
+                        )
+                    })
                 }
                 _ => None,
             };

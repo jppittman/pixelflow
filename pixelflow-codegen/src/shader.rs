@@ -5,8 +5,8 @@ use crate::{
     CompileError,
     pass::Pass,
     program::{
-        BinaryOp, BinaryTranscendental, CompareOp, IfArm, MaskOp, Scope, ShiftOp, UnaryOp,
-        UnaryTranscendental,
+        BinaryOp, BinaryTranscendental, Comparison, IfArm, MaskOp, Relation, Scope, ShiftOp,
+        UnaryOp, UnaryTranscendental,
     },
     schedule::{Native, schedule},
     selection::{Count, LaneOp, LoopHeader, LoopScope, Select, Selection},
@@ -306,6 +306,7 @@ impl<D: Dialect> Selection for Shader<D> {
                 match op {
                     BinaryOp::Add => format!("{x} + {y}"),
                     BinaryOp::Sub => format!("{x} - {y}"),
+                    BinaryOp::AbsDiff => format!("abs({x} - {y})"),
                     BinaryOp::Mul => format!("{x} * {y}"),
                     BinaryOp::Div => format!("{x} / {y}"),
                     BinaryOp::Min => format!("min({x},{y})"),
@@ -333,25 +334,36 @@ impl<D: Dialect> Selection for Shader<D> {
                 // `x != x` to `false`. Testing the IEEE-754 exponent/mantissa
                 // bits in unsigned integer arithmetic is exact for all 2^32
                 // `f32` patterns and immune to fast-math assumptions.
-                if a.line == b.line && matches!(op, CompareOp::Eq | CompareOp::Ne) {
-                    let cmp = match op {
-                        CompareOp::Eq => "<=",
-                        CompareOp::Ne => ">",
-                        _ => unreachable!(),
-                    };
+                let symbol = |relation| match relation {
+                    Relation::Eq => "==",
+                    Relation::Ne => "!=",
+                    Relation::Lt => "<",
+                    Relation::Le => "<=",
+                    Relation::Gt => ">",
+                    Relation::Ge => ">=",
+                };
+                let relation = match op.comparison() {
+                    // Neither language has a comparison of magnitudes, so one
+                    // is its meaning: `abs` of each operand, then the relation.
+                    Comparison::Magnitudes(inequality) => {
+                        let cmp = symbol(inequality.into());
+                        let (x, y) = (a.real::<D>(), b.real::<D>());
+                        return Ok(self.define(Sort::Mask, format!("abs({x}) {cmp} abs({y})")));
+                    }
+                    Comparison::Values(relation) => relation,
+                };
+                let nan_test = match relation {
+                    Relation::Eq => Some("<="),
+                    Relation::Ne => Some(">"),
+                    Relation::Lt | Relation::Le | Relation::Gt | Relation::Ge => None,
+                };
+                if let Some(cmp) = nan_test.filter(|_| a.line == b.line) {
                     return Ok(self.define(
                         Sort::Mask,
                         format!("(({} & 0x7fffffffu) {cmp} 0x7f800000u)", a.bits::<D>()),
                     ));
                 }
-                let cmp = match op {
-                    CompareOp::Eq => "==",
-                    CompareOp::Ne => "!=",
-                    CompareOp::Lt => "<",
-                    CompareOp::Le => "<=",
-                    CompareOp::Gt => ">",
-                    CompareOp::Ge => ">=",
-                };
+                let cmp = symbol(relation);
                 return Ok(self.define(
                     Sort::Mask,
                     format!("{} {cmp} {}", a.real::<D>(), b.real::<D>()),
@@ -462,6 +474,7 @@ impl<D: Dialect> Selection for Shader<D> {
                 self.read(b);
                 return Ok(self.word(D::saturating_add(a.bits::<D>(), b.bits::<D>())));
             }
+            LaneOp::Dot(..) => crate::selection::not_native("a byte dot product"),
             LaneOp::MatrixRows { .. }
             | LaneOp::MatrixProduct { .. }
             | LaneOp::LanewiseMatrixProduct { .. }

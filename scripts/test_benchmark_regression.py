@@ -1,8 +1,9 @@
 """Unit and integration tests for scripts/benchmark_regression.py.
 
-Exercises path classification, bencher/gh-pages parsing, candidate capping,
-and end-to-end same-runner A/B confirmation using a temporary git repository
-and a faked `cargo` binary on PATH.
+Exercises path classification, bencher/gh-pages parsing, attribution of a
+flagged benchmark to a push, candidate capping, and end-to-end same-runner A/B
+confirmation using a temporary git repository and a faked `cargo` binary on
+PATH. The recorded inputs of a real run are in testdata/benchmark_regression/.
 """
 
 from __future__ import annotations
@@ -25,9 +26,27 @@ import json, os, re, sys
 args = sys.argv[1:]
 cwd = os.getcwd()
 is_base = "base-worktree" in cwd
+side = "base" if is_base else "head"
+missing = set(json.loads(os.environ.get("FAKE_BASE_MISSING_TARGETS", "[]")))
+
+
+def fail_if_asked(step):
+    if step in json.loads(os.environ.get("FAKE_FAIL", "[]")):
+        sys.stderr.write("error: fake failure of " + step + "\\n")
+        sys.exit(101)
+
 
 if args[:1] == ["metadata"]:
-    print(os.environ["FAKE_METADATA"])
+    fail_if_asked(f"metadata {{side}}")
+    raw = os.environ["FAKE_METADATA"]
+    metadata = json.loads(raw)
+    if is_base:
+        metadata = json.loads(raw.replace(metadata["workspace_root"], cwd))
+        for pkg in metadata["packages"]:
+            pkg["targets"] = [
+                t for t in pkg["targets"] if f"{{pkg['name']}}/{{t['name']}}" not in missing
+            ]
+    print(json.dumps(metadata))
     sys.exit(0)
 
 if args[:1] == ["bench"]:
@@ -35,19 +54,21 @@ if args[:1] == ["bench"]:
     target = args[args.index("--bench") + 1]
 
     if "--no-run" in args:
-        missing = set(json.loads(os.environ.get("FAKE_BASE_MISSING_TARGETS", "[]")))
+        fail_if_asked(f"build {{side}} {{pkg}}/{{target}}")
         if is_base and f"{{pkg}}/{{target}}" in missing:
             sys.stderr.write("error: no bench target named " + target + "\\n")
             sys.exit(101)
         sys.exit(0)
 
     if "--list" in args:
+        fail_if_asked(f"list {{side}} {{pkg}}/{{target}}")
         lists = json.loads(os.environ["FAKE_LISTS"])
         for name in lists.get(f"{{pkg}}/{{target}}", []):
             print(f"{{name}}: benchmark")
         sys.exit(0)
 
     # Filtered bencher run
+    fail_if_asked(f"run {{side}} {{pkg}}/{{target}}")
     regex = args[-1]
     pattern = re.compile(regex)
     # Optionally key timings by the checked-out commit SHA so tests can prove
@@ -65,11 +86,10 @@ if args[:1] == ["bench"]:
                 print(f"test {{name}} ... bench: {{val:,}} ns/iter (+/- 10)")
         sys.exit(0)
 
-    key = "base" if is_base else "head"
     samples_file = os.environ["FAKE_SAMPLES_STATE"]
     with open(samples_file, "r", encoding="utf-8") as fh:
         state = json.load(fh)
-    timings = state[key]
+    timings = state[side]
     for name, values in timings.items():
         if pattern.search(name) and values:
             val = values.pop(0)
@@ -81,6 +101,56 @@ if args[:1] == ["bench"]:
 sys.stderr.write(f"unexpected cargo invocation: {{args}}\\n")
 sys.exit(2)
 """
+
+
+RECORDED = Path(__file__).parent / "testdata" / "benchmark_regression"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def load_recorded(name: str) -> dict:
+    return json.loads((RECORDED / name).read_text(encoding="utf-8"))
+
+
+def metadata_for(packages: list[dict], root: Path) -> dict:
+    """`cargo metadata --no-deps` output for recorded packages, rooted at `root`."""
+    return {
+        "workspace_root": str(root),
+        "packages": [
+            {
+                "name": pkg["name"],
+                "manifest_path": str(root / pkg["dir"] / "Cargo.toml"),
+                "dependencies": [
+                    {"name": Path(dep).name, "path": str(root / dep)}
+                    for dep in pkg["path_dependencies"]
+                ],
+                "targets": [
+                    {"name": target, "kind": ["bench"]}
+                    for target in pkg["bench_targets"]
+                ],
+            }
+            for pkg in packages
+        ],
+    }
+
+
+def recorded_attribution(recorded: dict, changed: list[str]) -> br.Attribution:
+    return br.Attribution(
+        workspace=br.workspace_from_metadata(
+            metadata_for(recorded["packages"], Path("/ws"))
+        ),
+        name_to_target={
+            name: tuple(key.split("/"))
+            for key, names in recorded["bench_lists"].items()
+            for name in names
+        },
+        unlisted=(),
+        changed=tuple(changed),
+    )
+
+
+def recorded_candidates(recorded: dict) -> list[br.Candidate]:
+    current, baseline = recorded["current"], recorded["baseline"]
+    return br.find_candidates(current, baseline, 1.25, max_candidates=len(current))
 
 
 def run_git(repo: Path, *args: str) -> str:
@@ -306,6 +376,157 @@ test send_latency_ns/spsc           ... bench:           5 ns/iter (+/- 1)
         self.assertEqual([c.name for c in cands], ["c", "d"])
 
 
+class AttributionTests(unittest.TestCase):
+    def test_closure_follows_path_dependencies_of_every_kind(self):
+        packages = [
+            {"name": "app", "dir": "app", "path_dependencies": ["lib", "../outside"],
+             "bench_targets": ["b"]},
+            {"name": "lib", "dir": "lib", "path_dependencies": ["lib/macros"],
+             "bench_targets": []},
+            {"name": "macros", "dir": "lib/macros", "path_dependencies": [],
+             "bench_targets": []},
+            {"name": "other", "dir": "other", "path_dependencies": [],
+             "bench_targets": []},
+        ]
+        workspace = br.workspace_from_metadata(metadata_for(packages, Path("/ws")))
+        self.assertEqual(
+            workspace.closure["app"], {"app", "lib", "lib/macros", "../outside"}
+        )
+        self.assertEqual(workspace.closure["other"], {"other"})
+        self.assertEqual(workspace.bench_targets, (("app", "b"),))
+
+    def test_attributable_change(self):
+        closure = frozenset({"actor-scheduler", "actor-scheduler-macros"})
+        cases = [
+            (["pixelflow-search/src/runtime.rs", "scripts/x.txt"], None),
+            (["actor-scheduler-extra/src/lib.rs"], None),
+            (["actor-scheduler/tests/it.rs", "actor-scheduler/README.md"], None),
+            (["actor-scheduler/benches/bench_latency.rs"],
+             "actor-scheduler/benches/bench_latency.rs"),
+            (["actor-scheduler-macros/src/lib.rs"], "actor-scheduler-macros/src/lib.rs"),
+            (["docs/a.md", "Cargo.lock"], "Cargo.lock"),
+            ([".cargo/config.toml"], ".cargo/config.toml"),
+            (["rust-toolchain.toml"], "rust-toolchain.toml"),
+        ]
+        for changed, expected in cases:
+            with self.subTest(changed=changed):
+                self.assertEqual(
+                    br.attributable_change(tuple(changed), closure), expected
+                )
+
+    def test_recorded_push_919bae79b_attributes_nothing(self):
+        recorded = load_recorded("push_919bae79b.json")
+        candidates = recorded_candidates(recorded)
+        self.assertEqual(len(candidates), 23)
+        # What the old gate did with them: the ten largest ratios, all one package.
+        old_top = candidates[: br.DEFAULT_MAX_CANDIDATES]
+        attribution = recorded_attribution(recorded, recorded["changed_files"])
+        self.assertEqual(
+            {attribution.name_to_target[c.name][0] for c in old_top},
+            {"actor-scheduler"},
+        )
+        for blamed in recorded["old_gate_confirmed"]:
+            self.assertIn(blamed["name"], [c.name for c in old_top])
+
+        triage = br.triage_candidates(candidates, attribution, br.DEFAULT_MAX_CANDIDATES)
+        self.assertEqual(triage.gated, [])
+        self.assertEqual(triage.report_only, [])
+        self.assertEqual(
+            sorted(d.candidate.name for d in triage.unmeasured),
+            sorted(c.name for c in candidates),
+        )
+        reasons = {d.reason for d in triage.unmeasured}
+        self.assertEqual(
+            reasons,
+            {
+                "the push changes no file `actor-scheduler` is built from",
+                "the push changes no file `pixelflow-ir` is built from",
+            },
+        )
+
+    def test_scheduler_push_reports_scheduler_benchmarks_without_gating(self):
+        recorded = load_recorded("push_919bae79b.json")
+        candidates = recorded_candidates(recorded)
+        attribution = recorded_attribution(recorded, ["actor-scheduler/src/lib.rs"])
+        triage = br.triage_candidates(candidates, attribution, 10)
+        self.assertEqual(triage.gated, [])
+        self.assertEqual(len(triage.report_only), 10)
+        # One slot per bench target before any target gets a second.
+        first_turn = [attribution.name_to_target[c.name] for c in triage.report_only[:4]]
+        self.assertEqual(len(set(first_turn)), 4)
+        self.assertEqual(len(triage.unmeasured), 13)
+        by_reason: dict[str, list[str]] = {}
+        for item in triage.unmeasured:
+            by_reason.setdefault(item.reason, []).append(item.candidate.name)
+        self.assertEqual(
+            sorted(by_reason["the push changes no file `pixelflow-ir` is built from"]),
+            ["traverse/dag_descendants_alloc", "traverse/dag_descendants_in_scratch_reused"],
+        )
+        self.assertEqual(len(by_reason["over the cap of 10 A/B candidates"]), 11)
+
+    def test_gated_candidates_are_not_starved_by_larger_noisy_ratios(self):
+        recorded = load_recorded("push_919bae79b.json")
+        candidates = recorded_candidates(recorded)
+        # A lockfile change can move anything, so all 23 are attributable. The
+        # two pixelflow-ir ones have the smallest ratios of the lot and the old
+        # ratio-sorted cut never reached them.
+        attribution = recorded_attribution(recorded, ["Cargo.lock"])
+        triage = br.triage_candidates(candidates, attribution, 10)
+        self.assertEqual(
+            sorted(c.name for c in triage.gated),
+            ["traverse/dag_descendants_alloc", "traverse/dag_descendants_in_scratch_reused"],
+        )
+        self.assertEqual(len(triage.report_only), 8)
+        self.assertEqual(len(triage.unmeasured), 13)
+        self.assertEqual(
+            {d.reason for d in triage.unmeasured}, {"over the cap of 10 A/B candidates"}
+        )
+        everything = triage.gated + triage.report_only + [d.candidate for d in triage.unmeasured]
+        self.assertEqual(sorted(c.name for c in everything), sorted(c.name for c in candidates))
+
+    def test_unmapped_candidate_is_unmeasured_with_a_reason(self):
+        cand = br.Candidate(name="ghost", current_ns=2.0, baseline_ns=1.0, ratio=2.0)
+        attribution = br.Attribution(
+            workspace=br.Workspace(closure={}, bench_targets=()),
+            name_to_target={},
+            unlisted=(),
+            changed=("Cargo.lock",),
+        )
+        triage = br.triage_candidates([cand], attribution, 10)
+        self.assertEqual(
+            triage.unmeasured,
+            [
+                br.Unmeasured(
+                    cand, br.Cause.EXCLUDED, "no cargo bench target lists this name"
+                )
+            ],
+        )
+
+    def test_report_only_table_matches_the_bench_files(self):
+        listed = {(e.package, e.target) for e in br.REPORT_ONLY}
+        self.assertEqual(len(listed), len(br.REPORT_ONLY), "duplicate REPORT_ONLY entry")
+        tracked = subprocess.run(
+            ["git", "ls-files", "*/benches/*.rs"],
+            cwd=REPO_ROOT, text=True, capture_output=True, check=True,
+        ).stdout.split()
+        spawning = set()
+        for rel in tracked:
+            parts = Path(rel).parts
+            if len(parts) != 3:
+                continue
+            if br.THREAD_SPAWN_MARKER in (REPO_ROOT / rel).read_text(encoding="utf-8"):
+                spawning.add((parts[0], Path(rel).stem))
+        self.assertEqual(
+            listed - spawning, set(),
+            "REPORT_ONLY names a bench file that is gone or no longer spawns threads",
+        )
+        self.assertEqual(
+            spawning - listed, set(),
+            "a bench file spawns threads; add it to REPORT_ONLY (with a name prefix "
+            "if only some of its benchmarks cross threads) so it cannot fail the gate on host noise",
+        )
+
+
 class EndToEndConfirmationTests(unittest.TestCase):
     def run_confirm_cli(
         self,
@@ -318,6 +539,9 @@ class EndToEndConfirmationTests(unittest.TestCase):
         commits: list[dict[str, str]] | None = None,
         base_ref: str = "HEAD~1",
         commit_samples_fn=None,
+        workspace: tuple[list[dict], dict[str, list[str]]] | None = None,
+        fail: list[str] | None = None,
+        time_budget_secs: str = "60",
     ) -> tuple[subprocess.CompletedProcess, dict[str, str], Path, Path]:
         repo = init_repo_with_commits(
             tmp,
@@ -360,21 +584,22 @@ class EndToEndConfirmationTests(unittest.TestCase):
         report_file = tmp / "confirmed_report.md"
         gh_output = tmp / "github_output.txt"
 
-        metadata = {
-            "packages": [
+        packages, lists = workspace or (
+            [
                 {
                     "name": "crate-a",
-                    "targets": [
-                        {"name": "bench_hot", "kind": ["bench"]},
-                        {"name": "bench_new", "kind": ["bench"]},
-                    ],
+                    "dir": "crate-a",
+                    "path_dependencies": [],
+                    "bench_targets": ["bench_hot", "bench_new"],
                 }
-            ]
-        }
-        lists = {
-            "crate-a/bench_hot": ["hot/fast", "hot/slow"],
-            "crate-a/bench_new": ["new/only_on_head"],
-        }
+            ],
+            {
+                "crate-a/bench_hot": ["hot/fast", "hot/slow"],
+                "crate-a/bench_new": ["new/only_on_head"],
+            },
+        )
+        metadata = metadata_for(packages, repo)
+        self.step_summary = tmp / "step_summary.md"
 
         env = dict(
             os.environ,
@@ -383,6 +608,7 @@ class EndToEndConfirmationTests(unittest.TestCase):
             FAKE_LISTS=json.dumps(lists),
             FAKE_SAMPLES_STATE=str(samples_state),
             FAKE_BASE_MISSING_TARGETS=json.dumps(missing_base_targets or []),
+            FAKE_FAIL=json.dumps(fail or []),
         )
         if commit_samples_fn is not None:
             env["FAKE_COMMIT_SAMPLES"] = json.dumps(commit_samples_fn(repo))
@@ -414,9 +640,11 @@ class EndToEndConfirmationTests(unittest.TestCase):
                 "--max-candidates",
                 "10",
                 "--time-budget-secs",
-                "60",
+                time_budget_secs,
                 "--report-out",
                 str(report_file),
+                "--step-summary",
+                str(self.step_summary),
                 "--github-output",
                 str(gh_output),
             ],
@@ -425,10 +653,10 @@ class EndToEndConfirmationTests(unittest.TestCase):
             capture_output=True,
             check=False,
         )
+        # A run that raised wrote no outputs.
+        output_text = gh_output.read_text(encoding="utf-8") if gh_output.exists() else ""
         outputs = dict(
-            line.split("=", 1)
-            for line in gh_output.read_text(encoding="utf-8").splitlines()
-            if "=" in line
+            line.split("=", 1) for line in output_text.splitlines() if "=" in line
         )
         return proc, outputs, report_file, repo
 
@@ -493,6 +721,12 @@ class EndToEndConfirmationTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertEqual(outputs["confirmed"], "false")
+            # Nothing broke: there is no base to compare a new target with.
+            self.assertEqual(outputs["measurement_failures"], "0")
+            self.assertRegex(
+                self.step_summary.read_text("utf-8"),
+                r"\| the base \w{8} has no bench target `crate-a/bench_new` \|",
+            )
             self.assertFalse(report_file.exists())
 
     def test_two_commit_push_runtime_then_docs_compares_against_before_sha(self):
@@ -551,6 +785,128 @@ class EndToEndConfirmationTests(unittest.TestCase):
             self.assertTrue(report_file.exists())
             self.assertIn("falling back to HEAD~1", proc.stderr)
 
+    def bencher_lines(self, results: dict[str, float]) -> str:
+        return "".join(
+            f"test {name} ... bench: {int(value)} ns/iter (+/- 1)\n"
+            for name, value in results.items()
+        )
+
+    def test_recorded_push_919bae79b_reports_no_regression(self):
+        recorded = load_recorded("push_919bae79b.json")
+        # A/B samples that reproduce what the old gate measured: were either
+        # benchmark run, it would be "confirmed" again.
+        head = {r["name"]: [r["head_median_ns"]] * 3 for r in recorded["old_gate_confirmed"]}
+        base = {r["name"]: [r["base_median_ns"]] * 3 for r in recorded["old_gate_confirmed"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, outputs, report_file, _ = self.run_confirm_cli(
+                Path(tmp),
+                current_output=self.bencher_lines(recorded["current"]),
+                baseline_benches=[
+                    {"name": name, "value": value}
+                    for name, value in recorded["baseline"].items()
+                ],
+                head_timings=head,
+                base_timings=base,
+                commits=[
+                    {path: "before\n" for path in recorded["changed_files"]},
+                    {path: "after\n" for path in recorded["changed_files"]},
+                ],
+                workspace=(recorded["packages"], recorded["bench_lists"]),
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(outputs["candidates"], "23")
+            self.assertEqual(outputs["attributable"], "0")
+            self.assertEqual(outputs["confirmed"], "false")
+            self.assertEqual(outputs["confirmed_count"], "0")
+            self.assertEqual(outputs["report_only_count"], "0")
+            self.assertFalse(report_file.exists())
+            self.assertNotIn("[A/B round", proc.stderr)
+            dropped = [l for l in proc.stderr.splitlines() if l.startswith("not measured: ")]
+            self.assertEqual(len(dropped), 23)
+            self.assertIn(
+                "not measured: mixed_lanes_10k_each (3.85x): the push changes no "
+                "file `actor-scheduler` is built from",
+                dropped,
+            )
+            summary = self.step_summary.read_text(encoding="utf-8")
+            self.assertIn("not measured: **23**, of which **0**", summary)
+            self.assertIn("`control_latency_under_data_flood`", summary)
+
+    def test_scheduler_benchmark_over_threshold_is_reported_and_does_not_fail(self):
+        recorded = load_recorded("push_919bae79b.json")
+        name = "mixed_lanes_10k_each"
+        current = dict(recorded["baseline"])
+        current[name] = recorded["current"][name]
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, outputs, report_file, _ = self.run_confirm_cli(
+                Path(tmp),
+                current_output=self.bencher_lines(current),
+                baseline_benches=[
+                    {"name": n, "value": v} for n, v in recorded["baseline"].items()
+                ],
+                head_timings={name: [3330718, 3400000, 3100000]},
+                base_timings={name: [2199367, 2100000, 2300000]},
+                commits=[
+                    {"actor-scheduler/src/lib.rs": "before\n"},
+                    {"actor-scheduler/src/lib.rs": "after\n"},
+                ],
+                workspace=(recorded["packages"], recorded["bench_lists"]),
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(outputs["candidates"], "1")
+            self.assertEqual(outputs["attributable"], "1")
+            self.assertEqual(outputs["confirmed"], "false")
+            self.assertEqual(outputs["report_only_count"], "1")
+            # The issue step posts this file.
+            report = report_file.read_text(encoding="utf-8")
+            self.assertTrue(report.startswith("Reported only, not gating"), report)
+            self.assertIn("| `mixed_lanes_10k_each` |", report)
+            self.assertIn("[A/B round 3/3] actor-scheduler/bench_throughput", proc.stderr)
+            self.assertIn(
+                "samples (HEAD/base per round): mixed_lanes_10k_each: "
+                "3,330,718/2,199,367=1.51x, 3,400,000/2,100,000=1.62x, "
+                "3,100,000/2,300,000=1.35x",
+                proc.stderr,
+            )
+            self.assertIn("reported only, not gating: mixed_lanes_10k_each (1.51x", proc.stderr)
+            self.assertIn("Reported only, not gating", self.step_summary.read_text("utf-8"))
+
+    def test_candidate_outside_the_pushs_packages_is_logged_beside_a_confirmed_one(self):
+        packages = [
+            {"name": "crate-a", "dir": "crate-a", "path_dependencies": [],
+             "bench_targets": ["bench_hot"]},
+            {"name": "crate-b", "dir": "crate-b", "path_dependencies": [],
+             "bench_targets": ["bench_cold"]},
+        ]
+        lists = {"crate-a/bench_hot": ["hot/slow"], "crate-b/bench_cold": ["cold/noisy"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, outputs, report_file, _ = self.run_confirm_cli(
+                Path(tmp),
+                current_output=(
+                    "test hot/slow ... bench: 1,650 ns/iter (+/- 10)\n"
+                    "test cold/noisy ... bench: 9,000 ns/iter (+/- 10)\n"
+                ),
+                baseline_benches=[
+                    {"name": "hot/slow", "value": 1000},
+                    {"name": "cold/noisy", "value": 1000},
+                ],
+                head_timings={"hot/slow": [1600] * 3, "cold/noisy": [9000] * 3},
+                base_timings={"hot/slow": [1000] * 3, "cold/noisy": [1000] * 3},
+                workspace=(packages, lists),
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(outputs["candidates"], "2")
+            self.assertEqual(outputs["attributable"], "1")
+            self.assertEqual(outputs["confirmed_count"], "1")
+            report = report_file.read_text(encoding="utf-8")
+            self.assertIn("| `hot/slow` |", report)
+            self.assertIn(
+                "| `cold/noisy` | +800.0% (9.00x) | the push changes no file "
+                "`crate-b` is built from |",
+                report,
+            )
+            self.assertNotIn("crate-b/bench_cold", proc.stderr)
+
     def test_missing_before_sha_and_no_parent_skips_ab_gracefully(self):
         with tempfile.TemporaryDirectory() as tmp:
             proc, outputs, report_file, _ = self.run_confirm_cli(
@@ -565,6 +921,124 @@ class EndToEndConfirmationTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertEqual(outputs["confirmed"], "false")
             self.assertFalse(report_file.exists())
+            self.assertIn(
+                "| `hot/slow` | +65.0% (1.65x) | the push has no earlier commit",
+                self.step_summary.read_text("utf-8"),
+            )
+
+    def test_every_failed_measurement_is_listed_with_its_reason(self):
+        cases = [
+            (["build base crate-a/bench_hot"], "60",
+             r"building `crate-a/bench_hot` failed on the base \w{8}"),
+            (["run head crate-a/bench_hot"], "60", r"`cargo bench` failed on HEAD"),
+            (["run base crate-a/bench_hot"], "60",
+             r"`cargo bench` failed on the base \w{8}"),
+            (["list head crate-a/bench_hot"], "60",
+             r"its bench target is unknown: `cargo bench -- --list` failed on HEAD "
+             r"for `crate-a/bench_hot`"),
+            (["metadata base"], "60",
+             r"the base \w{8} could not be set up: `cargo metadata` failed \(exit 101\)"),
+            ([], "0", r"the A/B time budget of 0s ran out first"),
+        ]
+        for fail, budget, reason in cases:
+            with self.subTest(fail=fail, budget=budget), tempfile.TemporaryDirectory() as tmp:
+                proc, outputs, report_file, _ = self.run_confirm_cli(
+                    Path(tmp),
+                    current_output="test hot/slow ... bench: 1,650 ns/iter (+/- 10)\n",
+                    baseline_benches=[{"name": "hot/slow", "value": 1000}],
+                    head_timings={"hot/slow": [1600] * 3},
+                    base_timings={"hot/slow": [1000] * 3},
+                    fail=fail,
+                    time_budget_secs=budget,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertEqual(outputs["measurement_failures"], "1")
+                self.assertEqual(outputs["confirmed"], "false")
+                self.assertFalse(report_file.exists())
+                self.assertRegex(
+                    self.step_summary.read_text("utf-8"),
+                    r"\| `hot/slow` \| \+65\.0% \(1\.65x\) \| \*\*failed:\*\* " + reason + r" \|",
+                )
+                self.assertRegex(proc.stderr, r"not measured: hot/slow \(1\.65x\): " + reason)
+
+    def test_benchmark_without_a_result_on_one_side_is_listed(self):
+        cases = [
+            ({}, {"hot/slow": [1000] * 3}, "1", "printed no result on HEAD"),
+            ({"hot/slow": [1600] * 3}, {}, "0", "does not have this benchmark"),
+            ({"hot/slow": [1600] * 3}, {"hot/slow": [0] * 3}, "0", "reads 0 ns/iter"),
+        ]
+        for head, base, failures, reason in cases:
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
+                proc, outputs, _, _ = self.run_confirm_cli(
+                    Path(tmp),
+                    current_output="test hot/slow ... bench: 1,650 ns/iter (+/- 10)\n",
+                    baseline_benches=[{"name": "hot/slow", "value": 1000}],
+                    head_timings=head,
+                    base_timings=base,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertEqual(outputs["measurement_failures"], failures)
+                self.assertIn(reason, self.step_summary.read_text("utf-8"))
+
+    def test_failed_measurement_is_in_the_report_of_a_confirmed_regression(self):
+        packages = [
+            {"name": "crate-a", "dir": "crate-a", "path_dependencies": [],
+             "bench_targets": ["bench_hot", "bench_broken"]},
+        ]
+        lists = {"crate-a/bench_hot": ["hot/slow"], "crate-a/bench_broken": ["broken"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, outputs, report_file, _ = self.run_confirm_cli(
+                Path(tmp),
+                current_output=(
+                    "test hot/slow ... bench: 1,650 ns/iter (+/- 10)\n"
+                    "test broken ... bench: 2,000 ns/iter (+/- 10)\n"
+                ),
+                baseline_benches=[
+                    {"name": "hot/slow", "value": 1000}, {"name": "broken", "value": 1000},
+                ],
+                head_timings={"hot/slow": [1600] * 3},
+                base_timings={"hot/slow": [1000] * 3},
+                workspace=(packages, lists),
+                fail=["run head crate-a/bench_broken"],
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(outputs["confirmed_count"], "1")
+            self.assertEqual(outputs["measurement_failures"], "1")
+            self.assertIn(
+                "| `broken` | +100.0% (2.00x) | **failed:** `cargo bench` failed on HEAD |",
+                report_file.read_text("utf-8"),
+            )
+
+    def test_failure_to_attribute_fails_the_step_and_lists_every_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, outputs, report_file, _ = self.run_confirm_cli(
+                Path(tmp),
+                current_output="test hot/slow ... bench: 1,650 ns/iter (+/- 10)\n",
+                baseline_benches=[{"name": "hot/slow", "value": 1000}],
+                head_timings={},
+                base_timings={},
+                fail=["metadata head"],
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(outputs, {})
+            self.assertFalse(report_file.exists())
+            self.assertIn("fake failure of metadata head", proc.stderr)
+            self.assertIn(
+                "| `hot/slow` | +65.0% (1.65x) | **failed:** `cargo metadata` failed (exit 101) |",
+                self.step_summary.read_text("utf-8"),
+            )
+
+    def test_undiffable_push_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_repo_with_commits(Path(tmp), [{"crate-a/src/lib.rs": "\n"}])
+            with self.assertRaisesRegex(RuntimeError, r"cannot diff ffffffff\.\.HEAD"):
+                br.load_attribution(repo, "f" * 40, {"hot/slow"})
+
+    def test_worktree_failure_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_repo_with_commits(Path(tmp), [{"crate-a/src/lib.rs": "\n"}])
+            with self.assertRaisesRegex(RuntimeError, "git worktree add"):
+                br.add_worktree(repo, Path(tmp) / "wt", "f" * 40)
 
 
 FAKE_GH = """#!{python}
@@ -578,6 +1052,11 @@ if args[:2] == ["label", "create"]:
     sys.exit(0)
 if args[:2] == ["issue", "list"]:
     print(os.environ.get("FAKE_EXISTING", ""))
+    sys.exit(0)
+if args[:2] == ["issue", "edit"]:
+    sys.exit(0)
+if args[:2] == ["issue", "view"] and "title" in args:
+    print(os.environ["FAKE_ISSUE_TITLE"])
     sys.exit(0)
 if args[:2] == ["issue", "view"]:
     print(os.environ.get("FAKE_ISSUE_BODY", ""))
@@ -623,6 +1102,8 @@ class WorkflowIssueDedupTests(unittest.TestCase):
         existing: str,
         issue_body: str = "",
         comments: str = "",
+        confirmed: str = "true",
+        issue_title: str = "Performance regression detected on main (abc1234)",
     ) -> tuple[subprocess.CompletedProcess, str, str]:
         repo = init_repo_with_commits(tmp, [{"src/lib.rs": "pub fn x() {}\n"}])
         bin_dir = tmp / "fake-gh-bin"
@@ -646,6 +1127,8 @@ class WorkflowIssueDedupTests(unittest.TestCase):
             FAKE_EXISTING=existing,
             FAKE_ISSUE_BODY=issue_body,
             FAKE_COMMENTS=comments,
+            FAKE_ISSUE_TITLE=issue_title,
+            CONFIRMED=confirmed,
         )
         script = self._extract_issue_step_script(full_sha)
         proc = subprocess.run(
@@ -700,6 +1183,68 @@ class WorkflowIssueDedupTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertIn("issue create", log)
             self.assertIn(marker, body)
+
+    def test_report_only_slowdown_is_posted_and_labelled(self):
+        full_sha = "a" * 40
+        marker = f"<!-- benchmark-report-only-sha:{full_sha} -->"
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, log, body = self._run_issue_step(
+                Path(tmp), full_sha, existing="", confirmed="false"
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("issue create --title Report-only benchmark slowdown", log)
+            self.assertIn(marker, body)
+            self.assertIn("### Report-only benchmark slowdown (not a confirmed", body)
+            self.assertNotIn("revert", body)
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, log, _ = self._run_issue_step(
+                Path(tmp), full_sha, existing="1498", confirmed="false"
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("issue comment 1498", log)
+            self.assertNotIn("issue create", log)
+            self.assertNotIn("issue edit", log)
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, log, _ = self._run_issue_step(
+                Path(tmp), full_sha, existing="1498", comments=marker, confirmed="false"
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertNotIn("issue comment", log)
+
+    def test_confirmed_regression_retitles_a_report_only_issue(self):
+        full_sha = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, log, _ = self._run_issue_step(
+                Path(tmp),
+                full_sha,
+                existing="1498",
+                comments=f"<!-- benchmark-report-only-sha:{full_sha} -->",
+                issue_title="Report-only benchmark slowdown on main (abc1234)",
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("issue comment 1498", log)
+            self.assertIn("issue edit 1498 --title Performance regression", log)
+
+    def test_workflow_reads_the_outputs(self):
+        wf = (REPO_ROOT / ".github/workflows/benchmark_regression.yaml").read_text("utf-8")
+
+        def condition(step: str) -> str:
+            after = wf[wf.index(f"      - name: {step}\n"):]
+            return after.split("        if: ", 1)[1].split("\n", 1)[0]
+
+        prefix = "steps.scope.outputs.skip_benchmarks != 'true' && "
+        out = "steps.ab_confirm.outputs."
+        self.assertEqual(
+            condition("Open performance regression issue"),
+            f"{prefix}({out}confirmed == 'true' || {out}report_only_count > 0)",
+        )
+        self.assertEqual(
+            condition("Fail on confirmed regression"), f"{prefix}{out}confirmed == 'true'"
+        )
+        self.assertEqual(
+            condition("Fail on candidates that could not be measured"),
+            f"{prefix}{out}measurement_failures > 0",
+        )
 
 
 if __name__ == "__main__":

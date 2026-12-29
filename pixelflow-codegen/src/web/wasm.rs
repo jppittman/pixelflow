@@ -3,7 +3,7 @@
 use crate::{
     CompileError,
     pass::Pass,
-    program::{BinaryOp, CompareOp, IfArm, Scope, ShiftOp, UnaryOp},
+    program::{BinaryOp, CompareOp, Comparison, IfArm, Relation, Scope, ShiftOp, UnaryOp},
     schedule::{Native, schedule_for_batches},
     selection::{Count, LaneOp, LoopHeader, LoopScope, Select, Selection},
 };
@@ -104,6 +104,8 @@ pub(crate) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
         .with_op(OpKind::UAddSat, 3)
         .with_op(OpKind::BitMatXor, 40)
         .with_op(OpKind::BitMatOr, 12)
+        // `f32x4.sub` + `f32x4.abs`, and two `f32x4.abs` + a comparison.
+        .with_absolute_fusions_as_steps()
         .with_branch_cycles(16)
         .with_guard_edge_min_work(0);
 
@@ -442,31 +444,41 @@ impl Code {
         self.binary(first, second, op);
     }
     fn compare(&mut self, op: CompareOp, a: Lane, b: Lane) {
-        let (first, second, op) = if self.is_just_saved(b.local()) {
-            let flipped = match op {
-                CompareOp::Eq => CompareOp::Eq,
-                CompareOp::Ne => CompareOp::Ne,
-                CompareOp::Lt => CompareOp::Gt,
-                CompareOp::Le => CompareOp::Ge,
-                CompareOp::Gt => CompareOp::Lt,
-                CompareOp::Ge => CompareOp::Le,
+        let instruction = |relation| match relation {
+            Relation::Eq => F32x4Eq,
+            Relation::Ne => F32x4Ne,
+            Relation::Lt => F32x4Lt,
+            Relation::Le => F32x4Le,
+            Relation::Gt => F32x4Gt,
+            Relation::Ge => F32x4Ge,
+        };
+        let relation = match op.comparison() {
+            // Wasm has no comparison of magnitudes, so one is its meaning:
+            // each operand's absolute value, then the relation.
+            Comparison::Magnitudes(inequality) => {
+                for lane in [a, b] {
+                    self.push(LocalGet(lane.local()));
+                    self.push(F32x4Abs);
+                }
+                self.push(instruction(inequality.into()));
+                return;
+            }
+            Comparison::Values(relation) => relation,
+        };
+        let (first, second, relation) = if self.is_just_saved(b.local()) {
+            let flipped = match relation {
+                Relation::Eq => Relation::Eq,
+                Relation::Ne => Relation::Ne,
+                Relation::Lt => Relation::Gt,
+                Relation::Le => Relation::Ge,
+                Relation::Gt => Relation::Lt,
+                Relation::Ge => Relation::Le,
             };
             (b, a, flipped)
         } else {
-            (a, b, op)
+            (a, b, relation)
         };
-        self.binary(
-            first,
-            second,
-            match op {
-                CompareOp::Eq => F32x4Eq,
-                CompareOp::Ne => F32x4Ne,
-                CompareOp::Lt => F32x4Lt,
-                CompareOp::Le => F32x4Le,
-                CompareOp::Gt => F32x4Gt,
-                CompareOp::Ge => F32x4Ge,
-            },
-        );
+        self.binary(first, second, instruction(relation));
     }
     fn read(&mut self, address: Address, index: Lane, width: u8) {
         let Address::Table { base, last } = address else {
@@ -686,6 +698,11 @@ impl Selection for Simd<'_> {
                 match op {
                     BinaryOp::Add => c.commutative(a, b, F32x4Add),
                     BinaryOp::Sub => c.binary(a, b, F32x4Sub),
+                    // No instruction: the difference, then its magnitude.
+                    BinaryOp::AbsDiff => {
+                        c.binary(a, b, F32x4Sub);
+                        c.push(F32x4Abs);
+                    }
                     BinaryOp::Mul => c.commutative(a, b, F32x4Mul),
                     BinaryOp::Div => c.binary(a, b, F32x4Div),
                     BinaryOp::Min => c.binary(
@@ -816,6 +833,7 @@ impl Selection for Simd<'_> {
             }
             LaneOp::Uniform { base, element } => c.uniform(self.abi, base, element)?,
             LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
+            LaneOp::Dot(..) => crate::selection::not_native("a byte dot product"),
             LaneOp::MatrixRows { .. }
             | LaneOp::MatrixProduct { .. }
             | LaneOp::LanewiseMatrixProduct { .. } => {

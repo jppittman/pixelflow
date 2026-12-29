@@ -1,168 +1,11 @@
-//! Budget-limited saturation with instrumentation.
+//! Deterministic saturation budget presets.
 //!
-//! This module provides depth-limited saturation for training data generation.
-//! The key insight from Stockfish-style training: we want NNUE to predict
-//! "what's achievable within budget", not the theoretical optimum.
-
-#[cfg(feature = "native-api")]
-use rustc_hash::FxHashMap as HashMap;
+//! This module defines [`SaturationConfig`] and [`InputSize`] for sizing
+//! deterministic saturation runs.
 
 use super::decision::{Evaluator, Exploration, Site, Tier, allowance, size};
 #[cfg(feature = "native-api")]
-use super::graph::{Limits, Saturation, SaturationStop};
-#[cfg(feature = "native-api")]
-use super::rules::RuleId;
-
-/// Result of a budget-limited saturation run.
-///
-/// This captures everything needed for training data generation:
-/// - How much work was done (iterations, unions)
-/// - Whether saturation completed or was cut off
-/// - E-graph size before and after
-#[derive(Clone, Debug)]
-#[cfg(feature = "native-api")]
-pub struct SaturationResult {
-    /// Number of iterations completed.
-    pub iterations: usize,
-
-    /// Total unions performed across all iterations.
-    pub total_unions: usize,
-
-    /// Whether saturation completed (no more changes) before budget
-    /// exhausted. Exactly `stop == SaturationStop::Quiesced` — the same
-    /// decision the loop made, never a second opinion derived from the
-    /// counters (`iterations < max_iterations` is true of a class-cap and a
-    /// timeout break too).
-    pub saturated: bool,
-
-    /// Number of e-classes before saturation.
-    pub classes_before: usize,
-
-    /// Number of e-classes after saturation.
-    pub classes_after: usize,
-
-    /// Rule match counts by rule name.
-    /// Rule match counts, keyed by stable rule identity.
-    ///
-    /// Was keyed by `Rewrite::name()`, which is a *family* name: all four
-    /// `Commutative` instances answered to `"commutative"` and landed in one
-    /// bucket, so every per-rule number derived from this map was wrong by
-    /// aggregation. [`RuleId`] is per instance.
-    pub rule_matches: HashMap<RuleId, usize>,
-
-    /// The rewrite budget that was used.
-    pub budget: usize,
-
-    /// The rest of the budget triple this run was given (`budget` is its
-    /// `max_iterations`) — recorded on the result so an observer of the run
-    /// (the `saturation-telemetry` feature) reads the limits that actually
-    /// applied instead of re-deriving them from `node_count`.
-    pub max_minted: usize,
-    pub hard_timeout: std::time::Duration,
-
-    /// Which condition ended the run — read off `Saturation::saturate_with_limits`'s
-    /// own stopping decision, not inferred from the counts above (those can
-    /// tie: a class-cap or timeout break can leave `iterations <
-    /// max_iterations` exactly like a quiesced run).
-    pub stop: SaturationStop,
-}
-
-#[cfg(feature = "native-api")]
-impl SaturationResult {
-    /// Calculate the improvement ratio (how much the e-graph grew).
-    #[must_use]
-    pub fn growth_ratio(&self) -> f64 {
-        if self.classes_before == 0 {
-            1.0
-        } else {
-            self.classes_after as f64 / self.classes_before as f64
-        }
-    }
-
-    /// Whether the budget was exhausted (saturation was cut off).
-    #[must_use]
-    pub fn budget_exhausted(&self) -> bool {
-        !self.saturated && self.iterations >= self.budget
-    }
-}
-
-/// Run saturation with a budget limit, returning detailed statistics.
-///
-/// This is the teacher for Stockfish-style training: it runs full saturation
-/// (up to the budget) and records what cost was achievable.
-///
-/// # Arguments
-///
-/// * `egraph` - The e-graph to saturate (mutated in place)
-/// * `max_iterations` - Maximum number of saturation iterations (rewrite budget)
-///
-/// # Returns
-///
-/// A `SaturationResult` containing statistics about the saturation run.
-///
-/// # Example
-///
-/// ```
-/// use pixelflow_search::egraph::native::{ENode, Optimizer, SaturationStop, saturate_with_budget};
-/// use pixelflow_ir::OpKind;
-///
-/// let mut eg = Optimizer::production().egraph(); // carries the rule set
-/// let x = eg.add(ENode::Var(0));
-/// let sum = eg.add(ENode::apply(OpKind::Add, &[x, x]));
-/// let result = saturate_with_budget(&mut eg, 100);
-/// assert_eq!(result.saturated, result.stop == SaturationStop::Quiesced);
-/// ```
-#[cfg(feature = "native-api")]
-pub fn saturate_with_budget(egraph: &mut Saturation, max_iterations: usize) -> SaturationResult {
-    saturate_with_full_budget(
-        egraph,
-        max_iterations,
-        10_000,
-        std::time::Duration::from_secs(5),
-    )
-}
-
-/// Run saturation with budget, class, and time limits.
-///
-/// Unlike `saturate_with_budget`, this gives full control over safety limits.
-/// The e-graph stops growing when ANY limit is reached.
-#[cfg(feature = "native-api")]
-pub fn saturate_with_full_budget(
-    egraph: &mut Saturation,
-    max_iterations: usize,
-    max_minted: usize,
-    timeout: std::time::Duration,
-) -> SaturationResult {
-    let classes_before = egraph.num_classes();
-    // The result reports this call's matches, so start from none.
-    drop(egraph.take_match_counts());
-
-    // One call drives the entire multi-round run — the loop that decides
-    // when to stop (timeout, class limit, or convergence) lives exactly
-    // once, in `Saturation::saturate_with_limits`
-    // (docs/archive/plans/2026-08-17-cost-model-domain.md, J11). This module
-    // previously re-decided the same stopping conditions in a second,
-    // hand-rolled outer loop that drove the e-graph one round at a time —
-    // the duplicate-loop drift the domain model doc calls out by name.
-    let stats = egraph.saturate_with_limits(max_iterations, max_minted, timeout);
-
-    let saturated = stats.stop == SaturationStop::Quiesced;
-    let classes_after = egraph.num_classes();
-    let rule_matches = egraph.take_match_counts();
-
-    SaturationResult {
-        iterations: stats.iterations,
-        total_unions: stats.total_unions,
-        saturated,
-        classes_before,
-        classes_after,
-        rule_matches,
-        budget: max_iterations,
-        max_minted,
-        hard_timeout: timeout,
-        stop: stats.stop,
-    }
-}
+use super::graph::{Limits, Saturation};
 
 // ============================================================================
 // Saturation budget presets — the compile-time policy shared by every caller
@@ -170,7 +13,7 @@ pub fn saturate_with_full_budget(
 
 /// Safety limits for one saturation run, chess-clock style: several
 /// independent limits, any one tripping ends the run. This is the policy
-/// knob; [`saturate_with_full_budget`] is the mechanism both the AOT macro
+/// knob; [`Saturation::saturate_budgeted`] is the mechanism both the AOT macro
 /// tier (`pixelflow-compiler`) and the runtime tier
 /// ([`crate::runtime::optimize_runtime`]) drive with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,11 +32,9 @@ pub struct SaturationConfig {
     pub max_applications: u64,
     /// Wall-clock **assertion**, not a budget dimension: exceeding it is a
     /// bug in the budget (or the ceiling), so [`Optimizer::hard_ceiling`]
-    /// panics rather than silently truncating and reporting success — which
-    /// is what the old `hard_timeout` did when passed into
-    /// [`Saturation::saturate_with_limits`]. Named `safety_ceiling` rather than
-    /// `hard_timeout` to make that distinction unmissable at every call
-    /// site.
+    /// panics rather than silently truncating and reporting success. Named
+    /// `safety_ceiling` rather than `hard_timeout` to make that distinction
+    /// unmissable at every call site.
     ///
     /// [`Optimizer::hard_ceiling`]: super::optimizer::Optimizer::hard_ceiling
     pub safety_ceiling: std::time::Duration,
@@ -353,9 +194,7 @@ impl SaturationConfig {
     /// deadline would make the stop reason a function of machine load.
     /// `safety_ceiling` is not spent here (a harness that wants to assert on
     /// elapsed time does so around the call), and neither is
-    /// `max_applications`, which no caller of this method wants. A run that
-    /// is to be cut by a wall clock says so by calling
-    /// [`Saturation::saturate_with_limits`] itself.
+    /// `max_applications`, which no caller of this method wants.
     pub fn run(&self, egraph: &mut Saturation) -> super::graph::SaturationStats {
         egraph.saturate_budgeted(Limits {
             iterations: self.max_iterations,
@@ -534,12 +373,13 @@ mod tests {
         let x = eg.add(ENode::Var(0));
         let zero = eg.add(ENode::constant(0.0));
         let _sum = eg.add(ENode::apply(OpKind::Add, &[x, zero]));
+        let classes_before = eg.num_classes();
 
-        let result = saturate_with_budget(&mut eg, 10);
+        let stats = SaturationConfig::compatibility(10).run(&mut eg);
 
         // Should saturate quickly for simple expression
-        assert!(result.iterations <= 10);
-        assert!(result.classes_after >= result.classes_before);
+        assert!(stats.iterations <= 10);
+        assert!(eg.num_classes() >= classes_before);
     }
 
     #[test]
@@ -553,28 +393,9 @@ mod tests {
         let _sub = eg.add(ENode::apply(OpKind::Sub, &[add, y]));
 
         // Very small budget - may not saturate
-        let result = saturate_with_budget(&mut eg, 1);
+        let stats = SaturationConfig::compatibility(1).run(&mut eg);
 
-        assert_eq!(result.budget, 1);
-        assert!(result.iterations <= 1);
-    }
-
-    #[test]
-    fn saturation_result_growth_ratio() {
-        let result = SaturationResult {
-            iterations: 5,
-            total_unions: 10,
-            saturated: true,
-            classes_before: 10,
-            classes_after: 15,
-            rule_matches: HashMap::default(),
-            budget: 100,
-            max_minted: 10_000,
-            hard_timeout: std::time::Duration::from_millis(500),
-            stop: SaturationStop::Quiesced,
-        };
-
-        assert!((result.growth_ratio() - 1.5).abs() < 0.01);
+        assert!(stats.iterations <= 1);
     }
 
     #[test]

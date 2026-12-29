@@ -16,7 +16,7 @@ pub fn tier_name(node_count: usize) -> &'static str {
 /// A positive cost against a free (0-cost) reference is unboundedly worse,
 /// never 0%.
 #[must_use]
-pub fn loss_pct(cost_b: usize, cost_4b: usize) -> f64 {
+pub fn loss_pct(cost_b: u64, cost_4b: u64) -> f64 {
     if cost_4b == 0 {
         if cost_b == 0 { 0.0 } else { f64::INFINITY }
     } else {
@@ -32,7 +32,6 @@ pub fn stop_name(stop: SaturationStop) -> &'static str {
         SaturationStop::ApplicationBudget => "app_budget",
         SaturationStop::MintedCap => "class_cap",
         SaturationStop::IterationCeiling => "iteration_ceiling",
-        SaturationStop::Timeout => "timeout",
     }
 }
 
@@ -65,6 +64,5 @@ mod tests {
             stop_name(SaturationStop::IterationCeiling),
             "iteration_ceiling"
         );
-        assert_eq!(stop_name(SaturationStop::Timeout), "timeout");
     }
 }

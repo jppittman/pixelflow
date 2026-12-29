@@ -155,6 +155,10 @@ pub(in crate::emit) enum Alu {
     /// `tbl dst.16b, {a.16b}, b.16b`: each byte of `b` replaced by that byte
     /// of `a`, or zero for an index past fifteen.
     Tbl = 0x4E00_0000,
+    /// `sdot dst.4s, a.16b, b.16b`: signed byte dot product (FEAT_DotProd).
+    Sdot = 0x4E80_9400,
+    /// `udot dst.4s, a.16b, b.16b`: unsigned byte dot product (FEAT_DotProd).
+    Udot = 0x6E80_9400,
 }
 
 /// One-source vector operations: `dst = f(src)` across all lanes. The
@@ -174,8 +178,8 @@ pub(in crate::emit) enum Lanewise {
     Frintm = 0x4E21_9800,
     /// Ceil.
     Frintp = 0x4EA1_8800,
-    /// Round, ties away.
-    Frinta = 0x6E21_8800,
+    /// Round, ties to even.
+    Frintn = 0x4E21_8800,
     Frsqrte = 0x6EA1_D800,
     Frecpe = 0x4EA1_D800,
     /// Float to signed int32.
@@ -502,6 +506,71 @@ pub(super) const FMUL_ELEM_4S: u32 = 0x4F80_9000;
 pub(super) const FMLA_ELEM_4S: u32 = 0x4F80_1000;
 /// `fmls vd.4s, vn.4s, vm.s[i]`: register and `H:L` fields clear.
 pub(super) const FMLS_ELEM_4S: u32 = 0x4F80_5000;
+
+/// Paired signed-offset load/store opcodes (`[base, #imm7 * unit]`).
+/// The discriminant is the instruction word with `imm7`, `Rt2`, `Rn`, and `Rt` clear.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(in crate::emit) enum PairOp {
+    StpQ = 0xAD00_0000,
+    LdpQ = 0xAD40_0000,
+    StpX = 0xA900_0000,
+    LdpX = 0xA940_0000,
+    StpD = 0x6D00_0000,
+    LdpD = 0x6D40_0000,
+}
+
+/// Unsigned scaled-immediate load/store opcodes (`[base, #imm12 * unit]`).
+/// The discriminant is the instruction word with `imm12`, `Rn`, and `Rt` clear.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(in crate::emit) enum SingleOp {
+    StrQ = 0x3D80_0000,
+    LdrQ = 0x3DC0_0000,
+    StrX = 0xF900_0000,
+    LdrX = 0xF940_0000,
+    StrD = 0xFD00_0000,
+    LdrD = 0xFD40_0000,
+}
+
+/// Base register and unsigned scaled 7-bit slot offset for `stp`/`ldp`.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct PairBase {
+    pub(super) rn: u32,
+    pub(super) slot: u32,
+}
+
+/// Base register and unsigned scaled 12-bit slot offset for `str`/`ldr`.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct SingleBase {
+    pub(super) rn: u32,
+    pub(super) slot: Imm12,
+}
+
+/// Encode a paired load/store `stp`/`ldp t1, t2, [rn, #slot * unit]` with an
+/// unsigned 7-bit scaled slot offset (`0..=63`).
+///
+/// # Panics
+///
+/// If `base.slot > 63` (bit 6 would set the sign bit of signed `imm7`).
+pub(super) fn encode_pair(op: PairOp, [first, second]: [u32; 2], base: PairBase) -> u32 {
+    assert!(
+        first < 32 && second < 32,
+        "paired transfer registers must be < 32, got ({first}, {second})"
+    );
+    assert!(
+        base.slot <= 63,
+        "paired transfer imm7 holds at most 63 unsigned slots, not {}",
+        base.slot
+    );
+    op as u32 | (base.slot << 15) | (second << 10) | base.rn | first
+}
+
+/// Encode an unsigned scaled-immediate load/store `str`/`ldr rt, [rn, #imm12 * unit]`.
+pub(super) fn encode_single(op: SingleOp, reg: u32, base: SingleBase) -> u32 {
+    assert!(reg < 32, "single transfer register must be < 32, got {reg}");
+    op as u32 | (base.slot.bits() << 10) | base.rn | reg
+}
 
 /// Bytes moved by a `q` (128-bit vector) access — also the scale of its offset.
 pub(super) const Q_BYTES: u32 = 16;

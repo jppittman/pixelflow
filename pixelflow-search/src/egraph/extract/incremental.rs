@@ -440,7 +440,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
         let graph = self.problem.graph();
         let root = graph.root_live();
         let (before, _) = self.best[root].expect("settled root");
-        if before.cost.prior() == usize::MAX || choice.live() == root {
+        if before.cost.prior() == u64::MAX || choice.live() == root {
             return None;
         }
         let boundary = panel

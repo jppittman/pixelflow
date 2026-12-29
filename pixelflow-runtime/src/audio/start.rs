@@ -31,12 +31,12 @@ pub(super) fn set_rate(arguments: &mut UniformBlock, rate: NonZeroU32) {
 
 /// A whole number of samples. Integers add exactly in any order, so where a
 /// pull begins cannot round a sample's time.
-fn count(samples: &Kernel) -> Int {
+pub(super) fn count(samples: &Kernel) -> Int {
     samples.trunc_to_int().int()
 }
 
 /// Set `argument`, unless the compiled signal has no use for it.
-fn bind(arguments: &mut UniformBlock, argument: Uniform, value: f32) {
+pub(super) fn bind(arguments: &mut UniformBlock, argument: Uniform, value: f32) {
     match arguments.set(argument, value) {
         Ok(()) | Err(WrongArguments::Unknown(_)) => {}
         Err(refused) => panic!("{refused}"),

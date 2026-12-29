@@ -37,11 +37,8 @@ impl PlatformOps for MockOps {
     }
 
     fn handle_data(&mut self, msg: DisplayData, _out: &mut DriverOut) -> HandlerResult {
-        match msg {
-            DisplayData::Present { window } => {
-                self.push_log(&format!("Present {:?}", window.id));
-            }
-        }
+        let DisplayData::Present { window } = msg;
+        self.push_log(&format!("Present {:?}", window.id));
         Ok(())
     }
 

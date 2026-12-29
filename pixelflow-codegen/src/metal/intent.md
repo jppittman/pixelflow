@@ -29,8 +29,12 @@
 - `Program::compile` evaluates real values at lattice indices. `pixels` emits packed words at pixel centers.
   `bgra` targets a `Surface` backed by an IOSurface. `render` waits for the completed surface.
   `collapse` borrows a plane result and `profile` also reports timing.
-- Each program validates a nonempty grid with 32-bit indices and up to 29 input tables.
-  Output and uniforms occupy slots 0 and 1. `set` looks up the uniform identity before rebinding.
+- Each program validates a nonempty grid with 32-bit indices. Output and uniforms occupy slots 0 and 1.
+  `set` looks up the uniform identity before rebinding.
+- The expanded input signature has 29 physical buffer slots. Each open plane needs its own slot.
+  When necessary, the linker packs the smallest captured tables into one shared buffer once,
+  preserving logical table identities and gather bounds in frame and tiled code.
+  Linking fails if the open planes and any captured data cannot fit.
 - `into_plane` detaches an immutable output. `Staged::collapse` accepts completed planes by declaration,
   with matching extent and device. A bad binding, compile, allocation or dispatch reports an error.
 
@@ -41,8 +45,9 @@
   kernel tables still copy ordinary host slices at compile time.
 
 ## Enforced by
-- [Device tests](../../tests/metal.rs) compare rebinding against CPU values, exercise partitions,
-  and check mask and open-argument refusals. [Shared guard tests](../guard_tests.rs) exercise source generation.
+- [Device tests](../../tests/metal.rs) compare rebinding against CPU values, exercise partitions
+  and packed table bounds, and check mask, open-argument and input-budget refusals.
+  [Shared guard tests](../guard_tests.rs) exercise source generation.
 - [Foldlight measurements](../../../docs/results/2026-12-15-foldlight-metal.md) record device behavior
   for a specific workload. The `schedule-experiment` feature exposes frame-only comparison.
 - [The joint profiler](mod.rs) accepts two or four complete models. Each controls traversal,

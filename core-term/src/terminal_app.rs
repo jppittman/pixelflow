@@ -9,7 +9,7 @@ use crate::messages::TerminalData;
 use crate::term::action::{Selection, SelectionReport};
 use crate::term::{EmulatorAction, EmulatorInput, TerminalEmulator, UserInputAction};
 use actor_scheduler::{
-    Actor, ActorBuilder, ActorHandle, ActorStatus, HandlerError, HandlerResult, Message,
+    Actor, ActorBuilder, ActorHandle, ActorStatus, HandlerError, HandlerResult, Message, SendError,
     SystemStatus,
 };
 use pixelflow_core::{CellGridMetrics, CellGridShape, GridCell};
@@ -132,6 +132,8 @@ pub struct TerminalApp {
     pty_writer: PtyWriterHandle,
     config: Config,
     engine_tx: EngineHandle,
+    /// Whether the terminal is still running or has begun to close.
+    life: Life,
     /// Memory-mapped font file.
     loaded_font: Arc<LoadedFont<MmapSource>>,
     /// Baked glyph coverage tiles, gathered by the scene kernel.
@@ -223,6 +225,17 @@ impl RowPacker<'_> {
     }
 }
 
+/// Where the terminal is in its life, which decides what a failed send means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Life {
+    /// The engine and the PTY writer are both expected to be there.
+    Running,
+    /// A quit was asked for, a close was announced, or the engine was found
+    /// shut down. The PTY writer has been told to stop, so finding either
+    /// destination gone is the expected end, not a loss.
+    Closing,
+}
+
 /// What a selection read is for.
 enum ClipboardRead {
     /// Paste the content into the program.
@@ -247,9 +260,82 @@ pub struct TerminalAppParams {
 
 impl TerminalApp {
     /// Send bytes to the shell via the PTY writer's data lane.
-    fn write_pty(&self, bytes: Vec<u8>) {
-        if let Err(e) = self.pty_writer.send(Message::Data(bytes)) {
-            log::warn!("Failed to send input to PTY writer: {}", e);
+    fn write_pty(&mut self, bytes: Vec<u8>) {
+        let sent = self.pty_writer.send(Message::Data(bytes));
+        self.sent_to_writer("input", sent);
+    }
+
+    /// Judges a send to the PTY writer.
+    ///
+    /// Two things stop the writer in order: this app, on closing, and `main`,
+    /// which drops the PTY troupe once the engine troupe has returned. The
+    /// second can happen while this app is still in a handler, before it has
+    /// read its `CloseRequested`. The engine is always gone by then, so with
+    /// the writer missing, whether the engine is there tells a shutdown from
+    /// a loss. Asking it to quit is the question.
+    ///
+    /// # Panics
+    ///
+    /// When the lane timed out, or the writer is gone while the engine still
+    /// runs: either way the shell missed something it was sent.
+    fn sent_to_writer(&mut self, what: &str, sent: Result<(), SendError>) {
+        match (sent, self.life) {
+            (Ok(()), _) => {}
+            (Err(SendError::Disconnected), Life::Closing) => {
+                log::debug!("Terminal is closing; {what} for the PTY writer had nowhere to go");
+            }
+            (Err(e @ SendError::Disconnected), Life::Running) => {
+                let quit = self
+                    .engine_tx
+                    .send(Message::Management(AppManagement::Quit));
+                let engine_runs = self.sent_to_engine("Quit", quit);
+                assert!(
+                    !engine_runs,
+                    "Failed to send {what} to the PTY writer while the engine runs: {e}"
+                );
+            }
+            (Err(e @ SendError::Timeout), _) => {
+                panic!("Failed to send {what} to the PTY writer: {e}")
+            }
+        }
+    }
+
+    /// Judges a send to the engine, answering whether it was delivered.
+    ///
+    /// A disconnected engine has shut down in order (one that failed would
+    /// have stopped the process), and it may do so before its
+    /// `CloseRequested` is handled here. So that is how this terminal learns
+    /// it is closing, and what was sent had no window left to go to.
+    ///
+    /// # Panics
+    ///
+    /// When the lane timed out: the engine is there and did not take it.
+    fn sent_to_engine(&mut self, what: &str, sent: Result<(), SendError>) -> bool {
+        match sent {
+            Ok(()) => true,
+            Err(SendError::Disconnected) => {
+                log::info!("Engine has shut down; {what} had no window to go to");
+                self.close();
+                false
+            }
+            Err(e @ SendError::Timeout) => panic!("Failed to send {what} to the engine: {e}"),
+        }
+    }
+
+    /// Enters [`Life::Closing`], once: stops the PTY writer so no further
+    /// writes race the teardown. The PTY master closes when the process
+    /// exits, which delivers SIGHUP to the child shell.
+    fn close(&mut self) {
+        if self.life == Life::Closing {
+            return;
+        }
+        self.life = Life::Closing;
+        log::info!("[TERM] Closing; shutting down PTY writer");
+        match self.pty_writer.send(Message::Shutdown) {
+            Ok(()) => {}
+            // Already stopped (the process is exiting), which is all this asks.
+            Err(SendError::Disconnected) => log::debug!("PTY writer had already stopped"),
+            Err(e @ SendError::Timeout) => panic!("Failed to shut down the PTY writer: {e}"),
         }
     }
 
@@ -332,31 +418,31 @@ impl TerminalApp {
     }
 
     /// Asks the engine for something the terminal cannot do itself.
-    fn request_engine(&self, request: AppManagement) {
-        if let Err(e) = self.engine_tx.send(Message::Management(request)) {
-            log::warn!("Failed to send request to engine: {}", e);
-        }
+    fn request_engine(&mut self, request: AppManagement) {
+        let sent = self.engine_tx.send(Message::Management(request));
+        self.sent_to_engine("a request", sent);
     }
 
-    /// Shuts the application down. Without an engine there is no window to
-    /// keep alive, so a failure to ask is fatal.
-    fn request_quit(&self) {
-        self.engine_tx
-            .send(Message::Management(AppManagement::Quit))
-            .expect("Failed to send Quit to engine");
+    /// Shuts the application down: asks the engine to quit and begins closing.
+    /// An engine that is already gone has quit, which is what was wanted; one
+    /// that is there and does not take the request stops the terminal.
+    fn request_quit(&mut self) {
+        let sent = self
+            .engine_tx
+            .send(Message::Management(AppManagement::Quit));
+        self.sent_to_engine("Quit", sent);
+        self.close();
     }
 
     /// Resize the PTY via the writer's control lane (preempts queued writes).
-    fn resize_pty(&self, cols: u16, rows: u16) {
-        if let Err(e) = self
+    fn resize_pty(&mut self, cols: u16, rows: u16) {
+        let sent = self
             .pty_writer
             .send(Message::Control(WriterControl::Resize(Resize {
                 cols,
                 rows,
-            })))
-        {
-            log::warn!("Failed to send PTY resize command: {}", e);
-        }
+            })));
+        self.sent_to_writer("a resize", sent);
     }
 
     /// Creates a headless `TerminalApp` for benchmarks in `core-term/benches/`.
@@ -432,6 +518,7 @@ impl TerminalApp {
             pty_writer: params.pty_writer,
             config: params.config,
             engine_tx: params.engine_tx,
+            life: Life::Running,
             loaded_font,
             atlas,
             atlas_generation: 0,
@@ -680,20 +767,17 @@ impl TerminalApp {
             AppData::RenderSurface(_) => Some(self.last_drawable),
             AppData::Skipped => None,
         };
-        match self
+        let sent = self
             .engine_tx
-            .send(Message::Data(EngineData::FromApp(data)))
-        {
-            // Only a delivered scene counts: synchronized output holds "the
-            // last frame", which must mean one that actually reached the
-            // engine.
-            Ok(()) => {
-                if let Some(generation) = generation {
-                    self.has_presented = true;
-                    self.last_drawable = generation;
-                }
-            }
-            Err(e) => log::warn!("Failed to send frame to engine: {}", e),
+            .send(Message::Data(EngineData::FromApp(data)));
+        // Only a delivered scene counts: synchronized output holds "the last
+        // frame", which must mean one that actually reached the engine.
+        if !self.sent_to_engine("a frame", sent) {
+            return;
+        }
+        if let Some(generation) = generation {
+            self.has_presented = true;
+            self.last_drawable = generation;
         }
     }
 }
@@ -773,14 +857,8 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
             }
             EngineEventControl::CloseRequested => {
                 // The engine is already running its shutdown cascade (vsync,
-                // rasterizer, driver, itself). Our job is local cleanup: stop
-                // the PTY writer so no further writes race the teardown. The
-                // PTY master closes when the process exits, which delivers
-                // SIGHUP to the child shell.
-                log::info!("[TERM] Close requested; shutting down PTY writer");
-                self.pty_writer
-                    .send(Message::Shutdown)
-                    .expect("Failed to shutdown PTY writer on CloseRequested");
+                // rasterizer, driver, itself). Our job is local cleanup.
+                self.close();
             }
             EngineEventControl::ScaleChanged { id, scale } => {
                 // The scene stays in point space (grid, cell metrics, mouse
@@ -2197,5 +2275,90 @@ mod tests {
         let resized = app.build_scene().expect("new frame extent");
         resized.render(&mut Frame::<PlatformPixel>::new(801, 480), 1);
         assert!(app.build_scene().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "Failed to send input to the PTY writer")]
+    fn it_should_stop_when_input_cannot_reach_a_pty_writer_that_should_be_running() {
+        let (mut app, writer_rx, _tx, _engine) = create_test_app();
+        drop(writer_rx);
+
+        app.write_pty(b"typed".to_vec());
+    }
+
+    /// `main` drops the PTY troupe when the engine troupe returns, which can
+    /// be before this app has read its `CloseRequested`.
+    #[test]
+    fn it_should_begin_closing_when_input_finds_both_the_engine_and_the_writer_shut_down() {
+        let (mut app, writer_rx, tx, engine) = create_test_app();
+        drop(tx);
+        drop(engine);
+        drop(writer_rx);
+        assert_eq!(app.life, Life::Running, "no close was announced");
+
+        app.handle_management(EngineEventManagement::KeyDown {
+            key: KeySymbol::Char('a'),
+            mods: Modifiers::empty(),
+            text: Some("a".to_string()),
+        })
+        .expect("a key typed as the window closes is not a failure");
+
+        assert_eq!(app.life, Life::Closing);
+        app.resize_pty(100, 50);
+    }
+
+    #[test]
+    #[should_panic(expected = "Failed to send a resize to the PTY writer")]
+    fn it_should_stop_when_a_control_lane_resize_cannot_reach_the_pty_writer() {
+        let (mut app, writer_rx, _tx, _engine) = create_test_app();
+        drop(writer_rx);
+
+        // Default cells are 10x16, so this is a change of grid and a PTY resize.
+        app.handle_control(EngineEventControl::Resized {
+            id: WindowId(0),
+            width_px: 1000,
+            height_px: 800,
+            frame_extent: [1000, 800],
+        })
+        .expect("unreachable: the send panics first");
+    }
+
+    #[test]
+    fn it_should_let_sends_to_a_stopped_writer_go_once_the_close_was_announced() {
+        let (mut app, mut writer_rx, _tx, _engine) = create_test_app();
+
+        app.handle_control(EngineEventControl::CloseRequested)
+            .expect("close handled");
+        assert_eq!(app.life, Life::Closing);
+        let mut probe = WriterProbe::default();
+        assert!(
+            (0..4).any(|_| writer_rx.poll_once(&mut probe)),
+            "closing shuts the PTY writer down"
+        );
+        drop(writer_rx);
+        // The writer is gone now; a second announcement must not ask again.
+        app.handle_control(EngineEventControl::CloseRequested)
+            .expect("a repeated close is handled");
+
+        app.write_pty(b"typed while closing".to_vec());
+        app.resize_pty(100, 50);
+    }
+
+    #[test]
+    fn it_should_begin_closing_when_it_finds_the_engine_has_shut_down() {
+        let (mut app, _writer_rx, tx, engine) = create_test_app();
+        drop(tx);
+        drop(engine);
+
+        app.request_engine(AppManagement::Bell);
+
+        assert_eq!(
+            app.life,
+            Life::Closing,
+            "a disconnected engine is how the app learns the terminal is closing"
+        );
+        // And a frame that had no engine to go to is not counted as presented.
+        app.deliver_frame(AppData::Skipped);
+        assert!(!app.has_presented);
     }
 }

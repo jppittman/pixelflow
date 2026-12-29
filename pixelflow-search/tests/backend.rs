@@ -309,7 +309,7 @@ fn shared_selection_counts_a_producer_until_its_last_use() {
             "{other}"
         );
         assert_eq!(root.node_count(), count, "{other}");
-        assert_eq!(result.cost.dag, count, "{other}");
+        assert_eq!(result.cost.dag, count as u64, "{other}");
         if expected == Neg {
             assert_eq!(result.report.objective, ExtractionObjective::Shared);
         }

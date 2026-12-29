@@ -172,7 +172,7 @@ saturation (154 inserted classes, `class_cap`, 6,670 applications), one new prog
 
 | | AVX-512 tile 16 | AVX-512 tile 32 | AVX2 tile 16 | AVX2 tile 32 |
 |---|---|---|---|---|
-| outline segments / **pieces** (`GlyphRows::pieces`) | 347 / **262** | 347 / 262 | 347 / 262 | 347 / 262 |
+| outline segments / **pieces** (`loop_blinn::piece_count`) | 347 / **262** | 347 / 262 | 347 / 262 | 347 / 262 |
 | fold trip count (bucketed) | 512 | 512 | 512 | 512 |
 | **defs** / scheduled ops | **310** / 289 | 310 / 289 | 310 / 289 | 310 / 289 |
 | surviving folds | 4 (loop kept) | 4 | 4 | 4 |
@@ -185,7 +185,7 @@ saturation (154 inserted classes, `class_cap`, 6,670 applications), one new prog
 | re-compile once cached, ms | 0.024 | 0.020 | 0.018 | 0.028 |
 
 The plan's "347 pieces" is the outline's **segment** count; the monotone pieces `loop_blinn::pieces`
-makes of it, which is what `GlyphRows::pieces()` and the table's rows count, are **262**, at every
+makes of it, which is what `loop_blinn::piece_count` and the table's rows count, are **262**, at every
 size tried (5, 16, 32, 64 px). The plan's "27,029 defs, 75 KiB frame" row is the `FontPrograms`
 program for ⌨, as the 2026-09-10 note already says of it
 ([a surviving reduce is a loop](../codegen/2026-09-10-a-surviving-reduce-is-a-loop.md), "Measured

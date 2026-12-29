@@ -33,10 +33,12 @@
 //! ```
 
 pub(crate) mod backend;
+mod sampled;
 mod slot;
 mod start;
 pub(crate) mod timeline;
-use pixelflow_core::{Kernel, Lattice, Manifold, UniformBlock};
+use pixelflow_core::{DiscreteArgument, Kernel, Lattice, Manifold, UniformBlock};
+pub use sampled::SampledWindow;
 pub use start::{Start, Time};
 use std::num::NonZeroU32;
 use std::time::Instant;
@@ -50,6 +52,7 @@ const BLOCK_SAMPLES: usize = 256;
 pub struct AudioScene {
     signal: Kernel,
     starts: Vec<start::Input>,
+    sampled: Vec<sampled::Input>,
     image: Option<&'static [u8]>,
 }
 
@@ -57,6 +60,7 @@ impl std::fmt::Debug for AudioScene {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AudioScene")
             .field("starts", &self.starts.len())
+            .field("sampled", &self.sampled.len())
             .finish_non_exhaustive()
     }
 }
@@ -96,8 +100,23 @@ impl AudioScene {
         Self {
             signal,
             starts,
+            sampled: Vec::new(),
             image: None,
         }
+    }
+
+    /// Add a window of sampled audio at `rate` source samples each second,
+    /// whose clips the application presents after the sinks start. One row
+    /// program serves every presentation.
+    ///
+    /// # Panics
+    /// Panics if `rate` is 2²⁴ or more, where an `f32` no longer counts it.
+    #[must_use]
+    pub fn sampled_window(&mut self, rate: NonZeroU32) -> SampledWindow {
+        let (input, field, window) = sampled::Input::new(rate);
+        self.signal = self.signal.add(&field);
+        self.sampled.push(input);
+        window
     }
 
     /// Extract the signal, for a build whose host cannot afford to.
@@ -126,10 +145,17 @@ impl AudioScene {
         let signal = Lattice::compile_row(&self.signal, BLOCK_SAMPLES as u32, self.image);
         let mut arguments = signal.block();
         start::set_rate(&mut arguments, rate);
+        let sampled = self
+            .sampled
+            .iter()
+            .map(|input| input.receiver(&mut arguments, rate))
+            .collect();
         AudioTarget {
             signal,
             arguments,
             players: self.starts.iter().cloned().map(Player::new).collect(),
+            inputs: Vec::with_capacity(self.sampled.len()),
+            sampled,
             rate,
             opened: None,
             cursor: 0,
@@ -212,6 +238,9 @@ pub struct AudioTarget {
     signal: Manifold,
     arguments: UniformBlock,
     players: Vec<Player>,
+    sampled: Vec<sampled::Receiver>,
+    /// The sampled windows' rows for the next block, kept to reuse its room.
+    inputs: Vec<DiscreteArgument>,
     rate: NonZeroU32,
     /// When the sink's first sample was heard.
     opened: Option<Moment>,
@@ -243,6 +272,9 @@ impl AudioTarget {
         );
         for player in &mut self.players {
             player.read();
+        }
+        for port in &mut self.sampled {
+            port.accept(self.cursor);
         }
         let span = Span {
             clock: Clock {
@@ -291,6 +323,14 @@ impl AudioTarget {
             let same = player.input.set(&mut self.arguments, elapsed, self.rate);
             count = count.min(same);
         }
+        if self.sampled.is_empty() {
+            return count;
+        }
+        self.inputs.clear();
+        for port in &mut self.sampled {
+            count = port.set(&mut self.arguments, &mut self.inputs, self.cursor, count);
+        }
+        self.signal.set_inputs(&self.inputs);
         count
     }
 }

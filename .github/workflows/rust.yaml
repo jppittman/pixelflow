@@ -159,6 +159,20 @@ jobs:
       - name: Check failure reporting independently of WASM buildability
         run: python3 scripts/test_wasm_status.py
 
+  # The postsubmit benchmark gate only runs after a merge, so a bug in
+  # scripts/benchmark_regression.py would first show as a wrong verdict on
+  # main. Its tests replay recorded runs against a fake cargo and need no
+  # toolchain.
+  benchmark-gate-tests:
+    name: Benchmark gate tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Test the benchmark regression gate
+        run: python3 -B scripts/test_benchmark_regression.py
+
   # Platform `#[cfg(...)]` is encapsulation, not sprinkle
   # (docs/process/STYLE.md): it must gate a whole file/mod, or be a single-line dispatch item
   # in mod.rs. A grep-and-line-scan check, not a build, so it's fast and

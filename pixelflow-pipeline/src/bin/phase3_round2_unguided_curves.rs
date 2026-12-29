@@ -118,7 +118,7 @@ struct ExprCurve {
     origin: &'static str,
     tier: &'static str,
     node_count: usize,
-    cost_at: Vec<usize>,
+    cost_at: Vec<u64>,
     apps_at: Vec<usize>,
     /// Cumulative completed sweeps at each grid checkpoint (diagnostic,
     /// mirrors `apps_at`) — divides `evals_at` into "raw matches enumerated

@@ -405,3 +405,58 @@ fn what_is_playing_carries_on_until_the_next_change() {
     sink.render(&mut out);
     assert_eq!(out, [0.25, 0., 0., 0.]);
 }
+
+#[test]
+fn late_sampled_lattice_reconstructs_partial_rows_on_any_pull_schedule() {
+    let mut scene = AudioScene::default();
+    let mut port = scene.sampled_window(3.try_into().unwrap());
+    let image = scene.export().leak();
+    let mut sink = Speaker::open(&scene.with_image(image), 7);
+    let data = [0., 0.25, 0.5, 0.75, 0.25, -0.25, -0.5];
+    let mut whole = [0.; 25];
+    port.present(&data).unwrap();
+    sink.render(&mut whole);
+    for (i, actual) in whole.iter().enumerate() {
+        let x = i as f32 * 3. / 7.;
+        let sample = |j| data.get(j).copied().unwrap_or(0.);
+        let a = sample(x as usize);
+        let expected = a + (sample(x as usize + 1) - a) * x.fract();
+        assert!(
+            (actual - expected).abs() < 0.00001,
+            "sample {i}: {actual} vs {expected}"
+        );
+    }
+    port.present(&data).unwrap();
+    let mut split = [0.; 25];
+    for block in split.chunks_mut(4) {
+        sink.render(block);
+    }
+    assert_eq!(split, whole);
+    port.present(&data).unwrap();
+    sink.render(&mut split[..3]);
+    port.present(&[0.5; 9]).unwrap();
+    sink.render(&mut split[..8]);
+    assert_eq!(&split[..8], &[0.5; 8]);
+    port.stop().unwrap();
+    sink.render(&mut split);
+    assert_eq!(split, [0.; 25]);
+}
+
+#[test]
+fn a_sampled_presentation_reaches_every_sink_and_outlives_a_closed_one() {
+    let mut scene = AudioScene::default();
+    let mut port = scene.sampled_window(4.try_into().unwrap());
+    let [mut first, mut second] = [4, 4].map(|rate| Speaker::open(&scene, rate));
+    port.present(&[0.5; 4]).unwrap();
+    let mut out = [0.; 4];
+    first.render(&mut out);
+    assert_eq!(out, [0.5; 4]);
+    // The other sink begins the clip at its own next pull.
+    second.render(&mut out[..1]);
+    second.render(&mut out[1..]);
+    assert_eq!(out, [0.5; 4]);
+    drop(first);
+    port.present(&[0.25; 4]).unwrap();
+    second.render(&mut out);
+    assert_eq!(out, [0.25; 4]);
+}

@@ -111,6 +111,13 @@ mod x11_waker {
             }
         }
 
+        /// Whether `other` is a handle to this same waker, so that a target set through one
+        /// is the target the other wakes.
+        #[cfg(test)]
+        pub(crate) fn is_same(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.inner, &other.inner)
+        }
+
         /// Get the wake atom for filtering in the event loop.
         #[must_use]
         pub fn wake_atom(&self) -> Option<xlib::Atom> {

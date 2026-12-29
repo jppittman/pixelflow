@@ -11,7 +11,7 @@ use crate::platform::waker::X11Waker;
 use actor_scheduler::{ActorStatus, HandlerError, SystemStatus};
 use log::info;
 use std::mem;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use x11::{xlib, xshm};
 
 use super::connection::Connection;
@@ -23,21 +23,6 @@ use super::screen_format::{PixelLayout, ScreenFormat};
 #[cfg(all(test, x11_display_tests))]
 #[path = "display_tests.rs"]
 mod display_tests;
-
-/// Shared X11Waker instance.
-///
-/// The waker is created by the troupe and stored here so that LinuxOps
-/// can use the same instance. This ensures that when the troupe calls
-/// wake() on message send, it wakes the same waker that has been
-/// initialized with the X11 display/window via set_target().
-pub(super) static SHARED_WAKER: OnceLock<X11Waker> = OnceLock::new();
-
-/// Set the shared X11Waker for the Linux platform.
-///
-/// Called by the troupe before creating LinuxOps.
-pub fn set_shared_waker(waker: X11Waker) {
-    SHARED_WAKER.set(waker).ok();
-}
 
 /// Linux platform operations - direct X11 implementation.
 pub struct LinuxOps {
@@ -58,8 +43,8 @@ pub struct LinuxOps {
 impl LinuxOps {
     /// Open the display and decide, once, what frames on it are made of.
     ///
-    /// Uses the shared waker set by `set_shared_waker()`, or creates a new
-    /// one if not set (for backwards compatibility in tests).
+    /// `waker` is the one the troupe rings on every send to this driver; the window targets
+    /// it at itself when it is created, so there is no other waker these ops could use.
     ///
     /// Takes no engine handle: outbound events are returned via `DriverOut`, so these ops can
     /// be driven with no engine running at all. `PlatformActor` performs the sends.
@@ -72,8 +57,7 @@ impl LinuxOps {
     /// The memory probe sets a process-wide Xlib error handler while it runs, so this is the
     /// first thing in the process to use Xlib: the waker gets its display only when a window
     /// is created.
-    pub fn new() -> Result<Self, RuntimeError> {
-        let waker = SHARED_WAKER.get().cloned().unwrap_or_else(X11Waker::new);
+    pub fn new(waker: X11Waker) -> Result<Self, RuntimeError> {
         let connection = Connection::open()?;
         ScreenFormat::query(&connection)
             .holds_pixels(&PixelLayout::platform())
@@ -175,9 +159,7 @@ impl PlatformOps for LinuxOps {
     /// and waits in `in_flight` for its completion; a heap frame is copied and released at
     /// once.
     fn handle_data(&mut self, data: DisplayData, out: &mut DriverOut) -> Result<(), HandlerError> {
-        let window = match data {
-            DisplayData::Present { window } => window,
-        };
+        let DisplayData::Present { window } = data;
         let Some(x11_window) = &self.window else {
             return Err(HandlerError::new(format!(
                 "X11: Present of frame {} for window {:?} with no X window to show it in",

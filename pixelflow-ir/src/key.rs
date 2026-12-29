@@ -491,13 +491,16 @@ impl<'a> Walk<'a> {
                 self.scratch.extend_from_slice(&decl.width.to_le_bytes());
                 self.scratch.extend_from_slice(&decl.height.to_le_bytes());
             }
-            // Offset by first occurrence, at `UniformId`'s full width; the
-            // default is the block's business, not the code's.
+            // Offset by first occurrence, at `UniformId`'s full width, followed
+            // by its portable `Admits` domain so caches and compiled artifacts
+            // never share domain-dependent optimizations across incompatible
+            // inputs. The default is the block's business, not the code's.
             ExprData::Uniform(u) => {
                 let decl = *self.term.uniform_decl(*u);
-                self.scratch.push(8);
                 let slot = self.uniform_slot(decl);
+                self.scratch.push(8);
                 self.scratch.extend_from_slice(&slot.to_le_bytes());
+                decl.id.admits().encode_canonical(&mut self.scratch);
             }
             // A leaf with an identity of its own, like `Buffer`: the key it
             // names is exactly the referent's canonical bytes digested, so
@@ -914,9 +917,10 @@ mod tests {
         let u = crate::Uniform::new(8.0);
         let (a, r) = counted(Bound::Lit(0), Bound::Value(u.decl()));
         let mut want = vec![0u8, crate::fold::Binder::from_slot(1).expect("slot").var()];
-        // The uniform, at its dense slot 0.
+        // The uniform, at its dense slot 0, with `Admits::Finite` (tag 0).
         want.push(8);
         want.extend_from_slice(&0u64.to_le_bytes());
+        want.push(0);
         want.push(10);
         want.extend_from_slice(&0x0000_0000_0001_0201_0000_0000_ffff_ffffu128.to_le_bytes());
         // The body (canonical 0), then the bound (canonical 1).

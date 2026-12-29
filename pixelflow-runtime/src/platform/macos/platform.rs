@@ -99,9 +99,7 @@ impl PlatformOps for MetalOps {
     }
 
     fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
-        let window = match msg {
-            DisplayData::Present { window } => window,
-        };
+        let DisplayData::Present { window } = msg;
         log::trace!("MetalOps: Presenting frame for window {:?}", window.id);
         let Some(win) = self.windows.get_mut(&window.id) else {
             // The window is gone; the frame was never shown, so it is free at once.

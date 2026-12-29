@@ -187,6 +187,16 @@ impl NixPty {
         Ok((master_fd, held))
     }
 
+    /// Wraps an fd a test controls as a master with no child behind it.
+    #[cfg(test)]
+    pub(super) fn from_master(master_fd: OwnedFd) -> Result<Self> {
+        Self::set_fd_nonblocking(&master_fd)?;
+        Ok(Self {
+            master_fd: Arc::new(master_fd),
+            child_pid: None,
+        })
+    }
+
     /// Creates a clone of the PTY handle for reading.
     /// The clone shares the file descriptor but does not own the child process.
     pub fn try_clone(&self) -> Result<Self> {
@@ -357,12 +367,9 @@ impl Write for NixPty {
                     );
                     Err(IoError::new(IoErrorKind::WouldBlock, nix_err))
                 } else {
-                    log::warn!(
-                        "NixPty::write on fd {}: Got unhandled nix::Error {}, mapping to Other",
-                        master_raw_fd,
-                        nix_err
-                    );
-                    Err(IoError::other(nix_err))
+                    // Keeps the errno, so a caller can tell a hangup (`EIO`)
+                    // from a failure of its own.
+                    Err(IoError::from(nix_err))
                 }
             }
         }
