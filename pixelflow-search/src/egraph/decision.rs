@@ -1724,7 +1724,7 @@ impl LocalPricing<'_> {
 impl Extraction {
     /// Only the work and longest path of an undiscounted child are lower
     /// bounds on its parent. Use the same coefficients as a real quote.
-    pub(super) fn member_floor(&self, work: usize, critical_path: usize) -> member::Key {
+    pub(super) fn member_floor(&self, work: u64, critical_path: usize) -> member::Key {
         // A different member can have a zero weight on any column,
         // even if the incumbent has strictly positive weights.
         if self.evaluator.has_local_focus() {
@@ -1807,14 +1807,14 @@ impl Extraction {
     };
 
     /// Costs within the DP saturate. A shared subexpression's tree price
-    /// can grow exponentially, and the DP uses usize::MAX as infinity.
+    /// can grow exponentially, and the DP uses u64::MAX as infinity.
     #[inline]
     pub(crate) fn own(
         &self,
         (local, node): (focus::Local, &ENode),
         variance: Variance,
         (cost, evaluations): (usize, u64),
-    ) -> usize {
+    ) -> u64 {
         let work = (cost as u64).saturating_mul(evaluations);
         let mut inputs = node::Inputs {
             operands: node.children_slice().len() as u128 * u128::from(evaluations),
@@ -1840,7 +1840,7 @@ impl Extraction {
             inputs.row(),
             local.row(site, node::COLUMNS, self.node.row()),
         );
-        usize::try_from(score).unwrap_or(usize::MAX)
+        u64::try_from(score).unwrap_or(u64::MAX)
     }
 
     pub(crate) fn trips(&self, header: pixelflow_ir::FoldHeader, prior: u64) -> u64 {
@@ -1861,7 +1861,7 @@ impl Extraction {
         u64::try_from(score).expect("estimated fold trip count exceeds u64")
     }
 
-    pub(crate) fn arms(&self, yes: usize, no: usize) -> usize {
+    pub(crate) fn arms(&self, yes: u64, no: u64) -> u64 {
         let both = yes.saturating_add(no);
         let one = both.saturating_add(1) / 2;
         let inputs = guard::Inputs {
@@ -1871,7 +1871,7 @@ impl Extraction {
         let score =
             self.evaluator
                 .price(Site::Arms, guard::COLUMNS, inputs.row(), self.guard.row());
-        usize::try_from(score).unwrap_or(usize::MAX)
+        u64::try_from(score).unwrap_or(u64::MAX)
     }
 }
 

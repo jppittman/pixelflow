@@ -101,7 +101,7 @@ struct ExprCurve {
     node_count: usize,
     /// Cost at each grid target, in grid order (clamped rows carry the
     /// frozen final cost, so this is total on the grid).
-    cost_at: Vec<usize>,
+    cost_at: Vec<u64>,
     /// Actual application count at each grid target's sample.
     apps_at: Vec<usize>,
     ended: SaturationStop,

@@ -34,7 +34,7 @@ fn unit_prices_keep_the_metaballs_field_shared() {
     // Count the actual materialized nodes once, including leaves and both arms.
     let count = term.node().descendants().count();
     assert_eq!(count, term.node_count());
-    assert_eq!(result.cost.dag, count);
+    assert_eq!(result.cost.dag, count as u64);
     assert!(
         count <= 44,
         "the common field fits in 44 nodes, got {count}"

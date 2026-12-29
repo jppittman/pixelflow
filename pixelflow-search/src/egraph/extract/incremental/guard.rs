@@ -197,7 +197,7 @@ impl<W: Work> Changes<W> {
                 let [mask, left, right] = inputs;
                 p.sets.if_scope(mask, left, right, prices).2
             });
-            if a.prior() == usize::MAX || b.prior() == usize::MAX {
+            if a.prior() == u64::MAX || b.prior() == u64::MAX {
                 return None;
             }
             own = own.add(W::arms(prices, self.adjust(a, yes), self.adjust(b, no)));
@@ -216,7 +216,7 @@ impl<W: Work> Changes<W> {
                         .expect("a fold has a step")
                         .2
                 });
-                if step.prior() == usize::MAX {
+                if step.prior() == u64::MAX {
                     return None;
                 }
                 let reach = self.read(&p.sets, body);

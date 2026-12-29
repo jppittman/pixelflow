@@ -252,7 +252,7 @@ impl Products {
         };
         let dag = loop {
             let candidate = extract_dag(g, self.column, &prices);
-            if candidate.total_cost < LIMIT {
+            if candidate.total_cost < LIMIT as u64 {
                 break candidate;
             }
             prices.shift += 8;

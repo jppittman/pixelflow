@@ -829,7 +829,7 @@ impl Optimizer {
         selected: &Optimized,
         lanes: u32,
         block: u32,
-    ) -> usize {
+    ) -> u64 {
         selected
             .selection
             .price_evaluations(problem, &self.cost, |deps| {

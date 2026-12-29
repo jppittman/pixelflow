@@ -3884,7 +3884,7 @@ pub(crate) mod production_telemetry {
         journal_unions: usize,
         elapsed: Duration,
         cost: usize,
-        dp_cost: usize,
+        dp_cost: u64,
         extracted_nodes: usize,
     }
 
