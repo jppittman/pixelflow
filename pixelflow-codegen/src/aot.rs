@@ -59,7 +59,7 @@ pub struct Artifact {
 
 impl Artifact {
     /// Pair this AOT artifact's source `kernel` with its portable
-    /// [`StaticArtifact`] descriptor (contract + `v1alpha2` wire IR + direct
+    /// [`StaticArtifact`] descriptor (contract + `v1alpha3` wire IR + direct
     /// dependencies).
     #[must_use]
     pub fn to_static_artifact(&self, kernel: &Kernel) -> StaticArtifact {
@@ -354,14 +354,62 @@ mod tests {
     /// Each kernel an optional feature may serve, by the op it computes, the
     /// feature that does, and the search for its instruction. GFNI serves only
     /// the XOR product.
+    fn dot_kernel(op: OpKind) -> Kernel {
+        let mut a = pixelflow_ir::ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let acc = a.push_unary(OpKind::Bits, x);
+        let lhs = a.push_unary(OpKind::Bits, y);
+        let rhs = a.push_unary(OpKind::Bits, x);
+        let dot = a.push_ternary(op, acc, lhs, rhs);
+        let root = a.push_unary(OpKind::Float, dot);
+        Kernel::from_parts(a, root)
+    }
+
+    fn holds_neon_dot(code: &[u8], opcode: u32) -> bool {
+        const MASK: u32 = 0xFFE0_FC00;
+        code.as_chunks::<4>()
+            .0
+            .iter()
+            .any(|&word| (u32::from_le_bytes(word) & MASK) == opcode)
+    }
+
+    fn holds_sdot(code: &[u8]) -> bool {
+        holds_neon_dot(code, 0x4E80_9400)
+    }
+
+    fn holds_udot(code: &[u8]) -> bool {
+        holds_neon_dot(code, 0x6E80_9400)
+    }
+
     fn served() -> Vec<(OpKind, Kernel, Option<Feature>, Holds)> {
         let affine: Holds = holds_an_affine;
-        let mut cases = vec![(
-            OpKind::Popcount,
-            count_kernel(),
-            Some(Feature::Vpopcntdq),
-            holds_a_popcnt as _,
-        )];
+        let mut cases = vec![
+            (
+                OpKind::Popcount,
+                count_kernel(),
+                Some(Feature::Vpopcntdq),
+                holds_a_popcnt as _,
+            ),
+            (
+                OpKind::IDot,
+                dot_kernel(OpKind::IDot),
+                Some(Feature::DotProd),
+                holds_sdot as _,
+            ),
+            (
+                OpKind::UDot,
+                dot_kernel(OpKind::UDot),
+                Some(Feature::DotProd),
+                holds_udot as _,
+            ),
+            (
+                OpKind::UIDot,
+                dot_kernel(OpKind::UIDot),
+                Some(Feature::DotProd),
+                holds_sdot as _,
+            ),
+        ];
         for matrix in [Matrix::ByRow, Matrix::ByLane] {
             let [xor, or] = [XOR.0, OR.0].map(|product| product_kernel(matrix, product));
             cases.push((OpKind::BitMatXor, xor, Some(Feature::Gfni), affine));

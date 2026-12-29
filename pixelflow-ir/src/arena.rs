@@ -313,6 +313,38 @@ pub struct UniformIdentity {
     parameter: Option<&'static Parameter>,
 }
 
+/// Intern an unnamed portable [`Parameter`] carrying `admits` so
+/// [`UniformIdentity`] stays 16 bytes (keeping [`UniformDecl`] at 24 bytes and
+/// `ENode` at 32 bytes) without losing portable domain assumptions.
+fn intern_portable_admits(admits: Admits) -> &'static Parameter {
+    #[cfg(feature = "std")]
+    {
+        use alloc::collections::BTreeMap;
+        use std::sync::{Mutex, OnceLock};
+        type AdmitsMap = BTreeMap<(u8, u32, u32), &'static Parameter>;
+        static INTERNED: OnceLock<Mutex<AdmitsMap>> = OnceLock::new();
+        let map = INTERNED.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let mut guard = map
+            .lock()
+            .expect("the admits intern table's lock is poisoned: an insert panicked");
+        guard.entry(admits.canonical_bits()).or_insert_with(|| {
+            alloc::boxed::Box::leak(alloc::boxed::Box::new(Parameter {
+                of: "",
+                name: "",
+                admits,
+            }))
+        })
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(Parameter {
+            of: "",
+            name: "",
+            admits,
+        }))
+    }
+}
+
 /// A parameter as its author wrote it: `name`, of the kernel `of`.
 ///
 /// Two parameters are the same when they are one `static`, never when they
@@ -359,6 +391,123 @@ impl Admits {
                 }
             }
     }
+
+    /// Whether this domain is well-formed (no NaN endpoints and `lo <= hi`).
+    /// Open-ended `Within` bounds (`-inf` / `+inf`) are valid.
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        match self {
+            Self::Finite | Self::Whole(_) => true,
+            Self::Within([lo, hi]) => !lo.is_nan() && !hi.is_nan() && lo <= hi,
+            Self::Count([lo, hi]) => lo <= hi,
+        }
+    }
+
+    /// Whether every value admitted by `self` is also admitted by `superset`.
+    /// Used at link boundaries so a wider caller can never silently satisfy a
+    /// narrower specialization.
+    #[must_use]
+    pub fn is_subset_of(self, superset: Self) -> bool {
+        if !self.is_valid() || !superset.is_valid() {
+            return false;
+        }
+        match (self, superset) {
+            (_, Self::Finite) => true,
+            (Self::Finite, Self::Within([lo, hi])) => {
+                lo == f32::NEG_INFINITY && hi == f32::INFINITY
+            }
+            (Self::Finite, Self::Whole(_) | Self::Count(_)) => false,
+            (Self::Count([a, b]), Self::Count([c, d])) => a >= c && b <= d,
+            (Self::Count([_, b]), Self::Whole(m)) => b <= m,
+            (Self::Count([a, b]), Self::Within([lo, hi])) => {
+                f64::from(a) >= f64::from(lo) && f64::from(b) <= f64::from(hi)
+            }
+            (Self::Whole(m), Self::Whole(n)) => m <= n,
+            (Self::Whole(m), Self::Count([c, d])) => c == 0 && m <= d,
+            (Self::Whole(m), Self::Within([lo, hi])) => {
+                f64::from(lo) <= 0.0 && f64::from(m) <= f64::from(hi)
+            }
+            (Self::Within([a, b]), Self::Within([c, d])) => a >= c && b <= d,
+            (Self::Within([a, b]), Self::Count([c, d])) => {
+                a == b && Self::Count([c, d]).contains(a)
+            }
+            (Self::Within([a, b]), Self::Whole(m)) => a == b && Self::Whole(m).contains(a),
+        }
+    }
+
+    /// Portable canonical key tuple `(tag, lo_bits, hi_bits)` for hashing and
+    /// ordering without process-local state (`-0.0` canonicalized to `+0.0`).
+    #[must_use]
+    pub fn canonical_bits(self) -> (u8, u32, u32) {
+        let canon = |x: f32| {
+            if x == 0.0 {
+                0.0f32.to_bits()
+            } else {
+                x.to_bits()
+            }
+        };
+        match self {
+            Self::Finite => (0, 0, 0),
+            Self::Within([lo, hi]) => (1, canon(lo), canon(hi)),
+            Self::Whole(max) => (2, 0, max),
+            Self::Count([lo, hi]) => (3, lo, hi),
+        }
+    }
+
+    /// Append the canonical portable byte encoding of `self` to `out`.
+    pub fn encode_canonical(self, out: &mut alloc::vec::Vec<u8>) {
+        let (tag, a, b) = self.canonical_bits();
+        out.push(tag);
+        match self {
+            Self::Finite => {}
+            Self::Within(_) | Self::Count(_) => {
+                out.extend_from_slice(&a.to_le_bytes());
+                out.extend_from_slice(&b.to_le_bytes());
+            }
+            Self::Whole(_) => {
+                out.extend_from_slice(&b.to_le_bytes());
+            }
+        }
+    }
+
+    /// Decode a canonical portable byte encoding of [`Admits`], advancing
+    /// `input` on success. Rejects unknown tags and malformed bounds.
+    #[must_use]
+    pub fn decode_canonical(input: &mut &[u8]) -> Option<Self> {
+        let (&tag, rest) = input.split_first()?;
+        let (admits, rest) = match tag {
+            0 => (Self::Finite, rest),
+            1 => {
+                if rest.len() < 8 {
+                    return None;
+                }
+                let lo = f32::from_le_bytes(rest[0..4].try_into().ok()?);
+                let hi = f32::from_le_bytes(rest[4..8].try_into().ok()?);
+                (Self::Within([lo, hi]), &rest[8..])
+            }
+            2 => {
+                if rest.len() < 4 {
+                    return None;
+                }
+                let max = u32::from_le_bytes(rest[0..4].try_into().ok()?);
+                (Self::Whole(max), &rest[4..])
+            }
+            3 => {
+                if rest.len() < 8 {
+                    return None;
+                }
+                let lo = u32::from_le_bytes(rest[0..4].try_into().ok()?);
+                let hi = u32::from_le_bytes(rest[4..8].try_into().ok()?);
+                (Self::Count([lo, hi]), &rest[8..])
+            }
+            _ => return None,
+        };
+        if !admits.is_valid() {
+            return None;
+        }
+        *input = rest;
+        Some(admits)
+    }
 }
 
 impl core::fmt::Display for Admits {
@@ -381,8 +530,10 @@ impl core::fmt::Display for Parameter {
 impl core::fmt::Display for UniformIdentity {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self.parameter {
-            Some(parameter) => write!(f, "{parameter}"),
-            None => write!(f, "unnamed uniform {}", self.instance),
+            Some(parameter) if !parameter.of.is_empty() || !parameter.name.is_empty() => {
+                write!(f, "{parameter}")
+            }
+            _ => write!(f, "unnamed uniform {}", self.instance),
         }
     }
 }
@@ -420,8 +571,7 @@ impl UniformIdentity {
         self.instance
     }
 
-    /// The values it takes: its parameter's, and any finite number when it is
-    /// no parameter's.
+    /// The values it takes: its parameter's or minted portable domain.
     #[must_use]
     pub fn admits(self) -> Admits {
         self.parameter.map_or(Admits::Finite, |p| p.admits)
@@ -436,6 +586,25 @@ impl UniformIdentity {
     pub fn of(parameter: &'static Parameter) -> Self {
         Self {
             parameter: Some(parameter),
+            ..Self::mint()
+        }
+    }
+
+    /// Mint a fresh unnamed identity carrying a portable admitted domain
+    /// (used when deserializing constrained wire IR without a `'static Parameter`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `admits` is malformed (`!admits.is_valid()`) or if the counter
+    /// is exhausted.
+    #[must_use]
+    pub fn mint_admitting(admits: Admits) -> Self {
+        assert!(admits.is_valid(), "malformed uniform admits: {admits:?}");
+        if admits == Admits::Finite {
+            return Self::mint();
+        }
+        Self {
+            parameter: Some(intern_portable_admits(admits)),
             ..Self::mint()
         }
     }

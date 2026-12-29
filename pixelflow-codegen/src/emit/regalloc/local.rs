@@ -756,12 +756,7 @@ impl<'m, B: IsaBackend, M: Prices> RegisterAllocator<'m, B> for LinearScan<'m, B
 
         let slots = frame.minted();
         let writes = pool.writes();
-        let saved = [
-            writes[FileId::Vector as usize] & pool.file.callee_saved_mask(FileId::Vector),
-            writes[FileId::General as usize] & pool.file.callee_saved_mask(FileId::General),
-            writes[FileId::Opmask as usize] & pool.file.callee_saved_mask(FileId::Opmask),
-            writes[FileId::Flags as usize] & pool.file.callee_saved_mask(FileId::Flags),
-        ];
+        let saved = pool.callee_saved().save_mask(writes);
         frame_bytes.set(frame.bytes(), saved);
         let mut blocks = Vec::with_capacity(records.len());
         for (b, (block, (label, scope))) in records.into_iter().zip(shapes).enumerate() {
@@ -1792,7 +1787,7 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
     /// there.
     fn general_free_at(&self, value: u64, at: StorePoint) -> Result<u8, CompileError> {
         let free = self.general_mask_at(value, at);
-        let callee_saved_mask = self.pool.file.callee_saved_mask(FileId::General);
+        let callee_saved = self.pool.callee_saved();
         self.pool.file
             .members(FileId::General)
             .iter()
@@ -1808,8 +1803,8 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
                         extended,
                     },
                 );
-                let callee_saved = callee_saved_mask & (1u64 << number) != 0;
-                (reuse, callee_saved, register, number)
+                let tier = callee_saved.tier(FileId::General, number);
+                (reuse, tier, register, number)
             })
             .ok_or(CompileError::BudgetExceeded(
                 "a vector slot past the reach of one store, defined where every general register was lent",
@@ -1864,7 +1859,12 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
     /// that require lazy callee-save preservation so kernels that fit in the
     /// volatile bank pay zero save/restore overhead.
     #[inline]
-    fn destination(&self, value: u64, lent: &Lent<'m, B>, seat: Seat) -> (u128, bool, u128, u8) {
+    fn destination(
+        &self,
+        value: u64,
+        lent: &Lent<'m, B>,
+        seat: Seat,
+    ) -> (u128, super::resource::RegisterTier, u128, u8) {
         let number = lent.number();
         let [reuse, register] = self.prices.at(value).destination(
             value,
@@ -1874,7 +1874,7 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
                 extended: lent.extended(),
             },
         );
-        (reuse, lent.callee_saved(), register, number)
+        (reuse, lent.tier(), register, number)
     }
 
     fn acquire(&mut self, value: ValueName) -> Result<Lent<'m, B>, CompileError> {

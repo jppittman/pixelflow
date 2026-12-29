@@ -103,6 +103,7 @@ fn token(op: &ScheduledOp) -> u64 {
         NegMulAdd(..) => arithmetic(OpKind::NegMulAdd),
         If(..) => arithmetic(OpKind::If),
         Popcount(_) => arithmetic(OpKind::Popcount),
+        Dot(kind, ..) => arithmetic(kind.op_kind()),
         Gather2D(..) => arithmetic(OpKind::Gather),
         Reduce {
             looping: Looping::Fold(f),

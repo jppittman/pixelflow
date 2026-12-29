@@ -671,3 +671,102 @@ fn metal_gather_2d_clamps_axes_independently_including_extremes() {
         }
     }
 }
+
+mod table_bindings {
+    use pixelflow_codegen::metal::{Program, Staged};
+    use pixelflow_ir::{
+        ExprArena, Kernel, LatticeShape,
+        arena::{BufferDecl, BufferIdentity},
+    };
+
+    fn table(width: u32) -> (BufferDecl, Kernel) {
+        let decl = BufferDecl {
+            id: BufferIdentity::mint(),
+            width,
+            height: 1,
+        };
+        let mut arena = ExprArena::new();
+        let buffer = arena.declare_buffer(decl);
+        let x = arena.push_var(0);
+        let y = arena.push_var(1);
+        let read = arena.push_gather(buffer, x, y);
+        (decl, Kernel::from_parts(arena, read))
+    }
+
+    #[test]
+    fn over_budget_pixels_keep_logical_tables_and_bounds() {
+        // Vary both the slot weights and sizes so a permutation, bad offset or
+        // clamp into the next table changes the result.
+        let mut field = Kernel::constant(0.);
+        let mut expected = [0u32; 8];
+        for weight in 1..=35u32 {
+            let width = weight % 5 + 2;
+            let (decl, read) = table(width);
+            let values: Vec<_> = (0..width).map(|x| (10 * weight + x) as f32).collect();
+            let term = read.with_buffer_data(decl.id, values.into());
+            field = field.add(&term.mul(&Kernel::constant(weight as f32)));
+            for (x, value) in expected.iter_mut().enumerate() {
+                *value += weight * (10 * weight + (x as u32).min(width - 1));
+            }
+        }
+        let cell = Kernel::y().mul(&Kernel::constant(0.125)).floor();
+        let pixels = field.add(&cell).trunc_to_int().into_kernel();
+        for height in [24, 23] {
+            let mut gpu = Program::pixels(&pixels, LatticeShape::new([8, height])).unwrap();
+            assert_eq!(gpu.tile(), (height == 24).then_some([8, 8]));
+            let (rows, remainder) = gpu.collapse().unwrap().as_chunks::<8>();
+            assert!(remainder.is_empty());
+            assert_eq!(rows.len(), height as usize);
+            for (y, row) in rows.iter().enumerate() {
+                assert_eq!(*row, expected.map(|value| value + y as u32 / 8));
+            }
+        }
+    }
+
+    #[test]
+    fn staged_planes_rebind_independently_of_captured_tables() {
+        let shape = LatticeShape::new([1, 1]);
+        let (a, first) = table(1);
+        let (b, second) = table(1);
+        let mut field = first;
+        for i in 1..=29 {
+            let (decl, read) = table(1);
+            field = field.add(&read.with_buffer_data(decl.id, [i as f32].into()));
+        }
+        field = field.sub(&second);
+        let mut gpu = Staged::compile(&field, shape).unwrap();
+        let plane = |v| {
+            Program::compile(&Kernel::constant(v), shape)
+                .unwrap()
+                .into_plane()
+                .unwrap()
+        };
+        let two = plane(2.);
+        let five = plane(5.);
+        let previous = gpu.collapse(&[(b, &five), (a, &two)]).unwrap();
+        let next = gpu.collapse(&[(a, &five), (b, &two)]).unwrap();
+        assert_eq!(previous.buffer(), &[435. + 2. - 5.]);
+        assert_eq!(next.buffer(), &[435. + 5. - 2.]);
+    }
+
+    #[test]
+    fn rejects_input_sets_that_cannot_share_bindings() {
+        let shape = LatticeShape::new([1, 1]);
+        let mut field = Kernel::constant(0.);
+        for _ in 0..29 {
+            field = field.add(&table(1).1);
+        }
+        let (decl, read) = table(1);
+        let all_open = field.add(&read);
+        let mixed = all_open.with_buffer_data(decl.id, [1.].into());
+        for (kernel, reason) in [
+            (all_open, "30 open planes and 0 captured tables"),
+            (mixed, "29 open planes and 1 captured table"),
+        ] {
+            let Err(error) = Staged::compile(&kernel, shape) else {
+                panic!("accepted {reason}")
+            };
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+    }
+}

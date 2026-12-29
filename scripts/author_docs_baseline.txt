@@ -1,0 +1,19 @@
+# Names the author documents cite that the tree does not have, accepted for
+# now. One per line: `<doc><TAB><name>`, as scripts/check_author_docs.py
+# prints them. Both directions fail: a new dead name that is not listed here,
+# and a line here whose name resolves again or is no longer cited (delete it).
+
+# AGENTS.md's "Glyph coverage" note cites the glyph files under `fonts/`; they
+# are under `pixelflow-graphics/src/vector/`. The line is being rewritten with
+# the glyph formula change (#1717) and is left to that change.
+AGENTS.md	fonts/loop_blinn.rs
+AGENTS.md	fonts/monotone.rs
+
+# The ontology skill describes files that were deleted with no one-for-one
+# successor (the per-count font programs, the emitter coverage table, the IR
+# lattice pass). Each entry needs its "Lives" paragraph rewritten by someone
+# who knows what replaced it, not a path swap.
+.claude/skills/ontology/compiler.md	pixelflow-codegen/src/emit/coverage.rs
+.claude/skills/ontology/language.md	fonts/loop_blinn/program.rs
+.claude/skills/ontology/lattice.md	pixelflow-ir/src/passes/lattice.rs
+.claude/skills/ontology/terminal.md	pixelflow-graphics/src/fonts/loop_blinn/program.rs

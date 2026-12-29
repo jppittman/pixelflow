@@ -220,23 +220,40 @@ fn a_folded_mask_blends_like_a_computed_one() {
 }
 
 #[test]
-fn round_agrees_between_tiers_away_from_ties() {
+fn round_ties_to_even_and_keeps_the_sign_of_zero_on_every_tier() {
     use pixelflow_ir::OpKind;
     let rounded = Kernel::x().round();
     let jit = jit_cache::compile(&rounded, pixelflow_ir::LatticeShape::POINT)
         .expect("round compiles")
         .kernel;
-    // Non-ties only. At a tie the two targets disagree by design (x86
-    // nearest-even, aarch64 FRINTA ties-away), so there is no answer to
-    // assert — see `tie_result_is_platform_specific`.
-    assert!(OpKind::Round.fold_is_platform_specific(&[2.5]));
-    for x in [2.4f32, 2.6, -2.4, -2.6, 0.2, 7.0, -7.0] {
+    // Ties included: every tier's instruction rounds them to even
+    // (`vroundps` imm 0x00, `FRINTN`), so the answer is written here and not
+    // only compared with the folder, and the folder may fold them.
+    for (x, want) in [
+        (2.5f32, 2.0f32),
+        (3.5, 4.0),
+        (0.5, 0.0),
+        (1.5, 2.0),
+        (-0.5, -0.0),
+        (-1.5, -2.0),
+        (-2.5, -2.0),
+        (-0.25, -0.0),
+    ] {
+        assert!(!OpKind::Round.fold_is_platform_specific(&[x]), "round({x})");
+        let got = eval_point(&jit, x, 0.0);
+        assert_eq!(got.to_bits(), want.to_bits(), "round({x}): JIT {got}");
+    }
+    for x in [2.4f32, 2.6, -2.4, -2.6, 0.2, 7.0, -7.0, 2.5, -0.5, -0.25] {
         let got = eval_point(&jit, x, 0.0);
         let want = OpKind::Round
             .eval_unary(Lit::Real(x))
             .and_then(Lit::real)
             .expect("oracle covers Round");
-        assert_eq!(got, want, "round({x}): JIT {got} vs oracle {want}");
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "round({x}): JIT {got} vs oracle {want}"
+        );
     }
 }
 

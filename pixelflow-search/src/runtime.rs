@@ -1413,6 +1413,19 @@ impl Job<'_> {
         extracted: ExprArena,
         extracted_root: ExprId,
     ) -> (ExprArena, ExprId) {
+        self.restore_names_from(
+            (&saturated.buffers, &saturated.uniforms),
+            (extracted, extracted_root),
+        )
+    }
+
+    fn restore_names_from(
+        &self,
+        source_tables: (&[BufferDecl], &[UniformDecl]),
+        extracted: (ExprArena, ExprId),
+    ) -> (ExprArena, ExprId) {
+        let (source_buffers, source_uniforms) = source_tables;
+        let (extracted, extracted_root) = extracted;
         let canon = self.input.canonical();
         let caller_buffers = &self.input.term().env().buffers;
         let caller_uniforms = &self.input.term().env().uniforms;
@@ -1425,14 +1438,12 @@ impl Job<'_> {
         }
         // Names. The graph's are the saturating composition's, in extraction
         // order; this caller's go in their slots, in this caller's own order.
-        let (in_canonical_order, extracted_root) = if extracted.buffers()
-            == saturated.buffers.as_slice()
-            && extracted.uniforms() == saturated.uniforms.as_slice()
-        {
-            (extracted, extracted_root)
-        } else {
-            extracted.relink(extracted_root, &saturated.buffers, &saturated.uniforms)
-        };
+        let (in_canonical_order, extracted_root) =
+            if extracted.buffers() == source_buffers && extracted.uniforms() == source_uniforms {
+                (extracted, extracted_root)
+            } else {
+                extracted.relink(extracted_root, source_buffers, source_uniforms)
+            };
         if canon.buffers.as_slice() == &**caller_buffers
             && canon.uniforms.as_slice() == &**caller_uniforms
         {
@@ -1635,6 +1646,44 @@ pub fn runtime_optimizer(shape: LatticeShape) -> Optimizer {
     Optimizer::production_with_rules(RuleSet::runtime()).for_lattice(shape)
 }
 
+/// Observed artifacts from one production runtime optimization run:
+/// intermediate saturated [`crate::egraph::EGraph`], insertion
+/// [`crate::egraph::InsertedWitness`], [`crate::egraph::Optimized`] selection,
+/// materialized caller-slot arena (before `lower_dwrt`), and phase timings.
+#[cfg(feature = "native-api")]
+pub struct RuntimeObservation {
+    pub graph: crate::egraph::EGraph,
+    pub witness: crate::egraph::InsertedWitness,
+    pub selected: crate::egraph::Optimized,
+    /// Selected expression in caller's original slot order, before derivative lowering.
+    pub arena: ExprArena,
+    pub root: ExprId,
+    pub saturation: std::time::Duration,
+    pub extraction: std::time::Duration,
+}
+
+/// Observe one production scalar runtime optimization run on `term` at
+/// `(shape, model)`, executing the exact same [`Job`] saturation, extraction,
+/// and slot-restoration pipeline as [`optimize_runtime_with_search`] while
+/// retaining the intermediate graph, witness, selection, and phase timings.
+///
+/// # Errors
+/// Returns the admission error for terms outside the flat runtime vocabulary.
+#[cfg(feature = "native-api")]
+pub fn observe_runtime_with_search(
+    term: Term<'_>,
+    shape: LatticeShape,
+    model: &SearchModel,
+) -> Result<RuntimeObservation, Declined> {
+    let leaves = BTreeMap::new();
+    let job = Job {
+        input: BoundTerm::new(term).prepare(),
+        leaves: &leaves,
+        alternatives: &[],
+    };
+    job.observe(shape, model)
+}
+
 /// Start one scalar runtime search and retain the source correspondence.
 /// Seed the same conditional alternatives that a runtime job sees before
 /// saturation. Synthetic alternatives are absent from the source witness.
@@ -1648,11 +1697,14 @@ pub fn seed_with_witness(
     term: Term<'_>,
     optimizer: &Optimizer,
 ) -> Result<(crate::egraph::Saturation, crate::egraph::InsertedWitness), Declined> {
-    use crate::egraph::{Vocabulary, insert_with_witness};
+    let leaves = BTreeMap::new();
+    let job = Job {
+        input: BoundTerm::new(term).prepare(),
+        leaves: &leaves,
+        alternatives: &[],
+    };
     let mut graph = optimizer.egraph();
-    let mut witness = insert_with_witness(term, &mut graph, Vocabulary::Runtime)?;
-    witness.root =
-        alternatives::seed_consumers(&mut graph, witness.root, optimizer.exploration_policy());
+    let witness = alternatives::seed_witness(&job, &mut graph, optimizer.exploration_policy())?;
     Ok((graph, witness))
 }
 
@@ -1956,25 +2008,52 @@ fn saturate_fresh(job: &Job<'_>, optimizer: &mut Optimizer) -> Result<Obtained, 
         .map(|saturated| Obtained::fresh(Arc::new(saturated)))
 }
 
+struct SaturationRequest<'a> {
+    definitions: &'a [(KernelKey, Term<'a>)],
+    #[cfg(feature = "native-api")]
+    capture_witness: bool,
+}
+
+struct SaturatedGraph {
+    graph: crate::egraph::EGraph,
+    root: crate::egraph::EClassId,
+    definitions: Vec<crate::egraph::EClassId>,
+    walk: Option<crate::egraph::traversal::Walk>,
+    stats: OptimizerStats,
+    #[cfg(feature = "native-api")]
+    witness: Option<crate::egraph::InsertedWitness>,
+    #[cfg(feature = "saturation-telemetry")]
+    facts: SaturationFacts,
+}
+
 /// Insert `job`'s term and saturate it under `optimizer`'s configuration,
 /// its units admitted as leaves.
 impl Job<'_> {
-    fn execute_with_definitions(
+    fn run_saturation(
         &self,
         optimizer: &mut Optimizer,
-        definitions: &[(KernelKey, Term<'_>)],
-    ) -> Result<Saturated, Declined> {
+        request: SaturationRequest<'_>,
+    ) -> Result<SaturatedGraph, Declined> {
         let mut egraph = optimizer.egraph();
         // Insert a template once for all its bindings. This is another root,
         // never an equality between the template and an arbitrary instance.
-        let mut roots = Vec::with_capacity(definitions.len());
-        for &(_, body) in definitions {
+        let mut roots = Vec::with_capacity(request.definitions.len());
+        for &(_, body) in request.definitions {
             roots.push(crate::egraph::insert::insert(
                 body,
                 &mut egraph,
                 crate::egraph::Vocabulary::Runtime,
             )?);
         }
+        #[cfg(feature = "native-api")]
+        let (root_class, witness) = if request.capture_witness {
+            let w = alternatives::seed_witness(self, &mut egraph, optimizer.exploration_policy())?;
+            (w.root, Some(w))
+        } else {
+            let root = alternatives::seed(self, &mut egraph, optimizer.exploration_policy())?;
+            (root, None)
+        };
+        #[cfg(not(feature = "native-api"))]
         let root_class = alternatives::seed(self, &mut egraph, optimizer.exploration_policy())?;
         #[cfg(feature = "saturation-telemetry")]
         let inserted_classes = egraph.num_classes();
@@ -1989,28 +2068,99 @@ impl Job<'_> {
         for root in &mut roots {
             *root = egraph.find(*root);
         }
-        let frozen = Frozen::new(egraph.into_graph().freeze(), root_class);
-        let canon = self.input.canonical();
-        let heap_bytes = frozen.heap_bytes()
-            + roots.capacity() * core::mem::size_of::<crate::egraph::EClassId>()
-            + walk
-                .as_ref()
-                .map_or(0, crate::egraph::traversal::Walk::heap_bytes)
-            + canon.buffers.len() * core::mem::size_of::<BufferDecl>()
-            + canon.uniforms.len() * core::mem::size_of::<UniformDecl>();
-        Ok(Saturated {
+        Ok(SaturatedGraph {
+            graph: egraph.into_graph(),
+            root: root_class,
             definitions: roots,
             walk,
-            frozen,
-            heap_bytes,
             stats,
-            buffers: canon.buffers.clone(),
-            uniforms: canon.uniforms.clone(),
+            #[cfg(feature = "native-api")]
+            witness,
             #[cfg(feature = "saturation-telemetry")]
             facts: SaturationFacts {
                 inserted_classes,
                 started,
             },
+        })
+    }
+
+    fn execute_with_definitions(
+        &self,
+        optimizer: &mut Optimizer,
+        definitions: &[(KernelKey, Term<'_>)],
+    ) -> Result<Saturated, Declined> {
+        let sat = self.run_saturation(
+            optimizer,
+            SaturationRequest {
+                definitions,
+                #[cfg(feature = "native-api")]
+                capture_witness: false,
+            },
+        )?;
+        let frozen = Frozen::new(sat.graph.freeze(), sat.root);
+        let canon = self.input.canonical();
+        let heap_bytes = frozen.heap_bytes()
+            + sat.definitions.capacity() * core::mem::size_of::<crate::egraph::EClassId>()
+            + sat
+                .walk
+                .as_ref()
+                .map_or(0, crate::egraph::traversal::Walk::heap_bytes)
+            + canon.buffers.len() * core::mem::size_of::<BufferDecl>()
+            + canon.uniforms.len() * core::mem::size_of::<UniformDecl>();
+        Ok(Saturated {
+            definitions: sat.definitions,
+            walk: sat.walk,
+            frozen,
+            heap_bytes,
+            stats: sat.stats,
+            buffers: canon.buffers.clone(),
+            uniforms: canon.uniforms.clone(),
+            #[cfg(feature = "saturation-telemetry")]
+            facts: sat.facts,
+        })
+    }
+
+    #[cfg(feature = "native-api")]
+    fn observe(
+        &self,
+        shape: LatticeShape,
+        model: &SearchModel,
+    ) -> Result<RuntimeObservation, Declined> {
+        let sat_start = std::time::Instant::now();
+        let mut optimizer = runtime_optimizer(shape).model(model);
+        let sat = self.run_saturation(
+            &mut optimizer,
+            SaturationRequest {
+                definitions: &[],
+                capture_witness: true,
+            },
+        )?;
+        let saturation = sat_start.elapsed();
+
+        let ext_start = std::time::Instant::now();
+        let frozen = Frozen::new(sat.graph.as_frozen(), sat.root);
+        let selected = optimizer.extract_over_with_oracle(frozen.problem(), sat.stats, None);
+        let (extracted, extracted_root) = selected.to_arena_over_with_refs(
+            frozen.problem().egraph(),
+            frozen.problem().root(),
+            |key| self.leaves[&key].0.clone(),
+        );
+        let canon = self.input.canonical();
+        let (arena, root) = self.restore_names_from(
+            (&canon.buffers, &canon.uniforms),
+            (extracted, extracted_root),
+        );
+        let extraction = ext_start.elapsed();
+        let witness = sat.witness.expect("witness requested");
+
+        Ok(RuntimeObservation {
+            graph: sat.graph,
+            witness,
+            selected,
+            arena,
+            root,
+            saturation,
+            extraction,
         })
     }
 }
@@ -4446,5 +4596,101 @@ mod production_equivalence {
             .expect("optimize inner_g after alias_h");
         assert_eq!(canonical_of(&via_alias_h), inner_h.term().canonical());
         assert_eq!(canonical_of(&opt_g.term), inner_g.term().canonical());
+    }
+
+    #[cfg(feature = "native-api")]
+    #[test]
+    fn observing_runtime_compilation_cannot_change_selected_program() {
+        use pixelflow_ir::arena::{Admits, UniformIdentity};
+
+        // 1. Bilinear expression with X-invariant factors: X*(Y+1) + X*(Y+2).
+        let mut bilinear = ExprArena::new();
+        let x = bilinear.push_var(0);
+        let y = bilinear.push_var(1);
+        let one = bilinear.push_const(1.0);
+        let two = bilinear.push_const(2.0);
+        let y1 = bilinear.push_binary(OpKind::Add, y, one);
+        let y2 = bilinear.push_binary(OpKind::Add, y, two);
+        let p1 = bilinear.push_binary(OpKind::Mul, x, y1);
+        let p2 = bilinear.push_binary(OpKind::Mul, x, y2);
+        let bilinear_root = bilinear.push_binary(OpKind::Add, p1, p2);
+
+        // 2. Bounded uniform comparison + select pruning with unused & reordered slots.
+        let mut guarded = ExprArena::new();
+        let _unused_slot = guarded.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint_admitting(Admits::Finite),
+            default: None,
+        });
+        let byte_slot = guarded.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint_admitting(Admits::Count([0, 255])),
+            default: None,
+        });
+        let gx = guarded.push_var(0);
+        let gb = guarded.push_uniform(byte_slot);
+        let gtwo = guarded.push_const(2.0);
+        let g = guarded.push_binary(OpKind::Mul, gb, gtwo);
+        let c530 = guarded.push_const(530.0);
+        let zero = guarded.push_const(0.0);
+        let cond = guarded.push_binary(OpKind::Lt, g, c530);
+        let sum = guarded.push_binary(OpKind::Add, gx, g);
+        let guarded_root = guarded.push_ternary(OpKind::If, cond, sum, zero);
+
+        // 3. Fold reduction.
+        let fold = Kernel::over(pixelflow_ir::Monoid::SUM, 0..4, |i| Kernel::x().add(i));
+
+        let cases: [(&str, Term<'_>); 3] = [
+            ("bilinear", bilinear.term(bilinear_root)),
+            ("guarded_byte", guarded.term(guarded_root)),
+            ("fold_sum", fold.term()),
+        ];
+        let models = [SearchModel::production(), &SearchModel::default()];
+        let shapes = [
+            LatticeShape::POINT,
+            LatticeShape::new([16, 16]),
+            LatticeShape::new([64, 64]),
+        ];
+
+        for (label, term) in cases {
+            for shape in shapes {
+                for model in models {
+                    // Cold miss or warm hit in production:
+                    let prod = optimize_runtime_with_search(term, shape, model)
+                        .expect("production runtime optimization succeeds");
+                    let observed = observe_runtime_with_search(term, shape, model)
+                        .expect("observed runtime optimization succeeds");
+                    let (obs_lowered, obs_root) =
+                        pixelflow_ir::passes::lower_dwrt_owned(&observed.arena, observed.root)
+                            .expect("lower observed selection");
+
+                    assert_eq!(
+                        obs_lowered.buffers(),
+                        prod.0.buffers(),
+                        "buffer slot mismatch on {label} @ {shape:?}"
+                    );
+                    assert_eq!(
+                        obs_lowered.uniforms(),
+                        prod.0.uniforms(),
+                        "uniform slot mismatch on {label} @ {shape:?}"
+                    );
+                    assert_eq!(
+                        obs_lowered.term(obs_root).canonical(),
+                        prod.0.term(prod.1).canonical(),
+                        "observing compilation changed selected program on {label} @ {shape:?}"
+                    );
+                    // Witness and retained intermediate graph must remain coherent.
+                    assert!(!observed.witness.entries.is_empty());
+                    assert!(observed.graph.num_classes() > 0);
+
+                    // Second production call (warm cache hit) must also match observed identically.
+                    let prod_warm = optimize_runtime_with_search(term, shape, model)
+                        .expect("warm production runtime optimization succeeds");
+                    assert_eq!(
+                        obs_lowered.term(obs_root).canonical(),
+                        prod_warm.0.term(prod_warm.1).canonical(),
+                        "warm cached production selection differs from observed on {label} @ {shape:?}"
+                    );
+                }
+            }
+        }
     }
 }

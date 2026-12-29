@@ -41,7 +41,6 @@ of a scene records the generation.
 - [Grid test support](tests/support/intent.md), [text equivalence](tests/print_text_equivalence.rs)
   and [actor round trips](tests/actor_roundtrip_tests.rs) isolate different
   boundaries. [Scene bench](benches/build_scene.rs) exercises app work.
-- [Terminal ownership rule](../desloppify/rules/no-terminal-logic-in-pixelflow.json).
 
 ## Behind
 December 2026. `build_scene` comments describe a metric-only rebind.

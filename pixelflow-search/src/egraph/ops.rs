@@ -114,7 +114,10 @@ pub fn template_may_name(kind: OpKind) -> bool {
         | OpKind::UAddSat
         | OpKind::UMin
         | OpKind::BitMatXor
-        | OpKind::BitMatOr => false,
+        | OpKind::BitMatOr
+        | OpKind::IDot
+        | OpKind::UDot
+        | OpKind::UIDot => false,
     }
 }
 
@@ -198,6 +201,9 @@ impl Vocabulary {
                     | OpKind::UMin
                     | OpKind::BitMatXor
                     | OpKind::BitMatOr
+                    | OpKind::IDot
+                    | OpKind::UDot
+                    | OpKind::UIDot
             );
         // Opaque in both: representable as structure (two gathers hash-cons
         // into one e-class iff buffer identity and all three operands match),
@@ -254,7 +260,7 @@ mod tests {
         OpKind::If,
     ];
 
-    const RUNTIME_ONLY: [OpKind; 21] = [
+    const RUNTIME_ONLY: [OpKind; 24] = [
         OpKind::TruncToInt,
         OpKind::IntToFloat,
         OpKind::IAdd,
@@ -276,6 +282,9 @@ mod tests {
         OpKind::UMin,
         OpKind::BitMatXor,
         OpKind::BitMatOr,
+        OpKind::IDot,
+        OpKind::UDot,
+        OpKind::UIDot,
     ];
 
     fn frozen(vocabulary: Vocabulary) -> Vec<OpKind> {

@@ -55,6 +55,7 @@ run_cfg_encapsulation=0
 run_intent=0
 run_emit_boundary=0
 run_doc_paths=0
+run_author_docs=0
 run_signatures=0
 
 if [[ "$run_all" -eq 1 ]]; then
@@ -65,6 +66,7 @@ if [[ "$run_all" -eq 1 ]]; then
   run_intent=1
   run_emit_boundary=1
   run_doc_paths=1
+  run_author_docs=1
   run_signatures=1
 else
   has_staged=0
@@ -120,6 +122,17 @@ else
         run_doc_paths=1
         ;;
     esac
+
+    # The documents an author learns from, and the sources whose public names
+    # they cite: renaming an item is as able to break them as editing the prose.
+    case "$path" in
+      AGENTS.md|CLAUDE.md|GEMINI.md|docs/MODULES.md|pixelflow-graphics/README.md|.agents/skills/*|.claude/skills/*|scripts/check_author_docs.py|scripts/author_docs_baseline.txt)
+        run_author_docs=1
+        ;;
+      pixelflow-graphics/src/*.rs|pixelflow-core/src/*.rs|pixelflow-runtime/src/*.rs|pixelflow-ir/src/*.rs|pixelflow-svg/src/*.rs)
+        run_author_docs=1
+        ;;
+    esac
   done < <(git diff --cached --name-only --diff-filter=ACMR)
 
   # Deletions and renames (old path) can break path references in docs and
@@ -131,11 +144,13 @@ else
     case "$path" in
       *.rs)
         run_doc_paths=1
+        run_author_docs=1
         run_intent=1
         run_signatures=1
         ;;
       *.sh|*.py|*.json|*.md|*.yaml|*.yml|*.toml|*.txt)
         run_intent=1
+        run_author_docs=1
         ;;
     esac
 
@@ -165,7 +180,7 @@ else
 
   if [[ "$run_fmt" -eq 0 && "$run_bin_declarations" -eq 0 && "$run_driver_cfg_coverage" -eq 0 && \
         "$run_cfg_encapsulation" -eq 0 && "$run_intent" -eq 0 && "$run_emit_boundary" -eq 0 && \
-        "$run_doc_paths" -eq 0 && "$run_signatures" -eq 0 ]]; then
+        "$run_doc_paths" -eq 0 && "$run_author_docs" -eq 0 && "$run_signatures" -eq 0 ]]; then
     echo "pre-commit: no fast checks triggered for staged files."
     exit 0
   fi
@@ -221,6 +236,11 @@ fi
 if [[ "$run_doc_paths" -eq 1 ]]; then
   echo "pre-commit: running scripts/check-doc-paths.sh"
   bash scripts/check-doc-paths.sh
+fi
+
+if [[ "$run_author_docs" -eq 1 ]]; then
+  echo "pre-commit: running scripts/check_author_docs.py"
+  python3 scripts/check_author_docs.py
 fi
 
 if [[ "$run_signatures" -eq 1 ]]; then

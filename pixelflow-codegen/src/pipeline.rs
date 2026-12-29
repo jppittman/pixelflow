@@ -1038,9 +1038,18 @@ pub(crate) mod tests {
         let reads: Vec<_> = lattice
             .flat_map(|fold| fold.outer.iter().copied())
             .collect();
+        let body_uses_guarded: Vec<_> = scoped
+            .body
+            .schedule
+            .iter()
+            .filter(|def| {
+                def.value == guarded || crate::program::operands(&def.op).any(|v| v == guarded)
+            })
+            .map(|def| def.value)
+            .collect();
         assert!(
-            reads.contains(&guarded),
-            "the lattice's folds read the outer `If`"
+            reads.iter().any(|v| body_uses_guarded.contains(v)),
+            "the lattice's folds read the outer `If` (directly or through a call-hoisted op)"
         );
         assert!(
             !reads.contains(&written.reduce),
@@ -1192,20 +1201,55 @@ pub(crate) mod tests {
         assert!(valued[0].known_range().is_none());
 
         let new_root = legalized.at(new_root);
-        let (ExprData::Op(OpKind::Add), &[_, guarded]) = (new_root.get(), &*new_root.kids()) else {
-            panic!("the kernel's value is `x + sum`");
-        };
-        let (ExprData::Op(OpKind::If), &[_, ran, nan]) = (guarded.get(), &*guarded.kids()) else {
-            panic!("the sum reaches the store through its guard");
-        };
-        assert!(matches!(
-            *nan,
-            ExprData::Const(Lit::Real(v)) if v.is_nan()
-        ));
-        let (ExprData::Op(OpKind::If), &[_, fold, _]) = (ran.get(), &*ran.kids()) else {
-            panic!("the guard's true arm is the range test");
-        };
-        assert_eq!(fold, valued[0]);
+        let fold_node = valued[0];
+        // Every def-use path from `new_root` to the value-bounded fold must
+        // pass through the two-level guard `If(_, If(_, fold, _), NaN)`,
+        // regardless of how affine hoisting reassociates outer sums.
+        fn every_path_to_fold_is_guarded(
+            node: Node<'_, ExprData>,
+            fold: Node<'_, ExprData>,
+        ) -> (bool, bool) {
+            if node == fold {
+                return (true, false);
+            }
+            if let (ExprData::Op(OpKind::If), &[_, ran, nan]) = (node.get(), &*node.kids())
+                && matches!(*nan, ExprData::Const(Lit::Real(v)) if v.is_nan())
+                && let (ExprData::Op(OpKind::If), &[_, inner, _]) = (ran.get(), &*ran.kids())
+                && inner == fold
+            {
+                return (true, true);
+            }
+            let mut reaches_fold = false;
+            for child in node.children() {
+                let (reaches, guarded) = every_path_to_fold_is_guarded(child, fold);
+                if reaches {
+                    if !guarded {
+                        return (true, false);
+                    }
+                    reaches_fold = true;
+                }
+            }
+            (reaches_fold, reaches_fold)
+        }
+        let (reaches, all_guarded) = every_path_to_fold_is_guarded(new_root, fold_node);
+        assert!(reaches, "the bounded fold must remain reachable from root");
+        assert!(
+            all_guarded,
+            "every path from root to the bounded fold must pass through its two-level guard"
+        );
+        // Negative check: an unguarded second use fails the path-guard invariant.
+        let mut bad = legalized.clone();
+        let bad_root = bad.push_binary(
+            OpKind::Add,
+            legalized.id_of(new_root),
+            legalized.id_of(fold_node),
+        );
+        let (_, bad_guarded) =
+            every_path_to_fold_is_guarded(bad.at(bad_root), bad.at(legalized.id_of(fold_node)));
+        assert!(
+            !bad_guarded,
+            "an unguarded second consumer must fail guard coverage"
+        );
 
         let lowered = schedule_for(a.term(root), LatticeShape::new([4, 2]), FOUR_LANES);
         let scoped = Nest.run(lowered).expect("the schedule nests");

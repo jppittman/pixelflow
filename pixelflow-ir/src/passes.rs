@@ -140,6 +140,24 @@ pub enum RecipLowering {
     ExactDiv,
 }
 
+/// How an unsigned by signed byte dot product (`UIDot`) the target has no
+/// instruction for is written in [`LoweringTarget::legalize_back`].
+///
+/// Public because the choice is the target's and the identity is the IR's: a
+/// backend says which products it has, and the rewrite is stated here, once,
+/// where its pieces are ordinary nodes that share and hoist like any other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MixedDot {
+    /// In word arithmetic: four byte products, summed.
+    Words,
+    /// Through the signed product (`IDot`), for a target that has that one
+    /// and not the mixed one. With `a' = a ^ 0x80808080`, each unsigned byte
+    /// is its signed reading of `a'` plus 128, so
+    /// `UIDot(acc, a, b) = IDot(acc, a', b) + (IDot(0, 0x01010101, b) << 7)`,
+    /// exactly, in arithmetic that wraps. The second term reads `b` alone.
+    ThroughSigned,
+}
+
 /// Target-capability description consulted by [`LoweringTarget::legalize_back`].
 ///
 /// Pure data: carries no `cfg` gates and names no backend.
@@ -151,6 +169,8 @@ pub struct LoweringTarget {
     pub reads: MemoryReads,
     /// Ratio lowering policy inside expanded polynomials.
     pub recip: RecipLowering,
+    /// How a `UIDot` the target does not keep is written.
+    pub mixed_dot: MixedDot,
 }
 
 impl LoweringTarget {
@@ -159,6 +179,7 @@ impl LoweringTarget {
         transcendentals: Transcendentals::Expand,
         reads: MemoryReads::Flatten1D,
         recip: RecipLowering::Estimate,
+        mixed_dot: MixedDot::Words,
     };
 
     /// WebAssembly SIMD128 (`Recip` lowers to `1.0 / x`, so exact division is
@@ -167,6 +188,7 @@ impl LoweringTarget {
         transcendentals: Transcendentals::Expand,
         reads: MemoryReads::Flatten1D,
         recip: RecipLowering::ExactDiv,
+        mixed_dot: MixedDot::Words,
     };
 
     /// GPU shader dialects (Metal MSL, WebGPU WGSL): domain-guarded native SFU
@@ -175,6 +197,7 @@ impl LoweringTarget {
         transcendentals: Transcendentals::NativeGuarded,
         reads: MemoryReads::Keep2D,
         recip: RecipLowering::ExactDiv,
+        mixed_dot: MixedDot::Words,
     };
 
     /// The legalization that comes after a backend's traversal, parameterized
@@ -190,7 +213,7 @@ impl LoweringTarget {
     ) -> (ExprArena, ExprId) {
         // First, while every node is the input's: `keep` reads the input arena.
         // The expansions read tables through `Gather`, which the next pass may lower.
-        let (arena, root) = words::expand_words_owned(arena, root, keep);
+        let (arena, root) = self.expand_words_owned(arena, root, keep);
         let (arena, root) = match self.reads {
             MemoryReads::Flatten1D => expand_gather_owned(&arena, root),
             MemoryReads::Keep2D => (arena, root),
@@ -1593,7 +1616,7 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
                 Ok(arena.push_ternary(OpKind::If, a, db, dc))
             }
             OpKind::Gather => rules.tabulation(arena, &[b, c]),
-            OpKind::BitMatXor | OpKind::BitMatOr => {
+            OpKind::BitMatXor | OpKind::BitMatOr | OpKind::IDot | OpKind::UDot | OpKind::UIDot => {
                 Err("lower_dwrt: cannot differentiate integer/bit-manipulation ops")
             }
             _ => Err("lower_dwrt: no derivative rule for this ternary op"),

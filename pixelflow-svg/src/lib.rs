@@ -20,11 +20,11 @@
 //! document's painting, premultiplied, one named kernel per channel. It is a
 //! kernel, and it is run the one way any kernel is run — a lattice compiles
 //! and collapses it. What the build added is that compile. During expansion
-//! the 4-channel painting is serialized as `v1alpha2` `.pixelflow` metadata
+//! the 4-channel painting is serialized as `v1alpha3` `.pixelflow` metadata
 //! (`Contract` + `WireIr` + carried piece-row tables), and each channel's
 //! plane producer (what a scene's write-through cache fills the drawing's
 //! plane with) is saturated, extracted, scheduled and emitted for every ISA
-//! tier at every tile shape the plane is filled at, paired with its `v1alpha2`
+//! tier at every tile shape the plane is filled at, paired with its `v1alpha3`
 //! linker metadata (`pixelflow_codegen::linker`) and placed in the
 //! executable's text section. On first use those units register through
 //! `pixelflow_codegen::linker::register_static_units` into
@@ -259,7 +259,7 @@ fn expand(request: &Request) -> syn::Result<TokenStream2> {
     }})
 }
 
-/// One channel's producer at one tile shape in `v1alpha2` linker format:
+/// One channel's producer at one tile shape in `v1alpha3` linker format:
 /// `.pixelflow` metadata (`Contract` + `WireIr`), descriptor header fields,
 /// and machine code for every tier handed to the target's tier seam.
 fn linked_unit(

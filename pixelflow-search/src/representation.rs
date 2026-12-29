@@ -4,7 +4,7 @@
 use pixelflow_ir::{
     Binder, Bound, ExprArena, ExprData, ExprId, KnownRange, Lit, Node, OpKind as O,
     dyadic::Dyadic,
-    requirement::{Domain, Requirement},
+    requirement::{Domain, PackedWidth, Requirement, Signedness},
 };
 use std::collections::BTreeMap;
 
@@ -32,6 +32,53 @@ pub struct Selection {
     pub encoding: Encoding,
     /// Certified absolute error, numerator and denominator.
     pub error: (u64, u64),
+    /// Proven upper bound on the integer magnitude (in units of `2^-frac` for
+    /// `Fixed`, or integer units for `Binary32`).
+    pub max_magnitude: u64,
+    /// Signedness of the proven output range.
+    pub signedness: Signedness,
+}
+
+impl Selection {
+    /// Narrowest packed integer encoding (`u1`, `u4`/`i4` nibble, `u8`/`i8`,
+    /// `u16`/`i16`) certified by this selection when it is an exact integer
+    /// (`Fixed { fractional_bits: 0 }`).
+    #[must_use]
+    pub const fn packed_encoding(&self) -> Option<Encoding> {
+        if !matches!(self.encoding, Encoding::Fixed { fractional_bits: 0 }) {
+            return None;
+        }
+        let width = match self.signedness {
+            Signedness::Unsigned => {
+                if self.max_magnitude <= 1 {
+                    PackedWidth::Bits1
+                } else if self.max_magnitude <= 15 {
+                    PackedWidth::Bits4
+                } else if self.max_magnitude <= 255 {
+                    PackedWidth::Bits8
+                } else if self.max_magnitude <= 65_535 {
+                    PackedWidth::Bits16
+                } else {
+                    return None;
+                }
+            }
+            Signedness::Signed => {
+                if self.max_magnitude <= 7 {
+                    PackedWidth::Bits4
+                } else if self.max_magnitude <= 127 {
+                    PackedWidth::Bits8
+                } else if self.max_magnitude <= 32_767 {
+                    PackedWidth::Bits16
+                } else {
+                    return None;
+                }
+            }
+        };
+        Some(Encoding::Packed {
+            width,
+            signedness: self.signedness,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -441,7 +488,21 @@ fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Sele
     if u128::from(err) * u128::from(den.get()) > u128::from(num) << (x.frac + 1) {
         return Err("absolute error bound exceeded");
     }
+    let all_unsigned = req.inputs.iter().all(|d| match *d {
+        Domain::Count(_) => true,
+        Domain::Real([lo, _]) => lo >= 0.0,
+    }) && src.at(root).descendants().all(|n| match n.get() {
+        ExprData::Op(O::Sub | O::Neg) => false,
+        ExprData::Const(Lit::Real(v)) => *v >= 0.0,
+        ExprData::Const(Lit::Int(v)) => *v >= 0,
+        _ => true,
+    });
     let root = decode(&mut a, x.id, x.frac);
+    let signedness = if all_unsigned {
+        Signedness::Unsigned
+    } else {
+        Signedness::Signed
+    };
     Ok(Selection {
         arena: a,
         root,
@@ -449,6 +510,8 @@ fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Sele
             fractional_bits: x.frac,
         },
         error: (err, 1u64 << (x.frac + 1)),
+        max_magnitude: x.mag,
+        signedness,
     })
 }
 
@@ -540,6 +603,8 @@ fn native(src: &ExprArena, root: ExprId, req: &Requirement) -> Option<Selection>
         root: result.id,
         encoding: Encoding::Binary32,
         error: (result.err, 1 << 23),
+        max_magnitude: result.mag,
+        signedness: Signedness::Signed,
     })
 }
 
@@ -642,6 +707,7 @@ fn candidates(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<Vec<Se
     let mut legal: Vec<_> = native(src, root, req)
         .into_iter()
         .chain(transfer::guarded_power(src, root, req))
+        .chain(packed_projection_candidate(src, root, req))
         .collect();
     let mut failure = None;
     let has_fractional_inputs = req.inputs.iter().any(|d| matches!(d, Domain::Real(_)))
@@ -681,6 +747,8 @@ fn candidates(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<Vec<Se
                         root: c.root,
                         encoding: c.encoding,
                         error: c.error,
+                        max_magnitude: c.max_magnitude,
+                        signedness: c.signedness,
                     });
                     c.root = routed;
                 }
@@ -698,6 +766,340 @@ fn candidates(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<Vec<Se
     } else {
         Ok(legal)
     }
+}
+
+/// One basis term of a [`crate::egraph::decomposition::Projection`] handed to
+/// lower-level representation selection: the basis expression, its proven
+/// [`crate::egraph::enclosure::Enclosure`], and its projection weight.
+#[derive(Clone)]
+pub(crate) struct ProjectionTerm {
+    pub(crate) kernel: pixelflow_ir::Kernel,
+    pub(crate) enclosure: crate::egraph::enclosure::Enclosure,
+    pub(crate) weight: f64,
+}
+
+/// Convert an exact integer `f32` to `i128` without floating-point rounding.
+/// Returns `None` for non-finite, fractional, or out-of-`i128` values.
+fn exact_f32_to_i128(v: f32) -> Option<i128> {
+    if !v.is_finite() {
+        return None;
+    }
+    if v == 0.0 {
+        return Some(0);
+    }
+    let bits = v.to_bits();
+    let sign = (bits >> 31) != 0;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let mantissa = (bits & 0x007F_FFFF) | 0x0080_0000;
+    if exp < 0 {
+        return None;
+    }
+    let shift = exp - 23;
+    let mag: i128 = if shift >= 0 {
+        let s = u32::try_from(shift).ok()?;
+        if s >= 103 {
+            // `mantissa << s` could exceed signed i128::MAX.
+            return None;
+        }
+        i128::from(mantissa) << s
+    } else {
+        let r = u32::try_from(-shift).ok()?;
+        if r > 23 || (mantissa & ((1u32 << r) - 1)) != 0 {
+            return None;
+        }
+        i128::from(mantissa >> r)
+    };
+    Some(if sign { -mag } else { mag })
+}
+
+/// Linear-time reverse-topological DAG accumulator for `bias + Σ w_i * uniform_i`.
+/// Visits each reachable DAG node at most once (`O(N)` even on deeply shared DAGs),
+/// using exact checked `i128` scale propagation.
+fn collect_linear_dag(
+    src: &ExprArena,
+    root: ExprId,
+) -> Option<(BTreeMap<usize, i128>, i128, usize)> {
+    let dag = src.dag();
+    let mut scale = dag.side_table(0i128);
+    let mut active = dag.side_table(false);
+    let root_node = src.at(root);
+    scale[root_node] = 1;
+    active[root_node] = true;
+
+    let mut terms: BTreeMap<usize, i128> = BTreeMap::new();
+    let mut bias: i128 = 0;
+    let mut visited: usize = 0;
+
+    for n in dag.iter().rev() {
+        if !active[n] {
+            continue;
+        }
+        visited += 1;
+        let s = scale[n];
+        match *n.get() {
+            ExprData::Const(Lit::Real(v)) => {
+                let iv = exact_f32_to_i128(v)?;
+                let term = s.checked_mul(iv)?;
+                bias = bias.checked_add(term)?;
+            }
+            ExprData::Uniform(slot) => {
+                let entry = terms.entry(slot.0 as usize).or_insert(0);
+                *entry = entry.checked_add(s)?;
+            }
+            ExprData::Op(O::Add) => {
+                let mut kids = n.children();
+                let (Some(a), Some(b), None) = (kids.next(), kids.next(), kids.next()) else {
+                    return None;
+                };
+                scale[a] = scale[a].checked_add(s)?;
+                active[a] = true;
+                scale[b] = scale[b].checked_add(s)?;
+                active[b] = true;
+            }
+            ExprData::Op(O::Sub) => {
+                let mut kids = n.children();
+                let (Some(a), Some(b), None) = (kids.next(), kids.next(), kids.next()) else {
+                    return None;
+                };
+                let neg = s.checked_neg()?;
+                scale[a] = scale[a].checked_add(s)?;
+                active[a] = true;
+                scale[b] = scale[b].checked_add(neg)?;
+                active[b] = true;
+            }
+            ExprData::Op(O::Neg) => {
+                let mut kids = n.children();
+                let (Some(a), None) = (kids.next(), kids.next()) else {
+                    return None;
+                };
+                let neg = s.checked_neg()?;
+                scale[a] = scale[a].checked_add(neg)?;
+                active[a] = true;
+            }
+            ExprData::Op(O::Mul) => {
+                let mut kids = n.children();
+                let (Some(a), Some(b), None) = (kids.next(), kids.next(), kids.next()) else {
+                    return None;
+                };
+                match (a.get(), b.get()) {
+                    (ExprData::Const(Lit::Real(c)), _) => {
+                        let ic = exact_f32_to_i128(*c)?;
+                        let next = s.checked_mul(ic)?;
+                        scale[b] = scale[b].checked_add(next)?;
+                        active[b] = true;
+                    }
+                    (_, ExprData::Const(Lit::Real(c))) => {
+                        let ic = exact_f32_to_i128(*c)?;
+                        let next = s.checked_mul(ic)?;
+                        scale[a] = scale[a].checked_add(next)?;
+                        active[a] = true;
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some((terms, bias, visited))
+}
+
+/// Extract an exact integer linear combination `bias + Σ w_i * uniform_i` from
+/// `src.at(root)` using exact checked `i128` coefficient accumulation (never
+/// lossy `f64`), and when 2..=4 bounded integer inputs fit in packed 8-bit
+/// lanes without 32-bit wrap, construct a real `UDot`/`IDot`/`UIDot` candidate.
+fn packed_projection_candidate(
+    src: &ExprArena,
+    root: ExprId,
+    req: &Requirement,
+) -> Option<Selection> {
+    use crate::egraph::enclosure::Enclosure;
+
+    let (mut linear, bias, _visited) = collect_linear_dag(src, root)?;
+    linear.retain(|_, w| *w != 0);
+    // Require exact i32 bias and exact f32 representation of output bounds.
+    if !(2..=4).contains(&linear.len()) || i32::try_from(bias).is_err() {
+        return None;
+    }
+
+    let mut proj_terms = Vec::with_capacity(linear.len());
+    let mut max_magnitude: u128 = bias.unsigned_abs();
+    for (slot, weight) in linear {
+        let Domain::Count([lo, hi]) = *req.inputs.get(slot)? else {
+            return None;
+        };
+        if !(-128..=255).contains(&weight) {
+            return None;
+        }
+        let mut a = ExprArena::new();
+        let mut target_slot = None;
+        for (i, &u) in src.uniforms().iter().enumerate() {
+            let declared = a.declare_uniform(u);
+            if i == slot {
+                target_slot = Some(declared);
+            }
+        }
+        let u_id = a.push_uniform(target_slot?);
+        max_magnitude =
+            max_magnitude.checked_add(u128::from(hi).checked_mul(weight.unsigned_abs())?)?;
+        proj_terms.push(ProjectionTerm {
+            kernel: pixelflow_ir::Kernel::from_parts(a, u_id),
+            enclosure: Enclosure::integer(f64::from(lo), f64::from(hi)),
+            weight: weight as f64,
+        });
+    }
+    // Output is converted back to binary32 via `Float`, which is exact through 2^24.
+    if max_magnitude > (1u128 << 24) {
+        return None;
+    }
+
+    let (encoding, kernel) = lower_projection(bias as f64, &proj_terms);
+    let Encoding::Packed { signedness, .. } = encoding else {
+        return None;
+    };
+    let mut arena = ExprArena::new();
+    for &u in src.uniforms() {
+        arena.declare_uniform(u);
+    }
+    let out_root = arena.splice_term(kernel.term());
+    Some(Selection {
+        arena,
+        root: out_root,
+        encoding,
+        error: (0, 1),
+        max_magnitude: max_magnitude as u64,
+        signedness,
+    })
+}
+
+/// Lower a linear projection `bias + Σ term.weight * term.kernel` using the
+/// proven [`crate::egraph::enclosure::Enclosure`] on each basis leaf.
+#[must_use]
+pub(crate) fn lower_projection(
+    bias: f64,
+    terms: &[ProjectionTerm],
+) -> (Encoding, pixelflow_ir::Kernel) {
+    use pixelflow_ir::{
+        Bits, Kernel,
+        contraction::{DotSigned, DotUnsigned, DotUnsignedSigned, inner_product},
+    };
+
+    let n = terms.len();
+    if (2..=4).contains(&n) && bias.is_finite() {
+        let mut all_v_u8 = true;
+        let mut all_v_i8 = true;
+        let mut all_w_u8 = true;
+        let mut all_w_i8 = true;
+        let mut all_exact_int = true;
+        for t in terms {
+            let e = t.enclosure;
+            if !e.is_finite_ordered()
+                || !e.integral
+                || e.abs_error != 0.0
+                || !t.weight.is_finite()
+                || t.weight.fract() != 0.0
+            {
+                all_exact_int = false;
+                break;
+            }
+            all_v_u8 &= e.lo >= 0.0 && e.hi <= 255.0;
+            all_v_i8 &= e.lo >= -128.0 && e.hi <= 127.0;
+            all_w_u8 &= (0.0..=255.0).contains(&t.weight);
+            all_w_i8 &= (-128.0..=127.0).contains(&t.weight);
+        }
+
+        if all_exact_int {
+            let pack = |v_signed: bool, w_signed: bool| -> (Bits, Bits) {
+                let mask = Bits::constant(255);
+                let mut packed_v: Option<Bits> = None;
+                let mut w_bytes = [0u8; 4];
+                for (lane, t) in terms.iter().enumerate() {
+                    w_bytes[lane] = if w_signed {
+                        (t.weight as i8) as u8
+                    } else {
+                        t.weight as u8
+                    };
+                    let mut lane_val = t.kernel.trunc_to_int();
+                    if v_signed {
+                        lane_val = lane_val.and(&mask);
+                    }
+                    if lane > 0 {
+                        lane_val = lane_val.shl((lane * 8) as u32);
+                    }
+                    packed_v = Some(match packed_v {
+                        None => lane_val,
+                        Some(acc) => acc.or(&lane_val),
+                    });
+                }
+                (
+                    packed_v.expect("2..=4 terms"),
+                    Bits::constant(u32::from_le_bytes(w_bytes)),
+                )
+            };
+
+            let lowered = if all_v_u8 && all_w_u8 {
+                let (pv, pw) = pack(false, false);
+                Some((
+                    Encoding::Packed {
+                        width: PackedWidth::Bits8,
+                        signedness: Signedness::Unsigned,
+                    },
+                    inner_product::<DotUnsigned>(1, |_| pv, |_| pw),
+                ))
+            } else if all_v_i8 && all_w_i8 {
+                let (pv, pw) = pack(true, true);
+                Some((
+                    Encoding::Packed {
+                        width: PackedWidth::Bits8,
+                        signedness: Signedness::Signed,
+                    },
+                    inner_product::<DotSigned>(1, |_| pv, |_| pw),
+                ))
+            } else if all_v_u8 && all_w_i8 {
+                let (pv, pw) = pack(false, true);
+                Some((
+                    Encoding::Packed {
+                        width: PackedWidth::Bits8,
+                        signedness: Signedness::Signed,
+                    },
+                    inner_product::<DotUnsignedSigned>(1, |_| pv, |_| pw),
+                ))
+            } else if all_v_i8 && all_w_u8 {
+                let (pv, pw) = pack(true, false);
+                Some((
+                    Encoding::Packed {
+                        width: PackedWidth::Bits8,
+                        signedness: Signedness::Signed,
+                    },
+                    inner_product::<DotUnsignedSigned>(1, |_| pw, |_| pv),
+                ))
+            } else {
+                None
+            };
+
+            if let Some((encoding, dot_int)) = lowered {
+                let mut k = dot_int.to_real();
+                if bias != 0.0 {
+                    k = k.add(&Kernel::constant(bias as f32));
+                }
+                return (encoding, k);
+            }
+        }
+    }
+
+    // Fallback: Binary32 scalar linear combination.
+    let mut acc = if bias != 0.0 || terms.is_empty() {
+        Some(Kernel::constant(bias as f32))
+    } else {
+        None
+    };
+    for t in terms {
+        let term = t.kernel.mul(&Kernel::constant(t.weight as f32));
+        acc = Some(match acc {
+            None => term,
+            Some(prev) => prev.add(&term),
+        });
+    }
+    (Encoding::Binary32, acc.expect("non-empty or biased"))
 }
 
 #[cfg(test)]
@@ -791,5 +1193,235 @@ mod tests {
         let exact = select_with(&a, add, &req, word).unwrap();
         assert_eq!(exact.encoding, Encoding::Fixed { fractional_bits: 0 });
         assert_eq!(exact.error.0, 0);
+    }
+
+    #[test]
+    fn packed_encoding_stays_distinct_from_fixed_and_ignores_unreachable_negatives() {
+        let mut a = ExprArena::new();
+        let slot = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let x = a.push_uniform(slot);
+        // Unreachable negative literal must NOT flip reachable `x + x` to Signed.
+        let _unreachable_neg = a.push_const(-5.0);
+        let sum = a.push_binary(O::Add, x, x);
+
+        let req = Requirement {
+            inputs: vec![Domain::Count([0, 120])],
+            scheduled: 0,
+            abs_error: (1, 1.try_into().unwrap()),
+        };
+        let sel = select_with(&a, sum, &req, |op| op.default_cost()).unwrap();
+        assert_eq!(sel.signedness, Signedness::Unsigned);
+        assert_eq!(
+            sel.packed_encoding(),
+            Some(Encoding::Packed {
+                width: PackedWidth::Bits8,
+                signedness: Signedness::Unsigned,
+            })
+        );
+        // `defer` records the actual implementation encoding (`Fixed`), NOT `Packed`,
+        // unless a packed dot-product implementation was actually lowered.
+        let (arena, root) = defer(&a, sum, &req).unwrap();
+        let ExprData::Precision(p) = arena.at(root).get() else {
+            panic!("expected Precision node");
+        };
+        assert!(
+            p.alternatives
+                .iter()
+                .all(|c| !matches!(c.encoding, Encoding::Packed { .. })),
+            "range-only Fixed candidate must not be mislabeled as Packed"
+        );
+    }
+
+    #[test]
+    fn ordinary_luma_54r_184g_18b_competes_between_packed_udot_and_fallback_by_cost() {
+        let mut a = ExprArena::new();
+        let r_slot = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let g_slot = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let b_slot = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let (r, g, b) = (
+            a.push_uniform(r_slot),
+            a.push_uniform(g_slot),
+            a.push_uniform(b_slot),
+        );
+        let c54 = a.push_const(54.0);
+        let c184 = a.push_const(184.0);
+        let c18 = a.push_const(18.0);
+        let t1 = a.push_binary(O::Mul, c54, r);
+        let t2 = a.push_binary(O::Mul, c184, g);
+        let t3 = a.push_binary(O::Mul, c18, b);
+        let s1 = a.push_binary(O::Add, t1, t2);
+        let root = a.push_binary(O::Add, s1, t3);
+
+        let req = Requirement {
+            inputs: vec![
+                Domain::Count([0, 255]),
+                Domain::Count([0, 255]),
+                Domain::Count([0, 255]),
+            ],
+            scheduled: 0,
+            abs_error: (0, 1.try_into().unwrap()),
+        };
+
+        // When hardware UDot is cheap relative to scalar IMul, selection picks Packed UDot.
+        let packed_choice = select_with(&a, root, &req, |op| match op {
+            O::UDot => 1,
+            O::IMul => 50,
+            _ => 1,
+        })
+        .expect("select packed candidate");
+        assert_eq!(
+            packed_choice.encoding,
+            Encoding::Packed {
+                width: PackedWidth::Bits8,
+                signedness: Signedness::Unsigned,
+            }
+        );
+        assert!(
+            packed_choice
+                .arena
+                .at(packed_choice.root)
+                .descendants()
+                .any(|n| n.kind() == O::UDot),
+            "packed candidate must actually lower to OpKind::UDot"
+        );
+
+        // When UDot is expensive (no dotprod hardware), selection picks Fixed fallback.
+        let fallback_choice = select_with(&a, root, &req, |op| match op {
+            O::UDot => 10_000,
+            _ => op.default_cost(),
+        })
+        .expect("select fallback candidate");
+        assert!(matches!(
+            fallback_choice.encoding,
+            Encoding::Binary32 | Encoding::Fixed { .. }
+        ));
+    }
+
+    #[test]
+    fn large_cancelling_coefficients_do_not_drop_uniform_term() {
+        // Exact algebra: ((2^60 * x + x) - 2^60 * x) + y + z == x + y + z.
+        // Lossy f64 accumulation would drop `x`; exact i128 preserves all 3 inputs!
+        let mut a = ExprArena::new();
+        let ux = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let uy = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let uz = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let (x, y, z) = (a.push_uniform(ux), a.push_uniform(uy), a.push_uniform(uz));
+        let big = a.push_const(2.0f32.powi(60));
+        let big_x_1 = a.push_binary(O::Mul, big, x);
+        let plus_x = a.push_binary(O::Add, big_x_1, x);
+        let big_x_2 = a.push_binary(O::Mul, big, x);
+        let diff = a.push_binary(O::Sub, plus_x, big_x_2);
+        let xy = a.push_binary(O::Add, diff, y);
+        let root = a.push_binary(O::Add, xy, z);
+
+        let req = Requirement {
+            inputs: vec![
+                Domain::Count([0, 1]),
+                Domain::Count([0, 1]),
+                Domain::Count([0, 1]),
+            ],
+            scheduled: 0,
+            abs_error: (0, 1.try_into().unwrap()),
+        };
+
+        let all = candidates(&a, root, &req).expect("exact candidates exist");
+        let packed = all
+            .iter()
+            .find(|c| matches!(c.encoding, Encoding::Packed { .. }))
+            .expect("packed candidate constructed");
+        // All 3 uniforms (0, 1, 2) must be live in the lowered candidate!
+        let used_slots: std::collections::BTreeSet<u64> = packed
+            .arena
+            .at(packed.root)
+            .descendants()
+            .filter_map(|n| match *n.get() {
+                ExprData::Uniform(slot) => Some(slot.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(used_slots, [0, 1, 2].into_iter().collect());
+    }
+
+    #[test]
+    fn lower_projection_selects_packed_u8_dot_or_binary32_fallback() {
+        use crate::egraph::enclosure::Enclosure;
+
+        let u8_terms = [
+            ProjectionTerm {
+                kernel: pixelflow_ir::Kernel::x(),
+                enclosure: Enclosure::integer(0.0, 255.0),
+                weight: 54.0,
+            },
+            ProjectionTerm {
+                kernel: pixelflow_ir::Kernel::y(),
+                enclosure: Enclosure::integer(0.0, 255.0),
+                weight: 183.0,
+            },
+        ];
+        let (enc, kernel) = lower_projection(0.0, &u8_terms);
+        assert_eq!(
+            enc,
+            Encoding::Packed {
+                width: PackedWidth::Bits8,
+                signedness: Signedness::Unsigned,
+            }
+        );
+        assert!(!kernel.dag().is_empty());
+
+        let f32_terms = [
+            ProjectionTerm {
+                kernel: pixelflow_ir::Kernel::x(),
+                enclosure: Enclosure::integer(0.0, 255.0),
+                weight: 0.25,
+            },
+            ProjectionTerm {
+                kernel: pixelflow_ir::Kernel::y(),
+                enclosure: Enclosure::integer(0.0, 255.0),
+                weight: 0.75,
+            },
+        ];
+        let (enc_f32, _) = lower_projection(1.0, &f32_terms);
+        assert_eq!(enc_f32, Encoding::Binary32);
+    }
+
+    #[test]
+    fn collect_linear_dag_handles_shared_doubling_chain_in_linear_time() {
+        // 35 consecutive doublings (`t = t + t`) form a 36-node DAG whose tree
+        // expansion has 2^35 leaves. Reverse-topological propagation must visit
+        // each node once (<= 36 visits) and compute the exact 2^35 weight.
+        let mut a = ExprArena::new();
+        let u0 = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let mut t = a.push_uniform(u0);
+        for _ in 0..35 {
+            t = a.push_binary(O::Add, t, t);
+        }
+        let (terms, bias, visited) = collect_linear_dag(&a, t).expect("exact linear DAG");
+        assert!(visited <= 36, "expected linear visits <= 36, got {visited}");
+        assert_eq!(bias, 0);
+        assert_eq!(terms.get(&0), Some(&(1i128 << 35)));
     }
 }

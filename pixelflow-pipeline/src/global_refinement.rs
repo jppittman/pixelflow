@@ -202,9 +202,10 @@ impl ProductionBaseline {
         Self::measure_with_search(source, shape, pixelflow_codegen::platform_search_model())
     }
 
-    /// Run a fresh saturation and extraction with the caller's policy and observer.
-    /// The returned expression retains the source's argument slots. Pass the same
-    /// model to native compilation to measure a complete policy intervention.
+    /// Observe production runtime optimization with the caller's policy,
+    /// retaining the intermediate saturated e-graph, insertion witness,
+    /// selection, caller-slot arena, and phase timings without duplicating the
+    /// optimization pipeline.
     ///
     /// # Errors
     /// Returns the admission error for terms outside the flat runtime vocabulary.
@@ -213,29 +214,15 @@ impl ProductionBaseline {
         shape: LatticeShape,
         model: &pixelflow_search::egraph::decision::SearchModel,
     ) -> Result<Self, Declined> {
-        let start = Instant::now();
-        let mut optimizer = pixelflow_search::runtime::runtime_optimizer(shape).model(model);
-        let (mut eg, witness) = pixelflow_search::runtime::seed_with_witness(source, &optimizer)?;
-        let stats = optimizer.saturate_term(&mut eg);
-        let graph = eg.into_graph();
-        let saturation = start.elapsed();
-
-        let start = Instant::now();
-        let selected = optimizer.extract(&graph, witness.root, stats);
-        let (arena, root) = selected.to_arena(&graph, witness.root);
-        // Keep the raw selection for its witness. As in a fresh runtime job,
-        // name every surviving argument in the caller's original slots.
-        let env = source.env();
-        let (arena, root) = arena.relink(root, &env.buffers, &env.uniforms);
-        let extraction = start.elapsed();
+        let obs = pixelflow_search::runtime::observe_runtime_with_search(source, shape, model)?;
         Ok(Self {
-            graph,
-            witness,
-            selected,
-            arena,
-            root,
-            saturation,
-            extraction,
+            graph: obs.graph,
+            witness: obs.witness,
+            selected: obs.selected,
+            arena: obs.arena,
+            root: obs.root,
+            saturation: obs.saturation,
+            extraction: obs.extraction,
         })
     }
 }
@@ -2496,6 +2483,40 @@ mod tests {
                 actual.0.term(actual.1).canonical(),
                 "runtime selection differs on {name}"
             );
+        }
+    }
+
+    #[test]
+    fn observing_production_baseline_across_shapes_and_models_matches_runtime() {
+        use crate::shader_bench::{SHADERTOY_KERNEL_NAMES, named_shadertoy_kernel};
+        let models = [
+            pixelflow_codegen::platform_search_model(),
+            pixelflow_search::egraph::decision::SearchModel::production(),
+        ];
+        let shapes = [LatticeShape::new([16, 16]), LatticeShape::new([64, 64])];
+        for name in SHADERTOY_KERNEL_NAMES.into_iter().take(3) {
+            let kernel = named_shadertoy_kernel(name).expect("fixture");
+            let source = kernel.term();
+            for shape in shapes {
+                for model in models {
+                    let observed = ProductionBaseline::measure_with_search(source, shape, model)
+                        .expect("observed baseline");
+                    let production = pixelflow_search::runtime::optimize_runtime_with_search(
+                        source, shape, model,
+                    )
+                    .expect("production runtime");
+                    let (obs_lowered, obs_id) =
+                        pixelflow_ir::passes::lower_dwrt_owned(&observed.arena, observed.root)
+                            .expect("lower observed");
+                    assert_eq!(obs_lowered.uniforms(), production.0.uniforms());
+                    assert_eq!(obs_lowered.buffers(), production.0.buffers());
+                    assert_eq!(
+                        obs_lowered.term(obs_id).canonical(),
+                        production.0.term(production.1).canonical(),
+                        "observing compilation changed selection on {name} @ {shape:?}"
+                    );
+                }
+            }
         }
     }
 

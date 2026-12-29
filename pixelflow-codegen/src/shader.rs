@@ -462,6 +462,7 @@ impl<D: Dialect> Selection for Shader<D> {
                 self.read(b);
                 return Ok(self.word(D::saturating_add(a.bits::<D>(), b.bits::<D>())));
             }
+            LaneOp::Dot(..) => crate::selection::not_native("a byte dot product"),
             LaneOp::MatrixRows { .. }
             | LaneOp::MatrixProduct { .. }
             | LaneOp::LanewiseMatrixProduct { .. }

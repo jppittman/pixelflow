@@ -139,6 +139,18 @@ pub(super) enum Inst<S: Stage> {
         a: S::Read<Vector>,
         b: S::Read<Vector>,
     },
+    /// `sdot acc.4s, a.16b, b.16b`: signed 4-byte dot product accumulate (`FEAT_DotProd`).
+    Sdot {
+        acc: S::Tie<Vector>,
+        a: S::Read<Vector>,
+        b: S::Read<Vector>,
+    },
+    /// `udot acc.4s, a.16b, b.16b`: unsigned 4-byte dot product accumulate (`FEAT_DotProd`).
+    Udot {
+        acc: S::Tie<Vector>,
+        a: S::Read<Vector>,
+        b: S::Read<Vector>,
+    },
     /// `fmul dst.4s, a.4s, table.s[lane]`: multiply by one lane of a packed
     /// 4-scalar constant vector.
     FmulElem {
@@ -484,6 +496,16 @@ impl Inst<Selected> {
                 a: f.read(*a),
                 b: f.read(*b),
             },
+            Inst::Sdot { acc, a, b } => Inst::Sdot {
+                acc: f.tie(acc),
+                a: f.read(*a),
+                b: f.read(*b),
+            },
+            Inst::Udot { acc, a, b } => Inst::Udot {
+                acc: f.tie(acc),
+                a: f.read(*a),
+                b: f.read(*b),
+            },
             Inst::FmulElem {
                 dst,
                 a,
@@ -799,6 +821,8 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             Inst::Alu { op, dst, a, b } => *op as u32 | rd(dst) | rn(a) | rm(b),
             Inst::Fmla { acc, a, b } => 0x4E20_CC00 | rd(acc) | rn(a) | rm(b),
             Inst::Fmls { acc, a, b } => 0x4EA0_CC00 | rd(acc) | rn(a) | rm(b),
+            Inst::Sdot { acc, a, b } => Alu::Sdot as u32 | rd(acc) | rn(a) | rm(b),
+            Inst::Udot { acc, a, b } => Alu::Udot as u32 | rd(acc) | rn(a) | rm(b),
             Inst::FmulElem {
                 dst,
                 a,
@@ -1046,25 +1070,44 @@ enum Spill {
 }
 
 fn transfer_words(direction: Transfer, spill: Spill, put: &mut impl FnMut(u32)) {
-    let (mut mask, offset, pair, single, unit) = match spill {
-        Spill::Vector { mask, offset } => (mask, offset, 0xad00_0000, 0x3d80_0000, 16),
-        Spill::General { mask, offset } => (mask, offset, 0xa900_0000, 0xf900_0000, 8),
-        Spill::Double { mask, offset } => (mask, offset, 0x6d00_0000, 0xfd00_0000, 8),
+    let (mut mask, offset, pair, single, unit) = match (direction, spill) {
+        (Transfer::Save, Spill::Vector { mask, offset }) => {
+            (mask, offset, PairOp::StpQ, SingleOp::StrQ, Q_BYTES)
+        }
+        (Transfer::Restore, Spill::Vector { mask, offset }) => {
+            (mask, offset, PairOp::LdpQ, SingleOp::LdrQ, Q_BYTES)
+        }
+        (Transfer::Save, Spill::General { mask, offset }) => {
+            (mask, offset, PairOp::StpX, SingleOp::StrX, X_BYTES)
+        }
+        (Transfer::Restore, Spill::General { mask, offset }) => {
+            (mask, offset, PairOp::LdpX, SingleOp::LdrX, X_BYTES)
+        }
+        (Transfer::Save, Spill::Double { mask, offset }) => {
+            (mask, offset, PairOp::StpD, SingleOp::StrD, X_BYTES)
+        }
+        (Transfer::Restore, Spill::Double { mask, offset }) => {
+            (mask, offset, PairOp::LdpD, SingleOp::LdrD, X_BYTES)
+        }
     };
     assert_eq!(offset % unit, 0);
     let mut slot = offset / unit;
-    let opcode = SP_RN | (u32::from(direction == Transfer::Restore) << 22);
     while mask != 0 {
         let a = mask.trailing_zeros();
         mask &= mask - 1;
         if mask == 0 {
-            assert!(slot < 4096);
-            put(single | opcode | (slot << 10) | a);
+            put(encode_single(
+                single,
+                a,
+                SingleBase {
+                    rn: SP_RN,
+                    slot: Imm12::new(slot),
+                },
+            ));
         } else {
             let b = mask.trailing_zeros();
             mask &= mask - 1;
-            assert!(slot <= 63);
-            put(pair | opcode | (slot << 15) | (b << 10) | a);
+            put(encode_pair(pair, [a, b], PairBase { rn: SP_RN, slot }));
         }
         slot += 2;
     }
@@ -1384,7 +1427,7 @@ fn unary(b: &mut Builder<Neon>, op: UnaryOp, src: Value<Vector>) -> Value<Vector
         UnaryOp::Sqrt => Lanewise::Fsqrt,
         UnaryOp::Floor => Lanewise::Frintm,
         UnaryOp::Ceil => Lanewise::Frintp,
-        UnaryOp::Round => Lanewise::Frinta,
+        UnaryOp::Round => Lanewise::Frintn,
         UnaryOp::TruncToInt => Lanewise::Fcvtzs,
         UnaryOp::IntToFloat => Lanewise::Scvtf,
         UnaryOp::Rsqrt => {
@@ -2020,6 +2063,8 @@ impl IsaBackend for Neon {
             Inst::StorePairBatch { .. } => 0x138_0000_0000,
             Inst::Ld1rS { .. } => 0x139_0000_0000,
             Inst::Fmls { .. } => 0x13a_0000_0000,
+            Inst::Sdot { .. } => 0x13f_0000_0000,
+            Inst::Udot { .. } => 0x140_0000_0000,
             Inst::FmulElem { .. } => 0x13b_0000_0000,
             Inst::FmlaElem { .. } => 0x13c_0000_0000,
             Inst::FmlsElem { .. } => 0x13d_0000_0000,
@@ -2413,6 +2458,40 @@ impl IsaBackend for Neon {
                 let bytes = lanewise(b, Lanewise::Cnt, x);
                 let halves = lanewise(b, Lanewise::UaddlpBytes, bytes);
                 NeonLane::Reg(lanewise(b, Lanewise::UaddlpHalves, halves))
+            }
+            LaneOp::Dot(kind, acc_op, a_op, b_op) => {
+                let (acc_v, a_v, b_v) = (
+                    materialize(b, acc_op)?,
+                    materialize(b, a_op)?,
+                    materialize(b, b_op)?,
+                );
+                match kind {
+                    crate::program::DotKind::Signed => {
+                        let acc = b.tie(acc_v);
+                        let out = acc.write();
+                        b.push(Inst::Sdot {
+                            acc,
+                            a: a_v,
+                            b: b_v,
+                        });
+                        NeonLane::Reg(out)
+                    }
+                    crate::program::DotKind::Unsigned => {
+                        let acc = b.tie(acc_v);
+                        let out = acc.write();
+                        b.push(Inst::Udot {
+                            acc,
+                            a: a_v,
+                            b: b_v,
+                        });
+                        NeonLane::Reg(out)
+                    }
+                    // `legalize_back` writes the mixed product through the
+                    // signed one on a target that has it (`MixedDot`).
+                    crate::program::DotKind::UnsignedSigned => {
+                        crate::selection::not_native("an unsigned by signed byte dot product")
+                    }
+                }
             }
         })
     }
@@ -4012,6 +4091,29 @@ mod tests {
             alloc::vec![0x6d40_27e8, 0x6d41_2fea, 0x6d42_37ec, 0xfd40_1bef]
         );
     }
+
+    #[test]
+    fn vector_pair_transfers_encode_through_table_ops() {
+        let emit = |direction, mask, offset| {
+            let mut words = Vec::new();
+            transfer_words(direction, Spill::Vector { mask, offset }, &mut |w| {
+                words.push(w)
+            });
+            words
+        };
+        // `stp q0, q1, [sp, #32]` / `ldp q0, q1, [sp, #32]`
+        assert_eq!(emit(Transfer::Save, 0b11, 32), alloc::vec![0xad01_07e0]);
+        assert_eq!(emit(Transfer::Restore, 0b11, 32), alloc::vec![0xad41_07e0]);
+        // Odd 3-register spill: `stp q0, q1, [sp]; str q2, [sp, #32]`.
+        assert_eq!(
+            emit(Transfer::Save, 0b111, 0),
+            alloc::vec![0xad00_07e0, 0x3d80_0be2]
+        );
+        assert_eq!(
+            emit(Transfer::Restore, 0b111, 0),
+            alloc::vec![0xad40_07e0, 0x3dc0_0be2]
+        );
+    }
 }
 
 // =============================================================================
@@ -4104,5 +4206,22 @@ mod disp_field_tests {
     fn an_unaligned_displacement_is_a_bug() {
         let mut code = alloc::vec![0u8; 4];
         DispField::IMM26.write(&mut code, 0, 2);
+    }
+
+    /// `frintn`, `sdot` and `udot` verified
+    /// against `clang -target aarch64-unknown-linux-gnu -march=armv8.2-a+dotprod`
+    /// + `objdump -d`.
+    #[test]
+    fn neon_extended_primitives_encode_as_the_assembler_says() {
+        let rrr = |op: Alu, d: u32, n: u32, m: u32| {
+            op as u32 | (d & 0x1F) | ((n & 0x1F) << 5) | ((m & 0x1F) << 16)
+        };
+        let rr = |op: Lanewise, d: u32, n: u32| op as u32 | (d & 0x1F) | ((n & 0x1F) << 5);
+
+        assert_eq!(rr(Lanewise::Frintn, 0, 2), 0x4e21_8840);
+        assert_eq!(rrr(Alu::Sdot, 0, 1, 2), 0x4e82_9420);
+        assert_eq!(rrr(Alu::Udot, 0, 1, 2), 0x6e82_9420);
+        assert_eq!(rrr(Alu::Sdot, 17, 25, 9), 0x4e89_9731);
+        assert_eq!(rrr(Alu::Udot, 17, 25, 9), 0x6e89_9731);
     }
 }

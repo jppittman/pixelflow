@@ -138,16 +138,6 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | --- | --- |
 | [xtask](../xtask/intent.md) | ISA test matrix, application bundling and launch diagnostics |
 | [pfc](../pfc/intent.md) | Standalone `.pf` AOT compiler CLI emitting `.o`, `.dylib`, and `.so` artifacts |
-| [desloppify](../desloppify/intent.md) | Rule-driven review and reporting |
-| [Review](../desloppify/src/review/intent.md) | Rule execution, module context and review orchestration |
-| [Rule](../desloppify/src/rule/intent.md) | Validating the review contract and required context |
-| [Language](../desloppify/src/language/intent.md) | Selecting source handling for a language |
-| [Snippet](../desloppify/src/snippet/intent.md) | Turning source into reviewable spans |
-| [Skills](../desloppify/src/skills/intent.md) | Resolving named read-only instructions |
-| [Decide](../desloppify/src/decide/intent.md) | The first applicability decision in a review |
-| [Model](../desloppify/src/model/intent.md) | Provider-specific model resolution by level |
-| [Rate limit](../desloppify/src/rate_limit/intent.md) | Reserving provider capacity |
-| [Agent](../desloppify/src/agent/intent.md) | Sending model questions and interpreting replies |
 
 ## Keeping the map current
 

@@ -13,15 +13,36 @@ pub(super) fn seed(
     graph: &mut EGraph,
     policy: ExplorationOrder<'_>,
 ) -> Result<EClassId, Declined> {
-    for (&key, &(_, variance)) in job.leaves {
-        graph.admit_unit(key, variance);
-    }
+    admit_leaves(job, graph);
     let root = with_expansions(job.input.term(), job.alternatives, graph)?;
     let root = seed_consumers(graph, root, policy);
     if !job.alternatives.is_empty() {
         graph.rebuild();
     }
     Ok(graph.find(root))
+}
+
+#[cfg(feature = "native-api")]
+pub(super) fn seed_witness(
+    job: &Job<'_>,
+    graph: &mut EGraph,
+    policy: ExplorationOrder<'_>,
+) -> Result<crate::egraph::InsertedWitness, Declined> {
+    admit_leaves(job, graph);
+    let mut witness =
+        crate::egraph::insert::with_expansions_witness(job.input.term(), job.alternatives, graph)?;
+    let root = seed_consumers(graph, witness.root, policy);
+    if !job.alternatives.is_empty() {
+        graph.rebuild();
+    }
+    witness.root = graph.find(root);
+    Ok(witness)
+}
+
+fn admit_leaves(job: &Job<'_>, graph: &mut EGraph) {
+    for (&key, &(_, variance)) in job.leaves {
+        graph.admit_unit(key, variance);
+    }
 }
 
 pub(super) fn seed_consumers(

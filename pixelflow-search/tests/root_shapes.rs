@@ -189,6 +189,18 @@ fn terms(a: &mut ExprArena) -> Vec<ExprId> {
     roots.push(a.push_ternary(OpKind::If, lt, x, y));
     roots.push(a.push_ternary(OpKind::If, lt, y, x));
     roots.push(a.push_ternary(OpKind::If, lt, z, z));
+
+    // Enclosure-proven comparison and constant-mask select pruning.
+    let bounded_slot = a.declare_uniform(pixelflow_ir::arena::UniformDecl {
+        id: pixelflow_ir::arena::UniformIdentity::mint_admitting(
+            pixelflow_ir::arena::Admits::Count([0, 255]),
+        ),
+        default: None,
+    });
+    let bounded = a.push_uniform(bounded_slot);
+    let c300 = a.push_const(300.0);
+    let proven_lt = bin(a, OpKind::Lt, bounded, c300);
+    roots.push(a.push_ternary(OpKind::If, proven_lt, x, y));
     let neg_y2 = un(a, OpKind::Neg, y);
     let neg_z = un(a, OpKind::Neg, z);
     roots.push(a.push_ternary(OpKind::If, lt, neg_y2, neg_z));

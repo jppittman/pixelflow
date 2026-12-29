@@ -92,6 +92,12 @@ pub enum MinPlus {}
 pub enum Gf2 {}
 /// OR of ANDs, independently for every bit in the word.
 pub enum Boolean {}
+/// Signed 4-byte dot-product contraction (`i8 × i8 → i32`, ARM `SDOT`).
+pub enum DotSigned {}
+/// Unsigned 4-byte dot-product contraction (`u8 × u8 → u32`, ARM `UDOT`).
+pub enum DotUnsigned {}
+/// Mixed unsigned×signed 4-byte dot-product contraction (`u8 × i8 → i32`, x86 `VPDPBUSD`).
+pub enum DotUnsignedSigned {}
 /// Eight shared indices per term. The left operand holds eight columns,
 /// the right operand four independent eight-bit vectors.
 pub struct Blocks<A>(PhantomData<A>);
@@ -119,6 +125,39 @@ algebra!(
     true,
     BitMatrix::or_of_ands
 );
+
+fn idot_term(a: &Bits, b: &Bits) -> Int {
+    a.idot(b, &Int::constant(0))
+}
+fn udot_term(a: &Bits, b: &Bits) -> Int {
+    a.udot(b, &Int::constant(0))
+}
+fn uidot_term(a: &Bits, b: &Bits) -> Int {
+    a.uidot(b, &Int::constant(0))
+}
+
+algebra!(DotSigned, Bits, Bits, Int, ISUM, true, idot_term);
+algebra!(DotUnsigned, Bits, Bits, Int, ISUM, true, udot_term);
+algebra!(DotUnsignedSigned, Bits, Bits, Int, ISUM, true, uidot_term);
+
+/// Generic inner product over any [`Algebra`] (semiring):
+/// `⊕_{k ∈ 0..extent} (left(k) ⊗ right(k))`.
+///
+/// Works for every semiring in [`Algebra`]: [`Real`] `(+, *)`, [`Wrapping`],
+/// [`MinPlus`] `(min, +_sat)`, [`Gf2`] `(xor, and)`, [`Boolean`] `(or, and)`,
+/// [`DotSigned`] (`SDOT`), [`DotUnsigned`] (`UDOT`), and
+/// [`DotUnsignedSigned`] (`UIDot`).
+#[must_use]
+pub fn inner_product<A: Algebra>(
+    extent: u32,
+    left: impl FnOnce(&Kernel) -> A::Left,
+    right: impl FnOnce(&Kernel) -> A::Right,
+) -> A::Output {
+    let folded = Kernel::over(A::SUM, 0..extent, |k| {
+        A::product(left(k), right(k)).encode()
+    });
+    A::Output::decode(folded)
+}
 
 /// Number of consecutive terms in one body of the shared-index loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,6 +354,42 @@ impl Contraction<Gf2> {
     /// product over GF(2). Indices and strides are measured in words.
     #[must_use]
     pub fn word_planes(a: BufferDecl, b: BufferDecl) -> Option<Self> {
+        if a.width != b.height
+            || a.width == 0
+            || a.height == 0
+            || b.width == 0
+            || (a.id == b.id && a != b)
+        {
+            return None;
+        }
+        for (m, n) in [
+            (a.width, a.height),
+            (b.width, b.height),
+            (a.height, b.width),
+        ] {
+            if m.checked_mul(n)? > 1 << 24 {
+                return None;
+            }
+        }
+        Some(Self::matmul(
+            [a.height, a.width, b.width],
+            |row, i| read(a, i, row),
+            |i, col| read(b, col, i),
+        ))
+    }
+}
+
+impl<A> Contraction<A>
+where
+    A: Algebra<Left = Bits, Right = Bits, Output = Int>,
+{
+    /// Multiply two matrices of 4-byte-packed words (`M × K_words` by
+    /// `K_words × N`, inner byte dimension `4 * K_words`). Shapes are in words
+    /// and may be any non-zero dimensions up to `2^24` elements; the
+    /// contraction scheduler picks the grouping (`Group::One..Eight`) and emits
+    /// an exact epilogue for any remainder.
+    #[must_use]
+    pub fn packed_bytes(a: BufferDecl, b: BufferDecl) -> Option<Self> {
         if a.width != b.height
             || a.width == 0
             || a.height == 0
