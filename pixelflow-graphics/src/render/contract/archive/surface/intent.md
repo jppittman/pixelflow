@@ -16,6 +16,11 @@ Never request a device during export or for a memory destination. The
 
 ## Contract
 
+Intern immutable words in the same [scene archive](../../../../../../pixelflow-core/src/lattice/manifold/archive.rs)
+as the raster schedule. Preserve the shader's slot order and lengths. Assemble
+the device buffer at installation. A raster-only request skips installation
+without changing the library or another frame's backend.
+
 Snapshot the arguments for each queued frame. Retain one installed pipeline
 across resizes. An absent surface leaves the same bound raster program available.
 

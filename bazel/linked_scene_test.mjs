@@ -14,9 +14,10 @@ if (isMainThread) {
             return new Response(null, {status: 404});
         }
     };
-    const {loadReactor, openRuntime} = await import(new URL("runtime.js", dist));
+    const {loadBundle, openRuntime} = await import(new URL("runtime.js", dist));
     await testApplication(openRuntime);
-    await testBindings(dist, await loadReactor());
+    const [,reactor] = await loadBundle();
+    await testBindings(dist, reactor);
 } else {
     // Let the packaged thread.js own WASI initialization, TLS and bridge calls.
     globalThis.DedicatedWorkerGlobalScope = class {};
@@ -90,7 +91,8 @@ async function testBindings(dist, reactor) {
     let links = 0, releases = 0, available = true;
     const frames = [];
     imports.webgpu = {
-        pf_wg_link(kind, ptr, len) {
+        pf_wg_link(kind, ptr, len, tables, words) {
+            assert.deepEqual([...new Float32Array(memory.buffer, tables, words)], [1, 0.5, 0.25, 0.125]);
             const source = new TextDecoder().decode(new Uint8Array(memory.buffer, ptr, len).slice());
             assert.match(source, /@fragment/);
             links++;

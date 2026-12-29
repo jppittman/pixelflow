@@ -79,7 +79,12 @@ mod canvas {
         let mut target = Surface::new();
         let mut draws = 0;
         for extent in [[129, 7], [257, 15]] {
-            let mut scene = library.schedule_with(extent, &[(0, 4.)]).unwrap();
+            let schedule = || library.schedule_with(extent, &[(0, 4.)]).unwrap();
+            let Scene::Packed(raster) = schedule().raster_only().bind([4., 0.]) else {
+                panic!()
+            };
+            assert!(!raster.present(&mut target));
+            let mut scene = schedule();
             for time in [0., 1.] {
                 let Scene::Packed(frame) = scene.bind([4., time]) else {
                     panic!()

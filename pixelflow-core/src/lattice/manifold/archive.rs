@@ -94,17 +94,22 @@ impl Archive {
         (bytes, code)
     }
     pub(crate) fn capture(&mut self, words: &[u32]) {
-        // Only immutable bytes can be shared. Slot identities and shapes
-        // are emitted separately for every use, even within one schedule.
-        let i = match self.tables.get(words) {
+        let i = self.intern(words);
+        self.word(i);
+    }
+
+    /// Share immutable words across programs in this object. Each backend
+    /// retains its own slot order and shapes, including repeated references.
+    #[must_use]
+    pub fn intern(&mut self, words: &[u32]) -> usize {
+        match self.tables.get(words) {
             Some(&i) => i,
             None => {
                 let i = self.tables.len();
                 self.tables.insert(words.to_vec(), i);
                 i
             }
-        };
-        self.word(i);
+        }
     }
     pub(crate) fn entry(&mut self, code: &CompiledKernel, binding: impl FnOnce(usize) -> Call) {
         // Intern storage after selection. The call site's layout, ABI

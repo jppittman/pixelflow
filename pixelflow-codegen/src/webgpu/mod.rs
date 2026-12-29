@@ -5,7 +5,7 @@ use crate::{
     wgsl_compute::{ComputeKind, ComputeSpec, RUN_ROWS, VerticalRuns, decode_device_caps},
 };
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
-use std::ffi::CStr;
+use std::{ffi::CStr, sync::Arc};
 
 /// Fixed-shape platform cost vector for WebGPU (WGSL).
 #[must_use]
@@ -228,7 +228,7 @@ impl Backend for WebGpuCompiler<'_> {
 pub struct Shader {
     kind: u32,
     source: String,
-    tables: Vec<f32>,
+    tables: Vec<Arc<[f32]>>,
     planes: usize,
     workgroups: [u32; 2],
 }
@@ -244,8 +244,13 @@ impl Shader {
         .prepare(kernel, None)
     }
 
-    /// Write a self-contained surface including its immutable captures.
-    pub fn write(&self, mut output: impl std::io::Write) -> std::io::Result<()> {
+    /// Write the device program and record its slots in the scene dictionary.
+    /// The device buffer is assembled in shader order only at installation.
+    pub fn write(
+        &self,
+        mut output: impl std::io::Write,
+        mut intern: impl FnMut(&[f32]) -> usize,
+    ) -> std::io::Result<()> {
         output.write_all(&self.kind.to_le_bytes())?;
         output.write_all(
             &u32::try_from(self.source.len())
@@ -253,8 +258,11 @@ impl Shader {
                 .to_le_bytes(),
         )?;
         output.write_all(self.source.as_bytes())?;
-        for word in &self.tables {
-            output.write_all(&word.to_le_bytes())?;
+        for table in &self.tables {
+            for word in [intern(table), table.len()] {
+                let word = u32::try_from(word).map_err(std::io::Error::other)?;
+                output.write_all(&word.to_le_bytes())?;
+            }
         }
         Ok(())
     }
@@ -263,10 +271,11 @@ impl Shader {
         let Self {
             kind,
             source,
-            tables: table_words,
+            tables,
             planes,
             ..
         } = self;
+        let table_words = tables.concat();
         let mut message = [0u8; DIAGNOSTIC_BYTES];
         // SAFETY: source and table_words slices remain valid for the duration of the host compile call,
         // and message is writable for DIAGNOSTIC_BYTES.
@@ -374,23 +383,35 @@ impl Program<u32> {
 
 impl Program<Surface> {
     /// Install a portable surface once. Its viewport is a draw-time property.
-    pub fn resident(data: &[u8], params: &[pixelflow_ir::Uniform]) -> Result<Self, Error> {
+    pub fn resident(
+        data: &[u8],
+        params: &[pixelflow_ir::Uniform],
+        captures: &[Arc<[f32]>],
+    ) -> Result<Self, Error> {
         let (header, body) = data.split_at_checked(8).ok_or("missing surface header")?;
         let kind = u32::from_le_bytes(header[..4].try_into()?);
         let len = u32::from_le_bytes(header[4..].try_into()?) as usize;
         let (source, tables) = body
             .split_at_checked(len)
             .ok_or("truncated surface source")?;
-        if kind & !KIND_ARGS_STORAGE != KIND_SURFACE || !tables.len().is_multiple_of(4) {
+        let (slots, tail) = tables.as_chunks::<8>();
+        if kind & !KIND_ARGS_STORAGE != KIND_SURFACE || !tail.is_empty() {
             return Err("invalid surface image".into());
+        }
+        let mut tables = Vec::with_capacity(slots.len());
+        for slot in slots {
+            let index = u32::from_le_bytes(slot[..4].try_into()?) as usize;
+            let len = u32::from_le_bytes(slot[4..].try_into()?) as usize;
+            let table = captures
+                .get(index)
+                .filter(|t| t.len() == len)
+                .ok_or("invalid surface capture")?;
+            tables.push(Arc::clone(table));
         }
         let shader = Shader {
             kind,
             source: std::str::from_utf8(source)?.to_owned(),
-            tables: tables
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                .collect(),
+            tables,
             planes: 0,
             workgroups: [0, 0],
         };
@@ -671,7 +692,8 @@ impl Compilation {
         }
         let plan = &kernel.link_signature().expanded;
         let mut tables = Vec::with_capacity(plan.buffers.len());
-        let mut table_words = Vec::new();
+        let mut captures = Vec::new();
+        let mut offset = 0_u32;
         let mut planes = Vec::new();
         for decl in &plan.buffers {
             let len = decl
@@ -691,9 +713,9 @@ impl Compilation {
             if data.len() != len as usize {
                 return Err(format!("invalid WebGPU table size for {:?}", decl.id).into());
             }
-            let start = u32::try_from(table_words.len()).map_err(|_| "WebGPU table overflow")?;
-            tables.push((start, len));
-            table_words.extend_from_slice(data);
+            tables.push((offset, len));
+            offset = offset.checked_add(len).ok_or("WebGPU table overflow")?;
+            captures.push(Arc::clone(data));
         }
         let options = WgslOptions { caps };
         let (runs, workgroups) = match target {
@@ -719,7 +741,7 @@ impl Compilation {
         Ok(Shader {
             kind,
             source,
-            tables: table_words,
+            tables: captures,
             planes: planes.len(),
             workgroups,
         })

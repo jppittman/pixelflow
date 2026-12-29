@@ -12,10 +12,17 @@ const wasi = new WASI({
 });
 const memory = new WebAssembly.Memory({initial: 1024, maximum: 16384, shared: true});
 const imports = reactorImports(memory, () => -1);
-imports.webgpu = {pf_wg_release() { throw Error("build requested a live GPU"); }};
+// An exporter can share the application's crate. Its linked runtime retains
+// browser callbacks even though building a field never invokes them.
+const module = await WebAssembly.compile(readFileSync(binary));
+for (const {module: ns, name, kind} of WebAssembly.Module.imports(module)) {
+    if (kind === "function" && ["display", "kernel", "scheduler", "webgpu"].includes(ns)) {
+        (imports[ns] ??= {})[name] = () => { throw Error(`scene build requested ${ns}.${name}`); };
+    }
+}
 // Never specialize a distribution for the build machine's optional SIMD.
 imports.jit.supports_relaxed_simd = () => 0;
-const {instance} = await WebAssembly.instantiate(readFileSync(binary), {
+const instance = await WebAssembly.instantiate(module, {
     ...imports, ...wasi.getImportObject(),
 });
 process.exitCode = wasi.start(instance);

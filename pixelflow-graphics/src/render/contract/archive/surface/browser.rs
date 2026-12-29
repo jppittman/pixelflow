@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub(crate) fn prepare<const N: usize>(
     field: &CpuField<'_, N>,
     geometry: Geometry,
+    archive: &mut super::super::Archive,
     image: &mut impl std::io::Write,
 ) -> std::io::Result<String> {
     let mut params = field.params.to_vec();
@@ -34,7 +35,10 @@ pub(crate) fn prepare<const N: usize>(
         }
         slots.push((index, uniform.default.unwrap_or(0.).to_bits()));
     }
-    shader.write(image)?;
+    shader.write(image, |table| {
+        let words: Vec<_> = table.iter().map(|v| v.to_bits()).collect();
+        archive.intern(&words)
+    })?;
     let mapping = match view {
         Viewport::Pixels(_) => "Pixels",
         Viewport::Fit(_) => "Fit",
@@ -49,6 +53,7 @@ pub(crate) struct Image(Option<Arc<Pipeline>>);
 struct Pipeline {
     view: Viewport,
     data: &'static [u8],
+    captures: Vec<Arc<[f32]>>,
     slots: Vec<(Uniform, Option<usize>)>,
     program: OnceLock<Option<Mutex<Program<Surface>>>>,
 }
@@ -65,6 +70,7 @@ impl<const N: usize> SceneLibrary<N> {
         self.surface = Image(Some(Arc::new(Pipeline {
             view,
             data,
+            captures: self.tables.clone(),
             slots: slots
                 .iter()
                 .map(|&(index, bits)| (Uniform::new(f32::from_bits(bits)), index))
@@ -97,7 +103,7 @@ impl crate::render::packed::PackedFrame {
         };
         let Some(program) = pipeline.program.get_or_init(|| {
             let params: Vec<_> = pipeline.slots.iter().map(|&(p, _)| p).collect();
-            Program::resident(pipeline.data, &params)
+            Program::resident(pipeline.data, &params, &pipeline.captures)
                 .map(Mutex::new)
                 .ok()
         }) else {

@@ -138,6 +138,10 @@ first presentation. It uses the bound SIMD frame if the shader or device
 is unavailable. Memory targets always use SIMD. The browser still compiles
 modules and device pipelines. PixelFlow search and emission run at build time.
 
+The shader and raster program share one copy of each captured table. To
+honor an explicit CPU selection, call `raster_only()` on the scheduled program
+before binding it. Scheduling the library again retains device support.
+
 Run `bazel test -c opt //:linked_scene_test //:linked_scene_web_test` to
 exercise the [same exporter](bazel/scene_export.rs) and
 [playback assertions](bazel/linked_scene_test.rs) on both targets.

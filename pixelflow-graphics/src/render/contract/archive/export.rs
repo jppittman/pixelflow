@@ -9,7 +9,7 @@ impl<const N: usize> CpuField<'_, N> {
     /// # Errors
     /// Propagates layout, compilation and output errors.
     pub fn export(&self, geometry: Geometry, directory: &Path) -> Result<(), Box<dyn Error>> {
-        let ((extent, layout), tables, object) = Archive::object(|archive| {
+        let ((extent, layout, attach, surface), tables, object) = Archive::object(|archive| {
             let (extent, layout) = match geometry {
                 Geometry::Fixed(size) => {
                     if size.contains(&0) {
@@ -25,14 +25,16 @@ impl<const N: usize> CpuField<'_, N> {
                 Geometry::Adaptive(view) => (view.size(), self.bake(view, archive)?),
             };
 
-            Ok::<_, Box<dyn Error>>((extent, layout))
+            let mut surface = Vec::new();
+            let attach = super::surface::prepare(self, geometry, archive, &mut surface)?;
+            Ok::<_, Box<dyn Error>>((extent, layout, attach, surface))
         })?;
         let path = directory.join("scene.rs");
         let mut image = fs::File::create(path.with_extension("bin"))?;
         image.write_all(&layout)?;
         image.write_all(&tables)?;
         let mut source = fs::File::create(&path)?;
-        let attach = super::surface::prepare(self, geometry, &mut image)?;
+        image.write_all(&surface)?;
         source.write_all(include_bytes!("library.rs"))?;
         writeln!(
             source,
