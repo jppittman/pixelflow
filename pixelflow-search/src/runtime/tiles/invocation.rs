@@ -96,10 +96,10 @@ impl RefContract {
     /// Price one evaluation of this contracted reference under `costs` plus
     /// `self.call_overhead`.
     #[must_use]
-    pub fn unit_price(&self, costs: &CostModel) -> usize {
+    pub fn unit_price(&self, costs: &CostModel) -> u64 {
         let body = Frequencies([1; ROWS.len()]).price(&self.operations, costs);
         let total = body.saturating_add(u128::from(self.call_overhead));
-        usize::try_from(total.min(usize::MAX as u128)).expect("bounded contract price")
+        u64::try_from(total).unwrap_or(u64::MAX)
     }
 }
 
@@ -209,7 +209,7 @@ impl Profile {
             .collect()
     }
 
-    pub(in crate::runtime) fn price(&self, abi: Protocol, model: &SearchModel) -> usize {
+    pub(in crate::runtime) fn price(&self, abi: Protocol, model: &SearchModel) -> u64 {
         let inputs = self.inputs(abi, &model.costs);
         let score = model.evaluator().price(
             Site::Call("invoke"),
@@ -217,7 +217,7 @@ impl Profile {
             inputs.row(),
             model.boundary.invoke.row(),
         );
-        usize::try_from(score.min(usize::MAX as u128)).expect("bounded invocation price")
+        u64::try_from(score).unwrap_or(u64::MAX)
     }
 
     pub(in crate::runtime) fn price_with_overhead(
@@ -225,9 +225,9 @@ impl Profile {
         abi: Protocol,
         call_overhead: u32,
         model: &SearchModel,
-    ) -> usize {
+    ) -> u64 {
         self.price(abi, model)
-            .saturating_add(call_overhead as usize)
+            .saturating_add(u64::from(call_overhead))
     }
 }
 
@@ -381,8 +381,9 @@ mod tests {
             profile.operations.row(Variance::Y)[pixelflow_ir::OpKind::Sin],
             2
         );
-        let expected_unit =
-            2 * costs.cost(pixelflow_ir::OpKind::Sin) + costs.cost(pixelflow_ir::OpKind::Add) + 17;
+        let expected_unit = (2 * costs.cost(pixelflow_ir::OpKind::Sin)
+            + costs.cost(pixelflow_ir::OpKind::Add)
+            + 17) as u64;
         assert_eq!(contract.unit_price(&costs), expected_unit);
 
         let key = Kernel::x().term().key();

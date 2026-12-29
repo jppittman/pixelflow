@@ -107,7 +107,7 @@ Every method advertised by `pixelflow-compiler`:
 | | `.sqrt()` | 0 | |
 | | `.rsqrt()` | 0 | `1 / sqrt(x)`: a square root and a division on x86-64 and Wasm, an estimate with one refinement step on NEON (never constant-folded) |
 | | `.recip()` | 0 | `1 / x`: a hardware division on x86-64 and Wasm, an estimate with one refinement step on NEON (never constant-folded) |
-| | `.floor()`, `.ceil()`, `.round()` | 0 | `round` tie mode is hardware-native (see numeric contract) |
+| | `.floor()`, `.ceil()`, `.round()` | 0 | `round` is nearest, ties to even, on every target (see numeric contract) |
 | | `.fract()` | 0 | Library composition: `x - x.floor()` |
 | **Trig** | `.sin()`, `.cos()`, `.tan()` | 0 | Defined for `\|x\| < 2²⁰`; NaN outside |
 | | `.asin()`, `.acos()`, `.atan()` | 0 | `asin`/`acos` guard `\|x\| <= 1` (NaN outside) |

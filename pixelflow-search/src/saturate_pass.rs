@@ -209,13 +209,13 @@ mod tests {
     }
 
     struct WeightedOps {
-        mul_add: usize,
-        mul: usize,
-        add: usize,
+        mul_add: u64,
+        mul: u64,
+        add: u64,
     }
 
     impl CostFunction for WeightedOps {
-        fn node_cost(&self, node: crate::egraph::CostNode<'_>) -> usize {
+        fn node_cost(&self, node: crate::egraph::CostNode<'_>) -> u64 {
             match node.0 {
                 crate::egraph::ENode::Op {
                     op: OpKind::MulAdd, ..

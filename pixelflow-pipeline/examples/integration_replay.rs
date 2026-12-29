@@ -23,7 +23,7 @@ impl CostFunction for One {
         &POLICY
     }
 
-    fn node_cost(&self, _: CostNode<'_>) -> usize {
+    fn node_cost(&self, _: CostNode<'_>) -> u64 {
         1
     }
 }

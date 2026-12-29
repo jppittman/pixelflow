@@ -41,7 +41,7 @@ pub(super) struct Projection<W> {
 #[derive(Clone, Copy)]
 pub(super) struct TrialPrice<W> {
     pub(super) own: W,
-    pub(super) critical_path: usize,
+    pub(super) critical_path: u64,
     pub(super) var: Variance,
 }
 
@@ -558,7 +558,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                 let original = self.best[id].expect("settled ancestor").0;
                 let is_scoped = self.pricer.scoped(parent, node);
                 let twin;
-                let form = if stable && original.critical_path != usize::MAX && !is_scoped {
+                let form = if stable && original.critical_path != u64::MAX && !is_scoped {
                     // No intrinsic cost has changed. Recover the latency of the
                     // operation from the settled max-plus path. Scoped operations
                     // include work from their arms or body, so reprice those.
@@ -702,7 +702,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
     }
 
     #[cfg(test)]
-    fn replay(&self, choice: Candidate) -> (usize, W) {
+    fn replay(&self, choice: Candidate) -> (u64, W) {
         let picked = Selection::settled(self.problem, |id| {
             Some(if id == choice.live() {
                 choice.idx()

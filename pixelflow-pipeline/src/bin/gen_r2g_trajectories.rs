@@ -1539,11 +1539,11 @@ mod tests {
 
     /// The task's required equivalence check: the `Unguided` trajectory's
     /// cost at the registered primary budget B must equal
-    /// `egraph::run_anytime_curve`'s cost at the same target — both
-    /// ultimately call `EGraph::saturate_until_applications` with the same
-    /// arguments over the same rule set, so this is a definitional
-    /// equality, pinned as a regression so a future change to either path
-    /// cannot silently diverge them.
+    /// `egraph::run_anytime_curve`'s cost at the same target. Both drive an
+    /// unguided `Optimizer` over the same rule set to the same application
+    /// count under the same round and minted-id caps, so this is a
+    /// definitional equality, pinned as a regression so a future change to
+    /// either path cannot silently diverge them.
     #[test]
     fn unguided_trajectory_reproduces_run_anytime_curve_cost_at_b() {
         let (arena, root) = small_expr();

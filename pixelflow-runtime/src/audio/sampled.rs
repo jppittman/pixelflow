@@ -194,7 +194,7 @@ impl Receiver {
             )
             .expect("clip exceeds device clock");
             let t = u64::try_from(cursor - origin).expect("clip before its origin");
-            (t < end).then(|| (clip, t, end))
+            (t < end).then_some((clip, t, end))
         });
         let Some((clip, t, end)) = playing else {
             self.current = None;

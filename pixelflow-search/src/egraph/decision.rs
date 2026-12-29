@@ -1724,7 +1724,7 @@ impl LocalPricing<'_> {
 impl Extraction {
     /// Only the work and longest path of an undiscounted child are lower
     /// bounds on its parent. Use the same coefficients as a real quote.
-    pub(super) fn member_floor(&self, work: u64, critical_path: usize) -> member::Key {
+    pub(super) fn member_floor(&self, work: u64, critical_path: u64) -> member::Key {
         // A different member can have a zero weight on any column,
         // even if the incumbent has strictly positive weights.
         if self.evaluator.has_local_focus() {
@@ -1813,9 +1813,9 @@ impl Extraction {
         &self,
         (local, node): (focus::Local, &ENode),
         variance: Variance,
-        (cost, evaluations): (usize, u64),
+        (cost, evaluations): (u64, u64),
     ) -> u64 {
-        let work = (cost as u64).saturating_mul(evaluations);
+        let work = cost.saturating_mul(evaluations);
         let mut inputs = node::Inputs {
             operands: node.children_slice().len() as u128 * u128::from(evaluations),
             calls: u128::from(matches!(node, ENode::Ref { .. })) * u128::from(evaluations),

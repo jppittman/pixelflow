@@ -6,8 +6,8 @@
 //! load-bearing for the table-optimal (static latency-prior) extraction?
 //!
 //! For each corpus expression this runs the existing, unmodified pipeline
-//! (`EGraph::saturate` -> `extract_dag` with `CostModel::latency_prior()` ->
-//! `EpisodeLabels::compute`, exactly [`pixelflow_search::egraph::native::run_episode`])
+//! (`SaturationConfig::run` -> `extract_dag` with `CostModel::latency_prior()` ->
+//! `EpisodeLabels::compute`, the steps of [`pixelflow_search::egraph::native::run_episode`])
 //! and additionally computes a **strict lower bound**: the hindsight labeler
 //! (`derivation_ancestors`) is a deliberate, documented over-approximation
 //! (see `pixelflow-search/src/egraph/provenance.rs` lines ~214-239 — child
@@ -24,47 +24,33 @@
 //! a trained Guide would inherit from the over-approximation.
 //!
 //! Every number this binary reports is a deterministic count or a
-//! `CostModel::latency_prior()` cost — no wall-clock timing gates
-//! correctness, so machine contention cannot corrupt the measurement (it can
-//! only slow the run down). `EGraph::saturate()`'s production default caps
-//! each round at a 500ms wall-clock deadline, but that deadline is a
-//! *latency-sensitivity* concern specific to the compiler's interactive
-//! path, not this offline, batch measurement — so this binary calls
-//! `saturate_with_limits` with a generous, effectively-non-binding
-//! [`SATURATE_TIMEOUT`] (60s) instead of reusing the production 500ms value,
-//! and separately times each call with `Instant` purely as an *informational*
-//! diagnostic (`slow_expressions_over_500ms`, reported but never gating which
-//! samples count). This closes a gap an earlier draft of this harness left
-//! open (and flagged rather than silently assuming away): with the
-//! production 500ms deadline actually wired into the stopping condition, a
-//! run that happened to exceed it partway through would have its *partial*,
-//! non-converged e-graph counted as the expression's result — indistinguishable,
-//! by the iteration/class-count-only proxy below, from a run that truly
-//! converged — making the reported ratios depend on host speed for any
-//! expression that ran long. With the timeout now generous, that dependency
-//! is removed: iteration/class-count caps are the only remaining stopping
-//! conditions besides genuine convergence, and both are deterministic counts.
+//! `CostModel::latency_prior()` cost. No clock decides when saturation
+//! stops, so machine contention can only slow the run down.
+//! `SaturationConfig::run` calls `Saturation::saturate_budgeted` with the
+//! budget's round count and minted-id cap and no application cap, and reads
+//! no clock. The budget is [`SaturationConfig::compatibility`] (100 rounds,
+//! 10,000 minted ids), so the only ways a run ends are the iteration
+//! ceiling, the minted-id cap, and quiescence.
+//!
+//! Two wall-clock readings are taken around the call with `Instant`, and
+//! neither changes which samples count or what any ratio is. A run that
+//! takes [`SATURATE_TIMEOUT`] (60s) or longer panics: that is this binary's
+//! `safety_ceiling`, an assertion that the budget is sane at this corpus's
+//! scale. A run that takes 500ms or longer, the `safety_ceiling`
+//! `SaturationConfig::compatibility` itself carries, is counted in
+//! `exceeded_production_deadline_count` as information.
 //!
 //! # Quiescence diagnostic
 //!
-//! `saturate_with_limits`'s doc comment names four ways a run can end:
-//! iteration cap, class-count cap, timeout, or **"Saturation achieved (no
-//! more changes)"** — the loop's own convergence check
-//! (`if unions == 0 { break; }` in `pixelflow-search/src/egraph/graph.rs`).
-//! So this crate's saturation is *not* pure budget-truncation-only: a run can
-//! and does reach quiescence — a diagnostic condition, never a certified
-//! fixpoint (this optimizer is budget-only by design) — before its budget is
-//! spent, and the existing code already detects that case. This binary
-//! reports, per expression, a `quiesced_before_cap` diagnostic derived from
-//! `SaturationStats` alone (`iterations < max_iters` and the e-graph did not
-//! reach `max_minted`) — both deterministic counts, not timing reads. With
-//! [`SATURATE_TIMEOUT`] now generous rather than production's 500ms (see
-//! above), the one remaining ambiguity this proxy can't resolve without
-//! `SaturationStats` growing an explicit stop-reason field (out of scope —
-//! no edits to core e-graph semantics this round beyond the read-only
-//! `Instant` wrapping above) is a run hitting the 60s safety ceiling itself —
-//! expected never to happen at this corpus's scale, and reported
-//! (`hit_safety_timeout`) rather than silently assumed away if it ever does.
+//! `SaturationStop` names the ways a run can end: the iteration ceiling,
+//! the minted-id cap, the application budget, or **`Quiesced`**, a full
+//! rule sweep with zero unions, the loop's own convergence check. A run can
+//! and does reach quiescence before its budget is spent. Quiescence is a
+//! diagnostic condition, never a certified fixpoint (this optimizer is
+//! budget-only by design). This binary reports, per expression,
+//! `quiesced_before_cap`, which is `SaturationStats::stop ==
+//! SaturationStop::Quiesced`: the stop reason the loop itself recorded, not
+//! an inference from the round and class counts.
 //!
 //! Usage:
 //! ```bash
@@ -82,7 +68,8 @@ use clap::Parser;
 use pixelflow_ir::ExprArena;
 use pixelflow_pipeline::training::corpus::read_corpus;
 use pixelflow_search::egraph::native::{
-    CostModel, EGraph, EpisodeLabels, Origin, RuleSet, Saturation, SaturationConfig, extract_dag,
+    CostModel, EGraph, EpisodeLabels, Origin, RuleSet, Saturation, SaturationConfig,
+    SaturationStop, extract_dag,
 };
 use pixelflow_search::math::all_rules;
 
@@ -116,11 +103,9 @@ struct Args {
     out: Option<String>,
 }
 
-/// Safety ceiling only, per the module doc — deliberately NOT production's
-/// 500ms (a latency-sensitivity budget for the interactive compiler path,
-/// not this offline measurement). 60s is expected to never bind; if it ever
-/// does, `hit_safety_timeout` reports it rather than silently mislabeling a
-/// truncated run as converged.
+/// Safety ceiling only, per the module doc. No run stops on it: 60s is
+/// expected never to be reached, and a run that reaches it panics
+/// (`hit_safety_timeout`).
 const SATURATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// This binary's saturation budget: the named compatibility budget
@@ -139,9 +124,9 @@ fn saturation_budget() -> SaturationConfig {
     }
 }
 /// Informational-only threshold: did this expression's saturation call take
-/// long enough that it WOULD have hit production's 500ms deadline, had this
-/// binary reused it? Never gates correctness or which samples count — purely
-/// context for how close this corpus runs to the production budget.
+/// at least 500ms, the `safety_ceiling` `SaturationConfig::compatibility`
+/// carries and this binary replaces with [`SATURATE_TIMEOUT`]? Never gates
+/// correctness or which samples count.
 const PRODUCTION_DEADLINE_FOR_COMPARISON: std::time::Duration =
     std::time::Duration::from_millis(500);
 
@@ -156,12 +141,11 @@ struct ExprMeasurement {
     /// chosen e-class priced once, which is what the emitted kernel pays.
     extracted_cost: u64,
     /// See module docs' "Quiescence diagnostic" section: `true` means the
-    /// run stopped before exhausting either the iteration or class-count
-    /// cap — i.e. truly converged, now that `SATURATE_TIMEOUT` is a
-    /// non-binding safety ceiling rather than production's 500ms deadline.
+    /// run's stop reason was `SaturationStop::Quiesced`, a full rule sweep
+    /// with zero unions, and not the iteration ceiling or the minted-id cap.
     quiesced_before_cap: bool,
     saturation_iterations: usize,
-    /// Wall-clock elapsed for this expression's `saturate_with_limits` call —
+    /// Wall-clock elapsed for this expression's `SaturationConfig::run` call —
     /// informational only (see `PRODUCTION_DEADLINE_FOR_COMPARISON`), never
     /// used to decide `quiesced_before_cap` or any reported ratio.
     exceeded_production_deadline: bool,
@@ -341,17 +325,14 @@ fn main() {
         let saturate_started = std::time::Instant::now();
         let sat_stats = budget.run(&mut egraph);
         let saturate_elapsed = saturate_started.elapsed();
-        let hit_iteration_cap = sat_stats.iterations >= budget.max_iterations;
-        let hit_class_cap = egraph.num_classes() > budget.max_minted;
         let hit_safety_timeout = saturate_elapsed >= budget.safety_ceiling;
         assert!(
             !hit_safety_timeout,
             "guide_headroom: expression '{name}' ran {saturate_elapsed:?}, hitting the \
              {SATURATE_TIMEOUT:?} safety ceiling — this was expected to never bind at this \
-             corpus's scale; fail loud rather than silently report a truncated sample as \
-             converged"
+             corpus's scale"
         );
-        let quiesced_before_cap = !hit_iteration_cap && !hit_class_cap;
+        let quiesced_before_cap = sat_stats.stop == SaturationStop::Quiesced;
         let exceeded_production_deadline = saturate_elapsed >= PRODUCTION_DEADLINE_FOR_COMPARISON;
 
         let extraction = extract_dag(&egraph, root_class, &costs);
@@ -456,11 +437,10 @@ fn main() {
     );
 
     // Diagnostic: does load-bearing ratio differ between expressions whose
-    // saturation quiesced (hit a real fixed point, or — the undistinguished
-    // rare case — the wall-clock deadline) before spending its iteration/
-    // class budget, vs. expressions that exhausted the budget outright? See
-    // the module doc's "Quiescence diagnostic" section for exactly what this
-    // proxy can and can't tell apart. This is diagnostic only — no bearing
+    // saturation quiesced (stop reason `SaturationStop::Quiesced`) and
+    // expressions that stopped on the iteration ceiling or the minted-id
+    // cap? See the module doc's "Quiescence diagnostic" section. This is
+    // diagnostic only — no bearing
     // on the headroom numbers above, which are unconditional over all
     // expressions.
     println!();
@@ -495,8 +475,8 @@ fn main() {
         .collect();
     println!(
         "  (informational, not a correctness gate: {}/{n} expressions took >= 500ms wall-clock \
-         -- i.e. would have hit production `saturate()`'s deadline had this offline harness reused \
-         it instead of a generous, non-binding safety ceiling)",
+         -- the `safety_ceiling` `SaturationConfig::compatibility` carries, which this harness \
+         replaces with a 60s ceiling that panics; no run stops on a clock)",
         exceeded_production_deadline.len()
     );
 
