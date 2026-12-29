@@ -16,6 +16,10 @@ nowhere else. Two documents carry the depth:
 **pixelflow-runtime** offers a platform agnostic runtime for applications using pixelflow rendering.
 **actor-scheduler** offers a user space cooperative scheduler for actor model based libraries/applications
 
+## Build Systems
+
+Bazel is the primary build system (`MODULE.bazel`, `BUILD.bazel`, `.bazelrc`). Cargo manifests (`Cargo.toml`, `Cargo.lock`, and minimal `build.rs` shims) stay working so crates can be published to crates.io and consumed by Cargo projects, but CI, native/Objective-C compilation, linking, and bundling live in Bazel.
+
 ## Architecture map
 
 For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLAN.md). Use [DENOTATION](docs/DENOTATION.md) for semantics and the [module map](docs/MODULES.md) to reach each module’s `intent.md`. The [path audit](docs/COMPILER_PATHS.md) identifies shared work, legitimate specializations and the decisions connecting them. Check the linked implementation and tests before proposing new machinery. Distinguish local experiments from committed behavior and update the relevant section of the map when an architectural decision changes.

@@ -16,7 +16,7 @@ class HandoffTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for name in [".github/receive_core_term.sh", ".github/assemble_core_term.py",
-                         ".github/core-term.plist", "core-term/build.rs",
+                         ".github/core-term.plist", "core-term/Info.plist",
                          "assets/icons/icon.icns", "pixelflow-graphics/assets/NotoSansMono-Regular.ttf"]:
                 dest = root / name
                 dest.parent.mkdir(parents=True, exist_ok=True)
