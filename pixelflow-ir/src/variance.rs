@@ -153,6 +153,26 @@ impl Variance {
         Self::ALL
     }
 
+    /// Size of this projection in a rectangular domain. Resolve axes at the
+    /// current lexical site, since sibling folds can reuse an index slot.
+    /// Missing axes and products exceeding u128 have no representable size.
+    #[must_use]
+    pub fn cardinality(self, mut extent: impl FnMut(u8) -> Option<u64>) -> Option<u128> {
+        let mut axes = self.bits();
+        let mut cells = Some(1u128);
+        while axes != 0 {
+            let axis = axes.trailing_zeros() as u8;
+            axes &= axes - 1;
+            let n = extent(axis)?;
+            // An empty dimension also annihilates an overflowing prefix.
+            cells = match n {
+                0 => Some(0),
+                _ => cells.and_then(|v| v.checked_mul(u128::from(n))),
+            };
+        }
+        cells
+    }
+
     /// Get the raw bits.
     #[inline]
     #[must_use]
@@ -569,6 +589,29 @@ impl LatticeShape {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn count_each_coordinate_and_lexical_index_once() {
+        let i = Variance::from_var(crate::arena::REDUCE_BINDER_BASE);
+        let j = Variance::from_var(Variance::VARIABLES - 1);
+        let extent = |axis| match axis {
+            0 => Some(13),
+            1 => Some(7),
+            a if i.depends_on(a) => Some(11),
+            a if j.depends_on(a) => Some(3),
+            _ => None,
+        };
+        let product = Variance::X.union(i).union(Variance::Y.union(i)).union(j);
+        assert_eq!(product.cardinality(extent), Some(13 * 7 * 11 * 3));
+        assert_eq!(product.without(i).cardinality(extent), Some(13 * 7 * 3));
+        assert_eq!(Variance::CONST.cardinality(|_| None), Some(1));
+        assert_eq!(product.cardinality(|_| None), None);
+        assert_eq!(product.cardinality(|_| Some(u64::MAX)), None);
+        assert_eq!(
+            product.cardinality(|a| Some(if j.depends_on(a) { 0 } else { u64::MAX })),
+            Some(0)
+        );
+    }
 
     #[test]
     fn projecting_twice_keeps_the_intersection_of_the_axes() {

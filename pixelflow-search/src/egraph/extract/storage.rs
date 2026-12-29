@@ -424,7 +424,16 @@ fn physical_read(read: Term<'_>, shape: LatticeShape, model: &SearchModel) -> u6
     let address = load.kids()[1]
         .descendants()
         .filter(|&n| !visible[n])
-        .try_fold(0u128, |sum, n| sum.checked_add(work.price(n)))
+        .try_fold(0u128, |sum, n| {
+            // An index read is quoted before reattaching its fold. The
+            // enclosing quote multiplies this per-read price by the trips.
+            let cost = if work.scope(n).depends_on_binder() {
+                visits.checked_mul(model.costs.cost(n.kind()) as u128)?
+            } else {
+                work.price(n)
+            };
+            sum.checked_add(cost)
+        })
         .expect("coordinate address cost overflow");
     let unit = model.materialization_cost(Inputs {
         read: model.costs.cost(load.kind()) as u128,
@@ -587,7 +596,7 @@ impl CostFunction for Physical<'_> {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Storage {
     Plane(ExprId),
-    Index(ExprId),
+    Index(ExprId, usize),
     Cells(ExprId),
     Persistent(ExprId),
     Baked(usize),
@@ -602,7 +611,7 @@ pub(crate) struct LinkedFrame<'a> {
 
 pub(crate) struct FrameOffers<'a> {
     pub offers: &'a BTreeMap<ExprId, Option<Bake>>,
-    pub projections: &'a BTreeMap<ExprId, Projection>,
+    pub projections: &'a BTreeMap<(ExprId, usize), Projection>,
     pub cells: &'a BTreeMap<ExprId, Projection>,
     pub persistent: &'a BTreeMap<ExprId, Projection>,
     // Distinct proofs can offer competing captures at the same source site.
@@ -872,7 +881,9 @@ pub(crate) fn frame(
     let mut filtered = 0usize;
     let mut sampled = 0usize;
     let spatial = offers.iter().map(|(&id, b)| (id, b.as_ref(), None));
-    let indexed = projections.iter().map(|(&id, p)| (id, None, Some(p)));
+    let indexed = projections
+        .iter()
+        .map(|(&(id, choice), p)| (id, None, Some((choice, p))));
     for (id, recipe, projection) in spatial.chain(indexed) {
         let n = arena.at(id);
         let scope = match (projection, recipe) {
@@ -885,8 +896,15 @@ pub(crate) fn frame(
         let class = classes[n].expect("a storage site has no source class");
         let scope = work.scope(n);
         let visits = u128::from(shape.evals(scope));
-        let (prior, correction) = if let Some(p) = projection {
-            p.price(shape, model)
+        let (prior, correction) = if let Some((_, p)) = projection {
+            p.price(
+                crate::runtime::tiles::FramePrices {
+                    extent,
+                    frames,
+                    model,
+                },
+                |read| physical_read(read, shape, model),
+            )
         } else if let Some(bake) = recipe {
             filtered += 1;
             let mut a = ExprArena::new();
@@ -949,7 +967,7 @@ pub(crate) fn frame(
         // Canonical includes binding identities. This graph is local to
         // extraction and never resolves a scheduled name via KernelStore.
         let (key, choice) = match projection {
-            Some(p) => {
+            Some((choice, p)) => {
                 // Different source folds can specialize to one residual.
                 // Give each site its own opaque choice while retaining
                 // shared buffer identities in the actual lowering recipe.
@@ -957,7 +975,7 @@ pub(crate) fn frame(
                 while sites.contains_key(&name.term().key()) {
                     name = name.by_ref();
                 }
-                (name.term().key(), Storage::Index(id))
+                (name.term().key(), Storage::Index(id, choice))
             }
             None => (arena.term(id).key(), Storage::Plane(id)),
         };
@@ -1146,8 +1164,16 @@ pub(crate) fn frame(
         }
         sites.push(choice);
     }
+    // A proved projection replaces the inline fold in this frame only.
+    // Keep all layouts and enclosing cuts in the same extraction, with
+    // their real prices. A fold without a legal projection is untouched.
+    let lifted = projections
+        .keys()
+        .map(|&(site, _)| graph.find(classes[arena.at(site)].expect("missing fold class")))
+        .collect::<BTreeSet<_>>();
     let root = graph.find(entry);
-    let frozen = Frozen::new(graph.freeze(), root);
+    let graph = graph.freeze_restricting(lifted, |node| !matches!(node, ENode::Reduce { .. }));
+    let frozen = Frozen::new(graph, root);
     let problem = frozen.problem();
     let picked = extract_dag_over(
         problem,
@@ -1184,7 +1210,7 @@ pub(crate) fn frame(
             projections.len(),
             chosen
                 .iter()
-                .filter(|s| matches!(s, Storage::Index(_)))
+                .filter(|s| matches!(s, Storage::Index(..)))
                 .count()
         );
         eprintln!(

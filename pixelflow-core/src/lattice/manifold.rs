@@ -44,6 +44,7 @@ pub use cache::producer_shapes;
 pub mod archive;
 pub mod image;
 mod record;
+mod schedule;
 mod spans;
 pub use spans::{PageGrid, SpanSource};
 mod strip;
@@ -192,6 +193,12 @@ enum Directory {
         owners: [Owner; 2],
     },
     Shared(Arc<Tables>),
+    /// Only a closed directory can share immutable tables and a plan whose
+    /// snapshots depend exclusively on this binding's scalar arguments.
+    Scheduled {
+        tables: Arc<Tables>,
+        plan: Arc<schedule::Schedule>,
+    },
     /// A joined frame delegates every read to the owning page's directory.
     Pages(Arc<spans::Pages>),
 }
@@ -202,7 +209,7 @@ impl Directory {
             Self::Open => panic!("missing discrete arguments"),
             Self::Pages(_) => panic!("joined frames have page-local arguments"),
             Self::Inline { bases, .. } => bases,
-            Self::Shared(tables) => &tables.bases,
+            Self::Shared(tables) | Self::Scheduled { tables, .. } => &tables.bases,
         };
         words.as_ptr().cast()
     }
@@ -224,6 +231,7 @@ impl Directory {
         match self {
             Self::Open => unreachable!("directory was initialized above"),
             Self::Pages(_) => panic!("bind discrete inputs before joining pages"),
+            Self::Scheduled { .. } => panic!("a closed program has no discrete inputs"),
             Self::Inline { bases, owners } => (bases, owners),
             Self::Shared(tables) => {
                 let t = Arc::make_mut(tables);
@@ -349,6 +357,17 @@ impl PlaneRegion {
         }
     }
 
+    pub(crate) fn ordinal(width: usize, rows: usize) -> Self {
+        Self::at_index(width, rows, 0, 0)
+    }
+
+    fn ordinal_pixels(width: usize, rows: usize) -> Self {
+        Self {
+            origin: [0., PIXEL_CENTER],
+            ..Self::ordinal(width, rows)
+        }
+    }
+
     /// A single sample at the literal coordinate `(x, y)` — not an index and
     /// not a pixel center, the one case where an arbitrary real-valued
     /// coordinate is legitimate: both axes are fixed, so there is no index
@@ -398,10 +417,10 @@ impl Manifold {
     /// or if compilation fails.
     #[must_use]
     pub fn compile(kernel: &Kernel, extent: [u32; crate::lattice::AXES]) -> Self {
-        Self::compile_output(kernel, extent, "scalar")
+        Self::compile_output(kernel, extent, "scalar").scheduled(kernel)
     }
 
-    fn compile_output(kernel: &Kernel, extent: [u32; 2], output: &str) -> Self {
+    pub(crate) fn compile_output(kernel: &Kernel, extent: [u32; 2], output: &str) -> Self {
         assert!(
             extent.iter().all(|&e| e > 0),
             "Manifold::compile: degenerate extent {extent:?}"
@@ -428,7 +447,7 @@ impl Manifold {
         extent: [u32; 2],
         regions: impl IntoIterator<Item = [u32; 2]>,
     ) -> Self {
-        Self::regions_with(kernel, extent, regions, jit_cache::compile)
+        Self::regions_with(kernel, extent, regions, jit_cache::compile).scheduled(kernel)
     }
 
     pub(super) fn regions_with(
@@ -490,7 +509,7 @@ impl Manifold {
         }
         let (linked, tile) =
             jit_cache::compile_pixels(kernel, shape).expect("compile CPU pixel traversal");
-        Self::from_link(kernel, shape, linked, tile)
+        Self::from_link(kernel, shape, linked, tile).scheduled(kernel)
     }
 
     /// Default height of a worker claim when no tile wins.
@@ -1002,10 +1021,14 @@ impl Manifold {
         if let Err(open) = block.values() {
             panic!("Manifold::with_uniforms: {open}");
         }
-        Self {
+        let mut bound = Self {
             uniforms: Arc::clone(&block.values),
             ..self.clone()
+        };
+        if let Directory::Scheduled { plan, .. } = &mut bound.directory {
+            *plan = plan.rebound();
         }
+        bound
     }
 
     /// Evaluate this manifold at one literal coordinate — a single-sample
@@ -1121,6 +1144,11 @@ impl Manifold {
     /// elements — which [`Manifold::check`] asserted for the slice it
     /// came from.
     unsafe fn collapse(&self, region: PlaneRegion, out: *mut f32, stride: usize) {
+        if let Some(bound) = self.projected_on(region) {
+            // SAFETY: the prepared residual fills this same checked region.
+            unsafe { bound.collapse(region, out, stride) };
+            return;
+        }
         if let Directory::Pages(pages) = &self.directory {
             // SAFETY: every intersection is inside the checked output region.
             unsafe {

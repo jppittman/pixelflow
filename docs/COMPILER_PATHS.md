@@ -29,6 +29,12 @@ reachable actions can compete.
 
 ## Defaults and deployment
 
+[CPU bake](../pixelflow-core/src/lattice/backend/cpu.rs) on a nonempty field
+is compile followed by collapse. The [compiled schedule](../pixelflow-core/src/lattice/manifold/schedule.rs)
+owns product selection and asks the same frame extractor for fold tables.
+[Origin and binding rules](compiler/2026-12-28-axis-support.md#compilation-and-collapse)
+determine when those tables are valid.
+
 For CPU playback use [linked scenes](compiler/2026-12-24-linked-cpu-scenes.md).
 Bake a field once with `CpuField::bake` and an explicit viewport. Use
 `bake_with_search` to supply a model. Link the
@@ -119,15 +125,12 @@ or mode requires rebuilding the linked image.
 ## Frame storage
 
 The CPU scene binder offers the [index domain](../pixelflow-search/src/runtime/tiles/indices.rs)
-alongside spatial planes through `Plan::frame_on`. Each closed, spatial
-zero-based unit-stride reduction with a known count can offer an additional
-implementation in the **same reduction class**. Project real-valued
-subexpressions that vary only with that binder. A frame argument can also
-vary between binds. The inverse substitution must restore the original
-specialized reduction and binder. Only arguments fixed by the binding
-contract can close a variable bound. The multi-root rebuild closes bound
-edges before insertion, so the direct member and the projected member
-pay for the same trip count. A mask with identical Boolean
+alongside spatial planes through `Plan::frame`. A closed fold with a known
+range can project real-valued expressions that depend on its ordinal and
+at most one spatial axis. Only arguments fixed by the binding contract
+can close a variable bound. A frame argument can still change the values
+in a table. Inverse substitution must restore the specialized reduction
+and its binder, including the lower bound and stride. A mask with identical Boolean
 cofactors cannot add a spurious spatial dependency. The projection never
 moves work across an inner binder or uses an unrepresentable address.
 A backend with only static images advertises spatial domains.
@@ -159,6 +162,11 @@ and table bytes. A proposal owns a group of outputs. Sharing across selected
 reductions is by expression and exact index domain. Each proposal pays for
 its own producers in the estimate. This can overestimate setup cost when
 several reductions ultimately share one table. Only the selected, still-reachable inputs are allocated.
+
+[Axis support](compiler/2026-12-28-axis-support.md) lets the frame planner project a fold factor onto its ordinal and a pixel axis together. Once a fold has a proved projection, [frame extraction](../pixelflow-search/src/egraph/extract/storage.rs)
+excludes its inline implementation from the local graph. Costs still rank
+ordinal tables, mixed tables and enclosing storage choices. A fold with no
+legal projection keeps its inline implementation.
 
 [Producer binding](../pixelflow-core/src/lattice/materialize/indices.rs)
 emits the proved arithmetic through the extracted-row entry, samples integer
