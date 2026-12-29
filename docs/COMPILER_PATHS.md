@@ -160,6 +160,8 @@ reductions is by expression and exact index domain. Each proposal pays for
 its own producers in the estimate. This can overestimate setup cost when
 several reductions ultimately share one table. Only the selected, still-reachable inputs are allocated.
 
+[Axis support](compiler/2026-12-28-axis-support.md) lets the frame planner project a fold factor onto its ordinal and a pixel axis together. The projection competes with the direct expression and ordinal-only tables.
+
 [Producer binding](../pixelflow-core/src/lattice/materialize/indices.rs)
 emits the proved arithmetic through the extracted-row entry, samples integer
 indices and retains each snapshot through the last frame reader. Inputs
