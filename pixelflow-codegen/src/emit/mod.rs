@@ -4179,6 +4179,8 @@ mod tests {
                 self.0
             }
         }
+        impl x86_64::ReadField for R {}
+        impl x86_64::WriteField for R {}
 
         // VEX `vfnmadd{132,213,231}ps ymm0, ymm1, ymm2`
         assert_eq!(
@@ -4898,5 +4900,126 @@ mod tests {
                 isa.name()
             );
         }
+    }
+
+    /// Instruction selection for x86-64 `coordinate` must emit `Inst::Zero`
+    /// and wire it into `Inst::IndexScalar.merge`, so `LinearScan` places
+    /// full-width `vxorps` immediately before `vcvtsi2ss` on both `Avx2` and
+    /// `Avx512` (including in a real 2D sweep loop), breaking the false
+    /// register dependency without requiring AVX-512VL.
+    #[test]
+    fn x86_coordinate_zeroes_merge_operand_in_instruction_selection() {
+        use crate::emit::x86_64::{Inst, Op, X86};
+        use crate::program::{Layout, Nest, Own};
+        use pixelflow_ir::{Kernel, LatticeShape};
+
+        fn check_backend<B: X86>() {
+            // 1. Direct instruction selection check: `B::coordinate` itself
+            // emits `Inst::Zero` feeding `Inst::IndexScalar.merge`.
+            let (mut b, entry) = build::Builder::<B>::new();
+            B::enter(&mut b);
+            let idx = B::index(&mut b, 7);
+            let coord = B::coordinate(&mut b, idx);
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[coord], lanes_of::<B>())
+                .expect("store");
+            B::ret(&mut b);
+            let function = b.finish();
+
+            let selected_insts = &function.blocks[0].insts;
+            let zero_idx = selected_insts
+                .iter()
+                .position(|p| matches!(p.inst, Op::Vector(Inst::Zero { .. })))
+                .expect("instruction selection must emit Inst::Zero for coordinate");
+            let index_idx = selected_insts
+                .iter()
+                .position(|p| matches!(p.inst, Op::Vector(Inst::IndexScalar { .. })))
+                .expect("instruction selection must emit Inst::IndexScalar for coordinate");
+            assert_eq!(
+                index_idx,
+                zero_idx + 1,
+                "Inst::Zero must immediately precede Inst::IndexScalar in selected IR"
+            );
+            let zero_val = match &selected_insts[zero_idx].inst {
+                Op::Vector(Inst::Zero { dst }) => dst.value(),
+                _ => unreachable!(),
+            };
+            let merge_val = match &selected_insts[index_idx].inst {
+                Op::Vector(Inst::IndexScalar { merge, .. }) => *merge,
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                merge_val.name(),
+                zero_val.name(),
+                "Inst::IndexScalar.merge must read the Inst::Zero value"
+            );
+
+            // 2. Register allocation + assembly check on the direct function.
+            allocate_and_inspect(function, |alloc, _machine| {
+                let mut seen = 0usize;
+                for block in &alloc.blocks {
+                    for pair in block.insts.windows(2) {
+                        if let Op::Vector(Inst::IndexScalar { merge, .. }) = &pair[1].inst {
+                            seen += 1;
+                            let Op::Vector(Inst::Zero { dst: zero_dst }) = &pair[0].inst else {
+                                panic!("expected Inst::Zero immediately before Inst::IndexScalar");
+                            };
+                            assert_eq!(
+                                zero_dst.number(),
+                                merge.number(),
+                                "vxorps must zero the exact merge register read by vcvtsi2ss"
+                            );
+                        }
+                    }
+                }
+                assert_eq!(seen, 1);
+            });
+
+            // 3. End-to-end 2D sweep loop check: every `IndexScalar` in the
+            // compiled kernel (including inside the inner column loop) must be
+            // immediately preceded by `Inst::Zero` targeting its `merge` reg.
+            let kernel = Kernel::x().add(&Kernel::y());
+            let shape = LatticeShape::new([64, 8]);
+            let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
+                .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
+                .run(kernel.term())
+                .expect("legalize");
+            let selected = Nest
+                .then(Own)
+                .then(Layout)
+                .then(crate::selection::Select(select::Native::<B, _>::new(
+                    model_for::<B>(),
+                )))
+                .run(lowered)
+                .expect("select");
+            allocate_and_inspect(selected, |alloc, _machine| {
+                let mut seen = 0usize;
+                for block in &alloc.blocks {
+                    for (i, emitted) in block.insts.iter().enumerate() {
+                        if let Op::Vector(Inst::IndexScalar { merge, .. }) = &emitted.inst {
+                            seen += 1;
+                            assert!(i > 0, "Inst::IndexScalar cannot be first in block");
+                            let Op::Vector(Inst::Zero { dst: zero_dst }) = &block.insts[i - 1].inst
+                            else {
+                                panic!(
+                                    "expected Inst::Zero immediately before Inst::IndexScalar in sweep kernel"
+                                );
+                            };
+                            assert_eq!(
+                                zero_dst.number(),
+                                merge.number(),
+                                "vxorps must zero the exact merge register read by vcvtsi2ss"
+                            );
+                        }
+                    }
+                }
+                assert!(
+                    seen >= 2,
+                    "expected both X and Y coordinates to emit IndexScalar, saw {seen}"
+                );
+            });
+        }
+
+        check_backend::<avx2::Avx2>();
+        check_backend::<avx512::Avx512>();
     }
 }

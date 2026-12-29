@@ -29,7 +29,6 @@ pixelflow-codegen/src/emit/x86_64.rs mul_add arguments
 pixelflow-codegen/src/emit/x86_64.rs mul_add like
 pixelflow-codegen/src/emit/x86_64.rs repeat arguments
 pixelflow-codegen/src/emit/x86_64.rs rm_scaled4 like
-pixelflow-codegen/src/emit/x86_64.rs rrr like
 pixelflow-codegen/src/emit/x86_64.rs rrrr arguments
 pixelflow-codegen/src/emit/x86_64.rs rrrr like
 pixelflow-codegen/src/emit/x86_64.rs scaled4_operand_into arguments

@@ -442,7 +442,7 @@ pub(super) trait X86: Sized + 'static {
     const VECTOR_BYTES: u64;
 
     /// All-ones in register `dst`, whatever it held.
-    fn ones(dst: impl RegField) -> EncodedInst;
+    fn ones(dst: impl WriteField) -> EncodedInst;
     /// The mask `Neg` xors and `Abs` ands: the sign bit, or all that is below
     /// it.
     fn sign_mask(b: &mut Builder<Self>, sign: Sign) -> Result<Value<Vector>, CompileError>;
@@ -608,7 +608,12 @@ impl<B: X86> IsaBackend for B {
     }
 
     fn coordinate(b: &mut Builder<Self>, src: Value<Integer>) -> Self::Lane {
-        let scalar = emit(b, |dst| Inst::IndexScalar { dst, src });
+        let zero = emit(b, |dst| Inst::Zero { dst });
+        let scalar = emit(b, |dst| Inst::IndexScalar {
+            dst,
+            merge: zero,
+            src,
+        });
         let vector: Value<Vector> = emit(b, |dst| Inst::SplatScalar { dst, src: scalar });
         B::param_lane(vector.name())
     }
@@ -1406,6 +1411,23 @@ impl RegField for Digit {
     }
 }
 
+/// A register field whose value the instruction reads: an explicit [`In`]
+/// read, a tied [`InOut`] operand, or an unwritten architectural constant
+/// (such as AVX-512's `k0`). Never a write-only [`Out`], so an instruction
+/// cannot encode a source or merged-from register it did not declare as a
+/// read to the allocator.
+pub(super) trait ReadField: RegField {}
+
+/// A register field the instruction writes: an explicit [`Out`] or a tied
+/// [`InOut`] operand.
+pub(super) trait WriteField: RegField {}
+
+impl<B: IsaBackend, C: Class> ReadField for &In<'_, B, C> {}
+impl<B: IsaBackend, C: Class> ReadField for &InOut<'_, B, C> {}
+
+impl<B: IsaBackend, C: Class> WriteField for &Out<'_, B, C> {}
+impl<B: IsaBackend, C: Class> WriteField for &InOut<'_, B, C> {}
+
 /// One bit of a register number, as 0 or 1.
 fn bit(register: impl RegField, at: u8) -> u8 {
     (register.field() >> at) & 1
@@ -2035,13 +2057,37 @@ impl<S: Scheme> Opcode<S> {
     }
 
     /// `op reg, vvvv, rm` with `rm` a register: the three-operand form.
+    ///
+    /// Both `vvvv` and `rm` must be [`ReadField`]s (declared reads or tied
+    /// operands), so a write-only [`Out`] cannot be encoded as a source or
+    /// merged-from register.
     pub(super) fn rrr(
         self,
-        reg: impl RegField,
-        vvvv: impl RegField,
-        rm: impl RegField,
+        reg: impl WriteField,
+        vvvv: impl ReadField,
+        rm: impl ReadField,
     ) -> EncodedInst {
         self.registers(Ext::reg(reg).vvvv(vvvv), reg, rm)
+    }
+
+    /// `op dst, dst, dst`: a dependency-breaking or constant-producing idiom
+    /// (`vxorps`, `vpcmpeqd`, `vpternlogd 0xFF`) whose output does not depend
+    /// on `dst`'s prior contents. Taking a single register prevents misuse
+    /// with a separate source operand (such as merging scalar conversions).
+    pub(super) fn idiom(self, dst: impl WriteField) -> EncodedInst {
+        self.registers(Ext::reg(dst).vvvv(dst), dst, dst)
+    }
+
+    /// `op /digit dst(vvvv), src(rm)`: the opcode-extension form (`vpslld`,
+    /// `vpsrld`, `vpsrad`) where `ModRM.reg` holds `/digit` and `vvvv` is the
+    /// destination.
+    pub(super) fn vrr(
+        self,
+        digit: Digit,
+        dst: impl WriteField,
+        src: impl ReadField,
+    ) -> EncodedInst {
+        self.registers(Ext::reg(digit).vvvv(dst), digit, src)
     }
 
     /// `op reg, rm` with no `vvvv` source.
@@ -2135,10 +2181,10 @@ impl<S: Scheme> Opcode<S> {
     /// [`Opcode::vsib_scaled4`] with `vvvv`, which is the VEX gather's mask.
     pub(super) fn vsib_scaled4_masked(
         self,
-        reg: impl RegField,
-        mask: impl RegField,
-        base: impl RegField,
-        index: impl RegField,
+        reg: impl WriteField,
+        mask: impl ReadField,
+        base: impl ReadField,
+        index: impl ReadField,
     ) -> EncodedInst {
         self.vsib(Ext::reg(reg).vvvv(mask), reg, base, index)
     }
@@ -2166,10 +2212,10 @@ impl Vex {
     /// mask.
     pub(super) fn rrrr(
         self,
-        reg: impl RegField,
-        vvvv: impl RegField,
-        rm: impl RegField,
-        is4: impl RegField,
+        reg: impl WriteField,
+        vvvv: impl ReadField,
+        rm: impl ReadField,
+        is4: impl ReadField,
     ) -> EncodedInst {
         debug_assert!(self.imm.is_none(), "is4 occupies the imm8 byte");
         self.imm(nibble(is4) << 4).rrr(reg, vvvv, rm)
@@ -2178,7 +2224,7 @@ impl Vex {
 
 impl Evex {
     /// This instruction under the writemask register `k`.
-    pub(super) fn masked(self, k: impl RegField) -> Self {
+    pub(super) fn masked(self, k: impl ReadField) -> Self {
         Self {
             scheme: EvexPrefix {
                 aaa: Some(k.field()),
@@ -2273,9 +2319,14 @@ pub(super) enum Inst<S: Stage, T: X86> {
         dst: S::Write<Vector>,
         slot: S::Slot,
     },
-    /// VCVTSI2SS converts the zero-extended lattice index as a signed i64.
+    /// `vcvtsi2ss dst, merge, src`: convert the zero-extended lattice index as
+    /// a signed `i64` into lane 0 of `dst`, merging lanes 1..3 from `merge`.
+    /// Instruction selection passes a fresh [`Inst::Zero`] for `merge` so
+    /// full-width `vxorps` breaks the false dependency on stale register
+    /// contents without requiring AVX-512VL.
     IndexScalar {
         dst: S::Write<Vector>,
+        merge: S::Read<Vector>,
         src: S::Read<Integer>,
     },
     SplatScalar {
@@ -2401,8 +2452,9 @@ impl<T: X86> Inst<Selected, T> {
                 dst: f.write(dst),
                 slot: f.slot(*slot),
             },
-            Inst::IndexScalar { dst, src } => Inst::IndexScalar {
+            Inst::IndexScalar { dst, merge, src } => Inst::IndexScalar {
                 dst: f.write(dst),
+                merge: f.read(*merge),
                 src: f.read(*src),
             },
             Inst::SplatScalar { dst, src } => Inst::SplatScalar {
@@ -2461,7 +2513,7 @@ impl<'m, T: X86> Inst<Bound<'m, T>, T> {
                 amount,
             } => Code::<T>::m0f_66(0x72)
                 .imm(*amount)
-                .rrr(direction.digit(), dst, src),
+                .vrr(direction.digit(), dst, src),
             Inst::Fma {
                 form,
                 dst,
@@ -2475,13 +2527,17 @@ impl<'m, T: X86> Inst<Bound<'m, T>, T> {
                 src3,
             } => Code::<T>::m0f38_66(form.neg_opcode()).rrr(dst, src2, src3),
             Inst::Ones { dst } => T::ones(dst),
-            Inst::Zero { dst } => Code::<T>::alu(Alu::Xor).rrr(dst, dst, dst),
+            Inst::Zero { dst } => Code::<T>::alu(Alu::Xor).idiom(dst),
             Inst::Mov { dst, src } => Code::<T>::m0f(0x28).rr(dst, src),
             Inst::LoadConst { dst, .. } => Code::<T>::m0f38_66(0x18).rip(dst),
             Inst::SpillVector { src, slot } => Code::<T>::m0f(0x11).frame_vector(src, *slot),
             Inst::ReloadVector { dst, slot } => Code::<T>::m0f(0x10).frame_vector(dst, *slot),
-            // Only the low scalar survives the following broadcast.
-            Inst::IndexScalar { dst, src } => Code::<T>::m0f_f3(0x2A).w1().xmm().rrr(dst, dst, src),
+            // Only the low scalar survives the following broadcast; `merge` is
+            // freshly zeroed by instruction selection so `vcvtsi2ss` has no
+            // false dependency on stale register contents.
+            Inst::IndexScalar { dst, merge, src } => {
+                Code::<T>::m0f_f3(0x2A).w1().xmm().rrr(dst, merge, src)
+            }
             Inst::SplatScalar { dst, src } => Code::<T>::m0f38_66(0x18).rr(dst, src),
             Inst::Cvtt { dst, src } => Code::<T>::m0f_f3(0x2C).w1().rr(dst, src),
             Inst::Movq { dst, src } => Code::<T>::m0f_66(0x6E).w1().xmm().rr(dst, src),
@@ -2860,6 +2916,9 @@ mod tests {
         }
     }
 
+    impl ReadField for Numbered {}
+    impl WriteField for Numbered {}
+
     /// `op r0, r1, r2` under both prefixes, for each word op, against the
     /// bytes `llvm-mc --show-encoding` gives for `ymm` and for `zmm`.
     #[test]
@@ -2994,11 +3053,11 @@ mod tests {
         let digit = Direction::SignedRight.digit();
         let (r0, r1) = (Numbered(0), Numbered(1));
         assert_eq!(
-            Vex::m0f_66(0x72).imm(6).rrr(digit, r0, r1).as_bytes(),
+            Vex::m0f_66(0x72).imm(6).vrr(digit, r0, r1).as_bytes(),
             [0xc5, 0xfd, 0x72, 0xe1, 0x06]
         );
         assert_eq!(
-            Evex::m0f_66(0x72).imm(6).rrr(digit, r0, r1).as_bytes(),
+            Evex::m0f_66(0x72).imm(6).vrr(digit, r0, r1).as_bytes(),
             [0x62, 0xf1, 0x7d, 0x48, 0x72, 0xe1, 0x06]
         );
     }
@@ -3115,6 +3174,66 @@ mod tests {
         assert_eq!(
             frame(Evex::m0f(0x10).xmm(), r0, 0x40).as_bytes(),
             [0x62, 0xf1, 0x7c, 0x08, 0x10, 0x44, 0x24, 0x04]
+        );
+    }
+
+    /// `vxorps` (full-width, no AVX-512VL) and `vcvtsi2ss xmm, xmm, r64` under
+    /// VEX and EVEX, for low and extended registers and both `dst == merge` and
+    /// `dst != merge`, verified against `clang -target x86_64` + `objdump -d`.
+    #[test]
+    fn index_scalar_and_zero_encode_as_the_assembler_says() {
+        let [r0, r1, rcx] = [0, 1, 1].map(Numbered);
+        let vcvtsi2ss_vex = |dst, merge, src| Vex::m0f_f3(0x2A).w1().xmm().rrr(dst, merge, src);
+        let vcvtsi2ss_evex = |dst, merge, src| Evex::m0f_f3(0x2A).w1().xmm().rrr(dst, merge, src);
+
+        // Low registers: VEX.
+        assert_eq!(
+            Vex::alu(Alu::Xor).idiom(r0).as_bytes(),
+            [0xc5, 0xfc, 0x57, 0xc0]
+        );
+        assert_eq!(
+            vcvtsi2ss_vex(r0, r0, rcx).as_bytes(),
+            [0xc4, 0xe1, 0xfa, 0x2a, 0xc1]
+        );
+        assert_eq!(
+            vcvtsi2ss_vex(r0, r1, rcx).as_bytes(),
+            [0xc4, 0xe1, 0xf2, 0x2a, 0xc1]
+        );
+
+        // Extended registers: VEX (`ymm11`, `ymm10`, `r9`).
+        assert_eq!(
+            Vex::alu(Alu::Xor).idiom(Numbered(11)).as_bytes(),
+            [0xc4, 0x41, 0x24, 0x57, 0xdb]
+        );
+        assert_eq!(
+            vcvtsi2ss_vex(Numbered(11), Numbered(10), Numbered(9)).as_bytes(),
+            [0xc4, 0x41, 0xaa, 0x2a, 0xd9]
+        );
+
+        // Low registers: EVEX (512-bit `vxorps zmm0, zmm0, zmm0` has L'L = 0b10
+        // so it requires only AVX-512DQ, never AVX-512VL).
+        let evex_zero_0 = Evex::alu(Alu::Xor).idiom(r0);
+        assert_eq!(evex_zero_0.as_bytes(), [0x62, 0xf1, 0x7c, 0x48, 0x57, 0xc0]);
+        assert_eq!((evex_zero_0.as_bytes()[3] >> 5) & 0b11, 0b10);
+        assert_eq!(
+            vcvtsi2ss_evex(r0, r0, rcx).as_bytes(),
+            [0x62, 0xf1, 0xfe, 0x08, 0x2a, 0xc1]
+        );
+        assert_eq!(
+            vcvtsi2ss_evex(r0, r1, rcx).as_bytes(),
+            [0x62, 0xf1, 0xf6, 0x08, 0x2a, 0xc1]
+        );
+
+        // Extended registers: EVEX (`zmm17`, `zmm25`, `r9`).
+        let evex_zero_17 = Evex::alu(Alu::Xor).idiom(Numbered(17));
+        assert_eq!(
+            evex_zero_17.as_bytes(),
+            [0x62, 0xa1, 0x74, 0x40, 0x57, 0xc9]
+        );
+        assert_eq!((evex_zero_17.as_bytes()[3] >> 5) & 0b11, 0b10);
+        assert_eq!(
+            vcvtsi2ss_evex(Numbered(17), Numbered(25), Numbered(9)).as_bytes(),
+            [0x62, 0xc1, 0xb6, 0x00, 0x2a, 0xc9]
         );
     }
 }
