@@ -478,8 +478,7 @@ rust_binary(
 
 rust_test(
     name = "metaballs",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/metaballs.rs",  # keep
+    srcs = ["tests/metaballs.rs"],
     compile_data = ["Cargo.toml"],
     crate_features = ["training"],
     edition = "2024",
@@ -509,8 +508,7 @@ rust_test(
 
 rust_test(
     name = "shader_and_psychedelic_arena_dump",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/shader_and_psychedelic_arena_dump.rs",  # keep
+    srcs = ["tests/shader_and_psychedelic_arena_dump.rs"],
     compile_data = ["Cargo.toml"],
     crate_features = ["training"],
     edition = "2024",
@@ -586,8 +584,7 @@ rust_binary(
 
 rust_binary(
     name = "exp13_audit",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/exp13_audit.rs",  # keep
+    srcs = ["examples/exp13_audit.rs"],
     compile_data = ["Cargo.toml"],
     crate_features = ["training"],
     edition = "2024",
@@ -624,8 +621,7 @@ rust_binary(
 
 rust_binary(
     name = "exp14_finite_compiler_passes",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/exp14_finite_compiler_passes.rs",  # keep
+    srcs = ["examples/exp14_finite_compiler_passes.rs"],
     compile_data = ["Cargo.toml"],
     crate_features = ["training"],
     edition = "2024",
@@ -717,8 +713,7 @@ rust_binary(
 
 rust_binary(
     name = "frame_budget",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/frame_budget.rs",  # keep
+    srcs = ["examples/frame_budget.rs"],
     compile_data = [
         "Cargo.toml",
         "examples/frame_budget.rs",
@@ -737,8 +732,7 @@ rust_binary(
 
 rust_binary(
     name = "glyph_compile_report",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/glyph_compile_report.rs",  # keep
+    srcs = ["examples/glyph_compile_report.rs"],
     compile_data = ["Cargo.toml"],
     crate_features = ["training"],
     edition = "2024",
@@ -754,8 +748,7 @@ rust_binary(
 
 rust_binary(
     name = "glyph_phase_split",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/glyph_phase_split.rs",  # keep
+    srcs = ["examples/glyph_phase_split.rs"],
     compile_data = ["Cargo.toml"],
     crate_features = ["training"],
     edition = "2024",
@@ -772,8 +765,7 @@ rust_binary(
 
 rust_binary(
     name = "horner_vs_estrin",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/horner_vs_estrin.rs",  # keep
+    srcs = ["examples/horner_vs_estrin.rs"],
     compile_data = ["Cargo.toml"],
     crate_features = ["training"],
     edition = "2024",
@@ -851,8 +843,7 @@ rust_binary(
 
 rust_binary(
     name = "measure_latency_prior",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/measure_latency_prior.rs",  # keep
+    srcs = ["examples/measure_latency_prior.rs"],
     compile_data = ["Cargo.toml"],
     crate_features = ["training"],
     edition = "2024",
@@ -867,8 +858,7 @@ rust_binary(
 
 rust_binary(
     name = "optimizer_equivalence",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/optimizer_equivalence.rs",  # keep
+    srcs = ["examples/optimizer_equivalence.rs"],
     compile_data = ["Cargo.toml"],
     crate_features = ["training"],
     edition = "2024",
@@ -883,8 +873,7 @@ rust_binary(
 
 rust_binary(
     name = "poly_precision",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/poly_precision.rs",  # keep
+    srcs = ["examples/poly_precision.rs"],
     compile_data = ["Cargo.toml"],
     crate_features = ["training"],
     edition = "2024",
@@ -899,8 +888,7 @@ rust_binary(
 
 rust_binary(
     name = "ref_reuse_cost",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/ref_reuse_cost.rs",  # keep
+    srcs = ["examples/ref_reuse_cost.rs"],
     compile_data = ["Cargo.toml"],
     crate_features = ["training"],
     edition = "2024",
@@ -915,8 +903,7 @@ rust_binary(
 
 rust_binary(
     name = "saturation_worth",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/saturation_worth.rs",  # keep
+    srcs = ["examples/saturation_worth.rs"],
     compile_data = ["Cargo.toml"],
     crate_features = ["training"],
     edition = "2024",
@@ -951,8 +938,7 @@ rust_binary(
 
 rust_binary(
     name = "static_fields",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/static_fields.rs",  # keep
+    srcs = ["examples/static_fields.rs"],
     compile_data = [
         "//pixelflow-graphics:assets/DejaVuSansMono-Fallback.ttf",  # keep
         "Cargo.toml",

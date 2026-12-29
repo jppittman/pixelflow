@@ -1,4 +1,3 @@
-load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 exports_files(["src/platform/web/package.sh"])
@@ -12,6 +11,22 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+_DISPLAY_RUSTC_FLAGS = [
+    "--check-cfg=cfg(use_cocoa_display)",
+    "--check-cfg=cfg(use_x11_display)",
+    "--check-cfg=cfg(use_web_display)",
+    "--check-cfg=cfg(x11_display_tests)",
+] + select({
+    "@platforms//os:macos": ["--cfg=use_cocoa_display"],
+    "@platforms//os:wasi": ["--cfg=use_web_display"],
+    "@platforms//os:linux": [
+        "--cfg=use_x11_display",
+        "-lX11",
+        "-lXext",
+    ],
+    "//conditions:default": [],
+})
+
 rust_library(
     name = "pixelflow_runtime",
     srcs = glob(["src/**/*.rs"]),
@@ -21,9 +36,9 @@ rust_library(
         "default",
     ],
     edition = "2024",
+    rustc_flags = _DISPLAY_RUSTC_FLAGS,  # keep
     visibility = ["//visibility:public"],
     deps = [
-        ":build_script",
         "//actor-scheduler:actor_scheduler",
         "//pixelflow-codegen:pixelflow_codegen",
         "//pixelflow-core:pixelflow_core",
@@ -42,8 +57,7 @@ rust_library(
 
 rust_test(
     name = "actor_bug_hunting_tests",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/actor_bug_hunting_tests.rs",  # keep
+    srcs = ["tests/actor_bug_hunting_tests.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -52,8 +66,7 @@ rust_test(
 
 rust_test(
     name = "actor_model_tests",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/actor_model_tests.rs",  # keep
+    srcs = ["tests/actor_model_tests.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -62,8 +75,7 @@ rust_test(
 
 rust_test(
     name = "application_send_tests",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/application_send_tests.rs",  # keep
+    srcs = ["tests/application_send_tests.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -75,8 +87,7 @@ rust_test(
 
 rust_test(
     name = "display_driver_tests",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/display_driver_tests.rs",  # keep
+    srcs = ["tests/display_driver_tests.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -85,8 +96,7 @@ rust_test(
 
 rust_test(
     name = "macos_integration_tests",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/macos_integration_tests.rs",  # keep
+    srcs = ["tests/macos_integration_tests.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -111,8 +121,7 @@ rust_test(
 
 rust_test(
     name = "platform_actor_tests",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/platform_actor_tests.rs",  # keep
+    srcs = ["tests/platform_actor_tests.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -124,8 +133,7 @@ rust_test(
 
 rust_test(
     name = "target_topology",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/target_topology.rs",  # keep
+    srcs = ["tests/target_topology.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -134,8 +142,7 @@ rust_test(
 
 rust_test(
     name = "troupe_pattern_tests",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/troupe_pattern_tests.rs",  # keep
+    srcs = ["tests/troupe_pattern_tests.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -144,8 +151,7 @@ rust_test(
 
 rust_test(
     name = "vsync_message_protocol",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/vsync_message_protocol.rs",  # keep
+    srcs = ["tests/vsync_message_protocol.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -157,14 +163,12 @@ rust_test(
 
 rust_binary(
     name = "animated_sphere",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/animated_sphere.rs",  # keep
+    srcs = ["examples/animated_sphere.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     tags = ["example"],
     visibility = ["//visibility:public"],
     deps = [
-        ":build_script",
         ":pixelflow_runtime",
         "//actor-scheduler:actor_scheduler",
         "//pixelflow-core:pixelflow_core",
@@ -177,14 +181,12 @@ rust_binary(
 
 rust_binary(
     name = "bench_scene_chrome",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/bench_scene_chrome.rs",  # keep
+    srcs = ["examples/bench_scene_chrome.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     tags = ["example"],
     visibility = ["//visibility:public"],
     deps = [
-        ":build_script",
         "//pixelflow-core:pixelflow_core",
         "//pixelflow-graphics:pixelflow_graphics",
     ],
@@ -192,14 +194,12 @@ rust_binary(
 
 rust_binary(
     name = "bench_scene_psychedelic",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/bench_scene_psychedelic.rs",  # keep
+    srcs = ["examples/bench_scene_psychedelic.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     tags = ["example"],
     visibility = ["//visibility:public"],
     deps = [
-        ":build_script",
         "//pixelflow-core:pixelflow_core",
         "//pixelflow-graphics:pixelflow_graphics",
     ],
@@ -207,14 +207,12 @@ rust_binary(
 
 rust_binary(
     name = "chrome_sphere",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/chrome_sphere.rs",  # keep
+    srcs = ["examples/chrome_sphere.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     tags = ["example"],
     visibility = ["//visibility:public"],
     deps = [
-        ":build_script",
         "//pixelflow-core:pixelflow_core",
         "//pixelflow-graphics:pixelflow_graphics",
     ],
@@ -230,7 +228,6 @@ rust_binary(
     tags = ["example"],
     visibility = ["//visibility:public"],
     deps = [
-        ":build_script",
         ":pixelflow_runtime",
         "//actor-scheduler:actor_scheduler",  # keep
         "//pixelflow-core:pixelflow_core",
@@ -248,7 +245,6 @@ rust_binary(
     tags = ["example", "manual"],  # keep
     visibility = ["//visibility:public"],
     deps = [
-        ":build_script",
         ":pixelflow_runtime",
         "//actor-scheduler:actor_scheduler",
         "//pixelflow-core:pixelflow_core",
@@ -258,14 +254,12 @@ rust_binary(
 
 rust_binary(
     name = "image_viewer",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/image_viewer.rs",  # keep
+    srcs = ["examples/image_viewer.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     tags = ["example"],
     visibility = ["//visibility:public"],
     deps = [
-        ":build_script",
         ":pixelflow_runtime",
         "//actor-scheduler:actor_scheduler",
         "//pixelflow-core:pixelflow_core",
@@ -277,14 +271,12 @@ rust_binary(
 
 rust_binary(
     name = "psychedelic_shader",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/psychedelic_shader.rs",  # keep
+    srcs = ["examples/psychedelic_shader.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     tags = ["example"],
     visibility = ["//visibility:public"],
     deps = [
-        ":build_script",
         ":pixelflow_runtime",
         "//actor-scheduler:actor_scheduler",
         "//pixelflow-core:pixelflow_core",
@@ -297,8 +289,7 @@ rust_binary(
 
 rust_binary(
     name = "settings",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/settings.rs",  # keep
+    srcs = ["examples/settings.rs"],
     compile_data = [
         "//pixelflow-graphics:assets/DejaVuSansMono-Fallback.ttf",  # keep
         "Cargo.toml",
@@ -307,7 +298,6 @@ rust_binary(
     tags = ["example"],
     visibility = ["//visibility:public"],
     deps = [
-        ":build_script",
         ":pixelflow_runtime",
         "//actor-scheduler:actor_scheduler",
         "//pixelflow-core:pixelflow_core",
@@ -316,21 +306,12 @@ rust_binary(
     ],
 )
 
-cargo_build_script(
-    name = "build_script",
-    srcs = ["build.rs"],
-    compile_data = ["Cargo.toml"],
-    crate_root = "build.rs",
-    edition = "2024",
-    visibility = ["//visibility:public"],
-    deps = ["@crates//:pkg-config"],
-)
-
 rust_test(
     name = "pixelflow_runtime_test",
     compile_data = ["Cargo.toml"],
     crate = ":pixelflow_runtime",
     edition = "2024",
+    rustc_flags = _DISPLAY_RUSTC_FLAGS,  # keep
     deps = [
         "//pixelflow-core:pixelflow_core",
         "//pixelflow-graphics:pixelflow_graphics",

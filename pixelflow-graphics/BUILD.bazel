@@ -34,8 +34,7 @@ rust_library(
 
 rust_test(
     name = "catalog",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/catalog.rs",  # keep
+    srcs = ["tests/catalog.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -47,8 +46,7 @@ rust_test(
 
 rust_test(
     name = "cell_grid_gather_parity",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/cell_grid_gather_parity.rs",  # keep
+    srcs = ["tests/cell_grid_gather_parity.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -70,8 +68,7 @@ rust_test(
 
 rust_test(
     name = "coverage_contract",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/coverage_contract.rs",  # keep
+    srcs = ["tests/coverage_contract.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -105,8 +102,7 @@ rust_test(
 
 rust_test(
     name = "field_literals",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/field_literals.rs",  # keep
+    srcs = ["tests/field_literals.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -119,8 +115,7 @@ rust_test(
 
 rust_test(
     name = "font_antialiasing",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/font_antialiasing.rs",  # keep
+    srcs = ["tests/font_antialiasing.rs"],
     compile_data = [
         "Cargo.toml",
         "assets/DejaVuSansMono-Fallback.ttf",
@@ -135,8 +130,7 @@ rust_test(
 
 rust_test(
     name = "font_orientation_test",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/font_orientation_test.rs",  # keep
+    srcs = ["tests/font_orientation_test.rs"],
     compile_data = [
         "Cargo.toml",
         "assets/DejaVuSansMono-Fallback.ttf",
@@ -151,8 +145,7 @@ rust_test(
 
 rust_test(
     name = "font_rasterization_regression",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/font_rasterization_regression.rs",  # keep
+    srcs = ["tests/font_rasterization_regression.rs"],
     compile_data = [
         "Cargo.toml",
         "assets/DejaVuSansMono-Fallback.ttf",
@@ -167,8 +160,7 @@ rust_test(
 
 rust_test(
     name = "freetype_oracle",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/freetype_oracle.rs",  # keep
+    srcs = ["tests/freetype_oracle.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -246,8 +238,7 @@ rust_test(
 
 rust_test(
     name = "glyph_optimization_cost",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/glyph_optimization_cost.rs",  # keep
+    srcs = ["tests/glyph_optimization_cost.rs"],
     compile_data = [
         "Cargo.toml",
         "assets/DejaVuSansMono-Fallback.ttf",
@@ -263,8 +254,7 @@ rust_test(
 
 rust_test(
     name = "glyph_optimizes_estimate_free",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/glyph_optimizes_estimate_free.rs",  # keep
+    srcs = ["tests/glyph_optimizes_estimate_free.rs"],
     compile_data = [
         "Cargo.toml",
         "assets/DejaVuSansMono-Fallback.ttf",
@@ -281,8 +271,7 @@ rust_test(
 
 rust_test(
     name = "glyph_paint",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/glyph_paint.rs",  # keep
+    srcs = ["tests/glyph_paint.rs"],
     compile_data = [
         "Cargo.toml",
         "assets/DejaVuSansMono-Fallback.ttf",
@@ -297,8 +286,7 @@ rust_test(
 
 rust_test(
     name = "integral_fold",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/integral_fold.rs",  # keep
+    srcs = ["tests/integral_fold.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -311,8 +299,7 @@ rust_test(
 
 rust_test(
     name = "kernel_glyph_optimize",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/kernel_glyph_optimize.rs",  # keep
+    srcs = ["tests/kernel_glyph_optimize.rs"],
     compile_data = [
         "Cargo.toml",
         "assets/DejaVuSansMono-Fallback.ttf",
@@ -328,8 +315,7 @@ rust_test(
 
 rust_test(
     name = "loop_blinn_winding",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/loop_blinn_winding.rs",  # keep
+    srcs = ["tests/loop_blinn_winding.rs"],
     compile_data = [
         "Cargo.toml",
         "assets/DejaVuSansMono-Fallback.ttf",
@@ -344,8 +330,7 @@ rust_test(
 
 rust_test(
     name = "menu",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/menu.rs",  # keep
+    srcs = ["tests/menu.rs"],
     compile_data = [
         "Cargo.toml",
         "assets/DejaVuSansMono-Fallback.ttf",
@@ -362,8 +347,7 @@ rust_test(
 
 rust_test(
     name = "open_arguments",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/open_arguments.rs",  # keep
+    srcs = ["tests/open_arguments.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -376,8 +360,7 @@ rust_test(
 
 rust_test(
     name = "optimization_fuzz",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/optimization_fuzz.rs",  # keep
+    srcs = ["tests/optimization_fuzz.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -390,8 +373,7 @@ rust_test(
 
 rust_test(
     name = "pixel_contract",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/pixel_contract.rs",  # keep
+    srcs = ["tests/pixel_contract.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -400,8 +382,7 @@ rust_test(
 
 rust_test(
     name = "production_glyph_arena_dump",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/production_glyph_arena_dump.rs",  # keep
+    srcs = ["tests/production_glyph_arena_dump.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -414,8 +395,7 @@ rust_test(
 
 rust_test(
     name = "radial_transfer",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/radial_transfer.rs",  # keep
+    srcs = ["tests/radial_transfer.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -448,8 +428,7 @@ rust_test(
 
 rust_test(
     name = "render_glyph",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/render_glyph.rs",  # keep
+    srcs = ["tests/render_glyph.rs"],
     compile_data = [
         "Cargo.toml",
         "assets/DejaVuSansMono-Fallback.ttf",
@@ -464,8 +443,7 @@ rust_test(
 
 rust_test(
     name = "rendering_contract",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/rendering_contract.rs",  # keep
+    srcs = ["tests/rendering_contract.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -474,8 +452,7 @@ rust_test(
 
 rust_test(
     name = "rgba_refinement",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/rgba_refinement.rs",  # keep
+    srcs = ["tests/rgba_refinement.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -488,8 +465,7 @@ rust_test(
 
 rust_test(
     name = "run_is_a_glyph",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/run_is_a_glyph.rs",  # keep
+    srcs = ["tests/run_is_a_glyph.rs"],
     compile_data = [
         "Cargo.toml",
         "assets/DejaVuSansMono-Fallback.ttf",
@@ -535,8 +511,7 @@ rust_test(
 
 rust_test(
     name = "sibling_reduction_fusion",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/sibling_reduction_fusion.rs",  # keep
+    srcs = ["tests/sibling_reduction_fusion.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -598,8 +573,7 @@ rust_binary(
 
 rust_binary(
     name = "constant_traffic",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/constant_traffic.rs",  # keep
+    srcs = ["examples/constant_traffic.rs"],
     compile_data = [
         "Cargo.toml",
         "assets/DejaVuSansMono-Fallback.ttf",
@@ -618,8 +592,7 @@ rust_binary(
 
 rust_binary(
     name = "demand_move_byte_check",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/demand_move_byte_check.rs",  # keep
+    srcs = ["examples/demand_move_byte_check.rs"],
     compile_data = [
         "Cargo.toml",
         "assets/DejaVuSansMono-Fallback.ttf",
@@ -650,8 +623,7 @@ rust_binary(
 
 rust_binary(
     name = "glyph_reuse_probe",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/glyph_reuse_probe.rs",  # keep
+    srcs = ["examples/glyph_reuse_probe.rs"],
     compile_data = [
         "Cargo.toml",
         "assets/DejaVuSansMono-Fallback.ttf",
@@ -664,8 +636,7 @@ rust_binary(
 
 rust_binary(
     name = "glyph_saturation_cost",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/glyph_saturation_cost.rs",  # keep
+    srcs = ["examples/glyph_saturation_cost.rs"],
     compile_data = [
         "Cargo.toml",
         "assets/DejaVuSansMono-Fallback.ttf",
@@ -701,8 +672,7 @@ rust_binary(
 
 rust_binary(
     name = "text_kernel_cost",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/text_kernel_cost.rs",  # keep
+    srcs = ["examples/text_kernel_cost.rs"],
     compile_data = [
         "Cargo.toml",
         "assets/DejaVuSansMono-Fallback.ttf",

@@ -967,7 +967,7 @@ jobs:
       - name: Install system libraries
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libx11-dev pkg-config libasound2-dev libfreetype6-dev
+          sudo apt-get install -y -qq libasound2-dev libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config libfreetype6-dev
 
       - name: Set up Bazel
         uses: bazel-contrib/setup-bazel@0.12.0
@@ -978,3 +978,9 @@ jobs:
 
       - name: Run Bazel tests
         run: bazel test //... --config=ci
+
+      - name: Build Web (wasm32-wasip1-threads)
+        run: bazel build --config=wasi --config=ci //pixelflow-ir:pixelflow_ir //pixelflow-search:pixelflow_search //pixelflow-codegen:pixelflow_codegen //pixelflow-core:pixelflow_core //pixelflow-graphics:pixelflow_graphics //pixelflow-runtime:pixelflow_runtime
+
+      - name: Cross-compile Linux aarch64 (Zig toolchain)
+        run: bazel build --config=linux_arm64 --config=ci //pixelflow-ir:pixelflow_ir //pixelflow-search:pixelflow_search //pixelflow-codegen:pixelflow_codegen //pixelflow-core:pixelflow_core //pixelflow-graphics:pixelflow_graphics

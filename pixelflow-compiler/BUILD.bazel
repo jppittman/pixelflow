@@ -11,8 +11,7 @@ rust_proc_macro(
 
 rust_test(
     name = "at_is_contramap",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/at_is_contramap.rs",  # keep
+    srcs = ["tests/at_is_contramap.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -25,8 +24,7 @@ rust_test(
 
 rust_test(
     name = "bake_vs_scalar_truth",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/bake_vs_scalar_truth.rs",  # keep
+    srcs = ["tests/bake_vs_scalar_truth.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -38,8 +36,7 @@ rust_test(
 
 rust_test(
     name = "binding_times",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/binding_times.rs",  # keep
+    srcs = ["tests/binding_times.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -53,8 +50,7 @@ rust_test(
 
 rust_test(
     name = "crop_reaches_the_planner",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/crop_reaches_the_planner.rs",  # keep
+    srcs = ["tests/crop_reaches_the_planner.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -66,8 +62,7 @@ rust_test(
 
 rust_test(
     name = "derivative_under_warp",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/derivative_under_warp.rs",  # keep
+    srcs = ["tests/derivative_under_warp.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -79,8 +74,7 @@ rust_test(
 
 rust_test(
     name = "entry_calls",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/entry_calls.rs",  # keep
+    srcs = ["tests/entry_calls.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = [":pixelflow_compiler"],  # keep
@@ -90,8 +84,7 @@ rust_test(
 
 rust_test(
     name = "enums",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/enums.rs",  # keep
+    srcs = ["tests/enums.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -103,8 +96,7 @@ rust_test(
 
 rust_test(
     name = "fold_is_kernel_over",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/fold_is_kernel_over.rs",  # keep
+    srcs = ["tests/fold_is_kernel_over.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -131,8 +123,7 @@ rust_test(
 
 rust_test(
     name = "kernel_composition",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/kernel_composition.rs",  # keep
+    srcs = ["tests/kernel_composition.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -144,8 +135,7 @@ rust_test(
 
 rust_test(
     name = "kernel_macro",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/kernel_macro.rs",  # keep
+    srcs = ["tests/kernel_macro.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -157,8 +147,7 @@ rust_test(
 
 rust_test(
     name = "kernel_parameters",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/kernel_parameters.rs",  # keep
+    srcs = ["tests/kernel_parameters.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -184,8 +173,7 @@ rust_test(
 
 rust_test(
     name = "library_field",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/library_field.rs",  # keep
+    srcs = ["tests/library_field.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -197,8 +185,7 @@ rust_test(
 
 rust_test(
     name = "number_types",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/number_types.rs",  # keep
+    srcs = ["tests/number_types.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -210,8 +197,7 @@ rust_test(
 
 rust_test(
     name = "optimized_agrees_with_raw",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/optimized_agrees_with_raw.rs",  # keep
+    srcs = ["tests/optimized_agrees_with_raw.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -223,8 +209,7 @@ rust_test(
 
 rust_test(
     name = "requirements",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/requirements.rs",  # keep
+    srcs = ["tests/requirements.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
@@ -278,8 +263,7 @@ rust_test(
 
 rust_test(
     name = "with_is_lexical_scope",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/with_is_lexical_scope.rs",  # keep
+    srcs = ["tests/with_is_lexical_scope.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = [":pixelflow_compiler"],  # keep
@@ -289,8 +273,7 @@ rust_test(
 
 rust_test(
     name = "word_entry",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/word_entry.rs",  # keep
+    srcs = ["tests/word_entry.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
