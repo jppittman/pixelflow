@@ -2988,32 +2988,7 @@ mod tests {
     }
 
     #[test]
-    fn depth_cost_should_apply_linear_penalty_only_above_threshold() {
-        let mut costs = CostModel::new();
-        costs.depth_threshold = 5;
-        costs.depth_penalty = 100;
-
-        assert_eq!(costs.depth_cost(0), 0);
-        assert_eq!(costs.depth_cost(5), 0);
-
-        assert_eq!(costs.depth_cost(6), 100);
-        assert_eq!(costs.depth_cost(7), 200);
-        assert_eq!(costs.depth_cost(10), 500);
-    }
-
-    #[test]
-    fn shallow_should_set_aggressive_depth_threshold_and_penalty() {
-        let costs = CostModel::shallow();
-        assert_eq!(costs.depth_threshold, 16);
-        assert_eq!(costs.depth_penalty, 500);
-
-        assert_eq!(costs.depth_cost(16), 0);
-        assert_eq!(costs.depth_cost(17), 500);
-        assert_eq!(costs.depth_cost(20), 2000);
-    }
-
-    #[test]
-    fn depth_aware_extraction() {
+    fn default_cost_extraction_on_deep_add_chain() {
         // Build a deep expression: ((((x + 1) + 1) + 1) + 1)
         let mut eg = egraph_with_rules();
         let x = eg.add(ENode::Var(0));
@@ -3026,19 +3001,11 @@ mod tests {
 
         SaturationConfig::compatibility(100).run(&mut eg);
 
-        // Extract with default costs (high threshold)
+        // Extract with default costs
         let default_costs = CostModel::default();
         let dag = extract_dag(&eg, current, &default_costs);
         let (arena, root) = dag.to_arena(eg.as_frozen());
         assert!(arena.node_count_subtree(root) > 0);
-
-        // Extract with shallow costs (low threshold)
-        let mut shallow_costs = CostModel::new();
-        shallow_costs.depth_threshold = 3;
-        shallow_costs.depth_penalty = 1000;
-        let dag = extract_dag(&eg, current, &shallow_costs);
-        let (arena2, root2) = dag.to_arena(eg.as_frozen());
-        assert!(arena2.node_count_subtree(root2) > 0);
     }
 
     // ========================================================================
