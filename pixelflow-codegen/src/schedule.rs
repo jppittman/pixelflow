@@ -191,7 +191,7 @@ impl Pass for HoistAffine {
     fn run(self, mut factored: Self::Input) -> Result<Self::Output, CompileError> {
         let col = factored.traversal.col.var();
         let arena = &mut factored.arena;
-        let (is_inv, has_inv_add_consumer, nodes, root_idx) = {
+        let (is_inv, has_inv_add_consumer, used_by_abs, nodes, root_idx) = {
             let dag = arena.dag();
             let variance = pixelflow_ir::variance::table(dag);
             let mut live = dag.side_table(false);
@@ -213,6 +213,7 @@ impl Pass for HoistAffine {
             }
             let mut is_inv = Vec::with_capacity(dag.len());
             let mut has_inv_add_consumer = vec![false; dag.len()];
+            let mut used_by_abs = vec![false; dag.len()];
             let mut nodes = Vec::with_capacity(dag.len());
             for n in dag.iter() {
                 is_inv.push(variance[n].is_invariant_in(col));
@@ -228,7 +229,9 @@ impl Pass for HoistAffine {
                 if !is_live {
                     continue;
                 }
-                if let (NodeKind::Op(OpKind::Add), &[a, b]) = (kind, kids.as_slice()) {
+                if let (NodeKind::Op(OpKind::Abs), &[a]) = (kind, kids.as_slice()) {
+                    used_by_abs[a] = true;
+                } else if let (NodeKind::Op(OpKind::Add), &[a, b]) = (kind, kids.as_slice()) {
                     if is_inv[a] && !is_inv[b] {
                         has_inv_add_consumer[b] = true;
                     } else if is_inv[b] && !is_inv[a] {
@@ -241,7 +244,13 @@ impl Pass for HoistAffine {
                     has_inv_add_consumer[a] = true;
                 }
             }
-            (is_inv, has_inv_add_consumer, nodes, pos[root_node])
+            (
+                is_inv,
+                has_inv_add_consumer,
+                used_by_abs,
+                nodes,
+                pos[root_node],
+            )
         };
 
         #[derive(Copy, Clone)]
@@ -315,7 +324,9 @@ impl Pass for HoistAffine {
                 }
                 (OpKind::Sub, &[a, b]) => {
                     let (ma, mb) = (mapped[a], mapped[b]);
-                    if is_inv[b] && !is_inv[a] {
+                    // Preserve `Abs(Sub(...))` so backends can fuse it into a
+                    // single `FABD` instead of `FADD + FABS`.
+                    if is_inv[b] && !is_inv[a] && !used_by_abs[idx] {
                         if let Some((inv_a, var_a)) = split[a] {
                             let inv = arena.push_binary(OpKind::Sub, inv_a, mb);
                             let res = arena.push_binary(OpKind::Add, inv, var_a);
@@ -330,13 +341,19 @@ impl Pass for HoistAffine {
                     }
                 }
                 (OpKind::Mul, &[a, b]) => {
-                    // Only distribute `inv_scale * (inv_base + var)` when the
-                    // product feeds a single outer `Add`/`Sub` that can absorb
-                    // `inv_scale * inv_base` — otherwise distributing a bare
-                    // `scale * (origin_x + col)` adds an extra rounding step
-                    // and breaks chunk-size invariance for audio sample clocks.
+                    // Only distribute `inv_scale * (inv_base + var)` when BOTH
+                    // the input sum AND this product itself have a single live
+                    // reader and feed an outer `Add`/`Sub` that can absorb
+                    // `inv_scale * inv_base` — otherwise distributing a shared
+                    // or bare `scale * (origin_x + col)` adds an extra rounding
+                    // step and breaks chunk-size invariance for audio clocks.
                     let (ma, mb) = (mapped[a], mapped[b]);
-                    if is_inv[a] && !is_inv[b] && nodes[b].2 == 1 && has_inv_add_consumer[idx] {
+                    if is_inv[a]
+                        && !is_inv[b]
+                        && nodes[b].2 == 1
+                        && nodes[idx].2 == 1
+                        && has_inv_add_consumer[idx]
+                    {
                         if let Some((inv_b, var_b)) = split[b] {
                             let inv = arena.push_binary(OpKind::Mul, ma, inv_b);
                             let var = arena.push_binary(OpKind::Mul, ma, var_b);
@@ -350,6 +367,7 @@ impl Pass for HoistAffine {
                     } else if is_inv[b]
                         && !is_inv[a]
                         && nodes[a].2 == 1
+                        && nodes[idx].2 == 1
                         && has_inv_add_consumer[idx]
                     {
                         if let Some((inv_a, var_a)) = split[a] {
@@ -523,6 +541,60 @@ mod hoist_affine_tests {
                     "at ({x}, {y}): got {got}, expected {expected}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn shared_scaled_clock_remains_chunk_invariant_across_origins() {
+        // `t = scale * (origin_x + col)` feeds BOTH `sin(t)` and `cos(t + phase)`.
+        // Because `t` has 2 live readers, HoistAffine must not distribute `t`
+        // into `(scale * origin_x) + (scale * col)`, preserving bit-exact
+        // chunk-size invariance across different origins.
+        let t = Kernel::x().mul(&Kernel::constant(0.013));
+        let kernel = t.sin().add(&t.add(&Kernel::constant(0.7)).cos());
+
+        let full_compiled =
+            crate::jit_cache::compile(&kernel, LatticeShape::new([16, 1])).expect("compile full");
+        let chunk_compiled =
+            crate::jit_cache::compile(&kernel, LatticeShape::new([8, 1])).expect("compile chunk");
+
+        let mut full = vec![0.0f32; 16];
+        let origin_full = [0.0f32; 4];
+        let ctx_full = crate::emit::CallContext {
+            tables: core::ptr::null(),
+            uniforms: core::ptr::null(),
+            origin: origin_full.as_ptr(),
+        };
+        // SAFETY: `kernel` has no tables or uniforms, `full` has 16 elements with pitch 16.
+        unsafe {
+            full_compiled
+                .kernel
+                .call_tables(ctx_full, full.as_mut_ptr(), 16)
+        };
+
+        let mut chunk = vec![0.0f32; 8];
+        let origin_chunk = [8.0f32, 0.0, 0.0, 0.0];
+        let ctx_chunk = crate::emit::CallContext {
+            tables: core::ptr::null(),
+            uniforms: core::ptr::null(),
+            origin: origin_chunk.as_ptr(),
+        };
+        // SAFETY: `kernel` has no tables or uniforms, `chunk` has 8 elements with pitch 8.
+        unsafe {
+            chunk_compiled
+                .kernel
+                .call_tables(ctx_chunk, chunk.as_mut_ptr(), 8)
+        };
+
+        for i in 0..8 {
+            assert_eq!(
+                chunk[i].to_bits(),
+                full[8 + i].to_bits(),
+                "shared clock drifted at sample {}: chunk={} full={}",
+                8 + i,
+                chunk[i],
+                full[8 + i]
+            );
         }
     }
 }

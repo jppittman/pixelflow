@@ -15,7 +15,8 @@
 //! 4. Splice each optimized `g_i` back into `H` in place of `u_i`.
 
 use super::enclosure::Enclosure;
-use super::{Declined, ENode, Optimizer, RuleSet, Saturation, Vocabulary, insert};
+use super::optimizer::Budget;
+use super::{Declined, ENode, Limits, Optimizer, Vocabulary, insert};
 use pixelflow_ir::arena::{ExprArena, ExprId, UniformDecl, UniformIdentity};
 use pixelflow_ir::{ExprData, Variance};
 
@@ -26,12 +27,24 @@ pub struct FactoredSaturation {
     pub arena: ExprArena,
     /// The root expression in `arena`.
     pub root: ExprId,
+    /// Total rewrite applications spent across all factor and host runs.
+    pub applications: u64,
+    /// Total class unions performed across all factor and host runs.
+    pub unions: usize,
     /// Number of independent invariant factors saturated separately.
     #[cfg(test)]
     pub factors: usize,
     /// Exported [`Enclosure`] of each factor, in cut order.
     #[cfg(test)]
     pub factor_enclosures: Vec<Enclosure>,
+}
+
+struct SharedBudget<'a> {
+    optimizer: &'a Optimizer,
+    limits: Limits,
+    remaining_apps: Option<u64>,
+    applications: u64,
+    unions: usize,
 }
 
 fn is_trivial_leaf(data: &ExprData) -> bool {
@@ -45,31 +58,18 @@ fn is_trivial_leaf(data: &ExprData) -> bool {
     )
 }
 
-/// Expression to factor and saturate.
+/// Expression and inner variance axis to cut against.
 #[derive(Copy, Clone)]
 pub(crate) struct FactorTarget<'a> {
     pub(crate) arena: &'a ExprArena,
     pub(crate) root: ExprId,
+    pub(crate) inner: Variance,
 }
 
 /// Whether `(arena, root)` has at least one maximal `inner`-invariant non-leaf
 /// factor worth cutting out for independent saturation.
 pub(crate) fn has_invariant_cuts(arena: &ExprArena, root: ExprId, inner: Variance) -> bool {
     !find_invariant_cuts(arena, root, inner).is_empty()
-}
-
-/// Saturate `target` using the production optimizer for `shape`,
-/// cutting maximal `inner`-invariant non-leaf factors `g_i` and saturating
-/// each independently with cross-cut [`Enclosure`] propagation.
-///
-/// # Errors
-/// Propagates [`Declined`] if insertion of any factor or `H` is declined.
-pub(crate) fn factor_and_saturate(
-    target: FactorTarget<'_>,
-    inner: Variance,
-    shape: pixelflow_ir::LatticeShape,
-) -> Result<FactoredSaturation, Declined> {
-    factor_and_saturate_with(target, inner, || Optimizer::production().for_lattice(shape))
 }
 
 fn find_invariant_cuts(arena: &ExprArena, root: ExprId, inner: Variance) -> Vec<ExprId> {
@@ -122,7 +122,10 @@ fn find_invariant_cuts(arena: &ExprArena, root: ExprId, inner: Variance) -> Vec<
     cut_ids
 }
 
-/// Like [`factor_and_saturate`], with a caller-supplied optimizer builder.
+/// Saturate `target` under `optimizer`'s rule set, exploration policy, and
+/// `limits`, cutting maximal `inner`-invariant non-leaf factors `g_i` and
+/// saturating each independently with cross-cut [`Enclosure`] propagation
+/// while enforcing one shared application budget across all sub-runs.
 ///
 /// Runs the full **factor → saturate/extract → recompose → factor → recompose**
 /// pipeline:
@@ -130,102 +133,125 @@ fn find_invariant_cuts(arena: &ExprArena, root: ExprId, inner: Variance) -> Vec<
 ///    and `H(u_0, ...)` independently (propagating `Enclosure` and `const_fact`).
 /// 2. Recompose `opt_g_i` into `opt_H`.
 /// 3. Cut again on the recomposed arena to catch newly exposed `inner`-invariant
-///    factors created by `H`'s expansion (e.g. `exp(X + log(Y))` →
-///    `exp(X) * exp(log(Y))`), saturate those factors (cancelling `exp(log(Y)) → Y`),
-///    and recompose once more.
+///    factors created by `H`'s expansion, saturate those factors, and recompose.
 ///
 /// # Errors
 /// Propagates [`Declined`] if insertion of any factor or `H` is declined.
-pub(crate) fn factor_and_saturate_with(
+pub(crate) fn factor_and_saturate_under(
     target: FactorTarget<'_>,
-    inner: Variance,
-    make_optimizer: impl Fn() -> Optimizer,
+    optimizer: &Optimizer,
+    limits: Limits,
 ) -> Result<FactoredSaturation, Declined> {
-    let FactorTarget { arena, root } = target;
+    let FactorTarget { arena, root, inner } = target;
+    if limits.iterations == 0 || limits.applications == Some(0) {
+        let mut out = ExprArena::new();
+        let out_root = out.splice(arena, root);
+        return Ok(FactoredSaturation {
+            arena: out,
+            root: out_root,
+            applications: 0,
+            unions: 0,
+            #[cfg(test)]
+            factors: 0,
+            #[cfg(test)]
+            factor_enclosures: Vec::new(),
+        });
+    }
+
+    let mut budget = SharedBudget {
+        optimizer,
+        limits,
+        remaining_apps: limits.applications,
+        applications: 0,
+        unions: 0,
+    };
+
     let cut_ids = find_invariant_cuts(arena, root, inner);
 
-    let (recomposed_arena, recomposed_root, _first_factors, factor_enclosures) =
-        if cut_ids.is_empty() {
-            let (opt_arena, opt_root, _enc, _lit) =
-                saturate_one(arena.term(root), &[], &make_optimizer)?;
-            (opt_arena, opt_root, 0, Vec::new())
-        } else {
-            // 1. Saturate each independent factor `g_i` and export its proven Enclosure
-            //    and any proven constant literal (`Lit::Real`, `Lit::Mask`, `Lit::Int`).
-            let mut opt_factors: Vec<(ExprArena, ExprId, Option<pixelflow_ir::Lit>)> =
-                Vec::with_capacity(cut_ids.len());
-            let mut factor_enclosures: Vec<Enclosure> = Vec::with_capacity(cut_ids.len());
-            for &cut_id in &cut_ids {
-                let mut factor_arena = ExprArena::new();
-                let factor_root = factor_arena.splice(arena, cut_id);
-                let (opt_f, opt_f_root, enc, const_lit) =
-                    saturate_one(factor_arena.term(factor_root), &[], &make_optimizer)?;
-                opt_factors.push((opt_f, opt_f_root, const_lit));
-                factor_enclosures.push(enc);
-            }
+    let (recomposed_arena, recomposed_root, _first_factors, factor_enclosures) = if cut_ids
+        .is_empty()
+    {
+        let (opt_arena, opt_root, _enc, _lit) = saturate_one(arena.term(root), &[], &mut budget)?;
+        (opt_arena, opt_root, 0, Vec::new())
+    } else {
+        // 1. Saturate each independent factor `g_i` and export its proven Enclosure
+        //    and any proven constant literal (`Lit::Real`, `Lit::Mask`, `Lit::Int`).
+        let mut opt_factors: Vec<(ExprArena, ExprId, Option<pixelflow_ir::Lit>)> =
+            Vec::with_capacity(cut_ids.len());
+        let mut factor_enclosures: Vec<Enclosure> = Vec::with_capacity(cut_ids.len());
+        for &cut_id in &cut_ids {
+            let mut factor_arena = ExprArena::new();
+            let factor_root = factor_arena.splice(arena, cut_id);
+            let (opt_f, opt_f_root, enc, const_lit) =
+                saturate_one(factor_arena.term(factor_root), &[], &mut budget)?;
+            opt_factors.push((opt_f, opt_f_root, const_lit));
+            factor_enclosures.push(enc);
+        }
 
-            // 2. Abstract `root` into `H(u_0, ..., u_{k-1})` with fresh port uniforms
-            //    (or directly splice proven constant literals like `Lit::Mask(true)`).
-            let mut h_arena = ExprArena::new();
-            let mut port_decls: Vec<Option<UniformDecl>> = Vec::with_capacity(cut_ids.len());
-            let mut replacements: Vec<(ExprId, ExprId)> = Vec::with_capacity(cut_ids.len());
-            for (idx, &cut_id) in cut_ids.iter().enumerate() {
-                if let Some(lit) = opt_factors[idx].2 {
-                    let lit_expr = h_arena.push_lit(lit);
-                    port_decls.push(None);
-                    replacements.push((cut_id, lit_expr));
-                } else {
-                    let decl = UniformDecl {
-                        id: UniformIdentity::mint(),
-                        default: None,
-                    };
-                    let slot = h_arena.declare_uniform(decl);
-                    let port_expr = h_arena.push_uniform(slot);
-                    port_decls.push(Some(decl));
-                    replacements.push((cut_id, port_expr));
-                }
-            }
-            let h_root = h_arena.splice_replacing(arena, root, &replacements);
-
-            // 3. Saturate `H` independently, seeding each port uniform with its factor's Enclosure.
-            let port_facts: Vec<(UniformDecl, Enclosure)> = port_decls
-                .iter()
-                .zip(factor_enclosures.iter().copied())
-                .filter_map(|(decl, enc)| decl.map(|d| (d, enc)))
-                .collect();
-            let (opt_h, opt_h_root, _, _) =
-                saturate_one(h_arena.term(h_root), &port_facts, &make_optimizer)?;
-
-            // 4. Recompose: splice each optimized `g_i` back into `opt_h`.
-            let mut mid_arena = ExprArena::new();
-            let mut back_replacements: Vec<(ExprId, ExprId)> = Vec::new();
-            let h_uniforms = opt_h.uniforms();
-            for n in opt_h.dag().iter() {
-                let ExprData::Uniform(slot) = *n.get() else {
-                    continue;
+        // 2. Abstract `root` into `H(u_0, ..., u_{k-1})` with fresh port uniforms
+        //    (or directly splice proven constant literals like `Lit::Mask(true)`).
+        let mut h_arena = ExprArena::new();
+        let mut port_decls: Vec<Option<UniformDecl>> = Vec::with_capacity(cut_ids.len());
+        let mut replacements: Vec<(ExprId, ExprId)> = Vec::with_capacity(cut_ids.len());
+        for (idx, &cut_id) in cut_ids.iter().enumerate() {
+            if let Some(lit) = opt_factors[idx].2 {
+                let lit_expr = h_arena.push_lit(lit);
+                port_decls.push(None);
+                replacements.push((cut_id, lit_expr));
+            } else {
+                let decl = UniformDecl {
+                    id: UniformIdentity::mint(),
+                    default: None,
                 };
-                let decl = h_uniforms[slot.0 as usize];
-                if let Some(factor_idx) = port_decls
-                    .iter()
-                    .position(|d| d.is_some_and(|p| p.id == decl.id))
-                {
-                    let (ref f_arena, f_root, _) = opt_factors[factor_idx];
-                    let spliced_factor = mid_arena.splice(f_arena, f_root);
-                    back_replacements.push((opt_h.id_of(n), spliced_factor));
-                }
+                let slot = h_arena.declare_uniform(decl);
+                let port_expr = h_arena.push_uniform(slot);
+                port_decls.push(Some(decl));
+                replacements.push((cut_id, port_expr));
             }
-            let mid_root = mid_arena.splice_replacing(&opt_h, opt_h_root, &back_replacements);
-            (mid_arena, mid_root, cut_ids.len(), factor_enclosures)
-        };
+        }
+        let h_root = h_arena.splice_replacing(arena, root, &replacements);
+
+        // 3. Saturate `H` independently, seeding each port uniform with its factor's Enclosure.
+        let port_facts: Vec<(UniformDecl, Enclosure)> = port_decls
+            .iter()
+            .zip(factor_enclosures.iter().copied())
+            .filter_map(|(decl, enc)| decl.map(|d| (d, enc)))
+            .collect();
+        let (opt_h, opt_h_root, _, _) =
+            saturate_one(h_arena.term(h_root), &port_facts, &mut budget)?;
+
+        // 4. Recompose: splice each optimized `g_i` back into `opt_h`.
+        let mut mid_arena = ExprArena::new();
+        let mut back_replacements: Vec<(ExprId, ExprId)> = Vec::new();
+        let h_uniforms = opt_h.uniforms();
+        for n in opt_h.dag().iter() {
+            let ExprData::Uniform(slot) = *n.get() else {
+                continue;
+            };
+            let decl = h_uniforms[slot.0 as usize];
+            if let Some(factor_idx) = port_decls
+                .iter()
+                .position(|d| d.is_some_and(|p| p.id == decl.id))
+            {
+                let (ref f_arena, f_root, _) = opt_factors[factor_idx];
+                let spliced_factor = mid_arena.splice(f_arena, f_root);
+                back_replacements.push((opt_h.id_of(n), spliced_factor));
+            }
+        }
+        let mid_root = mid_arena.splice_replacing(&opt_h, opt_h_root, &back_replacements);
+        (mid_arena, mid_root, cut_ids.len(), factor_enclosures)
+    };
 
     // 5. Second factor & recompose pass: saturate any newly exposed maximal
     //    `inner`-invariant factors (e.g. `exp(log(Y))` created when `H` expanded
     //    `exp(X + u_0) -> exp(X) * exp(u_0)`) and splice them back.
     let post_cuts = find_invariant_cuts(&recomposed_arena, recomposed_root, inner);
-    if post_cuts.is_empty() {
+    if post_cuts.is_empty() || budget.remaining_apps == Some(0) {
         return Ok(FactoredSaturation {
             arena: recomposed_arena,
             root: recomposed_root,
+            applications: budget.applications,
+            unions: budget.unions,
             #[cfg(test)]
             factors: _first_factors,
             #[cfg(test)]
@@ -243,7 +269,7 @@ pub(crate) fn factor_and_saturate_with(
         let mut factor_arena = ExprArena::new();
         let factor_root = factor_arena.splice(&recomposed_arena, cut_id);
         let (opt_f, opt_f_root, _enc, const_lit) =
-            saturate_one(factor_arena.term(factor_root), &[], &make_optimizer)?;
+            saturate_one(factor_arena.term(factor_root), &[], &mut budget)?;
         let replacement = match const_lit {
             Some(lit) => final_arena.push_lit(lit),
             None => final_arena.splice(&opt_f, opt_f_root),
@@ -258,6 +284,8 @@ pub(crate) fn factor_and_saturate_with(
     Ok(FactoredSaturation {
         arena: final_arena,
         root: final_root,
+        applications: budget.applications,
+        unions: budget.unions,
         #[cfg(test)]
         factors: final_enclosures.len(),
         #[cfg(test)]
@@ -268,10 +296,19 @@ pub(crate) fn factor_and_saturate_with(
 fn saturate_one(
     term: pixelflow_ir::Term<'_>,
     port_facts: &[(UniformDecl, Enclosure)],
-    make_optimizer: &impl Fn() -> Optimizer,
+    budget: &mut SharedBudget<'_>,
 ) -> Result<(ExprArena, ExprId, Enclosure, Option<pixelflow_ir::Lit>), Declined> {
-    let mut opt = make_optimizer();
-    let mut sat = Saturation::over(RuleSet::new(crate::math::all_rules()));
+    let sub_limits = Limits {
+        iterations: budget.limits.iterations,
+        minted: budget.limits.minted,
+        applications: budget.remaining_apps,
+    };
+    let mut opt = budget.optimizer.sub_optimizer(Budget::Explicit {
+        iterations: sub_limits.iterations,
+        minted: sub_limits.minted,
+        applications: sub_limits.applications,
+    });
+    let mut sat = opt.egraph();
     // Seed port enclosures BEFORE bottom-up insertion so every parent e-node
     // built during `insert()` inherits the port's proven bounds immediately.
     for &(decl, enc) in port_facts {
@@ -279,7 +316,14 @@ fn saturate_one(
         sat.assert_enclosure(port_class, enc);
     }
     let root_class = insert::insert(term, &mut sat, Vocabulary::Runtime)?;
-    opt.saturate_term(&mut sat);
+    if sub_limits.iterations > 0 && sub_limits.applications != Some(0) {
+        let stats = opt.saturate_term(&mut sat);
+        budget.applications = budget.applications.saturating_add(stats.applications);
+        budget.unions = budget.unions.saturating_add(stats.unions);
+        if let Some(rem) = budget.remaining_apps.as_mut() {
+            *rem = rem.saturating_sub(stats.applications);
+        }
+    }
     let enc = sat.enclosure(root_class);
     let const_lit = sat.const_fact(root_class);
     let (out_arena, out_root) = opt.extract_prefix(&sat, root_class);
@@ -289,7 +333,7 @@ fn saturate_one(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::egraph::Budget;
+    use crate::egraph::{Budget, InputSize};
     use pixelflow_ir::OpKind;
     use pixelflow_ir::arena::{Admits, Parameter};
 
@@ -298,6 +342,16 @@ mod tests {
         name: "y_byte",
         admits: Admits::Count([0, 255]),
     };
+
+    fn run_with(
+        target: FactorTarget<'_>,
+        optimizer: &Optimizer,
+    ) -> Result<FactoredSaturation, Declined> {
+        let limits = optimizer.limits_for(InputSize {
+            classes: target.arena.dag().len().max(1),
+        });
+        factor_and_saturate_under(target, optimizer, limits)
+    }
 
     #[test]
     fn independent_factor_saturation_propagates_enclosure_across_cut_and_prunes_if() {
@@ -318,9 +372,15 @@ mod tests {
         let sum = a.push_binary(OpKind::Add, x, g);
         let root = a.push_ternary(OpKind::If, cond, sum, zero);
 
-        let res = factor_and_saturate_with(FactorTarget { arena: &a, root }, Variance::X, || {
-            Optimizer::production().budget(Budget::Applications(64))
-        })
+        let opt = Optimizer::production().budget(Budget::Applications(256));
+        let res = run_with(
+            FactorTarget {
+                arena: &a,
+                root,
+                inner: Variance::X,
+            },
+            &opt,
+        )
         .expect("factored saturation succeeds");
 
         assert_eq!(res.factors, res.factor_enclosures.len());
@@ -357,9 +417,16 @@ mod tests {
         let p2 = a.push_binary(OpKind::Mul, x, y2);
         let root = a.push_binary(OpKind::Add, p1, p2);
 
-        let shape = pixelflow_ir::LatticeShape::new([64, 64]);
-        let res = factor_and_saturate(FactorTarget { arena: &a, root }, Variance::X, shape)
-            .expect("two-pass factored saturation succeeds");
+        let opt = Optimizer::production().for_lattice(pixelflow_ir::LatticeShape::new([64, 64]));
+        let res = run_with(
+            FactorTarget {
+                arena: &a,
+                root,
+                inner: Variance::X,
+            },
+            &opt,
+        )
+        .expect("two-pass factored saturation succeeds");
 
         // The recomposed expression has at most one X-varying multiply!
         let dag = res.arena.dag();
@@ -401,14 +468,22 @@ mod tests {
             (a, root, decl)
         };
 
-        let make_opt = || Optimizer::production().budget(Budget::Applications(64));
+        let opt = Optimizer::production().budget(Budget::Applications(64));
+        let limits = opt.limits_for(InputSize { classes: 16 });
 
         // p in [0, 10] => 2*p + 1 in [1, 21] < 22 is proven true -> prunes to X.
         let (a_true, root_true, decl_true) = make_h(22.0);
+        let mut b_true = SharedBudget {
+            optimizer: &opt,
+            limits,
+            remaining_apps: limits.applications,
+            applications: 0,
+            unions: 0,
+        };
         let (out_true, out_root_true, _, _) = saturate_one(
             a_true.term(root_true),
             &[(decl_true, Enclosure::integer(0.0, 10.0))],
-            &make_opt,
+            &mut b_true,
         )
         .expect("saturate_one succeeds");
         assert!(
@@ -422,10 +497,17 @@ mod tests {
 
         // Tight negative case: 2*p + 1 < 21 can be false at p = 10 -> must NOT prune.
         let (a_tight, root_tight, decl_tight) = make_h(21.0);
+        let mut b_tight = SharedBudget {
+            optimizer: &opt,
+            limits,
+            remaining_apps: limits.applications,
+            applications: 0,
+            unions: 0,
+        };
         let (out_tight, out_root_tight, _, _) = saturate_one(
             a_tight.term(root_tight),
             &[(decl_tight, Enclosure::integer(0.0, 10.0))],
-            &make_opt,
+            &mut b_tight,
         )
         .expect("saturate_one succeeds");
         assert!(
@@ -462,9 +544,95 @@ mod tests {
             find_invariant_cuts(&a, root, Variance::X).is_empty(),
             "binder-dependent (i + 1) must not be cut as an X-invariant port"
         );
-        let shape = pixelflow_ir::LatticeShape::new([16, 16]);
-        let res = factor_and_saturate(FactorTarget { arena: &a, root }, Variance::X, shape)
-            .expect("closed fold succeeds");
+        let opt = Optimizer::production().for_lattice(pixelflow_ir::LatticeShape::new([16, 16]));
+        let res = run_with(
+            FactorTarget {
+                arena: &a,
+                root,
+                inner: Variance::X,
+            },
+            &opt,
+        )
+        .expect("closed fold succeeds");
         assert_eq!(res.arena.at(res.root).free_index(), None);
+    }
+
+    #[test]
+    fn zero_application_budget_performs_zero_rewrites_across_factoring_and_explore() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let one = a.push_const(1.0);
+        let two = a.push_const(2.0);
+        let y1 = a.push_binary(OpKind::Add, y, one);
+        let y2 = a.push_binary(OpKind::Add, y, two);
+        let p1 = a.push_binary(OpKind::Mul, x, y1);
+        let p2 = a.push_binary(OpKind::Mul, x, y2);
+        let root = a.push_binary(OpKind::Add, p1, p2);
+
+        let mut opt = Optimizer::production()
+            .for_lattice(pixelflow_ir::LatticeShape::new([64, 64]))
+            .budget(Budget::Applications(0));
+        let res = run_with(
+            FactorTarget {
+                arena: &a,
+                root,
+                inner: Variance::X,
+            },
+            &opt,
+        )
+        .expect("zero-budget factoring succeeds");
+        assert_eq!(res.applications, 0);
+        assert_eq!(res.unions, 0);
+
+        let mut graph = opt.egraph();
+        let root_class =
+            insert::insert(a.term(root), &mut graph, Vocabulary::Runtime).expect("insert succeeds");
+        let stats = opt.saturate_runtime_root(a.term(root), &mut graph, root_class);
+        assert_eq!(stats.applications, 0);
+        assert_eq!(stats.unions, 0);
+    }
+
+    #[test]
+    fn cached_optimize_runtime_factors_on_cold_miss_and_reuses_on_warm_hit() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let one = a.push_const(1.0);
+        let two = a.push_const(2.0);
+        let y1 = a.push_binary(OpKind::Add, y, one);
+        let y2 = a.push_binary(OpKind::Add, y, two);
+        let p1 = a.push_binary(OpKind::Mul, x, y1);
+        let p2 = a.push_binary(OpKind::Mul, x, y2);
+        let root = a.push_binary(OpKind::Add, p1, p2);
+        let shape = pixelflow_ir::LatticeShape::new([64, 64]);
+
+        let cold = crate::runtime::optimize_runtime(a.term(root), shape)
+            .expect("cold optimize_runtime succeeds");
+        let hits_before = crate::runtime::saturation_cache_stats().hits;
+        let warm = crate::runtime::optimize_runtime(a.term(root), shape)
+            .expect("warm optimize_runtime succeeds");
+        let hits_after = crate::runtime::saturation_cache_stats().hits;
+
+        assert!(
+            hits_after > hits_before,
+            "second optimize_runtime call must hit the saturation cache"
+        );
+        for (label, out) in [("cold", cold), ("warm", warm)] {
+            let dag = out.0.dag();
+            let variance = pixelflow_ir::variance::table(dag);
+            let x_muls = dag
+                .iter()
+                .filter(|&n| {
+                    matches!(*n.get(), ExprData::Op(OpKind::Mul))
+                        && !variance[n].intersection(Variance::X).is_const()
+                })
+                .count();
+            assert!(
+                x_muls <= 1,
+                "{label} optimize_runtime should factor to <= 1 X-varying Mul, got {x_muls} in {}",
+                out.0.display(out.1)
+            );
+        }
     }
 }

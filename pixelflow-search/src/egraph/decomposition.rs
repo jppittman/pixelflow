@@ -508,7 +508,16 @@ impl Rewrite for FactorDecomposition {
         RootShapes::kinds(&[OpKind::Add, OpKind::Sub, OpKind::MulAdd, OpKind::NegMulAdd])
     }
 
-    fn apply(&self, graph: &EGraph, site: EClassId, _node: &ENode) -> Option<RewriteAction> {
+    fn apply(&self, graph: &EGraph, site: EClassId, node: &ENode) -> Option<RewriteAction> {
+        if !matches!(
+            node,
+            ENode::Op {
+                op: OpKind::Add | OpKind::Sub | OpKind::MulAdd | OpKind::NegMulAdd,
+                ..
+            }
+        ) {
+            return None;
+        }
         let Decomposition::Form { bias, terms, len } = graph.decomposition(site) else {
             return None;
         };

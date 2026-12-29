@@ -1980,7 +1980,7 @@ impl Job<'_> {
         let inserted_classes = egraph.num_classes();
         #[cfg(feature = "saturation-telemetry")]
         let started = std::time::Instant::now();
-        let stats = optimizer.saturate_root(&mut egraph, root_class);
+        let stats = optimizer.saturate_runtime_root(self.input.term(), &mut egraph, root_class);
 
         let walk = optimizer
             .rule_set()

@@ -812,6 +812,97 @@ fn exact_f32_to_i128(v: f32) -> Option<i128> {
     Some(if sign { -mag } else { mag })
 }
 
+/// Linear-time reverse-topological DAG accumulator for `bias + Σ w_i * uniform_i`.
+/// Visits each reachable DAG node at most once (`O(N)` even on deeply shared DAGs),
+/// using exact checked `i128` scale propagation.
+fn collect_linear_dag(
+    src: &ExprArena,
+    root: ExprId,
+) -> Option<(BTreeMap<usize, i128>, i128, usize)> {
+    let dag = src.dag();
+    let mut scale = dag.side_table(0i128);
+    let mut active = dag.side_table(false);
+    let root_node = src.at(root);
+    scale[root_node] = 1;
+    active[root_node] = true;
+
+    let mut terms: BTreeMap<usize, i128> = BTreeMap::new();
+    let mut bias: i128 = 0;
+    let mut visited: usize = 0;
+
+    for n in dag.iter().rev() {
+        if !active[n] {
+            continue;
+        }
+        visited += 1;
+        let s = scale[n];
+        match *n.get() {
+            ExprData::Const(Lit::Real(v)) => {
+                let iv = exact_f32_to_i128(v)?;
+                let term = s.checked_mul(iv)?;
+                bias = bias.checked_add(term)?;
+            }
+            ExprData::Uniform(slot) => {
+                let entry = terms.entry(slot.0 as usize).or_insert(0);
+                *entry = entry.checked_add(s)?;
+            }
+            ExprData::Op(O::Add) => {
+                let mut kids = n.children();
+                let (Some(a), Some(b), None) = (kids.next(), kids.next(), kids.next()) else {
+                    return None;
+                };
+                scale[a] = scale[a].checked_add(s)?;
+                active[a] = true;
+                scale[b] = scale[b].checked_add(s)?;
+                active[b] = true;
+            }
+            ExprData::Op(O::Sub) => {
+                let mut kids = n.children();
+                let (Some(a), Some(b), None) = (kids.next(), kids.next(), kids.next()) else {
+                    return None;
+                };
+                let neg = s.checked_neg()?;
+                scale[a] = scale[a].checked_add(s)?;
+                active[a] = true;
+                scale[b] = scale[b].checked_add(neg)?;
+                active[b] = true;
+            }
+            ExprData::Op(O::Neg) => {
+                let mut kids = n.children();
+                let (Some(a), None) = (kids.next(), kids.next()) else {
+                    return None;
+                };
+                let neg = s.checked_neg()?;
+                scale[a] = scale[a].checked_add(neg)?;
+                active[a] = true;
+            }
+            ExprData::Op(O::Mul) => {
+                let mut kids = n.children();
+                let (Some(a), Some(b), None) = (kids.next(), kids.next(), kids.next()) else {
+                    return None;
+                };
+                match (a.get(), b.get()) {
+                    (ExprData::Const(Lit::Real(c)), _) => {
+                        let ic = exact_f32_to_i128(*c)?;
+                        let next = s.checked_mul(ic)?;
+                        scale[b] = scale[b].checked_add(next)?;
+                        active[b] = true;
+                    }
+                    (_, ExprData::Const(Lit::Real(c))) => {
+                        let ic = exact_f32_to_i128(*c)?;
+                        let next = s.checked_mul(ic)?;
+                        scale[a] = scale[a].checked_add(next)?;
+                        active[a] = true;
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some((terms, bias, visited))
+}
+
 /// Extract an exact integer linear combination `bias + Σ w_i * uniform_i` from
 /// `src.at(root)` using exact checked `i128` coefficient accumulation (never
 /// lossy `f64`), and when 2..=4 bounded integer inputs fit in packed 8-bit
@@ -823,98 +914,7 @@ fn packed_projection_candidate(
 ) -> Option<Selection> {
     use crate::egraph::enclosure::Enclosure;
 
-    struct LinearAcc {
-        terms: BTreeMap<usize, i128>,
-        bias: i128,
-    }
-
-    fn collect_linear(node: Term<'_>, scale: i128, acc: &mut LinearAcc) -> bool {
-        match *node {
-            ExprData::Const(Lit::Real(v)) => {
-                let Some(iv) = exact_f32_to_i128(v) else {
-                    return false;
-                };
-                let Some(term) = scale.checked_mul(iv) else {
-                    return false;
-                };
-                let Some(next) = acc.bias.checked_add(term) else {
-                    return false;
-                };
-                acc.bias = next;
-                true
-            }
-            ExprData::Uniform(slot) => {
-                let entry = acc.terms.entry(slot.0 as usize).or_insert(0);
-                let Some(next) = entry.checked_add(scale) else {
-                    return false;
-                };
-                *entry = next;
-                true
-            }
-            ExprData::Op(O::Add) => {
-                let kids: Vec<_> = node.children().collect();
-                kids.len() == 2
-                    && collect_linear(kids[0], scale, acc)
-                    && collect_linear(kids[1], scale, acc)
-            }
-            ExprData::Op(O::Sub) => {
-                let kids: Vec<_> = node.children().collect();
-                let Some(neg) = scale.checked_neg() else {
-                    return false;
-                };
-                kids.len() == 2
-                    && collect_linear(kids[0], scale, acc)
-                    && collect_linear(kids[1], neg, acc)
-            }
-            ExprData::Op(O::Neg) => {
-                let kids: Vec<_> = node.children().collect();
-                let Some(neg) = scale.checked_neg() else {
-                    return false;
-                };
-                kids.len() == 1 && collect_linear(kids[0], neg, acc)
-            }
-            ExprData::Op(O::Mul) => {
-                let kids: Vec<_> = node.children().collect();
-                if kids.len() != 2 {
-                    return false;
-                }
-                match (kids[0].get(), kids[1].get()) {
-                    (ExprData::Const(Lit::Real(c)), _) => {
-                        let Some(ic) = exact_f32_to_i128(*c) else {
-                            return false;
-                        };
-                        let Some(next_scale) = scale.checked_mul(ic) else {
-                            return false;
-                        };
-                        collect_linear(kids[1], next_scale, acc)
-                    }
-                    (_, ExprData::Const(Lit::Real(c))) => {
-                        let Some(ic) = exact_f32_to_i128(*c) else {
-                            return false;
-                        };
-                        let Some(next_scale) = scale.checked_mul(ic) else {
-                            return false;
-                        };
-                        collect_linear(kids[0], next_scale, acc)
-                    }
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
-    }
-
-    let mut acc = LinearAcc {
-        terms: BTreeMap::new(),
-        bias: 0,
-    };
-    if !collect_linear(src.at(root), 1, &mut acc) {
-        return None;
-    }
-    let LinearAcc {
-        terms: mut linear,
-        bias,
-    } = acc;
+    let (mut linear, bias, _visited) = collect_linear_dag(src, root)?;
     linear.retain(|_, w| *w != 0);
     // Require exact i32 bias and exact f32 representation of output bounds.
     if !(2..=4).contains(&linear.len()) || i32::try_from(bias).is_err() {
@@ -1403,5 +1403,25 @@ mod tests {
         ];
         let (enc_f32, _) = lower_projection(1.0, &f32_terms);
         assert_eq!(enc_f32, Encoding::Binary32);
+    }
+
+    #[test]
+    fn collect_linear_dag_handles_shared_doubling_chain_in_linear_time() {
+        // 35 consecutive doublings (`t = t + t`) form a 36-node DAG whose tree
+        // expansion has 2^35 leaves. Reverse-topological propagation must visit
+        // each node once (<= 36 visits) and compute the exact 2^35 weight.
+        let mut a = ExprArena::new();
+        let u0 = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let mut t = a.push_uniform(u0);
+        for _ in 0..35 {
+            t = a.push_binary(O::Add, t, t);
+        }
+        let (terms, bias, visited) = collect_linear_dag(&a, t).expect("exact linear DAG");
+        assert!(visited <= 36, "expected linear visits <= 36, got {visited}");
+        assert_eq!(bias, 0);
+        assert_eq!(terms.get(&0), Some(&(1i128 << 35)));
     }
 }

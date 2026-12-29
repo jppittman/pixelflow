@@ -443,12 +443,6 @@ impl Optimizer {
         self
     }
 
-    /// Lattice shape this optimizer is specialized for.
-    #[must_use]
-    pub(crate) fn lattice_shape(&self) -> LatticeShape {
-        self.shape
-    }
-
     /// Use the same expression policies as a runtime job. Call-boundary
     /// decisions are made while assembling that job, before saturation.
     #[must_use]
@@ -727,6 +721,115 @@ impl Optimizer {
         self.cost.extraction.evaluator.local("budget", &|path| {
             crate::egraph::decision::focus::class(graph.as_frozen(), root, path)
         });
+    }
+
+    /// Build a child optimizer inheriting this optimizer's rule set,
+    /// exploration policy, cost model, lattice shape, and safety ceiling,
+    /// bounded by `budget`.
+    pub(crate) fn sub_optimizer(&self, budget: Budget) -> Self {
+        Self {
+            rules: self.rules.clone(),
+            budget,
+            exploration: self.exploration.clone(),
+            cost: self.cost.clone(),
+            shape: self.shape,
+            guide: None,
+            mask: None,
+            episode: None,
+            #[cfg(feature = "provenance-journal")]
+            observer: None,
+            hard_ceiling: self.hard_ceiling,
+        }
+    }
+
+    fn allows_factored_seeding(&self) -> bool {
+        self.guide.is_none() && self.mask.is_none() && !self.has_observer()
+    }
+
+    /// Saturate a runtime root, optionally seeding a strictly cheaper
+    /// variance-cut factored candidate into `graph` before the main sweep,
+    /// under one shared rule set, exploration policy, and application budget.
+    ///
+    /// Shared by [`super::Backend::explore`] and
+    /// [`crate::runtime::Job::execute_with_definitions`] so cached runtime jobs
+    /// and direct backend exploration explore the same candidate space.
+    pub(crate) fn saturate_runtime_root(
+        &mut self,
+        term: pixelflow_ir::Term<'_>,
+        graph: &mut Saturation,
+        root: EClassId,
+    ) -> OptimizerStats {
+        let input = self.inserted_size(graph);
+        let run_budget = self.run_budget(input);
+        let mut factored_apps = 0u64;
+        let mut factored_unions = 0usize;
+
+        if self.allows_factored_seeding()
+            && run_budget.limits.iterations > 0
+            && run_budget.limits.applications != Some(0)
+        {
+            let mut copy = ExprArena::new();
+            let copy_root = copy.splice_term(term);
+            let factor_limits = Limits {
+                iterations: run_budget.limits.iterations,
+                minted: run_budget.limits.minted,
+                // Keep at least half the application cap for the main sweep.
+                applications: run_budget.limits.applications.map(|cap| cap / 2),
+            };
+            if factor_limits.applications != Some(0)
+                && super::factor::has_invariant_cuts(&copy, copy_root, pixelflow_ir::Variance::X)
+                && let Ok(factored) = super::factor::factor_and_saturate_under(
+                    super::factor::FactorTarget {
+                        arena: &copy,
+                        root: copy_root,
+                        inner: pixelflow_ir::Variance::X,
+                    },
+                    self,
+                    factor_limits,
+                )
+            {
+                factored_apps = factored.applications;
+                factored_unions = factored.unions;
+                // Gate acceptance with schedule-parametric CostVector against a
+                // canonical 2D row-major schedule (shape-independent so the
+                // frozen saturated graph stays valid across cached shapes).
+                let trips =
+                    super::cost_vector::TripVector::row_major(LatticeShape::new([64, 64]), 4);
+                let op_cost = |op: pixelflow_ir::OpKind| op.default_cost() as u64;
+                let orig_cost = super::cost_vector::CostVector::of_arena(&copy, copy_root, op_cost);
+                let fact_cost = super::cost_vector::CostVector::of_arena(
+                    &factored.arena,
+                    factored.root,
+                    op_cost,
+                );
+                let mut matrix = super::cost_vector::CostMatrix::new();
+                matrix.push(false, orig_cost);
+                matrix.push(true, fact_cost);
+                if matches!(matrix.select(trips), Some((&true, _)))
+                    && let Ok(factored_root) = super::insert::insert(
+                        factored.arena.term(factored.root),
+                        graph,
+                        super::Vocabulary::Runtime,
+                    )
+                {
+                    graph.union(root, factored_root);
+                    graph.rebuild();
+                    factored_unions += 1;
+                }
+            }
+        }
+
+        let mut remaining_budget = run_budget;
+        if let Some(cap) = remaining_budget.limits.applications {
+            remaining_budget.limits.applications = Some(cap.saturating_sub(factored_apps));
+        }
+
+        self.observe_budget(graph, root);
+        let mut stats = self.saturate_bounded(graph, remaining_budget);
+        stats.applications = stats.applications.saturating_add(factored_apps);
+        stats.unions = stats.unions.saturating_add(factored_unions);
+        stats.limits = run_budget.limits;
+        stats
     }
 
     pub(crate) fn saturate_root(

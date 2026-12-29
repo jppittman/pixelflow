@@ -22,6 +22,36 @@ use super::enclosure::Enclosure;
 use pixelflow_ir::arena::{ExprArena, ExprId};
 use pixelflow_ir::{ExprData, Lit, Monoid, OpKind};
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+fn arena_fingerprint(arena: &ExprArena) -> u64 {
+    let mut h = DefaultHasher::new();
+    let dag = arena.dag();
+    dag.len().hash(&mut h);
+    for u in arena.uniforms() {
+        u.id.hash(&mut h);
+    }
+    for n in dag.iter() {
+        arena.id_of(n).hash(&mut h);
+        core::mem::discriminant(n.get()).hash(&mut h);
+        match *n.get() {
+            ExprData::Const(lit) => lit.hash(&mut h),
+            ExprData::Var(v) => v.hash(&mut h),
+            ExprData::Uniform(slot) => slot.0.hash(&mut h),
+            ExprData::Op(op) => op.hash(&mut h),
+            ExprData::Reduce(header) => {
+                header.fold().monoid().hash(&mut h);
+                header.known_range().hash(&mut h);
+            }
+            _ => {}
+        }
+        for c in n.children() {
+            arena.id_of(c).hash(&mut h);
+        }
+    }
+    h.finish()
+}
 
 /// Read-only semantic fact proven for one selected value in an extracted arena.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,6 +94,7 @@ impl ValueFact {
 /// `(arena, root)` under its declared uniform [`pixelflow_ir::arena::Admits`].
 #[derive(Clone, Debug)]
 pub struct ProvenFacts {
+    origin_fingerprint: u64,
     facts: HashMap<ExprId, ValueFact>,
 }
 
@@ -135,7 +166,11 @@ impl ProvenFacts {
                     match (header.known_range(), header.fold().monoid()) {
                         (Some(range), Monoid::SUM) if range.is_empty() => Enclosure::exact(0.0),
                         (Some(range), Monoid::PRODUCT) if range.is_empty() => Enclosure::exact(1.0),
-                        (Some(_), Monoid::MIN | Monoid::MAX) if body.is_finite_ordered() => body,
+                        (Some(range), Monoid::MIN | Monoid::MAX)
+                            if !range.is_empty() && body.is_finite_ordered() =>
+                        {
+                            body
+                        }
                         (Some(range), Monoid::SUM)
                             if body.is_finite_ordered() && range.len() <= (1u64 << 53) =>
                         {
@@ -153,7 +188,10 @@ impl ProvenFacts {
             .into_iter()
             .map(|(id, enc)| (id, ValueFact::from_enclosure(enc)))
             .collect();
-        Self { facts }
+        Self {
+            origin_fingerprint: arena_fingerprint(arena),
+            facts,
+        }
     }
 
     /// Read-only semantic fact for `id`, or [`ValueFact::UNKNOWN`] if unproven.
@@ -163,10 +201,14 @@ impl ProvenFacts {
     }
 
     /// Checked legality gate for an unscaled unsigned 8-bit packed addition:
-    /// requires `id` to be `Add(a, b)` where both operands AND the sum are
-    /// proven exact integers in `[0, 255]` with zero error.
+    /// requires `arena` to match the arena these facts were derived from, and
+    /// `id` to be `Add(a, b)` where both operands AND the sum are proven exact
+    /// integers in `[0, 255]` with zero error.
     #[must_use]
     pub fn authorizes_packed_u8_add(&self, arena: &ExprArena, id: ExprId) -> bool {
+        if arena_fingerprint(arena) != self.origin_fingerprint {
+            return false;
+        }
         let node = arena.at(id);
         if !matches!(*node.get(), ExprData::Op(OpKind::Add)) {
             return false;
@@ -245,9 +287,29 @@ mod tests {
         let facts_mid = ProvenFacts::derive(&a_mid, diff);
         assert!(!facts_mid.authorizes_packed_u8_add(&a_mid, sum));
 
-        // 6. Colliding numeric ExprIds across two arenas remain isolated by table.
+        // 6. Colliding numeric ExprIds across two arenas remain isolated AND
+        //    facts derived from arena A refuse authorization when queried against arena B!
         assert_eq!(root_ok, root_ovf);
         assert!(facts_ok.authorizes_packed_u8_add(&a_ok, root_ok));
         assert!(!facts_ovf.authorizes_packed_u8_add(&a_ovf, root_ovf));
+        assert!(!facts_ok.authorizes_packed_u8_add(&a_ovf, root_ovf));
+    }
+
+    #[test]
+    fn empty_min_and_max_folds_are_unknown_and_never_authorize_packed_u8_add() {
+        use pixelflow_ir::fold::{Binder, Bound, Fold};
+
+        for monoid in [Monoid::MIN, Monoid::MAX] {
+            let mut a = ExprArena::new();
+            let one = a.push_const(1.0);
+            let binder = Binder::from_slot(0).expect("slot 0");
+            let empty_fold =
+                a.push_reduce(Fold::new(monoid, binder), Bound::Lit(0), Bound::Lit(0), one);
+            let sum = a.push_binary(OpKind::Add, empty_fold, one);
+            let facts = ProvenFacts::derive(&a, sum);
+            assert_eq!(facts.fact(empty_fold), ValueFact::UNKNOWN);
+            assert_eq!(facts.fact(sum), ValueFact::UNKNOWN);
+            assert!(!facts.authorizes_packed_u8_add(&a, sum));
+        }
     }
 }
