@@ -987,6 +987,8 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
             EngineEventManagement::Paste { selection, text } => {
                 self.selection_read(selection, text);
             }
+            // The terminal opens no audio sink, so it never asks.
+            EngineEventManagement::AudioDevices(_) => {}
         }
         Ok(())
     }

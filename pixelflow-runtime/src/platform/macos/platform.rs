@@ -27,6 +27,7 @@ pub struct MetalOps {
     // Mapping from NSWindow pointer to WindowId for event routing
     // Note: NSWindow is a wrapper around Id, so we cast Id to usize or wrap generic
     window_map: HashMap<usize, WindowId>,
+    sinks: HashMap<WindowId, super::audio::MacAudioSink>,
     observe_refresh: bool,
 }
 
@@ -59,6 +60,7 @@ impl MetalOps {
             observe_refresh: false,
             windows: HashMap::new(),
             window_map: HashMap::new(),
+            sinks: HashMap::new(),
         })
     }
 }
@@ -224,10 +226,34 @@ impl PlatformOps for MetalOps {
                 if let Some(mut win) = self.windows.remove(&id) {
                     win.hide();
                     self.window_map.remove(&(win.window.0 as usize));
+                } else if self.sinks.remove(&id).is_none() {
+                    return Err(HandlerError::new(format!("macOS: {id:?} is not open")));
                 }
             }
             // Answered by `PlatformActor` from its keeper; the ops hold no buffer.
             DisplayMgmt::RequestWindow => {}
+            DisplayMgmt::RequestAudioDevices => {
+                // Every request is answered, so an application never waits.
+                let devices = super::audio::devices().unwrap_or_else(|e| {
+                    log::error!("CoreAudio could not list its devices: {e}");
+                    Vec::new()
+                });
+                out.event(DisplayEvent::AudioDevices { devices });
+            }
+            DisplayMgmt::CreateSink { settings } => {
+                let id = settings.id;
+                if id == WindowId::PRIMARY || self.sinks.contains_key(&id) {
+                    return Err(HandlerError::new(format!(
+                        "CoreAudio: {id:?} is already open"
+                    )));
+                }
+                let audio = super::audio::MacAudioSink::open(settings)
+                    .map_err(|e| HandlerError::new(format!("CoreAudio: CreateSink failed: {e}")))?;
+                out.event(DisplayEvent::SinkCreated {
+                    surface: audio.surface(),
+                });
+                self.sinks.insert(id, audio);
+            }
         }
         Ok(())
     }

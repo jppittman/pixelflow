@@ -1,5 +1,5 @@
 pub use crate::api::private::WindowId;
-use crate::api::public::{CursorIcon, WindowDescriptor};
+use crate::api::public::{AudioDevice, CursorIcon, SinkDescriptor, WindowDescriptor};
 use crate::input::{KeySymbol, Modifiers, MouseButton, Selection};
 use crate::pixel::PlatformFrame;
 
@@ -408,6 +408,23 @@ pub enum DisplayMgmt {
     /// ```
     Create { settings: WindowDescriptor },
 
+    /// Open an audio sink, which plays a scene on a device until
+    /// [`Destroy`](Self::Destroy) names it.
+    ///
+    /// The receiver opens the device, reports its format where that is known
+    /// with [`DisplayEvent::SinkCreated`], and compiles the scene off its own
+    /// thread. Playback starts when that is done. The device pulls samples itself, so no sound travels as a message.
+    ///
+    /// A sink whose id is in use, or whose device cannot be opened, is an error.
+    CreateSink { settings: SinkDescriptor },
+
+    /// Ask which devices a sink may be opened on.
+    ///
+    /// The receiver emits exactly one [`DisplayEvent::AudioDevices`]. It is
+    /// empty when the platform offers no choice or cannot list its devices, so
+    /// every request is answered.
+    RequestAudioDevices,
+
     /// Ask for the window buffer, if it is free.
     ///
     /// # Contract
@@ -423,13 +440,14 @@ pub enum DisplayMgmt {
     /// frame, where a lost buffer would destroy the only one there is.
     RequestWindow,
 
-    /// Destroy an existing window.
+    /// Destroy an existing window or audio sink.
     ///
     /// # Contract
     ///
     /// **Sender**: Specifies a window ID to close.
     ///
-    /// **Receiver**: Closes the window. After this, any message for that window ID is invalid.
+    /// **Receiver**: Closes the window, or silences and closes the audio sink. Its scene carries on
+    /// in any other sink. After this, any message for that ID is invalid.
     ///
     /// # Arguments
     ///
@@ -437,8 +455,8 @@ pub enum DisplayMgmt {
     ///
     /// # Invariants
     ///
-    /// - The window must have been created with `Create`
-    /// - Destroying a non-existent window is an error
+    /// - It must have been created with `Create` or `CreateSink`
+    /// - Destroying a window or sink that is not open is an error
     /// - After destruction, using the same ID is invalid until recreated
     Destroy { id: WindowId },
 }
@@ -453,6 +471,17 @@ pub enum DisplayEvent {
     /// event always actually was — the platform reporting the size it chose.
     WindowCreated {
         surface: Surface,
+    },
+    /// A new audio sink was opened by the platform.
+    ///
+    /// Geometry only, reusing [`Surface`] directly (`width_px` = frames per block,
+    /// `height_px` = channels, `scale` = sample rate). No sample buffer travels on this edge.
+    SinkCreated {
+        surface: Surface,
+    },
+    /// The answer to one [`DisplayMgmt::RequestAudioDevices`].
+    AudioDevices {
+        devices: Vec<AudioDevice>,
     },
     /// Window was resized (by user or programmatically).
     ///

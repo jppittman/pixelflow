@@ -27,8 +27,7 @@
 ## Contract
 [The private module](mod.rs) selects `configure`, `troupe`, `ops`, `spawn_renderer`
 and `play`. The common result includes the renderer handle and an optional
-forwarder. Native `play_with_audio` lives in [the device adapter](../../audio/device.rs).
-Browser `play_with_audio` starts the same session with an [audio scene](../../audio/backend/intent.md).
+forwarder. Audio is not part of launch. An application opens it with a message.
 
 ## Enforced by
 [Engine tests](../../engine_troupe.rs) cover forwarding, disconnection and
