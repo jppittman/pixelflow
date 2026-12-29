@@ -48,7 +48,7 @@ impl CostFunction for Tariff<'_> {
         };
         self.visits.0[row]
     }
-    fn node_cost(&self, n: CostNode<'_>) -> usize {
+    fn node_cost(&self, n: CostNode<'_>) -> u64 {
         self.base.node_cost(n)
     }
     fn extraction(&self) -> &Decisions {

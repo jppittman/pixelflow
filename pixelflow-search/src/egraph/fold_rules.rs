@@ -1326,7 +1326,7 @@ mod tests {
                     eg.add(ENode::Var(0))
                 });
                 let price = CostModel::latency_prior().node_op_cost(&folded.node);
-                assert!(price < usize::MAX / 4, "{monoid:?} has no price");
+                assert!(price < u64::MAX / 4, "{monoid:?} has no price");
                 let Some(RewriteAction::Plan(plan)) =
                     rule.apply(&folded.eg, folded.class, &folded.node)
                 else {
@@ -2905,7 +2905,7 @@ mod production_shape_tests {
 
     /// What a loop costs [`LoopsCostMore`] beyond the latency prior: more than
     /// any unrolling these tests build.
-    const LOOP_PENALTY: usize = 1 << 24;
+    const LOOP_PENALTY: u64 = 1 << 24;
 
     /// The latency prior with every `Reduce` priced out, so extraction takes
     /// an unrolled form whenever the class holds one.
@@ -2923,7 +2923,7 @@ mod production_shape_tests {
     struct LoopsCostMore(CostModel);
 
     impl CostFunction for LoopsCostMore {
-        fn node_cost(&self, node: crate::egraph::CostNode<'_>) -> usize {
+        fn node_cost(&self, node: crate::egraph::CostNode<'_>) -> u64 {
             let own = self.0.node_cost(node);
             if node.fold().is_some() {
                 own.saturating_add(LOOP_PENALTY)
