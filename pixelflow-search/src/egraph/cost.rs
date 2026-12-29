@@ -750,7 +750,7 @@ mod oracle_cost_tests {
         let with_oracle = crate::egraph::extract::extract_dag(&graph, root, &priced);
         assert_eq!(
             with_oracle.dag_cost,
-            model.cost(OpKind::Neg),
+            model.cost(OpKind::Neg) as u64,
             "with oracle, Neg beats contracted Ref cost ({expected})"
         );
     }
