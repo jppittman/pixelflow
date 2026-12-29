@@ -89,7 +89,7 @@ A live document is one that still decides something. Its status is one of the te
 *tests, intent, style, CI, the design template.*
 
 - [`process/2026-10-13-tests-check-the-as-if-contract.md`](process/2026-10-13-tests-check-the-as-if-contract.md) — `Plan of record`. Standing test-policy contract: tests check the as-if promise (values within tolerance, refusals, no crash), not optimizer mechanism; still cited by CLAUDE.md and code, so keep in place.
-- [`process/2026-10-15-intent-lives-with-the-module.md`](process/2026-10-15-intent-lives-with-the-module.md) — `Plan of record`. one intent.md per module directory; the personas fold in; the check and the desloppify hook
+- [`process/2026-10-15-intent-lives-with-the-module.md`](process/2026-10-15-intent-lives-with-the-module.md) — `Plan of record`. one intent.md per module directory; the personas fold in; the CI check that reads the notes
 - [`process/DESIGN_DOC.md`](process/DESIGN_DOC.md). the design template and the status vocabulary
 - [`process/POSTSUBMIT.md`](process/POSTSUBMIT.md). what runs after merge and why
 - [`process/STYLE.md`](process/STYLE.md). coding and review conventions

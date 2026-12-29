@@ -212,22 +212,22 @@ copy is a future divergence.
 
 ## Workspace Structure
 
-Cargo workspace with 17 member crates:
+Cargo workspace with 16 member crates:
 
 | Crate | Purpose |
 |-------|---------|
-| `pixelflow-core` | Lattices, the compiled `Manifold`, `collapse`, and the cell grid. Targets x86-64 and aarch64 only — no portable/scalar fallback — and holds no vector code of its own: the ISA tier is the JIT's, decided at startup. `no_std`. Edition 2024. |
+| `pixelflow-core` | Lattices, the compiled `Manifold`, `collapse`, and the cell grid. No portable/scalar fallback, and no vector code of its own: the ISA tier is the JIT's, decided at startup. `no_std`. Edition 2024. |
 | `pixelflow-frontend` | Standalone PixelFlow (`.pf`) language front end: parser, sema, arena lowering, macro-tier optimization, Rust token emission, and direct `.pf` AOT compilation (`compile_pf_source`). Edition 2024. |
 | `pixelflow-compiler` | Thin `proc-macro = true` crate exposing `kernel!` and `kernel_raw!` by delegating to `pixelflow-frontend`. Edition 2024. |
 | `pfc` | Standalone ahead-of-time compiler CLI wiring `pixelflow-frontend` into `pixelflow-codegen::linker` to emit `.o`, `.dylib`, and `.so` artifacts. Edition 2024. |
 | `pixelflow-ir` | Shared IR. `ExprArena` (sole IR), OpKind enum, the `Kernel` value/AST. |
-| `pixelflow-codegen` | Expression graphs to machine code: per-ISA emitters (x86-64 AVX2 and AVX-512, aarch64 NEON), the startup ISA decision (`isa`), register allocation, executable memory, the JIT compile cache (`jit_cache`, `CompiledKernel`). Runs the optimizer itself, so a compiled kernel is never obtained unoptimized. |
+| `pixelflow-codegen` | Expression graphs to machine code: per-ISA emitters (x86-64 AVX2 and AVX-512, aarch64 NEON, Wasm SIMD128 under `web/`), the Metal and WebGPU shader backends, the startup ISA decision (`isa`), register allocation, executable memory, the JIT compile cache (`jit_cache`, `CompiledKernel`). Runs the optimizer itself, so a compiled kernel is never obtained unoptimized. |
 | `pixelflow-graphics` | Font loading (TTF, SDF), colors (`Rgba8`, `Color`), the packed frame program, analytic 3-D scenes. |
 | `pixelflow-svg` | `include_svg!`: an SVG document as a kernel whose producers were compiled at build time and linked into the binary (`pixelflow_codegen::aot`). |
 | `pixelflow-ml` | Graphics ML experiments (harmonic attention, SH feature maps). Not part of the compiler cost model. |
 | `pixelflow-search` | E-graph optimization. Rewrite rules, saturation, static latency-prior extraction, rule provenance + hindsight labeling, the saturation Guide. |
 | `pixelflow-pipeline` | Measurement harness. JIT bench session, corpus generation (quarantine/split/mint), Guide-program research bins. |
-| `pixelflow-runtime` | Display drivers (macOS Cocoa, X11, Metal; Web WASM driver exists but can't compile yet — pixelflow-ir's JIT emitter has no wasm32 backend), input handling, vsync, render pool. |
+| `pixelflow-runtime` | Display drivers (macOS Cocoa, X11, Metal, and the web driver under `platform/web/`, which targets `wasm32-wasip1-threads` through the codegen Wasm SIMD128 and WebGPU backends; only the bare `wasm32-unknown-unknown` build is baselined as failing, in `scripts/wasm_status_baseline.txt`), input handling, vsync, render pool. |
 | `actor-scheduler` | Priority channels with `troupe!` macro. Control > Management > Data lanes. |
 | `actor-scheduler-macros` | Procedural macros for actor system. |
 | `core-term` | Terminal application: PTY management, ANSI processing, terminal emulator, key translation. |
@@ -541,6 +541,11 @@ let plane = Lattice::frame(64, 64).bake(&unit_circle);
 Use `kernel_raw!` to skip optimization (for benchmarking exact expression forms).
 
 ### Composing Kernels
+
+Formulas go in `kernel!`. Host Rust joins finished kernels with the `Kernel`
+methods and the `pixelflow-graphics` types. Before writing a kernel for a
+scene, a UI surface or an audio cue, read the kernel-author skill:
+`.agents/skills/pixelflow-kernel-author/SKILL.md`.
 
 ```rust
 let warped = k.at(&Kernel::x().mul(&Kernel::constant(2.0)), &y);
