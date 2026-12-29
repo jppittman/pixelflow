@@ -122,6 +122,29 @@ fn add_sub_mul_agrees() {
     );
 }
 
+#[test]
+fn a_named_fold_can_share_a_field_with_a_precision_choice() {
+    let bounded = bounded_add_sub_mul(0.5);
+    let fold = Kernel::sum_over(8, |i| {
+        let x = Kernel::x().add(i).sin().sin().sin();
+        let y = Kernel::y().sub(i).sin().sin().sin();
+        x.mul(&y)
+    });
+    let field = bounded.add(&fold.by_ref());
+    assert!(field.term().has_precision());
+    assert!(field.link_signature().has_reductions);
+    let grid = Lattice::new([WIDTH as u32, HEIGHT as u32]);
+    let direct = grid.compile(&field);
+    let baked = grid.bake(&field);
+    assert_eq!(grid.collapse(&direct).buffer(), baked.buffer());
+    for (i, &got) in baked.buffer().iter().enumerate() {
+        let x = (i % WIDTH) as f32;
+        let y = (i / WIDTH) as f32;
+        let want = direct.eval_at(x, y);
+        assert!((got - want).abs() < 0.001, "{got} vs {want}");
+    }
+}
+
 /// Two products into a sum: the shape an FMA fusion may rewrite.
 #[test]
 fn mul_add_agrees() {
