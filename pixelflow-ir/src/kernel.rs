@@ -76,12 +76,6 @@ pub struct Uniform {
     decl: UniformDecl,
 }
 
-impl From<UniformDecl> for Uniform {
-    fn from(decl: UniformDecl) -> Self {
-        Self { decl }
-    }
-}
-
 impl Uniform {
     /// A new argument, holding `default` until a block binds it.
     ///
@@ -549,6 +543,16 @@ impl Kernel {
     #[must_use]
     pub fn uniforms(&self) -> &[UniformDecl] {
         &self.inner.env.uniforms
+    }
+
+    /// Arguments of the linked expression in its expanded binding order.
+    /// Includes parameters captured by calls and preserves their original domains.
+    pub fn linked_uniforms(&self) -> impl ExactSizeIterator<Item = Uniform> + '_ {
+        self.link_signature()
+            .expanded
+            .uniforms
+            .iter()
+            .map(|&decl| Uniform { decl })
     }
 
     // ─────────────────────────── leaves ───────────────────────────
