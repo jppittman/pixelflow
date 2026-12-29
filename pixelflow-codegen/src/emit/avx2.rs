@@ -28,7 +28,7 @@
 use super::build::Builder;
 use super::x86_64;
 use super::x86_64::{
-    Alu, Imm8, Lanewise, Mem, NoDisp, Pred, RegField, Sign, Vex, VexPrefix, X86, emit,
+    Alu, Imm8, Lanewise, Mem, NoDisp, Pred, Sign, Vex, VexPrefix, WriteField, X86, emit,
 };
 use super::{
     Bound, Edges, EncodedInst, Integer, LaneOp, Pointer, Rebind, Selected, Stage, Store, Test,
@@ -154,8 +154,8 @@ impl X86 for Avx2 {
     const VECTOR_BYTES: u64 = 32;
 
     /// `vpcmpeqd dst, dst, dst`
-    fn ones(dst: impl RegField) -> EncodedInst {
-        Vex::m0f_66(0x76).rrr(dst, dst, dst)
+    fn ones(dst: impl WriteField) -> EncodedInst {
+        Vex::m0f_66(0x76).idiom(dst)
     }
 
     /// The constant, from the pool.
@@ -528,6 +528,7 @@ pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector = x86_64::with_re
 
 #[cfg(test)]
 mod tests {
+    use super::x86_64::{ReadField, RegField};
     use super::*;
     use crate::emit::IsaBackend;
     use crate::isa::Isa;
@@ -543,6 +544,9 @@ mod tests {
             self.0
         }
     }
+
+    impl ReadField for Numbered {}
+    impl WriteField for Numbered {}
 
     /// `vblendvps ymm_dst, ymm_false, ymm_true, ymm_cond`
     /// (`VEX.256.66.0F3A.W0 4A /r /is4`) across low, high (`REX.R`/`REX.B`,

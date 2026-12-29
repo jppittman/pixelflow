@@ -28,7 +28,8 @@ use super::build::{Builder, Spiller};
 use super::regalloc::resource::FrameSlot;
 use super::x86_64;
 use super::x86_64::{
-    Alu, Direction, Evex, EvexPrefix, Lanewise, Mem, NoDisp, Pred, RegField, Sign, Vex, X86, emit,
+    Alu, Direction, Evex, EvexPrefix, Lanewise, Mem, NoDisp, Pred, ReadField, RegField, Sign, Vex,
+    WriteField, X86, emit,
 };
 use super::{
     Bound, ClassId, Edges, EncodedInst, Flags, Integer, LaneOp, Operand, Opmask, Pointer, Rebind,
@@ -215,6 +216,8 @@ impl RegField for K0 {
     }
 }
 
+impl ReadField for K0 {}
+
 /// `vpternlogd`'s truth table for all-ones.
 const TERNLOG_ONES: u8 = 0xFF;
 
@@ -298,8 +301,8 @@ impl X86 for Avx512 {
     const VECTOR_BYTES: u64 = 64;
 
     /// `vpternlogd dst, dst, dst, 0xFF`
-    fn ones(dst: impl RegField) -> EncodedInst {
-        Evex::m0f3a_66(0x25).imm(TERNLOG_ONES).rrr(dst, dst, dst)
+    fn ones(dst: impl WriteField) -> EncodedInst {
+        Evex::m0f3a_66(0x25).imm(TERNLOG_ONES).idiom(dst)
     }
 
     /// All-ones shifted by the amount that leaves the sign bit, or all that is
@@ -982,6 +985,9 @@ mod tests {
             self.0
         }
     }
+
+    impl ReadField for Numbered {}
+    impl WriteField for Numbered {}
 
     /// `kandw`/`kandnw`/`korw`/`kxorw`, `knotw`, and `vpternlogd 0xDD`
     /// against the bytes LLVM's x86-64 assembler produces.
