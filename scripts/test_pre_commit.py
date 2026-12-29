@@ -101,6 +101,7 @@ class PreCommitIndexSnapshotTests(unittest.TestCase):
             p = self.repo / "scripts" / stub
             p.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
             p.chmod(0o755)
+        (self.repo / "scripts" / "check_author_docs.py").write_text("", encoding="utf-8")
 
         r = run(["git", "add", "."], self.repo)
         self.assertEqual(r.returncode, 0, r.stderr)
