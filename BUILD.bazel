@@ -1,3 +1,4 @@
+load("//:bazel/scene.bzl", "pixelflow_scene")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_proc_macro", "rust_test")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 
@@ -195,4 +196,30 @@ rust_test(
     name = "platform_init_test",
     srcs = ["bazel/platform_init_test.rs"],
     deps = [":pixelflow_runtime", "@pf_serde_json//:lib"],
+)
+
+rust_library(
+    name = "scene_build",
+    srcs = ["bazel/scene_build.rs"],
+    compile_data = ["bazel/scene_link.rs"],
+    deps = [":pixelflow_codegen", ":pixelflow_core", ":pixelflow_graphics"],
+    visibility = ["//visibility:public"],
+)
+
+[rust_binary(
+    name = mode + "_export",
+    srcs = ["bazel/scene_export.rs"],
+    crate_features = [mode],
+    deps = [":pixelflow_core", ":pixelflow_graphics", ":pixelflow_ir", ":scene_build"],
+) for mode in ["fixed", "adaptive"]]
+
+[pixelflow_scene(
+    name = mode + "_scene",
+    exporter = ":" + mode + "_export",
+) for mode in ["fixed", "adaptive"]]
+
+rust_test(
+    name = "linked_scene_test",
+    srcs = ["bazel/linked_scene_test.rs"],
+    deps = [":fixed_scene", ":adaptive_scene", ":pixelflow_codegen", ":pixelflow_graphics", ":pixelflow_search"],
 )

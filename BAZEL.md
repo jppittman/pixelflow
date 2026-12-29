@@ -66,6 +66,63 @@ page, matching JavaScript runtime, layout, license and compressed Wasm.
 The package action uses Bash, gzip, awk and wc. Publishing and HTTP policy
 belong to the consumer.
 
+### Native CPU scenes
+
+Build the scene in an exporter binary. Put the artwork and its immutable
+assets in that target's dependencies. The application depends on the
+generated Rust library and needs no copy of the artwork constructor.
+
+```starlark
+load("@pixelflow//:bazel/scene.bzl", "pixelflow_scene")
+load("@rules_rust//rust:defs.bzl", "rust_binary")
+
+rust_binary(
+    name = "export_landmark",
+    srcs = ["export.rs"],
+    deps = [
+        ":art",
+        "@pixelflow//:pixelflow_core",
+        "@pixelflow//:pixelflow_graphics",
+        "@pixelflow//:scene_build",
+    ],
+)
+
+pixelflow_scene(name = "landmark", exporter = ":export_landmark")
+```
+
+The exporter constructs the actual field, including compositing, with the
+same sampling contract the live scene uses. The clock stays open.
+
+```rust
+use pixelflow_core::Uniform;
+use pixelflow_graphics::render::scene::{CpuField, Viewport};
+use scene_build::Geometry;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let clock = Uniform::new(0.);
+    let color = art::landmark(clock);
+    let field = CpuField { color: &color, params: [clock], sampling: None };
+    scene_build::write(field, Geometry::Adaptive(Viewport::Pixels([960, 540])))
+}
+```
+
+Add `:landmark` to the application dependencies. Call `landmark::link()?`
+once and retain the returned library. Call `library.schedule([width, height])?`
+at setup and on resize. For fields with open fold counts use
+`schedule_with(extent, &[(slot, count)])`. Supply those same counts in
+their original slots when binding each frame. Only the clock changes
+between frames in this example.
+
+For one known resolution use `Geometry::Fixed([960, 540])`. This captures
+the ordinary scene compiler's result and rejects any other resolution.
+Both modes require the exporter's native OS, architecture and CPU tier.
+Build locally on the deployment tier. A mismatch fails before execution.
+These targets do not produce Wasm or GPU code. Treat the generated Rust,
+tables and executable text as trusted outputs of one build.
+
+Run `bazel test -c opt //:linked_scene_test` in PixelFlow for a
+[complete exporter](bazel/scene_export.rs) and [playback test](bazel/linked_scene_test.rs).
+
 ### Platform initialization
 
 To set an explicit total memory ceiling, pass a startup message to

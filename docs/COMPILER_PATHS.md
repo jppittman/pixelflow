@@ -36,7 +36,9 @@ owns product selection and asks the same frame extractor for fold tables.
 determine when those tables are valid.
 
 For CPU playback use [linked scenes](compiler/2026-12-24-linked-cpu-scenes.md).
-Bake a field once with `CpuField::bake` and an explicit viewport. Use
+The [native Bazel rule](../BAZEL.md#native-cpu-scenes) packages either the fixed
+compiler result or a resizable field behind a generated safe linker.
+For a manual adaptive build, bake a field once with `CpuField::bake` and an explicit viewport. Use
 `bake_with_search` to supply a model. Link the
 artifact and call `lattice.scene(&library)` at setup and resize. This path
 has no compiler fallback. Calling `compile_scene` on a raw field still
