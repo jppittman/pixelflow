@@ -2,8 +2,7 @@
 
 **Is.** The optimizer that explores equivalent kernel expressions and prices a selected computation for its evaluation domain.
 
-[Module map](../docs/MODULES.md) · [Crate API](src/lib.rs)
-· [IR](../pixelflow-ir/intent.md) · [Codegen](../pixelflow-codegen/intent.md)
+[Module map](../docs/MODULES.md) · [Crate API](src/lib.rs) · [IR](../pixelflow-ir/intent.md) · [Codegen](../pixelflow-codegen/intent.md)
 
 ## Owns
 

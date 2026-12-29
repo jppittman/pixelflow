@@ -1,7 +1,7 @@
 //! A compiled field is valid at arbitrary origins. A finite table is valid
 //! only on its proven domain. Carry that distinction through collapse.
 use super::std::{self, sync::OnceLock};
-use super::{Arc, Kernel, Manifold, PlaneRegion};
+use super::{Arc, Directory, Kernel, Manifold, PlaneRegion};
 use crate::lattice::materialize::{Domains, Frame, Plan, Tables, platform_frame_model};
 use crate::{DiscreteManifold, IndexRange, Lattice, Uniform};
 use alloc::vec::Vec;
@@ -55,21 +55,35 @@ impl Manifold {
         if self.codes.parameters != 0 {
             return self;
         }
-        if h == 1 && self.uniforms().is_empty() {
+        let selected = if h == 1 && self.uniforms().is_empty() {
             let Ok(product) = Lattice::new(self.extent).once(kernel);
-            self.schedule = product.map(|p| Arc::new(Schedule::Product(Arc::new(p))));
-        } else if w > 1
-            && h > 1
-            && kernel.operations().has_reductions()
-            && let Some(plan) = self.prepared_indices(kernel)
-        {
-            self.schedule = Some(Arc::new(Schedule::Indexed {
+            product.map(|p| Schedule::Product(Arc::new(p)))
+        } else if w > 1 && h > 1 && kernel.operations().has_reductions() {
+            self.prepared_indices(kernel).map(|plan| Schedule::Indexed {
                 plan,
                 indices: OnceLock::new(),
                 pixels: OnceLock::new(),
-            }));
+            })
+        } else {
+            None
+        };
+        if let Some(plan) = selected {
+            let Directory::Shared(tables) = self.directory else {
+                unreachable!("a freshly compiled closed program owns its tables");
+            };
+            self.directory = Directory::Scheduled {
+                tables,
+                plan: Arc::new(plan),
+            };
         }
         self
+    }
+
+    fn schedule(&self) -> Option<&Schedule> {
+        match &self.directory {
+            Directory::Scheduled { plan, .. } => Some(plan),
+            _ => None,
+        }
     }
 
     fn prepared_indices(&self, kernel: &Kernel) -> Option<Arc<Indexed>> {
@@ -161,7 +175,7 @@ impl Manifold {
     }
 
     pub(crate) fn product_on(&self, range: IndexRange) -> Option<DiscreteManifold> {
-        let Schedule::Product(plan) = self.schedule.as_deref()? else {
+        let Schedule::Product(plan) = self.schedule()? else {
             return None;
         };
         (range.x0() == 0
@@ -175,7 +189,7 @@ impl Manifold {
             plan,
             indices,
             pixels,
-        } = self.schedule.as_deref()?
+        } = self.schedule()?
         else {
             return None;
         };
@@ -233,7 +247,7 @@ mod tests {
             plan,
             indices: snapshot,
             pixels,
-        }) = code.schedule.as_deref()
+        }) = code.schedule()
         else {
             panic!("missing integer lattice plan");
         };
