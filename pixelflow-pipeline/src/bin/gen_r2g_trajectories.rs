@@ -586,7 +586,7 @@ fn run_trajectory(guide: Option<BuiltGuide>, term: Term<'_>, ladder: Ladder<'_>)
             budget,
             app_actual: egraph.application_count(),
             // DAG cost — what the emitted kernel pays (#1117).
-            cost: ext.dag_cost as u64,
+            cost: ext.dag_cost,
             stop: out.stats.stop,
         });
         last_stop = out.stats.stop;

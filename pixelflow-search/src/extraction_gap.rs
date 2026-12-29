@@ -1166,7 +1166,7 @@ fn measure(subject: Subject<'_>, limits: SearchLimits) -> Measured {
         stop: format!("{:?}", optimized.stats.stop),
         greedy_dag,
         greedy_tree,
-        greedy_reported: dag.total_cost as u64,
+        greedy_reported: dag.total_cost,
         treeopt_dag,
         treeopt_tree,
         exact_status: if solved { "OPTIMAL" } else { "UNSOLVED" },
@@ -1198,7 +1198,7 @@ fn measure(subject: Subject<'_>, limits: SearchLimits) -> Measured {
         } else {
             0
         },
-        reported_matches_returned: greedy_tree == dag.total_cost as u64,
+        reported_matches_returned: greedy_tree == dag.total_cost,
         reported_delta: dag.total_cost as i64 - greedy_tree as i64,
         dominated_candidates: inst.dominated,
         sharing_dag,
@@ -2905,7 +2905,7 @@ mod self_check {
         let dp = extract_dag_scoped(&egraph, add, &model, LatticeShape::POINT);
         assert_eq!(
             inst.tree_cost(&treeopt),
-            Some(dp.total_cost as u64),
+            Some(dp.total_cost),
             "on an acyclic single-node-per-class graph the DP already attains the tree optimum"
         );
     }
