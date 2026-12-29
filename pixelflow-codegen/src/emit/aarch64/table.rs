@@ -155,16 +155,6 @@ pub(in crate::emit) enum Alu {
     /// `tbl dst.16b, {a.16b}, b.16b`: each byte of `b` replaced by that byte
     /// of `a`, or zero for an index past fifteen.
     Tbl = 0x4E00_0000,
-    /// `tbx dst.16b, {a.16b}, b.16b`: like [`Alu::Tbl`], leaving `dst`
-    /// unchanged for indices past fifteen.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "assembler-only primitive, not yet selected by upstream"
-        )
-    )]
-    Tbx = 0x4E00_1000,
     /// `sdot dst.4s, a.16b, b.16b`: signed byte dot product (FEAT_DotProd).
     Sdot = 0x4E80_9400,
     /// `udot dst.4s, a.16b, b.16b`: unsigned byte dot product (FEAT_DotProd).
@@ -190,33 +180,6 @@ pub(in crate::emit) enum Lanewise {
     Frintp = 0x4EA1_8800,
     /// Round, ties to even.
     Frintn = 0x4E21_8800,
-    /// `rev32 dst.16b, src.16b`: reverse bytes within each 32-bit element.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "assembler-only primitive, not yet selected by upstream"
-        )
-    )]
-    Rev32B = 0x6E20_0800,
-    /// `rev64 dst.16b, src.16b`: reverse bytes within each 64-bit element.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "assembler-only primitive, not yet selected by upstream"
-        )
-    )]
-    Rev64B = 0x4E20_0800,
-    /// `rev64 dst.4s, src.4s`: reverse 32-bit lanes within each 64-bit element.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "assembler-only primitive, not yet selected by upstream"
-        )
-    )]
-    Rev64S = 0x4EA0_0800,
     Frsqrte = 0x6EA1_D800,
     Frecpe = 0x4EA1_D800,
     /// Float to signed int32.

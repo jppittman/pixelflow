@@ -1756,10 +1756,10 @@ pub(super) trait Scheme: Copy {
     /// The 128-bit form: for the few `xmm`-only instructions (`vmovq`,
     /// `vextractps`, the `k` family), which `#UD` at the wider length.
     fn xmm(self) -> Self;
-    /// Write the ModRM/SIB/displacement for a full-width vector frame slot
-    /// (`[rsp + slot]`). EVEX compresses 64-byte-aligned displacements into
-    /// `Disp8N` (`disp8 * 64`) when they fit in `i8`.
-    fn write_vector_frame(inst: &mut EncodedInst, reg: impl RegField, slot: FrameSlot) {
+    /// Write the ModRM, SIB and displacement of `[rsp + slot]` for a move of
+    /// one whole vector of this prefix's length. EVEX compresses a
+    /// displacement that is a multiple of that length into one byte.
+    fn write_vector_frame(self, inst: &mut EncodedInst, reg: impl RegField, slot: FrameSlot) {
         frame_operand_into(inst, reg, slot);
     }
     /// Write the prefix and the opcode byte.
@@ -1804,71 +1804,52 @@ impl Scheme for VexPrefix {
     }
 }
 
-/// Whether an EVEX-masked instruction merges into unchanged destination lanes
-/// (`z = 0`) or zeroes them (`z = 1`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum EvexMasking {
-    Merge,
-    Zero,
-}
-
-/// Static rounding mode for EVEX register-register operations with SAE
-/// (`EVEX.b = 1` and `EVEX.L'L` carrying the rounding code).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "assembler-only primitive, not yet selected by upstream"
-    )
-)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum EvexRounding {
-    Nearest = 0b00,
-    Down = 0b01,
-    Up = 0b10,
-    Zero = 0b11,
-}
-
 /// EVEX: thirty-two registers, 128 to 512 bits wide, and a writemask.
 #[derive(Clone, Copy)]
 pub(super) struct EvexPrefix {
-    /// `EVEX.L'L`: `10` for the `zmm` form, `00` for `xmm`, or a static
-    /// rounding mode when `broadcast` (SAE) is set on a reg-reg op.
+    /// `EVEX.L'L`: `10` for the `zmm` form, `00` for `xmm`.
     ll: u8,
     /// `EVEX.aaa`: the writemask register's number, or none (`aaa = 0`, a
-    /// field the encoding fixes: `k0` is in no file).
+    /// field the encoding fixes: `k0` is in no file). Merge-masking (`z = 0`),
+    /// which for a store means the masked-off lanes are left in memory
+    /// untouched.
     aaa: Option<u8>,
-    /// `EVEX.z`: merge (`0`) or zero (`1`) masking.
-    masking: EvexMasking,
-    /// `EVEX.b`: embedded broadcast (`{1to16}`) on memory operands, or SAE /
-    /// static rounding override on register-register operands.
-    broadcast: bool,
+}
+
+impl EvexPrefix {
+    /// Bytes in one vector of this length: 16 for `xmm`, 64 for `zmm`.
+    const fn vector_bytes(self) -> i32 {
+        16 << self.ll
+    }
+
+    /// The ModRM, SIB and displacement of `[rsp + disp]` for a move of one
+    /// whole vector of this length: one displacement byte where `disp` is a
+    /// whole number of vectors within a byte's reach, else `disp32`.
+    fn vector_at(self, inst: &mut EncodedInst, reg: impl RegField, disp: i32) {
+        match Disp8N::of_whole_vectors(disp, self) {
+            Some(compressed) => frame_operand_with(inst, reg, compressed),
+            None => frame_operand_with(inst, reg, Imm32(disp)),
+        }
+    }
 }
 
 impl Scheme for EvexPrefix {
     const FULL: Self = Self {
         ll: 0b10,
         aaa: None,
-        masking: EvexMasking::Merge,
-        broadcast: false,
     };
 
     fn xmm(self) -> Self {
         Self { ll: 0, ..self }
     }
 
-    fn write_vector_frame(inst: &mut EncodedInst, reg: impl RegField, slot: FrameSlot) {
-        write_evex_vector_frame_disp(inst, reg, slot_disp(slot));
+    fn write_vector_frame(self, inst: &mut EncodedInst, reg: impl RegField, slot: FrameSlot) {
+        self.vector_at(inst, reg, slot_disp(slot));
     }
 
     fn write(op: &Opcode<Self>, e: Ext, inst: &mut EncodedInst) {
         let vvvv = !e.vvvv.unwrap_or(0) & 0xF;
         let aaa = op.scheme.aaa.unwrap_or(0);
-        let z = match op.scheme.masking {
-            EvexMasking::Merge => 0,
-            EvexMasking::Zero => 1,
-        };
-        let b = op.scheme.broadcast as u8;
         inst.extend(&[
             0x62,
             (inverted(e.r) << 7)
@@ -1877,33 +1858,35 @@ impl Scheme for EvexPrefix {
                 | (inverted(e.r4) << 4)
                 | op.map as u8,
             ((op.w as u8) << 7) | (vvvv << 3) | (1 << 2) | op.pp as u8,
-            (z << 7) | (op.scheme.ll << 5) | (b << 4) | (inverted(e.v) << 3) | aaa,
+            // z = 0 (merge), L'L, b(roadcast) = 0, V', aaa.
+            (op.scheme.ll << 5) | (inverted(e.v) << 3) | aaa,
             op.byte,
         ]);
     }
 }
 
-/// An EVEX-scaled 8-bit displacement (`disp8 * N`).
+/// An EVEX compressed displacement: one byte the processor multiplies by the
+/// instruction's memory operand size.
 ///
-/// Private to this module: callers pass a byte offset to [`Opcode<EvexPrefix>::rm_disp`]
-/// (which derives `N` from the opcode's vector length and broadcast mode) or to
-/// [`write_evex_vector_frame_disp`] (fixed 64-byte full-ZMM scale), so a caller
-/// can never pair an arbitrary scale with a mismatched opcode.
+/// That size is a property of the instruction, so the one constructor takes
+/// the prefix that will encode it and nothing else can name a scale: a
+/// displacement compressed for one vector length cannot be attached to an
+/// instruction of another by a caller picking a number. It is for a move of
+/// one whole vector (the full-vector-memory tuple), which is all this module
+/// addresses the frame with.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct Disp8N(i8);
 
 impl Disp8N {
-    fn try_scaled(offset: i32, scale: u8) -> Option<Self> {
-        let scale_i32 = i32::from(scale);
-        if scale_i32 == 0 || offset % scale_i32 != 0 {
+    /// `offset` as a count of `prefix`'s vectors, or `None` where it is not a
+    /// whole number of them or the count does not fit a byte: the caller then
+    /// writes the full `disp32`.
+    fn of_whole_vectors(offset: i32, prefix: EvexPrefix) -> Option<Self> {
+        let unit = prefix.vector_bytes();
+        if offset % unit != 0 {
             return None;
         }
-        i8::try_from(offset / scale_i32).ok().map(Self)
-    }
-
-    /// Full-width 512-bit ZMM tuple scale (`N = 64` bytes).
-    fn try_full_zmm(offset: i32) -> Option<Self> {
-        Self::try_scaled(offset, 64)
+        i8::try_from(offset / unit).ok().map(Self)
     }
 }
 
@@ -2095,39 +2078,20 @@ impl<S: Scheme> Opcode<S> {
         self.encode(ext, |inst| mem_operand_into(inst, reg, base, disp))
     }
 
-    /// `op reg, src, [base + disp]`: a three-operand form with a memory source
-    /// (for example EVEX embedded broadcast `vaddps zmm0, zmm1, [rax]{1to16}`).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "assembler-only primitive, not yet selected by upstream"
-        )
-    )]
-    pub(super) fn rrm<B: RegField, D: DispIn<S>>(
-        self,
-        reg: impl RegField,
-        src: impl RegField,
-        mem: (B, D),
-    ) -> EncodedInst {
-        let (base, disp) = mem;
-        let ext = Ext {
-            b: bit(base, 3),
-            ..Ext::reg(reg).vvvv(src)
-        };
-        self.encode(ext, |inst| mem_operand_into(inst, reg, base, disp))
-    }
-
     /// `op reg, [rsp + slot]`: the frame form ([`frame_operand_into`]). The
     /// stack pointer is no operand, so there is no `B` to extend.
     pub(super) fn frame(self, reg: impl RegField, slot: FrameSlot) -> EncodedInst {
         self.encode(Ext::reg(reg), |inst| frame_operand_into(inst, reg, slot))
     }
 
-    /// `op reg, [rsp + slot]` for a full-width vector slot. On EVEX this
-    /// emits 1-byte `Disp8N` (`disp8 * 64`) when in range, else `Imm32`.
+    /// `op reg, [rsp + slot]` for a move of one whole vector of this opcode's
+    /// length (`vmovups`). On EVEX the displacement is one byte where the slot
+    /// is a whole number of vectors within a byte's reach, else `disp32`.
     pub(super) fn frame_vector(self, reg: impl RegField, slot: FrameSlot) -> EncodedInst {
-        self.encode(Ext::reg(reg), |inst| S::write_vector_frame(inst, reg, slot))
+        let scheme = self.scheme;
+        self.encode(Ext::reg(reg), |inst| {
+            scheme.write_vector_frame(inst, reg, slot);
+        })
     }
 
     /// `op reg, [rip + disp32]`: the displacement is the last four bytes, a
@@ -2213,179 +2177,6 @@ impl Vex {
 }
 
 impl Evex {
-    /// EVEX compressed-displacement tuple scale `N` in bytes, derived directly
-    /// from this opcode's broadcast bit (`4`) or vector length (`16 << ll`).
-    const fn disp8n_scale(self) -> u8 {
-        if self.scheme.broadcast {
-            4
-        } else {
-            16 << self.scheme.ll
-        }
-    }
-
-    /// `op reg, [base + offset]`: picks `NoDisp`, EVEX `Disp8N` scaled by this
-    /// opcode's own tuple size, or `Imm32`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "assembler-only primitive, not yet selected by upstream"
-        )
-    )]
-    pub(super) fn rm_disp(
-        self,
-        reg: impl RegField,
-        base: impl RegField,
-        offset: i32,
-    ) -> EncodedInst {
-        if offset == 0 {
-            self.rm(reg, base, NoDisp)
-        } else if let Some(d) = Disp8N::try_scaled(offset, self.disp8n_scale()) {
-            self.rm(reg, base, d)
-        } else {
-            self.rm(reg, base, Imm32(offset))
-        }
-    }
-
-    /// Enable zero-masking (`EVEX.z = 1`).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "assembler-only primitive, not yet selected by upstream"
-        )
-    )]
-    pub(super) const fn zero_mask(self) -> Self {
-        Self {
-            scheme: EvexPrefix {
-                masking: EvexMasking::Zero,
-                ..self.scheme
-            },
-            ..self
-        }
-    }
-
-    /// Enable embedded broadcast (`EVEX.b = 1`) for a memory source operand.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "assembler-only primitive, not yet selected by upstream"
-        )
-    )]
-    pub(super) const fn broadcast(self) -> Self {
-        Self {
-            scheme: EvexPrefix {
-                broadcast: true,
-                ..self.scheme
-            },
-            ..self
-        }
-    }
-
-    /// Apply a static rounding mode with SAE (`EVEX.b = 1`, `EVEX.L'L = mode`).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "assembler-only primitive, not yet selected by upstream"
-        )
-    )]
-    pub(super) const fn rounding(self, mode: EvexRounding) -> Self {
-        Self {
-            scheme: EvexPrefix {
-                ll: mode as u8,
-                broadcast: true,
-                ..self.scheme
-            },
-            ..self
-        }
-    }
-
-    /// `vpermps dst, idx, src`
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "assembler-only primitive, not yet selected by upstream"
-        )
-    )]
-    pub(super) const fn permps() -> Self {
-        Self::m0f38_66(0x16)
-    }
-
-    /// `vpermi2ps dst, idx, src`
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "assembler-only primitive, not yet selected by upstream"
-        )
-    )]
-    pub(super) const fn permi2ps() -> Self {
-        Self::m0f38_66(0x77)
-    }
-
-    /// `vrangeps dst, a, b, imm8`
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "assembler-only primitive, not yet selected by upstream"
-        )
-    )]
-    pub(super) const fn rangeps(imm: u8) -> Self {
-        Self::m0f3a_66(0x50).imm(imm)
-    }
-
-    /// `vgetexpps dst, src`
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "assembler-only primitive, not yet selected by upstream"
-        )
-    )]
-    pub(super) const fn getexpps() -> Self {
-        Self::m0f38_66(0x42)
-    }
-
-    /// `vscalefps dst, a, b`
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "assembler-only primitive, not yet selected by upstream"
-        )
-    )]
-    pub(super) const fn scalefps() -> Self {
-        Self::m0f38_66(0x2C)
-    }
-
-    /// `vcompressps dst{k}, src` (encoded as `MR`: pass `src` as reg, `dst` as rm).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "assembler-only primitive, not yet selected by upstream"
-        )
-    )]
-    pub(super) const fn compressps() -> Self {
-        Self::m0f38_66(0x8A)
-    }
-
-    /// `vexpandps dst{k}, src`
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "assembler-only primitive, not yet selected by upstream"
-        )
-    )]
-    pub(super) const fn expandps() -> Self {
-        Self::m0f38_66(0x88)
-    }
-
     /// This instruction under the writemask register `k`.
     pub(super) fn masked(self, k: impl RegField) -> Self {
         Self {
@@ -2903,23 +2694,15 @@ fn mem_operand_into<D: Disp>(
 /// ([`RM_SIB`], which is also its low three bits) and a SIB whose base field
 /// is those bits again ([`SIB_BASE_ONLY`]), under a full `disp32`.
 fn frame_operand_into(inst: &mut EncodedInst, reg: impl RegField, slot: FrameSlot) {
-    inst.push(Imm32::MOD | (low3(reg) << 3) | RM_SIB);
-    inst.push(SIB_BASE_ONLY);
-    Imm32(slot_disp(slot)).emit_inst(inst);
+    frame_operand_with(inst, reg, Imm32(slot_disp(slot)));
 }
 
-/// Write `[rsp + disp]` for a full-width 64-byte EVEX vector access, picking
-/// 1-byte `Disp8N` (`disp8 * 64`) when `disp` fits and falling back to `Imm32`.
-fn write_evex_vector_frame_disp(inst: &mut EncodedInst, reg: impl RegField, disp: i32) {
-    if let Some(d) = Disp8N::try_full_zmm(disp) {
-        inst.push(Disp8N::MOD | (low3(reg) << 3) | RM_SIB);
-        inst.push(SIB_BASE_ONLY);
-        d.emit_inst(inst);
-    } else {
-        inst.push(Imm32::MOD | (low3(reg) << 3) | RM_SIB);
-        inst.push(SIB_BASE_ONLY);
-        Imm32(disp).emit_inst(inst);
-    }
+/// The ModRM, SIB and displacement of `[rsp + disp]`, as
+/// [`frame_operand_into`] spells the base.
+fn frame_operand_with<D: Disp>(inst: &mut EncodedInst, reg: impl RegField, disp: D) {
+    inst.push(D::MOD | (low3(reg) << 3) | RM_SIB);
+    inst.push(SIB_BASE_ONLY);
+    disp.emit_inst(inst);
 }
 
 /// The ModRM and `disp32` of `[rip + label]`: the displacement is a label
@@ -3289,124 +3072,18 @@ mod tests {
         }
     }
 
-    /// EVEX zero-masking, embedded broadcast, static rounding/SAE, `Disp8N`,
-    /// permute, range, scale, compress, and expand encodings verified against
-    /// `clang -target x86_64-unknown-linux-gnu` + `objdump -d -M intel`.
+    /// A whole-vector frame move's compressed displacement. The `zmm` cases
+    /// in a byte's reach and the first past it were checked against
+    /// `clang -target x86_64-unknown-linux-gnu` and `objdump -d -M intel`; the
+    /// last two apply the same rule (`disp8 * N`, `N` the vector's bytes).
     #[test]
-    fn evex_extended_primitives_encode_as_the_assembler_says() {
-        let [r0, r1, r2] = [0, 1, 2].map(Numbered);
-        let [r17, r25, r9] = [17, 25, 9].map(Numbered);
-        let k1 = Numbered(1);
-        let rax = Numbered(0);
-
-        assert_eq!(
-            Evex::alu(Alu::Add)
-                .masked(k1)
-                .zero_mask()
-                .rrr(r0, r1, r2)
-                .as_bytes(),
-            [0x62, 0xf1, 0x74, 0xc9, 0x58, 0xc2]
-        );
-        assert_eq!(
-            Evex::alu(Alu::Add)
-                .broadcast()
-                .rrm(r0, r1, (rax, NoDisp))
-                .as_bytes(),
-            [0x62, 0xf1, 0x74, 0x58, 0x58, 0x00]
-        );
-        for (mode, expected) in [
-            (EvexRounding::Nearest, [0x62, 0xf1, 0x74, 0x18, 0x58, 0xc2]),
-            (EvexRounding::Down, [0x62, 0xf1, 0x74, 0x38, 0x58, 0xc2]),
-            (EvexRounding::Up, [0x62, 0xf1, 0x74, 0x58, 0x58, 0xc2]),
-            (EvexRounding::Zero, [0x62, 0xf1, 0x74, 0x78, 0x58, 0xc2]),
-        ] {
-            assert_eq!(
-                Evex::alu(Alu::Add)
-                    .rounding(mode)
-                    .rrr(r0, r1, r2)
-                    .as_bytes(),
-                expected,
-                "{mode:?}"
-            );
-        }
-        assert_eq!(
-            Evex::alu(Alu::Add)
-                .rounding(EvexRounding::Zero)
-                .rrr(r17, r25, r9)
-                .as_bytes(),
-            [0x62, 0xc1, 0x34, 0x70, 0x58, 0xc9]
-        );
-
-        assert_eq!(
-            Evex::permps().rrr(r0, r1, r2).as_bytes(),
-            [0x62, 0xf2, 0x75, 0x48, 0x16, 0xc2]
-        );
-        assert_eq!(
-            Evex::permps().rrr(r17, r25, r9).as_bytes(),
-            [0x62, 0xc2, 0x35, 0x40, 0x16, 0xc9]
-        );
-        assert_eq!(
-            Evex::permi2ps().rrr(r0, r1, r2).as_bytes(),
-            [0x62, 0xf2, 0x75, 0x48, 0x77, 0xc2]
-        );
-        assert_eq!(
-            Evex::rangeps(3).rrr(r0, r1, r2).as_bytes(),
-            [0x62, 0xf3, 0x75, 0x48, 0x50, 0xc2, 0x03]
-        );
-        assert_eq!(
-            Evex::getexpps().rr(r0, r2).as_bytes(),
-            [0x62, 0xf2, 0x7d, 0x48, 0x42, 0xc2]
-        );
-        assert_eq!(
-            Evex::scalefps().rrr(r0, r1, r2).as_bytes(),
-            [0x62, 0xf2, 0x75, 0x48, 0x2c, 0xc2]
-        );
-        assert_eq!(
-            Evex::compressps()
-                .masked(k1)
-                .zero_mask()
-                .rr(r2, r0)
-                .as_bytes(),
-            [0x62, 0xf2, 0x7d, 0xc9, 0x8a, 0xd0]
-        );
-        assert_eq!(
-            Evex::expandps()
-                .masked(k1)
-                .zero_mask()
-                .rr(r0, r2)
-                .as_bytes(),
-            [0x62, 0xf2, 0x7d, 0xc9, 0x88, 0xc2]
-        );
-
-        // Opcode-bound Disp8N: full ZMM uses scale 64, broadcast uses scale 4,
-        // and unaligned offsets fall back to Imm32 automatically.
-        assert_eq!(
-            Evex::m0f(0x10).rm_disp(r0, rax, 0x40).as_bytes(),
-            [0x62, 0xf1, 0x7c, 0x48, 0x10, 0x40, 0x01]
-        );
-        assert_eq!(
-            Evex::m0f(0x10).rm_disp(r0, rax, -0x40).as_bytes(),
-            [0x62, 0xf1, 0x7c, 0x48, 0x10, 0x40, 0xff]
-        );
-        assert_eq!(
-            Evex::m0f(0x10).rm_disp(r0, rax, 0x20).as_bytes(),
-            [0x62, 0xf1, 0x7c, 0x48, 0x10, 0x80, 0x20, 0x00, 0x00, 0x00]
-        );
-        assert_eq!(
-            Evex::m0f(0x10)
-                .broadcast()
-                .rm_disp(r0, rax, 0x10)
-                .as_bytes(),
-            [0x62, 0xf1, 0x7c, 0x58, 0x10, 0x40, 0x04]
-        );
-
-        // Full-width EVEX vector frame spills/reloads compress to Disp8N when
-        // 64-byte aligned and in i8 * 64 range, and fall back to Imm32 past it.
-        let evex_frame = |opcode, reg, disp| {
-            Evex::m0f(opcode).encode(Ext::reg(reg), |inst| {
-                write_evex_vector_frame_disp(inst, reg, disp)
-            })
+    fn a_vector_frame_move_compresses_its_displacement_by_its_own_length() {
+        let [r0, r1, r17] = [0, 1, 17].map(Numbered);
+        let frame = |op: Evex, reg, disp| {
+            op.encode(Ext::reg(reg), |inst| op.scheme.vector_at(inst, reg, disp))
         };
+        let evex_frame = |opcode, reg, disp| frame(Evex::m0f(opcode), reg, disp);
+        // A whole number of 64-byte vectors within a byte's reach is one byte.
         assert_eq!(
             evex_frame(0x10, r0, 0x40).as_bytes(),
             [0x62, 0xf1, 0x7c, 0x48, 0x10, 0x44, 0x24, 0x01]
@@ -3419,11 +3096,25 @@ mod tests {
             evex_frame(0x10, r17, 0x1fc0).as_bytes(),
             [0x62, 0xe1, 0x7c, 0x48, 0x10, 0x4c, 0x24, 0x7f]
         );
+        // Past it, and off a vector boundary, the full displacement.
         assert_eq!(
             evex_frame(0x11, r17, 0x2000).as_bytes(),
             [
                 0x62, 0xe1, 0x7c, 0x48, 0x11, 0x8c, 0x24, 0x00, 0x20, 0x00, 0x00
             ]
+        );
+        assert_eq!(
+            evex_frame(0x10, r0, 0x20).as_bytes(),
+            [
+                0x62, 0xf1, 0x7c, 0x48, 0x10, 0x84, 0x24, 0x20, 0x00, 0x00, 0x00
+            ]
+        );
+        // The scale is the instruction's own length: the `xmm` form of the
+        // same move counts 16-byte vectors, so the same address is a
+        // different byte (`{evex} vmovups xmm0, [rsp + 0x40]`).
+        assert_eq!(
+            frame(Evex::m0f(0x10).xmm(), r0, 0x40).as_bytes(),
+            [0x62, 0xf1, 0x7c, 0x08, 0x10, 0x44, 0x24, 0x04]
         );
     }
 }
