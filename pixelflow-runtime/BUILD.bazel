@@ -1,0 +1,345 @@
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+exports_files(["src/platform/web/package.sh"])
+
+filegroup(
+    name = "web_runtime",
+    srcs = glob(
+        ["src/platform/web/*.js"],
+        allow_empty = False,
+    ),
+    visibility = ["//visibility:public"],
+)
+
+rust_library(
+    name = "pixelflow_runtime",
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = ["Cargo.toml"],
+    crate_features = [  # keep
+        "audio",
+        "default",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",
+        "//actor-scheduler:actor_scheduler",
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-graphics:pixelflow_graphics",
+        "@crates//:bitflags",
+        "@crates//:log",
+        "@crates//:serde",
+    ] + select({  # keep
+        "@platforms//os:linux": [
+            "@crates//:libc",
+            "@crates//:x11",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+rust_test(
+    name = "actor_bug_hunting_tests",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/actor_bug_hunting_tests.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//actor-scheduler:actor_scheduler"],
+)
+
+rust_test(
+    name = "actor_model_tests",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/actor_model_tests.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//actor-scheduler:actor_scheduler"],
+)
+
+rust_test(
+    name = "application_send_tests",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/application_send_tests.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_runtime",
+        "//actor-scheduler:actor_scheduler",
+    ],
+)
+
+rust_test(
+    name = "display_driver_tests",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/display_driver_tests.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_runtime"],
+)
+
+rust_test(
+    name = "macos_integration_tests",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/macos_integration_tests.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_runtime",
+        "//actor-scheduler:actor_scheduler",
+    ],
+)
+
+rust_test(
+    name = "macos_presentation",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/macos_presentation/main.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_runtime",  # keep
+        "//actor-scheduler:actor_scheduler",  # keep
+    ],
+)
+
+rust_test(
+    name = "platform_actor_tests",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/platform_actor_tests.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_runtime",
+        "//actor-scheduler:actor_scheduler",
+    ],
+)
+
+rust_test(
+    name = "target_topology",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/target_topology.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//actor-scheduler:actor_scheduler"],
+)
+
+rust_test(
+    name = "troupe_pattern_tests",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/troupe_pattern_tests.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//actor-scheduler:actor_scheduler"],
+)
+
+rust_test(
+    name = "vsync_message_protocol",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/vsync_message_protocol.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_runtime",
+        "//actor-scheduler:actor_scheduler",
+    ],
+)
+
+rust_binary(
+    name = "animated_sphere",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/animated_sphere.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",
+        ":pixelflow_runtime",
+        "//actor-scheduler:actor_scheduler",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-graphics:pixelflow_graphics",
+        "@crates//:anyhow",
+        "@crates//:env_logger",
+        "@crates//:log",
+    ],
+)
+
+rust_binary(
+    name = "bench_scene_chrome",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/bench_scene_chrome.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-graphics:pixelflow_graphics",
+    ],
+)
+
+rust_binary(
+    name = "bench_scene_psychedelic",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/bench_scene_psychedelic.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-graphics:pixelflow_graphics",
+    ],
+)
+
+rust_binary(
+    name = "chrome_sphere",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/chrome_sphere.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-graphics:pixelflow_graphics",
+    ],
+)
+
+rust_binary(
+    name = "foldlight",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/foldlight.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",
+        ":pixelflow_runtime",
+        "//actor-scheduler:actor_scheduler",  # keep
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-graphics:pixelflow_graphics",
+        "@crates//:anyhow",
+    ],
+)
+
+rust_binary(
+    name = "foldlight-web",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/foldlight/web/mod.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["example", "manual"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",
+        ":pixelflow_runtime",
+        "//actor-scheduler:actor_scheduler",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-graphics:pixelflow_graphics",
+    ],
+)
+
+rust_binary(
+    name = "image_viewer",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/image_viewer.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",
+        ":pixelflow_runtime",
+        "//actor-scheduler:actor_scheduler",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-graphics:pixelflow_graphics",
+        "@crates//:anyhow",
+        "@crates//:env_logger",
+    ],
+)
+
+rust_binary(
+    name = "psychedelic_shader",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/psychedelic_shader.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",
+        ":pixelflow_runtime",
+        "//actor-scheduler:actor_scheduler",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-graphics:pixelflow_graphics",
+        "@crates//:anyhow",
+        "@crates//:env_logger",
+        "@crates//:log",
+    ],
+)
+
+rust_binary(
+    name = "settings",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/settings.rs",  # keep
+    compile_data = [
+        "//pixelflow-graphics:assets/DejaVuSansMono-Fallback.ttf",  # keep
+        "Cargo.toml",
+    ],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":build_script",
+        ":pixelflow_runtime",
+        "//actor-scheduler:actor_scheduler",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-graphics:pixelflow_graphics",
+        "@crates//:anyhow",
+    ],
+)
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    compile_data = ["Cargo.toml"],
+    crate_root = "build.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["@crates//:pkg-config"],
+)
+
+rust_test(
+    name = "pixelflow_runtime_test",
+    compile_data = ["Cargo.toml"],
+    crate = ":pixelflow_runtime",
+    edition = "2024",
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-graphics:pixelflow_graphics",
+    ],
+)
+
+rust_test(
+    name = "settings_test",
+    compile_data = ["Cargo.toml"],
+    crate = ":settings",
+    edition = "2024",
+)
