@@ -2,7 +2,7 @@
 //!
 //! Loads PixelFlow shared libraries via POSIX `dlopen(..., RTLD_NOW |
 //! RTLD_LOCAL | RTLD_NODELETE)` and resolves [`MANIFEST_SYMBOL`]
-//! (`pixelflow_manifest_v1alpha3`) via `dlsym`.
+//! (`pixelflow_manifest_v1alpha4`) via `dlsym`.
 //!
 //! ## Residency Invariant (`Pages::Linked`)
 //!
@@ -33,7 +33,7 @@ use crate::linker::v1alpha1::{
 use crate::linker::wire::decode_term;
 
 /// Load a PixelFlow shared object (`.dylib` or `.so`) at `path`, validate its
-/// `v1alpha3` [`CManifest`] and all [`ExternalKernelDesc`] /
+/// `v1alpha4` [`CManifest`] and all [`ExternalKernelDesc`] /
 /// [`crate::linker::CEntryPoint`] / [`crate::linker::CParamDesc`] records,
 /// decode `.pixelflow` metadata, and atomically register every unit and its
 /// host-ISA compiled realizations into `registry`.
