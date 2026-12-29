@@ -113,6 +113,19 @@ impl Native {
         self
     }
 
+    /// The lowering, with a mixed byte dot product written through the
+    /// signed one where the target has that and not the mixed one.
+    fn mixed_dot(&self) -> pixelflow_ir::passes::LoweringTarget {
+        let through_signed = self.ops.contains(OpKind::IDot) && !self.ops.contains(OpKind::UIDot);
+        if !through_signed {
+            return self.lowering;
+        }
+        pixelflow_ir::passes::LoweringTarget {
+            mixed_dot: pixelflow_ir::passes::MixedDot::ThroughSigned,
+            ..self.lowering
+        }
+    }
+
     pub(crate) const fn with_fusion(mut self, fusion: FusionBudget) -> Self {
         self.fusion = fusion;
         self
@@ -150,7 +163,7 @@ impl Pass for Back {
         };
         let (arena, root) =
             self.native
-                .lowering
+                .mixed_dot()
                 .legalize_back(&factored.arena, factored.root, &keep);
         Ok(Factored {
             arena,
@@ -264,7 +277,7 @@ impl Pass for HoistAffine {
         let mut split: Vec<Option<(ExprId, ExprId)>> = vec![None; nodes.len()];
         let mut changed = false;
 
-        for (idx, &(orig_id, is_live, _r, kind, ref kids)) in nodes.iter().enumerate() {
+        for (idx, &(_, is_live, _r, kind, ref kids)) in nodes.iter().enumerate() {
             if !is_live {
                 continue;
             }
@@ -283,9 +296,8 @@ impl Pass for HoistAffine {
                     continue;
                 }
                 NodeKind::Opaque => {
-                    // Confine opacity to this subtree: keep `orig_id` so unrelated
-                    // siblings still benefit from affine hoisting.
-                    let _ = orig_id;
+                    // Confine opacity to this subtree: `mapped` already holds
+                    // the node itself, so unrelated siblings still hoist.
                     continue;
                 }
             };
@@ -344,9 +356,17 @@ impl Pass for HoistAffine {
                     // Only distribute `inv_scale * (inv_base + var)` when BOTH
                     // the input sum AND this product itself have a single live
                     // reader and feed an outer `Add`/`Sub` that can absorb
-                    // `inv_scale * inv_base` — otherwise distributing a shared
-                    // or bare `scale * (origin_x + col)` adds an extra rounding
-                    // step and breaks chunk-size invariance for audio clocks.
+                    // `inv_scale * inv_base`. A shared or bare
+                    // `scale * (origin_x + col)` is left as written, so a clock
+                    // two readers share is the same value however a run is cut
+                    // into chunks.
+                    //
+                    // That is all this guard keeps. A sum regrouped above
+                    // (`X + c` as `(x0 + c) + col`) and a product distributed
+                    // here round in an order that depends on the origin, so
+                    // such a value can differ in its last place between two
+                    // chunkings: within the tolerance the language promises,
+                    // not bit-stable.
                     let (ma, mb) = (mapped[a], mapped[b]);
                     if is_inv[a]
                         && !is_inv[b]
@@ -389,9 +409,7 @@ impl Pass for HoistAffine {
                     let new_id = arena.push_nary(op, &new_kids);
                     mapped[idx] = new_id;
                 }
-                _ => {
-                    let _ = orig_id;
-                }
+                _ => {}
             }
         }
 

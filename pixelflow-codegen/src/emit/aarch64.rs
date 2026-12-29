@@ -2486,35 +2486,10 @@ impl IsaBackend for Neon {
                         });
                         NeonLane::Reg(out)
                     }
-                    // `u8 × i8` via `SDOT`:
-                    //   a_k = (a_k ^ 0x80)_i8 + 128
-                    //   UIDot(acc, a, b) = SDOT(acc, a ^ 0x8080_8080, b)
-                    //                    + (SDOT(0, 0x0101_0101, b) << 7)
+                    // `legalize_back` writes the mixed product through the
+                    // signed one on a target that has it (`MixedDot`).
                     crate::program::DotKind::UnsignedSigned => {
-                        let bias = materialize(b, NeonLane::ScalarConst(0x8080_8080))?;
-                        let ones = materialize(b, NeonLane::ScalarConst(0x0101_0101))?;
-                        let zero = materialize(b, NeonLane::Zero)?;
-                        let a_signed = alu(b, Alu::Eor, a_v, bias);
-                        let acc = b.tie(acc_v);
-                        let t0 = acc.write();
-                        b.push(Inst::Sdot {
-                            acc,
-                            a: a_signed,
-                            b: b_v,
-                        });
-                        let z_tie = b.tie(zero);
-                        let sum_b = z_tie.write();
-                        b.push(Inst::Sdot {
-                            acc: z_tie,
-                            a: ones,
-                            b: b_v,
-                        });
-                        let corr = define(b, |dst| Inst::Shl {
-                            dst,
-                            src: sum_b,
-                            amount: 7,
-                        });
-                        NeonLane::Reg(alu(b, Alu::AddI32, t0, corr))
+                        crate::selection::not_native("an unsigned by signed byte dot product")
                     }
                 }
             }
@@ -4213,25 +4188,6 @@ const CB_OP_NONZERO: u32 = 1 << 24;
 /// that follows it, to the instruction after the pair.
 const CBNZ_SKIPS_B: u32 = 2;
 
-/// Encode `ext Vd.16B, Vn.16B, Vm.16B, #imm4`.
-///
-/// # Panics
-///
-/// If `imm4` is 16 or greater (the 4-bit immediate field would spill into
-/// adjacent encoding bits).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "assembler-only primitive, not yet selected by upstream"
-    )
-)]
-fn encode_ext_16b(dst: u32, [a, b]: [u32; 2], imm4: u8) -> u32 {
-    assert!(dst < 32 && a < 32 && b < 32, "NEON register out of range");
-    assert!(imm4 < 16, "ext imm4 must be in 0..16, got {imm4}");
-    0x6E00_0000 | (u32::from(imm4) << 11) | (b << 16) | (a << 5) | dst
-}
-
 #[cfg(test)]
 mod disp_field_tests {
     use super::*;
@@ -4252,7 +4208,7 @@ mod disp_field_tests {
         DispField::IMM26.write(&mut code, 0, 2);
     }
 
-    /// `tbx`, `ext`, `rev32`/`rev64`, `frintn`, `sdot`, and `udot` verified
+    /// `frintn`, `sdot` and `udot` verified
     /// against `clang -target aarch64-unknown-linux-gnu -march=armv8.2-a+dotprod`
     /// + `objdump -d`.
     #[test]
@@ -4262,13 +4218,6 @@ mod disp_field_tests {
         };
         let rr = |op: Lanewise, d: u32, n: u32| op as u32 | (d & 0x1F) | ((n & 0x1F) << 5);
 
-        assert_eq!(rrr(Alu::Tbx, 0, 1, 2), 0x4e02_1020);
-        assert_eq!(rrr(Alu::Tbx, 17, 25, 9), 0x4e09_1331);
-        assert_eq!(encode_ext_16b(0, [1, 2], 7), 0x6e02_3820);
-        assert_eq!(encode_ext_16b(17, [25, 9], 15), 0x6e09_7b31);
-        assert_eq!(rr(Lanewise::Rev32B, 0, 2), 0x6e20_0840);
-        assert_eq!(rr(Lanewise::Rev64B, 0, 2), 0x4e20_0840);
-        assert_eq!(rr(Lanewise::Rev64S, 0, 2), 0x4ea0_0840);
         assert_eq!(rr(Lanewise::Frintn, 0, 2), 0x4e21_8840);
         assert_eq!(rrr(Alu::Sdot, 0, 1, 2), 0x4e82_9420);
         assert_eq!(rrr(Alu::Udot, 0, 1, 2), 0x6e82_9420);

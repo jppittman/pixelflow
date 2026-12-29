@@ -245,9 +245,9 @@ struct Sweep {
 /// the new root with the traversal. No loop is built here; `Lower` writes them.
 ///
 /// `f ↦ f.at(x0+i+l, y0+j)`. `x0`/`y0` are `domain.origin`, declared as
-/// uniforms; the warped `x` is built `Add(Add(Uniform(x0), Var(col)),
-/// Var(lane))` — `(x0 + col)` is lane-uniform and hoists to the batch scope —
-/// and `y` is `Add(Uniform(y0), Var(row))`. Building the warp this way and
+/// uniforms; the warped `x` is built `Add(Add(Uniform(x0), Var(lane)),
+/// Var(col))` — `(x0 + lane)` is the same in every column and leaves the
+/// column loop — and `y` is `Add(Uniform(y0), Var(row))`. Building the warp this way and
 /// substituting it for `Var(0)`/`Var(1)` is exactly `Kernel::at`.
 ///
 /// # Panics

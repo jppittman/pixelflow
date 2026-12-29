@@ -1,6 +1,6 @@
 //! The word ops a target may or may not have an instruction for: `Lookup`,
-//! `Popcount`, `UAddSat`, and the bit matrix products `BitMatXor` and
-//! `BitMatOr`.
+//! `Popcount`, `UAddSat`, the bit matrix products `BitMatXor` and `BitMatOr`,
+//! and the byte dot products `IDot`, `UDot` and `UIDot`.
 //!
 //! Each has one expansion into word arithmetic, written here and nowhere else,
 //! and a target with an instruction for it keeps it instead. Which one a
@@ -10,6 +10,12 @@
 //! `Lookup` becomes `RawLookup` over the row's first word and its masked
 //! operand; every other kept op stays as it is. Neither is a
 //! fallback: both forms compute the same word for every input.
+//!
+//! `UIDot` has a third form, for a target with the signed product and not the
+//! mixed one ([`MixedDot::ThroughSigned`]): two `IDot`s, which that target
+//! keeps. The identity is stated here so that no backend restates it, and its
+//! second term reads one operand alone, so it is placed by that operand's
+//! variance like any other node.
 //!
 //! The expansions read only `Gather`, the shifts, `BitAnd`, `BitOr`,
 //! `BitXor`, `IAdd`, `ISub`, `IMul` and `UMin`, so they run before
@@ -21,7 +27,7 @@
 
 use alloc::collections::BTreeSet;
 
-use super::{buffer_of, rebuild_arena_from, row_start};
+use super::{MixedDot, buffer_of, rebuild_arena_from, row_start};
 use crate::arena::{ExprArena, ExprId};
 use crate::dag::Node;
 use crate::expr::ExprData;
@@ -66,6 +72,7 @@ fn is_optional(node: Node<'_, ExprData>) -> bool {
 pub(super) fn expand_words_owned(
     arena: &ExprArena,
     root: ExprId,
+    mixed_dot: MixedDot,
     keep: &dyn Fn(Node<'_, ExprData>) -> bool,
 ) -> (ExprArena, ExprId) {
     if !arena.dag().iter().any(is_optional) {
@@ -128,20 +135,23 @@ pub(super) fn expand_words_owned(
                     },
                 ],
             )),
-            (ExprData::Op(OpKind::UIDot), &[acc, a, b]) if !kept => Some(dot_in_words(
-                arena,
-                acc,
-                [
-                    ByteOperand {
-                        word: a,
-                        sign: DotSign::Unsigned,
-                    },
-                    ByteOperand {
-                        word: b,
-                        sign: DotSign::Signed,
-                    },
-                ],
-            )),
+            (ExprData::Op(OpKind::UIDot), &[acc, a, b]) if !kept => Some(match mixed_dot {
+                MixedDot::Words => dot_in_words(
+                    arena,
+                    acc,
+                    [
+                        ByteOperand {
+                            word: a,
+                            sign: DotSign::Unsigned,
+                        },
+                        ByteOperand {
+                            word: b,
+                            sign: DotSign::Signed,
+                        },
+                    ],
+                ),
+                MixedDot::ThroughSigned => mixed_dot_through_signed(arena, [acc, a, b]),
+            }),
             _ => None,
         }
     });
@@ -214,6 +224,35 @@ fn dot_in_words(arena: &mut ExprArena, acc: ExprId, [a, b]: [ByteOperand; 2]) ->
         let prod = arena.push_binary(OpKind::IMul, ba, bb);
         arena.push_binary(OpKind::IAdd, sum, prod)
     })
+}
+
+/// The high bit of every byte: what turns an unsigned byte into the signed
+/// byte 128 below it.
+const HIGH_BITS: i32 = 0x8080_8080_u32 as i32;
+/// The power of two that bias is.
+const BIAS_SHIFT: u32 = 7;
+
+/// `UIDot(acc, a, b)` through `IDot` ([`MixedDot::ThroughSigned`]).
+///
+/// Each unsigned byte of `a` is `s + 128`, with `s` the signed reading of the
+/// same byte of `a ^ HIGH_BITS`. So the product is the signed one over those
+/// bytes, plus 128 times the sum of `b`'s signed bytes, which is the signed
+/// product of `b` with a word of ones, shifted. Every step wraps as the
+/// definition does, so the two agree on every bit pattern.
+fn mixed_dot_through_signed(arena: &mut ExprArena, [acc, a, b]: [ExprId; 3]) -> ExprId {
+    let signed = {
+        let bias = word(arena, HIGH_BITS);
+        arena.push_binary(OpKind::BitXor, a, bias)
+    };
+    let main = arena.push_ternary(OpKind::IDot, acc, signed, b);
+    let byte_sum = {
+        let zero = word(arena, 0);
+        let ones = word(arena, LOW_BITS);
+        arena.push_ternary(OpKind::IDot, zero, ones, b)
+    };
+    let count = arena.push_const(BIAS_SHIFT as f32);
+    let correction = arena.push_binary(OpKind::Shl, byte_sum, count);
+    arena.push_binary(OpKind::IAdd, main, correction)
 }
 
 /// Byte `k` of `word`, alone in the low byte.
@@ -396,40 +435,109 @@ mod tests {
         }
     }
 
+    /// The word a closed term of word ops evaluates to, by each op's own
+    /// meaning (`OpKind::eval_*`).
+    fn eval_expr(arena: &ExprArena, id: ExprId) -> i32 {
+        let node = arena.at(id);
+        let kids: alloc::vec::Vec<ExprId> =
+            node.children().map(|child| arena.id_of(child)).collect();
+        match (node.get(), kids.as_slice()) {
+            (ExprData::Const(Lit::Int(v)), _) => *v,
+            (ExprData::Const(Lit::Real(v)), _) => *v as i32,
+            (ExprData::Op(op), &[a]) => match op.eval_unary(Lit::Int(eval_expr(arena, a))) {
+                Some(Lit::Int(v)) => v,
+                other => panic!("unexpected unary result for {op:?}: {other:?}"),
+            },
+            (ExprData::Op(op), &[a, b]) => {
+                let va = Lit::Int(eval_expr(arena, a));
+                let vb = match op {
+                    OpKind::Shr | OpKind::Shl => Lit::Real(eval_expr(arena, b) as f32),
+                    _ => Lit::Int(eval_expr(arena, b)),
+                };
+                match op.eval_binary(va, vb) {
+                    Some(Lit::Int(v)) => v,
+                    other => panic!("unexpected binary result for {op:?}: {other:?}"),
+                }
+            }
+            (ExprData::Op(op), &[a, b, c]) => {
+                let [a, b, c] = [a, b, c].map(|kid| Lit::Int(eval_expr(arena, kid)));
+                match op.eval_ternary(a, b, c) {
+                    Some(Lit::Int(v)) => v,
+                    other => panic!("unexpected ternary result for {op:?}: {other:?}"),
+                }
+            }
+            other => panic!("unexpected node in dot expansion: {other:?}"),
+        }
+    }
+
+    /// Every op a term reads, from `id` down.
+    fn ops_under(arena: &ExprArena, id: ExprId, ops: &mut alloc::vec::Vec<OpKind>) {
+        let node = arena.at(id);
+        if let ExprData::Op(op) = *node {
+            ops.push(op);
+        }
+        for child in node.children() {
+            ops_under(arena, arena.id_of(child), ops);
+        }
+    }
+
+    /// Accumulator and operand words that reach every sign and the wrap.
+    const DOT_CASES: [(i32, i32, i32); 6] = [
+        (0, 0x0102_0304, 0x0506_0708),
+        (100, 0xFF80_7F01_u32 as i32, 0xFE81_80FF_u32 as i32),
+        (-50, 0x8080_8080_u32 as i32, 0x7F7F_7F7F),
+        (i32::MAX, -1, -1),
+        (i32::MIN, -1, 0x8080_8080_u32 as i32),
+        (7, 0x00FF_807F, 0x80FF_7F00_u32 as i32),
+    ];
+
+    /// The signed form of the mixed product is the mixed product, on every
+    /// case and with the accumulator wrapping: the identity a target with
+    /// `IDot` alone is handed.
+    #[test]
+    fn the_mixed_dot_through_the_signed_one_is_the_mixed_dot() {
+        for (acc, a, b) in DOT_CASES {
+            let mut arena = ExprArena::new();
+            let ids = [acc, a, b].map(|v| arena.push_lit(Lit::Int(v)));
+            let through = mixed_dot_through_signed(&mut arena, ids);
+            let want = match OpKind::UIDot.eval_ternary(Lit::Int(acc), Lit::Int(a), Lit::Int(b)) {
+                Some(Lit::Int(v)) => v,
+                other => panic!("UIDot has no word meaning here: {other:?}"),
+            };
+            assert_eq!(
+                eval_expr(&arena, through),
+                want,
+                "UIDot({acc}, {a:#x}, {b:#x})"
+            );
+        }
+    }
+
+    /// Which form a `UIDot` the target does not keep is written in is the
+    /// target's `MixedDot`, and the signed form leaves `IDot`s standing.
+    #[test]
+    fn an_unkept_mixed_dot_is_written_as_its_target_says() {
+        let ops_of = |mixed_dot| {
+            let mut arena = ExprArena::new();
+            let [acc, a, b] = [1, 2, 3].map(|v| arena.push_lit(Lit::Int(v)));
+            let root = arena.push_ternary(OpKind::UIDot, acc, a, b);
+            let (out, root) = expand_words_owned(&arena, root, mixed_dot, &|_| false);
+            let mut ops = alloc::vec::Vec::new();
+            ops_under(&out, root, &mut ops);
+            ops
+        };
+        let words = ops_of(MixedDot::Words);
+        assert!(!words.contains(&OpKind::IDot) && !words.contains(&OpKind::UIDot));
+        let signed = ops_of(MixedDot::ThroughSigned);
+        assert!(signed.contains(&OpKind::IDot) && !signed.contains(&OpKind::UIDot));
+        assert!(
+            !signed.contains(&OpKind::IMul),
+            "no byte product is spelled out"
+        );
+    }
+
     #[test]
     fn dot_products_expand_to_exact_word_arithmetic() {
-        fn eval_expr(arena: &ExprArena, id: ExprId) -> i32 {
-            let node = arena.at(id);
-            let kids: alloc::vec::Vec<ExprId> =
-                node.children().map(|child| arena.id_of(child)).collect();
-            match (node.get(), kids.as_slice()) {
-                (ExprData::Const(Lit::Int(v)), _) => *v,
-                (ExprData::Const(Lit::Real(v)), _) => *v as i32,
-                (ExprData::Op(op), &[a]) => match op.eval_unary(Lit::Int(eval_expr(arena, a))) {
-                    Some(Lit::Int(v)) => v,
-                    other => panic!("unexpected unary result for {op:?}: {other:?}"),
-                },
-                (ExprData::Op(op), &[a, b]) => {
-                    let va = Lit::Int(eval_expr(arena, a));
-                    let vb = match op {
-                        OpKind::Shr | OpKind::Shl => Lit::Real(eval_expr(arena, b) as f32),
-                        _ => Lit::Int(eval_expr(arena, b)),
-                    };
-                    match op.eval_binary(va, vb) {
-                        Some(Lit::Int(v)) => v,
-                        other => panic!("unexpected binary result for {op:?}: {other:?}"),
-                    }
-                }
-                other => panic!("unexpected node in dot expansion: {other:?}"),
-            }
-        }
-
-        let cases = [
-            (0i32, 0x0102_0304u32 as i32, 0x0506_0708u32 as i32),
-            (100, 0xFF80_7F01u32 as i32, 0xFE81_80FFu32 as i32),
-            (-50, 0x8080_8080u32 as i32, 0x7F7F_7F7Fu32 as i32),
-            (i32::MAX, 0xFFFF_FFFFu32 as i32, 0xFFFF_FFFFu32 as i32),
-        ];
+        let cases = DOT_CASES;
 
         for (op, a_sign, b_sign) in [
             (OpKind::IDot, DotSign::Signed, DotSign::Signed),

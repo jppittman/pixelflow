@@ -71,7 +71,8 @@ pub(crate) enum DotKind {
     Signed,
     /// `u8 × u8 → u32` (ARM `UDOT`).
     Unsigned,
-    /// `u8 × i8 → i32` (x86 `VPDPBUSD`).
+    /// `u8 × i8 → i32`. No backend has an instruction for it, so
+    /// `legalize_back` leaves none standing.
     UnsignedSigned,
 }
 
