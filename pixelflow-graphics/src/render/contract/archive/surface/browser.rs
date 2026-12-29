@@ -1,26 +1,20 @@
 //! Portable fullscreen source is prepared alongside SIMD. A canvas installs
 //! the pipeline once. Plain memory targets never request a browser device.
-use super::super::{CpuField, Geometry, SceneLibrary, Uniform, Viewport};
+use super::super::{Bindings, Projection, Raster, SceneLibrary, Uniform, Viewport};
 use pixelflow_codegen::webgpu::{Program, Shader, Surface};
-use pixelflow_core::DiscreteArgument;
+use pixelflow_core::{DiscreteArgument, Manifold};
 use std::sync::{Arc, Mutex, OnceLock};
 
-pub(crate) fn prepare<const N: usize>(
-    field: &CpuField<'_, N>,
-    geometry: Geometry,
+pub(in super::super) fn prepare(
+    projection: &Projection,
     archive: &mut super::super::Archive,
 ) -> std::io::Result<(String, Vec<u8>)> {
-    let mut params = field.params.to_vec();
-    let packed = crate::render::packed::packed_kernel(field.color, [0, 8, 16, 24]);
-    let (kernel, view) = match geometry {
-        Geometry::Fixed(size) => (packed, Viewport::Pixels(size)),
-        Geometry::Adaptive(view) => {
-            let (kernel, camera) = view.project(packed);
-            params.extend(camera);
-            (kernel, view)
-        }
-    };
-    let shader = Shader::surface_with_inputs(&kernel, view.size(), |decl| {
+    let Projection {
+        words: kernel,
+        params,
+        view,
+    } = projection;
+    let shader = Shader::surface_with_inputs(kernel, view.size(), |decl| {
         archive.inputs().iter().position(|p| p.matches(decl))
     })
     .map_err(|error| std::io::Error::other(format!("prepare WebGPU surface: {error}")))?;
@@ -87,34 +81,91 @@ impl<const N: usize> SceneLibrary<N> {
     }
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct Submission(Option<Frame>);
+// Each variant has its own raster history. A device submission never fills
+// its tables. A memory target or unavailable device uses the ordinary binder.
+#[derive(Default)]
+pub(in crate::render::contract) struct Queue(Option<Arc<Fallback>>);
+
+struct Fallback {
+    raster: Mutex<Raster>,
+    params: Box<[Uniform]>,
+    slots: Box<[usize]>,
+}
 
 #[derive(Clone)]
+pub(crate) struct Submission(Delivery);
+
+#[derive(Clone)]
+enum Delivery {
+    Raster(Manifold),
+    Canvas(Arc<Frame>),
+}
+
 struct Frame {
     pipeline: Arc<Pipeline>,
     extent: [u32; 2],
     args: Vec<f32>,
     inputs: Arc<[DiscreteArgument]>,
+    fallback: Arc<Fallback>,
+    bound: OnceLock<Manifold>,
 }
 
-impl Image {
-    pub(crate) fn bind(
-        &self,
-        extent: [u32; 2],
-        values: &[f32],
+impl From<Manifold> for Submission {
+    fn from(frame: Manifold) -> Self {
+        Self(Delivery::Raster(frame))
+    }
+}
+
+impl AsRef<Manifold> for Submission {
+    fn as_ref(&self) -> &Manifold {
+        match &self.0 {
+            Delivery::Raster(frame) => frame,
+            Delivery::Canvas(frame) => frame.bound.get_or_init(|| {
+                let Fallback {
+                    raster,
+                    params,
+                    slots,
+                } = &*frame.fallback;
+                raster.lock().expect("raster schedule poisoned").bind(
+                    Bindings {
+                        values: &frame.args,
+                        params,
+                        slots,
+                    },
+                    &frame.inputs,
+                )
+            }),
+        }
+    }
+}
+
+impl super::super::Program {
+    pub(in crate::render::contract) fn bind(
+        &mut self,
+        image: &Image,
+        bindings: Bindings<'_>,
         inputs: &[DiscreteArgument],
     ) -> Submission {
-        Submission(self.0.as_ref().map(|pipeline| {
-            let mut args = values.to_vec();
-            args.extend(pipeline.view.coordinates(extent, [0, 0]));
-            Frame {
-                pipeline: pipeline.clone(),
-                extent,
-                args,
-                inputs: Arc::from(inputs),
-            }
-        }))
+        let Self { raster, queue } = self;
+        let Some(pipeline) = &image.0 else {
+            return raster.bind(bindings, inputs).into();
+        };
+        let extent = raster.extent;
+        let fallback = queue.0.get_or_insert_with(|| {
+            Arc::new(Fallback {
+                raster: Mutex::new(raster.clone()),
+                params: bindings.params.into(),
+                slots: bindings.slots.into(),
+            })
+        });
+        Submission(Delivery::Canvas(Arc::new(Frame {
+            pipeline: pipeline.clone(),
+            extent,
+            args: bindings.values.to_vec(),
+            inputs: Arc::from(inputs),
+            fallback: fallback.clone(),
+            bound: OnceLock::new(),
+        })))
     }
 }
 
@@ -125,15 +176,16 @@ impl crate::render::packed::PackedFrame {
     /// # Panics
     /// A corrupt library, failed install or failed draw is an application error.
     pub fn present(&self, target: &mut Surface) -> bool {
-        let Some(Frame {
+        let Delivery::Canvas(frame) = &self.frame.0 else {
+            return false;
+        };
+        let Frame {
             pipeline,
             extent,
             args,
             inputs,
-        }) = &self.surface.0
-        else {
-            return false;
-        };
+            ..
+        } = frame.as_ref();
         let Some(program) = pipeline.program.get_or_init(|| {
             let params: Vec<_> = pipeline.slots.iter().map(|&(p, _)| p).collect();
             Program::resident(pipeline.data, &params, &pipeline.captures)
@@ -150,9 +202,14 @@ impl crate::render::packed::PackedFrame {
         let mut resident = program.lock().expect("surface poisoned");
         let Resident { program, previous } = &mut *resident;
         program.resize(*extent);
+        let camera = pipeline.view.coordinates(*extent, [0, 0]);
         for &(p, slot) in &pipeline.slots {
             if let Some(i) = slot {
-                program.set(p, args[i]).expect("linked surface input");
+                let value = args
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| camera[i - args.len()]);
+                program.set(p, value).expect("linked surface input");
             }
         }
         let updates: Vec<_> = inputs

@@ -1,13 +1,22 @@
 //! Frame tables and a clock bound per frame, a reduction bound per schedule.
-use pixelflow_core::{DiscreteManifold, DiscreteParam, Kernel, Uniform};
+use pixelflow_core::{DiscreteManifold, DiscreteParam, Kernel, Lattice, Uniform};
 use pixelflow_graphics::{
     colors::Rgba,
     render::scene::{SceneField, Viewport},
 };
 use pixelflow_ir::Monoid;
-use scene_build::Geometry;
+use scene_build::{Geometry, Samples};
+use std::{error::Error, path::Path};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+pub(super) fn build(entry: &str, directory: &Path) -> Result<(), Box<dyn Error>> {
+    let size = [129, 7];
+    let geometry = match entry {
+        "fixed_scene" => Geometry::Fixed(size),
+        "adaptive_scene" => Geometry::Adaptive(Viewport::Pixels(size)),
+        "fit_scene" => Geometry::Adaptive(Viewport::Fit(size)),
+        "ink_pass" => return Ok(ink(directory)?),
+        _ => return Err(format!("unknown program {entry}").into()),
+    };
     let count = Uniform::new(2.);
     let clock = Uniform::new(0.);
     let sum = Kernel::over_values(Monoid::SUM, &Kernel::constant(0.), &count.kernel(), |i| {
@@ -28,12 +37,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         params: [count, clock],
         sampling: None,
     };
-    let size = [129, 7];
-    let geometry = if cfg!(feature = "fixed") {
-        Geometry::Fixed(size)
-    } else {
-        Geometry::Adaptive(Viewport::Pixels(size))
-    };
     // Export order deliberately differs from the order the shader reads.
-    scene_build::write_with_inputs(field, geometry, &[mask, ink])
+    field.export_with_inputs(geometry, directory, &[mask, ink])
+}
+
+fn ink(directory: &Path) -> std::io::Result<()> {
+    let source = DiscreteParam::new([4, 1]);
+    let gain = Uniform::new(1.);
+    scene_build::pixels(
+        directory,
+        &Lattice::new([4, 1]),
+        Samples {
+            fields: [source.nearest().mul(&gain.kernel())],
+            params: vec![gain],
+            inputs: vec![source],
+            assets: vec![],
+        },
+    )
 }

@@ -21,16 +21,22 @@ as the raster schedule. Preserve the shader's slot order and lengths. Assemble
 the device buffer at installation. A raster-only request skips installation
 without changing the library or another frame's backend.
 
+Use the projected kernel and ordered inputs supplied by [export](../export.rs).
 Snapshot the arguments for each queued frame. Retain one installed pipeline
-across resizes. An absent device leaves the same bound raster program available.
+across resizes and one raster binding map per schedule variant. A successful
+device presentation must not run CPU producer kernels. On first memory access
+or fallback, use the [common raster binder](../../../contract.rs) with the queued
+snapshot, even after another frame binds or the original schedule drops.
 Reject a broken capture dictionary before probing the device. Report export,
 installation and presentation failures to the caller.
 
 ## Enforced by
 
 The [packaged test](../../../../../../bazel/linked_scene_test.mjs) observes link,
-release, resize, animation, corrupt captures, install and draw failures and
-unavailable device behavior.
+release, pixel and fitted viewports, animation, corrupt captures, install and
+draw failures, and unavailable device behavior. It counts CPU invocations
+across device draws and checks that an explicit raster target never probes
+the device.
 
 ## Behind
 

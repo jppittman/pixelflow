@@ -1,58 +1,72 @@
-//! Exercise the normal application entry and render driver in the packaged reactor.
+//! One application crate for the build, native executable and browser reactor.
+#[cfg(feature = "export-scenes")]
+mod scene_export;
+
+#[cfg(feature = "export-scenes")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    scene_build::run(scene_export::build)
+}
+
+#[cfg(feature = "linked-scenes")]
 mod linked_scene_test;
 
-use pixelflow_graphics::render::scene::{CpuScene, Scene};
-use pixelflow_runtime::{
-    EngineConfig, EngineEvent, EngineEventData, EngineTroupe, WindowConfig, WindowDescriptor,
-    actor::{HandlerError, mealy::Transducer},
-    config::PerformanceConfig,
-};
+#[cfg(feature = "linked-scenes")]
+pixelflow_runtime::application!(playback::run);
 
-struct App {
-    program: CpuScene<2>,
-    clock: f32,
-}
+#[cfg(feature = "linked-scenes")]
+mod playback {
+    use super::linked_scene_test;
+    use pixelflow_graphics::render::scene::{CpuScene, Scene};
+    use pixelflow_runtime::{
+        EngineConfig, EngineEvent, EngineEventData, EngineTroupe, WindowConfig, WindowDescriptor,
+        actor::{HandlerError, mealy::Transducer},
+        config::PerformanceConfig,
+    };
 
-impl Transducer for App {
-    type Input = EngineEvent;
-    type Output = Option<Scene>;
-
-    fn step(&mut self, event: EngineEvent) -> Result<Option<Scene>, HandlerError> {
-        let EngineEvent::Data(EngineEventData::RequestFrame { .. }) = event else {
-            return Ok(None);
-        };
-        let tables = linked_scene_test::tables(if self.clock == 0. { 0.125 } else { 0.5 });
-        let frame = self.program.bind_with_inputs([4., self.clock], &tables);
-        self.clock = 1. - self.clock;
-        Ok(Some(frame))
+    struct App {
+        program: CpuScene<2>,
+        clock: f32,
     }
-}
 
-pixelflow_runtime::application!(run);
+    impl Transducer for App {
+        type Input = EngineEvent;
+        type Output = Option<Scene>;
 
-fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let [width, height] = [129, 7];
-    let program = adaptive_scene::schedule_with([width, height], &[(0, 4.)]).unwrap();
-    let mut engine = EngineTroupe::with_config(EngineConfig {
-        window: WindowConfig {
+        fn step(&mut self, event: EngineEvent) -> Result<Option<Scene>, HandlerError> {
+            let EngineEvent::Data(EngineEventData::RequestFrame { .. }) = event else {
+                return Ok(None);
+            };
+            let tables = linked_scene_test::tables(if self.clock == 0. { 0.125 } else { 0.5 });
+            let frame = self.program.bind_with_inputs([4., self.clock], &tables);
+            self.clock = 1. - self.clock;
+            Ok(Some(frame))
+        }
+    }
+
+    pub(super) fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let [width, height] = [129, 7];
+        let program = adaptive_scene::schedule_with([width, height], &[(0, 4.)]).unwrap();
+        let mut engine = EngineTroupe::with_config(EngineConfig {
+            window: WindowConfig {
+                width,
+                height,
+                ..Default::default()
+            },
+            performance: PerformanceConfig {
+                render_threads: 2,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let window = WindowDescriptor {
             width,
             height,
             ..Default::default()
-        },
-        performance: PerformanceConfig {
-            render_threads: 2,
-            ..Default::default()
-        },
-    })
-    .unwrap();
-    let window = WindowDescriptor {
-        width,
-        height,
-        ..Default::default()
-    };
-    let _handle = engine
-        .engine_handle()
-        .register_transducer(App { program, clock: 0. }, window)
-        .unwrap();
-    engine.play()
+        };
+        let _handle = engine
+            .engine_handle()
+            .register_transducer(App { program, clock: 0. }, window)
+            .unwrap();
+        engine.play()
+    }
 }

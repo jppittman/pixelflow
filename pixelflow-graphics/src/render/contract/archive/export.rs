@@ -1,5 +1,5 @@
 //! Build the same closed programs that the scene loader consumes.
-use super::{Archive, CpuField, Geometry, SceneLattice};
+use super::{Archive, CpuField, CpuScene, Geometry, Output, Projection, Viewport};
 use pixelflow_core::{DiscreteParam, Lattice};
 use std::{error::Error, fs, io::Write, path::Path};
 
@@ -21,32 +21,9 @@ impl<const N: usize> CpuField<'_, N> {
         lattice: &Lattice,
         inputs: &[DiscreteParam],
     ) -> Result<super::CpuScene<N>, Box<dyn Error>> {
-        self.check_inputs(inputs)?;
-        let mut scene = lattice.compile_scene_with(self.color, self.params, self.sampling)?;
-        scene.inputs = inputs.to_vec();
-        Ok(scene)
-    }
-
-    fn check_inputs(&self, inputs: &[DiscreteParam]) -> Result<(), Box<dyn Error>> {
-        let kernel = super::cpu_scene_kernel(self.color);
-        let signature = kernel.link_signature();
-        let slots = &signature.expanded.buffers;
-        let captured = |id| kernel.buffer_data().any(|(key, _)| key == id);
-        for (i, input) in inputs.iter().enumerate() {
-            if inputs[..i].contains(input) {
-                return Err("duplicate scene table".into());
-            }
-            if !slots.iter().any(|d| input.matches(d) && !captured(d.id)) {
-                return Err("unknown or captured scene table".into());
-            }
-        }
-        if slots
-            .iter()
-            .any(|d| !captured(d.id) && !inputs.iter().any(|p| p.matches(d)))
-        {
-            return Err("missing scene table".into());
-        }
-        Ok(())
+        let output = self.output();
+        output.check_inputs(inputs)?;
+        output.compile(lattice, inputs)
     }
 
     /// Export a scene with replaceable tables. The caller supplies their
@@ -60,24 +37,27 @@ impl<const N: usize> CpuField<'_, N> {
         directory: &Path,
         inputs: &[DiscreteParam],
     ) -> Result<(), Box<dyn Error>> {
-        if matches!(geometry, Geometry::Adaptive(_)) {
-            self.check_inputs(inputs)?;
-        }
+        let output = self.output();
+        output.check_inputs(inputs)?;
         let ((extent, layout, attach, surface), tables, object) = Archive::object(|archive| {
             archive.set_inputs(inputs);
-            let (extent, layout) = match geometry {
+            let (layout, projection) = match geometry {
                 Geometry::Fixed(size) => {
                     if size.contains(&0) {
                         return Err("empty scene".into());
                     }
-                    let scene = self.compile_with_inputs(&Lattice::new(size), inputs)?;
-                    (size, scene.archive(archive))
+                    let scene = output.compile(&Lattice::new(size), inputs)?;
+                    let projection = Projection {
+                        words: output.words,
+                        params: output.params.to_vec(),
+                        view: Viewport::Pixels(size),
+                    };
+                    (scene.archive(archive), projection)
                 }
-                Geometry::Adaptive(view) => (view.size(), self.bake(view, archive)?),
+                Geometry::Adaptive(view) => output.bake(view, archive, None)?,
             };
-
-            let (attach, surface) = super::surface::prepare(self, geometry, archive)?;
-            Ok::<_, Box<dyn Error>>((extent, layout, attach, surface))
+            let (attach, surface) = super::surface::prepare(&projection, archive)?;
+            Ok::<_, Box<dyn Error>>((projection.view.size(), layout, attach, surface))
         })?;
         let path = directory.join("scene.rs");
         let mut image = fs::File::create(path.with_extension("bin"))?;
@@ -99,6 +79,40 @@ impl<const N: usize> CpuField<'_, N> {
         writeln!(source, "const EXTENT: [u32; 2] = {extent:?};")?;
         writeln!(source, "const LAYOUT_LEN: usize = {};", layout.len())?;
         object.write(source, fs::File::create(path.with_extension("text"))?)?;
+        Ok(())
+    }
+}
+
+impl<const N: usize> Output<N> {
+    fn compile(
+        &self,
+        lattice: &Lattice,
+        inputs: &[DiscreteParam],
+    ) -> Result<CpuScene<N>, Box<dyn Error>> {
+        let mut scene = CpuScene::compile_output(lattice, self, None)?;
+        scene.inputs = inputs.to_vec();
+        Ok(scene)
+    }
+
+    fn check_inputs(&self, inputs: &[DiscreteParam]) -> Result<(), Box<dyn Error>> {
+        let kernel = &self.words;
+        let signature = kernel.link_signature();
+        let slots = &signature.expanded.buffers;
+        let captured = |id| kernel.buffer_data().any(|(key, _)| key == id);
+        for (i, input) in inputs.iter().enumerate() {
+            if inputs[..i].contains(input) {
+                return Err("duplicate scene table".into());
+            }
+            if !slots.iter().any(|d| input.matches(d) && !captured(d.id)) {
+                return Err("unknown or captured scene table".into());
+            }
+        }
+        if slots
+            .iter()
+            .any(|d| !captured(d.id) && !inputs.iter().any(|p| p.matches(d)))
+        {
+            return Err("missing scene table".into());
+        }
         Ok(())
     }
 }

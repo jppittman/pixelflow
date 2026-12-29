@@ -7,8 +7,10 @@ shared Rust.
 
 ## Build with Bazel
 
-Use the [same linked scene dependency](../../../../BAZEL.md#linked-scenes)
-in the native binary and `pixelflow_web`. The [example application](../../../../bazel/linked_scene_app.rs)
+Declare the crate and its programs once in
+[`pixelflow_application`](../../../../BAZEL.md#native-and-web-applications).
+Both native and threaded WASI builds link the same program list for their
+own target. The [example application](../../../../bazel/linked_scene_app.rs)
 links its scene at startup, schedules it for the window, and binds values
 on each frame request. The canvas driver installs the packaged WebGPU
 program on first use when available. It can present the same bound frame
@@ -65,13 +67,12 @@ one field to the mix. Presenting another sound replaces the previous one.
 Bind kernels with `AudioScene::bind`. Pass `..end` for a finite
 duration or `..` for a proven whole-sample period of at most 2²⁴ samples.
 The device prepares the same sampled manifolds on native and WASI.
-For fixed scenes, call `audio.export()` in the host exporter and write the
-bytes to `audio.pfl`. Build the same bindings in the app and pass
-`audio.with_image(include_bytes!(concat!(env!("PIXELFLOW_BUILD"), "/audio.pfl")))`
-to launch. Search runs once per continuous field during export. Device
-preparation verifies the source expressions and binds local tables and
-uniforms before specializing the sample clock and block widths. The image
-is specific to this build. Dynamic scenes can still prepare directly.
+For a Bazel application, declare `soundtrack = "music"`, call
+`audio.export_library(directory)?` in the music build entry and pass
+`music::link(audio)?` to launch. Use the same audio bindings at build time
+and playback. The library includes target code for supported 44.1 and 48 kHz
+clocks. Other clocks specialize from the exported extraction at device setup.
+Dynamic scenes can still prepare directly.
 A short-lived Rust worker prepares the browser device while rendering continues.
 Presentations queued before the first pull follow the usual last-write rule.
 The worklet links the resident modules once and reads captured tables

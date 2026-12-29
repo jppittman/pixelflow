@@ -32,12 +32,32 @@ fn draw(program: &mut CpuScene<2>, size: [u32; 2], args: [f32; 2]) -> Vec<Platfo
     render(&program.bind_with_inputs(args, &tables(0.125)), size)
 }
 
+fn check_ink_pass() {
+    use pixelflow_core::{DiscreteParam, Lattice, Uniform};
+
+    let source = DiscreteParam::new([4, 1]);
+    let gain = Uniform::new(1.);
+    let [pass] = ink_pass::link(&[gain], &[source], |_| panic!("unexpected capture")).unwrap();
+    let frame = |ink, scale| {
+        let mut args = pass.block();
+        args.set(gain, scale).unwrap();
+        pass.with_inputs(&[source.snapshot(Arc::new(vec![ink; 4]))])
+            .with_uniforms(&args)
+    };
+    let held = frame(0.25, 0.5);
+    let changed = frame(0.5, 2.);
+    let grid = Lattice::new([4, 1]);
+    assert_eq!(grid.collapse(&changed).buffer(), &[1.; 4]);
+    assert_eq!(grid.collapse(&held).buffer(), &[0.125; 4]);
+}
+
 #[cfg_attr(test, test)]
 #[unsafe(no_mangle)]
 pub extern "C" fn link_resize_change_count_and_animate_without_compiling() {
     let before = requests();
     let registry = pixelflow_codegen::linker::LinkRegistry::global();
     let installed = registry.len();
+    check_ink_pass();
     let fixed = fixed_scene::link().unwrap();
     let adaptive = adaptive_scene::link().unwrap();
     let size = [129, 7];
@@ -50,6 +70,17 @@ pub extern "C" fn link_resize_change_count_and_animate_without_compiling() {
     let initial = draw(&mut original, size, [2., 0.]);
     assert!(initial == draw(&mut resized, size, [2., 0.]));
     assert_eq!(initial[0].g(), 31);
+    let fit = fit_scene::link().unwrap();
+    let mut scaled = fit.schedule_with([258, 14], &[(0, 2.)]).unwrap();
+    let pixels = draw(&mut scaled, [258, 14], [2., 0.]);
+    // The last pixel in each row crosses a page boundary. Scale around
+    // pixel centers rather than snapping to the reference pixel grid.
+    for (i, pixel) in pixels.iter().enumerate() {
+        let x = (i % 258) as f32 * 0.5 + 0.25;
+        let y = (i / 258) as f32 * 0.5 + 0.25;
+        assert_eq!(pixel.r(), ((2. * x + 1.) * 255. / 1024.) as u8);
+        assert_eq!(pixel.b(), (y * 255. / 32.) as u8);
+    }
     for scene in [&mut original, &mut resized] {
         let held = scene.bind_with_inputs([2., 0.], &tables(0.125));
         let changed = scene.bind_with_inputs([2., 0.], &tables(0.5));
@@ -101,29 +132,68 @@ mod canvas {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn canvas_frames() -> u32 {
-        let before = requests();
+    pub extern "C" fn raster_only_frame() {
         let library = adaptive_scene::link().unwrap();
+        let mut raster = library
+            .schedule_with([129, 7], &[(0, 4.)])
+            .unwrap()
+            .raster_only();
+        let scene = raster.bind_with_inputs([4., 0.], &tables(0.125));
+        let Scene::Packed(frame) = &scene else {
+            panic!()
+        };
+        assert!(!frame.present(&mut Surface::new()));
+        assert_eq!(render(&scene, [129, 7])[0].g(), 31);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn canvas_frames() -> u32 {
+        present(adaptive_scene::link().unwrap())
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn fitted_frames() -> u32 {
+        present(fit_scene::link().unwrap())
+    }
+
+    fn present(library: pixelflow_graphics::render::scene::SceneLibrary<2>) -> u32 {
+        let before = requests();
         let mut target = Surface::new();
         let mut draws = 0;
         let base = tables(0.125);
         let edit = [base[0].clone(), Arc::new(vec![0.5; 4])];
         for extent in [[129, 7], [257, 15]] {
-            let schedule = || library.schedule_with(extent, &[(0, 4.)]).unwrap();
-            let Scene::Packed(raster) = schedule().raster_only().bind_with_inputs([4., 0.], &base)
-            else {
-                panic!()
-            };
-            assert!(!raster.present(&mut target));
-            let mut scene = schedule();
+            let mut scene = library.schedule_with(extent, &[(0, 4.)]).unwrap();
+            let owners = Arc::strong_count(&base[1]);
             let held = scene.bind_with_inputs([4., 0.], &base);
+            // One immutable snapshot. No additional copy per CPU page until
+            // a memory destination actually requests this frame.
+            assert_eq!(Arc::strong_count(&base[1]), owners + 1);
             let tick = scene.bind_with_inputs([4., 1.], &base);
             let changed = scene.bind_with_inputs([4., 1.], &edit);
-            for scene in [&held, &tick, &changed, &held] {
+            // Test the first fallback with the scheduler still live as well
+            // as a retained submission that outlives the scheduler.
+            if extent == [257, 15] {
+                drop(scene);
+            }
+            for (scene, expected) in [
+                (&held, 0.125),
+                (&tick, 0.375),
+                (&changed, 0.75),
+                (&held, 0.125),
+            ] {
                 let Scene::Packed(frame) = scene else {
                     panic!()
                 };
-                draws += u32::from(frame.present(&mut target));
+                if frame.present(&mut target) {
+                    draws += 1;
+                    continue;
+                }
+                // The same frame must be usable after a failed device probe,
+                // even after newer arguments or a change in schedule lifetime.
+                let pixels = render(scene, extent);
+                assert_eq!(pixels[0].g(), (expected * 255.) as u8);
+                assert!(pixels == render(&scene.clone(), extent));
             }
         }
         assert_eq!(requests(), before);

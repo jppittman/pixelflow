@@ -150,12 +150,13 @@ async function testApplication(openRuntime, archive, count, inputs) {
 
 async function testBindings(dist, reactor) {
     await testSurface(dist, reactor);
+    await testSurface(dist, reactor, undefined, true);
     // Each failed draw traps its own reactor.
     await testSurface(dist, reactor, "install");
     await testSurface(dist, reactor, "render");
 }
 
-async function testSurface(dist, reactor, failure) {
+async function testSurface(dist, reactor, failure, fit = false) {
     const {reactorImports} = await import(new URL("wasi.js", dist));
     const memory = new WebAssembly.Memory({initial: 1024, maximum: 16384, shared: true});
     const imports = reactorImports(memory, () => -1);
@@ -166,7 +167,9 @@ async function testSurface(dist, reactor, failure) {
     imports.display = {ready: unexpected, present: unexpected};
     const modules = new Map();
     const invoke = imports.jit.invoke;
+    let invocations = 0;
     imports.jit.invoke = (id, ptr, len, ...args) => {
+        invocations++;
         const bytes = new Uint8Array(memory.buffer, ptr, len);
         if (modules.has(id)) assert.deepEqual(bytes, modules.get(id));
         else modules.set(id, bytes.slice());
@@ -229,8 +232,9 @@ async function testSurface(dist, reactor, failure) {
     };
     const instance = await WebAssembly.instantiate(reactor, imports);
     instance.exports._initialize?.();
+    const draw = fit ? instance.exports.fitted_frames : instance.exports.canvas_frames;
     if (failure) {
-        assert.throws(() => instance.exports.canvas_frames(), /unreachable|WASI exit/);
+        assert.throws(() => draw(), /unreachable|WASI exit/);
         assert.equal(links, 1);
         assert.equal(frames.length, failure === "install" ? 0 : 1);
         return;
@@ -238,17 +242,28 @@ async function testSurface(dist, reactor, failure) {
     instance.exports.link_resize_change_count_and_animate_without_compiling();
     assert.ok(modules.size >= 2);
     assert.equal(links, 0);
-    assert.equal(instance.exports.canvas_frames(), 8);
+    instance.exports.raster_only_frame();
+    assert.equal(probes, 0, "raster-only target requested a device");
+    const beforeCanvas = invocations;
+    assert.equal(draw(), 8);
+    assert.equal(invocations, beforeCanvas, "GPU presentation ran CPU kernels");
     assert.equal(links, 1);
     assert.equal(releases, 1);
     assert.deepEqual(frames.map(f => f.slice(0, 2)), [...Array(4).fill([129,7]), ...Array(4).fill([257,15])]);
     assert.notDeepEqual(frames[0], frames[1]);
     assert.deepEqual(frames[1], frames[2]);
     assert.deepEqual(frames[0], frames[3]);
+    if (fit) {
+        const resized = frames[4].slice(2);
+        for (const value of [-257 / 2, -15 / 2, Math.fround(1 / Math.fround(257 / 129))]) {
+            assert.ok(resized.includes(value), "missing viewport coordinate " + value + " in " + resized);
+        }
+    }
     available = false;
     instance.exports.reject_invalid_surface_capture();
     assert.equal(probes, 1);
-    assert.equal(instance.exports.canvas_frames(), 0);
+    assert.equal(draw(), 0);
+    assert.ok(invocations > beforeCanvas, "missing device did not render the queued CPU frames");
     assert.equal(probes, 2);
     assert.equal(links, 1);
     assert.equal(releases, 1);

@@ -35,13 +35,25 @@ owns product selection and asks the same frame extractor for fold tables.
 [Origin and binding rules](compiler/2026-12-28-axis-support.md#compilation-and-collapse)
 determine when those tables are valid.
 
-For native and web playback use [linked scenes](compiler/2026-12-24-linked-cpu-scenes.md).
-The [Bazel rule](../BAZEL.md#linked-scenes) supplies an output
-directory to [the scene exporter](../pixelflow-graphics/src/render/contract/archive/export.rs).
-Fixed and adaptive scenes share [one linker](../pixelflow-codegen/src/linker/resident/mod.rs).
-The [browser surface](../pixelflow-graphics/src/render/contract/archive/surface/intent.md)
-and SIMD program reference one immutable capture dictionary. Each program
-keeps its own bindings. Choosing a renderer never compiles the field again.
+The [application rule](../BAZEL.md#native-and-web-applications) gives native
+and web builds the same list of [linked programs](compiler/2026-12-24-linked-cpu-scenes.md).
+The [exporter](../pixelflow-graphics/src/render/contract/archive/export.rs)
+packs the color once for the target. A fixed plan uses that kernel directly.
+For an adaptive plan, [viewport projection](../pixelflow-graphics/src/render/contract/archive/resize.rs)
+substitutes the coordinates once and appends the camera parameters in order.
+The raster compiler and [surface compiler](../pixelflow-graphics/src/render/contract/archive/surface/intent.md)
+receive the same projected kernel and ordered inputs. Fixed and adaptive
+scenes share [one linker](../pixelflow-codegen/src/linker/resident/mod.rs).
+SIMD and WebGPU reference one immutable capture dictionary.
+
+[Binding](../pixelflow-graphics/src/render/contract.rs) selects a variant
+and snapshots the frame inputs. A linked browser surface can present those
+inputs directly. A memory target or a missing device uses the same raster
+binder as native playback. The first CPU binding supplies storage for the
+[table producers](../pixelflow-core/src/lattice/materialize/indices.rs).
+Subsequent frames can reuse the results while older submissions retain
+their own snapshots. Neither destination needs the source expression.
+
 A native row carries its KernelRef contract. The surrounding scene layout retains
 producer bindings and the symbolic prices used by the scheduler. The
 [emitter](../pixelflow-codegen/src/emit/executable/static_text.rs) owns text

@@ -81,7 +81,7 @@ The application can read those files with
 `include_bytes!(concat!(env!("PIXELFLOW_BUILD"), "/name"))`.
 
 Under `feature = "linked-scenes"`, call `landmark::schedule(extent)`,
-`shadow::link(&grid, &fields)`, `controls::link(index, &surface)` and
+`shadow::link(&params, &inputs, asset)`, `controls::link(index, &surface)` and
 `music::link(scene)`. Keep the resulting programs and rebind their inputs.
 The rule builds code for the consuming target. Its WASI compiler runs under
 the pinned Node toolchain and uses the memory import declared by that binary.
@@ -89,14 +89,16 @@ the pinned Node toolchain and uses the memory import declared by that binary.
 The web target stages a flat `web_dist` with the page, JavaScript runtime,
 layout, license and compressed Wasm. The package action uses Bash, gzip,
 awk and wc. Publishing and HTTP policy belong to the consumer.
-The lower-level `pixelflow_web` rule also accepts a legacy host
-`--export-audio PATH` tool for applications using extracted audio fields.
+To migrate from the removed `pixelflow_web` rule, use `pixelflow_application`
+with the web target's existing name in `web` and the shared Rust entry in `crate_root`.
+Declare audio in `soundtrack` so both builds use the target's linked library.
 
 ### Linked scenes
 
-Build the scene in an exporter binary. Put the artwork and its immutable
-assets in that target's dependencies. The application depends on the
-generated Rust library and needs no copy of the artwork constructor.
+Each entry in `scenes` builds a `pixelflow_scene` library. To share one
+library between applications, declare it separately with its own exporter
+and add it to each application's `deps`. The exporter owns the artwork
+constructor and its immutable assets.
 
 ```starlark
 load("@pixelflow//:bazel/scene.bzl", "pixelflow_scene")
@@ -175,13 +177,14 @@ axis can share work within one evaluation independently of this lifetime.
 For one known resolution use `Geometry::Fixed([960, 540])`. This captures
 the ordinary scene compiler's result and rejects any other resolution.
 
-Use the same dependency and crate root in a native target and in `pixelflow_web`.
 The [example application](bazel/linked_scene_app.rs) calls
-`pixelflow_runtime::application!(run)` once at crate scope. The platform
-supplies the entry point and calls the same `fn run()` on both builds. Bazel
-builds the scene for each consumer. No scene files need to be copied into
-the page or loaded by application JavaScript. Treat the generated Rust,
-tables and executable text as trusted outputs of one build.
+`pixelflow_runtime::application!(playback::run)` once at crate scope.
+[One declaration](BUILD.bazel) supplies both executables with the same
+crate root, features, assets and program dependencies. The platform
+supplies the entry point and calls the same `playback::run` on both builds.
+Bazel builds the libraries for each consumer. No scene files need to be
+copied into the page or loaded by application JavaScript. Treat the generated
+Rust, tables and executable text as trusted outputs of one build.
 
 Native builds use the local OS, architecture and CPU tier. Build locally
 on the deployment tier. A mismatch fails before execution.
@@ -200,15 +203,20 @@ before binding it. Scheduling the library again retains device support.
 Run `bazel test -c opt //:linked_scene_test //:linked_scene_web_test` to
 exercise the [same exporter](bazel/scene_export.rs) and
 [playback assertions](bazel/linked_scene_test.rs) on both targets.
+The assertions cover fixed and resizable scenes and a scalar pass with
+an open input table. They rebind the inputs, render retained frames and
+check that the compiler counters stay unchanged.
 The web test loads the compressed distribution through the browser host,
 starts the application with real WASI workers and verifies two animated frames.
-A separate recording bridge checks GPU calls. Build the same application
-as a native binary with `bazel build -c opt //:linked_scene_native`.
+A recording bridge checks pixel and fitted viewports, verifies that
+successful GPU presentation invokes no CPU kernels, then disables the
+device and checks the retained frames against expected pixels. It does
+not execute WGSL on a physical GPU. Build the same application as a native binary with `bazel build -c opt //:linked_scene_native`.
 
 ### Platform initialization
 
 To set an explicit total memory ceiling, pass a startup message to
-`pixelflow_web`, for example `platform_init = {"setMemoryLimit": {"bytes": 2147483648}}`.
+`pixelflow_application`, for example `platform_init = {"setMemoryLimit": {"bytes": 2147483648}}`.
 The rule links the Wasm import with that maximum and carries the same message
 in layout.json. The host consumes it before allocating shared linear memory.
 Use whole 64 KiB pages, large enough for the initial image and runtime.

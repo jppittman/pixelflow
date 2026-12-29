@@ -89,11 +89,11 @@ mod metal {
     impl<const N: usize> super::SceneProgram<N> for MetalScene<N> {
         /// Snapshot every changing input before submitting the scene.
         fn bind(&mut self, values: [f32; N]) -> Scene {
-            let (program, args) = self.schedule.select(self.params, values);
+            let (program, args) = self.schedule.select(&self.params, &values);
             Scene::Metal(MetalFrame {
                 extent: self.extent,
                 program: program.clone(),
-                args: args.collect(),
+                args: args.iter().collect(),
             })
         }
     }
@@ -175,11 +175,11 @@ mod webgpu {
     impl<const N: usize> super::SceneProgram<N> for WebGpuScene<N> {
         /// Snapshot every changing input before submitting the scene.
         fn bind(&mut self, values: [f32; N]) -> Scene {
-            let (program, args) = self.schedule.select(self.params, values);
+            let (program, args) = self.schedule.select(&self.params, &values);
             Scene::WebGpu(WebGpuFrame {
                 extent: self.extent,
                 program: program.clone(),
-                args: args.collect(),
+                args: args.iter().collect(),
             })
         }
     }

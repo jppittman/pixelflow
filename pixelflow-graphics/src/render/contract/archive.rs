@@ -3,12 +3,9 @@
 //! creates private frame state without invoking the source compiler.
 use super::*;
 use crate::render::packed::{Schedule, Variant};
-use pixelflow_core::{
-    Uniform,
-    lattice::{
-        manifold::archive::{Archive, CompiledKernel, Loader},
-        materialize::BindingGuard,
-    },
+use pixelflow_core::lattice::{
+    manifold::archive::{Archive, CompiledKernel, Loader},
+    materialize::BindingGuard,
 };
 use std::{collections::BTreeMap, sync::Mutex};
 mod export;
@@ -24,6 +21,14 @@ pub enum Geometry {
     Fixed([u32; 2]),
     /// Keep the viewport and fold counts open for scheduling.
     Adaptive(Viewport),
+}
+
+// One coordinate substitution and one argument order for every consumer
+// of this image. Only instruction selection depends on the destination.
+struct Projection {
+    words: pixelflow_core::Kernel,
+    params: Vec<Uniform>,
+    view: Viewport,
 }
 
 const FORMAT: usize = 0x50465305;
@@ -65,9 +70,11 @@ impl<const N: usize> CpuScene<N> {
     /// Inputs must have finite defaults. Constrained inputs are rejected.
     pub fn archive(&self, w: &mut Archive) -> Vec<u8> {
         assert!(
-            self.schedule
-                .programs()
-                .all(|(p, _)| p.pages.iter().all(|q| q.coordinates.is_none())),
+            self.schedule.programs().all(|(p, _)| p
+                .raster
+                .pages
+                .iter()
+                .all(|q| q.coordinates.is_none())),
             "re-archive the original field, not a bound schedule"
         );
         w.word(FORMAT);
@@ -197,12 +204,8 @@ impl<const N: usize> SceneLibrary<N> {
             // SAFETY: both variants are written in this order by archive.
             let (program, tables) = unsafe { Tables::load(&mut r, &params) };
             assert_eq!(program.extent(), extent);
-            let packed = PackedManifold {
-                program,
-                shifts: packed_shifts_of::<PlatformPixel>("linked scene"),
-            };
             Variant {
-                program: Program::fixed(packed, tables),
+                program: Program::fixed(program, tables),
                 slots,
             }
         };
