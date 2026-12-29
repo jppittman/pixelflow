@@ -177,18 +177,23 @@ impl Usage {
     }
 }
 
-#[derive(Default)]
-pub(super) struct History(Vec<Vec<Image>>);
+pub(super) struct History {
+    images: Vec<Vec<Image>>,
+    region: fn(usize, usize) -> PlaneRegion,
+}
 impl History {
-    pub(super) fn before(tables: &Tables) -> Self {
-        let mut h = Self::default();
+    pub(super) fn before(tables: &Tables, region: fn(usize, usize) -> PlaneRegion) -> Self {
+        let mut h = Self {
+            images: Vec::new(),
+            region,
+        };
         for (i, p) in tables.0.iter().enumerate() {
             if let Some(w) = &p.resident {
-                if h.0.len() <= w.group {
-                    h.0.resize_with(w.group + 1, Vec::new)
+                if h.images.len() <= w.group {
+                    h.images.resize_with(w.group + 1, Vec::new)
                 }
                 if let Some(k) = w.last.as_ref() {
-                    h.0[w.group].push(Image {
+                    h.images[w.group].push(Image {
                         owner: i,
                         key: k.clone(),
                         grid: p.input.extent(),
@@ -205,7 +210,7 @@ impl History {
         let grid = p.input.extent();
         let [width, height] = grid.map(|x| x as usize);
         let Some(window) = p.resident.as_mut() else {
-            full(p);
+            full(p, self.region);
             return true;
         };
         let Some(key) = window.key(values, grid) else {
@@ -216,7 +221,7 @@ impl History {
                 p.input.declaration().id,
                 width * height
             );
-            full(p);
+            full(p, self.region);
             return true;
         };
         let group = window.group;
@@ -233,10 +238,10 @@ impl History {
                 && b + image.grid[1] as i32 > y
         };
         let mut used = Usage::default();
-        let images = &mut self.0[group];
+        let images = &mut self.images[group];
         let mut candidates = images.iter().filter(overlaps).peekable();
         if candidates.peek().is_none() {
-            full(p);
+            full(p, self.region);
         } else if let Some(image) = candidates
             .clone()
             .find(|r| r.grid == grid && r.key.offset == [x, y] && r.owner == i)
@@ -301,9 +306,9 @@ impl History {
     }
 }
 
-fn full(p: &mut Producer) {
+fn full(p: &mut Producer, region: fn(usize, usize) -> PlaneRegion) {
     let [w, h] = p.input.extent().map(|v| v as usize);
-    let region = PlaneRegion::at_index(w, h, 0, 0);
+    let region = region(w, h);
     p.code.with_uniforms(&p.block).collapse_rows(
         region,
         Arc::make_mut(&mut p.samples).as_mut_slice(),

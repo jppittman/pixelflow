@@ -76,6 +76,12 @@ pub struct Uniform {
     decl: UniformDecl,
 }
 
+impl From<UniformDecl> for Uniform {
+    fn from(decl: UniformDecl) -> Self {
+        Self { decl }
+    }
+}
+
 impl Uniform {
     /// A new argument, holding `default` until a block binds it.
     ///

@@ -106,8 +106,8 @@ impl<R: Record> LatticeKernel<Cpu> for RecordKernel<R> {
 
     fn prepare(&self, grid: &Lattice) -> Self::Program {
         let extent = grid.extent;
-        let programs =
-            split(self).map(|name, kernel| Manifold::compile_output(kernel, extent, name));
+        let programs = split(self)
+            .map(|name, kernel| Manifold::compile_output(kernel, extent, name).scheduled(kernel));
         let mut seen = HashSet::new();
         let declared: Vec<_> = self
             .outputs

@@ -16,6 +16,9 @@ pub enum Domains {
     Spatial,
     /// Also accepts an immutable snapshot of each demanded index table.
     WithIndices,
+    /// Ordinal storage on a lattice whose origin is supplied at collapse.
+    /// The producer's second axis inherits the consumer's sampling origin.
+    LatticeIndices,
     /// Pixel inputs fixed for a particular page. The binder must give
     /// every spatial producer the corresponding coordinate snapshot.
     Paged([pixelflow_ir::arena::UniformIdentity; 3]),
@@ -196,6 +199,7 @@ fn ordinal(a: &mut ExprArena, root: ExprId) -> Option<ExprId> {
 
 /// A finite ordinal and the frame coordinates in its lexical scope.
 struct Domain {
+    sampling: Domains,
     index: u8,
     count: u32,
     extent: [u32; 2],
@@ -235,9 +239,10 @@ impl Grid {
     fn producer(
         self,
         source: pixelflow_ir::Term<'_>,
-        index: u8,
+        domain: &Domain,
         proof: &mut ExprArena,
     ) -> (Kernel, ExprId) {
+        let index = domain.index;
         let mut p = ExprArena::new();
         let root = p.splice_term(source);
         let x = p.push_var(0);
@@ -245,8 +250,13 @@ impl Grid {
         let mut undo = vec![(x, proof.push_var(index))];
         if let Some(axis) = self.axis {
             let y = p.push_var(1);
-            let half = p.push_const(0.5);
-            let center = p.push_binary(OpKind::Add, y, half);
+            let center = match domain.sampling {
+                Domains::LatticeIndices => y,
+                _ => {
+                    let half = p.push_const(0.5);
+                    p.push_binary(OpKind::Add, y, half)
+                }
+            };
             bind.push((axis, center));
             undo.push((center, proof.push_var(axis)));
         }
@@ -334,6 +344,7 @@ impl Domains {
             let index = header.fold().binder().var();
             let count = u32::try_from(range.len()).expect("index domain exceeds u32");
             let domain = Domain {
+                sampling: self,
                 index,
                 count,
                 extent: frame.extent,
@@ -383,7 +394,7 @@ impl Domains {
                 let mut proof = ExprArena::new();
                 let mut inverse = Vec::new();
                 for (id, grid) in cuts {
-                    let (candidate, original) = grid.producer(a.term(id), index, &mut proof);
+                    let (candidate, original) = grid.producer(a.term(id), &domain, &mut proof);
                     let (decl, producer) = shared
                         .entry((candidate.term().key(), count, grid.height))
                         .or_insert_with(|| {
@@ -466,6 +477,7 @@ mod tests {
     fn reject_inexact_addresses_and_unbound_dimensions() {
         let slot = pixelflow_ir::Binder::from_slot(0).unwrap().var();
         let domain = Domain {
+            sampling: Domains::WithIndices,
             index: slot,
             count: 2,
             extent: [1 << 23, (1 << 23) + 1],

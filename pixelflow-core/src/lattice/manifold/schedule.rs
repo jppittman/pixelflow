@@ -1,0 +1,249 @@
+//! A compiled field is valid at arbitrary origins. A finite table is valid
+//! only on its proven domain. Carry that distinction through collapse.
+use super::std::{self, sync::OnceLock};
+use super::{Arc, Kernel, Manifold, PlaneRegion};
+use crate::lattice::materialize::{Domains, Frame, Plan, Tables, platform_frame_model};
+use crate::{DiscreteManifold, IndexRange, Lattice, Uniform};
+use alloc::vec::Vec;
+
+// Repeated compilation of the same immutable, buffer-free field can
+// reuse its plan. Keep a single entry per compiling thread, never a
+// bound snapshot. Pointer equality is safe because the entry retains
+// its source kernel. A new binding always gets fresh OnceLocks.
+struct Recent {
+    field: Kernel,
+    slots: Vec<pixelflow_ir::arena::UniformDecl>,
+    extent: [u32; 2],
+    plan: Option<Arc<Indexed>>,
+}
+
+std::thread_local! {
+    static RECENT: core::cell::RefCell<Option<Recent>> = const { core::cell::RefCell::new(None) };
+}
+
+pub(super) enum Schedule {
+    Product(Arc<crate::lattice::quotient::Quotient>),
+    Indexed {
+        plan: Arc<Indexed>,
+        indices: OnceLock<Manifold>,
+        pixels: OnceLock<Manifold>,
+    },
+}
+
+pub(super) struct Indexed {
+    tables: Tables,
+    residual: Manifold,
+    args: Vec<Uniform>,
+}
+
+impl Schedule {
+    pub(super) fn rebound(&self) -> Arc<Self> {
+        Arc::new(match self {
+            Self::Product(p) => Self::Product(Arc::clone(p)),
+            Self::Indexed { plan, .. } => Self::Indexed {
+                plan: Arc::clone(plan),
+                indices: OnceLock::new(),
+                pixels: OnceLock::new(),
+            },
+        })
+    }
+}
+
+impl Manifold {
+    pub(super) fn scheduled(mut self, kernel: &Kernel) -> Self {
+        let [w, h] = self.extent;
+        if self.codes.parameters != 0 {
+            return self;
+        }
+        if h == 1 && self.uniforms().is_empty() {
+            let Ok(product) = Lattice::new(self.extent).once(kernel);
+            self.schedule = product.map(|p| Arc::new(Schedule::Product(Arc::new(p))));
+        } else if w > 1
+            && h > 1
+            && kernel.operations().has_reductions()
+            && let Some(plan) = self.prepared_indices(kernel)
+        {
+            self.schedule = Some(Arc::new(Schedule::Indexed {
+                plan,
+                indices: OnceLock::new(),
+                pixels: OnceLock::new(),
+            }));
+        }
+        self
+    }
+
+    fn prepared_indices(&self, kernel: &Kernel) -> Option<Arc<Indexed>> {
+        if !kernel.link_signature().expanded.buffers.is_empty() {
+            return self.index_plan(kernel).map(Arc::new);
+        }
+        let extent = self.extent;
+        if let Some(hit) = RECENT.with_borrow(|entry| {
+            let entry = entry.as_ref()?;
+            (entry.extent == extent
+                && entry.slots == self.uniforms()
+                && core::ptr::eq(entry.field.link_signature(), kernel.link_signature()))
+            .then(|| entry.plan.clone())
+        }) {
+            return hit;
+        }
+        let plan = self.index_plan(kernel).map(Arc::new);
+        RECENT.set(Some(Recent {
+            field: kernel.clone(),
+            slots: self.uniforms().to_vec(),
+            extent,
+            plan: plan.clone(),
+        }));
+        plan
+    }
+
+    fn index_plan(&self, kernel: &Kernel) -> Option<Indexed> {
+        let params: Vec<Uniform> = self.uniforms().iter().copied().map(Uniform::from).collect();
+        let model = platform_frame_model().focused("frame", kernel.term());
+        let ((field, decisions), _) = Plan::frame(
+            kernel,
+            Frame {
+                extent: self.extent,
+                varying: &params,
+                sampling: None,
+                frames: core::num::NonZeroU32::MIN,
+                model: &model,
+                domains: Domains::LatticeIndices,
+            },
+        )
+        .ok()?;
+        let tables = Tables::compile_with_search(&field, &decisions, &params);
+        if tables.size().0 == 0 {
+            return None;
+        }
+        let residual = Self::compile_output(&field, self.extent, "index residual");
+        // The direct image defines the public argument block. A stored
+        // alternative may discard a slot but cannot require a new one.
+        if residual
+            .uniforms()
+            .iter()
+            .any(|d| !self.uniforms().contains(d))
+        {
+            return None;
+        }
+        let args = params
+            .into_iter()
+            .filter(|u| residual.uniforms().contains(&u.decl()))
+            .collect();
+        Some(Indexed {
+            tables,
+            residual,
+            args,
+        })
+    }
+
+    pub(crate) fn product_on(&self, range: IndexRange) -> Option<DiscreteManifold> {
+        let Schedule::Product(plan) = self.schedule.as_deref()? else {
+            return None;
+        };
+        (range.x0() == 0
+            && range.y0() == 0
+            && [range.width(), range.rows()] == self.extent.map(|e| e as usize))
+        .then(|| plan.collapse(&[]))
+    }
+
+    pub(super) fn projected_on(&self, region: PlaneRegion) -> Option<&Manifold> {
+        let Schedule::Indexed {
+            plan,
+            indices,
+            pixels,
+        } = self.schedule.as_deref()?
+        else {
+            return None;
+        };
+        let (offset, snapshot, producer): (_, _, fn(usize, usize) -> PlaneRegion) =
+            match region.pixel_origin {
+                Some(xy) => (xy, pixels, PlaneRegion::ordinal_pixels),
+                None => {
+                    let [x, y] = region.origin;
+                    if x < 0. || y < 0. || x.fract() != 0. || y.fract() != 0. {
+                        return None;
+                    }
+                    ([x as usize, y as usize], indices, PlaneRegion::ordinal)
+                }
+            };
+        if offset[0].checked_add(region.width)? > self.extent[0] as usize
+            || offset[1].checked_add(region.rows)? > self.extent[1] as usize
+        {
+            return None;
+        }
+        Some(snapshot.get_or_init(|| {
+            let values = self
+                .uniforms
+                .values()
+                .unwrap_or_else(|open| panic!("Manifold: {open}"));
+            let inputs = plan.tables.clone().bind_at(values, producer);
+            let mut block = plan.residual.block();
+            for &u in &plan.args {
+                let slot = self
+                    .codes
+                    .link
+                    .offset(u.identity())
+                    .expect("linked argument");
+                block.set(u, values[slot]).expect("residual argument");
+            }
+            plan.residual.with_inputs(&inputs).with_uniforms(&block)
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integer_collapse_reuses_the_selected_tables_per_binding() {
+        let arg = Uniform::new(0.25);
+        let field = Kernel::sum_over(8, |i| {
+            let u = Kernel::x().add(i).add(&arg.kernel()).sin().sin().sin();
+            let v = Kernel::y().sub(i).sin().sin().sin();
+            u.mul(&v)
+        });
+        let grid = Lattice::new([64, 32]);
+        let code = grid.compile(&field);
+        let Some(Schedule::Indexed {
+            plan,
+            indices: snapshot,
+            pixels,
+        }) = code.schedule.as_deref()
+        else {
+            panic!("missing integer lattice plan");
+        };
+        assert_eq!(plan.tables.size(), (2, 8 * (64 + 32)));
+        assert!(snapshot.get().is_none());
+        let out = grid.collapse(&code);
+        assert!(snapshot.get().is_some());
+        assert!(pixels.get().is_none());
+        let mut row = [0.; 64];
+        code.collapse_rows(PlaneRegion::rows(64, 7, 1), &mut row, 64);
+        assert!(pixels.get().is_some());
+        for (x, got) in row.into_iter().enumerate() {
+            let want = code.eval_at(x as f32 + 0.5, 7.5);
+            assert!((got - want).abs() < 0.001, "{got} vs {want}");
+        }
+        assert_eq!(out.buffer(), grid.bake(&field).buffer());
+        let direct = Manifold::compile_output(&field, [64, 32], "reference");
+        for value in [0.25, 1.5] {
+            let bind = |p: &Manifold| {
+                let mut block = p.block();
+                block.set(arg, value).unwrap();
+                p.with_uniforms(&block)
+            };
+            let actual = bind(&code);
+            let expected = bind(&direct);
+            let test = grid.collapse(&actual);
+            let reference = grid.collapse(&expected);
+            for (got, want) in test.buffer().iter().zip(reference.buffer()) {
+                assert!((got - want).abs() < 0.001, "{got} vs {want}");
+            }
+            for (x, y) in [(0.5, 2.5), (70., 9.), (-1., 0.)] {
+                assert_eq!(actual.eval_at(x, y), expected.eval_at(x, y));
+            }
+        }
+        assert_eq!(out.buffer(), grid.collapse(&code).buffer());
+    }
+}

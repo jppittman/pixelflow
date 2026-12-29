@@ -384,6 +384,16 @@ impl Tables {
     /// Fails if a producer rejects one of its declared frame arguments.
     #[must_use]
     pub fn bind(&mut self, values: &[f32]) -> Vec<DiscreteArgument> {
+        self.bind_at(values, PlaneRegion::ordinal)
+    }
+
+    /// The first axis of a projected table always samples integer ordinals.
+    /// Only the second axis inherits the consumer's spatial sampling origin.
+    pub(crate) fn bind_at(
+        &mut self,
+        values: &[f32],
+        region: fn(usize, usize) -> PlaneRegion,
+    ) -> Vec<DiscreteArgument> {
         if self.0.is_empty() {
             return Vec::new();
         }
@@ -395,7 +405,7 @@ impl Tables {
         if trace {
             std::eprintln!("TABLE_BIND {}", self.0.len());
         }
-        let mut history = resident::History::before(self);
+        let mut history = resident::History::before(self, region);
         self.0
             .iter_mut()
             .enumerate()

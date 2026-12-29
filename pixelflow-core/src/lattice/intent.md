@@ -3,6 +3,9 @@
 **Is.** [Core’s](../../intent.md) finite domain, compiled demand and resulting function on that domain, with `index(collapse(f)) = f` at each valid index.
 
 ## Owns
+- The [CPU schedule](manifold/schedule.rs) belongs to a compiled manifold.
+  A nonempty bake compiles and collapses it. Index and pixel-center requests
+  share one plan and keep separate samples per uniform binding.
 - [Closed program layouts](manifold/cache/layout/archive.rs) keep captures,
   shared planes, [demand windows](materialize/window/archive.rs), [index slots](materialize/indices/archive.rs)
   and exact row shapes together. [The manifest](manifold/archive.rs)
@@ -22,7 +25,7 @@
 - [`Manifold`](manifold.rs) holds a compiled program and the shapes it can run. `compile_regions` prepares known shapes. A new band may compile on first use. [Uniforms](uniform.rs) and table declarations identify inputs across rebinding.
 - [Materialization](materialize.rs) selects producer grids and guarded reuse. `Plan::frame` supplies both projected and authorized filtered recipes to one [storage extraction](../../../pixelflow-search/src/egraph/extract/storage.rs).
   A selected lookup may live beneath a named call. Inspect the expanded ABI. The quotation and repeated-call interfaces carry the same [model](../../../pixelflow-search/src/egraph/decision.rs) into estimates and the resident index.
-  [PlaneCache](manifold/cache.rs) supplies producers as discrete inputs. [Index tables](materialize/indices.rs) attach the selected one-dimensional
+  [PlaneCache](manifold/cache.rs) supplies producers as discrete inputs. [Index tables](materialize/indices.rs) attach the selected ordinal and mixed-axis
   projections to that same directory. The [cofactor pullback](../../../pixelflow-search/src/runtime/tiles/cofactor.rs) restricts demand only where every reader permits it. Keep an immutable
   snapshot per queued frame and keep frame arguments out of the static cache. Under an explicit frame policy, keep named applications visible through `Manifold::compile_pixel_bands_with_search`. Pass the same policy to
   tile selection, full and tail row entries and later shape requests. `Decisions::prepare_shared_with_search` and `Tables::compile_with_search` compile spatial and index producers with the model captured by the frame.

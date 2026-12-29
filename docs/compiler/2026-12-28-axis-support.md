@@ -30,5 +30,22 @@ Each recipe is closed before it can become a kernel. Substituting its
 inputs back must recover the normalized source. An inner fold remains a
 scope boundary. A shadowed slot cannot justify rewriting a different binder.
 
+## Compilation and collapse
+
+On the CPU a nonempty lattice bakes a field by compiling it and collapsing
+the returned manifold. Compilation selects any one-dimensional product or
+index tables. An empty lattice preserves its extent and needs no code.
+
+The frame planner can assume pixel centers. A plain manifold instead learns
+the origin at collapse. Its projected table uses integer ordinals on the
+first axis. On the second axis the producer starts at zero for index samples
+and one half for pixel samples. Each uniform binding keeps a separate lazy
+snapshot for each origin. Bands share the snapshot. Arbitrary points and
+regions outside the proven rectangle use the unrestricted compiled field.
+
+The compiling thread keeps the last buffer-free reduction plan for the same
+immutable kernel, extent and argument layout. Recompilation creates fresh
+snapshot slots. Changing bindings cannot reuse the last frame's samples.
+
 See [the operation matrix](2026-12-22-expression-cost-is-a-matrix.md)
 and [the compiler paths](../COMPILER_PATHS.md).

@@ -7,7 +7,7 @@ impl ProductBackend for Cpu {
     type Error = core::convert::Infallible;
     const RATES: Rates = crate::raster::PRODUCT_RATES;
     fn stage(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Manifold, Self::Error> {
-        Ok(self.compile(kernel, extent))
+        Ok(Manifold::compile_output(kernel, extent, "product stage"))
     }
 }
 
@@ -159,10 +159,6 @@ impl Lattice {
             let [ex, ey] = self.extent.map(|e| e as usize);
             return DiscreteManifold::new(Vec::new(), ex, ey);
         }
-        let Ok(product) = self.once(kernel);
-        if let Some(plan) = product {
-            return plan.collapse(&[]);
-        }
         self.collapse(&self.compile(kernel))
     }
 }
@@ -190,6 +186,9 @@ impl IndexRange {
     }
 
     fn tabulate(self, program: &Manifold) -> DiscreteManifold {
+        if let Some(output) = program.product_on(self) {
+            return output;
+        }
         let len = self
             .width()
             .checked_mul(self.rows())
