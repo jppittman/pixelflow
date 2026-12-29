@@ -13,7 +13,7 @@ use super::cocoa::{make_nsstring, nsstring_to_string};
 use crate::api::public::{AudioDevice, SinkDescriptor};
 use crate::audio::timeline::Moment;
 use crate::audio::{AudioTarget, NotANumber};
-use crate::display::messages::Surface;
+use crate::display::messages::AudioFormat;
 use crate::error::RuntimeError;
 use std::ffi::c_void;
 use std::num::NonZeroU32;
@@ -549,7 +549,7 @@ impl Drop for Queue {
 pub struct MacAudioSink {
     events: Arc<Events>,
     thread: Option<JoinHandle<()>>,
-    surface: Surface,
+    format: AudioFormat,
 }
 
 impl MacAudioSink {
@@ -599,19 +599,12 @@ impl MacAudioSink {
         Ok(Self {
             events,
             thread: Some(thread),
-            surface: Surface {
-                id,
-                width_px: FRAMES as u32,
-                height_px: CHANNELS as u32,
-                frame_width: FRAMES as u32,
-                frame_height: CHANNELS as u32,
-                scale: f64::from(RATE.get()),
-            },
+            format: AudioFormat::new(FRAMES as u32, CHANNELS as u32, RATE),
         })
     }
 
-    pub fn surface(&self) -> Surface {
-        self.surface
+    pub fn format(&self) -> AudioFormat {
+        self.format
     }
 }
 
