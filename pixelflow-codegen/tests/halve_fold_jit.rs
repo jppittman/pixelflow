@@ -47,13 +47,13 @@ use pixelflow_search::egraph::native::{
 /// What a loop costs [`LoopsCostMore`] beyond the latency prior: more than any
 /// chain these tests build, so a class that holds both a `Reduce` and a chain
 /// always extracts the chain.
-const LOOP_PENALTY: usize = 1 << 24;
+const LOOP_PENALTY: u64 = 1 << 24;
 
 /// The latency prior, with every `Reduce` priced out.
 struct LoopsCostMore(CostModel);
 
 impl CostFunction for LoopsCostMore {
-    fn node_cost(&self, node: CostNode<'_>) -> usize {
+    fn node_cost(&self, node: CostNode<'_>) -> u64 {
         let own = self.0.node_cost(node);
         if node.fold().is_some() {
             own.saturating_add(LOOP_PENALTY)

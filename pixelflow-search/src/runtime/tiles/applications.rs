@@ -232,7 +232,7 @@ impl Prices<'_> {
         caller: Term<'_>,
         links: &BTreeMap<KernelKey, (ExprArena, ExprId)>,
         shape: LatticeShape,
-    ) -> Vec<(KernelKey, usize)> {
+    ) -> Vec<(KernelKey, u64)> {
         let mut pool = ExprArena::new();
         let roots: Vec<_> = caller
             .node()
@@ -276,10 +276,7 @@ impl Prices<'_> {
             }
             if shared {
                 price = price.div_ceil(u128::from(shape.evals(measured.scope(root))));
-                updates.push((
-                    key,
-                    usize::try_from(price.min(usize::MAX as u128)).expect("bounded held price"),
-                ));
+                updates.push((key, u64::try_from(price).unwrap_or(u64::MAX)));
             }
         }
         updates
@@ -1484,11 +1481,9 @@ fn search_with(
                     let per_visit = work
                         .div_ceil(u128::from(shape.evals(scope)))
                         .saturating_add(u128::from(contract.call_overhead));
-                    prices.calls.insert(
-                        key,
-                        usize::try_from(per_visit.min(usize::MAX as u128))
-                            .expect("bounded call price"),
-                    );
+                    prices
+                        .calls
+                        .insert(key, u64::try_from(per_visit).unwrap_or(u64::MAX));
                     contract_profiles.insert(
                         key,
                         (
@@ -1563,10 +1558,9 @@ fn search_with(
                 // a nest whose projected work exceeds the model's range.
                 // The DP multiplies a leaf's unit cost by its frequency.
                 let price = work.div_ceil(u128::from(shape.evals(scope)));
-                prices.calls.insert(
-                    key,
-                    usize::try_from(price.min(usize::MAX as u128)).expect("bounded call price"),
-                );
+                prices
+                    .calls
+                    .insert(key, u64::try_from(price).unwrap_or(u64::MAX));
                 links.insert(key, (body, result));
             }
             let (mut out, r) = if let Some(obtained) = &obtained {
@@ -2495,9 +2489,9 @@ mod tests {
         let entry = plane.push_gather(slot, x, zero);
         let read = Kernel::from_parts(plane, entry);
         let c = CostModel::latency_prior();
-        let body = c.cost(OpKind::Add) + c.cost(OpKind::Abs);
+        let body = (c.cost(OpKind::Add) + c.cost(OpKind::Abs)) as u64;
         let direct = c.fold_cost(art.root().fold_header().fold(), 8, body);
-        let saving = 8 * (direct - c.cost(OpKind::Gather)) as u128;
+        let saving = 8 * u128::from(direct - c.cost(OpKind::Gather) as u64);
         let sampled = |setup| {
             repeated(field.term(), [32, 8], |_, _, _| {
                 Some(Bake {

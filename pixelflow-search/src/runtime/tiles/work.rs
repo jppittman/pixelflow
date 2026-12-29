@@ -613,16 +613,16 @@ mod tests {
         let c = CostModel::latency_prior();
         let row = Kernel::y().sin();
         let sum = Kernel::sum_over(7, |i| Kernel::x().mul(i).add(&row));
-        let body = c.cost(OpKind::Mul) + c.cost(OpKind::Add);
+        let body = (c.cost(OpKind::Mul) + c.cost(OpKind::Add)) as u64;
         let price = c.fold_cost(sum.root().fold_header().fold(), 7, body);
         let grid = [31, 3];
-        let expected = 3 * c.cost(OpKind::Sin) + 31 * 3 * (price + 1);
-        assert_eq!(tabulation_cost(&sum, grid), expected as u128);
+        let expected = 3 * c.cost(OpKind::Sin) as u64 + 31 * 3 * (price + 1);
+        assert_eq!(tabulation_cost(&sum, grid), u128::from(expected));
         // Composition can duplicate the layout, but the extra use of
         // the same row contributes only a per-pixel addition.
         assert_eq!(
             tabulation_cost(&sum.add(&row), grid),
-            (expected + 31 * 3 * c.cost(OpKind::Add)) as u128
+            u128::from(expected + 31 * 3 * c.cost(OpKind::Add) as u64)
         );
     }
 
@@ -632,11 +632,11 @@ mod tests {
         let fixed = Kernel::y().sin();
         let sum = Kernel::sum_over(5, |i| fixed.add(i).abs());
         let field = sum.add(&fixed);
-        let body = c.cost(OpKind::Add) + c.cost(OpKind::Abs);
+        let body = (c.cost(OpKind::Add) + c.cost(OpKind::Abs)) as u64;
         let loop_price = c.fold_cost(sum.root().fold_header().fold(), 5, body);
         assert_eq!(
             measure(&field, &c),
-            3 * (c.cost(OpKind::Sin) + loop_price + c.cost(OpKind::Add)) as u128
+            3 * u128::from(c.cost(OpKind::Sin) as u64 + loop_price + c.cost(OpKind::Add) as u64)
         );
     }
 
@@ -646,16 +646,16 @@ mod tests {
         let body = |i: &Kernel| Kernel::x().add(i).abs();
         let first = Kernel::sum_over(3, body);
         let second = Kernel::sum_over(5, body);
-        let inner = c.cost(OpKind::Add) + c.cost(OpKind::Abs);
+        let inner = (c.cost(OpKind::Add) + c.cost(OpKind::Abs)) as u64;
         let price = |k: &Kernel, t| c.fold_cost(k.root().fold_header().fold(), t, inner);
-        let plus = c.cost(OpKind::Add);
+        let plus = c.cost(OpKind::Add) as u64;
         assert_eq!(
             measure(&first.add(&second), &c),
-            21 * (price(&first, 3) + price(&second, 5) + plus) as u128
+            21 * u128::from(price(&first, 3) + price(&second, 5) + plus)
         );
         assert_eq!(
             measure(&first.add(&first), &c),
-            21 * (price(&first, 3) + plus) as u128
+            21 * u128::from(price(&first, 3) + plus)
         );
     }
 
@@ -667,9 +667,9 @@ mod tests {
             Kernel::sum_over(5, |j| a.mul(j)).add(&a)
         });
         let fold = k.root().fold_header().fold();
-        let inner = c.fold_cost(fold, 5, c.cost(OpKind::Mul));
-        let outer = c.fold_cost(fold, 3, 2 * c.cost(OpKind::Add) + inner);
-        assert_eq!(measure(&k, &c), 21 * outer as u128);
+        let inner = c.fold_cost(fold, 5, c.cost(OpKind::Mul) as u64);
+        let outer = c.fold_cost(fold, 3, 2 * c.cost(OpKind::Add) as u64 + inner);
+        assert_eq!(measure(&k, &c), 21 * u128::from(outer));
     }
 
     #[test]
