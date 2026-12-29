@@ -2,10 +2,11 @@
 //! (`Channel`, `Byte`, `RgbaBytes`, `channel_from_byte`, `channel_to_byte`).
 
 use pixelflow_core::{Bits, Cost, Kernel, Lattice, contraction, inner_product};
-use pixelflow_graphics::Rgba8;
 use pixelflow_graphics::colors::{
-    Byte, Channel, Rgba, RgbaBytes, channel_from_byte, channel_to_byte,
+    Byte, Channel, Rgba, RgbaBytes, channel_from_byte, channel_to_byte, normalize_byte,
+    quantize_channel,
 };
+use pixelflow_graphics::{Bgra8, Pixel, Rgba8};
 
 #[test]
 fn rgba_bytes_packs_to_four_u8_lanes_and_round_trips() {
@@ -26,18 +27,52 @@ fn rgba_bytes_packs_to_four_u8_lanes_and_round_trips() {
 }
 
 #[test]
-fn certified_channel_conversions_stay_within_half_step() {
-    for b in [0usize, 1, 64, 127, 128, 254, 255] {
-        let c = Lattice::eval_at(&channel_from_byte(b), 0.0, 0.0);
-        let expected = b as f32 / 255.0;
+fn certified_channel_conversions_accept_named_types_and_round_trip_all_256() {
+    for b in 0u8..=255 {
+        let byte = Byte::of(b);
+        let c = Lattice::eval_at(&channel_from_byte(byte), 0.0, 0.0);
+        let expected = normalize_byte(byte).get();
         assert!(
             (c - expected).abs() <= 1.0 / 510.0,
             "channel_from_byte({b}) = {c}, expected {expected}"
         );
-        let q = Lattice::eval_at(&channel_to_byte(c), 0.0, 0.0);
+        let chan = Channel::clamp(c);
+        let q = Lattice::eval_at(&channel_to_byte(chan), 0.0, 0.0);
         assert!(
-            (q - b as f32).abs() <= 0.5,
+            (q - f32::from(b)).abs() <= 0.5,
             "channel_to_byte({c}) = {q}, expected {b}"
+        );
+        assert_eq!(quantize_channel(normalize_byte(byte)), byte);
+    }
+}
+
+#[test]
+fn rgba_and_bgra_packing_agree_on_off_grid_and_ties() {
+    // 0.25 * 255 = 63.75 -> nearest-even is 64 (within half a step; truncation would be 63).
+    // Exact half-integer ties: 0.5/255 -> 0, 1.5/255 -> 2, 2.5/255 -> 2.
+    let cases = [
+        (
+            0.25f32,
+            0.5 / 255.0,
+            1.5 / 255.0,
+            2.5 / 255.0,
+            [64, 0, 2, 2],
+        ),
+        (0.0, 0.5, 1.0, 0.75, [0, 128, 255, 191]),
+    ];
+    for (r, g, b, a, want) in cases {
+        let color = Rgba::new(r, g, b, a);
+        let rgba_frame = Lattice::frame(4, 1).bake(&color.packed_for::<Rgba8>());
+        let bgra_frame = Lattice::frame(4, 1).bake(&color.packed_for::<Bgra8>());
+        let host_rgba = Rgba8::from_rgba(r, g, b, a);
+        let host_bgra = Bgra8::from_rgba(r, g, b, a);
+
+        assert_eq!(rgba_frame.buffer()[0].to_bits(), host_rgba.to_u32());
+        assert_eq!(rgba_frame.buffer()[0].to_bits().to_le_bytes(), want);
+        assert_eq!(bgra_frame.buffer()[0].to_bits(), host_bgra.to_u32());
+        assert_eq!(
+            bgra_frame.buffer()[0].to_bits().to_le_bytes(),
+            [want[2], want[1], want[0], want[3]]
         );
     }
 }

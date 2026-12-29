@@ -842,21 +842,35 @@ fn contracted(
     let mut frame = Vec::new();
     for (i, (param, domain)) in entry.params.iter().zip(&req.inputs).enumerate() {
         let x = &param.name;
-        let (guard, value, admits) = match *domain {
-            Domain::Real([lo, hi]) => (
-                quote!((#lo..=#hi).contains(&#x)),
-                quote!(#x),
-                Admits::Within([lo, hi]),
-            ),
-            Domain::Count([lo, hi]) => (
-                quote!((#lo as usize..=#hi as usize).contains(&#x)),
-                quote!(#x as f32),
-                Admits::Count([lo, hi]),
-            ),
+        let is_named_refinement = analyzed.def.refinement_named(&param.ty).is_some();
+        let (value, admits) = match *domain {
+            Domain::Real([lo, hi]) => {
+                if is_named_refinement {
+                    (quote!(f32::from(#x)), Admits::Within([lo, hi]))
+                } else {
+                    guards.push(quote!(
+                        ::core::assert!(
+                            (#lo..=#hi).contains(&#x),
+                            concat!("outside input domain: ", stringify!(#x))
+                        );
+                    ));
+                    (quote!(#x), Admits::Within([lo, hi]))
+                }
+            }
+            Domain::Count([lo, hi]) => {
+                if is_named_refinement {
+                    (quote!(f32::from(#x)), Admits::Count([lo, hi]))
+                } else {
+                    guards.push(quote!(
+                        ::core::assert!(
+                            (#lo as usize..=#hi as usize).contains(&#x),
+                            concat!("outside input domain: ", stringify!(#x))
+                        );
+                    ));
+                    (quote!(#x as f32), Admits::Count([lo, hi]))
+                }
+            }
         };
-        guards.push(
-            quote!(::core::assert!(#guard,concat!("outside input domain: ",stringify!(#x)));),
-        );
         args.push(value);
         if i >= req.scheduled {
             frame.push(Scalar::Param(x.clone(), admits));

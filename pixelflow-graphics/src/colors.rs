@@ -36,13 +36,40 @@ pixelflow_compiler::kernel! {
     }
 
     fn byte(value: f32) -> u32 {
-        (value * 255.0).clamp(0.0, 255.0).trunc_to_int()
+        (value.clamp(0.0, 1.0) * 255.0).round().trunc_to_int()
     }
 
     /// Pack normalized channels in physical byte order, low byte first.
     pub fn ColorCube(r: f32, g: f32, b: f32, a: f32) -> u32 {
         byte(r) | (byte(g) << 8) | (byte(b) << 16) | (byte(a) << 24)
     }
+}
+
+/// Single quantization policy: nearest-even half-step quantization from a
+/// normalized [`Channel`] in `[0, 1]` to an 8-bit [`Byte`] in `0..=255`.
+/// Matches [`ColorCube`]'s `round().trunc_to_int()` bit-for-bit.
+#[inline]
+#[must_use]
+pub fn quantize_channel(c: Channel) -> Byte {
+    Byte::of((c.get() * 255.0).round_ties_even() as u8)
+}
+
+/// Clamp a possibly out-of-range float to `[0, 1]` (mapping NaN to `0`) and
+/// quantize via [`quantize_channel`].
+#[inline]
+#[must_use]
+pub fn quantize_clamped(value: f32) -> Byte {
+    if value.is_nan() {
+        return Byte::of(0);
+    }
+    quantize_channel(Channel::clamp(value))
+}
+
+/// Single host normalization from an 8-bit [`Byte`] to a [`Channel`] in `[0, 1]`.
+#[inline]
+#[must_use]
+pub fn normalize_byte(b: Byte) -> Channel {
+    Channel::of(f32::from(b) / 255.0)
 }
 
 /// Pack logical RGBA fields for a particular pixel format.
@@ -134,7 +161,7 @@ impl Rgba {
     /// A constant color from a compiler-packed [`RgbaBytes`] record.
     #[must_use]
     pub fn from_bytes(bytes: RgbaBytes) -> Self {
-        Self::from([bytes.r, bytes.g, bytes.b, bytes.a].map(|c| k(f32::from(c) / 255.)))
+        Self::from([bytes.r, bytes.g, bytes.b, bytes.a].map(|c| k(normalize_byte(c).get())))
     }
 
     /// Transparent black, also the identity for premultiplied source-over.
@@ -495,9 +522,9 @@ mod tests {
         assert_eq!(baked[0], [0x12, 0x34, 0x56, 0x78]);
 
         // Certified channel_from_byte / channel_to_byte kernels stay within half an 8-bit step.
-        let c = Lattice::eval_at(&channel_from_byte(128), 0.0, 0.0);
+        let c = Lattice::eval_at(&channel_from_byte(Byte::of(128)), 0.0, 0.0);
         assert!((c - 128.0 / 255.0).abs() <= 1.0 / 510.0);
-        let q = Lattice::eval_at(&channel_to_byte(c), 0.0, 0.0);
+        let q = Lattice::eval_at(&channel_to_byte(Channel::of(c)), 0.0, 0.0);
         assert!((q - 128.0).abs() <= 0.5);
     }
 }

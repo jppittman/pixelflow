@@ -9,7 +9,6 @@ pub use and_or::Interval;
 pub mod anytime;
 pub mod candidate;
 pub(crate) mod cost;
-#[cfg(test)]
 pub(crate) mod cost_vector;
 pub mod decision;
 pub(crate) mod decomposition;
@@ -18,7 +17,6 @@ pub(crate) use decomposition::decomposition_rules;
 pub(crate) mod enclosure;
 pub(crate) use enclosure::enclosure_rules;
 pub(crate) mod extract;
-#[cfg(test)]
 pub(crate) mod factor;
 pub mod fold_rules;
 mod graph;

@@ -4,7 +4,7 @@
 use pixelflow_ir::{
     Binder, Bound, ExprArena, ExprData, ExprId, KnownRange, Lit, Node, OpKind as O,
     dyadic::Dyadic,
-    requirement::{Domain, Requirement, Signedness},
+    requirement::{Domain, PackedWidth, Requirement, Signedness},
 };
 use std::collections::BTreeMap;
 
@@ -48,34 +48,34 @@ impl Selection {
         if !matches!(self.encoding, Encoding::Fixed { fractional_bits: 0 }) {
             return None;
         }
-        let bits = match self.signedness {
+        let width = match self.signedness {
             Signedness::Unsigned => {
                 if self.max_magnitude <= 1 {
-                    1
+                    PackedWidth::Bits1
                 } else if self.max_magnitude <= 15 {
-                    4
+                    PackedWidth::Bits4
                 } else if self.max_magnitude <= 255 {
-                    8
+                    PackedWidth::Bits8
                 } else if self.max_magnitude <= 65_535 {
-                    16
+                    PackedWidth::Bits16
                 } else {
                     return None;
                 }
             }
             Signedness::Signed => {
                 if self.max_magnitude <= 7 {
-                    4
+                    PackedWidth::Bits4
                 } else if self.max_magnitude <= 127 {
-                    8
+                    PackedWidth::Bits8
                 } else if self.max_magnitude <= 32_767 {
-                    16
+                    PackedWidth::Bits16
                 } else {
                     return None;
                 }
             }
         };
         Some(Encoding::Packed {
-            bits,
+            width,
             signedness: self.signedness,
         })
     }
@@ -488,16 +488,16 @@ fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Sele
     if u128::from(err) * u128::from(den.get()) > u128::from(num) << (x.frac + 1) {
         return Err("absolute error bound exceeded");
     }
-    let root = decode(&mut a, x.id, x.frac);
     let all_unsigned = req.inputs.iter().all(|d| match *d {
         Domain::Count(_) => true,
         Domain::Real([lo, _]) => lo >= 0.0,
-    }) && src.dag().iter().all(|n| match n.get() {
+    }) && src.at(root).descendants().all(|n| match n.get() {
         ExprData::Op(O::Sub | O::Neg) => false,
         ExprData::Const(Lit::Real(v)) => *v >= 0.0,
         ExprData::Const(Lit::Int(v)) => *v >= 0,
         _ => true,
     });
+    let root = decode(&mut a, x.id, x.frac);
     let signedness = if all_unsigned {
         Signedness::Unsigned
     } else {
@@ -660,7 +660,7 @@ pub fn defer(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<(ExprAr
         if seen.insert(id) {
             kids.push(id);
             alternatives.push(Certificate {
-                encoding: c.packed_encoding().unwrap_or(c.encoding),
+                encoding: c.encoding,
                 error: c.error,
             });
         }
@@ -707,6 +707,7 @@ fn candidates(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<Vec<Se
     let mut legal: Vec<_> = native(src, root, req)
         .into_iter()
         .chain(transfer::guarded_power(src, root, req))
+        .chain(packed_projection_candidate(src, root, req))
         .collect();
     let mut failure = None;
     let has_fractional_inputs = req.inputs.iter().any(|d| matches!(d, Domain::Real(_)))
@@ -770,7 +771,6 @@ fn candidates(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<Vec<Se
 /// One basis term of a [`crate::egraph::decomposition::Projection`] handed to
 /// lower-level representation selection: the basis expression, its proven
 /// [`crate::egraph::enclosure::Enclosure`], and its projection weight.
-#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct ProjectionTerm {
     pub(crate) kernel: pixelflow_ir::Kernel,
@@ -778,9 +778,127 @@ pub(crate) struct ProjectionTerm {
     pub(crate) weight: f64,
 }
 
+/// Extract an exact integer linear combination `bias + Σ w_i * uniform_i` from
+/// `src.at(root)` and, when 2..=4 bounded integer inputs fit in packed 8-bit
+/// lanes, construct a real `UDot`/`IDot`/`UIDot` candidate competing on price.
+fn packed_projection_candidate(
+    src: &ExprArena,
+    root: ExprId,
+    req: &Requirement,
+) -> Option<Selection> {
+    use crate::egraph::enclosure::Enclosure;
+
+    struct LinearAcc {
+        terms: BTreeMap<usize, f64>,
+        bias: f64,
+    }
+
+    fn collect_linear(node: Term<'_>, scale: f64, acc: &mut LinearAcc) -> bool {
+        match *node {
+            ExprData::Const(Lit::Real(v)) if v.is_finite() => {
+                acc.bias += scale * f64::from(v);
+                true
+            }
+            ExprData::Uniform(slot) => {
+                *acc.terms.entry(slot.0 as usize).or_insert(0.0) += scale;
+                true
+            }
+            ExprData::Op(O::Add) => {
+                let kids: Vec<_> = node.children().collect();
+                kids.len() == 2
+                    && collect_linear(kids[0], scale, acc)
+                    && collect_linear(kids[1], scale, acc)
+            }
+            ExprData::Op(O::Sub) => {
+                let kids: Vec<_> = node.children().collect();
+                kids.len() == 2
+                    && collect_linear(kids[0], scale, acc)
+                    && collect_linear(kids[1], -scale, acc)
+            }
+            ExprData::Op(O::Neg) => {
+                let kids: Vec<_> = node.children().collect();
+                kids.len() == 1 && collect_linear(kids[0], -scale, acc)
+            }
+            ExprData::Op(O::Mul) => {
+                let kids: Vec<_> = node.children().collect();
+                if kids.len() != 2 {
+                    return false;
+                }
+                match (kids[0].get(), kids[1].get()) {
+                    (ExprData::Const(Lit::Real(c)), _) if c.is_finite() => {
+                        collect_linear(kids[1], scale * f64::from(*c), acc)
+                    }
+                    (_, ExprData::Const(Lit::Real(c))) if c.is_finite() => {
+                        collect_linear(kids[0], scale * f64::from(*c), acc)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    let mut acc = LinearAcc {
+        terms: BTreeMap::new(),
+        bias: 0.0,
+    };
+    if !collect_linear(src.at(root), 1.0, &mut acc) {
+        return None;
+    }
+    let LinearAcc {
+        terms: mut linear,
+        bias,
+    } = acc;
+    linear.retain(|_, w| *w != 0.0);
+    if !(2..=4).contains(&linear.len()) || !bias.is_finite() || bias.fract() != 0.0 {
+        return None;
+    }
+
+    let mut proj_terms = Vec::with_capacity(linear.len());
+    let mut max_magnitude = bias.abs() as u64;
+    for (slot, weight) in linear {
+        let Domain::Count([lo, hi]) = *req.inputs.get(slot)? else {
+            return None;
+        };
+        let mut a = ExprArena::new();
+        let mut target_slot = None;
+        for (i, &u) in src.uniforms().iter().enumerate() {
+            let declared = a.declare_uniform(u);
+            if i == slot {
+                target_slot = Some(declared);
+            }
+        }
+        let u_id = a.push_uniform(target_slot?);
+        max_magnitude =
+            max_magnitude.saturating_add(u64::from(hi).saturating_mul(weight.abs() as u64));
+        proj_terms.push(ProjectionTerm {
+            kernel: pixelflow_ir::Kernel::from_parts(a, u_id),
+            enclosure: Enclosure::integer(f64::from(lo), f64::from(hi)),
+            weight,
+        });
+    }
+
+    let (encoding, kernel) = lower_projection(bias, &proj_terms);
+    let Encoding::Packed { signedness, .. } = encoding else {
+        return None;
+    };
+    let mut arena = ExprArena::new();
+    for &u in src.uniforms() {
+        arena.declare_uniform(u);
+    }
+    let out_root = arena.splice_term(kernel.term());
+    Some(Selection {
+        arena,
+        root: out_root,
+        encoding,
+        error: (0, 1),
+        max_magnitude,
+        signedness,
+    })
+}
+
 /// Lower a linear projection `bias + Σ term.weight * term.kernel` using the
 /// proven [`crate::egraph::enclosure::Enclosure`] on each basis leaf.
-#[cfg(test)]
 #[must_use]
 pub(crate) fn lower_projection(
     bias: f64,
@@ -848,7 +966,7 @@ pub(crate) fn lower_projection(
                 let (pv, pw) = pack(false, false);
                 Some((
                     Encoding::Packed {
-                        bits: 8,
+                        width: PackedWidth::Bits8,
                         signedness: Signedness::Unsigned,
                     },
                     inner_product::<DotUnsigned>(1, |_| pv, |_| pw),
@@ -857,7 +975,7 @@ pub(crate) fn lower_projection(
                 let (pv, pw) = pack(true, true);
                 Some((
                     Encoding::Packed {
-                        bits: 8,
+                        width: PackedWidth::Bits8,
                         signedness: Signedness::Signed,
                     },
                     inner_product::<DotSigned>(1, |_| pv, |_| pw),
@@ -866,7 +984,7 @@ pub(crate) fn lower_projection(
                 let (pv, pw) = pack(false, true);
                 Some((
                     Encoding::Packed {
-                        bits: 8,
+                        width: PackedWidth::Bits8,
                         signedness: Signedness::Signed,
                     },
                     inner_product::<DotUnsignedSigned>(1, |_| pv, |_| pw),
@@ -875,7 +993,7 @@ pub(crate) fn lower_projection(
                 let (pv, pw) = pack(true, false);
                 Some((
                     Encoding::Packed {
-                        bits: 8,
+                        width: PackedWidth::Bits8,
                         signedness: Signedness::Signed,
                     },
                     inner_product::<DotUnsignedSigned>(1, |_| pw, |_| pv),
@@ -1004,41 +1122,117 @@ mod tests {
     }
 
     #[test]
-    fn defer_certifies_nibble_and_u8_packed_encodings_from_range_bounds() {
+    fn packed_encoding_stays_distinct_from_fixed_and_ignores_unreachable_negatives() {
         let mut a = ExprArena::new();
         let slot = a.declare_uniform(UniformDecl {
             id: UniformIdentity::mint(),
             default: None,
         });
         let x = a.push_uniform(slot);
+        // Unreachable negative literal must NOT flip reachable `x + x` to Signed.
+        let _unreachable_neg = a.push_const(-5.0);
         let sum = a.push_binary(O::Add, x, x);
 
-        let inspect = |hi: u32| {
-            let req = Requirement {
-                inputs: vec![Domain::Count([0, hi])],
-                scheduled: 0,
-                abs_error: (1, 1.try_into().unwrap()),
-            };
-            let (arena, root) = defer(&a, sum, &req).unwrap();
-            let ExprData::Precision(p) = arena.at(root).get() else {
-                panic!("expected Precision node");
-            };
+        let req = Requirement {
+            inputs: vec![Domain::Count([0, 120])],
+            scheduled: 0,
+            abs_error: (1, 1.try_into().unwrap()),
+        };
+        let sel = select_with(&a, sum, &req, |op| op.default_cost()).unwrap();
+        assert_eq!(sel.signedness, Signedness::Unsigned);
+        assert_eq!(
+            sel.packed_encoding(),
+            Some(Encoding::Packed {
+                width: PackedWidth::Bits8,
+                signedness: Signedness::Unsigned,
+            })
+        );
+        // `defer` records the actual implementation encoding (`Fixed`), NOT `Packed`,
+        // unless a packed dot-product implementation was actually lowered.
+        let (arena, root) = defer(&a, sum, &req).unwrap();
+        let ExprData::Precision(p) = arena.at(root).get() else {
+            panic!("expected Precision node");
+        };
+        assert!(
             p.alternatives
                 .iter()
-                .map(|c| c.encoding)
-                .collect::<Vec<_>>()
+                .all(|c| !matches!(c.encoding, Encoding::Packed { .. })),
+            "range-only Fixed candidate must not be mislabeled as Packed"
+        );
+    }
+
+    #[test]
+    fn ordinary_luma_54r_184g_18b_competes_between_packed_udot_and_fallback_by_cost() {
+        let mut a = ExprArena::new();
+        let r_slot = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let g_slot = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let b_slot = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let (r, g, b) = (
+            a.push_uniform(r_slot),
+            a.push_uniform(g_slot),
+            a.push_uniform(b_slot),
+        );
+        let c54 = a.push_const(54.0);
+        let c184 = a.push_const(184.0);
+        let c18 = a.push_const(18.0);
+        let t1 = a.push_binary(O::Mul, c54, r);
+        let t2 = a.push_binary(O::Mul, c184, g);
+        let t3 = a.push_binary(O::Mul, c18, b);
+        let s1 = a.push_binary(O::Add, t1, t2);
+        let root = a.push_binary(O::Add, s1, t3);
+
+        let req = Requirement {
+            inputs: vec![
+                Domain::Count([0, 255]),
+                Domain::Count([0, 255]),
+                Domain::Count([0, 255]),
+            ],
+            scheduled: 0,
+            abs_error: (0, 1.try_into().unwrap()),
         };
 
-        // 0..=5 doubled -> 0..=10 -> certified 4-bit unsigned nibble (8 per word).
-        assert!(inspect(5).contains(&Encoding::Packed {
-            bits: 4,
-            signedness: Signedness::Unsigned,
-        }));
-        // 0..=120 doubled -> 0..=240 -> certified 8-bit unsigned byte (4 per word).
-        assert!(inspect(120).contains(&Encoding::Packed {
-            bits: 8,
-            signedness: Signedness::Unsigned,
-        }));
+        // When hardware UDot is cheap relative to scalar IMul, selection picks Packed UDot.
+        let packed_choice = select_with(&a, root, &req, |op| match op {
+            O::UDot => 1,
+            O::IMul => 50,
+            _ => 1,
+        })
+        .expect("select packed candidate");
+        assert_eq!(
+            packed_choice.encoding,
+            Encoding::Packed {
+                width: PackedWidth::Bits8,
+                signedness: Signedness::Unsigned,
+            }
+        );
+        assert!(
+            packed_choice
+                .arena
+                .at(packed_choice.root)
+                .descendants()
+                .any(|n| n.kind() == O::UDot),
+            "packed candidate must actually lower to OpKind::UDot"
+        );
+
+        // When UDot is expensive (no dotprod hardware), selection picks Fixed fallback.
+        let fallback_choice = select_with(&a, root, &req, |op| match op {
+            O::UDot => 10_000,
+            _ => op.default_cost(),
+        })
+        .expect("select fallback candidate");
+        assert!(matches!(
+            fallback_choice.encoding,
+            Encoding::Binary32 | Encoding::Fixed { .. }
+        ));
     }
 
     #[test]
@@ -1061,7 +1255,7 @@ mod tests {
         assert_eq!(
             enc,
             Encoding::Packed {
-                bits: 8,
+                width: PackedWidth::Bits8,
                 signedness: Signedness::Unsigned,
             }
         );

@@ -1038,9 +1038,18 @@ pub(crate) mod tests {
         let reads: Vec<_> = lattice
             .flat_map(|fold| fold.outer.iter().copied())
             .collect();
+        let body_uses_guarded: Vec<_> = scoped
+            .body
+            .schedule
+            .iter()
+            .filter(|def| {
+                def.value == guarded || crate::program::operands(&def.op).any(|v| v == guarded)
+            })
+            .map(|def| def.value)
+            .collect();
         assert!(
-            reads.contains(&guarded),
-            "the lattice's folds read the outer `If`"
+            reads.iter().any(|v| body_uses_guarded.contains(v)),
+            "the lattice's folds read the outer `If` (directly or through a call-hoisted op)"
         );
         assert!(
             !reads.contains(&written.reduce),

@@ -374,11 +374,13 @@ impl Pixel for Rgba8 {
     }
     #[inline]
     fn from_rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
-        let r = (r * 255.0).clamp(0.0, 255.0) as u8;
-        let g = (g * 255.0).clamp(0.0, 255.0) as u8;
-        let b = (b * 255.0).clamp(0.0, 255.0) as u8;
-        let a = (a * 255.0).clamp(0.0, 255.0) as u8;
-        Self::new(r, g, b, a)
+        use crate::colors::quantize_clamped;
+        Self::new(
+            quantize_clamped(r).get(),
+            quantize_clamped(g).get(),
+            quantize_clamped(b).get(),
+            quantize_clamped(a).get(),
+        )
     }
 }
 
@@ -398,11 +400,13 @@ impl Pixel for Bgra8 {
     }
     #[inline]
     fn from_rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
-        let r = (r * 255.0).clamp(0.0, 255.0) as u8;
-        let g = (g * 255.0).clamp(0.0, 255.0) as u8;
-        let b = (b * 255.0).clamp(0.0, 255.0) as u8;
-        let a = (a * 255.0).clamp(0.0, 255.0) as u8;
-        Self::new(b, g, r, a)
+        use crate::colors::quantize_clamped;
+        Self::new(
+            quantize_clamped(b).get(),
+            quantize_clamped(g).get(),
+            quantize_clamped(r).get(),
+            quantize_clamped(a).get(),
+        )
     }
 }
 
@@ -442,7 +446,7 @@ mod tests {
     #[test]
     fn packed_shifts_agree_with_pixel_from_rgba() {
         fn pack(shifts: [u32; 4], r: f32, g: f32, b: f32, a: f32) -> u32 {
-            let q = |x: f32| (x * 255.0).clamp(0.0, 255.0) as u32;
+            let q = |x: f32| u32::from(crate::colors::quantize_clamped(x).get());
             (q(r) << shifts[0]) | (q(g) << shifts[1]) | (q(b) << shifts[2]) | (q(a) << shifts[3])
         }
         let samples = [

@@ -116,6 +116,46 @@ impl<B: Backend, C: CostFunction> Saturate<B, C> {
 
 impl<B: Backend, C: CostFunction> Optimize for Saturate<B, C> {
     fn optimize(&mut self, arena: &ExprArena, root: ExprId) -> Rewritten {
+        // Production two-pass variance-cut factorization for 2D runtime kernels:
+        // saturate maximal X-invariant factors independently (propagating
+        // Enclosure facts across ports), recompose, catch newly exposed
+        // invariants, and price against the original term via CostMatrix.
+        if self.vocab == Vocabulary::Runtime
+            && self.shape != LatticeShape::POINT
+            && crate::egraph::native::factor::has_invariant_cuts(
+                arena,
+                root,
+                pixelflow_ir::Variance::X,
+            )
+            && let Ok(factored) = crate::egraph::native::factor::factor_and_saturate(
+                crate::egraph::native::factor::FactorTarget { arena, root },
+                pixelflow_ir::Variance::X,
+                self.shape,
+            )
+        {
+            use crate::egraph::native::cost_vector::{CostMatrix, CostVector, TripVector};
+            let op_cost = |op: pixelflow_ir::OpKind| op.default_cost() as u64;
+            let mut matrix = CostMatrix::new();
+            matrix.push(false, CostVector::of_arena(arena, root, op_cost));
+            matrix.push(
+                true,
+                CostVector::of_arena(&factored.arena, factored.root, op_cost),
+            );
+            let trips = TripVector::row_major(self.shape, 4);
+            if matches!(matrix.select(trips), Some((&true, _))) {
+                let (extracted, extracted_root) = (factored.arena, factored.root);
+                if arena.buffers().is_empty() {
+                    return Rewritten::Changed(extracted, extracted_root);
+                }
+                let mut ordered = ExprArena::new();
+                for decl in arena.buffers() {
+                    let _slot = ordered.declare_buffer(*decl);
+                }
+                let new_root = ordered.splice(&extracted, extracted_root);
+                return Rewritten::Changed(ordered, new_root);
+            }
+        }
+
         let Ok(alternatives) = self.explore(arena.term(root)) else {
             return Rewritten::Declined;
         };

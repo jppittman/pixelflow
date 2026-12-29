@@ -1885,18 +1885,25 @@ impl Scheme for EvexPrefix {
 
 /// An EVEX-scaled 8-bit displacement (`disp8 * N`).
 ///
-/// Constructing via [`Disp8N::try_new`] ensures `offset` is an exact multiple
-/// of the tuple scale `N` and that the scaled byte fits in `i8`.
+/// Private to this module: callers pass a byte offset to [`Opcode<EvexPrefix>::rm_disp`]
+/// (which derives `N` from the opcode's vector length and broadcast mode) or to
+/// [`write_evex_vector_frame_disp`] (fixed 64-byte full-ZMM scale), so a caller
+/// can never pair an arbitrary scale with a mismatched opcode.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) struct Disp8N(i8);
+struct Disp8N(i8);
 
 impl Disp8N {
-    pub(super) fn try_new(offset: i32, scale: u8) -> Option<Self> {
+    fn try_scaled(offset: i32, scale: u8) -> Option<Self> {
         let scale_i32 = i32::from(scale);
         if scale_i32 == 0 || offset % scale_i32 != 0 {
             return None;
         }
         i8::try_from(offset / scale_i32).ok().map(Self)
+    }
+
+    /// Full-width 512-bit ZMM tuple scale (`N = 64` bytes).
+    fn try_full_zmm(offset: i32) -> Option<Self> {
+        Self::try_scaled(offset, 64)
     }
 }
 
@@ -2206,6 +2213,40 @@ impl Vex {
 }
 
 impl Evex {
+    /// EVEX compressed-displacement tuple scale `N` in bytes, derived directly
+    /// from this opcode's broadcast bit (`4`) or vector length (`16 << ll`).
+    const fn disp8n_scale(self) -> u8 {
+        if self.scheme.broadcast {
+            4
+        } else {
+            16 << self.scheme.ll
+        }
+    }
+
+    /// `op reg, [base + offset]`: picks `NoDisp`, EVEX `Disp8N` scaled by this
+    /// opcode's own tuple size, or `Imm32`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "assembler-only primitive, not yet selected by upstream"
+        )
+    )]
+    pub(super) fn rm_disp(
+        self,
+        reg: impl RegField,
+        base: impl RegField,
+        offset: i32,
+    ) -> EncodedInst {
+        if offset == 0 {
+            self.rm(reg, base, NoDisp)
+        } else if let Some(d) = Disp8N::try_scaled(offset, self.disp8n_scale()) {
+            self.rm(reg, base, d)
+        } else {
+            self.rm(reg, base, Imm32(offset))
+        }
+    }
+
     /// Enable zero-masking (`EVEX.z = 1`).
     #[cfg_attr(
         not(test),
@@ -2870,7 +2911,7 @@ fn frame_operand_into(inst: &mut EncodedInst, reg: impl RegField, slot: FrameSlo
 /// Write `[rsp + disp]` for a full-width 64-byte EVEX vector access, picking
 /// 1-byte `Disp8N` (`disp8 * 64`) when `disp` fits and falling back to `Imm32`.
 fn write_evex_vector_frame_disp(inst: &mut EncodedInst, reg: impl RegField, disp: i32) {
-    if let Some(d) = Disp8N::try_new(disp, 64) {
+    if let Some(d) = Disp8N::try_full_zmm(disp) {
         inst.push(Disp8N::MOD | (low3(reg) << 3) | RM_SIB);
         inst.push(SIB_BASE_ONLY);
         d.emit_inst(inst);
@@ -3337,17 +3378,26 @@ mod tests {
             [0x62, 0xf2, 0x7d, 0xc9, 0x88, 0xc2]
         );
 
-        let pos = Disp8N::try_new(0x40, 64).expect("0x40 is 1 * 64");
-        let neg = Disp8N::try_new(-0x40, 64).expect("-0x40 is -1 * 64");
-        assert_eq!(Disp8N::try_new(0x20, 64), None);
-        assert_eq!(Disp8N::try_new(0x40, 0), None);
+        // Opcode-bound Disp8N: full ZMM uses scale 64, broadcast uses scale 4,
+        // and unaligned offsets fall back to Imm32 automatically.
         assert_eq!(
-            Evex::m0f(0x10).rm(r0, rax, pos).as_bytes(),
+            Evex::m0f(0x10).rm_disp(r0, rax, 0x40).as_bytes(),
             [0x62, 0xf1, 0x7c, 0x48, 0x10, 0x40, 0x01]
         );
         assert_eq!(
-            Evex::m0f(0x10).rm(r0, rax, neg).as_bytes(),
+            Evex::m0f(0x10).rm_disp(r0, rax, -0x40).as_bytes(),
             [0x62, 0xf1, 0x7c, 0x48, 0x10, 0x40, 0xff]
+        );
+        assert_eq!(
+            Evex::m0f(0x10).rm_disp(r0, rax, 0x20).as_bytes(),
+            [0x62, 0xf1, 0x7c, 0x48, 0x10, 0x80, 0x20, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            Evex::m0f(0x10)
+                .broadcast()
+                .rm_disp(r0, rax, 0x10)
+                .as_bytes(),
+            [0x62, 0xf1, 0x7c, 0x58, 0x10, 0x40, 0x04]
         );
 
         // Full-width EVEX vector frame spills/reloads compress to Disp8N when

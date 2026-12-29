@@ -4227,8 +4227,9 @@ const CBNZ_SKIPS_B: u32 = 2;
     )
 )]
 fn encode_ext_16b(dst: u32, [a, b]: [u32; 2], imm4: u8) -> u32 {
+    assert!(dst < 32 && a < 32 && b < 32, "NEON register out of range");
     assert!(imm4 < 16, "ext imm4 must be in 0..16, got {imm4}");
-    0x6E00_0000 | (u32::from(imm4) << 11) | ((b & 0x1F) << 16) | ((a & 0x1F) << 5) | (dst & 0x1F)
+    0x6E00_0000 | (u32::from(imm4) << 11) | (b << 16) | (a << 5) | dst
 }
 
 #[cfg(test)]

@@ -216,31 +216,51 @@ impl Pass for HoistAffine {
             for n in dag.iter() {
                 is_inv.push(variance[n].is_invariant_in(col));
                 let kids: Vec<usize> = n.children().map(|c| pos[c]).collect();
-                let op = match *n.get() {
-                    ExprData::Op(op) => Some(op),
-                    _ => None,
+                let kind = match *n.get() {
+                    ExprData::Op(op) => NodeKind::Op(op),
+                    ExprData::Reduce(header) => NodeKind::Reduce(header),
+                    _ => NodeKind::Opaque,
                 };
-                nodes.push((arena.id_of(n), live[n], readers[n], op, kids));
+                nodes.push((arena.id_of(n), live[n], readers[n], kind, kids));
             }
             (is_inv, nodes, pos[root_node])
         };
+
+        #[derive(Copy, Clone)]
+        enum NodeKind {
+            Op(OpKind),
+            Reduce(pixelflow_ir::fold::FoldHeader),
+            Opaque,
+        }
 
         let mut mapped: Vec<ExprId> = nodes.iter().map(|&(id, ..)| id).collect();
         let mut split: Vec<Option<(ExprId, ExprId)>> = vec![None; nodes.len()];
         let mut changed = false;
 
-        for (idx, &(orig_id, is_live, _r, op, ref kids)) in nodes.iter().enumerate() {
+        for (idx, &(orig_id, is_live, _r, kind, ref kids)) in nodes.iter().enumerate() {
             if !is_live {
                 continue;
             }
             let kid_changed = kids.iter().any(|&k| mapped[k] != nodes[k].0);
-            let Some(op) = op else {
-                if kid_changed {
-                    // Non-Op parent (e.g. Reduce/Ref/Apply) cannot be rebuilt
-                    // via push_op; keep original arena unchanged for soundness.
-                    return Ok(factored);
+            let op = match kind {
+                NodeKind::Op(op) => op,
+                NodeKind::Reduce(header) => {
+                    if kid_changed {
+                        let new_kids: Vec<ExprId> = kids.iter().map(|&k| mapped[k]).collect();
+                        let mut value_kids = new_kids[1..].iter().copied();
+                        let lo = header.lo().map(|()| value_kids.next().expect("lo bound"));
+                        let hi = header.hi().map(|()| value_kids.next().expect("hi bound"));
+                        mapped[idx] = arena.push_reduce(header.fold(), lo, hi, new_kids[0]);
+                        changed = true;
+                    }
+                    continue;
                 }
-                continue;
+                NodeKind::Opaque => {
+                    // Confine opacity to this subtree: keep `orig_id` so unrelated
+                    // siblings still benefit from affine hoisting.
+                    let _ = orig_id;
+                    continue;
+                }
             };
             match (op, kids.as_slice()) {
                 (OpKind::Add, &[a, b]) => {
@@ -431,4 +451,51 @@ pub(crate) fn schedule_for_batches<'a, 'm>(
         .then(Nest::new(native.fusion))
         .then(Own)
         .then(Layout)
+}
+
+#[cfg(test)]
+mod hoist_affine_tests {
+    use pixelflow_ir::fold::Monoid;
+    use pixelflow_ir::{Kernel, LatticeShape};
+
+    #[test]
+    fn reduce_with_splittable_sum_and_affine_sibling_hoists_and_matches_oracle() {
+        // Reduce containing a splittable sum over X + (Y + k), plus an independent
+        // affine sibling (X + (Y + 10)). Neither cancels the other.
+        let red = Kernel::over_values(
+            Monoid::SUM,
+            &Kernel::constant(0.0),
+            &Kernel::constant(4.0),
+            |k| Kernel::x().add(&Kernel::y().add(k)),
+        );
+        let sibling = Kernel::x().add(&Kernel::y().add(&Kernel::constant(10.0)));
+        let combined = red.add(&sibling);
+
+        let shape = LatticeShape::new([8, 4]);
+        let compiled =
+            crate::jit_cache::compile(&combined, shape).expect("compile combined kernel");
+        let mut out = vec![0.0f32; 8 * 4];
+        let origin = [0.0f32; 4];
+        let ctx = crate::emit::CallContext {
+            tables: core::ptr::null(),
+            uniforms: core::ptr::null(),
+            origin: origin.as_ptr(),
+        };
+        // SAFETY: `combined` has no tables or uniforms, and `out` has 8*4 elements with pitch 8.
+        unsafe { compiled.kernel.call_tables(ctx, out.as_mut_ptr(), 8) };
+
+        for y in 0..4 {
+            for x in 0..8 {
+                let xf = x as f32;
+                let yf = y as f32;
+                let expected_red: f32 = (0..4).map(|k| xf + (yf + k as f32)).sum();
+                let expected = expected_red + (xf + (yf + 10.0));
+                let got = out[y * 8 + x];
+                assert!(
+                    (got - expected).abs() < 1e-4,
+                    "at ({x}, {y}): got {got}, expected {expected}"
+                );
+            }
+        }
+    }
 }

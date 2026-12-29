@@ -592,16 +592,21 @@ pub(super) struct SingleBase {
 /// If `base.slot > 63` (bit 6 would set the sign bit of signed `imm7`).
 pub(super) fn encode_pair(op: PairOp, [first, second]: [u32; 2], base: PairBase) -> u32 {
     assert!(
+        first < 32 && second < 32,
+        "paired transfer registers must be < 32, got ({first}, {second})"
+    );
+    assert!(
         base.slot <= 63,
         "paired transfer imm7 holds at most 63 unsigned slots, not {}",
         base.slot
     );
-    op as u32 | (base.slot << 15) | ((second & 0x1F) << 10) | base.rn | (first & 0x1F)
+    op as u32 | (base.slot << 15) | (second << 10) | base.rn | first
 }
 
 /// Encode an unsigned scaled-immediate load/store `str`/`ldr rt, [rn, #imm12 * unit]`.
 pub(super) fn encode_single(op: SingleOp, reg: u32, base: SingleBase) -> u32 {
-    op as u32 | (base.slot.bits() << 10) | base.rn | (reg & 0x1F)
+    assert!(reg < 32, "single transfer register must be < 32, got {reg}");
+    op as u32 | (base.slot.bits() << 10) | base.rn | reg
 }
 
 /// Bytes moved by a `q` (128-bit vector) access — also the scale of its offset.

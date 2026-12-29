@@ -18,9 +18,9 @@ use pixelflow_ir::{Lit, OpKind, arena::Admits};
 /// Sound scalar interval plus non-negative absolute error bound for an e-class.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Enclosure {
-    /// Nominal lower bound (exact `f64`).
+    /// Nominal lower bound (exact `f64`, rounded downward on arithmetic ops).
     pub lo: f64,
-    /// Nominal upper bound (exact `f64`).
+    /// Nominal upper bound (exact `f64`, rounded upward on arithmetic ops).
     pub hi: f64,
     /// Maximum absolute error (`>= 0.0`), rounded outward on arithmetic ops.
     pub abs_error: f64,
@@ -28,6 +28,43 @@ pub struct Enclosure {
     pub unordered: bool,
     /// True if every value in this class is proven to be an exact integer.
     pub integral: bool,
+    /// True if two disjoint enclosures were intersected for the same e-class.
+    pub contradictory: bool,
+}
+
+/// Exact outward-rounded addition `(lo, hi)` bracketing the true real sum `a + b`
+/// via Dekker/Knuth TwoSum.
+fn add_outward(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    if !s.is_finite() {
+        return (s, s);
+    }
+    let v = s - a;
+    let e = (a - (s - v)) + (b - v);
+    if e > 0.0 {
+        (s, s.next_up())
+    } else if e < 0.0 {
+        (s.next_down(), s)
+    } else {
+        (s, s)
+    }
+}
+
+/// Exact outward-rounded multiplication `(lo, hi)` bracketing the true real product `a * b`
+/// via FMA TwoProd (`e = a * b - p`).
+fn mul_outward(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    if !p.is_finite() {
+        return (p, p);
+    }
+    let e = a.mul_add(b, -p);
+    if e > 0.0 {
+        (p, p.next_up())
+    } else if e < 0.0 {
+        (p.next_down(), p)
+    } else {
+        (p, p)
+    }
 }
 
 impl Enclosure {
@@ -38,6 +75,19 @@ impl Enclosure {
         abs_error: 0.0,
         unordered: true,
         integral: false,
+        contradictory: false,
+    };
+
+    /// Bottom/error state: two disjoint facts were asserted for the same e-class.
+    /// Comparisons decline to prune on a contradictory enclosure so union order
+    /// can never silently drop a branch.
+    pub const CONTRADICTORY: Self = Self {
+        lo: f64::NAN,
+        hi: f64::NAN,
+        abs_error: 0.0,
+        unordered: true,
+        integral: false,
+        contradictory: true,
     };
 
     /// Exact finite constant (or `ALL` if non-finite).
@@ -53,6 +103,7 @@ impl Enclosure {
             abs_error: 0.0,
             unordered: false,
             integral: v.fract() == 0.0,
+            contradictory: false,
         }
     }
 
@@ -76,6 +127,7 @@ impl Enclosure {
             abs_error,
             unordered: false,
             integral: false,
+            contradictory: false,
         }
     }
 
@@ -90,7 +142,8 @@ impl Enclosure {
     /// Whether this enclosure guarantees finite, ordered endpoints.
     #[must_use]
     pub fn is_finite_ordered(self) -> bool {
-        !self.unordered
+        !self.contradictory
+            && !self.unordered
             && self.lo.is_finite()
             && self.hi.is_finite()
             && self.abs_error.is_finite()
@@ -125,41 +178,49 @@ impl Enclosure {
 
     /// Lattice meet: both enclosures hold for the same e-class, so keep the
     /// tighter proven outer envelope. If one side is `ALL`, return the other.
+    /// Disjoint finite enclosures yield [`Self::CONTRADICTORY`] symmetrically.
     #[must_use]
     pub fn intersect(self, other: Self) -> Self {
+        if self.contradictory || other.contradictory {
+            return Self::CONTRADICTORY;
+        }
         if !self.is_finite_ordered() {
             return other;
         }
         if !other.is_finite_ordered() {
             return self;
         }
-        // Keep the side with the tighter outer width when intersecting, or
-        // intersect the outer envelopes if they overlap.
         let lo_a = self.lower();
         let hi_a = self.upper();
         let lo_b = other.lower();
         let hi_b = other.upper();
+        let lo = lo_a.max(lo_b);
+        let hi = hi_a.min(hi_b);
+        if lo > hi {
+            return Self::CONTRADICTORY;
+        }
         let integral = self.integral || other.integral;
+        if lo_a == lo_b && hi_a == hi_b {
+            let pick = if self.abs_error <= other.abs_error {
+                self
+            } else {
+                other
+            };
+            return Self { integral, ..pick };
+        }
         if lo_a >= lo_b && hi_a <= hi_b {
             return Self { integral, ..self };
         }
         if lo_b >= lo_a && hi_b <= hi_a {
             return Self { integral, ..other };
         }
-        let lo = lo_a.max(lo_b);
-        let hi = hi_a.min(hi_b);
-        if lo <= hi {
-            Self {
-                lo,
-                hi,
-                abs_error: 0.0,
-                unordered: false,
-                integral,
-            }
-        } else {
-            // Disjoint facts (e.g. approximate vs exact rewrite): keep `self`
-            // rather than fabricating an empty interval.
-            self
+        Self {
+            lo,
+            hi,
+            abs_error: 0.0,
+            unordered: false,
+            integral,
+            contradictory: false,
         }
     }
 
@@ -175,6 +236,7 @@ impl Enclosure {
             abs_error: self.abs_error.max(other.abs_error),
             unordered: false,
             integral: self.integral && other.integral,
+            contradictory: false,
         }
     }
 
@@ -196,6 +258,7 @@ impl Enclosure {
             abs_error: self.abs_error,
             unordered: false,
             integral: self.integral,
+            contradictory: false,
         }
     }
 
@@ -211,6 +274,7 @@ impl Enclosure {
             abs_error: self.abs_error.max(other.abs_error),
             unordered: false,
             integral: self.integral && other.integral,
+            contradictory: false,
         }
     }
 
@@ -226,6 +290,7 @@ impl Enclosure {
             abs_error: self.abs_error.max(other.abs_error),
             unordered: false,
             integral: self.integral && other.integral,
+            contradictory: false,
         }
     }
 
@@ -279,12 +344,12 @@ impl core::ops::Add for Enclosure {
         if !self.is_finite_ordered() || !other.is_finite_ordered() {
             return Self::ALL;
         }
-        let lo = self.lo + other.lo;
-        let hi = self.hi + other.hi;
+        let (lo, _) = add_outward(self.lo, other.lo);
+        let (_, hi) = add_outward(self.hi, other.hi);
         let err = if self.abs_error == 0.0 && other.abs_error == 0.0 {
             0.0
         } else {
-            (self.abs_error + other.abs_error).next_up()
+            add_outward(self.abs_error, other.abs_error).1
         };
         if lo.is_finite() && hi.is_finite() && err.is_finite() {
             Self {
@@ -293,6 +358,7 @@ impl core::ops::Add for Enclosure {
                 abs_error: err,
                 unordered: false,
                 integral: self.integral && other.integral && err == 0.0,
+                contradictory: false,
             }
         } else {
             Self::ALL
@@ -313,6 +379,7 @@ impl core::ops::Neg for Enclosure {
             abs_error: self.abs_error,
             unordered: false,
             integral: self.integral,
+            contradictory: false,
         }
     }
 }
@@ -333,20 +400,28 @@ impl core::ops::Mul for Enclosure {
             return Self::ALL;
         }
         let corners = [
-            self.lo * other.lo,
-            self.lo * other.hi,
-            self.hi * other.lo,
-            self.hi * other.hi,
+            mul_outward(self.lo, other.lo),
+            mul_outward(self.lo, other.hi),
+            mul_outward(self.hi, other.lo),
+            mul_outward(self.hi, other.hi),
         ];
-        let lo = corners.into_iter().fold(f64::INFINITY, f64::min);
-        let hi = corners.into_iter().fold(f64::NEG_INFINITY, f64::max);
+        let lo = corners
+            .into_iter()
+            .map(|(l, _)| l)
+            .fold(f64::INFINITY, f64::min);
+        let hi = corners
+            .into_iter()
+            .map(|(_, h)| h)
+            .fold(f64::NEG_INFINITY, f64::max);
         let max_a = self.lo.abs().max(self.hi.abs());
         let max_b = other.lo.abs().max(other.hi.abs());
         let err = if self.abs_error == 0.0 && other.abs_error == 0.0 {
             0.0
         } else {
-            (max_a * other.abs_error + max_b * self.abs_error + self.abs_error * other.abs_error)
-                .next_up()
+            let t1 = mul_outward(max_a, other.abs_error).1;
+            let t2 = mul_outward(max_b, self.abs_error).1;
+            let t3 = mul_outward(self.abs_error, other.abs_error).1;
+            add_outward(add_outward(t1, t2).1, t3).1
         };
         if lo.is_finite() && hi.is_finite() && err.is_finite() {
             Self {
@@ -355,6 +430,7 @@ impl core::ops::Mul for Enclosure {
                 abs_error: err,
                 unordered: false,
                 integral: self.integral && other.integral && err == 0.0,
+                contradictory: false,
             }
         } else {
             Self::ALL
@@ -423,13 +499,16 @@ pub(crate) fn eval_node(node: &ENode, child: impl Fn(EClassId) -> Enclosure) -> 
             match header.fold().monoid() {
                 Monoid::MIN | Monoid::MAX => body_enc,
                 Monoid::SUM => {
+                    if trips > (1u64 << 53) {
+                        return Enclosure::ALL;
+                    }
                     let t = trips as f64;
-                    let lo = body_enc.lo * t;
-                    let hi = body_enc.hi * t;
+                    let (lo, _) = mul_outward(body_enc.lo, t);
+                    let (_, hi) = mul_outward(body_enc.hi, t);
                     let err = if body_enc.abs_error == 0.0 {
                         0.0
                     } else {
-                        (body_enc.abs_error * t).next_up()
+                        mul_outward(body_enc.abs_error, t).1
                     };
                     if lo.is_finite() && hi.is_finite() && err.is_finite() {
                         Enclosure {
@@ -438,6 +517,7 @@ pub(crate) fn eval_node(node: &ENode, child: impl Fn(EClassId) -> Enclosure) -> 
                             abs_error: err,
                             unordered: false,
                             integral: body_enc.integral && err == 0.0,
+                            contradictory: false,
                         }
                     } else {
                         Enclosure::ALL
@@ -629,5 +709,42 @@ mod tests {
             .budget(Budget::Applications(32));
         opt.saturate_term(&mut g);
         assert_eq!(g.find(select), g.find(y));
+    }
+
+    #[test]
+    fn singleton_plus_tiny_exact_value_does_not_falsely_prune_gt() {
+        // Exact algebra: for x = 1 and eps = 2^-60 (exact f32), x + eps > x is true.
+        // Outward rounding brackets 1 + 2^-60 as [1.0, 1.0.next_up()], so prove_gt
+        // declines to prune instead of falsely proving `false`.
+        let mut g = Saturation::over(RuleSet::new(enclosure_rules()));
+        let x = g.add(ENode::Var(0));
+        g.assert_enclosure(x, Enclosure::exact(1.0));
+        let eps = g.add(ENode::constant(2.0f32.powi(-60)));
+        let sum = g.add(ENode::apply(OpKind::Add, &[x, eps]));
+        assert!(g.enclosure(sum).upper() > 1.0);
+        assert_eq!(g.enclosure(sum).prove_gt(g.enclosure(x)), None);
+
+        let cond = g.add(ENode::apply(OpKind::Gt, &[sum, x]));
+        let one = g.add(ENode::constant(1.0));
+        let zero = g.add(ENode::constant(0.0));
+        let select = g.add(ENode::apply(OpKind::If, &[cond, one, zero]));
+
+        let mut opt = Optimizer::production_with_rules(RuleSet::new(enclosure_rules()))
+            .budget(Budget::Applications(32));
+        opt.saturate_term(&mut g);
+        assert_ne!(g.find(select), g.find(zero));
+    }
+
+    #[test]
+    fn intersect_contradiction_is_explicit_and_order_independent() {
+        let a = Enclosure::bounded([0.0, 1.0], 0.0);
+        let b = Enclosure::bounded([2.0, 3.0], 0.0);
+        let ab = a.intersect(b);
+        let ba = b.intersect(a);
+        assert!(ab.contradictory);
+        assert!(ba.contradictory);
+        assert!(!ab.is_finite_ordered());
+        assert_eq!(ab.prove_lt(Enclosure::exact(10.0)), None);
+        assert_eq!(ba.prove_lt(Enclosure::exact(10.0)), None);
     }
 }

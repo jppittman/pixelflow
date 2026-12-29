@@ -257,17 +257,27 @@ impl AnalyzedKernel {
         params
             .iter()
             .filter(|param| !param.is_kernel())
-            .map(
-                |param| match (Ty::from_syn(&param.ty), self.def.record_named(&param.ty)) {
-                    (Some(Ty::Usize), _) => Parameter::Count(&param.name),
-                    (_, None) => Parameter::Scalar(&param.name, self.admits(&param.ty)),
-                    (_, Some(id)) => Parameter::Record {
+            .map(|param| {
+                let is_count_refinement = self.def.refinement_named(&param.ty).is_some_and(|id| {
+                    matches!(
+                        self.def.refinement(id).domain,
+                        pixelflow_ir::requirement::Domain::Count(_)
+                    )
+                });
+                match (
+                    Ty::from_syn(&param.ty),
+                    is_count_refinement,
+                    self.def.record_named(&param.ty),
+                ) {
+                    (Some(Ty::Usize), _, _) | (_, true, _) => Parameter::Count(&param.name),
+                    (_, false, None) => Parameter::Scalar(&param.name, self.admits(&param.ty)),
+                    (_, false, Some(id)) => Parameter::Record {
                         name: &param.name,
                         id,
                         fields: self.def.record(id).fields.as_slice(),
                     },
-                },
-            )
+                }
+            })
             .collect()
     }
 }
@@ -688,6 +698,12 @@ impl<'a> Items<'a> {
     }
 
     pub(super) fn param_type(&self, param: &Param, role: Role) -> syn::Result<Ty> {
+        if let Some(id) = self.def.refinement_named(&param.ty) {
+            return Ok(match self.def.refinement(id).domain {
+                pixelflow_ir::requirement::Domain::Count(_) => Ty::Usize,
+                pixelflow_ir::requirement::Domain::Real(_) => Ty::F32,
+            });
+        }
         if let Some(ty @ (Ty::Field(_) | Ty::Number(_) | Ty::Enum(_))) = self.declared(&param.ty) {
             return Ok(ty);
         }

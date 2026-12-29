@@ -6,9 +6,14 @@
 //! schedule selection at JIT time is a single inner product
 //! $\langle \vec{c}, \vec{t}(S) \rangle$ against the schedule's [`TripVector`].
 
-use pixelflow_ir::arena::{BufferDecl, BufferIdentity, ExprArena, ExprId};
+#[cfg(test)]
+use pixelflow_ir::Kernel;
+#[cfg(test)]
+use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+use pixelflow_ir::arena::{ExprArena, ExprId};
+#[cfg(test)]
 use pixelflow_ir::contraction::{Contraction, Real};
-use pixelflow_ir::{ExprData, Kernel, LatticeShape, OpKind, Variance};
+use pixelflow_ir::{ExprData, LatticeShape, OpKind, Variance};
 
 /// The four variance scopes of a 2D lattice factorization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +35,7 @@ pub struct CostVector(pub [u64; 4]);
 
 impl CostVector {
     /// Zero work in every scope.
+    #[cfg(test)]
     pub const ZERO: Self = Self([0; 4]);
 
     /// Bucket every live op in `(arena, root)` into `[Call, Row, Col, Pixel]`
@@ -100,6 +106,7 @@ impl TripVector {
 
     /// Row-major collapse with a 1D `X`-strip cache: `Col`-only work runs once
     /// per column batch (`batches`), `Row`-only runs `H`, `Pixel` runs `H * batches`.
+    #[cfg(test)]
     #[must_use]
     pub fn row_major_with_x_strip(shape: LatticeShape, lanes: u32) -> Self {
         let [w, h] = shape.extent();
@@ -110,6 +117,7 @@ impl TripVector {
 
     /// Column-major collapse: `Col`-only work hoists to the outer loop (`batches`),
     /// while `Row`-only and `Pixel` work run `H * batches`.
+    #[cfg(test)]
     #[must_use]
     pub fn col_major(shape: LatticeShape, lanes: u32) -> Self {
         let [w, h] = shape.extent();
@@ -142,6 +150,7 @@ impl<T> CostMatrix<T> {
     }
 
     /// All candidate entries.
+    #[cfg(test)]
     #[must_use]
     pub fn entries(&self) -> &[(T, CostVector)] {
         &self.entries
@@ -162,6 +171,7 @@ impl<T> CostMatrix<T> {
     ///
     /// # Panics
     /// Panics if `self` or `schedules` is empty.
+    #[cfg(test)]
     #[must_use]
     pub fn matmul(&self, schedules: &[TripVector]) -> Contraction<Real> {
         let m = u32::try_from(self.entries.len()).expect("candidate count overflow");

@@ -30,6 +30,40 @@ pub enum Signedness {
     Signed,
 }
 
+/// Supported packed integer lane widths inside a 32-bit word.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(u8)]
+pub enum PackedWidth {
+    /// 1-bit boolean/mask lane (32 lanes per 32-bit word).
+    Bits1 = 1,
+    /// 4-bit nibble lane (8 lanes per 32-bit word, e.g. `TBL`).
+    Bits4 = 4,
+    /// 8-bit byte lane (4 lanes per 32-bit word, e.g. `UDOT`/`SDOT`).
+    Bits8 = 8,
+    /// 16-bit halfword lane (2 lanes per 32-bit word).
+    Bits16 = 16,
+}
+
+impl PackedWidth {
+    /// Wire tag / bit width (`1`, `4`, `8`, or `16`).
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self as u8
+    }
+
+    /// Decode a wire bit-width tag into a legal [`PackedWidth`].
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        match bits {
+            1 => Some(Self::Bits1),
+            4 => Some(Self::Bits4),
+            8 => Some(Self::Bits8),
+            16 => Some(Self::Bits16),
+            _ => None,
+        }
+    }
+}
+
 /// Representation of a certified scalar before its boundary conversion.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum Encoding {
@@ -40,12 +74,12 @@ pub enum Encoding {
         /// Bits below the binary point.
         fractional_bits: u32,
     },
-    /// Narrow packed integer (`bits` in `{1, 4, 8, 16}`): enables multi-lane
+    /// Narrow packed integer (`1`, `4`, `8`, or `16` bits): enables multi-lane
     /// packing inside a 32-bit word (e.g. 4-bit nibbles for `TBL`, `u8`/`i8`
     /// for `UDOT`/`SDOT`, `u16`/`i16` for halfword ops).
     Packed {
-        /// Storage width in bits (`1`, `4`, `8`, or `16`).
-        bits: u8,
+        /// Closed legal lane width.
+        width: PackedWidth,
         /// Unsigned or two's-complement signed interpretation.
         signedness: Signedness,
     },
@@ -119,9 +153,9 @@ impl Precision {
                     out.push(1);
                     out.extend_from_slice(&fractional_bits.to_le_bytes());
                 }
-                Encoding::Packed { bits, signedness } => {
+                Encoding::Packed { width, signedness } => {
                     out.push(2);
-                    out.push(bits);
+                    out.push(width.bits());
                     out.push(match signedness {
                         Signedness::Unsigned => 0,
                         Signedness::Signed => 1,
@@ -179,16 +213,14 @@ impl Precision {
                     },
                     [2] => {
                         let [bits] = take(input);
-                        assert!(
-                            matches!(bits, 1 | 4 | 8 | 16),
-                            "invalid packed bit width {bits}"
-                        );
+                        let width = PackedWidth::from_bits(bits)
+                            .unwrap_or_else(|| panic!("invalid packed bit width {bits}"));
                         let signedness = match take(input) {
                             [0] => Signedness::Unsigned,
                             [1] => Signedness::Signed,
                             _ => panic!("unknown packed signedness"),
                         };
-                        Encoding::Packed { bits, signedness }
+                        Encoding::Packed { width, signedness }
                     }
                     _ => panic!("unknown precision encoding"),
                 };
@@ -307,7 +339,7 @@ mod tests {
     fn packed_encoding_roundtrips_on_the_wire() {
         let mut p = proof();
         p.alternatives[0].encoding = Encoding::Packed {
-            bits: 4,
+            width: PackedWidth::Bits4,
             signedness: Signedness::Unsigned,
         };
         let mut bytes = Vec::new();

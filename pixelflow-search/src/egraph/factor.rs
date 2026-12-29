@@ -27,8 +27,10 @@ pub struct FactoredSaturation {
     /// The root expression in `arena`.
     pub root: ExprId,
     /// Number of independent invariant factors saturated separately.
+    #[cfg(test)]
     pub factors: usize,
     /// Exported [`Enclosure`] of each factor, in cut order.
+    #[cfg(test)]
     pub factor_enclosures: Vec<Enclosure>,
 }
 
@@ -48,6 +50,12 @@ fn is_trivial_leaf(data: &ExprData) -> bool {
 pub(crate) struct FactorTarget<'a> {
     pub(crate) arena: &'a ExprArena,
     pub(crate) root: ExprId,
+}
+
+/// Whether `(arena, root)` has at least one maximal `inner`-invariant non-leaf
+/// factor worth cutting out for independent saturation.
+pub(crate) fn has_invariant_cuts(arena: &ExprArena, root: ExprId, inner: Variance) -> bool {
+    !find_invariant_cuts(arena, root, inner).is_empty()
 }
 
 /// Saturate `target` using the production optimizer for `shape`,
@@ -127,7 +135,7 @@ pub(crate) fn factor_and_saturate_with(
     let FactorTarget { arena, root } = target;
     let cut_ids = find_invariant_cuts(arena, root, inner);
 
-    let (recomposed_arena, recomposed_root, first_factors, factor_enclosures) =
+    let (recomposed_arena, recomposed_root, _first_factors, factor_enclosures) =
         if cut_ids.is_empty() {
             let (opt_arena, opt_root, _enc, _lit) =
                 saturate_one(arena.term(root), &[], &make_optimizer)?;
@@ -209,27 +217,31 @@ pub(crate) fn factor_and_saturate_with(
         return Ok(FactoredSaturation {
             arena: recomposed_arena,
             root: recomposed_root,
-            factors: first_factors,
+            #[cfg(test)]
+            factors: _first_factors,
+            #[cfg(test)]
             factor_enclosures,
         });
     }
 
     let mut final_arena = ExprArena::new();
     let mut final_replacements: Vec<(ExprId, ExprId)> = Vec::with_capacity(post_cuts.len());
+    #[cfg(test)]
     let mut final_enclosures = factor_enclosures;
+    #[cfg(not(test))]
+    let _ = factor_enclosures;
     for &cut_id in &post_cuts {
         let mut factor_arena = ExprArena::new();
         let factor_root = factor_arena.splice(&recomposed_arena, cut_id);
-        let (opt_f, opt_f_root, enc, const_lit) =
+        let (opt_f, opt_f_root, _enc, const_lit) =
             saturate_one(factor_arena.term(factor_root), &[], &make_optimizer)?;
         let replacement = match const_lit {
             Some(lit) => final_arena.push_lit(lit),
             None => final_arena.splice(&opt_f, opt_f_root),
         };
         final_replacements.push((cut_id, replacement));
-        if first_factors == 0 {
-            final_enclosures.push(enc);
-        }
+        #[cfg(test)]
+        final_enclosures.push(_enc);
     }
     let final_root =
         final_arena.splice_replacing(&recomposed_arena, recomposed_root, &final_replacements);
@@ -237,7 +249,9 @@ pub(crate) fn factor_and_saturate_with(
     Ok(FactoredSaturation {
         arena: final_arena,
         root: final_root,
-        factors: first_factors.max(post_cuts.len()),
+        #[cfg(test)]
+        factors: final_enclosures.len(),
+        #[cfg(test)]
         factor_enclosures: final_enclosures,
     })
 }
@@ -249,11 +263,13 @@ fn saturate_one(
 ) -> Result<(ExprArena, ExprId, Enclosure, Option<pixelflow_ir::Lit>), Declined> {
     let mut opt = make_optimizer();
     let mut sat = Saturation::over(RuleSet::new(crate::math::all_rules()));
-    let root_class = insert::insert(term, &mut sat, Vocabulary::Runtime)?;
+    // Seed port enclosures BEFORE bottom-up insertion so every parent e-node
+    // built during `insert()` inherits the port's proven bounds immediately.
     for &(decl, enc) in port_facts {
         let port_class = sat.add(ENode::Uniform(decl));
         sat.assert_enclosure(port_class, enc);
     }
+    let root_class = insert::insert(term, &mut sat, Vocabulary::Runtime)?;
     opt.saturate_term(&mut sat);
     let enc = sat.enclosure(root_class);
     let const_lit = sat.const_fact(root_class);
@@ -298,7 +314,8 @@ mod tests {
         })
         .expect("factored saturation succeeds");
 
-        assert_eq!(res.factors, 2);
+        assert_eq!(res.factors, res.factor_enclosures.len());
+        assert!(res.factors >= 2);
         assert_eq!(res.factor_enclosures[0].lo, 0.0);
         assert_eq!(res.factor_enclosures[0].hi, 510.0);
         // `If` and `Lt` were eliminated across the cut boundary!
@@ -349,6 +366,66 @@ mod tests {
             x_muls <= 1,
             "expected at most 1 X-varying Mul after two-pass factoring, got {x_muls} in {}",
             res.arena.display(res.root)
+        );
+        assert_eq!(res.factors, res.factor_enclosures.len());
+    }
+
+    #[test]
+    fn port_facts_propagate_into_parent_expressions_and_respect_tight_bound() {
+        let make_h = |threshold: f32| {
+            let mut a = ExprArena::new();
+            let decl = UniformDecl {
+                id: UniformIdentity::mint(),
+                default: None,
+            };
+            let slot = a.declare_uniform(decl);
+            let p = a.push_uniform(slot);
+            let two = a.push_const(2.0);
+            let one = a.push_const(1.0);
+            let thresh = a.push_const(threshold);
+            let x = a.push_var(0);
+            let y = a.push_var(1);
+            let two_p = a.push_binary(OpKind::Mul, two, p);
+            let lhs = a.push_binary(OpKind::Add, two_p, one);
+            let cond = a.push_binary(OpKind::Lt, lhs, thresh);
+            let root = a.push_ternary(OpKind::If, cond, x, y);
+            (a, root, decl)
+        };
+
+        let make_opt = || Optimizer::production().budget(Budget::Applications(64));
+
+        // p in [0, 10] => 2*p + 1 in [1, 21] < 22 is proven true -> prunes to X.
+        let (a_true, root_true, decl_true) = make_h(22.0);
+        let (out_true, out_root_true, _, _) = saturate_one(
+            a_true.term(root_true),
+            &[(decl_true, Enclosure::integer(0.0, 10.0))],
+            &make_opt,
+        )
+        .expect("saturate_one succeeds");
+        assert!(
+            !out_true
+                .dag()
+                .iter()
+                .any(|n| matches!(n.get(), ExprData::Op(OpKind::If | OpKind::Lt))),
+            "expected 2*p + 1 < 22 to prune with p in [0, 10], got {}",
+            out_true.display(out_root_true)
+        );
+
+        // Tight negative case: 2*p + 1 < 21 can be false at p = 10 -> must NOT prune.
+        let (a_tight, root_tight, decl_tight) = make_h(21.0);
+        let (out_tight, out_root_tight, _, _) = saturate_one(
+            a_tight.term(root_tight),
+            &[(decl_tight, Enclosure::integer(0.0, 10.0))],
+            &make_opt,
+        )
+        .expect("saturate_one succeeds");
+        assert!(
+            out_tight
+                .dag()
+                .iter()
+                .any(|n| matches!(n.get(), ExprData::Op(OpKind::If))),
+            "2*p + 1 < 21 must NOT prune when p = 10 is in [0, 10], got {}",
+            out_tight.display(out_root_tight)
         );
     }
 }

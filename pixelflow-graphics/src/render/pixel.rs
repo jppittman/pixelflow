@@ -46,7 +46,7 @@ impl Pixel for u8 {
     }
     #[inline(always)]
     fn from_rgba(r: f32, _g: f32, _b: f32, _a: f32) -> Self {
-        (r * 255.0).clamp(0.0, 255.0) as u8
+        crate::colors::quantize_clamped(r).get()
     }
 }
 
@@ -61,11 +61,13 @@ impl Pixel for u32 {
     }
     #[inline(always)]
     fn from_rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
-        let r_u8 = (r * 255.0).clamp(0.0, 255.0) as u8;
-        let g_u8 = (g * 255.0).clamp(0.0, 255.0) as u8;
-        let b_u8 = (b * 255.0).clamp(0.0, 255.0) as u8;
-        let a_u8 = (a * 255.0).clamp(0.0, 255.0) as u8;
-        u32::from_le_bytes([r_u8, g_u8, b_u8, a_u8])
+        use crate::colors::quantize_clamped;
+        u32::from_le_bytes([
+            quantize_clamped(r).get(),
+            quantize_clamped(g).get(),
+            quantize_clamped(b).get(),
+            quantize_clamped(a).get(),
+        ])
     }
 
     // Same layout `from_rgba` above encodes: r is byte 0. Without this

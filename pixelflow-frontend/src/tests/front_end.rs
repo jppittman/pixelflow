@@ -352,7 +352,7 @@ fn named_refinement_types_certify_packed_and_fixed_representations() {
     };
     let emitted = front_end(tokens, &mut Identity).expect("named refinements compile");
     let rendered = emitted.to_string();
-    assert!(rendered.contains("add_nibbles"));
-    assert!(rendered.contains("add_bytes"));
-    assert!(rendered.contains("scanner"));
+    assert!(rendered.contains("fn add_nibbles (a : Nibble , b : Nibble)"));
+    assert!(rendered.contains("fn add_bytes (r : Byte , g : Byte)"));
+    assert!(rendered.contains("fn scanner (x : Reading)"));
 }

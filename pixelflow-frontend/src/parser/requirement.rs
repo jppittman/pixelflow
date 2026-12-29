@@ -101,19 +101,21 @@ pub(super) fn parse(s: ParseStream, refinements: &BTreeMap<String, Domain>) -> s
         while !args.is_empty() {
             let arg: Ident = args.parse()?;
             args.parse::<Token![:]>()?;
-            let domain = if args.peek(syn::token::Brace) {
+            let (domain, ty) = if args.peek(syn::token::Brace) {
                 let d;
                 braced!(d in args);
-                domain(&d)?
+                let dom = domain(&d)?;
+                let ty = match dom {
+                    Domain::Count(_) => quote!(usize),
+                    Domain::Real(_) => quote!(f32),
+                };
+                (dom, ty)
             } else {
                 let alias: Ident = args.parse()?;
-                *refinements.get(&alias.to_string()).ok_or_else(|| {
+                let dom = *refinements.get(&alias.to_string()).ok_or_else(|| {
                     syn::Error::new(alias.span(), format!("unknown refinement type `{alias}`"))
-                })?
-            };
-            let ty = match domain {
-                Domain::Count(_) => quote!(usize),
-                Domain::Real(_) => quote!(f32),
+                })?;
+                (dom, quote!(#alias))
             };
             params.push(quote!(#arg:#ty));
             inputs.push(domain);
