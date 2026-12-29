@@ -324,7 +324,9 @@ fn intern_portable_admits(admits: Admits) -> &'static Parameter {
         type AdmitsMap = BTreeMap<(u8, u32, u32), &'static Parameter>;
         static INTERNED: OnceLock<Mutex<AdmitsMap>> = OnceLock::new();
         let map = INTERNED.get_or_init(|| Mutex::new(BTreeMap::new()));
-        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = map
+            .lock()
+            .expect("the admits intern table's lock is poisoned: an insert panicked");
         guard.entry(admits.canonical_bits()).or_insert_with(|| {
             alloc::boxed::Box::leak(alloc::boxed::Box::new(Parameter {
                 of: "",
