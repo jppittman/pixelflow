@@ -154,6 +154,12 @@ rust_binary(
 )
 
 rust_test(
+    name = "resident_fold_test",
+    srcs = ["pixelflow-core/tests/resident_fold.rs"],
+    deps = [":pixelflow_core", ":pixelflow_codegen"],
+)
+
+rust_test(
     name = "jit_cache_sharing",
     srcs = ["pixelflow-codegen/tests/jit_cache_sharing.rs"],
     deps = [":pixelflow_codegen", ":pixelflow_ir"],

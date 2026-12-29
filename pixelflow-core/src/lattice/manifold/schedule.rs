@@ -73,7 +73,9 @@ impl Manifold {
     }
 
     fn prepared_indices(&self, kernel: &Kernel) -> Option<Arc<Indexed>> {
-        if !kernel.link_signature().expanded.buffers.is_empty() {
+        // A caller that explicitly names resident shapes owns that exact set.
+        // Do not let a previous full-grid plan remove its edge programs.
+        if !self.codes.resident.is_empty() || !kernel.link_signature().expanded.buffers.is_empty() {
             return self.index_plan(kernel).map(Arc::new);
         }
         let extent = self.extent;
@@ -97,7 +99,14 @@ impl Manifold {
     }
 
     fn index_plan(&self, kernel: &Kernel) -> Option<Indexed> {
-        let params: Vec<Uniform> = self.uniforms().iter().copied().map(Uniform::from).collect();
+        let params: Vec<_> = kernel.linked_uniforms().collect();
+        assert!(
+            params
+                .iter()
+                .map(|u| u.decl())
+                .eq(self.uniforms().iter().copied()),
+            "Manifold: index planner and program disagree on input slots"
+        );
         let model = platform_frame_model().focused("frame", kernel.term());
         let ((field, decisions), _) = Plan::frame(
             kernel,
@@ -110,20 +119,35 @@ impl Manifold {
                 domains: Domains::LatticeIndices,
             },
         )
-        .ok()?;
+        .unwrap_or_else(|error| {
+            panic!(
+                "Manifold: index placement at {:?} failed: {error:?}",
+                self.extent
+            )
+        });
         let tables = Tables::compile_with_search(&field, &decisions, &params);
         if tables.size().0 == 0 {
             return None;
         }
-        let residual = Self::compile_output(&field, self.extent, "index residual");
+        let residual = if self.codes.resident.is_empty() {
+            Self::compile_output(&field, self.extent, "index residual")
+        } else {
+            // Compile the selected residual, without recursively planning another one.
+            let shapes = self.codes.resident.iter().map(|(shape, _)| shape.extent());
+            Self::regions_with(
+                &field,
+                self.extent,
+                shapes,
+                pixelflow_codegen::jit_cache::compile,
+            )
+        };
         // The direct image defines the public argument block. A stored
         // alternative may discard a slot but cannot require a new one.
-        if residual
-            .uniforms()
-            .iter()
-            .any(|d| !self.uniforms().contains(d))
-        {
-            return None;
+        for decl in residual.uniforms() {
+            assert!(
+                self.uniforms().contains(decl),
+                "Manifold: projected residual introduced an unbound input {decl:?}"
+            );
         }
         let args = params
             .into_iter()
