@@ -9,6 +9,21 @@ const FRAME_RULES: [&str; 5] = [
     "equal-branches",
 ];
 
+/// Rules appended to the runtime roster after the gates were fitted:
+/// the proof-driven prunes and decomposition, then the absolute fusions.
+const LATER_RULES: [&str; 10] = [
+    "neg-fma-fusion",
+    "prune-proven-compare",
+    "prune-constant-if",
+    "factor-decomposition",
+    "abs-diff-fusion",
+    "abs-bound-fusion",
+    "abs-lt-fusion",
+    "abs-le-fusion",
+    "abs-gt-fusion",
+    "abs-ge-fusion",
+];
+
 fn checkpoint() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/joint/checkpoints/adaptive")
 }
@@ -22,7 +37,7 @@ fn extending_the_roster_preserves_every_historical_gate_by_name() {
     let current = Rank::load(&dir);
     let mut historical = all_rules();
     historical.extend(fold_rules());
-    historical.retain(|r| !FRAME_RULES.contains(&r.name()) && r.name() != "neg-fma-fusion");
+    historical.retain(|r| !FRAME_RULES.contains(&r.name()) && !LATER_RULES.contains(&r.name()));
     let old = RuleSet::new(historical);
     assert_eq!(
         saved.format,
@@ -31,11 +46,21 @@ fn extending_the_roster_preserves_every_historical_gate_by_name() {
     assert!(current.vocabulary.starts_with(&saved.vocabulary));
     assert_eq!(
         &current.vocabulary[saved.vocabulary.len()..],
-        ["323=NegMulAdd"]
+        [
+            "323=NegMulAdd",
+            "324=IDot",
+            "325=UDot",
+            "326=UIDot",
+            "327=AbsDiff",
+            "328=AbsLt",
+            "329=AbsLe",
+            "330=AbsGt",
+            "331=AbsGe",
+        ]
     );
     assert_eq!(saved.gates.len(), old.len());
     assert_eq!(saved.labels.len(), old.len());
-    let unfitted = FRAME_RULES.into_iter().chain(["neg-fma-fusion"]);
+    let unfitted = FRAME_RULES.into_iter().chain(LATER_RULES);
     assert_eq!(old.len() + unfitted.clone().count(), current.labels.len());
     for i in old.indices() {
         let label = &saved.labels[i.get()];

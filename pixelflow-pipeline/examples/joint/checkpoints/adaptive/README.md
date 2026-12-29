@@ -23,12 +23,16 @@ It lives in the checkpoint and has no special case in the compiler.
 
 The [original ranker](82fc1656e0c18cdc/rank.json) retains the exact bytes
 used in the measurements below. The [current ranker](rank.json) targets
-the ordered rule IDs of `7bfae207c5d26ffb`. This migration copied all 81
+the ordered rule IDs of `385c778850be41d4`. This migration copied all 81
 old entries by canonical label, including 50 fitted gates. Inserting
 `subtract-self`, `subtract-zero`, `add-difference`, `difference-add` and
 `equal-branches` shifted the entries from `fma-fusion` onward. The appended
 `NegMulAdd` operator keeps all prior operator indices intact and adds
-`neg-fma-fusion` immediately after `fma-fusion`. Each new
+`neg-fma-fusion` immediately after `fma-fusion`. The appended `IDot`,
+`UDot`, `UIDot` and absolute-comparison operators likewise keep the earlier
+indices. The rules `prune-proven-compare`, `prune-constant-if` and
+`factor-decomposition` precede `differentiate`, and the six absolute
+fusions (`abs-diff-fusion` through `abs-ge-fusion`) follow it. Each new
 entry has no gate and receives the usual neutral priority of one.
 No earlier measurements have been assigned to those rules.
 
