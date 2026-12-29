@@ -1,4 +1,4 @@
-//! Pre-release `v1alpha3` KernelRef ABI and host discovery types.
+//! Pre-release `v1alpha4` KernelRef ABI and host discovery types.
 //!
 //! This module defines the explicit, versioned binary and semantic interface
 //! between PixelFlow's IR, static/dynamic linkers, AOT `.o`/`.a`/`.so`/`.dylib`
@@ -6,8 +6,8 @@
 //!
 //! ## Release-switch versioning
 //!
-//! [`ABI_VERSION`] is currently `AbiVersion { major: 1, stage: AbiStage::Alpha(3) }`
-//! (`v1alpha3`). Exact version equality is enforced at every wire and C-ABI
+//! [`ABI_VERSION`] is currently `AbiVersion { major: 1, stage: AbiStage::Alpha(4) }`
+//! (`v1alpha4`). Exact version equality is enforced at every wire and C-ABI
 //! boundary:
 //! - During `Alpha(n)`, breaking schema changes bump `n` and reject older alpha
 //!   artifacts loudly with [`LinkerError::VersionMismatch`].
@@ -24,6 +24,7 @@ use core::fmt;
 use core::hash::{Hash, Hasher};
 
 use pixelflow_ir::arena::{BufferDecl, ExprArena, UniformDecl};
+use pixelflow_ir::dag::{Node, SideTable};
 use pixelflow_ir::expr::ExprData;
 use pixelflow_ir::fold::FoldHeader;
 use pixelflow_ir::kernel::Kernel;
@@ -41,7 +42,7 @@ pub const ABI_MAGIC: [u8; 4] = *b"PFLK";
 ///
 /// On Mach-O, object writers prepend `_` automatically so `dlsym(handle, MANIFEST_SYMBOL)`
 /// resolves directly to this symbol.
-pub const MANIFEST_SYMBOL: &str = "pixelflow_manifest_v1alpha3";
+pub const MANIFEST_SYMBOL: &str = "pixelflow_manifest_v1alpha4";
 
 /// Required byte alignment for every emitted native [`KernelFn`] code blob
 /// (4 KiB, required by AArch64 `AdrpAdd` constant-pool page-delta patching).
@@ -180,18 +181,26 @@ impl fmt::Display for AbiVersion {
     }
 }
 
-/// Active ABI version: `v1alpha3`. `v1alpha2` came when
+/// Active ABI version: `v1alpha4`. `v1alpha2` came when
 /// `CostMatrixEntry::count` widened from `u32` to `u128` to match
 /// `OperationMatrix`; `v1alpha3` when a uniform's schema, its canonical node
 /// and the object metadata gained the set of values it admits. Bytes written
 /// before that hold no such field, and read as the new layout they would be
 /// taken apart at the wrong offsets, so they are refused by version.
 ///
+/// `v1alpha4` came when a signature's range began to name every sort. Before
+/// it, a kernel whose root was a word op outside `IAdd`, the shifts, `Bits`
+/// and `TruncToInt`, an `If`, a `BitAnd`/`BitOr`, a fold or a reference was
+/// signed `Real` whatever it produced. The range is hashed into
+/// [`PortableKey`], which is the name a `Ref` crosses a link by, so the same
+/// kernel has a different key on each side of the change and the two are
+/// kept apart by version.
+///
 /// Flipping `stage` to [`AbiStage::Stable`] is the single release switch that
 /// promotes the ABI to frozen `v1` and rejects all pre-release artifacts.
 pub const ABI_VERSION: AbiVersion = AbiVersion {
     major: 1,
-    stage: AbiStage::Alpha(3),
+    stage: AbiStage::Alpha(4),
 };
 
 /// Compact `u32` representation of [`ABI_VERSION`] for `#[repr(C)]` descriptors.
@@ -648,7 +657,7 @@ impl DependencySummary {
 
 /// One non-zero entry `M[projection, op] = count` in a sparse [`CostMatrix`].
 ///
-/// Strictly the sparse `v1alpha3` wire representation of one cell of
+/// Strictly the sparse `v1alpha4` wire representation of one cell of
 /// [`pixelflow_ir::operations::OperationMatrix`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CostMatrixEntry {
@@ -660,7 +669,7 @@ pub struct CostMatrixEntry {
     pub count: u128,
 }
 
-/// Sparse `v1alpha3` wire representation of [`OperationMatrix`] plus native call overhead.
+/// Sparse `v1alpha4` wire representation of [`OperationMatrix`] plus native call overhead.
 ///
 /// Mirrors `docs/compiler/2026-12-22-expression-cost-is-a-matrix.md`: lets
 /// extraction price a `Ref` as `vᵀ M w` (plus call overhead) for any lattice
@@ -676,7 +685,7 @@ pub struct CostMatrix {
 
 impl CostMatrix {
     /// Losslessly convert a dense [`OperationMatrix`] plus `call_overhead` into
-    /// its canonical sparse `v1alpha3` [`CostMatrix`] representation.
+    /// its canonical sparse `v1alpha4` [`CostMatrix`] representation.
     #[must_use]
     pub fn from_operation_matrix(matrix: &OperationMatrix, call_overhead: u32) -> Self {
         let mut entries = Vec::new();
@@ -1001,12 +1010,80 @@ impl Contract {
     }
 }
 
-/// The sort of one scalar a node produces: a mask for every comparison, a
-/// word for the integer ops, a real otherwise.
-fn scalar_sort(node: &ExprData) -> FieldSort {
-    match node {
-        ExprData::Const(Lit::Mask(_))
-        | ExprData::Op(
+/// The sort a literal is written in.
+const fn lit_sort(lit: Lit) -> FieldSort {
+    match lit {
+        Lit::Real(_) => FieldSort::Real,
+        Lit::Int(_) => FieldSort::Int,
+        Lit::Mask(_) => FieldSort::Mask,
+    }
+}
+
+impl From<FieldSort> for RangeSort {
+    fn from(field: FieldSort) -> Self {
+        match field {
+            FieldSort::Real => Self::Real,
+            FieldSort::Int => Self::Int,
+            FieldSort::Mask => Self::Mask,
+        }
+    }
+}
+
+/// The sort of every scalar of one graph, each node read once.
+struct Sorts {
+    known: SideTable<Option<FieldSort>>,
+}
+
+impl Sorts {
+    /// The sort of the scalar `node` produces.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `node` is a record: a record's field is one scalar.
+    fn scalar(&mut self, node: Node<'_, ExprData>) -> FieldSort {
+        if let Some(sort) = self.known[node] {
+            return sort;
+        }
+        let sort = match self.range(node) {
+            RangeSort::Real => FieldSort::Real,
+            RangeSort::Int => FieldSort::Int,
+            RangeSort::Mask => FieldSort::Mask,
+            RangeSort::Record(fields) => panic!(
+                "a record of {} fields where one scalar is read: it has no field sort",
+                fields.len()
+            ),
+        };
+        self.known[node] = Some(sort);
+        sort
+    }
+
+    /// The sort of what `node` produces.
+    ///
+    /// The match on [`OpKind`] has no wildcard, so an op added later does not
+    /// compile until it is given a sort here.
+    fn range(&mut self, node: Node<'_, ExprData>) -> RangeSort {
+        let op = match node.get() {
+            ExprData::Const(lit) => return lit_sort(*lit).into(),
+            // A fold answers in its monoid's carrier, which is its identity's.
+            ExprData::Reduce(header) => {
+                return lit_sort(header.fold().monoid().identity()).into();
+            }
+            ExprData::Ref(r) | ExprData::Apply(r) => return infer_range_sort(r.kernel().term()),
+            ExprData::Var(_)
+            | ExprData::Placeholder(_)
+            | ExprData::Param(_)
+            | ExprData::Uniform(_)
+            | ExprData::Buffer(_) => return RangeSort::Real,
+            // The first child is the mathematical source of every alternative.
+            ExprData::Precision(_) => return self.range(operand(node, 0)),
+            ExprData::Op(op) => *op,
+        };
+        let field = match op {
+            OpKind::Tuple => {
+                return RangeSort::Record(node.children().map(|c| self.scalar(c)).collect());
+            }
+            // Whichever arm the mask names, whole.
+            OpKind::If => return self.range(operand(node, 1)),
             OpKind::Lt
             | OpKind::Le
             | OpKind::Gt
@@ -1016,27 +1093,104 @@ fn scalar_sort(node: &ExprData) -> FieldSort {
             | OpKind::AbsLt
             | OpKind::AbsLe
             | OpKind::AbsGt
-            | OpKind::AbsGe,
-        ) => FieldSort::Mask,
-        ExprData::Const(Lit::Int(_))
-        | ExprData::Op(
-            OpKind::TruncToInt | OpKind::IAdd | OpKind::Shl | OpKind::Shr | OpKind::Bits,
-        ) => FieldSort::Int,
-        _ => FieldSort::Real,
+            | OpKind::AbsGe => FieldSort::Mask,
+            // A mask beside a mask is a mask. Beside anything else a mask
+            // keeps or clears the other operand, which gives the sort.
+            OpKind::BitAnd | OpKind::BitOr => node
+                .children()
+                .map(|c| self.scalar(c))
+                .find(|&sort| sort != FieldSort::Mask)
+                .unwrap_or(FieldSort::Mask),
+            OpKind::TruncToInt
+            | OpKind::Bits
+            | OpKind::IAdd
+            | OpKind::ISub
+            | OpKind::IMul
+            | OpKind::IMin
+            | OpKind::IMax
+            | OpKind::Shl
+            | OpKind::Shr
+            | OpKind::Sar
+            | OpKind::BitXor
+            | OpKind::Popcount
+            | OpKind::Lookup
+            | OpKind::RawLookup
+            | OpKind::UAddSat
+            | OpKind::UMin
+            | OpKind::BitMatXor
+            | OpKind::BitMatOr
+            | OpKind::IDot
+            | OpKind::UDot
+            | OpKind::UIDot => FieldSort::Int,
+            OpKind::Add
+            | OpKind::Sub
+            | OpKind::Mul
+            | OpKind::Div
+            | OpKind::Neg
+            | OpKind::Sqrt
+            | OpKind::Rsqrt
+            | OpKind::Abs
+            | OpKind::Min
+            | OpKind::Max
+            | OpKind::MulAdd
+            | OpKind::NegMulAdd
+            | OpKind::Recip
+            | OpKind::Floor
+            | OpKind::Ceil
+            | OpKind::Round
+            | OpKind::Sin
+            | OpKind::Cos
+            | OpKind::Tan
+            | OpKind::Asin
+            | OpKind::Acos
+            | OpKind::Atan
+            | OpKind::Atan2
+            | OpKind::Exp
+            | OpKind::Exp2
+            | OpKind::Ln
+            | OpKind::Log2
+            | OpKind::Log10
+            | OpKind::Pow
+            | OpKind::AbsDiff
+            | OpKind::IntToFloat
+            | OpKind::Float
+            | OpKind::Dwrt
+            | OpKind::Gather
+            | OpKind::RawGather => FieldSort::Real,
+            OpKind::Var
+            | OpKind::Const
+            | OpKind::Param
+            | OpKind::Uniform
+            | OpKind::Buffer
+            | OpKind::Reduce => {
+                panic!("{op:?} is a leaf's or a fold's kind, and an `ExprData::Op` holds neither")
+            }
+        };
+        field.into()
     }
 }
 
-/// Infer a conservative [`RangeSort`] from the root node of `term`.
+/// Child `index` of `node`.
+///
+/// # Panics
+///
+/// Panics if `node` has no such child: its kind promised one.
+fn operand(node: Node<'_, ExprData>, index: usize) -> Node<'_, ExprData> {
+    node.children().nth(index).unwrap_or_else(|| {
+        panic!(
+            "{:?} has no operand {index}: the sort it answers in is that operand's",
+            node.get()
+        )
+    })
+}
+
+/// The [`RangeSort`] of what `term` produces.
 fn infer_range_sort(term: Term<'_>) -> RangeSort {
     let root = term.node();
-    if let ExprData::Op(OpKind::Tuple) = root.get() {
-        return RangeSort::Record(root.children().map(|c| scalar_sort(c.get())).collect());
+    Sorts {
+        known: root.dag().side_table(None),
     }
-    match scalar_sort(root.get()) {
-        FieldSort::Real => RangeSort::Real,
-        FieldSort::Int => RangeSort::Int,
-        FieldSort::Mask => RangeSort::Mask,
-    }
+    .range(root)
 }
 
 /// A native machine-code realization attached to a linked kernel unit.
@@ -1203,7 +1357,7 @@ unsafe impl Sync for CParamDesc {}
 pub struct ExternalKernelDesc {
     /// Must equal [`ABI_MAGIC`] (`*b"PFLK"`).
     pub magic: [u8; 4],
-    /// Must equal [`ABI_VERSION_TAG`] (`0x0001_8003` for `v1alpha3`).
+    /// Must equal [`ABI_VERSION_TAG`] (`0x0001_8004` for `v1alpha4`).
     pub abi_version: u32,
     /// Feature bits ([`FLAG_HAS_IR_BODY`], [`FLAG_HAS_COST_MATRIX`]).
     pub flags: u32,
@@ -1240,7 +1394,7 @@ pub struct ExternalKernelDesc {
 unsafe impl Sync for ExternalKernelDesc {}
 
 /// `#[repr(C)]` bulk manifest exported as the static data symbol
-/// [`MANIFEST_SYMBOL`] (`pixelflow_manifest_v1alpha3`).
+/// [`MANIFEST_SYMBOL`] (`pixelflow_manifest_v1alpha4`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CManifest {
@@ -1506,11 +1660,124 @@ mod tests {
         }
     }
 
+    /// The folder is the witness for every op it can evaluate: whatever
+    /// sort of literal an op folds to, for whatever sorts of argument, is
+    /// the sort the contract gives the op over arguments of those sorts.
+    #[test]
+    fn every_op_the_folder_evaluates_has_the_sort_it_folds_to() {
+        const ARGUMENTS: [Lit; 3] = [Lit::Real(1.0), Lit::Int(3), Lit::Mask(true)];
+        let mut folded_to: Vec<(OpKind, FieldSort)> = Vec::new();
+        let mut check = |op: OpKind, args: &[Lit], folded: Option<Lit>| {
+            let Some(folded) = folded else { return };
+            let mut a = ExprArena::new();
+            let children: Vec<_> = args.iter().map(|&lit| a.push_lit(lit)).collect();
+            let node = a.push_nary(op, &children);
+            assert_eq!(
+                *a.term(node).node().get(),
+                ExprData::Op(op),
+                "the arena folded {op:?}, so the sort read was a literal's"
+            );
+            let expected = lit_sort(folded);
+            assert_eq!(
+                infer_range_sort(a.term(node)),
+                RangeSort::from(expected),
+                "{op:?} of {args:?} folds to {folded:?}"
+            );
+            let x = a.push_var(0);
+            let record = a.push_nary(OpKind::Tuple, &[x, node]);
+            assert_eq!(
+                infer_range_sort(a.term(record)),
+                RangeSort::Record(vec![FieldSort::Real, expected]),
+                "{op:?} of {args:?} as a record field"
+            );
+            folded_to.push((op, expected));
+        };
+        for op in OpKind::all() {
+            for x in ARGUMENTS {
+                check(op, &[x], op.eval_unary(x));
+                for y in ARGUMENTS {
+                    check(op, &[x, y], op.eval_binary(x, y));
+                    for z in ARGUMENTS {
+                        check(op, &[x, y, z], op.eval_ternary(x, y, z));
+                    }
+                }
+            }
+        }
+        for word in [
+            OpKind::TruncToInt,
+            OpKind::Bits,
+            OpKind::IAdd,
+            OpKind::ISub,
+            OpKind::IMul,
+            OpKind::IMin,
+            OpKind::IMax,
+            OpKind::Shl,
+            OpKind::Shr,
+            OpKind::Sar,
+            OpKind::BitXor,
+            OpKind::BitAnd,
+            OpKind::BitOr,
+            OpKind::Popcount,
+            OpKind::UAddSat,
+            OpKind::UMin,
+            OpKind::BitMatXor,
+            OpKind::BitMatOr,
+            OpKind::IDot,
+            OpKind::UDot,
+            OpKind::UIDot,
+            OpKind::If,
+        ] {
+            assert!(
+                folded_to.contains(&(word, FieldSort::Int)),
+                "{word:?} never folded to a word, so nothing checked its sort"
+            );
+        }
+        for (op, sort) in [
+            (OpKind::If, FieldSort::Real),
+            (OpKind::If, FieldSort::Mask),
+            (OpKind::BitAnd, FieldSort::Mask),
+            (OpKind::BitOr, FieldSort::Mask),
+            (OpKind::Float, FieldSort::Real),
+            (OpKind::IntToFloat, FieldSort::Real),
+        ] {
+            assert!(
+                folded_to.contains(&(op, sort)),
+                "{op:?} never folded to a {sort:?}, so nothing checked that sort"
+            );
+        }
+    }
+
+    /// A fold answers in its monoid's carrier, and a reference in its
+    /// referent's range.
+    #[test]
+    fn a_fold_and_a_reference_have_the_sort_of_what_they_stand_for() {
+        use pixelflow_ir::{Int, KernelStore};
+        let sum = Kernel::sum_over(4, |i| i.mul(&Kernel::x()));
+        let any = Kernel::any_over(4, |i| i.lt(&Kernel::x()));
+        let count = Int::sum_over(0..4, |i| i.trunc_to_int().int())
+            .bits()
+            .into_kernel();
+        for (kernel, sort) in [
+            (sum, RangeSort::Real),
+            (any, RangeSort::Mask),
+            (count, RangeSort::Int),
+        ] {
+            assert!(
+                matches!(kernel.term().node().get(), ExprData::Reduce(_)),
+                "the kernel under test is not a fold"
+            );
+            assert_eq!(infer_range_sort(kernel.term()), sort);
+            let mut a = ExprArena::new();
+            let named = a.push_ref(KernelStore::intern(&kernel));
+            assert_eq!(infer_range_sort(a.term(named)), sort);
+        }
+    }
+
     #[test]
     fn abi_version_release_switch_enforces_exact_match() {
         assert_eq!(ABI_VERSION.major, 1);
-        assert_eq!(ABI_VERSION.stage, AbiStage::Alpha(3));
-        assert_eq!(ABI_VERSION.to_u32(), 0x0001_8003);
+        assert_eq!(ABI_VERSION.stage, AbiStage::Alpha(4));
+        assert_eq!(ABI_VERSION.to_u32(), 0x0001_8004);
         assert_eq!(AbiVersion::from_u32(ABI_VERSION_TAG), Some(ABI_VERSION));
         assert!(ABI_VERSION.check(ABI_VERSION).is_ok());
 
@@ -1540,15 +1807,15 @@ mod tests {
             })
         );
 
-        let v1_alpha2 = AbiVersion {
+        let previous = AbiVersion {
             major: 1,
-            stage: AbiStage::Alpha(2),
+            stage: AbiStage::Alpha(3),
         };
         assert_eq!(
-            ABI_VERSION.check(v1_alpha2),
+            ABI_VERSION.check(previous),
             Err(LinkerError::VersionMismatch {
                 expected: ABI_VERSION,
-                found_raw: v1_alpha2.to_u32(),
+                found_raw: previous.to_u32(),
             })
         );
 
