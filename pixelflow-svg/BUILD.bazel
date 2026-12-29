@@ -18,8 +18,7 @@ rust_proc_macro(
 
 rust_test(
     name = "include_svg",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/include_svg.rs",  # keep
+    srcs = ["tests/include_svg.rs"],
     compile_data = [
         "Cargo.toml",
         "tests/assets/badge.svg",
@@ -39,12 +38,11 @@ rust_test(
 
 rust_binary(
     name = "badge",
-    srcs = glob(["examples/**/*.rs"]),  # keep
+    srcs = ["examples/badge.rs"],
     compile_data = [
         "Cargo.toml",
         "tests/assets/badge.svg",  # keep
     ],
-    crate_root = "examples/badge.rs",  # keep
     edition = "2024",
     proc_macro_deps = [":pixelflow_svg"],
     tags = ["example"],

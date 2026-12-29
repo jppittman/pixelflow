@@ -1,4 +1,3 @@
-load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 rust_library(
@@ -13,7 +12,6 @@ rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
-        ":build_script",
         "//pixelflow-ir:pixelflow_ir",
         "//pixelflow-search:pixelflow_search",
         "@crates//:libc",
@@ -26,7 +24,7 @@ rust_library(
 
 rust_test(
     name = "callee_saved_neon",
-    srcs = glob(["tests/**/*.rs"]),  # keep
+    srcs = ["tests/callee_saved_neon.rs", "tests/support/deep_frame.rs"],  # keep
     crate_root = "tests/callee_saved_neon.rs",  # keep
     compile_data = ["Cargo.toml"],
     edition = "2024",
@@ -39,8 +37,7 @@ rust_test(
 
 rust_test(
     name = "collapse_abi_smoke",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/collapse_abi_smoke.rs",  # keep
+    srcs = ["tests/collapse_abi_smoke.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -52,7 +49,7 @@ rust_test(
 
 rust_test(
     name = "cross_tier",
-    srcs = glob(["tests/**/*.rs"]),  # keep
+    srcs = ["tests/cross_tier.rs", "tests/support/sibling_rows.rs"],  # keep
     crate_root = "tests/cross_tier.rs",  # keep
     compile_data = ["Cargo.toml"],
     edition = "2024",
@@ -65,7 +62,7 @@ rust_test(
 
 rust_test(
     name = "deep_frame",
-    srcs = glob(["tests/**/*.rs"]),  # keep
+    srcs = ["tests/deep_frame.rs", "tests/support/deep_frame.rs"],  # keep
     crate_root = "tests/deep_frame.rs",  # keep
     compile_data = ["Cargo.toml"],
     edition = "2024",
@@ -78,8 +75,7 @@ rust_test(
 
 rust_test(
     name = "edges_x86_64",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/edges_x86_64.rs",  # keep
+    srcs = ["tests/edges_x86_64.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -91,8 +87,7 @@ rust_test(
 
 rust_test(
     name = "eq_ne_jit",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/eq_ne_jit.rs",  # keep
+    srcs = ["tests/eq_ne_jit.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -104,8 +99,7 @@ rust_test(
 
 rust_test(
     name = "exp_saturation_jit",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/exp_saturation_jit.rs",  # keep
+    srcs = ["tests/exp_saturation_jit.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -117,8 +111,7 @@ rust_test(
 
 rust_test(
     name = "generated_kernels",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/generated_kernels.rs",  # keep
+    srcs = ["tests/generated_kernels.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -130,8 +123,7 @@ rust_test(
 
 rust_test(
     name = "halve_fold_jit",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/halve_fold_jit.rs",  # keep
+    srcs = ["tests/halve_fold_jit.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -157,8 +149,7 @@ rust_test(
 
 rust_test(
     name = "jit_cache_sharing",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/jit_cache_sharing.rs",  # keep
+    srcs = ["tests/jit_cache_sharing.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -170,8 +161,7 @@ rust_test(
 
 rust_test(
     name = "linker_lto_integration",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/linker_lto_integration.rs",  # keep
+    srcs = ["tests/linker_lto_integration.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -184,8 +174,7 @@ rust_test(
 
 rust_test(
     name = "linker_object_roundtrip",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/linker_object_roundtrip.rs",  # keep
+    srcs = ["tests/linker_object_roundtrip.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -197,8 +186,7 @@ rust_test(
 
 rust_test(
     name = "loops",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/loops.rs",  # keep
+    srcs = ["tests/loops.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -210,8 +198,7 @@ rust_test(
 
 rust_test(
     name = "matrix_contraction",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/matrix_contraction.rs",  # keep
+    srcs = ["tests/matrix_contraction.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -224,8 +211,7 @@ rust_test(
 
 rust_test(
     name = "metal",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/metal.rs",  # keep
+    srcs = ["tests/metal.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -237,8 +223,7 @@ rust_test(
 
 rust_test(
     name = "muladd_rounding",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/muladd_rounding.rs",  # keep
+    srcs = ["tests/muladd_rounding.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -250,8 +235,7 @@ rust_test(
 
 rust_test(
     name = "neon_fuse_binder",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/neon_fuse_binder.rs",  # keep
+    srcs = ["tests/neon_fuse_binder.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -263,8 +247,7 @@ rust_test(
 
 rust_test(
     name = "neon_local_encodings",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/neon_local_encodings.rs",  # keep
+    srcs = ["tests/neon_local_encodings.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -276,8 +259,7 @@ rust_test(
 
 rust_test(
     name = "optimization_errors",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/optimization_errors.rs",  # keep
+    srcs = ["tests/optimization_errors.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -290,8 +272,7 @@ rust_test(
 
 rust_test(
     name = "packed_rows",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/packed_rows.rs",  # keep
+    srcs = ["tests/packed_rows.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -304,8 +285,7 @@ rust_test(
 
 rust_test(
     name = "pre_platform_ops",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/pre_platform_ops.rs",  # keep
+    srcs = ["tests/pre_platform_ops.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -317,8 +297,7 @@ rust_test(
 
 rust_test(
     name = "prod_kernel_jit",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/prod_kernel_jit.rs",  # keep
+    srcs = ["tests/prod_kernel_jit.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -331,8 +310,7 @@ rust_test(
 
 rust_test(
     name = "residency",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/residency.rs",  # keep
+    srcs = ["tests/residency.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -344,8 +322,7 @@ rust_test(
 
 rust_test(
     name = "shared_arm_value",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/shared_arm_value.rs",  # keep
+    srcs = ["tests/shared_arm_value.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -357,7 +334,7 @@ rust_test(
 
 rust_test(
     name = "stack_probe",
-    srcs = glob(["tests/**/*.rs"]),  # keep
+    srcs = ["tests/stack_probe.rs", "tests/support/deep_frame.rs"],  # keep
     crate_root = "tests/stack_probe.rs",  # keep
     compile_data = ["Cargo.toml"],
     edition = "2024",
@@ -371,8 +348,7 @@ rust_test(
 
 rust_test(
     name = "trig_range_jit",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/trig_range_jit.rs",  # keep
+    srcs = ["tests/trig_range_jit.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -384,8 +360,7 @@ rust_test(
 
 rust_test(
     name = "uniform_past_u16",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/uniform_past_u16.rs",  # keep
+    srcs = ["tests/uniform_past_u16.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -416,7 +391,6 @@ rust_binary(
     tags = ["bench"],
     visibility = ["//visibility:public"],
     deps = [
-        ":build_script",
         ":pixelflow_codegen",
         "//pixelflow-ir:pixelflow_ir",
         "@crates//:criterion",
@@ -432,7 +406,6 @@ rust_binary(
     tags = ["example"],
     visibility = ["//visibility:public"],
     deps = [
-        ":build_script",
         ":pixelflow_codegen",
         "//pixelflow-ir:pixelflow_ir",
     ],
@@ -440,28 +413,16 @@ rust_binary(
 
 rust_binary(
     name = "packed_picker",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/packed_picker.rs",  # keep
+    srcs = ["examples/packed_picker.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     tags = ["example"],
     visibility = ["//visibility:public"],
     deps = [
-        ":build_script",
         ":pixelflow_codegen",
         "//pixelflow-ir:pixelflow_ir",
         "//pixelflow-search:pixelflow_search",
     ],
-)
-
-cargo_build_script(
-    name = "build_script",
-    srcs = ["build.rs"],
-    compile_data = ["Cargo.toml"],
-    crate_root = "build.rs",
-    edition = "2024",
-    visibility = ["//visibility:public"],
-    deps = ["@crates//:cc"],
 )
 
 rust_test(

@@ -38,8 +38,7 @@ rust_test(
 
 rust_test(
     name = "fold_factoring",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/fold_factoring.rs",  # keep
+    srcs = ["tests/fold_factoring.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -52,8 +51,7 @@ rust_test(
 
 rust_test(
     name = "guard_fold_price",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/guard_fold_price.rs",  # keep
+    srcs = ["tests/guard_fold_price.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -65,8 +63,7 @@ rust_test(
 
 rust_test(
     name = "guard_parked_reads",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/guard_parked_reads.rs",  # keep
+    srcs = ["tests/guard_parked_reads.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -75,8 +72,7 @@ rust_test(
 
 rust_test(
     name = "guard_sibling_fold",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/guard_sibling_fold.rs",  # keep
+    srcs = ["tests/guard_sibling_fold.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -88,8 +84,7 @@ rust_test(
 
 rust_test(
     name = "kernel_bake",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/kernel_bake.rs",  # keep
+    srcs = ["tests/kernel_bake.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -102,8 +97,7 @@ rust_test(
 
 rust_test(
     name = "kernel_by_reference",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/kernel_by_reference.rs",  # keep
+    srcs = ["tests/kernel_by_reference.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -115,8 +109,7 @@ rust_test(
 
 rust_test(
     name = "linked_spans",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/linked_spans.rs",  # keep
+    srcs = ["tests/linked_spans.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -130,8 +123,7 @@ rust_test(
 
 rust_test(
     name = "quotient",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/quotient.rs",  # keep
+    srcs = ["tests/quotient.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -143,8 +135,7 @@ rust_test(
 
 rust_test(
     name = "record_shared_mask",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/record_shared_mask.rs",  # keep
+    srcs = ["tests/record_shared_mask.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -156,8 +147,7 @@ rust_test(
 
 rust_test(
     name = "reduce_binder_reads_bound_buffer",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/reduce_binder_reads_bound_buffer.rs",  # keep
+    srcs = ["tests/reduce_binder_reads_bound_buffer.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -170,8 +160,7 @@ rust_test(
 
 rust_test(
     name = "resident_fold",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/resident_fold.rs",  # keep
+    srcs = ["tests/resident_fold.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -183,8 +172,7 @@ rust_test(
 
 rust_test(
     name = "resize_is_a_reschedule",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/resize_is_a_reschedule.rs",  # keep
+    srcs = ["tests/resize_is_a_reschedule.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -198,8 +186,7 @@ rust_test(
 
 rust_test(
     name = "row",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/row.rs",  # keep
+    srcs = ["tests/row.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -208,8 +195,7 @@ rust_test(
 
 rust_test(
     name = "uniform_strip",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/uniform_strip.rs",  # keep
+    srcs = ["tests/uniform_strip.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -223,8 +209,7 @@ rust_test(
 
 rust_test(
     name = "unique_fiber",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/unique_fiber.rs",  # keep
+    srcs = ["tests/unique_fiber.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -237,8 +222,7 @@ rust_test(
 
 rust_test(
     name = "units_past_the_class_limit",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/units_past_the_class_limit.rs",  # keep
+    srcs = ["tests/units_past_the_class_limit.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -251,8 +235,7 @@ rust_test(
 
 rust_test(
     name = "word_rebind",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/word_rebind.rs",  # keep
+    srcs = ["tests/word_rebind.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -265,8 +248,7 @@ rust_test(
 
 rust_test(
     name = "words",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/words.rs",  # keep
+    srcs = ["tests/words.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -275,8 +257,7 @@ rust_test(
 
 rust_binary(
     name = "bit_counts",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/bit_counts.rs",  # keep
+    srcs = ["examples/bit_counts.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     tags = ["example"],
@@ -289,8 +270,7 @@ rust_binary(
 
 rust_binary(
     name = "bit_matrix_products",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/bit_matrix_products.rs",  # keep
+    srcs = ["examples/bit_matrix_products.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     tags = ["example"],
@@ -303,8 +283,7 @@ rust_binary(
 
 rust_binary(
     name = "boolean_moons",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/boolean_moons.rs",  # keep
+    srcs = ["examples/boolean_moons.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     tags = ["example"],
@@ -314,8 +293,7 @@ rust_binary(
 
 rust_binary(
     name = "byte_tables",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/byte_tables.rs",  # keep
+    srcs = ["examples/byte_tables.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     tags = ["example"],
@@ -325,8 +303,7 @@ rust_binary(
 
 rust_binary(
     name = "choices",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/choices.rs",  # keep
+    srcs = ["examples/choices.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     tags = ["example"],
@@ -336,8 +313,7 @@ rust_binary(
 
 rust_binary(
     name = "families",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/families.rs",  # keep
+    srcs = ["examples/families.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     tags = ["example"],
@@ -347,8 +323,7 @@ rust_binary(
 
 rust_binary(
     name = "fibers",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/fibers.rs",  # keep
+    srcs = ["examples/fibers.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     tags = ["example"],
@@ -362,8 +337,7 @@ rust_binary(
 
 rust_binary(
     name = "lattice_eval",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/lattice_eval.rs",  # keep
+    srcs = ["examples/lattice_eval.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     tags = ["example"],
@@ -384,8 +358,7 @@ rust_binary(
 
 rust_binary(
     name = "whole_demand",
-    srcs = glob(["examples/**/*.rs"]),  # keep
-    crate_root = "examples/whole_demand.rs",  # keep
+    srcs = ["examples/whole_demand.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     tags = ["example"],
