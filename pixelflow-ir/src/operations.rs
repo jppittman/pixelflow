@@ -183,6 +183,12 @@ impl OperationSummary {
         }
     }
 
+    /// Whether the linked expression contains a reduction, including in a callee.
+    #[must_use]
+    pub fn has_reductions(&self) -> bool {
+        !self.reductions.is_empty()
+    }
+
     /// Price the existing inline schedule. Each reduction is evaluated in
     /// its output scope, including all the operations owned by its binders.
     ///

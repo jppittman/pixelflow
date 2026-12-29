@@ -1181,6 +1181,7 @@ impl FrameInput<'_> {
             model,
         } = prices;
         assert!(!extent.contains(&0), "empty placement domain");
+        let exact_enabled = exact_enabled && domains != super::Domains::LatticeIndices;
         let (arena, root, applications, mut offers) =
             Applications::link(field, collect, |a, roots| {
                 super::indices::close_bounds(a, roots, varies);

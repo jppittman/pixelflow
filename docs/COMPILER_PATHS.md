@@ -29,6 +29,12 @@ reachable actions can compete.
 
 ## Defaults and deployment
 
+[CPU bake](../pixelflow-core/src/lattice/backend/cpu.rs) on a nonempty field
+is compile followed by collapse. The [compiled schedule](../pixelflow-core/src/lattice/manifold/schedule.rs)
+owns product selection and asks the same frame extractor for fold tables.
+[Origin and binding rules](compiler/2026-12-28-axis-support.md#compilation-and-collapse)
+determine when those tables are valid.
+
 For CPU playback use [linked scenes](compiler/2026-12-24-linked-cpu-scenes.md).
 Bake a field once with `CpuField::bake` and an explicit viewport. Use
 `bake_with_search` to supply a model. Link the
