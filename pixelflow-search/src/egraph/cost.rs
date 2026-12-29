@@ -110,7 +110,7 @@ pub trait CostFunction {
     }
 
     /// Price this node alone. Lower is better.
-    fn node_cost(&self, node: CostNode<'_>) -> usize;
+    fn node_cost(&self, node: CostNode<'_>) -> u64;
 
     /// How many times a fold's body is priced as running: its known range's
     /// length, else the trips this model picks for a count nothing here knows
@@ -342,7 +342,7 @@ impl CostModel {
 
     /// Get cost for an ENode.
     #[must_use]
-    pub(crate) fn node_op_cost(&self, node: &ENode) -> usize {
+    pub(crate) fn node_op_cost(&self, node: &ENode) -> u64 {
         match node {
             ENode::Partition { .. }
             | ENode::Collect { .. }
@@ -392,11 +392,11 @@ impl CostModel {
             //
             // Expensive, not infinite, is the distinction. The same one the
             // fold arm below makes, for the same reason.
-            ENode::Op { op, .. } => self.cost(*op),
-            ENode::Derivative { .. } => self.cost(OpKind::Dwrt),
+            ENode::Op { op, .. } => self.cost(*op) as u64,
+            ENode::Derivative { .. } => self.cost(OpKind::Dwrt) as u64,
             // A shift costs its table entry whatever its count: the count is
             // an immediate, not an operand to evaluate.
-            ENode::Shift { direction, .. } => self.cost(direction.op()),
+            ENode::Shift { direction, .. } => self.cost(direction.op()) as u64,
             // **A fold's own work is its combiner chain**: `len - 1`
             // applications of the monoid's operation. The body's `len`
             // evaluations are not here — a node's cost cannot see its
@@ -446,12 +446,11 @@ impl CostModel {
     /// Saturating: a nest of long folds over an expensive body is a price
     /// past any budget, not an overflow.
     #[must_use]
-    pub fn fold_cost(&self, fold: Fold, trips: u64, body: usize) -> usize {
-        let trips = usize::try_from(trips).unwrap_or(usize::MAX);
+    pub fn fold_cost(&self, fold: Fold, trips: u64, body: u64) -> u64 {
         let combines = trips.saturating_sub(1);
         trips
             .saturating_mul(body)
-            .saturating_add(combines.saturating_mul(self.cost(fold.combine_op())))
+            .saturating_add(combines.saturating_mul(self.cost(fold.combine_op()) as u64))
     }
 
     /// Exact max-plus critical-path latency through `arena` rooted at `root`.
@@ -475,7 +474,7 @@ impl CostModel {
         &self,
         arena: &pixelflow_ir::ExprArena,
         root: pixelflow_ir::ExprId,
-    ) -> usize {
+    ) -> u64 {
         self.critical_path_until(arena, root, |_| false)
     }
 
@@ -487,8 +486,8 @@ impl CostModel {
         arena: &pixelflow_ir::ExprArena,
         root: pixelflow_ir::ExprId,
         available: impl Fn(pixelflow_ir::Node<'_, pixelflow_ir::ExprData>) -> bool,
-    ) -> usize {
-        let mut memo = arena.dag().side_table(None::<usize>);
+    ) -> u64 {
+        let mut memo = arena.dag().side_table(None::<u64>);
         let mut stack = alloc::vec![(arena.at(root), false)];
 
         while let Some((node, children_done)) = stack.pop() {
@@ -524,7 +523,7 @@ impl CostModel {
                         .map(|c| memo[c].expect("child computed before parent"))
                         .max()
                         .unwrap_or(0);
-                    self.cost(*op).saturating_add(max_child)
+                    (self.cost(*op) as u64).saturating_add(max_child)
                 }
                 pixelflow_ir::ExprData::Reduce(header) => {
                     let mut children = node.children();
@@ -535,7 +534,7 @@ impl CostModel {
                         .max()
                         .unwrap_or(0);
                     let combine = if self.trips(*header) > 1 {
-                        self.cost(header.fold().combine_op())
+                        self.cost(header.fold().combine_op()) as u64
                     } else {
                         0
                     };
@@ -587,7 +586,7 @@ impl CostModel {
         &self,
         node: CostNode<'_>,
         oracle: Option<&dyn crate::runtime::tiles::invocation::LinkOracle>,
-    ) -> usize {
+    ) -> u64 {
         if let ENode::Ref { key } = node.0
             && let Some(contract) = oracle.and_then(|o| o.contract(*key))
         {
@@ -604,7 +603,7 @@ impl CostModel {
         &self,
         key: pixelflow_ir::KernelKey,
         oracle: Option<&dyn crate::runtime::tiles::invocation::LinkOracle>,
-    ) -> usize {
+    ) -> u64 {
         let node = ENode::Ref { key };
         self.node_cost_with_oracle(CostNode(&node), oracle)
     }
@@ -635,7 +634,7 @@ impl OracleCostModel<'_> {
     /// Price an `ENode::Ref` leaf naming `key` through the attached
     /// [`LinkOracle`](crate::runtime::tiles::invocation::LinkOracle).
     #[must_use]
-    pub fn ref_cost(&self, key: pixelflow_ir::KernelKey) -> usize {
+    pub fn ref_cost(&self, key: pixelflow_ir::KernelKey) -> u64 {
         self.base.ref_cost(key, Some(self.oracle))
     }
 }
@@ -657,7 +656,7 @@ impl CostFunction for OracleCostModel<'_> {
         self.base.trips(header)
     }
 
-    fn node_cost(&self, node: CostNode<'_>) -> usize {
+    fn node_cost(&self, node: CostNode<'_>) -> u64 {
         self.base.node_cost_with_oracle(node, Some(self.oracle))
     }
 }
@@ -675,7 +674,7 @@ impl CostFunction for CostModel {
         self.extraction().trips(header, self.unknown_trips)
     }
 
-    fn node_cost(&self, node: CostNode<'_>) -> usize {
+    fn node_cost(&self, node: CostNode<'_>) -> u64 {
         self.node_op_cost(node.0)
     }
 }
@@ -727,7 +726,7 @@ mod oracle_cost_tests {
         assert_eq!(model.node_cost(CostNode(&ref_node)), 0);
 
         let priced = model.with_oracle(&oracle);
-        let expected = 3 * model.cost(OpKind::Sin) + 25;
+        let expected = 3 * model.cost(OpKind::Sin) as u64 + 25;
         assert_eq!(priced.node_cost(CostNode(&ref_node)), expected);
         assert_eq!(priced.ref_cost(key), expected);
         assert_eq!(priced.node_cost(CostNode(&other_node)), 0);
@@ -994,10 +993,14 @@ mod cost_model_accessors {
             operand: inner,
         };
         let cost = model.node_op_cost(&node);
-        assert_eq!(cost, model.cost(OpKind::Dwrt), "priced from the table");
-        assert!(cost < usize::MAX / 4, "finite, not a sentinel: {cost}");
+        assert_eq!(
+            cost,
+            model.cost(OpKind::Dwrt) as u64,
+            "priced from the table"
+        );
+        assert!(cost < u64::MAX / 4, "finite, not a sentinel: {cost}");
         assert!(
-            cost > model.cost(OpKind::Sqrt),
+            cost > model.cost(OpKind::Sqrt) as u64,
             "still dearer than any real op, so the chain rule wins where it exists"
         );
     }
@@ -1011,7 +1014,26 @@ mod cost_model_accessors {
         let rhs = egraph.add(ENode::constant(2.0));
         let model = CostModel::latency_prior();
         let node = ENode::apply(OpKind::Add, &[lhs, rhs]);
-        assert_eq!(model.node_op_cost(&node), model.cost(OpKind::Add));
+        assert_eq!(model.node_op_cost(&node), model.cost(OpKind::Add) as u64);
+    }
+
+    /// A fold's price is a 64-bit count on every target. One past what 32
+    /// bits hold is priced exactly, where a `usize` saturated there on a
+    /// 32-bit target; one past 64 bits saturates.
+    #[test]
+    fn a_folds_price_does_not_depend_on_the_pointers_width() {
+        use pixelflow_ir::fold::{Binder, Fold, Monoid};
+
+        let model = CostModel::latency_prior();
+        let fold = Fold::new(Monoid::SUM, Binder::from_slot(0).expect("a live binder"));
+        let add = model.cost(OpKind::Add) as u64;
+        let trips = 1u64 << 33;
+        let body = 1u64 << 20;
+        assert_eq!(
+            model.fold_cost(fold, trips, body),
+            trips * body + (trips - 1) * add
+        );
+        assert_eq!(model.fold_cost(fold, u64::MAX, 2), u64::MAX);
     }
 
     /// A fold's price is [`CostModel::fold_cost`]. The extractor's DP reaches
@@ -1040,8 +1062,8 @@ mod cost_model_accessors {
         let dag = extract_dag(&egraph, class, &model);
         let cost = dag.total_cost;
 
-        let body_cost = model.cost(OpKind::Sub) + model.cost(OpKind::Abs);
-        assert_eq!(cost, model.fold_cost(fold, 40, body_cost) as u64);
+        let body_cost = (model.cost(OpKind::Sub) + model.cost(OpKind::Abs)) as u64;
+        assert_eq!(cost, model.fold_cost(fold, 40, body_cost));
         assert_eq!(
             model.node_op_cost(&ENode::reduce(fold, Bound::Lit(0), Bound::Lit(40), class)),
             model.fold_cost(fold, 40, 0),
@@ -1080,7 +1102,7 @@ mod cost_model_accessors {
         let mut egraph = EGraph::new();
         let class = insert(a.term(root), &mut egraph, Vocabulary::Runtime).expect("a fold inserts");
         let model = CostModel::latency_prior();
-        let body_cost = model.cost(OpKind::Sub) + model.cost(OpKind::Abs);
+        let body_cost = (model.cost(OpKind::Sub) + model.cost(OpKind::Abs)) as u64;
 
         let uniform = egraph.add(ENode::Uniform(decl));
         assert_eq!(
@@ -1096,7 +1118,7 @@ mod cost_model_accessors {
         let dag = extract_dag(&egraph, class, &model);
         assert_eq!(
             dag.total_cost,
-            model.fold_cost(fold, DEFAULT_UNKNOWN_TRIPS, body_cost) as u64
+            model.fold_cost(fold, DEFAULT_UNKNOWN_TRIPS, body_cost)
         );
     }
 
@@ -1171,7 +1193,7 @@ mod cost_model_accessors {
         let expected = costs.cost(OpKind::Mul)
             + (costs.cost(OpKind::Add) + costs.cost(OpKind::Sin))
                 .max(costs.cost(OpKind::Add) + costs.cost(OpKind::Mul) + costs.cost(OpKind::Sin));
-        assert_eq!(costs.critical_path_cost(&arena, root), expected);
+        assert_eq!(costs.critical_path_cost(&arena, root), expected as u64);
         assert_eq!(expected, 84);
 
         // Equal-total-cost associative chains:

@@ -75,16 +75,20 @@ fn diagnostic(message: &[u8]) -> Error {
         .into()
 }
 
-pub(crate) fn device_caps() -> Result<WgslCaps, Error> {
+fn device_words() -> Option<[u32; 2]> {
     let mut words = [0u32; 2];
     // SAFETY: `words` is a live writable two-word buffer for the synchronous bridge call.
     let ok = unsafe { pf_wg_caps(words.as_mut_ptr(), words.len()) };
-    if ok == 0 {
+    (ok != 0).then_some(words)
+}
+
+pub(crate) fn device_caps() -> Result<WgslCaps, Error> {
+    let Some([features, buffers]) = device_words() else {
         // Device setup failed (e.g. adapter unavailable); fall through so `pf_wg_link`
         // reports the full host diagnostic rather than losing the error message.
         return Ok(WgslCaps::default());
-    }
-    decode_device_caps(words[0], words[1])
+    };
+    decode_device_caps(features, buffers)
 }
 
 /// WebGPU canvas presentation target owned by the browser platform driver.
@@ -383,11 +387,15 @@ impl Program<u32> {
 
 impl Program<Surface> {
     /// Install a portable surface once. Its viewport is a draw-time property.
+    /// A valid surface without a browser device returns `Ok(None)`.
+    ///
+    /// # Errors
+    /// Reports corrupt surface data and device pipeline installation failures.
     pub fn resident(
         data: &[u8],
         params: &[pixelflow_ir::Uniform],
         captures: &[Arc<[f32]>],
-    ) -> Result<Self, Error> {
+    ) -> Result<Option<Self>, Error> {
         let (header, body) = data.split_at_checked(8).ok_or("missing surface header")?;
         let kind = u32::from_le_bytes(header[..4].try_into()?);
         let len = u32::from_le_bytes(header[4..].try_into()?) as usize;
@@ -408,15 +416,19 @@ impl Program<Surface> {
                 .ok_or("invalid surface capture")?;
             tables.push(Arc::clone(table));
         }
+        let source = std::str::from_utf8(source)?;
+        if device_words().is_none() {
+            return Ok(None);
+        }
         let shader = Shader {
             kind,
-            source: std::str::from_utf8(source)?.to_owned(),
+            source: source.to_owned(),
             tables,
             planes: 0,
             workgroups: [0, 0],
         };
         let decls: Vec<_> = params.iter().map(|p| p.decl()).collect();
-        Ok(Self {
+        Ok(Some(Self {
             output: std::marker::PhantomData,
             handle: shader.install()?,
             extent: [0, 0],
@@ -424,7 +436,7 @@ impl Program<Surface> {
             identities: decls.iter().map(|d| d.id).collect(),
             args: pixelflow_ir::Bindings::new(&decls),
             out: Vec::new(),
-        })
+        }))
     }
 
     /// Set the drawable extent of a fullscreen fragment program.

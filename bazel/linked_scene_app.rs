@@ -29,7 +29,7 @@ impl<P: SceneProgram<2>> Transducer for App<P> {
 
 pixelflow_runtime::application!(run);
 
-fn run() {
+fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let [width, height] = [129, 7];
     let program = adaptive_scene::schedule_with([width, height], &[(0, 4.)]).unwrap();
     let mut engine = EngineTroupe::with_config(EngineConfig {
@@ -53,5 +53,5 @@ fn run() {
         .engine_handle()
         .register_transducer(App { program, clock: 0. }, window)
         .unwrap();
-    engine.play().unwrap();
+    engine.play()
 }

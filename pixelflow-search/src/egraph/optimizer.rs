@@ -111,15 +111,9 @@ impl SaturationKey {
 ///
 /// Every variant is deterministic: the same arena under the same budget
 /// produces the same graph on any machine, at any load. Wall clock is
-/// deliberately **not** a variant — see [`Optimizer::hard_ceiling`].
-///
-/// That is a change from what the production path used to do. The
-/// [`SaturationConfig`](super::saturate::SaturationConfig) presets carry a
-/// 10/50/200 ms `hard_timeout` that `saturate_with_limits` breaks on, and
-/// `saturate_with_full_budget` then reports the truncated run as
-/// `saturated: true`. Compiler output was therefore a function of machine
-/// load, and "the same kernel compiles to the same code" was not a claim
-/// anyone could make. Under [`Budget`] it is.
+/// deliberately **not** a variant — see [`Optimizer::hard_ceiling`]. A run
+/// that stopped on a clock would make compiler output a function of machine
+/// load.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Budget {
     /// What production does: iteration and class caps chosen from the

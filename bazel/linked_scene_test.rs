@@ -69,7 +69,20 @@ pub extern "C" fn link_resize_change_count_and_animate_without_compiling() {
 #[cfg(target_arch = "wasm32")]
 mod canvas {
     use super::*;
-    use pixelflow_codegen::webgpu::Surface;
+    use pixelflow_codegen::webgpu::{Program, Surface};
+
+    // A missing capture must be rejected even if the browser has no device.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn reject_invalid_surface_capture() {
+        let captures = [std::sync::Arc::from([1.0_f32])];
+        for (index, len) in [(1, 1), (0, 2)] {
+            let image = [0_u32, 0, index, len].map(u32::to_le_bytes);
+            let Err(error) = Program::resident(image.as_flattened(), &[], &captures) else {
+                panic!("invalid surface capture accepted")
+            };
+            assert_eq!(error.to_string(), "invalid surface capture");
+        }
+    }
     use pixelflow_graphics::render::scene::Scene;
 
     #[unsafe(no_mangle)]

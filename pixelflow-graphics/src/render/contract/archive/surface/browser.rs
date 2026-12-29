@@ -19,13 +19,8 @@ pub(crate) fn prepare<const N: usize>(
             (kernel, view)
         }
     };
-    let shader = match Shader::surface(&kernel, view.size()) {
-        Ok(shader) => shader,
-        Err(error) => {
-            eprintln!("Surface unavailable for this field: {error}");
-            return Ok(Default::default());
-        }
-    };
+    let shader = Shader::surface(&kernel, view.size())
+        .map_err(|error| std::io::Error::other(format!("prepare WebGPU surface: {error}")))?;
     let mut slots = Vec::new();
     for uniform in &kernel.link_signature().expanded.uniforms {
         let index = params.iter().position(|p| p.identity() == uniform.id);
@@ -97,7 +92,10 @@ impl Image {
 
 impl crate::render::packed::PackedFrame {
     /// Present directly when a device accepts the linked surface.
-    /// The caller retains the same bound SIMD frame on failure.
+    /// Return false when the scene has no linked surface or no device is available.
+    ///
+    /// # Panics
+    /// A corrupt library, failed install or failed draw is an application error.
     pub fn present(&self, target: &mut Surface) -> bool {
         let Some((pipeline, extent, args)) = &self.surface.0 else {
             return false;
@@ -105,8 +103,8 @@ impl crate::render::packed::PackedFrame {
         let Some(program) = pipeline.program.get_or_init(|| {
             let params: Vec<_> = pipeline.slots.iter().map(|&(p, _)| p).collect();
             Program::resident(pipeline.data, &params, &pipeline.captures)
+                .expect("install linked WebGPU surface")
                 .map(Mutex::new)
-                .ok()
         }) else {
             return false;
         };
@@ -117,6 +115,9 @@ impl crate::render::packed::PackedFrame {
                 program.set(p, args[i]).expect("linked surface input");
             }
         }
-        program.render(target).is_ok()
+        program
+            .render(target)
+            .expect("render linked WebGPU surface");
+        true
     }
 }

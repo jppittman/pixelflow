@@ -34,18 +34,21 @@
 //!
 //! # Production-units context (integration audit, PR #1079)
 //!
-//! Production saturates with `config_for_node_count` (classical: 100 rounds /
-//! 5,000 classes / 200 ms) and has no application counter or cap, so the
-//! registered application budget is a proxy for a machine production does not
-//! literally run. For every evaluated expression this binary ALSO runs the
-//! exact production saturation step
-//! ([`pixelflow_search::runtime::production_saturation_probe`] — the same
-//! function body `optimize_runtime` runs, not a copy) and records its
-//! stop reason (read, not inferred), provenance application count at stop, and
+//! `Budget::Production` picks a tier from the class count the input inserts
+//! to (`config_for_input`) and holds the run to that tier's three counts:
+//! rewrite rounds (20, 50 or 100), minted e-class ids, and rule applications.
+//! The registered application budget is a different number from the tier's
+//! own application cap, so for every evaluated expression this binary ALSO
+//! runs `production_probe`: `Optimizer::production()` (that budget with
+//! `RuleSet::production()`, priced at a point) over the term inserted with
+//! `Vocabulary::Templates`. It records the three limits, the stop reason
+//! (read, not inferred), the application count at stop, and the
 //! latency-prior cost, then locates that cost on the unguided anytime curve.
-//! Wall-clock is a stop condition of that call only; `Timeout` stops are
-//! flagged machine-dependent and the host load average is recorded as
-//! context, never as a metric.
+//! The runtime tier (`optimize_runtime`) is a different configuration: it
+//! adds the compiled fusions and the fold rules and prices at the lattice's
+//! shape, so the probe's numbers are not that tier's. Every stop is a
+//! deterministic count; the host load average is recorded as context, never
+//! as a metric.
 //!
 //! # Corpus discipline
 //!
@@ -1278,12 +1281,14 @@ fn run_guided(
     (out, seen)
 }
 
-/// Run the production saturation step offline for one expression and report
-/// what it did.
+/// Run `Optimizer::production()` offline for one expression and report what
+/// it did.
 ///
-/// `Optimizer::production()` **is** the production configuration — there is
-/// no second copy of it to drift (#1108 removed the one there was), so this
-/// adds only the reporting: production discards its stats, this keeps them.
+/// That is `Budget::Production` with `RuleSet::production()`, priced at a
+/// point with `costs`, over the term inserted with `Vocabulary::Templates`.
+/// The runtime tier (`optimize_runtime`) has a larger rule set (the compiled
+/// fusions and the fold rules) and prices at the lattice's shape, so this
+/// row describes the production budget and not that tier's run.
 fn production_probe(arena: &ExprArena, root: ExprId, costs: &CostModel) -> ProductionRow {
     let node_count = arena.len();
     let mut optimizer = Optimizer::production().cost(costs.clone());
@@ -2522,10 +2527,8 @@ Strict-oracle arm: not run (see the harness module doc — no cheap provenance r
         md.push('\n');
     }
 
-    md.push_str(
-        "## Production-units context (exact production saturation call per expression)\n\n",
-    );
-    md.push_str("`production_saturation_probe` = the same function body `optimize_runtime` runs (`config_for_node_count` → `saturate_with_full_budget`), stop reason READ from the loop. Wall-clock is a stop condition of that call only; `timeout` stops are machine-dependent.\n\n");
+    md.push_str("## Production-units context (`Optimizer::production()` per expression)\n\n");
+    md.push_str("`production_probe` = `Optimizer::production().cost(..)` over the term inserted with `Vocabulary::Templates`: the production budget with `RuleSet::production()`, priced at a point, stop reason READ from the loop. The runtime tier (`optimize_runtime`) adds the compiled fusions and the fold rules and prices at the lattice's shape, so its stops and costs can differ. Every stop is a deterministic count; wall clock is a panicking safety ceiling and never a stop.\n\n");
     for p in &report.production {
         md.push_str(&format!(
             "### {} (n = {}, probe returned None for {})\n\n",

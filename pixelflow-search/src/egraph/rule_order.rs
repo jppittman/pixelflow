@@ -5,7 +5,7 @@
 //! each saturation round visits the rules in sequence.
 //! Which rule fires *first* inside a round, when several match the same
 //! e-class, changes what an early-terminated sweep (an iteration cap, a
-//! class cap, a wall-clock deadline) has done by the time it stops. Round 2
+//! minted-id cap, an application budget) has done by the time it stops. Round 2
 //! v3 (`docs/archive/plans/2026-09-01-phase3-round2-registration-v3.md` §6b) found
 //! this order effect dominant on synthetic classical expressions; this
 //! module is the harness-scale piece that lets

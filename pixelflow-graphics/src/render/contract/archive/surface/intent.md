@@ -22,12 +22,15 @@ the device buffer at installation. A raster-only request skips installation
 without changing the library or another frame's backend.
 
 Snapshot the arguments for each queued frame. Retain one installed pipeline
-across resizes. An absent surface leaves the same bound raster program available.
+across resizes. An absent device leaves the same bound raster program available.
+Reject a broken capture dictionary before probing the device. Report export,
+installation and presentation failures to the caller.
 
 ## Enforced by
 
 The [packaged test](../../../../../../bazel/linked_scene_test.mjs) observes link,
-release, resize, animation and unavailable device behavior.
+release, resize, animation, corrupt captures, install and draw failures and
+unavailable device behavior.
 
 ## Behind
 

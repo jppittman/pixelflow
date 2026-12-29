@@ -357,12 +357,17 @@ pub(super) fn set_memory_limit(_: std::num::NonZeroU64) -> std::io::Result<()> {
 
 /// Start the same application function on every supported platform.
 /// The browser calls the reactor after linking its memory and worker imports.
+/// A non-success termination status fails startup in the browser host.
 #[macro_export]
 macro_rules! application {
     ($run:path) => {
         #[unsafe(no_mangle)]
         pub extern "C" fn start() {
-            $run()
+            let status = ::std::process::Termination::report($run());
+            assert!(
+                status == ::std::process::ExitCode::SUCCESS,
+                "application startup failed"
+            );
         }
     };
 }

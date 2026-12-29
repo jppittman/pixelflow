@@ -119,10 +119,17 @@ async function testApplication(openRuntime, archive, count) {
 }
 
 async function testBindings(dist, reactor) {
+    await testSurface(dist, reactor);
+    // Each failed draw traps its own reactor.
+    await testSurface(dist, reactor, "install");
+    await testSurface(dist, reactor, "render");
+}
+
+async function testSurface(dist, reactor, failure) {
     const {reactorImports} = await import(new URL("wasi.js", dist));
     const memory = new WebAssembly.Memory({initial: 1024, maximum: 16384, shared: true});
     const imports = reactorImports(memory, () => -1);
-    // This second instance isolates the counters and the recording GPU bridge.
+    // A fresh instance isolates the counters and the recording GPU bridge.
     const unexpected = () => assert.fail("bindings test entered the application driver");
     imports.scheduler = {request_callback: unexpected};
     imports.kernel = {ready: unexpected, prepare: unexpected};
@@ -137,20 +144,26 @@ async function testBindings(dist, reactor) {
     };
     // Record the synchronous worker bridge. A missing device must reuse the SIMD
     // fallback and must not retry pipeline creation on every frame.
-    let links = 0, releases = 0, available = true;
+    let probes = 0, links = 0, releases = 0, available = true;
     const frames = [];
     imports.webgpu = {
+        pf_wg_caps(ptr, words) {
+            probes++;
+            if (!available) return 0;
+            new Uint32Array(memory.buffer, ptr, words).set([0, 8]);
+            return 1;
+        },
         pf_wg_link(kind, ptr, len, tables, words) {
             assert.deepEqual([...new Float32Array(memory.buffer, tables, words)], [1, 0.5, 0.25, 0.125]);
             const source = new TextDecoder().decode(new Uint8Array(memory.buffer, ptr, len).slice());
             assert.match(source, /@fragment/);
             links++;
-            return available ? 1 : 0;
+            return failure === "install" ? 0 : 1;
         },
         pf_wg_render(handle, w, h, args, n) {
             assert.equal(handle, 1);
             frames.push([w, h, ...new Float32Array(memory.buffer, args, n)]);
-            return 1;
+            return failure === "render" ? 0 : 1;
         },
         pf_wg_release(handle) {
             assert.equal(handle, 1);
@@ -159,6 +172,12 @@ async function testBindings(dist, reactor) {
     };
     const instance = await WebAssembly.instantiate(reactor, imports);
     instance.exports._initialize?.();
+    if (failure) {
+        assert.throws(() => instance.exports.canvas_frames(), /unreachable|WASI exit/);
+        assert.equal(links, 1);
+        assert.equal(frames.length, failure === "install" ? 0 : 1);
+        return;
+    }
     instance.exports.link_resize_change_count_and_animate_without_compiling();
     assert.ok(modules.size >= 2);
     assert.equal(links, 0);
@@ -168,7 +187,10 @@ async function testBindings(dist, reactor) {
     assert.deepEqual(frames.map(f => f.slice(0, 2)), [[129,7],[129,7],[257,15],[257,15]]);
     assert.notDeepEqual(frames[0], frames[1]);
     available = false;
+    instance.exports.reject_invalid_surface_capture();
+    assert.equal(probes, 1);
     assert.equal(instance.exports.canvas_frames(), 0);
-    assert.equal(links, 2);
+    assert.equal(probes, 2);
+    assert.equal(links, 1);
     assert.equal(releases, 1);
 }

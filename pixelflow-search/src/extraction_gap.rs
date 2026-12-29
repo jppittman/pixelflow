@@ -379,7 +379,7 @@ trait NodeCostU64 {
 
 impl NodeCostU64 for CostModel {
     fn node_cost_of(&self, node: &ENode) -> u64 {
-        self.node_op_cost(node) as u64
+        self.node_op_cost(node)
     }
 }
 

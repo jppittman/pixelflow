@@ -268,7 +268,7 @@ fn opaque_dylib_prices_via_cost_matrix_refuses_inlining_and_rejects_dwrt() {
     );
 
     let expected_unit_cost = oracle_contract.unit_price(&model);
-    assert!(expected_unit_cost > 8 * model.cost(OpKind::Sin));
+    assert!(expected_unit_cost > 8 * model.cost(OpKind::Sin) as u64);
     assert_eq!(
         model.with_oracle(&oracle).ref_cost(opaque_key),
         expected_unit_cost,

@@ -256,7 +256,7 @@ let refl_k: Unit = scene3d::fresnel(0.02, &ray, &n);     // Schlick Fresnel in [
    Then measure: time the compile and a steady frame (not the first), and
    compare with the budget in recipe 5.
 4. **Respect the numeric contract** (`|x| < 2²⁰` for trig — use `periodic_x` for
-   looping audio; counts `≤ 2²⁴`; no NaN-order or `.5`-round-tie assumptions).
+   looping audio; counts `≤ 2²⁴`; no NaN-order assumptions).
 5. **Verify against an external scalar oracle:** non-power-of-two extents (`19×7`),
    `[0, 1]` & finiteness invariants, `Args::write_into`, guard continuity, CPU/Metal parity.
 
