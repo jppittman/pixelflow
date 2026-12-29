@@ -196,9 +196,20 @@ fn build_and_bundle(extra_args: &[String]) -> (PathBuf, PathBuf) {
         std::process::exit(1);
     }
 
-    // Copy binary to bundle (build.rs creates the bundle structure)
+    // Create macOS app bundle structure and install Info.plist
+    let bundle_contents = workspace_root.join("CoreTerm.app/Contents");
+    let macos_dir = bundle_contents.join("MacOS");
+    let resources_dir = bundle_contents.join("Resources");
+    fs::create_dir_all(&macos_dir).expect("Failed to create MacOS directory");
+    fs::create_dir_all(&resources_dir).expect("Failed to create Resources directory");
+    fs::copy(
+        workspace_root.join("core-term/Info.plist"),
+        bundle_contents.join("Info.plist"),
+    )
+    .expect("Failed to copy Info.plist to bundle");
+
     let binary_src = cargo_target_dir(&workspace_root).join("release/core-term");
-    let binary_dest = workspace_root.join("CoreTerm.app/Contents/MacOS/CoreTerm");
+    let binary_dest = macos_dir.join("CoreTerm");
 
     if !binary_src.exists() {
         eprintln!("Binary not found at {}", binary_src.display());
@@ -230,7 +241,6 @@ fn build_and_bundle(extra_args: &[String]) -> (PathBuf, PathBuf) {
 
     // Copy icon file to bundle Resources
     let icon_src = workspace_root.join("assets/icons/icon.icns");
-    let resources_dir = workspace_root.join("CoreTerm.app/Contents/Resources");
     let icon_dest = resources_dir.join("icon.icns");
 
     fs::create_dir_all(&resources_dir).expect("Failed to create Resources directory");

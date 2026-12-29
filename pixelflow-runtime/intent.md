@@ -20,6 +20,8 @@ for a frame or a device clock asks for the next interval of audio.
 - [AudioScene](src/audio.rs) binds sounds, independent windows, cues and overlays.
   [Audio adapters](src/audio/backend/intent.md) link prepared programs to
   native sinks or a browser worklet. Audio runs on its own sample clock.
+  [Sampled windows](src/audio/sampled.rs) accept complete finite lattices after startup.
+  Row and phase follow from the device interval and presentation origin.
 
 ## Never
 - The application owns game and terminal state. [Graphics](../pixelflow-graphics/intent.md)

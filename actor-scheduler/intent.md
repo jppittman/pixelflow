@@ -52,8 +52,7 @@ wakeups and execution time, outside the [kernel language](../docs/DENOTATION.md#
   cover wake coalescing, busy handlers and the final disconnect check.
 - [Run queue tests](tests/run_queue.rs) cover order across workers, turns,
   the wake after a full target drains, and closing.
-- [Port tests](tests/ports.rs) exercise retries. The [lane review rule](../desloppify/rules/actor-lane-choice.json)
-  checks how clients classify sends. A machine can still hold a sender.
+- [Port tests](tests/ports.rs) exercise retries. A machine can still hold a sender.
 
 ## Behind
 - December 2026. `ActorScheduler::handle_wake` and `Prioritized` encode the

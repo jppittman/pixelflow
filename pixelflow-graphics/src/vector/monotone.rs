@@ -6,8 +6,8 @@
 //! The area left of a curve, integrated over a pixel, is one formula only
 //! when the curve is a graph over `y` that also rises one way in `x`: then
 //! `clamp(x(y) − X, 0, 1)` is zero, then linear, then one, along the arc
-//! (docs/archive/plans/2026-09-23-a-glyph-is-a-formula.md; `loop_blinn`'s
-//! `RisingArc::pixel_area`). That is a fact about the table's numbers, which
+//! (docs/archive/plans/2026-09-23-a-glyph-is-a-formula.md; `loop_blinn/formula.rs`'s
+//! `clamped_box_area`). That is a fact about the table's numbers, which
 //! the kernel cannot see, so it writes it in as a certificate —
 //! `max(step, 0)` on each control-polygon step — and the formula holds for
 //! every value in the table. The certificate is only *the

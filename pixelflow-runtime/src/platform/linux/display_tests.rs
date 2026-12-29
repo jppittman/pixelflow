@@ -17,6 +17,7 @@ use crate::display::messages::{DisplayData, DisplayEvent, DisplayMgmt, Surface, 
 use crate::display::ops::{DriverEmit, DriverOut, PlatformOps};
 use crate::display::window_keeper::{Presented, WindowKeeper};
 use crate::platform::linux::memory::{MemoryKind, X11Memory};
+use crate::platform::waker::X11Waker;
 use actor_scheduler::SystemStatus;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -46,7 +47,7 @@ impl Session {
     /// and create the window.
     fn open(expected: MemoryKindName) -> Self {
         let alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut ops = LinuxOps::new().unwrap_or_else(|e| {
+        let mut ops = LinuxOps::new(X11Waker::new()).unwrap_or_else(|e| {
             panic!(
                 "PIXELFLOW_X11_DISPLAY_TESTS is set, so an X display was expected at \
                  DISPLAY={:?}, and it did not open: {e}",

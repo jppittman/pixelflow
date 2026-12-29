@@ -55,10 +55,9 @@
 //!
 //! No clock. The stop reasons this loop can report are
 //! [`SaturationStop::Quiesced`], [`SaturationStop::ApplicationBudget`],
-//! [`SaturationStop::MintedCap`] and [`SaturationStop::IterationCeiling`] —
-//! never [`SaturationStop::Timeout`], for the same reason
-//! [`Saturation::saturate_budgeted`] cannot report it. A wall-clock ceiling
-//! still exists on [`Optimizer::hard_ceiling`](super::optimizer::Optimizer::hard_ceiling),
+//! [`SaturationStop::MintedCap`], and [`SaturationStop::IterationCeiling`].
+//! A wall-clock ceiling still exists on
+//! [`Optimizer::hard_ceiling`](super::optimizer::Optimizer::hard_ceiling),
 //! where exceeding it panics instead of quietly changing the answer.
 //!
 //! # Approximation, stated plainly (mirrors `egraph::candidate`'s own note)

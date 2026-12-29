@@ -617,7 +617,7 @@ fn is_structural(name: &str) -> bool {
 struct ArmCurve {
     grid: Vec<usize>,
     app_actual: Vec<usize>,
-    cost: Vec<usize>,
+    cost: Vec<u64>,
     rounds: Vec<usize>,
     classes: Vec<usize>,
     clamped: Vec<bool>,
@@ -635,7 +635,7 @@ impl ArmCurve {
             .position(|&g| g == b)
             .unwrap_or_else(|| panic!("budget {b} is not on this arm's grid {:?}", self.grid))
     }
-    fn cost_at(&self, b: usize) -> usize {
+    fn cost_at(&self, b: usize) -> u64 {
         self.cost[self.idx(b)]
     }
     fn apps_at(&self, b: usize) -> usize {
@@ -644,7 +644,7 @@ impl ArmCurve {
     fn rounds_at(&self, b: usize) -> usize {
         self.rounds[self.idx(b)]
     }
-    fn best_cost(&self) -> usize {
+    fn best_cost(&self) -> u64 {
         *self.cost.iter().min().expect("non-empty curve")
     }
     /// Best cost reached at any checkpoint whose grid TARGET is `<= limit`.
@@ -655,7 +655,7 @@ impl ArmCurve {
     /// registered quantity (4B of the secondary tier). Comparing a guided
     /// arm's regret against a reference only the unguided arm was given the
     /// budget to reach measures the grid, not the guide.
-    fn best_cost_up_to(&self, limit: usize) -> usize {
+    fn best_cost_up_to(&self, limit: usize) -> u64 {
         self.grid
             .iter()
             .zip(&self.cost)
@@ -673,7 +673,7 @@ impl ArmCurve {
     /// therefore hands the unguided arm more work than the guided one — for
     /// the committed classical baseline, a median 113 applications against
     /// 100. This reads an arm at a common actual-application count instead.
-    fn cost_at_apps(&self, apps: usize) -> usize {
+    fn cost_at_apps(&self, apps: usize) -> u64 {
         for (i, &a) in self.app_actual.iter().enumerate() {
             if a >= apps {
                 return self.cost[i];
@@ -737,7 +737,7 @@ struct ProductionRow {
     total_unions: usize,
     applications: usize,
     classes_after: usize,
-    cost: usize,
+    cost: u64,
 }
 
 /// Enabler-starvation measurement (task 2): did the guided arms ever build the
@@ -1439,7 +1439,7 @@ fn dist(values: &[f64]) -> Dist {
 }
 
 /// `a / b` with the zero-reference convention.
-fn ratio(a: usize, b: usize) -> f64 {
+fn ratio(a: u64, b: u64) -> f64 {
     if b == 0 {
         if a == 0 { 1.0 } else { f64::INFINITY }
     } else {
@@ -1448,7 +1448,7 @@ fn ratio(a: usize, b: usize) -> f64 {
 }
 
 /// `(a - r) / r * 100` with the zero-reference convention.
-fn pct_over(a: usize, r: usize) -> f64 {
+fn pct_over(a: u64, r: u64) -> f64 {
     if r == 0 {
         if a == 0 { 0.0 } else { f64::INFINITY }
     } else {

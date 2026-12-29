@@ -154,7 +154,7 @@ fn corpus(cli: &Cli) -> Vec<Case> {
             }
             // `glyph_kernel_scaled` yields a `Glyph` — its area fold and its
             // support — and `kernel()` is the single exit that turns the
-            // signed area into coverage once. See fonts/loop_blinn.rs.
+            // signed area into coverage once. See vector/loop_blinn.rs.
             let Some(kernel) = parsed
                 .glyph_kernel_scaled(ch, tile as f32)
                 .map(|g| g.kernel())
@@ -219,13 +219,13 @@ struct BudgetRow {
     live_classes: usize,
     applications: u64,
     stop: String,
-    objective: usize,
+    objective: u64,
     dag_cost: usize,
-    tree_cost: usize,
+    tree_cost: u64,
     extraction_objective: String,
     /// The same extraction with ties broken canonically instead of by
     /// insertion order.
-    canonical_objective: usize,
+    canonical_objective: u64,
     canonical_dag_cost: usize,
     /// Classes where two or more candidates shared the winning DP cost, so
     /// insertion order decided — counted on the winning arm.
@@ -241,8 +241,8 @@ struct WitnessRow {
     b_hi: usize,
     live_lo: usize,
     live_hi: usize,
-    objective_witness: usize,
-    objective_greedy: usize,
+    objective_witness: u64,
+    objective_greedy: u64,
     delta_objective: i64,
     dag_witness: usize,
     dag_greedy: usize,
@@ -253,9 +253,9 @@ struct WitnessRow {
     divergences: usize,
     frontier: usize,
     /// `objective` of the best term one accepted frontier swap reaches.
-    best_single_swap: usize,
+    best_single_swap: u64,
     /// `objective` after greedily accepting every improving frontier swap.
-    greedy_swaps: usize,
+    greedy_swaps: u64,
     swaps_accepted: usize,
     /// `objective` when the witness is cheaper in the extractor's own
     /// weighted objective; `static-only` when it is cheaper only in the
@@ -273,8 +273,8 @@ struct FirstDivergence {
     node_witness: String,
     dp_cost_greedy: String,
     dp_cost_witness: String,
-    own_greedy: usize,
-    own_witness: usize,
+    own_greedy: u64,
+    own_witness: u64,
     tree_greedy: String,
     tree_witness: String,
     shared_greedy: String,
@@ -397,7 +397,7 @@ fn node_label(egraph: &EGraph, class: EClassId, idx: usize) -> String {
     }
 }
 
-fn show(cost: Option<usize>) -> String {
+fn show(cost: Option<u64>) -> String {
     match cost {
         None => "-".into(),
         Some(c) => c.to_string(),
@@ -547,7 +547,7 @@ fn analyse(p: &Pair<'_>, distractors: &mut BTreeMap<String, usize>) -> Option<Wi
     let mut cur_cost = base;
     let mut accepted = 0usize;
     loop {
-        let mut best: Option<(usize, EClassId)> = None;
+        let mut best: Option<(u64, EClassId)> = None;
         for &c in &frontier {
             if cur[c.index()] == c_t[c.index()] {
                 continue;

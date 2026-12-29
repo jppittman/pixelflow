@@ -13,15 +13,36 @@ pub(super) fn seed(
     graph: &mut EGraph,
     policy: ExplorationOrder<'_>,
 ) -> Result<EClassId, Declined> {
-    for (&key, &(_, variance)) in job.leaves {
-        graph.admit_unit(key, variance);
-    }
-    let root = with_expansions(job.term, job.alternatives, graph)?;
+    admit_leaves(job, graph);
+    let root = with_expansions(job.input.term(), job.alternatives, graph)?;
     let root = seed_consumers(graph, root, policy);
     if !job.alternatives.is_empty() {
         graph.rebuild();
     }
     Ok(graph.find(root))
+}
+
+#[cfg(feature = "native-api")]
+pub(super) fn seed_witness(
+    job: &Job<'_>,
+    graph: &mut EGraph,
+    policy: ExplorationOrder<'_>,
+) -> Result<crate::egraph::InsertedWitness, Declined> {
+    admit_leaves(job, graph);
+    let mut witness =
+        crate::egraph::insert::with_expansions_witness(job.input.term(), job.alternatives, graph)?;
+    let root = seed_consumers(graph, witness.root, policy);
+    if !job.alternatives.is_empty() {
+        graph.rebuild();
+    }
+    witness.root = graph.find(root);
+    Ok(witness)
+}
+
+fn admit_leaves(job: &Job<'_>, graph: &mut EGraph) {
+    for (&key, &(_, variance)) in job.leaves {
+        graph.admit_unit(key, variance);
+    }
 }
 
 pub(super) fn seed_consumers(
@@ -238,13 +259,12 @@ mod tests {
         let field = (0..depth).fold(field, |f, _| f.sin());
         let term = field.term();
         let job = Job {
-            term,
+            input: crate::runtime::Prepared::new(term),
             leaves: &BTreeMap::new(),
             alternatives: &[],
         };
         let shape = LatticeShape::new([1920, 1080]);
-        let obtained =
-            saturated_for(&job, &term.canonical(), &mut runtime_optimizer(shape)).unwrap();
+        let obtained = saturated_for(&job, &mut runtime_optimizer(shape)).unwrap();
         let problem = obtained.saturated.frozen.problem();
         let choose = |price| {
             let mut costs = CostModel::latency_prior();
@@ -352,15 +372,13 @@ mod tests {
         let field = a.select(shared.neg(), b.select(shared.abs(), 0.));
         let term = field.term();
         let job = Job {
-            term,
+            input: crate::runtime::Prepared::new(term),
             leaves: &BTreeMap::new(),
             alternatives: &[],
         };
         let build = |model: &SearchModel| {
             let mut opt = runtime_optimizer(LatticeShape::POINT).model(model);
-            saturated_for(&job, &term.canonical(), &mut opt)
-                .unwrap()
-                .saturated
+            saturated_for(&job, &mut opt).unwrap().saturated
         };
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
@@ -423,16 +441,12 @@ mod tests {
         let field = (0..depth).fold(field, |f, _| f.sin());
         let term = field.term();
         let job = Job {
-            term,
+            input: crate::runtime::Prepared::new(term),
             leaves: &BTreeMap::new(),
             alternatives: &[],
         };
-        let obtained = saturated_for(
-            &job,
-            &term.canonical(),
-            &mut runtime_optimizer(LatticeShape::new([1, 64])),
-        )
-        .unwrap();
+        let obtained =
+            saturated_for(&job, &mut runtime_optimizer(LatticeShape::new([1, 64]))).unwrap();
         let problem = obtained.saturated.frozen.problem();
         let choose = |w| {
             let dag = extract_dag_over(

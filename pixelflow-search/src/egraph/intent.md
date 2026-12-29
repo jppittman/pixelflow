@@ -9,8 +9,9 @@
 - [Grouped table reads](extract/grouped.rs) can expose a common [label function](../../../docs/compiler/2026-12-26-bounded-labels.md) that single edits miss. For filtered outputs, [frame storage](extract/storage.rs) nominates direct and sampled substitutions at each common tap address, across readers of each declaration, and across connected families of those uses. These groups belong to one physical problem only. Charge the same effort row and require a strict whole-root improvement. Include inactive users in cycle checks and restore settled costs on rejection.
 - [Incremental settlement](../../../docs/compiler/2026-12-25-incremental-settlement.md) charges optional work across both extraction objectives. Local gates see immutable candidate ports. Position-dependent ranks still use the current order.
 - [Image pricing](decision/image.rs) ranks complete legal implementations against a new build before row saturation. [Codegen](../../../pixelflow-codegen/src/jit_cache/images.rs) validates the ABI, supplies the measured image properties and rebinds the current inputs. A machine image is a physical alternative. Its presence cannot establish a new algebraic equality.
-- [Insertion](insert.rs) checks the [vocabulary](ops.rs) and shares a node memo across the caller and exact expansions. Optional equalities spend the marginal insertion budget of reachable choices. The caller root is mandatory. [Alternative seeding](../runtime/alternatives.rs) presents the choices.
-- [EGraph](graph.rs) hash-conses nodes, maintains class members, constant and variance facts, and rebuilds congruence after unions. Freezing drops the mutable search indexes and exposes a read-only problem.
+- [Insertion](insert.rs) checks the [vocabulary](ops.rs) and shares a node memo across the caller and exact expansions. Optional equalities spend the marginal insertion budget of reachable choices.
+  The caller root is mandatory. [Alternative seeding](../runtime/alternatives.rs) presents the choices.
+- [EGraph](graph.rs) hash-conses nodes, maintains class members, constant and variance facts, and rebuilds congruence after unions. Freezing drops the mutable search indexes and exposes a read-only problem. [Enclosures](enclosure.rs) bound each class's exact value from admitted sets and literals. A comparison of two proven finite, ordered sides may fold. `sin` and `cos` are bounded only inside `TRIG_DOMAIN`. [Decompositions](decomposition.rs) factor a common class out of a sum of weighted monomials. A coefficient is exact or the class is `Unknown`.
 - [Rule identity and order](rules.rs) and [saturation limits](saturate.rs) govern the sweep. [Exploration](decision.rs) sets tier, admission order, rule, class and member priorities.
   [Binding selection](../../../docs/compiler/2026-12-22-search-decision-matrices.md#scheduling-legal-bindings) ranks legal substitutions within a root before the runner spends an application.
   The [scoring function](../decision.rs) pairs each named input with its weight. [Coefficient names](decision/coefficients.rs) label the dense `parameters()` vector.
@@ -30,7 +31,7 @@
 
 ## Never
 - A union cannot merge conflicting constants. A [policy](policy.rs) cannot assert equality. A [guided round](guided.rs) rechecks candidates before applying them.
-- No rule template names a word operation, a table read or a shift. The runtime [vocabulary](ops.rs) admits `Lookup`, `UAddSat`, `UMin`, `BitMatXor` and `BitMatOr`, and the folder computes constant words. `RawLookup` is refused in both tiers.
+- No rule template names a word operation, a table read or a shift. The runtime [vocabulary](ops.rs) admits `Lookup`, `UAddSat`, `UMin`, `BitMatXor`, `BitMatOr` and the byte dot products, and the folder computes constant words. `RawLookup` is refused in both tiers.
 - Time is a safety ceiling. Iteration, minted-class and rule-application counts govern the search result. [Provenance](provenance.rs) is optional and independent of the application counter.
 
 ## Contract
@@ -69,7 +70,7 @@
   [cost note](../../../docs/compiler/2026-12-22-expression-cost-is-a-matrix.md) distinguishes spatial support, paid visits and sharing.
 
 ## Behind
-- Both selection passes are heuristic. The shared pass caps reach sets at 256 MiB and reports `TreeOnly` on exhaustion. A policy skip also reports `TreeOnly` and has no shared-pass statistics. Neither objective promises a globally minimal DAG or predicts native spills.
+- Both selection passes are heuristic. The shared pass caps reach sets at 256 MiB and reports `TreeOnly` on exhaustion. A policy skip also reports `TreeOnly` and has no shared-pass statistics. Neither objective promises a globally minimal DAG or predicts native spills. A proven range stops at extraction: selection cannot yet read one, and [representation selection](../representation.rs) runs its own linear analysis. An enclosure is about the exact value. No test fixes what a pruned comparison follows where `f32` rounds across the bound or overflows.
 
 ## Decided in
 [Search decisions](../../../docs/compiler/2026-12-22-search-decision-matrices.md)

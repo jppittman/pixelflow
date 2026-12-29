@@ -41,7 +41,7 @@
   composition, and `derivative_under_warp.rs` tests the stage.
 - **Lives:** one-pipeline §1.2, §2; the-language-is-kernel D2. Today
   `pixelflow-search/src/tier.rs` (`Tier::{Runtime, Macro}`) and
-  `pixelflow-compiler/src/lib.rs` (`macro_tier`, `DwrtFree`) still hold the
+  `pixelflow-frontend/src/lib.rs` (`macro_tier`, `DwrtFree`) still hold the
   tier split.
 
 ### Tier. Homonym
@@ -84,7 +84,7 @@
   meaning of their own (B6).
 - **Lives:** the-language-is-kernel §1.1, §1.4, §1.7–§1.8, D9. Templates are
   `arena_to_tokens`' output, or `Staged`'s for an entry taking a kernel
-  (`pixelflow-compiler/src/emit/`).
+  (`pixelflow-frontend/src/emit/`).
 
 ### Pass, legalize, Optimize
 
@@ -385,19 +385,18 @@
 
 ### Reranker
 
-- **Is:** a seam kept in code with no implementation. A learned term enters
-  "as a term in the cost function, not as a stage after extraction". JP:
+- **Is:** a retired idea; its trait was deleted on 2026-12-24
+  (`docs/DENOTATION.md`, "a separate `Reranker` after extraction"). A learned
+  term enters "as a term in the cost function, not as a stage after
+  extraction". JP:
   "The whole reranker concept is bringing traditional passes where they
   don't belong."
 - **Is not:** where a choice between equal forms is made: "The choice
   between two equal forms is the cost function's, evaluated inside the DP,
   once."
-- **Follows:** the seam's justification "should be revisited rather than
-  quietly relied on".
-- **Lives:** `Reranker` (`pixelflow-search/src/egraph/extract.rs`);
-  emit-should-just-emit §4 (JP, 2026-09-12). Today AGENTS.md "Cost Model and
-  the Guide" still presents the seam as the place for the schedule cost
-  model.
+- **Follows:** a schedule cost model is built as a term of the cost function,
+  not behind a seam of its own.
+- **Lives:** nowhere in the code; emit-should-just-emit §4 (JP, 2026-09-12).
 
 ### Variance
 

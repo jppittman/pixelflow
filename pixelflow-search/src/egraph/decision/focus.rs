@@ -14,6 +14,26 @@ pub type MemberProbe<'a> = dyn Fn(usize, &[u16]) -> Option<u64> + 'a;
 pub(super) type Members = dyn Fn(usize, &MemberProbe<'_>) -> Vec<Edits> + Send + Sync;
 pub(super) type Focus = dyn Fn(&'static str, &Probe<'_>) -> Edits + Send + Sync;
 
+const OP_TAG: u64 = 0x100;
+const REDUCE_TAG: u64 = 0x200;
+const VAR_TAG: u64 = 0x300;
+const LIFT_TAG: u64 = 0x400;
+
+const REAL_TAG: u64 = 1;
+const INT_TAG: u64 = 2;
+const MASK_TAG: u64 = 3;
+const UNIFORM_TAG: u64 = 4;
+const BUFFER_TAG: u64 = 5;
+const REF_TAG: u64 = 6;
+const APPLY_TAG: u64 = 7;
+const PARAM_TAG: u64 = 8;
+const PARTITION_TAG: u64 = 9;
+const EXTENT_TAG: u64 = 10;
+const COLLECT_TAG: u64 = 11;
+const AT_TAG: u64 = 12;
+const PAIR_TAG: u64 = 13;
+const PRECISION_TAG: u64 = 14;
+
 pub(crate) fn token(term: Term<'_>, path: &[u16]) -> Option<u64> {
     let n = term.node();
     if let Some((&port, next)) = path.split_first() {
@@ -24,20 +44,54 @@ pub(crate) fn token(term: Term<'_>, path: &[u16]) -> Option<u64> {
         return token(child, next);
     }
     Some(match n.get() {
-        ExprData::Op(op) => 0x100 + u64::from(op.marshal().to_bytes()[0]),
-        ExprData::Reduce(h) => 0x200 + u64::from(h.fold().combine_op().marshal().to_bytes()[0]),
-        ExprData::Var(i) => 0x300 + u64::from(*i),
-        ExprData::Const(Lit::Real(_)) => 1,
-        ExprData::Const(Lit::Int(_)) => 2,
-        ExprData::Const(Lit::Mask(_)) => 3,
-        ExprData::Uniform(_) => 4,
-        ExprData::Buffer(_) => 5,
-        ExprData::Ref(_) => 6,
-        ExprData::Apply(_) => 7,
-        ExprData::Param(_) => 8,
-        ExprData::Precision(_) => 14,
+        ExprData::Op(op) => OP_TAG + u64::from(op.marshal().to_bytes()[0]),
+        ExprData::Reduce(h) => {
+            REDUCE_TAG + u64::from(h.fold().combine_op().marshal().to_bytes()[0])
+        }
+        ExprData::Var(i) => VAR_TAG + u64::from(*i),
+        ExprData::Const(Lit::Real(_)) => REAL_TAG,
+        ExprData::Const(Lit::Int(_)) => INT_TAG,
+        ExprData::Const(Lit::Mask(_)) => MASK_TAG,
+        ExprData::Uniform(_) => UNIFORM_TAG,
+        ExprData::Buffer(_) => BUFFER_TAG,
+        ExprData::Ref(_) => REF_TAG,
+        ExprData::Apply(_) => APPLY_TAG,
+        ExprData::Param(_) => PARAM_TAG,
+        ExprData::Precision(_) => PRECISION_TAG,
         ExprData::Placeholder(_) => panic!("local attention requires a closed binder"),
     })
+}
+
+/// Encode an e-node into the same probe token space as [`token`]. Graph-only
+/// nodes have distinct tags; neither class ids nor insertion order are inputs.
+#[must_use]
+pub(crate) fn node_token(node: &ENode) -> u64 {
+    match node {
+        ENode::Op { op, .. } => OP_TAG + u64::from(op.marshal().to_bytes()[0]),
+        ENode::Shift { direction, .. } => {
+            OP_TAG + u64::from(direction.op().marshal().to_bytes()[0])
+        }
+        ENode::Derivative { .. } => {
+            OP_TAG + u64::from(pixelflow_ir::OpKind::Dwrt.marshal().to_bytes()[0])
+        }
+        ENode::Reduce { header, .. } => {
+            REDUCE_TAG + u64::from(header.fold().combine_op().marshal().to_bytes()[0])
+        }
+        ENode::Var(i) => VAR_TAG + u64::from(*i),
+        ENode::Const(Lit::Real(_)) => REAL_TAG,
+        ENode::Const(Lit::Int(_)) => INT_TAG,
+        ENode::Const(Lit::Mask(_)) => MASK_TAG,
+        ENode::Uniform(_) => UNIFORM_TAG,
+        ENode::Buffer(_) => BUFFER_TAG,
+        ENode::Ref { .. } => REF_TAG,
+        ENode::Param(_) => PARAM_TAG,
+        ENode::Partition { .. } => PARTITION_TAG,
+        ENode::Extent(_) => EXTENT_TAG,
+        ENode::Collect { .. } => COLLECT_TAG,
+        ENode::At { .. } => AT_TAG,
+        ENode::Pair(_) => PAIR_TAG,
+        ENode::Lift { op, .. } => LIFT_TAG + u64::from(op.marshal().to_bytes()[0]),
+    }
 }
 
 /// Read one exact member, then its ordered operand ports. After a port,
@@ -57,30 +111,7 @@ pub(crate) fn member<'a>(
         };
         node = graph.nodes(class).nth(index)?;
     }
-    Some(match node {
-        ENode::Op { op, .. } => 0x100 + u64::from(op.marshal().to_bytes()[0]),
-        ENode::Shift { direction, .. } => 0x100 + u64::from(direction.op().marshal().to_bytes()[0]),
-        ENode::Derivative { .. } => {
-            0x100 + u64::from(pixelflow_ir::OpKind::Dwrt.marshal().to_bytes()[0])
-        }
-        ENode::Reduce { header, .. } => {
-            0x200 + u64::from(header.fold().combine_op().marshal().to_bytes()[0])
-        }
-        ENode::Var(i) => 0x300 + u64::from(*i),
-        ENode::Const(Lit::Real(_)) => 1,
-        ENode::Const(Lit::Int(_)) => 2,
-        ENode::Const(Lit::Mask(_)) => 3,
-        ENode::Uniform(_) => 4,
-        ENode::Buffer(_) => 5,
-        ENode::Ref { .. } => 6,
-        ENode::Param(_) => 8,
-        ENode::Partition { .. } => 9,
-        ENode::Extent(_) => 10,
-        ENode::Collect { .. } => 11,
-        ENode::At { .. } => 12,
-        ENode::Pair(_) => 13,
-        ENode::Lift { op, .. } => 0x400 + u64::from(op.marshal().to_bytes()[0]),
-    })
+    Some(node_token(node))
 }
 
 pub(crate) fn class(graph: &FrozenGraph, id: EClassId, path: &[u16]) -> Option<u64> {

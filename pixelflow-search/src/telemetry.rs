@@ -9,7 +9,7 @@
 //! and return types unchanged — telemetry is never threaded through what
 //! either function hands back. Each production call site calls
 //! [`record`] itself, immediately after its own
-//! [`crate::egraph::saturate_with_full_budget`] + extract, only when this
+//! [`crate::egraph::Optimizer::run`] + extract, only when this
 //! feature is compiled in. With the feature off,
 //! this module does not exist (see the `#[cfg]` on its declaration in
 //! `lib.rs`) and there is nothing left in the binary to call.
@@ -61,7 +61,7 @@ impl Tier {
 }
 
 /// Everything one production optimizer invocation — one
-/// [`crate::egraph::saturate_with_full_budget`] call plus the extraction that
+/// [`crate::egraph::Optimizer::run`] call plus the extraction that
 /// followed it — knows about itself, for [`record`] to serialize.
 pub struct SaturationInvocation<'a> {
     /// Which tier invoked saturation.
@@ -175,7 +175,6 @@ fn stop_str(stop: SaturationStop) -> &'static str {
         SaturationStop::Quiesced => "quiesced",
         SaturationStop::MintedCap => "class_cap",
         SaturationStop::IterationCeiling => "iteration_ceiling",
-        SaturationStop::Timeout => "timeout",
         SaturationStop::ApplicationBudget => "application_budget",
     }
 }

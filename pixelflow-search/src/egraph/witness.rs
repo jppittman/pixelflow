@@ -44,9 +44,9 @@ use super::shift::{self, ShiftDirection};
 #[derive(Clone, Debug, Default)]
 pub struct CandidateTable {
     /// `cost[class][idx]` — the DP cost the pass assigned that candidate.
-    pub cost: Vec<Vec<usize>>,
+    pub cost: Vec<Vec<u64>>,
     /// `own[class][idx]` — that candidate's weighted own cost.
-    pub own: Vec<Vec<usize>>,
+    pub own: Vec<Vec<u64>>,
     /// Primary scores under the active member policy. Gaps are unpriced.
     pub ranks: Vec<Vec<Option<u128>>>,
     /// Corresponding secondary scores used to break primary ties.
@@ -69,7 +69,7 @@ impl CandidateTable {
     /// The DP cost of candidate `idx` in `class`, or `None` if the pass
     /// never priced it (the class was not reached).
     #[must_use]
-    pub fn cost_of(&self, class: EClassId, idx: usize) -> Option<usize> {
+    pub fn cost_of(&self, class: EClassId, idx: usize) -> Option<u64> {
         self.rank_of(class, idx)?;
         Some(self.cost[class.index()][idx])
     }
@@ -117,12 +117,12 @@ impl StageRecorder for CandidateTable {
         }
         let row = &mut self.cost[class.index()];
         if row.len() <= idx {
-            row.resize(idx + 1, usize::MAX);
+            row.resize(idx + 1, u64::MAX);
         }
         row[idx] = cost;
         let row = &mut self.own[class.index()];
         if row.len() <= idx {
-            row.resize(idx + 1, usize::MAX);
+            row.resize(idx + 1, u64::MAX);
         }
         row[idx] = own;
     }
@@ -705,7 +705,7 @@ mod tests {
             c,
             1,
             &Priced {
-                cost: usize::MAX,
+                cost: u64::MAX,
                 critical_path: 0,
                 own: 0,
                 key: [u128::MAX; 2],

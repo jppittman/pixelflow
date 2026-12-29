@@ -217,6 +217,16 @@ impl StageRecorder for CheckEach {
     }
 }
 
+#[derive(Default)]
+struct CountEarlyExits(usize);
+impl StageRecorder for CountEarlyExits {
+    const READERS: bool = false;
+    fn candidate(&mut self, _: EClassId, _: usize, _: &Priced) {}
+    fn record_early_exit(&mut self) {
+        self.0 += 1;
+    }
+}
+
 fn compare_refinements(g: &EGraph, root: EClassId, prices: &CostModel) -> usize {
     let frozen = Frozen::new(g.as_frozen(), g.find(root));
     let problem = frozen.problem();
@@ -230,7 +240,8 @@ fn compare_refinements(g: &EGraph, root: EClassId, prices: &CostModel) -> usize 
     .unwrap();
     let mut reused_per_schedule = None;
     // Reprice the same unmodified graph. Verify both every trial and
-    // the final selection against rollback through full settlement.
+    // the final selection against rollback through full settlement,
+    // including the shipped early-exit path (verify_increment == false).
     for schedule in crate::contraction::rows::demand::controls() {
         let mut prices = prices.clone();
         prices.extraction.demand = schedule;
@@ -246,6 +257,16 @@ fn compare_refinements(g: &EGraph, root: EClassId, prices: &CostModel) -> usize 
         assert_eq!(packed.root_cost, full.root_cost);
         assert_eq!(packed.root_adjustment, full.root_adjustment);
         assert_eq!(packed.root_critical_path, full.root_critical_path);
+
+        let mut shipped_dp = Dp::new(&prices, shape, Insertion, ());
+        let shipped = shared_dag_dp_pass(problem, &mut shipped_dp, usize::MAX)
+            .outcome
+            .unwrap();
+        assert_eq!(shipped.choices, full.choices);
+        assert_eq!(shipped.selection, full.selection);
+        assert_eq!(shipped.root_cost, full.root_cost);
+        assert_eq!(shipped.root_adjustment, full.root_adjustment);
+        assert_eq!(shipped.root_critical_path, full.root_critical_path);
     }
     reused_per_schedule.expect("tested a demand schedule")
 }
@@ -431,6 +452,35 @@ fn guarded_rejections_survive_only_independent_edits() {
     let (graph, guarded, shared, prices) = guarded_sites();
     assert!(compare_refinements(&graph, guarded, &prices) > 0);
     assert_eq!(compare_refinements(&graph, shared, &prices), 0);
+}
+
+#[test]
+fn dominated_guard_early_exit_matches_full_walk() {
+    let (graph, guarded, _, prices) = guarded_sites();
+    let frozen = Frozen::new(graph.as_frozen(), graph.find(guarded));
+    let problem = frozen.problem();
+    let shape = LatticeShape::new([127, 31]);
+    let full = shared_dag_dp_pass(
+        problem,
+        &mut Dp::new(&prices, shape, Insertion, RecordReaders),
+        usize::MAX,
+    )
+    .outcome
+    .unwrap();
+    let mut dp = Dp::new(&prices, shape, Insertion, CountEarlyExits::default());
+    let early = shared_dag_dp_pass(problem, &mut dp, usize::MAX)
+        .outcome
+        .unwrap();
+    let CountEarlyExits(exits) = dp.into_recorder();
+    assert!(
+        exits > 0,
+        "shipped early-exit path must trigger on dominated guarded trials"
+    );
+    assert_eq!(early.choices, full.choices);
+    assert_eq!(early.selection, full.selection);
+    assert_eq!(early.root_cost, full.root_cost);
+    assert_eq!(early.root_adjustment, full.root_adjustment);
+    assert_eq!(early.root_critical_path, full.root_critical_path);
 }
 
 #[test]

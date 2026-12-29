@@ -48,6 +48,5 @@ behavior. A PTY read can split a character. Overlong strings warn but
 their delivered payload does not identify truncation.
 
 ## Decided in
-[Behavioral contracts](../../../desloppify/skills/behavioral-contracts/SKILL.md) ·
 [As-if tests](../../../docs/process/2026-10-13-tests-check-the-as-if-contract.md) ·
 [Module index](../../../docs/MODULES.md)

@@ -1411,10 +1411,7 @@ mod tests {
     /// own semantics.
     #[test]
     fn experimental_rules_saturate_without_panicking() {
-        use crate::egraph::{
-            CostModel, EGraph, ENode, config_for_node_count, extract_dag, saturate_with_full_budget,
-        };
-        use std::time::Duration;
+        use crate::egraph::{CostModel, EGraph, ENode, Limits, config_for_node_count, extract_dag};
 
         let costs = CostModel::latency_prior();
 
@@ -1458,7 +1455,11 @@ mod tests {
             let mut eg = Saturation::over(RuleSet::new(rules));
             let root = build(&mut eg);
             let class_cap = config_for_node_count(8).max_minted;
-            let _ = saturate_with_full_budget(&mut eg, 200, class_cap, Duration::from_secs(10));
+            let _ = eg.saturate_budgeted(Limits {
+                iterations: 200,
+                minted: class_cap,
+                applications: None,
+            });
             // The point of this test is that saturate+extract complete
             // without panicking under the full 62+experimental rule set; a
             // cost of exactly 0 is a legitimate outcome (e.g. min-max

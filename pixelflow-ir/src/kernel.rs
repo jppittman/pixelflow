@@ -2040,6 +2040,38 @@ impl Bits {
         }
     }
 
+    fn dot(&self, other: &Self, acc: &Int, op: OpKind) -> Int {
+        Self::build_word(
+            [&acc.inner, &self.inner, &other.inner],
+            |mut arena, [acc, a, b]| {
+                let root = arena.push_ternary(op, acc, a, b);
+                (arena, root)
+            },
+        )
+        .int()
+    }
+
+    /// Signed 4-byte dot product accumulated into `acc`:
+    /// `acc + sum_{k=0..4} (self_k as i8 as i32) * (other_k as i8 as i32)`.
+    #[must_use]
+    pub fn idot(&self, other: &Self, acc: &Int) -> Int {
+        self.dot(other, acc, OpKind::IDot)
+    }
+
+    /// Unsigned 4-byte dot product accumulated into `acc`:
+    /// `acc + sum_{k=0..4} (self_k as u8 as i32) * (other_k as u8 as i32)`.
+    #[must_use]
+    pub fn udot(&self, other: &Self, acc: &Int) -> Int {
+        self.dot(other, acc, OpKind::UDot)
+    }
+
+    /// Mixed unsigned×signed 4-byte dot product accumulated into `acc`:
+    /// `acc + sum_{k=0..4} (self_k as u8 as i32) * (other_k as i8 as i32)`.
+    #[must_use]
+    pub fn uidot(&self, other: &Self, acc: &Int) -> Int {
+        self.dot(other, acc, OpKind::UIDot)
+    }
+
     /// The same bits, read as a two's complement integer.
     #[must_use]
     pub fn int(self) -> Int {

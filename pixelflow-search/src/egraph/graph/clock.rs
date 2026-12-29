@@ -220,8 +220,11 @@ const MACRO: usize = super::super::rule_order::NUMERIC_FIRST_ORDER.len();
 const RUNTIME: usize = 68;
 const FULL: usize = 69;
 const PRODUCT: usize = FULL + 1;
-const EXTRA_RULES: &[&str] = &["neg-fma-fusion"];
-const COLUMNS: usize = PRODUCT + LAWS.len() + EXTRA_RULES.len();
+const EXTRA_RULES: &[&str] = super::super::rule_order::EXTRA_RULES;
+const RUNTIME_EXTRA_RULES: &[&str] = super::super::rule_order::RUNTIME_EXTRA_RULES;
+/// Where the runtime tier's own unfitted columns start.
+const RUNTIME_EXTRA: usize = PRODUCT + LAWS.len() + EXTRA_RULES.len();
+const COLUMNS: usize = RUNTIME_EXTRA + RUNTIME_EXTRA_RULES.len();
 
 fn names() -> impl Iterator<Item = &'static str> {
     LABELS
@@ -229,6 +232,7 @@ fn names() -> impl Iterator<Item = &'static str> {
         .chain(["pair-folds"])
         .chain(LAWS.iter().map(|law| law.name))
         .chain(EXTRA_RULES.iter().copied())
+        .chain(RUNTIME_EXTRA_RULES.iter().copied())
 }
 const LABELS: &str = super::super::rule_order::FITTED_LABELS;
 
@@ -269,11 +273,17 @@ fn bind(rules: &RuleSet) -> [u8; COLUMNS] {
     let count = seen[..FULL].iter().filter(|&&present| present).count();
     // A historical grammar has no appended laws. A partially installed
     // extension would make an old experiment silently use a different grammar.
-    let added = seen[PRODUCT..].iter().filter(|&&present| present).count();
+    let present = |slots: &[bool]| slots.iter().filter(|&&present| present).count();
+    let added = present(&seen[PRODUCT..RUNTIME_EXTRA]);
+    // The runtime tier's fusions come whole, and only on top of a runtime
+    // grammar that already holds every other appended rule.
+    let runtime_added = present(&seen[RUNTIME_EXTRA..]);
     assert!(
         ((matches!(count, RUNTIME | FULL) || count == MACRO && !seen[FULL])
             && seen[..count].iter().all(|&found| found)
-            && (added == 0 || added == LAWS.len() + EXTRA_RULES.len()))
+            && (added == 0 || added == LAWS.len() + EXTRA_RULES.len())
+            && (runtime_added == 0
+                || runtime_added == RUNTIME_EXTRA_RULES.len() && added != 0 && count != MACRO))
             // The frame contractions are a declared vocabulary in their own
             // right, with each rule retaining its original column.
             || rules.ids() == crate::math::laws::frame().ids(),

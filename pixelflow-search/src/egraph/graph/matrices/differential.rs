@@ -38,7 +38,7 @@ impl Implementations {
     fn runtime() -> Self {
         let generated = RuleSet::runtime();
         let reference = RuleSet::reference_runtime();
-        assert_eq!(reference.len(), 69 + crate::math::laws::LAWS.len());
+        assert_eq!(reference.len(), 78 + crate::math::laws::LAWS.len());
         assert_eq!(generated.ids(), reference.ids());
         for at in reference.indices() {
             assert_eq!(
@@ -199,7 +199,7 @@ fn all_paired_matchers_preserve_admission_and_ordered_edits() {
             swaps += 1;
         }
     }
-    assert_eq!(pairs, 60 + crate::math::laws::LAWS.len());
+    assert_eq!(pairs, 65 + crate::math::laws::LAWS.len());
     assert!(rejected > 0, "no negative controls reached the matchers");
     std::println!("{pairs} paired rules, {cases} inputs, {rejected} rejections");
 }

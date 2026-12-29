@@ -168,7 +168,18 @@ mod staged {
     }
 
     kernel! {
-        /// One monotone rise `q(t) = t·(2·step + bend·t)` for `t ∈ [0, 1]`.
+        /// One monotone rise `q(t) = t·(2·step + bend·t)` for `t ∈ [0, 1]`,
+        /// with `step = p₁ − p₀` and `bend = (p₂ − p₁) − step` along that axis.
+        ///
+        /// **Certified to rise.** Whoever builds one floors both
+        /// control-polygon steps at `0` first (`piece_term`,
+        /// `canonicalize_piece`), so `q′(t) = 2·((1 − t)·step + t·(step + bend))`
+        /// is never negative, whatever number a row holds. The closed form's
+        /// case analysis stands on that — the arc crosses each row and each
+        /// column of the pixel at most once — and the host's orientation
+        /// (`Piece::oriented`, in `loop_blinn.rs`) is what makes the
+        /// certified arc the glyph's arc: for a real row the floor moves
+        /// nothing.
         pub struct Rise {
             pub step: f32,
             pub bend: f32,
@@ -205,6 +216,133 @@ mod staged {
             pub end: f32,
         }
 
+        enum Visibility {
+            Hidden,
+            Visible,
+        }
+
+        /// Quadratic segment `p0 + 2·s0·t + b0·t²` in outline coordinates.
+        struct QuadSegment {
+            p0x: f32,
+            p0y: f32,
+            s0x: f32,
+            s0y: f32,
+            b0x: f32,
+            b0y: f32,
+        }
+
+        /// Local coordinate sample `(u, v)`, Jacobian `(a, b; c, d)`, and `1 / det`.
+        struct LocalFrame {
+            u: f32,
+            v: f32,
+            a: f32,
+            b: f32,
+            c: f32,
+            d: f32,
+            inv: f32,
+        }
+
+        /// Segment pulled into pixel-relative coordinates with sorted turning points.
+        struct PulledSegment {
+            xp: f32,
+            x_step: f32,
+            x_bend: f32,
+            yp: f32,
+            y_step: f32,
+            y_bend: f32,
+            first: f32,
+            last: f32,
+        }
+
+        /// Canonicalized monotone sub-arc oriented with increasing `x` and `y`
+        /// with visibility relative to `[-half, half]`.
+        struct CanonicalArc {
+            x_start: f32,
+            rx_step: f32,
+            rx_bend: f32,
+            y_start: f32,
+            ry_step: f32,
+            ry_bend: f32,
+            direction: f32,
+            visibility: Visibility,
+        }
+
+        fn pull_segment(seg: QuadSegment, frame: LocalFrame) -> PulledSegment {
+            let dx0 = seg.p0x - frame.u;
+            let dy0 = seg.p0y - frame.v;
+            let x = Axis {
+                p: (frame.d * dx0 - frame.b * dy0) * frame.inv,
+                step: (frame.d * seg.s0x - frame.b * seg.s0y) * frame.inv,
+                bend: (frame.d * seg.b0x - frame.b * seg.b0y) * frame.inv,
+            };
+            let y = Axis {
+                p: (frame.a * dy0 - frame.c * dx0) * frame.inv,
+                step: (frame.a * seg.s0y - frame.c * seg.s0x) * frame.inv,
+                bend: (frame.a * seg.b0y - frame.c * seg.b0x) * frame.inv,
+            };
+            let tx = axis_turn(x);
+            let ty = axis_turn(y);
+            PulledSegment {
+                xp: x.p,
+                x_step: x.step,
+                x_bend: x.bend,
+                yp: y.p,
+                y_step: y.step,
+                y_bend: y.bend,
+                first: tx.min(ty),
+                last: tx.max(ty),
+            }
+        }
+
+        /// Restrict a pulled segment to `span`, reorient so `x` and `y` increase,
+        /// and test visibility relative to `[-half, half]`.
+        fn canonicalize_piece(pulled: PulledSegment, span: Span, half: f32) -> CanonicalArc {
+            let x = Axis {
+                p: pulled.xp,
+                step: pulled.x_step,
+                bend: pulled.x_bend,
+            };
+            let y = Axis {
+                p: pulled.yp,
+                step: pulled.y_step,
+                bend: pulled.y_bend,
+            };
+            let sx = axis_section(x, span);
+            let sy = axis_section(y, span);
+            let backwards = sx.c < sx.a;
+            let direction = if sy.c < sy.a { -1.0 } else { 1.0 };
+            let reflect = if backwards { -direction } else { direction };
+
+            let x_start = sx.a.min(sx.c);
+            let x_end = sx.a.max(sx.c);
+            let y_start = (if backwards { sy.c } else { sy.a }) * reflect;
+            let y_end = (if backwards { sy.a } else { sy.c }) * reflect;
+            let y_mid = sy.b * reflect;
+
+            let visible = (y_start < half) & (y_end > -half) & (y_end > y_start);
+
+            let rx_step = (sx.b - x_start).max(0.0);
+            let rx_bend = (x_end - sx.b).max(0.0) - rx_step;
+            let ry_step = (y_mid - y_start).max(0.0);
+            let ry_bend = (y_end - y_mid).max(0.0) - ry_step;
+
+
+            CanonicalArc {
+                x_start,
+                rx_step,
+                rx_bend,
+                y_start,
+                ry_step,
+                ry_bend,
+                direction,
+                visibility: if visible {
+                    Visibility::Visible
+                } else {
+                    Visibility::Hidden
+                },
+            }
+        }
+
         /// Half the pixel's side: the pixel about `(x, y)` is
         /// `[x − ½, x + ½) × [y − ½, y + ½)`.
         pub const PIXEL_HALF: f32 = 0.5;
@@ -230,30 +368,152 @@ mod staged {
         pub const ROOT_FLOOR: f32 = 1.0 / 1_267_650_600_228_229_401_496_703_205_376.0;
 
         /// `τ(δ) = δ / max(step + √max(step² + bend·δ, 0), ROOT_FLOOR)`: the
-        /// increasing root of `t·(2·step + bend·t) = δ`, exact at `bend = 0`.
+        /// parameter at which the rise reaches `δ` — the one definition.
         ///
-        /// Emitted as `delta * (1.0 / ...)` so the optimizer preserves an exact
-        /// quotient rather than lowering to an approximate `Recip` estimate.
+        /// **Law.** `q(t) = δ` is `bend·t² + 2·step·t − δ = 0`, whose increasing
+        /// root `(√(step² + bend·δ) − step)/bend` is, rationalized, `τ(δ)` — a
+        /// form that holds at `bend = 0` too, and loses nothing to cancellation.
+        /// For a certified rise (`Rise`), and up to the floor below:
+        /// - on `[0, q(1)]`, `τ` is `q`'s inverse, so `τ(q(t)) = t`;
+        /// - below it `τ < 0` (a negative numerator over a positive
+        ///   denominator), and above it `τ > 1` — past the arc's end the
+        ///   increasing root is past `1`, and past the height a falling parabola
+        ///   (`bend < 0`) peaks at, the radicand's floor leaves `δ/step`, which is
+        ///   past `1` there because the peak, at `t = −step/bend ≥ 1`, is at least
+        ///   `step` high;
+        /// - so `[0 ≤ τ(δ) < 1]` is `[0 ≤ δ < q(1)]`: the arc's band.
+        ///
+        /// **The floors.** The radicand's, `max(·, 0)`, is part of the root's
+        /// definition, not a tunable: below zero `√` is NaN, and above it the
+        /// floor would move the root wherever the radicand is small but real.
+        /// It is active only off the band, where no real root exists. The
+        /// denominator's, `ROOT_FLOOR`, is active only where
+        /// `step + √(step² + bend·δ)` is below it; inside the band the true
+        /// root `t*` is then at least `δ/ROOT_FLOOR`, so `δ ≤ ROOT_FLOOR`. The
+        /// root is exact at every height the band holds but a sliver of
+        /// `2⁻¹⁰⁰` at its start, and never divides by zero.
+        ///
+        /// **Floating point.** The product, the sum, the square root, the
+        /// reciprocal and the product by it each round once, so `τ` is good to a
+        /// few ulps of itself away from the band's start; the parameter's
+        /// absolute resolution is `2⁻²⁴` near `1`, which is what an arc's length
+        /// multiplies (`clamped_box_area`, "Floating point"). The floor is
+        /// normal, so `1/denominator ≤ 2¹²⁶` is finite and `δ` times it is
+        /// never `0·∞`.
+        ///
+        /// **Emitted as `δ·(1/d)`**, the reciprocal an exact `Div`, not as `δ/d`.
+        /// Where `d` does not vary — the bend is zero, so the radicand drops `δ` —
+        /// the e-graph's `MulRecip` canonicalization turns `δ/d` into
+        /// `δ·recip(d)`, computed once and priced below a quotient per sample;
+        /// and `recip` is an *estimate* (AGENTS.md, "Floating point at the
+        /// edges"). Spelled with `1/d`, the reciprocal's class holds the exact
+        /// quotient too, which the latency prior prices below `Recip`, so the one
+        /// computed once is exact. Measured, a line read through one step column
+        /// with `δ/d` extracted a `recip`: `3.9e-2` of coverage wrong at AVX2,
+        /// `3.5e-3` at AVX-512 (`adversarial`'s one-step-column case pins it).
         fn monotone_root(rise: Rise, delta: f32) -> f32 {
             delta * (1.0 / (rise.step + (rise.step * rise.step + rise.bend * delta).max(0.0).sqrt()).max(ROOT_FLOOR))
         }
 
         /// `2·step + bend·s`: a rise `q(t) = t·(2·step + bend·t)` is `t` times it
-        /// at `s = t`, and climbs `(t − s)` times it at `s + t` from `s` to `t`.
+        /// at `s = t`, and climbs `(t − s)` times it at `s + t` from `s` to `t`:
+        /// `Δ(s, t) = q(t) − q(s) = (t − s)·(2·step + bend·(s + t))`, one
+        /// product, so an empty span climbs exactly `0`.
         fn slope_through(rise: Rise, s: f32) -> f32 {
             rise.step + rise.step + rise.bend * s
         }
 
-        /// Exact area of the unit pixel about `(x, y)` left of a certified rising
-        /// arc within its band of rows, in closed form:
+        /// **The area of the pixel about `(x, y)` left of the arc, within the
+        /// arc's band of rows**, in closed form.
         ///
-        /// `∫_{t₀}^{t₁} clamp(x(t) − (x − ½), 0, 1) · y′(t) dt`
-        ///   `= Δ_y(t_R, t₁) + ½·(x̂(t_L) + x̂(t_R))·Δ_y(t_L, t_R) + ⅓·(β·a − b·α)·(t_R − t_L)³`.
+        /// ## Derivation
+        ///
+        /// The arc is `x(t) = x₀ + q_x(t)`, `y(t) = y₀ + q_y(t)` for
+        /// `t ∈ [0, 1]`, both rising (`Rise`; `rx` and `ry` below). The pixel
+        /// is `[L, L + 1) × [y − ½, y + ½)`, `L = x − ½`. Each of its rows the
+        /// arc crosses is ink from `L` to the arc, `clamp(x_arc − L, 0, 1)` of
+        /// the row, and a row the arc does not cross holds none of this
+        /// piece's ink. So the area is an integral over the rows the pixel and
+        /// the band share, and with `v = y(t)`, `dv = y′(t)·dt` it runs along
+        /// the arc:
+        ///
+        /// ```text
+        /// A = ∫_{t₀}^{t₁} clamp(x(t) − L, 0, 1)·y′(t) dt
+        ///
+        /// t₀ = clamp(τ_y(y − ½ − y₀), 0, 1)      t₁ = clamp(τ_y(y + ½ − y₀), 0, 1)
+        /// ```
+        ///
+        /// `τ` is a rise's inverse (`monotone_root`), so `t₀` and `t₁` are
+        /// where the arc enters and leaves the pixel's rows, held to the arc.
+        /// `x` rises, so the clamp is `0` until the arc reaches the pixel's
+        /// left edge, `1` once it has passed the right one, and `x(t) − L`
+        /// between — three pieces:
+        ///
+        /// ```text
+        /// t_L = clamp(τ_x(L − x₀), t₀, t₁)      t_R = clamp(τ_x(L + 1 − x₀), t₀, t₁)
+        ///
+        /// A = ∫_{t_R}^{t₁} y′(t) dt + ∫_{t_L}^{t_R} (x(t) − L)·y′(t) dt
+        ///   = Δ_y(t_R, t₁)          + F(t_R) − F(t_L)
+        /// ```
+        ///
+        /// `Δ_y(s, t) = q_y(t) − q_y(s)` is the rows the arc climbs from `s` to
+        /// `t` (`slope_through`): the first term, `right_of_pixel`, is the
+        /// rows where the arc is right of the pixel, wholly inked. `F` is an
+        /// antiderivative of `(x(t) − L)·y′(t)`, a quartic, and
+        /// `F(t_R) − F(t_L)` is not evaluated as two values and their
+        /// difference — each is the size of the arc's whole moment about `L`,
+        /// which its extent sets, while the difference is at most a pixel —
+        /// but as what it is, the area left of the sub-arc from `t_L` to `t_R`
+        /// over the rows it climbs: its chord's `trapezoid`, plus the region
+        /// between the sub-arc and its chord (`bow`), which for a quadratic
+        /// depends on nothing but the span `w = t_R − t_L`, its second
+        /// derivative being the same everywhere:
+        ///
+        /// ```text
+        /// F(t_R) − F(t_L) = ½·(x̂(t_L) + x̂(t_R))·Δ_y(t_L, t_R) + K·w³
+        ///
+        /// x̂(t) = x(t) − L = q_x(t) − (L − x₀)      K = (β·a − b·α)/3
+        /// ```
+        ///
+        /// with `b`, `a` the `y` rise's step and bend (`ry`) and `β`, `α` the
+        /// `x` rise's (`rx`). Expanded in `w` about `t_L`, the two sides agree
+        /// in `w`, `w²` and `w⁴`; in `w³` they differ by
+        /// `(x′(t_L)·a − α·y′(t_L))/6`, which is `2·(β·a − b·α)/6` wherever
+        /// `t_L` is.
+        ///
+        /// No case needs an arm of its own. An arc left of the pixel has
+        /// `t_L = t_R = t₁`, one right of it `t_L = t_R = t₀`, and a band that
+        /// misses the pixel's rows `t₀ = t₁`; a horizontal arc (`b = a = 0`)
+        /// climbs nothing, and a vertical one (`β = α = 0`) divides by the
+        /// root's floor and saturates to `t₀` or `t₁`. Each lands on the
+        /// formula through a clamp, and where its area is `0` it is exactly `0`:
+        /// every term is then a product with an empty span's `t − s`.
+        ///
+        /// ## Floating point
+        ///
+        /// - `x − x₀` and `y − y₀` are taken before the pixel's `±½`, so where
+        ///   the pixel is relative to the arc is a difference of the two
+        ///   coordinates, exact when they are close, rather than a rounded edge
+        ///   less a coordinate.
+        /// - The only quotients are the roots', `δ·(1/d)` with `d` floored at a
+        ///   positive literal (`monotone_root`, "Emitted as `δ·(1/d)`"): never
+        ///   a `Recip` estimate, whatever the algebra proves about `d`. `⅓`
+        ///   and `½` are products by literals.
+        /// - The parameters resolve to about `2⁻²⁴`, and a parameter moved by
+        ///   `ε` moves a height by at most `ε·y′`: the error grows with the
+        ///   arc's extent, and a pixel wholly inside a region sums to `1` only
+        ///   to a few ulps (`COVERAGE_SNAP`, in `loop_blinn.rs`). Measured
+        ///   within `2⁻²²·(1 + |X| + |Y| + 2·extent)` per texel of a glyph
+        ///   (`tests/glyph_exact_area.rs`, `tests/glyph_area_edge_cases.rs`),
+        ///   and within `2⁻²⁰·(1 + extent)` arc by arc (`loop_blinn`'s
+        ///   `adversarial` tests).
         fn clamped_box_area(arc: RisingArc, x: f32, y: f32) -> f32 {
             let rx = Rise { step: arc.rx_step, bend: arc.rx_bend };
             let ry = Rise { step: arc.ry_step, bend: arc.ry_bend };
             let across = x - arc.x0;
             let up = y - arc.y0;
+            // `L − x₀` and `L + 1 − x₀`: the pixel's left and right edges,
+            // measured from the arc's start.
             let left = across - PIXEL_HALF;
             let right = across + PIXEL_HALF;
 
@@ -355,36 +615,21 @@ mod staged {
 
         /// Exact box-filtered Stokes integral on one monotone sub-arc `span`,
         /// delegated to [`clamped_box_area`] at the pixel-relative origin `(0, 0)`.
-        fn box_piece(x: Axis, y: Axis, span: Span) -> f32 {
-            let sx = axis_section(x, span);
-            let sy = axis_section(y, span);
-            let backwards = sx.c < sx.a;
-            let direction = if sy.c < sy.a { -1.0 } else { 1.0 };
-            let reflect = if backwards { -direction } else { direction };
-
-            let x_start = sx.a.min(sx.c);
-            let x_end = sx.a.max(sx.c);
-            let y_start = (if backwards { sy.c } else { sy.a }) * reflect;
-            let y_end = (if backwards { sy.a } else { sy.c }) * reflect;
-            let y_mid = sy.b * reflect;
-
-            let visible = (y_start < PIXEL_HALF) & (y_end > -PIXEL_HALF) & (y_end > y_start);
-
-            let rx_step = (sx.b - x_start).max(0.0);
-            let rx_bend = (x_end - sx.b).max(0.0) - rx_step;
-            let ry_step = (y_mid - y_start).max(0.0);
-            let ry_bend = (y_end - y_mid).max(0.0) - ry_step;
-
+        fn box_piece(pulled: PulledSegment, span: Span) -> f32 {
+            let piece = canonicalize_piece(pulled, span, PIXEL_HALF);
             let arc = RisingArc {
-                x0: x_start,
-                y0: y_start,
-                rx_step,
-                rx_bend,
-                ry_step,
-                ry_bend,
+                x0: piece.x_start,
+                y0: piece.y_start,
+                rx_step: piece.rx_step,
+                rx_bend: piece.rx_bend,
+                ry_step: piece.ry_step,
+                ry_bend: piece.ry_bend,
             };
             let area = clamped_box_area(arc, 0.0, 0.0);
-            if visible { direction * area } else { 0.0 }
+            match piece.visibility {
+                Visibility::Visible => piece.direction * area,
+                Visibility::Hidden => 0.0,
+            }
         }
 
         /// Horizontal CDF `Φ(u) = smoothstep((u + 1) / 2)` for `φ(u) = ¾(1 − u²)` on `[-1, 1]`.
@@ -408,38 +653,19 @@ mod staged {
         /// `∫_{t₀}^{t₁} Φ(x(t)) · ¾(1 − y(t)²) · y'(t) dt`
         ///
         /// evaluated by 4-point Gauss–Legendre on the row-clipped span `[t₀, t₁]`.
-        fn smooth_piece(x: Axis, y: Axis, span: Span) -> f32 {
-            let sx = axis_section(x, span);
-            let sy = axis_section(y, span);
-            let backwards = sx.c < sx.a;
-            let direction = if sy.c < sy.a { -1.0 } else { 1.0 };
-            let reflect = if backwards { -direction } else { direction };
-
-            let x_start = sx.a.min(sx.c);
-            let x_end = sx.a.max(sx.c);
-            let y_start = (if backwards { sy.c } else { sy.a }) * reflect;
-            let y_end = (if backwards { sy.a } else { sy.c }) * reflect;
-            let y_mid = sy.b * reflect;
-
-            let visible = (y_start < SMOOTH_HALF) & (y_end > -SMOOTH_HALF) & (y_end > y_start);
-
-            let rx_step = (sx.b - x_start).max(0.0);
-            let rx_bend = (x_end - sx.b).max(0.0) - rx_step;
-            let ry_step = (y_mid - y_start).max(0.0);
-            let ry_bend = (y_end - y_mid).max(0.0) - ry_step;
-            let ry = Rise { step: ry_step, bend: ry_bend };
-
-            let t0 = monotone_root(ry, -SMOOTH_HALF - y_start).clamp(0.0, 1.0);
-            let t1 = monotone_root(ry, SMOOTH_HALF - y_start).clamp(0.0, 1.0);
-
+        fn smooth_piece(pulled: PulledSegment, span: Span) -> f32 {
+            let piece = canonicalize_piece(pulled, span, SMOOTH_HALF);
             let arc = RisingArc {
-                x0: x_start,
-                y0: y_start,
-                rx_step,
-                rx_bend,
-                ry_step,
-                ry_bend,
+                x0: piece.x_start,
+                y0: piece.y_start,
+                rx_step: piece.rx_step,
+                rx_bend: piece.rx_bend,
+                ry_step: piece.ry_step,
+                ry_bend: piece.ry_bend,
             };
+            let ry = Rise { step: arc.ry_step, bend: arc.ry_bend };
+            let t0 = monotone_root(ry, -SMOOTH_HALF - arc.y0).clamp(0.0, 1.0);
+            let t1 = monotone_root(ry, SMOOTH_HALF - arc.y0).clamp(0.0, 1.0);
             let w = t1 - t0;
             let m = 0.5 * (t0 + t1);
             let h = 0.5 * w;
@@ -449,7 +675,10 @@ mod staged {
             let q1 = smooth_eval(arc, m - d1) + smooth_eval(arc, m + d1);
             let area = 0.75 * w * (GL4_W0 * q0 + GL4_W1 * q1);
 
-            if visible { direction * area } else { 0.0 }
+            match piece.visibility {
+                Visibility::Visible => piece.direction * area,
+                Visibility::Hidden => 0.0,
+            }
         }
 
         /// Signed box-filtered Stokes area contribution of one segment table row.
@@ -469,31 +698,21 @@ mod staged {
             inv: f32,
             out: Scalar,
         ) -> Scalar {
-            let dx0 = p0x - u;
-            let dy0 = p0y - v;
-            let x = Axis {
-                p: (d * dx0 - b * dy0) * inv,
-                step: (d * s0x - b * s0y) * inv,
-                bend: (d * b0x - b * b0y) * inv,
-            };
-            let y = Axis {
-                p: (a * dy0 - c * dx0) * inv,
-                step: (a * s0y - c * s0x) * inv,
-                bend: (a * b0y - c * b0x) * inv,
-            };
-            let tx = axis_turn(x);
-            let ty = axis_turn(y);
-            let first = tx.min(ty);
-            let last = tx.max(ty);
+            let pulled = pull_segment(
+                QuadSegment { p0x, p0y, s0x, s0y, b0x, b0y },
+                LocalFrame { u, v, a, b, c, d, inv },
+            );
+            let first = pulled.first;
+            let last = pulled.last;
 
-            let p1 = box_piece(x, y, Span { start: 0.0, end: first });
+            let p1 = box_piece(pulled, Span { start: 0.0, end: first });
             let p2 = if last > first {
-                box_piece(x, y, Span { start: first, end: last })
+                box_piece(pulled, Span { start: first, end: last })
             } else {
                 0.0
             };
             let p3 = if last < 1.0 {
-                box_piece(x, y, Span { start: last, end: 1.0 })
+                box_piece(pulled, Span { start: last, end: 1.0 })
             } else {
                 0.0
             };
@@ -517,31 +736,21 @@ mod staged {
             inv: f32,
             out: Scalar,
         ) -> Scalar {
-            let dx0 = p0x - u;
-            let dy0 = p0y - v;
-            let x = Axis {
-                p: (d * dx0 - b * dy0) * inv,
-                step: (d * s0x - b * s0y) * inv,
-                bend: (d * b0x - b * b0y) * inv,
-            };
-            let y = Axis {
-                p: (a * dy0 - c * dx0) * inv,
-                step: (a * s0y - c * s0x) * inv,
-                bend: (a * b0y - c * b0x) * inv,
-            };
-            let tx = axis_turn(x);
-            let ty = axis_turn(y);
-            let first = tx.min(ty);
-            let last = tx.max(ty);
+            let pulled = pull_segment(
+                QuadSegment { p0x, p0y, s0x, s0y, b0x, b0y },
+                LocalFrame { u, v, a, b, c, d, inv },
+            );
+            let first = pulled.first;
+            let last = pulled.last;
 
-            let p1 = smooth_piece(x, y, Span { start: 0.0, end: first });
+            let p1 = smooth_piece(pulled, Span { start: 0.0, end: first });
             let p2 = if last > first {
-                smooth_piece(x, y, Span { start: first, end: last })
+                smooth_piece(pulled, Span { start: first, end: last })
             } else {
                 0.0
             };
             let p3 = if last < 1.0 {
-                smooth_piece(x, y, Span { start: last, end: 1.0 })
+                smooth_piece(pulled, Span { start: last, end: 1.0 })
             } else {
                 0.0
             };

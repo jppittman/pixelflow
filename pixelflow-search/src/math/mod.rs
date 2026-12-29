@@ -142,6 +142,8 @@ pub(crate) fn declarations() -> (usize, Vec<Box<dyn Rewrite>>) {
     let mut rules = math_declarations();
     let count = rules.len();
     rules.extend(fusion_rules());
+    rules.extend(crate::egraph::enclosure_rules());
+    rules.extend(crate::egraph::decomposition_rules());
     rules.extend(crate::egraph::derivative::derivative_rules());
     (count, rules)
 }
@@ -186,6 +188,6 @@ mod tests {
     #[test]
     fn all_rules_count() {
         assert_eq!(all_math_rules().len(), 59 + laws::LAWS.len());
-        assert_eq!(all_rules().len(), all_math_rules().len() + 4);
+        assert_eq!(all_rules().len(), all_math_rules().len() + 7);
     }
 }

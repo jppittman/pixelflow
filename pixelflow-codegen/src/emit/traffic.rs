@@ -364,7 +364,7 @@ mod tests {
                 .expect("legalize");
             compile_on::<B, _, _, _>(
                 crate::emit::Lowering {
-                    front: |_| Nest::default().then(Own).then(Layout),
+                    front: |_| Nest.then(Own).then(Layout),
                     input: lowered,
                 },
                 prices,

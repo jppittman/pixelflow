@@ -12,7 +12,9 @@ pub use crate::metal_cost::{cost_model, cost_vector};
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
 use pixelflow_search::runtime::tiles::{PixelCost, TilePlan};
 use std::{
+    borrow::Cow,
     ffi::{CStr, CString, c_char, c_void},
+    fmt::Write,
     ptr::NonNull,
 };
 
@@ -482,7 +484,7 @@ impl<T> Program<T> {
         kernel: &Kernel,
         shape: LatticeShape,
         metal: Metal,
-        mut slots: Option<&mut Vec<(usize, BufferDecl)>>,
+        slots: Option<&mut Vec<(usize, BufferDecl)>>,
         prices: Prices<'_>,
     ) -> Result<Self, Error> {
         let extent = shape.extent();
@@ -491,17 +493,14 @@ impl<T> Program<T> {
             return Err("invalid Metal grid for 32-bit output indices".into());
         }
         let plan = &kernel.link_signature().expanded;
-        // Metal has 31 buffer slots. Output and uniforms occupy 0 and 1.
-        if plan.buffers.len() > 29 {
-            return Err("Metal supports up to 29 input tables".into());
-        }
+        let linked = Linked::new(kernel, &metal, slots)?;
         let runs = Runs(prices.runs);
         let tile = match metal.sampling {
             Sampling::Pixels => runs.schedule_with_search(
                 kernel,
                 shape,
                 pixelflow_search::runtime::RowPricing {
-                    lanes: metal.row_lanes(),
+                    lanes: linked.row_lanes(),
                     model: prices.traversal,
                 },
             )?,
@@ -510,7 +509,7 @@ impl<T> Program<T> {
             Sampling::Reference => None,
         };
         let pipeline = match tile {
-            Some(t) => metal.emit_grid(
+            Some(t) => linked.emit_grid(
                 &t.arena,
                 t.root,
                 shape,
@@ -520,34 +519,34 @@ impl<T> Program<T> {
                     axes: t.axes,
                 },
             )?,
-            None => metal.compile_with_search(kernel, shape, prices.frame)?,
+            None => linked.compile_with_search(kernel, shape, prices.frame)?,
         };
-        for (slot, decl) in plan.buffers.iter().enumerate() {
-            let Some((_, data)) = kernel.buffer_data().find(|(id, _)| *id == decl.id) else {
-                let parameters = slots
-                    .as_deref_mut()
-                    .ok_or_else(|| format!("missing Metal input {:?}", decl.id))?;
-                // SAFETY: the new placeholder belongs to this live program.
-                if !unsafe { pf_add_parameter(pipeline.0.as_ptr()) } {
-                    return Err(format!("failed to reserve Metal parameter {:?}", decl.id).into());
+        for (slot, binding) in linked.inputs.iter().enumerate() {
+            match binding {
+                Input::Plane(decl) => {
+                    // SAFETY: the new placeholder belongs to this live program.
+                    if !unsafe { pf_add_parameter(pipeline.0.as_ptr()) } {
+                        return Err(
+                            format!("failed to reserve Metal parameter {:?}", decl.id).into()
+                        );
+                    }
                 }
-                parameters.push((slot, *decl));
-                continue;
-            };
-            if data.is_empty()
-                || decl.width.checked_mul(decl.height) != Some(u32::try_from(data.len())?)
-            {
-                return Err(format!("invalid Metal table size for {:?}", decl.id).into());
-            }
-            // SAFETY: the device copies this live slice before returning.
-            if !unsafe {
-                pf_add_table(
-                    pipeline.0.as_ptr(),
-                    data.as_ptr(),
-                    std::mem::size_of_val(&**data),
-                )
-            } {
-                return Err(format!("Metal allocation failed for {:?}", decl.id).into());
+                Input::Capture(data) => {
+                    // SAFETY: the device copies this live slice before returning.
+                    if !unsafe {
+                        pf_add_table(
+                            pipeline.0.as_ptr(),
+                            data.as_ptr(),
+                            std::mem::size_of_val(&**data),
+                        )
+                    } {
+                        return Err(format!(
+                            "Metal allocation failed for input {slot} ({} words)",
+                            data.len()
+                        )
+                        .into());
+                    }
+                }
             }
         }
         let args = pixelflow_ir::Bindings::new(&plan.uniforms);
@@ -697,7 +696,103 @@ fn metal_search_model() -> &'static SearchModel {
     &MODEL
 }
 
-impl Backend for Metal {
+// Metal binds 31 buffers. Slots 0 and 1 are reserved for output and uniforms.
+const FIRST_INPUT: usize = 2;
+const INPUT_LIMIT: usize = 31 - FIRST_INPUT;
+
+enum Input<'a> {
+    Capture(Cow<'a, [f32]>),
+    Plane(BufferDecl),
+}
+
+// Canonical table numbers are shared by frame and tile code. Only their
+// physical bindings may change when the combined signature outgrows Metal.
+struct Linked<'a> {
+    target: &'a Metal,
+    inputs: Vec<Input<'a>>,
+    parameters: String,
+    aliases: String,
+}
+
+impl<'a> Linked<'a> {
+    fn bind(&mut self, name: &str, input: Input<'a>) -> Result<(), Error> {
+        let slot = FIRST_INPUT + self.inputs.len();
+        write!(
+            self.parameters,
+            "device const uint* {name} [[buffer({slot})]], "
+        )?;
+        self.inputs.push(input);
+        Ok(())
+    }
+
+    fn new(
+        kernel: &'a Kernel,
+        target: &'a Metal,
+        mut slots: Option<&mut Vec<(usize, BufferDecl)>>,
+    ) -> Result<Self, Error> {
+        let mut linked = Self {
+            target,
+            inputs: Vec::new(),
+            parameters: String::new(),
+            aliases: String::new(),
+        };
+        let mut captures = Vec::new();
+        for (i, decl) in kernel.link_signature().expanded.buffers.iter().enumerate() {
+            let Some((_, data)) = kernel.buffer_data().find(|(id, _)| *id == decl.id) else {
+                let parameters = slots
+                    .as_deref_mut()
+                    .ok_or_else(|| format!("missing Metal input {:?}", decl.id))?;
+                parameters.push((linked.inputs.len(), *decl));
+                linked.bind(&format!("table{i}"), Input::Plane(*decl))?;
+                continue;
+            };
+            if data.is_empty()
+                || decl.width.checked_mul(decl.height) != Some(u32::try_from(data.len())?)
+            {
+                return Err(format!("invalid Metal table size for {:?}", decl.id).into());
+            }
+            captures.push((i, data.as_ref()));
+        }
+
+        // Each open plane must remain independently rebindable. Fixed tables
+        // share a buffer when necessary, with each gather clamped locally.
+        let open = linked.inputs.len();
+        if open + usize::from(!captures.is_empty()) > INPUT_LIMIT {
+            return Err(format!(
+                "Metal input budget exceeded: {open} open planes and {} captured tables, {INPUT_LIMIT} buffer slots",
+                captures.len()
+            ).into());
+        }
+        let available = INPUT_LIMIT - open;
+        if captures.len() > available {
+            // Leave large tables in place and copy only the smallest set
+            // needed to fit the program, once at link time.
+            captures.sort_by_key(|(_, data)| std::cmp::Reverse(data.len()));
+            let group = captures.split_off(available - 1);
+            let words = group.iter().try_fold(0usize, |sum, (_, data)| {
+                sum.checked_add(data.len())
+                    .ok_or("Metal packed table size overflow")
+            })?;
+            let mut packed = Vec::new();
+            packed.try_reserve_exact(words)?;
+            for (i, data) in group {
+                writeln!(
+                    linked.aliases,
+                    "device const uint* table{i} = packedTables + {}ul;",
+                    packed.len()
+                )?;
+                packed.extend_from_slice(data);
+            }
+            linked.bind("packedTables", Input::Capture(Cow::Owned(packed)))?;
+        }
+        for (i, data) in captures {
+            linked.bind(&format!("table{i}"), Input::Capture(Cow::Borrowed(data)))?;
+        }
+        Ok(linked)
+    }
+}
+
+impl Backend for Linked<'_> {
     type Program = Pipeline;
     type Error = Error;
     fn row_lanes(&self) -> core::num::NonZeroU32 {
@@ -731,7 +826,9 @@ impl Metal {
             sampling: Sampling::Indices,
         }
     }
+}
 
+impl Linked<'_> {
     fn emit_grid(
         &self,
         arena: &ExprArena,
@@ -739,24 +836,23 @@ impl Metal {
         shape: LatticeShape,
         grid: Grid,
     ) -> Result<Pipeline, Error> {
-        let ty = self.sort.msl();
-        let origin = match self.sampling {
+        let ty = self.target.sort.msl();
+        let origin = match self.target.sampling {
             Sampling::Indices => "0.0f",
             Sampling::Pixels => "0.5f",
             #[cfg(feature = "schedule-experiment")]
             Sampling::Reference => "0.5f",
         };
         let [w, h] = shape.extent();
-        let output = match self.destination {
+        let output = match self.target.destination {
             Destination::Plane => format!("device {ty}* out [[buffer(0)]]"),
             Destination::Texture => "texture2d<float, access::write> out [[texture(0)]]".into(),
         };
-        let tables: String = (0..arena.buffers().len())
-            .map(|i| format!("device const uint* table{i} [[buffer({})]], ", i + 2))
-            .collect();
+        let tables = &self.parameters;
         let mut code = format!(
             "#include <metal_stdlib>\nusing namespace metal;\nkernel void collapse({output}, device const float* u [[buffer(1)]], {tables}uint2 tid [[thread_position_in_grid]]) {{\n"
         );
+        code.push_str(&self.aliases);
         let rows = grid.rows();
         assert!(h.is_multiple_of(rows), "incomplete vertical run");
         let threads = h / rows;
@@ -779,11 +875,11 @@ impl Metal {
             }
         };
         code.push_str(&format!("const float2 xy=float2(p)+{origin};\n"));
-        let shader = sample(arena, root, Msl { arena, axes }, self.sort)?;
+        let shader = sample(arena, root, Msl { arena, axes }, self.target.sort)?;
         code.push_str(&shader.body);
         code.push('\n');
         let result = shader.value;
-        match self.destination {
+        match self.target.destination {
             Destination::Plane => code.push_str(&format!("out[p.y*{w}u+p.x] = {result};\n}}")),
             Destination::Texture => code.push_str(&format!(
                 "out.write(unpack_unorm4x8_to_float({result}).bgra, p);\n}}"
@@ -1105,6 +1201,36 @@ fn metal_emits_native_popcount_and_addsat() {
     let body = sample(&a, root, dialect, Sort::Word).unwrap().body;
     assert!(body.contains("popcount("), "{body}");
     assert!(body.contains("addsat("), "{body}");
+}
+
+/// MSL has no builtin for an absolute difference or a comparison of
+/// magnitudes, so each op is written as its meaning.
+#[test]
+fn metal_writes_the_absolute_fusions_as_their_meaning() {
+    use pixelflow_ir::OpKind;
+    let mut a = ExprArena::new();
+    let x = a.push_var(0);
+    let y = a.push_var(1);
+    let zero = a.push_const(0.0);
+    let mask = a.push_binary(OpKind::AbsGe, x, y);
+    let distance = a.push_binary(OpKind::AbsDiff, x, y);
+    let chosen = a.push_ternary(OpKind::If, mask, distance, zero);
+    let root = a.push_unary(OpKind::TruncToInt, chosen);
+    let dialect = Msl {
+        arena: &a,
+        axes: &[],
+    };
+    let body = sample(&a, root, dialect, Sort::Word).unwrap().body;
+    assert!(
+        body.lines()
+            .any(|line| line.contains("abs(") && line.contains(" - ")),
+        "{body}"
+    );
+    assert!(
+        body.lines()
+            .any(|line| line.matches("abs(").count() == 2 && line.contains(") >= abs(")),
+        "{body}"
+    );
 }
 
 #[test]

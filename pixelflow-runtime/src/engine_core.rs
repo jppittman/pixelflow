@@ -176,15 +176,6 @@ impl EngineCore {
                     scale,
                 }));
             }
-            DisplayEvent::SinkCreated { surface } => {
-                log::debug!(
-                    "SinkCreated: id={}, frames={}, channels={}, rate={}",
-                    surface.id.0,
-                    surface.frame_width,
-                    surface.frame_height,
-                    surface.scale
-                );
-            }
         }
     }
 }

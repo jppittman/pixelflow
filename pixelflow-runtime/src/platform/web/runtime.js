@@ -66,6 +66,14 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
     };
     let nextHandle = 1;
     const pipelines = new Map();
+    let stagingBuffer = null;
+    let copySharedUploads = false;
+    let uploadScratch = null;
+
+    function destroyStagingBuffer() {
+        stagingBuffer?.destroy();
+        stagingBuffer = null;
+    }
 
     async function ensureDevice() {
         if (!devicePromise) {
@@ -74,7 +82,10 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                 if (!adapter) throw Error("WebGPU adapter unavailable");
                 const device = await adapter.requestDevice(negotiateDeviceDescriptor(adapter));
                 caps = readGpuCaps(device);
-                device.lost.then(info => fail(Error("GPU device lost: " + info.message)));
+                device.lost.then(info => {
+                    destroyStagingBuffer();
+                    fail(Error("GPU device lost: " + info.message));
+                });
                 device.onuncapturederror = event => fail(event.error);
                 format = navigator.gpu.getPreferredCanvasFormat();
                 gpuCanvas = document.createElement("canvas");
@@ -123,6 +134,68 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
         });
     }
 
+    function ensureStagingBuffer(device, requiredBytes) {
+        const size = Math.max(4, requiredBytes);
+        if (!stagingBuffer || stagingBuffer.size < size) {
+            const next = device.createBuffer({
+                size,
+                usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+            });
+            stagingBuffer?.destroy();
+            stagingBuffer = next;
+        }
+        return stagingBuffer;
+    }
+
+    function ensureBindGroup(device, entry, buffers) {
+        const prev = entry.boundBuffers;
+        if (entry.bindGroup && prev && prev.length === buffers.length) {
+            let same = true;
+            for (let i = 0; i < buffers.length; i++) {
+                if (prev[i] !== buffers[i]) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return entry.bindGroup;
+        }
+        entry.bindGroup = device.createBindGroup({
+            layout: entry.layout,
+            entries: buffers.map((buffer, binding) => ({binding, resource: {buffer}})),
+        });
+        entry.boundBuffers = buffers.slice();
+        return entry.bindGroup;
+    }
+
+    function writeF32Buffer(device, buffer, memory, ptr, count) {
+        if (!count) return;
+        const view = new Float32Array(memory.buffer, ptr, count);
+        const isShared = typeof SharedArrayBuffer !== "undefined" && memory.buffer instanceof SharedArrayBuffer;
+        if (!copySharedUploads || !isShared) {
+            try {
+                device.queue.writeBuffer(buffer, 0, view);
+                return;
+            } catch (error) {
+                if (!isShared || !(error instanceof TypeError)) {
+                    throw error;
+                }
+                copySharedUploads = true;
+                console.warn(
+                    "WebGPU queue.writeBuffer rejected SharedArrayBuffer view (" +
+                        (error.message || error) +
+                        "); falling back to scratch copy for this session",
+                    error,
+                );
+            }
+        }
+        if (!uploadScratch || uploadScratch.length < count) {
+            uploadScratch = new Float32Array(count);
+        }
+        const copy = uploadScratch.length === count ? uploadScratch : uploadScratch.subarray(0, count);
+        copy.set(view);
+        device.queue.writeBuffer(buffer, 0, copy);
+    }
+
     function upload(device, owner, memory, ptr, count) {
         const bytes = Math.max(4, count * 4);
         if (!owner.buffer || owner.buffer.size < bytes) {
@@ -130,7 +203,7 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
             owner.buffer?.destroy();
             owner.buffer = buffer;
         }
-        if (count) device.queue.writeBuffer(owner.buffer, 0, new Float32Array(memory.buffer, ptr, count).slice());
+        writeF32Buffer(device, owner.buffer, memory, ptr, count);
         return owner.buffer;
     }
 
@@ -144,9 +217,7 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
             entry.args.buffer?.destroy();
             entry.args.buffer = buffer;
         }
-        if (count) {
-            device.queue.writeBuffer(entry.args.buffer, 0, new Float32Array(memory.buffer, ptr, count).slice());
-        }
+        writeF32Buffer(device, entry.args.buffer, memory, ptr, count);
         return entry.args.buffer;
     }
 
@@ -210,10 +281,7 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                         wordCount * 4,
                         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
                     );
-                    if (wordCount > 0) {
-                        const words = new Float32Array(memory.buffer, tablesPtr >>> 0, wordCount).slice();
-                        device.queue.writeBuffer(tablesBuffer, 0, words);
-                    }
+                    writeF32Buffer(device, tablesBuffer, memory, tablesPtr >>> 0, wordCount);
                     let pipeline, layout;
                     if (baseKind === KIND_SURFACE) {
                         layout = device.createBindGroupLayout({
@@ -254,6 +322,8 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                         args: {},
                         inputs: Array.from({length: planes}, () => ({})),
                         outBuffer: null,
+                        bindGroup: null,
+                        boundBuffers: null,
                     });
                     return handle;
                 } catch (error) {
@@ -272,13 +342,7 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                     const device = await ensureDevice();
                     const memory = getMemory();
                     const args = uploadArgs(device, entry, memory, argsPtr >>> 0, argsLen >>> 0);
-                    const group = device.createBindGroup({
-                        layout: entry.layout,
-                        entries: [
-                            {binding: 0, resource: {buffer: args}},
-                            {binding: 1, resource: {buffer: entry.tablesBuffer}},
-                        ],
-                    });
+                    const group = ensureBindGroup(device, entry, [args, entry.tablesBuffer]);
                     const texture = gpuContext.getCurrentTexture();
                     const encoder = device.createCommandEncoder();
                     const pass = encoder.beginRenderPass({
@@ -300,22 +364,24 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                     let readBuf = null;
                     const row = rw * 4;
                     const bytesPerRow = Math.ceil(row / 256) * 256;
+                    const readBytes = bytesPerRow * rh;
                     if (rLen > 0) {
-                        readBuf = device.createBuffer({
-                            size: bytesPerRow * rh,
-                            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-                        });
+                        readBuf = ensureStagingBuffer(device, readBytes);
                         encoder.copyTextureToBuffer({texture}, {buffer: readBuf, bytesPerRow}, [rw, rh]);
                     }
                     device.queue.submit([encoder.finish()]);
                     if (readBuf) {
                         await readBuf.mapAsync(GPUMapMode.READ);
-                        const mapped = new Uint8Array(readBuf.getMappedRange());
-                        const dest = new Uint8Array(memory.buffer, readbackPtr >>> 0, rLen);
-                        for (let y = 0; y < rh; y++) {
-                            dest.set(mapped.subarray(y * bytesPerRow, y * bytesPerRow + row), y * row);
+                        let dest;
+                        try {
+                            const mapped = new Uint8Array(readBuf.getMappedRange(0, readBytes));
+                            dest = new Uint8Array(memory.buffer, readbackPtr >>> 0, rLen);
+                            for (let y = 0; y < rh; y++) {
+                                dest.set(mapped.subarray(y * bytesPerRow, y * bytesPerRow + row), y * row);
+                            }
+                        } finally {
+                            readBuf.unmap();
                         }
-                        readBuf.destroy();
                         if (format === "bgra8unorm") {
                             for (let i = 0; i < rLen; i += 4) {
                                 const blue = dest[i];
@@ -331,7 +397,6 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                 }
             },
             async pf_wg_submit(commandsPtr, words, outPtr, outBytes, msgPtr, cap) {
-                let staging;
                 try {
                     const device = await ensureDevice();
                     const memory = getMemory();
@@ -363,10 +428,7 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                             if (!plane) throw Error("missing WebGPU input plane");
                             buffers.push(plane);
                         }
-                        const group = device.createBindGroup({
-                            layout: entry.layout,
-                            entries: buffers.map((buffer, binding) => ({binding, resource: {buffer}})),
-                        });
+                        const group = ensureBindGroup(device, entry, buffers);
                         pass.setPipeline(entry.pipeline);
                         pass.setBindGroup(0, group);
                         pass.dispatchWorkgroups(cols, rows);
@@ -376,18 +438,20 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                     const result = outputs.at(-1);
                     const bytes = outBytes >>> 0;
                     if (!result || result.size !== bytes) throw Error("invalid WebGPU result size");
-                    staging = device.createBuffer({size: bytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+                    const staging = ensureStagingBuffer(device, bytes);
                     encoder.copyBufferToBuffer(result, 0, staging, 0, bytes);
                     device.queue.submit([encoder.finish()]);
                     await staging.mapAsync(GPUMapMode.READ);
-                    const mapped = new Uint8Array(staging.getMappedRange(), 0, bytes);
-                    new Uint8Array(memory.buffer, outPtr >>> 0, bytes).set(mapped);
+                    try {
+                        const mapped = new Uint8Array(staging.getMappedRange(0, bytes));
+                        new Uint8Array(memory.buffer, outPtr >>> 0, bytes).set(mapped);
+                    } finally {
+                        staging.unmap();
+                    }
                     return 1;
                 } catch (error) {
                     writeDiagnostic(msgPtr, cap, error?.message ?? error);
                     return 0;
-                } finally {
-                    staging?.destroy();
                 }
             },
             pf_wg_release(handle) {
@@ -397,7 +461,12 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                 entry.args.buffer?.destroy();
                 for (const input of entry.inputs) input.buffer?.destroy();
                 entry.outBuffer?.destroy();
+                entry.bindGroup = null;
+                entry.boundBuffers = null;
                 pipelines.delete(handle >>> 0);
+                if (pipelines.size === 0) {
+                    destroyStagingBuffer();
+                }
                 return 0;
             },
         },

@@ -65,7 +65,7 @@ They are grouped here because the terminal is their consumer.
   per count. Bucketing counts to share programs is a cache policy, not
   adopted (JP: unbucketed).
 - **Lives:** `FontPrograms`, `GlyphRows`
-  (`pixelflow-graphics/src/fonts/loop_blinn/program.rs`); the-language-is-kernel
+  (`vector/loop_blinn/program.rs`, deleted in #1717, a-bound-is-a-value B4); the-language-is-kernel
   §1.7, D9, C1. The frame still draws from the atlas until C2.
 
 ### Glyph
@@ -88,9 +88,9 @@ They are grouped here because the terminal is their consumer.
 - **Follows:** a glyph is correct under translation only. A box test is an
   `If` whose arm is skipped on a batch where no lane is in the box (§1).
 - **Lives:** the language glyph's block (`one_piece`, `sum2`, `glyph`,
-  `Row`, `Bounds`) in `pixelflow-graphics/src/fonts/loop_blinn/program.rs`,
-  which the font's programs are written in; the builder glyph in
-  `pixelflow-graphics/src/fonts/loop_blinn.rs` (`glyph`, `Glyph`, a fold over
+  `Row`, `Bounds`) was in `vector/loop_blinn/program.rs` (deleted in #1717, a-bound-is-a-value B4),
+  which the font's programs were written in; the builder glyph in
+  `pixelflow-graphics/src/vector/loop_blinn.rs` (`glyph`, `Glyph`, a fold over
   a `DiscreteManifold` piece table masked to `Support`'s box, which
   contradicts this entry), still what the atlas bakes until C2 and deleted in
   Phase D; the-language-is-kernel §1.7.
@@ -114,8 +114,8 @@ They are grouped here because the terminal is their consumer.
   Pruning is exact or it is not pruning: `FLAT_ENOUGH` changed an integer by
   dropping a nearly flat curve.
 - **Lives:** the-language-is-kernel §1.6–§1.7; `Row`, `Bounds`, `piece_area`,
-  `one_piece` in `pixelflow-graphics/src/fonts/loop_blinn/program.rs`. The
-  builder in `fonts/loop_blinn.rs` still reads each piece as a table
+  `one_piece` were in `vector/loop_blinn/program.rs` (deleted in #1717, a-bound-is-a-value B4). The
+  builder in `vector/loop_blinn.rs` still reads each piece as a table
   row (`PIECE_ROW_COLS`) at a binder index and masks with `Support`
   (`Support::around`, dilated by `RAMP_REACH`), which contradicts this
   entry.
@@ -138,9 +138,9 @@ They are grouped here because the terminal is their consumer.
     coverage once.
 - **Follows:** a scaling `at` covers a pixel of the wrong size. `Kernel::dx`
   and `dy` remain only for kernels that do ramp on a distance.
-- **Lives:** `pixelflow-graphics/src/fonts/loop_blinn.rs`
-  (`RisingArc::pixel_area`, `Glyph::kernel`, `COVERAGE_SNAP`),
-  `fonts/monotone.rs`; AGENTS.md "Execution Notes";
+- **Lives:** `pixelflow-graphics/src/vector/loop_blinn/formula.rs`
+  (`clamped_box_area`), `vector/loop_blinn.rs` (`Glyph::kernel`,
+  `COVERAGE_SNAP`), `vector/monotone.rs`; AGENTS.md "Execution Notes";
   `2026-09-23-a-glyph-is-a-formula.md` (2026-09-29 note). Today
   `.claude/agents/numerics.md` and `pixelflow-graphics.md` describe gradient
   antialiasing and Jet2, both stale.
@@ -154,7 +154,7 @@ They are grouped here because the terminal is their consumer.
 - **Follows:** a closed contour's winding, and now its signed area, is zero
   at every exterior point. An open contour would fill a half-plane instead of
   being rejected.
-- **Lives:** `pixelflow-graphics/src/fonts/outline.rs`,
+- **Lives:** `pixelflow-graphics/src/vector/outline.rs`,
   `Contour::new(segments) -> Result<Self, ContourError>` (`Empty`,
   `NotClosed`); loop-blinn-glyph §8.
 
@@ -181,7 +181,7 @@ They are grouped here because the terminal is their consumer.
 - **Follows:** `text("") == Glyph::empty()`. Order independence and
   associativity are testable laws.
 - **Lives:** `loop_blinn::run`, `Glyph::over`, `Glyph::empty`
-  (`pixelflow-graphics/src/fonts/loop_blinn.rs`), `fonts/text.rs`;
+  (`pixelflow-graphics/src/vector/loop_blinn.rs`), `fonts/text.rs`;
   `pixelflow-graphics/tests/run_is_a_glyph.rs`;
   `2026-09-09-a-run-is-a-glyph.md`.
 
@@ -196,7 +196,6 @@ They are grouped here because the terminal is their consumer.
   frame changes pixels wherever density ≠ 1, so pins are re-baselined in a
   commit of their own.
 - **Lives:** `GlyphAtlas` (`pixelflow-graphics/src/fonts/atlas.rs`),
-  `GlyphCache`, `CachedGlyph`, `CachedText` (`fonts/cache.rs`),
   `BilinearSampler` (`pixelflow-core/src/lattice/mod.rs`);
   the-language-is-kernel §1.7, D10.
 

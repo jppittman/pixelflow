@@ -7,6 +7,12 @@ platform(
     visibility = ["//visibility:public"],
 )
 
+platform(
+    name = "linux_aarch64",
+    constraint_values = ["@platforms//os:linux", "@platforms//cpu:aarch64"],
+    visibility = ["//visibility:public"],
+)
+
 filegroup(
     name = "web_runtime",
     srcs = glob(["pixelflow-runtime/src/platform/web/*.js"], allow_empty = False),
@@ -54,21 +60,21 @@ rust_library(
     visibility = ["//visibility:public"],
 )
 
-rust_proc_macro(
-    name = "pixelflow_compiler",
-    srcs = glob(["pixelflow-compiler/src/**/*.rs"]),
-    crate_root = "pixelflow-compiler/src/lib.rs",
-    edition = "2024",
-    deps = [":pixelflow_frontend"],
-    visibility = ["//visibility:public"],
-)
-
 rust_library(
     name = "pixelflow_frontend",
     srcs = glob(["pixelflow-frontend/src/**/*.rs"]),
     crate_root = "pixelflow-frontend/src/lib.rs",
     edition = "2024",
     deps = [":pixelflow_ir", ":pixelflow_search", "@pf_proc_macro2//:lib", "@pf_quote//:lib", "@pf_syn//:lib"],
+    visibility = ["//visibility:public"],
+)
+
+rust_proc_macro(
+    name = "pixelflow_compiler",
+    srcs = glob(["pixelflow-compiler/src/**/*.rs"]),
+    crate_root = "pixelflow-compiler/src/lib.rs",
+    edition = "2024",
+    deps = [":pixelflow_frontend"],
     visibility = ["//visibility:public"],
 )
 
@@ -151,6 +157,13 @@ rust_test(
     name = "jit_cache_sharing",
     srcs = ["pixelflow-codegen/tests/jit_cache_sharing.rs"],
     deps = [":pixelflow_codegen", ":pixelflow_ir"],
+)
+
+rust_test(
+    name = "rgba_refinement_test",
+    srcs = ["pixelflow-graphics/tests/rgba_refinement.rs"],
+    proc_macro_deps = [":pixelflow_compiler"],
+    deps = [":pixelflow_core", ":pixelflow_graphics"],
 )
 
 rust_test(

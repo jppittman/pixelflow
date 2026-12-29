@@ -405,9 +405,13 @@ impl Optimizer {
     /// (everything weighted by one), no observer.
     #[must_use]
     pub fn production() -> Self {
+        Self::production_with_rules(RuleSet::production())
+    }
+
+    pub(crate) fn production_with_rules(rules: RuleSet) -> Self {
         let model = SearchModel::production();
         Self {
-            rules: RuleSet::production(),
+            rules,
             budget: Budget::Production,
             exploration: model.exploration.clone(),
             cost: model.costs.clone(),
@@ -825,7 +829,7 @@ impl Optimizer {
         selected: &Optimized,
         lanes: u32,
         block: u32,
-    ) -> usize {
+    ) -> u64 {
         selected
             .selection
             .price_evaluations(problem, &self.cost, |deps| {
@@ -938,8 +942,8 @@ impl Optimizer {
     /// [`Policy`] is set.
     ///
     /// Both arms are held to the same [`Limits`] and report the same
-    /// [`SaturationStats`], and neither can report
-    /// [`SaturationStop::Timeout`] — the guided loop takes no clock either.
+    /// [`SaturationStats`] with no wall-clock stop — the guided loop takes no
+    /// clock either.
     /// Every mutation the guided arm makes goes through
     /// `Saturation::apply_single_rule`, i.e. through the same
     /// `commit` the sweep uses, which is what keeps the

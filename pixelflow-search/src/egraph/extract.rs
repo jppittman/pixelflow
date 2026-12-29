@@ -795,7 +795,7 @@ impl Selection {
         costs: &C,
         evals: impl Fn(Variance) -> u64,
     ) -> ChoiceCost {
-        self.price_work::<usize, _>(problem, costs, evals).0
+        self.price_work::<u64, _>(problem, costs, evals).0
     }
 
     fn price_work<W: Work, C: CostFunction>(
@@ -1034,7 +1034,7 @@ pub struct ExtractedDAG {
     /// returns (#1111). Before that fix it was the DP's own table total after
     /// a repair had rewritten picks under it, which named a different term on
     /// 132 of 302 measured kernels.
-    pub total_cost: usize,
+    pub total_cost: u64,
 
     /// **DAG** cost of the term: each distinct chosen e-class priced once,
     /// which is what the emitted kernel pays. The term materializes as one
@@ -1046,7 +1046,7 @@ pub struct ExtractedDAG {
     ///
     /// The DP does not minimize this (#1116); it is the honest price of what
     /// the DP happened to choose.
-    pub dag_cost: usize,
+    pub dag_cost: u64,
 
     /// **Critical-path** latency of the term: exact max-plus DP over the
     /// chosen DAG in unweighted op-cost units (matching
@@ -1140,7 +1140,7 @@ pub enum CostScale {
 impl CostScale {
     /// The column of `cost` this scale names.
     #[must_use]
-    pub fn of(self, cost: ChoiceCost) -> usize {
+    pub fn of(self, cost: ChoiceCost) -> u64 {
         match self {
             Self::Tree => cost.tree,
             Self::Dag => cost.dag,
@@ -1172,7 +1172,7 @@ impl CostScale {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClaimAudit {
     /// The winning arm's minimized value at the root, read from its own DP.
-    pub claimed: usize,
+    pub claimed: u64,
     /// Which of [`ChoiceCost`]'s columns [`Self::claimed`] is comparable to.
     pub scale: CostScale,
 }
@@ -1263,14 +1263,14 @@ pub struct ChoiceCost {
     /// subterm reached ten times is paid ten times. This is the objective
     /// `extract_dag_scoped`'s DP minimizes, which is why it is reported:
     /// comparing the DP against a reference means comparing this number.
-    pub tree: usize,
+    pub tree: u64,
 
     /// Each distinct chosen e-class priced **once** — what the emitted kernel
     /// actually pays, since the term materializes as exactly one arena node
     /// per reachable e-class and codegen let-binds the shared ones.
     ///
     /// A caller asking "what will this kernel cost?" wants this number.
-    pub dag: usize,
+    pub dag: u64,
 
     /// Exact max-plus critical-path latency through the chosen DAG, in
     /// unweighted op-cost units (matching
@@ -1299,7 +1299,7 @@ pub fn extract<C: CostFunction>(
     egraph: &EGraph,
     root: EClassId,
     costs: &C,
-) -> (pixelflow_ir::ExprArena, pixelflow_ir::ExprId, usize) {
+) -> (pixelflow_ir::ExprArena, pixelflow_ir::ExprId, u64) {
     let dag = extract_dag(egraph, root, costs);
     let (arena, arena_root) = dag.to_arena(egraph.as_frozen());
     (arena, arena_root, dag.total_cost)
@@ -1731,7 +1731,7 @@ fn node_prices(
     costs: &impl CostFunction,
     (graph, node): (&FrozenGraph, &ENode),
     (variance, weight): (Variance, u64),
-) -> (usize, usize) {
+) -> (u64, usize) {
     Frequency {
         variance,
         evaluations: weight,
@@ -1753,7 +1753,7 @@ impl Frequency {
         costs: &impl CostFunction,
         node: &ENode,
         local: impl FnOnce() -> decision::focus::Local,
-    ) -> (usize, usize) {
+    ) -> (u64, usize) {
         let unit = costs.node_cost(CostNode(node));
         if let Some((work, _)) = costs.integrated(CostNode(node)) {
             return (work, unit);
@@ -2075,6 +2075,8 @@ pub(crate) trait StageRecorder {
     fn verify_rejection(&mut self) -> bool {
         false
     }
+    #[cfg(test)]
+    fn record_early_exit(&mut self) {}
     /// Physical work and the ordered pair of member scores.
     fn candidate(&mut self, class: EClassId, idx: usize, price: &Priced);
     /// The winning quote, including a saved quote restored on rollback.
@@ -2135,7 +2137,7 @@ trait Settling {
 /// A changed witness reprices its selected readers in dependency order.
 /// Direct self-references can never supply a finite witness.
 #[derive(Clone, Copy)]
-pub(crate) struct Priced<W = usize> {
+pub(crate) struct Priced<W = u64> {
     /// Primary and secondary scores. Neither propagates to a parent.
     pub(crate) key: decision::member::Key,
     /// The candidate's DP cost.
@@ -2371,7 +2373,7 @@ pub(crate) struct DpOutcome {
     pub(crate) choices: Vec<Option<usize>>,
     /// The term the root settled on.
     pub(crate) selection: Selection,
-    pub(crate) root_cost: usize,
+    pub(crate) root_cost: u64,
     root_adjustment: i128,
     pub(crate) root_critical_path: usize,
 }
@@ -2386,7 +2388,7 @@ pub(crate) fn tree_dp_pass<C: CostFunction, T: TieBreak, R: StageRecorder>(
     if dp.costs.signed_work() {
         tree_dp_pass_with::<Signed, _, _, _>(problem, dp)
     } else {
-        tree_dp_pass_with::<usize, _, _, _>(problem, dp)
+        tree_dp_pass_with::<u64, _, _, _>(problem, dp)
     }
 }
 
@@ -2534,6 +2536,11 @@ impl<'a, 'c, C: CostFunction, T: TieBreak, R: StageRecorder> PricerState<'a, 'c,
         self.dp.rec.verify_rejection()
     }
 
+    #[cfg(test)]
+    fn record_early_exit(&mut self) {
+        self.dp.rec.record_early_exit();
+    }
+
     fn record_pick(&mut self, candidate: Candidate) -> &'a ENode {
         let picked = self
             .problem
@@ -2591,7 +2598,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
             | ENode::Param(_)
             | ENode::Ref { .. } => own,
             // Saturating: a child's own cost can already sit at the ceiling, so
-            // a node with several such children overflows a plain `usize` sum.
+            // a node with several such children overflows a plain `u64` sum.
             ENode::Collect { .. }
             | ENode::Partition { .. }
             | ENode::Op { .. }
@@ -2672,7 +2679,7 @@ pub(crate) fn shared_dag_dp_pass<C: CostFunction, T: TieBreak, R: StageRecorder>
     if dp.costs.signed_work() {
         shared_dag_dp_pass_with::<Signed, _, _, _>(problem, dp, budget)
     } else {
-        shared_dag_dp_pass_with::<usize, _, _, _>(problem, dp, budget)
+        shared_dag_dp_pass_with::<u64, _, _, _>(problem, dp, budget)
     }
 }
 
@@ -2733,8 +2740,8 @@ struct ReachSets<W> {
     budget: usize,
 }
 
-fn fold_work(price: usize, trips: u64) -> usize {
-    usize::try_from((price as u64).saturating_mul(trips)).unwrap_or(usize::MAX)
+fn fold_work(price: u64, trips: u64) -> u64 {
+    price.saturating_mul(trips)
 }
 
 impl<W: Work> ReachSets<W> {
@@ -2794,7 +2801,7 @@ impl<W: Work> ReachSets<W> {
     /// What is walked is the other children's sets, and the largest child's
     /// own members as well when that set is sparse (`residue` stamps them);
     /// only a dense one is skipped. A saturating sum of non-negative terms
-    /// is `min(sum, usize::MAX)` however the terms are grouped, so the two
+    /// is `min(sum, u64::MAX)` however the terms are grouped, so the two
     /// agree even where a sentinel cost saturates.
     fn cost_below(&mut self, children: &[Child]) -> W {
         self.union(children.iter().map(|c| c.live)).1
@@ -3265,7 +3272,7 @@ mod tests {
     /// above every *unweighted* cost; weighting by a frame's sample count
     /// clears that by orders of magnitude). Production settlement prices no
     /// cycle, so this is a property of the reference alone.
-    const CYCLE_COST: usize = usize::MAX / 4;
+    const CYCLE_COST: u64 = u64::MAX / 4;
 
     /// Scope-weighted extraction un-fuses an FMA to move work out of the loop.
     ///
@@ -3488,19 +3495,19 @@ mod tests {
         for (i, c) in order.iter().enumerate() {
             compact[c.index()] = i as u32;
         }
-        let mut best_cost: Vec<Option<usize>> = alloc::vec![None; num_classes];
+        let mut best_cost: Vec<Option<u64>> = alloc::vec![None; num_classes];
         let mut best_node: Vec<Option<usize>> = alloc::vec![None; num_classes];
         let mut best_var: Vec<Variance> = alloc::vec![Variance::CONST; num_classes];
-        let mut best_own: Vec<usize> = alloc::vec![0; live];
+        let mut best_own: Vec<u64> = alloc::vec![0; live];
         let mut reach: Vec<usize> = alloc::vec![0; live * words];
         let mut scratch: Vec<usize> = alloc::vec![0; words];
         for canonical in order.iter().copied() {
             let me = compact[canonical.index()] as usize;
             let nodes: Vec<ENode> = egraph.nodes(canonical).copied().collect();
-            let mut min_cost = usize::MAX;
+            let mut min_cost = u64::MAX;
             let mut min_idx = 0;
             let mut min_var = Variance::CONST;
-            let mut min_own = 0usize;
+            let mut min_own = 0u64;
             for (idx, node) in nodes.iter().enumerate() {
                 let node_var = node_variance(egraph.as_frozen(), node, &best_var, canonical);
                 let (own, _) = node_prices(
@@ -3532,7 +3539,7 @@ mod tests {
                             CYCLE_COST
                         } else {
                             scratch.fill(0);
-                            let mut below = 0usize;
+                            let mut below = 0u64;
                             let mut unresolved = false;
                             for &child in children.iter() {
                                 let c = egraph.find(child).index();
@@ -3604,7 +3611,7 @@ mod tests {
     /// cost, and how many classes each live class's set holds.
     struct DenseReference {
         choices: Vec<Option<usize>>,
-        root_cost: usize,
+        root_cost: u64,
         reach_sizes: Vec<usize>,
     }
 
@@ -3692,7 +3699,7 @@ mod tests {
     #[test]
     fn the_fixpoint_prices_a_class_the_post_order_dp_left_at_the_sentinel() {
         #[derive(Default)]
-        struct Prices(Vec<(EClassId, usize)>);
+        struct Prices(Vec<(EClassId, u64)>);
         impl StageRecorder for Prices {
             fn candidate(&mut self, class: EClassId, _idx: usize, price: &Priced) {
                 self.0.push((class, price.cost));
@@ -3741,7 +3748,7 @@ mod tests {
         use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
 
         #[derive(Default)]
-        struct Prices(Vec<(EClassId, usize, usize)>);
+        struct Prices(Vec<(EClassId, u64, u64)>);
         impl StageRecorder for Prices {
             fn candidate(&mut self, class: EClassId, _idx: usize, price: &Priced) {
                 self.0.push((class, price.cost, price.own));
@@ -3811,12 +3818,15 @@ mod tests {
                     "shared" => whole,
                     _ => own_share,
                 };
-                assert_eq!(own, expected_own, "{objective}: the combiner chain over 40");
-                assert_eq!(cost, whole, "{objective}: the body 40 times");
+                assert_eq!(
+                    own, expected_own as u64,
+                    "{objective}: the combiner chain over 40"
+                );
+                assert_eq!(cost, whole as u64, "{objective}: the body 40 times");
             }
         }
         let dag = extract_dag(&egraph, class, &costs);
-        assert_eq!(dag.total_cost, whole);
+        assert_eq!(dag.total_cost, whole as u64);
         let audit = dag.report.audit;
         assert_eq!(
             audit.signed_error(dag.cost()),
@@ -3825,7 +3835,7 @@ mod tests {
         );
 
         let (alone, value, _) = value_twin_only();
-        assert_eq!(extract_dag(&alone, value, &costs).total_cost, whole);
+        assert_eq!(extract_dag(&alone, value, &costs).total_cost, whole as u64);
 
         // The arena holds the twin the price was read off: `embed` reads the
         // chosen literal into the fold.
@@ -3874,7 +3884,7 @@ mod tests {
             ));
             assert_eq!(
                 extract_dag(&egraph, class, &costs).total_cost,
-                whole,
+                (whole) as u64,
                 "{bound:?} names no count"
             );
         }
@@ -4118,8 +4128,8 @@ mod tests {
                     "{op:?} at {shape:?}: CostModel::critical_path_cost must match ExtractedDAG::critical_path"
                 );
                 if shape == LatticeShape::POINT {
-                    assert_eq!(dag.dag_cost, 3 * op_cost);
-                    assert_eq!(dag.total_cost, 3 * op_cost);
+                    assert_eq!(dag.dag_cost, 3 * op_cost as u64);
+                    assert_eq!(dag.total_cost, 3 * op_cost as u64);
                 }
 
                 // Both children of the root must be `op` nodes (balanced), not a leaf `Var`.
@@ -4190,26 +4200,64 @@ mod tests {
         assert_eq!(costs.critical_path_cost(&arena, arena_root), 84);
     }
 
-    /// Factoring past leaf members adds 14 IDs to the 64-node fixture.
-    /// The complete choice maps include those IDs. The three reachable
-    /// DAGs, their costs and both 256-node fixtures were unchanged.
+    /// Pinned settlement digests for the production SDF fixtures after adding
+    /// `PruneProvenCompare`, `PruneConstantIf`, and `FactorDecomposition` to
+    /// `all_rules()` (which adds equivalent factored/pruned forms to the
+    /// saturated e-graph). Settlement stability independent of rule-set
+    /// changes is pinned separately by `settlement_order_is_pinned_on_fixed_graph`.
     const SETTLEMENT_DIGESTS: [[u64; 3]; 3] = [
         [
-            0xe56e_60f7_35b9_2813,
-            0xe13c_9d70_3743_0701,
-            0xe13c_9d70_3743_0701,
+            0x5449_9548_d67d_8755,
+            0x6226_04ad_2f0d_2787,
+            0x6226_04ad_2f0d_2787,
         ],
         [
-            0xf9d6_e836_a077_a4e6,
-            0xf9d6_e836_a077_a4e6,
-            0xf9d6_e836_a077_a4e6,
+            0x92ab_7fca_ee29_78a5,
+            0x92ab_7fca_ee29_78a5,
+            0x92ab_7fca_ee29_78a5,
         ],
         [
-            0x4cc2_eca9_a5d6_21e4,
-            0x4cc2_eca9_a5d6_21e4,
-            0x4cc2_eca9_a5d6_21e4,
+            0xabf1_76bd_a9da_3a67,
+            0xabf1_76bd_a9da_3a67,
+            0xabf1_76bd_a9da_3a67,
         ],
     ];
+
+    /// Pin settlement order on a fixed hand-constructed e-graph with explicit
+    /// alternatives, shared children, and equal-cost ties, decoupled from
+    /// production `all_rules()` changes.
+    #[test]
+    fn settlement_order_is_pinned_on_fixed_graph() {
+        let mut egraph = EGraph::new();
+        let x = egraph.add(ENode::Var(0));
+        let y = egraph.add(ENode::Var(1));
+        let one = egraph.add(ENode::constant(1.0));
+        // Shared subexpression s = x + y
+        let s = egraph.add(ENode::apply(OpKind::Add, &[x, y]));
+        let s_comm = egraph.add(ENode::apply(OpKind::Add, &[y, x]));
+        egraph.union(s, s_comm);
+        // Alternative 1 (unfactored): s * s + s * 1
+        let ss = egraph.add(ENode::apply(OpKind::Mul, &[s, s]));
+        let s1 = egraph.add(ENode::apply(OpKind::Mul, &[s, one]));
+        let unfactored = egraph.add(ENode::apply(OpKind::Add, &[ss, s1]));
+        // Alternative 2 (factored): s * (s + 1)
+        let s_plus_1 = egraph.add(ENode::apply(OpKind::Add, &[s, one]));
+        let factored = egraph.add(ENode::apply(OpKind::Mul, &[s, s_plus_1]));
+        egraph.union(unfactored, factored);
+        let root = egraph.find(unfactored);
+
+        let costs = CostModel::latency_prior();
+        let (tree1, shared1) = extract_dag_objectives(&egraph, root, &costs, LatticeShape::POINT);
+        let (tree2, shared2) = extract_dag_objectives(&egraph, root, &costs, LatticeShape::POINT);
+        assert_eq!(choice_digest(&tree1.choices), choice_digest(&tree2.choices));
+        assert_eq!(
+            choice_digest(&shared1.choices),
+            choice_digest(&shared2.choices)
+        );
+        // Shared extraction must pick the cheaper factored form `s * (s + 1)`.
+        assert!(shared1.cost().dag <= tree1.cost().dag);
+        assert_eq!(shared1.choices[s.index()], Some(0));
+    }
 
     /// The budgeted hybrid-set pass and the dense pass it replaced choose
     /// the same node in every class of a saturated graph — same objective,
@@ -4336,7 +4384,7 @@ mod tests {
         let (arena, root) = dag.to_arena(egraph.as_frozen());
 
         // Cheapest form is `x + x`: Add(4) + Var(0) + Var(0) = 4.
-        assert_eq!(cost, costs.cost(pixelflow_ir::OpKind::Add));
+        assert_eq!(cost, costs.cost(pixelflow_ir::OpKind::Add) as u64);
 
         let root_node = arena.at(root).get();
         assert!(
@@ -4503,8 +4551,8 @@ mod tests {
             .expect("merged class holds Var(0)");
         let dag = extract_dag(&egraph, merged, &VarAboveTwoNegs);
         assert_eq!(dag.choices[egraph.find(merged).index()], Some(var_idx));
-        assert_eq!(dag.total_cost, VAR_ABOVE_TWO_NEGS);
-        assert_eq!(dag.dag_cost, VAR_ABOVE_TWO_NEGS);
+        assert_eq!(dag.total_cost, VAR_ABOVE_TWO_NEGS as u64);
+        assert_eq!(dag.dag_cost, VAR_ABOVE_TWO_NEGS as u64);
         let (arena, root) = dag.to_arena(egraph.as_frozen());
         assert!(matches!(*arena.at(root), pixelflow_ir::ExprData::Var(_)));
     }
@@ -4547,137 +4595,9 @@ mod tests {
     }
 
     // =========================================================================
-    // Train/deploy feature-path equivalence (2026-08 round-0 skew guard)
-    // =========================================================================
-
-    #[test]
-    fn edge_trace_records_a_reload_for_a_shared_subexpression() {
-        use crate::nnue::EdgeTrace;
-
-        // sqrt(X) * sqrt(X): tree has 2x sqrt edges, DAG has 1x sqrt + 1x reload
-        let mut egraph = EGraph::new();
-        let x = egraph.add(ENode::Var(0));
-        let sqrt_x = egraph.add(ENode::apply(OpKind::Sqrt, &[x]));
-        let product = egraph.add(ENode::apply(OpKind::Mul, &[sqrt_x, sqrt_x]));
-
-        let num_classes = egraph.num_classes();
-        let mut choices: Vec<Option<usize>> = alloc::vec![None; num_classes];
-        choices[egraph.find(product).index()] = Some(0);
-        choices[egraph.find(sqrt_x).index()] = Some(0);
-        choices[egraph.find(x).index()] = Some(0);
-
-        let extraction = Extraction::from_backfill(&egraph, product, choices);
-        let (term, term_root) = extraction.to_selection().to_arena(egraph.as_frozen());
-        let trace = EdgeTrace::from_arena_dag(&term, term_root);
-
-        assert_eq!(trace.node_count(), 3, "3 unique nodes");
-        assert_eq!(
-            trace.edges().len(),
-            3,
-            "shared reuse should contribute a reload edge"
-        );
-        let reloads = trace
-            .edges()
-            .iter()
-            .filter(|e| {
-                e.parent == pixelflow_ir::OpKind::Mul && e.child == pixelflow_ir::OpKind::Var
-            })
-            .count();
-        assert_eq!(reloads, 1);
-    }
-
-    // =========================================================================
-    // Arena/extraction edge-walk equivalence (2026-08 round-0 skew guard)
-    // =========================================================================
-
-    /// The term a selection materializes as must record the edge stream of
-    /// the arena it denotes, built by hand: the DAG — shared subexpressions,
-    /// shared leaves — survives materialization with its sharing intact, so
-    /// the training-side walk of a hand-built arena and the deploy-side walk
-    /// of an extracted one cannot disagree about it.
-    #[test]
-    fn a_materialized_selection_records_the_edge_stream_of_its_arena() {
-        use crate::nnue::EdgeTrace;
-        use pixelflow_ir::{ExprArena, OpKind};
-
-        // Arena: (sin(Z * 0.3) * (X + Y) + sin(Z * 0.3)) + Y * 0.3
-        // - sin(Z * 0.3) is SHARED (register reload on the second reference)
-        // - Y and 0.3 are shared leaves (leaf reload policy)
-        let mut arena = ExprArena::new();
-        let z = arena.push_var(2);
-        let c = arena.push_const(0.3);
-        let zm = arena.push_binary(OpKind::Mul, z, c);
-        let sin = arena.push_unary(OpKind::Sin, zm);
-        let x = arena.push_var(0);
-        let y = arena.push_var(1);
-        let xy = arena.push_binary(OpKind::Add, x, y);
-        let m = arena.push_binary(OpKind::Mul, sin, xy);
-        let a = arena.push_binary(OpKind::Add, m, sin);
-        let yc = arena.push_binary(OpKind::Mul, y, c);
-        let root = arena.push_binary(OpKind::Add, a, yc);
-
-        // The SAME DAG as an e-graph (sharing preserved node for node).
-        let mut eg = EGraph::new();
-        let ez = eg.add(ENode::Var(2));
-        let ec = eg.add(ENode::constant(0.3));
-        let ezm = eg.add(ENode::apply(OpKind::Mul, &[ez, ec]));
-        let esin = eg.add(ENode::apply(OpKind::Sin, &[ezm]));
-        let ex = eg.add(ENode::Var(0));
-        let ey = eg.add(ENode::Var(1));
-        let exy = eg.add(ENode::apply(OpKind::Add, &[ex, ey]));
-        let em = eg.add(ENode::apply(OpKind::Mul, &[esin, exy]));
-        let ea = eg.add(ENode::apply(OpKind::Add, &[em, esin]));
-        let eyc = eg.add(ENode::apply(OpKind::Mul, &[ey, ec]));
-        let eroot = eg.add(ENode::apply(OpKind::Add, &[ea, eyc]));
-
-        let choices: Vec<Option<usize>> = alloc::vec![None; eg.num_classes()];
-        let extraction = Extraction::from_backfill(&eg, eroot, choices);
-
-        let from_arena = EdgeTrace::from_arena_dag(&arena, root);
-        let (term, term_root) = extraction.to_selection().to_arena(eg.as_frozen());
-        let from_term = EdgeTrace::from_arena_dag(&term, term_root);
-
-        assert_eq!(from_arena.node_count(), 11, "11 distinct nodes");
-        assert_eq!(
-            from_arena, from_term,
-            "the materialized term and the hand-built arena must record the identical \
-             edge stream"
-        );
-
-        // A shift materializes in the arena's spelling, `Shl(x, Const)`, so
-        // its stream is that arena's, count included.
-        let mut shifted = ExprArena::new();
-        let sx = shifted.push_var(0);
-        let count = shifted.push_const(0.0);
-        let shl = shifted.push_binary(OpKind::Shl, sx, count);
-        let from_shifted = EdgeTrace::from_arena_dag(&shifted, shl);
-
-        let mut shift_graph = EGraph::new();
-        let shift_x = shift_graph.add(ENode::Var(0));
-        let shift_node = shift_graph.add(ENode::Shift {
-            direction: ShiftDirection::Left,
-            count: ShiftCount::from_literal(0.0).expect("0 is a count"),
-            operand: shift_x,
-        });
-        let extraction = Extraction::from_backfill(
-            &shift_graph,
-            shift_node,
-            alloc::vec![None; shift_graph.num_classes()],
-        );
-        let (term, term_root) = extraction.to_selection().to_arena(shift_graph.as_frozen());
-        assert_eq!(
-            from_shifted,
-            EdgeTrace::from_arena_dag(&term, term_root),
-            "a shift's stream is the arena spelling's, count included"
-        );
-    }
-
-    // =========================================================================
     /// A known const/frame/scanline/pixel mix, built once as an arena and
     /// once as the equivalent e-graph, must classify identically: the term an
-    /// extraction materializes is the DAG that was built by hand —
-    /// mirroring `a_materialized_selection_records_the_edge_stream_of_its_arena`
-    /// above.
+    /// extraction materializes is the DAG that was built by hand.
     #[test]
     fn a_chosen_term_classifies_a_known_variance_mix_as_its_arena_does() {
         use crate::nnue::factored::variance_histogram;
@@ -4953,11 +4873,11 @@ mod tests {
         arena: &pixelflow_ir::ExprArena,
         root: pixelflow_ir::ExprId,
         costs: &CostModel,
-    ) -> usize {
+    ) -> u64 {
         use pixelflow_ir::ExprData;
         let mut seen = arena.dag().side_table(false);
         let mut stack = alloc::vec![arena.at(root)];
-        let mut total = 0usize;
+        let mut total = 0u64;
         while let Some(n) = stack.pop() {
             if core::mem::replace(&mut seen[n], true) {
                 continue;
@@ -4974,7 +4894,7 @@ mod tests {
                 (other, _) => panic!("unexpected extracted node {other:?}"),
             };
             if let Some(k) = kind {
-                total = total.saturating_add(costs.cost(k));
+                total = total.saturating_add(costs.cost(k) as u64);
             }
             stack.extend(n.children());
         }
@@ -5019,17 +4939,17 @@ mod tests {
 
         let (tree, shared) = extract_dag_objectives(&egraph, root, &costs, LatticeShape::POINT);
         assert_eq!(
-            tree.dag_cost, ln,
+            tree.dag_cost, ln as u64,
             "the tree objective charges the shared Sin twice and takes the Ln"
         );
         assert_eq!(
             shared.dag_cost,
-            mul + sin,
+            (mul + sin) as u64,
             "the sharing objective prices the Sin once and takes the Mul"
         );
         assert_eq!(
             extract_dag(&egraph, root, &costs).dag_cost,
-            mul + sin,
+            (mul + sin) as u64,
             "extract_dag returns the cheaper of the two by DAG cost"
         );
     }
@@ -5119,12 +5039,12 @@ mod tests {
 
         assert_eq!(
             dag.dag_cost,
-            sin + mul + add,
+            (sin + mul + add) as u64,
             "the DAG cost pays the one shared Sin once"
         );
         assert_eq!(
             dag.total_cost,
-            3 * sin + mul + add,
+            (3 * sin + mul + add) as u64,
             "the tree cost pays it at each of its three uses"
         );
     }
@@ -5138,6 +5058,16 @@ mod tests {
     struct SinAboveTheCycleSentinel;
 
     impl CostFunction for SinAboveTheCycleSentinel {
+        fn integrated(&self, node: CostNode<'_>) -> Option<(u64, i128)> {
+            matches!(
+                node.0,
+                ENode::Op {
+                    op: OpKind::Sin,
+                    ..
+                }
+            )
+            .then_some((u64::MAX / 2, 0))
+        }
         fn node_cost(&self, node: CostNode<'_>) -> usize {
             match node.0 {
                 ENode::Partition { .. }
@@ -5188,7 +5118,7 @@ mod tests {
 
     /// #1111: the reported cost is the cost of the term that comes back.
     ///
-    /// The merged class holds `Sin` (priced `usize::MAX / 2`) and a `Neg`
+    /// The merged class holds `Sin` (priced `u64::MAX / 2`) and a `Neg`
     /// whose only child is the class itself. Settlement never admits a
     /// candidate that names its own class, so `Sin` is picked outright and
     /// both reported numbers are `Sin`'s — not `CYCLE_COST`, which names a
@@ -5214,7 +5144,7 @@ mod tests {
             .nth(sin_idx)
             .expect("sin_idx indexes the merged class");
         assert!(
-            costs.node_cost(CostNode(sin_node)) > usize::MAX / 4,
+            costs.integrated(CostNode(sin_node)).unwrap().0 > CYCLE_COST,
             "the premise: Sin is dearer than CYCLE_COST, so pricing the self-reference \
              at it would have won"
         );
@@ -5228,12 +5158,12 @@ mod tests {
         );
         assert_eq!(
             dag.total_cost,
-            usize::MAX / 2,
+            u64::MAX / 2,
             "the reported tree cost must be Sin's, the node actually returned"
         );
         assert_eq!(
             dag.dag_cost,
-            usize::MAX / 2,
+            u64::MAX / 2,
             "and so must the DAG cost — one op, reached once"
         );
 
@@ -5364,7 +5294,7 @@ mod tests {
         let audit = tree.report.audit;
         assert_eq!(audit.scale, CostScale::Tree);
         assert!(
-            audit.claimed > 1e12 as usize,
+            audit.claimed > 1e12 as u64,
             "the tree objective was expected a thousand million times past any real price, not {}",
             audit.claimed
         );
@@ -5400,7 +5330,7 @@ mod tests {
         .outcome
         .expect("unbounded");
 
-        let own = |c: EClassId| -> usize {
+        let own = |c: EClassId| -> u64 {
             let pick = dp.choices[c.index()].unwrap();
             node_prices(
                 &costs,
@@ -5430,7 +5360,7 @@ mod tests {
     #[test]
     fn a_one_child_row_costs_what_the_walk_over_its_childs_set_costs() {
         #[derive(Default)]
-        struct Prices(Vec<(EClassId, usize, usize)>);
+        struct Prices(Vec<(EClassId, u64, u64)>);
         impl StageRecorder for Prices {
             fn candidate(&mut self, class: EClassId, _idx: usize, price: &Priced) {
                 self.0.push((class, price.cost, price.own));
@@ -5484,7 +5414,7 @@ mod tests {
     #[test]
     fn a_union_pays_for_each_class_once_from_a_sparse_or_a_dense_largest_set() {
         #[derive(Default)]
-        struct Prices(Vec<(EClassId, usize, usize)>);
+        struct Prices(Vec<(EClassId, u64, u64)>);
         impl StageRecorder for Prices {
             fn candidate(&mut self, class: EClassId, _idx: usize, price: &Priced) {
                 self.0.push((class, price.cost, price.own));
@@ -5543,7 +5473,7 @@ mod tests {
             *row
         };
         let own = |c: EClassId| row(c).2;
-        let sum = |classes: &[EClassId]| classes.iter().map(|&c| own(c)).sum::<usize>();
+        let sum = |classes: &[EClassId]| classes.iter().map(|&c| own(c)).sum::<u64>();
 
         let chain_set: Vec<EClassId> = chain.iter().copied().chain([q, w2]).collect();
         assert_eq!(
@@ -5563,7 +5493,7 @@ mod tests {
         );
     }
 
-    /// A chain whose terms overflow ends at `usize::MAX`, as the walk's
+    /// A chain whose terms overflow ends at `u64::MAX`, as the walk's
     /// saturating sum does, and not at a wrapped total: through rows of one
     /// child, and through a row of two whose largest child's stored total is
     /// already saturated and whose residue adds more.
@@ -5571,8 +5501,11 @@ mod tests {
     fn a_prohibitive_chain_saturates() {
         struct Prohibitive;
         impl CostFunction for Prohibitive {
+            fn integrated(&self, _: CostNode<'_>) -> Option<(u64, i128)> {
+                Some((u64::MAX / 2, 0))
+            }
             fn node_cost(&self, _: CostNode<'_>) -> usize {
-                usize::MAX / 2
+                1
             }
         }
 
@@ -5593,7 +5526,7 @@ mod tests {
         let q = egraph.add(ENode::apply(OpKind::Sqrt, &[s]));
         let root = egraph.add(ENode::apply(OpKind::Neg, &[q]));
         egraph.rebuild();
-        assert_eq!(saturated_root_cost(&egraph, root), usize::MAX);
+        assert_eq!(saturated_root_cost(&egraph, root), u64::MAX);
 
         // A root over that chain and a second class: the chain's stored
         // total is the ceiling already, and the one class its set lacks (`c`;
@@ -5602,7 +5535,7 @@ mod tests {
         let c = egraph.add(ENode::apply(OpKind::Cos, &[x]));
         let wide = egraph.add(ENode::apply(OpKind::Add, &[q, c]));
         egraph.rebuild();
-        assert_eq!(saturated_root_cost(&egraph, wide), usize::MAX);
+        assert_eq!(saturated_root_cost(&egraph, wide), u64::MAX);
     }
 
     /// Over [`SHARED_DAG_PASS_BYTE_BUDGET`] the pass returns no map and the
@@ -5779,8 +5712,8 @@ mod tests {
         let costs = CostModel::latency_prior();
         let (egraph, root, p) = fold_beside_its_subterm(Reader::FoldOnly);
         let dag = extract_dag(&egraph, root, &costs);
-        assert_eq!(dag.dag_cost, p.header + p.sin + 40 * p.body);
-        assert_eq!(dag.total_cost, p.header + 40 * (p.sin + p.body));
+        assert_eq!(dag.dag_cost, (p.header + p.sin + 40 * p.body) as u64);
+        assert_eq!(dag.total_cost, (p.header + 40 * (p.sin + p.body)) as u64);
     }
 
     /// A second reader of the hoisted sine adds no cost to the DAG.
@@ -5793,12 +5726,12 @@ mod tests {
         for shape in [LatticeShape::POINT] {
             let (tree, shared) = extract_dag_objectives(&egraph, root, &costs, shape);
             for (label, dag) in [("tree arm", &tree), ("shared arm", &shared)] {
-                assert_eq!(dag.dag_cost, expected, "{label}");
-                assert_eq!(dag.total_cost, tree_cost, "{label}");
+                assert_eq!(dag.dag_cost, expected as u64, "{label}");
+                assert_eq!(dag.total_cost, tree_cost as u64, "{label}");
                 let audit = dag.report.audit;
                 assert_eq!(audit.claimed, audit.scale.of(dag.cost()), "{label}");
             }
-            assert_eq!(shared.report.audit.claimed, expected);
+            assert_eq!(shared.report.audit.claimed, expected as u64);
         }
     }
 
@@ -5829,7 +5762,7 @@ mod tests {
                 prices.fold_cost(outer, 3, add + sine + prices.fold_cost(inner, 5, mul))
             };
             let dag = extract_dag_shared_arm(&g, root, &prices, LatticeShape::POINT);
-            assert_eq!(dag.dag_cost, expected);
+            assert_eq!(dag.dag_cost, expected as u64);
         }
     }
 
@@ -5854,7 +5787,7 @@ mod tests {
         let step = costs.cost(OpKind::Add) + costs.cost(OpKind::Mul);
         assert_eq!(
             dag.dag_cost,
-            7 * 17 + 9 * 7 * costs.fold_cost(fold, 8, step)
+            (7 * 17 + 9 * 7 * costs.fold_cost(fold, 8, step)) as u64,
         );
     }
 
@@ -5879,11 +5812,11 @@ mod tests {
 
         let (tree, shared) = extract_dag_objectives(&egraph, root, &costs, LatticeShape::POINT);
         for (label, dag) in [("tree arm", &tree), ("shared arm", &shared)] {
-            assert_eq!(dag.dag_cost, expected, "{label}");
+            assert_eq!(dag.dag_cost, expected as u64, "{label}");
             let audit = dag.report.audit;
             assert_eq!(audit.claimed, audit.scale.of(dag.cost()), "{label}");
         }
-        assert_eq!(shared.report.audit.claimed, expected);
+        assert_eq!(shared.report.audit.claimed, expected as u64);
     }
 
     /// What an arm shares with the mask runs unguarded and is paid in full,
@@ -5911,7 +5844,7 @@ mod tests {
             + costs.cost(OpKind::If)
             + (mul + mul).div_ceil(2);
         let dag = extract_dag_scoped(&egraph, root, &costs, LatticeShape::POINT);
-        assert_eq!(dag.dag_cost, expected);
+        assert_eq!(dag.dag_cost, expected as u64);
         let audit = dag.report.audit;
         assert_eq!(audit.claimed, audit.scale.of(dag.cost()));
     }

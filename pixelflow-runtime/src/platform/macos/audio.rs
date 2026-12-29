@@ -1,21 +1,17 @@
 //! Native macOS audio sink backed directly by AudioToolbox `AudioQueue`.
 //!
 //! No `cpal` dependency: mirrors the manual Objective-C/CoreGraphics bindings in
-//! `sys.rs`. Pulls interleaved `f32` PCM straight from an [`AudioTarget`] or a
-//! queue of [`Sink`] blocks without allocating inside the OS audio callback.
+//! `sys.rs`. The device pulls from the shared audio target.
 
 #![expect(
     clippy::must_use_candidate,
     reason = "minimal FFI bindings directly mirroring AudioToolbox/AudioQueue.h"
 )]
 
-use crate::display::messages::{Sink, Surface};
 use crate::error::RuntimeError;
-use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::num::NonZeroU32;
 use std::ptr;
-use std::sync::{Arc, Mutex};
 
 const K_AUDIO_FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
 const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
@@ -81,14 +77,8 @@ unsafe extern "C" {
     fn AudioQueueDispose(aq: AudioQueueRef, immediate: u8) -> OSStatus;
 }
 
-enum Source {
-    #[cfg(feature = "audio")]
-    Target(crate::audio::AudioTarget),
-    Blocks(Arc<Mutex<VecDeque<Vec<f32>>>>),
-}
-
 struct CallbackState {
-    source: Source,
+    source: crate::audio::AudioTarget,
     channels: usize,
     frames_per_buffer: usize,
 }
@@ -100,27 +90,13 @@ extern "C" fn output_callback(user_data: *mut c_void, aq: AudioQueueRef, buf: Au
         let state = &mut *(user_data as *mut CallbackState);
         let sample_count = state.frames_per_buffer * state.channels;
         let out = std::slice::from_raw_parts_mut((*buf).audio_data as *mut f32, sample_count);
-        match &mut state.source {
-            #[cfg(feature = "audio")]
-            Source::Target(target) => {
-                target.render_frames(out, state.channels, |s| s);
-            }
-            Source::Blocks(queue) => {
-                if let Ok(mut q) = queue.lock() {
-                    if let Some(block) = q.pop_front() {
-                        let copy = block.len().min(out.len());
-                        out[..copy].copy_from_slice(&block[..copy]);
-                        out[copy..].fill(0.0);
-                    } else {
-                        out.fill(0.0);
-                    }
-                } else {
-                    out.fill(0.0);
-                }
-            }
-        }
+        state.source.render_frames(out, state.channels, |s| s);
         (*buf).audio_data_byte_size = (sample_count * std::mem::size_of::<f32>()) as u32;
-        let _ = AudioQueueEnqueueBuffer(aq, buf, 0, ptr::null());
+        assert_eq!(
+            AudioQueueEnqueueBuffer(aq, buf, 0, ptr::null()),
+            0,
+            "AudioQueueEnqueueBuffer failed"
+        );
     }
 }
 
@@ -128,12 +104,9 @@ extern "C" fn output_callback(user_data: *mut c_void, aq: AudioQueueRef, buf: Au
 pub struct MacAudioSink {
     queue: AudioQueueRef,
     state: *mut CallbackState,
-    blocks: Option<Arc<Mutex<VecDeque<Vec<f32>>>>>,
-    surface: Surface,
 }
 
-// SAFETY: `AudioQueueRef` is thread-safe for `AudioQueueStop`/`AudioQueueDispose`
-// and `blocks` is guarded by a `Mutex`.
+// SAFETY: `AudioQueueRef` is thread-safe for `AudioQueueStop`/`AudioQueueDispose`.
 unsafe impl Send for MacAudioSink {}
 
 impl MacAudioSink {
@@ -141,44 +114,15 @@ impl MacAudioSink {
         NonZeroU32::new(48_000).expect("non-zero sample rate")
     }
 
-    /// Open a sink accepting [`Sink`] blocks submitted via `DisplayData::PresentAudio`.
-    pub fn open_blocks(surface: Surface) -> Result<Self, RuntimeError> {
-        let blocks = Arc::new(Mutex::new(VecDeque::new()));
-        let sink = Self::start_with(surface, Source::Blocks(Arc::clone(&blocks)), Some(blocks))?;
-        Ok(sink)
-    }
-
-    /// Open a sink pulling directly from an [`AudioTarget`] (for `EngineTroupe::play_with_audio`).
-    #[cfg(feature = "audio")]
     pub fn open_target(
         target: crate::audio::AudioTarget,
         sample_rate: NonZeroU32,
         channels: u16,
         frames_per_buffer: u32,
     ) -> Result<Self, RuntimeError> {
-        let surface = Surface {
-            id: crate::api::private::WindowId::PRIMARY,
-            width_px: frames_per_buffer,
-            height_px: u32::from(channels),
-            frame_width: frames_per_buffer,
-            frame_height: u32::from(channels),
-            scale: f64::from(sample_rate.get()),
-        };
-        Self::start_with(surface, Source::Target(target), None)
-    }
-
-    fn start_with(
-        surface: Surface,
-        source: Source,
-        blocks: Option<Arc<Mutex<VecDeque<Vec<f32>>>>>,
-    ) -> Result<Self, RuntimeError> {
-        let frames_per_buffer = surface.frame_width.max(64) as usize;
-        let channels = surface.frame_height.max(1) as usize;
-        let sample_rate = if surface.scale > 0.0 {
-            surface.scale
-        } else {
-            48_000.0
-        };
+        let frames_per_buffer = frames_per_buffer.max(64) as usize;
+        let channels = usize::from(channels.max(1));
+        let sample_rate = f64::from(sample_rate.get());
         let bytes_per_frame = (channels * std::mem::size_of::<f32>()) as u32;
         let desc = AudioStreamBasicDescription {
             sample_rate,
@@ -193,7 +137,7 @@ impl MacAudioSink {
         };
 
         let state = Box::into_raw(Box::new(CallbackState {
-            source,
+            source: target,
             channels,
             frames_per_buffer,
         }));
@@ -224,7 +168,7 @@ impl MacAudioSink {
             let alloc = unsafe { AudioQueueAllocateBuffer(queue, buf_bytes, &mut buf) };
             if alloc != 0 || buf.is_null() {
                 unsafe {
-                    let _ = AudioQueueDispose(queue, 1);
+                    assert_eq!(AudioQueueDispose(queue, 1), 0, "AudioQueueDispose failed");
                     drop(Box::from_raw(state));
                 }
                 return Err(RuntimeError::InitError(format!(
@@ -237,7 +181,7 @@ impl MacAudioSink {
         let start = unsafe { AudioQueueStart(queue, ptr::null()) };
         if start != 0 {
             unsafe {
-                let _ = AudioQueueDispose(queue, 1);
+                assert_eq!(AudioQueueDispose(queue, 1), 0, "AudioQueueDispose failed");
                 drop(Box::from_raw(state));
             }
             return Err(RuntimeError::InitError(format!(
@@ -245,33 +189,19 @@ impl MacAudioSink {
             )));
         }
 
-        Ok(Self {
-            queue,
-            state,
-            blocks,
-            surface,
-        })
-    }
-
-    pub fn surface(&self) -> Surface {
-        self.surface
-    }
-
-    /// Submit one interleaved `f32` audio block for playback.
-    pub fn submit(&mut self, sink: Sink) {
-        if let Some(queue) = &self.blocks
-            && let Ok(mut q) = queue.lock()
-        {
-            q.push_back(sink.block);
-        }
+        Ok(Self { queue, state })
     }
 }
 
 impl Drop for MacAudioSink {
     fn drop(&mut self) {
         unsafe {
-            let _ = AudioQueueStop(self.queue, 1);
-            let _ = AudioQueueDispose(self.queue, 1);
+            assert_eq!(AudioQueueStop(self.queue, 1), 0, "AudioQueueStop failed");
+            assert_eq!(
+                AudioQueueDispose(self.queue, 1),
+                0,
+                "AudioQueueDispose failed"
+            );
             drop(Box::from_raw(self.state));
         }
     }

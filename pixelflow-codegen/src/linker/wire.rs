@@ -1,4 +1,4 @@
-//! `v1alpha2` Static-Link wire IR encoder and validated round-trip decoder.
+//! `v1alpha3` Static-Link wire IR encoder and validated round-trip decoder.
 //!
 //! Encodes any closed [`Term`] into a versioned [`WireIr`] envelope over the
 //! canonical post-order node stream (`0..=16` tags, matching
@@ -73,6 +73,7 @@ impl WireIr {
                 }
                 None => out.push(0),
             }
+            u.admits.encode_canonical(&mut out);
         }
         out.extend_from_slice(&(self.canonical_nodes.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.canonical_nodes);
@@ -132,7 +133,22 @@ impl WireIr {
                     });
                 }
             };
-            uniforms.push(UniformSchema { sort, default });
+            let admits_offset = cur.pos;
+            let admits = read_admits(&mut cur, admits_offset)?;
+            if let Some(v) = default
+                && admits != pixelflow_ir::arena::Admits::Finite
+                && !admits.contains(v)
+            {
+                return Err(LinkerError::InvalidWireIr {
+                    offset: has_default_offset,
+                    reason: WireErrorKind::InvalidUniformAdmits,
+                });
+            }
+            uniforms.push(UniformSchema {
+                sort,
+                default,
+                admits,
+            });
         }
 
         let nodes_len = cur.read_u32()? as usize;
@@ -153,7 +169,7 @@ impl WireIr {
     }
 }
 
-/// Encode `term` into a `v1alpha2` [`WireIr`] envelope.
+/// Encode `term` into a `v1alpha3` [`WireIr`] envelope.
 ///
 /// Uses the canonical post-order walk (`0..=16` tags) with `Ref` and `Apply`
 /// referencing callees by their derived [`PortableKey`].
@@ -162,7 +178,7 @@ pub fn encode_term(term: Term<'_>) -> WireIr {
     encode_term_with_ref_key(term, |r| Contract::from_kernel(r.kernel()).portable_key)
 }
 
-/// Encode `term` into a `v1alpha2` [`WireIr`] envelope using `ref_key` to map
+/// Encode `term` into a `v1alpha3` [`WireIr`] envelope using `ref_key` to map
 /// each referenced [`KernelRef`] to its [`PortableKey`].
 #[must_use]
 pub fn encode_term_with_ref_key(
@@ -301,10 +317,21 @@ impl WireIr {
                 }
                 8 => {
                     let slot = cur.read_u64()?;
+                    let admits = read_admits(&mut cur, node_offset)?;
                     let idx = usize::try_from(slot).map_err(|_| LinkerError::InvalidWireIr {
                         offset: node_offset,
                         reason: WireErrorKind::InvalidUniformSlot(slot),
                     })?;
+                    let schema = self.uniforms.get(idx).ok_or(LinkerError::InvalidWireIr {
+                        offset: node_offset,
+                        reason: WireErrorKind::InvalidUniformSlot(slot),
+                    })?;
+                    if schema.admits.canonical_bits() != admits.canonical_bits() {
+                        return Err(LinkerError::InvalidWireIr {
+                            offset: node_offset,
+                            reason: WireErrorKind::InvalidUniformAdmits,
+                        });
+                    }
                     let uniform_id =
                         *slots.uniforms.get(idx).ok_or(LinkerError::InvalidWireIr {
                             offset: node_offset,
@@ -432,16 +459,28 @@ where
             })
         })
         .collect();
-    let uniform_ids: Vec<UniformId> = wire
-        .uniforms
-        .iter()
-        .map(|schema| {
-            arena.declare_uniform(UniformDecl {
-                id: UniformIdentity::mint(),
-                default: schema.default,
-            })
-        })
-        .collect();
+    let mut uniform_ids = Vec::with_capacity(wire.uniforms.len());
+    for schema in &wire.uniforms {
+        if !schema.admits.is_valid() {
+            return Err(LinkerError::InvalidWireIr {
+                offset: 0,
+                reason: WireErrorKind::InvalidUniformAdmits,
+            });
+        }
+        if let Some(v) = schema.default
+            && schema.admits != pixelflow_ir::arena::Admits::Finite
+            && !schema.admits.contains(v)
+        {
+            return Err(LinkerError::InvalidWireIr {
+                offset: 0,
+                reason: WireErrorKind::InvalidUniformAdmits,
+            });
+        }
+        uniform_ids.push(arena.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint_admitting(schema.admits),
+            default: schema.default,
+        }));
+    }
     wire.decode_into(
         arena,
         BoundSlots {
@@ -452,7 +491,7 @@ where
     )
 }
 
-/// Encode `(arena, root)` as a length-prefixed `v1alpha2` [`WireIr`] envelope
+/// Encode `(arena, root)` as a length-prefixed `v1alpha3` [`WireIr`] envelope
 /// paired with the dense-slot -> declaration-slot remapping into `arena`'s
 /// buffer and uniform tables.
 ///
@@ -507,7 +546,7 @@ pub fn write_bound_term(out: &mut Vec<u8>, arena: &ExprArena, root: ExprId) {
     }
 }
 
-/// Read a length-prefixed `v1alpha2` [`WireIr`] envelope and slot remapping
+/// Read a length-prefixed `v1alpha3` [`WireIr`] envelope and slot remapping
 /// written by [`write_bound_term`], decoding its nodes directly into `arena`
 /// against `arena`'s pre-declared buffer and uniform tables.
 ///
@@ -551,17 +590,25 @@ where
     }
 
     let mut uniform_ids = Vec::with_capacity(wire.uniforms.len());
-    for _ in &wire.uniforms {
+    for schema in &wire.uniforms {
         let slot_offset = cur.pos;
         let slot = u64::from(cur.read_u32()?);
         let idx = usize::try_from(slot).map_err(|_| LinkerError::InvalidWireIr {
             offset: slot_offset,
             reason: WireErrorKind::InvalidUniformSlot(slot),
         })?;
-        if idx >= arena.uniforms().len() {
-            return Err(LinkerError::InvalidWireIr {
+        let decl = arena
+            .uniforms()
+            .get(idx)
+            .ok_or(LinkerError::InvalidWireIr {
                 offset: slot_offset,
                 reason: WireErrorKind::InvalidUniformSlot(slot),
+            })?;
+        // Caller's possible values must be a subset of what the callee assumes.
+        if !decl.id.admits().is_subset_of(schema.admits) {
+            return Err(LinkerError::InvalidWireIr {
+                offset: slot_offset,
+                reason: WireErrorKind::IncompatibleUniformDomain(slot),
             });
         }
         uniform_ids.push(UniformId(slot));
@@ -577,6 +624,22 @@ where
     )?;
     *input = &input[cur.pos..];
     Ok(decoded)
+}
+
+fn read_admits(
+    cur: &mut Cursor<'_>,
+    offset: usize,
+) -> Result<pixelflow_ir::arena::Admits, LinkerError> {
+    let mut rest = &cur.bytes[cur.pos..];
+    let start_len = rest.len();
+    let admits = pixelflow_ir::arena::Admits::decode_canonical(&mut rest).ok_or(
+        LinkerError::InvalidWireIr {
+            offset,
+            reason: WireErrorKind::InvalidUniformAdmits,
+        },
+    )?;
+    cur.pos += start_len - rest.len();
+    Ok(admits)
 }
 
 /// Parse a serialized [`WireIr`] byte slice and decode its term in one step.
@@ -697,6 +760,17 @@ fn read_precision(cur: &mut Cursor<'_>, node_offset: usize) -> Result<Precision,
             1 => Encoding::Fixed {
                 fractional_bits: cur.read_u32()?,
             },
+            2 => {
+                let bits = cur.read_u8()?;
+                let width =
+                    pixelflow_ir::requirement::PackedWidth::from_bits(bits).ok_or_else(invalid)?;
+                let signedness = match cur.read_u8()? {
+                    0 => pixelflow_ir::requirement::Signedness::Unsigned,
+                    1 => pixelflow_ir::requirement::Signedness::Signed,
+                    _ => return Err(invalid()),
+                };
+                Encoding::Packed { width, signedness }
+            }
             _ => return Err(invalid()),
         };
         let p = cur.read_u64()?;
@@ -1011,18 +1085,18 @@ mod tests {
             })
         );
 
-        let mut v1_alpha3 = valid;
-        let alpha3_tag = AbiVersion {
+        let mut v1_alpha2 = valid;
+        let alpha2_tag = AbiVersion {
             major: 1,
-            stage: AbiStage::Alpha(3),
+            stage: AbiStage::Alpha(2),
         }
         .to_u32();
-        v1_alpha3[4..8].copy_from_slice(&alpha3_tag.to_le_bytes());
+        v1_alpha2[4..8].copy_from_slice(&alpha2_tag.to_le_bytes());
         assert_eq!(
-            WireIr::from_bytes(&v1_alpha3),
+            WireIr::from_bytes(&v1_alpha2),
             Err(LinkerError::VersionMismatch {
                 expected: ABI_VERSION,
-                found_raw: alpha3_tag,
+                found_raw: alpha2_tag,
             })
         );
     }
@@ -1341,5 +1415,181 @@ mod tests {
         assert!(matches!(add_kids[0].get(), ExprData::Uniform(id) if *id == dst_u2));
         let gather_kids: Vec<_> = add_kids[1].children().collect();
         assert!(matches!(gather_kids[0].get(), ExprData::Buffer(id) if *id == dst_b1));
+    }
+
+    #[test]
+    fn constrained_uniform_domains_roundtrip_and_preserve_admission() {
+        use pixelflow_ir::arena::{Admits, Parameter};
+
+        static COUNT_0_5: Parameter = Parameter {
+            of: "f",
+            name: "a",
+            admits: Admits::Count([0, 5]),
+        };
+        static WHOLE_5: Parameter = Parameter {
+            of: "f",
+            name: "w",
+            admits: Admits::Whole(5),
+        };
+        static OPEN_HI: Parameter = Parameter {
+            of: "f",
+            name: "r",
+            admits: Admits::Within([1.0, f32::INFINITY]),
+        };
+
+        for (id, default) in [
+            (UniformIdentity::mint(), Some(1.5)),
+            (UniformIdentity::of(&COUNT_0_5), Some(3.0)),
+            (UniformIdentity::of(&WHOLE_5), Some(0.0)),
+            (UniformIdentity::of(&OPEN_HI), Some(42.0)),
+        ] {
+            let mut a = ExprArena::new();
+            let u = a.declare_uniform(UniformDecl { id, default });
+            let v = a.push_uniform(u);
+            let wire = encode_term(a.term(v));
+            let bytes = wire.to_bytes();
+            let (b, _) = decode_bytes(&bytes, no_refs).expect("wire roundtrip");
+            assert_eq!(
+                b.uniforms()[0].id.admits().canonical_bits(),
+                a.uniforms()[0].id.admits().canonical_bits()
+            );
+            for probe in [-1.0f32, 0.0, 1.0, 2.5, 5.0, 6.0, 6.5, 100.0] {
+                assert_eq!(
+                    b.uniforms()[0].id.admit(probe).is_ok(),
+                    a.uniforms()[0].id.admit(probe).is_ok(),
+                    "admission mismatch for {:?} at {probe}",
+                    id.admits()
+                );
+            }
+        }
+
+        // Count[0,5] isolates integrality (2.5) from upper bound (6, 6.5).
+        let mut a = ExprArena::new();
+        let u = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::of(&COUNT_0_5),
+            default: None,
+        });
+        let v = a.push_uniform(u);
+        let (b, _) = decode_term(&encode_term(a.term(v)), no_refs).unwrap();
+        assert!(b.uniforms()[0].id.admit(0.0).is_ok());
+        assert!(b.uniforms()[0].id.admit(5.0).is_ok());
+        assert!(b.uniforms()[0].id.admit(2.5).is_err());
+        assert!(b.uniforms()[0].id.admit(6.0).is_err());
+        assert!(b.uniforms()[0].id.admit(6.5).is_err());
+
+        // Malformed schema (inadmissible default 6.0 for Count[0,5]) is rejected.
+        let mut bad = encode_term(a.term(v));
+        bad.uniforms[0].default = Some(6.0);
+        assert!(matches!(
+            decode_term(&bad, no_refs),
+            Err(LinkerError::InvalidWireIr {
+                reason: WireErrorKind::InvalidUniformAdmits,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn read_bound_term_enforces_caller_subset_of_callee_domain() {
+        use pixelflow_ir::arena::Admits;
+
+        let encode_with = |admits: Admits| {
+            let mut src = ExprArena::new();
+            let u = src.declare_uniform(UniformDecl {
+                id: UniformIdentity::mint_admitting(admits),
+                default: None,
+            });
+            let v = src.push_uniform(u);
+            let mut bytes = Vec::new();
+            write_bound_term(&mut bytes, &src, v);
+            bytes
+        };
+
+        let callee_wide = encode_with(Admits::Count([0, 20]));
+        let callee_narrow = encode_with(Admits::Count([0, 5]));
+
+        // Narrow caller [0,5] linking to wide callee [0,20] succeeds.
+        let mut narrow_caller = ExprArena::new();
+        narrow_caller.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint_admitting(Admits::Count([0, 5])),
+            default: None,
+        });
+        let mut cur = callee_wide.as_slice();
+        assert!(read_bound_term(&mut cur, narrow_caller, no_refs).is_ok());
+
+        // Wide caller [0,20] linking to narrow callee [0,5] is rejected!
+        let mut wide_caller = ExprArena::new();
+        wide_caller.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint_admitting(Admits::Count([0, 20])),
+            default: None,
+        });
+        let mut cur = callee_narrow.as_slice();
+        assert!(matches!(
+            read_bound_term(&mut cur, wide_caller, no_refs),
+            Err(LinkerError::InvalidWireIr {
+                reason: WireErrorKind::IncompatibleUniformDomain(0),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn jit_cache_and_wire_distinguish_narrow_and_wide_domains_in_both_orders() {
+        use pixelflow_ir::arena::Admits;
+        use pixelflow_ir::{Kernel, LatticeShape};
+
+        let build_branch = |admits: Admits| -> Kernel {
+            let mut a = ExprArena::new();
+            let u = a.declare_uniform(UniformDecl {
+                id: UniformIdentity::mint_admitting(admits),
+                default: None,
+            });
+            let uv = a.push_uniform(u);
+            let ten = a.push_const(10.0);
+            let cond = a.push_binary(OpKind::Lt, uv, ten);
+            let x = a.push_var(0);
+            let y = a.push_var(1);
+            let root = a.push_ternary(OpKind::If, cond, x, y);
+            Kernel::from_parts(a, root)
+        };
+
+        let run_through_wire = |admits: Admits, u_val: f32| -> f32 {
+            let k = build_branch(admits);
+            let wire = encode_term(k.term());
+            let (decoded_arena, decoded_root) =
+                decode_bytes(&wire.to_bytes(), no_refs).expect("wire roundtrip");
+            assert!(decoded_arena.uniforms()[0].id.admit(u_val).is_ok());
+            let decoded_k = Kernel::from_parts(decoded_arena, decoded_root);
+            let shape = LatticeShape::new([32, 8]);
+            let compiled = crate::jit_cache::compile(&decoded_k, shape).expect("compile");
+            let mut out = vec![0.0f32; 32 * 8];
+            let origin = [0.0f32; 4];
+            let uniforms = [u_val];
+            let ctx = crate::emit::CallContext {
+                tables: core::ptr::null(),
+                uniforms: uniforms.as_ptr(),
+                origin: origin.as_ptr(),
+            };
+            // SAFETY: decoded_k has 0 tables, 1 uniform, and out holds 32*8 floats with pitch 32.
+            unsafe { compiled.kernel.call_tables(ctx, out.as_mut_ptr(), 32) };
+            out[7 * 32 + 2]
+        };
+
+        // Narrow [0,5] warm-up first, then wide [0,20] at u=15 -> must return Y=7 (not X=2)!
+        assert_eq!(run_through_wire(Admits::Count([0, 5]), 3.0), 2.0);
+        assert_eq!(run_through_wire(Admits::Count([0, 20]), 15.0), 7.0);
+        // Reverse order + Within([0,5]) vs Count([0,5]) distinct key check.
+        assert_eq!(run_through_wire(Admits::Within([0.0, 5.0]), 2.5), 2.0);
+        assert_eq!(run_through_wire(Admits::Count([0, 20]), 15.0), 7.0);
+        assert_eq!(run_through_wire(Admits::Count([0, 5]), 3.0), 2.0);
+
+        // Two independent instances with identical domain share the same canonical key!
+        let k1 = build_branch(Admits::Count([0, 5]));
+        let k2 = build_branch(Admits::Count([0, 5]));
+        let k_within = build_branch(Admits::Within([0.0, 5.0]));
+        let k_wide = build_branch(Admits::Count([0, 20]));
+        assert_eq!(k1.term().canonical().key, k2.term().canonical().key);
+        assert_ne!(k1.term().canonical().key, k_within.term().canonical().key);
+        assert_ne!(k1.term().canonical().key, k_wide.term().canonical().key);
     }
 }

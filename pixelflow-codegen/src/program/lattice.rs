@@ -245,9 +245,9 @@ struct Sweep {
 /// the new root with the traversal. No loop is built here; `Lower` writes them.
 ///
 /// `f ↦ f.at(x0+i+l, y0+j)`. `x0`/`y0` are `domain.origin`, declared as
-/// uniforms; the warped `x` is built `Add(Add(Uniform(x0), Var(col)),
-/// Var(lane))` — `(x0 + col)` is lane-uniform and hoists to the batch scope —
-/// and `y` is `Add(Uniform(y0), Var(row))`. Building the warp this way and
+/// uniforms; the warped `x` is built `Add(Add(Uniform(x0), Var(lane)),
+/// Var(col))` — `(x0 + lane)` is the same in every column and leaves the
+/// column loop — and `y` is `Add(Uniform(y0), Var(row))`. Building the warp this way and
 /// substituting it for `Var(0)`/`Var(1)` is exactly `Kernel::at`.
 ///
 /// # Panics
@@ -293,11 +293,11 @@ fn bind(
     let l = arena.push_var(lane.var());
     let j = arena.push_var(row.var());
 
-    // `(x0 + i)` first, then `+ l`: the inner sum reads no lane index, so it
-    // is lane-uniform and hoists to the batch scope by the same variance bit
-    // that chooses a broadcast load over a gather.
-    let x0_plus_i = arena.push_binary(OpKind::Add, x0, i);
-    let x = arena.push_binary(OpKind::Add, x0_plus_i, l);
+    // `(x0 + l)` first, then `+ i`: `x0` and `l` are both invariant in `row`
+    // and `col`, so `x0 + [0, 1, ..., L-1]` hoists once to the call prologue,
+    // leaving a single `fadd` with `i` per column batch.
+    let x0_plus_l = arena.push_binary(OpKind::Add, x0, l);
+    let x = arena.push_binary(OpKind::Add, x0_plus_l, i);
     let y = arena.push_binary(OpKind::Add, y0, j);
 
     let body = match mode {

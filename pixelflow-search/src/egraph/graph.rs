@@ -509,6 +509,14 @@ impl EGraph {
             |key| self.ref_variance(key),
             |child| self.saturation.var_fact[self.graph.columns.root(child)],
         );
+        let enclosure = super::enclosure::eval_node(&node, |child| {
+            self.saturation.enclosure_fact[self.graph.columns.root(child)]
+        });
+        let decomposition = super::decomposition::eval_node(&node, |child| {
+            self.saturation
+                .decomposition_pool
+                .get(self.saturation.decomposition_fact[self.graph.columns.root(child)])
+        });
         self.mutation_counter += 1;
         let id = self.graph.columns.push(
             &mut self.saturation,
@@ -516,6 +524,8 @@ impl EGraph {
                 node,
                 const_fact: node.literal(),
                 variance,
+                enclosure,
+                decomposition,
                 shape: node.shape(),
                 stamp: self.mutation_counter,
             },
@@ -558,6 +568,38 @@ impl EGraph {
     #[must_use]
     pub(crate) fn variance(&self, class: EClassId) -> Variance {
         self.saturation.var_fact[self.graph.columns.root(class)]
+    }
+
+    /// Sound value-and-error [`Enclosure`] proven for `class`.
+    #[must_use]
+    pub fn enclosure(&self, class: EClassId) -> super::enclosure::Enclosure {
+        self.saturation.enclosure_fact[self.graph.columns.root(class)]
+    }
+
+    /// Canonical [`Decomposition`] discovered for `class`.
+    #[must_use]
+    pub fn decomposition(&self, class: EClassId) -> super::decomposition::Decomposition {
+        self.saturation
+            .decomposition_pool
+            .get(self.saturation.decomposition_fact[self.graph.columns.root(class)])
+    }
+
+    /// Narrow `class`'s proven [`Enclosure`] with an external fact (e.g. a
+    /// declared input domain and error bound).
+    ///
+    /// A test seam: production facts come from a uniform's `Admits`, read when
+    /// its node is added. A fact asserted here reaches only parents added
+    /// afterwards, so assert it before building on the class.
+    #[cfg(test)]
+    pub fn assert_enclosure(&mut self, class: EClassId, fact: super::enclosure::Enclosure) {
+        let root = self.graph.columns.root_mut(class);
+        self.saturation.enclosure_fact[root] = self.saturation.enclosure_fact[root].intersect(fact);
+    }
+
+    /// The literal constant `class` is known to equal, if any.
+    #[must_use]
+    pub fn const_fact(&self, class: EClassId) -> Option<Lit> {
+        self.saturation.const_fact[self.graph.columns.root(class)]
     }
 
     pub fn union(&mut self, a: EClassId, b: EClassId) -> EClassId {
@@ -633,6 +675,12 @@ impl EGraph {
         // Intersection, not a choice: see `var_fact`'s law.
         self.saturation.var_fact[parent] =
             self.saturation.var_fact[parent].intersection(self.saturation.var_fact[child]);
+        self.saturation.enclosure_fact[parent] =
+            self.saturation.enclosure_fact[parent].intersect(self.saturation.enclosure_fact[child]);
+        self.saturation.decomposition_fact[parent] = self.saturation.decomposition_pool.merge(
+            self.saturation.decomposition_fact[parent],
+            self.saturation.decomposition_fact[child],
+        );
         self.graph.columns.link(child, parent);
         // `parent`'s own node list just changed (gained `child`'s nodes) —
         // see `class_is_dirty`/`DIRTY_TRACKING_MAX_DEPTH`.
@@ -2018,9 +2066,25 @@ fn derivative_shape<S: NodeSink>(
         | OpKind::Ge
         | OpKind::Eq
         | OpKind::Ne
+        | OpKind::AbsLt
+        | OpKind::AbsLe
+        | OpKind::AbsGt
+        | OpKind::AbsGe
         | OpKind::Floor
         | OpKind::Ceil
         | OpKind::Round => sink.make(ENode::constant(0.0)),
+        // d(|a - b|) = ((a - b) / |a - b|) * (a' - b'): `Abs`'s sign form on
+        // the difference.
+        OpKind::AbsDiff => {
+            let (a, b) = (children[0], children[1]);
+            let da = dwrt(sink, a);
+            let db = dwrt(sink, b);
+            let du = op2(sink, OpKind::Sub, da, db);
+            let diff = op2(sink, OpKind::Sub, a, b);
+            let magnitude = op2(sink, OpKind::AbsDiff, a, b);
+            let sign = op2(sink, OpKind::Div, diff, magnitude);
+            op2(sink, OpKind::Mul, sign, du)
+        }
         // d(sin u) = cos(u) * u'.
         OpKind::Sin => {
             let u = children[0];
@@ -2956,32 +3020,7 @@ mod tests {
     }
 
     #[test]
-    fn depth_cost_should_apply_linear_penalty_only_above_threshold() {
-        let mut costs = CostModel::new();
-        costs.depth_threshold = 5;
-        costs.depth_penalty = 100;
-
-        assert_eq!(costs.depth_cost(0), 0);
-        assert_eq!(costs.depth_cost(5), 0);
-
-        assert_eq!(costs.depth_cost(6), 100);
-        assert_eq!(costs.depth_cost(7), 200);
-        assert_eq!(costs.depth_cost(10), 500);
-    }
-
-    #[test]
-    fn shallow_should_set_aggressive_depth_threshold_and_penalty() {
-        let costs = CostModel::shallow();
-        assert_eq!(costs.depth_threshold, 16);
-        assert_eq!(costs.depth_penalty, 500);
-
-        assert_eq!(costs.depth_cost(16), 0);
-        assert_eq!(costs.depth_cost(17), 500);
-        assert_eq!(costs.depth_cost(20), 2000);
-    }
-
-    #[test]
-    fn depth_aware_extraction() {
+    fn default_cost_extraction_on_deep_add_chain() {
         // Build a deep expression: ((((x + 1) + 1) + 1) + 1)
         let mut eg = egraph_with_rules();
         let x = eg.add(ENode::Var(0));
@@ -2994,19 +3033,11 @@ mod tests {
 
         SaturationConfig::compatibility(100).run(&mut eg);
 
-        // Extract with default costs (high threshold)
+        // Extract with default costs
         let default_costs = CostModel::default();
         let dag = extract_dag(&eg, current, &default_costs);
         let (arena, root) = dag.to_arena(eg.as_frozen());
         assert!(arena.node_count_subtree(root) > 0);
-
-        // Extract with shallow costs (low threshold)
-        let mut shallow_costs = CostModel::new();
-        shallow_costs.depth_threshold = 3;
-        shallow_costs.depth_penalty = 1000;
-        let dag = extract_dag(&eg, current, &shallow_costs);
-        let (arena2, root2) = dag.to_arena(eg.as_frozen());
-        assert!(arena2.node_count_subtree(root2) > 0);
     }
 
     // ========================================================================
@@ -3308,7 +3339,7 @@ mod tests {
         // next rewrite that wants to mint a node is over budget — and so the
         // graph lands *exactly* on the ceiling after the `add` below, which
         // keeps the saturation run below inside the sweep rather than
-        // bailing at `saturate_with_limits`'s own pre-sweep check.
+        // bailing at `saturate_budgeted`'s own pre-sweep check.
         let mut pad = 0.0f32;
         while eg.num_classes() < HARD_MINTED_LIMIT - 1 {
             let _ = eg.add(ENode::constant(pad));
@@ -3331,7 +3362,11 @@ mod tests {
 
         // Drive saturation with a cap no smaller than the graph, so the
         // ceiling — not the caller's budget — is what has to hold.
-        let stats = eg.saturate_with_limits(4, usize::MAX, std::time::Duration::from_secs(60));
+        let stats = eg.saturate_budgeted(Limits {
+            iterations: 4,
+            minted: usize::MAX,
+            applications: None,
+        });
         eprintln!("over-budget saturation: {stats:?}");
 
         // The load-bearing assertion: nothing new is equal.
@@ -3414,7 +3449,11 @@ mod tests {
             eg.rebuild();
             assert_eq!(eg.find(a), eg.find(b), "union did not take");
 
-            eg.saturate_with_limits(20, max_minted, std::time::Duration::from_secs(30));
+            eg.saturate_budgeted(Limits {
+                iterations: 20,
+                minted: max_minted,
+                applications: None,
+            });
 
             assert_eq!(
                 eg.find(a),

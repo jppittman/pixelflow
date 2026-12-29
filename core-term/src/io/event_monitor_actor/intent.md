@@ -18,6 +18,8 @@ control path for resize.
 - [Writer](writer.rs) owns the primary PTY, queues writes in order and
   resumes partial writes from a byte cursor. Control `Resize` can arrive
   before Bind. Keep the latest such size and apply it before flushing.
+  A hangup (`EIO`) drops what is queued. Any other write or resize failure
+  is a handler error, and so is a parsed batch the app does not take.
 - Dropping `PtyTroupeHandle` requests shutdown of writer, reader and
   parser, wakes blocked polls and joins the troupe thread.
 
@@ -39,12 +41,12 @@ main actor on a dedicated thread.
 [In-module integration tests](mod.rs) run child output and exit,
 round-trip data, pre-bind resize and writes, and blocked-reader shutdown.
 [Actor probes](../../../tests/actor_roundtrip_tests.rs) assert resize
-priority and multi-producer delivery. See the [lane rule](../../../../desloppify/rules/actor-lane-choice.json).
+priority and multi-producer delivery.
 
 ## Behind
 December 2026. Shutdown is immediate and can leave writes undelivered.
-A fatal write logs once, clears pending bytes and latches `broken`.
-Later writes return success without informing the app. `ParserControl::Reset`
+The reader still treats any read error as child exit, and warns instead of
+failing when the parser or the app's exit sink is gone. `ParserControl::Reset`
 has a handler but the current troupe has no restart protocol.
 
 ## Decided in

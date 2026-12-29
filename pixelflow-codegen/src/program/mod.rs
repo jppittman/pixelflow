@@ -26,7 +26,7 @@ pub(crate) use lattice::{Batches, Collapse, Domain, Factored};
 pub(crate) use layout::Layout;
 pub(crate) use lower::arena_to_schedule;
 pub(crate) use ownership::Own;
-pub(crate) use scopes::{FusionBudget, Nest};
+pub(crate) use scopes::Nest;
 
 use alloc::vec::Vec;
 
@@ -64,6 +64,28 @@ pub(crate) struct Def {
 }
 
 /// Info about an operation in the schedule.
+/// Byte signedness for a 4-byte dot product (`IDot`, `UDot`, `UIDot`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DotKind {
+    /// `i8 × i8 → i32` (ARM `SDOT`).
+    Signed,
+    /// `u8 × u8 → u32` (ARM `UDOT`).
+    Unsigned,
+    /// `u8 × i8 → i32`. No backend has an instruction for it, so
+    /// `legalize_back` leaves none standing.
+    UnsignedSigned,
+}
+
+impl DotKind {
+    pub(crate) const fn op_kind(self) -> pixelflow_ir::OpKind {
+        match self {
+            Self::Signed => pixelflow_ir::OpKind::IDot,
+            Self::Unsigned => pixelflow_ir::OpKind::UDot,
+            Self::UnsignedSigned => pixelflow_ir::OpKind::UIDot,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ScheduledOp {
     /// A selected closed implementation at the enclosing sample coordinates.
@@ -148,6 +170,11 @@ pub(crate) enum ScheduledOp {
     /// smaller, on a target that has the instruction; elsewhere `legalize_back`
     /// left word arithmetic, as for `Popcount`.
     SaturatingAdd(ValueId, ValueId),
+    /// A 4-byte dot product accumulated into the first operand:
+    /// `IDot` (`i8×i8`), `UDot` (`u8×u8`), or `UIDot` (`u8×i8`).
+    /// On targets without a native dot-product instruction, `legalize_back`
+    /// expands these to word arithmetic before lowering.
+    Dot(DotKind, ValueId, ValueId, ValueId),
     /// The matrix `(m0, m1)` of a `BitMatXor` in the layout the target's
     /// product reads, for two lanes of each four. Its own def so that it is
     /// placed by the matrix's variance and not the operand's.
@@ -347,16 +374,78 @@ legal_ops! {
     /// Two lanes in, a number or a word out (from `IAdd` on, both operands are
     /// read as words).
     BinaryOp {
-        Add, Sub, Mul, Div, Min, Max,
+        Add, Sub, Mul, Div, Min, Max, AbsDiff,
         IAdd, ISub, IMul, IMin, IMax, UMin, BitAnd, BitOr, BitXor,
     }
     /// Two lanes in, one lane out: native hardware transcendental preserved
     /// only for targets with `Transcendentals::NativeGuarded`.
     BinaryTranscendental { Atan2 }
-    /// Two lanes in, a mask out.
-    CompareOp { Lt, Le, Gt, Ge, Eq, Ne }
+    /// Two lanes in, a mask out. The `Abs` four compare magnitudes.
+    CompareOp { Lt, Le, Gt, Ge, Eq, Ne, AbsLt, AbsLe, AbsGt, AbsGe }
     /// A lane shifted by an immediate.
     ShiftOp { Shl, Shr, Sar }
+}
+
+/// One of the six relations between two values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Relation {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+}
+
+/// One of the four ordered relations: the ones a comparison of magnitudes
+/// tests.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Inequality {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl From<Inequality> for Relation {
+    fn from(inequality: Inequality) -> Self {
+        match inequality {
+            Inequality::Lt => Self::Lt,
+            Inequality::Le => Self::Le,
+            Inequality::Gt => Self::Gt,
+            Inequality::Ge => Self::Ge,
+        }
+    }
+}
+
+/// What a [`CompareOp`] tests, and on what: a relation between its two
+/// operands, or an inequality between their magnitudes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Comparison {
+    Values(Relation),
+    Magnitudes(Inequality),
+}
+
+impl CompareOp {
+    /// The comparison this op is. A target with an instruction for a
+    /// comparison of magnitudes emits it; any other takes each operand's
+    /// absolute value and compares those, which is what the op means
+    /// (`OpKind::meaning`).
+    pub(crate) fn comparison(self) -> Comparison {
+        use Comparison::{Magnitudes, Values};
+        match self {
+            Self::Lt => Values(Relation::Lt),
+            Self::Le => Values(Relation::Le),
+            Self::Gt => Values(Relation::Gt),
+            Self::Ge => Values(Relation::Ge),
+            Self::Eq => Values(Relation::Eq),
+            Self::Ne => Values(Relation::Ne),
+            Self::AbsLt => Magnitudes(Inequality::Lt),
+            Self::AbsLe => Magnitudes(Inequality::Le),
+            Self::AbsGt => Magnitudes(Inequality::Gt),
+            Self::AbsGe => Magnitudes(Inequality::Ge),
+        }
+    }
 }
 
 /// A bitwise op on two masks that leaves a mask: the part of [`BinaryOp`] a
@@ -391,6 +480,7 @@ impl BinaryOp {
             | Self::Div
             | Self::Min
             | Self::Max
+            | Self::AbsDiff
             | Self::IAdd
             | Self::ISub
             | Self::IMul
@@ -591,6 +681,11 @@ pub(crate) enum IfArm {
 
 /// How a scheduled definition is consumed within its scope.
 ///
+/// No backend reads this now. It was what let NEON selection fuse a
+/// single-use `Sub` or `Abs` into its consumer, and that choice has moved to
+/// the e-graph, which prices the fused ops (`AbsDiff`, the magnitude
+/// comparisons) and hands selection the op to emit.
+///
 /// A target selector may defer emitting a definition into its sole consumer
 /// only when [`UseKind::SingleLocal`] holds: the value has exactly one operand
 /// read in the entire nest, that consumer is an ordinary lane operation in the
@@ -727,6 +822,7 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         ScheduledOp::MulAdd(a, b, c)
         | ScheduledOp::NegMulAdd(a, b, c)
         | ScheduledOp::If(a, b, c)
+        | ScheduledOp::Dot(_, a, b, c)
         | ScheduledOp::LanewiseMatrixProduct(a, b, c)
         | ScheduledOp::NibbleProduct(_, a, b, c) => (Some(*a), Some(*b), Some(*c)),
     };

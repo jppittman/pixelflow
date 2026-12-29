@@ -7,14 +7,12 @@
 
 #[cfg(feature = "audio")]
 mod imp {
-    use crate::display::messages::{Sink, Surface};
     use crate::error::RuntimeError;
-    use std::collections::VecDeque;
     use std::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_void};
     use std::num::NonZeroU32;
     use std::ptr;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Condvar, Mutex};
     use std::thread::{self, JoinHandle};
 
     const SND_PCM_STREAM_PLAYBACK: c_int = 0;
@@ -22,7 +20,6 @@ mod imp {
     const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
 
     type SndPcm = c_void;
-    type BlockQueue = Arc<(Mutex<VecDeque<Vec<f32>>>, Condvar)>;
 
     #[link(name = "asound")]
     unsafe extern "C" {
@@ -49,9 +46,7 @@ mod imp {
     /// Active ALSA playback thread writing interleaved `f32` PCM frames.
     pub struct LinuxAudioSink {
         stop: Arc<AtomicBool>,
-        blocks: Option<BlockQueue>,
         thread: Option<JoinHandle<()>>,
-        surface: Surface,
     }
 
     impl LinuxAudioSink {
@@ -100,64 +95,12 @@ mod imp {
                 let written = unsafe { snd_pcm_writei(pcm, ptr, frames) };
                 if written < 0 {
                     let rec = unsafe { snd_pcm_recover(pcm, written as c_int, 1) };
-                    if rec < 0 {
-                        break;
-                    }
+                    assert!(rec >= 0, "ALSA recovery failed: {rec}");
                 } else {
+                    assert!(written > 0, "ALSA write made no progress");
                     offset += written as usize;
                 }
             }
-        }
-
-        /// Open a sink accepting [`Sink`] blocks submitted via `DisplayData::PresentAudio`.
-        pub fn open_blocks(surface: Surface) -> Result<Self, RuntimeError> {
-            let rate = if surface.scale > 0.0 {
-                surface.scale as u32
-            } else {
-                48_000
-            };
-            let channels = surface.frame_height.max(1);
-            let frames_per_buffer = surface.frame_width.max(64) as usize;
-            let pcm = Self::open_pcm(rate, channels)? as usize;
-
-            let stop = Arc::new(AtomicBool::new(false));
-            let blocks: BlockQueue =
-                Arc::new((Mutex::new(VecDeque::<Vec<f32>>::new()), Condvar::new()));
-            let stop_bg = Arc::clone(&stop);
-            let blocks_bg = Arc::clone(&blocks);
-            let ch = channels as usize;
-
-            let thread = thread::spawn(move || {
-                let pcm = pcm as *mut SndPcm;
-                let silence = vec![0.0_f32; frames_per_buffer * ch];
-                while !stop_bg.load(Ordering::Relaxed) {
-                    let next = {
-                        let (lock, cvar) = &*blocks_bg;
-                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if q.is_empty() {
-                            let (q2, _) = cvar
-                                .wait_timeout(q, std::time::Duration::from_millis(10))
-                                .unwrap_or_else(|e| e.into_inner());
-                            q = q2;
-                        }
-                        q.pop_front()
-                    };
-                    match next {
-                        Some(block) => Self::write_all(pcm, &block, ch),
-                        None => Self::write_all(pcm, &silence, ch),
-                    }
-                }
-                unsafe {
-                    let _ = snd_pcm_close(pcm);
-                }
-            });
-
-            Ok(Self {
-                stop,
-                blocks: Some(blocks),
-                thread: Some(thread),
-                surface,
-            })
         }
 
         /// Open a sink pulling directly from an [`AudioTarget`](crate::audio::AudioTarget).
@@ -188,80 +131,20 @@ mod imp {
                 }
             });
 
-            let surface = Surface {
-                id: crate::api::private::WindowId::PRIMARY,
-                width_px: frames_per_buffer,
-                height_px: ch,
-                frame_width: frames_per_buffer,
-                frame_height: ch,
-                scale: f64::from(rate),
-            };
             Ok(Self {
                 stop,
-                blocks: None,
                 thread: Some(thread),
-                surface,
             })
-        }
-
-        #[must_use]
-        pub fn surface(&self) -> Surface {
-            self.surface
-        }
-
-        /// Submit one interleaved `f32` audio block for playback.
-        pub fn submit(&mut self, sink: Sink) {
-            if let Some(shared) = &self.blocks {
-                let (lock, cvar) = &**shared;
-                if let Ok(mut q) = lock.lock() {
-                    q.push_back(sink.block);
-                    cvar.notify_one();
-                }
-            }
         }
     }
 
     impl Drop for LinuxAudioSink {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
-            if let Some(shared) = &self.blocks {
-                shared.1.notify_all();
-            }
             if let Some(handle) = self.thread.take() {
-                drop(handle.join());
+                handle.join().expect("ALSA audio thread failed");
             }
         }
-    }
-}
-
-#[cfg(not(feature = "audio"))]
-mod imp {
-    use crate::display::messages::{Sink, Surface};
-    use crate::error::RuntimeError;
-    use std::num::NonZeroU32;
-
-    /// Stub Linux audio sink used when `pixelflow-runtime` is built without
-    /// the `audio` feature, avoiding an unconditional `-lasound` link.
-    pub struct LinuxAudioSink(Surface);
-
-    impl LinuxAudioSink {
-        #[must_use]
-        pub fn default_sample_rate() -> NonZeroU32 {
-            NonZeroU32::new(48_000).expect("non-zero sample rate")
-        }
-
-        pub fn open_blocks(_surface: Surface) -> Result<Self, RuntimeError> {
-            Err(RuntimeError::InitError(
-                "pixelflow-runtime built without audio feature".into(),
-            ))
-        }
-
-        #[must_use]
-        pub fn surface(&self) -> Surface {
-            self.0
-        }
-
-        pub fn submit(&mut self, _sink: Sink) {}
     }
 }
 

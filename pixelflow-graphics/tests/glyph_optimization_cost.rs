@@ -62,7 +62,7 @@ const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf"
 ///
 /// Lowered 2026-09-23 to the measured count plus ~10% (142 → 156), when a
 /// glyph became one fold whose body is an integral the e-graph closes
-/// (`fonts/loop_blinn.rs`). The fold stays a loop to the assembler, so the
+/// (`vector/loop_blinn.rs`). The fold stays a loop to the assembler, so the
 /// emitted program is the closed body once, whatever the piece count: all
 /// three glyphs emit the same 142 nodes. The ceilings had not moved since
 /// the legalizer stopped unrolling the fold before saturation — the glyphs
@@ -88,7 +88,7 @@ const SPREAD: [char; 3] = ['A', 'O', '8'];
 ///
 /// Raised 2026-09-29 to 152 measured plus ~10% (110 → 167), when each
 /// piece's term became its area written in closed form
-/// (`fonts/loop_blinn.rs`, `RisingArc::pixel_area`) rather than the two
+/// (`vector/loop_blinn/formula.rs`, `clamped_box_area`) rather than the two
 /// interval folds of `area(χ)` that saturation closed. The closed form is
 /// what saturation used to derive, so the e-graph is handed the formula
 /// instead of the integrand — 52 nodes more, the same for `A`, `O` and `8`

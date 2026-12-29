@@ -37,8 +37,6 @@ are re-exported for callers.
   clearing and cursor damage. [Core cases](core_tests.rs) and [grid
   integration](../../tests/ansi_to_grid_integration.rs) exercise input.
 - [Run equivalence](../../tests/print_text_equivalence.rs) checks batching.
-  [Returned-effects rule](../../../desloppify/rules/effects-are-returned.json)
-  describes the application boundary.
 
 ## Behind
 December 2026. `TerminalInterface` forwards to inherent methods.
@@ -47,6 +45,5 @@ operations outside that trait. The width helper initializes process-wide
 locale through `setlocale`, so character width has a host dependency.
 
 ## Decided in
-[Behavioral contracts](../../../desloppify/skills/behavioral-contracts/SKILL.md) ·
 [As-if tests](../../../docs/process/2026-10-13-tests-check-the-as-if-contract.md) ·
 [Module index](../../../docs/MODULES.md)

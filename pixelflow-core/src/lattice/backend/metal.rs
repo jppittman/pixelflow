@@ -57,21 +57,6 @@ impl LatticeBackend for Metal {
     }
 }
 
-pub(super) fn tabulate_shared(
-    range: crate::IndexRange,
-    program: &crate::Manifold,
-) -> Option<DiscreteManifold> {
-    let extent = [
-        range.width().try_into().ok()?,
-        range.rows().try_into().ok()?,
-    ];
-    let plane = Plane::from_cpu(extent, |dst| {
-        Lattice::from_buffer(range, dst).collapse(program)
-    })
-    .ok()?;
-    Some(Evaluated::new(plane, extent).into_table())
-}
-
 impl Lattice<Metal> {
     /// Prepare packed BGRA output for a platform-owned texture.
     pub fn compile_surface(
@@ -101,12 +86,16 @@ impl ProductBackend for Metal {
 }
 
 impl Stages<Staged> {
-    /// Supply fresh immutable planes. No intermediate is read on the CPU.
-    pub fn collapse(&mut self, args: &[(DiscreteParam, &Plane)]) -> Result<Evaluated, Error> {
+    /// Bind evaluated tables. No intermediate is read on the CPU.
+    pub fn collapse(&mut self, args: &[(DiscreteParam, &Evaluated)]) -> Result<Evaluated, Error> {
+        let planes: Vec<_> = args
+            .iter()
+            .map(|(param, table)| (*param, table.plane()))
+            .collect();
         let (_, result) = self.layout.pull(
             self.programs.iter_mut(),
             |program, stage, slots: &[(DiscreteParam, Plane)]| {
-                let buffers = stage.bindings(slots, args, |(param, plane)| (*param, plane));
+                let buffers = stage.bindings(slots, &planes, |(param, plane)| (*param, plane));
                 let inputs: Vec<_> = buffers.iter().map(|(p, v)| (p.declaration(), *v)).collect();
                 let output = program.collapse(&inputs)?;
                 Ok::<_, Error>((stage.output, output))
@@ -125,9 +114,34 @@ mod tests {
     #[test]
     fn empty_placement_preserves_both_axes_without_a_device() {
         let a = Lattice::index2(0, 17).bake(&K::x());
-        let b = a.on(Metal).unwrap().on(Cpu).unwrap();
+        let placed = a.on(Metal).unwrap();
+        assert_eq!(placed.extent(), [0, 17]);
+        assert!(placed.buffer().is_empty());
+        let b = placed.on(Cpu).unwrap();
         assert_eq!((b.width(), b.height()), (0, 17));
         assert!(Plane::from_cpu([u32::MAX, 2], |_| panic!()).is_err());
+    }
+
+    #[test]
+    fn cpu_tabulation_stays_on_the_host_until_it_is_placed() {
+        let grid = Lattice::index2(37, 3);
+        let source = K::x().add(&K::y().mul(&K::constant(37.)));
+        let host = grid.bake(&source);
+        let address = host.buffer().as_ptr();
+        // Placement initializes device storage once: the bake did not.
+        let placed = host.clone().on(Metal).unwrap();
+        assert_ne!(placed.buffer().as_ptr(), address);
+        assert_eq!(placed.extent(), [37, 3]);
+        assert_eq!(placed.buffer(), host.buffer());
+    }
+
+    #[test]
+    fn refused_placement_is_an_error() {
+        let oversized = DiscreteManifold {
+            width: usize::MAX,
+            ..DiscreteManifold::new(Vec::new(), 0, 0)
+        };
+        assert!(oversized.on(Metal).is_err());
     }
 
     #[test]
@@ -135,9 +149,7 @@ mod tests {
         let grid = Lattice::index2(37, 3);
         let source = K::x().add(&K::y().mul(&K::constant(37.)));
         let a = grid.bake(&source);
-        let address = a.buffer().as_ptr();
         let b = a.on(Metal).unwrap();
-        assert_eq!(b.buffer().as_ptr(), address);
         let shared = b.buffer().as_ptr();
         let c = b.on(Cpu).unwrap();
         assert_eq!(c.buffer().as_ptr(), shared);
@@ -178,7 +190,8 @@ mod tests {
             q.collapse(&[(DiscreteParam::new([n as u32, 1]), &second)])
                 .is_err()
         );
-        assert!(q.collapse(&[(p, &Plane::default())]).is_err());
+        let empty = Lattice::index2(0, n).on(Metal).bake(&K::x()).unwrap();
+        assert!(q.collapse(&[(p, &empty)]).is_err());
         let b = q.collapse(&[(p, &second)]).unwrap();
         drop(q);
         for x in 0..n {

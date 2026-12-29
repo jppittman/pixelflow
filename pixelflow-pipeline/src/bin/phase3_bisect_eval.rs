@@ -87,9 +87,9 @@ struct Checkpoint {
     sweeps: usize,
     classes: usize,
     nodes: usize,
-    tree_dp: usize,
-    tree_walk: usize,
-    dag: usize,
+    tree_dp: u64,
+    tree_walk: u64,
+    dag: u64,
     stop: String,
     clamped: bool,
 }

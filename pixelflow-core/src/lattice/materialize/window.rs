@@ -241,7 +241,11 @@ impl Evaluation<'_> {
                 Step::X => axes[0],
                 Step::Y => axes[1],
                 Step::Binary(op, l, r) => binary(op, get(l)?, get(r)?)?,
-                Step::Compound(op, args) => op.meaning()?.eval(|i| get(args[i]), binary)?,
+                // A compound step is admitted only when every primitive of its
+                // meaning is `Add`, `Sub`, `Mul` or `Div`: none is unary.
+                Step::Compound(op, args) => {
+                    op.meaning()?.eval(|i| get(args[i]), |_, _| None, binary)?
+                }
                 Step::Neg(i) => binary(OpKind::Sub, point(0.)?, get(i)?)?,
                 Step::Floor(i) => {
                     let [lo, hi] = get(i)?.endpoints()?;

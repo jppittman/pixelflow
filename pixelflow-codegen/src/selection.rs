@@ -91,6 +91,9 @@ pub(crate) enum LaneOp<L, P> {
     /// The unsigned sum of two lanes, or `2^32 - 1` where that is smaller. Only
     /// a target whose `NATIVE` holds `UAddSat` is handed one.
     SaturatingAdd(L, L),
+    /// A 4-byte dot product accumulated into `acc`. Only a target whose
+    /// `NATIVE` holds the matching `OpKind` (`IDot`/`UDot`/`UIDot`) is handed one.
+    Dot(crate::program::DotKind, L, L, L),
     /// The matrix `(m0, m1)`, columns, in the layout this target's product
     /// reads, for two lanes of each four. This and the two products after it
     /// are for a target whose native ops hold `BitMatXor`.
@@ -870,7 +873,15 @@ impl<B: Selection> Selector<'_, B> {
                     .unwrap_or_else(|| panic!("{:?} opens no fold in its scope", def.value));
                 if scoped.folds[j].reduce != def.value {
                     // Emitted as part of the fused loop opened by `reduce`,
-                    // which already bound every member's result in this frame.
+                    // which must already have bound every member in this frame.
+                    assert!(
+                        self.frames
+                            .last()
+                            .is_some_and(|frame| frame.lanes.contains_key(&def.value)),
+                        "non-anchor fused reduction {:?} visited before anchor {:?}",
+                        def.value,
+                        scoped.folds[j].reduce,
+                    );
                     return Ok(());
                 }
                 self.scheduled[scope_ix(scope)] += 1;
@@ -1016,6 +1027,11 @@ impl<B: Selection> Selector<'_, B> {
                 let (a, b) = (self.lookup(*a), self.lookup(*b));
                 self.b
                     .lane_with_use(LaneOp::SaturatingAdd(a, b), use_kind)?
+            }
+            ScheduledOp::Dot(kind, acc, a, b) => {
+                let (acc, a, b) = (self.lookup(*acc), self.lookup(*a), self.lookup(*b));
+                self.b
+                    .lane_with_use(LaneOp::Dot(*kind, acc, a, b), use_kind)?
             }
             ScheduledOp::MatrixRows(pair, m0, m1) => {
                 let (pair, m0, m1) = (*pair, self.lookup(*m0), self.lookup(*m1));

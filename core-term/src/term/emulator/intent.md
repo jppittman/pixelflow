@@ -49,6 +49,5 @@ Changes here need both idle and changed-view tests.
 
 ## Decided in
 [Application boundary](../../../intent.md) ·
-[Returned-effects rule](../../../../desloppify/rules/effects-are-returned.json) ·
 [As-if tests](../../../../docs/process/2026-10-13-tests-check-the-as-if-contract.md) ·
 [Module index](../../../../docs/MODULES.md)

@@ -21,6 +21,17 @@ macro_rules! x86_feature {
 }
 pub(super) use x86_feature;
 
+/// An AArch64 feature by name, which no x86-64 host has.
+macro_rules! arm_feature {
+    ($name:tt) => {
+        $crate::isa::Cpuid {
+            name: $name,
+            present: || false,
+        }
+    };
+}
+pub(super) use arm_feature;
+
 /// The floor: what the AVX2 tier (`emit/avx2.rs`) executes, every feature
 /// required.
 ///

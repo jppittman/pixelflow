@@ -26,7 +26,8 @@
 //! `A_p` is a polynomial in the arc's own parameter, read between four
 //! square roots: where the arc enters and leaves the pixel's rows, and
 //! where it reaches the pixel's left and right edges
-//! (`RisingArc::pixel_area`, which carries the derivation). It is the
+//! (`clamped_box_area` in `loop_blinn/formula.rs`, which carries the
+//! derivation). It is the
 //! trapezoid-and-cover accumulation of FreeType and font-rs, per pixel and
 //! exact on a curve. A line is the arc whose bend is zero, so every piece
 //! has the same term, and a glyph is **one fold with one body** over a table
@@ -46,7 +47,7 @@
 //! quadrature have since been deleted from the IR and the e-graph: there is
 //! nothing left to write a glyph with but its formula.
 //!
-//! `τ` is `Rise::monotone_root`, the one definition.
+//! `τ` is `monotone_root` (`loop_blinn/formula.rs`), the one definition.
 //! Each control-polygon step is floored at `0` in the kernel — the
 //! certificate that makes the arc rise for *any* number a table holds, so
 //! the closed form's case analysis holds whatever the row. The host's split
@@ -154,8 +155,19 @@ impl Glyph {
     }
 
     /// **The one exit.** Coverage, cut to the support so the box's claim
-    /// holds under any later coordinate warp rather than only where the
-    /// terms happen to vanish.
+    /// (zero outside it) travels with the kernel under a later `at` rather
+    /// than holding only where the terms happen to vanish.
+    ///
+    /// **Correct under translation only.** The coverage is the area of the
+    /// frame's unit pixel under ink, written in closed form in the frame the
+    /// outline was built in. A translating `at` moves that pixel and is
+    /// exact. A scaling, rotating or warping `at` still evaluates the area of
+    /// a unit pixel of the glyph's own frame, which is no longer the pixel
+    /// being drawn, so the coverage is wrong and nothing reports it. Apply
+    /// every scale to the outline on the host before building the glyph; for
+    /// coverage that must follow a map, use
+    /// [`Outline::coverage`](crate::vector::outline::Outline::coverage) and
+    /// pull that back, which carries the pixel's footprint through the map.
     ///
     /// A method rather than a field because it is derived: two glyphs
     /// compose through [`Self::over`] on the signed area, and a stored
@@ -175,6 +187,7 @@ impl Glyph {
 
     /// Paint the glyph with two continuous materials. Fractional coverage
     /// blends inside the support. Outside it the entire ink arm can be skipped.
+    /// Like [`Self::kernel`], the result is correct under translation only.
     #[must_use]
     pub fn paint(
         &self,

@@ -483,3 +483,39 @@ fn rapid_replacements_follow_the_same_sample_clock_across_pull_sizes() {
         assert_eq!(expected, render(size), "pull size {size}");
     }
 }
+
+#[test]
+fn late_sampled_lattice_reconstructs_partial_rows_on_any_pull_schedule() {
+    let mut scene = AudioScene::default();
+    let mut port = scene.sampled_window(3.try_into().unwrap());
+    let image = scene.export().leak();
+    let mut target = scene.with_image(image).prepare(7.try_into().unwrap());
+    let data = [0., 0.25, 0.5, 0.75, 0.25, -0.25, -0.5];
+    let mut whole = [0.; 25];
+    port.present(&data).unwrap();
+    target.render(&mut whole);
+    for (i, actual) in whole.iter().enumerate() {
+        let x = i as f32 * 3. / 7.;
+        let sample = |j| data.get(j).copied().unwrap_or(0.);
+        let a = sample(x as usize);
+        let expected = a + (sample(x as usize + 1) - a) * x.fract();
+        assert!(
+            (actual - expected).abs() < 0.00001,
+            "sample {i}: {actual} vs {expected}"
+        );
+    }
+    port.present(&data).unwrap();
+    let mut split = [0.; 25];
+    for block in split.chunks_mut(4) {
+        target.render(block);
+    }
+    assert_eq!(split, whole);
+    port.present(&data).unwrap();
+    target.render(&mut split[..3]);
+    port.present(&[0.5; 9]).unwrap();
+    target.render(&mut split[..8]);
+    assert_eq!(&split[..8], &[0.5; 8]);
+    port.stop().unwrap();
+    target.render(&mut split);
+    assert_eq!(split, [0.; 25]);
+}

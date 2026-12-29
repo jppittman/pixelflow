@@ -190,13 +190,10 @@ impl crate::jit_cache::Cpu {
         kernel: &pixelflow_ir::Kernel,
         shape: LatticeShape,
     ) -> Result<CompileResult, CompileError> {
-        let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape)
+        let link = &kernel.link_signature().expanded;
+        let mut search = pixelflow_search::runtime::RowSearch::for_kernel(kernel, shape)
             .with_oracle(crate::linker::LinkRegistry::global());
-        let (machine, tables) = rows_machine(
-            isa::target(),
-            &mut search,
-            &kernel.link_signature().expanded,
-        )?;
+        let (machine, tables) = rows_machine(isa::target(), &mut search, link)?;
         let mut result = machine.load()?;
         result.code.tables = tables;
         Ok(result)
@@ -390,7 +387,7 @@ impl crate::jit_cache::Cpu {
         let target = isa::target();
         let abi = &kernel.link_signature().expanded;
         let search =
-            RowSearch::new(kernel.term(), shape).with_oracle(crate::linker::LinkRegistry::global());
+            RowSearch::for_kernel(kernel, shape).with_oracle(crate::linker::LinkRegistry::global());
         let kind = search.row_kind();
         let local;
         let rows;
@@ -907,7 +904,7 @@ pub(crate) mod tests {
         use crate::program::Nest;
 
         let schedule = schedule_for(kernel.term(), TWO_BATCHES, FOUR_LANES);
-        Nest::default().run(schedule).expect("the schedule nests")
+        Nest.run(schedule).expect("the schedule nests")
     }
 
     /// The `SUM` fold the kernel wrote, as the scope it opens and the scope
@@ -966,7 +963,7 @@ pub(crate) mod tests {
         for order in [SweepOrder::Rows, SweepOrder::Columns] {
             let mut lowered = schedule_for(Kernel::x().mul(&sum).term(), TWO_BATCHES, FOUR_LANES);
             lowered.traversal.order = order;
-            let scoped = Nest::default().run(lowered).expect("nest the traversal");
+            let scoped = Nest.run(lowered).expect("nest the traversal");
 
             // Three tests of the domain (`0 <= n`, `n <= 2^24`, `floor(n) == n`) and
             // the range's (`0 < n`).
@@ -1041,9 +1038,18 @@ pub(crate) mod tests {
         let reads: Vec<_> = lattice
             .flat_map(|fold| fold.outer.iter().copied())
             .collect();
+        let body_uses_guarded: Vec<_> = scoped
+            .body
+            .schedule
+            .iter()
+            .filter(|def| {
+                def.value == guarded || crate::program::operands(&def.op).any(|v| v == guarded)
+            })
+            .map(|def| def.value)
+            .collect();
         assert!(
-            reads.contains(&guarded),
-            "the lattice's folds read the outer `If`"
+            reads.iter().any(|v| body_uses_guarded.contains(v)),
+            "the lattice's folds read the outer `If` (directly or through a call-hoisted op)"
         );
         assert!(
             !reads.contains(&written.reduce),
@@ -1195,23 +1201,58 @@ pub(crate) mod tests {
         assert!(valued[0].known_range().is_none());
 
         let new_root = legalized.at(new_root);
-        let (ExprData::Op(OpKind::Add), &[_, guarded]) = (new_root.get(), &*new_root.kids()) else {
-            panic!("the kernel's value is `x + sum`");
-        };
-        let (ExprData::Op(OpKind::If), &[_, ran, nan]) = (guarded.get(), &*guarded.kids()) else {
-            panic!("the sum reaches the store through its guard");
-        };
-        assert!(matches!(
-            *nan,
-            ExprData::Const(Lit::Real(v)) if v.is_nan()
-        ));
-        let (ExprData::Op(OpKind::If), &[_, fold, _]) = (ran.get(), &*ran.kids()) else {
-            panic!("the guard's true arm is the range test");
-        };
-        assert_eq!(fold, valued[0]);
+        let fold_node = valued[0];
+        // Every def-use path from `new_root` to the value-bounded fold must
+        // pass through the two-level guard `If(_, If(_, fold, _), NaN)`,
+        // regardless of how affine hoisting reassociates outer sums.
+        fn every_path_to_fold_is_guarded(
+            node: Node<'_, ExprData>,
+            fold: Node<'_, ExprData>,
+        ) -> (bool, bool) {
+            if node == fold {
+                return (true, false);
+            }
+            if let (ExprData::Op(OpKind::If), &[_, ran, nan]) = (node.get(), &*node.kids())
+                && matches!(*nan, ExprData::Const(Lit::Real(v)) if v.is_nan())
+                && let (ExprData::Op(OpKind::If), &[_, inner, _]) = (ran.get(), &*ran.kids())
+                && inner == fold
+            {
+                return (true, true);
+            }
+            let mut reaches_fold = false;
+            for child in node.children() {
+                let (reaches, guarded) = every_path_to_fold_is_guarded(child, fold);
+                if reaches {
+                    if !guarded {
+                        return (true, false);
+                    }
+                    reaches_fold = true;
+                }
+            }
+            (reaches_fold, reaches_fold)
+        }
+        let (reaches, all_guarded) = every_path_to_fold_is_guarded(new_root, fold_node);
+        assert!(reaches, "the bounded fold must remain reachable from root");
+        assert!(
+            all_guarded,
+            "every path from root to the bounded fold must pass through its two-level guard"
+        );
+        // Negative check: an unguarded second use fails the path-guard invariant.
+        let mut bad = legalized.clone();
+        let bad_root = bad.push_binary(
+            OpKind::Add,
+            legalized.id_of(new_root),
+            legalized.id_of(fold_node),
+        );
+        let (_, bad_guarded) =
+            every_path_to_fold_is_guarded(bad.at(bad_root), bad.at(legalized.id_of(fold_node)));
+        assert!(
+            !bad_guarded,
+            "an unguarded second consumer must fail guard coverage"
+        );
 
         let lowered = schedule_for(a.term(root), LatticeShape::new([4, 2]), FOUR_LANES);
-        let scoped = Nest::default().run(lowered).expect("the schedule nests");
+        let scoped = Nest.run(lowered).expect("the schedule nests");
         let schedule: Vec<&Def> = core::iter::once(&scoped.body)
             .map(|region| &region.schedule)
             .chain(scoped.folds.iter().map(|fold| &fold.schedule))

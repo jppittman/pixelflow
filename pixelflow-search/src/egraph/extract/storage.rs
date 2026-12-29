@@ -444,11 +444,11 @@ fn physical_read(read: Term<'_>, shape: LatticeShape, model: &SearchModel) -> us
 struct Physical<'a> {
     shape: LatticeShape,
     model: &'a SearchModel,
-    reads: BTreeMap<KernelKey, (usize, i128, usize)>,
-    pinned: BTreeMap<KernelKey, (usize, i128)>,
+    reads: BTreeMap<KernelKey, (u64, i128, usize)>,
+    pinned: BTreeMap<KernelKey, (u64, i128)>,
     // Each buffer is one shared setup. A gather owns only its local read,
     // leaving all its operand work visible to the ordinary DAG extractor.
-    tables: BTreeMap<BufferDecl, (usize, i128)>,
+    tables: BTreeMap<BufferDecl, (u64, i128)>,
     physical_ops: BTreeMap<ENode, usize>,
     // Private to this graph. The exact arm of a guarded projection must
     // never recursively select the projection itself.
@@ -517,7 +517,7 @@ impl crate::runtime::tiles::FramePrices<'_> {
                     ..Inputs::default()
                 });
                 (
-                    usize::try_from(setup.div_ceil(u128::from(frames.get())))
+                    u64::try_from(setup.div_ceil(u128::from(frames.get())))
                         .expect("precision table price overflow"),
                     0,
                 )
@@ -559,14 +559,14 @@ impl CostFunction for Physical<'_> {
             .expect("direct physical price exceeds usize"),
         }
     }
-    fn retained(&self, node: CostNode<'_>) -> (usize, i128) {
+    fn retained(&self, node: CostNode<'_>) -> (u64, i128) {
         match node.0 {
             ENode::Ref { key } if self.fallback.contains_key(key) => (0, 0),
             ENode::Ref { key } => self.pinned[key],
             _ => (0, 0),
         }
     }
-    fn integrated(&self, node: CostNode<'_>) -> Option<(usize, i128)> {
+    fn integrated(&self, node: CostNode<'_>) -> Option<(u64, i128)> {
         match node.0 {
             ENode::Ref { key } if self.fallback.contains_key(key) => None,
             ENode::Ref { key } => {
@@ -674,7 +674,7 @@ impl crate::runtime::tiles::FramePrices<'_> {
     // A guarded read is shared by the test and the value. Refresh only
     // the proved support. Assume every binding changes until a fitted
     // model prices reuse. Static captures are charged once per producer.
-    fn update_price(&self, offer: &crate::runtime::tiles::UpdateOffer) -> (usize, i128) {
+    fn update_price(&self, offer: &crate::runtime::tiles::UpdateOffer) -> (u64, i128) {
         let model = self.model.focused("cell.update", offer.producer.term());
         let frames = self.frames.get();
         let horizon = u128::from(frames);
@@ -704,10 +704,10 @@ impl crate::runtime::tiles::FramePrices<'_> {
             .checked_mul(i128::from(model.calls.materialize.producer))
             .and_then(|e| e.checked_sub(correction / i128::from(frames)))
             .expect("update edge price overflow");
-        let mut units = usize::try_from(prior).expect("update price exceeds usize");
+        let mut units = u64::try_from(prior).expect("update price exceeds u64");
         for c in &offer.update.captures {
             let (p, e) = self.baked_price(c.decl, &c.producer, c.samples());
-            units = units.checked_add(p).expect("capture price overflow");
+            units = units.saturating_add(p);
             edges = edges.checked_add(e).expect("capture edge overflow");
         }
         if std::env::var_os("PF_COORDINATE_TRACE").is_some() {
@@ -729,7 +729,7 @@ impl crate::runtime::tiles::FramePrices<'_> {
         decl: BufferDecl,
         producer: &pixelflow_ir::Kernel,
         samples: u32,
-    ) -> (usize, i128) {
+    ) -> (u64, i128) {
         assert!(
             producer.uniforms().is_empty() && producer.buffers().is_empty(),
             "open AOT cell producer"
@@ -758,7 +758,7 @@ impl crate::runtime::tiles::FramePrices<'_> {
             .and_then(|v| v.checked_sub(rounding))
             .expect("AOT edge price overflow");
         (
-            usize::try_from(prior).expect("AOT table price exceeds usize"),
+            u64::try_from(prior).expect("AOT table price exceeds u64"),
             edges / i128::from(self.frames.get()),
         )
     }
@@ -773,7 +773,7 @@ impl crate::runtime::tiles::FramePrices<'_> {
         decl: BufferDecl,
         producer: &pixelflow_ir::Kernel,
         retention: Option<(&Persistent, usize)>,
-    ) -> (usize, i128) {
+    ) -> (u64, i128) {
         use crate::egraph::decision::Site;
         let model = self.model.focused("cell.producer", producer.term());
         let grid = [decl.width, decl.height];
@@ -848,7 +848,7 @@ impl crate::runtime::tiles::FramePrices<'_> {
             .checked_sub(rounding)
             .expect("coordinate correction overflow");
         (
-            usize::try_from(prior).expect("coordinate table exceeds usize"),
+            u64::try_from(prior).expect("coordinate table exceeds u64"),
             correction / i128::from(self.frames.get()),
         )
     }
@@ -890,10 +890,9 @@ impl BoundGuard {
             .at(self.direct)
             .descendants()
             .filter(|&node| !required[node])
-            .try_fold(0usize, |total, node| {
-                total.checked_add(model.costs.cost(node.kind()))
-            })
-            .expect("exact arm cost overflow");
+            .fold(0u64, |total, node| {
+                total.saturating_add(model.costs.cost(node.kind()) as u64)
+            });
         let [yes, no] = self.order(0, cost);
         usize::try_from(model.materialization_cost(Inputs {
             residual: model.costs.extraction().arms(yes, no) as u128,
@@ -1158,7 +1157,7 @@ pub(crate) fn frame(
                     setup: bake.setup,
                     ..Inputs::default()
                 });
-                let setup = usize::try_from(setup).expect("filtered setup exceeds usize");
+                let setup = u64::try_from(setup).expect("filtered setup exceeds u64");
                 let slot = prices.tables.entry(decl).or_insert((setup, 0));
                 slot.0 = slot.0.max(setup);
                 let mut address = Vec::new();
@@ -1278,7 +1277,7 @@ pub(crate) fn frame(
                     / i128::from(frames.get()),
             )
         };
-        let integrated = usize::try_from(prior).expect("frame cost exceeds usize");
+        let integrated = u64::try_from(prior).expect("frame cost exceeds u64");
         let local = usize::try_from(prior.div_ceil(visits)).expect("local latency exceeds usize");
         // Canonical includes binding identities. This graph is local to
         // extraction and never resolves a scheduled name via KernelStore.
@@ -1329,7 +1328,7 @@ pub(crate) fn frame(
                 .insert(
                     key,
                     (
-                        held.try_into().expect("pinned work exceeds usize"),
+                        held.try_into().expect("pinned work exceeds u64"),
                         adjustment
                     )
                 )

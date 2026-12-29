@@ -293,6 +293,9 @@ fn index_fact_of(
             .and_then(|m| {
                 m.eval(
                     |i| args.get(i).map(|&kid| facts[kid]),
+                    // No index fact survives a unary step: the fact of an
+                    // `Abs` is `Unknown`, as the arm below says of the op.
+                    |_, _| Some(IndexFact::Unknown),
                     |prim, l, r| Some(ctx.binary(prim, l, r)),
                 )
             })
@@ -739,6 +742,24 @@ pub(crate) fn arena_to_schedule(
             (ExprData::Op(OpKind::UAddSat), &[a, b]) => {
                 ScheduledOp::SaturatingAdd(map_child(a), map_child(b))
             }
+            (ExprData::Op(OpKind::IDot), &[acc, a, b]) => ScheduledOp::Dot(
+                super::DotKind::Signed,
+                map_child(acc),
+                map_child(a),
+                map_child(b),
+            ),
+            (ExprData::Op(OpKind::UDot), &[acc, a, b]) => ScheduledOp::Dot(
+                super::DotKind::Unsigned,
+                map_child(acc),
+                map_child(a),
+                map_child(b),
+            ),
+            (ExprData::Op(OpKind::UIDot), &[acc, a, b]) => ScheduledOp::Dot(
+                super::DotKind::UnsignedSigned,
+                map_child(acc),
+                map_child(a),
+                map_child(b),
+            ),
             // A bit matrix product the target keeps is what reads the matrix
             // alone, in defs of their own, and then the product: the first are
             // placed out of every loop the matrix is the same in.

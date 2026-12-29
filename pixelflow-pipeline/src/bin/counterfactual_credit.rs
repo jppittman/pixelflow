@@ -371,7 +371,7 @@ struct ExprContext {
     root: pixelflow_ir::ExprId,
     max_minted: usize,
     egraph: Saturation,
-    cost_original: usize,
+    cost_original: u64,
     loose: EpisodeLabels,
     tight: EpisodeLabels,
     strict: EpisodeLabels,
@@ -455,8 +455,7 @@ fn build_expr_context(
     let costs = CostModel::latency_prior();
     // The replay reads the journal afterwards, so recording is asked for
     // with an observer (#1118). `hard_ceiling` panics on the ceiling rather
-    // than reporting a stop reason, which is the fail-loud this used to get
-    // from asserting on `SaturationStop::Timeout`.
+    // than reporting a stop reason (fail-loud).
     let mut optimizer = Optimizer::production()
         .cost(costs.clone())
         .observe(Some(Box::new(KeepJournal)))
@@ -620,7 +619,7 @@ fn strict_by_output_class(ctx: &ExprContext, app_id: ApplicationId) -> bool {
 /// modes must agree, while a count > 1 names exactly how many
 /// re-derivations leave-one-out was silently allowing.
 struct MaskedReplay {
-    cost: usize,
+    cost: u64,
     skips: usize,
 }
 
@@ -689,12 +688,12 @@ struct Row {
     /// The rule's stable identity ([`RuleId::get`]) — never a position.
     rule_id: u64,
     rule_name: String,
-    cost_original: usize,
-    cost_masked: usize,
+    cost_original: u64,
+    cost_masked: u64,
     delta: f64,
     /// `cost(τ\[a], B)` under [`MaskScope::AllMatchingCandidate`]: the seed
     /// AND every re-derivation of its `(rule, canonical match)` masked.
-    cost_masked_multi: usize,
+    cost_masked_multi: u64,
     /// `ln(cost_masked_multi) − ln(cost_original)` — the confluence-aware Δ.
     delta_multi: f64,
     /// How many applications the multi-mask actually skipped (`1` means
@@ -1104,7 +1103,7 @@ fn main() {
                     masked_replay(&ctx, app_id, args.budget, MaskScope::AllMatchingCandidate);
                 let cost_masked = single.cost;
                 let cost_masked_multi = multi.cost;
-                let log_delta = |masked: usize, label: &str| -> f64 {
+                let log_delta = |masked: u64, label: &str| -> f64 {
                     if ctx.cost_original == 0 || masked == 0 {
                         eprintln!(
                             "counterfactual_credit: WARNING zero extraction cost for '{name}' \
