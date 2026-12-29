@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798521217187,
+  "lastUpdate": 1798523607314,
   "repoUrl": "https://github.com/jppittman/pixelflow",
   "entries": {
     "Benchmark": [
@@ -258959,6 +258959,822 @@ window.BENCHMARK_DATA = {
             "name": "traverse/dag_descendants_in_scratch_reused",
             "value": 177058,
             "range": "± 756",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "166569057+jppittman@users.noreply.github.com",
+            "name": "JP Pittman",
+            "username": "jppittman"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6c2b874a951e6c655b9f46a52aa61f51e6aaf983",
+          "message": "docs: make the kernel-author documents agree with the code and each other (#1724)\n\n## What this is\n\nThe documents the art department's agents learn the engine from\ndisagreed with the code and with each other. This corrects the\ndocuments. No behaviour changes: the only Rust edit is rustdoc on\n`Glyph::kernel` and `Glyph::paint`.\n\n## Findings from the charter audit\n\n| Finding | Result |\n|---|---|\n| Skill lists `warp::chromatic`, `GlyphCache`, `CachedGlyph`,\n`CachedText` | Fixed. `chromatic` is `warp::Chromatic { ..\n}.disperse(..)`; the cache types are deleted and `GlyphAtlas` is the\ncache. Also fixed two the audit missed: `fonts::DataSource` and\n`EmbeddedSource` (the trait is `FontSource`). |\n| Skill forbids the composition style the examples teach | Fixed.\nGuardrail 1 now describes what `chrome_sphere.rs` and `foldlight/art.rs`\ndo: formulas in `kernel!`, `Kernel` methods and library types joining\nfinished kernels on the host. `.clamp(0.0, 1.0)` inside `kernel!` is no\nlonger called spam. `AGENTS.md` \"Composing Kernels\" now points at the\nskill. |\n| Skill says x86 reciprocals are 12-bit estimates | Fixed in\n`numeric-contract.md` and `language.md`: a hardware division on x86-64\nand Wasm, an estimate with one refinement step on NEON. The row points\nat the `AGENTS.md` table as the one of record. Also corrected: `MulAdd`\nwas listed as single rounding on every target; on WebAssembly it may\nround twice. |\n| `AGENTS.md` says the web target cannot compile | Fixed in the\nworkspace table (`pixelflow-runtime`, `pixelflow-codegen` and\n`pixelflow-core` rows). No other live document repeated it. |\n| Glyph rustdoc says warps are fine | Fixed on `Glyph::kernel` and\n`Glyph::paint`, and stated in the skill (law 1, the lookup table,\ngraphics-index section 13). |\n| `AGENTS.md` glyph line names `RisingArc::pixel_area` and `fonts/`\npaths | Not touched, as instructed: owned by the #1717 follow-up. Its\ntwo stale paths are in the new check's baseline so that change can\ndelete them. |\n| `language.md` says \"verified against `pixelflow-compiler`\n`src/parser/`\" | Fixed: the front end is `pixelflow-frontend`. |\n| `CLAUDE.md` never names `.agents/skills/` | Fixed. |\n| Ontology skill says `Recip` is 12 bits on one x86 tier and 14 on the\nother | Fixed: both tiers divide; the entry now names width and register\ncount as the real differences. |\n| Ontology skill describes deleted font cache types as live | Fixed,\nwith 20 moved paths in the ontology skill (front end to\n`pixelflow-frontend`, glyph files to `vector/`, three references to\ndeleted persona files). |\n| Ontology entries whose files have no successor\n(`loop_blinn/program.rs`, `emit/coverage.rs`, `passes/lattice.rs`) | Not\nfixed. They need their \"Lives\" paragraphs rewritten by someone who knows\nwhat replaced them; baselined in `scripts/author_docs_baseline.txt`. |\n| `.claude/DOCS_TOC.md` lists deleted types | Not fixed. It is generated\nfrom `cargo doc` output by `scripts/gen-docs-toc.sh`; regenerate it\nrather than hand-edit. |\n| `[0, 1]` coverage type covers two producers only; `ExprData::Var`\nmeanings; `SEQ` monoid in `arena.rs` rustdoc | Not in scope: code\nfindings, or rustdoc outside the author documents. |\n\nSweep of every backticked path and identifier in `AGENTS.md`,\n`CLAUDE.md`, `docs/MODULES.md` and the skill: no dead ones beyond the\nrows above.\n\n## Earlier work reused\n\nThe first five commits are the earlier worker's skill commits from\n`claude/pensive-rhodes-381b51`, cherry-picked unchanged (worked recipes,\nthe `with` reference, field functions). I re-ran that worker's recipe\nprogram against current `main`: every recipe compiles and renders. I\nthen compiled every other code sample in the skill as one scratch\nexample; all of them build.\n\n## The check\n\n`scripts/check_author_docs.py` reads the agent instructions, both skill\ndirectories, `docs/MODULES.md` and the graphics README. A cited path\nmust be a tracked path on a component boundary (a basename match is not\nenough), and in the kernel-author skill a `module::item` or `Type::item`\nmust be defined where it says. It is wired into\n`scripts/check-pre-commit.sh`.\n\nAfter review the check was tightened. A line that says a thing is gone\nexcuses only itself, not its neighbours. A type must be in the module it\nis cited under. A `Type::item` whose type no author crate defines fails,\nand so does a bare type name found nowhere. Six probes placed directly\nabove an existing \"there is no\" line all fail: `warp::chromatic`,\n`fonts::CachedText::new`, `pixelflow-graphics/src/fonts/cache.rs`, a\nbare `GlyphCache`, `warp::GlyphAtlas`, and `CachedText::new`. The probes\nare not in the branch.\n\n**When #1727 merges**, delete the two `AGENTS.md` lines\n(`fonts/loop_blinn.rs`, `fonts/monotone.rs`) from\n`scripts/author_docs_baseline.txt`. The check fails on a baseline line\nthat no longer applies, so it will say so if they are left.\n\nTwo limits:\n- It is **not a CI step yet**. The one-line addition to the `doc-paths`\njob in `.github/workflows/rust.yaml` was rejected on push because this\nsession's token has no `workflow` scope. Until someone adds it, the\ncheck runs only from the pre-commit script.\n- It reads source text. A snippet that names real items but does not\ntype-check still passes. Compiling the skill's snippets in CI is the\nstronger check and is not built.\n\n## Verification\n\n- `cargo test --doc -p pixelflow-graphics -p pixelflow-core`: pass (6\npassed, 0 failed).\n- Each check that `scripts/check-pre-commit.sh --all` runs passes when\nrun directly: `cargo fmt --check`, bin declarations, cfg encapsulation,\nintent, emit boundary, doc paths, author docs, signatures.\n- `scripts/check-pre-commit.sh --all` itself stops at\n`scripts/check-driver-cfg-coverage.sh` on this Mac: the script uses\n`mapfile`, which the system bash 3.2 does not have. That is on `main`\ntoo and is not changed here.\n\n## Where the code looked wrong (reported, not changed)\n\n- `Glyph::kernel()` returns a plain `Kernel` that is wrong under a\nscaling `at`, with nothing in its type to refuse one. The documents now\nsay so; the type still does not.\n- `scripts/check-driver-cfg-coverage.sh` cannot run on stock macOS bash,\nso `check-pre-commit.sh --all` cannot pass on a Mac without a newer\nbash.\n- `pixelflow-search/src/runtime.rs:2090` has a comment naming the\ndeleted `GlyphCache`.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: JP Pittman <jppittman@jpptech.dev>\nCo-authored-by: Claude Fable 5.2 <noreply@anthropic.com>",
+          "timestamp": "2026-12-28T20:47:49-08:00",
+          "tree_id": "a7b54fc3b1e98c1779d7dfd56d01b1522939d82f",
+          "url": "https://github.com/jppittman/pixelflow/commit/6c2b874a951e6c655b9f46a52aa61f51e6aaf983"
+        },
+        "date": 1798523606546,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "data_throughput_under_control_flood",
+            "value": 60450747,
+            "range": "± 31487",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "burst_limit_vs_unlimited",
+            "value": 50373112,
+            "range": "± 32696",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "four_control_flooders_vs_data",
+            "value": 62862632,
+            "range": "± 1715696",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "slow_receiver_backpressure",
+            "value": 63551889,
+            "range": "± 86871",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "control_latency_steady_state/buffer/10",
+            "value": 17847,
+            "range": "± 2244",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "control_latency_steady_state/buffer/32",
+            "value": 18293,
+            "range": "± 2585",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "control_latency_steady_state/buffer/100",
+            "value": 17726,
+            "range": "± 2072",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "control_latency_under_data_flood",
+            "value": 4279,
+            "range": "± 2429",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "management_latency_steady_state/buffer/10",
+            "value": 17787,
+            "range": "± 2015",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "management_latency_steady_state/buffer/32",
+            "value": 17917,
+            "range": "± 1675",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "management_latency_steady_state/buffer/100",
+            "value": 18087,
+            "range": "± 2037",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "management_latency_under_control_flood",
+            "value": 1242,
+            "range": "± 181",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "multi_producer_burst_wake_5x32",
+            "value": 91964,
+            "range": "± 10487",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dispatch/actor_sends/1000",
+            "value": 20774,
+            "range": "± 74",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dispatch/transducer_returns/1000",
+            "value": 18591,
+            "range": "± 186",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dispatch/actor_sends/10000",
+            "value": 227155,
+            "range": "± 531",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dispatch/transducer_returns/10000",
+            "value": 207360,
+            "range": "± 2269",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dispatch/actor_sends/100000",
+            "value": 2142792,
+            "range": "± 74485",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "dispatch/transducer_returns/100000",
+            "value": 1945977,
+            "range": "± 31701",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pipeline_3_stage/three_threads/1000",
+            "value": 150323,
+            "range": "± 1479",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pipeline_3_stage/one_thread/1000",
+            "value": 29403,
+            "range": "± 278",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pipeline_3_stage/three_threads/10000",
+            "value": 639847,
+            "range": "± 17578",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pipeline_3_stage/one_thread/10000",
+            "value": 316641,
+            "range": "± 5081",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pipeline_3_stage/three_threads/100000",
+            "value": 5504202,
+            "range": "± 301579",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pipeline_3_stage/one_thread/100000",
+            "value": 3009039,
+            "range": "± 11699",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "priority/data_uncontended",
+            "value": 15683,
+            "range": "± 236",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "priority/data_under_control_flood",
+            "value": 34212,
+            "range": "± 516",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "single_producer_throughput/mpsc/10000",
+            "value": 182812,
+            "range": "± 5035",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "single_producer_throughput/spsc/10000",
+            "value": 111299,
+            "range": "± 4539",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "single_producer_throughput/mpsc/100000",
+            "value": 1562347,
+            "range": "± 29230",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "single_producer_throughput/spsc/100000",
+            "value": 664735,
+            "range": "± 6854",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "single_producer_throughput/mpsc/1000000",
+            "value": 15625706,
+            "range": "± 314419",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "single_producer_throughput/spsc/1000000",
+            "value": 6199462,
+            "range": "± 1390874",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "multi_producer_throughput/mpsc/2",
+            "value": 1598015,
+            "range": "± 44118",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "multi_producer_throughput/sharded_spsc/2",
+            "value": 752510,
+            "range": "± 7913",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "multi_producer_throughput/mpsc/4",
+            "value": 4887038,
+            "range": "± 119297",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "multi_producer_throughput/sharded_spsc/4",
+            "value": 1464248,
+            "range": "± 28522",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "multi_producer_throughput/mpsc/8",
+            "value": 9421582,
+            "range": "± 715731",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "multi_producer_throughput/sharded_spsc/8",
+            "value": 2835209,
+            "range": "± 414919",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "send_latency_ns/mpsc",
+            "value": 13,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "send_latency_ns/spsc",
+            "value": 9,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "send_latency_contended/mpsc/2",
+            "value": 11,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "send_latency_contended/sharded_spsc/2",
+            "value": 8,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "send_latency_contended/mpsc/4",
+            "value": 14,
+            "range": "± 9",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "send_latency_contended/sharded_spsc/4",
+            "value": 16,
+            "range": "± 4",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "roundtrip_latency/mpsc",
+            "value": 19012,
+            "range": "± 2453",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "roundtrip_latency/spsc",
+            "value": 967,
+            "range": "± 188",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "data_throughput/messages/1000",
+            "value": 54729,
+            "range": "± 2043",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "data_throughput/messages/10000",
+            "value": 504448,
+            "range": "± 67787",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "data_throughput/messages/100000",
+            "value": 4073173,
+            "range": "± 172066",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "control_throughput/messages/100",
+            "value": 54199,
+            "range": "± 1390",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "control_throughput/messages/1000",
+            "value": 82386,
+            "range": "± 8233",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "control_throughput/messages/10000",
+            "value": 427212,
+            "range": "± 27544",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "mixed_lanes_10k_each",
+            "value": 1413666,
+            "range": "± 132458",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/ascii_text/1024",
+            "value": 411,
+            "range": "± 6",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/csi_heavy/1024",
+            "value": 14349,
+            "range": "± 134",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/sgr_256_colors/1024",
+            "value": 10858,
+            "range": "± 56",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/cursor_movement/1024",
+            "value": 8819,
+            "range": "± 35",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/unicode_heavy/1024",
+            "value": 8970,
+            "range": "± 149",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/scrolling/1024",
+            "value": 1560,
+            "range": "± 19",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/ascii_text/4096",
+            "value": 1490,
+            "range": "± 18",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/csi_heavy/4096",
+            "value": 55909,
+            "range": "± 325",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/sgr_256_colors/4096",
+            "value": 42589,
+            "range": "± 268",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/cursor_movement/4096",
+            "value": 34236,
+            "range": "± 108",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/unicode_heavy/4096",
+            "value": 35514,
+            "range": "± 375",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/scrolling/4096",
+            "value": 5489,
+            "range": "± 57",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/ascii_text/16384",
+            "value": 5722,
+            "range": "± 15",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/csi_heavy/16384",
+            "value": 222172,
+            "range": "± 6319",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/sgr_256_colors/16384",
+            "value": 166424,
+            "range": "± 1012",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/cursor_movement/16384",
+            "value": 135155,
+            "range": "± 921",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/unicode_heavy/16384",
+            "value": 141645,
+            "range": "± 1165",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/scrolling/16384",
+            "value": 20800,
+            "range": "± 209",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/ascii_text/65536",
+            "value": 23009,
+            "range": "± 221",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/csi_heavy/65536",
+            "value": 887266,
+            "range": "± 7464",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/sgr_256_colors/65536",
+            "value": 668207,
+            "range": "± 3009",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/cursor_movement/65536",
+            "value": 552781,
+            "range": "± 3578",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/unicode_heavy/65536",
+            "value": 566547,
+            "range": "± 7092",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ansi_parser/scrolling/65536",
+            "value": 81426,
+            "range": "± 713",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "vtebench_scenarios/alt_screen_random_write",
+            "value": 498589,
+            "range": "± 2021",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "vtebench_scenarios/scrolling",
+            "value": 80638,
+            "range": "± 1481",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "vtebench_scenarios/unicode_random_write",
+            "value": 570585,
+            "range": "± 4745",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "vtebench_scenarios/osc_heavy",
+            "value": 661159,
+            "range": "± 28310",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "end_to_end/ascii_text",
+            "value": 247222,
+            "range": "± 4648",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "end_to_end/scrolling",
+            "value": 553747,
+            "range": "± 23308",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "end_to_end/csi_heavy",
+            "value": 1064591,
+            "range": "± 11260",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "end_to_end/unicode_heavy",
+            "value": 1153193,
+            "range": "± 25293",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "end_to_end/alt_screen_random_write",
+            "value": 682091,
+            "range": "± 8055",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "terminal_render_2000x960/1_threads",
+            "value": 14899115,
+            "range": "± 50078",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "terminal_render_2000x960/12_threads",
+            "value": 5569757,
+            "range": "± 125869",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "terminal_app_build_scene/200x60_1_dirty_row",
+            "value": 5476,
+            "range": "± 34",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keybindings/lookup_map_size_10",
+            "value": 18,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keybindings/lookup_vec_size_10",
+            "value": 14,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keybindings/lookup_binsearch_size_10",
+            "value": 13,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keybindings/lookup_map_size_100",
+            "value": 18,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keybindings/lookup_vec_size_100",
+            "value": 134,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keybindings/lookup_binsearch_size_100",
+            "value": 22,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keybindings/lookup_map_size_1000",
+            "value": 18,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keybindings/lookup_vec_size_1000",
+            "value": 1258,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "keybindings/lookup_binsearch_size_1000",
+            "value": 33,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "jit_collapse_call/one_call_fills_the_plane",
+            "value": 10426,
+            "range": "± 50",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_single_char/A_linear",
+            "value": 23602,
+            "range": "± 308",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_single_char/O_quadratic",
+            "value": 18030,
+            "range": "± 281",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_single_char/S_complex",
+            "value": 17532,
+            "range": "± 287",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_single_char/8_complex",
+            "value": 18850,
+            "range": "± 287",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_text_sizes/sum/5",
+            "value": 49432,
+            "range": "± 1139",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_text_sizes/sum/10",
+            "value": 120032,
+            "range": "± 4187",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_text_sizes/sum/26",
+            "value": 350170,
+            "range": "± 26137",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_text_sizes/sum/50",
+            "value": 774663,
+            "range": "± 68473",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_caching/uncached_HELLO",
+            "value": 1007822,
+            "range": "± 15733",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "pixelflow_caching/cache_warmup_alphabet",
+            "value": 6795370,
+            "range": "± 47105",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "packed_kernel_hot_loop",
+            "value": 41098885,
+            "range": "± 99050",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "packed_vs_four_plane_2560x1584/four_plane_per_pixel_pack",
+            "value": 120817088,
+            "range": "± 169258",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "packed_vs_four_plane_2560x1584/packed_kernel_direct_write",
+            "value": 41134166,
+            "range": "± 164265",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/open/1",
+            "value": 1219,
+            "range": "± 34",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/expand/1",
+            "value": 4554,
+            "range": "± 168",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/open/64",
+            "value": 36473,
+            "range": "± 199",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/expand/64",
+            "value": 45602,
+            "range": "± 603",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/open/512",
+            "value": 292309,
+            "range": "± 4085",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/expand/512",
+            "value": 346973,
+            "range": "± 2832",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/open/2048",
+            "value": 1951314,
+            "range": "± 24330",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/expand/2048",
+            "value": 2365471,
+            "range": "± 27940",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/open/8192",
+            "value": 6746927,
+            "range": "± 1309757",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "applications/expand/8192",
+            "value": 11478532,
+            "range": "± 903572",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "build/no_sharing/arena_push",
+            "value": 33561006,
+            "range": "± 5124407",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "build/no_sharing/dag_intern",
+            "value": 15472319,
+            "range": "± 770762",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "build/no_sharing/dag_push_unique",
+            "value": 404432,
+            "range": "± 1580",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "build/naive_sharing/arena_push",
+            "value": 10587466,
+            "range": "± 380292",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "build/naive_sharing/dag_intern",
+            "value": 6534944,
+            "range": "± 221237",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "build/naive_sharing/dag_push_unique",
+            "value": 517956,
+            "range": "± 9980",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traverse/arena_node_count_subtree",
+            "value": 1329659,
+            "range": "± 9772",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traverse/dag_descendants_alloc",
+            "value": 172292,
+            "range": "± 547",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "traverse/dag_descendants_in_scratch_reused",
+            "value": 186490,
+            "range": "± 5323",
             "unit": "ns/iter"
           }
         ]
