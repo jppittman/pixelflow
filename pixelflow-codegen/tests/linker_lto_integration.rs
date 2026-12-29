@@ -1,6 +1,6 @@
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 //! End-to-end LTO integration tests verifying:
-//! 1. `v1alpha3` `Contract::cost_matrix` round-trips losslessly with
+//! 1. `v1alpha4` `Contract::cost_matrix` round-trips losslessly with
 //!    `pixelflow_ir::operations::OperationMatrix` (including fold trip counts)
 //!    across `.o` -> `.dylib`/`.so` -> `dlopen`.
 //! 2. `LinkRegistry` implements `pixelflow_search`'s `LinkOracle` seam so:
@@ -120,7 +120,7 @@ fn dylib_cost_matrix_round_trips_identically_with_operation_matrix_including_fol
     assert_eq!(
         decoded_cm.to_operation_matrix(),
         expected_matrix,
-        "v1alpha3 CostMatrix must round-trip losslessly with OperationMatrix including fold trips"
+        "v1alpha4 CostMatrix must round-trip losslessly with OperationMatrix including fold trips"
     );
 
     let kref = unit

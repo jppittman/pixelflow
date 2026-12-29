@@ -37,6 +37,8 @@ the consumer's pixel center, recovering p exactly under the address limit.
 Each recipe is closed before it can become a kernel. Substituting its
 inputs back must recover the normalized source. An inner fold remains a
 scope boundary. A shadowed slot cannot justify rewriting a different binder.
+A fold beneath an unresolved derivative has no projection, even when it is
+also read outside it, because a table read cannot be differentiated.
 
 ## Compilation and collapse
 

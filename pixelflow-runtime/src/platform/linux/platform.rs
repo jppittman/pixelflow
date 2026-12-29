@@ -35,6 +35,7 @@ pub struct LinuxOps {
     /// may read it, so it must not be lent (§2, "Release is a fact the OS reports").
     in_flight: Vec<(xshm::ShmSeg, Window)>,
     window: Option<X11Window>,
+    sinks: std::collections::HashMap<WindowId, super::audio::LinuxAudioSink>,
     clock: Option<super::refresh::Clock>,
     observe_refresh: bool,
 }
@@ -74,6 +75,7 @@ impl LinuxOps {
             memory,
             in_flight: Vec::with_capacity(Self::FRAMES),
             window: None,
+            sinks: std::collections::HashMap::new(),
             clock: None,
             observe_refresh: false,
         })
@@ -255,7 +257,17 @@ impl PlatformOps for LinuxOps {
                     }
                 }
             }
-            DisplayMgmt::Destroy { .. } => {
+            DisplayMgmt::Destroy { id } => {
+                if self.sinks.remove(&id).is_some() {
+                    return Ok(());
+                }
+                if self
+                    .window
+                    .as_ref()
+                    .is_none_or(|w| WindowId(w.window) != id)
+                {
+                    return Err(HandlerError::new(format!("X11: {id:?} is not open")));
+                }
                 // Drop the window to close it, then collect every frame still being read: the
                 // sync is the input after which every completion for a put already sent is
                 // queued, and with no window there is no event pump to wait for them.
@@ -274,6 +286,21 @@ impl PlatformOps for LinuxOps {
             }
             // Answered by `PlatformActor` from its keeper; the ops hold no buffer.
             DisplayMgmt::RequestWindow => {}
+            DisplayMgmt::RequestAudioDevices => out.event(DisplayEvent::AudioDevices {
+                devices: super::audio::devices(),
+            }),
+            DisplayMgmt::CreateSink { settings } => {
+                let id = settings.id;
+                if id == WindowId::PRIMARY || self.sinks.contains_key(&id) {
+                    return Err(HandlerError::new(format!("ALSA: {id:?} is already open")));
+                }
+                let audio = super::audio::LinuxAudioSink::open(settings)
+                    .map_err(|e| HandlerError::new(format!("ALSA: CreateSink failed: {e}")))?;
+                out.event(DisplayEvent::SinkCreated {
+                    surface: audio.surface(),
+                });
+                self.sinks.insert(id, audio);
+            }
         }
         Ok(())
     }

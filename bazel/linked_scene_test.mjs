@@ -83,7 +83,9 @@ async function testSurface(dist, reactor, failure) {
     // A fresh instance isolates the counters and the recording GPU bridge.
     const unexpected = () => assert.fail("bindings test entered the application driver");
     imports.scheduler = {request_callback: unexpected};
-    imports.kernel = {ready: unexpected, prepare: unexpected};
+    imports.kernel = Object.fromEntries(
+        ["ready", "prepare", "open_sink", "close_sink", "list_audio_devices"].map(name => [name, unexpected]),
+    );
     imports.display = {ready: unexpected, present: unexpected};
     const modules = new Map();
     const invoke = imports.jit.invoke;

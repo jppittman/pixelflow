@@ -176,6 +176,20 @@ impl EngineCore {
                     scale,
                 }));
             }
+            DisplayEvent::AudioDevices { devices } => {
+                out.app = Some(EngineEvent::Management(
+                    EngineEventManagement::AudioDevices(devices),
+                ));
+            }
+            DisplayEvent::SinkCreated { surface } => {
+                log::debug!(
+                    "SinkCreated: id={}, frames={}, channels={}, rate={}",
+                    surface.id.0,
+                    surface.frame_width,
+                    surface.frame_height,
+                    surface.scale
+                );
+            }
         }
     }
 }
@@ -290,6 +304,15 @@ impl Handler<EngineData, EngineControl, AppManagement> for EngineCore {
                     settings: descriptor,
                 });
             }
+            AppManagement::CreateSink(settings) => {
+                out.driver_mgmt = Some(DisplayMgmt::CreateSink { settings });
+            }
+            AppManagement::RequestAudioDevices => {
+                out.driver_mgmt = Some(DisplayMgmt::RequestAudioDevices);
+            }
+            AppManagement::DestroySink(id) => {
+                out.driver_mgmt = Some(DisplayMgmt::Destroy { id });
+            }
             AppManagement::Quit => out.quit = true,
         }
         Ok(out)
@@ -308,6 +331,7 @@ mod tests {
     //! input produce the right `CoordinatorData` on the `coordinator` port.
 
     use super::*;
+    use crate::api::public::{AudioDevice, SinkDescriptor};
     use crate::display::messages::{Generation, Surface, Window, WindowMeta};
     use crate::input::{Modifiers, MouseButton};
     use std::time::{Duration, Instant};
@@ -449,6 +473,58 @@ mod tests {
             Some(DisplayControl::ToggleFullscreen {
                 id: WindowId::PRIMARY
             })
+        ));
+    }
+
+    #[test]
+    fn audio_sinks_open_and_close_by_message() {
+        const HEADPHONES: WindowId = WindowId(2);
+        let core = EngineCore;
+        let out = core
+            .handle_management(AppManagement::RequestAudioDevices)
+            .unwrap();
+        assert!(matches!(
+            out.driver_mgmt,
+            Some(DisplayMgmt::RequestAudioDevices)
+        ));
+        let offered = AudioDevice {
+            name: "hw:1".into(),
+            label: "Headphones".into(),
+        };
+        let out = core
+            .handle_data(EngineData::FromDriver(DisplayEvent::AudioDevices {
+                devices: vec![offered.clone()],
+            }))
+            .unwrap();
+        let Some(EngineEvent::Management(EngineEventManagement::AudioDevices(devices))) = out.app
+        else {
+            panic!("the application was not told its devices");
+        };
+        assert_eq!(devices, [offered]);
+        assert_eq!(devices[0].label(), "Headphones");
+        assert!(!format!("{devices:?}").contains("hw:1"));
+
+        let scene = std::sync::Arc::new(crate::audio::AudioScene::default());
+        let out = core
+            .handle_management(AppManagement::CreateSink(SinkDescriptor {
+                id: HEADPHONES,
+                device: devices.first().cloned(),
+                scene: scene.clone(),
+            }))
+            .unwrap();
+        let Some(DisplayMgmt::CreateSink { settings }) = out.driver_mgmt else {
+            panic!("the driver was not asked to open the sink");
+        };
+        assert_eq!(settings.id, HEADPHONES);
+        assert_eq!(settings.device.as_ref(), devices.first());
+        assert!(std::sync::Arc::ptr_eq(&settings.scene, &scene));
+
+        let out = core
+            .handle_management(AppManagement::DestroySink(HEADPHONES))
+            .unwrap();
+        assert!(matches!(
+            out.driver_mgmt,
+            Some(DisplayMgmt::Destroy { id: HEADPHONES })
         ));
     }
 

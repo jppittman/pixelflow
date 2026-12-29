@@ -16,7 +16,6 @@ use game::PARAMETERS;
 use pixelflow_core::{Lattice, Uniform};
 use pixelflow_graphics::render::scene::{SceneLattice, SceneProgram};
 use pixelflow_graphics::scene3d::Rgba;
-use pixelflow_runtime::audio::AudioScene;
 use pixelflow_runtime::{EngineConfig, EngineTroupe, WindowConfig, WindowDescriptor};
 
 const SIZE: [u32; 2] = [960, 540];
@@ -53,8 +52,7 @@ fn compile(extent: [u32; 2]) -> Shader<impl SceneProgram<PARAMETERS>> {
 #[unsafe(no_mangle)]
 pub extern "C" fn start() {
     let [width, height] = SIZE;
-    let mut audio = AudioScene::default();
-    let playback = sound::windows(&mut audio).expect("start audio");
+    let (audio, playback) = sound::mix();
     let audio = audio.with_image(include_bytes!(concat!(
         env!("PIXELFLOW_BUILD"),
         "/audio.pfl"
@@ -75,9 +73,12 @@ pub extern "C" fn start() {
         resizable: false,
         ..Default::default()
     };
-    let _handle = troupe
+    let engine = troupe
         .engine_handle()
         .register_transducer(draw::application(Some(playback), compile), window)
         .expect("register Foldlight");
-    troupe.play_with_audio(audio).expect("play Foldlight");
+    engine
+        .send(actor_scheduler::Message::Management(sound::speakers(audio)))
+        .expect("open Foldlight speakers");
+    troupe.play().expect("play Foldlight");
 }

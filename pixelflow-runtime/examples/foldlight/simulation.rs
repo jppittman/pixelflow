@@ -2,41 +2,34 @@
 use super::game::{Bend, Game, LIT, Lighting, STEP};
 use actor_scheduler::{HandlerError, mealy::Transducer};
 use pixelflow_runtime::api::public::{EngineEvent, EngineEventData, EngineEventManagement};
-use pixelflow_runtime::audio::{AudioScene, AudioWindow, Sound};
+use pixelflow_runtime::audio::Start;
 use pixelflow_runtime::display::messages::Generation;
 use pixelflow_runtime::input::KeySymbol;
 use std::time::Instant;
 
 pub struct Audio {
-    effects: AudioWindow,
-    jump: Sound,
-    music: AudioWindow,
-    theme: Sound,
+    pub(super) jump: Start,
+    pub(super) music: Start,
     muted: bool,
 }
 
 impl Audio {
-    pub(super) fn new(
-        scene: &mut AudioScene,
-        jump: Sound,
-        theme: Sound,
-    ) -> Result<Self, HandlerError> {
-        let music = scene.window();
-        music.present(theme)?;
-        Ok(Self {
-            effects: scene.window(),
+    pub(super) fn new(jump: Start, music: Start) -> Self {
+        music.play();
+        Self {
             jump,
             music,
-            theme,
             muted: false,
-        })
+        }
     }
 
-    fn toggle_music(&mut self) -> Result<(), HandlerError> {
-        self.music
-            .present(if self.muted { self.theme } else { Sound::ZERO })?;
+    fn toggle_music(&mut self) {
+        if self.muted {
+            self.music.play();
+        } else {
+            self.music.stop();
+        }
         self.muted = !self.muted;
-        Ok(())
     }
 }
 
@@ -66,34 +59,32 @@ impl Simulation {
         }
     }
 
-    pub(super) fn key(&mut self, key: KeySymbol) -> Result<(), HandlerError> {
+    pub(super) fn key(&mut self, key: KeySymbol) {
         let g = &mut self.game;
         match key {
             KeySymbol::Char('m' | 'M') => {
                 if let Some(audio) = &mut self.audio {
-                    audio.toggle_music()?;
+                    audio.toggle_music();
                 }
             }
             KeySymbol::Char('l' | 'L') => self.lighting.environment = !self.lighting.environment,
             KeySymbol::Char('o' | 'O') => self.lighting.occlusion = !self.lighting.occlusion,
-            KeySymbol::Left | KeySymbol::Char('a' | 'A') => return self.hop(-1),
-            KeySymbol::Right | KeySymbol::Char('d' | 'D') => return self.hop(1),
+            KeySymbol::Left | KeySymbol::Char('a' | 'A') => self.hop(-1),
+            KeySymbol::Right | KeySymbol::Char('d' | 'D') => self.hop(1),
             KeySymbol::Up | KeySymbol::Char('w' | 'W') => g.bend = Bend::Up,
             KeySymbol::Down | KeySymbol::Char('s' | 'S') => g.bend = Bend::Down,
             KeySymbol::Char(' ' | 'f' | 'F') => g.bend = Bend::Flat,
             KeySymbol::Char('r' | 'R') => *g = Game::new(if g.won() { 0 } else { g.room }),
             _ => {}
         }
-        Ok(())
     }
-    fn hop(&mut self, direction: isize) -> Result<(), HandlerError> {
+    fn hop(&mut self, direction: isize) {
         if !self.game.hop(direction) {
-            return Ok(());
+            return;
         }
         if let Some(audio) = &self.audio {
-            audio.effects.present(audio.jump)?;
+            audio.jump.play();
         }
-        Ok(())
     }
     fn advance(&mut self, time: Instant) {
         if let Some(last) = self.last.replace(time) {
@@ -111,7 +102,7 @@ impl Transducer for Simulation {
     type Output = Option<Snapshot>;
     fn step(&mut self, event: Self::Input) -> Result<Self::Output, HandlerError> {
         match event {
-            EngineEvent::Management(EngineEventManagement::KeyDown { key, .. }) => self.key(key)?,
+            EngineEvent::Management(EngineEventManagement::KeyDown { key, .. }) => self.key(key),
             EngineEvent::Data(EngineEventData::RequestFrame {
                 timestamp, target, ..
             }) => {
