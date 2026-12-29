@@ -30,11 +30,6 @@ pixelflow_compiler::kernel! {
         (b as f32) * INV_255
     }
 
-    /// Quantize a normalized `[0, 1]` channel to `[0, 255]` within half a step.
-    pub fn channel_to_byte(c: Channel) -> Real where abs_error <= 1 / 2 {
-        c * 255.0
-    }
-
     fn byte(value: f32) -> u32 {
         (value * 255.0).clamp(0.0, 255.0).trunc_to_int()
     }
@@ -45,17 +40,10 @@ pixelflow_compiler::kernel! {
     }
 }
 
-/// Nearest-even half-step quantization from a normalized [`Channel`] in `[0, 1]`
-/// to an 8-bit [`Byte`] in `0..=255` (`|q - c * 255| <= 0.5`).
-#[inline]
-#[must_use]
-pub fn quantize_nearest_even(c: Channel) -> Byte {
-    Byte::of((c.get() * 255.0).round_ties_even() as u8)
-}
-
-/// Truncating framebuffer quantization from a normalized [`Channel`] in `[0, 1]`
-/// to an 8-bit [`Byte`] in `0..=255`. This is the intentional framebuffer
-/// compatibility contract shared by [`ColorCube`] and [`Pixel::from_rgba`].
+/// The one quantization of a normalized [`Channel`] to a [`Byte`]: scale by
+/// 255 and truncate, so `0.25` is `63`. [`ColorCube`] is the same policy in
+/// the kernel (`byte`), and [`Pixel::from_rgba`] reads this one; a test bakes
+/// both and compares the words.
 #[inline]
 #[must_use]
 pub fn quantize_truncating(c: Channel) -> Byte {
@@ -529,10 +517,8 @@ mod tests {
         let baked = row::<Rgba8>(&color);
         assert_eq!(baked[0], [0x12, 0x34, 0x56, 0x78]);
 
-        // Certified channel_from_byte / channel_to_byte kernels stay within half an 8-bit step.
+        // The certified `channel_from_byte` kernel stays within its bound.
         let c = Lattice::eval_at(&channel_from_byte(Byte::of(128)), 0.0, 0.0);
         assert!((c - 128.0 / 255.0).abs() <= 1.0 / 510.0);
-        let q = Lattice::eval_at(&channel_to_byte(Channel::of(c)), 0.0, 0.0);
-        assert!((q - 128.0).abs() <= 0.5);
     }
 }

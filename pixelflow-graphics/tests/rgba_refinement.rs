@@ -1,10 +1,9 @@
 //! Integration tests for `pixelflow-graphics`'s refined RGBA primitives
-//! (`Channel`, `Byte`, `RgbaBytes`, `channel_from_byte`, `channel_to_byte`).
+//! (`Channel`, `Byte`, `RgbaBytes`, `channel_from_byte`).
 
 use pixelflow_core::{Bits, Cost, Kernel, Lattice, contraction, inner_product};
 use pixelflow_graphics::colors::{
-    Byte, Channel, Rgba, RgbaBytes, channel_from_byte, channel_to_byte, normalize_byte,
-    quantize_nearest_even, quantize_truncating,
+    Byte, Channel, Rgba, RgbaBytes, channel_from_byte, normalize_byte, quantize_truncating,
 };
 use pixelflow_graphics::{Bgra8, Pixel, Rgba8};
 
@@ -36,25 +35,18 @@ fn certified_channel_conversions_accept_named_types_and_round_trip_all_256() {
             (c - expected).abs() <= 1.0 / 510.0,
             "channel_from_byte({b}) = {c}, expected {expected}"
         );
-        let chan = Channel::clamp(c);
-        let q = Lattice::eval_at(&channel_to_byte(chan), 0.0, 0.0);
-        assert!(
-            (q - f32::from(b)).abs() <= 0.5,
-            "channel_to_byte({c}) = {q}, expected {b}"
-        );
-        assert_eq!(quantize_nearest_even(normalize_byte(byte)), byte);
+        // The kernel's own result is a channel with no clamp to restore it,
+        // and it quantizes back to the byte it came from.
+        assert!((0.0..=1.0).contains(&c), "channel_from_byte({b}) = {c}");
+        assert_eq!(quantize_truncating(Channel::of(c)), byte);
         assert_eq!(quantize_truncating(normalize_byte(byte)), byte);
     }
 }
 
 #[test]
-fn rgba_and_bgra_packing_agree_on_off_grid_and_policies_are_distinct() {
-    // Distinct named policies on off-grid 0.25 (63.75) and half-integer ties:
+fn rgba_and_bgra_packing_agree_with_the_host_off_the_grid() {
+    // One policy: off the grid, 0.25 (63.75) truncates.
     assert_eq!(quantize_truncating(Channel::of(0.25)), Byte::of(63));
-    assert_eq!(quantize_nearest_even(Channel::of(0.25)), Byte::of(64));
-    assert_eq!(quantize_nearest_even(Channel::of(0.5 / 255.0)), Byte::of(0));
-    assert_eq!(quantize_nearest_even(Channel::of(1.5 / 255.0)), Byte::of(2));
-    assert_eq!(quantize_nearest_even(Channel::of(2.5 / 255.0)), Byte::of(2));
 
     // Framebuffer compatibility contract: ColorCube and Pixel::from_rgba both
     // use `quantize_truncating` and agree bit-for-bit on RGBA and BGRA.
