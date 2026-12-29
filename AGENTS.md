@@ -212,7 +212,7 @@ copy is a future divergence.
 
 ## Workspace Structure
 
-Cargo workspace with 17 member crates:
+Cargo workspace with 16 member crates:
 
 | Crate | Purpose |
 |-------|---------|
