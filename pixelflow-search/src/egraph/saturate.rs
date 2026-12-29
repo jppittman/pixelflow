@@ -213,6 +213,12 @@ pub const APPLICATIONS_PER_CLASS: u64 = 40;
 /// applications give the 30 s / 120 s / 300 s it tabulates).
 const SAFETY_CEILING_PER_APPLICATION: std::time::Duration = std::time::Duration::from_micros(1_500);
 
+/// Minimum wall-clock safety ceiling for tiny application budgets, so a single
+/// OS scheduling preemption or debug-mode call overhead cannot trip the
+/// assertion. Matches [`SaturationConfig::compatibility`]; all production
+/// presets (30 s / 120 s / 300 s) stay well above it.
+const SAFETY_CEILING_FLOOR: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// How many e-classes the classical cap grants per e-class the input
 /// **inserts** to — the hash-consed size the e-graph actually holds, which
 /// is what the first round of rewrites multiplies. Calibrated on the
@@ -452,7 +458,8 @@ impl Exploration {
             max_applications: u64::from(count),
             safety_ceiling: SAFETY_CEILING_PER_APPLICATION
                 .checked_mul(count)
-                .expect("a safety ceiling fits a Duration"),
+                .expect("a safety ceiling fits a Duration")
+                .max(SAFETY_CEILING_FLOOR),
         }
     }
 
@@ -568,5 +575,18 @@ mod tests {
         };
 
         assert!((result.growth_ratio() - 1.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn tiny_application_budget_uses_safety_ceiling_floor() {
+        let mut exploration = Exploration::default();
+        exploration.applications = allowance::Weights {
+            fixed: 1,
+            ..allowance::Weights::ZERO
+        };
+        let eval = Evaluator::default();
+        let (_name, cfg) = exploration.preset(InputSize { classes: 1 }, &eval);
+        assert_eq!(cfg.max_applications, 1);
+        assert_eq!(cfg.safety_ceiling, SAFETY_CEILING_FLOOR);
     }
 }
