@@ -407,3 +407,30 @@ mod bound_rows {
         }
     }
 }
+
+#[test]
+fn scene_tables_are_declared_once_and_snapshotted_per_frame() {
+    use pixelflow_core::{DiscreteParam, Lattice};
+    use pixelflow_graphics::render::{Frame, color::PlatformPixel, scene::SceneField};
+    use std::sync::Arc;
+
+    let grid = Lattice::new([16, 2]);
+    let ink = DiscreteParam::new([2, 1]);
+    let other = DiscreteParam::new([2, 1]);
+    let field = SceneField {
+        color: &Rgba::new(ink.nearest(), 0., 0., 1.),
+        params: [],
+        sampling: None,
+    };
+    for args in [&[][..], &[ink, ink], &[other]] {
+        assert!(field.compile_with_inputs(&grid, args).is_err());
+    }
+    let mut scene = field.compile_with_inputs(&grid, &[ink]).unwrap();
+    let mut pixels = Frame::<PlatformPixel>::new(16, 2);
+    let black = scene.bind_with_inputs([], &[Arc::new(vec![0.; 2])]);
+    let red = scene.bind_with_inputs([], &[Arc::new(vec![1.; 2])]);
+    for (frame, r) in [(red, 255), (black, 0)] {
+        frame.render(&mut pixels, 1);
+        assert!(pixels.as_slice().iter().all(|pixel| pixel.r() == r));
+    }
+}

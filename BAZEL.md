@@ -143,6 +143,23 @@ crate retains its library. Use `landmark::link()?` for an independent instance. 
 their original slots when binding each frame. Only the clock changes
 between frames in this example.
 
+For changing images or text, declare one `DiscreteParam` per plane and
+sample it in the field. Supply the parameters to `export_with_inputs`
+(or `scene_build::write_with_inputs`) in the order the application will use.
+At playback, `scene.bind_with_inputs(values, &planes)` takes one
+`Arc<Vec<f32>>` per parameter in that order. Each plane is row-major with
+the declared extent. Queued frames retain their snapshots, so a new label
+can replace its own plane while sharing the others. Changing the samples
+does not change the schedule. The source equivalent is
+`field.compile_with_inputs(&lattice, &params)`. See the
+[fixture](bazel/scene_export.rs) for a scene mixing two inputs, a captured
+texture, a clock and a scheduled reduction.
+
+For a family of related scalar passes, `scene_build::sample_library` shares
+the executable image across variants. Call `link_at(index, &grid, &fields)`
+to restore just the chosen variant. A pass can take the subset of snapshots
+it reads from a shared frame using `pass.project_inputs(&frame)`.
+
 For one known resolution use `Geometry::Fixed([960, 540])`. This captures
 the ordinary scene compiler's result and rejects any other resolution.
 

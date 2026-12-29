@@ -771,6 +771,32 @@ impl Manifold {
         }
     }
 
+    /// Only slots without a capture or a cache producer need frame snapshots.
+    pub(crate) fn open_inputs(&self) -> impl Iterator<Item = &BufferDecl> {
+        let fixed = self
+            .cache
+            .as_deref()
+            .map_or(&self.codes.captured[..], cache::Resident::fixed);
+        self.codes
+            .slots
+            .iter()
+            .zip(fixed)
+            .filter_map(|(decl, base)| base.is_none().then_some(decl))
+    }
+
+    /// Select the snapshots read by this pass from a shared frame.
+    /// A channel or schedule variant can omit inputs read by its siblings.
+    /// Binding still requires exactly one value per open parameter.
+    pub fn project_inputs<'a>(
+        &'a self,
+        inputs: &'a [DiscreteArgument],
+    ) -> impl Iterator<Item = DiscreteArgument> + 'a {
+        inputs
+            .iter()
+            .filter(|arg| self.open_inputs().any(|slot| arg.param.matches(slot)))
+            .cloned()
+    }
+
     /// Apply discrete arguments and keep this program available for other calls.
     #[must_use]
     pub fn with_inputs(&self, values: &[DiscreteArgument]) -> Self {

@@ -381,6 +381,44 @@ test("pf_wg_caps returns 0 gracefully when adapter is unavailable and pf_wg_link
     assert.match(readCString(memory, 512, 256), /WebGPU adapter unavailable/);
 });
 
+test("surface draws update only changed frame tables while keeping captures and the pipeline", async t => {
+    const {gpu, records} = mockWebGpu();
+    installWebGpuGlobals(t, gpu);
+    const memory = new WebAssembly.Memory({initial: 1, maximum: 1, shared: true});
+    const {bridge} = createWebGpuBridge({
+        width: 8, height: 4, getMemory: () => memory, browserInput: false,
+        fail(err) { throw err; },
+    });
+    const srcLen = writeCString(memory, 128, "// surface");
+    const msg = 512;
+    const captured = 1024, first = 1100, second = 1200, updates = 1300;
+    new Float32Array(memory.buffer, captured, 2).set([42, 43]);
+    new Float32Array(memory.buffer, first, 3).set([1, 2, 3]);
+    new Float32Array(memory.buffer, second, 1).set([4]);
+    const handle = await bridge.pf_wg_link(KIND_SURFACE, 128, srcLen, captured, 2, 0, msg, 256, 4);
+    assert.ok(handle);
+    const draw = (...words) => {
+        new Uint32Array(memory.buffer, updates, words.length).set(words);
+        return bridge.pf_wg_render(handle, 8, 4, 0, 0, 0, 0, msg, 256, updates, words.length / 3);
+    };
+    assert.equal(await draw(0, first, 3, 3, second, 1), 1);
+    const table = records.bindGroups[0].entries[1].resource.buffer;
+    const values = new Float32Array(table.data.buffer);
+    assert.deepEqual([...values], [42, 43, 1, 2, 3, 4]);
+    new Float32Array(memory.buffer, second, 1).set([5]);
+    assert.equal(await draw(3, second, 1), 1);
+    assert.equal(await draw(), 1);
+    assert.deepEqual([...values], [42, 43, 1, 2, 3, 5]);
+    assert.deepEqual(records.writes.map(w => [w.offset, w.byteLength]), [[0, 8], [8, 12], [20, 4], [20, 4]]);
+    assert.equal(records.bindGroups.length, 1);
+    assert.equal(records.bindGroupLayouts.length, 1);
+    assert.equal(await draw(3, first, 3), 0);
+    assert.match(readCString(memory, msg, 256), /invalid WebGPU frame table update/);
+    assert.equal(records.draws, 3);
+    bridge.pf_wg_release(handle);
+    assert.equal(table.destroyed, true);
+});
+
 test("fragment and compute pipelines bind uniform args with 16-byte vec4f padding and support storage fallback", async t => {
     const {gpu, records} = mockWebGpu({maxStorageBuffersPerShaderStage: 12});
     installWebGpuGlobals(t, gpu);

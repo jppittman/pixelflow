@@ -6,7 +6,12 @@ pub(crate) struct Image;
 pub(crate) struct Submission;
 
 impl Image {
-    pub(crate) fn bind(&self, _: [u32; 2], _: &[f32]) -> Submission {
+    pub(crate) fn bind(
+        &self,
+        _: [u32; 2],
+        _: &[f32],
+        _: &[pixelflow_core::DiscreteArgument],
+    ) -> Submission {
         Submission
     }
 }

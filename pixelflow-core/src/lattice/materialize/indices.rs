@@ -374,8 +374,23 @@ impl Tables {
             }
         }
     }
-    pub(crate) fn inputs(&self) -> Vec<DiscreteParam> {
-        self.0.iter().map(|p| p.input).collect()
+
+    /// Supply the residual's live arguments alongside its projected tables.
+    /// A variant may discard an argument used by another variant.
+    ///
+    /// # Panics
+    /// Fails if a producer rejects its arguments. The residual checks for
+    /// missing or duplicate snapshots when applying the returned bindings.
+    #[must_use]
+    pub fn bind_with_inputs(
+        &mut self,
+        values: &[f32],
+        residual: &Manifold,
+        inputs: &[DiscreteArgument],
+    ) -> Vec<DiscreteArgument> {
+        let mut bound = self.bind(values);
+        bound.extend(residual.project_inputs(inputs));
+        bound
     }
 
     /// Fill each demanded table once. Earlier frames keep their snapshots.

@@ -26,7 +26,28 @@ pub enum Geometry {
     Adaptive(Viewport),
 }
 
-const FORMAT: usize = 0x50465302;
+const FORMAT: usize = 0x50465305;
+
+// Only the slot order and shape survive the build. Each link mints fresh
+// identities shared by all variants and regions of that schedule.
+fn write_inputs(w: &mut Archive) {
+    w.word(w.inputs().len());
+    for i in 0..w.inputs().len() {
+        for side in w.inputs()[i].extent() {
+            w.word(side as usize);
+        }
+    }
+}
+
+fn read_inputs(r: &mut Loader<'_>) -> Vec<DiscreteParam> {
+    (0..r.word())
+        .map(|_| {
+            let size =
+                std::array::from_fn(|_| u32::try_from(r.word()).expect("invalid scene grid"));
+            DiscreteParam::new(size)
+        })
+        .collect()
+}
 
 /// A closed set of linked CPU schedules for one scene and target.
 pub struct SceneLibrary<const N: usize> {
@@ -50,6 +71,7 @@ impl<const N: usize> CpuScene<N> {
             "re-archive the original field, not a bound schedule"
         );
         w.word(FORMAT);
+        write_inputs(w);
         w.word(N);
         for p in self.params {
             let d = p.decl();
@@ -161,6 +183,8 @@ impl<const N: usize> SceneLibrary<N> {
         // SAFETY: link checked the contract for this immutable pair.
         let mut r = unsafe { Loader::new(data, &self.tables, &*self.link) };
         assert_eq!(r.word(), FORMAT, "incompatible scene version");
+        let inputs = read_inputs(&mut r);
+        let mut r = r.with_inputs(&inputs);
         assert_eq!(r.word(), N, "scene arity mismatch");
         let params = std::array::from_fn(|_| Uniform::new(f32::from_bits(r.word() as u32)));
         let guard = r.word().checked_sub(1).map(|i| {
@@ -186,6 +210,7 @@ impl<const N: usize> SceneLibrary<N> {
         let temporal = guard.map(|g| (g, get()));
         r.finish();
         Ok(CpuScene {
+            inputs,
             schedule: Schedule { general, temporal },
             params,
             pinned,

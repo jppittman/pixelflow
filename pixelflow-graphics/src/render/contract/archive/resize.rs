@@ -7,7 +7,7 @@ use pixelflow_core::{
     lattice::manifold::{PageGrid, SpanSource, archive::SpanPlan},
 };
 
-pub(super) const MAGIC: u32 = 0x50465304;
+pub(super) const MAGIC: u32 = 0x50465306;
 
 /// The authored reference extent and its mapping to an arbitrary drawable.
 #[derive(Clone, Copy, Debug)]
@@ -78,6 +78,7 @@ impl<const N: usize> CpuField<'_, N> {
             .collect::<Result<Vec<_>, _>>()?;
         archive.try_layout(|archive| {
             archive.word(MAGIC as usize);
+            write_inputs(archive);
             archive.word(N);
             for n in size {
                 archive.word(n as usize);
@@ -169,6 +170,7 @@ impl Viewport {
 }
 
 pub(super) struct Resize<const N: usize> {
+    inputs: Vec<DiscreteParam>,
     params: [Uniform; N],
     camera: [Uniform; 3],
     viewport: Viewport,
@@ -183,6 +185,8 @@ impl<const N: usize> Resize<N> {
         size: [u32; 2],
         guard: Option<BindingGuard>,
     ) -> Self {
+        let inputs = read_inputs(&mut reader);
+        let mut reader = reader.with_inputs(&inputs);
         assert_eq!(reader.word(), N, "frame input arity");
         assert!(!size.contains(&0));
         for n in size {
@@ -209,6 +213,7 @@ impl<const N: usize> Resize<N> {
         counts.dedup();
         assert!(counts.iter().all(|&i| i < N), "viewport in trip count");
         Self {
+            inputs,
             params,
             camera,
             viewport,
@@ -295,6 +300,7 @@ impl<const N: usize> Resize<N> {
             None => None,
         };
         Ok(CpuScene {
+            inputs: self.inputs.clone(),
             schedule: Schedule { general, temporal },
             params,
             pinned,

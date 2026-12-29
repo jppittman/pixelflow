@@ -1,6 +1,8 @@
 //! Binding and presentation contract shared by native and browser targets.
 use super::{Pixel, scene::Scene};
+use pixelflow_core::DiscreteParam;
 use pixelflow_core::lattice::materialize::{Domains, SearchModel, Tables, configured_frame_model};
+use std::sync::Arc;
 
 /// Rebind a compiled scene without changing its lattice.
 pub trait SceneProgram<const N: usize> {
@@ -94,6 +96,7 @@ impl Program {
 
 /// CPU scene compiled for the platform pixel layout.
 pub struct CpuScene<const N: usize> {
+    inputs: Vec<DiscreteParam>,
     schedule: super::packed::Schedule<Program>,
     params: [pixelflow_core::Uniform; N],
     pinned: Vec<(usize, u32)>,
@@ -200,6 +203,7 @@ impl<const N: usize> CpuScene<N> {
         )?;
         Ok(Self {
             schedule,
+            inputs: Vec::new(),
             params,
             pinned: Vec::new(),
             surface: Default::default(),
@@ -277,6 +281,24 @@ fn lattice_plane_preserves_signed_words_and_centered_coordinates_through_the_tai
 
 impl<const N: usize> SceneProgram<N> for CpuScene<N> {
     fn bind(&mut self, values: [f32; N]) -> Scene {
+        self.bind_with_inputs(values, &[])
+    }
+}
+
+impl<const N: usize> CpuScene<N> {
+    /// Bind the frame's scalar arguments and row-major tables in export order.
+    /// A queued frame owns its snapshots even when this schedule is reused.
+    ///
+    /// # Panics
+    /// Rejects missing, extra or incorrectly sized tables and changed loop counts.
+    pub fn bind_with_inputs(&mut self, values: [f32; N], tables: &[Arc<Vec<f32>>]) -> Scene {
+        assert_eq!(tables.len(), self.inputs.len(), "scene table count");
+        let inputs: Vec<_> = self
+            .inputs
+            .iter()
+            .zip(tables)
+            .map(|(param, data)| param.snapshot(Arc::clone(data)))
+            .collect();
         for &(i, bits) in &self.pinned {
             assert_eq!(
                 values[i].to_bits(),
@@ -302,7 +324,11 @@ impl<const N: usize> SceneProgram<N> for CpuScene<N> {
             };
             page.packed
                 .program
-                .with_inputs(&page.tables.bind(values))
+                .with_inputs(
+                    &page
+                        .tables
+                        .bind_with_inputs(values, &page.packed.program, &inputs),
+                )
                 .with_uniforms(&page.block)
         };
         let shifts = program.pages[0].packed.shifts;
@@ -318,7 +344,7 @@ impl<const N: usize> SceneProgram<N> for CpuScene<N> {
         super::packed::PackedFrame::from_bound(
             frame,
             shifts,
-            self.surface.bind(program.extent, &values),
+            self.surface.bind(program.extent, &values, &inputs),
         )
         .into()
     }

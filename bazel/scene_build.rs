@@ -19,6 +19,18 @@ pub fn write<const N: usize>(
     field: SceneField<'_, N>,
     geometry: Geometry,
 ) -> Result<(), Box<dyn Error>> {
+    write_with_inputs(field, geometry, &[])
+}
+
+/// Bake the field with discrete arguments in the order supplied at frame binding.
+///
+/// # Errors
+/// Propagates invalid declarations, compilation errors and output errors.
+pub fn write_with_inputs<const N: usize>(
+    field: SceneField<'_, N>,
+    geometry: Geometry,
+    inputs: &[pixelflow_core::DiscreteParam],
+) -> Result<(), Box<dyn Error>> {
     let path = PathBuf::from(
         env::args_os()
             .nth(1)
@@ -27,7 +39,11 @@ pub fn write<const N: usize>(
     if path.file_name() != Some("scene.rs".as_ref()) {
         return Err("expected scene.rs output path".into());
     }
-    field.export(geometry, path.parent().ok_or("missing output directory")?)
+    field.export_with_inputs(
+        geometry,
+        path.parent().ok_or("missing output directory")?,
+        inputs,
+    )
 }
 
 /// Dispatch one output of `pixelflow_application` to the application builder.
@@ -61,13 +77,34 @@ pub fn pixels<const N: usize>(
     grid: &pixelflow_core::Lattice,
     fields: &[pixelflow_core::Kernel; N],
 ) -> std::io::Result<()> {
+    sample_library(directory, grid, [fields.clone()])
+}
+
+/// Seal related sample programs with one shared dictionary of executable
+/// code. Entries are linked on first use with their own argument identities.
+///
+/// # Errors
+/// Propagates target linking and file errors.
+pub fn sample_library<const N: usize>(
+    directory: &Path,
+    grid: &pixelflow_core::Lattice,
+    variants: impl IntoIterator<Item = [pixelflow_core::Kernel; N]>,
+) -> io::Result<()> {
     library(
         directory,
         include_bytes!("sample_library.rs"),
         |archive, source, data| {
-            archive.samples(grid, fields);
-            data.write_all(&archive.take_layout())?;
-            writeln!(source, "const PASSES: usize = {N};")
+            writeln!(source, "const PASSES: usize = {N};")?;
+            writeln!(source, "const OFFSETS: &[usize] = &[0,")?;
+            let mut offset = 0;
+            for fields in variants {
+                archive.samples(grid, &fields);
+                let layout = archive.take_layout();
+                data.write_all(&layout)?;
+                offset += layout.len();
+                writeln!(source, "{offset},")?;
+            }
+            writeln!(source, "];")
         },
     )
 }

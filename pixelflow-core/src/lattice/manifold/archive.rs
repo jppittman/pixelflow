@@ -3,7 +3,7 @@
 //! Equal code can serve many distinct captures, including closed strips.
 mod samples;
 pub use super::spans::SpanPlan;
-use super::{Kernel, Manifold, SourceProgram, Vec, jit_cache, term};
+use super::{DiscreteParam, Kernel, Manifold, SourceProgram, Vec, jit_cache, term};
 use crate::lattice::materialize::domain::Gate;
 use alloc::{collections::BTreeMap, sync::Arc};
 pub use pixelflow_codegen::emit::CompiledKernel;
@@ -17,8 +17,32 @@ pub struct Archive {
     text: BTreeMap<Vec<u8>, usize>,
     calls: Option<Vec<Call>>,
     tables: BTreeMap<Vec<u32>, usize>,
+    inputs: Vec<DiscreteParam>,
 }
+fn checked_inputs(inputs: &[DiscreteParam]) -> Vec<DiscreteParam> {
+    for (i, input) in inputs.iter().enumerate() {
+        assert!(!inputs[..i].contains(input), "duplicate scene input");
+    }
+    inputs.to_vec()
+}
+
 impl Archive {
+    /// Declare the order of the changing tables shared by all variants.
+    /// The caller supplies their samples when binding a frame.
+    ///
+    /// # Panics
+    /// Rejects duplicate inputs or an unfinished layout.
+    pub fn set_inputs(&mut self, inputs: &[DiscreteParam]) {
+        assert!(self.data.is_empty(), "unfinished scene layout");
+        self.inputs = checked_inputs(inputs);
+    }
+
+    /// The scene's discrete arguments in binding order.
+    #[must_use]
+    pub fn inputs(&self) -> &[DiscreteParam] {
+        &self.inputs
+    }
+
     /// Record per-use linker contracts alongside a closed plan. The returned
     /// layout indexes calls, while the object interns identical text independently.
     ///
@@ -199,6 +223,7 @@ impl Archive {
 pub struct Loader<'a> {
     data: &'a [u8],
     tables: &'a [Arc<[f32]>],
+    inputs: Vec<DiscreteParam>,
     link: &'a dyn Fn(usize, usize) -> CompiledKernel,
 }
 impl<'a> Loader<'a> {
@@ -210,8 +235,30 @@ impl<'a> Loader<'a> {
         tables: &'a [Arc<[f32]>],
         link: &'a dyn Fn(usize, usize) -> CompiledKernel,
     ) -> Self {
-        Self { data, tables, link }
+        Self {
+            data,
+            tables,
+            link,
+            inputs: Vec::new(),
+        }
     }
+
+    /// Bind the application's table identities in the order declared by
+    /// [Archive::set_inputs]. Each loaded reader checks its original extent.
+    ///
+    /// # Panics
+    /// Rejects duplicate inputs.
+    #[must_use]
+    pub fn with_inputs(mut self, inputs: &[DiscreteParam]) -> Self {
+        self.inputs = checked_inputs(inputs);
+        self
+    }
+
+    pub(super) fn input(&mut self) -> DiscreteParam {
+        let slot = self.word();
+        *self.inputs.get(slot).expect("missing scene input")
+    }
+
     /// Decode immutable input tables once per linked family.
     #[must_use]
     pub fn tables(mut bytes: &[u8]) -> Vec<Arc<[f32]>> {

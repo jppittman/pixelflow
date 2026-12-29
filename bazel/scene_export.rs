@@ -1,5 +1,5 @@
-//! A clock bound per frame and a reduction bound per schedule.
-use pixelflow_core::{DiscreteManifold, Kernel, Uniform};
+//! Frame tables and a clock bound per frame, a reduction bound per schedule.
+use pixelflow_core::{DiscreteManifold, DiscreteParam, Kernel, Uniform};
 use pixelflow_graphics::{
     colors::Rgba,
     render::scene::{SceneField, Viewport},
@@ -14,9 +14,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Kernel::x().add(i)
     });
     let ramp = DiscreteManifold::new(vec![1., 0.5, 0.25, 0.125], 4, 1);
+    let ink = DiscreteParam::new([4, 1]);
+    let mask = DiscreteParam::new([1, 2]);
     let color = Rgba::new(
         sum.mul(&Kernel::constant(1. / 1024.)),
-        clock.kernel().mul(&ramp.kernel()),
+        ink.nearest()
+            .add(&clock.kernel().mul(&ramp.kernel()).mul(&mask.nearest())),
         Kernel::y().mul(&Kernel::constant(1. / 32.)),
         1.,
     );
@@ -31,5 +34,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Geometry::Adaptive(Viewport::Pixels(size))
     };
-    scene_build::write(field, geometry)
+    // Export order deliberately differs from the order the shader reads.
+    scene_build::write_with_inputs(field, geometry, &[mask, ink])
 }

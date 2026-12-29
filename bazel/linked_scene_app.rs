@@ -1,19 +1,19 @@
 //! Exercise the normal application entry and render driver in the packaged reactor.
 mod linked_scene_test;
 
-use pixelflow_graphics::render::scene::{Scene, SceneProgram};
+use pixelflow_graphics::render::scene::{CpuScene, Scene};
 use pixelflow_runtime::{
     EngineConfig, EngineEvent, EngineEventData, EngineTroupe, WindowConfig, WindowDescriptor,
     actor::{HandlerError, mealy::Transducer},
     config::PerformanceConfig,
 };
 
-struct App<P> {
-    program: P,
+struct App {
+    program: CpuScene<2>,
     clock: f32,
 }
 
-impl<P: SceneProgram<2>> Transducer for App<P> {
+impl Transducer for App {
     type Input = EngineEvent;
     type Output = Option<Scene>;
 
@@ -21,7 +21,8 @@ impl<P: SceneProgram<2>> Transducer for App<P> {
         let EngineEvent::Data(EngineEventData::RequestFrame { .. }) = event else {
             return Ok(None);
         };
-        let frame = self.program.bind([4., self.clock]);
+        let tables = linked_scene_test::tables(if self.clock == 0. { 0.125 } else { 0.5 });
+        let frame = self.program.bind_with_inputs([4., self.clock], &tables);
         self.clock = 1. - self.clock;
         Ok(Some(frame))
     }
