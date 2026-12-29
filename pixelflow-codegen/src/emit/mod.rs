@@ -1041,41 +1041,13 @@ pub(crate) fn vector_bytes(isa: Isa) -> usize {
     }
 }
 
-/// Allocatable vector registers in `isa`'s backend.
-#[must_use]
-fn vector_registers(isa: Isa) -> usize {
-    match isa {
-        Isa::Avx2 => avx2::Avx2::FILE.members(FileId::Vector).len(),
-        Isa::Avx512 => avx512::Avx512::FILE.members(FileId::Vector).len(),
-        Isa::Neon => aarch64::Neon::FILE.members(FileId::Vector).len(),
-    }
-}
-
-/// Target-derived register-pressure budget for sibling reduction fusion.
-///
-/// Caps accumulators at a quarter of the allocatable vector file (4 on AVX2,
-/// 6 on NEON, 8 on AVX-512) and caps total loop-carried values
-/// (`accumulators + non-constant live inputs`) at five-eighths of the file
-/// (10 on AVX2, 15 on NEON, 20 on AVX-512), leaving headroom for the loop
-/// counter and per-iteration temporaries.
-#[must_use]
-const fn fusion_budget_for_regs(regs: usize) -> crate::program::FusionBudget {
-    let max_acc = if regs / 4 > 1 { regs / 4 } else { 1 };
-    crate::program::FusionBudget::new(Some(max_acc), Some(regs * 5 / 8))
-}
-
-#[must_use]
-fn fusion_budget(isa: Isa) -> crate::program::FusionBudget {
-    fusion_budget_for_regs(vector_registers(isa))
-}
-
 pub(crate) fn native_schedule(target: isa::Target) -> crate::schedule::Native {
     use crate::program::XorLayout;
     let xor = match target.isa() {
         Isa::Neon => XorLayout::Nibbles,
         Isa::Avx2 | Isa::Avx512 => XorLayout::Rows,
     };
-    crate::schedule::Native::cpu(native_ops(target), xor).with_fusion(fusion_budget(target.isa()))
+    crate::schedule::Native::cpu(native_ops(target), xor)
 }
 
 /// The optional word ops `target` has an instruction for: its tier's
@@ -1251,8 +1223,7 @@ mod tests {
         term: pixelflow_ir::Term<'_>,
         shape: LatticeShape,
     ) -> Result<CompileResult, CompileError> {
-        let budget = fusion_budget_for_regs(B::FILE.members(FileId::Vector).len());
-        let scoped = Nest::new(budget).then(Own).then(Layout);
+        let scoped = Nest.then(Own).then(Layout);
         let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
             .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
             .run(term)
@@ -3558,8 +3529,7 @@ mod tests {
         term: pixelflow_ir::Term<'_>,
         shape: LatticeShape,
     ) -> Result<Machine, CompileError> {
-        let budget = fusion_budget_for_regs(B::FILE.members(FileId::Vector).len());
-        let scoped = Nest::new(budget).then(Own).then(Layout);
+        let scoped = Nest.then(Own).then(Layout);
         let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
             .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
             .run(term)
@@ -4884,5 +4854,49 @@ mod tests {
                 assert!(!words.iter().any(|&w| is_d_save(w) || is_d_restore(w)));
             },
         );
+    }
+
+    #[test]
+    fn six_siblings_fuse_to_one_loop_on_every_native_tier() {
+        use pixelflow_ir::Kernel;
+        use pixelflow_ir::fold::Monoid;
+
+        let lo = Kernel::constant(0.0);
+        let hi = Kernel::constant(8.0);
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let mut kernel: Option<Kernel> = None;
+        for i in 0..6 {
+            let scale = Kernel::constant((i + 1) as f32);
+            let offset = Kernel::constant((i as f32) * 0.37);
+            let red = Kernel::over_values(Monoid::SUM, &lo, &hi, |k| {
+                k.mul(&scale).add(&x).add(&y).add(&offset).sin()
+            });
+            kernel = Some(match kernel {
+                Some(acc) => acc.add(&red),
+                None => red,
+            });
+        }
+        let kernel = kernel.unwrap();
+        let shape = LatticeShape::new([16, 16]);
+        let mut search = pixelflow_search::runtime::RowSearch::for_kernel(&kernel, shape)
+            .with_oracle(crate::linker::LinkRegistry::global());
+
+        for isa in Isa::ALL {
+            let (machine, _) = crate::pipeline::rows_machine(
+                isa.guaranteed(),
+                &mut search,
+                &kernel.link_signature().expanded,
+            )
+            .unwrap_or_else(|e| panic!("rows_machine failed on {}: {e:?}", isa.name()));
+            // 3 lattice scaffold scopes (body, row fold, column fold) + 1 fused reduction loop.
+            let reduction_loops = machine.traffic.scopes.len().saturating_sub(3);
+            assert_eq!(
+                reduction_loops,
+                1,
+                "6 co-ranging siblings on {} must emit 1 native reduction loop, got {reduction_loops}",
+                isa.name()
+            );
+        }
     }
 }

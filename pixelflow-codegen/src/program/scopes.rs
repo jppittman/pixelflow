@@ -21,74 +21,6 @@ use super::{
 use crate::error::CompileError;
 use crate::pass::Pass;
 
-/// Target-supplied register-pressure policy for sibling reduction fusion.
-///
-/// [`Nest`] checks fusion legality (identical loop domain, dependency
-/// independence, and guard equivalence) in this module; scheduling supplies a
-/// `FusionBudget` derived from the target so tuning choices do not become
-/// semantic invariants of scoping.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FusionBudget {
-    /// Maximum number of accumulators carried by one fused reduction loop
-    /// (`1` disables sibling fusion; `None` imposes no accumulator cap).
-    max_accumulators: Option<usize>,
-    /// Maximum total loop-carried values (`accumulators + live_inputs`,
-    /// excluding constants) allowed in one fused reduction loop (`None`
-    /// imposes no live-value cap).
-    max_live_values: Option<usize>,
-}
-
-impl FusionBudget {
-    /// No register-pressure cap (for virtual-register targets or legality-only
-    /// scoping).
-    pub(crate) const UNBOUNDED: Self = Self {
-        max_accumulators: None,
-        max_live_values: None,
-    };
-
-    /// Construct a budget with explicit accumulator and live-value limits.
-    #[must_use]
-    pub(crate) const fn new(
-        max_accumulators: Option<usize>,
-        max_live_values: Option<usize>,
-    ) -> Self {
-        Self {
-            max_accumulators,
-            max_live_values,
-        }
-    }
-
-    /// Whether this budget permits fusing at least two sibling reductions.
-    const fn allows_fusion(self) -> bool {
-        match self.max_accumulators {
-            Some(max) => max >= 2,
-            None => true,
-        }
-    }
-
-    /// Whether a fused loop carrying `accumulators` outputs and `live_inputs`
-    /// non-constant loop-invariant inputs fits within this budget.
-    const fn allows(self, accumulators: usize, live_inputs: usize) -> bool {
-        if let Some(max_acc) = self.max_accumulators
-            && accumulators > max_acc
-        {
-            return false;
-        }
-        if let Some(max_live) = self.max_live_values
-            && accumulators + live_inputs > max_live
-        {
-            return false;
-        }
-        true
-    }
-}
-
-impl Default for FusionBudget {
-    fn default() -> Self {
-        Self::UNBOUNDED
-    }
-}
-
 /// Split a flat schedule into its nest, placing every value in the outermost
 /// scope that binds all the binders it depends on.
 ///
@@ -107,17 +39,7 @@ impl Default for FusionBudget {
 /// and lane loops are written around the kernel's value
 /// ([`write_traversal`]), so the carving below sees them as it sees any fold.
 #[derive(Copy, Clone, Debug, Default)]
-pub(crate) struct Nest {
-    fusion: FusionBudget,
-}
-
-impl Nest {
-    /// Construct a scoping pass with the target-supplied sibling fusion budget.
-    #[must_use]
-    pub(crate) const fn new(fusion: FusionBudget) -> Self {
-        Self { fusion }
-    }
-}
+pub(crate) struct Nest;
 
 impl Pass for Nest {
     type Input = Lowered;
@@ -138,7 +60,7 @@ impl Pass for Nest {
         for def in &schedule {
             variance[def.value.0 as usize] = def.variance;
         }
-        let (body, pending) = extract_folds(schedule, &variance, self.fusion);
+        let (body, pending) = extract_folds(schedule, &variance);
         let mut scoped = ScopedSchedule {
             product: None,
             body: ScopeRegion {
@@ -186,6 +108,26 @@ impl<A> ScopedSchedule<A> {
                     defined.get(read).is_some() || read_from_outside(read),
                     "{:?} reads {read:?}, which {scope:?} neither defines nor reads from outside",
                     def.value
+                );
+            }
+        }
+
+        for fold in &self.folds {
+            if fold.parent != scope {
+                continue;
+            }
+            let anchor = defined
+                .get(fold.reduce)
+                .unwrap_or_else(|| panic!("anchor {:?} missing from {scope:?}", fold.reduce));
+            for output in &fold.extra {
+                let pos = defined
+                    .get(output.reduce)
+                    .unwrap_or_else(|| panic!("fused {:?} missing from {scope:?}", output.reduce));
+                assert!(
+                    anchor < pos,
+                    "fused reduction {:?} at {pos} precedes anchor {:?} at {anchor} in {scope:?}",
+                    output.reduce,
+                    fold.reduce,
                 );
             }
         }
@@ -367,7 +309,6 @@ impl CandidateFold {
 fn extract_folds(
     schedule: Vec<Def>,
     variance: &[pixelflow_ir::variance::Variance],
-    budget: FusionBudget,
 ) -> (Vec<Def>, Vec<PendingFold>) {
     let top = alloc::vec![false; variance.len()];
     extract_folds_bound_by(
@@ -375,7 +316,6 @@ fn extract_folds(
         variance,
         pixelflow_ir::variance::Variance::CONST,
         &top,
-        budget,
     )
 }
 
@@ -411,7 +351,6 @@ fn extract_folds_bound_by(
     variance: &[pixelflow_ir::variance::Variance],
     bound: pixelflow_ir::variance::Variance,
     placeholder: &[bool],
-    budget: FusionBudget,
 ) -> (Vec<Def>, Vec<PendingFold>) {
     use pixelflow_ir::variance::Variance;
 
@@ -540,11 +479,10 @@ fn extract_folds_bound_by(
         .cloned()
         .collect();
 
-    if candidates.len() >= 2 && budget.allows_fusion() {
+    if candidates.len() >= 2 {
         SiblingFusion {
             schedule: &schedule,
             hoisted: &hoisted,
-            budget,
         }
         .run(&mut remaining, &mut candidates);
     }
@@ -557,13 +495,8 @@ fn extract_folds_bound_by(
             .cloned()
             .collect();
         let inside = bound.union(Variance::from_var(candidate.looping.binder().var()));
-        let (fold_schedule, children) = extract_folds_bound_by(
-            fold_schedule,
-            variance,
-            inside,
-            &candidate.placeholder_here,
-            budget,
-        );
+        let (fold_schedule, children) =
+            extract_folds_bound_by(fold_schedule, variance, inside, &candidate.placeholder_here);
         // What the parent computes is read, not recomputed: the closure's
         // hoisted values leave the fold's schedule and become its `outer`.
         let (outer, fold_schedule): (Vec<Def>, Vec<Def>) =
@@ -581,12 +514,10 @@ fn extract_folds_bound_by(
 }
 
 /// Fuses co-ranging, independent sibling reductions in one parent scope when
-/// they share computed binder-dependent work, live in identical guard regions,
-/// and fit within the target-supplied [`FusionBudget`].
+/// they live in identical guard regions.
 struct SiblingFusion<'a, F> {
     schedule: &'a [Def],
     hoisted: &'a F,
-    budget: FusionBudget,
 }
 
 impl<F: Fn(ValueId) -> bool> SiblingFusion<'_, F> {
@@ -645,16 +576,9 @@ impl<F: Fn(ValueId) -> bool> SiblingFusion<'_, F> {
                 continue;
             }
             for j in (i + 1)..candidates.len() {
-                if !self.is_legal_pair(state, &candidates[i], &candidates[j]) {
-                    continue;
+                if self.is_legal_pair(state, &candidates[i], &candidates[j]) {
+                    return Some((i, j));
                 }
-                if !self.shares_binder_work(&candidates[i], &candidates[j]) {
-                    continue;
-                }
-                if !self.within_budget(&candidates[i], &candidates[j]) {
-                    continue;
-                }
-                return Some((i, j));
             }
         }
         None
@@ -683,38 +607,6 @@ impl<F: Fn(ValueId) -> bool> SiblingFusion<'_, F> {
             return false;
         }
         state.are_independent(a, b)
-    }
-
-    /// Target-supplied register-pressure policy: whether fusing `a` and `b`
-    /// stays within [`Self::budget`] for accumulators and non-constant live
-    /// inputs.
-    fn within_budget(&self, a: &CandidateFold, b: &CandidateFold) -> bool {
-        let accumulators = a.output_count() + b.output_count();
-        let live_inputs = self.combined_live_inputs(a, b);
-        self.budget.allows(accumulators, live_inputs)
-    }
-
-    fn combined_live_inputs(&self, a: &CandidateFold, b: &CandidateFold) -> usize {
-        self.schedule
-            .iter()
-            .filter(|d| {
-                let idx = d.value.0 as usize;
-                (a.mark[idx] || b.mark[idx])
-                    && (self.hoisted)(d.value)
-                    && !matches!(d.op, ScheduledOp::Const(_))
-            })
-            .count()
-    }
-
-    /// Whether `a` and `b` share at least one computed binder-dependent definition.
-    fn shares_binder_work(&self, a: &CandidateFold, b: &CandidateFold) -> bool {
-        self.schedule.iter().any(|d| {
-            let idx = d.value.0 as usize;
-            a.mark[idx]
-                && b.mark[idx]
-                && !(self.hoisted)(d.value)
-                && !matches!(d.op, ScheduledOp::Var(_) | ScheduledOp::Const(_))
-        })
     }
 }
 
@@ -922,15 +814,11 @@ mod tests {
     }
 
     fn run_extract(schedule: Vec<Def>) -> ScopedSchedule<()> {
-        run_extract_with_budget(schedule, FusionBudget::UNBOUNDED)
-    }
-
-    fn run_extract_with_budget(schedule: Vec<Def>, budget: FusionBudget) -> ScopedSchedule<()> {
         let mut variance = alloc::vec![Variance::ALL; schedule.len()];
         for d in &schedule {
             variance[d.value.0 as usize] = d.variance;
         }
-        let (body, pending) = extract_folds(schedule, &variance, budget);
+        let (body, pending) = extract_folds(schedule, &variance);
         let mut scoped = ScopedSchedule {
             product: None,
             body: ScopeRegion {
@@ -1323,7 +1211,7 @@ mod tests {
     }
 
     #[test]
-    fn same_five_sibling_group_respects_accumulator_budget() {
+    fn six_coranging_siblings_fuse_into_single_loop() {
         let b = Binder::from_slot(0).unwrap();
         let bv = Variance::from_var(b.var());
         let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
@@ -1338,7 +1226,7 @@ mod tests {
         ];
         let mut next = 3u64;
         let mut reduces = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..6 {
             let body = ValueId(next);
             schedule.push(def(
                 next,
@@ -1371,97 +1259,13 @@ mod tests {
             next += 1;
         }
 
-        // Tight accumulator budget (e.g. 16-register target): 5 splits into 4 + 1.
-        let tight = run_extract_with_budget(schedule.clone(), FusionBudget::new(Some(4), Some(10)));
-        assert_eq!(tight.folds.len(), 2, "tight budget splits 5 into 4 + 1");
-        assert_eq!(tight.folds[0].reduces().count(), 4);
-        assert_eq!(tight.folds[1].reduces().count(), 1);
-
-        // Ample accumulator budget (e.g. 32-register target): same legal group fuses all 5.
-        let ample = run_extract_with_budget(schedule, FusionBudget::new(Some(8), Some(20)));
-        assert_eq!(ample.folds.len(), 1, "ample budget fuses all 5 siblings");
-        assert_eq!(ample.folds[0].reduces().count(), 5);
-    }
-
-    #[test]
-    fn same_four_sibling_group_respects_live_input_budget() {
-        let b = Binder::from_slot(0).unwrap();
-        let bv = Variance::from_var(b.var());
-        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
-        let mut schedule = alloc::vec![def(0, ScheduledOp::Var(b), bv)];
-        // 8 non-constant hoisted live inputs read inside the shared loop body.
-        let mut next = 1u64;
-        let mut live_inputs = Vec::new();
-        for slot in 0..8u8 {
-            let vid = ValueId(next);
-            schedule.push(def(next, ScheduledOp::Argument(slot), Variance::CONST));
-            live_inputs.push(vid);
-            next += 1;
-        }
-        let mut shared = ValueId(0);
-        for &inp in &live_inputs {
-            let out = ValueId(next);
-            schedule.push(def(
-                next,
-                ScheduledOp::Binary(BinaryOp::Add, shared, inp),
-                bv,
-            ));
-            shared = out;
-            next += 1;
-        }
-        let mut reduces = Vec::new();
-        for &inp in live_inputs.iter().take(4) {
-            let body = ValueId(next);
-            schedule.push(def(
-                next,
-                ScheduledOp::Binary(BinaryOp::Mul, shared, inp),
-                bv,
-            ));
-            next += 1;
-            let red = ValueId(next);
-            schedule.push(def(
-                next,
-                ScheduledOp::Reduce {
-                    looping: sum,
-                    lo: Bound::Lit(0),
-                    hi: Bound::Lit(5),
-                    body,
-                },
-                Variance::CONST,
-            ));
-            reduces.push(red);
-            next += 1;
-        }
-        let mut acc = reduces[0];
-        for &r in &reduces[1..] {
-            schedule.push(def(
-                next,
-                ScheduledOp::Binary(BinaryOp::Add, acc, r),
-                Variance::CONST,
-            ));
-            acc = ValueId(next);
-            next += 1;
-        }
-
-        // Tight live-value budget (max_accumulators = 4, max_live_values = 10):
-        // 8 live inputs + 2 accumulators = 10 fits, so 4 siblings split into 2 + 2.
-        let tight = run_extract_with_budget(schedule.clone(), FusionBudget::new(Some(4), Some(10)));
+        let scoped = run_extract(schedule);
         assert_eq!(
-            tight.folds.len(),
-            2,
-            "8 live inputs under max_live_values=10 must split 4 siblings into 2 + 2"
-        );
-        assert_eq!(tight.folds[0].reduces().count(), 2);
-        assert_eq!(tight.folds[1].reduces().count(), 2);
-
-        // Ample live-value budget (max_live_values = 15): 8 live inputs + 4 accumulators = 12 fits.
-        let ample = run_extract_with_budget(schedule, FusionBudget::new(Some(4), Some(15)));
-        assert_eq!(
-            ample.folds.len(),
+            scoped.folds.len(),
             1,
-            "ample live-value budget fuses all 4 siblings"
+            "all 6 legal siblings fuse into 1 loop"
         );
-        assert_eq!(ample.folds[0].reduces().count(), 4);
+        assert_eq!(scoped.folds[0].reduces().count(), 6);
     }
 
     #[test]
@@ -1535,5 +1339,113 @@ mod tests {
             pos_outer < pos_anchor,
             "intervening outer def must be reordered ahead of the fused anchor"
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "precedes anchor")]
+    fn assert_closed_rejects_extra_before_anchor() {
+        let b = Binder::from_slot(0).unwrap();
+        let sum = Fold::new(Monoid::SUM, b);
+        let looping = Looping::Fold(sum);
+
+        let scoped = ScopedSchedule {
+            product: None,
+            body: ScopeRegion {
+                schedule: vec![
+                    def(
+                        1,
+                        ScheduledOp::Reduce {
+                            looping,
+                            lo: Bound::Lit(0),
+                            hi: Bound::Lit(5),
+                            body: ValueId(0),
+                        },
+                        Variance::CONST,
+                    ),
+                    def(
+                        2,
+                        ScheduledOp::Reduce {
+                            looping,
+                            lo: Bound::Lit(0),
+                            hi: Bound::Lit(5),
+                            body: ValueId(0),
+                        },
+                        Variance::CONST,
+                    ),
+                ],
+                analysis: (),
+            },
+            folds: vec![ScopeFold {
+                parent: Scope::Body,
+                reduce: ValueId(2),
+                extra: vec![FoldOutput {
+                    reduce: ValueId(1),
+                    body: ValueId(0),
+                    fold: sum,
+                }],
+                outer: Vec::new(),
+                schedule: vec![def(0, ScheduledOp::Var(b), Variance::from_var(b.var()))],
+                analysis: (),
+            }],
+        };
+
+        scoped.assert_closed(Scope::Body);
+    }
+
+    #[test]
+    fn disjoint_body_siblings_fuse_into_single_loop() {
+        let b = Binder::from_slot(0).unwrap();
+        let bv = Variance::from_var(b.var());
+        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+        // Two co-ranging reductions whose bodies share zero computed
+        // binder-dependent definitions (only the loop binder `Var(b)`).
+        let schedule = alloc::vec![
+            def(0, ScheduledOp::Var(b), bv),
+            def(1, ScheduledOp::Argument(0), Variance::CONST),
+            def(2, ScheduledOp::Argument(1), Variance::CONST),
+            def(
+                3,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(0), ValueId(1)),
+                bv,
+            ),
+            def(
+                4,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(8),
+                    body: ValueId(3),
+                },
+                Variance::CONST,
+            ),
+            def(
+                5,
+                ScheduledOp::Binary(BinaryOp::Mul, ValueId(0), ValueId(2)),
+                bv,
+            ),
+            def(
+                6,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(8),
+                    body: ValueId(5),
+                },
+                Variance::CONST,
+            ),
+            def(
+                7,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(4), ValueId(6)),
+                Variance::CONST,
+            ),
+        ];
+
+        let scoped = run_extract(schedule);
+        assert_eq!(
+            scoped.folds.len(),
+            1,
+            "independent co-ranging siblings with disjoint bodies must fuse into 1 loop"
+        );
+        assert_eq!(scoped.folds[0].reduces().count(), 2);
     }
 }

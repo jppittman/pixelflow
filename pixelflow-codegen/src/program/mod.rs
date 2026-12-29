@@ -26,7 +26,7 @@ pub(crate) use lattice::{Batches, Collapse, Domain, Factored};
 pub(crate) use layout::Layout;
 pub(crate) use lower::arena_to_schedule;
 pub(crate) use ownership::Own;
-pub(crate) use scopes::{FusionBudget, Nest};
+pub(crate) use scopes::Nest;
 
 use alloc::vec::Vec;
 

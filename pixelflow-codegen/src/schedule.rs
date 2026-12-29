@@ -2,8 +2,7 @@
 use crate::error::CompileError;
 use crate::pass::Pass;
 use crate::program::{
-    Batches, Collapse, Domain, Factored, FusionBudget, Layout, Lowered, Nest, Own,
-    arena_to_schedule,
+    Batches, Collapse, Domain, Factored, Layout, Lowered, Nest, Own, arena_to_schedule,
 };
 use core::marker::PhantomData;
 use pixelflow_ir::arena::{ExprArena, ExprId, UniformDecl, UniformId, UniformIdentity};
@@ -92,7 +91,6 @@ pub(crate) struct Native {
     pub ops: OpSet,
     pub xor: crate::program::XorLayout,
     pub lowering: pixelflow_ir::passes::LoweringTarget,
-    pub fusion: FusionBudget,
 }
 
 impl Native {
@@ -101,7 +99,6 @@ impl Native {
             ops,
             xor,
             lowering: pixelflow_ir::passes::LoweringTarget::CPU,
-            fusion: FusionBudget::UNBOUNDED,
         }
     }
 
@@ -124,11 +121,6 @@ impl Native {
             mixed_dot: pixelflow_ir::passes::MixedDot::ThroughSigned,
             ..self.lowering
         }
-    }
-
-    pub(crate) const fn with_fusion(mut self, fusion: FusionBudget) -> Self {
-        self.fusion = fusion;
-        self
     }
 }
 
@@ -511,7 +503,7 @@ pub(crate) fn schedule_for_batches<'a, 'm>(
     legalization_for(grid.into(), lanes, native, batches)
         .then(Lower(native.xor))
         .then(BindArguments(batches))
-        .then(Nest::new(native.fusion))
+        .then(Nest)
         .then(Own)
         .then(Layout)
 }
