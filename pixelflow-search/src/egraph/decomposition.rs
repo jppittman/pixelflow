@@ -686,8 +686,9 @@ mod tests {
 
     #[test]
     fn exact_arithmetic_declines_what_it_would_round() {
-        assert_eq!(exact_sum(2.0f64.powi(60), 1.0), Some(2.0f64.powi(60) + 1.0));
-        assert_eq!(exact_sum(2.0f64.powi(60), 2.0f64.powi(-60)), None);
+        assert_eq!(exact_sum(2.0f64.powi(40), 1.0), Some(2.0f64.powi(40) + 1.0));
+        // `2^60 + 1` needs 61 bits: the sum that lost the review's coefficient.
+        assert_eq!(exact_sum(2.0f64.powi(60), 1.0), None);
         assert_eq!(exact_sum(f64::MAX, f64::MAX), None);
         assert_eq!(exact_product(3.0, 0.0), Some(0.0));
         assert_eq!(
