@@ -1,5 +1,6 @@
 //! Pass the declared output path to the scene compiler.
 use pixelflow_core::lattice::manifold::archive::Archive;
+pub use pixelflow_core::lattice::manifold::archive::Samples;
 pub use pixelflow_graphics::render::scene::Geometry;
 use pixelflow_graphics::render::scene::SceneField;
 use std::{
@@ -75,9 +76,9 @@ pub fn run(
 pub fn pixels<const N: usize>(
     directory: &std::path::Path,
     grid: &pixelflow_core::Lattice,
-    fields: &[pixelflow_core::Kernel; N],
+    samples: Samples<N>,
 ) -> std::io::Result<()> {
-    sample_library(directory, grid, [fields.clone()])
+    sample_library(directory, grid, [samples])
 }
 
 /// Seal related sample programs with one shared dictionary of executable
@@ -88,7 +89,7 @@ pub fn pixels<const N: usize>(
 pub fn sample_library<const N: usize>(
     directory: &Path,
     grid: &pixelflow_core::Lattice,
-    variants: impl IntoIterator<Item = [pixelflow_core::Kernel; N]>,
+    variants: impl IntoIterator<Item = Samples<N>>,
 ) -> io::Result<()> {
     library(
         directory,
@@ -97,8 +98,8 @@ pub fn sample_library<const N: usize>(
             writeln!(source, "const PASSES: usize = {N};")?;
             writeln!(source, "const OFFSETS: &[usize] = &[0,")?;
             let mut offset = 0;
-            for fields in variants {
-                archive.samples(grid, &fields);
+            for samples in variants {
+                archive.samples(grid, samples);
                 let layout = archive.take_layout();
                 data.write_all(&layout)?;
                 offset += layout.len();

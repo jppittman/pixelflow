@@ -4,11 +4,14 @@
 mod samples;
 pub use super::spans::SpanPlan;
 use super::{DiscreteParam, Kernel, Manifold, SourceProgram, Vec, jit_cache, term};
+use crate::DiscreteManifold;
 use crate::lattice::materialize::domain::Gate;
 use alloc::{collections::BTreeMap, sync::Arc};
 pub use pixelflow_codegen::emit::CompiledKernel;
 use pixelflow_codegen::linker::resident::{Call, Object};
 use pixelflow_ir::OpKind;
+use pixelflow_ir::arena::BufferIdentity;
+pub use samples::Samples;
 
 /// Manifest and unique host text sections shared across the schedules of one scene.
 #[derive(Default)]
@@ -17,6 +20,7 @@ pub struct Archive {
     text: BTreeMap<Vec<u8>, usize>,
     calls: Option<Vec<Call>>,
     tables: BTreeMap<Vec<u32>, usize>,
+    pub(super) assets: BTreeMap<BufferIdentity, Vec<u8>>,
     inputs: Vec<DiscreteParam>,
 }
 fn checked_inputs(inputs: &[DiscreteParam]) -> Vec<DiscreteParam> {
@@ -221,6 +225,7 @@ impl Archive {
 /// A trusted manifest and the matching executable text of the same build.
 /// The private cursor cannot be built from user-supplied data.
 pub struct Loader<'a> {
+    asset: Option<&'a dyn Fn(&[u8]) -> DiscreteManifold>,
     data: &'a [u8],
     tables: &'a [Arc<[f32]>],
     inputs: Vec<DiscreteParam>,
@@ -240,6 +245,7 @@ impl<'a> Loader<'a> {
             tables,
             link,
             inputs: Vec::new(),
+            asset: None,
         }
     }
 
@@ -252,6 +258,13 @@ impl<'a> Loader<'a> {
     pub fn with_inputs(mut self, inputs: &[DiscreteParam]) -> Self {
         self.inputs = checked_inputs(inputs);
         self
+    }
+
+    pub(super) fn asset(&mut self) -> DiscreteManifold {
+        let n = self.word();
+        let (key, rest) = self.data.split_at(n);
+        self.data = rest;
+        (self.asset.expect("missing sample asset resolver"))(key)
     }
 
     pub(super) fn input(&mut self) -> DiscreteParam {

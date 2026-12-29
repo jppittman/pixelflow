@@ -36,8 +36,14 @@ impl ProgramLayout {
             }
             match layout {
                 BindingLayout::Capture(words) => {
-                    w.word(0);
-                    w.capture(words);
+                    if let Some(key) = w.assets.get(&codes.slots[slot].id).cloned() {
+                        w.word(4);
+                        w.word(key.len());
+                        w.data.extend(key);
+                    } else {
+                        w.word(0);
+                        w.capture(words);
+                    }
                 }
                 BindingLayout::Index(i) => {
                     w.word(1);
@@ -189,6 +195,17 @@ impl ProgramLayout {
                     assert!(!frame.contains(&input), "duplicate scene input slot");
                     frame.push(input);
                     input
+                }
+                4 => {
+                    let asset = r.asset();
+                    assert_eq!(
+                        [asset.width(), asset.height()],
+                        grid.map(|v| v as usize),
+                        "sample asset shape"
+                    );
+                    let p = DiscreteParam::new(grid);
+                    captured.push((p.id, asset.buffer.capture()));
+                    p
                 }
                 tag => panic!("invalid input {tag}"),
             };

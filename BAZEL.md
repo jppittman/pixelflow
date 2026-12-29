@@ -155,10 +155,22 @@ does not change the schedule. The source equivalent is
 [fixture](bazel/scene_export.rs) for a scene mixing two inputs, a captured
 texture, a clock and a scheduled reduction.
 
-For a family of related scalar passes, `scene_build::sample_library` shares
-the executable image across variants. Call `link_at(index, &grid, &fields)`
-to restore just the chosen variant. A pass can take the subset of snapshots
-it reads from a shared frame using `pass.project_inputs(&frame)`.
+For a family of scalar passes, give `scene_build::sample_library` one
+`scene_build::Samples` per variant. Declare the output fields, ordered
+parameters, ordered input tables and immutable assets at build time.
+At playback, `variant(index).link(&params, &inputs, asset)` restores the
+chosen variant. For a single variant use `link(&params, &inputs, asset)`.
+The resolver maps a build-local key to an immutable table of the declared
+shape. Keep the same argument order, defaults and asset contents on both
+sides. Only the build needs the fields.
+
+Retain the linked passes across frames. Each pass projects the tables it
+reads with `pass.project_inputs(&frame)`. For an intermediate table shared
+across frames, keep a `FrameHistory::new(bytes)` with the passes and supply
+`history.snapshot(&bound_pass)` directly to the next input's `snapshot`.
+The history can reuse two bindings per pass within the shared budget.
+A one-off `Lattice::collapse` retains no history. A fold over a finite time
+axis can share work within one evaluation independently of this lifetime.
 
 For one known resolution use `Geometry::Fixed([960, 540])`. This captures
 the ordinary scene compiler's result and rejects any other resolution.
