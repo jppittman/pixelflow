@@ -428,7 +428,6 @@ pixelflow-search/src/egraph/quotient.rs visit arguments
 pixelflow-search/src/egraph/quotient/pricing.rs factor like
 pixelflow-search/src/egraph/quotient/pricing.rs factor_quote like
 pixelflow-search/src/egraph/saturate.rs config arguments
-pixelflow-search/src/egraph/saturate.rs saturate_with_full_budget arguments
 pixelflow-search/src/egraph/template.rs bind_var arguments
 pixelflow-search/src/egraph/template.rs match_class arguments
 pixelflow-search/src/egraph/template.rs match_op arguments

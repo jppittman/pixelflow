@@ -32,7 +32,6 @@ pub fn stop_name(stop: SaturationStop) -> &'static str {
         SaturationStop::ApplicationBudget => "app_budget",
         SaturationStop::MintedCap => "class_cap",
         SaturationStop::IterationCeiling => "iteration_ceiling",
-        SaturationStop::Timeout => "timeout",
     }
 }
 
@@ -65,6 +64,5 @@ mod tests {
             stop_name(SaturationStop::IterationCeiling),
             "iteration_ceiling"
         );
-        assert_eq!(stop_name(SaturationStop::Timeout), "timeout");
     }
 }

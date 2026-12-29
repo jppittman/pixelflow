@@ -4,16 +4,9 @@
 //! the cap, so a capped run and a quiesced run can end with the same
 //! `iterations` and `classes_after` — and the same zero-union final sweep.
 
-use std::time::Duration;
-
 use pixelflow_ir::OpKind;
 use pixelflow_ir::arena::{ExprArena, ExprId};
-use pixelflow_search::egraph::native::{
-    EClassId, EGraph, ENode, Rewrite, RewriteAction, RootShapes, RuleSet, Saturation,
-    SaturationStop, all_rules, saturate_with_full_budget,
-};
-
-const GENEROUS: Duration = Duration::from_secs(60);
+use pixelflow_search::egraph::native::{Limits, RuleSet, Saturation, SaturationStop, all_rules};
 
 /// `(x + y)² · (x − y) + (x · y + y · x) · (x + y)` — enough shared algebra
 /// (commutativity, distribution, FMA shapes) that saturation wants far more
@@ -50,11 +43,15 @@ fn class_cap_reports_class_cap_not_quiesced() {
     let (arena, root) = busy_expression();
     let mut eg = egraph_of(&arena, root);
     let cap = eg.num_classes() + 2;
-    let result = saturate_with_full_budget(&mut eg, 100, cap, GENEROUS);
-    assert_eq!(result.stop, SaturationStop::MintedCap, "{result:?}");
+    let stats = eg.saturate_budgeted(Limits {
+        iterations: 100,
+        minted: cap,
+        applications: None,
+    });
+    assert_eq!(stats.stop, SaturationStop::MintedCap, "{stats:?}");
     assert!(
-        result.classes_after <= cap,
-        "budget scan must hold the cap: {result:?}"
+        eg.num_classes() <= cap,
+        "budget scan must hold the cap: {stats:?}"
     );
 }
 
@@ -71,9 +68,13 @@ fn small_expression() -> (ExprArena, ExprId) {
 fn full_sweep_with_zero_unions_is_quiesced() {
     let (arena, root) = small_expression();
     let mut eg = egraph_of(&arena, root);
-    let result = saturate_with_full_budget(&mut eg, 100, 10_000, GENEROUS);
-    assert_eq!(result.stop, SaturationStop::Quiesced, "{result:?}");
-    assert!(result.iterations < 100, "{result:?}");
+    let stats = eg.saturate_budgeted(Limits {
+        iterations: 100,
+        minted: 10_000,
+        applications: None,
+    });
+    assert_eq!(stats.stop, SaturationStop::Quiesced, "{stats:?}");
+    assert!(stats.iterations < 100, "{stats:?}");
 }
 
 /// The busy expression under production's largest class budget: it is the
@@ -83,25 +84,25 @@ fn full_sweep_with_zero_unions_is_quiesced() {
 fn busy_expression_under_production_cap_is_class_capped() {
     let (arena, root) = busy_expression();
     let mut eg = egraph_of(&arena, root);
-    let result = saturate_with_full_budget(&mut eg, 100, 10_000, GENEROUS);
-    assert_eq!(result.stop, SaturationStop::MintedCap, "{result:?}");
+    let stats = eg.saturate_budgeted(Limits {
+        iterations: 100,
+        minted: 10_000,
+        applications: None,
+    });
+    assert_eq!(stats.stop, SaturationStop::MintedCap, "{stats:?}");
 }
 
 #[test]
 fn zero_iterations_is_iteration_ceiling() {
     let (arena, root) = busy_expression();
     let mut eg = egraph_of(&arena, root);
-    let result = saturate_with_full_budget(&mut eg, 0, 10_000, GENEROUS);
-    assert_eq!(result.stop, SaturationStop::IterationCeiling, "{result:?}");
-    assert_eq!(result.iterations, 0);
-}
-
-#[test]
-fn expired_deadline_is_timeout() {
-    let (arena, root) = busy_expression();
-    let mut eg = egraph_of(&arena, root);
-    let result = saturate_with_full_budget(&mut eg, 100, 10_000, Duration::ZERO);
-    assert_eq!(result.stop, SaturationStop::Timeout, "{result:?}");
+    let stats = eg.saturate_budgeted(Limits {
+        iterations: 0,
+        minted: 10_000,
+        applications: None,
+    });
+    assert_eq!(stats.stop, SaturationStop::IterationCeiling, "{stats:?}");
+    assert_eq!(stats.iterations, 0);
 }
 
 /// A truncated sweep is that budget's stop reason even when it also committed
@@ -115,55 +116,14 @@ fn productive_but_class_capped_final_sweep_is_class_cap() {
     let (arena, root) = busy_expression();
     let mut eg = egraph_of(&arena, root);
     let cap = eg.num_classes() + 2;
-    let result = saturate_with_full_budget(&mut eg, 1, cap, GENEROUS);
+    let stats = eg.saturate_budgeted(Limits {
+        iterations: 1,
+        minted: cap,
+        applications: None,
+    });
     assert!(
-        result.total_unions > 0,
-        "repro needs a sweep that both truncated and committed unions: {result:?}"
+        stats.total_unions > 0,
+        "repro needs a sweep that both truncated and committed unions: {stats:?}"
     );
-    assert_eq!(result.stop, SaturationStop::MintedCap, "{result:?}");
-    assert!(!result.saturated, "{result:?}");
-}
-
-/// A rule whose `apply` is slow: the deadline elapses *inside* it, reaching
-/// none of the checks in the e-class walk.
-struct SleepyRule;
-
-impl Rewrite for SleepyRule {
-    fn name(&self) -> &str {
-        "sleepy"
-    }
-
-    // The sleep must happen inside the scan, so `apply` has to be called on
-    // every node: this rule matches nothing, but the test needs it asked.
-    fn root_shapes(&self) -> RootShapes {
-        RootShapes::Any
-    }
-
-    fn apply(&self, _egraph: &EGraph, _id: EClassId, _node: &ENode) -> Option<RewriteAction> {
-        std::thread::sleep(Duration::from_millis(20));
-        None
-    }
-}
-
-/// The wall-clock ceiling is hard, so a sweep that blew it cannot be reported
-/// as a fixed point. The reviewer's reproduction: one e-class, one rewrite
-/// whose `apply` sleeps 20 ms, a 1 ms timeout — the pre-fix scan polled the
-/// deadline only at e-class boundaries, so it never fired and the run came
-/// back `Quiesced` / `saturated`.
-#[test]
-fn deadline_elapsing_inside_a_rule_apply_is_timeout() {
-    let mut a = ExprArena::new();
-    let root = a.push_var(0);
-    let mut eg = Saturation::over(RuleSet::new(vec![Box::new(SleepyRule)]));
-    pixelflow_search::egraph::native::insert(
-        a.term(root),
-        &mut eg,
-        pixelflow_search::egraph::Vocabulary::Templates,
-    )
-    .expect("insert into e-graph");
-    assert_eq!(eg.num_classes(), 1, "repro wants a single e-class");
-
-    let result = saturate_with_full_budget(&mut eg, 100, 10_000, Duration::from_millis(1));
-    assert_eq!(result.stop, SaturationStop::Timeout, "{result:?}");
-    assert!(!result.saturated, "{result:?}");
+    assert_eq!(stats.stop, SaturationStop::MintedCap, "{stats:?}");
 }
