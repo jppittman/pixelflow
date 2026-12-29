@@ -1,4 +1,4 @@
-//! Pre-release `v1alpha2` KernelRef ABI and host discovery types.
+//! Pre-release `v1alpha3` KernelRef ABI and host discovery types.
 //!
 //! This module defines the explicit, versioned binary and semantic interface
 //! between PixelFlow's IR, static/dynamic linkers, AOT `.o`/`.a`/`.so`/`.dylib`
@@ -6,8 +6,8 @@
 //!
 //! ## Release-switch versioning
 //!
-//! [`ABI_VERSION`] is currently `AbiVersion { major: 1, stage: AbiStage::Alpha(2) }`
-//! (`v1alpha2`). Exact version equality is enforced at every wire and C-ABI
+//! [`ABI_VERSION`] is currently `AbiVersion { major: 1, stage: AbiStage::Alpha(3) }`
+//! (`v1alpha3`). Exact version equality is enforced at every wire and C-ABI
 //! boundary:
 //! - During `Alpha(n)`, breaking schema changes bump `n` and reject older alpha
 //!   artifacts loudly with [`LinkerError::VersionMismatch`].
@@ -41,7 +41,7 @@ pub const ABI_MAGIC: [u8; 4] = *b"PFLK";
 ///
 /// On Mach-O, object writers prepend `_` automatically so `dlsym(handle, MANIFEST_SYMBOL)`
 /// resolves directly to this symbol.
-pub const MANIFEST_SYMBOL: &str = "pixelflow_manifest_v1alpha2";
+pub const MANIFEST_SYMBOL: &str = "pixelflow_manifest_v1alpha3";
 
 /// Required byte alignment for every emitted native [`KernelFn`] code blob
 /// (4 KiB, required by AArch64 `AdrpAdd` constant-pool page-delta patching).
@@ -180,14 +180,18 @@ impl fmt::Display for AbiVersion {
     }
 }
 
-/// Active ABI version: `v1alpha2` (bumped from `v1alpha1` when `CostMatrixEntry::count`
-/// widened from `u32` to `u128` to match `OperationMatrix`).
+/// Active ABI version: `v1alpha3`. `v1alpha2` came when
+/// `CostMatrixEntry::count` widened from `u32` to `u128` to match
+/// `OperationMatrix`; `v1alpha3` when a uniform's schema, its canonical node
+/// and the object metadata gained the set of values it admits. Bytes written
+/// before that hold no such field, and read as the new layout they would be
+/// taken apart at the wrong offsets, so they are refused by version.
 ///
 /// Flipping `stage` to [`AbiStage::Stable`] is the single release switch that
 /// promotes the ABI to frozen `v1` and rejects all pre-release artifacts.
 pub const ABI_VERSION: AbiVersion = AbiVersion {
     major: 1,
-    stage: AbiStage::Alpha(2),
+    stage: AbiStage::Alpha(3),
 };
 
 /// Compact `u32` representation of [`ABI_VERSION`] for `#[repr(C)]` descriptors.
@@ -644,7 +648,7 @@ impl DependencySummary {
 
 /// One non-zero entry `M[projection, op] = count` in a sparse [`CostMatrix`].
 ///
-/// Strictly the sparse `v1alpha2` wire representation of one cell of
+/// Strictly the sparse `v1alpha3` wire representation of one cell of
 /// [`pixelflow_ir::operations::OperationMatrix`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CostMatrixEntry {
@@ -656,7 +660,7 @@ pub struct CostMatrixEntry {
     pub count: u128,
 }
 
-/// Sparse `v1alpha2` wire representation of [`OperationMatrix`] plus native call overhead.
+/// Sparse `v1alpha3` wire representation of [`OperationMatrix`] plus native call overhead.
 ///
 /// Mirrors `docs/compiler/2026-12-22-expression-cost-is-a-matrix.md`: lets
 /// extraction price a `Ref` as `vᵀ M w` (plus call overhead) for any lattice
@@ -672,7 +676,7 @@ pub struct CostMatrix {
 
 impl CostMatrix {
     /// Losslessly convert a dense [`OperationMatrix`] plus `call_overhead` into
-    /// its canonical sparse `v1alpha2` [`CostMatrix`] representation.
+    /// its canonical sparse `v1alpha3` [`CostMatrix`] representation.
     #[must_use]
     pub fn from_operation_matrix(matrix: &OperationMatrix, call_overhead: u32) -> Self {
         let mut entries = Vec::new();
@@ -1198,7 +1202,7 @@ unsafe impl Sync for CParamDesc {}
 pub struct ExternalKernelDesc {
     /// Must equal [`ABI_MAGIC`] (`*b"PFLK"`).
     pub magic: [u8; 4],
-    /// Must equal [`ABI_VERSION_TAG`] (`0x0001_8002` for `v1alpha2`).
+    /// Must equal [`ABI_VERSION_TAG`] (`0x0001_8003` for `v1alpha3`).
     pub abi_version: u32,
     /// Feature bits ([`FLAG_HAS_IR_BODY`], [`FLAG_HAS_COST_MATRIX`]).
     pub flags: u32,
@@ -1235,7 +1239,7 @@ pub struct ExternalKernelDesc {
 unsafe impl Sync for ExternalKernelDesc {}
 
 /// `#[repr(C)]` bulk manifest exported as the static data symbol
-/// [`MANIFEST_SYMBOL`] (`pixelflow_manifest_v1alpha2`).
+/// [`MANIFEST_SYMBOL`] (`pixelflow_manifest_v1alpha3`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CManifest {
@@ -1456,8 +1460,8 @@ mod tests {
     #[test]
     fn abi_version_release_switch_enforces_exact_match() {
         assert_eq!(ABI_VERSION.major, 1);
-        assert_eq!(ABI_VERSION.stage, AbiStage::Alpha(2));
-        assert_eq!(ABI_VERSION.to_u32(), 0x0001_8002);
+        assert_eq!(ABI_VERSION.stage, AbiStage::Alpha(3));
+        assert_eq!(ABI_VERSION.to_u32(), 0x0001_8003);
         assert_eq!(AbiVersion::from_u32(ABI_VERSION_TAG), Some(ABI_VERSION));
         assert!(ABI_VERSION.check(ABI_VERSION).is_ok());
 

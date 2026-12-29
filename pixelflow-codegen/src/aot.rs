@@ -59,7 +59,7 @@ pub struct Artifact {
 
 impl Artifact {
     /// Pair this AOT artifact's source `kernel` with its portable
-    /// [`StaticArtifact`] descriptor (contract + `v1alpha2` wire IR + direct
+    /// [`StaticArtifact`] descriptor (contract + `v1alpha3` wire IR + direct
     /// dependencies).
     #[must_use]
     pub fn to_static_artifact(&self, kernel: &Kernel) -> StaticArtifact {

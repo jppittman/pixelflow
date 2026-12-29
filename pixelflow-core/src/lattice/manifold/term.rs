@@ -1,5 +1,5 @@
 //! Build-local linked terms. Slot identities belong to the receiving program.
-//! Encoded and decoded through [`pixelflow_codegen::linker::wire`] (`v1alpha2`).
+//! Encoded and decoded through [`pixelflow_codegen::linker::wire`] (`v1alpha3`).
 use alloc::{sync::Arc, vec::Vec};
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape};
 

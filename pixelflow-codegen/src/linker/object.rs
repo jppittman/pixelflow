@@ -13,7 +13,7 @@
 //!   [`WireIr`].
 //! - Relocated `#[repr(C)]` [`CEntryPoint`], [`ExternalKernelDesc`], and
 //!   [`CManifest`] tables in `.data.rel.ro` / `__DATA_CONST,__const`, exporting
-//!   [`MANIFEST_SYMBOL`] (`pixelflow_manifest_v1alpha2`; prefixed with `_`
+//!   [`MANIFEST_SYMBOL`] (`pixelflow_manifest_v1alpha3`; prefixed with `_`
 //!   automatically on Mach-O so `dlsym` resolves it directly).
 
 use alloc::format;
@@ -232,7 +232,7 @@ impl ObjectUnit {
     }
 }
 
-/// Serialize a `v1alpha2` [`UnitMetadata`] ([`Contract`], [`ExportBinding`], and
+/// Serialize a `v1alpha3` [`UnitMetadata`] ([`Contract`], [`ExportBinding`], and
 /// optional [`WireIr`]) into the `.pixelflow` section payload format (prefixed
 /// with [`ABI_MAGIC`] and [`ABI_VERSION`]).
 #[must_use]
@@ -638,7 +638,7 @@ pub fn decode_metadata(bytes: &[u8]) -> Result<UnitMetadata, LinkerError> {
 
 /// Emit a relocatable native object file (`.o`) for `target`,
 /// containing all `units` and exporting [`MANIFEST_SYMBOL`]
-/// (`pixelflow_manifest_v1alpha2`) as a [`CManifest`].
+/// (`pixelflow_manifest_v1alpha3`) as a [`CManifest`].
 ///
 /// # Errors
 ///
@@ -1011,7 +1011,7 @@ pub fn emit_object(target: ObjectTarget, units: &[ObjectUnit]) -> Result<Vec<u8>
         Some(sym)
     };
 
-    // Emit exported `CManifest` (`pixelflow_manifest_v1alpha2`, 16 bytes).
+    // Emit exported `CManifest` (`pixelflow_manifest_v1alpha3`, 16 bytes).
     let mut manifest_bytes = Vec::with_capacity(16);
     manifest_bytes.extend_from_slice(&0u64.to_le_bytes()); // ptr (relocated)
     manifest_bytes.extend_from_slice(&(units.len() as u64).to_le_bytes());
