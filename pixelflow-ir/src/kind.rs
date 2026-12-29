@@ -327,7 +327,8 @@ op_table! {
     UDot = 69,
     /// Mixed unsigned×signed 4-byte dot product accumulated into a 32-bit word:
     /// `UIDot(acc, a, b) = acc + sum_{k=0..4} (a_k as u8 as i32) * (b_k as i8 as i32)`.
-    /// Native on x86 AVX-VNNI (`VPDPBUSD`); emulated in word arithmetic elsewhere.
+    /// No target has an instruction for it yet: one with `IDot` gets two of
+    /// those (`passes::MixedDot::ThroughSigned`), every other word arithmetic.
     UIDot = 70,
 }
 
@@ -485,14 +486,6 @@ impl OpKind {
     ///   — `-0.0 == 0.0` — but `1.0 / x` turns it into `+inf` vs `-inf`.
     /// - `Gt`/`Ge` with a NaN operand: x86 uses the unordered predicates
     ///   (imm8 6/5), TRUE for NaN; aarch64 `FCMGT`/`FCMGE` are ordered, FALSE.
-    /// - `Round` at an exact tie: nearest-even on x86 (`vroundps` imm 0x00),
-    ///   ties-away on aarch64 (`FRINTA`), and `(x + 0.5).floor()` in the
-    ///   combinator tier — three answers at `±n.5`.
-    /// - `Round` on `-0.5 <= x <= -0.0`: both JIT tiers round to `-0.0`,
-    ///   preserving the sign, while the combinator formula yields `+0.0`.
-    ///   Not a tie, so it needs its own condition. `(x + 0.5).floor()` is not
-    ///   any IEEE rounding mode — `round(-1.5)` is -1 there against -2
-    ///   everywhere else — so the real repair is in that tier, not here.
     /// - `Recip`/`Rsqrt` **always**. Both x86 tiers divide one by the operand
     ///   or its square root. NEON refines a hardware estimate. Equality
     ///   with the host folder is never guaranteed across targets.
@@ -508,9 +501,14 @@ impl OpKind {
     /// `mul_add(1.0000001, 4097.0, 4097.0)` is `8194.001` with one rounding
     /// and `8194.0` with two.
     ///
-    /// x86 has no ties-away rounding mode and NaN/zero blending costs extra
-    /// instructions, so unifying any of these would spend hot-path work on
-    /// cases the language does not promise.
+    /// `Round` is not refused either, at a tie or anywhere else. Every target
+    /// rounds to nearest with ties to even and keeps the sign of a zero
+    /// (`vroundps` imm 0x00, `FRINTN`, `f32x4.nearest`, Metal `rint`, WGSL
+    /// `round`), which is what the folder computes (`libm::rintf`).
+    ///
+    /// NaN and signed-zero blending costs extra instructions, so unifying any
+    /// of the rows above would spend hot-path work on cases the language does
+    /// not promise.
     ///
     /// **Why a fold in particular must decline:** constant folding happens on
     /// the BUILD host at macro-expansion time, but the constant it produces
@@ -530,15 +528,6 @@ impl OpKind {
                 _ => false,
             },
             Self::Gt | Self::Ge => args.iter().any(|a| a.is_nan()),
-            // Ties (x86 nearest-even vs aarch64 ties-away), plus the interval
-            // where the combinator formula loses the sign of zero: for
-            // `-0.5 <= x <= -0.0` both JIT tiers round to `-0.0` (sign
-            // preserved) while `(x + 0.5).floor()` gives `+0.0`. `1.0 / x`
-            // makes that `-inf` versus `+inf`. `-0.5` is already covered as a
-            // tie; the rest of the interval is not.
-            Self::Round => args.iter().any(|a| {
-                (a - libm::truncf(*a)).abs() == 0.5 || (a.is_sign_negative() && *a > -0.5)
-            }),
             // A build host cannot replace a target's estimate with an
             // exact quotient even when the host emitter would divide.
             Self::Recip | Self::Rsqrt => true,
@@ -1077,9 +1066,8 @@ impl OpKind {
             Self::Recip => 1.0 / x,
             Self::Floor => libm::floorf(x),
             Self::Ceil => libm::ceilf(x),
-            // x86's answer (`vroundps` imm 0x00 is nearest-even). aarch64
-            // `FRINTA` is ties-away, so at a tie this is one of two behaviors
-            // and no promise — see `fold_is_platform_specific`.
+            // Nearest, ties to even, the sign of a zero kept: what every
+            // target's instruction computes (`vroundps` imm 0x00, `FRINTN`).
             Self::Round => libm::rintf(x),
 
             // Transcendentals have no arm on purpose. `f32::sin` and friends
@@ -2714,13 +2702,26 @@ mod fold_is_platform_specific {
         assert!(!OpKind::Ge.fold_is_platform_specific(&[1.0, 2.0]));
     }
 
+    /// Every target rounds ties to even and keeps a zero's sign, so `Round`
+    /// folds everywhere, and to that answer.
     #[test]
-    fn decline_to_fold_round_at_any_exact_tie_and_in_the_negative_zero_interval() {
-        assert!(OpKind::Round.fold_is_platform_specific(&[2.5])); // positive tie
-        assert!(OpKind::Round.fold_is_platform_specific(&[-0.5])); // negative tie
-        assert!(OpKind::Round.fold_is_platform_specific(&[-0.25])); // in (-0.5, -0.0]
-        assert!(!OpKind::Round.fold_is_platform_specific(&[2.3])); // ordinary, no tie
-        assert!(!OpKind::Round.fold_is_platform_specific(&[-0.6])); // outside the interval
+    fn round_folds_at_a_tie_and_keeps_the_sign_of_zero() {
+        for (x, want) in [
+            (2.5f32, 2.0f32),
+            (3.5, 4.0),
+            (-0.5, -0.0),
+            (-1.5, -2.0),
+            (-0.25, -0.0),
+            (0.25, 0.0),
+            (2.3, 2.0),
+        ] {
+            assert!(!OpKind::Round.fold_is_platform_specific(&[x]), "round({x})");
+            let got = OpKind::Round
+                .eval_unary(Lit::Real(x))
+                .and_then(Lit::real)
+                .expect("Round folds a real");
+            assert_eq!(got.to_bits(), want.to_bits(), "round({x}) = {got}");
+        }
     }
 
     #[test]
