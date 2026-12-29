@@ -65,7 +65,6 @@
 - [IR admission](../../tests/ir_insert.rs), [constant exactness](../../tests/fold_exactness.rs), [saturation stops](../../tests/saturation_stop.rs), [clock ceiling](../../tests/saturation_ceiling_env.rs)
   and [prior regression](../../tests/latency_prior_regression.rs) exercise the public contracts. [Extraction tests](extract.rs) check acyclicity and the memory-bounded objective.
   [Decision tests](decision/tests.rs) change ranking under a fixed application cap and replay scores.
-
 - [Settled DAG pricing](../runtime/tiles/work.rs) checks matrix contraction against extraction at several extents. The
   [cost note](../../../docs/compiler/2026-12-22-expression-cost-is-a-matrix.md) distinguishes spatial support, paid visits and sharing.
 
