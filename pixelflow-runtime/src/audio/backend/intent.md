@@ -26,9 +26,14 @@
   and compiled sample loops to [core](../../../../pixelflow-core/src/lattice/intent.md).
 
 ## Contract
-- [`AudioScene::prepare`](../../audio.rs) uses `Lattice::compile_x` or
-  `compile_resampled` with resident powers of two up to the 256-sample mix
-  block. `export` and `with_image` allow a prior extraction to be linked.
+- [`AudioScene::prepare`](../../audio.rs) and the [library builder](../library.rs)
+  share [block preparation](../../../../pixelflow-core/src/lattice/manifold/blocks.rs)
+  for continuous fields, gain envelopes and sampled loops. The target build
+  supplies executable rows for 44.1 and 48 kHz, including periodic-table
+  production and each power of two through the 256-sample mix block. Playback
+  checks the sampled terms and shapes, then binds the application's tables.
+  Other clocks specialize the stored extraction, as with `export` and
+  `with_image`. A scene without an image still supports live compilation.
 - `AudioTarget::render` fills mono samples. Native `render_frames` also
   handles interleaved output. `audio_stack` reserves a separate callback
   stack and `audio_render` lends the prepared buffer to one processor.

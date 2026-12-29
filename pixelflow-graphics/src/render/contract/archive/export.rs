@@ -25,8 +25,7 @@ impl<const N: usize> CpuField<'_, N> {
                 Geometry::Adaptive(view) => (view.size(), self.bake(view, archive)?),
             };
 
-            let mut surface = Vec::new();
-            let attach = super::surface::prepare(self, geometry, archive, &mut surface)?;
+            let (attach, surface) = super::surface::prepare(self, geometry, archive)?;
             Ok::<_, Box<dyn Error>>((extent, layout, attach, surface))
         })?;
         let path = directory.join("scene.rs");

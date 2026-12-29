@@ -1,8 +1,9 @@
 //! Build-local, closed execution plans. Instructions are linked by the
 //! target loader. This stream describes only slots, tables and demand.
 //! Equal code can serve many distinct captures, including closed strips.
+mod samples;
 pub use super::spans::SpanPlan;
-use super::{Vec, term};
+use super::{Kernel, Manifold, SourceProgram, Vec, jit_cache, term};
 use crate::lattice::materialize::domain::Gate;
 use alloc::{collections::BTreeMap, sync::Arc};
 pub use pixelflow_codegen::emit::CompiledKernel;
@@ -131,6 +132,35 @@ impl Archive {
         };
         self.word(index);
     }
+
+    // Resident rows keep their tables open until binding. Capture exactly
+    // the worker calls made by the loader, without building a throwaway
+    // closed-table schedule at export time.
+    pub(super) fn compile_blocks(
+        &mut self,
+        kernel: &Kernel,
+        extent: [u32; 2],
+        regions: impl IntoIterator<Item = [u32; 2]>,
+    ) -> Manifold {
+        let program = Manifold::regions_with(kernel, extent, regions, jit_cache::compile);
+        self.blocks(kernel, &program);
+        program
+    }
+
+    // The exact sampled term identifies a line. Its table contents (often
+    // long PCM recordings) are supplied only by the receiving application.
+    pub(super) fn blocks(&mut self, kernel: &Kernel, program: &Manifold) {
+        let key = &kernel.link_signature().expanded.key;
+        self.word(key.len());
+        self.data.extend_from_slice(key);
+        self.word(program.codes.resident.len());
+        for (shape, code) in &program.codes.resident {
+            for n in shape.extent() {
+                self.bits(n);
+            }
+            self.entry(code, |text| Call::row(text, shape.extent(), kernel));
+        }
+    }
     /// Append one checked build-local count.
     pub fn word(&mut self, n: usize) {
         term::word(&mut self.data, n)
@@ -205,6 +235,41 @@ impl<'a> Loader<'a> {
         let data = &self.tables[index];
         assert_eq!(data.len(), n, "capture shape mismatch");
         Arc::clone(data)
+    }
+    pub(super) fn blocks(
+        &mut self,
+        kernel: &Kernel,
+        extent: [u32; 2],
+        regions: impl IntoIterator<Item = [u32; 2]>,
+    ) -> Manifold {
+        let slots = &kernel.link_signature().expanded;
+        assert_eq!(self.word(), slots.key.len(), "sampled field mismatch");
+        self.data = self
+            .data
+            .strip_prefix(slots.key.as_slice())
+            .expect("sampled field mismatch");
+        let entries = self.word();
+        let mut program = Manifold::regions_with(kernel, extent, regions, |_, shape| {
+            assert_eq!(
+                shape.extent(),
+                [self.bits(), self.bits()],
+                "sampled region mismatch"
+            );
+            Ok(jit_cache::Linked {
+                kernel: Arc::new(self.entry(slots.buffers.len())),
+                buffers: slots.buffers.clone(),
+                uniforms: slots.uniforms.clone(),
+            })
+        });
+        let codes = Arc::get_mut(&mut program.codes).expect("fresh blocks");
+        assert_eq!(codes.resident.len(), entries, "sampled region count");
+        codes.source = SourceProgram::Linked(
+            kernel
+                .buffer_data()
+                .map(|(id, data)| (id, Arc::clone(data)))
+                .collect(),
+        );
+        program
     }
     /// Decode one count.
     pub fn word(&mut self) -> usize {

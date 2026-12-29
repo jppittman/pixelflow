@@ -22,7 +22,7 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
-exports_files(["LICENSE.md", "pixelflow-runtime/src/platform/web/package.sh"])
+exports_files(["LICENSE.md", "bazel/linked_scene_test.mjs", "pixelflow-runtime/src/platform/web/package.sh"])
 
 cargo_build_script(
     name = "runtime_build",
@@ -171,6 +171,11 @@ rust_test(
 )
 
 rust_test(
+    name = "core_test",
+    crate = ":pixelflow_core",
+)
+
+rust_test(
     name = "resident_fold_test",
     srcs = ["pixelflow-core/tests/resident_fold.rs"],
     deps = [":pixelflow_core", ":pixelflow_codegen"],
@@ -208,7 +213,8 @@ scene_node(
 rust_library(
     name = "scene_build",
     srcs = ["bazel/scene_build.rs"],
-    deps = [":pixelflow_graphics"],
+    compile_data = ["bazel/sample_library.rs", "bazel/pointer_library.rs"],
+    deps = [":pixelflow_core", ":pixelflow_graphics"],
     visibility = ["//visibility:public"],
 )
 

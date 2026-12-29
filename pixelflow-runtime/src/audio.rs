@@ -29,6 +29,7 @@ use actor_scheduler::spsc::{SpscReceiver, SpscSender, spsc_channel};
 use actor_scheduler::{HandlerError, mealy::PortTarget, spsc::TrySendError};
 pub(crate) mod backend;
 mod domain;
+mod library;
 mod sampled;
 pub use domain::AudioDomain;
 use domain::SampleDomain;
@@ -123,7 +124,7 @@ enum Source {
 pub struct AudioScene {
     id: NonZeroUsize,
     sources: Vec<Source>,
-    image: Option<&'static [u8]>,
+    image: Option<library::Library>,
     windows: Vec<Window>,
     sampled: Vec<sampled::Receiver>,
 }
@@ -164,13 +165,6 @@ impl AudioScene {
             }
         }
         image
-    }
-
-    /// Use the matching build's extracted fields at device preparation.
-    #[must_use]
-    pub fn with_image(mut self, bytes: &'static [u8]) -> Self {
-        self.image = Some(bytes.strip_prefix(b"PFA1").expect("invalid audio image"));
-        self
     }
 
     /// Create an initially silent window. Its last presentation survives
@@ -289,34 +283,41 @@ impl AudioScene {
         }
     }
 
-    /// Compile at the device rate. The lattice may tabulate a proven cycle.
+    /// Prepare the device's programs, linking resident rows when supplied.
+    /// The lattice may tabulate a proven cycle.
     ///
     /// # Panics
-    /// If a nonperiodic field exceeds 2²⁴ samples or a kernel cannot be prepared.
+    /// If a nonperiodic field exceeds 2²⁴ samples, a supplied library does
+    /// not match the registered fields, or a kernel cannot be prepared.
     #[must_use]
     pub fn prepare(self, sample_rate: NonZeroU32) -> AudioTarget {
-        let mut image = self.image;
+        AudioTarget {
+            sounds: self.sounds(sample_rate),
+            windows: self.windows,
+            sampled: self.sampled,
+            cursor: 0,
+        }
+    }
+
+    fn programs(
+        &self,
+        sample_rate: NonZeroU32,
+        mut blocks: pixelflow_core::lattice::manifold::Blocks<'_>,
+    ) -> Vec<Prepared> {
         let sounds = self
             .sources
-            .into_iter()
+            .iter()
             .map(|source| {
                 // Every shorter demand decomposes into powers of two.
                 let regions = (0..MIX_SAMPLES.ilog2()).map(|shift| [1u32 << shift, 1]);
-                let width = MIX_SAMPLES as u32;
                 match source {
                     Source::Continuous {
                         field,
                         domain,
                         gain,
                     } => {
-                        let mut prepare = |field: Kernel| {
-                            let (field, period) = Lattice::compile_x(
-                                &field,
-                                sample_rate,
-                                width,
-                                regions.clone(),
-                                image.as_mut(),
-                            );
+                        let mut prepare = |field: &Kernel| {
+                            let (field, period) = blocks.line(field, regions.clone());
                             Signal {
                                 field,
                                 domain: domain.sample(sample_rate, period),
@@ -324,17 +325,11 @@ impl AudioScene {
                         };
                         Prepared {
                             signal: prepare(field),
-                            gain: gain.map(prepare),
+                            gain: gain.as_ref().map(prepare),
                         }
                     }
                     Source::Loop(samples) => {
-                        let (field, traversal) = Lattice::compile_resampled(
-                            &samples,
-                            sample_rate,
-                            width,
-                            regions,
-                            image.as_mut(),
-                        );
+                        let (field, traversal) = blocks.resample(samples, regions);
                         let domain = SampleDomain {
                             support: ..u64::MAX,
                             traversal,
@@ -347,16 +342,8 @@ impl AudioScene {
                 }
             })
             .collect();
-        assert!(
-            image.is_none_or(|bytes| bytes.is_empty()),
-            "trailing audio fields"
-        );
-        AudioTarget {
-            sounds,
-            windows: self.windows,
-            sampled: self.sampled,
-            cursor: 0,
-        }
+        blocks.finish();
+        sounds
     }
 }
 

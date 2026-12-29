@@ -3,6 +3,7 @@ use super::{
     Id, Surface,
     fields::{self, Reply},
 };
+use pixelflow_core::lattice::manifold::archive::{Archive, Loader};
 use pixelflow_core::{
     DiscreteArgument, DiscreteParam, Lattice, RecordKernel, RecordManifold, UniformBlock,
 };
@@ -62,6 +63,28 @@ impl Surface {
         Picker::new(&self.reply, count)
     }
 
+    /// Record the input projection beside an authored surface. The pointer
+    /// coordinates and any open tables are supplied by the running application.
+    ///
+    /// # Panics
+    /// Rejects an empty batch or an input projection that cannot compile.
+    pub fn export_pointers(&self, count: usize, archive: &mut Archive) {
+        drop(Picker::prepare(&self.reply, count, |grid, field| {
+            field.export_line(grid, archive)
+        }));
+    }
+
+    /// Bind a recorded projection to this surface's live input identities.
+    ///
+    /// # Panics
+    /// Rejects a different batch size or a different hit expression.
+    #[must_use]
+    pub fn link_pointers(&self, count: usize, loader: &mut Loader<'_>) -> Picker {
+        Picker::prepare(&self.reply, count, |grid, field| {
+            field.link_line(grid, loader)
+        })
+    }
+
     /// Observe the value map of a captured slider, even outside its clip.
     /// Compile on capture and release the program on up or cancellation.
     #[must_use]
@@ -78,13 +101,21 @@ impl Surface {
 
 impl Picker {
     fn new(field: &RecordKernel<Reply>, count: usize) -> Self {
+        Self::prepare(field, count, |grid, reply| grid.compile(reply))
+    }
+
+    fn prepare(
+        field: &RecordKernel<Reply>,
+        count: usize,
+        prepare: impl FnOnce(&Lattice, &RecordKernel<Reply>) -> RecordManifold<Reply>,
+    ) -> Self {
         assert!(count > 0, "empty pointer batch");
         let grid = Lattice::index(count);
         let axes = [
             DiscreteParam::new(grid.extent),
             DiscreteParam::new(grid.extent),
         ];
-        let program = grid.compile(&field.at(axes[0].nearest(), axes[1].nearest()));
+        let program = prepare(&grid, &field.at(axes[0].nearest(), axes[1].nearest()));
         Self {
             grid,
             axes: axes.map(|axis| program.requires(axis).then_some(axis)),

@@ -39,6 +39,8 @@
 // the table of shapes it is kept in needs a lock, which is `std`'s too.
 extern crate std;
 
+mod blocks;
+pub use blocks::Blocks;
 mod cache;
 pub use cache::producer_shapes;
 pub mod archive;
@@ -454,7 +456,7 @@ impl Manifold {
         kernel: &Kernel,
         extent: [u32; 2],
         regions: impl IntoIterator<Item = [u32; 2]>,
-        compile: impl Fn(
+        mut compile: impl FnMut(
             &Kernel,
             LatticeShape,
         ) -> Result<jit_cache::Linked, pixelflow_codegen::CompileError>,
@@ -615,16 +617,22 @@ impl Manifold {
         let mut program = Self::from_entries(kernel, extent, linked, Vec::new());
         let codes = Arc::get_mut(&mut program.codes).expect("fresh pixel program");
         codes.band_rows = band as usize;
-        let span = Self::SPAN_WORDS as u32;
-        let spans = (height == 1 && width > span).then_some([span, 1]);
-        let remainder = (spans.is_some() && width % span != 0).then_some([width % span, 1]);
-        for region in full.into_iter().chain(tail).chain(spans).chain(remainder) {
+        for region in full.into_iter().chain(tail).chain(Self::spans(extent)) {
             let shape = LatticeShape::new(region);
             let entry = compile(shape);
             codes.check_link(&entry);
             codes.resident.push((shape, entry.kernel));
         }
         program
+    }
+
+    // Dense row tabulation can claim either the entire row or a series
+    // of spans followed by a clipped tail, depending on worker capacity.
+    fn spans([width, height]: [u32; 2]) -> impl Iterator<Item = [u32; 2]> {
+        let span = Self::SPAN_WORDS as u32;
+        let spans = (height == 1 && width > span).then_some([span, 1]);
+        let remainder = (spans.is_some() && width % span != 0).then_some([width % span, 1]);
+        spans.into_iter().chain(remainder)
     }
 
     fn from_link(
@@ -888,9 +896,6 @@ struct ShapeCache {
     schedule: Option<Arc<SearchModel>>,
     entries: Vec<(LatticeShape, Arc<CompiledKernel>)>,
 }
-
-type RegionCompiler =
-    fn(&Kernel, LatticeShape) -> Result<jit_cache::Linked, pixelflow_codegen::CompileError>;
 
 impl Codes {
     fn check_link(&self, linked: &jit_cache::Linked) {
@@ -1262,40 +1267,6 @@ impl Manifold {
     }
 }
 
-/// Express X * numerator / denominator as two fields, an integer tap
-/// and a fraction. Build the product one bit at a time so a fractional
-/// tap never shares a float with a large integer, even at coprime rates.
-fn sample_phase(numerator: usize, denominator: usize) -> (Kernel, Kernel) {
-    let modulus = Kernel::constant(denominator as f32);
-    let zero = Kernel::constant(0.);
-    let one = Kernel::constant(1.);
-    let add = |whole: Kernel, rem: &Kernel, rhs: &Kernel| {
-        let gap = modulus.sub(rhs);
-        let carry = rem.ge(&gap);
-        (
-            whole.add(&carry.select(&one, &zero)),
-            carry.select(rem.sub(&gap), rem.add(rhs)),
-        )
-    };
-    let x = Kernel::x();
-    let (whole, rem) =
-        (0..numerator.ilog2())
-            .rev()
-            .fold((zero.clone(), x.clone()), |(whole, rem), bit| {
-                let (whole, rem) = add(whole.add(&whole), &rem, &rem);
-                if numerator & (1 << bit) == 0 {
-                    return (whole, rem);
-                }
-                add(whole, &rem, &x)
-            });
-    // The denominator is fixed at specialization. Round its reciprocal once
-    // here instead of asking a target to approximate a varying division.
-    (
-        whole,
-        rem.mul(&Kernel::constant((denominator as f32).recip())),
-    )
-}
-
 impl crate::Lattice {
     /// Extract one continuous field for a family of index regions. The
     /// sampling clock and captured data are supplied when linking the image.
@@ -1319,17 +1290,12 @@ impl crate::Lattice {
         regions: impl IntoIterator<Item = [u32; 2]>,
         image: Option<&mut &[u8]>,
     ) -> (Manifold, Option<usize>) {
-        let extent = [width, 1];
-        if image.is_none() {
-            let (sampled, period) = Self::sample_x(field, rate);
-            return (Manifold::compile_blocks(&sampled, extent, regions), period);
+        let mut blocks = Blocks::new(rate, width, image.as_deref().copied());
+        let program = blocks.line(field, regions);
+        if let Some(input) = image {
+            *input = blocks.remainder();
         }
-        let compile: RegionCompiler = |k, s| jit_cache::FrameImages::new(None).extracted(k, s);
-        let (sampled, period) = Self::sample_with(field, rate, compile, image);
-        (
-            Manifold::regions_with(&sampled, extent, regions, compile),
-            period,
-        )
+        program
     }
 
     /// Resample a cyclic, row-major table to a different number of samples
@@ -1343,53 +1309,27 @@ impl crate::Lattice {
         regions: impl IntoIterator<Item = [u32; 2]>,
         image: Option<&mut &[u8]>,
     ) -> (Manifold, crate::IndexRange) {
-        let field = samples.kernel();
-        let (width, rows) = (samples.width(), samples.height());
-        let n = density.get() as usize;
-        assert!(
-            [width, rows, n]
-                .into_iter()
-                .all(|v| (1..=EXACT_F32_INDEX).contains(&v)),
-            "inexact resampling extent"
-        );
-        let extracted = image.is_some();
-        let source = match image {
-            Some(bytes) => term::bind(&field, bytes),
-            None => field,
-        };
-        let (x, f) = sample_phase(width, n);
-        let y = Kernel::y();
-        let one = Kernel::constant(1.);
-        let zero = Kernel::constant(0.);
-        let next = x.add(&one);
-        let edge = next.ge(&Kernel::constant(width as f32));
-        let row = y.add(&one);
-        let wrap = row.ge(&Kernel::constant(rows as f32)).select(&zero, &row);
-        let a = source.at(&x, &y);
-        let b = source.at(edge.select(&zero, &next), edge.select(&wrap, &y));
-        let sampled = a.add(&f.mul(&b.sub(&a))).linked();
-        let extent = [block, 1];
-        let program = if extracted {
-            Manifold::regions_with(&sampled, extent, regions, |k, s| {
-                jit_cache::FrameImages::new(None).extracted(k, s)
-            })
-        } else {
-            Manifold::compile_blocks(&sampled, extent, regions)
-        };
-        (program, crate::IndexRange::new(0, 0, n, rows))
+        let mut blocks = Blocks::new(density, block, image.as_deref().copied());
+        let program = blocks.resample(samples, regions);
+        if let Some(input) = image {
+            *input = blocks.remainder();
+        }
+        program
     }
 
     /// Sample a line at its exact period when available.
     #[must_use]
     pub fn sample_x(field: &Kernel, rate: core::num::NonZeroU32) -> (Kernel, Option<usize>) {
-        Self::sample_with(field, rate, jit_cache::compile, None)
+        Self::sample_with(field, rate, None, |kernel, extent| {
+            Manifold::regions_with(kernel, extent, [], jit_cache::compile)
+        })
     }
 
     fn sample_with(
         field: &Kernel,
         rate: core::num::NonZeroU32,
-        compile: RegionCompiler,
         image: Option<&mut &[u8]>,
+        prepare: impl FnOnce(&Kernel, [u32; 2]) -> Manifold,
     ) -> (Kernel, Option<usize>) {
         const TABLE_BYTES: usize = 4 * 1024 * 1024;
         let cycle = field.x_cycle();
@@ -1413,7 +1353,7 @@ impl crate::Lattice {
         let sampled = body.at(x, Kernel::constant(0.));
         if let Some(n) = period.filter(|&n| n <= TABLE_BYTES / size_of::<f32>()) {
             let lattice = Self::index(n);
-            let program = Manifold::regions_with(&sampled, lattice.extent, [], compile);
+            let program = prepare(&sampled, lattice.extent);
             return (lattice.collapse(&program).kernel(), period);
         }
         (sampled, period)

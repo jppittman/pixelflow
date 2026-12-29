@@ -8,8 +8,7 @@ pub(crate) fn prepare<const N: usize>(
     field: &CpuField<'_, N>,
     geometry: Geometry,
     archive: &mut super::super::Archive,
-    image: &mut impl std::io::Write,
-) -> std::io::Result<String> {
+) -> std::io::Result<(String, Vec<u8>)> {
     let mut params = field.params.to_vec();
     let packed = crate::render::packed::packed_kernel(field.color, [0, 8, 16, 24]);
     let (kernel, view) = match geometry {
@@ -24,7 +23,7 @@ pub(crate) fn prepare<const N: usize>(
         Ok(shader) => shader,
         Err(error) => {
             eprintln!("Surface unavailable for this field: {error}");
-            return Ok(String::new());
+            return Ok(Default::default());
         }
     };
     let mut slots = Vec::new();
@@ -35,7 +34,8 @@ pub(crate) fn prepare<const N: usize>(
         }
         slots.push((index, uniform.default.unwrap_or(0.).to_bits()));
     }
-    shader.write(image, |table| {
+    let mut image = Vec::new();
+    shader.write(&mut image, |table| {
         let words: Vec<_> = table.iter().map(|v| v.to_bits()).collect();
         archive.intern(&words)
     })?;
@@ -43,9 +43,10 @@ pub(crate) fn prepare<const N: usize>(
         Viewport::Pixels(_) => "Pixels",
         Viewport::Fit(_) => "Fit",
     };
-    Ok(format!(
+    let attach = format!(
         ".with_surface(&include_bytes!(\"scene.bin\")[CPU_LEN..], &{slots:?}, pixelflow_graphics::render::scene::Viewport::{mapping}(EXTENT))"
-    ))
+    );
+    Ok((attach, image))
 }
 
 #[derive(Clone, Default)]

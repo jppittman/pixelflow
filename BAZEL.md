@@ -57,14 +57,40 @@ triple parser otherwise treats threads as the operating system. Keep the
 threaded triple separate from plain wasip1 because their platform constraints
 overlap. Validate a rules_rust upgrade before dropping the patch.
 
-[The web macro](bazel/app.bzl) takes an application cdylib entry point,
-a native exporter accepting `--export-audio PATH` (use `None` without audio), page assets and the game
-crate's Rust inputs. The exporter runs in the execution configuration.
-The cdylib receives PIXELFLOW_BUILD as the audio directory. PixelFlow
-links the stack pointer export and stages a flat web_dist containing the
-page, matching JavaScript runtime, layout, license and compressed Wasm.
-The package action uses Bash, gzip, awk and wc. Publishing and HTTP policy
-belong to the consumer.
+### Native and web applications
+
+Load `pixelflow_application` from [app.bzl](bazel/app.bzl). The macro
+takes the Rust crate inputs, a native target name, a web target name, page
+files and the initial extent. List every reusable program once. Both
+executables depend on that list. For example, these attributes select a
+clocked scene, a filter, a picker and a soundtrack.
+
+```starlark
+    scenes = ["landmark", "shadow", "controls"],
+    soundtrack = "music",
+    assets = "art",
+```
+
+The application supplies a build entry under `feature = "export-scenes"`.
+Call `scene_build::run` with a function receiving the entry name and its
+output directory. Use `SceneField::export` for a picture, `scene_build::pixels`
+for pixel-centered scalar passes, `scene_build::pointers` for input surfaces
+and `AudioScene::export_library` for sound. The optional assets entry runs
+once on the build host and writes target-independent data to a directory.
+The application can read those files with
+`include_bytes!(concat!(env!("PIXELFLOW_BUILD"), "/name"))`.
+
+Under `feature = "linked-scenes"`, call `landmark::schedule(extent)`,
+`shadow::link(&grid, &fields)`, `controls::link(index, &surface)` and
+`music::link(scene)`. Keep the resulting programs and rebind their inputs.
+The rule builds code for the consuming target. Its WASI compiler runs under
+the pinned Node toolchain and uses the memory import declared by that binary.
+
+The web target stages a flat `web_dist` with the page, JavaScript runtime,
+layout, license and compressed Wasm. The package action uses Bash, gzip,
+awk and wc. Publishing and HTTP policy belong to the consumer.
+The lower-level `pixelflow_web` rule also accepts a legacy host
+`--export-audio PATH` tool for applications using extracted audio fields.
 
 ### Linked scenes
 
@@ -110,9 +136,9 @@ The Bazel adapter passes the output directory to `SceneField::export`.
 The native linker validates compiled rows in a private registry. Linking a
 library leaves the application’s other kernels and JIT cache untouched.
 
-Add `:landmark` to the application dependencies. Call `landmark::link()?`
-once and retain the returned library. Call `library.schedule([width, height])?`
-at setup and on resize. For fields with open fold counts use
+Add `:landmark` to the application dependencies. Call
+`landmark::schedule([width, height])?` at setup and on resize. The generated
+crate retains its library. Use `landmark::link()?` for an independent instance. For fields with open fold counts use
 `schedule_with(extent, &[(slot, count)])`. Supply those same counts in
 their original slots when binding each frame. Only the clock changes
 between frames in this example.

@@ -4,17 +4,21 @@ import {dirname, resolve} from "node:path";
 import {WASI} from "node:wasi";
 import {reactorImports} from "../pixelflow-runtime/src/platform/web/wasi.js";
 
-const [, , binary, source] = process.argv;
+const [, , binary, source, ...entries] = process.argv;
 const wasi = new WASI({
     version: "preview1",
-    args: ["scene", "/out/scene.rs"],
+    args: ["scene", "/out/scene.rs", ...entries],
     preopens: {"/out": dirname(resolve(source))},
 });
-const memory = new WebAssembly.Memory({initial: 1024, maximum: 16384, shared: true});
+// An application may embed more than the default heap's worth of assets.
+// Use the target compiler's actual import, including its sharing contract.
+const module = await WebAssembly.compile(readFileSync(binary));
+const {minimum, maximum, shared} = WebAssembly.Module.imports(module)
+    .find(i => i.kind === "memory" && i.module === "env" && i.name === "memory").type;
+const memory = new WebAssembly.Memory({initial: minimum, maximum, shared});
 const imports = reactorImports(memory, () => -1);
 // An exporter can share the application's crate. Its linked runtime retains
 // browser callbacks even though building a field never invokes them.
-const module = await WebAssembly.compile(readFileSync(binary));
 for (const {module: ns, name, kind} of WebAssembly.Module.imports(module)) {
     if (kind === "function" && ["display", "kernel", "scheduler", "webgpu"].includes(ns)) {
         (imports[ns] ??= {})[name] = () => { throw Error(`scene build requested ${ns}.${name}`); };

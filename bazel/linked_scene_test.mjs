@@ -1,5 +1,6 @@
 // Exercise the distributed reactor, including the browser's worker module cache.
 import {readFileSync} from "node:fs";
+import {gunzipSync} from "node:zlib";
 import {pathToFileURL} from "node:url";
 import assert from "node:assert/strict";
 import {isMainThread, parentPort, Worker, workerData} from "node:worker_threads";
@@ -15,24 +16,70 @@ if (isMainThread) {
         }
     };
     const {loadBundle, openRuntime} = await import(new URL("runtime.js", dist));
-    await testApplication(openRuntime);
-    const [,reactor] = await loadBundle();
-    await testBindings(dist, reactor);
+    const [width, height] = JSON.parse(readFileSync(new URL("layout.json", dist))).extent;
+    const fixture = process.argv[3] === "--fixture";
+    const frames = await testApplication(openRuntime, embedded(dist), fixture ? 2 : 1);
+    for (const frame of frames) {
+        assert.equal(frame.length, width * height * 4);
+        const pixels = new Uint32Array(frame.buffer);
+        assert.ok(pixels.some(pixel => pixel !== pixels[0]), "flat frame");
+    }
+    if (fixture) {
+        assert.deepEqual([width, height], [129, 7]);
+        for (const frame of frames) {
+            assert.equal(frame[0], 1);
+            assert.equal(frame[2], 3);
+            assert.equal(frame[3], 255);
+        }
+        assert.notEqual(frames[0][1], frames[1][1]);
+        const [,reactor] = await loadBundle();
+        await testBindings(dist, reactor);
+    }
 } else {
     // Let the packaged thread.js own WASI initialization, TLS and bridge calls.
     globalThis.DedicatedWorkerGlobalScope = class {};
     globalThis.self = new DedicatedWorkerGlobalScope();
     globalThis.postMessage = data => parentPort.postMessage(data);
     self.close = () => parentPort.close();
-    await import(workerData);
+    observe(workerData.archive);
+    await import(workerData.url);
     parentPort.on("message", data => self.onmessage({data}));
 }
 
-async function testApplication(openRuntime) {
+// Both live and linked rows enter jit.invoke. Inspect the actual modules
+// installed on each worker, without modifying the packaged runtime.
+function embedded(dist) {
+    const wasm = gunzipSync(readFileSync(new URL("play.wasm.gz", dist)));
+    const image = new SharedArrayBuffer(wasm.length);
+    Buffer.from(image).set(wasm);
+    const magic = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]);
+    const offsets = [];
+    for (let i = wasm.indexOf(magic, 8); i >= 0; i = wasm.indexOf(magic, i + 8)) {
+        offsets.push(i);
+    }
+    return {image, offsets, installs: new Int32Array(new SharedArrayBuffer(4))};
+}
+
+function observe({image, offsets, installs}) {
+    const wasm = Buffer.from(image);
+    WebAssembly.Module = new Proxy(WebAssembly.Module, {
+        construct(target, [body, ...rest]) {
+            const bytes = Buffer.from(body);
+            assert.ok(offsets.some(i => wasm.subarray(i, i + bytes.length).equals(bytes)),
+                "playback compiled a module missing from the distribution");
+            Atomics.add(installs, 0, 1);
+            return new target(body, ...rest);
+        },
+    });
+}
+
+async function testApplication(openRuntime, archive, count) {
+    const Original = WebAssembly.Module;
+    observe(archive);
     globalThis.crossOriginIsolated = true;
     globalThis.Worker = class extends Worker {
         constructor(url) {
-            super(new URL(import.meta.url), {workerData: url.href});
+            super(new URL(import.meta.url), {workerData: {url: url.href, archive}});
             this.on("message", data => this.onmessage({data}));
             this.on("error", error => this.onerror(error));
         }
@@ -54,17 +101,13 @@ async function testApplication(openRuntime) {
         const runtime = await openRuntime({
             mount, signal: controller.signal, fail: error => controller.abort(error),
         });
-        await runtime.draw();
-        await runtime.draw();
-        assert.equal(frames.length, 2);
-        for (const frame of frames) {
-            assert.equal(frame.length, 129*7*4);
-            assert.equal(frame[0], 1);
-            assert.equal(frame[2], 3);
-            assert.equal(frame[3], 255);
-        }
-        assert.notEqual(frames[0][1], frames[1][1]);
+        for (let i = 0; i < count; i++) await runtime.draw();
+        controller.signal.throwIfAborted();
+        assert.equal(frames.length, count);
+        assert.ok(Atomics.load(archive.installs, 0) > 0, "no packed rows observed");
+        return frames;
     } finally {
+        WebAssembly.Module = Original;
         controller.abort();
     }
 }

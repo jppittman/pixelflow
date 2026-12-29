@@ -31,10 +31,7 @@ pixelflow_runtime::application!(run);
 
 fn run() {
     let [width, height] = [129, 7];
-    let program = adaptive_scene::link()
-        .unwrap()
-        .schedule_with([width, height], &[(0, 4.)])
-        .unwrap();
+    let program = adaptive_scene::schedule_with([width, height], &[(0, 4.)]).unwrap();
     let mut engine = EngineTroupe::with_config(EngineConfig {
         window: WindowConfig {
             width,

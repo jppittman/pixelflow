@@ -39,22 +39,30 @@ impl From<Option<Duration>> for AudioDomain {
 
 impl AudioDomain {
     pub(super) fn sample(self, rate: NonZeroU32, period: Option<usize>) -> SampleDomain {
+        self.try_sample(rate, period)
+            .unwrap_or_else(|reason| panic!("{reason}"))
+    }
+
+    pub(super) fn try_sample(
+        self,
+        rate: NonZeroU32,
+        period: Option<usize>,
+    ) -> Result<SampleDomain, &'static str> {
         let end = match self {
             Self::Until(range) => {
                 let count = (range.end.as_nanos() * u128::from(rate.get())).div_ceil(1_000_000_000);
-                u64::try_from(count).expect("audio domain exceeds device clock")
+                u64::try_from(count).map_err(|_| "audio domain exceeds device clock")?
             }
             Self::Unbounded => u64::MAX,
         };
         let extent = period.map_or(end, |n| n as u64);
-        assert!(
-            (1..=1 << f32::MANTISSA_DIGITS).contains(&extent),
-            "long or unlimited playback requires an exact whole-sample period"
-        );
-        SampleDomain {
+        if !(1..=1 << f32::MANTISSA_DIGITS).contains(&extent) {
+            return Err("long or unlimited playback requires an exact whole-sample period");
+        }
+        Ok(SampleDomain {
             support: ..end,
             traversal: IndexRange::new(0, 0, extent as usize, 1),
-        }
+        })
     }
 }
 

@@ -59,20 +59,39 @@ struct Raster<'a> {
     period: Option<usize>,
 }
 
+fn chunk([width, height]: [usize; 2], pitch: usize, band: usize) -> usize {
+    // A shallow dense plane can expose fewer bands than workers.
+    // Pitched planes keep whole rows so no claim starts in padding.
+    let wide = width == pitch && width >= 16 * Manifold::SPAN_WORDS && height <= band;
+    if height == 1 || wide {
+        Manifold::SPAN_WORDS
+    } else {
+        pitch
+            .checked_mul(band.min(height.max(1)))
+            .expect("raster band overflow")
+    }
+}
+
+// Single-worker dispatch always uses the complete extent. A pool also
+// needs these exact worker claims. Split spans can straddle a row seam.
+pub(crate) fn sample_regions(extent: [u32; 2]) -> Vec<[u32; 2]> {
+    assert!(!extent.contains(&0), "empty sample extent");
+    let [width, height] = extent.map(|n| n as usize);
+    let step = chunk([width, height], width, Manifold::DEFAULT_BAND_ROWS as usize);
+    if step < width {
+        return (0..=step.ilog2()).map(|i| [1 << i, 1]).collect();
+    }
+    let rows = step / width;
+    [rows, height % rows]
+        .into_iter()
+        .filter(|&h| h > 0 && h < height)
+        .map(|h| [extent[0], h as u32])
+        .collect()
+}
+
 impl<'a> Raster<'a> {
     fn new(program: &'a Manifold, width: usize, pitch: usize, height: usize) -> Self {
-        // A shallow dense plane can expose fewer bands than workers.
-        // Pitched planes keep whole rows so no claim starts in padding.
-        let wide = width == pitch
-            && width >= 16 * Manifold::SPAN_WORDS
-            && height <= program.preferred_band_rows();
-        let chunk = if height == 1 || wide {
-            Manifold::SPAN_WORDS
-        } else {
-            pitch
-                .checked_mul(program.preferred_band_rows().min(height.max(1)))
-                .expect("raster band overflow")
-        };
+        let chunk = chunk([width, height], pitch, program.preferred_band_rows());
         Self {
             program,
             origin: [0, 0],

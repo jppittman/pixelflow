@@ -52,6 +52,20 @@ artifact and call `lattice.scene(&library)` at setup and resize. This path
 has no compiler fallback. Calling `compile_scene` on a raw field still
 requests compilation. An application must supply a built scene to avoid it.
 
+The [application rule](../BAZEL.md#native-and-web-applications) also builds
+input and sound programs. For pixel-centered scalar planes, record the same
+coordinates as `bake_pixels` and the worker shapes used by the rasterizer.
+Pointer projections reuse the record split and bind the current coordinate
+tables. The [row loader](../pixelflow-core/src/lattice/manifold/archive.rs)
+checks the expanded expression, input layout and each requested shape
+before binding executable code. It retains the caller's captures.
+
+For sound, export the extraction once. The [audio library](../pixelflow-runtime/src/audio/library.rs)
+records the mixer, resampling, gain and periodic rows for supported 44.1 and
+48 kHz clocks. On a different clock, preparation specializes the same
+extraction at the negotiated rate. Invalid cycles still fail validation.
+The callback only consumes prepared programs.
+
 - The native compiler uses the target costs, a single search model and the ordinary saturation limits. The packed proposal table and fitted wire and frame policies require explicit selection. Changing their scores cannot legalize a rewrite.
 - [Bounded extraction](compiler/2026-12-25-incremental-settlement.md) runs by default. Tree and shared refinement spend one allowance per root. An installed local attention checkpoint can reuse its compiled GF(2) evaluator across graphs. Each extraction computes its own answers.
 - CPU frame placement considers exact spatial and index-domain reads in one extraction. Filtered reads require an explicit reconstruction contract. Metal and WebGPU keep spatial placement. A live CPU scene can compile new extents. A linked CPU scene uses a parametric plan or a fixed set of declared extents and requires the matching target image.
