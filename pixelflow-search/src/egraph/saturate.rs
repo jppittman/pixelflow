@@ -579,10 +579,12 @@ mod tests {
 
     #[test]
     fn tiny_application_budget_uses_safety_ceiling_floor() {
-        let mut exploration = Exploration::default();
-        exploration.applications = allowance::Weights {
-            fixed: 1,
-            ..allowance::Weights::ZERO
+        let exploration = Exploration {
+            applications: allowance::Weights {
+                fixed: 1,
+                ..allowance::Weights::ZERO
+            },
+            ..Exploration::default()
         };
         let eval = Evaluator::default();
         let (_name, cfg) = exploration.preset(InputSize { classes: 1 }, &eval);
