@@ -1001,40 +1001,41 @@ impl Contract {
     }
 }
 
+/// The sort of one scalar a node produces: a mask for every comparison, a
+/// word for the integer ops, a real otherwise.
+fn scalar_sort(node: &ExprData) -> FieldSort {
+    match node {
+        ExprData::Const(Lit::Mask(_))
+        | ExprData::Op(
+            OpKind::Lt
+            | OpKind::Le
+            | OpKind::Gt
+            | OpKind::Ge
+            | OpKind::Eq
+            | OpKind::Ne
+            | OpKind::AbsLt
+            | OpKind::AbsLe
+            | OpKind::AbsGt
+            | OpKind::AbsGe,
+        ) => FieldSort::Mask,
+        ExprData::Const(Lit::Int(_))
+        | ExprData::Op(
+            OpKind::TruncToInt | OpKind::IAdd | OpKind::Shl | OpKind::Shr | OpKind::Bits,
+        ) => FieldSort::Int,
+        _ => FieldSort::Real,
+    }
+}
+
 /// Infer a conservative [`RangeSort`] from the root node of `term`.
 fn infer_range_sort(term: Term<'_>) -> RangeSort {
     let root = term.node();
-    match root.get() {
-        ExprData::Const(Lit::Mask(_)) => RangeSort::Mask,
-        ExprData::Const(Lit::Int(_)) => RangeSort::Int,
-        ExprData::Op(
-            OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge | OpKind::Eq | OpKind::Ne,
-        ) => RangeSort::Mask,
-        ExprData::Op(
-            OpKind::TruncToInt | OpKind::IAdd | OpKind::Shl | OpKind::Shr | OpKind::Bits,
-        ) => RangeSort::Int,
-        ExprData::Op(OpKind::Tuple) => {
-            let fields = root
-                .children()
-                .map(|c| match c.get() {
-                    ExprData::Const(Lit::Mask(_))
-                    | ExprData::Op(
-                        OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge | OpKind::Eq | OpKind::Ne,
-                    ) => FieldSort::Mask,
-                    ExprData::Const(Lit::Int(_))
-                    | ExprData::Op(
-                        OpKind::TruncToInt
-                        | OpKind::IAdd
-                        | OpKind::Shl
-                        | OpKind::Shr
-                        | OpKind::Bits,
-                    ) => FieldSort::Int,
-                    _ => FieldSort::Real,
-                })
-                .collect();
-            RangeSort::Record(fields)
-        }
-        _ => RangeSort::Real,
+    if let ExprData::Op(OpKind::Tuple) = root.get() {
+        return RangeSort::Record(root.children().map(|c| scalar_sort(c.get())).collect());
+    }
+    match scalar_sort(root.get()) {
+        FieldSort::Real => RangeSort::Real,
+        FieldSort::Int => RangeSort::Int,
+        FieldSort::Mask => RangeSort::Mask,
     }
 }
 
@@ -1455,6 +1456,54 @@ mod tests {
     fn dummy_aligned_fn(pages: usize) -> KernelFn {
         // SAFETY: Never invoked; tests only inspect address alignment and identity.
         unsafe { core::mem::transmute::<usize, KernelFn>(pages * KERNEL_CODE_ALIGN) }
+    }
+
+    /// The folder is the independent witness of which ops answer with a
+    /// mask, so an op added later cannot fall through to `Real` unnoticed.
+    #[test]
+    fn every_comparison_is_a_mask_at_the_root_and_as_a_record_field() {
+        let masks: Vec<OpKind> = OpKind::all()
+            .filter(|op| op.takes(2))
+            .filter(|op| {
+                matches!(
+                    op.eval_binary(Lit::Real(1.0), Lit::Real(2.0)),
+                    Some(Lit::Mask(_))
+                )
+            })
+            .collect();
+        for expected in [
+            OpKind::Lt,
+            OpKind::Le,
+            OpKind::Gt,
+            OpKind::Ge,
+            OpKind::Eq,
+            OpKind::Ne,
+            OpKind::AbsLt,
+            OpKind::AbsLe,
+            OpKind::AbsGt,
+            OpKind::AbsGe,
+        ] {
+            assert!(
+                masks.contains(&expected),
+                "{expected:?} did not fold to a mask"
+            );
+        }
+        for op in masks {
+            let mut a = ExprArena::new();
+            let (x, y) = (a.push_var(0), a.push_var(1));
+            let compare = a.push_binary(op, x, y);
+            assert_eq!(
+                infer_range_sort(a.term(compare)),
+                RangeSort::Mask,
+                "{op:?} at the root"
+            );
+            let record = a.push_nary(OpKind::Tuple, &[x, compare]);
+            assert_eq!(
+                infer_range_sort(a.term(record)),
+                RangeSort::Record(vec![FieldSort::Real, FieldSort::Mask]),
+                "{op:?} as a record field"
+            );
+        }
     }
 
     #[test]

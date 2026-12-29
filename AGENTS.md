@@ -86,6 +86,8 @@ Behavior every target agrees on, pinned by
 |---|---|
 | `Lt`, `Le` | ordered — false for NaN |
 | `Eq`, `Ne` | **exact** comparison; NaN never equal, always unequal |
+| `AbsLt`, `AbsLe` | `Lt`, `Le` of the two magnitudes: ordered — false for NaN |
+| `AbsDiff` | `\|a - b\|`: `+0.0` for equal operands of either zero sign; NaN for a NaN operand or `inf - inf` |
 | every comparison's *result* | an **all-ones** lane for true, all-zero for false — a mask, never `1.0` |
 | `exp`, `exp2` | saturate past ±126 exponents rather than overflowing to `inf` |
 | `Round` | nearest, ties to **even**, the sign of a zero kept — `round(2.5) == 2`, `round(-0.25) == -0.0` (`vroundps` imm 0x00, `FRINTN`, `f32x4.nearest`, Metal `rint`, WGSL `round`) |
@@ -116,11 +118,30 @@ Behavior that differs by target, because the instructions do:
 | `Min`, `Max` (NaN operand) | `(a OP b) ? a : b` → the **second** operand | `FMIN`/`FMAX` **propagate** NaN |
 | `Min`, `Max` (opposite-signed zeros) | operand order → the **second** zero | `FMIN` picks `-0.0`, `FMAX` picks `+0.0` |
 | `Gt`, `Ge` (NaN operand) | unordered (imm8 6/5) — **true** | `FCMGT`/`FCMGE` ordered — **false** |
+| `AbsGt`, `AbsGe` (NaN operand) | two `vandps` then the same unordered `vcmpps` — **true** | `FACGT`/`FACGE` ordered — **false** |
 | `Recip`, `Rsqrt` | `vdivps` with numerator one, after `vsqrtps` for `Rsqrt` | `FRECPE` + one `FRECPS` step |
 | `MulAdd` | **one** rounding (`vfmadd231ps`; every selectable tier has FMA3), under any register pressure | one (`FMLA`) |
 | `NegMulAdd` | **one** rounding (`vfnmadd{132,213,231}ps`; every selectable tier has FMA3), under any register pressure | one (`FMLS`) |
 | `TruncToInt` (NaN, or `x >= 2^31`) | `cvttps2dq` → **`i32::MIN`** (integer indefinite) | `FCVTZS` **saturates**; NaN → 0 |
 | `Shl`, `Shr` (count outside `0..32`) | count > 31 zeroes the **whole** destination | immediate carries into `immh` → decodes as **`.2D`**, crossing lanes |
+
+`AbsDiff` and the four magnitude comparisons are fused ops: each states its
+meaning once (`OpKind::meaning`: `Abs(Sub(a, b))`, `Gt(Abs(a), Abs(b))` and its
+three siblings), a rewrite rule offers it, and the tier's price decides.
+aarch64 has the instruction (`FABD`, `FACGT`, `FACGE`, the last two with
+operands swapped for `AbsLt`/`AbsLe`); x86-64, WebAssembly, Metal and WebGPU
+emit the meaning's own steps and price the op as those steps, so under such a
+target's own prices the fused form costs what its steps do and loses to them
+whenever something else reads a step. Only the runtime tier offers these
+rules. The `kernel!` step saturates before the target is known and nothing
+takes a fused op back to its steps, so a kernel fused there would repeat a
+shared subtraction or magnitude on x86, and would hide `Lt(Abs(x - c), c)` from
+the passes that read it before saturation. On any one target the op and its
+meaning are the same function bit for bit, which is what
+`an_absolute_fusion_is_bit_for_bit_its_meaning_on_this_target` pins. There are
+four comparison ops and not two because `Lt`/`Le` are ordered everywhere while
+`Gt`/`Ge` are not: `|a| < |b|` spelled as `AbsGt(b, a)` would answer a NaN
+differently on x86.
 
 The x86 tiers use hardware division here because a shared reciprocal can
 feed a cell boundary or a glyph area. A raw `rcpps` changes even `1 / 4`.

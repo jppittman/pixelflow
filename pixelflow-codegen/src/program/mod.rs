@@ -374,16 +374,78 @@ legal_ops! {
     /// Two lanes in, a number or a word out (from `IAdd` on, both operands are
     /// read as words).
     BinaryOp {
-        Add, Sub, Mul, Div, Min, Max,
+        Add, Sub, Mul, Div, Min, Max, AbsDiff,
         IAdd, ISub, IMul, IMin, IMax, UMin, BitAnd, BitOr, BitXor,
     }
     /// Two lanes in, one lane out: native hardware transcendental preserved
     /// only for targets with `Transcendentals::NativeGuarded`.
     BinaryTranscendental { Atan2 }
-    /// Two lanes in, a mask out.
-    CompareOp { Lt, Le, Gt, Ge, Eq, Ne }
+    /// Two lanes in, a mask out. The `Abs` four compare magnitudes.
+    CompareOp { Lt, Le, Gt, Ge, Eq, Ne, AbsLt, AbsLe, AbsGt, AbsGe }
     /// A lane shifted by an immediate.
     ShiftOp { Shl, Shr, Sar }
+}
+
+/// One of the six relations between two values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Relation {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+}
+
+/// One of the four ordered relations: the ones a comparison of magnitudes
+/// tests.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Inequality {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl From<Inequality> for Relation {
+    fn from(inequality: Inequality) -> Self {
+        match inequality {
+            Inequality::Lt => Self::Lt,
+            Inequality::Le => Self::Le,
+            Inequality::Gt => Self::Gt,
+            Inequality::Ge => Self::Ge,
+        }
+    }
+}
+
+/// What a [`CompareOp`] tests, and on what: a relation between its two
+/// operands, or an inequality between their magnitudes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Comparison {
+    Values(Relation),
+    Magnitudes(Inequality),
+}
+
+impl CompareOp {
+    /// The comparison this op is. A target with an instruction for a
+    /// comparison of magnitudes emits it; any other takes each operand's
+    /// absolute value and compares those, which is what the op means
+    /// (`OpKind::meaning`).
+    pub(crate) fn comparison(self) -> Comparison {
+        use Comparison::{Magnitudes, Values};
+        match self {
+            Self::Lt => Values(Relation::Lt),
+            Self::Le => Values(Relation::Le),
+            Self::Gt => Values(Relation::Gt),
+            Self::Ge => Values(Relation::Ge),
+            Self::Eq => Values(Relation::Eq),
+            Self::Ne => Values(Relation::Ne),
+            Self::AbsLt => Magnitudes(Inequality::Lt),
+            Self::AbsLe => Magnitudes(Inequality::Le),
+            Self::AbsGt => Magnitudes(Inequality::Gt),
+            Self::AbsGe => Magnitudes(Inequality::Ge),
+        }
+    }
 }
 
 /// A bitwise op on two masks that leaves a mask: the part of [`BinaryOp`] a
@@ -418,6 +480,7 @@ impl BinaryOp {
             | Self::Div
             | Self::Min
             | Self::Max
+            | Self::AbsDiff
             | Self::IAdd
             | Self::ISub
             | Self::IMul
@@ -617,6 +680,11 @@ pub(crate) enum IfArm {
 }
 
 /// How a scheduled definition is consumed within its scope.
+///
+/// No backend reads this now. It was what let NEON selection fuse a
+/// single-use `Sub` or `Abs` into its consumer, and that choice has moved to
+/// the e-graph, which prices the fused ops (`AbsDiff`, the magnitude
+/// comparisons) and hands selection the op to emit.
 ///
 /// A target selector may defer emitting a definition into its sole consumer
 /// only when [`UseKind::SingleLocal`] holds: the value has exactly one operand

@@ -23,21 +23,35 @@ use super::{rewrite::Rewrite, rules::rule_label};
 
 pub(crate) const FITTED_LABELS: &str = include_str!("graph/clock.rules");
 
+/// Rules added after the checkpoint was fitted: their columns are unfitted.
+pub(crate) const EXTRA_RULES: &[&str] = &[
+    "neg-fma-fusion",
+    "prune-proven-compare",
+    "prune-constant-if",
+    "factor-decomposition",
+];
+
+/// Unfitted too, and in the runtime tier's set alone
+/// (`crate::math::fusion::absolute_fusion_rules`).
+pub(crate) const RUNTIME_EXTRA_RULES: &[&str] = &[
+    "abs-diff-fusion",
+    "abs-lt-fusion",
+    "abs-le-fusion",
+    "abs-gt-fusion",
+    "abs-ge-fusion",
+    "abs-bound-fusion",
+];
+
 type Sweep = Vec<Box<dyn Rewrite>>;
 
 // Round 2 and NumericFirst apply positional indices to the same historical
 // macro vocabulary. Validate names in order before using those indices.
 pub(crate) fn registered(rules: Sweep) -> (Sweep, Sweep) {
     let (extras, base): (Sweep, Sweep) = rules.into_iter().partition(|r| {
-        matches!(
-            r.name(),
-            "neg-fma-fusion"
-                | "prune-proven-compare"
-                | "prune-constant-if"
-                | "factor-decomposition"
-        ) || crate::math::laws::LAWS
-            .iter()
-            .any(|law| law.name == r.name())
+        EXTRA_RULES.contains(&r.name())
+            || crate::math::laws::LAWS
+                .iter()
+                .any(|law| law.name == r.name())
     });
     assert_eq!(base.len(), NUMERIC_FIRST_ORDER.len());
     for (r, label) in base.iter().zip(FITTED_LABELS.lines()) {

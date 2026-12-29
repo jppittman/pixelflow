@@ -103,9 +103,11 @@ fn polynomial(a: &ExprArena, root: ExprId) -> Option<Poly> {
                 }
                 let v = |i: usize| values[&a.id_of(k[i])];
                 match op.meaning() {
-                    Some(meaning) => {
-                        meaning.eval(|i| Some(v(i)), |prim, l, r| l.combine(prim, r))?
-                    }
+                    Some(meaning) => meaning.eval(
+                        |i| Some(v(i)),
+                        |_, _| None,
+                        |prim, l, r| l.combine(prim, r),
+                    )?,
                     None => v(0).combine(op, v(1))?,
                 }
             }

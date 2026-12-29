@@ -211,7 +211,13 @@ impl Fact {
         };
         if let Some(meaning) = op.meaning() {
             return meaning
-                .eval(|i| Some(arg(i)), apply_primitive)
+                .eval(
+                    |i| Some(arg(i)),
+                    // A nonlinear primitive of a scalar is a scalar of no
+                    // known rate, as the fallback below says of the op itself.
+                    |_, v| matches!(v, Self::Scalar(_)).then_some(Self::Scalar(None)),
+                    apply_primitive,
+                )
                 .unwrap_or(Self::Unknown);
         }
         match op {

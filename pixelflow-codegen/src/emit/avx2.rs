@@ -279,21 +279,19 @@ impl X86 for Avx2 {
             // A comparison is an ordinary all-ones/all-zeros vector directly
             // (no k-register step, unlike AVX-512).
             LaneOp::Binary(op, a, c) => {
-                let v = x86_64::arithmetic(b, op, a.value(), c.value());
+                let v = x86_64::arithmetic(b, op, a.value(), c.value())?;
                 if op.on_masks(a.mask(), c.mask()).is_some() {
                     Lane::Mask(v)
                 } else {
                     Lane::Vector(v)
                 }
             }
-            LaneOp::Compare(op, a, c) => Lane::Mask(emit(b, |dst| {
-                Inst::Extra(Extra::Cmp {
-                    pred: op.into(),
-                    dst,
-                    a: a.value(),
-                    b: c.value(),
-                })
-            })),
+            LaneOp::Compare(op, a, c) => {
+                let (pred, [a, c]) = x86_64::comparison(b, op, [a.value(), c.value()])?;
+                Lane::Mask(emit(b, |dst| {
+                    Inst::Extra(Extra::Cmp { pred, dst, a, b: c })
+                }))
+            }
             LaneOp::MulAdd(x, y, addend) => {
                 Lane::Vector(x86_64::mul_add(b, x.value(), y.value(), addend.value()))
             }
@@ -522,6 +520,9 @@ pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector = x86_64::with_re
         .with_op(pixelflow_ir::OpKind::BitMatXor, 40)
         .with_op(pixelflow_ir::OpKind::Popcount, 12)
         .with_op(pixelflow_ir::OpKind::UAddSat, 3)
+        // No instruction for a magnitude difference or comparison: each is
+        // `vsubps`/`vandps`/`vcmpps` as its meaning says.
+        .with_absolute_fusions_as_steps()
         .with_branch_cycles(16)
         .with_guard_edge_min_work(0),
 );
@@ -572,6 +573,52 @@ mod tests {
                 "vblendvps ymm{dst}, ymm{if_false}, ymm{if_true}, ymm{cond}"
             );
         }
+    }
+
+    /// x86 has no instruction for an absolute difference or a comparison of
+    /// magnitudes, so each op selects its meaning: `vsubps` then the
+    /// magnitude's `vandps`, and two `vandps` then the `vcmpps` predicate the
+    /// relation has on plain values (so `AbsGt` is unordered, as `Gt` is).
+    #[test]
+    fn the_absolute_fusions_select_their_meaning() {
+        use crate::emit::x86_64::Pred;
+        let (mut b, _) = Builder::<Avx2>::new();
+        <Avx2 as IsaBackend>::enter(&mut b);
+        let a = <Avx2 as X86>::lane(&mut b, LaneOp::Const(Lit::Real(1.0))).expect("a");
+        let c = <Avx2 as X86>::lane(&mut b, LaneOp::Const(Lit::Real(-2.0))).expect("c");
+        let distance =
+            <Avx2 as X86>::lane(&mut b, LaneOp::Binary(BinaryOp::AbsDiff, a, c)).expect("abd");
+        assert!(matches!(distance, Lane::Vector(_)));
+        let relations = [
+            (CompareOp::AbsLt, Pred::Lt),
+            (CompareOp::AbsLe, Pred::Le),
+            (CompareOp::AbsGt, Pred::Nle),
+            (CompareOp::AbsGe, Pred::Ge),
+        ];
+        for (op, _) in relations {
+            let mask = <Avx2 as X86>::lane(&mut b, LaneOp::Compare(op, a, c)).expect("compare");
+            assert!(matches!(mask, Lane::Mask(_)), "{op:?} answers a mask");
+        }
+        <Avx2 as IsaBackend>::ret(&mut b);
+        let f = b.finish();
+        let insts = &f.blocks[0].insts;
+        let count = |alu| {
+            insts
+                .iter()
+                .filter(|p| matches!(p.inst, Op::Vector(Inst::Alu { op, .. }) if op == alu))
+                .count()
+        };
+        assert_eq!(count(Alu::Sub), 1, "one difference");
+        // One magnitude for the difference, two for each comparison.
+        assert_eq!(count(Alu::And), 1 + 2 * relations.len());
+        let predicates: Vec<Pred> = insts
+            .iter()
+            .filter_map(|p| match p.inst {
+                Op::Vector(Inst::Extra(Extra::Cmp { pred, .. })) => Some(pred),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(predicates, relations.map(|(_, pred)| pred));
     }
 
     fn count_blend_ops(b: Builder<Avx2>) -> (usize, usize, usize, usize) {

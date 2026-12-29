@@ -1261,6 +1261,47 @@ mod tests {
         }
     }
 
+    /// An absolute-value fusion is priced as what the target emits for it: one
+    /// instruction on NEON (`FABD`, `FACGT`, `FACGE`), so strictly cheaper
+    /// than its meaning's steps there, and the steps themselves on every
+    /// other target, so the e-graph is indifferent where nothing is saved.
+    /// Wasm's two profiles are checked beside their tables (`web`).
+    #[test]
+    fn an_absolute_fusion_is_priced_as_its_instruction_or_as_its_steps() {
+        const FUSIONS: [OpKind; 5] = [
+            OpKind::AbsDiff,
+            OpKind::AbsLt,
+            OpKind::AbsLe,
+            OpKind::AbsGt,
+            OpKind::AbsGe,
+        ];
+        let prices = |costs: &pixelflow_ir::PlatformCostVector, op| {
+            (costs.op_cost(op), costs.with_meaning_price(op).op_cost(op))
+        };
+        for (_, name) in isa::PROFILES {
+            let target = isa::Target::parse(name).expect("a target");
+            for op in FUSIONS {
+                let (fused, steps) = prices(cost_vector(target), op);
+                match target.isa() {
+                    Isa::Neon => assert!(fused < steps, "{name}: {op:?} {fused} >= {steps}"),
+                    Isa::Avx2 | Isa::Avx512 => {
+                        assert_eq!(fused, steps, "{name}: {op:?} has no instruction")
+                    }
+                }
+            }
+        }
+        let elsewhere = [
+            ("metal", crate::metal_cost::cost_vector()),
+            ("wgsl", crate::wgsl::cost_vector()),
+        ];
+        for (name, costs) in elsewhere {
+            for op in FUSIONS {
+                let (fused, steps) = prices(costs, op);
+                assert_eq!(fused, steps, "{name}: {op:?} has no instruction");
+            }
+        }
+    }
+
     /// [`feature_ops`]' limit: two sources for one op on one tier would emit
     /// one source's instruction for a target that has only the other.
     #[test]

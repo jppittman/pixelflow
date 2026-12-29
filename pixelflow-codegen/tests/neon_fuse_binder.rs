@@ -1,12 +1,18 @@
 //! End-to-end live execution parity and emitted-code verification for the
-//! single-pass NEON `Selection` binder (`NeonFuse`):
+//! single-pass NEON `Selection` binder (`NeonFuse`) and the ops it is given:
 //! 1. Indexed-element `FMUL.S[i]`, `FMLA.S[i]`, and `FMLS.S[i]` with 4-scalar
 //!    `ConstPack`s.
 //! 2. Compare against `#0.0` (`FCMGT`/`FCMGE`/`FCMEQ`/`FCMLE`/`FCMLT #0.0`).
-//! 3. `FABD` (`|a - b|`) for single-local `Sub` feeding `Abs`.
-//! 4. `FACGT` / `FACGE` (`|a| op |b|` and `|a| op c` for `c >= 0`).
+//! 3. `FABD` (`|a - b|`), which is `OpKind::AbsDiff`: the e-graph offers it
+//!    (`abs-diff-fusion`) and its price decides, so a difference something
+//!    else also reads keeps `FSUB` + `FABS`.
+//! 4. `FACGT` / `FACGE` (`|a| op |b|` and `|a| op c` for `c >= 0`), which are
+//!    `OpKind::AbsGt`/`AbsGe`/`AbsLt`/`AbsLe`, chosen the same way.
 //! 5. Dominance safety across `If` arms & loops, and non-duplication of shared
 //!    `Abs`/`Sub` definitions.
+//!
+//! Selection fuses neither 3 nor 4: every kernel here is compiled through the
+//! optimizer, and the instruction appears because extraction kept the op.
 //!
 //! Runs live on both `x86_64` and `aarch64` against independent Rust oracles;
 //! NEON machine-word checks run when the startup ISA probe selects `Isa::Neon`.
@@ -41,6 +47,7 @@ const FSUB_OP: u32 = 0x4EA0_D400;
 const FABS_OP: u32 = 0x4EA0_F800;
 const FACGT_OP: u32 = 0x6EA0_EC00;
 const FACGE_OP: u32 = 0x6E20_EC00;
+const FCMGT_OP: u32 = 0x6EA0_E400;
 
 const FCMGT_ZERO_OP: u32 = 0x4EA0_C800;
 const FCMGE_ZERO_OP: u32 = 0x6EA0_C800;
@@ -519,9 +526,10 @@ fn compare_zero_both_orders_and_all_edge_values_match_oracle() {
     }
 }
 
-/// Box/Manhattan SDF `|x - cx| + |y - cy|` fuses single-use `Abs(Sub(..))` into
-/// `FABD`, while a shared `Sub` (`d = x - y; |d| + d * 2.0`) keeps `FSUB` +
-/// `FABS` without duplicating the subtraction.
+/// Box/Manhattan SDF `|x - cx| + |y - cy|`: the e-graph prices `AbsDiff` below
+/// `Sub` + `Abs` and NEON emits `FABD`, while a shared `Sub`
+/// (`d = x - y; |d| + d * 2.0`) keeps `FSUB` + `FABS`, since `AbsDiff` beside
+/// the subtraction it would duplicate costs more.
 #[test]
 fn fabd_fuses_single_local_sub_and_never_duplicates_shared_sub() {
     const WIDTH: usize = 16;
@@ -784,8 +792,8 @@ fn atan2_and_absolute_compares_fuse_facgt_facge_and_preserve_shared_abs() {
     }
 
     // 3. Shared `Abs`: `ax = |x|; ay = |y|; if ax > ay { ax + ay } else { ax - ay }`
-    //    — both `ax` and `ay` have multiple consumers, so NEON must compute
-    //    `FABS` once each and NOT emit `FACGT`.
+    //    — both `ax` and `ay` have other readers, so NEON computes `FABS`
+    //    once each whichever comparison the extraction keeps.
     {
         let mut a = ExprArena::new();
         let x = a.push_var(0);
@@ -825,7 +833,25 @@ fn atan2_and_absolute_compares_fuse_facgt_facge_and_preserve_shared_abs() {
                     o == FACGT_OP || o == FACGE_OP
                 })
                 .count();
-            assert_eq!(fac, 0, "shared Abs must not fuse into FACGT");
+            let fabs = words
+                .iter()
+                .filter(|&&w| (w & !TWO_REG_MASK) == FABS_OP)
+                .count();
+            let fcmgt = words
+                .iter()
+                .filter(|&&w| (w & !THREE_REG_MASK) == FCMGT_OP)
+                .count();
+            // Both magnitudes are read again by the arms, so each is taken
+            // once per copy of the body and compared once. `FCMGT` on the two
+            // magnitudes and `FACGT` on the two operands cost the same there,
+            // and the extraction may keep either: what it must not do is take
+            // a magnitude twice.
+            assert!(fabs >= 2, "each shared magnitude is computed");
+            assert_eq!(
+                fabs,
+                2 * (fac + fcmgt),
+                "a shared Abs is taken once: fabs={fabs} facgt/ge={fac} fcmgt={fcmgt}"
+            );
         }
     }
 }

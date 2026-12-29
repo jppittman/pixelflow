@@ -780,6 +780,20 @@ mod tests {
                             .any(|n| n.kind() == pixelflow_ir::OpKind::NegMulAdd),
                         "chrome scene should fuse subtract-product into NegMulAdd"
                     );
+                    // Only what the root reaches: the arena holds more than the program.
+                    let (mut pending, mut seen) = (vec![*out_root], Vec::new());
+                    while let Some(id) = pending.pop() {
+                        if seen.contains(&id) {
+                            continue;
+                        }
+                        seen.push(id);
+                        pending.extend(out.at(id).children().map(|child| out.id_of(child)));
+                    }
+                    assert!(
+                        seen.iter()
+                            .any(|&id| out.at(id).kind() == pixelflow_ir::OpKind::AbsDiff),
+                        "chrome scene should fuse the magnitude of a difference into AbsDiff"
+                    );
                 }
                 (which, shifts, program_digest(out, *out_root))
             })
@@ -811,14 +825,14 @@ mod tests {
     /// `(colour, shifts, digest)` in [`pinned_colours`] order, each under
     /// `RGBA` then `BGRA`: the selection the production optimizer makes for
     /// these programs.
-    // See docs/results/2026-12-26-neg-mul-add-fusion.md for the program comparison.
+    // See docs/results/2026-12-27-absolute-fusions.md for the program comparison.
     const SELECTED_PACKED_DIGESTS: [(usize, [u32; 4], u64); 6] = [
         (0, RGBA, 0x1d81_d146_6fb1_7245),
         (0, BGRA, 0x6c1a_f343_6e85_cc43),
         (1, RGBA, 0xe5e3_11b4_6c97_35ac),
         (1, BGRA, 0x83ea_109e_93ce_a90c),
-        (2, RGBA, 0x197e_49a5_8314_f083),
-        (2, BGRA, 0x04b0_0cf3_ce5a_ef9d),
+        (2, RGBA, 0xb7c3_00db_1c6f_5c81),
+        (2, BGRA, 0x5494_6eef_65aa_6243),
     ];
 
     /// A scene whose clock is an argument at its default draws a plausible

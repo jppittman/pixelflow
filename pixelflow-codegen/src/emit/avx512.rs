@@ -553,12 +553,12 @@ impl X86 for Avx512 {
                 })),
                 None => {
                     let (a, c) = (a.vector(b), c.vector(b));
-                    Lane::Vector(x86_64::arithmetic(b, op, a, c))
+                    Lane::Vector(x86_64::arithmetic(b, op, a, c)?)
                 }
             },
             LaneOp::Compare(op, a, c) => {
-                let (a, c) = (a.vector(b), c.vector(b));
-                let pred = op.into();
+                let pair = [a.vector(b), c.vector(b)];
+                let (pred, [a, c]) = x86_64::comparison(b, op, pair)?;
                 Lane::Opmask(emit(b, |dst| {
                     Inst::Extra(Extra::CmpK { pred, dst, a, b: c })
                 }))
@@ -840,6 +840,9 @@ pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector = x86_64::with_re
         .with_op(pixelflow_ir::OpKind::BitMatXor, 40)
         .with_op(pixelflow_ir::OpKind::Popcount, 12)
         .with_op(pixelflow_ir::OpKind::UAddSat, 3)
+        // No instruction for a magnitude difference or comparison: each is
+        // `vsubps`/`vandps`/`vcmpps` as its meaning says.
+        .with_absolute_fusions_as_steps()
         .with_branch_cycles(16)
         .with_guard_edge_min_work(0),
 );
@@ -1040,6 +1043,52 @@ mod tests {
             [0x62, 0x83, 0x35, 0x40, 0x25, 0xe6, 0xdd],
             "vpternlogd zmm20, zmm25, zmm30, 0xdd"
         );
+    }
+
+    /// x86 has no instruction for an absolute difference or a comparison of
+    /// magnitudes, so each op selects its meaning: `vsubps` then the
+    /// magnitude's `vandps`, and two `vandps` then the `vcmpps` predicate the
+    /// relation has on plain values (so `AbsGt` is unordered, as `Gt` is).
+    #[test]
+    fn the_absolute_fusions_select_their_meaning() {
+        use crate::emit::x86_64::Pred;
+        let (mut b, _) = Builder::<Avx512>::new();
+        <Avx512 as IsaBackend>::enter(&mut b);
+        let a = <Avx512 as X86>::lane(&mut b, LaneOp::Const(Lit::Real(1.0))).expect("a");
+        let c = <Avx512 as X86>::lane(&mut b, LaneOp::Const(Lit::Real(-2.0))).expect("c");
+        let distance =
+            <Avx512 as X86>::lane(&mut b, LaneOp::Binary(BinaryOp::AbsDiff, a, c)).expect("abd");
+        assert!(matches!(distance, Lane::Vector(_)));
+        let relations = [
+            (CompareOp::AbsLt, Pred::Lt),
+            (CompareOp::AbsLe, Pred::Le),
+            (CompareOp::AbsGt, Pred::Nle),
+            (CompareOp::AbsGe, Pred::Ge),
+        ];
+        for (op, _) in relations {
+            let mask = <Avx512 as X86>::lane(&mut b, LaneOp::Compare(op, a, c)).expect("compare");
+            assert!(matches!(mask, Lane::Opmask(_)), "{op:?} answers a mask");
+        }
+        <Avx512 as IsaBackend>::ret(&mut b);
+        let f = b.finish();
+        let insts = &f.blocks[0].insts;
+        let count = |alu| {
+            insts
+                .iter()
+                .filter(|p| matches!(p.inst, Op::Vector(Inst::Alu { op, .. }) if op == alu))
+                .count()
+        };
+        assert_eq!(count(Alu::Sub), 1, "one difference");
+        // One magnitude for the difference, two for each comparison.
+        assert_eq!(count(Alu::And), 1 + 2 * relations.len());
+        let predicates: Vec<Pred> = insts
+            .iter()
+            .filter_map(|p| match p.inst {
+                Op::Vector(Inst::Extra(Extra::CmpK { pred, .. })) => Some(pred),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(predicates, relations.map(|(_, pred)| pred));
     }
 
     /// `BitAndNot` and `BitOrNot` on two opmasks stay in the opmask file

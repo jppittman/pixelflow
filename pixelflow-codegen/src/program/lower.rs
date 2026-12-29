@@ -293,6 +293,9 @@ fn index_fact_of(
             .and_then(|m| {
                 m.eval(
                     |i| args.get(i).map(|&kid| facts[kid]),
+                    // No index fact survives a unary step: the fact of an
+                    // `Abs` is `Unknown`, as the arm below says of the op.
+                    |_, _| Some(IndexFact::Unknown),
                     |prim, l, r| Some(ctx.binary(prim, l, r)),
                 )
             })

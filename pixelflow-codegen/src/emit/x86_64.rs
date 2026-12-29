@@ -21,7 +21,7 @@ use super::{
     Test, Value, ValueName, Vector, frame_bytes, slot_disp,
 };
 use crate::error::CompileError;
-use crate::program::{BinaryOp, CompareOp, LanePair, ShiftOp, UnaryOp};
+use crate::program::{BinaryOp, CompareOp, Comparison, LanePair, Relation, ShiftOp, UnaryOp};
 use alloc::vec::Vec;
 use pixelflow_ir::kind::{OpKind, OpSet};
 
@@ -976,7 +976,7 @@ pub(super) fn unary<B: X86>(
                 src
             };
             let one = constant(b, 1.0_f32.to_bits())?;
-            return Ok(arithmetic(b, BinaryOp::Div, one, denominator));
+            return arithmetic(b, BinaryOp::Div, one, denominator);
         }
         // Int/float domain crossings, exactly the hardware's cvttps2dq /
         // cvtdq2ps — the primitives exp/log lower to.
@@ -1014,28 +1014,55 @@ fn signed<B: X86>(
     }))
 }
 
-impl From<CompareOp> for Pred {
-    /// The `vcmpps` predicate of a comparison op.
-    fn from(op: CompareOp) -> Self {
-        match op {
-            CompareOp::Eq => Pred::Eq,
-            CompareOp::Ne => Pred::Ne,
-            CompareOp::Lt => Pred::Lt,
-            CompareOp::Le => Pred::Le,
-            CompareOp::Gt => Pred::Nle,
-            CompareOp::Ge => Pred::Ge,
+impl From<Relation> for Pred {
+    /// The `vcmpps` predicate of a relation.
+    fn from(relation: Relation) -> Self {
+        match relation {
+            Relation::Eq => Pred::Eq,
+            Relation::Ne => Pred::Ne,
+            Relation::Lt => Pred::Lt,
+            Relation::Le => Pred::Le,
+            Relation::Gt => Pred::Nle,
+            Relation::Ge => Pred::Ge,
         }
     }
 }
 
-/// The vector ALU instruction of a binary op.
+/// The `vcmpps` predicate of a comparison and the two operands it reads.
+///
+/// x86 has no comparison of magnitudes, so one is its meaning: each
+/// operand's absolute value, then the same predicate the relation has on
+/// values (so `AbsGt`/`AbsGe` are unordered here exactly as `Gt`/`Ge` are).
+pub(super) fn comparison<B: X86>(
+    b: &mut Builder<B>,
+    op: CompareOp,
+    [a, c]: [Value<Vector>; 2],
+) -> Result<(Pred, [Value<Vector>; 2]), CompileError> {
+    Ok(match op.comparison() {
+        Comparison::Values(relation) => (relation.into(), [a, c]),
+        Comparison::Magnitudes(inequality) => {
+            let magnitudes = [
+                signed(b, Sign::Magnitude, a)?,
+                signed(b, Sign::Magnitude, c)?,
+            ];
+            (Relation::from(inequality).into(), magnitudes)
+        }
+    })
+}
+
+/// The vector ALU instruction of a binary op. `AbsDiff` has none on x86 and
+/// is its meaning: the difference, then its magnitude.
 pub(super) fn arithmetic<B: X86>(
     b: &mut Builder<B>,
     op: BinaryOp,
     a: Value<Vector>,
     c: Value<Vector>,
-) -> Value<Vector> {
+) -> Result<Value<Vector>, CompileError> {
     let op = match op {
+        BinaryOp::AbsDiff => {
+            let difference = arithmetic(b, BinaryOp::Sub, a, c)?;
+            return signed(b, Sign::Magnitude, difference);
+        }
         BinaryOp::Add => Alu::Add,
         BinaryOp::Sub => Alu::Sub,
         BinaryOp::Mul => Alu::Mul,
@@ -1052,7 +1079,7 @@ pub(super) fn arithmetic<B: X86>(
         BinaryOp::BitXor => Alu::Xor,
         BinaryOp::UMin => Alu::UMin,
     };
-    emit(b, |dst| Inst::Alu { op, dst, a, b: c })
+    Ok(emit(b, |dst| Inst::Alu { op, dst, a, b: c }))
 }
 
 /// `a·b + c`, one rounding: starts as `vfmadd231ps` (`c` tied), and the
