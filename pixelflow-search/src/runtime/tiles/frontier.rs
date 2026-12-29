@@ -1224,7 +1224,6 @@ impl FrameInput<'_> {
         };
         let edges = Edges::new(&arena, model);
         use crate::egraph::extract::storage::{FrameOffers, LinkedFrame, Storage};
-        let mut projected = domains.offers(&arena, &scopes, varies);
         let trace = std::env::var_os("PF_PATH_AUDIT").is_some()
             || std::env::var_os("PF_COORDINATE_TRACE").is_some_and(|v| v == "1");
         let started = trace.then(std::time::Instant::now);
@@ -1233,6 +1232,7 @@ impl FrameInput<'_> {
             varies,
             filtered: &|id| offers.get(&id).is_some_and(Option::is_some),
         };
+        let mut projected = domains.offers(&arena, &scopes, &domain);
         let (mut cells, captures, updates) = match (mode, exact_enabled, domains) {
             (Coordinates::Off, _, _) => Default::default(),
             (_, true, super::Domains::WithIndices | super::Domains::Paged(_)) => {
@@ -1407,8 +1407,10 @@ impl FrameInput<'_> {
                     lookups.push((id, p.residual));
                     continue;
                 }
-                Storage::Index(id) => {
-                    let p = projected.remove(&id).expect("index choice without recipe");
+                Storage::Index(id, choice) => {
+                    let p = projected
+                        .remove(&(id, choice))
+                        .expect("index choice without recipe");
                     for (decl, body) in p.producers {
                         indices.entry(decl.id).or_insert((decl, body));
                     }

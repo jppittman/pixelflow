@@ -97,8 +97,14 @@ impl Frequencies {
     #[must_use]
     pub fn projected(shape: LatticeShape) -> Self {
         Self(ROWS.map(|v| {
-            let [w, h] = v.project_coordinates(shape.extent(), 1);
-            u64::from(w) * u64::from(h)
+            let cells = v.cardinality(|axis| {
+                shape
+                    .extent()
+                    .get(usize::from(axis))
+                    .copied()
+                    .map(u64::from)
+            });
+            u64::try_from(cells.expect("unbound projection")).expect("spatial product exceeds u64")
         }))
     }
 

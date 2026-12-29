@@ -803,6 +803,56 @@ mod tests {
         }
     }
     #[test]
+    fn bind_both_pixel_index_factors_of_a_sum_on_the_original_frame_path() {
+        let arg = Uniform::new(0.);
+        let shape = [64, 32];
+        let field = Kernel::over_values(
+            pixelflow_ir::Monoid::SUM,
+            &Kernel::constant(3.),
+            &Kernel::constant(11.),
+            |i| {
+                let u = Kernel::x().add(i).add(&arg.kernel()).sin().sin().sin();
+                let v = Kernel::y().sub(i).sin().sin().sin();
+                u.mul(&v)
+            },
+        );
+        let model = SearchModel::default();
+        let (residual, choices) = schedule(&field, shape, &[arg], &model);
+        let mut tables = Tables::compile_with_search(&residual, &choices, &[arg]);
+        assert_eq!(tables.size(), (2, 8 * (64 + 32)));
+        let code = Manifold::compile_pixel_bands(&residual, shape, 8);
+        let direct = Manifold::compile(&field, shape);
+        for value in [0., 0.25] {
+            let inputs = tables.bind(&[value]);
+            let actual = code.with_inputs(&inputs);
+            let mut block = direct.block();
+            block.set(arg, value).unwrap();
+            let reference = direct.with_uniforms(&block);
+            let mut expected = [0.; 64 * 32];
+            let mut observed = expected;
+            reference.collapse_rows(PlaneRegion::rows(64, 0, 32), &mut expected, 64);
+            for y in [24, 0, 16, 8] {
+                actual.collapse_rows(
+                    PlaneRegion::rows(64, y, 8),
+                    &mut observed[64 * y..][..64 * 8],
+                    64,
+                );
+            }
+            for (got, want) in observed.into_iter().zip(expected) {
+                assert!((got - want).abs() < 1e-4, "{got} != {want}");
+            }
+        }
+        let mut costly = model;
+        costly.calls.materialize.read = 1_000_000;
+        assert!(
+            schedule(&field, shape, &[arg], &costly)
+                .1
+                .indices
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn matrix_controls_the_index_cut_and_preserves_spatial_inputs() {
         let field = Kernel::min_over(5, |i| distance(i, &Kernel::y()));
         assert_eq!(plan_for(&field, [32, 4], &[]).0.size(), (0, 0));
