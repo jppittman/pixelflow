@@ -2488,13 +2488,13 @@ mod tests {
 
     #[test]
     fn observing_production_baseline_across_shapes_and_models_matches_runtime() {
-        use crate::shader_bench::named_shadertoy_kernel;
+        use crate::shader_bench::{SHADERTOY_KERNEL_NAMES, named_shadertoy_kernel};
         let models = [
             pixelflow_codegen::platform_search_model(),
             pixelflow_search::egraph::decision::SearchModel::production(),
         ];
         let shapes = [LatticeShape::new([16, 16]), LatticeShape::new([64, 64])];
-        for name in ["circle", "plasma", "metaballs"] {
+        for name in SHADERTOY_KERNEL_NAMES.into_iter().take(3) {
             let kernel = named_shadertoy_kernel(name).expect("fixture");
             let source = kernel.term();
             for shape in shapes {
