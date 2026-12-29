@@ -23,6 +23,10 @@ to the next state and an optional action.
   A sampled reply must come from the presented menu or its active capture.
 
 ## Contract
+- [Mnemonic](caption.rs) pairs a caption with its first matching letter or
+  digit. ASCII matching ignores case. Bind its key to the control and use
+  its label to emphasize that glyph without changing advances. A glyph cache
+  can use the character index and `embolden` directly.
 - [`color` and `reply`](mod.rs) expose independent demands. Compile paint for
   a [frame](../render/intent.md) and replies only at active pointer positions.
 - [`Surface::pointers` and `captured`](input.rs) prepare a `Picker` per positive
