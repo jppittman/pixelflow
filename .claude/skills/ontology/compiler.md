@@ -385,19 +385,18 @@
 
 ### Reranker
 
-- **Is:** a seam kept in code with no implementation. A learned term enters
-  "as a term in the cost function, not as a stage after extraction". JP:
+- **Is:** a retired idea; its trait was deleted on 2026-12-24
+  (`docs/DENOTATION.md`, "a separate `Reranker` after extraction"). A learned
+  term enters "as a term in the cost function, not as a stage after
+  extraction". JP:
   "The whole reranker concept is bringing traditional passes where they
   don't belong."
 - **Is not:** where a choice between equal forms is made: "The choice
   between two equal forms is the cost function's, evaluated inside the DP,
   once."
-- **Follows:** the seam's justification "should be revisited rather than
-  quietly relied on".
-- **Lives:** `Reranker` (`pixelflow-search/src/egraph/extract.rs`);
-  emit-should-just-emit §4 (JP, 2026-09-12). Today AGENTS.md "Cost Model and
-  the Guide" still presents the seam as the place for the schedule cost
-  model.
+- **Follows:** a schedule cost model is built as a term of the cost function,
+  not behind a seam of its own.
+- **Lives:** nowhere in the code; emit-should-just-emit §4 (JP, 2026-09-12).
 
 ### Variance
 

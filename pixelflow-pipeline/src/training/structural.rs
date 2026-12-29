@@ -9,9 +9,8 @@
 //!
 //! # Why "feature-quotient" and not "structural"
 //!
-//! `pixelflow_search`'s extraction head never sees a literal. Every feature
-//! path funnels through [`OpKind`] identity —
-//! `ArenaCostDag::resolve`/`child_kind` compute it via
+//! `pixelflow_search`'s featurizers never see a literal. Every feature
+//! path funnels through [`OpKind`] identity, computed by
 //! [`ExprArena::kind`], which maps `Var(_)` to `OpKind::Var` and
 //! `Const(_)`/`Param(_)` to `OpKind::Const` regardless of the index or
 //! value carried — so `X * 2.0` and `X * 3.0` are the *identical* input

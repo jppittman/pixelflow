@@ -329,10 +329,9 @@ The compiler uses e-graphs (equality graphs) to find optimal instruction sequenc
 A non-additive schedule cost belongs at extraction as a learned residual over the table, not
 a replacement for it, once codegen gives the e-graph schedules to choose. It is denoted, not
 built: docs/compiler/2026-09-01-schedule-cost-model-denotation.md, which also records why a
-model that replaced the table was dropped. Its seams are in place: the `Reranker` trait over the
-swap-refinement search (`egraph/extract.rs`, no implementation shipped), the prior-seeded
-`OpEmbeddings`, the typed edge stream, and per-node variance classification
-(`Extraction::chosen_variance`).
+model that replaced the table was dropped. Of the groundwork kept for it, only the prior-seeded
+`OpEmbeddings` (`pixelflow-search/src/nnue/factored.rs`) remains, and the Guide uses it. The rest
+had no caller and is deleted; a schedule cost brings what it needs when it is built.
 
 The e-graph also records **rule provenance** (node origins + union journal,
 `pixelflow-search/src/egraph/provenance.rs`), enabling hindsight labeling of which rule

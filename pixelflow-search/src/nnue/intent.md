@@ -6,11 +6,8 @@
 · [Guide](guide/intent.md) · [E-graph](../egraph/intent.md)
 
 ## Owns
-- [Factored features](factored.rs) supply `OpEmbeddings`, `PeSlot` and the ordered `CostEdge` stream.
+- [Factored features](factored.rs) supply `OpEmbeddings` and shared embedding-space constants.
   A latency-seeded table puts log-scaled [prior cycles](../egraph/cost.rs) in dimension zero.
-  A position slot clamps effective depth to its representation's range.
-- `walk_cost_dag` records the first visit to a child with its operation. A later use records
-  a parent-to-`Var` edge. `EdgeTrace` lets consumers inspect that policy without walking the DAG themselves.
 - [Rule template collection](../egraph/mod.rs) records the [base vocabulary](../math/intent.md).
   `BwdGenerator` generates examples by applying available templates backward to a seed expression.
 
@@ -28,9 +25,9 @@
   [Pipeline training](../../../pixelflow-pipeline/src/training/intent.md) owns training workflows and artifacts.
 
 ## Enforced by
-- [Feature tests](factored.rs) check edge reuse, depth clamping and variance classification.
+- [Feature tests](factored.rs) check latency-prior seeding and variance classification.
   [Generator tests](mod.rs) exercise generated pairs. [Extraction tests](../egraph/extract.rs)
-  compare the chosen term with the feature stream of its materialized arena.
+  compare the chosen term's variance mix with its materialized arena.
 
 ## Behind
 - The histogram groups a fold-index-only value with frame-level values.
