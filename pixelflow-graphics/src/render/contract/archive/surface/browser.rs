@@ -8,8 +8,7 @@ pub(crate) fn prepare<const N: usize>(
     field: &CpuField<'_, N>,
     geometry: Geometry,
     archive: &mut super::super::Archive,
-    image: &mut impl std::io::Write,
-) -> std::io::Result<String> {
+) -> std::io::Result<(String, Vec<u8>)> {
     let mut params = field.params.to_vec();
     let packed = crate::render::packed::packed_kernel(field.color, [0, 8, 16, 24]);
     let (kernel, view) = match geometry {
@@ -20,13 +19,8 @@ pub(crate) fn prepare<const N: usize>(
             (kernel, view)
         }
     };
-    let shader = match Shader::surface(&kernel, view.size()) {
-        Ok(shader) => shader,
-        Err(error) => {
-            eprintln!("Surface unavailable for this field: {error}");
-            return Ok(String::new());
-        }
-    };
+    let shader = Shader::surface(&kernel, view.size())
+        .map_err(|error| std::io::Error::other(format!("prepare WebGPU surface: {error}")))?;
     let mut slots = Vec::new();
     for uniform in &kernel.link_signature().expanded.uniforms {
         let index = params.iter().position(|p| p.identity() == uniform.id);
@@ -35,7 +29,8 @@ pub(crate) fn prepare<const N: usize>(
         }
         slots.push((index, uniform.default.unwrap_or(0.).to_bits()));
     }
-    shader.write(image, |table| {
+    let mut image = Vec::new();
+    shader.write(&mut image, |table| {
         let words: Vec<_> = table.iter().map(|v| v.to_bits()).collect();
         archive.intern(&words)
     })?;
@@ -43,9 +38,10 @@ pub(crate) fn prepare<const N: usize>(
         Viewport::Pixels(_) => "Pixels",
         Viewport::Fit(_) => "Fit",
     };
-    Ok(format!(
+    let attach = format!(
         ".with_surface(&include_bytes!(\"scene.bin\")[CPU_LEN..], &{slots:?}, pixelflow_graphics::render::scene::Viewport::{mapping}(EXTENT))"
-    ))
+    );
+    Ok((attach, image))
 }
 
 #[derive(Clone, Default)]
@@ -96,7 +92,10 @@ impl Image {
 
 impl crate::render::packed::PackedFrame {
     /// Present directly when a device accepts the linked surface.
-    /// The caller retains the same bound SIMD frame on failure.
+    /// Return false when the scene has no linked surface or no device is available.
+    ///
+    /// # Panics
+    /// A corrupt library, failed install or failed draw is an application error.
     pub fn present(&self, target: &mut Surface) -> bool {
         let Some((pipeline, extent, args)) = &self.surface.0 else {
             return false;
@@ -104,8 +103,8 @@ impl crate::render::packed::PackedFrame {
         let Some(program) = pipeline.program.get_or_init(|| {
             let params: Vec<_> = pipeline.slots.iter().map(|&(p, _)| p).collect();
             Program::resident(pipeline.data, &params, &pipeline.captures)
+                .expect("install linked WebGPU surface")
                 .map(Mutex::new)
-                .ok()
         }) else {
             return false;
         };
@@ -116,6 +115,9 @@ impl crate::render::packed::PackedFrame {
                 program.set(p, args[i]).expect("linked surface input");
             }
         }
-        program.render(target).is_ok()
+        program
+            .render(target)
+            .expect("render linked WebGPU surface");
+        true
     }
 }
