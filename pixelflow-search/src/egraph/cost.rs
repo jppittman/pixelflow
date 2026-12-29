@@ -474,7 +474,7 @@ impl CostModel {
         &self,
         arena: &pixelflow_ir::ExprArena,
         root: pixelflow_ir::ExprId,
-    ) -> usize {
+    ) -> u64 {
         self.critical_path_until(arena, root, |_| false)
     }
 
@@ -486,8 +486,8 @@ impl CostModel {
         arena: &pixelflow_ir::ExprArena,
         root: pixelflow_ir::ExprId,
         available: impl Fn(pixelflow_ir::Node<'_, pixelflow_ir::ExprData>) -> bool,
-    ) -> usize {
-        let mut memo = arena.dag().side_table(None::<usize>);
+    ) -> u64 {
+        let mut memo = arena.dag().side_table(None::<u64>);
         let mut stack = alloc::vec![(arena.at(root), false)];
 
         while let Some((node, children_done)) = stack.pop() {
@@ -523,7 +523,7 @@ impl CostModel {
                         .map(|c| memo[c].expect("child computed before parent"))
                         .max()
                         .unwrap_or(0);
-                    self.cost(*op).saturating_add(max_child)
+                    (self.cost(*op) as u64).saturating_add(max_child)
                 }
                 pixelflow_ir::ExprData::Reduce(header) => {
                     let mut children = node.children();
@@ -534,7 +534,7 @@ impl CostModel {
                         .max()
                         .unwrap_or(0);
                     let combine = if self.trips(*header) > 1 {
-                        self.cost(header.fold().combine_op())
+                        self.cost(header.fold().combine_op()) as u64
                     } else {
                         0
                     };
@@ -1193,7 +1193,7 @@ mod cost_model_accessors {
         let expected = costs.cost(OpKind::Mul)
             + (costs.cost(OpKind::Add) + costs.cost(OpKind::Sin))
                 .max(costs.cost(OpKind::Add) + costs.cost(OpKind::Mul) + costs.cost(OpKind::Sin));
-        assert_eq!(costs.critical_path_cost(&arena, root), expected);
+        assert_eq!(costs.critical_path_cost(&arena, root), expected as u64);
         assert_eq!(expected, 84);
 
         // Equal-total-cost associative chains:

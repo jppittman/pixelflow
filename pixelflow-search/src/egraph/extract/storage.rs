@@ -1234,6 +1234,35 @@ mod coordinate_storage_tests {
         assert_eq!(price(&m), base + 18, "one physical load per sample");
     }
 
+    /// A stored read whose floor and load each cost 2³¹ is priced past 2³²,
+    /// exactly. Each op's price fits a 32-bit pointer and their sum does not,
+    /// so the price is held in 64 bits whatever the target's pointer is.
+    /// The `u64` annotations are the check a 64-bit host can make: a price
+    /// narrowed to `usize` again does not compile here.
+    #[test]
+    fn a_stored_reads_price_past_two_to_the_32_is_exact() {
+        const HALF: usize = 1 << 31;
+        let mut a = ExprArena::new();
+        let buf = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 190,
+            height: 1,
+        });
+        let x = a.push_var(0);
+        let zero = a.push_const(0.);
+        let g = a.push_gather(buf, x, zero);
+        let shape = LatticeShape::new([64, 64]);
+        let mut m = SearchModel::default();
+        let base: u64 = physical_read(a.term(g), shape, &m);
+        for op in [OpKind::Floor, OpKind::RawGather] {
+            let price = m.costs.cost(op);
+            m.costs.set_cost(op, price + HALF);
+        }
+        let dear: u64 = physical_read(a.term(g), shape, &m);
+        assert_eq!(dear, base + (1 << 32));
+        assert!(dear > u64::from(u32::MAX));
+    }
+
     /// Two consumers use different axes of the same 8-entry function.
     /// The table setup must be paid once while both gathers remain live.
     #[test]

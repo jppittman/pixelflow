@@ -4104,7 +4104,7 @@ mod tests {
                     "{op:?} at {shape:?}: balanced tree has critical path 2 * {op_cost}, not 3 * {op_cost}"
                 );
                 assert_eq!(
-                    costs.critical_path_cost(&arena, arena_root) as u64,
+                    costs.critical_path_cost(&arena, arena_root),
                     dag.critical_path,
                     "{op:?} at {shape:?}: CostModel::critical_path_cost must match ExtractedDAG::critical_path"
                 );

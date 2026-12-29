@@ -19,7 +19,7 @@ pub struct Candidate {
     /// Outermost operation.
     pub op: OpKind,
     /// Distinct work up to other independently cacheable frontier nodes.
-    pub cost: usize,
+    pub cost: u128,
     /// Priority for exploring this candidate. Final ranking prices the entire plan.
     pub priority: u128,
     /// Incoming operand edges in the shared graph.
@@ -557,7 +557,7 @@ impl<'a> Frontier<'a> {
             // A blend can read both b and (a - b). Once b qualifies on its
             // own, the difference saves only the subtraction. Walk in DAG
             // order so a shared input is offered before its consumers.
-            let mut cost = 0usize;
+            let mut cost = 0u128;
             let mut nodes = 0u128;
             let mut correction = 0i128;
             pending.push(node);
@@ -571,12 +571,12 @@ impl<'a> Frontier<'a> {
                     .checked_add(edges.on(pixelflow_ir::LatticeShape::POINT, n))
                     .expect("cache admission correction overflow");
                 cost = cost
-                    .checked_add(usize::try_from(unit.price(n)).expect("unit cost exceeds usize"))
-                    .expect("candidate unit cost exceeds usize");
+                    .checked_add(unit.price(n))
+                    .expect("candidate unit cost overflow");
                 pending.extend(n.children());
             }
             let mut upper = Inputs {
-                removed: cost as u128,
+                removed: cost,
                 ..Inputs::default()
             };
             upper.add_reads(v, 1);
@@ -585,7 +585,7 @@ impl<'a> Frontier<'a> {
             rows.push((
                 Site::Cut(op, v),
                 priority::Inputs {
-                    work: cost as u128,
+                    work: cost,
                     nodes,
                     readers: readers[node] as u128,
                 }
