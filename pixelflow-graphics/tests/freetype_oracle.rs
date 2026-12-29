@@ -116,7 +116,7 @@ const KNOWN_ORPHAN_TEXELS: usize = 0;
 /// distance to the nearest edge: `{`@7 (2, 1) read 0.448, `}`@7 (2, 3) 0.452
 /// and `}`@7 (1, 5) 0.485, against exact areas of 0.494, 0.516 and 0.501 —
 /// the ramp's own error at a corner. Coverage is the exact area now
-/// (`fonts/loop_blinn.rs`), so both `}` texels read their area and are
+/// (`vector/loop_blinn.rs`), so both `}` texels read their area and are
 /// inked; `S`@7 (1, 5) is new, and is the same threshold straddle as `{`.
 const TEXELS_WE_MISS: usize = 2;
 

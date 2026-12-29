@@ -154,7 +154,7 @@ fn corpus(cli: &Cli) -> Vec<Case> {
             }
             // `glyph_kernel_scaled` yields a `Glyph` — its area fold and its
             // support — and `kernel()` is the single exit that turns the
-            // signed area into coverage once. See fonts/loop_blinn.rs.
+            // signed area into coverage once. See vector/loop_blinn.rs.
             let Some(kernel) = parsed
                 .glyph_kernel_scaled(ch, tile as f32)
                 .map(|g| g.kernel())

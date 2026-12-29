@@ -29,7 +29,7 @@
 //! ## The baseline: the exact area, in closed form
 //!
 //! Coverage is the area of the pixel under ink, each piece's term written
-//! in closed form (`fonts/loop_blinn.rs`,
+//! in closed form (`vector/loop_blinn.rs`,
 //! docs/archive/plans/2026-09-23-a-glyph-is-a-formula.md). Measured 2026-09-23 on
 //! the AVX-512 and AVX2 tiers, which agree to every printed digit, when the
 //! e-graph derived that form from the integral the glyph was written as;
@@ -123,8 +123,8 @@ const PLATFORM_NOISE: f64 = 1e-3;
 /// `2⁻²²`: the unit of the closed form's own error bound,
 /// `2⁻²²·(1 + |X| + |Y| + 2·extent)` per texel — the parameter an arc is
 /// read at resolves to `2⁻²⁴`, which the arc's extent multiplies, and the
-/// coordinates carry their rounding into the clamp (`fonts/loop_blinn.rs`,
-/// `RisingArc::pixel_area`, "Floating point", pinned arc by arc by
+/// coordinates carry their rounding into the clamp (`vector/loop_blinn/formula.rs`,
+/// `clamped_box_area`, "Floating point", pinned arc by arc by
 /// `loop_blinn`'s `adversarial` tests).
 const ARC_TOLERANCE_UNIT: f64 = 1.0 / 4_194_304.0;
 

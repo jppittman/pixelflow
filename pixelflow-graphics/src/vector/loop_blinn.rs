@@ -26,7 +26,8 @@
 //! `A_p` is a polynomial in the arc's own parameter, read between four
 //! square roots: where the arc enters and leaves the pixel's rows, and
 //! where it reaches the pixel's left and right edges
-//! (`RisingArc::pixel_area`, which carries the derivation). It is the
+//! (`clamped_box_area` in `loop_blinn/formula.rs`, which carries the
+//! derivation). It is the
 //! trapezoid-and-cover accumulation of FreeType and font-rs, per pixel and
 //! exact on a curve. A line is the arc whose bend is zero, so every piece
 //! has the same term, and a glyph is **one fold with one body** over a table
@@ -46,7 +47,7 @@
 //! quadrature have since been deleted from the IR and the e-graph: there is
 //! nothing left to write a glyph with but its formula.
 //!
-//! `τ` is `Rise::monotone_root`, the one definition.
+//! `τ` is `monotone_root` (`loop_blinn/formula.rs`), the one definition.
 //! Each control-polygon step is floored at `0` in the kernel — the
 //! certificate that makes the arc rise for *any* number a table holds, so
 //! the closed form's case analysis holds whatever the row. The host's split

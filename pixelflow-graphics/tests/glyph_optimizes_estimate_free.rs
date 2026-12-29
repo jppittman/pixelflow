@@ -2,8 +2,8 @@
 //! every glyph and every run, and what it gives back holds no estimate.
 //!
 //! A glyph's coverage is one fold over its piece table whose body is each
-//! piece's area in closed form (`fonts/loop_blinn.rs`,
-//! `RisingArc::pixel_area`). Its quotients are exact divides; a reciprocal
+//! piece's area in closed form (`vector/loop_blinn/formula.rs`,
+//! `clamped_box_area`). Its quotients are exact divides; a reciprocal
 //! estimate in their place (`Recip`, `Rsqrt`: 12–14 bits) would move a
 //! texel's coverage while leaving it in range and the ink where it was.
 //!

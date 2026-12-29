@@ -44,7 +44,7 @@
   - A `kernel!` entry's `Kernel` comes back already saturated (see kernel!),
     so it is not an unoptimized open value.
   - `pixelflow-graphics` depends on `pixelflow-ir` directly (its
-    `Cargo.toml`; `ExprArena` in `vector/loop_blinn.rs`,
+    `Cargo.toml`; `ExprArena` in
     `render/cell_grid.rs`, `render/packed.rs`), and no CI job checks D16.
 
 ### kernel! (the language)
@@ -854,9 +854,9 @@
   `DiscreteManifold` table (`DiscreteManifold::new(rows, PIECE_ROW_COLS, …)`
   in `pixelflow-graphics/src/vector/loop_blinn.rs`), and a table can now
   travel inside the kernel itself (`Kernel::with_buffer_data`, held by
-  `Manifold`'s `carried` field). The table-free glyph is production since
-  C1 (`FontPrograms`, `fonts/loop_blinn/program.rs`); the frame reads it from
-  C2.
+  `Manifold`'s `carried` field). The table-free glyph was production from
+  C1 (`FontPrograms`) until #1717 (a-bound-is-a-value B4)
+  deleted `vector/loop_blinn/program.rs`.
 
 ### Library (vs primitive)
 

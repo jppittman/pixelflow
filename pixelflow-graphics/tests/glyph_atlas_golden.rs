@@ -12,7 +12,7 @@
 //! divides, fused products), so a bit-exact hash of the raw `f32` buffer is
 //! architecture-dependent by construction, and asserting it is stable
 //! asserts something false. Measured, not assumed, when coverage became the
-//! exact area (`fonts/loop_blinn.rs`): this atlas's raw `f32` buffer is
+//! exact area (`vector/loop_blinn.rs`): this atlas's raw `f32` buffer is
 //! bit-identical between the AVX2 and AVX-512 tiers on one x86_64 host (0 of
 //! 42768 texels differ) — but aarch64 was not available to measure, and its
 //! rounding differs again. (The distance-ramp renderer before it differed
@@ -68,7 +68,7 @@
 //! `PIXELFLOW_ISA` override and say which tier the generating host ran.
 //!
 //! **Last regenerated** when coverage became the exact area under each
-//! texel (`fonts/loop_blinn.rs`, docs/archive/plans/2026-09-23-a-glyph-is-a-formula.md),
+//! texel (`vector/loop_blinn.rs`, docs/archive/plans/2026-09-23-a-glyph-is-a-formula.md),
 //! on an AVX-512 host: 2824 of 42768 texels moved, 2446 of them by more than
 //! one step, worst 102 steps; the atlas's ink fell 1.1% (2083.8 → 2059.8
 //! texels) and its saturated texels from 322 to 214 — the distance ramp
