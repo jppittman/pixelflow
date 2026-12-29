@@ -20,8 +20,8 @@ limit is dodged, or how close to it everything sits. These rules are the rest
               or tag it ```text if it is not Rust.
 
 The first two read non-test code: `tests/`, `benches/`, `examples/` and
-`#[cfg(test)]` modules are skipped. `extern` functions have a foreign signature
-and are skipped too.
+`#[cfg(test)]` modules are skipped. `extern` functions, defined or declared,
+have a foreign signature and are skipped too.
 
 `signature_baseline.txt` lists what was there before the rule. A violation it
 does not list fails, and so does a line in it that is no longer true, so the
@@ -59,6 +59,8 @@ IGNORED_FENCE = re.compile(r"^\s*//[/!]\s*```[\w,\s]*\bignore\b")
 FN = re.compile(r"\bfn\s+(\w+)\s*(<)?")
 SELF = re.compile(r"(&\s*('\w+\s+)?)?(mut\s+)?self(\s*:.*)?", re.S)
 TEST_MOD = re.compile(r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
+# Read after `blank`, so the ABI between the keyword and the brace is spaces.
+EXTERN_BLOCK = re.compile(r"\bextern\s*\{")
 TEST_PATH = re.compile(r"(^|/)(tests|benches|examples)/|(^|/|_)tests?\.rs$")
 LITERAL = re.compile(
     r"""//[^\n]*"""
@@ -88,8 +90,9 @@ def closing(text, start, pair):
     return len(text)
 
 
-def without_test_modules(text):
-    while m := TEST_MOD.search(text):
+def without_blocks(opening, text):
+    """`text` with every block that `opening` starts as spaces."""
+    while m := opening.search(text):
         end = closing(text, m.end(), "{}")
         text = text[: m.start()] + re.sub(r"[^\n]", " ", text[m.start() : end]) + text[end:]
     return text
@@ -146,7 +149,7 @@ def violations(path, source):
             yield number, "-", "doctest"
     if TEST_PATH.search(path):
         return
-    text = without_test_modules(blank(source))
+    text = without_blocks(EXTERN_BLOCK, without_blocks(TEST_MOD, blank(source)))
     for m in FN.finditer(text):
         at = closing(text, m.end(), "<>") if m[2] else m.end()
         opening = re.compile(r"\s*\(").match(text, at)

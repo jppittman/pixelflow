@@ -12,7 +12,7 @@
 //! passing on the wrong path.
 
 use super::LinuxOps;
-use crate::api::public::WindowDescriptor;
+use crate::api::public::{WindowDescriptor, WindowId};
 use crate::display::messages::{DisplayData, DisplayEvent, DisplayMgmt, Surface, Window};
 use crate::display::ops::{DriverEmit, DriverOut, PlatformOps};
 use crate::display::window_keeper::{Presented, WindowKeeper};
@@ -349,6 +349,20 @@ mod shared {
             keeper.pending_grant().is_some(),
             "the released frame lends again"
         );
+    }
+
+    #[test]
+    fn destroying_what_is_not_open_is_an_error_and_leaves_the_window() {
+        let mut session = Session::open(MemoryKindName::Shared);
+        let mut destroy = |id| {
+            session
+                .ops
+                .handle_management(DisplayMgmt::Destroy { id }, &mut DriverOut::default())
+        };
+        let window = session.surface.id;
+        assert!(destroy(WindowId(window.0 + 1)).is_err());
+        destroy(window).expect("the window was still open");
+        assert!(destroy(window).is_err(), "the window closed twice");
     }
 
     #[test]

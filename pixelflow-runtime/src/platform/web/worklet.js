@@ -31,7 +31,8 @@ class PixelFlowAudio extends AudioWorkletProcessor {
         const channel=outputs[0][0];
         for(let offset=0;offset<channel.length;offset+=256) {
             const count=Math.min(256,channel.length-offset);
-            const start=this.render(this.device,count)>>>2;
+            const time=currentTime+offset/sampleRate;
+            const start=this.render(this.device,count,time)>>>2;
             for(let i=0;i<count;i++) channel[offset+i]=this.heap[start+i];
         }
         return true;

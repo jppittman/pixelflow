@@ -326,7 +326,12 @@ impl PlatformOps for WebOps {
                     },
                 });
             }
-            DisplayMgmt::Destroy { .. } => {}
+            // The context picks the rate, and a page has none before a gesture,
+            // so there is no geometry to report yet.
+            DisplayMgmt::CreateSink { settings } => session::Sinks::open(settings)?,
+            // The page answers later, through `events`.
+            DisplayMgmt::RequestAudioDevices => events::request_audio_devices(),
+            DisplayMgmt::Destroy { id } => session::Sinks::close(id)?,
             other => panic!("unexpected Web management {other:?}"),
         }
         Ok(())
