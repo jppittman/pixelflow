@@ -120,7 +120,10 @@ between frames in this example.
 For one known resolution use `Geometry::Fixed([960, 540])`. This captures
 the ordinary scene compiler's result and rejects any other resolution.
 
-Use the same dependency in a native target and in `pixelflow_web`. Bazel
+Use the same dependency and crate root in a native target and in `pixelflow_web`.
+The [example application](bazel/linked_scene_app.rs) calls
+`pixelflow_runtime::application!(run)` once at crate scope. The platform
+supplies the entry point and calls the same `fn run()` on both builds. Bazel
 builds the scene for each consumer. No scene files need to be copied into
 the page or loaded by application JavaScript. Treat the generated Rust,
 tables and executable text as trusted outputs of one build.
@@ -128,7 +131,7 @@ tables and executable text as trusted outputs of one build.
 Native builds use the local OS, architecture and CPU tier. Build locally
 on the deployment tier. A mismatch fails before execution.
 
-Web builds use Node.js with WASI support on the build host. They run the
+Bazel resolves Node.js through its execution toolchain. Web builds run the
 target exporter with baseline SIMD and embed its modules and portable
 surface shader in `play.wasm.gz`. The canvas driver links the surface on
 first presentation. It uses the bound SIMD frame if the shader or device
@@ -138,7 +141,10 @@ modules and device pipelines. PixelFlow search and emission run at build time.
 Run `bazel test -c opt //:linked_scene_test //:linked_scene_web_test` to
 exercise the [same exporter](bazel/scene_export.rs) and
 [playback assertions](bazel/linked_scene_test.rs) on both targets.
-The web test uses V8 and a recording bridge for GPU calls.
+The web test loads the compressed distribution through the browser host,
+starts the application with real WASI workers and verifies two animated frames.
+A separate recording bridge checks GPU calls. Build the same application
+as a native binary with `bazel build -c opt //:linked_scene_native`.
 
 ### Platform initialization
 

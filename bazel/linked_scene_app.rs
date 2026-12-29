@@ -27,8 +27,9 @@ impl<P: SceneProgram<2>> Transducer for App<P> {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn start() {
+pixelflow_runtime::application!(run);
+
+fn run() {
     let [width, height] = [129, 7];
     let program = adaptive_scene::link()
         .unwrap()

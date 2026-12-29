@@ -230,13 +230,23 @@ rust_test(
     deps = [":fixed_scene", ":adaptive_scene", ":pixelflow_codegen", ":pixelflow_graphics", ":pixelflow_search"],
 )
 
+_APP_SRCS = ["bazel/linked_scene_app.rs", "bazel/linked_scene_test.rs"]
+_APP_DEPS = [":fixed_scene", ":adaptive_scene", ":pixelflow_codegen", ":pixelflow_graphics", ":pixelflow_search", ":pixelflow_runtime"]
+
+rust_binary(
+    name = "linked_scene_native",
+    crate_root = "bazel/linked_scene_app.rs",
+    srcs = _APP_SRCS,
+    deps = _APP_DEPS,
+)
+
 pixelflow_web(
     name = "linked_scene_web",
     exporter = None,
     crate_root = "bazel/linked_scene_app.rs",
-    srcs = ["bazel/linked_scene_app.rs", "bazel/linked_scene_test.rs"],
+    srcs = _APP_SRCS,
     compile_data = [],
-    deps = [":fixed_scene", ":adaptive_scene", ":pixelflow_codegen", ":pixelflow_graphics", ":pixelflow_search", ":pixelflow_runtime"],
+    deps = _APP_DEPS,
     proc_macro_deps = [],
     crate_features = [],
     page = [],

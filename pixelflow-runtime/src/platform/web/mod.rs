@@ -354,3 +354,15 @@ pub(super) fn set_memory_limit(_: std::num::NonZeroU64) -> std::io::Result<()> {
         "Wasm memory already exists; send platformInit to the browser host before launch",
     ))
 }
+
+/// Start the same application function on every supported platform.
+/// The browser calls the reactor after linking its memory and worker imports.
+#[macro_export]
+macro_rules! application {
+    ($run:path) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn start() {
+            $run()
+        }
+    };
+}

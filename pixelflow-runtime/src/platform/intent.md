@@ -4,6 +4,8 @@
 supplies OS or browser operations, pixel storage and event-loop wakeups.
 
 ## Owns
+- `application!` gives one Rust function the [native entry point](entry.rs)
+  or the [browser reactor export](web/mod.rs).
 - [Platform selection](mod.rs) fixes `ActivePlatform`, `PlatformDriver`,
   `PlatformMemory` and `PlatformFrame` for a build. [Graphics](../../../pixelflow-graphics/src/render/color.rs)
   supplies `PlatformPixel`. The [pixel module](../pixel.rs) exposes this
