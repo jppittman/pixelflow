@@ -143,7 +143,7 @@ impl<const N: usize> CpuField<'_, N> {
 }
 
 impl Viewport {
-    fn size(self) -> [u32; 2] {
+    pub(super) fn size(self) -> [u32; 2] {
         match self {
             Self::Pixels(size) | Self::Fit(size) => size,
         }

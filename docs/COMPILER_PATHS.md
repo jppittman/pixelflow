@@ -36,8 +36,13 @@ owns product selection and asks the same frame extractor for fold tables.
 determine when those tables are valid.
 
 For CPU playback use [linked scenes](compiler/2026-12-24-linked-cpu-scenes.md).
-The [native Bazel rule](../BAZEL.md#native-cpu-scenes) packages either the fixed
-compiler result or a resizable field behind a generated safe linker.
+The [native Bazel rule](../BAZEL.md#native-cpu-scenes) supplies an output
+directory to [the scene exporter](../pixelflow-graphics/src/render/contract/archive/export.rs).
+Fixed and adaptive scenes share [one linker](../pixelflow-codegen/src/linker/resident/mod.rs).
+A row carries its KernelRef contract. The surrounding scene layout retains
+producer bindings and the symbolic prices used by the scheduler. The
+[emitter](../pixelflow-codegen/src/emit/executable/static_text.rs) owns text
+placement. The generated application calls only `link`, `schedule` and `bind`.
 For a manual adaptive build, bake a field once with `CpuField::bake` and an explicit viewport. Use
 `bake_with_search` to supply a model. Link the
 artifact and call `lattice.scene(&library)` at setup and resize. This path

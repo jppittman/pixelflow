@@ -2,6 +2,7 @@
 //! once for each bit pattern, outside the interned executable text.
 use super::*;
 use crate::lattice::manifold::archive::{Archive, Loader};
+use pixelflow_codegen::linker::resident::Call;
 use pixelflow_ir::arena::{Admits, UniformIdentity};
 
 impl ProgramLayout {
@@ -68,7 +69,7 @@ impl ProgramLayout {
             for x in shape {
                 w.bits(x)
             }
-            w.entry(code);
+            w.entry(code, |text| Call::row(text, shape, codes.source.kernel()));
         }
         if let Some((step, words)) = &self.strip {
             assert!(
@@ -89,7 +90,14 @@ impl ProgramLayout {
                 w.word(n)
             }
             w.slots(axes);
-            w.entry(&codes.tile.as_ref().expect("missing tile").code);
+            let tile = codes.tile.as_ref().expect("missing tile");
+            w.entry(&tile.code, |text| {
+                Call::tile(
+                    text,
+                    size.map(|n| u32::try_from(n).expect("tile extent")),
+                    self.buffers.len(),
+                )
+            });
         }
         assert!(
             self.tile.is_some() || !self.shapes.is_empty(),

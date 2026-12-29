@@ -26,6 +26,8 @@ fn draw(program: &mut CpuScene<2>, size: [u32; 2], args: [f32; 2]) -> Vec<Platfo
 #[test]
 fn link_resize_change_count_and_animate_without_compiling() {
     let before = requests();
+    let registry = pixelflow_codegen::linker::LinkRegistry::global();
+    let installed = registry.len();
     let fixed = fixed_scene::link().unwrap();
     let adaptive = adaptive_scene::link().unwrap();
     let size = [129, 7];
@@ -54,5 +56,11 @@ fn link_resize_change_count_and_animate_without_compiling() {
         }
     }
     assert!(initial == draw(&mut resized, size, [2., 0.]));
+    // A second copy cannot replace entries in a retained schedule.
+    let second = adaptive_scene::link().unwrap();
+    let mut other = second.schedule_with(size, &[(0, 2.)]).unwrap();
+    assert!(initial == draw(&mut other, size, [2., 0.]));
+    assert!(next == draw(&mut resized, size, [2., 1.]));
+    assert_eq!(registry.len(), installed);
     assert_eq!(requests(), before);
 }

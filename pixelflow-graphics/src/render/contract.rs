@@ -333,4 +333,4 @@ pub fn compile_packed_for<P: Pixel>(color: &Rgba, frame: [u32; 2]) -> PackedMani
 }
 
 mod archive;
-pub use archive::{LinkedScene, SceneLibrary, Viewport};
+pub use archive::{Geometry, LinkedScene, SceneLibrary, Viewport};

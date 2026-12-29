@@ -201,8 +201,7 @@ rust_test(
 rust_library(
     name = "scene_build",
     srcs = ["bazel/scene_build.rs"],
-    compile_data = ["bazel/scene_link.rs"],
-    deps = [":pixelflow_codegen", ":pixelflow_core", ":pixelflow_graphics"],
+    deps = [":pixelflow_graphics"],
     visibility = ["//visibility:public"],
 )
 

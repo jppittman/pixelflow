@@ -106,6 +106,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+The Bazel adapter passes the output directory to `CpuField::export`.
+The linker validates the compiled rows in a private registry. Linking a
+library leaves the application’s other kernels and JIT cache untouched.
+
 Add `:landmark` to the application dependencies. Call `landmark::link()?`
 once and retain the returned library. Call `library.schedule([width, height])?`
 at setup and on resize. For fields with open fold counts use

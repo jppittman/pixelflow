@@ -59,6 +59,7 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | [Guards](../pixelflow-codegen/src/guards/intent.md) | Which control paths demand a use of a value |
 | [ISA](../pixelflow-codegen/src/isa/intent.md) | Detecting admissible CPU instruction sets for the running process |
 | [Linker](../pixelflow-codegen/src/linker/intent.md) | `v1alpha1` KernelRef ABI, wire IR codec, static/dynamic linking, and native object emission/loading |
+| [Resident code](../pixelflow-codegen/src/linker/resident/intent.md) | Resolve closed calls against the exact emitted implementations |
 | [Native emission](../pixelflow-codegen/src/emit/intent.md) | Selecting CPU operations and emitting executable code |
 | [Register allocation](../pixelflow-codegen/src/emit/regalloc/intent.md) | Live ranges, physical locations, spills and reloads |
 | [Metal](../pixelflow-codegen/src/metal/intent.md) | Metal shaders, pipeline resources and dispatch |

@@ -11,9 +11,19 @@ use pixelflow_core::{
     },
 };
 use std::{collections::BTreeMap, sync::Mutex};
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod export;
 mod resize;
 use resize::Resize;
 pub use resize::{LinkedScene, Viewport};
+
+/// Which loop bounds are known to the build.
+pub enum Geometry {
+    /// Compile the exact lattice, including its choice of materializations.
+    Fixed([u32; 2]),
+    /// Keep the viewport and fold counts open for scheduling.
+    Adaptive(Viewport),
+}
 
 const FORMAT: usize = 0x50465302;
 
