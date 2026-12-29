@@ -16,7 +16,7 @@
 //! [`LinearReturnGuide`] are *separate* implementations, in a different
 //! crate, that load the exact same JSON checkpoint and compute a score from
 //! a [`CandidateSummary`] — the type the real guided-saturation loop
-//! (`saturate_guided_until_applications`) actually calls
+//! (`Optimizer::run` with a guide set) actually calls
 //! `SaturationGuide::score_candidates` with. This binary is the only place
 //! that runs *both* paths on the *same* input and checks they agree: it is
 //! the difference between "we trained a model" and "the model we trained is

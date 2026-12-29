@@ -5,7 +5,7 @@ from statistics import geometric_mean, median
 import subprocess
 import sys
 
-from compare import FILES, require, save, digest
+from compare import FILES, require, require_stop, save, digest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "joint"))
 from decision_registry import policy_schema, prices
@@ -70,7 +70,7 @@ def measure(comparison, out, rows, base, schema=None):
                 result = json.loads(subprocess.check_output(
                     [str(comparison / "stock"), "learned", str(i), "31", "32",
                      str(folder), str(out / f"{m}.tsv")], text=True))
-                require(result["stop"] != "Timeout", "search timed out")
+                require_stop(result["stop"])
                 limits = result["limits"]
                 if base is None:
                     require(limits == target["main"]["limits"], "different search caps")
