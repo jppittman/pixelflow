@@ -58,7 +58,7 @@ impl Manifold {
         let selected = if h == 1 && self.uniforms().is_empty() {
             let Ok(product) = Lattice::new(self.extent).once(kernel);
             product.map(|p| Schedule::Product(Arc::new(p)))
-        } else if w > 1 && h > 1 && kernel.operations().has_reductions() {
+        } else if w > 1 && h > 1 && kernel.link_signature().has_reductions {
             self.prepared_indices(kernel).map(|plan| Schedule::Indexed {
                 plan,
                 indices: OnceLock::new(),

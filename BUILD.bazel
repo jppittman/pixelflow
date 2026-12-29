@@ -154,6 +154,20 @@ rust_binary(
 )
 
 rust_test(
+    name = "optimized_agrees_with_raw_test",
+    srcs = ["pixelflow-compiler/tests/optimized_agrees_with_raw.rs"],
+    proc_macro_deps = [":pixelflow_compiler"],
+    deps = [":pixelflow_core"],
+)
+
+rust_test(
+    name = "coverage_contract_test",
+    srcs = ["pixelflow-graphics/tests/coverage_contract.rs"],
+    proc_macro_deps = [":pixelflow_compiler"],
+    deps = [":pixelflow_codegen", ":pixelflow_core", ":pixelflow_graphics", ":pixelflow_ir", ":pixelflow_search"],
+)
+
+rust_test(
     name = "resident_fold_test",
     srcs = ["pixelflow-core/tests/resident_fold.rs"],
     deps = [":pixelflow_core", ":pixelflow_codegen"],
