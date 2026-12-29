@@ -1019,14 +1019,29 @@ const fn lit_sort(lit: Lit) -> FieldSort {
     }
 }
 
-impl From<FieldSort> for RangeSort {
-    fn from(field: FieldSort) -> Self {
-        match field {
-            FieldSort::Real => Self::Real,
-            FieldSort::Int => Self::Int,
-            FieldSort::Mask => Self::Mask,
-        }
+/// The range that is one scalar of sort `field`.
+const fn scalar_range(field: FieldSort) -> RangeSort {
+    match field {
+        FieldSort::Real => RangeSort::Real,
+        FieldSort::Int => RangeSort::Int,
+        FieldSort::Mask => RangeSort::Mask,
     }
+}
+
+/// The sort a bitwise and, or a bitwise or, answers in over `operands`.
+///
+/// A mask beside a mask is a mask. Beside anything else a mask keeps or
+/// clears the other operand, which gives the sort. A word beside a real
+/// combines the real's bits as a word. The answer does not depend on the
+/// order of the operands, as the operation does not.
+fn bitwise_sort(operands: impl IntoIterator<Item = FieldSort>) -> FieldSort {
+    operands
+        .into_iter()
+        .fold(FieldSort::Mask, |answer, operand| match (answer, operand) {
+            (FieldSort::Int, _) | (_, FieldSort::Int) => FieldSort::Int,
+            (FieldSort::Real, _) | (_, FieldSort::Real) => FieldSort::Real,
+            (FieldSort::Mask, FieldSort::Mask) => FieldSort::Mask,
+        })
 }
 
 /// The sort of every scalar of one graph, each node read once.
@@ -1063,10 +1078,20 @@ impl Sorts {
     /// compile until it is given a sort here.
     fn range(&mut self, node: Node<'_, ExprData>) -> RangeSort {
         let op = match node.get() {
-            ExprData::Const(lit) => return lit_sort(*lit).into(),
-            // A fold answers in its monoid's carrier, which is its identity's.
+            ExprData::Const(lit) => return scalar_range(lit_sort(*lit)),
+            // A fold is its identity combined with its body. An arithmetic or
+            // a word monoid has one carrier, which is its identity's. The
+            // bitwise or and and are shared by masks and words (`ANY` is the
+            // quantifier on masks and `Bits::or_over` on words), with the
+            // mask identity for both, so there the body names the sort, as it
+            // does in the same fold unrolled.
             ExprData::Reduce(header) => {
-                return lit_sort(header.fold().monoid().identity()).into();
+                let identity = lit_sort(header.fold().monoid().identity());
+                let sort = match identity {
+                    FieldSort::Mask => bitwise_sort([identity, self.scalar(operand(node, 0))]),
+                    FieldSort::Real | FieldSort::Int => identity,
+                };
+                return scalar_range(sort);
             }
             ExprData::Ref(r) | ExprData::Apply(r) => return infer_range_sort(r.kernel().term()),
             ExprData::Var(_)
@@ -1082,7 +1107,9 @@ impl Sorts {
             OpKind::Tuple => {
                 return RangeSort::Record(node.children().map(|c| self.scalar(c)).collect());
             }
-            // Whichever arm the mask names, whole.
+            // Whichever arm the mask names, whole. Two arms of one sort are
+            // the ordinary case. Arms of two sorts have no one sort to name,
+            // and the contract names the true arm's.
             OpKind::If => return self.range(operand(node, 1)),
             OpKind::Lt
             | OpKind::Le
@@ -1094,13 +1121,10 @@ impl Sorts {
             | OpKind::AbsLe
             | OpKind::AbsGt
             | OpKind::AbsGe => FieldSort::Mask,
-            // A mask beside a mask is a mask. Beside anything else a mask
-            // keeps or clears the other operand, which gives the sort.
-            OpKind::BitAnd | OpKind::BitOr => node
-                .children()
-                .map(|c| self.scalar(c))
-                .find(|&sort| sort != FieldSort::Mask)
-                .unwrap_or(FieldSort::Mask),
+            OpKind::BitAnd | OpKind::BitOr => {
+                let operands: Vec<_> = node.children().map(|c| self.scalar(c)).collect();
+                bitwise_sort(operands)
+            }
             OpKind::TruncToInt
             | OpKind::Bits
             | OpKind::IAdd
@@ -1166,7 +1190,7 @@ impl Sorts {
                 panic!("{op:?} is a leaf's or a fold's kind, and an `ExprData::Op` holds neither")
             }
         };
-        field.into()
+        scalar_range(field)
     }
 }
 
@@ -1663,9 +1687,22 @@ mod tests {
     /// The folder is the witness for every op it can evaluate: whatever
     /// sort of literal an op folds to, for whatever sorts of argument, is
     /// the sort the contract gives the op over arguments of those sorts.
+    ///
+    /// One case is a choice and not a fact the folder can witness: an `If`
+    /// whose arms differ in sort folds to whichever arm its mask names, and
+    /// the contract cannot read the mask, so it names the true arm's sort.
+    /// The test holds the contract to that choice for both masks.
+    ///
+    /// `Lookup`, `RawLookup`, `Gather` and `RawGather` read a table the
+    /// folder does not hold, so nothing here checks their sorts.
     #[test]
     fn every_op_the_folder_evaluates_has_the_sort_it_folds_to() {
-        const ARGUMENTS: [Lit; 3] = [Lit::Real(1.0), Lit::Int(3), Lit::Mask(true)];
+        const ARGUMENTS: [Lit; 4] = [
+            Lit::Real(1.0),
+            Lit::Int(3),
+            Lit::Mask(true),
+            Lit::Mask(false),
+        ];
         let mut folded_to: Vec<(OpKind, FieldSort)> = Vec::new();
         let mut check = |op: OpKind, args: &[Lit], folded: Option<Lit>| {
             let Some(folded) = folded else { return };
@@ -1677,10 +1714,13 @@ mod tests {
                 ExprData::Op(op),
                 "the arena folded {op:?}, so the sort read was a literal's"
             );
-            let expected = lit_sort(folded);
+            let expected = match (op, args) {
+                (OpKind::If, &[_, yes, no]) if lit_sort(yes) != lit_sort(no) => lit_sort(yes),
+                _ => lit_sort(folded),
+            };
             assert_eq!(
                 infer_range_sort(a.term(node)),
-                RangeSort::from(expected),
+                scalar_range(expected),
                 "{op:?} of {args:?} folds to {folded:?}"
             );
             let x = a.push_var(0);
@@ -1747,20 +1787,63 @@ mod tests {
         }
     }
 
+    /// A bitwise and, or or, of a word and a real answers in one sort
+    /// whichever operand comes first, as the operation does.
+    #[test]
+    fn a_bitwise_ops_sort_does_not_depend_on_its_operands_order() {
+        for op in [OpKind::BitAnd, OpKind::BitOr] {
+            let mut a = ExprArena::new();
+            let real = a.push_var(0);
+            let word = a.push_unary(OpKind::Bits, real);
+            let mask = a.push_binary(OpKind::Lt, real, real);
+            for (x, y, sort) in [
+                (word, real, RangeSort::Int),
+                (word, mask, RangeSort::Int),
+                (real, mask, RangeSort::Real),
+                (mask, mask, RangeSort::Mask),
+            ] {
+                let forward = a.push_binary(op, x, y);
+                let backward = a.push_binary(op, y, x);
+                assert_eq!(infer_range_sort(a.term(forward)), sort, "{op:?}");
+                assert_eq!(infer_range_sort(a.term(backward)), sort, "{op:?} swapped");
+            }
+        }
+    }
+
+    /// A record's field is one scalar, so a record as a field has no sort
+    /// to sign, and the contract refuses it by name.
+    #[test]
+    #[should_panic(expected = "a record of 2 fields where one scalar is read")]
+    fn a_record_as_a_records_field_is_refused() {
+        let mut a = ExprArena::new();
+        let (x, y) = (a.push_var(0), a.push_var(1));
+        let inner = a.push_nary(OpKind::Tuple, &[x, y]);
+        let outer = a.push_nary(OpKind::Tuple, &[x, inner]);
+        let _ = infer_range_sort(a.term(outer));
+    }
+
     /// A fold answers in its monoid's carrier, and a reference in its
-    /// referent's range.
+    /// referent's range. The bitwise or is shared by masks and words, so a
+    /// fold under it answers in its body's sort, the same sort the unrolled
+    /// or of the identity and that body answers in.
     #[test]
     fn a_fold_and_a_reference_have_the_sort_of_what_they_stand_for() {
-        use pixelflow_ir::{Int, KernelStore};
+        use pixelflow_ir::{Bits, Int, KernelStore};
         let sum = Kernel::sum_over(4, |i| i.mul(&Kernel::x()));
         let any = Kernel::any_over(4, |i| i.lt(&Kernel::x()));
         let count = Int::sum_over(0..4, |i| i.trunc_to_int().int())
             .bits()
             .into_kernel();
+        let all = Kernel::all_over(4, |i| i.lt(&Kernel::x()));
+        let reached = Bits::or_over(0..4, |i| i.trunc_to_int()).into_kernel();
+        let parity = Bits::xor_over(0..4, |i| i.trunc_to_int()).into_kernel();
         for (kernel, sort) in [
             (sum, RangeSort::Real),
             (any, RangeSort::Mask),
+            (all, RangeSort::Mask),
             (count, RangeSort::Int),
+            (reached, RangeSort::Int),
+            (parity, RangeSort::Int),
         ] {
             assert!(
                 matches!(kernel.term().node().get(), ExprData::Reduce(_)),
@@ -1770,7 +1853,20 @@ mod tests {
             let mut a = ExprArena::new();
             let named = a.push_ref(KernelStore::intern(&kernel));
             assert_eq!(infer_range_sort(a.term(named)), sort);
+            let x = a.push_var(0);
+            let record = a.push_nary(OpKind::Tuple, &[x, named]);
+            let RangeSort::Record(fields) = infer_range_sort(a.term(record)) else {
+                panic!("a tuple's range is a record");
+            };
+            assert_eq!(scalar_range(fields[1]), sort);
         }
+
+        let mut a = ExprArena::new();
+        let clear = a.push_lit(Lit::Mask(false));
+        let x = a.push_var(0);
+        let word = a.push_unary(OpKind::TruncToInt, x);
+        let unrolled = a.push_binary(OpKind::BitOr, clear, word);
+        assert_eq!(infer_range_sort(a.term(unrolled)), RangeSort::Int);
     }
 
     #[test]
