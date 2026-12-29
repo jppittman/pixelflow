@@ -29,9 +29,11 @@ use actor_scheduler::spsc::{SpscReceiver, SpscSender, spsc_channel};
 use actor_scheduler::{HandlerError, mealy::PortTarget, spsc::TrySendError};
 pub(crate) mod backend;
 mod domain;
+mod sampled;
 pub use domain::AudioDomain;
 use domain::SampleDomain;
 use pixelflow_core::{Kernel, Lattice, Manifold};
+pub use sampled::SampledWindow;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -123,6 +125,7 @@ pub struct AudioScene {
     sources: Vec<Source>,
     image: Option<&'static [u8]>,
     windows: Vec<Window>,
+    sampled: Vec<sampled::Receiver>,
 }
 
 impl Default for AudioScene {
@@ -137,6 +140,7 @@ impl Default for AudioScene {
             sources: Vec::new(),
             image: None,
             windows: Vec::new(),
+            sampled: Vec::new(),
         }
     }
 }
@@ -350,6 +354,7 @@ impl AudioScene {
         AudioTarget {
             sounds,
             windows: self.windows,
+            sampled: self.sampled,
             cursor: 0,
         }
     }
@@ -517,6 +522,7 @@ impl Prepared {
 pub struct AudioTarget {
     sounds: Vec<Prepared>,
     windows: Vec<Window>,
+    sampled: Vec<sampled::Receiver>,
     cursor: u64,
 }
 
@@ -548,12 +554,18 @@ impl AudioTarget {
         for window in &mut self.windows {
             window.accept(self.cursor);
         }
+        for port in &mut self.sampled {
+            port.accept(self.cursor, &mut self.sounds);
+        }
         // Scratch capacity bounds memory, never the request or the cue boundary.
         for block in output.chunks_mut(MIX_SAMPLES * channels) {
             let mut scratch = [0.; MIX_SAMPLES];
             let mix = &mut scratch[..block.len() / channels];
             for window in &mut self.windows {
                 window.mix_into(&mut self.sounds, self.cursor, mix);
+            }
+            for port in &mut self.sampled {
+                port.mix(self.cursor, &mut self.sounds, mix);
             }
             for (frame, &sample) in block.chunks_exact_mut(channels).zip(mix.iter()) {
                 frame.fill(convert(sample.clamp(-1.0, 1.0)));

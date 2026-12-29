@@ -22,9 +22,9 @@ pub use linux::PlatformMemory;
 #[cfg(target_os = "macos")]
 pub use macos::PlatformMemory;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "audio", target_os = "linux"))]
 pub use linux::LinuxAudioSink as NativeAudioSink;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "audio", target_os = "macos"))]
 pub use macos::MacAudioSink as NativeAudioSink;
 
 /// The one frame type the runtime carries: platform pixels in platform memory.

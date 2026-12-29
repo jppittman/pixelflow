@@ -50,7 +50,6 @@ pub struct LinuxOps {
     /// may read it, so it must not be lent (§2, "Release is a fact the OS reports").
     in_flight: Vec<(xshm::ShmSeg, Window)>,
     window: Option<X11Window>,
-    sinks: std::collections::HashMap<WindowId, super::audio::LinuxAudioSink>,
     clock: Option<super::refresh::Clock>,
     observe_refresh: bool,
 }
@@ -91,7 +90,6 @@ impl LinuxOps {
             memory,
             in_flight: Vec::with_capacity(Self::FRAMES),
             window: None,
-            sinks: std::collections::HashMap::new(),
             clock: None,
             observe_refresh: false,
         })
@@ -175,17 +173,7 @@ impl PlatformOps for LinuxOps {
     /// and waits in `in_flight` for its completion; a heap frame is copied and released at
     /// once.
     fn handle_data(&mut self, data: DisplayData, out: &mut DriverOut) -> Result<(), HandlerError> {
-        let window = match data {
-            DisplayData::Present { window } => window,
-            DisplayData::PresentAudio { sink } => {
-                if let Some(audio) = self.sinks.get_mut(&sink.id) {
-                    audio.submit(sink);
-                } else {
-                    log::warn!("X11: PresentAudio for unknown sink {:?}", sink.id);
-                }
-                return Ok(());
-            }
-        };
+        let DisplayData::Present { window } = data;
         let Some(x11_window) = &self.window else {
             return Err(HandlerError::new(format!(
                 "X11: Present of frame {} for window {:?} with no X window to show it in",
@@ -283,8 +271,7 @@ impl PlatformOps for LinuxOps {
                     }
                 }
             }
-            DisplayMgmt::Destroy { id } => {
-                self.sinks.remove(&id);
+            DisplayMgmt::Destroy { .. } => {
                 // Drop the window to close it, then collect every frame still being read: the
                 // sync is the input after which every completion for a put already sent is
                 // queued, and with no window there is no event pump to wait for them.
@@ -303,14 +290,6 @@ impl PlatformOps for LinuxOps {
             }
             // Answered by `PlatformActor` from its keeper; the ops hold no buffer.
             DisplayMgmt::RequestWindow => {}
-            DisplayMgmt::CreateSink { surface } => {
-                let audio = super::audio::LinuxAudioSink::open_blocks(surface)
-                    .map_err(|e| HandlerError::new(format!("ALSA: CreateSink failed: {e}")))?;
-                let actual = audio.surface();
-                self.sinks.insert(actual.id, audio);
-                out.event(DisplayEvent::SinkCreated { surface: actual });
-            }
-            DisplayMgmt::RequestSink => {}
         }
         Ok(())
     }

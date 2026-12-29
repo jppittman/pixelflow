@@ -77,10 +77,7 @@ use the same queue. If several arrive before the next pull, the last wins.
 A full queue reports an error. A dropped static sender leaves its last presentation
 in place until it expires or the device closes.
 
-For audio sinks, send `DisplayMgmt::CreateSink { surface }` (with `width_px` = frames
-per block, `height_px` = channels, `scale` = sample rate) and submit blocks with
-`DisplayData::PresentAudio { sink }`, reusing the same `Surface` shape as display
-windows.
+For finite sampled audio, create a window with `AudioScene::sampled_window` at the source rate. Send a whole clip with `present` or interrupt it with `stop`. The worklet uses the same audio target and absolute sample clock as native output.
 
 ## Mount the page
 
