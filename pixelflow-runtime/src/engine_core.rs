@@ -9,7 +9,6 @@ use crate::api::public::{
 };
 use crate::coordinator_node::CoordinatorData;
 use crate::display::messages::{DisplayControl, DisplayEvent, DisplayMgmt};
-use crate::geometry::LogicalSize;
 use crate::vsync_actor::VsyncCommand;
 use actor_scheduler::{Handler, HandlerError};
 
@@ -63,10 +62,10 @@ impl EngineCore {
                 log::debug!(
                     "Relaying WindowCreated: id={}, {}x{} logical, {}x{} physical, scale={}",
                     surface.id.0,
-                    surface.logical.width,
-                    surface.logical.height,
-                    surface.physical.width,
-                    surface.physical.height,
+                    surface.logical.width(),
+                    surface.logical.height(),
+                    surface.physical.width(),
+                    surface.physical.height(),
                     surface.scale
                 );
 
@@ -82,13 +81,13 @@ impl EngineCore {
                 log::debug!(
                     "Relaying Resized: id={}, {}x{} logical, {}x{} physical",
                     surface.id.0,
-                    surface.logical.width,
-                    surface.logical.height,
-                    surface.physical.width,
-                    surface.physical.height
+                    surface.logical.width(),
+                    surface.logical.height(),
+                    surface.physical.width(),
+                    surface.physical.height()
                 );
 
-                out.coordinator = Some(CoordinatorData::Resized(surface.physical.as_array()));
+                out.coordinator = Some(CoordinatorData::Resized(surface.physical));
                 out.app = Some(EngineEvent::Control(EngineEventControl::Resized {
                     id: surface.id,
                     logical: surface.logical,
@@ -261,10 +260,10 @@ impl Handler<EngineData, EngineControl, AppManagement> for EngineCore {
                     title,
                 });
             }
-            AppManagement::ResizeRequest(width, height) => {
+            AppManagement::ResizeRequest(size) => {
                 out.driver_control = Some(DisplayControl::SetSize {
                     id: WindowId::PRIMARY,
-                    size: LogicalSize::new(width, height),
+                    size,
                 });
             }
             AppManagement::Copy { selection, text } => {
@@ -293,8 +292,8 @@ impl Handler<EngineData, EngineControl, AppManagement> for EngineCore {
                 log::info!(
                     "Relaying CreateWindow request: assigning id={}, {}x{} \"{}\"",
                     id.0,
-                    descriptor.width,
-                    descriptor.height,
+                    descriptor.size.width(),
+                    descriptor.size.height(),
                     descriptor.title
                 );
                 out.driver_mgmt = Some(DisplayMgmt::Create {
@@ -330,7 +329,7 @@ mod tests {
     use super::*;
     use crate::api::public::{AudioDevice, SinkDescriptor};
     use crate::display::messages::{Generation, Surface, Window, WindowMeta};
-    use crate::geometry::{LogicalPoint, PhysicalSize};
+    use crate::geometry::{LogicalPoint, LogicalSize, PhysicalSize};
     use crate::input::{Modifiers, MouseButton};
     use std::time::{Duration, Instant};
 
@@ -575,16 +574,11 @@ mod tests {
         assert!(matches!(
             created.app,
             Some(EngineEvent::Control(EngineEventControl::WindowCreated {
-                logical: LogicalSize {
-                    width: 960,
-                    height: 540,
-                },
-                physical: PhysicalSize {
-                    width: 1920,
-                    height: 1080,
-                },
+                logical,
+                physical,
                 ..
-            }))
+            })) if logical == LogicalSize::new(960, 540)
+                && physical == PhysicalSize::new(1920, 1080)
         ));
         let resized = core
             .handle_data(EngineData::FromDriver(DisplayEvent::Resized {
@@ -594,16 +588,11 @@ mod tests {
         assert!(matches!(
             resized.app,
             Some(EngineEvent::Control(EngineEventControl::Resized {
-                logical: LogicalSize {
-                    width: 960,
-                    height: 540,
-                },
-                physical: PhysicalSize {
-                    width: 960,
-                    height: 540,
-                },
+                logical,
+                physical,
                 ..
-            }))
+            })) if logical == LogicalSize::new(960, 540)
+                && physical == PhysicalSize::new(960, 540)
         ));
     }
 
@@ -625,7 +614,8 @@ mod tests {
             .unwrap();
         assert!(matches!(
             out.coordinator,
-            Some(CoordinatorData::Resized([200, 200]))
+            Some(CoordinatorData::Resized(size))
+                if size == crate::geometry::PhysicalSize::new(200, 200)
         ));
     }
 
@@ -690,23 +680,23 @@ mod tests {
                 .handle_data(EngineData::FromDriver(DisplayEvent::MouseButtonPress {
                     id: WindowId::PRIMARY,
                     button,
-                    position: LogicalPoint { x: 12, y: 34 },
+                    position: LogicalPoint::new(12, 34),
                     modifiers: Modifiers::empty(),
                 }))
                 .unwrap();
             assert!(matches!(
                 press_out.app,
                 Some(EngineEvent::Management(EngineEventManagement::MouseClick {
-                    position: LogicalPoint { x: 12, y: 34 },
+                    position,
                     button: got,
-                })) if got == button
+                })) if position == LogicalPoint::new(12, 34) && got == button
             ));
 
             let release_out = core
                 .handle_data(EngineData::FromDriver(DisplayEvent::MouseButtonRelease {
                     id: WindowId::PRIMARY,
                     button,
-                    position: LogicalPoint { x: 12, y: 34 },
+                    position: LogicalPoint::new(12, 34),
                     modifiers: Modifiers::empty(),
                 }))
                 .unwrap();
@@ -714,10 +704,10 @@ mod tests {
                 release_out.app,
                 Some(EngineEvent::Management(
                     EngineEventManagement::MouseRelease {
-                        position: LogicalPoint { x: 12, y: 34 },
+                        position,
                         button: got,
                     }
-                )) if got == button
+                )) if position == LogicalPoint::new(12, 34) && got == button
             ));
         }
     }

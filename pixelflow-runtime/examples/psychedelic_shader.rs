@@ -106,8 +106,8 @@ impl Application for PsychedelicApp {
         };
         let t = timestamp.duration_since(self.start).as_secs_f32();
         let (width, height) = (
-            target.surface.physical.width,
-            target.surface.physical.height,
+            target.surface.physical.width(),
+            target.surface.physical.height(),
         );
         let scene = self
             .scene
@@ -156,9 +156,9 @@ fn main() -> anyhow::Result<()> {
     };
 
     use pixelflow_runtime::WindowDescriptor;
+    use pixelflow_runtime::geometry::LogicalSize;
     let window = WindowDescriptor {
-        width: WIDTH,
-        height: HEIGHT,
+        size: LogicalSize::new(WIDTH, HEIGHT),
         title: "Psychedelic Shader".into(),
         resizable: true,
         ..Default::default()

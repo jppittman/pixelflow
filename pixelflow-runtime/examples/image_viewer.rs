@@ -70,9 +70,9 @@ fn main() -> anyhow::Result<()> {
     }
 
     use pixelflow_runtime::WindowDescriptor;
+    use pixelflow_runtime::geometry::LogicalSize;
     let window = WindowDescriptor {
-        width: W,
-        height: H,
+        size: LogicalSize::new(W, H),
         title: "Image Viewer".into(),
         resizable: false,
         ..Default::default()

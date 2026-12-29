@@ -94,12 +94,15 @@ impl PlatformOps for MetalOps {
             .get(&surface.id)
             .unwrap_or_else(|| panic!("allocate for window {:?}, which is not open", surface.id))
             .color_space();
-        let (memory, pitch) =
-            PlatformMemory::new(surface.physical.width, surface.physical.height, color_space);
+        let (memory, pitch) = PlatformMemory::new(
+            surface.physical.width(),
+            surface.physical.height(),
+            color_space,
+        );
         PlatformFrame::from_memory(
             memory,
-            surface.physical.width,
-            surface.physical.height,
+            surface.physical.width(),
+            surface.physical.height(),
             pitch,
         )
     }
@@ -342,7 +345,7 @@ impl PlatformOps for MetalOps {
                             // We have the window ID.
                             // Get window height from self.windows if needed for coordinate flip.
                             let height = if let Some(w) = self.windows.get(wid) {
-                                f64::from(w.size().height)
+                                f64::from(w.size().height())
                             } else {
                                 0.0
                             };

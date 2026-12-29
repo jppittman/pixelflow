@@ -1,7 +1,7 @@
 //! Event mapping for X11 -> DisplayEvent.
 
 use crate::display::messages::{DisplayEvent, Surface, WindowId};
-use crate::geometry::{LogicalPoint, PhysicalSize};
+use crate::geometry::{PhysicalPoint, PhysicalSize};
 use crate::input::{KeySymbol, Modifiers, MouseButton};
 use std::ffi::c_int;
 use std::ptr;
@@ -239,7 +239,7 @@ fn handle_motion_notify(e: xlib::XMotionEvent, id: WindowId, scale_factor: f64) 
     let modifiers = extract_modifiers(e.state);
     DisplayEvent::MouseMove {
         id,
-        position: LogicalPoint::from_physical(e.x, e.y, scale_factor),
+        position: PhysicalPoint::new(e.x, e.y).to_logical(scale_factor),
         modifiers,
     }
 }
@@ -263,7 +263,7 @@ fn handle_button_press(
     scale_factor: f64,
 ) -> Option<DisplayEvent> {
     let modifiers = extract_modifiers(state);
-    let position = LogicalPoint::from_physical(e.x, e.y, scale_factor);
+    let position = PhysicalPoint::new(e.x, e.y).to_logical(scale_factor);
     match e.button {
         4 => Some(DisplayEvent::MouseScroll {
             id,
@@ -309,7 +309,7 @@ fn handle_button_release(
     scale_factor: f64,
 ) -> Option<DisplayEvent> {
     let modifiers = extract_modifiers(state);
-    let position = LogicalPoint::from_physical(e.x, e.y, scale_factor);
+    let position = PhysicalPoint::new(e.x, e.y).to_logical(scale_factor);
     Some(DisplayEvent::MouseButtonRelease {
         id,
         button: map_button(e.button)?,
@@ -443,6 +443,7 @@ fn named_key(keysym_val: u32) -> Option<KeySymbol> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry::LogicalPoint;
 
     fn key(keysym_val: u32, text: &str) -> KeySymbol {
         xkeysym_to_keysymbol(xlib::KeySym::from(keysym_val), text)
@@ -523,9 +524,9 @@ mod tests {
                 Some(DisplayEvent::MouseButtonPress {
                     id: WindowId::PRIMARY,
                     button,
-                    position: LogicalPoint { x: 15, y: 25 },
+                    position,
                     ..
-                }) if button == expected
+                }) if button == expected && position == LogicalPoint::new(15, 25)
             ));
 
             let release = handle_button_release(e, WindowId::PRIMARY, 0, 1.0);
@@ -534,9 +535,9 @@ mod tests {
                 Some(DisplayEvent::MouseButtonRelease {
                     id: WindowId::PRIMARY,
                     button,
-                    position: LogicalPoint { x: 15, y: 25 },
+                    position,
                     ..
-                }) if button == expected
+                }) if button == expected && position == LogicalPoint::new(15, 25)
             ));
         }
     }
@@ -559,9 +560,9 @@ mod tests {
                     id: WindowId::PRIMARY,
                     dx,
                     dy,
-                    position: LogicalPoint { x: 40, y: 50 },
+                    position,
                     ..
-                }) if dx == expected_dx && dy == expected_dy
+                }) if dx == expected_dx && dy == expected_dy && position == LogicalPoint::new(40, 50)
             ));
 
             assert!(handle_button_release(e, WindowId::PRIMARY, 0, 1.0).is_none());
@@ -578,7 +579,7 @@ mod tests {
             (1.5, 1200, 900, 800, 600),
             (2.0, 1600, 1200, 800, 600),
         ] {
-            let mut physical_size = PhysicalSize::default();
+            let mut physical_size = PhysicalSize::new(0, 0);
             let event = handle_configure_notify(
                 configure_event(phys_w, phys_h),
                 &mut physical_size,

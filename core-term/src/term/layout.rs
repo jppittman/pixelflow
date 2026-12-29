@@ -100,8 +100,8 @@ impl Layout {
     #[must_use]
     pub fn grid_for_window(&self, size: LogicalSize) -> (usize, usize) {
         (
-            size.width as usize / self.cell_width_px.max(1),
-            size.height as usize / self.cell_height_px.max(1),
+            size.width() as usize / self.cell_width_px.max(1),
+            size.height() as usize / self.cell_height_px.max(1),
         )
     }
 
@@ -130,7 +130,7 @@ impl Layout {
 
     /// The core "unrender" function.
     ///
-    /// Converts logical pixel coordinates (from mouse events) to logical grid coordinates.
+    /// Converts logical point coordinates (from mouse events) to logical grid coordinates.
     ///
     /// Returns None if the coordinates are outside the terminal grid (in padding or beyond).
     ///
@@ -145,12 +145,12 @@ impl Layout {
         // Apply padding (if any)
         let pad_x = u32::from(self.padding_x);
         let pad_y = u32::from(self.padding_y);
-        if point.x < pad_x || point.y < pad_y {
+        if point.x() < pad_x || point.y() < pad_y {
             return None; // Click in the border/margin
         }
 
-        let effective_x = (point.x - pad_x) as usize;
-        let effective_y = (point.y - pad_y) as usize;
+        let effective_x = (point.x() - pad_x) as usize;
+        let effective_y = (point.y() - pad_y) as usize;
 
         // Convert to cell coordinates
         let col = effective_x / self.cell_width_px.max(1);

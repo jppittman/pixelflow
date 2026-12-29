@@ -115,13 +115,21 @@ impl X11Window {
             let black = xlib::XBlackPixel(display, screen);
             let white = xlib::XWhitePixel(display, screen);
 
-            let requested_logical = LogicalSize::new(settings.width, settings.height);
-            let physical_size = requested_logical.to_physical(scale_factor);
-            let create_w = physical_size.width.max(1);
-            let create_h = physical_size.height.max(1);
+            let raw_physical = settings.size.to_physical(scale_factor);
+            let physical_size =
+                PhysicalSize::new(raw_physical.width().max(1), raw_physical.height().max(1));
 
-            let window =
-                xlib::XCreateSimpleWindow(display, root, 0, 0, create_w, create_h, 0, white, black);
+            let window = xlib::XCreateSimpleWindow(
+                display,
+                root,
+                0,
+                0,
+                physical_size.width(),
+                physical_size.height(),
+                0,
+                white,
+                black,
+            );
 
             if let Ok(c_title) = CString::new(settings.title.as_str()) {
                 xlib::XStoreName(display, window, c_title.as_ptr());
@@ -274,8 +282,8 @@ impl X11Window {
             xlib::XResizeWindow(
                 self.display(),
                 self.window,
-                physical.width.max(1),
-                physical.height.max(1),
+                physical.width().max(1),
+                physical.height().max(1),
             );
             xlib::XFlush(self.display());
         }

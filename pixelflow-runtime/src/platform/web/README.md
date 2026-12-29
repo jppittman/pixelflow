@@ -111,7 +111,7 @@ decision after each successful step. Shift+Tab always navigates backward. Escape
 still reaches the application and releases the next Tab. Explain this
 shortcut next to the stage and reference it with `aria-describedby`.
 One primary touch acts as a left press. Release, cancellation and lost
-capture end the press. The driver maps CSS coordinates to logical pixels.
+capture end the press. The driver maps CSS coordinates to logical points.
 Use `input("a")` for an accessible HTML
 shortcut. Avoid a second keyboard listener. Existing pages that supply
 their own input can leave `browserInput` off (the default).

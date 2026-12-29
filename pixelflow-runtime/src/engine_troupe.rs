@@ -749,7 +749,8 @@ mod tests {
         rig.feed(EngineData::FromDriver(DisplayEvent::Resized { surface }));
         assert!(matches!(
             rig.coordinator_rx.try_recv(),
-            Ok(CoordinatorData::Resized([100, 100]))
+            Ok(CoordinatorData::Resized(size))
+                if size == crate::geometry::PhysicalSize::new(100, 100)
         ));
     }
 
@@ -812,7 +813,10 @@ mod tests {
             .try_recv()
             .expect("the forwarder must relay the renderer response");
         assert_eq!(
-            (response.meta.logical.width, response.meta.logical.height),
+            (
+                response.meta.logical.width(),
+                response.meta.logical.height()
+            ),
             (4, 4),
             "the forwarder must translate the renderer's response into a direct coordinator send"
         );

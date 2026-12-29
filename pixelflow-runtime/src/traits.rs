@@ -6,6 +6,7 @@
 //! (`crate::api::public`), which is the one the engine actually calls. It went
 //! with the per-batch lane in S4a.
 
+use crate::geometry::LogicalSize;
 use crate::input::{CursorIcon, KeySymbol, Modifiers, MouseButton};
 
 #[derive(Debug, Clone)]
@@ -53,7 +54,7 @@ pub enum AppAction {
     /// Update the window title.
     SetTitle(String),
     /// Request a window resize.
-    ResizeRequest(u32, u32),
+    ResizeRequest(LogicalSize),
     /// Change cursor.
     SetCursorIcon(CursorIcon),
     /// Copy text to clipboard.

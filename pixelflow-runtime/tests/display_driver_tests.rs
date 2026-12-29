@@ -5,13 +5,13 @@
 //! asserts nothing the compiler does not already guarantee.
 
 use pixelflow_runtime::api::public::WindowDescriptor;
+use pixelflow_runtime::geometry::LogicalSize;
 use pixelflow_runtime::input::{KeySymbol, Modifiers};
 
 #[test]
 fn window_descriptor_default_opens_a_resizable_800_by_600_pixelflow_window() {
     let desc = WindowDescriptor::default();
-    assert_eq!(desc.width, 800);
-    assert_eq!(desc.height, 600);
+    assert_eq!(desc.size, LogicalSize::new(800, 600));
     assert_eq!(desc.title, "PixelFlow");
     assert!(desc.resizable);
 }

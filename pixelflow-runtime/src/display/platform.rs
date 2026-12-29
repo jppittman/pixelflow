@@ -226,7 +226,7 @@ mod tests {
                     target_timestamp,
                     refresh_interval,
                 }) => {
-                    assert_eq!(target.surface.physical.width, 40);
+                    assert_eq!(target.surface.physical.width(), 40);
                     assert_eq!(index % 2, 0);
                     assert_eq!(
                         (timestamp, target_timestamp, refresh_interval),

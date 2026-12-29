@@ -173,7 +173,7 @@ impl MacWindow {
     pub fn new(desc: WindowDescriptor) -> Result<Self, RuntimeError> {
         let rect = NSRect::new(
             NSPoint::new(0.0, 0.0),
-            NSSize::new(desc.width as f64, desc.height as f64),
+            NSSize::new(desc.size.width() as f64, desc.size.height() as f64),
         );
 
         // NSWindowStyleMask: Titled | Closable | Miniaturizable | Resizable
@@ -242,8 +242,8 @@ impl MacWindow {
             // At most every frame but the shown one is held; sized once so a present never allocates.
             held: Vec::with_capacity(<MetalOps as PlatformOps>::FRAMES),
             color_space: desc.color_space,
-            current_width: desc.width,
-            current_height: desc.height,
+            current_width: desc.size.width(),
+            current_height: desc.size.height(),
         })
     }
 }
@@ -255,8 +255,8 @@ impl MacWindow {
 
     pub fn set_size(&mut self, size: LogicalSize) {
         let size = sys::CGSize {
-            width: size.width as f64,
-            height: size.height as f64,
+            width: size.width() as f64,
+            height: size.height() as f64,
         };
         unsafe {
             // Need to get current origin to keep it in place, or just set size?
@@ -439,8 +439,7 @@ mod tests {
     #[ignore = "Requires the main thread of a process with a window server"]
     fn window_creation() {
         let desc = WindowDescriptor {
-            width: 800,
-            height: 600,
+            size: LogicalSize::new(800, 600),
             title: "Test Window".to_string(),
             ..Default::default()
         };
@@ -461,8 +460,7 @@ mod tests {
     #[ignore = "Requires the main thread of a process with a window server"]
     fn resize_state() {
         let desc = WindowDescriptor {
-            width: 200,
-            height: 200,
+            size: LogicalSize::new(200, 200),
             title: "Resize Test".to_string(),
             ..Default::default()
         };

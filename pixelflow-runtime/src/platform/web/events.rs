@@ -1,4 +1,4 @@
-//! Browser input ABI, paired with web/input.js. Coordinates are logical pixels.
+//! Browser input ABI, paired with web/input.js. Coordinates are logical points.
 use super::EVENTS;
 use crate::{
     api::public::AudioDevice,

@@ -13,6 +13,7 @@
 //! logic that is interleaved with the mediator's handles.
 
 use crate::display::messages::{Window, WindowMeta};
+use crate::geometry::PhysicalSize;
 use crate::platform::{PlatformMemory, PlatformPixel};
 use actor_scheduler::mealy::Credit;
 use pixelflow_graphics::render::renderer::{RenderRequest, RenderResponse};
@@ -110,7 +111,7 @@ impl RenderCoordinator {
     }
 
     /// A held loan from a retired pool cannot serve the new drawable.
-    pub fn resized(&mut self, extent: [u32; 2]) -> Step {
+    pub fn resized(&mut self, extent: PhysicalSize) -> Step {
         log::debug!("Retiring held frame on resize to {extent:?}");
         self.window = None;
         if matches!(self.pending_scene, Some((Some(_), _))) {
@@ -400,7 +401,7 @@ mod tests {
         window.generation = old.next();
         assert_requests_window(coord.submit_for(Some(old), scene()));
         coord.request_sent();
-        assert_idle(coord.resized([100, 100]));
+        assert_idle(coord.resized(PhysicalSize::new(100, 100)));
         assert_idle(coord.submit_for(Some(old), scene()));
         assert_idle(coord.granted(window));
         assert!(coord.holds_buffer());
@@ -502,7 +503,7 @@ mod tests {
             coord.request_sent();
             assert_idle(coord.granted(one_to_one_window()));
             assert!(coord.holds_buffer());
-            assert_idle(coord.resized([50, 50]));
+            assert_idle(coord.resized(PhysicalSize::new(50, 50)));
             assert!(!coord.holds_buffer());
             assert_requests_window(coord.submit(small.bind([])));
             coord.request_sent();

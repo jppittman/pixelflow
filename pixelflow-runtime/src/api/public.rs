@@ -1,4 +1,4 @@
-pub use crate::geometry::{LogicalPoint, LogicalSize, PhysicalSize};
+use crate::geometry::{LogicalPoint, LogicalSize, PhysicalSize};
 use crate::input::{KeySymbol, Modifiers, MouseButton, Selection};
 // use pixelflow_render::Frame;
 
@@ -110,7 +110,7 @@ pub enum EngineEventControl {
     /// **Engine**: Relays scale change event from driver to app.
     ///
     /// **Application**: May need to rerender at new resolution or adjust font sizes.
-    /// The scale factor affects how logical pixels map to physical pixels.
+    /// The scale factor affects how logical points map to physical pixels.
     ///
     /// # Arguments
     ///
@@ -146,7 +146,7 @@ pub enum EngineEventManagement {
     ///
     /// # Contract
     ///
-    /// **Engine**: User clicked a mouse button; coordinates are in logical pixels.
+    /// **Engine**: User clicked a mouse button; coordinates are in logical points.
     ///
     /// **Application**: Should process the click (e.g., select text, open menu).
     ///
@@ -436,7 +436,7 @@ pub enum AppManagement {
     /// Closing one that is not open is an error, which stops the engine.
     DestroySink(WindowId),
     SetTitle(String),
-    ResizeRequest(u32, u32),
+    ResizeRequest(LogicalSize),
     /// Put text in a selection, for other applications to paste.
     Copy {
         selection: Selection,
@@ -467,8 +467,8 @@ impl std::fmt::Debug for AppManagement {
             AppManagement::RequestAudioDevices => f.write_str("RequestAudioDevices"),
             AppManagement::DestroySink(id) => f.debug_tuple("DestroySink").field(id).finish(),
             AppManagement::SetTitle(s) => f.debug_tuple("SetTitle").field(s).finish(),
-            AppManagement::ResizeRequest(w, h) => {
-                f.debug_tuple("ResizeRequest").field(&(w, h)).finish()
+            AppManagement::ResizeRequest(size) => {
+                f.debug_tuple("ResizeRequest").field(size).finish()
             }
             AppManagement::Copy { selection, text } => f
                 .debug_struct("Copy")
@@ -514,8 +514,8 @@ pub enum ColorSpace {
 /// Descriptor for creating a new window.
 #[derive(Debug, Clone)]
 pub struct WindowDescriptor {
-    pub width: u32,
-    pub height: u32,
+    /// Initial window size in logical points.
+    pub size: LogicalSize,
     pub title: String,
     pub resizable: bool,
     /// What the frames' color values mean; fixed for the window's life.
@@ -525,8 +525,7 @@ pub struct WindowDescriptor {
 impl Default for WindowDescriptor {
     fn default() -> Self {
         Self {
-            width: 800,
-            height: 600,
+            size: LogicalSize::new(800, 600),
             title: "PixelFlow".into(),
             resizable: true,
             color_space: ColorSpace::Srgb,

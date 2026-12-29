@@ -16,6 +16,7 @@ use pixelflow_runtime::{
     EngineConfig, EngineEvent, EngineEventData, EngineEventManagement as Event, EngineTroupe,
     WindowConfig, WindowDescriptor,
     display::messages::{FrameTarget, Generation},
+    geometry::LogicalSize,
     input::{KeySymbol, MouseButton},
 };
 
@@ -102,13 +103,10 @@ impl Settings {
             });
         }
         let view = self.view.as_mut().expect("compiled menu");
-        assert!(
-            s.logical.width > 0 && s.logical.height > 0,
-            "empty logical window"
-        );
+        assert!(!s.logical.is_empty(), "empty logical window");
         view.pixels_per_point = [
-            s.physical.width as f32 / s.logical.width as f32,
-            s.physical.height as f32 / s.logical.height as f32,
+            s.physical.width() as f32 / s.logical.width() as f32,
+            s.physical.height() as f32 / s.logical.height() as f32,
         ];
         let values = [self.level, self.reset.value(&self.state)];
         let next = (target.generation, values);
@@ -139,13 +137,13 @@ impl Settings {
             Event::MouseClick {
                 position,
                 button: MouseButton::Left,
-            } => return self.pointer(Phase::Down, position.x, position.y),
+            } => return self.pointer(Phase::Down, position.x(), position.y()),
             Event::MouseRelease {
                 position,
                 button: MouseButton::Left,
-            } => return self.pointer(Phase::Up, position.x, position.y),
+            } => return self.pointer(Phase::Up, position.x(), position.y()),
             Event::MouseMove { position, .. } => {
-                return self.pointer(Phase::Move, position.x, position.y);
+                return self.pointer(Phase::Move, position.x(), position.y());
             }
             Event::KeyDown { key, .. } => key,
             _ => return None,
@@ -202,8 +200,7 @@ fn main() -> anyhow::Result<()> {
         ..Default::default()
     })?;
     let window = WindowDescriptor {
-        width,
-        height,
+        size: LogicalSize::new(width, height),
         title: title.into(),
         resizable: true,
         ..Default::default()
@@ -275,8 +272,11 @@ fn input_uses_the_presented_scale_and_only_frame_requests_draw() {
     assert!(app.frame(target).is_some());
     target.generation = target.generation.next();
     assert!(app.frame(target).is_some());
-    target.surface.physical.width = 800;
-    target.surface.logical.width = 400;
+    target.surface = Surface::from_logical(
+        WindowId::PRIMARY,
+        LogicalSize::new(400, target.surface.logical.height()),
+        2.,
+    );
     assert!(app.frame(target).is_some());
     send(
         &mut app,
