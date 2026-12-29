@@ -13,6 +13,7 @@ pub mod runtime;
 /// Equality saturation as an `Optimize` endomorphism on the IR.
 pub mod saturate_pass;
 pub mod tier;
+pub use egraph::native::{ProvenFacts, ValueFact};
 pub use saturate_pass::Saturate;
 pub use tier::Tier;
 #[cfg(feature = "saturation-telemetry")]

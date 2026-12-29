@@ -9,6 +9,7 @@ pub use and_or::Interval;
 pub mod anytime;
 pub mod candidate;
 pub(crate) mod cost;
+#[cfg(test)]
 pub(crate) mod cost_vector;
 pub mod decision;
 pub(crate) mod decomposition;
@@ -39,7 +40,9 @@ mod node;
 mod occurrences;
 pub mod ops;
 pub mod optimizer;
+pub(crate) mod proven;
 pub mod provenance;
+pub use proven::{ProvenFacts, ValueFact};
 pub mod quotient;
 pub mod rewrite;
 pub mod rule_order;

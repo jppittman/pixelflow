@@ -96,12 +96,21 @@ fn find_invariant_cuts(arena: &ExprArena, root: ExprId, inner: Variance) -> Vec<
         }
     }
 
+    let coords = Variance::X.union(Variance::Y);
     let mut cut_ids: Vec<ExprId> = Vec::new();
     for n in dag.iter() {
         if !live[n] || under_dwrt[n] || !fed_to_varying[n] {
             continue;
         }
-        if !variance[n].intersection(inner).is_const() || is_trivial_leaf(n.get()) {
+        // Require BOTH invariance in `inner` AND closure over all fold binders:
+        // cutting a node that reads an enclosing fold binder (`Var(4..63)`) into
+        // a minted uniform would erase its binder dependency and let fold rules
+        // produce a dangling free index.
+        let v = variance[n];
+        if !v.intersection(inner).is_const()
+            || (v.bits() & !coords.bits()) != 0
+            || is_trivial_leaf(n.get())
+        {
             continue;
         }
         // Skip Ref/Apply so named unit boundaries keep their own contracts.
@@ -427,5 +436,35 @@ mod tests {
             "2*p + 1 < 21 must NOT prune when p = 10 is in [0, 10], got {}",
             out_tight.display(out_root_tight)
         );
+    }
+
+    #[test]
+    fn cuts_never_sever_enclosing_fold_binder_dependencies() {
+        use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
+
+        // sum(i = 0..2, (i + 1) * X): `(i + 1)` is X-invariant, NOT binder-closed!
+        // It must NEVER be cut out across the fold boundary.
+        let mut a = ExprArena::new();
+        let binder = Binder::from_slot(0).expect("slot 0");
+        let i = a.push_var(binder.var());
+        let one = a.push_const(1.0);
+        let i_plus_1 = a.push_binary(OpKind::Add, i, one);
+        let x = a.push_var(0);
+        let body = a.push_binary(OpKind::Mul, i_plus_1, x);
+        let root = a.push_reduce(
+            Fold::new(Monoid::SUM, binder),
+            Bound::Lit(0),
+            Bound::Lit(2),
+            body,
+        );
+
+        assert!(
+            find_invariant_cuts(&a, root, Variance::X).is_empty(),
+            "binder-dependent (i + 1) must not be cut as an X-invariant port"
+        );
+        let shape = pixelflow_ir::LatticeShape::new([16, 16]);
+        let res = factor_and_saturate(FactorTarget { arena: &a, root }, Variance::X, shape)
+            .expect("closed fold succeeds");
+        assert_eq!(res.arena.at(res.root).free_index(), None);
     }
 }

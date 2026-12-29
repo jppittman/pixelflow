@@ -837,18 +837,24 @@ fn contracted(
                 format!("cannot certify the requested abs_error: {why}"),
             )
         })?;
-    let mut guards = Vec::new();
+    let mut outer_checks = Vec::new();
+    let mut checks = Vec::new();
     let mut args = Vec::new();
     let mut frame = Vec::new();
     for (i, (param, domain)) in entry.params.iter().zip(&req.inputs).enumerate() {
         let x = &param.name;
         let is_named_refinement = analyzed.def.refinement_named(&param.ty).is_some();
+        let target_checks = if i < req.scheduled {
+            &mut outer_checks
+        } else {
+            &mut checks
+        };
         let (value, admits) = match *domain {
             Domain::Real([lo, hi]) => {
                 if is_named_refinement {
                     (quote!(f32::from(#x)), Admits::Within([lo, hi]))
                 } else {
-                    guards.push(quote!(
+                    target_checks.push(quote!(
                         ::core::assert!(
                             (#lo..=#hi).contains(&#x),
                             concat!("outside input domain: ", stringify!(#x))
@@ -861,7 +867,7 @@ fn contracted(
                 if is_named_refinement {
                     (quote!(f32::from(#x)), Admits::Count([lo, hi]))
                 } else {
-                    guards.push(quote!(
+                    target_checks.push(quote!(
                         ::core::assert!(
                             (#lo as usize..=#hi as usize).contains(&#x),
                             concat!("outside input domain: ", stringify!(#x))
@@ -882,7 +888,6 @@ fn contracted(
         parameters: parameter_list(&entry.name, &frame),
     };
     let body = arena_to_tokens(&options, Value::Term(choice), &context);
-    let (outer_checks, checks) = guards.split_at(req.scheduled);
     let attrs = &entry.attrs;
     let vis = &entry.vis;
     let name = &entry.name;

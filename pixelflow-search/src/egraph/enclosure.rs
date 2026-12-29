@@ -50,18 +50,38 @@ fn add_outward(a: f64, b: f64) -> (f64, f64) {
     }
 }
 
+/// Threshold below which `a.mul_add(b, -p)` can itself underflow into the
+/// subnormal zone (`2^-960 > f64::MIN_POSITIVE * 2^53`), so a zero FMA
+/// residual is no longer proof that `p` is exact.
+const FMA_RESIDUAL_SAFE: f64 = f64::from_bits((1023u64 - 960) << 52);
+
 /// Exact outward-rounded multiplication `(lo, hi)` bracketing the true real product `a * b`
-/// via FMA TwoProd (`e = a * b - p`).
+/// via FMA TwoProd (`e = a * b - p`), guarding against subnormal/zero underflow.
 fn mul_outward(a: f64, b: f64) -> (f64, f64) {
     let p = a * b;
     if !p.is_finite() {
         return (p, p);
+    }
+    if a == 0.0 || b == 0.0 {
+        return (0.0, 0.0);
+    }
+    if p == 0.0 {
+        // Both factors are nonzero so the true real product is strictly nonzero
+        // but underflowed to zero; bracket between 0 and the smallest subnormal.
+        return if (a > 0.0) == (b > 0.0) {
+            (0.0, 0.0f64.next_up())
+        } else {
+            (0.0f64.next_down(), 0.0)
+        };
     }
     let e = a.mul_add(b, -p);
     if e > 0.0 {
         (p, p.next_up())
     } else if e < 0.0 {
         (p.next_down(), p)
+    } else if p.abs() < FMA_RESIDUAL_SAFE {
+        // Residual may have underflowed in the subnormal zone; bracket outward.
+        (p.next_down(), p.next_up())
     } else {
         (p, p)
     }
@@ -128,6 +148,27 @@ impl Enclosure {
             unordered: false,
             integral: false,
             contradictory: false,
+        }
+    }
+
+    /// Total conversion from a declared [`Admits`] domain to a sound [`Enclosure`].
+    /// Open-ended `Within` bounds (`-inf` / `+inf`) safely decline to [`Self::ALL`]
+    /// rather than panicking.
+    #[must_use]
+    pub fn from_admits(admits: Admits) -> Self {
+        match admits {
+            Admits::Finite => Self::ALL,
+            Admits::Within([lo, hi]) => {
+                let (lo, hi) = (f64::from(lo), f64::from(hi));
+                if lo.is_finite() && hi.is_finite() && lo <= hi {
+                    Self::bounded([lo, hi], 0.0)
+                } else {
+                    Self::ALL
+                }
+            }
+            Admits::Count([lo, hi]) if lo <= hi => Self::integer(f64::from(lo), f64::from(hi)),
+            Admits::Count(_) => Self::ALL,
+            Admits::Whole(max) => Self::integer(0.0, f64::from(max)),
         }
     }
 
@@ -442,12 +483,7 @@ impl core::ops::Mul for Enclosure {
 pub(crate) fn eval_node(node: &ENode, child: impl Fn(EClassId) -> Enclosure) -> Enclosure {
     match *node {
         ENode::Const(Lit::Real(v)) => Enclosure::exact(v),
-        ENode::Uniform(decl) => match decl.id.admits() {
-            Admits::Within([lo, hi]) => Enclosure::bounded([f64::from(lo), f64::from(hi)], 0.0),
-            Admits::Count([lo, hi]) => Enclosure::integer(f64::from(lo), f64::from(hi)),
-            Admits::Whole(max) => Enclosure::integer(0.0, f64::from(max)),
-            Admits::Finite => Enclosure::ALL,
-        },
+        ENode::Uniform(decl) => Enclosure::from_admits(decl.id.admits()),
         ENode::Op { op, children } => match (op, children.as_ref()) {
             (OpKind::Neg, &[a]) => -child(a),
             (OpKind::Abs, &[a]) => child(a).abs(),
@@ -746,5 +782,66 @@ mod tests {
         assert!(!ab.is_finite_ordered());
         assert_eq!(ab.prove_lt(Enclosure::exact(10.0)), None);
         assert_eq!(ba.prove_lt(Enclosure::exact(10.0)), None);
+    }
+
+    #[test]
+    fn open_ended_admits_within_does_not_panic_and_stays_sound() {
+        use pixelflow_ir::arena::{Parameter, UniformDecl, UniformIdentity};
+
+        static OPEN_HI: Parameter = Parameter {
+            of: "test",
+            name: "hi_open",
+            admits: Admits::Within([1.0, f32::INFINITY]),
+        };
+        static OPEN_LO: Parameter = Parameter {
+            of: "test",
+            name: "lo_open",
+            admits: Admits::Within([f32::NEG_INFINITY, 0.0]),
+        };
+        let mut g = Saturation::over(RuleSet::new(enclosure_rules()));
+        let u_hi = g.add(ENode::Uniform(UniformDecl {
+            id: UniformIdentity::of(&OPEN_HI),
+            default: None,
+        }));
+        let u_lo = g.add(ENode::Uniform(UniformDecl {
+            id: UniformIdentity::of(&OPEN_LO),
+            default: None,
+        }));
+        assert_eq!(g.enclosure(u_hi), Enclosure::ALL);
+        assert_eq!(g.enclosure(u_lo), Enclosure::ALL);
+    }
+
+    #[test]
+    fn underflowing_product_of_nonzero_factors_does_not_falsely_prove_zero() {
+        // 9 factors of 2^-120 => true real product is 2^-1080 > 0, which underflows
+        // both f64 product and FMA residual to 0. Must NOT prove `prod > 0 == false`.
+        let tiny = Enclosure::exact(2.0f32.powi(-120));
+        let mut pos_prod = tiny;
+        for _ in 0..8 {
+            pos_prod = pos_prod * tiny;
+        }
+        assert!(pos_prod.upper() > 0.0);
+        assert_eq!(pos_prod.prove_gt(Enclosure::exact(0.0)), None);
+
+        // Negative sign: (-2^-120) * (2^-120)^8 < 0 must NOT prove `prod < 0 == false`.
+        let neg_prod = (-tiny) * pos_prod;
+        assert!(neg_prod.lower() < 0.0);
+        assert_eq!(neg_prod.prove_lt(Enclosure::exact(0.0)), None);
+
+        // Observable conditional `if prod > 0 { 1 } else { 0 }` must not prune to 0.
+        let mut g = Saturation::over(RuleSet::new(enclosure_rules()));
+        let c = g.add(ENode::constant(2.0f32.powi(-120)));
+        let mut acc = c;
+        for _ in 0..8 {
+            acc = g.add(ENode::apply(OpKind::Mul, &[acc, c]));
+        }
+        let zero = g.add(ENode::constant(0.0));
+        let one = g.add(ENode::constant(1.0));
+        let cond = g.add(ENode::apply(OpKind::Gt, &[acc, zero]));
+        let select = g.add(ENode::apply(OpKind::If, &[cond, one, zero]));
+        let mut opt = Optimizer::production_with_rules(RuleSet::new(enclosure_rules()))
+            .budget(Budget::Applications(32));
+        opt.saturate_term(&mut g);
+        assert_ne!(g.find(select), g.find(zero));
     }
 }

@@ -443,6 +443,12 @@ impl Optimizer {
         self
     }
 
+    /// Lattice shape this optimizer is specialized for.
+    #[must_use]
+    pub(crate) fn lattice_shape(&self) -> LatticeShape {
+        self.shape
+    }
+
     /// Use the same expression policies as a runtime job. Call-boundary
     /// decisions are made while assembling that job, before saturation.
     #[must_use]

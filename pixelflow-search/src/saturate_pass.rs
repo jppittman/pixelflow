@@ -116,46 +116,6 @@ impl<B: Backend, C: CostFunction> Saturate<B, C> {
 
 impl<B: Backend, C: CostFunction> Optimize for Saturate<B, C> {
     fn optimize(&mut self, arena: &ExprArena, root: ExprId) -> Rewritten {
-        // Production two-pass variance-cut factorization for 2D runtime kernels:
-        // saturate maximal X-invariant factors independently (propagating
-        // Enclosure facts across ports), recompose, catch newly exposed
-        // invariants, and price against the original term via CostMatrix.
-        if self.vocab == Vocabulary::Runtime
-            && self.shape != LatticeShape::POINT
-            && crate::egraph::native::factor::has_invariant_cuts(
-                arena,
-                root,
-                pixelflow_ir::Variance::X,
-            )
-            && let Ok(factored) = crate::egraph::native::factor::factor_and_saturate(
-                crate::egraph::native::factor::FactorTarget { arena, root },
-                pixelflow_ir::Variance::X,
-                self.shape,
-            )
-        {
-            use crate::egraph::native::cost_vector::{CostMatrix, CostVector, TripVector};
-            let op_cost = |op: pixelflow_ir::OpKind| op.default_cost() as u64;
-            let mut matrix = CostMatrix::new();
-            matrix.push(false, CostVector::of_arena(arena, root, op_cost));
-            matrix.push(
-                true,
-                CostVector::of_arena(&factored.arena, factored.root, op_cost),
-            );
-            let trips = TripVector::row_major(self.shape, 4);
-            if matches!(matrix.select(trips), Some((&true, _))) {
-                let (extracted, extracted_root) = (factored.arena, factored.root);
-                if arena.buffers().is_empty() {
-                    return Rewritten::Changed(extracted, extracted_root);
-                }
-                let mut ordered = ExprArena::new();
-                for decl in arena.buffers() {
-                    let _slot = ordered.declare_buffer(*decl);
-                }
-                let new_root = ordered.splice(&extracted, extracted_root);
-                return Rewritten::Changed(ordered, new_root);
-            }
-        }
-
         let Ok(alternatives) = self.explore(arena.term(root)) else {
             return Rewritten::Declined;
         };
@@ -203,5 +163,111 @@ impl<B: Backend, C: CostFunction> Optimize for Saturate<B, C> {
             "buffer slot order must survive optimization"
         );
         Rewritten::Changed(ordered, new_root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::egraph::CostModel;
+    use pixelflow_ir::OpKind;
+
+    struct DecliningBackend {
+        calls: usize,
+    }
+
+    impl Backend for DecliningBackend {
+        fn explore(
+            &mut self,
+            _term: Term<'_>,
+            _vocabulary: Vocabulary,
+        ) -> Result<Alternatives, Declined> {
+            self.calls += 1;
+            Err(Declined::Op(OpKind::Add))
+        }
+    }
+
+    #[test]
+    fn foreign_backend_is_never_bypassed_and_can_decline_reducible_input() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let diff = a.push_binary(OpKind::Sub, y, y);
+        let root = a.push_binary(OpKind::Add, x, diff);
+
+        let mut pass = Saturate::using(
+            DecliningBackend { calls: 0 },
+            Domain {
+                vocab: Vocabulary::Runtime,
+                shape: LatticeShape::new([16, 16]),
+            },
+            CostModel::latency_prior(),
+        );
+        let res = pass.optimize(&a, root);
+        assert!(matches!(res, Rewritten::Declined));
+        assert_eq!(pass.backend.calls, 1);
+    }
+
+    struct WeightedOps {
+        mul_add: usize,
+        mul: usize,
+        add: usize,
+    }
+
+    impl CostFunction for WeightedOps {
+        fn node_cost(&self, node: crate::egraph::CostNode<'_>) -> usize {
+            match node.0 {
+                crate::egraph::ENode::Op {
+                    op: OpKind::MulAdd, ..
+                } => self.mul_add,
+                crate::egraph::ENode::Op {
+                    op: OpKind::Mul, ..
+                } => self.mul,
+                crate::egraph::ENode::Op {
+                    op: OpKind::Add, ..
+                } => self.add,
+                _ => 1,
+            }
+        }
+    }
+
+    #[test]
+    fn with_cost_reverses_extraction_without_changing_explored_alternatives() {
+        // `X * Y + X` vs `MulAdd(X, Y, X)`: flipping MulAdd vs Mul+Add reverses the choice.
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let prod = a.push_binary(OpKind::Mul, x, y);
+        let root = a.push_binary(OpKind::Add, prod, x);
+
+        let shape = LatticeShape::POINT;
+        let mut pass = Saturate::runtime(shape);
+        let alts = pass.explore(a.term(root)).expect("explore");
+
+        let cheap_fma = WeightedOps {
+            mul_add: 1,
+            mul: 50,
+            add: 50,
+        };
+        let expensive_fma = WeightedOps {
+            mul_add: 500,
+            mul: 1,
+            add: 1,
+        };
+
+        let c1 = alts.extract(&cheap_fma, shape);
+        let c2 = alts.extract(&expensive_fma, shape);
+        assert!(
+            c1.arena
+                .at(c1.root)
+                .descendants()
+                .any(|n| n.kind() == OpKind::MulAdd)
+        );
+        assert!(
+            !c2.arena
+                .at(c2.root)
+                .descendants()
+                .any(|n| n.kind() == OpKind::MulAdd)
+        );
     }
 }

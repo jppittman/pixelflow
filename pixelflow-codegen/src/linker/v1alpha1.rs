@@ -422,6 +422,8 @@ pub struct UniformSchema {
     /// Optional default value bound when no caller block supplies one; `None`
     /// when a caller block must provide a value.
     pub default: Option<f32>,
+    /// Portable admitted value set for this uniform slot.
+    pub admits: pixelflow_ir::arena::Admits,
 }
 
 impl UniformSchema {
@@ -431,6 +433,7 @@ impl UniformSchema {
         Self {
             sort: UniformSort::Real,
             default,
+            admits: pixelflow_ir::arena::Admits::Finite,
         }
     }
 
@@ -440,13 +443,28 @@ impl UniformSchema {
         Self {
             sort: UniformSort::Count,
             default,
+            admits: pixelflow_ir::arena::Admits::Finite,
         }
     }
 
-    /// Project a process-local [`UniformDecl`] into a portable schema.
+    /// Project a process-local [`UniformDecl`] into a portable schema,
+    /// preserving its admitted domain without any process-local identity.
     #[must_use]
-    pub const fn from_decl(decl: UniformDecl) -> Self {
-        Self::real(decl.default)
+    pub fn from_decl(decl: UniformDecl) -> Self {
+        let admits = decl.id.admits();
+        let sort = match admits {
+            pixelflow_ir::arena::Admits::Count(_) | pixelflow_ir::arena::Admits::Whole(_) => {
+                UniformSort::Count
+            }
+            pixelflow_ir::arena::Admits::Finite | pixelflow_ir::arena::Admits::Within(_) => {
+                UniformSort::Real
+            }
+        };
+        Self {
+            sort,
+            default: decl.default,
+            admits,
+        }
     }
 
     const fn default_bits(self) -> Option<u32> {
@@ -459,7 +477,9 @@ impl UniformSchema {
 
 impl PartialEq for UniformSchema {
     fn eq(&self, other: &Self) -> bool {
-        self.sort == other.sort && self.default_bits() == other.default_bits()
+        self.sort == other.sort
+            && self.default_bits() == other.default_bits()
+            && self.admits.canonical_bits() == other.admits.canonical_bits()
     }
 }
 
@@ -476,6 +496,11 @@ impl Ord for UniformSchema {
         self.sort
             .cmp(&other.sort)
             .then_with(|| self.default_bits().cmp(&other.default_bits()))
+            .then_with(|| {
+                self.admits
+                    .canonical_bits()
+                    .cmp(&other.admits.canonical_bits())
+            })
     }
 }
 
@@ -483,6 +508,7 @@ impl Hash for UniformSchema {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.sort.hash(state);
         self.default_bits().hash(state);
+        self.admits.canonical_bits().hash(state);
     }
 }
 
@@ -1265,6 +1291,10 @@ pub enum WireErrorKind {
     InvalidUniformSort(u8),
     /// Uniform default presence byte not recognized (expected `0` or `1`).
     InvalidUniformDefault(u8),
+    /// Uniform admitted domain encoding is malformed or default is inadmissible.
+    InvalidUniformAdmits,
+    /// Caller's uniform domain is not a subset of the callee's assumed domain.
+    IncompatibleUniformDomain(u64),
     /// `FoldHeader::from_bits` rejected the encoded header or fold bounds violated L3.
     InvalidFoldHeader,
     /// `Precision` proof record failed structural or error-budget validation.
@@ -1300,6 +1330,15 @@ impl fmt::Display for WireErrorKind {
             Self::InvalidUniformSort(s) => write!(f, "invalid uniform sort byte {s}"),
             Self::InvalidUniformDefault(b) => {
                 write!(f, "invalid uniform default flag byte {b} (expected 0 or 1)")
+            }
+            Self::InvalidUniformAdmits => {
+                f.write_str("malformed uniform admitted domain or inadmissible default")
+            }
+            Self::IncompatibleUniformDomain(s) => {
+                write!(
+                    f,
+                    "caller uniform slot {s} domain is wider than callee requires"
+                )
             }
             Self::InvalidFoldHeader => f.write_str("invalid FoldHeader or fold bound"),
             Self::InvalidPrecision => f.write_str("invalid Precision proof or certificate"),

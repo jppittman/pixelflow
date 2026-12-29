@@ -77,6 +77,29 @@ impl Backend for native::Optimizer {
         let root = insert(term, &mut graph, vocabulary)?;
         #[cfg(feature = "saturation-telemetry")]
         let initial = (graph.num_classes(), std::time::Instant::now());
+        // Native two-pass variance-cut factorization for 2D runtime kernels:
+        // saturate binder-closed X-invariant factors independently (propagating
+        // Enclosure facts across ports) and union the factored form into the
+        // explored e-graph so extraction compares all candidates under the
+        // caller's CostFunction.
+        if vocabulary == Vocabulary::Runtime && self.lattice_shape() != LatticeShape::POINT {
+            let mut copy = pixelflow_ir::ExprArena::new();
+            let copy_root = copy.splice_term(term);
+            if native::factor::has_invariant_cuts(&copy, copy_root, pixelflow_ir::Variance::X)
+                && let Ok(factored) = native::factor::factor_and_saturate(
+                    native::factor::FactorTarget {
+                        arena: &copy,
+                        root: copy_root,
+                    },
+                    pixelflow_ir::Variance::X,
+                    self.lattice_shape(),
+                )
+                && let Ok(factored_root) =
+                    insert(factored.arena.term(factored.root), &mut graph, vocabulary)
+            {
+                graph.union(root, factored_root);
+            }
+        }
         let _stats = self.saturate_root(&mut graph, root);
         Ok(Alternatives {
             frozen: Frozen::new(graph.into_graph().freeze(), root),

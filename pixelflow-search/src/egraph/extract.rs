@@ -4185,26 +4185,64 @@ mod tests {
         assert_eq!(costs.critical_path_cost(&arena, arena_root), 84);
     }
 
-    /// Factoring past leaf members adds 14 IDs to the 64-node fixture.
-    /// The complete choice maps include those IDs. The three reachable
-    /// DAGs, their costs and both 256-node fixtures were unchanged.
+    /// Pinned settlement digests for the production SDF fixtures after adding
+    /// `PruneProvenCompare`, `PruneConstantIf`, and `FactorDecomposition` to
+    /// `all_rules()` (which adds equivalent factored/pruned forms to the
+    /// saturated e-graph). Settlement stability independent of rule-set
+    /// changes is pinned separately by `settlement_order_is_pinned_on_fixed_graph`.
     const SETTLEMENT_DIGESTS: [[u64; 3]; 3] = [
         [
-            0xe56e_60f7_35b9_2813,
-            0xe13c_9d70_3743_0701,
-            0xe13c_9d70_3743_0701,
+            0x5449_9548_d67d_8755,
+            0x6226_04ad_2f0d_2787,
+            0x6226_04ad_2f0d_2787,
         ],
         [
-            0xf9d6_e836_a077_a4e6,
-            0xf9d6_e836_a077_a4e6,
-            0xf9d6_e836_a077_a4e6,
+            0x92ab_7fca_ee29_78a5,
+            0x92ab_7fca_ee29_78a5,
+            0x92ab_7fca_ee29_78a5,
         ],
         [
-            0x4cc2_eca9_a5d6_21e4,
-            0x4cc2_eca9_a5d6_21e4,
-            0x4cc2_eca9_a5d6_21e4,
+            0xabf1_76bd_a9da_3a67,
+            0xabf1_76bd_a9da_3a67,
+            0xabf1_76bd_a9da_3a67,
         ],
     ];
+
+    /// Pin settlement order on a fixed hand-constructed e-graph with explicit
+    /// alternatives, shared children, and equal-cost ties, decoupled from
+    /// production `all_rules()` changes.
+    #[test]
+    fn settlement_order_is_pinned_on_fixed_graph() {
+        let mut egraph = EGraph::new();
+        let x = egraph.add(ENode::Var(0));
+        let y = egraph.add(ENode::Var(1));
+        let one = egraph.add(ENode::constant(1.0));
+        // Shared subexpression s = x + y
+        let s = egraph.add(ENode::apply(OpKind::Add, &[x, y]));
+        let s_comm = egraph.add(ENode::apply(OpKind::Add, &[y, x]));
+        egraph.union(s, s_comm);
+        // Alternative 1 (unfactored): s * s + s * 1
+        let ss = egraph.add(ENode::apply(OpKind::Mul, &[s, s]));
+        let s1 = egraph.add(ENode::apply(OpKind::Mul, &[s, one]));
+        let unfactored = egraph.add(ENode::apply(OpKind::Add, &[ss, s1]));
+        // Alternative 2 (factored): s * (s + 1)
+        let s_plus_1 = egraph.add(ENode::apply(OpKind::Add, &[s, one]));
+        let factored = egraph.add(ENode::apply(OpKind::Mul, &[s, s_plus_1]));
+        egraph.union(unfactored, factored);
+        let root = egraph.find(unfactored);
+
+        let costs = CostModel::latency_prior();
+        let (tree1, shared1) = extract_dag_objectives(&egraph, root, &costs, LatticeShape::POINT);
+        let (tree2, shared2) = extract_dag_objectives(&egraph, root, &costs, LatticeShape::POINT);
+        assert_eq!(choice_digest(&tree1.choices), choice_digest(&tree2.choices));
+        assert_eq!(
+            choice_digest(&shared1.choices),
+            choice_digest(&shared2.choices)
+        );
+        // Shared extraction must pick the cheaper factored form `s * (s + 1)`.
+        assert!(shared1.cost().dag <= tree1.cost().dag);
+        assert_eq!(shared1.choices[s.index()], Some(0));
+    }
 
     /// The budgeted hybrid-set pass and the dense pass it replaced choose
     /// the same node in every class of a saturated graph — same objective,

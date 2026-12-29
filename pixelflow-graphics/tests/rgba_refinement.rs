@@ -115,3 +115,49 @@ fn generic_inner_product_across_semirings_and_packed_rgba_luma() {
     let raw = Lattice::eval_at(&luma_256.bits().into_kernel(), 0.0, 0.0).to_bits();
     assert_eq!(raw, 100 * 54 + 200 * 184 + 50 * 18);
 }
+
+mod staged_refinements {
+    pixelflow_compiler::kernel! {
+        pub type Small = {v in Count | 0 <= v and v <= 5};
+        pub type OtherSmall = {v in Count | 0 <= v and v <= 5};
+
+        pub fn named_named(n: Small)(x: Small) -> Real where abs_error <= 0 {
+            (n as f32) + (x as f32)
+        }
+
+        pub fn named_anon(n: Small)(x: {v in Count | 0 <= v and v <= 3}) -> Real where abs_error <= 0 {
+            (n as f32) + (x as f32)
+        }
+
+        pub fn anon_named(n: {v in Count | 0 <= v and v <= 5})(x: Small) -> Real where abs_error <= 0 {
+            (n as f32) + (x as f32)
+        }
+
+        pub fn anon_anon(n: {v in Count | 0 <= v and v <= 5})(x: {v in Count | 0 <= v and v <= 3}) -> Real where abs_error <= 0 {
+            (n as f32) + (x as f32)
+        }
+    }
+}
+
+#[test]
+fn staged_named_and_anonymous_refinements_compile_and_guard_each_invocation() {
+    use staged_refinements::{Small, anon_anon, anon_named, named_anon, named_named};
+
+    // Call each staged closure twice to confirm frame checks run on every call.
+    let f_nn = named_named(Small::of(2));
+    assert_eq!(Lattice::eval_at(&f_nn(Small::of(3)), 0.0, 0.0), 5.0);
+    assert_eq!(Lattice::eval_at(&f_nn(Small::of(5)), 0.0, 0.0), 7.0);
+
+    let f_na = named_anon(Small::of(2));
+    assert_eq!(Lattice::eval_at(&f_na(1), 0.0, 0.0), 3.0);
+    assert_eq!(Lattice::eval_at(&f_na(3), 0.0, 0.0), 5.0);
+    assert!(std::panic::catch_unwind(|| f_na(4)).is_err());
+
+    let f_an = anon_named(4);
+    assert_eq!(Lattice::eval_at(&f_an(Small::of(1)), 0.0, 0.0), 5.0);
+    assert_eq!(Lattice::eval_at(&f_an(Small::of(2)), 0.0, 0.0), 6.0);
+
+    let f_aa = anon_anon(4);
+    assert_eq!(Lattice::eval_at(&f_aa(2), 0.0, 0.0), 6.0);
+    assert!(std::panic::catch_unwind(|| f_aa(9)).is_err());
+}

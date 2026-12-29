@@ -287,6 +287,7 @@ pub fn encode_metadata_with_version(abi_version: AbiVersion, meta: &UnitMetadata
             }
             None => out.push(0),
         }
+        u.admits.encode_canonical(&mut out);
     }
     out.extend_from_slice(&(contract.signature.buffers.len() as u32).to_le_bytes());
     for b in &contract.signature.buffers {
@@ -436,7 +437,30 @@ pub fn decode_metadata(bytes: &[u8]) -> Result<UnitMetadata, LinkerError> {
                 });
             }
         };
-        uniforms.push(UniformSchema { sort, default });
+        let admits_off = cur.pos;
+        let mut rest = &cur.bytes[cur.pos..];
+        let start_len = rest.len();
+        let admits = pixelflow_ir::arena::Admits::decode_canonical(&mut rest).ok_or(
+            LinkerError::InvalidWireIr {
+                offset: admits_off,
+                reason: WireErrorKind::InvalidUniformAdmits,
+            },
+        )?;
+        cur.pos += start_len - rest.len();
+        if let Some(v) = default
+            && admits != pixelflow_ir::arena::Admits::Finite
+            && !admits.contains(v)
+        {
+            return Err(LinkerError::InvalidWireIr {
+                offset: flag_off,
+                reason: WireErrorKind::InvalidUniformAdmits,
+            });
+        }
+        uniforms.push(UniformSchema {
+            sort,
+            default,
+            admits,
+        });
     }
 
     let buf_count_off = cur.pos;

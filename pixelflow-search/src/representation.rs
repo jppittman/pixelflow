@@ -778,9 +778,44 @@ pub(crate) struct ProjectionTerm {
     pub(crate) weight: f64,
 }
 
+/// Convert an exact integer `f32` to `i128` without floating-point rounding.
+/// Returns `None` for non-finite, fractional, or out-of-`i128` values.
+fn exact_f32_to_i128(v: f32) -> Option<i128> {
+    if !v.is_finite() {
+        return None;
+    }
+    if v == 0.0 {
+        return Some(0);
+    }
+    let bits = v.to_bits();
+    let sign = (bits >> 31) != 0;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let mantissa = (bits & 0x007F_FFFF) | 0x0080_0000;
+    if exp < 0 {
+        return None;
+    }
+    let shift = exp - 23;
+    let mag: i128 = if shift >= 0 {
+        let s = u32::try_from(shift).ok()?;
+        if s >= 103 {
+            // `mantissa << s` could exceed signed i128::MAX.
+            return None;
+        }
+        i128::from(mantissa) << s
+    } else {
+        let r = u32::try_from(-shift).ok()?;
+        if r > 23 || (mantissa & ((1u32 << r) - 1)) != 0 {
+            return None;
+        }
+        i128::from(mantissa >> r)
+    };
+    Some(if sign { -mag } else { mag })
+}
+
 /// Extract an exact integer linear combination `bias + Σ w_i * uniform_i` from
-/// `src.at(root)` and, when 2..=4 bounded integer inputs fit in packed 8-bit
-/// lanes, construct a real `UDot`/`IDot`/`UIDot` candidate competing on price.
+/// `src.at(root)` using exact checked `i128` coefficient accumulation (never
+/// lossy `f64`), and when 2..=4 bounded integer inputs fit in packed 8-bit
+/// lanes without 32-bit wrap, construct a real `UDot`/`IDot`/`UIDot` candidate.
 fn packed_projection_candidate(
     src: &ExprArena,
     root: ExprId,
@@ -789,18 +824,31 @@ fn packed_projection_candidate(
     use crate::egraph::enclosure::Enclosure;
 
     struct LinearAcc {
-        terms: BTreeMap<usize, f64>,
-        bias: f64,
+        terms: BTreeMap<usize, i128>,
+        bias: i128,
     }
 
-    fn collect_linear(node: Term<'_>, scale: f64, acc: &mut LinearAcc) -> bool {
+    fn collect_linear(node: Term<'_>, scale: i128, acc: &mut LinearAcc) -> bool {
         match *node {
-            ExprData::Const(Lit::Real(v)) if v.is_finite() => {
-                acc.bias += scale * f64::from(v);
+            ExprData::Const(Lit::Real(v)) => {
+                let Some(iv) = exact_f32_to_i128(v) else {
+                    return false;
+                };
+                let Some(term) = scale.checked_mul(iv) else {
+                    return false;
+                };
+                let Some(next) = acc.bias.checked_add(term) else {
+                    return false;
+                };
+                acc.bias = next;
                 true
             }
             ExprData::Uniform(slot) => {
-                *acc.terms.entry(slot.0 as usize).or_insert(0.0) += scale;
+                let entry = acc.terms.entry(slot.0 as usize).or_insert(0);
+                let Some(next) = entry.checked_add(scale) else {
+                    return false;
+                };
+                *entry = next;
                 true
             }
             ExprData::Op(O::Add) => {
@@ -811,13 +859,19 @@ fn packed_projection_candidate(
             }
             ExprData::Op(O::Sub) => {
                 let kids: Vec<_> = node.children().collect();
+                let Some(neg) = scale.checked_neg() else {
+                    return false;
+                };
                 kids.len() == 2
                     && collect_linear(kids[0], scale, acc)
-                    && collect_linear(kids[1], -scale, acc)
+                    && collect_linear(kids[1], neg, acc)
             }
             ExprData::Op(O::Neg) => {
                 let kids: Vec<_> = node.children().collect();
-                kids.len() == 1 && collect_linear(kids[0], -scale, acc)
+                let Some(neg) = scale.checked_neg() else {
+                    return false;
+                };
+                kids.len() == 1 && collect_linear(kids[0], neg, acc)
             }
             ExprData::Op(O::Mul) => {
                 let kids: Vec<_> = node.children().collect();
@@ -825,11 +879,23 @@ fn packed_projection_candidate(
                     return false;
                 }
                 match (kids[0].get(), kids[1].get()) {
-                    (ExprData::Const(Lit::Real(c)), _) if c.is_finite() => {
-                        collect_linear(kids[1], scale * f64::from(*c), acc)
+                    (ExprData::Const(Lit::Real(c)), _) => {
+                        let Some(ic) = exact_f32_to_i128(*c) else {
+                            return false;
+                        };
+                        let Some(next_scale) = scale.checked_mul(ic) else {
+                            return false;
+                        };
+                        collect_linear(kids[1], next_scale, acc)
                     }
-                    (_, ExprData::Const(Lit::Real(c))) if c.is_finite() => {
-                        collect_linear(kids[0], scale * f64::from(*c), acc)
+                    (_, ExprData::Const(Lit::Real(c))) => {
+                        let Some(ic) = exact_f32_to_i128(*c) else {
+                            return false;
+                        };
+                        let Some(next_scale) = scale.checked_mul(ic) else {
+                            return false;
+                        };
+                        collect_linear(kids[0], next_scale, acc)
                     }
                     _ => false,
                 }
@@ -840,26 +906,30 @@ fn packed_projection_candidate(
 
     let mut acc = LinearAcc {
         terms: BTreeMap::new(),
-        bias: 0.0,
+        bias: 0,
     };
-    if !collect_linear(src.at(root), 1.0, &mut acc) {
+    if !collect_linear(src.at(root), 1, &mut acc) {
         return None;
     }
     let LinearAcc {
         terms: mut linear,
         bias,
     } = acc;
-    linear.retain(|_, w| *w != 0.0);
-    if !(2..=4).contains(&linear.len()) || !bias.is_finite() || bias.fract() != 0.0 {
+    linear.retain(|_, w| *w != 0);
+    // Require exact i32 bias and exact f32 representation of output bounds.
+    if !(2..=4).contains(&linear.len()) || i32::try_from(bias).is_err() {
         return None;
     }
 
     let mut proj_terms = Vec::with_capacity(linear.len());
-    let mut max_magnitude = bias.abs() as u64;
+    let mut max_magnitude: u128 = bias.unsigned_abs();
     for (slot, weight) in linear {
         let Domain::Count([lo, hi]) = *req.inputs.get(slot)? else {
             return None;
         };
+        if !(-128..=255).contains(&weight) {
+            return None;
+        }
         let mut a = ExprArena::new();
         let mut target_slot = None;
         for (i, &u) in src.uniforms().iter().enumerate() {
@@ -870,15 +940,19 @@ fn packed_projection_candidate(
         }
         let u_id = a.push_uniform(target_slot?);
         max_magnitude =
-            max_magnitude.saturating_add(u64::from(hi).saturating_mul(weight.abs() as u64));
+            max_magnitude.checked_add(u128::from(hi).checked_mul(weight.unsigned_abs())?)?;
         proj_terms.push(ProjectionTerm {
             kernel: pixelflow_ir::Kernel::from_parts(a, u_id),
             enclosure: Enclosure::integer(f64::from(lo), f64::from(hi)),
-            weight,
+            weight: weight as f64,
         });
     }
+    // Output is converted back to binary32 via `Float`, which is exact through 2^24.
+    if max_magnitude > (1u128 << 24) {
+        return None;
+    }
 
-    let (encoding, kernel) = lower_projection(bias, &proj_terms);
+    let (encoding, kernel) = lower_projection(bias as f64, &proj_terms);
     let Encoding::Packed { signedness, .. } = encoding else {
         return None;
     };
@@ -892,7 +966,7 @@ fn packed_projection_candidate(
         root: out_root,
         encoding,
         error: (0, 1),
-        max_magnitude,
+        max_magnitude: max_magnitude as u64,
         signedness,
     })
 }
@@ -1233,6 +1307,60 @@ mod tests {
             fallback_choice.encoding,
             Encoding::Binary32 | Encoding::Fixed { .. }
         ));
+    }
+
+    #[test]
+    fn large_cancelling_coefficients_do_not_drop_uniform_term() {
+        // Exact algebra: ((2^60 * x + x) - 2^60 * x) + y + z == x + y + z.
+        // Lossy f64 accumulation would drop `x`; exact i128 preserves all 3 inputs!
+        let mut a = ExprArena::new();
+        let ux = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let uy = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let uz = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let (x, y, z) = (a.push_uniform(ux), a.push_uniform(uy), a.push_uniform(uz));
+        let big = a.push_const(2.0f32.powi(60));
+        let big_x_1 = a.push_binary(O::Mul, big, x);
+        let plus_x = a.push_binary(O::Add, big_x_1, x);
+        let big_x_2 = a.push_binary(O::Mul, big, x);
+        let diff = a.push_binary(O::Sub, plus_x, big_x_2);
+        let xy = a.push_binary(O::Add, diff, y);
+        let root = a.push_binary(O::Add, xy, z);
+
+        let req = Requirement {
+            inputs: vec![
+                Domain::Count([0, 1]),
+                Domain::Count([0, 1]),
+                Domain::Count([0, 1]),
+            ],
+            scheduled: 0,
+            abs_error: (0, 1.try_into().unwrap()),
+        };
+
+        let all = candidates(&a, root, &req).expect("exact candidates exist");
+        let packed = all
+            .iter()
+            .find(|c| matches!(c.encoding, Encoding::Packed { .. }))
+            .expect("packed candidate constructed");
+        // All 3 uniforms (0, 1, 2) must be live in the lowered candidate!
+        let used_slots: std::collections::BTreeSet<u64> = packed
+            .arena
+            .at(packed.root)
+            .descendants()
+            .filter_map(|n| match *n.get() {
+                ExprData::Uniform(slot) => Some(slot.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(used_slots, [0, 1, 2].into_iter().collect());
     }
 
     #[test]
