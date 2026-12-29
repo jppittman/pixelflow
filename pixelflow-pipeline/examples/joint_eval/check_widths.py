@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from compare import digest, require, save
+from compare import digest, require, require_stop, save
 
 
 def probe(benchmark, ablation, out):
@@ -40,7 +40,7 @@ def probe(benchmark, ablation, out):
             log = json.loads(subprocess.check_output(
                 [str(benchmark / "stock"), "learned", str(i), "1", "1",
                  str(folder), str(table)], text=True))
-            require(log["stop"] != "Timeout", "width probe timed out")
+            require_stop(log["stop"])
             for k in ("source", "uniforms", "term"):
                 require(digest(folder / k) == expected[k], f"changed {k}")
             forced[width] = digest(folder / "image")

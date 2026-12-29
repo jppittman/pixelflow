@@ -42,7 +42,7 @@ impl Projection {
     pub(crate) fn price(
         &self,
         prices: super::FramePrices<'_>,
-        physical_read: impl Fn(pixelflow_ir::Term<'_>) -> usize,
+        physical_read: impl Fn(pixelflow_ir::Term<'_>) -> u64,
     ) -> (u128, i128) {
         let shape = LatticeShape::new(prices.extent);
         let model = prices.model;
@@ -95,7 +95,7 @@ impl Projection {
             }
             let unit = physical_read(self.residual.term().at(n));
             spatial = reads
-                .checked_mul(unit as u128)
+                .checked_mul(u128::from(unit))
                 .and_then(|cost| spatial.checked_add(cost))
                 .expect("pixel-index read cost overflow");
         }

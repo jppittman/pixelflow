@@ -34,8 +34,9 @@
 //! full-saturation replay has no live per-call budget to report, so it uses
 //! [`REGISTERED_PRIMARY_BUDGET_APPLICATIONS`] — the classical-band primary
 //! tier B=100 fixed by `docs/archive/plans/2026-09-01-phase3-registration.md` §4 —
-//! exactly the same constant [`saturate_guided_until_applications`] imports
-//! for the live guided loop. This dataset's earlier mint (see git history)
+//! exactly the same constant the live guided loop
+//! (`pixelflow-search/src/egraph/guided.rs`) imports. This dataset's earlier
+//! mint (see git history)
 //! used a 195-application placeholder (this round's measured per-expression
 //! median application count, before B was registered); that was a
 //! train/deploy denominator skew — evaluating a Guide trained on one
@@ -177,9 +178,10 @@ struct Args {
     max_minted: usize,
 }
 
-/// Saturation iteration budget — identical to `guide_headroom`'s (and
-/// thereby `EGraph::saturate()`'s) default; called out explicitly because
-/// this binary needs the `SaturationStats`/provenance `saturate()` discards.
+/// Saturation iteration budget: the 100 rounds `guide_headroom` passes to
+/// `SaturationConfig::compatibility`. This binary calls
+/// `Saturation::saturate_budgeted` itself, with its own `--max-classes` cap,
+/// and reads the `SaturationStats` and the journal that call leaves.
 const SATURATE_MAX_ITERS: usize = 100;
 
 /// A stable, cross-run-deterministic fingerprint of a [`CandidateKey`] for

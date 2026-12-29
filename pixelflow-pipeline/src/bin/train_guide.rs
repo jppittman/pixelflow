@@ -838,7 +838,7 @@ fn main() {
         denominator_note: format!(
             "Budget denominator: REGISTERED_PRIMARY_BUDGET_APPLICATIONS = {} \
              (docs/archive/plans/2026-09-01-phase3-registration.md §4, classical-band primary tier), \
-             imported by both gen_strict_labels and saturate_guided_until_applications so \
+             imported by both gen_strict_labels and the guided saturation loop so \
              budget_fraction means the same thing at mint time and at deploy time. The first \
              mint/train pass of this round (2026-09-01) used a 195-application placeholder \
              (this round's measured median application count, before B was registered) — a \

@@ -124,7 +124,7 @@ pub enum Origin {
 /// A single rewrite-rule firing.
 ///
 /// `step` is the saturation iteration counter, advanced once per outer
-/// `saturate_with_limits` loop iteration — coarser than per-rule-application
+/// `Saturation::saturate` loop iteration — coarser than per-rule-application
 /// but cheap (a single counter) and sufficient to order firings into
 /// generations for the derivation trace.
 #[cfg(feature = "provenance-journal")]

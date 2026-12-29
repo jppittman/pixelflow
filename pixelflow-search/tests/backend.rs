@@ -68,7 +68,7 @@ impl Backend for Foreign {
 struct Prefer(OpKind);
 
 impl CostFunction for Prefer {
-    fn node_cost(&self, node: CostNode<'_>) -> usize {
+    fn node_cost(&self, node: CostNode<'_>) -> u64 {
         match node.kind().expect("scalar term") {
             OpKind::Var => 0,
             OpKind::Neg => 1,
@@ -276,7 +276,7 @@ fn shared_selection_counts_a_producer_until_its_last_use() {
 
     struct One;
     impl CostFunction for One {
-        fn node_cost(&self, _: CostNode<'_>) -> usize {
+        fn node_cost(&self, _: CostNode<'_>) -> u64 {
             1
         }
     }

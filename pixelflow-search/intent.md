@@ -7,6 +7,7 @@
 ## Owns
 
 - [Axis support](../docs/compiler/2026-12-28-axis-support.md) determines which reusable factors fit a frame table and what they cost.
+
 - [Certify scalar representations](src/representation.rs) against the declared
   output error before pricing. [Bit projections](src/representation/projection.rs)
   compose only GF(2)-linear maps on an already certified fixed-point word.
