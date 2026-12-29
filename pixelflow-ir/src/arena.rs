@@ -321,11 +321,11 @@ fn intern_portable_admits(admits: Admits) -> &'static Parameter {
     {
         use alloc::collections::BTreeMap;
         use std::sync::{Mutex, OnceLock};
-        static INTERNED: OnceLock<Mutex<BTreeMap<(u8, u32, u32), &'static Parameter>>> =
-            OnceLock::new();
+        type AdmitsMap = BTreeMap<(u8, u32, u32), &'static Parameter>;
+        static INTERNED: OnceLock<Mutex<AdmitsMap>> = OnceLock::new();
         let map = INTERNED.get_or_init(|| Mutex::new(BTreeMap::new()));
         let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-        *guard.entry(admits.canonical_bits()).or_insert_with(|| {
+        guard.entry(admits.canonical_bits()).or_insert_with(|| {
             alloc::boxed::Box::leak(alloc::boxed::Box::new(Parameter {
                 of: "",
                 name: "",

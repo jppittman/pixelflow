@@ -4,7 +4,7 @@
 use pixelflow_core::{Bits, Cost, Kernel, Lattice, contraction, inner_product};
 use pixelflow_graphics::colors::{
     Byte, Channel, Rgba, RgbaBytes, channel_from_byte, channel_to_byte, normalize_byte,
-    quantize_channel,
+    quantize_nearest_even, quantize_truncating,
 };
 use pixelflow_graphics::{Bgra8, Pixel, Rgba8};
 
@@ -42,23 +42,31 @@ fn certified_channel_conversions_accept_named_types_and_round_trip_all_256() {
             (q - f32::from(b)).abs() <= 0.5,
             "channel_to_byte({c}) = {q}, expected {b}"
         );
-        assert_eq!(quantize_channel(normalize_byte(byte)), byte);
+        assert_eq!(quantize_nearest_even(normalize_byte(byte)), byte);
+        assert_eq!(quantize_truncating(normalize_byte(byte)), byte);
     }
 }
 
 #[test]
-fn rgba_and_bgra_packing_agree_on_off_grid_and_ties() {
-    // 0.25 * 255 = 63.75 -> nearest-even is 64 (within half a step; truncation would be 63).
-    // Exact half-integer ties: 0.5/255 -> 0, 1.5/255 -> 2, 2.5/255 -> 2.
+fn rgba_and_bgra_packing_agree_on_off_grid_and_policies_are_distinct() {
+    // Distinct named policies on off-grid 0.25 (63.75) and half-integer ties:
+    assert_eq!(quantize_truncating(Channel::of(0.25)), Byte::of(63));
+    assert_eq!(quantize_nearest_even(Channel::of(0.25)), Byte::of(64));
+    assert_eq!(quantize_nearest_even(Channel::of(0.5 / 255.0)), Byte::of(0));
+    assert_eq!(quantize_nearest_even(Channel::of(1.5 / 255.0)), Byte::of(2));
+    assert_eq!(quantize_nearest_even(Channel::of(2.5 / 255.0)), Byte::of(2));
+
+    // Framebuffer compatibility contract: ColorCube and Pixel::from_rgba both
+    // use `quantize_truncating` and agree bit-for-bit on RGBA and BGRA.
     let cases = [
         (
             0.25f32,
             0.5 / 255.0,
             1.5 / 255.0,
             2.5 / 255.0,
-            [64, 0, 2, 2],
+            [63, 0, 1, 2],
         ),
-        (0.0, 0.5, 1.0, 0.75, [0, 128, 255, 191]),
+        (0.0, 0.5, 1.0, 0.75, [0, 127, 255, 191]),
     ];
     for (r, g, b, a, want) in cases {
         let color = Rgba::new(r, g, b, a);

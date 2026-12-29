@@ -36,7 +36,7 @@ pixelflow_compiler::kernel! {
     }
 
     fn byte(value: f32) -> u32 {
-        (value.clamp(0.0, 1.0) * 255.0).round().trunc_to_int()
+        (value * 255.0).clamp(0.0, 255.0).trunc_to_int()
     }
 
     /// Pack normalized channels in physical byte order, low byte first.
@@ -45,24 +45,32 @@ pixelflow_compiler::kernel! {
     }
 }
 
-/// Single quantization policy: nearest-even half-step quantization from a
-/// normalized [`Channel`] in `[0, 1]` to an 8-bit [`Byte`] in `0..=255`.
-/// Matches [`ColorCube`]'s `round().trunc_to_int()` bit-for-bit.
+/// Nearest-even half-step quantization from a normalized [`Channel`] in `[0, 1]`
+/// to an 8-bit [`Byte`] in `0..=255` (`|q - c * 255| <= 0.5`).
 #[inline]
 #[must_use]
-pub fn quantize_channel(c: Channel) -> Byte {
+pub fn quantize_nearest_even(c: Channel) -> Byte {
     Byte::of((c.get() * 255.0).round_ties_even() as u8)
 }
 
-/// Clamp a possibly out-of-range float to `[0, 1]` (mapping NaN to `0`) and
-/// quantize via [`quantize_channel`].
+/// Truncating framebuffer quantization from a normalized [`Channel`] in `[0, 1]`
+/// to an 8-bit [`Byte`] in `0..=255`. This is the intentional framebuffer
+/// compatibility contract shared by [`ColorCube`] and [`Pixel::from_rgba`].
 #[inline]
 #[must_use]
-pub fn quantize_clamped(value: f32) -> Byte {
+pub fn quantize_truncating(c: Channel) -> Byte {
+    Byte::of((c.get() * 255.0) as u8)
+}
+
+/// Clamp a possibly out-of-range float to `[0, 1]` (mapping NaN to `0`) and
+/// quantize via [`quantize_truncating`].
+#[inline]
+#[must_use]
+pub fn quantize_clamped_truncating(value: f32) -> Byte {
     if value.is_nan() {
         return Byte::of(0);
     }
-    quantize_channel(Channel::clamp(value))
+    quantize_truncating(Channel::clamp(value))
 }
 
 /// Single host normalization from an 8-bit [`Byte`] to a [`Channel`] in `[0, 1]`.

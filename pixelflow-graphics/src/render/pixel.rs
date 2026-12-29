@@ -46,7 +46,7 @@ impl Pixel for u8 {
     }
     #[inline(always)]
     fn from_rgba(r: f32, _g: f32, _b: f32, _a: f32) -> Self {
-        crate::colors::quantize_clamped(r).get()
+        crate::colors::quantize_clamped_truncating(r).get()
     }
 }
 
@@ -61,12 +61,12 @@ impl Pixel for u32 {
     }
     #[inline(always)]
     fn from_rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
-        use crate::colors::quantize_clamped;
+        use crate::colors::quantize_clamped_truncating;
         u32::from_le_bytes([
-            quantize_clamped(r).get(),
-            quantize_clamped(g).get(),
-            quantize_clamped(b).get(),
-            quantize_clamped(a).get(),
+            quantize_clamped_truncating(r).get(),
+            quantize_clamped_truncating(g).get(),
+            quantize_clamped_truncating(b).get(),
+            quantize_clamped_truncating(a).get(),
         ])
     }
 
