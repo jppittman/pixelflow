@@ -150,13 +150,14 @@ mod tests {
         // One eighth of a second spans 5512.5 samples at 44.1 kHz and 6000 at 48 kHz.
         let ramp = Kernel::x().periodic_x(0.125);
         let mut scene = AudioScene::default();
-        let _ = scene.bind(ramp.clone(), Duration::from_secs(1));
+        let _short = scene.bind(ramp.clone(), Duration::from_secs(1));
         assert_eq!(clocks.map(|rate| scene.supports_clock(rate)), [true, true]);
-        let _ = scene.bind(ramp.clone(), ..);
+        let _continuous = scene.bind(ramp.clone(), ..);
         assert_eq!(clocks.map(|rate| scene.supports_clock(rate)), [false, true]);
 
         let mut overlay = AudioScene::default();
-        let _ = overlay.add_overlay(Kernel::x().periodic_x(0.5), Duration::from_secs(400), ramp);
+        let _overlay =
+            overlay.add_overlay(Kernel::x().periodic_x(0.5), Duration::from_secs(400), ramp);
         assert_eq!(
             clocks.map(|rate| overlay.supports_clock(rate)),
             [false, true]

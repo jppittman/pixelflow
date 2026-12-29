@@ -20,6 +20,7 @@ impl Loader<'_> {
     ///
     /// # Panics
     /// Rejects a different expression, input layout or raster shape.
+    #[must_use]
     pub fn samples<const N: usize>(
         mut self,
         grid: &Lattice,
