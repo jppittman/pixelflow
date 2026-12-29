@@ -49,7 +49,7 @@ rust_test(
 
 rust_test(
     name = "cross_tier",
-    srcs = ["tests/cross_tier.rs", "tests/support/sibling_rows.rs"],  # keep
+    srcs = ["tests/cross_tier.rs", "tests/support/deep_frame.rs", "tests/support/sibling_rows.rs"],  # keep
     crate_root = "tests/cross_tier.rs",  # keep
     compile_data = ["Cargo.toml"],
     edition = "2024",
@@ -399,7 +399,7 @@ rust_binary(
 
 rust_binary(
     name = "byte_probe",
-    srcs = glob(["tests/**/*.rs", "examples/**/*.rs"]),  # keep
+    srcs = ["examples/byte_probe.rs", "tests/support/deep_frame.rs", "tests/support/sibling_rows.rs"],  # keep
     crate_root = "examples/byte_probe.rs",  # keep
     compile_data = ["Cargo.toml"],
     edition = "2024",
