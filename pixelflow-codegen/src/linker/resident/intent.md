@@ -28,8 +28,8 @@ loop counts and draws older schedules with compiler and registry counters held f
 
 ## Behind
 
-The [native adapter](native.rs) requires the original CPU tier. Browser modules
-need their own placement and loading implementation.
+The [native adapter](native.rs) requires the original CPU tier. The [Wasm adapter](wasm.rs)
+assigns a worker cache identity to each distinct module at link time.
 
 ## Decided in
 

@@ -2,6 +2,7 @@ module(name = "pixelflow")
 
 bazel_dep(name = "rules_rust", version = "0.76.2")
 bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_shell", version = "0.6.1")
 # The Zig extension creates its SDK only for the root module.
 bazel_dep(name = "hermetic_cc_toolchain", version = "4.3.0", dev_dependency = True)
 

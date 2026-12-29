@@ -45,7 +45,7 @@ pub trait SceneLattice {
 }
 
 /// A color field and the bindings and sampling contract of its scene.
-pub struct CpuField<'a, const N: usize> {
+pub struct SceneField<'a, const N: usize> {
     /// Original field before packing.
     pub color: &'a Rgba,
     /// Inputs in bind order.
@@ -97,6 +97,7 @@ pub struct CpuScene<const N: usize> {
     schedule: super::packed::Schedule<Program>,
     params: [pixelflow_core::Uniform; N],
     pinned: Vec<(usize, u32)>,
+    surface: archive::surface::Image,
 }
 impl SceneLattice for pixelflow_core::Lattice {
     type Program<const N: usize> = CpuScene<N>;
@@ -201,6 +202,7 @@ impl<const N: usize> CpuScene<N> {
             schedule,
             params,
             pinned: Vec::new(),
+            surface: Default::default(),
         })
     }
 
@@ -305,7 +307,12 @@ impl<const N: usize> SceneProgram<N> for CpuScene<N> {
                 program.pages.iter_mut().map(bind).collect(),
             )
         };
-        super::packed::PackedFrame::from_bound(frame, shifts).into()
+        super::packed::PackedFrame::from_bound(
+            frame,
+            shifts,
+            self.surface.bind(program.extent, &values),
+        )
+        .into()
     }
 }
 
@@ -332,5 +339,9 @@ pub fn compile_packed_for<P: Pixel>(color: &Rgba, frame: [u32; 2]) -> PackedMani
     PackedManifold::compile(color, packed_shifts_of::<P>("compile_packed_for"), frame)
 }
 
+/// Compatibility name for existing CPU scene exporters.
+pub use SceneField as CpuField;
+
 mod archive;
+pub(crate) use archive::surface;
 pub use archive::{Geometry, LinkedScene, SceneLibrary, Viewport};

@@ -161,14 +161,13 @@ enum Target {
 struct WebGpuCompiler<'a> {
     target: Target,
     tables: &'a [(u32, u32)],
-    table_words: &'a [f32],
     planes: &'a [usize],
     options: WgslOptions,
     runs: VerticalRuns,
 }
 
 impl Backend for WebGpuCompiler<'_> {
-    type Program = u32;
+    type Program = (u32, String);
     type Error = Error;
 
     fn row_lanes(&self) -> core::num::NonZeroU32 {
@@ -184,7 +183,12 @@ impl Backend for WebGpuCompiler<'_> {
         &MODEL
     }
 
-    fn emit(&self, arena: &ExprArena, root: ExprId, shape: LatticeShape) -> Result<u32, Error> {
+    fn emit(
+        &self,
+        arena: &ExprArena,
+        root: ExprId,
+        shape: LatticeShape,
+    ) -> Result<Self::Program, Error> {
         let args_flag = if ArgsStorage::for_count(arena.uniforms().len()).is_storage() {
             KIND_ARGS_STORAGE
         } else {
@@ -216,17 +220,64 @@ impl Backend for WebGpuCompiler<'_> {
                 )
             }
         };
+        Ok((kind, source))
+    }
+}
+
+/// Device-independent result of a WebGPU compilation.
+pub struct Shader {
+    kind: u32,
+    source: String,
+    tables: Vec<f32>,
+    planes: usize,
+    workgroups: [u32; 2],
+}
+
+impl Shader {
+    /// Prepare a portable surface without requesting a device.
+    pub fn surface(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
+        Compilation {
+            shape: LatticeShape::new(extent),
+            target: Target::Surface,
+            caps: WgslCaps::default(),
+        }
+        .prepare(kernel, None)
+    }
+
+    /// Write a self-contained surface including its immutable captures.
+    pub fn write(&self, mut output: impl std::io::Write) -> std::io::Result<()> {
+        output.write_all(&self.kind.to_le_bytes())?;
+        output.write_all(
+            &u32::try_from(self.source.len())
+                .map_err(std::io::Error::other)?
+                .to_le_bytes(),
+        )?;
+        output.write_all(self.source.as_bytes())?;
+        for word in &self.tables {
+            output.write_all(&word.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn install(&self) -> Result<u32, Error> {
+        let Self {
+            kind,
+            source,
+            tables: table_words,
+            planes,
+            ..
+        } = self;
         let mut message = [0u8; DIAGNOSTIC_BYTES];
         // SAFETY: source and table_words slices remain valid for the duration of the host compile call,
         // and message is writable for DIAGNOSTIC_BYTES.
         let handle = unsafe {
             pf_wg_link(
-                kind,
+                *kind,
                 source.as_ptr(),
                 source.len(),
-                self.table_words.as_ptr(),
-                self.table_words.len(),
-                self.planes.len(),
+                table_words.as_ptr(),
+                table_words.len(),
+                *planes,
                 message.as_mut_ptr(),
                 message.len(),
             )
@@ -322,6 +373,44 @@ impl Program<u32> {
 }
 
 impl Program<Surface> {
+    /// Install a portable surface once. Its viewport is a draw-time property.
+    pub fn resident(data: &[u8], params: &[pixelflow_ir::Uniform]) -> Result<Self, Error> {
+        let (header, body) = data.split_at_checked(8).ok_or("missing surface header")?;
+        let kind = u32::from_le_bytes(header[..4].try_into()?);
+        let len = u32::from_le_bytes(header[4..].try_into()?) as usize;
+        let (source, tables) = body
+            .split_at_checked(len)
+            .ok_or("truncated surface source")?;
+        if kind & !KIND_ARGS_STORAGE != KIND_SURFACE || !tables.len().is_multiple_of(4) {
+            return Err("invalid surface image".into());
+        }
+        let shader = Shader {
+            kind,
+            source: std::str::from_utf8(source)?.to_owned(),
+            tables: tables
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .collect(),
+            planes: 0,
+            workgroups: [0, 0],
+        };
+        let decls: Vec<_> = params.iter().map(|p| p.decl()).collect();
+        Ok(Self {
+            output: std::marker::PhantomData,
+            handle: shader.install()?,
+            extent: [0, 0],
+            workgroups: [0, 0],
+            identities: decls.iter().map(|d| d.id).collect(),
+            args: pixelflow_ir::Bindings::new(&decls),
+            out: Vec::new(),
+        })
+    }
+
+    /// Set the drawable extent of a fullscreen fragment program.
+    pub fn resize(&mut self, extent: [u32; 2]) {
+        self.extent = extent;
+    }
+
     /// Compile an RGBA fragment shader for direct canvas presentation.
     pub fn rgba(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
         Self::build(kernel, LatticeShape::new(extent), Target::Surface)
@@ -524,8 +613,57 @@ impl<T> Program<T> {
         kernel: &Kernel,
         shape: LatticeShape,
         target: Target,
-        mut open: Option<&mut Vec<BufferDecl>>,
+        open: Option<&mut Vec<BufferDecl>>,
     ) -> Result<Self, Error> {
+        let shader = Compilation {
+            shape,
+            target,
+            caps: device_caps()?,
+        }
+        .prepare(kernel, open)?;
+        let handle = shader.install()?;
+        let plan = &kernel.link_signature().expanded;
+        Ok(Self {
+            output: std::marker::PhantomData,
+            handle,
+            extent: shape.extent(),
+            workgroups: shader.workgroups,
+            identities: plan.uniforms.iter().map(|u| u.id).collect(),
+            args: pixelflow_ir::Bindings::new(&plan.uniforms),
+            out: Vec::new(),
+        })
+    }
+
+    /// Rebind a linked argument by identity without recompiling.
+    pub fn set(&mut self, uniform: pixelflow_ir::Uniform, value: f32) -> Result<(), Error> {
+        let index = self
+            .identities
+            .iter()
+            .position(|id| *id == uniform.identity())
+            .ok_or("unknown WebGPU uniform")?;
+        self.args.set(index, value)?;
+        Ok(())
+    }
+}
+
+/// Device and lattice for which extraction is priced.
+struct Compilation {
+    shape: LatticeShape,
+    target: Target,
+    caps: WgslCaps,
+}
+
+impl Compilation {
+    fn prepare(
+        self,
+        kernel: &Kernel,
+        mut open: Option<&mut Vec<BufferDecl>>,
+    ) -> Result<Shader, Error> {
+        let Self {
+            shape,
+            target,
+            caps,
+        } = self;
         let extent = shape.extent();
         let [w, h] = extent;
         if w == 0 || h == 0 || w.checked_mul(h).is_none() {
@@ -557,7 +695,6 @@ impl<T> Program<T> {
             tables.push((start, len));
             table_words.extend_from_slice(data);
         }
-        let caps = device_caps()?;
         let options = WgslOptions { caps };
         let (runs, workgroups) = match target {
             Target::Surface => (VerticalRuns::Single, [0, 0]),
@@ -574,31 +711,17 @@ impl<T> Program<T> {
         let compiler = WebGpuCompiler {
             target,
             tables: &tables,
-            table_words: &table_words,
             planes: &planes,
             options,
             runs,
         };
-        let handle = compiler.compile(kernel, shape)?;
-        Ok(Self {
-            output: std::marker::PhantomData,
-            handle,
-            extent,
+        let (kind, source) = compiler.compile(kernel, shape)?;
+        Ok(Shader {
+            kind,
+            source,
+            tables: table_words,
+            planes: planes.len(),
             workgroups,
-            identities: plan.uniforms.iter().map(|u| u.id).collect(),
-            args: pixelflow_ir::Bindings::new(&plan.uniforms),
-            out: Vec::new(),
         })
-    }
-
-    /// Rebind a linked argument by identity without recompiling.
-    pub fn set(&mut self, uniform: pixelflow_ir::Uniform, value: f32) -> Result<(), Error> {
-        let index = self
-            .identities
-            .iter()
-            .position(|id| *id == uniform.identity())
-            .ok_or("unknown WebGPU uniform")?;
-        self.args.set(index, value)?;
-        Ok(())
     }
 }

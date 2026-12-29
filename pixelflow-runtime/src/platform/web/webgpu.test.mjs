@@ -416,9 +416,10 @@ test("fragment and compute pipelines bind uniform args with 16-byte vec4f paddin
     const inputFloats = new Float32Array([1.25, -2.5, 3.75, 4.0, 5.5]);
     new Float32Array(memory.buffer, argsPtr, inputFloats.length).set(inputFloats);
     assert.equal(
-        await host.bridge.pf_wg_render(surfHandle, 8, 4, argsPtr, inputFloats.length, 0, 0, msgPtr, 256),
+        await host.bridge.pf_wg_render(surfHandle, 19, 11, argsPtr, inputFloats.length, 0, 0, msgPtr, 256),
         1,
     );
+    assert.deepEqual([host.canvas().width, host.canvas().height], [19, 11]);
     surfArgsBuf = records.bindGroups.at(-1).entries[0].resource.buffer;
     assert.equal(surfArgsBuf.size, 32);
     assert.equal(surfArgsBuf.usage, GPU_BUFFER_USAGE.UNIFORM | GPU_BUFFER_USAGE.COPY_DST);

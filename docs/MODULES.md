@@ -89,6 +89,7 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | [Fonts](../pixelflow-graphics/src/fonts/intent.md) | Face and glyph identity, layout, text kernels and reusable glyph artifacts |
 | [UI](../pixelflow-graphics/src/ui/intent.md) | Colour, interaction and labels in a common coordinate system |
 | [Render](../pixelflow-graphics/src/render/intent.md) | Scene contracts, specialization, coverage, byte packing and placement |
+| [Linked presentation](../pixelflow-graphics/src/render/contract/archive/surface/intent.md) | Binding a prepared surface to a raster frame |
 | [Renderer actor](../pixelflow-graphics/src/render/renderer/intent.md) | Accepting owned frames, rendering a bound scene and handing off completion |
 | [Image comparisons](../pixelflow-graphics/tests/common/intent.md) | Shared RGB verification for integration fixtures |
 | [pixelflow-svg](../pixelflow-svg/intent.md) | Compile-time SVG inclusion, frozen layers and linked producers |

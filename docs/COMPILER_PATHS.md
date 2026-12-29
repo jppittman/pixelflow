@@ -36,10 +36,10 @@ owns product selection and asks the same frame extractor for fold tables.
 determine when those tables are valid.
 
 For CPU playback use [linked scenes](compiler/2026-12-24-linked-cpu-scenes.md).
-The [native Bazel rule](../BAZEL.md#native-cpu-scenes) supplies an output
+The [Bazel rule](../BAZEL.md#linked-scenes) supplies an output
 directory to [the scene exporter](../pixelflow-graphics/src/render/contract/archive/export.rs).
 Fixed and adaptive scenes share [one linker](../pixelflow-codegen/src/linker/resident/mod.rs).
-A row carries its KernelRef contract. The surrounding scene layout retains
+A native row carries its KernelRef contract. The surrounding scene layout retains
 producer bindings and the symbolic prices used by the scheduler. The
 [emitter](../pixelflow-codegen/src/emit/executable/static_text.rs) owns text
 placement. The generated application calls only `link`, `schedule` and `bind`.

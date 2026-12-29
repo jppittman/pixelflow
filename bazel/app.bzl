@@ -75,17 +75,18 @@ def pixelflow_web(name, exporter, crate_root, srcs, compile_data, deps, proc_mac
         flags.append("-Clink-arg=--max-memory=" + str(limit))
     audio = name + "_audio"
     image = name + "_wasm"
-    _audio(name = audio, exporter = exporter)
+    if exporter != None:
+        _audio(name = audio, exporter = exporter)
     rust_shared_library(
         name = image,
         crate_root = crate_root,
         srcs = srcs,
         crate_features = crate_features,
-        compile_data = compile_data + [":" + audio],
+        compile_data = compile_data + ([":" + audio] if exporter != None else []),
         deps = deps,
         proc_macro_deps = proc_macro_deps,
         platform = Label("//:wasi_threads"),
-        rustc_env = {"PIXELFLOW_BUILD": "$(execpath :" + audio + ")"},
+        rustc_env = {"PIXELFLOW_BUILD": "$(execpath :" + audio + ")"} if exporter != None else {},
         rustc_flags = ["-Clink-arg=--export=__stack_pointer", "-Cstrip=symbols"] + flags,
         edition = "2024",
     )

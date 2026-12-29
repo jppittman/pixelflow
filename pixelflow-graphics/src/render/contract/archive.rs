@@ -11,13 +11,14 @@ use pixelflow_core::{
     },
 };
 use std::{collections::BTreeMap, sync::Mutex};
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod export;
 mod resize;
+pub(crate) mod surface;
 use resize::Resize;
 pub use resize::{LinkedScene, Viewport};
 
 /// Which loop bounds are known to the build.
+#[derive(Clone, Copy)]
 pub enum Geometry {
     /// Compile the exact lattice, including its choice of materializations.
     Fixed([u32; 2]),
@@ -29,6 +30,7 @@ const FORMAT: usize = 0x50465302;
 
 /// A closed set of linked CPU schedules for one scene and target.
 pub struct SceneLibrary<const N: usize> {
+    surface: surface::Image,
     entries: BTreeMap<[u32; 2], &'static [u8]>,
     resize: Option<Mutex<Resize<N>>>,
     tables: Vec<std::sync::Arc<[f32]>>,
@@ -111,6 +113,7 @@ impl<const N: usize> SceneLibrary<N> {
         }
         assert!(resize.is_some() || !map.is_empty(), "empty scene library");
         Self {
+            surface: Default::default(),
             entries: map,
             tables,
             resize,
@@ -145,7 +148,9 @@ impl<const N: usize> SceneLibrary<N> {
             let mut state = state.lock().expect("poisoned resize state");
             let values = state.bind(counts)?;
             pinned.extend(counts.iter().map(|&(i, v)| (i, v.to_bits())));
-            return state.schedule(extent, values, pinned);
+            let mut scene = state.schedule(extent, values, pinned)?;
+            scene.surface = self.surface.clone();
+            return Ok(scene);
         } else if !counts.is_empty() {
             return Err("fixed scene has no schedule slots".into());
         }
@@ -184,6 +189,7 @@ impl<const N: usize> SceneLibrary<N> {
             schedule: Schedule { general, temporal },
             params,
             pinned,
+            surface: self.surface.clone(),
         })
     }
 }

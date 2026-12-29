@@ -1,0 +1,115 @@
+//! Portable fullscreen source is prepared alongside SIMD. A canvas installs
+//! the pipeline once. Plain memory targets never request a browser device.
+use super::super::{CpuField, Geometry, SceneLibrary, Uniform, Viewport};
+use pixelflow_codegen::webgpu::{Program, Shader, Surface};
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub(crate) fn prepare<const N: usize>(
+    field: &CpuField<'_, N>,
+    geometry: Geometry,
+    image: &mut impl std::io::Write,
+) -> std::io::Result<String> {
+    let mut params = field.params.to_vec();
+    let packed = crate::render::packed::packed_kernel(field.color, [0, 8, 16, 24]);
+    let (kernel, view) = match geometry {
+        Geometry::Fixed(size) => (packed, Viewport::Pixels(size)),
+        Geometry::Adaptive(view) => {
+            let (kernel, camera) = view.project(packed);
+            params.extend(camera);
+            (kernel, view)
+        }
+    };
+    let shader = match Shader::surface(&kernel, view.size()) {
+        Ok(shader) => shader,
+        Err(error) => {
+            eprintln!("Surface unavailable for this field: {error}");
+            return Ok(String::new());
+        }
+    };
+    let mut slots = Vec::new();
+    for uniform in &kernel.link_signature().expanded.uniforms {
+        let index = params.iter().position(|p| p.identity() == uniform.id);
+        if index.is_none() && uniform.default.is_none() {
+            return Err(std::io::Error::other("unbound surface input"));
+        }
+        slots.push((index, uniform.default.unwrap_or(0.).to_bits()));
+    }
+    shader.write(image)?;
+    let mapping = match view {
+        Viewport::Pixels(_) => "Pixels",
+        Viewport::Fit(_) => "Fit",
+    };
+    Ok(format!(
+        ".with_surface(&include_bytes!(\"scene.bin\")[CPU_LEN..], &{slots:?}, pixelflow_graphics::render::scene::Viewport::{mapping}(EXTENT))"
+    ))
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Image(Option<Arc<Pipeline>>);
+struct Pipeline {
+    view: Viewport,
+    data: &'static [u8],
+    slots: Vec<(Uniform, Option<usize>)>,
+    program: OnceLock<Option<Mutex<Program<Surface>>>>,
+}
+
+impl<const N: usize> SceneLibrary<N> {
+    /// Attach the generated presentation program to its raster schedules.
+    #[doc(hidden)]
+    pub fn with_surface(
+        mut self,
+        data: &'static [u8],
+        slots: &[(Option<usize>, u32)],
+        view: Viewport,
+    ) -> Self {
+        self.surface = Image(Some(Arc::new(Pipeline {
+            view,
+            data,
+            slots: slots
+                .iter()
+                .map(|&(index, bits)| (Uniform::new(f32::from_bits(bits)), index))
+                .collect(),
+            program: OnceLock::new(),
+        })));
+        self
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Submission(Option<(Arc<Pipeline>, [u32; 2], Vec<f32>)>);
+
+impl Image {
+    pub(crate) fn bind(&self, extent: [u32; 2], values: &[f32]) -> Submission {
+        Submission(self.0.as_ref().map(|pipeline| {
+            let mut args = values.to_vec();
+            args.extend(pipeline.view.coordinates(extent, [0, 0]));
+            (pipeline.clone(), extent, args)
+        }))
+    }
+}
+
+impl crate::render::packed::PackedFrame {
+    /// Present directly when a device accepts the linked surface.
+    /// The caller retains the same bound SIMD frame on failure.
+    pub fn present(&self, target: &mut Surface) -> bool {
+        let Some((pipeline, extent, args)) = &self.surface.0 else {
+            return false;
+        };
+        let Some(program) = pipeline.program.get_or_init(|| {
+            let params: Vec<_> = pipeline.slots.iter().map(|&(p, _)| p).collect();
+            Program::resident(pipeline.data, &params)
+                .map(Mutex::new)
+                .ok()
+        }) else {
+            return false;
+        };
+        let mut program = program.lock().expect("surface poisoned");
+        program.resize(*extent);
+        for &(p, slot) in &pipeline.slots {
+            if let Some(i) = slot {
+                program.set(p, args[i]).expect("linked surface input");
+            }
+        }
+        program.render(target).is_ok()
+    }
+}

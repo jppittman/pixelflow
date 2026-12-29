@@ -32,7 +32,17 @@ impl<const N: usize> CpuField<'_, N> {
         image.write_all(&layout)?;
         image.write_all(&tables)?;
         let mut source = fs::File::create(&path)?;
+        let attach = super::surface::prepare(self, geometry, &mut image)?;
         source.write_all(include_bytes!("library.rs"))?;
+        writeln!(
+            source,
+            "fn attach(library: SceneLibrary<INPUTS>) -> SceneLibrary<INPUTS> {{ library{attach} }}"
+        )?;
+        writeln!(
+            source,
+            "const CPU_LEN: usize = {};",
+            layout.len() + tables.len()
+        )?;
         writeln!(source, "const INPUTS: usize = {N};")?;
         writeln!(source, "const EXTENT: [u32; 2] = {extent:?};")?;
         writeln!(source, "const LAYOUT_LEN: usize = {};", layout.len())?;

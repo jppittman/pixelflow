@@ -1,3 +1,5 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//:bazel/app.bzl", "pixelflow_web")
 load("//:bazel/scene.bzl", "pixelflow_scene")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_proc_macro", "rust_test")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
@@ -221,4 +223,24 @@ rust_test(
     name = "linked_scene_test",
     srcs = ["bazel/linked_scene_test.rs"],
     deps = [":fixed_scene", ":adaptive_scene", ":pixelflow_codegen", ":pixelflow_graphics", ":pixelflow_search"],
+)
+
+pixelflow_web(
+    name = "linked_scene_web",
+    exporter = None,
+    crate_root = "bazel/linked_scene_test.rs",
+    srcs = ["bazel/linked_scene_test.rs"],
+    compile_data = [],
+    deps = [":fixed_scene", ":adaptive_scene", ":pixelflow_codegen", ":pixelflow_graphics", ":pixelflow_search", ":pixelflow_runtime"],
+    proc_macro_deps = [],
+    crate_features = [],
+    page = [],
+    width = 129,
+    height = 7,
+)
+
+sh_test(
+    name = "linked_scene_web_test",
+    srcs = ["bazel/linked_scene_test.sh"],
+    data = [":linked_scene_web", "bazel/linked_scene_test.mjs"],
 )

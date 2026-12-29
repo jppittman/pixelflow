@@ -1,5 +1,5 @@
 //! Pass the declared output path to the scene compiler.
-use pixelflow_graphics::render::scene::CpuField;
+use pixelflow_graphics::render::scene::SceneField;
 pub use pixelflow_graphics::render::scene::Geometry;
 use std::{env, error::Error, path::PathBuf};
 
@@ -9,7 +9,7 @@ use std::{env, error::Error, path::PathBuf};
 /// # Errors
 /// Rejects missing outputs, unsupported fields and failed writes.
 pub fn write<const N: usize>(
-    field: CpuField<'_, N>,
+    field: SceneField<'_, N>,
     geometry: Geometry,
 ) -> Result<(), Box<dyn Error>> {
     let path = PathBuf::from(

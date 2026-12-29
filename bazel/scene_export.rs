@@ -2,7 +2,7 @@
 use pixelflow_core::{Kernel, Uniform};
 use pixelflow_graphics::{
     colors::Rgba,
-    render::scene::{CpuField, Viewport},
+    render::scene::{SceneField, Viewport},
 };
 use pixelflow_ir::Monoid;
 use scene_build::Geometry;
@@ -19,7 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Kernel::y().mul(&Kernel::constant(1. / 32.)),
         1.,
     );
-    let field = CpuField {
+    let field = SceneField {
         color: &color,
         params: [count, clock],
         sampling: None,

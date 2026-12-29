@@ -6,15 +6,13 @@ use pixelflow_graphics::render::scene::SceneLibrary;
 /// # Errors
 /// Returns a linker error if the image is incompatible.
 pub fn link() -> Result<SceneLibrary<INPUTS>, pixelflow_codegen::linker::LinkerError> {
-    let (layout, tables) = include_bytes!("scene.bin").split_at(LAYOUT_LEN);
+    let (layout, tables) = include_bytes!("scene.bin")[..CPU_LEN].split_at(LAYOUT_LEN);
     // SAFETY: the build sealed this layout and capture dictionary with
     // the exact ordered calls resolved below.
     unsafe {
         let image = link_image()?;
-        Ok(SceneLibrary::link(
-            [(EXTENT, layout)],
-            tables,
-            move |i, n| image.resolve(i, n),
-        ))
+        let library =
+            SceneLibrary::link([(EXTENT, layout)], tables, move |i, n| image.resolve(i, n));
+        Ok(attach(library))
     }
 }

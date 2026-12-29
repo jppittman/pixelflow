@@ -58,7 +58,7 @@ threaded triple separate from plain wasip1 because their platform constraints
 overlap. Validate a rules_rust upgrade before dropping the patch.
 
 [The web macro](bazel/app.bzl) takes an application cdylib entry point,
-a native exporter accepting `--export-audio PATH`, page assets and the game
+a native exporter accepting `--export-audio PATH` (use `None` without audio), page assets and the game
 crate's Rust inputs. The exporter runs in the execution configuration.
 The cdylib receives PIXELFLOW_BUILD as the audio directory. PixelFlow
 links the stack pointer export and stages a flat web_dist containing the
@@ -66,7 +66,7 @@ page, matching JavaScript runtime, layout, license and compressed Wasm.
 The package action uses Bash, gzip, awk and wc. Publishing and HTTP policy
 belong to the consumer.
 
-### Native CPU scenes
+### Linked scenes
 
 Build the scene in an exporter binary. Put the artwork and its immutable
 assets in that target's dependencies. The application depends on the
@@ -95,19 +95,19 @@ same sampling contract the live scene uses. The clock stays open.
 
 ```rust
 use pixelflow_core::Uniform;
-use pixelflow_graphics::render::scene::{CpuField, Viewport};
+use pixelflow_graphics::render::scene::{SceneField, Viewport};
 use scene_build::Geometry;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let clock = Uniform::new(0.);
     let color = art::landmark(clock);
-    let field = CpuField { color: &color, params: [clock], sampling: None };
+    let field = SceneField { color: &color, params: [clock], sampling: None };
     scene_build::write(field, Geometry::Adaptive(Viewport::Pixels([960, 540])))
 }
 ```
 
-The Bazel adapter passes the output directory to `CpuField::export`.
-The linker validates the compiled rows in a private registry. Linking a
+The Bazel adapter passes the output directory to `SceneField::export`.
+The native linker validates compiled rows in a private registry. Linking a
 library leaves the application’s other kernels and JIT cache untouched.
 
 Add `:landmark` to the application dependencies. Call `landmark::link()?`
@@ -119,13 +119,26 @@ between frames in this example.
 
 For one known resolution use `Geometry::Fixed([960, 540])`. This captures
 the ordinary scene compiler's result and rejects any other resolution.
-Both modes require the exporter's native OS, architecture and CPU tier.
-Build locally on the deployment tier. A mismatch fails before execution.
-These targets do not produce Wasm or GPU code. Treat the generated Rust,
+
+Use the same dependency in a native target and in `pixelflow_web`. Bazel
+builds the scene for each consumer. No scene files need to be copied into
+the page or loaded by application JavaScript. Treat the generated Rust,
 tables and executable text as trusted outputs of one build.
 
-Run `bazel test -c opt //:linked_scene_test` in PixelFlow for a
-[complete exporter](bazel/scene_export.rs) and [playback test](bazel/linked_scene_test.rs).
+Native builds use the local OS, architecture and CPU tier. Build locally
+on the deployment tier. A mismatch fails before execution.
+
+Web builds use Node.js with WASI support on the build host. They run the
+target exporter with baseline SIMD and embed its modules and portable
+surface shader in `play.wasm.gz`. The canvas driver links the surface on
+first presentation. It uses the bound SIMD frame if the shader or device
+is unavailable. Memory targets always use SIMD. The browser still compiles
+modules and device pipelines. PixelFlow search and emission run at build time.
+
+Run `bazel test -c opt //:linked_scene_test //:linked_scene_web_test` to
+exercise the [same exporter](bazel/scene_export.rs) and
+[playback assertions](bazel/linked_scene_test.rs) on both targets.
+The web test uses V8 and a recording bridge for GPU calls.
 
 ### Platform initialization
 

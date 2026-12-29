@@ -343,6 +343,8 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                     const memory = getMemory();
                     const args = uploadArgs(device, entry, memory, argsPtr >>> 0, argsLen >>> 0);
                     const group = ensureBindGroup(device, entry, [args, entry.tablesBuffer]);
+                    if (gpuCanvas.width !== (w >>> 0)) gpuCanvas.width = w >>> 0;
+                    if (gpuCanvas.height !== (h >>> 0)) gpuCanvas.height = h >>> 0;
                     const texture = gpuContext.getCurrentTexture();
                     const encoder = device.createCommandEncoder();
                     const pass = encoder.beginRenderPass({

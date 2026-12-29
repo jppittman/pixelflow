@@ -62,20 +62,7 @@ impl<const N: usize> CpuField<'_, N> {
         if size.contains(&0) {
             return Err("empty reference size".into());
         }
-        let defaults = viewport.coordinates(size, [0, 0]);
-        let camera = defaults.map(Uniform::new);
-        let [cx, cy, scale] = camera.map(Uniform::kernel);
-        let axis = |v: Kernel, shift: Kernel, n: u32| {
-            let shifted = v.add(&shift);
-            match viewport {
-                Viewport::Pixels(_) => shifted,
-                Viewport::Fit(_) => shifted.mul(&scale).add(&Kernel::constant(n as f32 * 0.5)),
-            }
-        };
-        let field = cpu_scene_kernel(self.color).at(
-            axis(Kernel::x(), cx, size[0]),
-            axis(Kernel::y(), cy, size[1]),
-        );
+        let (field, camera) = viewport.project(cpu_scene_kernel(self.color));
         let mut params = self.params.to_vec();
         params.extend(camera);
         let inputs = params
@@ -149,7 +136,26 @@ impl Viewport {
         }
     }
 
-    fn coordinates(self, extent: [u32; 2], origin: [u32; 2]) -> [f32; 3] {
+    pub(super) fn project(self, kernel: Kernel) -> (Kernel, [Uniform; 3]) {
+        let size = self.size();
+        let defaults = self.coordinates(size, [0, 0]);
+        let camera = defaults.map(Uniform::new);
+        let [cx, cy, scale] = camera.map(Uniform::kernel);
+        let axis = |v: Kernel, shift: Kernel, n: u32| {
+            let shifted = v.add(&shift);
+            match self {
+                Viewport::Pixels(_) => shifted,
+                Viewport::Fit(_) => shifted.mul(&scale).add(&Kernel::constant(n as f32 * 0.5)),
+            }
+        };
+        let field = kernel.at(
+            axis(Kernel::x(), cx, size[0]),
+            axis(Kernel::y(), cy, size[1]),
+        );
+        (field, camera)
+    }
+
+    pub(super) fn coordinates(self, extent: [u32; 2], origin: [u32; 2]) -> [f32; 3] {
         let [x, y] = origin.map(|v| v as f32);
         match self {
             Self::Pixels(_) => [x, y, 1.],
@@ -292,6 +298,7 @@ impl<const N: usize> Resize<N> {
             schedule: Schedule { general, temporal },
             params,
             pinned,
+            surface: Default::default(),
         })
     }
 }

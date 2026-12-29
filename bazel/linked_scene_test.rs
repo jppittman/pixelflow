@@ -23,8 +23,9 @@ fn draw(program: &mut CpuScene<2>, size: [u32; 2], args: [f32; 2]) -> Vec<Platfo
     frame.as_slice().to_vec()
 }
 
-#[test]
-fn link_resize_change_count_and_animate_without_compiling() {
+#[cfg_attr(test, test)]
+#[unsafe(no_mangle)]
+pub extern "C" fn link_resize_change_count_and_animate_without_compiling() {
     let before = requests();
     let registry = pixelflow_codegen::linker::LinkRegistry::global();
     let installed = registry.len();
@@ -63,4 +64,30 @@ fn link_resize_change_count_and_animate_without_compiling() {
     assert!(next == draw(&mut resized, size, [2., 1.]));
     assert_eq!(registry.len(), installed);
     assert_eq!(requests(), before);
+}
+
+#[cfg(target_arch = "wasm32")]
+mod canvas {
+    use super::*;
+    use pixelflow_codegen::webgpu::Surface;
+    use pixelflow_graphics::render::scene::Scene;
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn canvas_frames() -> u32 {
+        let before = requests();
+        let library = adaptive_scene::link().unwrap();
+        let mut target = Surface::new();
+        let mut draws = 0;
+        for extent in [[129, 7], [257, 15]] {
+            let mut scene = library.schedule_with(extent, &[(0, 4.)]).unwrap();
+            for time in [0., 1.] {
+                let Scene::Packed(frame) = scene.bind([4., time]) else {
+                    panic!()
+                };
+                draws += u32::from(frame.present(&mut target));
+            }
+        }
+        assert_eq!(requests(), before);
+        draws
+    }
 }

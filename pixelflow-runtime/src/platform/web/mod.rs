@@ -230,6 +230,10 @@ impl RenderTarget<PlatformPixel> for PlatformMemory {
                     .expect("render WebGPU scene into canvas");
             }
             Scene::Packed(packed) => {
+                if packed.present(&mut memory.surface) {
+                    memory.gpu = true;
+                    return frame;
+                }
                 memory.gpu = false;
                 assert_eq!(Some(packed.shifts()), PlatformPixel::packed_shifts());
                 let mut target = pixelflow_graphics::render::Frame::<PlatformPixel, _>::from_memory(

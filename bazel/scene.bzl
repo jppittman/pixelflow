@@ -1,8 +1,18 @@
-"""Build a native Rust scene library with the same CPU ABI as its exporter."""
+"""Build a Rust scene library with its consuming target’s ABI."""
 
 load("@rules_rust//rust:defs.bzl", "rust_library")
 
 def _bake(ctx):
+    if ctx.target_platform_has_constraint(ctx.attr._wasi[platform_common.ConstraintValueInfo]):
+        ctx.actions.run_shell(
+            inputs = [ctx.executable.exporter, ctx.file._runner, ctx.file._imports],
+            outputs = [ctx.outputs.source, ctx.outputs.image, ctx.outputs.text],
+            arguments = [ctx.file._runner.path, ctx.executable.exporter.path, ctx.outputs.source.path],
+            command = 'exec node "$@"',
+            use_default_shell_env = True,
+            mnemonic = "PixelFlowSceneWasi",
+        )
+        return
     ctx.actions.run(
         executable = ctx.executable.exporter,
         outputs = [ctx.outputs.source, ctx.outputs.image, ctx.outputs.text],
@@ -16,6 +26,9 @@ def _bake(ctx):
 _scene = rule(
     implementation = _bake,
     attrs = {
+        "_wasi": attr.label(default = Label("@platforms//os:wasi")),
+        "_runner": attr.label(default = Label("//:bazel/scene.mjs"), allow_single_file = True),
+        "_imports": attr.label(default = Label("//:pixelflow-runtime/src/platform/web/wasi.js"), allow_single_file = True),
         "exporter": attr.label(executable = True, cfg = "target", mandatory = True),
         "image": attr.output(mandatory = True),
         "source": attr.output(mandatory = True),
@@ -24,7 +37,7 @@ _scene = rule(
 )
 
 def pixelflow_scene(name, exporter, visibility = None):
-    """Bake one scene with a native exporter calling scene_build::write."""
+    """Bake one scene with an exporter calling scene_build::write."""
     source = name + "/scene.rs"
     image = name + "/scene.bin"
     text = name + "/scene.text"
