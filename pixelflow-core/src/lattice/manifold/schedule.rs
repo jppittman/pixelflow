@@ -303,4 +303,25 @@ mod tests {
         }
         assert_eq!(out.buffer(), grid.collapse(&code).buffer());
     }
+
+    #[test]
+    fn a_named_derivative_of_a_fold_agrees_with_the_unnamed_one() {
+        let fold = Kernel::sum_over(8, |i| {
+            Kernel::x().add(i).sin().mul(&Kernel::y().sub(i).sin())
+        });
+        let grid = Lattice::new([64, 32]);
+        let plain = fold.dx();
+        let named = plain.by_ref();
+        for (field, reference) in [
+            (named.clone(), plain.clone()),
+            (named.add(&Kernel::x()), plain.add(&Kernel::x())),
+        ] {
+            let want = grid.collapse(&Manifold::compile_output(&reference, [64, 32], "reference"));
+            for got in [grid.collapse(&grid.compile(&field)), grid.bake(&field)] {
+                for (got, want) in got.buffer().iter().zip(want.buffer()) {
+                    assert!((got - want).abs() < 0.001, "{got} vs {want}");
+                }
+            }
+        }
+    }
 }
