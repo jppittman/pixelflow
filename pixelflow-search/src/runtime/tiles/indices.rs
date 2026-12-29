@@ -1,6 +1,6 @@
-//! Project a reduction onto its own integer lattice. This constructs an
-//! alternative, never a second placement pass. The unmodified loop remains
-//! in the frame graph and competes with every storage recipe.
+//! Project a reduction onto its own integer lattice. Once a projection is
+//! proved, the frame extractor chooses among the legal storage recipes.
+//! The residual still combines the terms in the original order.
 use super::cache_cost::Inputs;
 use super::work::Work;
 use crate::egraph::extract::storage::Edges;
@@ -511,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn traced_frame_prices_the_direct_work_and_the_competing_index_read() {
+    fn read_prices_rank_lifts_without_reinstating_the_inline_fold() {
         use crate::egraph::decision::Site;
         use crate::runtime::tiles::{FrameInput, FramePrices, Frontier};
         use std::sync::{Arc, Mutex};
@@ -522,7 +522,8 @@ mod tests {
             let b = a.mul(&a).add(&a);
             let dx = Kernel::x().sub(&b.mul(&b));
             dx.mul(&dx).add(&Kernel::y())
-        });
+        })
+        .add(&Kernel::x());
         let select = |model: &SearchModel| {
             let placement = Frontier::frame(
                 FrameInput {
@@ -543,12 +544,14 @@ mod tests {
             .unwrap();
             (placement.indices.len(), placement.rank)
         };
-        for (read, expected) in [(1, 1), (1_000_000, 0)] {
+        let mut ranks = Vec::new();
+        for read in [1, 1_000_000] {
             let model = SearchModel::default()
                 .reweighted([(("calls.materialize", "read"), read)])
                 .unwrap();
             let plain = select(&model);
-            assert_eq!(plain.0, expected);
+            assert_eq!(plain.0, 1);
+            ranks.push(plain.1);
             let seen = Arc::new(Mutex::new([false; 2]));
             let hits = Arc::clone(&seen);
             let traced = model.observe(move |o| {
@@ -571,6 +574,7 @@ mod tests {
             assert_eq!(select(&traced), plain);
             assert_eq!(*seen.lock().unwrap(), [true, true]);
         }
+        assert!(ranks[0] < ranks[1]);
     }
 
     #[test]

@@ -234,6 +234,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compile_lifts_even_a_cheap_factor_and_bake_uses_the_same_schedule() {
+        let field = Kernel::sum_over(8, |i| Kernel::x().add(i).mul(&Kernel::y().sub(i)));
+        let grid = Lattice::new([32, 4]);
+        let code = grid.compile(&field);
+        let Some(Schedule::Indexed { indices, .. }) = code.schedule() else {
+            panic!("a cheap fold was left inline");
+        };
+        let actual = grid.collapse(&code);
+        assert!(indices.get().is_some());
+        assert_eq!(actual.buffer(), grid.bake(&field).buffer());
+        for (p, &got) in actual.buffer().iter().enumerate() {
+            let x = (p % 32) as f32;
+            let y = (p / 32) as f32;
+            let want = (0..8).map(|i| (x + i as f32) * (y - i as f32)).sum::<f32>();
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
     fn integer_collapse_reuses_the_selected_tables_per_binding() {
         let arg = Uniform::new(0.25);
         let field = Kernel::sum_over(8, |i| {

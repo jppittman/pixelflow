@@ -16,10 +16,18 @@ obey the same support laws.
   A table pays for its producer on the projected domain, storage and a
   read at every consumer visit. No candidate earns reuse before lowering.
 
-For a sum of u(x,i) times v(y,i), frame extraction can keep both factors
-inline, project either, or project both. The latter needs WN and HN cells.
-The consumer still traverses the original fold in order. These are separate
-ordinary frame alternatives, alongside the original index-only projection.
+For a sum of u(x,i) times v(y,i), frame extraction can project either
+factor or both. Storing both needs WN and HN cells. An expression that
+depends only on i needs N cells. Once any projection is proved, the
+extractor removes the inline fold from the frame's choices. Prices rank
+the remaining layouts, including storing an enclosing result. The
+consumer still traverses the original fold in order.
+
+The restriction applies only to the frame that supplied the proof. A
+changing trip count, an unsupported binding domain or a lack of exact
+addresses can leave a fold without a projection. That fold stays available
+inline. A selected enclosing result can make a projection unreachable.
+Only surviving tables are allocated.
 
 The current buffer ABI has two dimensions. A table's first coordinate
 is the zero-based ordinal j of the fold. Its optional second coordinate

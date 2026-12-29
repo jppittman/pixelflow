@@ -1164,8 +1164,16 @@ pub(crate) fn frame(
         }
         sites.push(choice);
     }
+    // A proved projection replaces the inline fold in this frame only.
+    // Keep all layouts and enclosing cuts in the same extraction, with
+    // their real prices. A fold without a legal projection is untouched.
+    let lifted = projections
+        .keys()
+        .map(|&(site, _)| graph.find(classes[arena.at(site)].expect("missing fold class")))
+        .collect::<BTreeSet<_>>();
     let root = graph.find(entry);
-    let frozen = Frozen::new(graph.freeze(), root);
+    let graph = graph.freeze_restricting(lifted, |node| !matches!(node, ENode::Reduce { .. }));
+    let frozen = Frozen::new(graph, root);
     let problem = frozen.problem();
     let picked = extract_dag_over(
         problem,

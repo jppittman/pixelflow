@@ -340,6 +340,35 @@ impl EGraph {
         self.graph
     }
 
+    /// Restrict the implementations available in selected classes at extraction.
+    /// Consuming the graph keeps the restriction local and drops the saturation
+    /// memo before it could be used to look up a retired member.
+    pub(super) fn freeze_restricting(
+        mut self,
+        classes: impl IntoIterator<Item = EClassId>,
+        keep: impl Fn(&ENode) -> bool,
+    ) -> FrozenGraph {
+        let columns = &mut self.graph.columns;
+        for class in classes {
+            let root = columns.root(class);
+            let mut members = columns.detach(root);
+            let mut kept = Kept::new();
+            while let Some(tag) = columns.walk(&mut members) {
+                if keep(columns.node(tag)) {
+                    columns.keep(&mut kept, tag);
+                } else {
+                    columns.retire(tag);
+                }
+            }
+            columns.write_back(root, kept);
+            assert!(
+                columns.members(root).next().is_some(),
+                "empty extraction class"
+            );
+        }
+        self.freeze()
+    }
+
     /// What [`Self::freeze`] would keep, borrowed: for extraction over a graph
     /// that stays live.
     #[must_use]
