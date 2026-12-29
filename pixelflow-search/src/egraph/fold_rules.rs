@@ -615,30 +615,7 @@ fn peel_token<'a>(egraph: &'a EGraph, mut node: &'a ENode, path: &[u16]) -> Opti
         site = site.of_child(node, position);
         node = site.member(egraph, egraph.find(child))?;
     }
-    // Use the same tokens as local IR queries. Graph-only nodes have
-    // distinct tags; neither class ids nor node insertion order are inputs.
-    Some(match node {
-        ENode::Op { op, .. } => 0x100 + u64::from(op.marshal().to_bytes()[0]),
-        ENode::Shift { direction, .. } => 0x100 + u64::from(direction.op().marshal().to_bytes()[0]),
-        ENode::Derivative { .. } => 0x100 + u64::from(OpKind::Dwrt.marshal().to_bytes()[0]),
-        ENode::Reduce { header, .. } => {
-            0x200 + u64::from(header.fold().combine_op().marshal().to_bytes()[0])
-        }
-        ENode::Var(i) => 0x300 + u64::from(*i),
-        ENode::Const(Lit::Real(_)) => 1,
-        ENode::Const(Lit::Int(_)) => 2,
-        ENode::Const(Lit::Mask(_)) => 3,
-        ENode::Uniform(_) => 4,
-        ENode::Buffer(_) => 5,
-        ENode::Ref { .. } => 6,
-        ENode::Param(_) => 8,
-        ENode::Partition { .. } => 9,
-        ENode::Extent(_) => 10,
-        ENode::Collect { .. } => 11,
-        ENode::At { .. } => 12,
-        ENode::Pair(_) => 13,
-        ENode::Lift { op, .. } => 0x400 + u64::from(op.marshal().to_bytes()[0]),
-    })
+    Some(crate::egraph::decision::focus::node_token(node))
 }
 
 impl Rewrite for PeelFold {
