@@ -967,7 +967,7 @@ jobs:
       - name: Install system libraries
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libx11-dev pkg-config libasound2-dev libfreetype6-dev
+          sudo apt-get install -y -qq libasound2-dev libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config libfreetype6-dev
 
       - name: Set up Bazel
         uses: bazel-contrib/setup-bazel@0.12.0
