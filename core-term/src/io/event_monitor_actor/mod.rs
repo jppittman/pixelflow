@@ -299,9 +299,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    /// Long enough for `/bin/sh -c printf` to write its output and finish.
-    const CHILD_HEAD_START: Duration = Duration::from_millis(200);
-
     /// PtySender double that records parsed output and the child-exit signal.
     #[derive(Clone, Default)]
     struct CaptureSink {
@@ -393,22 +390,17 @@ mod tests {
     }
 
     #[test]
-    fn it_should_deliver_the_output_of_a_child_that_finished_before_the_first_read() {
-        let pty = NixPty::spawn_with_config(&PtyConfig {
-            command_executable: "/bin/sh",
-            args: &["-c", "printf 'early-exit'"],
-            initial_cols: 80,
-            initial_rows: 24,
-            working_directory: None,
-        })
-        .expect("pty");
-
-        // No reader exists yet, so the child writes and finishes first and the
-        // reader's first poll reports the output and the hangup together.
-        std::thread::sleep(CHILD_HEAD_START);
+    fn it_should_deliver_buffered_output_when_the_hangup_is_already_visible() {
+        // A pipe whose write end is closed holds its bytes and its hangup
+        // before the reader exists, so the first poll reports both at once.
+        let (master, slave) = nix::unistd::pipe().expect("pipe");
+        let written = nix::unistd::write(&slave, b"early-exit").expect("buffer output");
+        assert_eq!(written, b"early-exit".len());
+        drop(slave);
 
         let sink = CaptureSink::default();
-        let mut troupe = PtyTroupe::new(pty).expect("troupe");
+        let mut troupe =
+            PtyTroupe::new(NixPty::from_master(master).expect("master")).expect("troupe");
         let writer = troupe.writer_handle();
         let handle = troupe
             .spawn(Box::new(sink.clone()), Box::new(sink.clone()))
@@ -418,7 +410,7 @@ mod tests {
             sink.wait_for(Duration::from_secs(5), |s| s
                 .printed_text()
                 .contains("early-exit")),
-            "output written before the first read was lost, got: {:?}",
+            "output buffered before the hangup was lost, got: {:?}",
             sink.printed_text()
         );
         assert!(

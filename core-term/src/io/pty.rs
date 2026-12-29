@@ -187,6 +187,16 @@ impl NixPty {
         Ok((master_fd, held))
     }
 
+    /// Wraps an fd a test controls as a master with no child behind it.
+    #[cfg(test)]
+    pub(super) fn from_master(master_fd: OwnedFd) -> Result<Self> {
+        Self::set_fd_nonblocking(&master_fd)?;
+        Ok(Self {
+            master_fd: Arc::new(master_fd),
+            child_pid: None,
+        })
+    }
+
     /// Creates a clone of the PTY handle for reading.
     /// The clone shares the file descriptor but does not own the child process.
     pub fn try_clone(&self) -> Result<Self> {
