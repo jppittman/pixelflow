@@ -17,7 +17,7 @@ mod catalog;
 mod input;
 mod layout;
 mod paint;
-pub use caption::{Mnemonic, embolden, label};
+pub use caption::{Faces, Mnemonic, label};
 pub use catalog::{Browse, Catalog, Choices, Listing};
 pub use input::{Action, Direction, Hit, Input, Key, Phase, Picker, Pointer, State};
 pub use layout::{Size, chamfer, column, row};
