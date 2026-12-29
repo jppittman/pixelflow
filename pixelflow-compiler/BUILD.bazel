@@ -1,0 +1,301 @@
+load("@rules_rust//rust:defs.bzl", "rust_proc_macro", "rust_test")
+
+rust_proc_macro(
+    name = "pixelflow_compiler",
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//pixelflow-frontend:pixelflow_frontend"],
+)
+
+rust_test(
+    name = "at_is_contramap",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/at_is_contramap.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+    ],
+)
+
+rust_test(
+    name = "bake_vs_scalar_truth",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/bake_vs_scalar_truth.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "binding_times",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/binding_times.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+    ],
+)
+
+rust_test(
+    name = "crop_reaches_the_planner",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/crop_reaches_the_planner.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "derivative_under_warp",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/derivative_under_warp.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "entry_calls",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/entry_calls.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = [":pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = ["//pixelflow-core:pixelflow_core"],
+)
+
+rust_test(
+    name = "enums",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/enums.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "fold_is_kernel_over",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/fold_is_kernel_over.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_test(
+    name = "items_block",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/items_block.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "kernel_composition",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/kernel_composition.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "kernel_macro",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/kernel_macro.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "kernel_parameters",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/kernel_parameters.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "kernel_typed_parameters",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/kernel_typed_parameters.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+    ],
+)
+
+rust_test(
+    name = "library_field",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/library_field.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "number_types",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/number_types.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "optimized_agrees_with_raw",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/optimized_agrees_with_raw.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "requirements",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/requirements.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_test(
+    name = "rustc_is_the_oracle",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/rustc_is_the_oracle.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "slider",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/slider.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "the_library_is_the_builders",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/the_library_is_the_builders.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+    ],
+)
+
+rust_test(
+    name = "with_is_lexical_scope",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/with_is_lexical_scope.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = [":pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = ["//pixelflow-core:pixelflow_core"],
+)
+
+rust_test(
+    name = "word_entry",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/word_entry.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+    ],
+)

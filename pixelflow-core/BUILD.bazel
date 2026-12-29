@@ -1,0 +1,406 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+exports_files(["tests/support/allocations.rs"])
+
+rust_library(
+    name = "pixelflow_core",
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//actor-scheduler:actor_scheduler",
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_test(
+    name = "actions",
+    srcs = glob(["tests/**/*.rs", "examples/**/*.rs"]),  # keep
+    crate_root = "tests/actions.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_core"],
+)
+
+rust_test(
+    name = "bind_allocates_nothing",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/bind_allocates_nothing.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_core"],
+)
+
+rust_test(
+    name = "fold_factoring",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/fold_factoring.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_test(
+    name = "guard_fold_price",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/guard_fold_price.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+    ],
+)
+
+rust_test(
+    name = "guard_parked_reads",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/guard_parked_reads.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_core"],
+)
+
+rust_test(
+    name = "guard_sibling_fold",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/guard_sibling_fold.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+    ],
+)
+
+rust_test(
+    name = "kernel_bake",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/kernel_bake.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_core",
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-ir:pixelflow_ir",
+    ],
+)
+
+rust_test(
+    name = "kernel_by_reference",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/kernel_by_reference.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+    ],
+)
+
+rust_test(
+    name = "linked_spans",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/linked_spans.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_core",
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_test(
+    name = "quotient",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/quotient.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_core",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_test(
+    name = "record_shared_mask",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/record_shared_mask.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+    ],
+)
+
+rust_test(
+    name = "reduce_binder_reads_bound_buffer",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/reduce_binder_reads_bound_buffer.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_core",
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-ir:pixelflow_ir",
+    ],
+)
+
+rust_test(
+    name = "resident_fold",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/resident_fold.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_core",
+        "//pixelflow-codegen:pixelflow_codegen",
+    ],
+)
+
+rust_test(
+    name = "resize_is_a_reschedule",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/resize_is_a_reschedule.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_core",
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_test(
+    name = "row",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/row.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_core"],
+)
+
+rust_test(
+    name = "uniform_strip",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/uniform_strip.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_core",
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_test(
+    name = "unique_fiber",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/unique_fiber.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_test(
+    name = "units_past_the_class_limit",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/units_past_the_class_limit.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_test(
+    name = "word_rebind",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/word_rebind.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_core",
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_test(
+    name = "words",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/words.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_core"],
+)
+
+rust_binary(
+    name = "bit_counts",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/bit_counts.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_core",
+        "//pixelflow-codegen:pixelflow_codegen",
+    ],
+)
+
+rust_binary(
+    name = "bit_matrix_products",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/bit_matrix_products.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_core",
+        "//pixelflow-codegen:pixelflow_codegen",
+    ],
+)
+
+rust_binary(
+    name = "boolean_moons",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/boolean_moons.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_core"],
+)
+
+rust_binary(
+    name = "byte_tables",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/byte_tables.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_core"],
+)
+
+rust_binary(
+    name = "choices",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/choices.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_core"],
+)
+
+rust_binary(
+    name = "families",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/families.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_core"],
+)
+
+rust_binary(
+    name = "fibers",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/fibers.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_binary(
+    name = "lattice_eval",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/lattice_eval.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_core"],
+)
+
+rust_binary(
+    name = "rotations",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/rotations.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_core"],
+)
+
+rust_binary(
+    name = "whole_demand",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/whole_demand.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_core"],
+)
+
+rust_test(
+    name = "pixelflow_core_test",
+    compile_data = ["Cargo.toml"],
+    crate = ":pixelflow_core",
+    edition = "2024",
+    deps = [
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
