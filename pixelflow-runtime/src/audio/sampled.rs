@@ -8,6 +8,7 @@ use pixelflow_core::{
     Admits, DiscreteArgument, DiscreteParam, Kernel, Parameter, Uniform, UniformBlock,
 };
 use std::num::NonZeroU32;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Presentations a sink may have waiting before a pull takes them.
@@ -177,15 +178,17 @@ impl Receiver {
         }
     }
 
-    /// Set the row and phase at `cursor`, and push its value onto `inputs`.
-    /// Returns how many samples, up to `limit`, follow before either changes.
+    /// Set the row and phase at the start of `span`, the device samples this
+    /// pull may draw, and push its value onto `inputs`. Returns how many
+    /// samples of `span` follow before either changes.
     pub(super) fn set(
         &mut self,
         arguments: &mut UniformBlock,
         inputs: &mut Vec<DiscreteArgument>,
-        cursor: i64,
-        limit: usize,
+        span: Range<i64>,
     ) -> usize {
+        let cursor = span.start;
+        let limit = usize::try_from(span.end - span.start).expect("an empty or reversed pull");
         let hz = u64::from(self.hz.get());
         let playing = self.current.as_ref().and_then(|(origin, clip)| {
             let end = u64::try_from(

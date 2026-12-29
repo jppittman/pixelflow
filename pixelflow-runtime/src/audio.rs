@@ -328,7 +328,9 @@ impl AudioTarget {
         }
         self.inputs.clear();
         for port in &mut self.sampled {
-            count = port.set(&mut self.arguments, &mut self.inputs, self.cursor, count);
+            let span = self.cursor
+                ..self.cursor + i64::try_from(count).expect("a pull past the device clock");
+            count = port.set(&mut self.arguments, &mut self.inputs, span);
         }
         self.signal.set_inputs(&self.inputs);
         count
