@@ -455,8 +455,7 @@ fn build_expr_context(
     let costs = CostModel::latency_prior();
     // The replay reads the journal afterwards, so recording is asked for
     // with an observer (#1118). `hard_ceiling` panics on the ceiling rather
-    // than reporting a stop reason, which is the fail-loud this used to get
-    // from asserting on `SaturationStop::Timeout`.
+    // than reporting a stop reason (fail-loud).
     let mut optimizer = Optimizer::production()
         .cost(costs.clone())
         .observe(Some(Box::new(KeepJournal)))

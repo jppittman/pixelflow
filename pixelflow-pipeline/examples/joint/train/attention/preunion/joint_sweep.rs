@@ -163,10 +163,6 @@ impl Graph {
         );
         let stats = opt.saturate_term(&mut graph);
         assert!(stats.applications + report.applied() <= CAP);
-        assert!(!matches!(
-            stats.stop,
-            pixelflow_search::egraph::native::SaturationStop::Timeout
-        ));
         let g = graph.into_graph();
         let root = g.find(seed.root);
         Self {

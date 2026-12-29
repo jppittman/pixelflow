@@ -3826,10 +3826,9 @@ pub(crate) mod production_telemetry {
     /// (and, for the cap-lifted run, its class cap), mirroring the Guide
     /// registration's "unguided-at-4B" comparison.
     const DEFAULT_REF_MULT: usize = 4;
-    /// Per-KERNEL wall-clock ceiling shared by the two generous runs. It is
-    /// a harness bound, not a metric: a generous run it cuts reports
-    /// `Timeout` from the loop, the row's loss against that run is `NA`,
-    /// and the row is listed under "loss unmeasured" — never skipped.
+    /// Per-KERNEL wall-clock safety ceiling shared by the two generous runs.
+    /// Exceeding `Optimizer::hard_ceiling` panics rather than returning a
+    /// stop reason.
     const DEFAULT_KERNEL_CEILING_S: u64 = 1200;
 
     fn env_required(var: &str) -> String {
@@ -3984,13 +3983,8 @@ pub(crate) mod production_telemetry {
     }
 
     /// Production's cost over a generous run's, as a percentage. `None` when
-    /// the generous run was cut by the harness ceiling (nothing to compare
-    /// against) or when both costs are zero (the 1-node space glyph: 0/0 is
-    /// undefined, not 0%).
+    /// both costs are zero (the 1-node space glyph: 0/0 is undefined, not 0%).
     fn loss_pct(prod: &Run, generous: &Run) -> Option<f64> {
-        if generous.stop == SaturationStop::Timeout {
-            return None;
-        }
         if generous.cost == 0 {
             assert_eq!(
                 prod.cost, 0,
@@ -4129,10 +4123,7 @@ pub(crate) mod production_telemetry {
                 prod.stop,
                 SaturationStop::Quiesced | SaturationStop::MintedCap
             );
-            if clock_did_not_decide
-                && refr.stop != SaturationStop::Timeout
-                && prod.signature() != refr.signature()
-            {
+            if clock_did_not_decide && prod.signature() != refr.signature() {
                 // Production stopped on its own (no clock involved), so the
                 // same-cap run with more iterations and no clock must retrace
                 // it exactly. If it does not, the optimizer is
@@ -4153,23 +4144,9 @@ pub(crate) mod production_telemetry {
                     refr.cost
                 ));
             }
-            if refr.stop == SaturationStop::Timeout {
-                anomaly.push(format!(
-                    "same-cap generous run cut by the {ceiling:?} harness ceiling after {} iterations: loss_vs_ref unmeasured",
-                    refr.iterations
-                ));
-            }
-            if lifted.stop == SaturationStop::Timeout {
-                anomaly.push(format!(
-                    "cap-lifted generous run cut by the harness ceiling ({remaining:?} left of {ceiling:?}) after {} iterations: loss_vs_lifted unmeasured",
-                    lifted.iterations
-                ));
-            }
             if loss_vs_ref.is_some_and(|l| l < 0.0)
                 || loss_vs_lifted.is_some_and(|l| l < 0.0)
-                || (lifted.stop != SaturationStop::Timeout
-                    && refr.stop != SaturationStop::Timeout
-                    && refr.cost < lifted.cost)
+                || refr.cost < lifted.cost
             {
                 anomaly.push(format!(
                     "more saturation extracted WORSE: cost prod={} ref={} lifted={}",
@@ -4184,7 +4161,7 @@ pub(crate) mod production_telemetry {
                  \t{:?}\t{}\t{}\t{}\t{:.1}\t{}\t{}\t{}\t{}",
                 tier_name(&config),
                 prod.stop,
-                prod.stop == SaturationStop::Timeout,
+                false,
                 prod.iterations,
                 config.max_iterations,
                 prod.classes_after,
@@ -4254,10 +4231,10 @@ pub(crate) mod production_telemetry {
         groups.dedup();
         groups.push("ALL".to_string());
         println!(
-            "\n== summary (stop = SaturationResult::stop; ref = {mult}x iterations/same cap; lifted = {mult}x iterations/{mult}x cap; both without production's clock, under a {ceiling:?} per-kernel ceiling) =="
+            "\n== summary (stop = SaturationStop; ref = {mult}x iterations/same cap; lifted = {mult}x iterations/{mult}x cap; both without production's clock, under a {ceiling:?} per-kernel ceiling) =="
         );
         println!(
-            "group\tn\tquiesced\titer_ceiling\tclass_cap\ttimeout\tref_class_cap\tlifted_class_cap\tn_loss_ref\tmed_loss_ref%\tp90_loss_ref%\tmax_loss_ref%\tn_loss_lifted\tmed_loss_lifted%\tp90_loss_lifted%\tmax_loss_lifted%\tmed_apps\tmax_apps"
+            "group\tn\tquiesced\titer_ceiling\tclass_cap\tref_class_cap\tlifted_class_cap\tn_loss_ref\tmed_loss_ref%\tp90_loss_ref%\tmax_loss_ref%\tn_loss_lifted\tmed_loss_lifted%\tp90_loss_lifted%\tmax_loss_lifted%\tmed_apps\tmax_apps"
         );
         for g in &groups {
             let sel: Vec<&Row> = rows
@@ -4281,12 +4258,11 @@ pub(crate) mod production_telemetry {
                 }
             };
             println!(
-                "{g}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.0}\t{:.0}",
+                "{g}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.0}\t{:.0}",
                 sel.len(),
                 count(SaturationStop::Quiesced),
                 count(SaturationStop::IterationCeiling),
                 count(SaturationStop::MintedCap),
-                count(SaturationStop::Timeout),
                 sel.iter()
                     .filter(|r| r.ref_stop == SaturationStop::MintedCap)
                     .count(),
@@ -4308,28 +4284,6 @@ pub(crate) mod production_telemetry {
         println!(
             "\nnon-fatal anomalies (more saturation extracted worse): {}",
             worse.len()
-        );
-        let ceiling_hits: Vec<&Row> = rows
-            .iter()
-            .filter(|r| {
-                r.ref_stop == SaturationStop::Timeout || r.lifted_stop == SaturationStop::Timeout
-            })
-            .collect();
-        println!(
-            "loss unmeasured (a generous run hit the {ceiling:?} per-kernel harness ceiling): {}{}",
-            ceiling_hits.len(),
-            if ceiling_hits.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " — {}",
-                    ceiling_hits
-                        .iter()
-                        .map(|r| r.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            }
         );
 
         let fatal: Vec<String> = rows

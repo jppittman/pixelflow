@@ -942,8 +942,8 @@ impl Optimizer {
     /// [`Policy`] is set.
     ///
     /// Both arms are held to the same [`Limits`] and report the same
-    /// [`SaturationStats`], and neither can report
-    /// [`SaturationStop::Timeout`] — the guided loop takes no clock either.
+    /// [`SaturationStats`] with no wall-clock stop — the guided loop takes no
+    /// clock either.
     /// Every mutation the guided arm makes goes through
     /// `Saturation::apply_single_rule`, i.e. through the same
     /// `commit` the sweep uses, which is what keeps the

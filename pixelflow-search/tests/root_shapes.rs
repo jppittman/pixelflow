@@ -12,17 +12,15 @@
 //! scan would.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity, ExprArena, ExprId};
 use pixelflow_ir::{Binder, Bound, Fold, Monoid, OpKind};
 use pixelflow_search::egraph::native::{
-    Rewrite, RuleIdx, RuleSet, Saturation, Vocabulary, all_rules, derivative_rules, fold_rules,
-    insert, saturate_with_full_budget,
+    Limits, Rewrite, RuleIdx, RuleSet, Saturation, Vocabulary, all_rules, derivative_rules,
+    fold_rules, insert,
 };
 use pixelflow_search::math::round2_rules::experimental_rules;
 
-const GENEROUS: Duration = Duration::from_secs(120);
 const CLASS_CAP: usize = 6_000;
 const ITERATIONS: usize = 5;
 
@@ -303,7 +301,11 @@ fn no_rule_matches_a_node_outside_its_root_shapes() {
 
     let mut fired: BTreeSet<RuleIdx> = BTreeSet::new();
     for iteration in 0..ITERATIONS {
-        saturate_with_full_budget(&mut eg, 1, CLASS_CAP, GENEROUS);
+        eg.saturate_budgeted(Limits {
+            iterations: 1,
+            minted: CLASS_CAP,
+            applications: None,
+        });
         let mut nodes_checked = 0usize;
         for class in eg.class_ids().collect::<Vec<_>>() {
             for node in eg.nodes(class) {

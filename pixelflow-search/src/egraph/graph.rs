@@ -3307,7 +3307,7 @@ mod tests {
         // next rewrite that wants to mint a node is over budget — and so the
         // graph lands *exactly* on the ceiling after the `add` below, which
         // keeps the saturation run below inside the sweep rather than
-        // bailing at `saturate_with_limits`'s own pre-sweep check.
+        // bailing at `saturate_budgeted`'s own pre-sweep check.
         let mut pad = 0.0f32;
         while eg.num_classes() < HARD_MINTED_LIMIT - 1 {
             let _ = eg.add(ENode::constant(pad));
@@ -3330,7 +3330,11 @@ mod tests {
 
         // Drive saturation with a cap no smaller than the graph, so the
         // ceiling — not the caller's budget — is what has to hold.
-        let stats = eg.saturate_with_limits(4, usize::MAX, std::time::Duration::from_secs(60));
+        let stats = eg.saturate_budgeted(Limits {
+            iterations: 4,
+            minted: usize::MAX,
+            applications: None,
+        });
         eprintln!("over-budget saturation: {stats:?}");
 
         // The load-bearing assertion: nothing new is equal.
@@ -3413,7 +3417,11 @@ mod tests {
             eg.rebuild();
             assert_eq!(eg.find(a), eg.find(b), "union did not take");
 
-            eg.saturate_with_limits(20, max_minted, std::time::Duration::from_secs(30));
+            eg.saturate_budgeted(Limits {
+                iterations: 20,
+                minted: max_minted,
+                applications: None,
+            });
 
             assert_eq!(
                 eg.find(a),

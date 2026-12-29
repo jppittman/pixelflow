@@ -25,7 +25,7 @@
 //! The generator is the same dependency-free pairwise routine used by the
 //! other two POCs, duplicated per the workspace's minimal-dependency policy.
 
-use crate::egraph::{EGraph, ENode, RuleSet, Saturation, extract_dag, saturate_with_budget};
+use crate::egraph::{EGraph, ENode, RuleSet, Saturation, SaturationConfig, extract_dag};
 use crate::math::all_rules;
 use pixelflow_ir::arena::{ExprArena, ExprId};
 use pixelflow_ir::{ExprData, Lit, OpKind};
@@ -418,7 +418,7 @@ fn pict_rewrite_rules_preserve_semantics() {
         // rewritten form from the same saturated graph.
         let mut eg = Saturation::over(RuleSet::new(all_rules()));
         let root_class = expr_to_egraph(&arena, root, &mut eg);
-        let _ = saturate_with_budget(&mut eg, 25);
+        let _ = SaturationConfig::compatibility(25).run(&mut eg);
         let canon_root = eg.find(root_class);
 
         for (model_name, costs) in adversarial_cost_models() {
