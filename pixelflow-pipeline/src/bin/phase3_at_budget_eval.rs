@@ -38,14 +38,12 @@
 //! 5,000 classes / 200 ms) and has no application counter or cap, so the
 //! registered application budget is a proxy for a machine production does not
 //! literally run. For every evaluated expression this binary ALSO runs the
-//! exact production saturation step
-//! ([`pixelflow_search::runtime::production_saturation_probe`] — the same
-//! function body `optimize_runtime` runs, not a copy) and records its
-//! stop reason (read, not inferred), provenance application count at stop, and
-//! latency-prior cost, then locates that cost on the unguided anytime curve.
-//! Wall-clock is a stop condition of that call only; `Timeout` stops are
-//! flagged machine-dependent and the host load average is recorded as
-//! context, never as a metric.
+//! exact production saturation step (`production_probe`, which runs
+//! `Optimizer::production()`, the configuration `optimize_runtime` runs, not
+//! a copy) and records its stop reason (read, not inferred), provenance
+//! application count at stop, and latency-prior cost, then locates that cost
+//! on the unguided anytime curve. Every stop is a deterministic count; the
+//! host load average is recorded as context, never as a metric.
 //!
 //! # Corpus discipline
 //!
@@ -2525,7 +2523,7 @@ Strict-oracle arm: not run (see the harness module doc — no cheap provenance r
     md.push_str(
         "## Production-units context (exact production saturation call per expression)\n\n",
     );
-    md.push_str("`production_saturation_probe` = the same function body `optimize_runtime` runs (`config_for_node_count` → `saturate_with_full_budget`), stop reason READ from the loop. Wall-clock is a stop condition of that call only; `timeout` stops are machine-dependent.\n\n");
+    md.push_str("`production_probe` = the production saturation step `optimize_runtime` runs (`Optimizer::production()`), stop reason READ from the loop. Every stop is a deterministic count; wall clock is a panicking safety ceiling and never a stop.\n\n");
     for p in &report.production {
         md.push_str(&format!(
             "### {} (n = {}, probe returned None for {})\n\n",

@@ -2,7 +2,7 @@
 //! (docs/results/2026-09-01-production-saturation-telemetry.md): write the
 //! glyph arenas core-term actually bakes, so the measurer in
 //! `pixelflow-search/src/runtime.rs` (`production_telemetry`) can replay
-//! `optimize_runtime`'s calls on them and keep the `SaturationResult`
+//! `optimize_runtime`'s calls on them and keep the `SaturationStats`
 //! production discards.
 //!
 //! What core-term bakes (`core-term/src/terminal_app.rs`):

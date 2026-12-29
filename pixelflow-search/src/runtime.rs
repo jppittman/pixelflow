@@ -2824,11 +2824,9 @@ mod congruence_gap_probe {
     use std::path::{Path, PathBuf};
 
     /// Number of canonical (live) e-classes: `find(i) == i`. Distinct from
-    /// `SaturationResult::classes_after`, which is `EGraph::num_classes()` —
-    /// the raw allocation count, which never shrinks on `union` (the
-    /// production 5,000-class cap is checked against THIS raw count, not the
-    /// live count — see `Saturation::saturate_with_limits`,
-    /// `num_classes() > max_minted`).
+    /// `EGraph::num_classes()`, the count of ids ever minted, which never
+    /// shrinks on `union`. The production minted cap is checked against that
+    /// raw count, not the live one (`Limits::minted`).
     fn live_class_count(egraph: &EGraph) -> usize {
         (0..egraph.num_classes())
             .filter(|&i| egraph.find(EClassId::from_index(i)) == EClassId::from_index(i))
@@ -2981,8 +2979,8 @@ mod congruence_gap_probe {
     }
 
     /// One kernel's post-saturation e-graph, plus the numbers every probe
-    /// over this corpus needs from it. Owning the graph (rather than the
-    /// `SaturationResult`) is what lets a caller clone it and experiment.
+    /// over this corpus needs from it. Owning the graph is what lets a
+    /// caller clone it and experiment.
     struct ProductionRun {
         egraph: EGraph,
         root_class: EClassId,
@@ -2999,9 +2997,8 @@ mod congruence_gap_probe {
         extracted_nodes: usize,
     }
 
-    /// Run the production regime — `config_for_node_count` +
-    /// `saturate_with_full_budget`, exactly as
-    /// `optimize_runtime_uncached` calls them — under rule order
+    /// Run the production regime — `Optimizer::production()`, the entry
+    /// point `optimize_runtime_uncached` calls — under rule order
     /// `order`, and extract. Every probe in this module goes through here:
     /// a second transcription of the production call sequence is a future
     /// divergence, and the whole point of these measurements is that they
@@ -3643,8 +3640,8 @@ mod congruence_gap_probe {
             writeln!(
                 out,
                 "Read-only offline probe: after production saturation \
-             (`config_for_node_count` + `saturate_with_full_budget`, exactly as \
-             `optimize_runtime_uncached` calls them), clone the e-graph and \
+             (`Optimizer::production()`, the entry point \
+             `optimize_runtime_uncached` calls), clone the e-graph and \
              run a full upward-congruence-closure sweep to fixpoint. Reports how \
              much congruence production's `union`/`rebuild_budgeted` missed \
              because no e-node parent list exists.\n"

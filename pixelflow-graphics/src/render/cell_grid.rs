@@ -1135,7 +1135,7 @@ mod tests {
     /// the packed cell-grid arena core-term actually compiles, for the
     /// geometries it actually compiles it at, so the measurer in
     /// `pixelflow-search/src/runtime.rs` (`production_telemetry`) can replay
-    /// `optimize_runtime`'s calls on it and keep the `SaturationResult`
+    /// `optimize_runtime`'s calls on it and keep the `SaturationStats`
     /// production discards. Lives here because `packed_kernel` is private to
     /// this crate, and stays private itself.
     ///

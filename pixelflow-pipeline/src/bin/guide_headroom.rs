@@ -29,8 +29,8 @@
 //! only slow the run down). `EGraph::saturate()`'s production default caps
 //! each round at a 500ms wall-clock deadline, but that deadline is a
 //! *latency-sensitivity* concern specific to the compiler's interactive
-//! path, not this offline, batch measurement — so this binary calls
-//! `saturate_with_limits` with a generous, effectively-non-binding
+//! path, not this offline, batch measurement — so this binary runs
+//! `SaturationConfig::run` with a generous, effectively-non-binding
 //! [`SATURATE_TIMEOUT`] (60s) instead of reusing the production 500ms value,
 //! and separately times each call with `Instant` purely as an *informational*
 //! diagnostic (`slow_expressions_over_500ms`, reported but never gating which
@@ -47,10 +47,9 @@
 //!
 //! # Quiescence diagnostic
 //!
-//! `saturate_with_limits`'s doc comment names four ways a run can end:
-//! iteration cap, class-count cap, timeout, or **"Saturation achieved (no
-//! more changes)"** — the loop's own convergence check
-//! (`if unions == 0 { break; }` in `pixelflow-search/src/egraph/graph.rs`).
+//! `SaturationStop` names the ways a run can end: the iteration ceiling,
+//! the minted-id cap, the application budget, or **`Quiesced`** — a full
+//! rule sweep with zero unions, the loop's own convergence check.
 //! So this crate's saturation is *not* pure budget-truncation-only: a run can
 //! and does reach quiescence — a diagnostic condition, never a certified
 //! fixpoint (this optimizer is budget-only by design) — before its budget is
@@ -161,7 +160,7 @@ struct ExprMeasurement {
     /// non-binding safety ceiling rather than production's 500ms deadline.
     quiesced_before_cap: bool,
     saturation_iterations: usize,
-    /// Wall-clock elapsed for this expression's `saturate_with_limits` call —
+    /// Wall-clock elapsed for this expression's `SaturationConfig::run` call —
     /// informational only (see `PRODUCTION_DEADLINE_FOR_COMPARISON`), never
     /// used to decide `quiesced_before_cap` or any reported ratio.
     exceeded_production_deadline: bool,
