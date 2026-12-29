@@ -12,6 +12,7 @@ pub struct Call {
 
 impl Call {
     /// Bind a row using the source kernel's expanded link signature.
+    #[must_use]
     pub fn row(text: usize, extent: [u32; 2], kernel: &Kernel) -> Self {
         Self {
             text,
@@ -22,6 +23,7 @@ impl Call {
     }
 
     /// Bind a private traversal whose caller supplies an axis prefix.
+    #[must_use]
     pub fn tile(text: usize, extent: [u32; 2], tables: usize) -> Self {
         Self {
             text,
@@ -47,6 +49,7 @@ pub struct Object {
 
 impl Object {
     /// Seal calls and their build-local dictionary in layout order.
+    #[must_use]
     pub fn new(calls: Vec<Call>, text: Vec<Vec<u8>>) -> Self {
         Self { calls, text }
     }
