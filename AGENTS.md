@@ -88,6 +88,7 @@ Behavior every target agrees on, pinned by
 | `Eq`, `Ne` | **exact** comparison; NaN never equal, always unequal |
 | every comparison's *result* | an **all-ones** lane for true, all-zero for false — a mask, never `1.0` |
 | `exp`, `exp2` | saturate past ±126 exponents rather than overflowing to `inf` |
+| `Round` | nearest, ties to **even**, the sign of a zero kept — `round(2.5) == 2`, `round(-0.25) == -0.0` (`vroundps` imm 0x00, `FRINTN`, `f32x4.nearest`, Metal `rint`, WGSL `round`) |
 
 A mask is a bit pattern, not a number, and that is a load-bearing distinction:
 `If`'s final **select** is a bitwise blend on every backend
@@ -115,8 +116,6 @@ Behavior that differs by target, because the instructions do:
 | `Min`, `Max` (NaN operand) | `(a OP b) ? a : b` → the **second** operand | `FMIN`/`FMAX` **propagate** NaN |
 | `Min`, `Max` (opposite-signed zeros) | operand order → the **second** zero | `FMIN` picks `-0.0`, `FMAX` picks `+0.0` |
 | `Gt`, `Ge` (NaN operand) | unordered (imm8 6/5) — **true** | `FCMGT`/`FCMGE` ordered — **false** |
-| `Round` (exact tie) | nearest-**even** (imm 0x00) → `round(2.5) == 2` | `FRINTA` ties-**away** → `3` |
-| `Round` (`-0.5 ≤ x ≤ -0.0`) | `-0.0` (sign preserved) | `-0.0` |
 | `Recip`, `Rsqrt` | `vdivps` with numerator one, after `vsqrtps` for `Rsqrt` | `FRECPE` + one `FRECPS` step |
 | `MulAdd` | **one** rounding (`vfmadd231ps`; every selectable tier has FMA3), under any register pressure | one (`FMLA`) |
 | `NegMulAdd` | **one** rounding (`vfnmadd{132,213,231}ps`; every selectable tier has FMA3), under any register pressure | one (`FMLS`) |
@@ -139,9 +138,10 @@ round once too (`libm::fmaf`); one rounding versus two stays within the
 documented precision tolerance, so a differential check bounds the product's
 rounding as tolerance rather than skipping the point.
 
-Unifying any row costs instructions — x86 has no ties-away rounding mode, and
-NaN or signed-zero blending is a compare plus a select — so none of them are
-unified. Portable code should not depend on a single row's answer;
+Unifying any row costs instructions — NaN or signed-zero blending is a compare
+plus a select — so none of them are unified. (`Round` was a row until aarch64
+moved from `FRINTA`, ties away, to `FRINTN`: that unification was free, one
+instruction for another.) Portable code should not depend on a single row's answer;
 `OpKind::fold_is_platform_specific(args)` marks them, and is value-aware because
 the divergence is: `min(1.0, 2.0)` is perfectly foldable, `min(-0.0, 0.0)` is
 not. Note `==` cannot see the signed-zero case (`-0.0 == 0.0`), so compare bit

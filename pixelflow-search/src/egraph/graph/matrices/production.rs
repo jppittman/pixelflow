@@ -44,6 +44,9 @@ impl Compiled {
                         | "factor-fold"
                         | "known-bound"
                         | "unique-fiber"
+                        | "prune-proven-compare"
+                        | "prune-constant-if"
+                        | "factor-decomposition"
                 ),
                 "missing paired declaration for {}",
                 declaration.instance_name()

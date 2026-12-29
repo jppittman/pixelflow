@@ -404,6 +404,7 @@ impl X86 for Avx2 {
             }
             LaneOp::Popcount(_) => crate::selection::not_native("a bit count"),
             LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
+            LaneOp::Dot(..) => crate::selection::not_native("a byte dot product"),
             LaneOp::UnaryTranscendental(..) | LaneOp::BinaryTranscendental(..) => {
                 crate::selection::not_native("a native transcendental")
             }

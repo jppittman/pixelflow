@@ -129,6 +129,7 @@ const fn neutral_op_cost(op: OpKind) -> usize {
         OpKind::UAddSat => 3,
         OpKind::Popcount | OpKind::Lookup | OpKind::RawLookup => 12,
         OpKind::BitMatXor | OpKind::BitMatOr => 40,
+        OpKind::IDot | OpKind::UDot | OpKind::UIDot => 20,
 
         // Memory gathers.
         OpKind::Gather | OpKind::RawGather => 10,

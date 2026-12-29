@@ -1010,6 +1010,14 @@ const fn apply_feature_cost(
         Feature::Gfni => vec.with_op(OpKind::BitMatXor, 5),
         // `vpopcntd` computes 16-lane Popcount in one 512-bit vector instruction.
         Feature::Vpopcntdq => vec.with_op(OpKind::Popcount, 3),
+        // `sdot`/`udot` accumulate a 4-byte dot product in one instruction.
+        // The mixed product has none: `legalize_back` writes it as two signed
+        // ones, an exclusive or, a shift and an add (`MixedDot::ThroughSigned`),
+        // and this is what those cost.
+        Feature::DotProd => vec
+            .with_op(OpKind::IDot, 4)
+            .with_op(OpKind::UDot, 4)
+            .with_op(OpKind::UIDot, 11),
     }
 }
 
@@ -1096,6 +1104,9 @@ const fn feature_ops(feature: Feature) -> OpSet {
         // function of parities, so it is not here.
         Feature::Gfni => OpSet::EMPTY.with(OpKind::BitMatXor),
         Feature::Vpopcntdq => OpSet::EMPTY.with(OpKind::Popcount),
+        // No `UIDot`: `FEAT_DotProd` has no unsigned by signed product
+        // (`USDOT` is `FEAT_I8MM`, which no row here probes).
+        Feature::DotProd => OpSet::EMPTY.with(OpKind::IDot).with(OpKind::UDot),
     }
 }
 

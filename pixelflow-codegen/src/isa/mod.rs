@@ -183,6 +183,8 @@ pub(crate) enum Feature {
     /// The bit count of a 32-bit or 64-bit lane, at 512 bits. The narrower
     /// forms need AVX512VL, which no tier has, so AVX2 cannot have it.
     Vpopcntdq,
+    /// ARM `FEAT_DotProd` (`SDOT` / `UDOT` 4-byte dot-product accumulate).
+    DotProd,
 }
 
 /// One CPU feature: the name CPUID spells it by, and the probe for it. Both
@@ -225,6 +227,11 @@ const FEATURES: &[Row] = &[
         feature: Feature::Vpopcntdq,
         tier: Isa::Avx512,
         cpuid: probe::x86_feature!("avx512vpopcntdq"),
+    },
+    Row {
+        feature: Feature::DotProd,
+        tier: Isa::Neon,
+        cpuid: probe::arm_feature!("dotprod"),
     },
 ];
 
@@ -468,12 +475,13 @@ fn host() -> Target {
 /// The targets tests run: a CPU, and all it has. `xtask isa-matrix` runs the
 /// same ones. A set of features no CPU has is not listed.
 #[cfg(test)]
-pub(crate) const PROFILES: [(&str, &str); 5] = [
+pub(crate) const PROFILES: [(&str, &str); 6] = [
     ("Haswell", "avx2"),
     ("Alder Lake", "avx2+gfni"),
     ("Skylake-X", "avx512"),
     ("Ice Lake, Zen 4", "avx512+gfni+vpopcntdq"),
     ("aarch64", "neon"),
+    ("Apple Silicon, ARMv8.2+", "neon+dotprod"),
 ];
 
 /// Every target a test can run in this process: see [`runnable_on`].
@@ -577,7 +585,7 @@ mod tests {
             (Isa::Avx512, &["gfni"], "avx512+gfni"),
             (Isa::Avx512, &["avx512vpopcntdq"], "avx512+vpopcntdq"),
             (Isa::Avx2, &["avx512vpopcntdq"], "avx2"),
-            (Isa::Neon, &all, "neon"),
+            (Isa::Neon, &all, "neon+dotprod"),
         ] {
             let host = tier.with_features(|row| reported.contains(&row.cpuid.name));
             assert_eq!(host.to_string(), has, "{tier:?} reporting {reported:?}");

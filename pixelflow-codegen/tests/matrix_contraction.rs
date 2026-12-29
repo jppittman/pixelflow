@@ -236,3 +236,173 @@ fn procedural_matmul_composes_without_a_buffer() {
         }
     }
 }
+
+#[test]
+fn byte_dot_product_contractions_match_exact_arithmetic() {
+    use pixelflow_ir::contraction::{Domain, DotSigned, DotUnsigned, DotUnsignedSigned};
+    use pixelflow_ir::{Bits, Kernel, LatticeShape};
+
+    let a_word: u32 = 0xFF80_7F01;
+    let b_word: u32 = 0xFE81_80FF;
+    let inner = 7u32;
+
+    let domain = Domain {
+        shape: LatticeShape::POINT,
+        inner,
+    };
+    let lhs = |_: &Kernel| Bits::constant(a_word);
+    let rhs = |_: &Kernel| Bits::constant(b_word);
+
+    fn run<A: pixelflow_ir::contraction::Algebra>(c: &Contraction<A>) -> i32 {
+        let linked = jit_cache::compile_contraction(c).unwrap();
+        let origin = [0f32; 2];
+        let ctx = [origin.as_ptr(), origin.as_ptr()];
+        let mut out = [0f32; 1];
+        // SAFETY: no parameters, two origin values, 1x1 point output.
+        unsafe {
+            linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
+        }
+        out[0].to_bits() as i32
+    }
+
+    let signed_term: i32 = a_word
+        .to_le_bytes()
+        .into_iter()
+        .zip(b_word.to_le_bytes())
+        .map(|(a, b)| i32::from(a as i8) * i32::from(b as i8))
+        .sum();
+    let unsigned_term: i32 = a_word
+        .to_le_bytes()
+        .into_iter()
+        .zip(b_word.to_le_bytes())
+        .map(|(a, b)| i32::from(a) * i32::from(b))
+        .sum();
+    let mixed_term: i32 = a_word
+        .to_le_bytes()
+        .into_iter()
+        .zip(b_word.to_le_bytes())
+        .map(|(a, b)| i32::from(a) * i32::from(b as i8))
+        .sum();
+
+    assert_eq!(
+        run(&Contraction::<DotSigned>::contract(domain, lhs, rhs)),
+        signed_term.wrapping_mul(inner as i32)
+    );
+    assert_eq!(
+        run(&Contraction::<DotUnsigned>::contract(domain, lhs, rhs)),
+        unsigned_term.wrapping_mul(inner as i32)
+    );
+    assert_eq!(
+        run(&Contraction::<DotUnsignedSigned>::contract(
+            domain, lhs, rhs
+        )),
+        mixed_term.wrapping_mul(inner as i32)
+    );
+}
+
+#[test]
+fn packed_bytes_matmul_handles_arbitrary_odd_shapes_for_all_three_algebras() {
+    use pixelflow_ir::contraction::{DotSigned, DotUnsigned, DotUnsignedSigned};
+
+    // Odd/prime dimensions (13 × 17 packed words = 68 bytes inner dim × 19 cols)
+    // exercise both SIMD width tails and contraction group epilogues.
+    const M: usize = 13;
+    const K: usize = 17;
+    const N: usize = 19;
+
+    let a = BufferDecl {
+        id: BufferIdentity::mint(),
+        width: K as u32,
+        height: M as u32,
+    };
+    let b = BufferDecl {
+        id: BufferIdentity::mint(),
+        width: N as u32,
+        height: K as u32,
+    };
+    let mut seed = 0x517cc1b7u32;
+    let mut fill = |len: usize| -> Vec<f32> {
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                f32::from_bits(seed)
+            })
+            .collect()
+    };
+    let left = fill(M * K);
+    let right = fill(K * N);
+
+    fn run_buf<A>(
+        c: &Contraction<A>,
+        a: BufferDecl,
+        b: BufferDecl,
+        left: &[f32],
+        right: &[f32],
+    ) -> Vec<i32>
+    where
+        A: pixelflow_ir::contraction::Algebra,
+    {
+        let linked = jit_cache::compile_contraction(c).unwrap();
+        let mut ctx: Vec<_> = linked
+            .buffers
+            .iter()
+            .map(|d| {
+                if d.id == a.id {
+                    left.as_ptr()
+                } else {
+                    assert_eq!(d.id, b.id);
+                    right.as_ptr()
+                }
+            })
+            .collect();
+        let origin = [0f32; 2];
+        ctx.extend([origin.as_ptr(), origin.as_ptr()]);
+        let mut out = vec![0f32; M * N];
+        // SAFETY: complete input buffers, no uniforms, two origin values, M rows of N words.
+        unsafe {
+            linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), N);
+        }
+        out.into_iter().map(|v| v.to_bits() as i32).collect()
+    }
+
+    let got_s = run_buf(
+        &Contraction::<DotSigned>::packed_bytes(a, b).unwrap(),
+        a,
+        b,
+        &left,
+        &right,
+    );
+    let got_u = run_buf(
+        &Contraction::<DotUnsigned>::packed_bytes(a, b).unwrap(),
+        a,
+        b,
+        &left,
+        &right,
+    );
+    let got_us = run_buf(
+        &Contraction::<DotUnsignedSigned>::packed_bytes(a, b).unwrap(),
+        a,
+        b,
+        &left,
+        &right,
+    );
+
+    for i in 0..M {
+        for j in 0..N {
+            let (mut exp_s, mut exp_u, mut exp_us) = (0i32, 0i32, 0i32);
+            for k in 0..K {
+                let aw = left[i * K + k].to_bits().to_le_bytes();
+                let bw = right[k * N + j].to_bits().to_le_bytes();
+                for lane in 0..4 {
+                    exp_s =
+                        exp_s.wrapping_add(i32::from(aw[lane] as i8) * i32::from(bw[lane] as i8));
+                    exp_u = exp_u.wrapping_add(i32::from(aw[lane]) * i32::from(bw[lane]));
+                    exp_us = exp_us.wrapping_add(i32::from(aw[lane]) * i32::from(bw[lane] as i8));
+                }
+            }
+            assert_eq!(got_s[i * N + j], exp_s, "DotSigned at ({i},{j})");
+            assert_eq!(got_u[i * N + j], exp_u, "DotUnsigned at ({i},{j})");
+            assert_eq!(got_us[i * N + j], exp_us, "DotUnsignedSigned at ({i},{j})");
+        }
+    }
+}

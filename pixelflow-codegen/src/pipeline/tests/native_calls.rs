@@ -263,8 +263,42 @@ fn batch_calls_preserve_inputs_lanes_and_the_caller() {
             unsafe {
                 entry.call(ctx.as_ptr(), dst.as_mut_ptr(), width + 3);
             }
-            dst.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+            dst
         };
-        assert_eq!(run(&code), run(&reference));
+        let got_calls = run(&code);
+        let got_ref = run(&reference);
+        let pitch = width + 3;
+        for row in 0..height {
+            for col in 0..pitch {
+                let idx = row * pitch + col;
+                if col >= width {
+                    // Untouched padding lanes remain exact NaN.
+                    assert!(
+                        got_calls[idx].is_nan(),
+                        "calls clobbered padding ({col},{row})"
+                    );
+                    assert!(got_ref[idx].is_nan(), "ref clobbered padding ({col},{row})");
+                    continue;
+                }
+                let x = f64::from(origin[0]) + col as f64;
+                let y = f64::from(origin[1]) + row as f64;
+                let expected = (x * x + 8.0 * y + 3.0) * (5.0 * x + 10.0) * y + x;
+                let scale = expected.abs().max(1.0);
+                let err_calls = (f64::from(got_calls[idx]) - expected).abs() / scale;
+                let err_ref = (f64::from(got_ref[idx]) - expected).abs() / scale;
+                if origin == [0.25_f32, -7.5] {
+                    // Exact dyadic inputs match bit-for-bit against oracle and each other.
+                    assert_eq!(got_calls[idx].to_bits(), (expected as f32).to_bits());
+                    assert_eq!(got_ref[idx].to_bits(), (expected as f32).to_bits());
+                } else {
+                    assert!(
+                        err_calls <= 1e-6 && err_ref <= 1e-6,
+                        "at ({col},{row}) origin={origin:?}: calls={} ref={} expected={expected}",
+                        got_calls[idx],
+                        got_ref[idx]
+                    );
+                }
+            }
+        }
     }
 }

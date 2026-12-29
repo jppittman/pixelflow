@@ -816,6 +816,7 @@ impl Selection for Simd<'_> {
             }
             LaneOp::Uniform { base, element } => c.uniform(self.abi, base, element)?,
             LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
+            LaneOp::Dot(..) => crate::selection::not_native("a byte dot product"),
             LaneOp::MatrixRows { .. }
             | LaneOp::MatrixProduct { .. }
             | LaneOp::LanewiseMatrixProduct { .. } => {

@@ -6,9 +6,8 @@
 //!
 //! **It does not promise `f32` bit identity, and cannot**: AGENTS.md's
 //! platform-divergence table is explicit that `MulAdd` is one rounding with
-//! hardware FMA and two without, `Recip`/`Rsqrt` are estimates that differ
-//! *between ISA levels of the same machine*, and `Round` ties away from zero
-//! on aarch64 where x86 ties to even. Glyph coverage is computed through
+//! hardware FMA and two without, and `Recip`/`Rsqrt` are estimates that differ
+//! *between ISA levels of the same machine*. Glyph coverage is computed through
 //! exactly that arithmetic (each pixel's closed-form area: square roots,
 //! divides, fused products), so a bit-exact hash of the raw `f32` buffer is
 //! architecture-dependent by construction, and asserting it is stable

@@ -146,7 +146,7 @@ mod types;
 
 pub(crate) use def::{
     Callable, ClosureEntry, ConstItem, EnumId, EnumItem, FnItem, KernelDef, NumberId, NumberItem,
-    Param, RecordField, RecordId, RecordItem, Role, Variant,
+    Param, RecordField, RecordId, RecordItem, RefinementItem, Role, Variant,
 };
 pub(crate) use expr::{
     Arity, Arm, BinaryExpr, BinaryOp, BlockExpr, CallExpr, CastExpr, ClampExpr, Expr, FieldExpr,

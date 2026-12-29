@@ -220,7 +220,12 @@ const MACRO: usize = super::super::rule_order::NUMERIC_FIRST_ORDER.len();
 const RUNTIME: usize = 68;
 const FULL: usize = 69;
 const PRODUCT: usize = FULL + 1;
-const EXTRA_RULES: &[&str] = &["neg-fma-fusion"];
+const EXTRA_RULES: &[&str] = &[
+    "neg-fma-fusion",
+    "prune-proven-compare",
+    "prune-constant-if",
+    "factor-decomposition",
+];
 const COLUMNS: usize = PRODUCT + LAWS.len() + EXTRA_RULES.len();
 
 fn names() -> impl Iterator<Item = &'static str> {

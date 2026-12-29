@@ -201,8 +201,8 @@ and `Test on macos-latest` (arm64) runs the tests that were SSE2-gated before
 — `dwrt_compiles_to_analytic_derivative`, the deep-spill frame, the
 builtin-vs-scalar sweeps, `lowering_tests`, `sched` — on NEON. They test the
 shared driver, not an encoding, and their inputs avoid every row of CLAUDE.md's
-divergence table (the one `Round` tie, `1.5`, rounds to `2` under both
-ties-even and ties-away).
+divergence table. (`Round` was a row of it when this was written: aarch64
+rounded ties away. Every target rounds them to even now.)
 
 ## 7. The follow-up: delete the SSE2 driver — done
 
