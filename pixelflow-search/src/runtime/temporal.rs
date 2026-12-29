@@ -241,7 +241,7 @@ impl<'a> Repeated<'a> {
 }
 
 impl CostFunction for Repeated<'_> {
-    fn node_cost(&self, node: crate::egraph::CostNode<'_>) -> usize {
+    fn node_cost(&self, node: crate::egraph::CostNode<'_>) -> u64 {
         let dependencies = node
             .0
             .children_slice()
@@ -249,7 +249,7 @@ impl CostFunction for Repeated<'_> {
             .fold(Support::Fixed, |s, &c| {
                 s.join(self.support[self.graph.find(c).index()])
             });
-        let work = self.model.costs.node_cost(node) as u128;
+        let work = u128::from(self.model.costs.node_cost(node));
         let mut inputs = repeat::Inputs::default();
         match dependencies {
             Support::Fixed => inputs.fixed = work,
@@ -267,7 +267,7 @@ impl CostFunction for Repeated<'_> {
             local.row(site, repeat::COLUMNS, self.model.temporal.repeat.row()),
         );
         // The DP represents a prohibitive cost by its largest word.
-        score.min(usize::MAX as u128) as usize
+        u64::try_from(score).unwrap_or(u64::MAX)
     }
 
     fn extraction(&self) -> &Extraction {

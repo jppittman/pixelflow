@@ -18,7 +18,7 @@ use crate::runtime::tiles::invocation::LinkOracle;
 
 pub(crate) struct Prices<'o> {
     pub(crate) base: CostModel,
-    pub(crate) calls: BTreeMap<KernelKey, usize>,
+    pub(crate) calls: BTreeMap<KernelKey, u64>,
     pub(crate) oracle: Option<&'o dyn LinkOracle>,
 }
 impl CostFunction for Prices<'_> {
@@ -30,7 +30,7 @@ impl CostFunction for Prices<'_> {
         self.base.extraction()
     }
 
-    fn node_cost(&self, node: CostNode<'_>) -> usize {
+    fn node_cost(&self, node: CostNode<'_>) -> u64 {
         match node.0 {
             ENode::Ref { key } => {
                 if let Some(&price) = self.calls.get(key) {
@@ -336,8 +336,8 @@ impl Applications<'_> {
                 // by using already integrated lattice prices, even for one unit.
                 let common = body.min(read);
                 let residual = |v: i128| {
-                    usize::try_from(v.checked_sub(common).expect("storage delta overflow"))
-                        .expect("storage price exceeds usize")
+                    u64::try_from(v.checked_sub(common).expect("storage delta overflow"))
+                        .expect("storage price exceeds u64")
                 };
                 *charges.calls.get_mut(&s.key).expect("missing direct price") = residual(body);
                 assert!(
@@ -411,7 +411,7 @@ impl Applications<'_> {
 // floor, bounds and a linear address. Ask the ordinary IR lowering for
 // that work. Stop at operands already priced by the shared extractor.
 // Keep RawGather on the backend side of the vocabulary boundary.
-fn physical_read(read: Term<'_>, shape: LatticeShape, model: &SearchModel) -> usize {
+fn physical_read(read: Term<'_>, shape: LatticeShape, model: &SearchModel) -> u64 {
     let mut a = ExprArena::new();
     let id = a.splice_term(read);
     let root = pixelflow_ir::passes::expand_gather(&mut a, id);
@@ -435,7 +435,7 @@ fn physical_read(read: Term<'_>, shape: LatticeShape, model: &SearchModel) -> us
     let price = unit
         .checked_add(model.direct_residual_cost(address / visits))
         .expect("coordinate read price overflow");
-    usize::try_from(price).expect("coordinate read cost exceeds usize")
+    u64::try_from(price).expect("coordinate read cost exceeds u64")
 }
 
 /// Per-frame work and latency of a physical read. Work already includes
@@ -444,15 +444,15 @@ fn physical_read(read: Term<'_>, shape: LatticeShape, model: &SearchModel) -> us
 struct Physical<'a> {
     shape: LatticeShape,
     model: &'a SearchModel,
-    reads: BTreeMap<KernelKey, (u64, i128, usize)>,
+    reads: BTreeMap<KernelKey, (u64, i128, u64)>,
     pinned: BTreeMap<KernelKey, (u64, i128)>,
     // Each buffer is one shared setup. A gather owns only its local read,
     // leaving all its operand work visible to the ordinary DAG extractor.
     tables: BTreeMap<BufferDecl, (u64, i128)>,
-    physical_ops: BTreeMap<ENode, usize>,
+    physical_ops: BTreeMap<ENode, u64>,
     // Private to this graph. The exact arm of a guarded projection must
     // never recursively select the projection itself.
-    fallback: BTreeMap<KernelKey, usize>,
+    fallback: BTreeMap<KernelKey, u64>,
 }
 impl<'a> Physical<'a> {
     fn new(model: &'a SearchModel, shape: LatticeShape) -> Self {
@@ -546,17 +546,17 @@ impl crate::runtime::tiles::FramePrices<'_> {
 }
 
 impl CostFunction for Physical<'_> {
-    fn node_cost(&self, node: CostNode<'_>) -> usize {
+    fn node_cost(&self, node: CostNode<'_>) -> u64 {
         match node.0 {
             ENode::Ref { key } if self.fallback.contains_key(key) => self.fallback[key],
             ENode::Ref { key } => self.reads[key].2,
             ENode::Buffer(decl) if self.tables.contains_key(decl) => 0,
             ENode::Op { .. } if self.physical_ops.contains_key(node.0) => self.physical_ops[node.0],
-            _ => usize::try_from(
+            _ => u64::try_from(
                 self.model
-                    .direct_residual_cost(self.model.costs.node_cost(node) as u128),
+                    .direct_residual_cost(u128::from(self.model.costs.node_cost(node))),
             )
-            .expect("direct physical price exceeds usize"),
+            .expect("direct physical price exceeds u64"),
         }
     }
     fn retained(&self, node: CostNode<'_>) -> (u64, i128) {
@@ -880,7 +880,7 @@ impl BoundGuard {
 
     /// Reduce only the private work of the exact arm by the guard estimate.
     /// The mask and taps already participate in shared physical pricing.
-    fn exact_price(&self, arena: &ExprArena, model: &SearchModel) -> usize {
+    fn exact_price(&self, arena: &ExprArena, model: &SearchModel) -> u64 {
         let mask = arena.at(self.mask);
         let mut required = mask.dag().side_table(false);
         for node in mask.descendants() {
@@ -894,8 +894,8 @@ impl BoundGuard {
                 total.saturating_add(model.costs.cost(node.kind()) as u64)
             });
         let [yes, no] = self.order(0, cost);
-        usize::try_from(model.materialization_cost(Inputs {
-            residual: model.costs.extraction().arms(yes, no) as u128,
+        u64::try_from(model.materialization_cost(Inputs {
+            residual: u128::from(model.costs.extraction().arms(yes, no)),
             ..Inputs::default()
         }))
         .expect("exact arm price overflow")
@@ -1202,7 +1202,7 @@ pub(crate) fn frame(
                         });
                         taps.push((
                             if n == a.at(r) { reader } else { make(n) },
-                            usize::try_from(cost).expect("filtered read price overflow"),
+                            u64::try_from(cost).expect("filtered read price overflow"),
                         ));
                     }
                 }
@@ -1278,7 +1278,7 @@ pub(crate) fn frame(
             )
         };
         let integrated = u64::try_from(prior).expect("frame cost exceeds u64");
-        let local = usize::try_from(prior.div_ceil(visits)).expect("local latency exceeds usize");
+        let local = u64::try_from(prior.div_ceil(visits)).expect("local latency exceeds u64");
         // Canonical includes binding identities. This graph is local to
         // extraction and never resolves a scheduled name via KernelStore.
         let (key, choice) = match projection {
@@ -1681,6 +1681,35 @@ mod coordinate_storage_tests {
         let load = m.costs.cost(OpKind::RawGather);
         m.costs.set_cost(OpKind::RawGather, load + 11);
         assert_eq!(price(&m), base + 18, "one physical load per sample");
+    }
+
+    /// A stored read whose floor and load each cost 2³¹ is priced past 2³²,
+    /// exactly. Each op's price fits a 32-bit pointer and their sum does not,
+    /// so the price is held in 64 bits whatever the target's pointer is.
+    /// The `u64` annotations are the check a 64-bit host can make: a price
+    /// narrowed to `usize` again does not compile here.
+    #[test]
+    fn a_stored_reads_price_past_two_to_the_32_is_exact() {
+        const HALF: usize = 1 << 31;
+        let mut a = ExprArena::new();
+        let buf = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 190,
+            height: 1,
+        });
+        let x = a.push_var(0);
+        let zero = a.push_const(0.);
+        let g = a.push_gather(buf, x, zero);
+        let shape = LatticeShape::new([64, 64]);
+        let mut m = SearchModel::default();
+        let base: u64 = physical_read(a.term(g), shape, &m);
+        for op in [OpKind::Floor, OpKind::RawGather] {
+            let price = m.costs.cost(op);
+            m.costs.set_cost(op, price + HALF);
+        }
+        let dear: u64 = physical_read(a.term(g), shape, &m);
+        assert_eq!(dear, base + (1 << 32));
+        assert!(dear > u64::from(u32::MAX));
     }
 
     /// Two consumers use different axes of the same 8-entry function.

@@ -190,12 +190,11 @@ pub(crate) enum ScanStop {
     ApplicationBudget,
 }
 
-/// Why a [`Saturation::saturate_budgeted`] call stopped — an explicit stop
-/// reason instead of the `SaturationStats` proxy game every measurement
-/// harness had to play (`iterations < max_iters && classes <= cap` ≈
-/// "probably quiesced"; `pixelflow-pipeline/src/bin/guide_headroom.rs` names
-/// it as the one ambiguity that proxy can't resolve). Read off the loop that
-/// decides when to stop, never inferred from the counts afterwards.
+/// Why a [`Saturation::saturate_budgeted`] call stopped. Read off the loop
+/// that decides when to stop, never inferred from the counts afterwards:
+/// `iterations < max_iters && classes <= cap` does not imply quiescence,
+/// because a sweep can end with zero unions when the minted-id cap discarded
+/// every remaining action.
 /// Budget-only framing: none of these certify a fixpoint;
 /// [`SaturationStop::Quiesced`] is a diagnostic condition (one full rule
 /// sweep ran to completion and produced zero unions), never a closure claim.

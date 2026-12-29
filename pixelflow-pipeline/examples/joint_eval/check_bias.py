@@ -7,7 +7,7 @@ from statistics import median, geometric_mean
 import sys
 
 from attention_audit import edits
-from compare import FILES, digest, require
+from compare import FILES, digest, require, require_stop
 
 
 def read(path):
@@ -38,8 +38,9 @@ def audit(primary, folder):
             for m in range(4):
                 root = folder / f"{idx}-{b}-{m}"
                 t = read(root / "run.json")
-                require(t["extent"] == [64, 64] and t["limits"] == endpoint["limits"]
-                        and t["stop"] != "Timeout", "incorrect limits")
+                require(t["extent"] == [64, 64] and t["limits"] == endpoint["limits"],
+                        "incorrect limits")
+                require_stop(t["stop"])
                 choices = set(endpoint["choices"]) ^ {r for i, r in enumerate((x, y))
                                                        if not m & (1 << i)}
                 require(set(t["choices"]) == choices, "changed wrong row")

@@ -806,7 +806,7 @@ impl Selection {
     ) -> (ChoiceCost, W, W) {
         let egraph = problem.egraph();
         let mut tree: Vec<W> = Vec::with_capacity(self.len());
-        let mut cp: Vec<usize> = Vec::with_capacity(self.len());
+        let mut cp: Vec<u64> = Vec::with_capacity(self.len());
         let mut variance: Vec<Variance> = Vec::with_capacity(self.len());
         let mut owns: Vec<W> = Vec::with_capacity(self.len());
         let mut shapes: Vec<Scoped> = Vec::with_capacity(self.len());
@@ -1052,7 +1052,7 @@ pub struct ExtractedDAG {
     /// chosen DAG in unweighted op-cost units (matching
     /// [`CostModel::critical_path_cost`](super::cost::CostModel::critical_path_cost)).
     /// The default secondary member row favors shorter paths at equal work.
-    pub critical_path: usize,
+    pub critical_path: u64,
 
     /// Which objective the term came from, and what the
     /// sharing-aware pass cost to find out. A number quoted from this struct
@@ -1275,7 +1275,7 @@ pub struct ChoiceCost {
     /// Exact max-plus critical-path latency through the chosen DAG, in
     /// unweighted op-cost units (matching
     /// [`CostModel::critical_path_cost`](super::cost::CostModel::critical_path_cost)).
-    pub critical_path: usize,
+    pub critical_path: u64,
 }
 
 impl ChoiceCost {
@@ -1731,7 +1731,7 @@ fn node_prices(
     costs: &impl CostFunction,
     (graph, node): (&FrozenGraph, &ENode),
     (variance, weight): (Variance, u64),
-) -> (u64, usize) {
+) -> (u64, u64) {
     Frequency {
         variance,
         evaluations: weight,
@@ -1753,7 +1753,7 @@ impl Frequency {
         costs: &impl CostFunction,
         node: &ENode,
         local: impl FnOnce() -> decision::focus::Local,
-    ) -> (u64, usize) {
+    ) -> (u64, u64) {
         let unit = costs.node_cost(CostNode(node));
         if let Some((work, _)) = costs.integrated(CostNode(node)) {
             return (work, unit);
@@ -1762,14 +1762,10 @@ impl Frequency {
             .extraction()
             .own((local(), node), self.variance, (unit, self.evaluations));
         let latency = match node {
-            ENode::Reduce { header, .. } => {
-                let combines =
-                    usize::try_from(costs.trips(*header).saturating_sub(1)).unwrap_or(usize::MAX);
-                match combines {
-                    0 => 0,
-                    n => unit / n,
-                }
-            }
+            ENode::Reduce { header, .. } => match costs.trips(*header).saturating_sub(1) {
+                0 => 0,
+                n => unit / n,
+            },
             _ => unit,
         };
         (work, latency)
@@ -1850,7 +1846,7 @@ fn below<W: Work>(
 /// - Plain ops and `If`: maximum critical path across all operands (`0` for leaves).
 /// - `Reduce`: `cp(body) + max(cp(bounds))`, matching
 ///   [`CostModel::critical_path_cost`](super::cost::CostModel::critical_path_cost).
-fn critical_path_below(node: &ENode, mut operand: impl Iterator<Item = usize>) -> usize {
+fn critical_path_below(node: &ENode, mut operand: impl Iterator<Item = u64>) -> u64 {
     match node {
         ENode::Reduce { .. } => {
             let body = operand.next().expect("a fold has a body");
@@ -1930,7 +1926,7 @@ impl<'a, C: CostFunction, T, R> Dp<'a, C, T, R> {
 /// Physical measurements of a candidate, before ranking.
 struct Estimate<W> {
     cost: W,
-    critical_path: usize,
+    critical_path: u64,
     own: W,
     var: Variance,
     evaluations: u64,
@@ -2143,7 +2139,7 @@ pub(crate) struct Priced<W = u64> {
     /// The candidate's DP cost.
     pub(crate) cost: W,
     /// Max-plus critical-path latency through this candidate's chosen sub-DAG.
-    pub(crate) critical_path: usize,
+    pub(crate) critical_path: u64,
     /// Its weighted own cost.
     pub(crate) own: W,
     /// Its variance, [`node_variance`] over its children's chosen forms.
@@ -2375,7 +2371,7 @@ pub(crate) struct DpOutcome {
     pub(crate) selection: Selection,
     pub(crate) root_cost: u64,
     root_adjustment: i128,
-    pub(crate) root_critical_path: usize,
+    pub(crate) root_critical_path: u64,
 }
 
 /// The pre-#1116 DP: cheapest node per class where a child costs its whole
@@ -2409,7 +2405,7 @@ struct PricerState<'a, 'c, C, T, R> {
     problem: Problem<'a>,
     dp: &'a mut Dp<'c, C, T, R>,
     /// The settled critical-path latency of each live class.
-    critical_path: LiveTable<Option<usize>>,
+    critical_path: LiveTable<Option<u64>>,
     /// By e-class id, the table `node_variance` reads. Carried in the same DP
     /// as the cost because the two determine each other: a child's variance
     /// sets its parent's weight, and a parent's weight is part of what makes
@@ -2459,7 +2455,7 @@ impl<'a, 'c, C: CostFunction, T: TieBreak, R: StageRecorder> PricerState<'a, 'c,
         candidate: Candidate,
         node: &ENode,
         form: &ENode,
-    ) -> (W, usize, Variance, u64) {
+    ) -> (W, u64, Variance, u64) {
         let egraph = self.problem.egraph();
         let var = node_variance(egraph, node, &self.var, candidate.class());
         let evaluations = self.dp.costs.evaluations(self.dp.shape, var);
@@ -2507,7 +2503,7 @@ impl<'a, 'c, C: CostFunction, T: TieBreak, R: StageRecorder> PricerState<'a, 'c,
         self.chosen[class.index()]
     }
 
-    fn critical_path(&self, id: Live) -> usize {
+    fn critical_path(&self, id: Live) -> u64 {
         self.critical_path[id].expect("priced operand")
     }
 
@@ -2521,7 +2517,7 @@ impl<'a, 'c, C: CostFunction, T: TieBreak, R: StageRecorder> PricerState<'a, 'c,
         }
     }
 
-    fn set_facts(&mut self, id: Live, critical_path: usize, var: Variance) {
+    fn set_facts(&mut self, id: Live, critical_path: u64, var: Variance) {
         self.critical_path[id] = Some(critical_path);
         self.var[self.problem.graph().class(id).index()] = var;
     }
@@ -3758,7 +3754,7 @@ mod tests {
         let binder = Binder::from_slot(0).expect("a live binder");
         let fold = Fold::new(Monoid::SUM, binder);
         let costs = CostModel::latency_prior();
-        let body_cost = costs.cost(OpKind::Sub) + costs.cost(OpKind::Abs);
+        let body_cost = (costs.cost(OpKind::Sub) + costs.cost(OpKind::Abs)) as u64;
         // The node's own share of the fold over 40 trips: its header is all
         // the price reads, so any class stands in for the body.
         let own_share = costs.node_op_cost(&ENode::reduce(
@@ -3818,15 +3814,12 @@ mod tests {
                     "shared" => whole,
                     _ => own_share,
                 };
-                assert_eq!(
-                    own, expected_own as u64,
-                    "{objective}: the combiner chain over 40"
-                );
-                assert_eq!(cost, whole as u64, "{objective}: the body 40 times");
+                assert_eq!(own, expected_own, "{objective}: the combiner chain over 40");
+                assert_eq!(cost, whole, "{objective}: the body 40 times");
             }
         }
         let dag = extract_dag(&egraph, class, &costs);
-        assert_eq!(dag.total_cost, whole as u64);
+        assert_eq!(dag.total_cost, whole);
         let audit = dag.report.audit;
         assert_eq!(
             audit.signed_error(dag.cost()),
@@ -3835,7 +3828,7 @@ mod tests {
         );
 
         let (alone, value, _) = value_twin_only();
-        assert_eq!(extract_dag(&alone, value, &costs).total_cost, whole as u64);
+        assert_eq!(extract_dag(&alone, value, &costs).total_cost, whole);
 
         // The arena holds the twin the price was read off: `embed` reads the
         // chosen literal into the fold.
@@ -3858,7 +3851,7 @@ mod tests {
         let binder = Binder::from_slot(0).expect("a live binder");
         let fold = Fold::new(Monoid::SUM, binder);
         let costs = CostModel::latency_prior();
-        let body_cost = costs.cost(OpKind::Sub) + costs.cost(OpKind::Abs);
+        let body_cost = (costs.cost(OpKind::Sub) + costs.cost(OpKind::Abs)) as u64;
         // The fold over as many trips as the estimate: its header is all
         // `node_op_cost` reads, so any class stands in for the body.
         let estimated = ENode::reduce(
@@ -3867,7 +3860,7 @@ mod tests {
             Bound::Lit(DEFAULT_UNKNOWN_TRIPS),
             EClassId::from_index(0),
         );
-        let whole = costs.node_op_cost(&estimated) + DEFAULT_UNKNOWN_TRIPS as usize * body_cost;
+        let whole = costs.node_op_cost(&estimated) + DEFAULT_UNKNOWN_TRIPS * body_cost;
 
         for bound in [Lit::Real(2.5), Lit::Real(16_777_218.0), Lit::Mask(true)] {
             let mut egraph = EGraph::new();
@@ -3884,7 +3877,7 @@ mod tests {
             ));
             assert_eq!(
                 extract_dag(&egraph, class, &costs).total_cost,
-                (whole) as u64,
+                (whole),
                 "{bound:?} names no count"
             );
         }
@@ -4119,7 +4112,7 @@ mod tests {
 
                 assert_eq!(
                     dag.critical_path,
-                    2 * op_cost,
+                    2 * op_cost as u64,
                     "{op:?} at {shape:?}: balanced tree has critical path 2 * {op_cost}, not 3 * {op_cost}"
                 );
                 assert_eq!(
@@ -4511,7 +4504,7 @@ mod tests {
     struct VarAboveTwoNegs;
 
     impl CostFunction for VarAboveTwoNegs {
-        fn node_cost(&self, node: CostNode<'_>) -> usize {
+        fn node_cost(&self, node: CostNode<'_>) -> u64 {
             match node.0 {
                 ENode::Partition { .. }
                 | ENode::Collect { .. }
@@ -4535,7 +4528,7 @@ mod tests {
         }
     }
 
-    const VAR_ABOVE_TWO_NEGS: usize = 100;
+    const VAR_ABOVE_TWO_NEGS: u64 = 100;
 
     /// The cyclic-capable graph (`neg(neg(x)) = x`) is the one shape a map
     /// can go wrong on, and with `Var` dearer than the pair of `Neg`s the
@@ -4551,8 +4544,8 @@ mod tests {
             .expect("merged class holds Var(0)");
         let dag = extract_dag(&egraph, merged, &VarAboveTwoNegs);
         assert_eq!(dag.choices[egraph.find(merged).index()], Some(var_idx));
-        assert_eq!(dag.total_cost, VAR_ABOVE_TWO_NEGS as u64);
-        assert_eq!(dag.dag_cost, VAR_ABOVE_TWO_NEGS as u64);
+        assert_eq!(dag.total_cost, VAR_ABOVE_TWO_NEGS);
+        assert_eq!(dag.dag_cost, VAR_ABOVE_TWO_NEGS);
         let (arena, root) = dag.to_arena(egraph.as_frozen());
         assert!(matches!(*arena.at(root), pixelflow_ir::ExprData::Var(_)));
     }
@@ -5068,7 +5061,7 @@ mod tests {
             )
             .then_some((u64::MAX / 2, 0))
         }
-        fn node_cost(&self, node: CostNode<'_>) -> usize {
+        fn node_cost(&self, node: CostNode<'_>) -> u64 {
             match node.0 {
                 ENode::Partition { .. }
                 | ENode::Collect { .. }
@@ -5078,7 +5071,7 @@ mod tests {
                 | ENode::Extent(_) => {
                     unreachable!("a collection cannot occur inside a scalar expression")
                 }
-                ENode::Op { op, .. } if *op == pixelflow_ir::OpKind::Sin => usize::MAX / 2,
+                ENode::Op { op, .. } if *op == pixelflow_ir::OpKind::Sin => u64::MAX / 2,
                 ENode::Op { .. }
                 | ENode::Shift { .. }
                 | ENode::Derivative { .. }
@@ -5504,7 +5497,7 @@ mod tests {
             fn integrated(&self, _: CostNode<'_>) -> Option<(u64, i128)> {
                 Some((u64::MAX / 2, 0))
             }
-            fn node_cost(&self, _: CostNode<'_>) -> usize {
+            fn node_cost(&self, _: CostNode<'_>) -> u64 {
                 1
             }
         }
@@ -5682,9 +5675,9 @@ mod tests {
         ));
         let pieces = FoldPieces {
             header,
-            body: costs.cost(OpKind::Sub) + costs.cost(OpKind::Abs),
-            sin: costs.cost(OpKind::Sin),
-            add: costs.cost(OpKind::Add),
+            body: (costs.cost(OpKind::Sub) + costs.cost(OpKind::Abs)) as u64,
+            sin: costs.cost(OpKind::Sin) as u64,
+            add: costs.cost(OpKind::Add) as u64,
         };
         (egraph, root, pieces)
     }
@@ -5696,10 +5689,10 @@ mod tests {
     }
 
     struct FoldPieces {
-        header: usize,
-        body: usize,
-        sin: usize,
-        add: usize,
+        header: u64,
+        body: u64,
+        sin: u64,
+        add: u64,
     }
 
     /// **A fold's work is in the DAG price.** The DAG column used to sum each
@@ -5712,8 +5705,8 @@ mod tests {
         let costs = CostModel::latency_prior();
         let (egraph, root, p) = fold_beside_its_subterm(Reader::FoldOnly);
         let dag = extract_dag(&egraph, root, &costs);
-        assert_eq!(dag.dag_cost, (p.header + p.sin + 40 * p.body) as u64);
-        assert_eq!(dag.total_cost, (p.header + 40 * (p.sin + p.body)) as u64);
+        assert_eq!(dag.dag_cost, (p.header + p.sin + 40 * p.body));
+        assert_eq!(dag.total_cost, (p.header + 40 * (p.sin + p.body)));
     }
 
     /// A second reader of the hoisted sine adds no cost to the DAG.
@@ -5726,12 +5719,12 @@ mod tests {
         for shape in [LatticeShape::POINT] {
             let (tree, shared) = extract_dag_objectives(&egraph, root, &costs, shape);
             for (label, dag) in [("tree arm", &tree), ("shared arm", &shared)] {
-                assert_eq!(dag.dag_cost, expected as u64, "{label}");
-                assert_eq!(dag.total_cost, tree_cost as u64, "{label}");
+                assert_eq!(dag.dag_cost, expected, "{label}");
+                assert_eq!(dag.total_cost, tree_cost, "{label}");
                 let audit = dag.report.audit;
                 assert_eq!(audit.claimed, audit.scale.of(dag.cost()), "{label}");
             }
-            assert_eq!(shared.report.audit.claimed, expected as u64);
+            assert_eq!(shared.report.audit.claimed, expected);
         }
     }
 
@@ -5751,9 +5744,9 @@ mod tests {
             let sum = g.add(ENode::apply(OpKind::Add, &[i, sub]));
             let root = g.add(ENode::reduce(outer, Bound::Lit(0), Bound::Lit(3), sum));
             g.rebuild();
-            let add = prices.cost(OpKind::Add);
-            let mul = prices.cost(OpKind::Mul);
-            let sine = prices.cost(OpKind::Sin);
+            let add = prices.cost(OpKind::Add) as u64;
+            let mul = prices.cost(OpKind::Mul) as u64;
+            let sine = prices.cost(OpKind::Sin) as u64;
             let expected = if inner_slot == 0 {
                 // Shadowing closes the entire inner fold.
                 prices.fold_cost(outer, 3, add) + prices.fold_cost(inner, 5, sine + mul)
@@ -5762,7 +5755,7 @@ mod tests {
                 prices.fold_cost(outer, 3, add + sine + prices.fold_cost(inner, 5, mul))
             };
             let dag = extract_dag_shared_arm(&g, root, &prices, LatticeShape::POINT);
-            assert_eq!(dag.dag_cost, expected as u64);
+            assert_eq!(dag.dag_cost, expected);
         }
     }
 
@@ -5784,10 +5777,10 @@ mod tests {
         graph.rebuild();
         let shape = LatticeShape::new([9, 7]);
         let dag = extract_dag_shared_arm(&graph, root, &costs, shape);
-        let step = costs.cost(OpKind::Add) + costs.cost(OpKind::Mul);
+        let step = (costs.cost(OpKind::Add) + costs.cost(OpKind::Mul)) as u64;
         assert_eq!(
             dag.dag_cost,
-            (7 * 17 + 9 * 7 * costs.fold_cost(fold, 8, step)) as u64,
+            7 * 17 + 9 * 7 * costs.fold_cost(fold, 8, step),
         );
     }
 
