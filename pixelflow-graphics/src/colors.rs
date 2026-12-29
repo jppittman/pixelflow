@@ -1,5 +1,26 @@
 //! Continuous color fields and their pullbacks. The final color cube
 //! quantizes logical RGBA into the selected pixel format exactly once.
+//!
+//! A function over a named refinement takes that type and nothing looser.
+//! [`channel_from_byte`] asks for a [`Byte`]:
+//!
+//! ```
+//! use pixelflow_graphics::colors::{Byte, channel_from_byte};
+//! let _channel = channel_from_byte(Byte::of(128));
+//! ```
+//!
+//! and a raw `u8`, which carries no such evidence, does not compile, nor does
+//! a [`Channel`], a different refinement:
+//!
+//! ```compile_fail
+//! use pixelflow_graphics::colors::channel_from_byte;
+//! let _channel = channel_from_byte(128u8);
+//! ```
+//!
+//! ```compile_fail
+//! use pixelflow_graphics::colors::{Channel, channel_from_byte};
+//! let _channel = channel_from_byte(Channel::of(0.5));
+//! ```
 use crate::render::Pixel;
 use pixelflow_core::{DiscreteManifold, Kernel, KernelFn};
 use pixelflow_ir::Bits;
