@@ -586,6 +586,11 @@ impl EGraph {
 
     /// Narrow `class`'s proven [`Enclosure`] with an external fact (e.g. a
     /// declared input domain and error bound).
+    ///
+    /// A test seam: production facts come from a uniform's `Admits`, read when
+    /// its node is added. A fact asserted here reaches only parents added
+    /// afterwards, so assert it before building on the class.
+    #[cfg(test)]
     pub fn assert_enclosure(&mut self, class: EClassId, fact: super::enclosure::Enclosure) {
         let root = self.graph.columns.root_mut(class);
         self.saturation.enclosure_fact[root] = self.saturation.enclosure_fact[root].intersect(fact);

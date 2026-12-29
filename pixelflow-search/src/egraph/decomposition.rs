@@ -24,6 +24,47 @@ use pixelflow_ir::{Lit, OpKind};
 /// Maximum number of canonical terms tracked in a [`Decomposition`].
 pub const MAX_TERMS: usize = 4;
 
+/// `a + b` where the sum is a finite `f64` with nothing rounded away, else
+/// `None` (Knuth's TwoSum: the residual is the exact rounding error).
+///
+/// A coefficient is a claim about the term's exact value, so one that was
+/// rounded is a wrong claim: `(2^60 + 1) - 2^60` must be 1 and not 0, or the
+/// term it weighs is dropped from a form that is then unioned with the class.
+fn exact_sum(a: f64, b: f64) -> Option<f64> {
+    let sum = a + b;
+    if !sum.is_finite() {
+        return None;
+    }
+    let virtual_b = sum - a;
+    let residual = (a - (sum - virtual_b)) + (b - virtual_b);
+    (residual == 0.0).then_some(sum)
+}
+
+/// `a * b` where the product is a finite `f64` with nothing rounded away,
+/// else `None` (the fused residual `a * b - p` is the exact rounding error).
+/// A product small enough that the residual could itself underflow is
+/// declined: zero there is no evidence.
+fn exact_product(a: f64, b: f64) -> Option<f64> {
+    /// Below this the residual of a product can underflow: `2^-960`.
+    const RESIDUAL_IS_EXACT_FROM: f64 = f64::from_bits((1023u64 - 960) << 52);
+    if a == 0.0 || b == 0.0 {
+        return Some(0.0);
+    }
+    let product = a * b;
+    if !product.is_finite() || product.abs() < RESIDUAL_IS_EXACT_FROM {
+        return None;
+    }
+    (a.mul_add(b, -product) == 0.0).then_some(product)
+}
+
+/// `weight` as the `f32` constant a plan can hold, or `None` where no `f32`
+/// is that value: a coefficient past `f32`'s range is not `inf`, and one
+/// between two `f32`s is neither of them.
+fn as_constant(weight: f64) -> Option<f32> {
+    let constant = weight as f32;
+    (f64::from(constant) == weight).then_some(constant)
+}
+
 /// One monomial key: either linear `(a, None)` or bilinear `(a, Some(b))` with
 /// `a <= b`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -149,21 +190,18 @@ impl Decomposition {
         let Self::Form { bias, terms, len } = self else {
             return Self::Unknown;
         };
-        let new_bias = bias * factor;
-        if !new_bias.is_finite() {
+        let Some(new_bias) = exact_product(bias, factor) else {
             return Self::Unknown;
-        }
+        };
         let mut out = [(Monomial::ZERO, 0.0); MAX_TERMS];
         let mut out_len = 0usize;
         for &(m, w) in &terms[..usize::from(len)] {
-            let nw = w * factor;
-            if !nw.is_finite() {
+            // Neither is zero, so an exact product is not either.
+            let Some(nw) = exact_product(w, factor) else {
                 return Self::Unknown;
-            }
-            if nw != 0.0 {
-                out[out_len] = (m, nw);
-                out_len += 1;
-            }
+            };
+            out[out_len] = (m, nw);
+            out_len += 1;
         }
         Self::Form {
             bias: new_bias,
@@ -190,10 +228,9 @@ impl Decomposition {
         else {
             return Self::Unknown;
         };
-        let bias = ba + bb;
-        if !bias.is_finite() {
+        let Some(bias) = exact_sum(ba, bb) else {
             return Self::Unknown;
-        }
+        };
         let mut out = [(Monomial::ZERO, 0.0); MAX_TERMS];
         let mut out_len = 0usize;
         let (mut i, mut j) = (0usize, 0usize);
@@ -208,15 +245,14 @@ impl Decomposition {
                 j += 1;
                 pair
             } else {
-                let sum = ta[i].1 + tb[j].1;
+                let Some(sum) = exact_sum(ta[i].1, tb[j].1) else {
+                    return Self::Unknown;
+                };
                 let m = ta[i].0;
                 i += 1;
                 j += 1;
                 (m, sum)
             };
-            if !weight.is_finite() {
-                return Self::Unknown;
-            }
             if weight == 0.0 {
                 continue;
             }
@@ -269,17 +305,17 @@ impl Decomposition {
         // Start with constant * linear parts: ba * other + bb * self - ba * bb.
         let mut acc = other.scale(ba).add_forms(self.scale(bb));
         if ba != 0.0 && bb != 0.0 {
-            acc = acc.add_forms(Self::constant(-(ba * bb)));
+            let Some(twice_counted) = exact_product(ba, bb) else {
+                return Self::Unknown;
+            };
+            acc = acc.add_forms(Self::constant(-twice_counted));
         }
         for &(ma, wa) in &ta[..na] {
             for &(mb, wb) in &tb[..nb] {
-                let w = wa * wb;
-                if !w.is_finite() {
+                // Neither weight is zero, so an exact product is not either.
+                let Some(w) = exact_product(wa, wb) else {
                     return Self::Unknown;
-                }
-                if w == 0.0 {
-                    continue;
-                }
+                };
                 let mut single = [(Monomial::ZERO, 0.0); MAX_TERMS];
                 single[0] = (Monomial::bilinear(ma.left, mb.left), w);
                 acc = acc.add_forms(Self::Form {
@@ -479,11 +515,11 @@ fn try_bilinear_cut(graph: &EGraph, bias: f64, terms: &[(Monomial, f64)]) -> Opt
         let mut sum: Option<HeadRef> = None;
         for &(res, w) in &residuals[..terms.len()] {
             let term = match res {
-                None => p.constant(w as f32),
+                None => p.constant(as_constant(w)?),
                 Some(c) if w == 1.0 => HeadRef::Class(c),
                 Some(c) if w == -1.0 => p.op(OpKind::Neg, vec![HeadRef::Class(c)]),
                 Some(c) => {
-                    let cw = p.constant(w as f32);
+                    let cw = p.constant(as_constant(w)?);
                     p.op(OpKind::Mul, vec![cw, HeadRef::Class(c)])
                 }
             };
@@ -583,6 +619,86 @@ mod tests {
             has_factored_mul,
             "expected X * Y + X to factor into X * (Y + 1)"
         );
+    }
+
+    /// The factored alternatives of `expr`: each `Mul(x, _)` in its class.
+    fn factored(g: &Saturation, expr: EClassId, x: EClassId) -> usize {
+        g.graph()
+            .nodes(g.find(expr))
+            .filter(|n| {
+                let ENode::Op {
+                    op: OpKind::Mul,
+                    children,
+                } = n
+                else {
+                    return false;
+                };
+                matches!(children.as_ref(), &[lhs, _] if g.find(lhs) == g.find(x))
+            })
+            .count()
+    }
+
+    fn saturated(g: &mut Saturation) {
+        let mut opt = Optimizer::production_with_rules(RuleSet::new(decomposition_rules()))
+            .budget(Budget::Applications(8));
+        opt.saturate_term(g);
+    }
+
+    /// A coefficient that cancels only after rounding is not zero: in
+    /// `((2^60·xy + xy) - 2^60·xy) + xz + x` the `xy` term weighs one. A form
+    /// that lost it would factor to `x·(1 + z)` and be unioned with the sum,
+    /// which is 3 and not 2 at `(1, 1, 1)`. An inexact step is `Unknown`.
+    #[test]
+    fn a_coefficient_that_would_round_away_leaves_the_class_unknown() {
+        let mut g = Saturation::over(RuleSet::new(decomposition_rules()));
+        let [x, y, z] = [0, 1, 2].map(|v| g.add(ENode::Var(v)));
+        let big = g.add(ENode::constant(2.0f32.powi(60)));
+        let xy = g.add(ENode::apply(OpKind::Mul, &[x, y]));
+        let xz = g.add(ENode::apply(OpKind::Mul, &[x, z]));
+        let big_xy = g.add(ENode::apply(OpKind::Mul, &[big, xy]));
+        let inflated = g.add(ENode::apply(OpKind::Add, &[big_xy, xy]));
+        let cancelled = g.add(ENode::apply(OpKind::Sub, &[inflated, big_xy]));
+        let with_xz = g.add(ENode::apply(OpKind::Add, &[cancelled, xz]));
+        let expr = g.add(ENode::apply(OpKind::Add, &[with_xz, x]));
+
+        assert_eq!(g.decomposition(inflated), Decomposition::Unknown);
+        assert_eq!(g.decomposition(expr), Decomposition::Unknown);
+        saturated(&mut g);
+        assert_eq!(factored(&g, expr, x), 0, "a term was dropped and factored");
+    }
+
+    /// A weight no `f32` holds is not emitted as the nearest one: `2^200`
+    /// is finite here and `inf` as a constant, which would make
+    /// `2^100·(2^100·x) + x·y` infinite at every `x`.
+    #[test]
+    fn a_weight_past_the_constants_range_is_not_factored() {
+        let mut g = Saturation::over(RuleSet::new(decomposition_rules()));
+        let [x, y] = [0, 1].map(|v| g.add(ENode::Var(v)));
+        let big = g.add(ENode::constant(2.0f32.powi(100)));
+        let scaled = g.add(ENode::apply(OpKind::Mul, &[big, x]));
+        let twice = g.add(ENode::apply(OpKind::Mul, &[scaled, big]));
+        let xy = g.add(ENode::apply(OpKind::Mul, &[x, y]));
+        let expr = g.add(ENode::apply(OpKind::Add, &[twice, xy]));
+
+        saturated(&mut g);
+        assert_eq!(factored(&g, expr, x), 0, "an infinite constant was planned");
+    }
+
+    #[test]
+    fn exact_arithmetic_declines_what_it_would_round() {
+        assert_eq!(exact_sum(2.0f64.powi(60), 1.0), Some(2.0f64.powi(60) + 1.0));
+        assert_eq!(exact_sum(2.0f64.powi(60), 2.0f64.powi(-60)), None);
+        assert_eq!(exact_sum(f64::MAX, f64::MAX), None);
+        assert_eq!(exact_product(3.0, 0.0), Some(0.0));
+        assert_eq!(
+            exact_product(2.0f64.powi(100), 2.0f64.powi(100)),
+            Some(2.0f64.powi(200))
+        );
+        assert_eq!(exact_product(2.0f64.powi(-600), 2.0f64.powi(-600)), None);
+        assert_eq!(exact_product(1.0 + f64::EPSILON, 1.0 + f64::EPSILON), None);
+        assert_eq!(as_constant(0.5), Some(0.5));
+        assert_eq!(as_constant(2.0f64.powi(200)), None);
+        assert_eq!(as_constant(1.0 + f64::EPSILON), None);
     }
 
     #[test]

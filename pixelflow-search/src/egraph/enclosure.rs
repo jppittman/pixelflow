@@ -281,6 +281,19 @@ impl Enclosure {
         }
     }
 
+    /// Sound transfer for `sin(a)` and `cos(a)`: `[-1, 1]` where the argument
+    /// is proven inside the functions' domain, and nothing otherwise. Outside
+    /// `|a| < TRIG_DOMAIN` both are NaN by contract, so an unbounded argument
+    /// has no ordered result and a comparison against it proves nothing.
+    #[must_use]
+    pub fn sine(self) -> Self {
+        let domain = f64::from(pixelflow_ir::passes::TRIG_DOMAIN);
+        if !self.is_finite_ordered() || self.lower() <= -domain || self.upper() >= domain {
+            return Self::ALL;
+        }
+        Self::bounded([-1.0, 1.0], 0.0)
+    }
+
     /// Sound transfer for `|a|`.
     #[must_use]
     pub fn abs(self) -> Self {
@@ -508,7 +521,7 @@ pub(crate) fn eval_node(node: &ENode, child: impl Fn(EClassId) -> Enclosure) -> 
                     Enclosure::ALL
                 }
             }
-            (OpKind::Sin | OpKind::Cos, &[_]) => Enclosure::bounded([-1.0, 1.0], 0.0),
+            (OpKind::Sin | OpKind::Cos, &[a]) => child(a).sine(),
             (OpKind::If, &[_, t, f]) => child(t).hull(child(f)),
             _ => Enclosure::ALL,
         },
@@ -745,6 +758,40 @@ mod tests {
             .budget(Budget::Applications(32));
         opt.saturate_term(&mut g);
         assert_eq!(g.find(select), g.find(y));
+    }
+
+    /// `sin` of an argument that may leave the trig domain may be NaN, and
+    /// `NaN <= 1` is false: the guard `if sin(x) <= 1 { a } else { b }` keeps
+    /// both arms. Inside the domain the bound holds and the guard goes.
+    #[test]
+    fn a_sine_is_bounded_only_inside_its_domain() {
+        let mut g = Saturation::over(RuleSet::new(enclosure_rules()));
+        let x = g.add(ENode::Var(0));
+        let [a, b] = [1, 2].map(|v| g.add(ENode::Var(v)));
+        let one = g.add(ENode::constant(1.0));
+        let guard = |g: &mut Saturation, arg| {
+            let sin = g.add(ENode::apply(OpKind::Sin, &[arg]));
+            let le = g.add(ENode::apply(OpKind::Le, &[sin, one]));
+            (sin, g.add(ENode::apply(OpKind::If, &[le, a, b])))
+        };
+        let (unbounded_sin, unbounded) = guard(&mut g, x);
+        let inside = g.add(ENode::Var(3));
+        g.assert_enclosure(inside, Enclosure::bounded([-100.0, 100.0], 0.0));
+        let (bounded_sin, bounded) = guard(&mut g, inside);
+        let edge = g.add(ENode::Var(4));
+        let domain = f64::from(pixelflow_ir::passes::TRIG_DOMAIN);
+        g.assert_enclosure(edge, Enclosure::bounded([0.0, domain], 0.0));
+        let (edge_sin, _) = guard(&mut g, edge);
+
+        assert!(!g.enclosure(unbounded_sin).is_finite_ordered());
+        assert!(!g.enclosure(edge_sin).is_finite_ordered());
+        assert!(g.enclosure(bounded_sin).is_finite_ordered());
+
+        let mut opt = Optimizer::production_with_rules(RuleSet::new(enclosure_rules()))
+            .budget(Budget::Applications(32));
+        opt.saturate_term(&mut g);
+        assert_ne!(g.find(unbounded), g.find(a), "a NaN guard was deleted");
+        assert_eq!(g.find(bounded), g.find(a));
     }
 
     #[test]
