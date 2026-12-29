@@ -205,6 +205,133 @@ mod staged {
             pub end: f32,
         }
 
+        enum Visibility {
+            Hidden,
+            Visible,
+        }
+
+        /// Quadratic segment `p0 + 2·s0·t + b0·t²` in outline coordinates.
+        struct QuadSegment {
+            p0x: f32,
+            p0y: f32,
+            s0x: f32,
+            s0y: f32,
+            b0x: f32,
+            b0y: f32,
+        }
+
+        /// Local coordinate sample `(u, v)`, Jacobian `(a, b; c, d)`, and `1 / det`.
+        struct LocalFrame {
+            u: f32,
+            v: f32,
+            a: f32,
+            b: f32,
+            c: f32,
+            d: f32,
+            inv: f32,
+        }
+
+        /// Segment pulled into pixel-relative coordinates with sorted turning points.
+        struct PulledSegment {
+            xp: f32,
+            x_step: f32,
+            x_bend: f32,
+            yp: f32,
+            y_step: f32,
+            y_bend: f32,
+            first: f32,
+            last: f32,
+        }
+
+        /// Canonicalized monotone sub-arc oriented with increasing `x` and `y`
+        /// with visibility relative to `[-half, half]`.
+        struct CanonicalArc {
+            x_start: f32,
+            rx_step: f32,
+            rx_bend: f32,
+            y_start: f32,
+            ry_step: f32,
+            ry_bend: f32,
+            direction: f32,
+            visibility: Visibility,
+        }
+
+        fn pull_segment(seg: QuadSegment, frame: LocalFrame) -> PulledSegment {
+            let dx0 = seg.p0x - frame.u;
+            let dy0 = seg.p0y - frame.v;
+            let x = Axis {
+                p: (frame.d * dx0 - frame.b * dy0) * frame.inv,
+                step: (frame.d * seg.s0x - frame.b * seg.s0y) * frame.inv,
+                bend: (frame.d * seg.b0x - frame.b * seg.b0y) * frame.inv,
+            };
+            let y = Axis {
+                p: (frame.a * dy0 - frame.c * dx0) * frame.inv,
+                step: (frame.a * seg.s0y - frame.c * seg.s0x) * frame.inv,
+                bend: (frame.a * seg.b0y - frame.c * seg.b0x) * frame.inv,
+            };
+            let tx = axis_turn(x);
+            let ty = axis_turn(y);
+            PulledSegment {
+                xp: x.p,
+                x_step: x.step,
+                x_bend: x.bend,
+                yp: y.p,
+                y_step: y.step,
+                y_bend: y.bend,
+                first: tx.min(ty),
+                last: tx.max(ty),
+            }
+        }
+
+        /// Restrict a pulled segment to `span`, reorient so `x` and `y` increase,
+        /// and test visibility relative to `[-half, half]`.
+        fn canonicalize_piece(pulled: PulledSegment, span: Span, half: f32) -> CanonicalArc {
+            let x = Axis {
+                p: pulled.xp,
+                step: pulled.x_step,
+                bend: pulled.x_bend,
+            };
+            let y = Axis {
+                p: pulled.yp,
+                step: pulled.y_step,
+                bend: pulled.y_bend,
+            };
+            let sx = axis_section(x, span);
+            let sy = axis_section(y, span);
+            let backwards = sx.c < sx.a;
+            let direction = if sy.c < sy.a { -1.0 } else { 1.0 };
+            let reflect = if backwards { -direction } else { direction };
+
+            let x_start = sx.a.min(sx.c);
+            let x_end = sx.a.max(sx.c);
+            let y_start = (if backwards { sy.c } else { sy.a }) * reflect;
+            let y_end = (if backwards { sy.a } else { sy.c }) * reflect;
+            let y_mid = sy.b * reflect;
+
+            let visible = (y_start < half) & (y_end > -half) & (y_end > y_start);
+
+            let rx_step = (sx.b - x_start).max(0.0);
+            let rx_bend = (x_end - sx.b).max(0.0) - rx_step;
+            let ry_step = (y_mid - y_start).max(0.0);
+            let ry_bend = (y_end - y_mid).max(0.0) - ry_step;
+
+
+            CanonicalArc {
+                x_start,
+                rx_step,
+                rx_bend,
+                y_start,
+                ry_step,
+                ry_bend,
+                direction,
+                visibility: if visible {
+                    Visibility::Visible
+                } else {
+                    Visibility::Hidden
+                },
+            }
+        }
+
         /// Half the pixel's side: the pixel about `(x, y)` is
         /// `[x − ½, x + ½) × [y − ½, y + ½)`.
         pub const PIXEL_HALF: f32 = 0.5;
@@ -355,36 +482,21 @@ mod staged {
 
         /// Exact box-filtered Stokes integral on one monotone sub-arc `span`,
         /// delegated to [`clamped_box_area`] at the pixel-relative origin `(0, 0)`.
-        fn box_piece(x: Axis, y: Axis, span: Span) -> f32 {
-            let sx = axis_section(x, span);
-            let sy = axis_section(y, span);
-            let backwards = sx.c < sx.a;
-            let direction = if sy.c < sy.a { -1.0 } else { 1.0 };
-            let reflect = if backwards { -direction } else { direction };
-
-            let x_start = sx.a.min(sx.c);
-            let x_end = sx.a.max(sx.c);
-            let y_start = (if backwards { sy.c } else { sy.a }) * reflect;
-            let y_end = (if backwards { sy.a } else { sy.c }) * reflect;
-            let y_mid = sy.b * reflect;
-
-            let visible = (y_start < PIXEL_HALF) & (y_end > -PIXEL_HALF) & (y_end > y_start);
-
-            let rx_step = (sx.b - x_start).max(0.0);
-            let rx_bend = (x_end - sx.b).max(0.0) - rx_step;
-            let ry_step = (y_mid - y_start).max(0.0);
-            let ry_bend = (y_end - y_mid).max(0.0) - ry_step;
-
+        fn box_piece(pulled: PulledSegment, span: Span) -> f32 {
+            let piece = canonicalize_piece(pulled, span, PIXEL_HALF);
             let arc = RisingArc {
-                x0: x_start,
-                y0: y_start,
-                rx_step,
-                rx_bend,
-                ry_step,
-                ry_bend,
+                x0: piece.x_start,
+                y0: piece.y_start,
+                rx_step: piece.rx_step,
+                rx_bend: piece.rx_bend,
+                ry_step: piece.ry_step,
+                ry_bend: piece.ry_bend,
             };
             let area = clamped_box_area(arc, 0.0, 0.0);
-            if visible { direction * area } else { 0.0 }
+            match piece.visibility {
+                Visibility::Visible => piece.direction * area,
+                Visibility::Hidden => 0.0,
+            }
         }
 
         /// Horizontal CDF `Φ(u) = smoothstep((u + 1) / 2)` for `φ(u) = ¾(1 − u²)` on `[-1, 1]`.
@@ -408,38 +520,19 @@ mod staged {
         /// `∫_{t₀}^{t₁} Φ(x(t)) · ¾(1 − y(t)²) · y'(t) dt`
         ///
         /// evaluated by 4-point Gauss–Legendre on the row-clipped span `[t₀, t₁]`.
-        fn smooth_piece(x: Axis, y: Axis, span: Span) -> f32 {
-            let sx = axis_section(x, span);
-            let sy = axis_section(y, span);
-            let backwards = sx.c < sx.a;
-            let direction = if sy.c < sy.a { -1.0 } else { 1.0 };
-            let reflect = if backwards { -direction } else { direction };
-
-            let x_start = sx.a.min(sx.c);
-            let x_end = sx.a.max(sx.c);
-            let y_start = (if backwards { sy.c } else { sy.a }) * reflect;
-            let y_end = (if backwards { sy.a } else { sy.c }) * reflect;
-            let y_mid = sy.b * reflect;
-
-            let visible = (y_start < SMOOTH_HALF) & (y_end > -SMOOTH_HALF) & (y_end > y_start);
-
-            let rx_step = (sx.b - x_start).max(0.0);
-            let rx_bend = (x_end - sx.b).max(0.0) - rx_step;
-            let ry_step = (y_mid - y_start).max(0.0);
-            let ry_bend = (y_end - y_mid).max(0.0) - ry_step;
-            let ry = Rise { step: ry_step, bend: ry_bend };
-
-            let t0 = monotone_root(ry, -SMOOTH_HALF - y_start).clamp(0.0, 1.0);
-            let t1 = monotone_root(ry, SMOOTH_HALF - y_start).clamp(0.0, 1.0);
-
+        fn smooth_piece(pulled: PulledSegment, span: Span) -> f32 {
+            let piece = canonicalize_piece(pulled, span, SMOOTH_HALF);
             let arc = RisingArc {
-                x0: x_start,
-                y0: y_start,
-                rx_step,
-                rx_bend,
-                ry_step,
-                ry_bend,
+                x0: piece.x_start,
+                y0: piece.y_start,
+                rx_step: piece.rx_step,
+                rx_bend: piece.rx_bend,
+                ry_step: piece.ry_step,
+                ry_bend: piece.ry_bend,
             };
+            let ry = Rise { step: arc.ry_step, bend: arc.ry_bend };
+            let t0 = monotone_root(ry, -SMOOTH_HALF - arc.y0).clamp(0.0, 1.0);
+            let t1 = monotone_root(ry, SMOOTH_HALF - arc.y0).clamp(0.0, 1.0);
             let w = t1 - t0;
             let m = 0.5 * (t0 + t1);
             let h = 0.5 * w;
@@ -449,7 +542,10 @@ mod staged {
             let q1 = smooth_eval(arc, m - d1) + smooth_eval(arc, m + d1);
             let area = 0.75 * w * (GL4_W0 * q0 + GL4_W1 * q1);
 
-            if visible { direction * area } else { 0.0 }
+            match piece.visibility {
+                Visibility::Visible => piece.direction * area,
+                Visibility::Hidden => 0.0,
+            }
         }
 
         /// Signed box-filtered Stokes area contribution of one segment table row.
@@ -469,31 +565,21 @@ mod staged {
             inv: f32,
             out: Scalar,
         ) -> Scalar {
-            let dx0 = p0x - u;
-            let dy0 = p0y - v;
-            let x = Axis {
-                p: (d * dx0 - b * dy0) * inv,
-                step: (d * s0x - b * s0y) * inv,
-                bend: (d * b0x - b * b0y) * inv,
-            };
-            let y = Axis {
-                p: (a * dy0 - c * dx0) * inv,
-                step: (a * s0y - c * s0x) * inv,
-                bend: (a * b0y - c * b0x) * inv,
-            };
-            let tx = axis_turn(x);
-            let ty = axis_turn(y);
-            let first = tx.min(ty);
-            let last = tx.max(ty);
+            let pulled = pull_segment(
+                QuadSegment { p0x, p0y, s0x, s0y, b0x, b0y },
+                LocalFrame { u, v, a, b, c, d, inv },
+            );
+            let first = pulled.first;
+            let last = pulled.last;
 
-            let p1 = box_piece(x, y, Span { start: 0.0, end: first });
+            let p1 = box_piece(pulled, Span { start: 0.0, end: first });
             let p2 = if last > first {
-                box_piece(x, y, Span { start: first, end: last })
+                box_piece(pulled, Span { start: first, end: last })
             } else {
                 0.0
             };
             let p3 = if last < 1.0 {
-                box_piece(x, y, Span { start: last, end: 1.0 })
+                box_piece(pulled, Span { start: last, end: 1.0 })
             } else {
                 0.0
             };
@@ -517,31 +603,21 @@ mod staged {
             inv: f32,
             out: Scalar,
         ) -> Scalar {
-            let dx0 = p0x - u;
-            let dy0 = p0y - v;
-            let x = Axis {
-                p: (d * dx0 - b * dy0) * inv,
-                step: (d * s0x - b * s0y) * inv,
-                bend: (d * b0x - b * b0y) * inv,
-            };
-            let y = Axis {
-                p: (a * dy0 - c * dx0) * inv,
-                step: (a * s0y - c * s0x) * inv,
-                bend: (a * b0y - c * b0x) * inv,
-            };
-            let tx = axis_turn(x);
-            let ty = axis_turn(y);
-            let first = tx.min(ty);
-            let last = tx.max(ty);
+            let pulled = pull_segment(
+                QuadSegment { p0x, p0y, s0x, s0y, b0x, b0y },
+                LocalFrame { u, v, a, b, c, d, inv },
+            );
+            let first = pulled.first;
+            let last = pulled.last;
 
-            let p1 = smooth_piece(x, y, Span { start: 0.0, end: first });
+            let p1 = smooth_piece(pulled, Span { start: 0.0, end: first });
             let p2 = if last > first {
-                smooth_piece(x, y, Span { start: first, end: last })
+                smooth_piece(pulled, Span { start: first, end: last })
             } else {
                 0.0
             };
             let p3 = if last < 1.0 {
-                smooth_piece(x, y, Span { start: last, end: 1.0 })
+                smooth_piece(pulled, Span { start: last, end: 1.0 })
             } else {
                 0.0
             };
