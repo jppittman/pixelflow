@@ -1,7 +1,6 @@
 //! A family of fixed rasters. Each pass projects the same ordered arguments.
 //! Only the exporter needs a field. Playback binds the projected slots.
 use super::{Archive, Loader};
-use crate::lattice::manifold::cache::ProgramLayout;
 use crate::{
     DiscreteManifold, DiscreteParam, Kernel, Lattice, Manifold, Uniform,
     lattice::backend::sample_centers, raster,
@@ -58,12 +57,7 @@ impl Archive {
         let regions = raster::sample_regions(grid.extent);
         for field in &fields {
             let kernel = sample_centers(field);
-            let program = Manifold::regions_with(
-                &kernel,
-                grid.extent,
-                regions.iter().copied(),
-                super::jit_cache::compile,
-            );
+            let program = Manifold::compile_regions(&kernel, grid.extent, regions.iter().copied());
             // Expansion may introduce closed scalar slots. Like a scene,
             // retain their defaults and require every open slot by identity.
             assert!(
@@ -73,7 +67,7 @@ impl Archive {
                     .all(|d| d.default.is_some() || params.iter().any(|p| p.identity() == d.id)),
                 "undeclared sample parameter"
             );
-            program.program_layout(&params, &[]).store(&program, self);
+            program.store_sample(&params, self);
         }
         self.assets.clear();
     }
@@ -96,7 +90,7 @@ impl<'a> Loader<'a> {
         assert_eq!(self.word(), params.len(), "sample parameter count");
         assert_eq!(self.word(), self.inputs.len(), "sample input count");
         self.asset = Some(resolve);
-        let programs = core::array::from_fn(|_| ProgramLayout::load(&mut self, params, &[]));
+        let programs = core::array::from_fn(|_| Manifold::load_sample(&mut self, params));
         self.finish();
         programs
     }

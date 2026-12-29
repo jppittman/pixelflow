@@ -42,13 +42,21 @@ pub(super) fn build(entry: &str, directory: &Path) -> Result<(), Box<dyn Error>>
 }
 
 fn ink(directory: &Path) -> std::io::Result<()> {
-    let source = DiscreteParam::new([4, 1]);
+    let source = DiscreteParam::new([64, 32]);
     let gain = Uniform::new(1.);
+    // A second pass reads a fold ordinal and only one spatial coordinate
+    // per factor. Rebinding gain changes only the horizontal producer.
+    let wave = |v: Kernel| v.sin().sin().sin();
+    let folded = Kernel::sum_over(8, |i| {
+        let x = Kernel::x().add(&gain.kernel()).sub(i);
+        let y = Kernel::y().sub(i);
+        wave(x).mul(&wave(y))
+    });
     scene_build::pixels(
         directory,
-        &Lattice::new([4, 1]),
+        &Lattice::new([64, 32]),
         Samples {
-            fields: [source.nearest().mul(&gain.kernel())],
+            fields: [source.nearest().mul(&gain.kernel()), folded],
             params: vec![gain],
             inputs: vec![source],
             assets: vec![],

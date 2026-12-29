@@ -343,6 +343,11 @@ impl Decisions {
 }
 
 impl Tables {
+    #[cfg(test)]
+    pub(crate) fn producer_programs(&self) -> impl Iterator<Item = &Manifold> {
+        self.0.iter().map(|p| &p.code)
+    }
+
     /// All prepared producer entries in table order.
     pub fn resident_entries(
         &self,

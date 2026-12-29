@@ -1,7 +1,8 @@
 //! A compiled field is valid at arbitrary origins. A finite table is valid
 //! only on its proven domain. Carry that distinction through collapse.
+use super::archive::{Archive, Loader};
 use super::std::{self, sync::OnceLock};
-use super::{Arc, Directory, Kernel, Manifold, PlaneRegion};
+use super::{Arc, Directory, Kernel, Manifold, PlaneRegion, ProgramLayout};
 use crate::lattice::materialize::{Domains, Frame, Plan, Tables, platform_frame_model};
 use crate::{DiscreteManifold, IndexRange, Lattice, Uniform};
 use alloc::vec::Vec;
@@ -32,25 +33,63 @@ pub(super) enum Schedule {
 
 pub(super) struct Indexed {
     tables: Tables,
+    pixel_tables: Option<Tables>,
     residual: Manifold,
     args: Vec<Uniform>,
 }
 
+impl Indexed {
+    fn new(tables: Tables, residual: Manifold, params: &[Uniform]) -> Self {
+        // The direct image defines the public argument block. A stored
+        // alternative may discard a slot but cannot require a new one.
+        let args: Vec<_> = params
+            .iter()
+            .copied()
+            .filter(|u| residual.uniforms().contains(&u.decl()))
+            .collect();
+        assert_eq!(
+            args.len(),
+            residual.uniforms().len(),
+            "unbound index residual input"
+        );
+        Self {
+            tables,
+            pixel_tables: None,
+            residual,
+            args,
+        }
+    }
+
+    // Each linked family owns its snapshots. Producer keys contain only
+    // scalar arguments, so pixel centers and ordinals need distinct owners.
+    fn share_outputs(mut self) -> Self {
+        let mut pixels = self.tables.clone();
+        self.tables.share_outputs();
+        pixels.share_outputs();
+        self.pixel_tables = Some(pixels);
+        self
+    }
+}
+
 impl Schedule {
+    fn indexed(plan: Arc<Indexed>) -> Self {
+        Self::Indexed {
+            plan,
+            indices: OnceLock::new(),
+            pixels: OnceLock::new(),
+        }
+    }
+
     pub(super) fn rebound(&self) -> Arc<Self> {
         Arc::new(match self {
             Self::Product(p) => Self::Product(Arc::clone(p)),
-            Self::Indexed { plan, .. } => Self::Indexed {
-                plan: Arc::clone(plan),
-                indices: OnceLock::new(),
-                pixels: OnceLock::new(),
-            },
+            Self::Indexed { plan, .. } => Self::indexed(Arc::clone(plan)),
         })
     }
 }
 
 impl Manifold {
-    pub(super) fn scheduled(mut self, kernel: &Kernel) -> Self {
+    pub(super) fn scheduled(self, kernel: &Kernel) -> Self {
         let [w, h] = self.extent;
         if self.codes.parameters != 0 {
             return self;
@@ -59,14 +98,14 @@ impl Manifold {
             let Ok(product) = Lattice::new(self.extent).once(kernel);
             product.map(|p| Schedule::Product(Arc::new(p)))
         } else if w > 1 && h > 1 && kernel.link_signature().has_reductions {
-            self.prepared_indices(kernel).map(|plan| Schedule::Indexed {
-                plan,
-                indices: OnceLock::new(),
-                pixels: OnceLock::new(),
-            })
+            self.prepared_indices(kernel).map(Schedule::indexed)
         } else {
             None
         };
+        self.with_schedule(selected)
+    }
+
+    fn with_schedule(mut self, selected: Option<Schedule>) -> Self {
         if let Some(plan) = selected {
             let Directory::Shared(tables) = self.directory else {
                 unreachable!("a freshly compiled closed program owns its tables");
@@ -77,6 +116,37 @@ impl Manifold {
             };
         }
         self
+    }
+
+    // Keep direct rows for arbitrary origins. The index plan uses the
+    // expanded direct slot order rather than the sample family's argument order.
+    pub(super) fn store_sample(&self, params: &[Uniform], w: &mut Archive) {
+        let indexed = match self.schedule() {
+            Some(Schedule::Indexed { plan, .. }) => Some(plan),
+            _ => None,
+        };
+        w.word(indexed.is_some().into());
+        self.program_layout(params, &[]).store(self, w);
+        if let Some(plan) = indexed {
+            let slots: Vec<_> = self.codes.source.kernel().linked_uniforms().collect();
+            plan.tables.store(&plan.residual, &slots, w);
+        }
+    }
+
+    pub(super) fn load_sample(r: &mut Loader<'_>, params: &[Uniform]) -> Self {
+        match r.word() {
+            0 => return ProgramLayout::load(r, params, &[]),
+            1 => (),
+            tag => panic!("invalid sample schedule {tag}"),
+        }
+        let mut slots = Vec::new();
+        let direct = r.load_program(params, &[], |u| slots.push(u));
+        // SAFETY: store_sample follows the tagged direct layout with exactly
+        // one Tables record using the direct layout's expanded slots.
+        let (residual, tables) = unsafe { Tables::load(r, &slots) };
+        assert_eq!(direct.extent, residual.extent, "sample residual extent");
+        let plan = Indexed::new(tables, residual, &slots).share_outputs();
+        direct.with_schedule(Some(Schedule::indexed(Arc::new(plan))))
     }
 
     fn schedule(&self) -> Option<&Schedule> {
@@ -155,23 +225,7 @@ impl Manifold {
                 pixelflow_codegen::jit_cache::compile,
             )
         };
-        // The direct image defines the public argument block. A stored
-        // alternative may discard a slot but cannot require a new one.
-        for decl in residual.uniforms() {
-            assert!(
-                self.uniforms().contains(decl),
-                "Manifold: projected residual introduced an unbound input {decl:?}"
-            );
-        }
-        let args = params
-            .into_iter()
-            .filter(|u| residual.uniforms().contains(&u.decl()))
-            .collect();
-        Some(Indexed {
-            tables,
-            residual,
-            args,
-        })
+        Some(Indexed::new(tables, residual, &params))
     }
 
     pub(crate) fn product_on(&self, range: IndexRange) -> Option<DiscreteManifold> {
@@ -214,7 +268,11 @@ impl Manifold {
                 .uniforms
                 .values()
                 .unwrap_or_else(|open| panic!("Manifold: {open}"));
-            let inputs = plan.tables.clone().bind_at(values, producer);
+            let tables = match (&plan.pixel_tables, region.pixel_origin) {
+                (Some(pixels), Some(_)) => pixels,
+                _ => &plan.tables,
+            };
+            let inputs = tables.clone().bind_at(values, producer);
             let mut block = plan.residual.block();
             for &u in &plan.args {
                 let slot = self
@@ -249,6 +307,142 @@ mod tests {
             let y = (p / 32) as f32;
             let want = (0..8).map(|i| (x + i as f32) * (y - i as f32)).sum::<f32>();
             assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn linked_samples_refresh_only_the_changed_fold_factor() {
+        use crate::lattice::{
+            backend::sample_centers,
+            manifold::{SearchModel, archive::Samples, jit_cache},
+        };
+        use crate::raster;
+        use alloc::vec;
+
+        let shape = [64, 32];
+        let grid = Lattice::new(shape);
+        let phase = Uniform::new(0.);
+        let bias = Uniform::new(1.);
+        let fixed = Uniform::new(1.);
+        let wave = |v: Kernel| v.sin().sin().sin();
+        let field = Kernel::sum_over(8, |i| {
+            let x = Kernel::x().add(&phase.kernel()).sub(i);
+            let y = Kernel::y().sub(&fixed.kernel()).sub(i);
+            wave(x).mul(&wave(y))
+        })
+        .add(&bias.kernel());
+
+        // Recover the chosen row kernels from the ordinary compiler. Re-emit
+        // only for the test linker and verify each entry against the archive.
+        let native = Manifold::compile_regions(
+            &sample_centers(&field),
+            shape,
+            raster::sample_regions(shape),
+        );
+        let Some(Schedule::Indexed { plan, .. }) = native.schedule() else {
+            panic!("missing sample schedule");
+        };
+        assert_eq!(plan.tables.size(), (2, 8 * (64 + 32)));
+        let mut archive = Archive::default();
+        archive.samples(
+            &grid,
+            Samples {
+                fields: [field],
+                params: vec![bias, Uniform::new(0.), phase],
+                inputs: vec![],
+                assets: vec![],
+            },
+        );
+        let data = archive.take_layout();
+        let (bytes, text) = archive.finish();
+        assert!(Loader::tables(&bytes).is_empty());
+        let entry = |i: usize, n: usize| {
+            let mut model = SearchModel::default();
+            model.calls.reuse.bytes = 1;
+            let entries = [&native, &plan.residual]
+                .into_iter()
+                .map(|p| (p, false))
+                .chain(plan.tables.producer_programs().map(|p| (p, true)));
+            for (program, extracted) in entries {
+                for (shape, code) in &program.codes.resident {
+                    if code.as_bytes() != text[i] || n != program.codes.slots.len() {
+                        continue;
+                    }
+                    let source = program.codes.source.kernel();
+                    let row = {
+                        let images = jit_cache::FrameImages::new(Some(&model));
+                        if extracted {
+                            images.extracted(source, *shape)
+                        } else {
+                            images.rows(source, *shape)
+                        }
+                    }
+                    .unwrap()
+                    .kernel;
+                    assert_eq!(row.as_bytes(), text[i]);
+                    return Arc::try_unwrap(row)
+                        .unwrap_or_else(|_| panic!("test entry still shared"));
+                }
+            }
+            panic!("missing sample entry {i}");
+        };
+        let offset = Uniform::new(0.);
+        let shift = Uniform::new(1.);
+        // SAFETY: the resolver checks the row bytes and the table ABI.
+        let [pass] = unsafe { Loader::new(&data, &[], &entry) }
+            .samples(&[shift, Uniform::new(0.), offset], &|_| {
+                panic!("unexpected asset")
+            });
+        let bind = |p: &Manifold, x, b, value| {
+            let mut block = p.block();
+            block.set(x, value).unwrap();
+            block.set(b, 3.).unwrap();
+            p.with_uniforms(&block)
+        };
+        let first = bind(&pass, offset, shift, 0.25);
+        let next = bind(&pass, offset, shift, 1.5);
+        let ordinal = PlaneRegion::ordinal(64, 32);
+        let pixels = PlaneRegion::rows(64, 0, 32);
+        let owners = |p: &Manifold, region| {
+            let residual = p.projected_on(region).expect("lost sample projection");
+            let Directory::Inline { owners, .. } = &residual.directory else {
+                panic!("expected two projected tables");
+            };
+            let owner = |n| {
+                owners
+                    .iter()
+                    .flatten()
+                    .find(|v| v.len() == n)
+                    .unwrap()
+                    .clone()
+            };
+            (owner(8 * 64), owner(8 * 32))
+        };
+        let (x, y) = owners(&first, ordinal);
+        let (px, py) = owners(&first, pixels);
+        assert!(!Arc::ptr_eq(&x, &px) && !Arc::ptr_eq(&y, &py));
+        let (x2, y2) = owners(&next, ordinal);
+        let (px2, py2) = owners(&next, pixels);
+        assert!(!Arc::ptr_eq(&x, &x2) && Arc::ptr_eq(&y, &y2));
+        assert!(!Arc::ptr_eq(&px, &px2) && Arc::ptr_eq(&py, &py2));
+        for (bound, value) in [(&next, 1.5), (&first, 0.25)] {
+            let reference = bind(&native, phase, bias, value);
+            assert_eq!(
+                grid.collapse(bound).buffer(),
+                grid.collapse(&reference).buffer()
+            );
+            let mut out = vec![0.; 64 * 32];
+            bound.collapse_rows(pixels, &mut out, 64);
+            for (at, got) in out.into_iter().enumerate() {
+                let x = (at % 64) as f32 + 1. + value;
+                let y = (at / 64) as f32;
+                let wave = |v: f32| v.sin().sin().sin();
+                let expected = (0..8)
+                    .map(|i| wave(x - i as f32) * wave(y - i as f32))
+                    .sum::<f32>()
+                    + 3.;
+                assert!((got - expected).abs() < 0.001, "{got} vs {expected}");
+            }
         }
     }
 

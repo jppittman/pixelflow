@@ -35,20 +35,35 @@ fn draw(program: &mut CpuScene<2>, size: [u32; 2], args: [f32; 2]) -> Vec<Platfo
 fn check_ink_pass() {
     use pixelflow_core::{DiscreteParam, Lattice, Uniform};
 
-    let source = DiscreteParam::new([4, 1]);
+    let source = DiscreteParam::new([64, 32]);
     let gain = Uniform::new(1.);
-    let [pass] = ink_pass::link(&[gain], &[source], |_| panic!("unexpected capture")).unwrap();
+    let [pass, folded] =
+        ink_pass::link(&[gain], &[source], |_| panic!("unexpected capture")).unwrap();
     let frame = |ink, scale| {
         let mut args = pass.block();
         args.set(gain, scale).unwrap();
-        pass.with_inputs(&[source.snapshot(Arc::new(vec![ink; 4]))])
+        pass.with_inputs(&[source.snapshot(Arc::new(vec![ink; 64 * 32]))])
             .with_uniforms(&args)
     };
     let held = frame(0.25, 0.5);
     let changed = frame(0.5, 2.);
-    let grid = Lattice::new([4, 1]);
-    assert_eq!(grid.collapse(&changed).buffer(), &[1.; 4]);
-    assert_eq!(grid.collapse(&held).buffer(), &[0.125; 4]);
+    let grid = Lattice::new([64, 32]);
+    assert_eq!(grid.collapse(&changed).buffer(), &[1.; 64 * 32]);
+    assert_eq!(grid.collapse(&held).buffer(), &[0.125; 64 * 32]);
+    for scale in [0.25, 1.5] {
+        let mut args = folded.block();
+        args.set(gain, scale).unwrap();
+        let result = grid.collapse(&folded.with_uniforms(&args));
+        for (j, &sample) in result.buffer().iter().enumerate() {
+            let x = (j % 64) as f32 + 0.5 + scale;
+            let y = (j / 64) as f32 + 0.5;
+            let wave = |v: f32| v.sin().sin().sin();
+            let expected = (0..8)
+                .map(|i| wave(x - i as f32) * wave(y - i as f32))
+                .sum::<f32>();
+            assert!((sample - expected).abs() < 0.001, "{sample} vs {expected}");
+        }
+    }
 }
 
 #[cfg_attr(test, test)]

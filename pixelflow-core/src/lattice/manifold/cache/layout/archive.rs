@@ -3,7 +3,7 @@
 use super::*;
 use crate::lattice::manifold::archive::{Archive, Loader};
 use pixelflow_codegen::linker::resident::Call;
-use pixelflow_ir::arena::{Admits, UniformIdentity};
+use pixelflow_ir::arena::Admits;
 
 impl ProgramLayout {
     pub(crate) fn store(&self, program: &Manifold, w: &mut Archive) {
@@ -126,78 +126,89 @@ impl ProgramLayout {
         params: &[Uniform],
         indices: &[DiscreteParam],
     ) -> Manifold {
-        let extent = [r.bits(), r.bits()];
-        let band_rows = r.word();
+        r.load_program(params, indices, |_| {})
+    }
+}
+
+impl Loader<'_> {
+    // A dependent layout may address the direct program's expanded slots,
+    // including private defaults that receive a fresh identity at link time.
+    pub(crate) fn load_program(
+        &mut self,
+        params: &[Uniform],
+        indices: &[DiscreteParam],
+        mut bind: impl FnMut(Uniform),
+    ) -> Manifold {
+        let extent = [self.bits(), self.bits()];
+        let band_rows = self.word();
         assert!(band_rows > 0 && !extent.contains(&0));
-        let uniforms: Vec<_> = (0..r.word())
+        let uniforms: Vec<_> = (0..self.word())
             .map(|_| {
-                let slot = r.word().checked_sub(1);
-                let default = match r.word() {
+                let slot = self.word().checked_sub(1);
+                let default = match self.word() {
                     0 => None,
-                    1 => Some(f32::from_bits(r.bits())),
+                    1 => Some(f32::from_bits(self.bits())),
                     type_id => panic!("invalid default {type_id}"),
                 };
-                let id = match slot {
+                let uniform = match slot {
                     Some(i) => {
                         assert_eq!(
                             params[i].decl().default.map(f32::to_bits),
                             default.map(f32::to_bits)
                         );
-                        params[i].identity()
+                        params[i]
                     }
-                    None => {
-                        assert!(default.is_some(), "unbound static argument");
-                        UniformIdentity::mint()
-                    }
+                    None => Uniform::new(default.expect("unbound static argument")),
                 };
-                UniformDecl { id, default }
+                bind(uniform);
+                uniform.decl()
             })
             .collect();
         let mut frame = indices.to_vec();
         let mut captured = Vec::new();
         let mut inputs: Vec<Input> = Vec::new();
         let mut buffers = Vec::new();
-        for _ in 0..r.word() {
-            let grid = [r.bits(), r.bits()];
-            let slot = match r.word() {
+        for _ in 0..self.word() {
+            let grid = [self.bits(), self.bits()];
+            let slot = match self.word() {
                 0 => {
                     let p = DiscreteParam::new(grid);
                     let n = buffer_len(&p.declaration());
-                    let data = r.capture(n);
+                    let data = self.capture(n);
                     captured.push((p.id, data));
                     p
                 }
-                1 => indices[r.word()],
+                1 => indices[self.word()],
                 2 => {
-                    let first = r.word();
+                    let first = self.word();
                     let plane = if first == inputs.len() {
-                        let tile = [r.word(), r.word()];
-                        let edges = match r.word() {
+                        let tile = [self.word(), self.word()];
+                        let edges = match self.word() {
                             0 => Edges::Partial,
                             1 => Edges::Padded,
                             v => panic!("invalid edge {v}"),
                         };
-                        let source = Self::load(r, params, &[]);
+                        let source = ProgramLayout::load(self, params, &[]);
                         assert_eq!(source.extent.map(|v| v as usize), tile);
                         Arc::new(Plane::reserved(source, grid, edges))
                     } else {
                         inputs[first].plane.clone()
                     };
                     let reader = Reader {
-                        gates: r.gates(),
-                        window: Window::read(r),
+                        gates: self.gates(),
+                        window: Window::read(self),
                     };
                     inputs.push(Input { plane, reader });
                     DiscreteParam::new(grid)
                 }
                 3 => {
-                    let input = r.input();
+                    let input = self.input();
                     assert!(!frame.contains(&input), "duplicate scene input slot");
                     frame.push(input);
                     input
                 }
                 4 => {
-                    let asset = r.asset();
+                    let asset = self.asset();
                     assert_eq!(
                         [asset.width(), asset.height()],
                         grid.map(|v| v as usize),
@@ -212,30 +223,30 @@ impl ProgramLayout {
             assert_eq!(slot.extent(), grid, "scene input shape mismatch");
             buffers.push(slot.declaration());
         }
-        let rows: Vec<_> = (0..r.word())
+        let rows: Vec<_> = (0..self.word())
             .map(|_| {
-                let shape = LatticeShape::new([r.bits(), r.bits()]);
-                (shape, Arc::new(r.entry(buffers.len())))
+                let shape = LatticeShape::new([self.bits(), self.bits()]);
+                (shape, Arc::new(self.entry(buffers.len())))
             })
             .collect();
         let mut strip = None;
-        let kernel = match r.word() {
+        let kernel = match self.word() {
             0 => None,
             1 => Some(Arc::new(PixelTile {
-                extent: [r.word(), r.word()],
-                axes: r.slots(),
-                code: r.entry(buffers.len()),
+                extent: [self.word(), self.word()],
+                axes: self.slots(),
+                code: self.entry(buffers.len()),
             })),
             2 => {
                 assert!(
                     rows.is_empty() && buffers.is_empty() && uniforms.is_empty(),
                     "invalid closed strip layout"
                 );
-                let step = r.bits();
+                let step = self.bits();
                 let n = PixelStrip::length(extent, step);
                 strip = Some(PixelStrip {
                     step,
-                    words: r.capture(n),
+                    words: self.capture(n),
                 });
                 None
             }

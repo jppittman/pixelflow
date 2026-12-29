@@ -167,7 +167,13 @@ shape. Keep the same argument order, defaults and asset contents on both
 sides. Only the build needs the fields.
 
 Retain the linked passes across frames. Each pass projects the tables it
-reads with `pass.project_inputs(&frame)`. For an intermediate table shared
+reads with `pass.project_inputs(&frame)`. If the lattice compiler selects fold
+factors, the build stores those producers with their residual. On rebinding,
+each producer reuses its previous result when its own inputs match.
+Open discrete inputs still require direct rows. An application does not
+need to retain a history to benefit from selected fold factors.
+
+For an intermediate table shared
 across frames, keep a `FrameHistory::new(bytes)` with the passes and supply
 `history.snapshot(&bound_pass)` directly to the next input's `snapshot`.
 The history can reuse two bindings per pass within the shared budget.
