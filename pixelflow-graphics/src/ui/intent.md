@@ -24,9 +24,9 @@ to the next state and an optional action.
 
 ## Contract
 - [Mnemonic](caption.rs) pairs a caption with its first matching letter or
-  digit. ASCII matching ignores case. Bind its key to the control and use
-  its label to emphasize that glyph without changing advances. A glyph cache
-  can use the character index and `embolden` directly.
+  digit. ASCII matching ignores case. Bind its key to the control. Its
+  label sets that letter in the bold one of two [`Faces`](caption.rs), and the
+  whole run stays one glyph. A glyph cache can use the character index.
 - [`color` and `reply`](mod.rs) expose independent demands. Compile paint for
   a [frame](../render/intent.md) and replies only at active pointer positions.
 - [`Surface::pointers` and `captured`](input.rs) prepare a `Picker` per positive
