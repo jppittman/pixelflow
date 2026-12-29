@@ -547,6 +547,7 @@ impl Kernel {
 
     /// Arguments of the linked expression in its expanded binding order.
     /// Includes parameters captured by calls and preserves their original domains.
+    #[cfg(feature = "std")]
     pub fn linked_uniforms(&self) -> impl ExactSizeIterator<Item = Uniform> + '_ {
         self.link_signature()
             .expanded

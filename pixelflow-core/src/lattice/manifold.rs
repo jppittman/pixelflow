@@ -193,6 +193,12 @@ enum Directory {
         owners: [Owner; 2],
     },
     Shared(Arc<Tables>),
+    /// Only a closed directory can share immutable tables and a plan whose
+    /// snapshots depend exclusively on this binding's scalar arguments.
+    Scheduled {
+        tables: Arc<Tables>,
+        plan: Arc<schedule::Schedule>,
+    },
     /// A joined frame delegates every read to the owning page's directory.
     Pages(Arc<spans::Pages>),
 }
@@ -203,7 +209,7 @@ impl Directory {
             Self::Open => panic!("missing discrete arguments"),
             Self::Pages(_) => panic!("joined frames have page-local arguments"),
             Self::Inline { bases, .. } => bases,
-            Self::Shared(tables) => &tables.bases,
+            Self::Shared(tables) | Self::Scheduled { tables, .. } => &tables.bases,
         };
         words.as_ptr().cast()
     }
@@ -225,6 +231,7 @@ impl Directory {
         match self {
             Self::Open => unreachable!("directory was initialized above"),
             Self::Pages(_) => panic!("bind discrete inputs before joining pages"),
+            Self::Scheduled { .. } => panic!("a closed program has no discrete inputs"),
             Self::Inline { bases, owners } => (bases, owners),
             Self::Shared(tables) => {
                 let t = Arc::make_mut(tables);
@@ -394,7 +401,6 @@ pub struct Manifold {
     directory: Directory,
     cache: Option<Arc<cache::Resident>>,
     cover: Option<spans::Cover>,
-    schedule: Option<Arc<schedule::Schedule>>,
 }
 
 impl Manifold {
@@ -725,7 +731,6 @@ impl SourceProgram {
             directory,
             cache: None,
             cover: None,
-            schedule: None,
             uniforms: Arc::new(defaults),
         }
     }
@@ -1019,11 +1024,14 @@ impl Manifold {
         if let Err(open) = block.values() {
             panic!("Manifold::with_uniforms: {open}");
         }
-        Self {
+        let mut bound = Self {
             uniforms: Arc::clone(&block.values),
-            schedule: self.schedule.as_ref().map(|s| s.rebound()),
             ..self.clone()
+        };
+        if let Directory::Scheduled { plan, .. } = &mut bound.directory {
+            *plan = plan.rebound();
         }
+        bound
     }
 
     /// Evaluate this manifold at one literal coordinate — a single-sample
