@@ -3,9 +3,6 @@
 # fix one, then drop its line with
 # `python3 scripts/check_cfg_encapsulation.py --update-baseline`.
 # Format: <path>\t<cfg line>\t<item line>
-core-term/build.rs	#[cfg(not(target_os = "macos"))]	fn create_macos_app_bundle() {
-core-term/build.rs	#[cfg(target_os = "macos")]	fn create_macos_app_bundle() {
-core-term/build.rs	#[cfg(target_os = "macos")]	fn find_workspace_root(manifest_dir: &std::path::Path) -> std::path::PathBuf {
 core-term/src/io/traits.rs	#[cfg(unix)]	impl<T> EventSource for T where T: std::io::Read + std::os::unix::io::AsRawFd + Send {}
 core-term/src/io/traits.rs	#[cfg(unix)]	pub trait EventSource: std::io::Read + std::os::unix::io::AsRawFd + Send {}
 core-term/src/io/waker.rs	#[cfg(target_os = "linux")]	use crate::io::event::EpollFlags as EventFlags;

@@ -3,9 +3,6 @@
 # This list only shrinks. Move the code into a seam, then drop its line with
 # `python3 scripts/check_platform_seams.py --update-allowlist`.
 # Format: <path>\t<the line the cfg starts on>
-core-term/build.rs	#[cfg(not(target_os = "macos"))]
-core-term/build.rs	#[cfg(target_os = "macos")]
-core-term/build.rs	#[cfg(target_os = "macos")]
 core-term/src/io/mod.rs	#[cfg(target_os = "linux")]
 core-term/src/io/mod.rs	#[cfg(target_os = "linux")]
 core-term/src/io/mod.rs	#[cfg(target_os = "linux")]

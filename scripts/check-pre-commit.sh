@@ -151,7 +151,7 @@ else
     # The documents an author learns from, and the sources whose public names
     # they cite: renaming an item is as able to break them as editing the prose.
     case "$path" in
-      AGENTS.md|CLAUDE.md|GEMINI.md|docs/MODULES.md|pixelflow-graphics/README.md|.agents/skills/*|.claude/skills/*|scripts/check_author_docs.py|scripts/author_docs_baseline.txt)
+      AGENTS.md|CLAUDE.md|GEMINI.md|docs/MODULES.md|pixelflow-graphics/README.md|.agents/skills/*|.claude/skills/*|scripts/check_author_docs.py|scripts/author_docs_baseline.txt|scripts/baseline_ratchet.py)
         run_author_docs=1
         ;;
       pixelflow-graphics/src/*.rs|pixelflow-core/src/*.rs|pixelflow-runtime/src/*.rs|pixelflow-ir/src/*.rs|pixelflow-svg/src/*.rs)

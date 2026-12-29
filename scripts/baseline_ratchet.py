@@ -14,15 +14,24 @@ ledger, and it is worth something only while two things hold:
 
 This module is the second half, shared by every check that keeps a baseline.
 An entry is `<path><separator><rest>`. A new entry is allowed only as a move:
-some entry with the same `<rest>` left the list in the same change.
+an entry with the same `<rest>` left the list in the same change, under a path
+git reports as renamed to the new one. Same text alone is not a move: the
+lines are generic (`#[cfg(target_arch = "x86_64")]`), so a removal in one file
+would otherwise pay for a new violation in another.
+
+A revert is exempt. Reverting a change that paid a baseline down puts its
+lines back, and the automatic-revert workflow opens that revert as a pull
+request, so a ratchet that refused it would block the revert. When every
+commit since the merge base is a revert, growth is reported and not failed.
 
 The base is the merge base of HEAD and `$CHARTER_BASE`, or of HEAD and
 `origin/main` when that is unset. A base that cannot be resolved is a failure,
 never a skipped check.
 """
 import os
+import re
 import subprocess
-from collections import Counter
+from collections import Counter, defaultdict
 
 BASE_ENV = "CHARTER_BASE"
 DEFAULT_BASE = "origin/main"
@@ -37,23 +46,56 @@ def entries(text):
     return Counter(line for line in text.splitlines() if line and not line.startswith("#"))
 
 
-def grown(base, now, separator):
-    """Entries in `now` that `base` did not hold and that are not moves."""
-    left = Counter(rest_of(key, separator) for key in (base - now).elements())
+REVERT_SUBJECT = re.compile(r'^(Revert "|revert(\([^)]*\))?!?:)')
+
+
+def grown(base, now, separator, renames=frozenset()):
+    """Entries in `now` that `base` did not hold and that are not moves.
+
+    `renames` holds `(old path, new path)` pairs git reported for the change;
+    an entry may move only along one of them.
+    """
+    left = defaultdict(list)
+    for key in (base - now).elements():
+        path, rest = split(key, separator)
+        left[rest].append(path)
     new = []
     for key in sorted((now - base).elements()):
-        rest = rest_of(key, separator)
-        if left[rest] > 0:
-            left[rest] -= 1
+        path, rest = split(key, separator)
+        origin = next((old for old in left[rest] if (old, path) in renames), None)
+        if origin is not None:
+            left[rest].remove(origin)
             continue
         new.append(key)
     return new
 
 
-def rest_of(key, separator):
-    """An entry without its path: what a move keeps."""
-    _, found, rest = key.partition(separator)
-    return rest if found else key
+def split(key, separator):
+    """An entry's path, and the rest of it: what a move keeps."""
+    path, found, rest = key.partition(separator)
+    return (path, rest) if found else ("", key)
+
+
+def renames_since(root, commit):
+    """The `(old, new)` path pairs git reports as renamed from `commit` to the tree."""
+    found = git(root, "diff", "--name-status", "-M", commit, "--")
+    if found.returncode != 0:
+        raise RatchetError(f"cannot list renames since {commit}: {found.stderr.strip()}")
+    pairs = set()
+    for line in found.stdout.splitlines():
+        fields = line.split("\t")
+        if fields[0].startswith("R") and len(fields) == 3:
+            pairs.add((fields[1], fields[2]))
+    return frozenset(pairs)
+
+
+def is_revert(root, commit):
+    """Whether every commit from `commit` to HEAD reverts an earlier one."""
+    found = git(root, "log", "--no-merges", "--format=%s", f"{commit}..HEAD")
+    if found.returncode != 0:
+        raise RatchetError(f"cannot read the commits since {commit}: {found.stderr.strip()}")
+    subjects = found.stdout.splitlines()
+    return bool(subjects) and all(REVERT_SUBJECT.match(subject) for subject in subjects)
 
 
 def git(root, *args):
@@ -93,13 +135,20 @@ def report_growth(root, baseline_path, separator):
     try:
         commit = merge_base(root)
         base = entries_at(root, commit, relative_path)
+        if base is None:
+            print(f"note: {relative_path} is not in {commit[:9]}; this change introduces it")
+            return 0
+        now = entries(baseline_path.read_text(encoding="utf-8"))
+        new = grown(base, now, separator, renames_since(root, commit))
+        reverting = bool(new) and is_revert(root, commit)
     except RatchetError as error:
         print(f"FAIL [base] {error}")
         return 1
-    if base is None:
-        print(f"note: {relative_path} is not in {commit[:9]}; this change introduces it")
+    if reverting:
+        for key in new:
+            print(f"note [revert] {key}")
+        print(f"\n{relative_path} regains {len(new)} entries; every commit since {commit[:9]} is a revert.")
         return 0
-    new = grown(base, entries(baseline_path.read_text(encoding="utf-8")), separator)
     for key in new:
         print(f"FAIL [grown] {key}")
     if new:

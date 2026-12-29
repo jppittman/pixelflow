@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Fixtures for check_charter_jobs.py: how the aggregate is wired, and what passes."""
+import contextlib
+import io
+import os
 import unittest
+from unittest import mock
 
 import check_charter_jobs as check
 
@@ -86,6 +90,18 @@ class Results(unittest.TestCase):
     def test_a_needed_job_with_no_result_fails(self):
         faults = check.result_faults(results(intent="success"), self.NEEDED)
         self.assertEqual(faults, ["`isa-matrix` is in the workflow's `needs:` list but reported no result"])
+
+
+class InCi(unittest.TestCase):
+    def run_main(self, **env):
+        with mock.patch.dict(os.environ, env, clear=False), contextlib.redirect_stdout(io.StringIO()):
+            return check.main()
+
+    def test_no_results_in_ci_fails(self):
+        self.assertEqual(self.run_main(GITHUB_ACTIONS="true", NEEDS=""), 1)
+
+    def test_no_results_outside_ci_reads_the_workflow_only(self):
+        self.assertEqual(self.run_main(GITHUB_ACTIONS="", NEEDS=""), 0)
 
 
 if __name__ == "__main__":

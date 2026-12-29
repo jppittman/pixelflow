@@ -19,7 +19,9 @@ Two things are read.
                  CL, which is how a job reports that something it needed
                  failed.
 
-With `$NEEDS` unset only the workflow is read, and the output says so.
+With `$NEEDS` unset only the workflow is read, and the output says so. In
+GitHub Actions (`$GITHUB_ACTIONS` is `true`) an unset or empty `$NEEDS` fails:
+the aggregate would otherwise pass on no evidence the day its `env:` line went.
 """
 import json
 import os
@@ -121,8 +123,13 @@ def result_faults(needs, needed):
 
 def main():
     faults, needed = structure_faults(WORKFLOW.read_text(encoding="utf-8"))
-    reported = os.environ.get("NEEDS")
-    if reported:
+    reported = os.environ.get("NEEDS", "").strip()
+    if not reported and os.environ.get("GITHUB_ACTIONS") == "true":
+        faults.append(
+            "$NEEDS is unset or empty in CI, so no job's result was read; the step's "
+            "`env:` must set `NEEDS: ${{ toJSON(needs) }}`"
+        )
+    elif reported:
         faults += result_faults(json.loads(reported), needed)
     for fault in faults:
         print(f"FAIL {fault}")

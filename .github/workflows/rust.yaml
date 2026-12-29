@@ -267,6 +267,23 @@ jobs:
       - name: Check plans, designs and agent instructions cite source paths that exist
         run: bash scripts/check-doc-paths.sh
 
+  # The documents an author learns the engine from (AGENTS.md, the skills,
+  # the graphics README) name only paths and items the tree has. Its baseline
+  # only shrinks (scripts/baseline_ratchet.py), hence the CL history.
+  author-docs:
+    name: Author document names
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code and CL history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check author documents cite paths and names that exist
+        env:
+          CHARTER_BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 -B scripts/check_author_docs.py
+
   # Every module directory carries an intent.md shaped to the template in
   # docs/process/2026-10-15-intent-lives-with-the-module.md, naming only files
   # the tree has. Presence and shape only; what the lines claim is review's.
@@ -1031,6 +1048,8 @@ jobs:
       - provenance-journal-scope
       - emit-boundary
       - lfs-append-only
+      - author-docs
+      - benchmark-gate-tests
       # Build checks: skipped on a docs-only CL.
       - feature-matrix
       - x11-display

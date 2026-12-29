@@ -38,7 +38,15 @@ for path in "${scripts[@]}"; do
   fi
   while IFS=$'\t' read -r name pattern; do
     # Whole-line comments are prose; a script may name what it avoids.
-    found="$(grep -nE -- "$pattern" "$path" | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+    # grep exits 1 for no match and 2 for an error: only the first is clean.
+    status=0
+    matches="$(grep -nE -- "$pattern" "$path")" || status=$?
+    if [[ $status -gt 1 ]]; then
+      echo "FAIL [table] $constructs: pattern for $name does not run under grep -E: $pattern"
+      failed=1
+      continue
+    fi
+    found="$(printf '%s\n' "$matches" | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
     [[ -n "$found" ]] || continue
     while IFS= read -r hit; do
       echo "FAIL [bash 4] $path:${hit%%:*}: $name: ${hit#*:}"
