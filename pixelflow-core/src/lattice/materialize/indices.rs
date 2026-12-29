@@ -826,53 +826,63 @@ mod tests {
                 u.mul(&v)
             },
         );
-        let model = SearchModel::default();
-        let (residual, choices) = schedule(&field, shape, &[arg], &model);
-        let mut tables = Tables::compile_with_search(&residual, &choices, &[arg]);
-        assert_eq!(tables.size(), (2, 8 * (64 + 32)));
-        let code = Manifold::compile_pixel_bands(&residual, shape, 8);
-        let direct = Manifold::compile(&field, shape);
-        for value in [0., 0.25] {
-            let inputs = tables.bind(&[value]);
-            let actual = code.with_inputs(&inputs);
-            let mut block = direct.block();
-            block.set(arg, value).unwrap();
-            let reference = direct.with_uniforms(&block);
-            let mut expected = [0.; 64 * 32];
-            let mut observed = expected;
-            reference.collapse_rows(PlaneRegion::rows(64, 0, 32), &mut expected, 64);
-            for y in [24, 0, 16, 8] {
-                actual.collapse_rows(
-                    PlaneRegion::rows(64, y, 8),
-                    &mut observed[64 * y..][..64 * 8],
-                    64,
-                );
+        let direct = Manifold::compile_output(&field, shape, "reference");
+        let mut model = SearchModel::default();
+        for expected in [2, 1] {
+            let (residual, choices) = schedule(&field, shape, &[arg], &model);
+            let mut tables = Tables::compile_with_search(&residual, &choices, &[arg]);
+            assert_eq!(tables.size().0, expected);
+            if expected == 2 {
+                assert_eq!(tables.size().1, 8 * (64 + 32));
             }
-            for (got, want) in observed.into_iter().zip(expected) {
-                assert!((got - want).abs() < 1e-4, "{got} != {want}");
+            let code = Manifold::compile_pixel_bands(&residual, shape, 8);
+            for value in [0., 0.25] {
+                let inputs = tables.bind(&[value]);
+                let actual = code.with_inputs(&inputs);
+                let mut block = actual.block();
+                if actual.uniforms().contains(&arg.decl()) {
+                    block.set(arg, value).unwrap();
+                }
+                let actual = actual.with_uniforms(&block);
+                let mut block = direct.block();
+                block.set(arg, value).unwrap();
+                let reference = direct.with_uniforms(&block);
+                let mut expected = [0.; 64 * 32];
+                let mut observed = expected;
+                reference.collapse_rows(PlaneRegion::rows(64, 0, 32), &mut expected, 64);
+                for y in [24, 0, 16, 8] {
+                    actual.collapse_rows(
+                        PlaneRegion::rows(64, y, 8),
+                        &mut observed[64 * y..][..64 * 8],
+                        64,
+                    );
+                }
+                for (got, want) in observed.into_iter().zip(expected) {
+                    assert!((got - want).abs() < 1e-4, "{got} != {want}");
+                }
             }
+            model.calls.materialize.read = 1_000_000;
         }
-        let mut costly = model;
-        costly.calls.materialize.read = 1_000_000;
-        assert!(
-            schedule(&field, shape, &[arg], &costly)
-                .1
-                .indices
-                .is_empty()
-        );
     }
 
     #[test]
-    fn matrix_controls_the_index_cut_and_preserves_spatial_inputs() {
+    fn a_small_fold_lifts_even_when_table_reads_are_expensive() {
         let field = Kernel::min_over(5, |i| distance(i, &Kernel::y()));
-        assert_eq!(plan_for(&field, [32, 4], &[]).0.size(), (0, 0));
+        let (mut tables, _) = plan_for(&field, [32, 4], &[]);
+        assert_eq!(tables.size(), (1, 20));
+        let samples = tables.bind(&[]);
+        for (cell, &value) in samples[0].binding().1.iter().enumerate() {
+            let a = (cell % 5) as f32 + (cell / 5) as f32 + 0.5;
+            let b = a * a + a;
+            assert_eq!(value, b * b);
+        }
         let t = Uniform::new(0.);
         let moving = Kernel::min_over(8, |i| distance(i, &t.kernel()));
         let mut model = SearchModel::default();
         let selected = |m: &SearchModel| schedule(&moving, [64, 32], &[t], m).1.indices.len();
         assert_eq!(selected(&model), 1);
         model.calls.materialize.read = 1_000_000;
-        assert_eq!(selected(&model), 0);
+        assert_eq!(selected(&model), 1);
     }
 
     #[test]
