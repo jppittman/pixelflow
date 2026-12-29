@@ -57,16 +57,16 @@ impl Actor<FilledBuf, ParserControl, ParserManagement> for PtyParser {
         if parsed.is_empty() {
             return Ok(());
         }
-        match &self.app_tx {
-            // Bind (Management) always drains before Data, so this is set.
-            Some(app_tx) => {
-                if let Err(e) = app_tx.send(parsed) {
-                    warn!("PTY parser: failed to send commands to app: {}", e);
-                }
-            }
-            None => warn!("PTY parser: received data before Bind; dropping commands"),
-        }
-        Ok(())
+        // Bind (Management) always drains before Data, so the sink is set; and
+        // the app outlives this troupe, so a batch it cannot take is output
+        // the screen would never show.
+        let app_tx = self
+            .app_tx
+            .as_ref()
+            .ok_or_else(|| HandlerError::new("PTY parser: received data before Bind"))?;
+        app_tx
+            .send(parsed)
+            .map_err(|e| HandlerError::new(format!("PTY parser: {e}")))
     }
 
     fn handle_control(&mut self, msg: ParserControl) -> HandlerResult {
@@ -88,5 +88,87 @@ impl Actor<FilledBuf, ParserControl, ParserManagement> for PtyParser {
     fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
         // Purely message-driven; the scheduler may block on the doorbell.
         Ok(ActorStatus::Idle)
+    }
+}
+
+// The troupe's app sink never refuses a batch, so the two failures a handler
+// can return are injected here, on the actor itself.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ansi::AnsiBatch;
+    use actor_scheduler::ActorScheduler;
+
+    /// An app sink that takes nothing.
+    struct GoneApp;
+
+    impl PtySender for GoneApp {
+        fn send(&self, _batch: AnsiBatch) -> Result<(), anyhow::Error> {
+            Err(anyhow::anyhow!("app channel disconnected"))
+        }
+        fn send_child_exited(&self) -> Result<(), anyhow::Error> {
+            Err(anyhow::anyhow!("app channel disconnected"))
+        }
+    }
+
+    type ReaderScheduler = ActorScheduler<Vec<u8>, !, ReaderManagement>;
+
+    /// A parser with no app sink yet, and the reader end that keeps its
+    /// recycle lane open.
+    fn unbound_parser() -> (PtyParser, ReaderScheduler) {
+        let (reader_tx, reader_rx) = ReaderScheduler::new(8, 8);
+        let parser = PtyParser {
+            parser: AnsiProcessor::new(),
+            reader_tx,
+            app_tx: None,
+        };
+        (parser, reader_rx)
+    }
+
+    fn output(text: &[u8]) -> FilledBuf {
+        FilledBuf {
+            data: text.to_vec(),
+            len: text.len(),
+        }
+    }
+
+    #[test]
+    fn it_should_fail_the_handler_when_the_app_does_not_take_a_parsed_batch() {
+        let (mut parser, _reader_rx) = unbound_parser();
+        parser
+            .handle_management(ParserManagement::Bind {
+                app_tx: Box::new(GoneApp),
+            })
+            .expect("bind");
+
+        let error = parser
+            .handle_data(output(b"printed"))
+            .expect_err("output the app never got must not be answered with Ok");
+        assert!(
+            error.to_string().contains("app channel disconnected"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn it_should_fail_the_handler_when_output_arrives_before_bind() {
+        let (mut parser, _reader_rx) = unbound_parser();
+
+        let error = parser
+            .handle_data(output(b"printed"))
+            .expect_err("output with no sink must not be answered with Ok");
+        assert!(
+            error.to_string().contains("received data before Bind"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn it_should_have_nothing_to_deliver_for_an_empty_read() {
+        let (mut parser, _reader_rx) = unbound_parser();
+
+        parser
+            .handle_data(output(b""))
+            .expect("an empty batch asks nothing of the app");
     }
 }

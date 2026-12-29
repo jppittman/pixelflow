@@ -10,7 +10,7 @@ pub mod window;
 
 #[cfg(feature = "audio")]
 pub use audio::LinuxAudioSink;
-pub use platform::{LinuxOps, set_shared_waker};
+pub use platform::LinuxOps;
 
 /// Where a Linux frame's pixels live: a MIT-SHM segment the X server reads in
 /// place, or a heap block copied to it on a display without MIT-SHM. Which,

@@ -367,12 +367,9 @@ impl Write for NixPty {
                     );
                     Err(IoError::new(IoErrorKind::WouldBlock, nix_err))
                 } else {
-                    log::warn!(
-                        "NixPty::write on fd {}: Got unhandled nix::Error {}, mapping to Other",
-                        master_raw_fd,
-                        nix_err
-                    );
-                    Err(IoError::other(nix_err))
+                    // Keeps the errno, so a caller can tell a hangup (`EIO`)
+                    // from a failure of its own.
+                    Err(IoError::from(nix_err))
                 }
             }
         }
