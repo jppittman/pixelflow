@@ -2,14 +2,16 @@ module(name = "pixelflow")
 
 bazel_dep(name = "rules_rust", version = "0.76.2")
 bazel_dep(name = "platforms", version = "1.1.0")
-bazel_dep(name = "hermetic_cc_toolchain", version = "4.3.0")
+# The Zig extension creates its SDK only for the root module.
+bazel_dep(name = "hermetic_cc_toolchain", version = "4.3.0", dev_dependency = True)
 
-toolchains = use_extension("@hermetic_cc_toolchain//toolchain:ext.bzl", "toolchains")
+toolchains = use_extension("@hermetic_cc_toolchain//toolchain:ext.bzl", "toolchains", dev_dependency = True)
 use_repo(toolchains, "zig_sdk")
 
 register_toolchains(
     "@zig_sdk//toolchain:linux_amd64_gnu.2.28",
     "@zig_sdk//toolchain:linux_arm64_gnu.2.28",
+    dev_dependency = True,
 )
 
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
