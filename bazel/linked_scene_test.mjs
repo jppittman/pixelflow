@@ -98,9 +98,15 @@ async function testApplication(openRuntime, archive, count) {
     };
     const controller = new AbortController();
     try {
+        const progress = [];
         const runtime = await openRuntime({
             mount, signal: controller.signal, fail: error => controller.abort(error),
+            onInstallProgress: value => progress.push(value),
         });
+        assert.equal(progress[0], 0);
+        assert.equal(progress.at(-1), 100);
+        assert.ok(progress.some(value => value > 0 && value < 100));
+        assert.ok(progress.every((value, i) => i === 0 || value > progress[i - 1]));
         for (let i = 0; i < count; i++) await runtime.draw();
         controller.signal.throwIfAborted();
         assert.equal(frames.length, count);

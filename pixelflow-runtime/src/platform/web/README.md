@@ -117,6 +117,13 @@ const runtime = await openRuntime({
 const {input} = runtime.play();
 ```
 
+Pass an optional `onInstallProgress(percent)` to `openRuntime` to show loading
+progress inside the mount. The loader counts decoded Wasm bytes as the compiler
+consumes them, including a bare gzip file from a static server. At 100 the image
+has finished streaming. Keep the startup message visible until the first frame
+replaces the mount's contents. A distributor that replaces the reactor request
+with a CDN download owns progress for that stream.
+
 With `browserInput` enabled, keyboard events are scoped to the mount and
 its descendants. Make the mount focusable with `tabindex="0"`. The driver
 forwards keys, canvas mouse buttons, motion, wheel and focus through `EngineEvent`.

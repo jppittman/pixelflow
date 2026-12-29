@@ -24,16 +24,55 @@ test("direct and content-negotiated reactors take one module request", async () 
     }
 });
 
+test("installation reports decoded bytes while a chunked response is still open", async () => {
+    for (const encoding of ["identity", "gzip"]) {
+        const progress = [];
+        const halfway = Promise.withResolvers();
+        let source;
+        const body = new ReadableStream({start(controller) { source = controller; }});
+        const bundle = loadBundle(path => path === "layout.json"
+            ? Response.json({...layout, imageBytes: wasm.byteLength})
+            : new Response(body, {headers: {
+                "Content-Type": "application/wasm",
+                "Content-Encoding": encoding,
+                "Content-Length": String(encoding === "gzip" ? gzipSync(wasm).length : wasm.length),
+            }}), value => {
+                progress.push(value);
+                if (value === 50) halfway.resolve();
+            });
+        source.enqueue(wasm.slice(0, 4));
+        await Promise.race([halfway.promise, bundle]);
+        assert.deepEqual(progress, [0, 50]);
+        source.enqueue(wasm.slice(4));
+        source.close();
+        assert.ok((await bundle)[1] instanceof WebAssembly.Module);
+        assert.deepEqual(progress, [0, 50, 99, 100]);
+    }
+});
+
+test("a mismatched image never reports installation complete", async () => {
+    for (const imageBytes of [wasm.length - 1, wasm.length + 1]) {
+        const progress = [];
+        await assert.rejects(loadBundle(path => path === "layout.json"
+            ? Response.json({...layout, imageBytes})
+            : new Response(wasm, {headers: {"Content-Type": "application/wasm"}}),
+            value => progress.push(value)), /Wasm image/);
+        assert.ok(!progress.includes(100));
+    }
+});
+
 test("a static bundle streams gzip exactly once", async () => {
     for (const decoded of [false, true]) {
         const paths = [];
+        const progress = [];
         const [, module] = await loadBundle(path => {
             paths.push(path);
             if (path === "layout.json") return Response.json(layout);
             if (path === "play.wasm") return new Response(null, {status: 404});
             if (decoded) return new Response(wasm, {headers: {"Content-Encoding": "gzip"}});
             return new Response(gzipSync(wasm), {headers: {"Content-Type": "application/gzip"}});
-        });
+        }, value => progress.push(value));
+        assert.deepEqual(progress, [0, 100], "old page-rounded layout");
         assert.ok(module instanceof WebAssembly.Module);
         assert.deepEqual(paths, ["layout.json", "play.wasm", "play.wasm.gz"]);
     }
