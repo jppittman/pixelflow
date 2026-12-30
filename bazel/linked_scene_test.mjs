@@ -18,7 +18,7 @@ if (isMainThread) {
     const {loadBundle, openRuntime} = await import(new URL("runtime.js", dist));
     const [width, height] = JSON.parse(readFileSync(new URL("layout.json", dist))).extent;
     const fixture = process.argv[3] === "--fixture";
-    const inputs = fixture ? [["key", "a", 1], ["pointer", [1, 1]]]
+    const inputs = fixture ? [["key", "a"], ["pointer", [1, 1]]]
         : process.argv[3] === "--inputs" ? JSON.parse(process.argv[4]) : [];
     const frames = await testApplication(openRuntime, embedded(dist), fixture ? 2 : 1, inputs);
     for (const frame of frames) {
@@ -35,6 +35,8 @@ if (isMainThread) {
         }
         assert.equal(frames[0][1], 31);
         assert.equal(frames[1][1], 191);
+        assert.equal(frames[2][1], 143, "keyboard binding");
+        assert.equal(frames[3][1], 159, "pointer binding");
         const [,reactor] = await loadBundle();
         await testBindings(dist, reactor);
     }
