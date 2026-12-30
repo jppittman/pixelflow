@@ -77,6 +77,7 @@ impl<const N: usize> CpuScene<N> {
                 .all(|q| q.coordinates.is_none())),
             "re-archive the original field, not a bound schedule"
         );
+        w.set_inputs(&self.inputs);
         w.word(FORMAT);
         write_inputs(w);
         w.word(N);

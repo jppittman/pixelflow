@@ -52,7 +52,7 @@ mod playback {
                 return Ok(None);
             };
             let tables = linked_scene_test::tables(if self.clock == 0. { 0.125 } else { 0.5 });
-            let frame = self.program.bind_with_inputs([4., self.clock], &tables);
+            let frame = linked_scene_test::bind(&mut self.program, [4., self.clock], &tables);
             self.clock = 1. - self.clock;
             Ok(Some(frame))
         }

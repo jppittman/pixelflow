@@ -11,8 +11,23 @@ pub trait SceneProgram<const N: usize> {
     /// # Panics
     ///
     /// Panics on a value its input does not take, NaN and the infinities
-    /// among them.
+    /// among them. For programs with tables, use [Self::bind_with_inputs].
     fn bind(&mut self, values: [f32; N]) -> Scene;
+
+    /// Table identities in declaration order for this linked program.
+    fn inputs(&self) -> &[DiscreteParam] {
+        &[]
+    }
+
+    /// Capture the scalar values and one snapshot per table identity.
+    /// The caller may supply the snapshots in any order.
+    ///
+    /// # Panics
+    /// Rejects missing, extra or foreign tables and invalid scalar values.
+    fn bind_with_inputs(&mut self, values: [f32; N], tables: &[DiscreteArgument]) -> Scene {
+        assert!(tables.is_empty(), "scene has no table inputs");
+        self.bind(values)
+    }
 }
 use crate::{
     colors::Rgba,
@@ -72,6 +87,42 @@ impl<const N: usize> SceneField<'_, N> {
             sampling: self.sampling,
         }
     }
+
+    /// Compile a fixed lattice with the same table declarations as an exported scene.
+    ///
+    /// # Errors
+    /// Rejects ambiguous or missing tables and propagates scheduling errors.
+    pub fn compile_with_inputs(
+        &self,
+        lattice: &Lattice,
+        inputs: &[DiscreteParam],
+    ) -> Result<CpuScene<N>, Box<dyn std::error::Error>> {
+        CpuScene::compile_output(lattice, &self.output(), inputs, None)
+    }
+}
+
+pub(super) fn check_inputs(
+    kernel: &pixelflow_ir::Kernel,
+    inputs: &[DiscreteParam],
+) -> Result<(), &'static str> {
+    let signature = kernel.link_signature();
+    let slots = &signature.expanded.buffers;
+    let captured = |id| kernel.buffer_data().any(|(key, _)| key == id);
+    for (i, input) in inputs.iter().enumerate() {
+        if inputs[..i].contains(input) {
+            return Err("duplicate scene table");
+        }
+        if !slots.iter().any(|d| input.matches(d) && !captured(d.id)) {
+            return Err("unknown or captured scene table");
+        }
+    }
+    if slots
+        .iter()
+        .any(|d| !captured(d.id) && !inputs.iter().any(|p| p.matches(d)))
+    {
+        return Err("missing scene table");
+    }
+    Ok(())
 }
 
 // Every schedule binds the same way. A page is one view of the
@@ -179,7 +230,7 @@ impl<const N: usize> CpuScene<N> {
         field: CpuField<'_, N>,
         explicit: Option<&SearchModel>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::compile_output(lattice, &field.output(), explicit)
+        Self::compile_output(lattice, &field.output(), &[], explicit)
     }
 
     fn compile_output(
@@ -189,8 +240,10 @@ impl<const N: usize> CpuScene<N> {
             params,
             sampling,
         }: &Output<N>,
+        inputs: &[DiscreteParam],
         explicit: Option<&SearchModel>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        check_inputs(field, inputs)?;
         let configured = match explicit {
             None => configured_frame_model(field.term()),
             Some(_) => None,
@@ -221,7 +274,7 @@ impl<const N: usize> CpuScene<N> {
         )?;
         Ok(Self {
             schedule,
-            inputs: Vec::new(),
+            inputs: inputs.to_vec(),
             params: *params,
             pinned: Vec::new(),
             surface: Default::default(),
@@ -273,6 +326,7 @@ impl CpuScene<0> {
                 params: [],
                 sampling: None,
             },
+            &[],
             Some(model),
         )
     }
@@ -303,21 +357,23 @@ impl<const N: usize> SceneProgram<N> for CpuScene<N> {
     fn bind(&mut self, values: [f32; N]) -> Scene {
         self.bind_with_inputs(values, &[])
     }
-}
 
-impl<const N: usize> CpuScene<N> {
-    /// Bind the frame's scalar arguments and row-major tables in export order.
-    /// A queued frame owns its snapshots even when this schedule is reused.
-    ///
-    /// # Panics
-    /// Rejects missing, extra or incorrectly sized tables and changed loop counts.
-    pub fn bind_with_inputs(&mut self, values: [f32; N], tables: &[Arc<Vec<f32>>]) -> Scene {
+    fn inputs(&self) -> &[DiscreteParam] {
+        &self.inputs
+    }
+
+    fn bind_with_inputs(&mut self, values: [f32; N], tables: &[DiscreteArgument]) -> Scene {
         assert_eq!(tables.len(), self.inputs.len(), "scene table count");
         let inputs: Vec<_> = self
             .inputs
             .iter()
-            .zip(tables)
-            .map(|(param, data)| param.snapshot(Arc::clone(data)))
+            .map(|param| {
+                tables
+                    .iter()
+                    .find(|arg| param.matches(&arg.binding().0))
+                    .expect("missing scene table")
+                    .clone()
+            })
             .collect();
         for &(i, bits) in &self.pinned {
             assert_eq!(

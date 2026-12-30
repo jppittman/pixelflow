@@ -20,18 +20,6 @@ pub fn write<const N: usize>(
     field: SceneField<'_, N>,
     geometry: Geometry,
 ) -> Result<(), Box<dyn Error>> {
-    write_with_inputs(field, geometry, &[])
-}
-
-/// Bake the field with discrete arguments in the order supplied at frame binding.
-///
-/// # Errors
-/// Propagates invalid declarations, compilation errors and output errors.
-pub fn write_with_inputs<const N: usize>(
-    field: SceneField<'_, N>,
-    geometry: Geometry,
-    inputs: &[pixelflow_core::DiscreteParam],
-) -> Result<(), Box<dyn Error>> {
     let path = PathBuf::from(
         env::args_os()
             .nth(1)
@@ -40,11 +28,7 @@ pub fn write_with_inputs<const N: usize>(
     if path.file_name() != Some("scene.rs".as_ref()) {
         return Err("expected scene.rs output path".into());
     }
-    field.export_with_inputs(
-        geometry,
-        path.parent().ok_or("missing output directory")?,
-        inputs,
-    )
+    field.export(geometry, path.parent().ok_or("missing output directory")?)
 }
 
 /// Dispatch one output of `pixelflow_application` to the application builder.

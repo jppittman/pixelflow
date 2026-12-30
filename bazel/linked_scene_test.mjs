@@ -18,7 +18,8 @@ if (isMainThread) {
     const {loadBundle, openRuntime} = await import(new URL("runtime.js", dist));
     const [width, height] = JSON.parse(readFileSync(new URL("layout.json", dist))).extent;
     const fixture = process.argv[3] === "--fixture";
-    const inputs = process.argv[3] === "--inputs" ? JSON.parse(process.argv[4]) : [];
+    const inputs = fixture ? [["key", "a", 1], ["pointer", [1, 1]]]
+        : process.argv[3] === "--inputs" ? JSON.parse(process.argv[4]) : [];
     const frames = await testApplication(openRuntime, embedded(dist), fixture ? 2 : 1, inputs);
     for (const frame of frames) {
         assert.equal(frame.length, width * height * 4);
@@ -119,6 +120,7 @@ async function testApplication(openRuntime, archive, count, inputs) {
         assert.ok(progress.some(value => value > 0 && value < 100));
         assert.ok(progress.every((value, i) => i === 0 || value > progress[i - 1]));
         for (let i = 0; i < count; i++) await runtime.draw();
+        if (inputs.length) assert.equal(typeof app.wants_tab, "function");
         for (const [name, input, ticks = 0] of inputs) {
             // A static page can advance its input clock without presenting.
             for (let i = 0; i < ticks; i++) {
@@ -195,7 +197,7 @@ async function testSurface(dist, reactor, failure, fit = false) {
             new Uint32Array(memory.buffer, ptr, words).set([0, 8]);
             return 1;
         },
-        pf_wg_link(kind, ptr, len, tables, words, planes, msg, cap, frameWords) {
+        pf_wg_link_v2(kind, ptr, len, tables, words, planes, msg, cap, frameWords) {
             assert.deepEqual([...new Float32Array(memory.buffer, tables, words)], [1, 0.5, 0.25, 0.125]);
             assert.equal(frameWords, 6);
             assert.equal(planes, 0);
@@ -204,7 +206,7 @@ async function testSurface(dist, reactor, failure, fit = false) {
             links++;
             return failure === "install" ? 0 : 1;
         },
-        pf_wg_render(handle, w, h, args, n, out, outLen, msg, cap, ptr, count) {
+        pf_wg_render_v2(handle, w, h, args, n, out, outLen, msg, cap, ptr, count) {
             assert.equal(handle, 1);
             const step = frames.length % 4;
             // First presentation uploads both tables. A clock tick or a
@@ -237,6 +239,9 @@ async function testSurface(dist, reactor, failure, fit = false) {
             releases++;
         },
     };
+    const names = WebAssembly.Module.imports(reactor)
+        .filter(entry => entry.module === "webgpu").map(entry => entry.name);
+    assert.ok(names.includes("pf_wg_link_v2") && names.includes("pf_wg_render_v2"));
     const instance = await WebAssembly.instantiate(reactor, imports);
     instance.exports._initialize?.();
     const draw = fit ? instance.exports.fitted_frames : instance.exports.canvas_frames;

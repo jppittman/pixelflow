@@ -65,6 +65,7 @@ mod metal {
             sampling: Option<impl Into<super::Sampling>>,
         ) -> Result<Self::Program<N>, Box<dyn std::error::Error>> {
             let field = crate::render::packed::surface_kernel(color);
+            crate::render::contract::check_inputs(&field, &[])?;
             let schedule = crate::render::packed::Schedule::compile(
                 &field,
                 crate::render::packed::FrameRequest {
@@ -150,6 +151,7 @@ mod webgpu {
             sampling: Option<impl Into<super::Sampling>>,
         ) -> Result<Self::Program<N>, Box<dyn std::error::Error>> {
             let field = crate::render::packed::packed_kernel(color, [0, 8, 16, 24]);
+            crate::render::contract::check_inputs(&field, &[])?;
             let schedule = crate::render::packed::Schedule::compile(
                 &field,
                 crate::render::packed::FrameRequest {

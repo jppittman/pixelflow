@@ -1,5 +1,5 @@
 //! Build the same closed programs that the scene loader consumes.
-use super::{Archive, CpuField, CpuScene, Geometry, Output, Projection, Viewport};
+use super::{Archive, CpuField, CpuScene, Geometry, Projection, Viewport};
 use pixelflow_core::{DiscreteParam, Lattice};
 use std::{error::Error, fs, io::Write, path::Path};
 
@@ -12,22 +12,8 @@ impl<const N: usize> CpuField<'_, N> {
         self.export_with_inputs(geometry, directory, &[])
     }
 
-    /// Compile a fixed lattice with the same table declarations as an exported scene.
-    ///
-    /// # Errors
-    /// Rejects ambiguous or missing tables and propagates scheduling errors.
-    pub fn compile_with_inputs(
-        &self,
-        lattice: &Lattice,
-        inputs: &[DiscreteParam],
-    ) -> Result<super::CpuScene<N>, Box<dyn Error>> {
-        let output = self.output();
-        output.check_inputs(inputs)?;
-        output.compile(lattice, inputs)
-    }
-
     /// Export a scene with replaceable tables. The caller supplies their
-    /// samples in this order to [super::CpuScene::bind_with_inputs].
+    /// snapshots using the identities returned by [super::SceneProgram::inputs].
     ///
     /// # Errors
     /// Propagates build errors and rejects missing or ambiguous table declarations.
@@ -38,7 +24,7 @@ impl<const N: usize> CpuField<'_, N> {
         inputs: &[DiscreteParam],
     ) -> Result<(), Box<dyn Error>> {
         let output = self.output();
-        output.check_inputs(inputs)?;
+        super::check_inputs(&output.words, inputs)?;
         let ((extent, layout, attach, surface), tables, object) = Archive::object(|archive| {
             archive.set_inputs(inputs);
             let (layout, projection) = match geometry {
@@ -46,7 +32,8 @@ impl<const N: usize> CpuField<'_, N> {
                     if size.contains(&0) {
                         return Err("empty scene".into());
                     }
-                    let scene = output.compile(&Lattice::new(size), inputs)?;
+                    let scene =
+                        CpuScene::compile_output(&Lattice::new(size), &output, inputs, None)?;
                     let projection = Projection {
                         words: output.words,
                         params: output.params.to_vec(),
@@ -80,40 +67,6 @@ impl<const N: usize> CpuField<'_, N> {
         writeln!(source, "const LAYOUT_LEN: usize = {};", layout.len())?;
         drop(image);
         object.write(source, directory)?;
-        Ok(())
-    }
-}
-
-impl<const N: usize> Output<N> {
-    fn compile(
-        &self,
-        lattice: &Lattice,
-        inputs: &[DiscreteParam],
-    ) -> Result<CpuScene<N>, Box<dyn Error>> {
-        let mut scene = CpuScene::compile_output(lattice, self, None)?;
-        scene.inputs = inputs.to_vec();
-        Ok(scene)
-    }
-
-    fn check_inputs(&self, inputs: &[DiscreteParam]) -> Result<(), Box<dyn Error>> {
-        let kernel = &self.words;
-        let signature = kernel.link_signature();
-        let slots = &signature.expanded.buffers;
-        let captured = |id| kernel.buffer_data().any(|(key, _)| key == id);
-        for (i, input) in inputs.iter().enumerate() {
-            if inputs[..i].contains(input) {
-                return Err("duplicate scene table".into());
-            }
-            if !slots.iter().any(|d| input.matches(d) && !captured(d.id)) {
-                return Err("unknown or captured scene table".into());
-            }
-        }
-        if slots
-            .iter()
-            .any(|d| !captured(d.id) && !inputs.iter().any(|p| p.matches(d)))
-        {
-            return Err("missing scene table".into());
-        }
         Ok(())
     }
 }

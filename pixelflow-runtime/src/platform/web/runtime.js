@@ -303,7 +303,7 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                     return 2;
                 }
             },
-            async pf_wg_link(kind, srcPtr, srcLen, tablesPtr, tableWords, planes, msgPtr, cap, frameWords = 0) {
+            async pf_wg_link_v2(kind, srcPtr, srcLen, tablesPtr, tableWords, planes, msgPtr, cap, frameWords) {
                 let tablesBuffer;
                 try {
                     const device = await ensureDevice();
@@ -393,8 +393,8 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                     return 0;
                 }
             },
-            async pf_wg_render(handle, w, h, argsPtr, argsLen, readbackPtr, readbackLen, msgPtr, cap,
-                               updatesPtr = 0, updateCount = 0) {
+            async pf_wg_render_v2(handle, w, h, argsPtr, argsLen, readbackPtr, readbackLen, msgPtr, cap,
+                               updatesPtr, updateCount) {
                 try {
                     const entry = pipelines.get(handle >>> 0);
                     if (!entry || entry.kind !== KIND_SURFACE) {

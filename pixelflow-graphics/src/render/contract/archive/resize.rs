@@ -69,6 +69,7 @@ impl<const N: usize> Output<N> {
         archive: &mut Archive,
         explicit: Option<&SearchModel>,
     ) -> Result<(Vec<u8>, Projection), String> {
+        check_inputs(&self.words, archive.inputs())?;
         let size = viewport.size();
         if size.contains(&0) {
             return Err("empty reference size".into());

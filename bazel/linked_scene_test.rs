@@ -2,7 +2,7 @@
 use pixelflow_graphics::render::{
     Frame,
     color::PlatformPixel,
-    scene::{CpuScene, Scene},
+    scene::{CpuScene, Scene, SceneProgram},
 };
 use std::sync::Arc;
 
@@ -22,6 +22,21 @@ pub(crate) fn tables(ink: f32) -> [Arc<Vec<f32>>; 2] {
     [Arc::new(vec![0.25; 2]), Arc::new(vec![ink; 4])]
 }
 
+pub(crate) fn bind(
+    program: &mut dyn SceneProgram<2>,
+    values: [f32; 2],
+    tables: &[Arc<Vec<f32>>; 2],
+) -> Scene {
+    let [mask, ink] = program.inputs() else {
+        panic!("expected mask and ink");
+    };
+    let args = [
+        ink.snapshot(Arc::clone(&tables[1])),
+        mask.snapshot(Arc::clone(&tables[0])),
+    ];
+    program.bind_with_inputs(values, &args)
+}
+
 fn render(scene: &Scene, size: [u32; 2]) -> Vec<PlatformPixel> {
     let mut frame = Frame::new(size[0], size[1]);
     scene.render(&mut frame, 2);
@@ -29,7 +44,7 @@ fn render(scene: &Scene, size: [u32; 2]) -> Vec<PlatformPixel> {
 }
 
 fn draw(program: &mut CpuScene<2>, size: [u32; 2], args: [f32; 2]) -> Vec<PlatformPixel> {
-    render(&program.bind_with_inputs(args, &tables(0.125)), size)
+    render(&bind(program, args, &tables(0.125)), size)
 }
 
 fn check_ink_pass() {
@@ -137,8 +152,8 @@ pub extern "C" fn link_resize_change_count_and_animate_without_compiling() {
         assert_eq!(pixel.b(), (y * 255. / 32.) as u8);
     }
     for scene in [&mut original, &mut resized] {
-        let held = scene.bind_with_inputs([2., 0.], &tables(0.125));
-        let changed = scene.bind_with_inputs([2., 0.], &tables(0.5));
+        let held = bind(scene, [2., 0.], &tables(0.125));
+        let changed = bind(scene, [2., 0.], &tables(0.5));
         assert_eq!(render(&changed, size)[0].g(), 127);
         assert!(render(&held, size) == initial);
     }
@@ -193,7 +208,7 @@ mod canvas {
             .schedule_with([129, 7], &[(0, 4.)])
             .unwrap()
             .raster_only();
-        let scene = raster.bind_with_inputs([4., 0.], &tables(0.125));
+        let scene = bind(&mut raster, [4., 0.], &tables(0.125));
         let Scene::Packed(frame) = &scene else {
             panic!()
         };
@@ -220,12 +235,12 @@ mod canvas {
         for extent in [[129, 7], [257, 15]] {
             let mut scene = library.schedule_with(extent, &[(0, 4.)]).unwrap();
             let owners = Arc::strong_count(&base[1]);
-            let held = scene.bind_with_inputs([4., 0.], &base);
+            let held = bind(&mut scene, [4., 0.], &base);
             // One immutable snapshot. No additional copy per CPU page until
             // a memory destination actually requests this frame.
             assert_eq!(Arc::strong_count(&base[1]), owners + 1);
-            let tick = scene.bind_with_inputs([4., 1.], &base);
-            let changed = scene.bind_with_inputs([4., 1.], &edit);
+            let tick = bind(&mut scene, [4., 1.], &base);
+            let changed = bind(&mut scene, [4., 1.], &edit);
             // Test the first fallback with the scheduler still live as well
             // as a retained submission that outlives the scheduler.
             if extent == [257, 15] {

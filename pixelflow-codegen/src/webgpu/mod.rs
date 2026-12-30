@@ -33,7 +33,7 @@ const FRAME_SLOT: u32 = 1 << 31;
 #[link(wasm_import_module = "webgpu")]
 unsafe extern "C" {
     fn pf_wg_caps(out: *mut u32, words: usize, message: *mut u8, capacity: usize) -> u32;
-    fn pf_wg_link(
+    fn pf_wg_link_v2(
         kind: u32,
         source: *const u8,
         source_len: usize,
@@ -44,7 +44,7 @@ unsafe extern "C" {
         capacity: usize,
         frame_words: u32,
     ) -> u32;
-    fn pf_wg_render(
+    fn pf_wg_render_v2(
         handle: u32,
         width: u32,
         height: u32,
@@ -372,7 +372,7 @@ impl Shader {
         // SAFETY: source and table_words slices remain valid for the duration of the host compile call,
         // and message is writable for DIAGNOSTIC_BYTES.
         let handle = unsafe {
-            pf_wg_link(
+            pf_wg_link_v2(
                 *kind,
                 source.as_ptr(),
                 source.len(),
@@ -410,7 +410,7 @@ unsafe impl<T: Send> Send for Program<T> {}
 impl<T> Drop for Program<T> {
     fn drop(&mut self) {
         if self.handle != 0 {
-            // SAFETY: handle was returned by pf_wg_link and has not yet been released.
+            // SAFETY: handle was returned by pf_wg_link_v2 and has not yet been released.
             unsafe { pf_wg_release(self.handle) };
         }
     }
@@ -569,7 +569,7 @@ impl Program<Surface> {
         // SAFETY: the update descriptors and their sample slices, args and
         // optional readback buffer are borrowed for the synchronous call.
         let ok = unsafe {
-            pf_wg_render(
+            pf_wg_render_v2(
                 self.handle,
                 w,
                 h,
