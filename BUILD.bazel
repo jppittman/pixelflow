@@ -1,8 +1,8 @@
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
-load("//:bazel/app.bzl", "pixelflow_application")
-load("//:bazel/scene.bzl", "scene_node")
+load("//:bazel/app.bzl", "pixelflow_web")
+load("//:bazel/scene.bzl", "pixelflow_scene", "scene_node")
 
 exports_files([
     "bazel/linked_scene_test.mjs",
