@@ -649,6 +649,45 @@ mod tests {
     }
 
     #[test]
+    fn x11_negative_pointer_coordinates_clamp_to_origin() {
+        let cases = [
+            (1.0, (-10, -25), LogicalPoint::new(0, 0)),
+            (1.5, (-10, -25), LogicalPoint::new(0, 0)),
+            (2.0, (-10, -25), LogicalPoint::new(0, 0)),
+            (2.0, (-1, 200), LogicalPoint::new(0, 100)),
+            (2.0, (200, -1), LogicalPoint::new(100, 0)),
+        ];
+
+        for (scale, (px, py), expected) in cases {
+            let motion = handle_motion_notify(motion_event(px, py), WindowId::PRIMARY, scale);
+            assert!(matches!(
+                motion,
+                DisplayEvent::MouseMove {
+                    id: WindowId::PRIMARY,
+                    position,
+                    ..
+                } if position == expected
+            ));
+
+            let click = button_event(1, px, py);
+            assert!(matches!(
+                handle_button_press(click, WindowId::PRIMARY, 0, scale),
+                Some(DisplayEvent::MouseButtonPress { position, .. }) if position == expected
+            ));
+            assert!(matches!(
+                handle_button_release(click, WindowId::PRIMARY, 0, scale),
+                Some(DisplayEvent::MouseButtonRelease { position, .. }) if position == expected
+            ));
+
+            let scroll = button_event(4, px, py);
+            assert!(matches!(
+                handle_button_press(scroll, WindowId::PRIMARY, 0, scale),
+                Some(DisplayEvent::MouseScroll { position, .. }) if position == expected
+            ));
+        }
+    }
+
+    #[test]
     fn x11_invalid_button_numbers_do_not_emit_events() {
         for code in [0, 256, u32::MAX] {
             let e = button_event(code, 0, 0);

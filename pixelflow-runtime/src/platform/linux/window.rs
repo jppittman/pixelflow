@@ -278,6 +278,9 @@ impl X11Window {
 
     pub fn set_size(&self, size: LogicalSize) {
         let physical = size.to_physical(self.scale_factor);
+        // `self.physical_size` tracks the last server-confirmed geometry so
+        // `handle_configure_notify` can deduplicate `ConfigureNotify` events;
+        // `XResizeWindow` is an async request that the WM may constrain or reject.
         unsafe {
             xlib::XResizeWindow(
                 self.display(),

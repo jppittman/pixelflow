@@ -510,14 +510,13 @@ fn no_leak_across_resizes(ops: &mut MetalOps) {
         // (`poll_resize` is not what is under test): what does is that the keeper drops the old
         // generation's resting frames, the renderer's comes back superseded, and the shown and
         // held ones are given back when displaced and dropped there.
-        let resized = Surface::from_logical(
-            surface.id,
-            pixelflow_runtime::geometry::LogicalSize::new(
-                surface.logical.width() + 40 * (step + 1),
-                surface.logical.height() + 20 * (step + 1),
+        let resized = Surface {
+            physical: pixelflow_runtime::testing::physical_size(
+                surface.physical.width() + 40 * (step + 1),
+                surface.physical.height() + 20 * (step + 1),
             ),
-            surface.scale,
-        );
+            ..surface
+        };
         keeper.surface_changed(resized, |s| ops.allocate(s));
         // The renderer's frame comes back superseded and is dropped by the keeper.
         if let Some(window) = in_flight {

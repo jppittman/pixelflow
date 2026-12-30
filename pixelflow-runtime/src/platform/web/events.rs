@@ -195,4 +195,38 @@ mod tests {
             assert_eq!(map_mouse_button(code), expected);
         }
     }
+
+    #[test]
+    fn browser_negative_pointer_coordinates_clamp_to_origin() {
+        use crate::display::ops::DriverEmit;
+
+        EVENTS.with_borrow_mut(|out| out.emits.clear());
+        mouse_move(-10, -25, 0);
+        mouse_button(true, 0, -1, 42, 0);
+        mouse_button(false, 0, 42, -1, 0);
+        mouse_scroll(0.0, 1.0, -5, -8, 0);
+
+        let emits = EVENTS.with_borrow_mut(|out| std::mem::take(&mut out.emits));
+        assert_eq!(emits.len(), 4);
+        assert!(matches!(
+            &emits[0],
+            DriverEmit::Event(DisplayEvent::MouseMove { position, .. })
+                if *position == LogicalPoint::new(0, 0)
+        ));
+        assert!(matches!(
+            &emits[1],
+            DriverEmit::Event(DisplayEvent::MouseButtonPress { position, .. })
+                if *position == LogicalPoint::new(0, 42)
+        ));
+        assert!(matches!(
+            &emits[2],
+            DriverEmit::Event(DisplayEvent::MouseButtonRelease { position, .. })
+                if *position == LogicalPoint::new(42, 0)
+        ));
+        assert!(matches!(
+            &emits[3],
+            DriverEmit::Event(DisplayEvent::MouseScroll { position, .. })
+                if *position == LogicalPoint::new(0, 0)
+        ));
+    }
 }

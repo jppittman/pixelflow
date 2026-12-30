@@ -3,7 +3,7 @@
 //! PixelFlow separates two coordinate spaces across every platform boundary:
 //! - **Logical space** ([`LogicalSize`], [`LogicalPoint`]): density-independent
 //!   points used for application layout and pointer hit-testing.
-//! - **Physical space** ([`PhysicalSize`], [`PhysicalPoint`]): authoritative
+//! - **Physical space** ([`PhysicalSize`]): authoritative
 //!   device pixels of the platform's framebuffer / sample lattice.
 //!
 //! Encoding the space in distinct types with private fields ensures physical
@@ -123,7 +123,7 @@ impl PhysicalSize {
 
 /// A 2D pointer coordinate in signed device pixels reported by a platform driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PhysicalPoint {
+pub(crate) struct PhysicalPoint {
     x: i32,
     y: i32,
 }
@@ -131,20 +131,8 @@ pub struct PhysicalPoint {
 impl PhysicalPoint {
     /// Creates a physical point from signed device-pixel coordinates.
     #[must_use]
-    pub const fn new(x: i32, y: i32) -> Self {
+    pub(crate) const fn new(x: i32, y: i32) -> Self {
         Self { x, y }
-    }
-
-    /// X coordinate in signed device pixels.
-    #[must_use]
-    pub const fn x(self) -> i32 {
-        self.x
-    }
-
-    /// Y coordinate in signed device pixels.
-    #[must_use]
-    pub const fn y(self) -> i32 {
-        self.y
     }
 
     /// Converts this signed physical device-pixel coordinate into a [`LogicalPoint`] at `scale`.
@@ -157,7 +145,7 @@ impl PhysicalPoint {
     ///
     /// Panics if `scale` is not finite or not strictly positive.
     #[must_use]
-    pub fn to_logical(self, scale: f64) -> LogicalPoint {
+    pub(crate) fn to_logical(self, scale: f64) -> LogicalPoint {
         assert!(
             scale.is_finite() && scale > 0.0,
             "invalid display scale: {scale}"
