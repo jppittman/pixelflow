@@ -121,41 +121,6 @@ impl PhysicalSize {
     }
 }
 
-/// A 2D pointer coordinate in signed device pixels reported by a platform driver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PhysicalPoint {
-    x: i32,
-    y: i32,
-}
-
-impl PhysicalPoint {
-    /// Creates a physical point from signed device-pixel coordinates.
-    #[must_use]
-    pub(crate) const fn new(x: i32, y: i32) -> Self {
-        Self { x, y }
-    }
-
-    /// Converts this signed physical device-pixel coordinate into a [`LogicalPoint`] at `scale`.
-    ///
-    /// Negative coordinates (e.g. pointer dragged past the top or left window edge)
-    /// clamp to `0`. Positive coordinates floor after dividing by `scale` so every
-    /// device pixel inside a point maps to that point rather than spilling into the next.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `scale` is not finite or not strictly positive.
-    #[must_use]
-    pub(crate) fn to_logical(self, scale: f64) -> LogicalPoint {
-        assert!(
-            scale.is_finite() && scale > 0.0,
-            "invalid display scale: {scale}"
-        );
-        let lx = (f64::from(self.x.max(0)) / scale).floor() as u32;
-        let ly = (f64::from(self.y.max(0)) / scale).floor() as u32;
-        LogicalPoint { x: lx, y: ly }
-    }
-}
-
 /// A 2D pointer coordinate in density-independent logical points (top-left origin).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogicalPoint {
@@ -246,47 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn physical_pointer_maps_every_pixel_in_a_cell_to_the_expected_logical_point() {
-        // At 2.0x scale, a 10pt cell spans device pixels [0..20).
-        // Pixel 19 (rightmost pixel of cell 0) must stay at logical x=9, not round up to 10.
-        assert_eq!(
-            PhysicalPoint::new(0, 0).to_logical(2.0),
-            LogicalPoint::new(0, 0)
-        );
-        assert_eq!(
-            PhysicalPoint::new(19, 31).to_logical(2.0),
-            LogicalPoint::new(9, 15)
-        );
-        assert_eq!(
-            PhysicalPoint::new(20, 32).to_logical(2.0),
-            LogicalPoint::new(10, 16)
-        );
-
-        // Fractional scales: 1.5x (10pt cell = 15px) and 1.25x (10pt cell = 12.5px).
-        assert_eq!(
-            PhysicalPoint::new(14, 23).to_logical(1.5),
-            LogicalPoint::new(9, 15)
-        );
-        assert_eq!(
-            PhysicalPoint::new(15, 24).to_logical(1.5),
-            LogicalPoint::new(10, 16)
-        );
-        assert_eq!(
-            PhysicalPoint::new(12, 19).to_logical(1.25),
-            LogicalPoint::new(9, 15)
-        );
-        assert_eq!(
-            PhysicalPoint::new(13, 20).to_logical(1.25),
-            LogicalPoint::new(10, 16)
-        );
-    }
-
-    #[test]
     fn negative_and_non_finite_pointer_coordinates_clamp_or_saturate() {
-        assert_eq!(
-            PhysicalPoint::new(-10, -25).to_logical(2.0),
-            LogicalPoint::new(0, 0)
-        );
         assert_eq!(
             LogicalPoint::from_logical_f64(-3.5, -0.1),
             LogicalPoint::new(0, 0)
