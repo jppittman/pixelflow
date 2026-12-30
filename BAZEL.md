@@ -13,14 +13,14 @@ example, in Bash or Zsh run
 cache="$HOME/.cache/pixelflow"
 mkdir -p "$cache/actions" "$cache/repos"
 shared=(--disk_cache="$cache/actions" --repo_contents_cache="$cache/repos")
-bazel build "${shared[@]}" //:pixelflow_codegen
-bazel test "${shared[@]}" //:jit_cache_sharing
+bazel build "${shared[@]}" //pixelflow-codegen:pixelflow_codegen
+bazel test "${shared[@]}" //pixelflow-codegen:jit_cache_sharing
 bazel build "${shared[@]}" --config=dist //:pfbench
 out=$(mktemp -d)
 bazel-bin/pfbench "$out/sample"
 ```
 
-The codegen target builds `//:pixelflow_ir` and `//:pixelflow_search` as
+The codegen target builds `//pixelflow-ir:pixelflow_ir` and `//pixelflow-search:pixelflow_search` as
 dependencies. The benchmark prints nanoseconds per plane draw, JIT compile
 and IR construction, then writes generated code and pixels to `sample.jit`
 and `sample.pixels`. Use the dist profile for the benchmark only. It enables
@@ -28,23 +28,21 @@ fat LTO, one codegen unit, panic abort and symbol stripping.
 
 ## Runtime and browser applications
 
-Build the runtime with `bazel build -c opt //:pixelflow_runtime`. The graph
+Build the runtime with `bazel build -c opt //pixelflow-runtime:pixelflow_runtime`. The graph
 includes the scheduler, compiler and SVG procedural macros, graphics with
 SVG and serde, and audio. Linux hosts need pkg-config and X11/Xext development
 libraries. Use Cargo for workspace-wide checks and features outside this graph.
 
-[The dependency extension](bazel/crates.bzl) declares crate versions,
-checksums, editions, features and edges explicitly. Keep those pins aligned
-with the manifests and the application lock when upgrading. Registry sources
-come through Bazel's downloader. The rules_rust build script runner executes
-upstream Rust build scripts and the runtime's driver selection. Neither
-dependency resolution nor compilation calls Cargo.
+[The root module](MODULE.bazel) uses rules_rust crate_universe to resolve
+Rust dependencies from the Cargo manifests and lockfile. Bazel can run
+Cargo during dependency resolution. The per-crate BUILD files declare
+the libraries, platform configuration and test targets.
 
 ### Consuming PixelFlow
 
 Declare `bazel_dep(name = "pixelflow")` and resolve the source at the root
 with `local_path_override(module_name = "pixelflow", path = "../pixelflow")`
-or an immutable Git override. Use `@pixelflow//:pixelflow_runtime` or the
+or an immutable Git override. Use `@pixelflow//pixelflow-runtime:pixelflow_runtime` or the
 individual libraries as Rust dependencies. Use compiler and SVG macros in
 `proc_macro_deps`. The browser scripts are available as
 `@pixelflow//:web_runtime`.
@@ -81,8 +79,8 @@ rust_binary(
     srcs = ["export.rs"],
     deps = [
         ":art",
-        "@pixelflow//:pixelflow_core",
-        "@pixelflow//:pixelflow_graphics",
+        "@pixelflow//pixelflow-core:pixelflow_core",
+        "@pixelflow//pixelflow-graphics:pixelflow_graphics",
         "@pixelflow//:scene_build",
     ],
 )
@@ -107,6 +105,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 The Bazel adapter passes the output directory to `SceneField::export`.
+The build checks the generated format and verifies both the manifest and
+text checksums against the generated Rust source. Build all three together.
+These checks catch mixed artifacts. Only use output from a trusted build.
 The native linker validates compiled rows in a private registry. Linking a
 library leaves the application’s other kernels and JIT cache untouched.
 

@@ -1,0 +1,19 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+rust_library(
+    name = "pixelflow_ml",
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = ["Cargo.toml"],
+    crate_features = ["graphics"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//pixelflow-core:pixelflow_core"],
+)
+
+rust_test(
+    name = "pixelflow_ml_test",
+    compile_data = ["Cargo.toml"],
+    crate = ":pixelflow_ml",
+    crate_features = ["graphics"],
+    edition = "2024",
+)

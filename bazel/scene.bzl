@@ -38,7 +38,7 @@ _scene = rule(
     attrs = {
         "node": attr.label(allow_single_file = True, cfg = "exec"),
         "_runner": attr.label(default = Label("//:bazel/scene.mjs"), allow_single_file = True),
-        "_imports": attr.label(default = Label("//:pixelflow-runtime/src/platform/web/wasi.js"), allow_single_file = True),
+        "_imports": attr.label(default = Label("//pixelflow-runtime:src/platform/web/wasi.js"), allow_single_file = True),
         "exporter": attr.label(executable = True, cfg = "target", mandatory = True),
         "image": attr.output(mandatory = True),
         "source": attr.output(mandatory = True),
@@ -67,7 +67,8 @@ def pixelflow_scene(name, exporter, visibility = None):
         srcs = [source],
         crate_root = source,
         compile_data = [image, text],
+        proc_macro_deps = [Label("//pixelflow-compiler:pixelflow_compiler")],
         edition = "2024",
-        deps = [Label("//:pixelflow_codegen"), Label("//:pixelflow_graphics")],
+        deps = [Label("//pixelflow-codegen:pixelflow_codegen"), Label("//pixelflow-graphics:pixelflow_graphics")],
         visibility = visibility,
     )

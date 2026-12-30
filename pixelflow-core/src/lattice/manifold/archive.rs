@@ -100,6 +100,7 @@ impl Archive {
 
     /// Share immutable words across programs in this object. Each backend
     /// retains its own slot order and shapes, including repeated references.
+    #[doc(hidden)]
     #[must_use]
     pub fn intern(&mut self, words: &[u32]) -> usize {
         match self.tables.get(words) {

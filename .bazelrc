@@ -6,6 +6,9 @@ common --enable_platform_specific_config
 build --incompatible_strict_action_env
 build --sandbox_default_allow_network=false
 build --action_env=ZERO_AR_DATE=1
+build --host_action_env=ZERO_AR_DATE=1
+build --nolegacy_external_runfiles
+build --experimental_remote_cache_compression
 
 # Prevent host C++ toolchain auto-detection on Linux (Zig handles Linux/cross C/C++).
 # macOS keeps the Apple toolchain for Objective-C ARC and Metal/IOSurface/Foundation frameworks.
@@ -37,6 +40,11 @@ common:ci --lockfile_mode=error
 build:ci --verbose_failures
 test:ci --test_output=errors
 test:ci --test_summary=detailed
+
+# Cross-platform configs
+build:wasi --platforms=//:wasi_threads
+build:linux_arm64 --platforms=//:linux_aarch64
+build:linux_x86_64 --platforms=//:linux_x86_64
 
 # Distribution build
 build:dist -c opt

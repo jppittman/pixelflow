@@ -1,0 +1,206 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+rust_library(
+    name = "actor_scheduler",
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//actor-scheduler-macros:actor_scheduler_macros"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [],  # keep
+)
+
+rust_test(
+    name = "callback",
+    srcs = ["tests/callback.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":actor_scheduler"],
+)
+
+rust_test(
+    name = "generic_type",
+    srcs = ["tests/generic_type.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":actor_scheduler"],
+)
+
+rust_test(
+    name = "launch",
+    srcs = ["tests/launch.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":actor_scheduler"],
+)
+
+rust_test(
+    name = "mailbox",
+    srcs = ["tests/mailbox.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":actor_scheduler"],
+)
+
+rust_test(
+    name = "ports",
+    srcs = ["tests/ports.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":actor_scheduler"],
+)
+
+rust_test(
+    name = "priority_and_order",
+    srcs = ["tests/priority_and_order.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":actor_scheduler"],
+)
+
+rust_test(
+    name = "run_queue",
+    srcs = ["tests/run_queue.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":actor_scheduler"],
+)
+
+rust_test(
+    name = "simple_type",
+    srcs = ["tests/simple_type.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":actor_scheduler"],
+)
+
+rust_test(
+    name = "stress_tests",
+    srcs = ["tests/stress_tests.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":actor_scheduler"],
+)
+
+rust_test(
+    name = "transducer_composition",
+    srcs = ["tests/transducer_composition.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":actor_scheduler"],
+)
+
+rust_binary(
+    name = "bench_adversarial",
+    srcs = ["benches/bench_adversarial.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["bench"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":actor_scheduler",
+        "@crates//:criterion",
+    ],
+)
+
+rust_binary(
+    name = "bench_latency",
+    srcs = ["benches/bench_latency.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["bench"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":actor_scheduler",
+        "@crates//:criterion",
+    ],
+)
+
+rust_binary(
+    name = "bench_mealy",
+    srcs = ["benches/bench_mealy.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["bench"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":actor_scheduler",
+        "@crates//:criterion",
+    ],
+)
+
+rust_binary(
+    name = "bench_optimize",
+    srcs = ["benches/bench_optimize.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["bench"],
+    visibility = ["//visibility:public"],
+    deps = [":actor_scheduler"],
+)
+
+rust_binary(
+    name = "bench_optimize_spsc",
+    srcs = ["benches/bench_optimize_spsc.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["bench"],
+    visibility = ["//visibility:public"],
+    deps = [":actor_scheduler"],
+)
+
+rust_binary(
+    name = "bench_priority",
+    srcs = ["benches/bench_priority.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["bench"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":actor_scheduler",
+        "@crates//:criterion",
+    ],
+)
+
+rust_binary(
+    name = "bench_spsc_vs_mpsc",
+    srcs = ["benches/bench_spsc_vs_mpsc.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["bench"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":actor_scheduler",
+        "@crates//:criterion",
+    ],
+)
+
+rust_binary(
+    name = "bench_throughput",
+    srcs = ["benches/bench_throughput.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["bench"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":actor_scheduler",
+        "@crates//:criterion",
+    ],
+)
+
+rust_test(
+    name = "actor_scheduler_test",
+    compile_data = ["Cargo.toml"],
+    crate = ":actor_scheduler",
+    edition = "2024",
+)

@@ -1,0 +1,36 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+
+rust_binary(
+    name = "pfc",
+    srcs = ["src/main.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-frontend:pixelflow_frontend",
+        "//pixelflow-ir:pixelflow_ir",
+    ],
+)
+
+rust_test(
+    name = "pf_to_dylib",
+    srcs = ["tests/pf_to_dylib.rs"],
+    compile_data = ["Cargo.toml"],
+    data = [":pfc"],  # keep
+    edition = "2024",
+    rustc_env = {"CARGO_BIN_EXE_pfc": "$(rootpath :pfc)"},  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-frontend:pixelflow_frontend",
+        "//pixelflow-ir:pixelflow_ir",
+    ],
+)
+
+rust_test(
+    name = "pfc_test",
+    compile_data = ["Cargo.toml"],
+    crate = ":pfc",
+    edition = "2024",
+)
