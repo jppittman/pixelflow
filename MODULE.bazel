@@ -7,18 +7,25 @@ bazel_dep(name = "gazelle", version = "0.54.0", dev_dependency = True)
 bazel_dep(name = "gazelle_rust", version = "0.1.0", dev_dependency = True)
 bazel_dep(name = "rules_rust_prost", version = "0.76.2", dev_dependency = True)
 # The Zig extension creates its SDK only for the root module.
-bazel_dep(name = "hermetic_cc_toolchain", version = "4.3.0")
+bazel_dep(name = "hermetic_cc_toolchain", version = "4.3.0", dev_dependency = True)
 
-toolchains = use_extension("@hermetic_cc_toolchain//toolchain:ext.bzl", "toolchains")
+toolchains = use_extension("@hermetic_cc_toolchain//toolchain:ext.bzl", "toolchains", dev_dependency = True)
 use_repo(toolchains, "zig_sdk")
 
 register_toolchains(
     "@zig_sdk//toolchain:linux_amd64_gnu.2.36",
     "@zig_sdk//toolchain:linux_arm64_gnu.2.36",
+    dev_dependency = True,
 )
 
 linux_sysroot = use_extension("//:bazel/linux_sysroot.bzl", "linux_sysroot")
 use_repo(linux_sysroot, "linux_sysroot_amd64", "linux_sysroot_arm64")
+
+bazel_dep(name = "rules_shell", version = "0.6.1")
+bazel_dep(name = "rules_nodejs", version = "6.5.2")
+
+node = use_extension("@rules_nodejs//nodejs:extensions.bzl", "node")
+node.toolchain(node_version = "24.9.0")
 
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 rust.toolchain(

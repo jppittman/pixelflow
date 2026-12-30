@@ -59,6 +59,7 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | [Guards](../pixelflow-codegen/src/guards/intent.md) | Which control paths demand a use of a value |
 | [ISA](../pixelflow-codegen/src/isa/intent.md) | Detecting admissible CPU instruction sets for the running process |
 | [Linker](../pixelflow-codegen/src/linker/intent.md) | `v1alpha1` KernelRef ABI, wire IR codec, static/dynamic linking, and native object emission/loading |
+| [Resident code](../pixelflow-codegen/src/linker/resident/intent.md) | Resolve closed calls against the exact emitted implementations |
 | [Native emission](../pixelflow-codegen/src/emit/intent.md) | Selecting CPU operations and emitting executable code |
 | [Register allocation](../pixelflow-codegen/src/emit/regalloc/intent.md) | Live ranges, physical locations, spills and reloads |
 | [Metal](../pixelflow-codegen/src/metal/intent.md) | Metal shaders, pipeline resources and dispatch |
@@ -88,6 +89,7 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | [Fonts](../pixelflow-graphics/src/fonts/intent.md) | Face and glyph identity, layout, text kernels and reusable glyph artifacts |
 | [UI](../pixelflow-graphics/src/ui/intent.md) | Colour, interaction and labels in a common coordinate system |
 | [Render](../pixelflow-graphics/src/render/intent.md) | Scene contracts, specialization, coverage, byte packing and placement |
+| [Linked presentation](../pixelflow-graphics/src/render/contract/archive/surface/intent.md) | Binding a prepared surface to a raster frame |
 | [Renderer actor](../pixelflow-graphics/src/render/renderer/intent.md) | Accepting owned frames, rendering a bound scene and handing off completion |
 | [Image comparisons](../pixelflow-graphics/tests/common/intent.md) | Shared RGB verification for integration fixtures |
 | [pixelflow-svg](../pixelflow-svg/intent.md) | Compile-time SVG inclusion, frozen layers and linked producers |

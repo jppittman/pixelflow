@@ -8,11 +8,15 @@ rust_library(
         "src/egraph/graph/clock.rules",  # keep
         "src/egraph/graph/clock.weights",  # keep
     ],
+    # The optional telemetry sink opens a JSONL file. Browser reactors have
+    # no filesystem. The optimizer and its application counters stay enabled.
     crate_features = [  # keep
         "native-api",
         "provenance-journal",
-        "saturation-telemetry",
-    ],
+    ] + select({
+        "@platforms//os:wasi": [],
+        "//conditions:default": ["saturation-telemetry"],
+    }),
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [

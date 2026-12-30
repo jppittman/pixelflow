@@ -6,6 +6,7 @@ use super::{Vec, term};
 use crate::lattice::materialize::domain::Gate;
 use alloc::{collections::BTreeMap, sync::Arc};
 pub use pixelflow_codegen::emit::CompiledKernel;
+use pixelflow_codegen::linker::resident::{Call, Object};
 use pixelflow_ir::OpKind;
 
 /// Manifest and unique host text sections shared across the schedules of one scene.
@@ -13,9 +14,28 @@ use pixelflow_ir::OpKind;
 pub struct Archive {
     pub(crate) data: Vec<u8>,
     text: BTreeMap<Vec<u8>, usize>,
+    calls: Option<Vec<Call>>,
     tables: BTreeMap<Vec<u32>, usize>,
 }
 impl Archive {
+    /// Record per-use linker contracts alongside a closed plan. The returned
+    /// layout indexes calls, while the object interns identical text independently.
+    ///
+    /// # Errors
+    /// Propagates the build failure without publishing a partial object.
+    pub fn object<T, E>(
+        build: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<(T, Vec<u8>, Object), E> {
+        let mut archive = Self {
+            calls: Some(Vec::new()),
+            ..Self::default()
+        };
+        let layout = build(&mut archive)?;
+        let calls = archive.calls.take().expect("object builder");
+        let (tables, text) = archive.finish();
+        Ok((layout, tables, Object::new(calls, text)))
+    }
+
     /// Write one complete schedule, sharing earlier text and captures.
     /// The writer should append to this layout and leave its sealing to this method.
     ///
@@ -32,9 +52,13 @@ impl Archive {
         // Interning assigns consecutive indices. Roll back only the new
         // suffix, leaving indices in previously returned layouts intact.
         let text = self.text.len();
+        let calls = self.calls.as_ref().map_or(0, Vec::len);
         let tables = self.tables.len();
         if let Err(error) = write(self) {
             self.data.clear();
+            if let Some(entries) = &mut self.calls {
+                entries.truncate(calls);
+            }
             self.text.retain(|_, i| *i < text);
             self.tables.retain(|_, i| *i < tables);
             return Err(error);
@@ -70,19 +94,25 @@ impl Archive {
         (bytes, code)
     }
     pub(crate) fn capture(&mut self, words: &[u32]) {
-        // Only immutable bytes can be shared. Slot identities and shapes
-        // are emitted separately for every use, even within one schedule.
-        let i = match self.tables.get(words) {
+        let i = self.intern(words);
+        self.word(i);
+    }
+
+    /// Share immutable words across programs in this object. Each backend
+    /// retains its own slot order and shapes, including repeated references.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn intern(&mut self, words: &[u32]) -> usize {
+        match self.tables.get(words) {
             Some(&i) => i,
             None => {
                 let i = self.tables.len();
                 self.tables.insert(words.to_vec(), i);
                 i
             }
-        };
-        self.word(i);
+        }
     }
-    pub(crate) fn entry(&mut self, code: &CompiledKernel) {
+    pub(crate) fn entry(&mut self, code: &CompiledKernel, binding: impl FnOnce(usize) -> Call) {
         // Intern storage after selection. The call site's layout, ABI
         // and enclosing stage remain distinct even for identical bytes.
         let bytes = code.as_bytes();
@@ -94,7 +124,13 @@ impl Archive {
                 i
             }
         };
-        self.word(id);
+        let index = if let Some(calls) = &mut self.calls {
+            calls.push(binding(id));
+            calls.len() - 1
+        } else {
+            id
+        };
+        self.word(index);
     }
     /// Append one checked build-local count.
     pub fn word(&mut self, n: usize) {

@@ -10,6 +10,9 @@
 - Exposing `#[proc_macro] pub fn kernel` and `#[proc_macro] pub fn kernel_raw` in [src/lib.rs](src/lib.rs),
   converting between `proc_macro::TokenStream` and `proc_macro2::TokenStream` and delegating directly to
   [pixelflow-frontend](../pixelflow-frontend/src/lib.rs).
+- Passing the local source path to the front end when the
+  [resident linker](../pixelflow-codegen/src/linker/resident/intent.md)
+  requests a build-time check of its sibling files.
 - Forwarding the `saturation-telemetry` Cargo feature to `pixelflow-frontend/saturation-telemetry`.
 
 ## Never

@@ -2,9 +2,11 @@
 //!
 //! This module handles the mmap/mprotect dance to create executable code at runtime.
 
+mod static_text;
 use super::call::CallContext;
 use crate::error::CompileError;
 use crate::linker::{AbiKind, ExtentSpec, ImplTarget, IsaTag, KernelFn, LinkerError, NativeImpl};
+pub(crate) use static_text::place;
 
 /// One kernel's emitted code, at one lattice shape, held as executable memory.
 ///

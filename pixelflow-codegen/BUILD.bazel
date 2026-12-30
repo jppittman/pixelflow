@@ -4,10 +4,12 @@ rust_library(
     name = "pixelflow_codegen",
     srcs = glob(["src/**/*.rs"]),
     compile_data = ["Cargo.toml"],
-    crate_features = [  # keep
-        "dag-policy",
-        "schedule-model",
-    ],
+    # The optional PF_FRAME_POLICY checkpoint loader reads a host file.
+    # Browser programs receive their prices through the linked layout.
+    crate_features = ["schedule-model"] + select({  # keep
+        "@platforms//os:wasi": [],
+        "//conditions:default": ["dag-policy"],
+    }),
     crate_root = "src/mod.rs",
     edition = "2024",
     visibility = ["//visibility:public"],

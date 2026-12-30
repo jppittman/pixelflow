@@ -368,6 +368,7 @@ impl PackedManifold {
             self.program.uniforms().len()
         );
         PackedFrame {
+            surface: Default::default(),
             shifts: self.shifts,
             frame: self.program.with_inputs(inputs),
         }
@@ -387,6 +388,7 @@ impl PackedManifold {
         block: &UniformBlock,
     ) -> PackedFrame {
         PackedFrame {
+            surface: Default::default(),
             shifts: self.shifts,
             frame: self.program.with_inputs(inputs).with_uniforms(block),
         }
@@ -397,13 +399,22 @@ impl PackedManifold {
 /// and the values of the arguments it was bound with. Cheap to clone.
 #[derive(Clone)]
 pub struct PackedFrame {
+    pub(crate) surface: super::contract::surface::Submission,
     shifts: [u32; 4],
     frame: Manifold,
 }
 
 impl PackedFrame {
-    pub(super) fn from_bound(frame: Manifold, shifts: [u32; 4]) -> Self {
-        Self { frame, shifts }
+    pub(super) fn from_bound(
+        frame: Manifold,
+        shifts: [u32; 4],
+        surface: super::contract::surface::Submission,
+    ) -> Self {
+        Self {
+            frame,
+            shifts,
+            surface,
+        }
     }
     /// The bound pixel program for a driver-owned raster pool.
     #[must_use]
@@ -428,6 +439,7 @@ impl PackedFrame {
     /// Panics if `block` was laid out for a different program.
     #[must_use]
     pub fn with_uniforms(mut self, block: &UniformBlock) -> Self {
+        self.surface = Default::default();
         self.frame = self.frame.with_uniforms(block);
         self
     }

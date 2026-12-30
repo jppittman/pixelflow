@@ -352,12 +352,13 @@ test("pf_wg_caps reports negotiated device capabilities into Wasm memory", async
     }]);
     assert.equal(host.caps().maxStorageBuffersPerShaderStage, 16);
 
-    // Invalid pointer or insufficient output length must fail loudly (return 0) without writing.
+    // Invalid output buffers are errors even when the caller can fall back to SIMD.
     const sentinel = new Uint32Array(memory.buffer, 128, 2);
     sentinel.set([0xdeadbeef, 0xcafebabe]);
-    assert.equal(await host.bridge.pf_wg_caps(0, 2), 0);
-    assert.equal(await host.bridge.pf_wg_caps(128, 1), 0);
-    assert.equal(await host.bridge.pf_wg_caps(128, 0), 0);
+    assert.equal(await host.bridge.pf_wg_caps(0, 2, 512, 256), 2);
+    assert.equal(await host.bridge.pf_wg_caps(128, 1, 512, 256), 2);
+    assert.equal(await host.bridge.pf_wg_caps(128, 0, 512, 256), 2);
+    assert.match(readCString(memory, 512, 256), /invalid WebGPU capability buffer/);
     assert.deepEqual(Array.from(sentinel), [0xdeadbeef, 0xcafebabe]);
 });
 
@@ -379,6 +380,33 @@ test("pf_wg_caps returns 0 gracefully when adapter is unavailable and pf_wg_link
     const handle = await host.bridge.pf_wg_link(1, 128, srcLen, 0, 0, 0, 512, 256);
     assert.equal(handle, 0);
     assert.match(readCString(memory, 512, 256), /WebGPU adapter unavailable/);
+});
+
+test("pf_wg_caps reports a rejected device request to the caller", async t => {
+    let attempts = 0;
+    installWebGpuGlobals(t, {
+        async requestAdapter() {
+            return {
+                async requestDevice() {
+                    attempts++;
+                    throw Error("negotiated limit unsupported");
+                },
+            };
+        },
+    });
+    const memory = new WebAssembly.Memory({initial: 1});
+    const host = createWebGpuBridge({
+        width: 8,
+        height: 8,
+        getMemory: () => memory,
+        browserInput: false,
+        fail(err) { throw err; },
+    });
+    for (const ptr of [512, 768]) {
+        assert.equal(await host.bridge.pf_wg_caps(64, 2, ptr, 256), 2);
+        assert.equal(readCString(memory, ptr, 256), "negotiated limit unsupported");
+    }
+    assert.equal(attempts, 1);
 });
 
 test("fragment and compute pipelines bind uniform args with 16-byte vec4f padding and support storage fallback", async t => {
@@ -416,9 +444,10 @@ test("fragment and compute pipelines bind uniform args with 16-byte vec4f paddin
     const inputFloats = new Float32Array([1.25, -2.5, 3.75, 4.0, 5.5]);
     new Float32Array(memory.buffer, argsPtr, inputFloats.length).set(inputFloats);
     assert.equal(
-        await host.bridge.pf_wg_render(surfHandle, 8, 4, argsPtr, inputFloats.length, 0, 0, msgPtr, 256),
+        await host.bridge.pf_wg_render(surfHandle, 19, 11, argsPtr, inputFloats.length, 0, 0, msgPtr, 256),
         1,
     );
+    assert.deepEqual([host.canvas().width, host.canvas().height], [19, 11]);
     surfArgsBuf = records.bindGroups.at(-1).entries[0].resource.buffer;
     assert.equal(surfArgsBuf.size, 32);
     assert.equal(surfArgsBuf.usage, GPU_BUFFER_USAGE.UNIFORM | GPU_BUFFER_USAGE.COPY_DST);
