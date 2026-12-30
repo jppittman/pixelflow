@@ -211,6 +211,30 @@
   },
   "selectedYankedVersions": {},
   "moduleExtensions": {
+    "//:bazel/linux_sysroot.bzl%linux_sysroot": {
+      "general": {
+        "bzlTransitiveDigest": "82b3g82JO+tXbEYfX70j+I6RNBCsunlEeICCQGqZBA4=",
+        "usagesDigest": "0hheaM4QOLfuhKAZ+x4tcWOu+6aX4zd4QT14zEqRvh8=",
+        "recordedFileInputs": {},
+        "recordedDirentsInputs": {},
+        "envVariables": {},
+        "generatedRepoSpecs": {
+          "linux_sysroot_amd64": {
+            "repoRuleId": "@@//:bazel/linux_sysroot.bzl%_linux_sysroot_repo",
+            "attributes": {
+              "arch": "amd64"
+            }
+          },
+          "linux_sysroot_arm64": {
+            "repoRuleId": "@@//:bazel/linux_sysroot.bzl%_linux_sysroot_repo",
+            "attributes": {
+              "arch": "arm64"
+            }
+          }
+        },
+        "recordedRepoMappingEntries": []
+      }
+    },
     "@@pybind11_bazel+//:python_configure.bzl%extension": {
       "general": {
         "bzlTransitiveDigest": "c9ZWWeXeu6bctL4/SsY2otFWyeFN0JJ20+ymGyJZtWk=",
