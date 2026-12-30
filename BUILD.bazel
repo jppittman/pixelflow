@@ -85,17 +85,21 @@ config_setting(
     ],
 )
 
+# Host system .so libraries (libX11, libXext, libasound) reference newer glibc
+# symbols than Zig's gnu.2.28 stub while our own code stays on glibc 2.28.
 cc_library(
     name = "linux_display_libs",
     linkopts = select({
         ":linux_x86_64_cfg": [
             "-L/usr/lib/x86_64-linux-gnu",
+            "-Wl,--allow-shlib-undefined",
             "-lX11",
             "-lXext",
             "-lasound",
         ],
         ":linux_aarch64_cfg": [
             "-L/usr/lib/aarch64-linux-gnu",
+            "-Wl,--allow-shlib-undefined",
             "-lX11",
             "-lXext",
             "-lasound",
