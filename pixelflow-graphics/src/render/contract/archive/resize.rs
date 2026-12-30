@@ -41,7 +41,7 @@ impl<const N: usize> CpuField<'_, N> {
     /// unsupported bounds or a scene the target cannot prepare. On error the
     /// archive remains available for another attempt.
     pub fn bake(&self, viewport: Viewport, archive: &mut Archive) -> Result<Vec<u8>, String> {
-        self.output()
+        self.output(archive.inputs())?
             .bake(viewport, archive, None)
             .map(|(layout, _)| layout)
     }
@@ -56,7 +56,7 @@ impl<const N: usize> CpuField<'_, N> {
         archive: &mut Archive,
         model: &SearchModel,
     ) -> Result<Vec<u8>, String> {
-        self.output()
+        self.output(archive.inputs())?
             .bake(viewport, archive, Some(model))
             .map(|(layout, _)| layout)
     }
@@ -69,7 +69,6 @@ impl<const N: usize> Output<N> {
         archive: &mut Archive,
         explicit: Option<&SearchModel>,
     ) -> Result<(Vec<u8>, Projection), String> {
-        check_inputs(&self.words, archive.inputs())?;
         let size = viewport.size();
         if size.contains(&0) {
             return Err("empty reference size".into());

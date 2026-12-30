@@ -74,18 +74,22 @@ pub struct SceneField<'a, const N: usize> {
 // Once the channel layout is fixed, a packed color and a raw scalar
 // both describe one output word under the same binding contract.
 struct Output<const N: usize> {
+    inputs: Vec<DiscreteParam>,
     words: pixelflow_ir::Kernel,
     params: [pixelflow_core::Uniform; N],
     sampling: Option<Sampling>,
 }
 
 impl<const N: usize> SceneField<'_, N> {
-    fn output(&self) -> Output<N> {
-        Output {
-            words: cpu_scene_kernel(self.color),
+    fn output(&self, inputs: &[DiscreteParam]) -> Result<Output<N>, &'static str> {
+        let words = cpu_scene_kernel(self.color);
+        check_inputs(&words, inputs)?;
+        Ok(Output {
+            inputs: inputs.to_vec(),
+            words,
             params: self.params,
             sampling: self.sampling,
-        }
+        })
     }
 
     /// Compile a fixed lattice with the same table declarations as an exported scene.
@@ -94,10 +98,10 @@ impl<const N: usize> SceneField<'_, N> {
     /// Rejects ambiguous or missing tables and propagates scheduling errors.
     pub fn compile_with_inputs(
         &self,
-        lattice: &Lattice,
+        lattice: &pixelflow_core::Lattice,
         inputs: &[DiscreteParam],
     ) -> Result<CpuScene<N>, Box<dyn std::error::Error>> {
-        CpuScene::compile_output(lattice, &self.output(), inputs, None)
+        CpuScene::compile_output(lattice, &self.output(inputs)?, None)
     }
 }
 
@@ -230,20 +234,19 @@ impl<const N: usize> CpuScene<N> {
         field: CpuField<'_, N>,
         explicit: Option<&SearchModel>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::compile_output(lattice, &field.output(), &[], explicit)
+        Self::compile_output(lattice, &field.output(&[])?, explicit)
     }
 
     fn compile_output(
         lattice: &pixelflow_core::Lattice,
         Output {
             words: field,
+            inputs,
             params,
             sampling,
         }: &Output<N>,
-        inputs: &[DiscreteParam],
         explicit: Option<&SearchModel>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        check_inputs(field, inputs)?;
         let configured = match explicit {
             None => configured_frame_model(field.term()),
             Some(_) => None,
@@ -274,7 +277,7 @@ impl<const N: usize> CpuScene<N> {
         )?;
         Ok(Self {
             schedule,
-            inputs: inputs.to_vec(),
+            inputs: inputs.clone(),
             params: *params,
             pinned: Vec::new(),
             surface: Default::default(),
@@ -323,10 +326,10 @@ impl CpuScene<0> {
             lattice,
             &Output {
                 words: field.bits().into_kernel(),
+                inputs: Vec::new(),
                 params: [],
                 sampling: None,
             },
-            &[],
             Some(model),
         )
     }

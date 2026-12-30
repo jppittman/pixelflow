@@ -23,8 +23,7 @@ impl<const N: usize> CpuField<'_, N> {
         directory: &Path,
         inputs: &[DiscreteParam],
     ) -> Result<(), Box<dyn Error>> {
-        let output = self.output();
-        super::check_inputs(&output.words, inputs)?;
+        let output = self.output(inputs)?;
         let ((extent, layout, attach, surface), tables, object) = Archive::object(|archive| {
             archive.set_inputs(inputs);
             let (layout, projection) = match geometry {
@@ -32,8 +31,7 @@ impl<const N: usize> CpuField<'_, N> {
                     if size.contains(&0) {
                         return Err("empty scene".into());
                     }
-                    let scene =
-                        CpuScene::compile_output(&Lattice::new(size), &output, inputs, None)?;
+                    let scene = CpuScene::compile_output(&Lattice::new(size), &output, None)?;
                     let projection = Projection {
                         words: output.words,
                         params: output.params.to_vec(),
