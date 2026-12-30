@@ -1,3 +1,4 @@
+load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
@@ -69,6 +70,33 @@ platform(
         "@platforms//cpu:x86_64",
         "@platforms//os:linux",
     ],
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "linux_x86_64_cfg",
+    constraint_values = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+)
+
+config_setting(
+    name = "linux_aarch64_cfg",
+    constraint_values = [
+        "@platforms//cpu:aarch64",
+        "@platforms//os:linux",
+    ],
+)
+
+# Hermetic Debian bookworm (glibc 2.36) shared libraries matching Zig gnu.2.36.
+cc_library(
+    name = "linux_display_libs",
+    deps = select({
+        ":linux_x86_64_cfg": ["@linux_sysroot_amd64//:display_libs"],
+        ":linux_aarch64_cfg": ["@linux_sysroot_arm64//:display_libs"],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:public"],
 )
 

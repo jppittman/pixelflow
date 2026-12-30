@@ -13,10 +13,7 @@ rust_library(
         "--check-cfg=cfg(use_x11_display)",
     ] + select({
         "@platforms//os:macos": ["--cfg=use_cocoa_display"],
-        "@platforms//os:linux": [
-            "--cfg=use_x11_display",
-            "-lX11",
-        ],
+        "@platforms//os:linux": ["--cfg=use_x11_display"],
         "//conditions:default": [],
     }),  # keep
     visibility = ["//visibility:public"],
@@ -36,7 +33,10 @@ rust_library(
         "@crates//:serde",
         "@crates//:serde_json",
         "@crates//:test-log",
-    ],
+    ] + select({  # keep
+        "@platforms//os:linux": ["//:linux_display_libs"],
+        "//conditions:default": [],
+    }),
 )
 
 rust_binary(
