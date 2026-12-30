@@ -36,6 +36,9 @@ pub type ActivePlatform = crate::display::platform::PlatformActor<linux::LinuxOp
 
 #[cfg(target_os = "wasi")]
 pub mod web;
+#[cfg(any(test, target_os = "wasi"))]
+#[path = "web/pointer.rs"]
+pub(crate) mod web_pointer;
 #[cfg(target_os = "wasi")]
 pub use web::PlatformMemory;
 #[cfg(target_os = "wasi")]

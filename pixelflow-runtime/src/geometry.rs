@@ -61,9 +61,6 @@ impl LogicalSize {
 }
 
 /// A 2D extent in device pixels (framebuffer / sample lattice space).
-///
-/// Constructed only by platform drivers or by scaling a [`LogicalSize`] via
-/// [`LogicalSize::to_physical`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhysicalSize {
     width: u32,
@@ -71,9 +68,9 @@ pub struct PhysicalSize {
 }
 
 impl PhysicalSize {
-    /// Creates a physical extent from device-pixel dimensions reported by a driver.
+    /// Creates a physical extent from device-pixel dimensions.
     #[must_use]
-    pub(crate) const fn new(width: u32, height: u32) -> Self {
+    pub const fn new(width: u32, height: u32) -> Self {
         Self { width, height }
     }
 

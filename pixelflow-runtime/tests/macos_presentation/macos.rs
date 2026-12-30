@@ -554,7 +554,7 @@ fn no_leak_across_resizes(ops: &mut MetalOps) {
         // generation's resting frames, the renderer's comes back superseded, and the shown and
         // held ones are given back when displaced and dropped there.
         let resized = Surface {
-            physical: pixelflow_runtime::testing::physical_size(
+            physical: pixelflow_runtime::geometry::PhysicalSize::new(
                 surface.physical.width() + 40 * (step + 1),
                 surface.physical.height() + 20 * (step + 1),
             ),

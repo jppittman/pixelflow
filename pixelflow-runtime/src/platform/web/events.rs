@@ -3,8 +3,8 @@ use super::EVENTS;
 use crate::{
     api::public::AudioDevice,
     display::messages::{DisplayEvent, WindowId},
-    geometry::LogicalPoint,
-    input::{KeySymbol, Modifiers, MouseButton},
+    input::{KeySymbol, Modifiers},
+    platform::web_pointer,
 };
 use actor_scheduler::WakeHandler;
 use std::cell::RefCell;
@@ -112,58 +112,23 @@ extern "C" fn key(code: i32, mods: u8) {
     send_key(symbol, mods);
 }
 
-fn map_mouse_button(code: u8) -> MouseButton {
-    match code {
-        0 => MouseButton::Left,
-        1 => MouseButton::Middle,
-        2 => MouseButton::Right,
-        3 => MouseButton::Back,
-        4 => MouseButton::Forward,
-        other => MouseButton::Auxiliary(other - 5),
-    }
-}
-
 #[unsafe(no_mangle)]
 extern "C" fn mouse_button(down: bool, code: u8, x: i32, y: i32, mods: u8) {
-    let button = map_mouse_button(code);
-    let id = WindowId::PRIMARY;
-    let position = LogicalPoint::from_logical_i32(x, y);
-    let modifiers = Modifiers::from_bits(mods).expect("invalid browser button modifiers");
     send(if down {
-        DisplayEvent::MouseButtonPress {
-            id,
-            button,
-            position,
-            modifiers,
-        }
+        web_pointer::mouse_button_press_event(code, x, y, mods)
     } else {
-        DisplayEvent::MouseButtonRelease {
-            id,
-            button,
-            position,
-            modifiers,
-        }
+        web_pointer::mouse_button_release_event(code, x, y, mods)
     });
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn mouse_move(x: i32, y: i32, mods: u8) {
-    send(DisplayEvent::MouseMove {
-        id: WindowId::PRIMARY,
-        position: LogicalPoint::from_logical_i32(x, y),
-        modifiers: Modifiers::from_bits(mods).expect("invalid browser motion modifiers"),
-    });
+    send(web_pointer::mouse_move_event(x, y, mods));
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn mouse_scroll(dx: f32, dy: f32, x: i32, y: i32, mods: u8) {
-    send(DisplayEvent::MouseScroll {
-        id: WindowId::PRIMARY,
-        dx,
-        dy,
-        position: LogicalPoint::from_logical_i32(x, y),
-        modifiers: Modifiers::from_bits(mods).expect("invalid browser scroll modifiers"),
-    });
+    send(web_pointer::mouse_scroll_event(dx, dy, x, y, mods));
 }
 
 #[unsafe(no_mangle)]
@@ -174,59 +139,4 @@ extern "C" fn window_focus(focused: bool) {
     } else {
         DisplayEvent::FocusLost { id }
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dom_mouse_buttons_map_to_platform_independent_identities() {
-        for (code, expected) in [
-            (0, MouseButton::Left),
-            (1, MouseButton::Middle),
-            (2, MouseButton::Right),
-            (3, MouseButton::Back),
-            (4, MouseButton::Forward),
-            (5, MouseButton::Auxiliary(0)),
-            (6, MouseButton::Auxiliary(1)),
-            (255, MouseButton::Auxiliary(250)),
-        ] {
-            assert_eq!(map_mouse_button(code), expected);
-        }
-    }
-
-    #[test]
-    fn browser_negative_pointer_coordinates_clamp_to_origin() {
-        use crate::display::ops::DriverEmit;
-
-        EVENTS.with_borrow_mut(|out| out.emits.clear());
-        mouse_move(-10, -25, 0);
-        mouse_button(true, 0, -1, 42, 0);
-        mouse_button(false, 0, 42, -1, 0);
-        mouse_scroll(0.0, 1.0, -5, -8, 0);
-
-        let emits = EVENTS.with_borrow_mut(|out| std::mem::take(&mut out.emits));
-        assert_eq!(emits.len(), 4);
-        assert!(matches!(
-            &emits[0],
-            DriverEmit::Event(DisplayEvent::MouseMove { position, .. })
-                if *position == LogicalPoint::new(0, 0)
-        ));
-        assert!(matches!(
-            &emits[1],
-            DriverEmit::Event(DisplayEvent::MouseButtonPress { position, .. })
-                if *position == LogicalPoint::new(0, 42)
-        ));
-        assert!(matches!(
-            &emits[2],
-            DriverEmit::Event(DisplayEvent::MouseButtonRelease { position, .. })
-                if *position == LogicalPoint::new(42, 0)
-        ));
-        assert!(matches!(
-            &emits[3],
-            DriverEmit::Event(DisplayEvent::MouseScroll { position, .. })
-                if *position == LogicalPoint::new(0, 0)
-        ));
-    }
 }

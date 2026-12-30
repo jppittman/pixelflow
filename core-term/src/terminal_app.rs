@@ -1212,7 +1212,7 @@ mod tests {
         let resize_event = EngineEventControl::Resized {
             id: WindowId(0),
             logical: LogicalSize::new(1000, 800),
-            physical: pixelflow_runtime::testing::physical_size(1000, 800),
+            physical: PhysicalSize::new(1000, 800),
         };
         app.handle_control(resize_event)
             .expect("handle_control should succeed");
@@ -1516,7 +1516,7 @@ mod tests {
             app.handle_control(EngineEventControl::Resized {
                 id: WindowId(0),
                 logical: LogicalSize::new(w, 480),
-                physical: pixelflow_runtime::testing::physical_size(w, 480),
+                physical: PhysicalSize::new(w, 480),
             })
             .expect("resize");
         }
@@ -1569,7 +1569,7 @@ mod tests {
         let resize = EngineEventControl::Resized {
             id: WindowId(0),
             logical: LogicalSize::new(500, 320),
-            physical: pixelflow_runtime::testing::physical_size(500, 320),
+            physical: PhysicalSize::new(500, 320),
         };
         app.handle_control(resize).expect("resize");
         app.handle_data(request_frame([500, 320]))
@@ -1785,7 +1785,7 @@ mod tests {
         app.handle_control(EngineEventControl::Resized {
             id: WindowId(0),
             logical: LogicalSize::new(800, 480),
-            physical: pixelflow_runtime::testing::physical_size(800, 480),
+            physical: PhysicalSize::new(800, 480),
         })
         .expect("resize");
 
@@ -2013,7 +2013,7 @@ mod tests {
         let resize = EngineEventControl::Resized {
             id: WindowId(0),
             logical: LogicalSize::new(500, 320),
-            physical: pixelflow_runtime::testing::physical_size(500, 320),
+            physical: PhysicalSize::new(500, 320),
         };
         inc.handle_control(resize.clone()).expect("inc resize");
         full.handle_control(resize).expect("full resize");
@@ -2225,10 +2225,10 @@ mod tests {
     fn clean_frame_resizes_even_when_grid_dimensions_hold() {
         use pixelflow_graphics::render::{Frame, color::PlatformPixel};
         let (mut app, _writer_rx, _tx, _engine) = create_test_app();
-        app.frame_px = Some(pixelflow_runtime::testing::physical_size(800, 480));
+        app.frame_px = Some(PhysicalSize::new(800, 480));
         drop(app.build_scene().expect("initial frame"));
         assert!(app.build_scene().is_none());
-        app.frame_px = Some(pixelflow_runtime::testing::physical_size(801, 480));
+        app.frame_px = Some(PhysicalSize::new(801, 480));
         let resized = app.build_scene().expect("new frame extent");
         resized.render(&mut Frame::<PlatformPixel>::new(801, 480), 1);
         assert!(app.build_scene().is_none());
@@ -2243,10 +2243,10 @@ mod tests {
         // physical sizes that are not exact multiples of scale must be
         // preserved verbatim without re-deriving logical * scale.
         for (scale, physical) in [
-            (1.0, pixelflow_runtime::testing::physical_size(800, 600)),
-            (1.25, pixelflow_runtime::testing::physical_size(1001, 751)),
-            (1.5, pixelflow_runtime::testing::physical_size(1201, 901)),
-            (2.0, pixelflow_runtime::testing::physical_size(1600, 1200)),
+            (1.0, PhysicalSize::new(800, 600)),
+            (1.25, PhysicalSize::new(1001, 751)),
+            (1.5, PhysicalSize::new(1201, 901)),
+            (2.0, PhysicalSize::new(1600, 1200)),
         ] {
             let logical = physical.to_logical(scale);
             app.handle_control(EngineEventControl::WindowCreated {
@@ -2488,7 +2488,7 @@ mod tests {
         app.handle_control(EngineEventControl::Resized {
             id: WindowId(0),
             logical: LogicalSize::new(1000, 800),
-            physical: pixelflow_runtime::testing::physical_size(1000, 800),
+            physical: PhysicalSize::new(1000, 800),
         })
         .expect("unreachable: the send panics first");
     }
