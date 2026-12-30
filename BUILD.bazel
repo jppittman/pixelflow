@@ -85,25 +85,12 @@ config_setting(
     ],
 )
 
-# Host system .so libraries (libX11, libXext, libasound) reference newer glibc
-# symbols than Zig's gnu.2.28 stub while our own code stays on glibc 2.28.
+# Hermetic Debian bookworm (glibc 2.36) shared libraries matching Zig gnu.2.36.
 cc_library(
     name = "linux_display_libs",
-    linkopts = select({
-        ":linux_x86_64_cfg": [
-            "-L/usr/lib/x86_64-linux-gnu",
-            "-Wl,--allow-shlib-undefined",
-            "-lX11",
-            "-lXext",
-            "-lasound",
-        ],
-        ":linux_aarch64_cfg": [
-            "-L/usr/lib/aarch64-linux-gnu",
-            "-Wl,--allow-shlib-undefined",
-            "-lX11",
-            "-lXext",
-            "-lasound",
-        ],
+    deps = select({
+        ":linux_x86_64_cfg": ["@linux_sysroot_amd64//:display_libs"],
+        ":linux_aarch64_cfg": ["@linux_sysroot_arm64//:display_libs"],
         "//conditions:default": [],
     }),
     visibility = ["//visibility:public"],
