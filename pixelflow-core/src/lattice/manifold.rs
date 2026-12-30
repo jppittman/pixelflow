@@ -46,8 +46,6 @@ pub use cache::producer_shapes;
 pub mod archive;
 pub mod image;
 mod record;
-mod repeat;
-pub use repeat::FrameHistory;
 mod schedule;
 mod spans;
 pub use spans::{PageGrid, SpanSource};
