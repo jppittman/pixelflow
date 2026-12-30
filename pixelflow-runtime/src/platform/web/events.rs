@@ -114,21 +114,22 @@ extern "C" fn key(code: i32, mods: u8) {
 
 #[unsafe(no_mangle)]
 extern "C" fn mouse_button(down: bool, code: u8, x: i32, y: i32, mods: u8) {
+    let pointer = web_pointer::BrowserPointer::new(x, y, mods);
     send(if down {
-        web_pointer::mouse_button_press_event(code, x, y, mods)
+        pointer.button_press(code)
     } else {
-        web_pointer::mouse_button_release_event(code, x, y, mods)
+        pointer.button_release(code)
     });
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn mouse_move(x: i32, y: i32, mods: u8) {
-    send(web_pointer::mouse_move_event(x, y, mods));
+    send(web_pointer::BrowserPointer::new(x, y, mods).motion());
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn mouse_scroll(dx: f32, dy: f32, x: i32, y: i32, mods: u8) {
-    send(web_pointer::mouse_scroll_event(dx, dy, x, y, mods));
+    send(web_pointer::BrowserPointer::new(x, y, mods).scroll(dx, dy));
 }
 
 #[unsafe(no_mangle)]
