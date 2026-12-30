@@ -36,8 +36,13 @@ pub struct SelectionAtoms {
 impl SelectionAtoms {
     fn new(display: *mut xlib::Display) -> Self {
         unsafe {
-            let intern =
-                |name: &[u8]| xlib::XInternAtom(display, name.as_ptr() as *const i8, xlib::False);
+            let intern = |name: &[u8]| {
+                xlib::XInternAtom(
+                    display,
+                    name.as_ptr() as *const std::ffi::c_char,
+                    xlib::False,
+                )
+            };
             Self {
                 clipboard: intern(b"CLIPBOARD\0"),
                 targets: intern(b"TARGETS\0"),
