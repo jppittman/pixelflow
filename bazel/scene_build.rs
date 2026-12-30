@@ -152,5 +152,6 @@ fn library(
         pixelflow_core::lattice::manifold::archive::Loader::tables(&tables).is_empty(),
         "late-bound library captured static tables"
     );
-    object.write(source, File::create(directory.join("scene.text"))?)
+    drop(data);
+    object.write(source, directory)
 }

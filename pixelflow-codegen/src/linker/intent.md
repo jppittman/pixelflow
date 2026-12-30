@@ -1,13 +1,13 @@
 # pixelflow-codegen/src/linker
 
-**Is.** The unified static and dynamic linking boundary inside [pixelflow-codegen](../intent.md): it owns the `v1alpha3` KernelRef ABI, canonical wire IR codec, contract registry, ELF/Mach-O object emitter, and POSIX shared-object loader.
+**Is.** The unified static and dynamic linking boundary inside [pixelflow-codegen](../intent.md): it owns the `v1alpha4` KernelRef ABI, canonical wire IR codec, contract registry, ELF/Mach-O object emitter, and POSIX shared-object loader.
 
 [Module map](../../../docs/MODULES.md) · [Module root](mod.rs) · [Target selection](../intent.md)
 · [KernelRef ABI specification](../../../docs/compiler/2026-12-26-kernel-ref-abi.md)
 
 ## Owns
 
-- [v1alpha1.rs](v1alpha1.rs): pre-release versioned ABI (`ABI_MAGIC`, `ABI_VERSION = v1alpha3`,
+- [v1alpha1.rs](v1alpha1.rs): pre-release versioned ABI (`ABI_MAGIC`, `ABI_VERSION = v1alpha4`,
   `AbiStage::{Alpha, Stable}`), `KernelFn`, `PortableKey`, `ParamBinding`, `ExportBinding`,
   `Contract` (`KernelSignature`, `DependencySummary`, `CostMatrix` unified over
   `pixelflow_ir::operations::OperationMatrix`, `AlgebraicAssumptions`), `ImplTarget`,

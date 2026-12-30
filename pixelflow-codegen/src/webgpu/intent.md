@@ -20,6 +20,9 @@
   DOM layout, canvas policy and frame cadence stay outside codegen.
 
 ## Contract
+- The [browser host](../../../pixelflow-runtime/src/platform/web/runtime.js) returns 0 from
+  `pf_wg_caps` only when the adapter is absent, 1 with the capability words on success
+  and 2 with a diagnostic on failure. Only absence permits a linked surface to choose SIMD.
 - `Program::compile` computes real values at lattice indices. `pixels` computes packed words at centers.
   `collapse` borrows the host result and `into_plane` detaches a real output.
   `rgba` renders to a `Surface`. Readback is opt-in via `Surface::with_readback`.

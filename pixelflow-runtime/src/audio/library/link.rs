@@ -1,17 +1,16 @@
-//! Audio programs and their sample clocks, generated together at build time.
+//! A linked mono signal with its device rate open.
+use pixelflow_core::lattice::manifold::archive::Loader;
 use pixelflow_runtime::audio::AudioScene;
 
-const DATA: &[u8] = include_bytes!("scene.bin");
-
-/// Use the application's live bindings with this build's audio programs.
+/// Link the signal with the application's live starts and sampled windows.
 ///
 /// # Errors
 /// Returns a linker error for an incompatible image.
 pub fn link(scene: AudioScene) -> Result<AudioScene, pixelflow_codegen::linker::LinkerError> {
-    // SAFETY: the build sealed these extracted fields and rate schedules
-    // in the same invocation as the executable call directory.
+    // SAFETY: the generated linker seals the manifest and call directory together.
     unsafe {
         let image = link_image()?;
-        Ok(scene.with_library(&DATA[..FIELDS], RATES, image))
+        let resolve = |i, n| image.resolve(i, n);
+        Ok(scene.with_library(Loader::new(include_bytes!("scene.bin"), &[], &resolve)))
     }
 }

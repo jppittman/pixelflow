@@ -1,0 +1,19 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+
+rust_binary(
+    name = "xtask",
+    srcs = [
+        "src/main.rs",
+        "src/tier_tests.rs",
+    ],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "xtask_test",
+    compile_data = ["Cargo.toml"],
+    crate = ":xtask",
+    edition = "2024",
+)

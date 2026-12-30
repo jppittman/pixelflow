@@ -1,4 +1,19 @@
 //! One application crate for the build, native executable and browser reactor.
+use pixelflow_graphics::{
+    colors::Rgba,
+    ui::{Id, Size, Surface},
+};
+use pixelflow_runtime::audio::{AudioScene, Start};
+
+fn button() -> Surface {
+    Surface::button(Id::new(7), Size::new(4., 2.), Rgba::clear())
+}
+
+fn score(start: &Start) -> AudioScene {
+    let time = start.time();
+    AudioScene::new(time.started().select(time.seconds(), 0.), [start])
+}
+
 #[cfg(feature = "export-scenes")]
 mod scene_export;
 

@@ -129,6 +129,7 @@ impl Archive {
 
     /// Share immutable words across programs in this object. Each backend
     /// retains its own slot order and shapes, including repeated references.
+    #[doc(hidden)]
     #[must_use]
     pub fn intern(&mut self, words: &[u32]) -> usize {
         match self.tables.get(words) {
@@ -159,6 +160,17 @@ impl Archive {
             id
         };
         self.word(index);
+    }
+
+    /// Record one rate-independent extraction and its resident block shapes.
+    /// The device clock remains a scalar argument of this same row.
+    #[doc(hidden)]
+    pub fn row(&mut self, field: &Kernel, width: u32) {
+        let offset = self.data.len();
+        crate::Lattice::export_row(field, width, &mut self.data);
+        let linked = term::bind(field, &mut &self.data[offset..]);
+        let program = super::linked_row(&linked, width);
+        self.blocks(&linked, &program);
     }
 
     // Resident rows keep their tables open until binding. Capture exactly
@@ -296,6 +308,16 @@ impl<'a> Loader<'a> {
         assert_eq!(data.len(), n, "capture shape mismatch");
         Arc::clone(data)
     }
+    /// Bind the exported signal once, before any sink chooses its clock.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn row(mut self, field: &Kernel, width: u32) -> Manifold {
+        let linked = term::bind(field, &mut self.data);
+        let program = self.blocks(&linked, [width, 1], super::row_regions(width));
+        self.finish();
+        program
+    }
+
     pub(super) fn blocks(
         &mut self,
         kernel: &Kernel,

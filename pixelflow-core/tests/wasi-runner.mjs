@@ -1,5 +1,5 @@
 // From the workspace root, run the ordinary Rust integration test on 32-bit WASI.
-// CARGO_TARGET_WASM32_WASIP1_THREADS_RUNNER="node $PWD/pixelflow-core/tests/wasi-runner.mjs" cargo test --release -p pixelflow-core --target wasm32-wasip1-threads --test periodic
+// CARGO_TARGET_WASM32_WASIP1_THREADS_RUNNER="node $PWD/pixelflow-core/tests/wasi-runner.mjs" cargo test --release -p pixelflow-core --target wasm32-wasip1-threads --test row
 import {readFile} from "node:fs/promises";
 import {WASI} from "node:wasi";
 import {reactorImports} from "../../pixelflow-runtime/src/platform/web/wasi.js";

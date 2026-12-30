@@ -22,8 +22,9 @@ observations into frame requests, exclusive frame loans and presentations.
   An ops implementation records effects without an engine handle.
 - Do not send `RequestWindow` to the OS. The keeper grants a resting buffer.
   Do not blit superseded frames or recycle one still owned by a compositor.
-- `PresentAudio` goes directly to ops. Its block does not consume visual
-  credit. [Prepared audio](../audio/backend/intent.md) has a device clock.
+- `CreateSink` goes directly to ops, and so does the `Destroy` that closes it.
+  An [audio sink](../audio/backend/intent.md) pulls its own samples on its
+  device's clock, so no sound is presented and none uses visual credit.
 
 ## Contract
 [Exports](mod.rs) include `DriverActor`, `DisplayEvent`, `Platform` and the

@@ -32,7 +32,7 @@ const FRAME_SLOT: u32 = 1 << 31;
 
 #[link(wasm_import_module = "webgpu")]
 unsafe extern "C" {
-    fn pf_wg_caps(out: *mut u32, words: usize) -> u32;
+    fn pf_wg_caps(out: *mut u32, words: usize, message: *mut u8, capacity: usize) -> u32;
     fn pf_wg_link(
         kind: u32,
         source: *const u8,
@@ -81,17 +81,28 @@ fn diagnostic(message: &[u8]) -> Error {
         .into()
 }
 
-fn device_words() -> Option<[u32; 2]> {
+fn device_words() -> Result<Option<[u32; 2]>, Error> {
     let mut words = [0u32; 2];
-    // SAFETY: `words` is a live writable two-word buffer for the synchronous bridge call.
-    let ok = unsafe { pf_wg_caps(words.as_mut_ptr(), words.len()) };
-    (ok != 0).then_some(words)
+    let mut message = [0u8; DIAGNOSTIC_BYTES];
+    // SAFETY: both output buffers are writable for the supplied lengths throughout the call.
+    let status = unsafe {
+        pf_wg_caps(
+            words.as_mut_ptr(),
+            words.len(),
+            message.as_mut_ptr(),
+            message.len(),
+        )
+    };
+    match status {
+        0 => Ok(None),
+        1 => Ok(Some(words)),
+        _ => Err(diagnostic(&message)),
+    }
 }
 
 pub(crate) fn device_caps() -> Result<WgslCaps, Error> {
-    let Some([features, buffers]) = device_words() else {
-        // Device setup failed (e.g. adapter unavailable); fall through so `pf_wg_link`
-        // reports the full host diagnostic rather than losing the error message.
+    let Some([features, buffers]) = device_words()? else {
+        // An explicitly requested GPU program reports a missing adapter at link time.
         return Ok(WgslCaps::default());
     };
     decode_device_caps(features, buffers)
@@ -469,7 +480,7 @@ impl Program<Surface> {
     /// A valid surface without a browser device returns `Ok(None)`.
     ///
     /// # Errors
-    /// Reports corrupt surface data and device pipeline installation failures.
+    /// Reports corrupt surface data, device setup and pipeline installation failures.
     pub fn resident(
         data: &[u8],
         params: &[pixelflow_ir::Uniform],
@@ -501,7 +512,7 @@ impl Program<Surface> {
             tables.push(Arc::clone(table));
         }
         let source = std::str::from_utf8(source)?;
-        if device_words().is_none() {
+        if device_words()?.is_none() {
             return Ok(None);
         }
         let shader = Shader {

@@ -5,6 +5,7 @@ use pixelflow_graphics::{
     render::scene::{SceneField, Viewport},
 };
 use pixelflow_ir::Monoid;
+use pixelflow_runtime::audio::Start;
 use scene_build::{Geometry, Samples};
 use std::{error::Error, path::Path};
 
@@ -15,6 +16,8 @@ pub(super) fn build(entry: &str, directory: &Path) -> Result<(), Box<dyn Error>>
         "adaptive_scene" => Geometry::Adaptive(Viewport::Pixels(size)),
         "fit_scene" => Geometry::Adaptive(Viewport::Fit(size)),
         "ink_pass" => return Ok(ink(directory)?),
+        "controls" => return Ok(scene_build::pointers(directory, 2, [&super::button()])?),
+        "soundtrack" => return Ok(super::score(&Start::whole()).export_library(directory)?),
         _ => return Err(format!("unknown program {entry}").into()),
     };
     let count = Uniform::new(2.);

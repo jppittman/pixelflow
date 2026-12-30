@@ -39,8 +39,6 @@
 // the table of shapes it is kept in needs a lock, which is `std`'s too.
 extern crate std;
 
-mod blocks;
-pub use blocks::Blocks;
 mod cache;
 pub use cache::producer_shapes;
 pub mod archive;
@@ -1293,97 +1291,46 @@ impl Manifold {
     }
 }
 
+fn row_regions(width: u32) -> impl Iterator<Item = [u32; 2]> {
+    (0..width.ilog2()).map(|shift| [1 << shift, 1])
+}
+
 impl crate::Lattice {
-    /// Extract one continuous field for a family of index regions. The
-    /// sampling clock and captured data are supplied when linking the image.
-    pub fn export_x(field: &Kernel, width: u32, out: &mut Vec<u8>) {
-        let cycle = field.x_cycle();
-        let body = cycle.as_ref().map_or(field, |(_, b)| b);
-        let slots = &body.link_signature().expanded;
+    /// Extract `field` over a row of `width` samples, for a program on another
+    /// host to link with [`compile_row`](Self::compile_row).
+    pub fn export_row(field: &Kernel, width: u32, out: &mut Vec<u8>) {
+        let slots = &field.link_signature().expanded;
         term::word(out, slots.key.len());
         out.extend_from_slice(&slots.key);
-        let (arena, root) = term::extract(body, [width, 1]);
+        let (arena, root) = term::extract(field, [width, 1]);
         term::write(out, &arena, root);
     }
 
-    /// Bind an optional build image and specialize every resident region
-    /// for this clock. A mismatched image is a build error. All regions share
-    /// one extraction, so a sample does not depend on the block it is pulled in.
-    pub fn compile_x(
-        field: &Kernel,
-        rate: core::num::NonZeroU32,
-        width: u32,
-        regions: impl IntoIterator<Item = [u32; 2]>,
-        image: Option<&mut &[u8]>,
-    ) -> (Manifold, Option<usize>) {
-        let mut blocks = Blocks::new(rate, width, image.as_deref().copied());
-        let program = blocks.line(field, regions);
-        if let Some(input) = image {
-            *input = blocks.remainder();
-        }
-        program
-    }
-
-    /// Resample a cyclic, row-major table to a different number of samples
-    /// per row. The output uses the ordinary two-dimensional index lattice.
-    /// Keep the integer tap and its fractional weight separate so the latter
-    /// never loses precision to the magnitude of an absolute sample index.
-    pub fn compile_resampled(
-        samples: &crate::DiscreteManifold,
-        density: core::num::NonZeroU32,
-        block: u32,
-        regions: impl IntoIterator<Item = [u32; 2]>,
-        image: Option<&mut &[u8]>,
-    ) -> (Manifold, crate::IndexRange) {
-        let mut blocks = Blocks::new(density, block, image.as_deref().copied());
-        let program = blocks.resample(samples, regions);
-        if let Some(input) = image {
-            *input = blocks.remainder();
-        }
-        program
-    }
-
-    /// Sample a line at its exact period when available.
+    /// Compile a row of `width` samples for
+    /// [`collapse_row`](Self::collapse_row). The powers of two below `width`
+    /// stay resident and cover any shorter block. All of them share one
+    /// extraction, the exported one if there is an `image`, so a sample does
+    /// not depend on the block it is pulled in.
+    ///
+    /// # Panics
+    /// Panics if `image` was exported from another field.
     #[must_use]
-    pub fn sample_x(field: &Kernel, rate: core::num::NonZeroU32) -> (Kernel, Option<usize>) {
-        Self::sample_with(field, rate, None, |kernel, extent| {
-            Manifold::regions_with(kernel, extent, [], jit_cache::compile)
-        })
-    }
-
-    fn sample_with(
-        field: &Kernel,
-        rate: core::num::NonZeroU32,
-        image: Option<&mut &[u8]>,
-        prepare: impl FnOnce(&Kernel, [u32; 2]) -> Manifold,
-    ) -> (Kernel, Option<usize>) {
-        const TABLE_BYTES: usize = 4 * 1024 * 1024;
-        let cycle = field.x_cycle();
-        let period = cycle.as_ref().and_then(|(p, _)| Self::cycle_len(*p, rate));
-        let body = cycle.as_ref().map_or(field, |(_, b)| b);
-        // Keep the proof from the source even when extraction folds away X.
-        let restored;
-        let body = if let Some(input) = image {
-            let linked = term::bind(body, input);
-            restored = match (&cycle, period) {
-                (Some((p, _)), None) => linked.periodic_x(*p),
-                _ => linked,
-            };
-            &restored
-        } else if period.is_some() {
-            body
-        } else {
-            field
+    pub fn compile_row(field: &Kernel, width: u32, image: Option<&[u8]>) -> Manifold {
+        let extent = [width, 1];
+        let regions = row_regions(width);
+        let Some(mut bytes) = image else {
+            return Manifold::compile_blocks(field, extent, regions);
         };
-        let x = Kernel::x().mul(&Kernel::constant(1. / rate.get() as f32));
-        let sampled = body.at(x, Kernel::constant(0.));
-        if let Some(n) = period.filter(|&n| n <= TABLE_BYTES / size_of::<f32>()) {
-            let lattice = Self::index(n);
-            let program = prepare(&sampled, lattice.extent);
-            return (lattice.collapse(&program).kernel(), period);
-        }
-        (sampled, period)
+        let linked = term::bind(field, &mut bytes);
+        assert!(bytes.is_empty(), "trailing bytes in a row image");
+        linked_row(&linked, width)
     }
+}
+
+fn linked_row(linked: &Kernel, width: u32) -> Manifold {
+    Manifold::regions_with(linked, [width, 1], row_regions(width), |k, s| {
+        jit_cache::FrameImages::new(None).extracted(k, s)
+    })
 }
 
 #[cfg(test)]
@@ -1566,30 +1513,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn only_exact_periods_can_use_a_discrete_manifold() {
-        let ramp = Kernel::x().periodic_x(0.375);
-        assert_eq!(ramp.x_period(), Some(0.375));
-        let (_, body) = ramp.x_cycle().expect("known period");
-        assert_eq!(body.x_period(), None);
-        assert_eq!(crate::Lattice::index(2).bake(&body).buffer(), &[0., 1.]);
-        assert_eq!(ramp.add(&Kernel::x()).x_period(), None);
-        let (table, period) = crate::Lattice::sample_x(&ramp, 8.try_into().unwrap());
-        assert_eq!(period, Some(3));
-        assert_eq!(
-            table.buffer_data().next().unwrap().1.as_ref(),
-            &[0., 0.125, 0.25]
-        );
-        assert_eq!(
-            crate::Lattice::sample_x(&ramp, 9.try_into().unwrap()).1,
-            None
-        );
-        let (live, period) =
-            crate::Lattice::sample_x(&Kernel::x().periodic_x(120.), 48_000.try_into().unwrap());
-        assert_eq!(period, Some(5_760_000));
-        assert!(live.buffer_data().next().is_none());
     }
 
     fn expected(col: usize, row: usize) -> f32 {

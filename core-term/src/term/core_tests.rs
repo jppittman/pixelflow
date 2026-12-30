@@ -14,8 +14,7 @@ fn create_test_emulator(cols: usize, rows: usize) -> TerminalEmulator {
 /// Uses default cell dimensions from CONFIG (10x16 px).
 fn resize_event(cols: usize, rows: usize) -> ControlEvent {
     ControlEvent::Resize {
-        width_px: (cols * 10) as u16,
-        height_px: (rows * 16) as u16,
+        size: pixelflow_runtime::geometry::LogicalSize::new((cols * 10) as u32, (rows * 16) as u32),
     }
 }
 

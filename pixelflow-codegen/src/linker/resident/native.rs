@@ -117,7 +117,7 @@ impl super::Object {
     ///
     /// # Errors
     /// Propagates output failures and rejects a different table ABI.
-    pub fn write(self, mut source: impl Write, mut text: impl Write) -> io::Result<()> {
+    pub(super) fn place(self, mut source: impl Write, mut text: impl Write) -> io::Result<()> {
         let Self {
             calls,
             text: kernels,

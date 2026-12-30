@@ -121,13 +121,10 @@ impl<B> Lattice<B> {
 }
 
 impl Lattice {
-    /// Collapse a flat interval of a repeating row-major lattice into borrowed
-    /// storage. The absolute offset is reduced before forming field coordinates.
-    ///
-    /// # Panics
-    /// The period must be nonempty and fit in the host index space.
-    pub fn collapse_periodic(field: &Manifold, period: IndexRange, offset: u64, out: &mut [f32]) {
-        crate::raster::periodic(field, period, offset, out);
+    /// Collapse a row from X = `start` into borrowed storage, on the calling
+    /// thread. Resident shapes cover any length without compiling.
+    pub fn collapse_row(row: &Manifold, start: usize, out: &mut [f32]) {
+        crate::raster::row(row, start, out);
     }
 
     /// Borrow dense storage for a range of global integer indices.

@@ -69,7 +69,7 @@ _package = rule(
         "runtime": attr.label(default = Label("//:web_runtime")),
         "page": attr.label_list(allow_files = True, mandatory = True),
         "license": attr.label(default = Label("//:LICENSE.md"), allow_single_file = True),
-        "packager": attr.label(default = Label("//:pixelflow-runtime/src/platform/web/package.sh"), allow_single_file = True),
+        "packager": attr.label(default = Label("//pixelflow-runtime:src/platform/web/package.sh"), allow_single_file = True),
         "width": attr.int(mandatory = True),
         "platform_init": attr.string(),
         "height": attr.int(mandatory = True),
@@ -108,7 +108,6 @@ def pixelflow_application(name, web, crate_name, crate_root, srcs, compile_data,
         compile_data = compile_data,
         crate_features = crate_features + ["export-scenes"],
         deps = deps + [Label("//:scene_build")],
-        rustc_flags = ["-Adead_code"],
         **shared
     )
     programs = []
@@ -117,7 +116,7 @@ def pixelflow_application(name, web, crate_name, crate_root, srcs, compile_data,
             name = entry,
             entry = entry,
             exporter = ":" + compiler,
-            deps = [Label("//:pixelflow_runtime")] if entry == soundtrack else [],
+            deps = [Label("//pixelflow-runtime:pixelflow_runtime")] if entry == soundtrack else [],
         )
         programs.append(":" + entry)
 

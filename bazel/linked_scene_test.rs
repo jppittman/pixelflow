@@ -66,6 +66,44 @@ fn check_ink_pass() {
     }
 }
 
+fn check_controls() {
+    use pixelflow_graphics::ui::{Hit, Id};
+
+    let button = super::button();
+    let before = requests();
+    let picker = controls::link(0, &button).unwrap();
+    let hit = Hit::Button(Id::new(7));
+    assert_eq!(picker.sample(&[[0., 0.], [3., 0.]]), [hit, Hit::Pass]);
+    assert_eq!(picker.sample(&[[0., 2.], [1., 0.]]), [Hit::Pass, hit]);
+    assert_eq!(requests(), before);
+}
+
+fn check_soundtrack() {
+    use pixelflow_runtime::audio::Start;
+    use std::time::Instant;
+
+    let start = Start::whole();
+    let score = super::score(&start);
+    let before = requests();
+    let linked = soundtrack::link(score).unwrap();
+    let now = Instant::now();
+    start.play_at(now);
+    for hz in [44_100_u32, 48_000, 96_000] {
+        let mut sink = linked.prepare(hz.try_into().unwrap());
+        // Cross a full audio block and a short tail at every device rate.
+        let mut output = [0.; 259];
+        sink.render(now, &mut output);
+        for (index, sample) in output.into_iter().enumerate() {
+            let expected = index as f32 / hz as f32;
+            assert!(
+                (sample - expected).abs() <= 1e-7,
+                "rate {hz} sample {index}: {sample}"
+            );
+        }
+        assert_eq!(requests(), before, "audio at {hz} Hz");
+    }
+}
+
 #[cfg_attr(test, test)]
 #[unsafe(no_mangle)]
 pub extern "C" fn link_resize_change_count_and_animate_without_compiling() {
@@ -73,6 +111,8 @@ pub extern "C" fn link_resize_change_count_and_animate_without_compiling() {
     let registry = pixelflow_codegen::linker::LinkRegistry::global();
     let installed = registry.len();
     check_ink_pass();
+    check_controls();
+    check_soundtrack();
     let fixed = fixed_scene::link().unwrap();
     let adaptive = adaptive_scene::link().unwrap();
     let size = [129, 7];

@@ -1,4 +1,4 @@
-//! PixelFlow Linker & `v1alpha3` KernelRef ABI.
+//! PixelFlow Linker & `v1alpha4` KernelRef ABI.
 //!
 //! See `pixelflow-codegen/src/linker/intent.md` and
 //! `docs/compiler/2026-12-26-kernel-ref-abi.md`.
@@ -13,7 +13,7 @@
 //! - [`object`]: cross-platform ELF64 / Mach-O64 `.o` emission, `.pixelflow`
 //!   metadata codec, and shared-object linking helper.
 //! - [`loader`]: POSIX `dlopen`/`dlsym` (`RTLD_NODELETE`) loader registering
-//!   `v1alpha3` manifests into [`LinkRegistry`].
+//!   `v1alpha4` manifests into [`LinkRegistry`].
 
 pub mod dynamic_link;
 #[cfg(unix)]

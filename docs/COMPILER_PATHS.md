@@ -72,11 +72,11 @@ tables. The [row loader](../pixelflow-core/src/lattice/manifold/archive.rs)
 checks the expanded expression, input layout and each requested shape
 before binding executable code. It retains the caller's captures.
 
-For sound, export the extraction once. The [audio library](../pixelflow-runtime/src/audio/library.rs)
-records the mixer, resampling, gain and periodic rows for supported 44.1 and
-48 kHz clocks. On a different clock, preparation specializes the same
-extraction at the negotiated rate. Invalid cycles still fail validation.
-The callback only consumes prepared programs.
+The [audio library](../pixelflow-runtime/src/audio/library.rs) records one
+extraction of the whole signal and its resident row shapes. The sink binds
+the device rate and its rounded reciprocal once. The same signal covers every
+supported clock and partial pull without further emission. An explicit
+`with_image` request supplies only the extraction and still compiles rows.
 
 - The native compiler uses the target costs, a single search model and the ordinary saturation limits. The packed proposal table and fitted wire and frame policies require explicit selection. Changing their scores cannot legalize a rewrite.
 - [Bounded extraction](compiler/2026-12-25-incremental-settlement.md) runs by default. Tree and shared refinement spend one allowance per root. An installed local attention checkpoint can reuse its compiled GF(2) evaluator across graphs. Each extraction computes its own answers.

@@ -230,6 +230,7 @@ impl<const N: usize> CpuScene<N> {
 
     /// Use the linked raster program even when a device surface is available.
     /// The library retains its surface for subsequent schedules.
+    #[doc(hidden)]
     #[must_use]
     pub fn raster_only(mut self) -> Self {
         self.surface = Default::default();
