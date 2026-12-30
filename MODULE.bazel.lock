@@ -213,7 +213,7 @@
   "moduleExtensions": {
     "//:bazel/linux_sysroot.bzl%linux_sysroot": {
       "general": {
-        "bzlTransitiveDigest": "3V/egb4OQMSCTxvUmpi0mAm5xdSn5aXAUcRBgR+Qi/0=",
+        "bzlTransitiveDigest": "82b3g82JO+tXbEYfX70j+I6RNBCsunlEeICCQGqZBA4=",
         "usagesDigest": "0hheaM4QOLfuhKAZ+x4tcWOu+6aX4zd4QT14zEqRvh8=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},

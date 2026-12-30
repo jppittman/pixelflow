@@ -84,20 +84,13 @@ def _linux_sysroot_repo_impl(ctx):
         'load("@rules_cc//cc:defs.bzl", "cc_import", "cc_library")',
         "",
     ]
-    deps = []
-    for name, archive_name in _STATIC_LIBS:
+    static_inputs = []
+    for _name, archive_name in _STATIC_LIBS:
         src = _find_lib(ctx, multiarch, archive_name)
         ctx.symlink(src, "lib/" + archive_name)
-        lines.extend([
-            "cc_import(",
-            '    name = "{}",'.format(name),
-            '    static_library = "lib/{}",'.format(archive_name),
-            '    visibility = ["//visibility:public"],',
-            ")",
-            "",
-        ])
-        deps.append('":{}"'.format(name))
+        static_inputs.append("lib/" + archive_name)
 
+    deps = []
     for name, soname, link_name in _SHARED_LIBS:
         src = _find_lib(ctx, multiarch, soname)
         ctx.symlink(src, "lib/" + soname)
@@ -115,6 +108,18 @@ def _linux_sysroot_repo_impl(ctx):
     lines.extend([
         "cc_library(",
         '    name = "display_libs",',
+        "    additional_linker_inputs = [",
+    ])
+    for path in static_inputs:
+        lines.append('        "{}",'.format(path))
+    lines.extend([
+        "    ],",
+        "    linkopts = [",
+    ])
+    for path in static_inputs:
+        lines.append('        "$(execpath {})",'.format(path))
+    lines.extend([
+        "    ],",
         "    deps = [",
     ])
     for d in deps:
