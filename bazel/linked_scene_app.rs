@@ -35,6 +35,7 @@ mod playback {
         EngineConfig, EngineEvent, EngineEventData, EngineTroupe, WindowConfig, WindowDescriptor,
         actor::{HandlerError, mealy::Transducer},
         config::PerformanceConfig,
+        geometry::LogicalSize,
     };
 
     struct App {
@@ -72,8 +73,7 @@ mod playback {
         })
         .unwrap();
         let window = WindowDescriptor {
-            width,
-            height,
+            size: LogicalSize::new(width, height),
             ..Default::default()
         };
         let _handle = engine
