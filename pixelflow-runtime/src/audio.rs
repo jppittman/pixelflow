@@ -33,6 +33,7 @@
 //! ```
 
 pub(crate) mod backend;
+mod library;
 mod sampled;
 mod slot;
 mod start;
@@ -53,7 +54,7 @@ pub struct AudioScene {
     signal: Kernel,
     starts: Vec<start::Input>,
     sampled: Vec<sampled::Input>,
-    image: Option<&'static [u8]>,
+    source: library::Source,
 }
 
 impl std::fmt::Debug for AudioScene {
@@ -87,7 +88,7 @@ impl AudioScene {
         let known: Vec<_> = starts
             .iter()
             .flat_map(start::Input::arguments)
-            .chain([*start::STEP])
+            .chain([*start::STEP, *start::RATE])
             .collect();
         let arguments = &signal.link_signature().expanded.uniforms;
         for argument in arguments.iter().filter(|a| a.default.is_none()) {
@@ -101,7 +102,7 @@ impl AudioScene {
             signal,
             starts,
             sampled: Vec::new(),
-            image: None,
+            source: library::Source::Live,
         }
     }
 
@@ -113,6 +114,10 @@ impl AudioScene {
     /// Panics if `rate` is 2²⁴ or more, where an `f32` no longer counts it.
     #[must_use]
     pub fn sampled_window(&mut self, rate: NonZeroU32) -> SampledWindow {
+        assert!(
+            matches!(self.source, library::Source::Live),
+            "add samples before linking the signal"
+        );
         let (input, field, window) = sampled::Input::new(rate);
         self.signal = self.signal.add(&field);
         self.sampled.push(input);
@@ -131,7 +136,7 @@ impl AudioScene {
     #[must_use]
     pub fn with_image(self, image: &'static [u8]) -> Self {
         Self {
-            image: Some(image),
+            source: library::Source::Extracted(image),
             ..self
         }
     }
@@ -142,7 +147,7 @@ impl AudioScene {
     /// Panics if the signal cannot be compiled, or was not the one exported.
     #[must_use]
     pub fn prepare(&self, rate: NonZeroU32) -> AudioTarget {
-        let signal = Lattice::compile_row(&self.signal, BLOCK_SAMPLES as u32, self.image);
+        let signal = self.source.program(&self.signal);
         let mut arguments = signal.block();
         start::set_rate(&mut arguments, rate);
         let sampled = self

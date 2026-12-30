@@ -454,7 +454,7 @@ impl Manifold {
         kernel: &Kernel,
         extent: [u32; 2],
         regions: impl IntoIterator<Item = [u32; 2]>,
-        compile: impl Fn(
+        mut compile: impl FnMut(
             &Kernel,
             LatticeShape,
         ) -> Result<jit_cache::Linked, pixelflow_codegen::CompileError>,
@@ -615,16 +615,22 @@ impl Manifold {
         let mut program = Self::from_entries(kernel, extent, linked, Vec::new());
         let codes = Arc::get_mut(&mut program.codes).expect("fresh pixel program");
         codes.band_rows = band as usize;
-        let span = Self::SPAN_WORDS as u32;
-        let spans = (height == 1 && width > span).then_some([span, 1]);
-        let remainder = (spans.is_some() && width % span != 0).then_some([width % span, 1]);
-        for region in full.into_iter().chain(tail).chain(spans).chain(remainder) {
+        for region in full.into_iter().chain(tail).chain(Self::spans(extent)) {
             let shape = LatticeShape::new(region);
             let entry = compile(shape);
             codes.check_link(&entry);
             codes.resident.push((shape, entry.kernel));
         }
         program
+    }
+
+    // Dense row tabulation can claim either the entire row or a series
+    // of spans followed by a clipped tail, depending on worker capacity.
+    fn spans([width, height]: [u32; 2]) -> impl Iterator<Item = [u32; 2]> {
+        let span = Self::SPAN_WORDS as u32;
+        let spans = (height == 1 && width > span).then_some([span, 1]);
+        let remainder = (spans.is_some() && width % span != 0).then_some([width % span, 1]);
+        spans.into_iter().chain(remainder)
     }
 
     fn from_link(
@@ -761,6 +767,32 @@ impl Manifold {
             },
             link: Arc::clone(&self.codes.link),
         }
+    }
+
+    /// Only slots without a capture or a cache producer need frame snapshots.
+    pub(crate) fn open_inputs(&self) -> impl Iterator<Item = &BufferDecl> {
+        let fixed = self
+            .cache
+            .as_deref()
+            .map_or(&self.codes.captured[..], cache::Resident::fixed);
+        self.codes
+            .slots
+            .iter()
+            .zip(fixed)
+            .filter_map(|(decl, base)| base.is_none().then_some(decl))
+    }
+
+    /// Select the snapshots read by this pass from a shared frame.
+    /// A channel or schedule variant can omit inputs read by its siblings.
+    /// Binding still requires exactly one value per open parameter.
+    pub fn project_inputs<'a>(
+        &'a self,
+        inputs: &'a [DiscreteArgument],
+    ) -> impl Iterator<Item = DiscreteArgument> + 'a {
+        inputs
+            .iter()
+            .filter(|arg| self.open_inputs().any(|slot| arg.param.matches(slot)))
+            .cloned()
     }
 
     /// Apply discrete arguments and keep this program available for other calls.
@@ -1259,6 +1291,10 @@ impl Manifold {
     }
 }
 
+fn row_regions(width: u32) -> impl Iterator<Item = [u32; 2]> {
+    (0..width.ilog2()).map(|shift| [1 << shift, 1])
+}
+
 impl crate::Lattice {
     /// Extract `field` over a row of `width` samples, for a program on another
     /// host to link with [`compile_row`](Self::compile_row).
@@ -1281,16 +1317,20 @@ impl crate::Lattice {
     #[must_use]
     pub fn compile_row(field: &Kernel, width: u32, image: Option<&[u8]>) -> Manifold {
         let extent = [width, 1];
-        let regions = (0..width.ilog2()).map(|shift| [1 << shift, 1]);
+        let regions = row_regions(width);
         let Some(mut bytes) = image else {
             return Manifold::compile_blocks(field, extent, regions);
         };
         let linked = term::bind(field, &mut bytes);
         assert!(bytes.is_empty(), "trailing bytes in a row image");
-        Manifold::regions_with(&linked, extent, regions, |k, s| {
-            jit_cache::FrameImages::new(None).extracted(k, s)
-        })
+        linked_row(&linked, width)
     }
+}
+
+fn linked_row(linked: &Kernel, width: u32) -> Manifold {
+    Manifold::regions_with(linked, [width, 1], row_regions(width), |k, s| {
+        jit_cache::FrameImages::new(None).extracted(k, s)
+    })
 }
 
 #[cfg(test)]

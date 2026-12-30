@@ -1,6 +1,7 @@
 //! Split a CPU record demand at the existing scalar ABI. Cache the binding
 //! permutation beside each program, never beside shared machine code.
 
+use super::archive::{Archive, Loader};
 use super::std::collections::HashSet;
 use super::{Directory, DiscreteArgument, Link, Manifold, UniformBlock};
 use crate::lattice::record::Product;
@@ -17,13 +18,7 @@ struct Plane {
 
 impl Plane {
     fn inputs(&self) -> impl Iterator<Item = &BufferDecl> {
-        let codes = &self.program.codes;
-        // A fully captured program has already consumed its capture list.
-        codes
-            .slots
-            .iter()
-            .zip(&codes.captured)
-            .filter_map(|(slot, base)| base.is_none().then_some(slot))
+        self.program.open_inputs()
     }
 }
 
@@ -105,9 +100,54 @@ impl<R: Record> LatticeKernel<Cpu> for RecordKernel<R> {
     type Table = RecordTable<R>;
 
     fn prepare(&self, grid: &Lattice) -> Self::Program {
+        self.prepare_with(grid, |name, kernel| {
+            Manifold::compile_output(kernel, grid.extent, name).scheduled(kernel)
+        })
+    }
+
+    fn tabulate(&self, grid: &Lattice) -> Self::Table {
+        if grid.is_empty() {
+            return self.map(|_, field| grid.bake(field));
+        }
+        grid.collapse(&grid.compile(self))
+    }
+}
+
+impl<R: Record> RecordKernel<R> {
+    /// Compile a single row and record all of its possible worker spans.
+    /// The application's argument and table identities remain local.
+    ///
+    /// # Panics
+    /// Requires a nonempty single row and compilable output fields.
+    #[must_use]
+    pub fn export_line(&self, grid: &Lattice, archive: &mut Archive) -> RecordManifold<R> {
         let extent = grid.extent;
-        let programs = split(self)
-            .map(|name, kernel| Manifold::compile_output(kernel, extent, name).scheduled(kernel));
+        assert_eq!(extent[1], 1, "expected a record line");
+        self.prepare_with(grid, |_, kernel| {
+            archive.compile_blocks(kernel, extent, Manifold::spans(extent))
+        })
+    }
+
+    /// Bind one row recorded by [Self::export_line] to the current inputs.
+    ///
+    /// # Panics
+    /// Rejects a different extent or a different output expression.
+    #[must_use]
+    pub fn link_line(&self, grid: &Lattice, loader: &mut Loader<'_>) -> RecordManifold<R> {
+        let extent = grid.extent;
+        assert_eq!(extent[1], 1, "expected a record line");
+        self.prepare_with(grid, |_, kernel| {
+            loader.blocks(kernel, extent, Manifold::spans(extent))
+        })
+    }
+
+    fn prepare_with(
+        &self,
+        grid: &Lattice,
+        prepare: impl FnMut(&'static str, &Kernel) -> Manifold,
+    ) -> RecordManifold<R> {
+        let extent = grid.extent;
+        let programs = split(self).map(prepare);
         let mut seen = HashSet::new();
         let declared: Vec<_> = self
             .outputs
@@ -145,13 +185,6 @@ impl<R: Record> LatticeKernel<Cpu> for RecordKernel<R> {
             block: UniformBlock { values, link },
             extent,
         }
-    }
-
-    fn tabulate(&self, grid: &Lattice) -> Self::Table {
-        if grid.is_empty() {
-            return self.map(|_, field| grid.bake(field));
-        }
-        grid.collapse(&grid.compile(self))
     }
 }
 

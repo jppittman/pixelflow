@@ -6,8 +6,10 @@ messages as Linux and macOS. Keep the application constructor in shared Rust.
 
 ## Build with Bazel
 
-Use the [same linked scene dependency](../../../../BAZEL.md#linked-scenes)
-in the native binary and `pixelflow_web`. The [example application](../../../../bazel/linked_scene_app.rs)
+Declare the crate and its programs once in
+[`pixelflow_application`](../../../../BAZEL.md#native-and-web-applications).
+Both native and threaded WASI builds link the same program list for their
+own target. The [example application](../../../../bazel/linked_scene_app.rs)
 links its scene at startup, schedules it for the window, and binds values
 on each frame request. The canvas driver installs the packaged WebGPU
 program on first use when available. It can present the same bound frame
@@ -62,13 +64,11 @@ Build the scene's kernel and its starts before launch, as on Linux and macOS
 ([runtime audio](../../../README.md#audio)). Keep the starts in the application,
 and call `play` and `stop` on them.
 
-For a fixed scene, call `audio.export()` in the host exporter and write the
-bytes to `audio.pfl`. Build the same kernel in the app and pass
-`audio.with_image(include_bytes!(concat!(env!("PIXELFLOW_BUILD"), "/audio.pfl")))`
-before opening a sink. Search runs once, during export. Preparing the device
-verifies the source expression, then binds local tables and uniforms. The image
-is specific to this build and serves every sample rate. Dynamic scenes can
-still prepare directly.
+For a Bazel application, declare `soundtrack = "music"`, call
+`audio.export_library(directory)?` in the music build entry and pass
+`music::link(audio)?` to launch. The same program accepts every supported
+device rate. The sink binds its clock when it starts. An extraction alone
+(`with_image`) still requires the device to compile rows.
 A short-lived Rust worker prepares the browser device while rendering continues.
 The worklet links the resident modules once and reads captured tables
 from the shared heap.
@@ -112,6 +112,13 @@ const runtime = await openRuntime({
 });
 const {input} = runtime.play();
 ```
+
+Pass an optional `onInstallProgress(percent)` to `openRuntime` to show loading
+progress inside the mount. The loader counts decoded Wasm bytes as the compiler
+consumes them, including a bare gzip file from a static server. At 100 the image
+has finished streaming. Keep the startup message visible until the first frame
+replaces the mount's contents. A distributor that replaces the reactor request
+with a CDN download owns progress for that stream.
 
 With `browserInput` enabled, keyboard events are scoped to the mount and
 its descendants. Make the mount focusable with `tabindex="0"`. The driver

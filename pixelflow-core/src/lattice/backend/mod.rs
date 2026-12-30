@@ -220,8 +220,14 @@ impl<B: LatticeBackend> Lattice<B> {
     /// The underlying index lattice and ordinary `bake` stay integer-valued.
     #[must_use]
     pub fn bake_pixels(&self, field: &Kernel) -> B::Baked {
-        let center = Kernel::constant(super::PIXEL_CENTER);
-        self.bake(&field.at(Kernel::x().add(&center), Kernel::y().add(&center)))
+        self.bake(&sample_centers(field))
+    }
+
+    /// Prepare a scalar field with the same coordinates as [Self::bake_pixels].
+    /// Discrete arguments can be supplied before each collapse.
+    #[must_use]
+    pub fn compile_samples(&self, field: &Kernel) -> B::Real {
+        self.compile(&sample_centers(field))
     }
 
     /// Specialize the entire field without sampling it.
@@ -233,6 +239,11 @@ impl<B: LatticeBackend> Lattice<B> {
     pub fn compile_pixels(&self, kernel: &Kernel) -> B::Pixels {
         self.backend.compile_pixels(kernel, self.extent)
     }
+}
+
+pub(super) fn sample_centers(field: &Kernel) -> Kernel {
+    let center = Kernel::constant(super::PIXEL_CENTER);
+    field.at(Kernel::x().add(&center), Kernel::y().add(&center))
 }
 
 mod cpu;

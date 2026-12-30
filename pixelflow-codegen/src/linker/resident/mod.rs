@@ -56,7 +56,7 @@ impl Object {
     /// Version of the layout, surface payload and executable directory
     /// consumed together by a generated program.
     #[doc(hidden)]
-    pub const FORMAT: u64 = 1;
+    pub const FORMAT: u64 = 2;
 
     /// Finish a generated `scene.rs` after writing `scene.bin` in `directory`.
     /// Check both sibling files while compiling the library, before any

@@ -1,20 +1,51 @@
 import {installInput,replaceCanvas} from "./input.js";
 import {PlatformInitPort,runShared} from "./shared.js";
 
-export function loadBundle(request = fetch) {
+export function loadBundle(request = fetch, onInstallProgress) {
     async function asset(path) {
-        const response = await request(path);
+        let response = await request(path);
         // Only a local static distribution can substitute the packaged file.
         if (path === "play.wasm" && response.status === 404 && !response.redirected) {
-            return unpackReactor(await asset("play.wasm.gz"));
+            response = unpackReactor(await asset("play.wasm.gz"));
         }
         if (!response.ok) throw Error(path+" HTTP "+response.status);
+        if (path === "play.wasm") {
+            return trackInstallation(response, await manifest, onInstallProgress);
+        }
         return response;
     }
     // Distributors rewrite the reactor request to a CDN and use the in-flight
     // manifest to track download progress during streaming compilation.
     const manifest=asset("layout.json").then(response => response.json());
     return Promise.all([manifest, WebAssembly.compileStreaming(asset("play.wasm"))]);
+}
+
+// Count the decoded bytes that reach the compiler. Content-Length can describe
+// the compressed transfer. Older layouts round the image up to a Wasm page.
+function trackInstallation(response, {imageBytes, imagePages}, report) {
+    const total = imageBytes ?? imagePages * 65536;
+    if (!Number.isSafeInteger(total) || total <= 0) throw Error("Invalid Wasm image size");
+    const minimum = imageBytes ?? total - 65535;
+    let loaded = 0;
+    let percent = 0;
+    report?.(0);
+    const stream = response.body.pipeThrough(new TransformStream({
+        transform(chunk, controller) {
+            loaded += chunk.byteLength;
+            if (loaded > total) throw Error("Wasm image exceeds its layout");
+            const next = Math.min(99, Math.floor(100 * loaded / total));
+            if (next !== percent) {
+                percent = next;
+                report?.(percent);
+            }
+            controller.enqueue(chunk);
+        },
+        flush() {
+            if (loaded < minimum) throw Error("Incomplete Wasm image");
+            report?.(100);
+        },
+    }));
+    return new Response(stream, {headers: response.headers});
 }
 
 function unpackReactor(packed) {
@@ -503,8 +534,8 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
 }
 
 // One page owns one reactor and one outstanding frame loan.
-export async function openRuntime({mount,signal,fail,platformInit,browserInput=false,onRenderer=()=>{}}) {
-    const [layout,module] = await loadBundle();
+export async function openRuntime({mount,signal,fail,platformInit,browserInput=false,onRenderer=()=>{},onInstallProgress}) {
+    const [layout,module] = await loadBundle(path => fetch(path, {signal}), onInstallProgress);
     const init = new PlatformInitPort();
     if (layout.platformInit !== undefined) init.send(layout.platformInit);
     if (platformInit !== undefined) init.send(platformInit);

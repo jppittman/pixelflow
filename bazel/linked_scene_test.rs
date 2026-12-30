@@ -23,9 +23,87 @@ fn draw(program: &mut CpuScene<2>, size: [u32; 2], args: [f32; 2]) -> Vec<Platfo
     frame.as_slice().to_vec()
 }
 
+fn check_ink_pass() {
+    use pixelflow_core::{DiscreteParam, Lattice, Uniform};
+
+    use std::sync::Arc;
+    let before = requests();
+    let source = DiscreteParam::new([64, 32]);
+    let gain = Uniform::new(1.);
+    let [pass, folded] =
+        ink_pass::link(&[gain], &[source], |_| panic!("unexpected capture")).unwrap();
+    let frame = |ink, scale| {
+        let mut args = pass.block();
+        args.set(gain, scale).unwrap();
+        pass.with_inputs(&[source.snapshot(Arc::new(vec![ink; 64 * 32]))])
+            .with_uniforms(&args)
+    };
+    let held = frame(0.25, 0.5);
+    let changed = frame(0.5, 2.);
+    let grid = Lattice::new([64, 32]);
+    assert_eq!(grid.collapse(&changed).buffer(), &[1.; 64 * 32]);
+    assert_eq!(grid.collapse(&held).buffer(), &[0.125; 64 * 32]);
+    for scale in [0.25, 1.5] {
+        let mut args = folded.block();
+        args.set(gain, scale).unwrap();
+        let result = grid.collapse(&folded.with_uniforms(&args));
+        for (j, &sample) in result.buffer().iter().enumerate() {
+            let x = (j % 64) as f32 + 0.5 + scale;
+            let y = (j / 64) as f32 + 0.5;
+            let wave = |v: f32| v.sin().sin().sin();
+            let expected = (0..8)
+                .map(|i| wave(x - i as f32) * wave(y - i as f32))
+                .sum::<f32>();
+            assert!((sample - expected).abs() < 0.001, "{sample} vs {expected}");
+        }
+    }
+    assert_eq!(requests(), before);
+}
+
+fn check_controls() {
+    use pixelflow_graphics::ui::{Hit, Id};
+
+    let button = super::button();
+    let before = requests();
+    let picker = controls::link(0, &button).unwrap();
+    let hit = Hit::Button(Id::new(7));
+    assert_eq!(picker.sample(&[[0., 0.], [3., 0.]]), [hit, Hit::Pass]);
+    assert_eq!(picker.sample(&[[0., 2.], [1., 0.]]), [Hit::Pass, hit]);
+    assert_eq!(requests(), before);
+}
+
+fn check_soundtrack() {
+    use pixelflow_runtime::audio::Start;
+    use std::time::Instant;
+
+    let start = Start::whole();
+    let score = super::score(&start);
+    let before = requests();
+    let linked = soundtrack::link(score).unwrap();
+    let now = Instant::now();
+    start.play_at(now);
+    for hz in [44_100_u32, 48_000, 96_000] {
+        let mut sink = linked.prepare(hz.try_into().unwrap());
+        // Cross a full audio block and a short tail at every device rate.
+        let mut output = [0.; 259];
+        sink.render(now, &mut output);
+        for (index, sample) in output.into_iter().enumerate() {
+            let expected = index as f32 / hz as f32;
+            assert!(
+                (sample - expected).abs() <= 1e-7,
+                "rate {hz} sample {index}: {sample}"
+            );
+        }
+        assert_eq!(requests(), before, "audio at {hz} Hz");
+    }
+}
+
 #[cfg_attr(test, test)]
 #[unsafe(no_mangle)]
 pub extern "C" fn link_resize_change_count_and_animate_without_compiling() {
+    check_ink_pass();
+    check_controls();
+    check_soundtrack();
     let before = requests();
     let registry = pixelflow_codegen::linker::LinkRegistry::global();
     let installed = registry.len();

@@ -2,8 +2,8 @@ load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
-load("//:bazel/app.bzl", "pixelflow_web")
-load("//:bazel/scene.bzl", "pixelflow_scene", "scene_node")
+load("//:bazel/app.bzl", "pixelflow_application")
+load("//:bazel/scene.bzl", "scene_node")
 
 exports_files([
     "bazel/linked_scene_test.mjs",
@@ -132,50 +132,43 @@ scene_node(
 rust_library(
     name = "scene_build",
     srcs = ["bazel/scene_build.rs"],
-    deps = ["//pixelflow-graphics:pixelflow_graphics"],
+    compile_data = ["bazel/sample_library.rs", "bazel/pointer_library.rs"],
+    deps = ["//pixelflow-core:pixelflow_core", "//pixelflow-graphics:pixelflow_graphics"],
     visibility = ["//visibility:public"],
 )
 
-[rust_binary(
-    name = mode + "_export",
-    srcs = ["bazel/scene_export.rs"],
-    crate_features = [mode],
-    deps = ["//pixelflow-core:pixelflow_core", "//pixelflow-graphics:pixelflow_graphics", "//pixelflow-ir:pixelflow_ir", ":scene_build"],
-) for mode in ["fixed", "adaptive"]]
-
-[pixelflow_scene(
-    name = mode + "_scene",
-    exporter = ":" + mode + "_export",
-) for mode in ["fixed", "adaptive"]]
-
-rust_test(
-    name = "linked_scene_test",
-    srcs = ["bazel/linked_scene_test.rs"],
-    deps = [":fixed_scene", ":adaptive_scene", "//pixelflow-codegen:pixelflow_codegen", "//pixelflow-graphics:pixelflow_graphics", "//pixelflow-search:pixelflow_search"],
-)
-
-_APP_SRCS = ["bazel/linked_scene_app.rs", "bazel/linked_scene_test.rs"]
-_APP_DEPS = [":fixed_scene", ":adaptive_scene", "//pixelflow-codegen:pixelflow_codegen", "//pixelflow-graphics:pixelflow_graphics", "//pixelflow-search:pixelflow_search", "//pixelflow-runtime:pixelflow_runtime"]
-
-rust_binary(
+pixelflow_application(
     name = "linked_scene_native",
+    web = "linked_scene_web",
+    crate_name = "linked_scene_native",
     crate_root = "bazel/linked_scene_app.rs",
-    srcs = _APP_SRCS,
-    deps = _APP_DEPS,
-)
-
-pixelflow_web(
-    name = "linked_scene_web",
-    exporter = None,
-    crate_root = "bazel/linked_scene_app.rs",
-    srcs = _APP_SRCS,
+    srcs = [
+        "bazel/linked_scene_app.rs",
+        "bazel/linked_scene_test.rs",
+        "bazel/scene_export.rs",
+    ],
     compile_data = [],
-    deps = _APP_DEPS,
+    deps = [
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-graphics:pixelflow_graphics",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-runtime:pixelflow_runtime",
+        "//pixelflow-search:pixelflow_search",
+    ],
     proc_macro_deps = [],
     crate_features = [],
+    scenes = ["fixed_scene", "adaptive_scene", "ink_pass", "controls"],
+    soundtrack = "soundtrack",
     page = [],
     width = 129,
     height = 7,
+)
+
+rust_test(
+    name = "linked_scene_test",
+    crate = ":linked_scene_native",
+    crate_features = ["linked-scenes"],
 )
 
 sh_test(
