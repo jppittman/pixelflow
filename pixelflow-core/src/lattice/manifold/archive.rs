@@ -234,14 +234,21 @@ impl Archive {
     }
 }
 
+type AssetResolver<'a> = &'a dyn Fn(&[u8]) -> DiscreteManifold;
+
+#[cfg(test)]
+type ResidentRow<'a> = &'a dyn Fn(usize, usize) -> Arc<CompiledKernel>;
+
 /// A trusted manifest and the matching executable text of the same build.
 /// The private cursor cannot be built from user-supplied data.
 pub struct Loader<'a> {
-    asset: Option<&'a dyn Fn(&[u8]) -> DiscreteManifold>,
+    asset: Option<AssetResolver<'a>>,
     data: &'a [u8],
     tables: &'a [Arc<[f32]>],
     inputs: Vec<DiscreteParam>,
     link: &'a dyn Fn(usize, usize) -> CompiledKernel,
+    #[cfg(test)]
+    resident: Option<ResidentRow<'a>>,
 }
 impl<'a> Loader<'a> {
     /// # Safety
@@ -258,7 +265,19 @@ impl<'a> Loader<'a> {
             link,
             inputs: Vec::new(),
             asset: None,
+            #[cfg(test)]
+            resident: None,
         }
+    }
+
+    /// # Safety
+    /// Each returned row must match the archived text and table layout.
+    #[cfg(test)]
+    pub(super) unsafe fn resident_rows(data: &'a [u8], resolve: ResidentRow<'a>) -> Self {
+        // SAFETY: the caller supplies the original rows. Reject any tile.
+        let mut loader = unsafe { Self::new(data, &[], &|_, _| panic!("unexpected tile")) };
+        loader.resident = Some(resolve);
+        loader
     }
 
     /// Bind the application's table identities in the order declared by
@@ -338,7 +357,7 @@ impl<'a> Loader<'a> {
                 "sampled region mismatch"
             );
             Ok(jit_cache::Linked {
-                kernel: Arc::new(self.entry(slots.buffers.len())),
+                kernel: self.row_entry(slots.buffers.len()),
                 buffers: slots.buffers.clone(),
                 uniforms: slots.uniforms.clone(),
             })
@@ -370,6 +389,13 @@ impl<'a> Loader<'a> {
     }
     pub(crate) fn op(&mut self) -> OpKind {
         term::op(&mut self.data)
+    }
+    pub(super) fn row_entry(&mut self, tables: usize) -> Arc<CompiledKernel> {
+        #[cfg(test)]
+        if let Some(resolve) = self.resident {
+            return resolve(self.word(), tables);
+        }
+        Arc::new(self.entry(tables))
     }
     pub(crate) fn entry(&mut self, tables: usize) -> CompiledKernel {
         let index = self.word();

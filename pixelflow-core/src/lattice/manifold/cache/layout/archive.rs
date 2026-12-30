@@ -226,7 +226,7 @@ impl Loader<'_> {
         let rows: Vec<_> = (0..self.word())
             .map(|_| {
                 let shape = LatticeShape::new([self.bits(), self.bits()]);
-                (shape, Arc::new(self.entry(buffers.len())))
+                (shape, self.row_entry(buffers.len()))
             })
             .collect();
         let mut strip = None;
