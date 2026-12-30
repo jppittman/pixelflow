@@ -1,4 +1,5 @@
 load("@gazelle//:def.bzl", "gazelle", "gazelle_binary")
+load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
 
 exports_files([
@@ -65,6 +66,42 @@ platform(
         "@platforms//cpu:x86_64",
         "@platforms//os:linux",
     ],
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "linux_x86_64_cfg",
+    constraint_values = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+)
+
+config_setting(
+    name = "linux_aarch64_cfg",
+    constraint_values = [
+        "@platforms//cpu:aarch64",
+        "@platforms//os:linux",
+    ],
+)
+
+cc_library(
+    name = "linux_display_libs",
+    linkopts = select({
+        ":linux_x86_64_cfg": [
+            "-L/usr/lib/x86_64-linux-gnu",
+            "-lX11",
+            "-lXext",
+            "-lasound",
+        ],
+        ":linux_aarch64_cfg": [
+            "-L/usr/lib/aarch64-linux-gnu",
+            "-lX11",
+            "-lXext",
+            "-lasound",
+        ],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:public"],
 )
 

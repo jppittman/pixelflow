@@ -12,6 +12,7 @@ filegroup(
 )
 
 _DISPLAY_RUSTC_FLAGS = [
+    "--check-cfg=cfg(test)",
     "--check-cfg=cfg(use_cocoa_display)",
     "--check-cfg=cfg(use_x11_display)",
     "--check-cfg=cfg(use_web_display)",
@@ -19,11 +20,7 @@ _DISPLAY_RUSTC_FLAGS = [
 ] + select({
     "@platforms//os:macos": ["--cfg=use_cocoa_display"],
     "@platforms//os:wasi": ["--cfg=use_web_display"],
-    "@platforms//os:linux": [
-        "--cfg=use_x11_display",
-        "-lX11",
-        "-lXext",
-    ],
+    "@platforms//os:linux": ["--cfg=use_x11_display"],
     "//conditions:default": [],
 })
 
@@ -48,6 +45,7 @@ rust_library(
         "@crates//:serde",
     ] + select({  # keep
         "@platforms//os:linux": [
+            "//:linux_display_libs",
             "@crates//:libc",
             "@crates//:x11",
         ],
