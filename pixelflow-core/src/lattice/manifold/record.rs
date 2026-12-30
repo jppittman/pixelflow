@@ -18,13 +18,7 @@ struct Plane {
 
 impl Plane {
     fn inputs(&self) -> impl Iterator<Item = &BufferDecl> {
-        let codes = &self.program.codes;
-        // A fully captured program has already consumed its capture list.
-        codes
-            .slots
-            .iter()
-            .zip(&codes.captured)
-            .filter_map(|(slot, base)| base.is_none().then_some(slot))
+        self.program.open_inputs()
     }
 }
 

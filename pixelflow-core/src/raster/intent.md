@@ -10,7 +10,7 @@ pass over a borrowed output.
   A completion fence publishes the writes back to the lender.
 - Whole pitched bands keep padding out of the sample domain. Long single rows
   and shallow dense planes can divide into spans. `Raster::fill` recovers
-  absolute indices at partial rows and wraps periodic demands at the seam.
+  absolute indices at partial rows.
 - The [native host](native.rs) grows a thread-local pool, reuses it across
   frames and joins the workers after closing their inboxes. [Standalone WASI](wasi.rs)
   fills on the calling thread. The [browser driver](../../../pixelflow-runtime/src/platform/web/intent.md)
@@ -34,7 +34,7 @@ pass over a borrowed output.
 ## Enforced by
 `Loan::drop` records an abandoned claim. `Join::drop` waits for pending loans
 and reports failure unless the caller is already unwinding. [Tests](tests.rs)
-cover exactly-once rows, reused workers, partial spans, padding, periodic wrap
+cover exactly-once rows, reused workers, partial spans, padding
 and publication of deferred producers. [Native tests](native.rs) check team
 reuse when the requested size changes.
 

@@ -1,9 +1,65 @@
 //! Browser input ABI, paired with web/input.js. Coordinates are logical pixels.
 use super::EVENTS;
 use crate::{
+    api::public::AudioDevice,
     display::messages::{DisplayEvent, WindowId},
+    geometry::LogicalPoint,
     input::{KeySymbol, Modifiers, MouseButton},
 };
+use actor_scheduler::WakeHandler;
+use std::cell::RefCell;
+
+#[link(wasm_import_module = "kernel")]
+unsafe extern "C" {
+    safe fn list_audio_devices();
+}
+
+/// A list of audio devices on its way from the page, one at a time.
+#[derive(Default)]
+struct Listing {
+    /// A device's name and then its label, as the page writes them.
+    text: Vec<u8>,
+    devices: Vec<AudioDevice>,
+}
+
+thread_local! {
+    static LISTING: RefCell<Listing> = RefCell::default();
+}
+
+/// Ask the page, which reports each device and then sends the list.
+pub(super) fn request_audio_devices() {
+    list_audio_devices();
+}
+
+/// Room for `size` bytes of a device's text, until the next call.
+#[unsafe(no_mangle)]
+extern "C" fn audio_device_text(size: usize) -> *mut u8 {
+    LISTING.with_borrow_mut(|listing| {
+        listing.text.clear();
+        listing.text.resize(size, 0);
+        listing.text.as_mut_ptr()
+    })
+}
+
+/// Add the device just written, whose name is the first `name` bytes.
+#[unsafe(no_mangle)]
+extern "C" fn audio_device(name: usize) {
+    LISTING.with_borrow_mut(|listing| {
+        let (name, label) = listing.text.split_at(name);
+        let [name, label] =
+            [name, label].map(|text| String::from_utf8(text.into()).expect("page text is UTF-8"));
+        listing.devices.push(AudioDevice { name, label });
+    });
+}
+
+/// Every device has been added. The page lists them in one turn, so two
+/// requests never mix.
+#[unsafe(no_mangle)]
+extern "C" fn audio_devices_listed() {
+    let devices = LISTING.with_borrow_mut(|listing| std::mem::take(&mut listing.devices));
+    send(DisplayEvent::AudioDevices { devices });
+    super::waker().wake();
+}
 
 fn send(event: DisplayEvent) {
     EVENTS.with_borrow_mut(|out| out.event(event));
@@ -71,21 +127,20 @@ fn map_mouse_button(code: u8) -> MouseButton {
 extern "C" fn mouse_button(down: bool, code: u8, x: i32, y: i32, mods: u8) {
     let button = map_mouse_button(code);
     let id = WindowId::PRIMARY;
+    let position = LogicalPoint::from_logical_i32(x, y);
     let modifiers = Modifiers::from_bits(mods).expect("invalid browser button modifiers");
     send(if down {
         DisplayEvent::MouseButtonPress {
             id,
             button,
-            x,
-            y,
+            position,
             modifiers,
         }
     } else {
         DisplayEvent::MouseButtonRelease {
             id,
             button,
-            x,
-            y,
+            position,
             modifiers,
         }
     });
@@ -95,8 +150,7 @@ extern "C" fn mouse_button(down: bool, code: u8, x: i32, y: i32, mods: u8) {
 extern "C" fn mouse_move(x: i32, y: i32, mods: u8) {
     send(DisplayEvent::MouseMove {
         id: WindowId::PRIMARY,
-        x,
-        y,
+        position: LogicalPoint::from_logical_i32(x, y),
         modifiers: Modifiers::from_bits(mods).expect("invalid browser motion modifiers"),
     });
 }
@@ -107,8 +161,7 @@ extern "C" fn mouse_scroll(dx: f32, dy: f32, x: i32, y: i32, mods: u8) {
         id: WindowId::PRIMARY,
         dx,
         dy,
-        x,
-        y,
+        position: LogicalPoint::from_logical_i32(x, y),
         modifiers: Modifiers::from_bits(mods).expect("invalid browser scroll modifiers"),
     });
 }

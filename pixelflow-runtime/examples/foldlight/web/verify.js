@@ -2,7 +2,13 @@ export async function verify(draw,key,connect,rate) {
     const results=[];
     const cycle=16*rate;
     const context=new OfflineAudioContext(1,2*cycle+rate,rate);
-    await connect(context);
+    const measure=await connect(context);
+    // An offline context has no clock of its own. Its next sample is heard now,
+    // just after whatever the last key played.
+    const resume=()=>{ measure(); return context.resume(); };
+    // Sound changes no pixel, and an unchanged scene draws no frame. Switching
+    // the light as well gives the caller a frame to wait for.
+    const toggleMusic=()=>{ key("m"); key("l"); };
     const assets=performance.getEntriesByType("resource").map(entry=>new URL(entry.name).pathname.split("/").pop());
     if (assets.some(name=>name==="rows.wasm" || /^audio_.*\.wasm$/.test(name))) {
         throw Error("Unexpected standalone audio program");
@@ -18,31 +24,36 @@ export async function verify(draw,key,connect,rate) {
     const start=Math.round(context.currentTime*rate);
     key("d");
     await draw();
-    await context.resume();
+    await resume();
     await second;
     key("d"); // already in flight
     await draw();
     key("r");
     await draw();
-    await context.resume();
+    await resume();
     await mute;
     const silentAt=Math.round(context.currentTime*rate);
-    key("m");
+    toggleMusic();
     await draw();
-    await context.resume();
+    await resume();
     await restart;
     const restartAt=Math.round(context.currentTime*rate);
-    key("m");
+    toggleMusic();
     await draw();
-    await context.resume();
+    await resume();
     const samples=(await rendered).getChannelData(0);
     for (let i=silentAt;i<restartAt;i++) {
-        if (samples[i]!==0) throw Error("Audio window did not go silent at "+i);
+        if (samples[i]!==0) throw Error("Music track did not go silent at "+i);
     }
-    for (let i=restartAt;i<samples.length;i++) {
-        if (samples[i]!==samples[cycle+i-restartAt]) throw Error("Music restart mismatch at "+i);
-    }
-    results.push("Music window silence and restart passed");
+    // A loop restarts in phase with the moment of the key, not the pull, so
+    // where it joins depends on how long the page took to answer.
+    const restarted=samples.subarray(restartAt);
+    const joins=start=>restarted.every((sample,i)=>sample===samples[start+i]);
+    let phase=0;
+    while (phase<cycle && !joins(cycle+phase-restarted.length)) phase++;
+    if (phase===cycle) throw Error("Restarted music is not the tune");
+    if (restarted.every(sample=>sample===0)) throw Error("Music did not restart");
+    results.push("Music track silence and restart passed");
     // Only the first cycle contains a jump. Subtract the unaccompanied
     // repeat to test the jump independently of the mix.
     let peak=0, musicPeak=0, error=0;

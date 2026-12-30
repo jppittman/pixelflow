@@ -53,7 +53,7 @@ impl super::Object {
     ///
     /// # Errors
     /// Rejects invalid call contracts and propagates output errors.
-    pub fn write(self, mut source: impl Write, mut text: impl Write) -> io::Result<()> {
+    pub(super) fn place(self, mut source: impl Write, mut text: impl Write) -> io::Result<()> {
         let mut calls = Vec::new();
         for call in self.calls {
             if call.extent.contains(&0)

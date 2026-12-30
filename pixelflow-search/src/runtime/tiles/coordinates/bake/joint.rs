@@ -22,17 +22,10 @@ impl Domain<'_> {
 
         // Making a table can force a previously guarded expression. A
         // mandatory reader suffices, otherwise require total arithmetic.
-        // A pointwise lookup cannot replace a continuous function inside
-        // a symbolic derivative, including through a second shared user.
-        let mut differentiated = a.dag().side_table(false);
+        let differentiated = crate::runtime::tiles::differentiated(a.dag());
         let mut needed = a.dag().side_table(false);
         needed[a.at(root)] = true;
         for n in a.dag().iter().rev() {
-            if differentiated[n] || matches!(*n, ExprData::Op(OpKind::Dwrt)) {
-                for c in n.children() {
-                    differentiated[c] = true;
-                }
-            }
             if !needed[n] {
                 continue;
             }

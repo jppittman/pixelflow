@@ -356,3 +356,26 @@ fn named_refinement_types_certify_packed_and_fixed_representations() {
     assert!(rendered.contains("fn add_bytes (r : Byte , g : Byte)"));
     assert!(rendered.contains("fn scanner (x : Reading)"));
 }
+
+#[test]
+fn generated_library_rejects_same_length_payloads_from_another_build() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("pixelflow-image-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("scene.rs");
+    for name in ["scene.bin", "scene.text"] {
+        let payload = dir.join(name);
+        let expected = pixelflow_ir::key::fnv1a64(b"first");
+        let check = || crate::verify_artifact(quote!(#name, #expected), Some(&source));
+        fs::write(&payload, b"first").unwrap();
+        assert!(check().is_empty());
+        fs::write(&payload, b"other").unwrap();
+        let error = check().to_string();
+        assert!(
+            error.contains("compile_error") && error.contains(name),
+            "{error}"
+        );
+        fs::remove_file(&payload).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
+}

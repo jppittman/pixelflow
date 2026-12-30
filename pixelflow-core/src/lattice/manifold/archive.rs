@@ -3,12 +3,15 @@
 //! Equal code can serve many distinct captures, including closed strips.
 mod samples;
 pub use super::spans::SpanPlan;
-use super::{Kernel, Manifold, SourceProgram, Vec, jit_cache, term};
+use super::{DiscreteParam, Kernel, Manifold, SourceProgram, Vec, jit_cache, term};
+use crate::DiscreteManifold;
 use crate::lattice::materialize::domain::Gate;
 use alloc::{collections::BTreeMap, sync::Arc};
 pub use pixelflow_codegen::emit::CompiledKernel;
 use pixelflow_codegen::linker::resident::{Call, Object};
 use pixelflow_ir::OpKind;
+use pixelflow_ir::arena::BufferIdentity;
+pub use samples::Samples;
 
 /// Manifest and unique host text sections shared across the schedules of one scene.
 #[derive(Default)]
@@ -17,8 +20,33 @@ pub struct Archive {
     text: BTreeMap<Vec<u8>, usize>,
     calls: Option<Vec<Call>>,
     tables: BTreeMap<Vec<u32>, usize>,
+    pub(super) assets: BTreeMap<BufferIdentity, Vec<u8>>,
+    inputs: Vec<DiscreteParam>,
 }
+fn checked_inputs(inputs: &[DiscreteParam]) -> Vec<DiscreteParam> {
+    for (i, input) in inputs.iter().enumerate() {
+        assert!(!inputs[..i].contains(input), "duplicate scene input");
+    }
+    inputs.to_vec()
+}
+
 impl Archive {
+    /// Declare the order of the changing tables shared by all variants.
+    /// The caller supplies their samples when binding a frame.
+    ///
+    /// # Panics
+    /// Rejects duplicate inputs or an unfinished layout.
+    pub fn set_inputs(&mut self, inputs: &[DiscreteParam]) {
+        assert!(self.data.is_empty(), "unfinished scene layout");
+        self.inputs = checked_inputs(inputs);
+    }
+
+    /// The scene's discrete arguments in binding order.
+    #[must_use]
+    pub fn inputs(&self) -> &[DiscreteParam] {
+        &self.inputs
+    }
+
     /// Record per-use linker contracts alongside a closed plan. The returned
     /// layout indexes calls, while the object interns identical text independently.
     ///
@@ -101,6 +129,7 @@ impl Archive {
 
     /// Share immutable words across programs in this object. Each backend
     /// retains its own slot order and shapes, including repeated references.
+    #[doc(hidden)]
     #[must_use]
     pub fn intern(&mut self, words: &[u32]) -> usize {
         match self.tables.get(words) {
@@ -131,6 +160,17 @@ impl Archive {
             id
         };
         self.word(index);
+    }
+
+    /// Record one rate-independent extraction and its resident block shapes.
+    /// The device clock remains a scalar argument of this same row.
+    #[doc(hidden)]
+    pub fn row(&mut self, field: &Kernel, width: u32) {
+        let offset = self.data.len();
+        crate::Lattice::export_row(field, width, &mut self.data);
+        let linked = term::bind(field, &mut &self.data[offset..]);
+        let program = super::linked_row(&linked, width);
+        self.blocks(&linked, &program);
     }
 
     // Resident rows keep their tables open until binding. Capture exactly
@@ -197,8 +237,10 @@ impl Archive {
 /// A trusted manifest and the matching executable text of the same build.
 /// The private cursor cannot be built from user-supplied data.
 pub struct Loader<'a> {
+    asset: Option<&'a dyn Fn(&[u8]) -> DiscreteManifold>,
     data: &'a [u8],
     tables: &'a [Arc<[f32]>],
+    inputs: Vec<DiscreteParam>,
     link: &'a dyn Fn(usize, usize) -> CompiledKernel,
 }
 impl<'a> Loader<'a> {
@@ -210,8 +252,38 @@ impl<'a> Loader<'a> {
         tables: &'a [Arc<[f32]>],
         link: &'a dyn Fn(usize, usize) -> CompiledKernel,
     ) -> Self {
-        Self { data, tables, link }
+        Self {
+            data,
+            tables,
+            link,
+            inputs: Vec::new(),
+            asset: None,
+        }
     }
+
+    /// Bind the application's table identities in the order declared by
+    /// [Archive::set_inputs]. Each loaded reader checks its original extent.
+    ///
+    /// # Panics
+    /// Rejects duplicate inputs.
+    #[must_use]
+    pub fn with_inputs(mut self, inputs: &[DiscreteParam]) -> Self {
+        self.inputs = checked_inputs(inputs);
+        self
+    }
+
+    pub(super) fn asset(&mut self) -> DiscreteManifold {
+        let n = self.word();
+        let (key, rest) = self.data.split_at(n);
+        self.data = rest;
+        (self.asset.expect("missing sample asset resolver"))(key)
+    }
+
+    pub(super) fn input(&mut self) -> DiscreteParam {
+        let slot = self.word();
+        *self.inputs.get(slot).expect("missing scene input")
+    }
+
     /// Decode immutable input tables once per linked family.
     #[must_use]
     pub fn tables(mut bytes: &[u8]) -> Vec<Arc<[f32]>> {
@@ -236,6 +308,16 @@ impl<'a> Loader<'a> {
         assert_eq!(data.len(), n, "capture shape mismatch");
         Arc::clone(data)
     }
+    /// Bind the exported signal once, before any sink chooses its clock.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn row(mut self, field: &Kernel, width: u32) -> Manifold {
+        let linked = term::bind(field, &mut self.data);
+        let program = self.blocks(&linked, [width, 1], super::row_regions(width));
+        self.finish();
+        program
+    }
+
     pub(super) fn blocks(
         &mut self,
         kernel: &Kernel,

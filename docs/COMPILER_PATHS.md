@@ -60,11 +60,11 @@ tables. The [row loader](../pixelflow-core/src/lattice/manifold/archive.rs)
 checks the expanded expression, input layout and each requested shape
 before binding executable code. It retains the caller's captures.
 
-For sound, export the extraction once. The [audio library](../pixelflow-runtime/src/audio/library.rs)
-records the mixer, resampling, gain and periodic rows for supported 44.1 and
-48 kHz clocks. On a different clock, preparation specializes the same
-extraction at the negotiated rate. Invalid cycles still fail validation.
-The callback only consumes prepared programs.
+The [audio library](../pixelflow-runtime/src/audio/library.rs) records one
+extraction of the whole signal and its resident row shapes. The sink binds
+the device rate and its rounded reciprocal once. The same signal covers every
+supported clock and partial pull without further emission. An explicit
+`with_image` request supplies only the extraction and still compiles rows.
 
 - The native compiler uses the target costs, a single search model and the ordinary saturation limits. The packed proposal table and fitted wire and frame policies require explicit selection. Changing their scores cannot legalize a rewrite.
 - [Bounded extraction](compiler/2026-12-25-incremental-settlement.md) runs by default. Tree and shared refinement spend one allowance per root. An installed local attention checkpoint can reuse its compiled GF(2) evaluator across graphs. Each extraction computes its own answers.
@@ -112,6 +112,7 @@ that execution reused prepared code.
 | Entry points | Common work | Why a distinction remains |
 | --- | --- | --- |
 | [Closed CPU scenes](compiler/2026-12-24-linked-cpu-scenes.md) and [live preparation](../pixelflow-graphics/src/render/contract.rs) | The build runs ordinary placement, image pricing, row search and emission. The [layout](../pixelflow-core/src/lattice/manifold/cache/layout/archive.rs) restores the same slot order, guard programs, plane ownership and cache inputs. | Resize schedules precompiled spans and reuses eligible cache pages for a parametric scene. Fixed libraries select a declared extent. Missing coverage is an error. |
+| [Scalar sample libraries](../pixelflow-core/src/lattice/manifold/archive/samples.rs) and [lattice schedules](../pixelflow-core/src/lattice/manifold/schedule.rs) | Scalar passes use the ordinary lattice compiler. The archive preserves selected index producers and the residual alongside direct rows. | Each linked producer reuses its result while its own input bits and sampling origin match. A completed pass belongs to its caller. Open discrete inputs still use direct rows. |
 | [Native JIT](../pixelflow-codegen/src/jit_cache.rs) and [AOT](../pixelflow-codegen/src/aot.rs) | [rows_machine](../pixelflow-codegen/src/pipeline.rs) uses [RowSearch](../pixelflow-search/src/runtime.rs), restores binding order and emits for the chosen target. | Ordinary extraction can be reused across tiers in a job. A product reduction can depend on the lane count. Machine code still depends on ISA and shape. |
 | [Certified choices before frame placement](../pixelflow-core/src/lattice/materialize.rs) | Frame and row selection lower open derivatives before choosing a representation. Frame placement prices [direct and sampled implementations](compiler/2026-12-25-bounded-transfer-tables.md) per shared site at the actual extent, then plans storage for the winner. [Transfer coordinates](compiler/2026-12-25-bounded-transfer-tables.md#discovering-coordinates-from-the-dag) from the source and derivative DAGs enter that same comparison. Selected splicing skips rejected subgraphs within each trial. [Static discovery](../pixelflow-search/src/runtime/tiles/frontier.rs) has no extent and uses a single sample. | Keep unrelated names available for placement. A linked copy serves only to price the candidate. Resolve any new choices introduced by a lookup before quoting it. Product discovery leaves unresolved fields to row selection. |
 | [Bounded nonlinear coordinates](compiler/2026-12-26-bounded-labels.md) | The default CPU frame extractor can share one closed table across different moving maps. [Grouped read trials](../pixelflow-search/src/egraph/extract/grouped.rs) price simultaneous substitutions through the whole root. |

@@ -9,7 +9,7 @@ export function loadBundle(request = fetch, onInstallProgress) {
             response = unpackReactor(await asset("play.wasm.gz"));
         }
         if (!response.ok) throw Error(path+" HTTP "+response.status);
-        if (path === "play.wasm" && onInstallProgress) {
+        if (path === "play.wasm") {
             return trackInstallation(response, await manifest, onInstallProgress);
         }
         return response;
@@ -28,7 +28,7 @@ function trackInstallation(response, {imageBytes, imagePages}, report) {
     const minimum = imageBytes ?? total - 65535;
     let loaded = 0;
     let percent = 0;
-    report(0);
+    report?.(0);
     const stream = response.body.pipeThrough(new TransformStream({
         transform(chunk, controller) {
             loaded += chunk.byteLength;
@@ -36,13 +36,13 @@ function trackInstallation(response, {imageBytes, imagePages}, report) {
             const next = Math.min(99, Math.floor(100 * loaded / total));
             if (next !== percent) {
                 percent = next;
-                report(percent);
+                report?.(percent);
             }
             controller.enqueue(chunk);
         },
         flush() {
             if (loaded < minimum) throw Error("Incomplete Wasm image");
-            report(100);
+            report?.(100);
         },
     }));
     return new Response(stream, {headers: response.headers});
@@ -128,11 +128,11 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
         stagingBuffer = null;
     }
 
-    async function ensureDevice() {
+    async function availableDevice() {
         if (!devicePromise) {
             devicePromise = (async () => {
                 const adapter = await navigator.gpu?.requestAdapter();
-                if (!adapter) throw Error("WebGPU adapter unavailable");
+                if (!adapter) return null;
                 const device = await adapter.requestDevice(negotiateDeviceDescriptor(adapter));
                 caps = readGpuCaps(device);
                 device.lost.then(info => {
@@ -158,6 +158,12 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
             })();
         }
         return devicePromise;
+    }
+
+    async function ensureDevice() {
+        const device = await availableDevice();
+        if (!device) throw Error("WebGPU adapter unavailable");
+        return device;
     }
 
     function writeDiagnostic(msgPtr, cap, text) {
@@ -282,20 +288,19 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
             return {...caps};
         },
         bridge: {
-            async pf_wg_caps(outPtr, words) {
+            async pf_wg_caps(outPtr, words, msgPtr, cap) {
                 const ptr = outPtr >>> 0;
                 const count = words >>> 0;
-                if (!ptr || count < 2) {
-                    return 0;
-                }
                 try {
-                    await ensureDevice();
+                    if (!ptr || count < 2) throw Error("invalid WebGPU capability buffer");
+                    if (!await availableDevice()) return 0;
                     const dest = new Uint32Array(getMemory().buffer, ptr, 2);
                     dest[0] = caps.featureBits >>> 0;
                     dest[1] = caps.maxStorageBuffersPerShaderStage >>> 0;
                     return 1;
-                } catch {
-                    return 0;
+                } catch (error) {
+                    writeDiagnostic(msgPtr, cap, error?.message ?? error);
+                    return 2;
                 }
             },
             async pf_wg_link(kind, srcPtr, srcLen, tablesPtr, tableWords, planes, msgPtr, cap) {
@@ -599,9 +604,32 @@ export async function openRuntime({mount,signal,fail,platformInit,browserInput=f
     };
     // The device links all resident entries before the worklet starts pulling.
     const entries=new Map();
-    const prepared=Promise.withResolvers();
+    const decoder=new TextDecoder();
+    // The engine opens and closes audio sinks. The page decides when it may
+    // make sound, which is after the first gesture.
+    const sinks=new Map();
+    let activated=false;
     const kernel={
-        ready: prepared.resolve,
+        open_sink(id,address,size) {
+            const name=decoder.decode(new Uint8Array(memory.buffer,address >>> 0,size >>> 0).slice());
+            const sink={id,name,device:0,closed:false,prepared:Promise.withResolvers()};
+            sinks.set(id,sink);
+            if (activated) openSink(sink).catch(fail);
+        },
+        list_audio_devices() {
+            listAudioDevices().catch(fail);
+        },
+        close_sink(id) {
+            const sink=sinks.get(id);
+            sinks.delete(id);
+            closeSink(sink).catch(fail);
+        },
+        ready(id,device) {
+            const sink=sinks.get(id);
+            sink.device=device >>> 0;
+            sink.prepared.resolve(Array.from(entries));
+            entries.clear();
+        },
         prepare(id,address,size) {
             if (entries.has(id)) return;
             const bytes=new Uint8Array(memory.buffer,address >>> 0,size >>> 0).slice();
@@ -644,12 +672,76 @@ export async function openRuntime({mount,signal,fail,platformInit,browserInput=f
             clearTimeout(timeout);
         }
     }
-    async function connect(context) {
+    // Tell the engine when the context's samples are heard. The audio thread
+    // has no clock that it could compare to the rest of the page's.
+    function measure(context,device) {
+        const {contextTime,performanceTime}=context.getOutputTimestamp?.() ?? {};
+        if (performanceTime) {
+            app.audio_clock(device,contextTime,performanceTime-performance.now());
+            return;
+        }
+        // Nothing has been heard yet.
+        const latency=context.outputLatency || context.baseLatency || 0;
+        app.audio_clock(device,context.currentTime,latency*1000);
+    }
+    // The browser hides ids and labels until the page may use a microphone or
+    // the user has picked an output. What has no id cannot be opened by name.
+    async function audioDevices() {
+        if (!AudioContext.prototype.setSinkId || !navigator.mediaDevices) return [];
+        const found=await navigator.mediaDevices.enumerateDevices().catch(error=>{
+            console.error("The browser could not list its audio devices",error);
+            return [];
+        });
+        return found.filter(({kind,deviceId})=>
+            kind==="audiooutput" && deviceId && deviceId!=="default");
+    }
+    async function listAudioDevices() {
+        const encoder=new TextEncoder();
+        const found=await audioDevices();
+        if (signal.aborted) return;
+        for (const [i,{deviceId,label}] of found.entries()) {
+            const name=encoder.encode(deviceId);
+            const shown=encoder.encode(label || "Audio output "+(i+1));
+            const address=app.audio_device_text(name.length+shown.length) >>> 0;
+            const text=new Uint8Array(memory.buffer,address,name.length+shown.length);
+            text.set(name);
+            text.set(shown,name.length);
+            app.audio_device(name.length);
+        }
+        app.audio_devices_listed();
+    }
+    async function openSink(sink) {
+        const context=new AudioContext();
+        sink.context=context;
+        if (sink.name) {
+            if (!context.setSinkId) throw Error("This browser cannot choose an audio device");
+            await context.setSinkId(sink.name);
+            if (sink.closed) return;
+        }
+        const update=await connect(context,sink);
+        if (sink.closed) return;
+        sink.timer=setInterval(()=>{ if (context.state==="running") update(); },1000);
+    }
+    async function closeSink(sink) {
+        sink.closed=true;
+        clearInterval(sink.timer);
+        await sink.context?.close();
+        // No processor can run again, so nothing else holds the device.
+        if (sink.device) app.audio_close(sink.device);
+    }
+    // Play a waiting sink on `context`, the first one unless the caller names
+    // it. Returns a function that measures the context's clock again.
+    async function connect(context,sink=sinks.values().next().value) {
+        if (!sink) throw Error("The engine opened no audio sink");
         await context.audioWorklet.addModule("./worklet.js");
-        app.audio_open(context.sampleRate);
-        const device=await wait(prepared.promise);
-        const programs=await Promise.all(Array.from(entries,async ([id,code])=>[id,await code]));
-        entries.clear();
+        if (sink.closed) return;
+        app.audio_open(sink.id,context.sampleRate);
+        const compiling=await wait(sink.prepared.promise);
+        const programs=await Promise.all(compiling.map(async ([id,code])=>[id,await code]));
+        if (sink.closed) return;
+        const {device}=sink;
+        const update=()=>measure(context,device);
+        update();
         const stack=app.audio_stack();
         const node=new AudioWorkletNode(context,"pixelflow",{
             numberOfInputs:0,outputChannelCount:[1],
@@ -657,6 +749,7 @@ export async function openRuntime({mount,signal,fail,platformInit,browserInput=f
         });
         node.onprocessorerror=e=>fail(Error("Audio worklet failed: "+e.message));
         node.connect(context.destination);
+        return update;
     }
     function key(k) {
         if (k.length!==1 || k.charCodeAt(0)>127) throw Error("Expected a single ASCII key");
@@ -664,14 +757,17 @@ export async function openRuntime({mount,signal,fail,platformInit,browserInput=f
     }
     function play(onFrame = () => {}) {
         let scheduled = false, previous, listening = false;
-        let audio;
         function activate() {
-            if (!audio && app.has_audio()) {
-                audio = new AudioContext();
-                connect(audio).catch(fail);
-                signal.addEventListener("abort", () => audio.close().catch(console.error), {once: true});
+            if (!activated) signal.addEventListener("abort", () => {
+                for (const {context} of sinks.values()) {
+                    if (context && context.state !== "closed") context.close().catch(console.error);
+                }
+            }, {once: true});
+            activated = true;
+            for (const sink of sinks.values()) {
+                if (!sink.context) openSink(sink).catch(fail);
+                else if (sink.context.state !== "running") sink.context.resume().catch(fail);
             }
-            if (audio && audio.state !== "running") audio.resume().catch(fail);
         }
         function schedule() {
             if (scheduled || document.hidden || signal.aborted) return;

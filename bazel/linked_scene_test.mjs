@@ -121,6 +121,7 @@ async function testApplication(openRuntime, archive, count) {
 async function testBindings(dist, reactor) {
     await testSurface(dist, reactor);
     // Each failed draw traps its own reactor.
+    await testSurface(dist, reactor, "setup");
     await testSurface(dist, reactor, "install");
     await testSurface(dist, reactor, "render");
 }
@@ -132,7 +133,9 @@ async function testSurface(dist, reactor, failure) {
     // A fresh instance isolates the counters and the recording GPU bridge.
     const unexpected = () => assert.fail("bindings test entered the application driver");
     imports.scheduler = {request_callback: unexpected};
-    imports.kernel = {ready: unexpected, prepare: unexpected};
+    imports.kernel = Object.fromEntries(
+        ["ready", "prepare", "open_sink", "close_sink", "list_audio_devices"].map(name => [name, unexpected]),
+    );
     imports.display = {ready: unexpected, present: unexpected};
     const modules = new Map();
     const invoke = imports.jit.invoke;
@@ -147,8 +150,12 @@ async function testSurface(dist, reactor, failure) {
     let probes = 0, links = 0, releases = 0, available = true;
     const frames = [];
     imports.webgpu = {
-        pf_wg_caps(ptr, words) {
+        pf_wg_caps(ptr, words, message, capacity) {
             probes++;
+            if (failure === "setup") {
+                new Uint8Array(memory.buffer, message, capacity).set(new TextEncoder().encode("device setup failed\0"));
+                return 2;
+            }
             if (!available) return 0;
             new Uint32Array(memory.buffer, ptr, words).set([0, 8]);
             return 1;
@@ -174,8 +181,8 @@ async function testSurface(dist, reactor, failure) {
     instance.exports._initialize?.();
     if (failure) {
         assert.throws(() => instance.exports.canvas_frames(), /unreachable|WASI exit/);
-        assert.equal(links, 1);
-        assert.equal(frames.length, failure === "install" ? 0 : 1);
+        assert.equal(links, failure === "setup" ? 0 : 1);
+        assert.equal(frames.length, failure === "render" ? 1 : 0);
         return;
     }
     instance.exports.link_resize_change_count_and_animate_without_compiling();

@@ -8,12 +8,28 @@ use crate::{
 };
 use alloc::{sync::Arc, vec, vec::Vec};
 
-fn storage([width, height]: [u32; 2]) -> Arc<Vec<f32>> {
-    assert!(width > 0 && height > 0, "empty table grid");
-    let count = (width as usize)
-        .checked_mul(height as usize)
-        .expect("table grid overflow");
-    Arc::new(vec![0.; count])
+// A schedule can be archived or handed to a device without ever sampling
+// these tables. Keep the validated size on the plan and allocate on demand.
+#[derive(Clone)]
+struct Storage {
+    len: usize,
+    words: Option<Arc<Vec<f32>>>,
+}
+
+impl Storage {
+    fn new([width, height]: [u32; 2]) -> Self {
+        assert!(width > 0 && height > 0, "empty table grid");
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .expect("table grid overflow");
+        core::alloc::Layout::array::<f32>(len).expect("table storage overflow");
+        Self { len, words: None }
+    }
+
+    fn buffer(&mut self) -> &mut Arc<Vec<f32>> {
+        self.words
+            .get_or_insert_with(|| Arc::new(vec![0.; self.len]))
+    }
 }
 
 // Profiling reads this switch once per process, outside the table loop.
@@ -96,7 +112,7 @@ struct Producer {
     args: Vec<(usize, Uniform)>,
     input: DiscreteParam,
     gates: Vec<domain::Gate>,
-    samples: Arc<Vec<f32>>,
+    samples: Storage,
     ready: bool,
 }
 
@@ -318,7 +334,7 @@ impl Decisions {
                     gates: reader.gates,
                     ready: false,
                     shared: None,
-                    samples: storage(grid),
+                    samples: Storage::new(grid),
                 }
             })
             .collect();
@@ -327,6 +343,11 @@ impl Decisions {
 }
 
 impl Tables {
+    #[cfg(test)]
+    pub(crate) fn producer_programs(&self) -> impl Iterator<Item = &Manifold> {
+        self.0.iter().map(|p| &p.code)
+    }
+
     /// All prepared producer entries in table order.
     pub fn resident_entries(
         &self,
@@ -362,7 +383,7 @@ impl Tables {
     /// Counts of entries and scalar elements across all producers.
     #[must_use]
     pub fn size(&self) -> (usize, usize) {
-        (self.0.len(), self.0.iter().map(|p| p.samples.len()).sum())
+        (self.0.len(), self.0.iter().map(|p| p.samples.len).sum())
     }
 
     /// Keep the last value of each ordinary table across bindings and
@@ -374,8 +395,23 @@ impl Tables {
             }
         }
     }
-    pub(crate) fn inputs(&self) -> Vec<DiscreteParam> {
-        self.0.iter().map(|p| p.input).collect()
+
+    /// Supply the residual's live arguments alongside its projected tables.
+    /// A variant may discard an argument used by another variant.
+    ///
+    /// # Panics
+    /// Fails if a producer rejects its arguments. The residual checks for
+    /// missing or duplicate snapshots when applying the returned bindings.
+    #[must_use]
+    pub fn bind_with_inputs(
+        &mut self,
+        values: &[f32],
+        residual: &Manifold,
+        inputs: &[DiscreteArgument],
+    ) -> Vec<DiscreteArgument> {
+        let mut bound = self.bind(values);
+        bound.extend(residual.project_inputs(inputs));
+        bound
     }
 
     /// Fill each demanded table once. Earlier frames keep their snapshots.
@@ -418,7 +454,7 @@ impl Tables {
                         if trace {
                             std::eprintln!("UPDATE_HIT {:?}", p.input.declaration().id);
                         }
-                        return p.input.snapshot(p.samples.clone());
+                        return p.input.snapshot(p.samples.buffer().clone());
                     }
                     let share = p.shared.clone();
                     let mut guard = share.as_ref().map(|s| s.lock().expect("poisoned producer"));
@@ -443,7 +479,7 @@ impl Tables {
                     let refreshed = if let Some(u) = &mut p.update {
                         u.fill(
                             &p.code.with_uniforms(&p.block),
-                            &mut p.samples,
+                            p.samples.buffer(),
                             p.args.iter().map(|&(slot, _)| values[slot].to_bits()),
                         );
                         if trace {
@@ -472,11 +508,11 @@ impl Tables {
                         cached
                             .key
                             .extend(p.args.iter().map(|&(i, _)| values[i].to_bits()));
-                        cached.words = Some(p.samples.clone());
+                        cached.words = Some(p.samples.buffer().clone());
                     }
                     p.ready = true;
                 }
-                p.input.snapshot(p.samples.clone())
+                p.input.snapshot(p.samples.buffer().clone())
             })
             .collect()
     }
@@ -576,6 +612,30 @@ mod tests {
         assert_eq!(original, layout(3., 0.));
         assert_ne!(original, layout(2., 0.));
         assert_ne!(original, layout(3., 1.));
+    }
+
+    #[test]
+    fn defer_table_storage_until_binding_a_cloned_schedule() {
+        let slot = DiscreteParam::new([7, 3]);
+        let gain = Uniform::new(0.);
+        let active = gain.kernel().gt(&Kernel::constant(0.));
+        let field = active.select(slot.nearest(), 0.);
+        let choices = Decisions {
+            indices: vec![(slot.declaration(), Kernel::x().add(&gain.kernel()))],
+            ..Decisions::default()
+        };
+        let plan = Tables::compile_with_search(&field, &choices, &[gain]);
+        let mut raster = plan.clone();
+        assert_eq!(plan.size(), (1, 21));
+        assert!(raster.0[0].samples.words.is_none());
+        let gated = raster.bind(&[-1.]);
+        let first = raster.bind(&[1.]);
+        let next = raster.bind(&[2.]);
+        assert!(plan.0[0].samples.words.is_none());
+        assert_eq!(raster.size(), plan.size());
+        assert_eq!(gated[0].binding().1, &[0.; 21]);
+        assert_eq!(first[0].binding().1[20], 7.);
+        assert_eq!(next[0].binding().1[20], 8.);
     }
 
     #[test]

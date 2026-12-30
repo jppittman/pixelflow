@@ -47,7 +47,8 @@ impl<const N: usize> CpuField<'_, N> {
         writeln!(source, "const INPUTS: usize = {N};")?;
         writeln!(source, "const EXTENT: [u32; 2] = {extent:?};")?;
         writeln!(source, "const LAYOUT_LEN: usize = {};", layout.len())?;
-        object.write(source, fs::File::create(path.with_extension("text"))?)?;
+        drop(image);
+        object.write(source, directory)?;
         Ok(())
     }
 }

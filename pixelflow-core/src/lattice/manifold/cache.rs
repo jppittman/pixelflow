@@ -443,18 +443,18 @@ impl PageCache {
         &mut self,
         previous: &Self,
         binding: PageBinding,
-        indices: &[DiscreteParam],
+        frame: &[DiscreteParam],
     ) -> Manifold {
         let PageBinding {
             entry: mut base,
             camera,
         } = binding;
         let Some(template) = base.cache.take() else {
-            assert!(indices.is_empty());
+            assert!(frame.is_empty());
             return base;
         };
         let mut readers = template.inputs.iter();
-        let page = base.install(indices, |_| {
+        let page = base.install(frame, |_| {
             let input = readers.next().expect("missing page reader");
             let plane = &input.plane;
             let source = &plane.source;
@@ -612,7 +612,15 @@ impl Manifold {
         );
         let keys: Vec<_> = cache.0.iter().map(|p| p.param.id).collect();
         let mut demand = readers(self.codes.source.kernel(), self.uniforms(), &keys);
-        self.install(frame, |d| {
+        // The residual may also read application tables alongside its index
+        // factors. Both get a new snapshot when the frame is bound.
+        let mut slots = frame.to_vec();
+        slots.extend(
+            self.open_inputs()
+                .filter(|d| !keys.contains(&d.id) && !frame.iter().any(|p| p.matches(d)))
+                .map(|d| DiscreteParam::for_declaration(*d)),
+        );
+        self.install(&slots, |d| {
             let plane = cache
                 .0
                 .iter()
@@ -771,7 +779,7 @@ mod tests {
         let source = Kernel::constant(7.);
         let cache = PlaneCache::new(&[(cached, source, grid)]);
         let field = cached.nearest().add(&live.nearest());
-        let open = Manifold::compile(&field, grid).with_cached_planes(&cache, &[live]);
+        let open = Manifold::compile(&field, grid).with_cache(&cache);
         assert_eq!(cache.resident(), 0);
         let first = open.with_inputs(&[live.snapshot(Arc::new(alloc::vec![2.;15]))]);
         let second = open.with_inputs(&[live.snapshot(Arc::new(alloc::vec![8.;15]))]);

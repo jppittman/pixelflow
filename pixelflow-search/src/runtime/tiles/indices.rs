@@ -280,6 +280,7 @@ impl Domains {
         }
         let mut shared = BTreeMap::new();
         let audit = std::env::var_os("PF_PATH_AUDIT").is_some();
+        let differentiated = super::differentiated(a.dag());
         for node in a.dag().iter() {
             let ExprData::Reduce(header) = *node else {
                 continue;
@@ -289,6 +290,7 @@ impl Domains {
             };
             // The identity address i must be exact in an f32 gather.
             if !(2..=pixelflow_ir::Fold::EXACT_BOUND).contains(&range.len())
+                || differentiated[node]
                 || node.free_index().is_some()
                 || !matches!(scopes[node], Variance::COORDS | Variance::X | Variance::Y)
             {

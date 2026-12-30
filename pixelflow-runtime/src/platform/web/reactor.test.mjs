@@ -58,6 +58,9 @@ test("a mismatched image never reports installation complete", async () => {
             : new Response(wasm, {headers: {"Content-Type": "application/wasm"}}),
             value => progress.push(value)), /Wasm image/);
         assert.ok(!progress.includes(100));
+        await assert.rejects(loadBundle(path => path === "layout.json"
+            ? Response.json({...layout, imageBytes})
+            : new Response(wasm, {headers: {"Content-Type": "application/wasm"}})), /Wasm image/);
     }
 });
 

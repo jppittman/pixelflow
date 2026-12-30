@@ -1,4 +1,4 @@
-//! `v1alpha3` Static-Link wire IR encoder and validated round-trip decoder.
+//! `v1alpha4` Static-Link wire IR encoder and validated round-trip decoder.
 //!
 //! Encodes any closed [`Term`] into a versioned [`WireIr`] envelope over the
 //! canonical post-order node stream (`0..=16` tags, matching
@@ -169,7 +169,7 @@ impl WireIr {
     }
 }
 
-/// Encode `term` into a `v1alpha3` [`WireIr`] envelope.
+/// Encode `term` into a `v1alpha4` [`WireIr`] envelope.
 ///
 /// Uses the canonical post-order walk (`0..=16` tags) with `Ref` and `Apply`
 /// referencing callees by their derived [`PortableKey`].
@@ -178,7 +178,7 @@ pub fn encode_term(term: Term<'_>) -> WireIr {
     encode_term_with_ref_key(term, |r| Contract::from_kernel(r.kernel()).portable_key)
 }
 
-/// Encode `term` into a `v1alpha3` [`WireIr`] envelope using `ref_key` to map
+/// Encode `term` into a `v1alpha4` [`WireIr`] envelope using `ref_key` to map
 /// each referenced [`KernelRef`] to its [`PortableKey`].
 #[must_use]
 pub fn encode_term_with_ref_key(
@@ -491,7 +491,7 @@ where
     )
 }
 
-/// Encode `(arena, root)` as a length-prefixed `v1alpha3` [`WireIr`] envelope
+/// Encode `(arena, root)` as a length-prefixed `v1alpha4` [`WireIr`] envelope
 /// paired with the dense-slot -> declaration-slot remapping into `arena`'s
 /// buffer and uniform tables.
 ///
@@ -546,7 +546,7 @@ pub fn write_bound_term(out: &mut Vec<u8>, arena: &ExprArena, root: ExprId) {
     }
 }
 
-/// Read a length-prefixed `v1alpha3` [`WireIr`] envelope and slot remapping
+/// Read a length-prefixed `v1alpha4` [`WireIr`] envelope and slot remapping
 /// written by [`write_bound_term`], decoding its nodes directly into `arena`
 /// against `arena`'s pre-declared buffer and uniform tables.
 ///
@@ -1085,18 +1085,18 @@ mod tests {
             })
         );
 
-        let mut v1_alpha2 = valid;
-        let alpha2_tag = AbiVersion {
+        let mut previous = valid;
+        let previous_tag = AbiVersion {
             major: 1,
-            stage: AbiStage::Alpha(2),
+            stage: AbiStage::Alpha(3),
         }
         .to_u32();
-        v1_alpha2[4..8].copy_from_slice(&alpha2_tag.to_le_bytes());
+        previous[4..8].copy_from_slice(&previous_tag.to_le_bytes());
         assert_eq!(
-            WireIr::from_bytes(&v1_alpha2),
+            WireIr::from_bytes(&previous),
             Err(LinkerError::VersionMismatch {
                 expected: ABI_VERSION,
-                found_raw: alpha2_tag,
+                found_raw: previous_tag,
             })
         );
     }

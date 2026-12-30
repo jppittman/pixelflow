@@ -19,7 +19,11 @@
 
 Two calls can share text and still need distinct bindings. Two realizations of the
 same contract can also have different text. Both identities survive linking.
-Only trusted, same-build inputs may supply executable code.
+Only trusted, same-build inputs may supply executable code. The generated
+source records the layout version and checksums for its `scene.bin` (including
+the optional surface image) and `scene.text`. The [compiler](../../../../pixelflow-compiler/intent.md)
+checks both files before linking. The checksums detect stale build outputs.
+They do not authenticate untrusted programs.
 
 ## Enforced by
 
