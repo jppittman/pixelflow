@@ -115,6 +115,9 @@ export async function runShared(module, signal, {
         await Promise.race([Promise.all(workers.map(entry => entry.exited)), failure.promise]);
         return {exports: actor.exports, workers: workers.length};
     } finally {
+        // Abort and worker failure skip the normal drain. A wake already
+        // queued on the main thread can still arrive after terminate().
+        mainFinished = true;
         signal?.removeEventListener("abort", abort);
         for (const {worker} of workers) worker.terminate();
         actor?.close();

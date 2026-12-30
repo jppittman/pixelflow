@@ -36,6 +36,10 @@ whose argument snapshot can be rendered into a particular frame.
 - [Exports](mod.rs) include `Frame`, `Pixel` and core’s `raster`. [Scene contracts](contract.rs)
   expose `SceneLattice::compile_scene` and `SceneProgram::bind` via `scene`.
   `compile_scene_with` accepts an explicit reconstruction policy.
+  `SceneProgram` erases the backend for scalar bindings. A `CpuScene` can
+  also accept open tables via `bind_with_inputs`. A scene is one submission
+  with its pixel layout, coverage and device lifetime. [Manifold](../../../pixelflow-core/src/lattice/manifold.rs)
+  already snapshots the scalar and table arguments of a CPU kernel.
 - `compile_packed_for<P>` prepares general CPU rows and an optional tile.
   Repeated CPU scenes instead prepare the [worker shapes](../../../pixelflow-core/src/lattice/manifold.rs)
   they submit. Both consult the same [tile cache](../../../pixelflow-codegen/src/jit_cache.rs).
@@ -43,7 +47,10 @@ whose argument snapshot can be rendered into a particular frame.
   specializes geometry and binds changing [atlas](../fonts/intent.md) and cell
   snapshots. `CellGridPackedManifold` also supports uniform metrics.
 - [The renderer](renderer/intent.md) delegates to `RenderTarget::render_scene`.
-  `Packed` and `CellGrid` use CPU bands. Surface adapters accept `Metal` or `WebGpu`.
+  A [linked surface](contract/archive/surface/intent.md) can present a
+  `Packed` frame directly. CPU bands consume the same frame for memory or
+  fallback. `CellGrid` uses CPU bands. Surface adapters also accept `Metal`
+  and `WebGpu`.
 
 ## Enforced by
 [Scene tests](scene.rs) reject crossed formats and check padding and parallel

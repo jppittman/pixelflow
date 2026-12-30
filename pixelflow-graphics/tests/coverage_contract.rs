@@ -407,3 +407,72 @@ mod bound_rows {
         }
     }
 }
+
+#[test]
+fn scene_tables_are_declared_once_and_snapshotted_per_frame() {
+    use pixelflow_core::{DiscreteParam, Lattice};
+    use pixelflow_graphics::render::{
+        Frame,
+        color::PlatformPixel,
+        scene::{SceneField, SceneLattice, SceneProgram},
+    };
+    use std::sync::Arc;
+
+    let grid = Lattice::new([16, 2]);
+    let ink = DiscreteParam::new([2, 1]);
+    let other = DiscreteParam::new([2, 1]);
+    let field = SceneField {
+        color: &Rgba::new(ink.nearest(), 0., 0., 1.),
+        params: [],
+        sampling: None,
+    };
+    assert!(grid.compile_scene(field.color, []).is_err());
+    for args in [&[][..], &[ink, ink], &[other]] {
+        assert!(field.compile_with_inputs(&grid, args).is_err());
+    }
+    let mut scene = field.compile_with_inputs(&grid, &[ink]).unwrap();
+    let mut pixels = Frame::<PlatformPixel>::new(16, 2);
+    let black = scene.bind_with_inputs([], &[ink.snapshot(Arc::new(vec![0.; 2]))]);
+    let red = scene.bind_with_inputs([], &[ink.snapshot(Arc::new(vec![1.; 2]))]);
+    for (frame, r) in [(red, 255), (black, 0)] {
+        frame.render(&mut pixels, 1);
+        assert!(pixels.as_slice().iter().all(|pixel| pixel.r() == r));
+    }
+}
+
+#[test]
+fn same_size_texture_channels_bind_by_identity_through_scene_program() {
+    use pixelflow_core::{DiscreteParam, Lattice};
+    use pixelflow_graphics::{
+        colors::Texture,
+        render::{
+            Frame,
+            color::PlatformPixel,
+            scene::{SceneField, SceneProgram},
+        },
+    };
+    use std::sync::Arc;
+
+    let channels = [(); 3].map(|_| DiscreteParam::new([2, 2]));
+    let field = SceneField {
+        color: &Texture::rgb_inputs(channels).at(0.5, 0.5),
+        params: [],
+        sampling: None,
+    };
+    let mut program = field
+        .compile_with_inputs(&Lattice::new([4, 2]), &channels)
+        .unwrap();
+    let scene: &mut dyn SceneProgram<0> = &mut program;
+    let [r, g, b] = channels;
+    assert_eq!(scene.inputs(), &channels);
+    let args = [
+        b.snapshot(Arc::new(vec![0.; 4])),
+        r.snapshot(Arc::new(vec![1.; 4])),
+        g.snapshot(Arc::new(vec![0.5; 4])),
+    ];
+    let mut frame = Frame::<PlatformPixel>::new(4, 2);
+    scene.bind_with_inputs([], &args).render(&mut frame, 1);
+    for p in frame.as_slice() {
+        assert_eq!([p.r(), p.g(), p.b(), p.a()], [255, 127, 0, 255]);
+    }
+}

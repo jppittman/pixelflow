@@ -1,6 +1,6 @@
 //! Build the same closed programs that the scene loader consumes.
-use super::{Archive, CpuField, Geometry, SceneLattice};
-use pixelflow_core::Lattice;
+use super::{Archive, CpuField, CpuScene, Geometry, Projection, Viewport};
+use pixelflow_core::{DiscreteParam, Lattice};
 use std::{error::Error, fs, io::Write, path::Path};
 
 impl<const N: usize> CpuField<'_, N> {
@@ -9,24 +9,40 @@ impl<const N: usize> CpuField<'_, N> {
     /// # Errors
     /// Propagates layout, compilation and output errors.
     pub fn export(&self, geometry: Geometry, directory: &Path) -> Result<(), Box<dyn Error>> {
+        self.export_with_inputs(geometry, directory, &[])
+    }
+
+    /// Export a scene with replaceable tables. The caller supplies their
+    /// snapshots using the identities returned by [super::SceneProgram::inputs].
+    ///
+    /// # Errors
+    /// Propagates build errors and rejects missing or ambiguous table declarations.
+    pub fn export_with_inputs(
+        &self,
+        geometry: Geometry,
+        directory: &Path,
+        inputs: &[DiscreteParam],
+    ) -> Result<(), Box<dyn Error>> {
+        let output = self.output(inputs)?;
         let ((extent, layout, attach, surface), tables, object) = Archive::object(|archive| {
-            let (extent, layout) = match geometry {
+            archive.set_inputs(inputs);
+            let (layout, projection) = match geometry {
                 Geometry::Fixed(size) => {
                     if size.contains(&0) {
                         return Err("empty scene".into());
                     }
-                    let scene = Lattice::new(size).compile_scene_with(
-                        self.color,
-                        self.params,
-                        self.sampling,
-                    )?;
-                    (size, scene.archive(archive))
+                    let scene = CpuScene::compile_output(&Lattice::new(size), &output, None)?;
+                    let projection = Projection {
+                        words: output.words,
+                        params: output.params.to_vec(),
+                        view: Viewport::Pixels(size),
+                    };
+                    (scene.archive(archive), projection)
                 }
-                Geometry::Adaptive(view) => (view.size(), self.bake(view, archive)?),
+                Geometry::Adaptive(view) => output.bake(view, archive, None)?,
             };
-
-            let (attach, surface) = super::surface::prepare(self, geometry, archive)?;
-            Ok::<_, Box<dyn Error>>((extent, layout, attach, surface))
+            let (attach, surface) = super::surface::prepare(&projection, archive)?;
+            Ok::<_, Box<dyn Error>>((projection.view.size(), layout, attach, surface))
         })?;
         let path = directory.join("scene.rs");
         let mut image = fs::File::create(path.with_extension("bin"))?;

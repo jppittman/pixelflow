@@ -30,7 +30,9 @@ pixelflow_runtime::application!(playback::run);
 
 #[cfg(feature = "linked-scenes")]
 mod playback {
-    use pixelflow_graphics::render::scene::{CpuScene, Scene, SceneProgram};
+    use super::linked_scene_test;
+    use pixelflow_graphics::render::scene::{CpuScene, Scene};
+    use pixelflow_runtime::api::public::EngineEventManagement::{KeyDown, MouseClick};
     use pixelflow_runtime::{
         EngineConfig, EngineEvent, EngineEventData, EngineTroupe, WindowConfig, WindowDescriptor,
         actor::{HandlerError, mealy::Transducer},
@@ -47,11 +49,22 @@ mod playback {
         type Output = Option<Scene>;
 
         fn step(&mut self, event: EngineEvent) -> Result<Option<Scene>, HandlerError> {
+            if let EngineEvent::Management(input) = event {
+                match input {
+                    KeyDown { .. } => self.clock = 0.25,
+                    MouseClick { .. } => self.clock = 0.5,
+                    _ => {}
+                }
+                return Ok(None);
+            }
             let EngineEvent::Data(EngineEventData::RequestFrame { .. }) = event else {
                 return Ok(None);
             };
-            let frame = self.program.bind([4., self.clock]);
-            self.clock = 1. - self.clock;
+            let tables = linked_scene_test::tables(if self.clock == 0. { 0.125 } else { 0.5 });
+            let frame = linked_scene_test::bind(&mut self.program, [4., self.clock], &tables);
+            if self.clock == 0. {
+                self.clock = 1.;
+            }
             Ok(Some(frame))
         }
     }

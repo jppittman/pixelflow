@@ -65,6 +65,7 @@ mod metal {
             sampling: Option<impl Into<super::Sampling>>,
         ) -> Result<Self::Program<N>, Box<dyn std::error::Error>> {
             let field = crate::render::packed::surface_kernel(color);
+            crate::render::contract::check_inputs(&field, &[])?;
             let schedule = crate::render::packed::Schedule::compile(
                 &field,
                 crate::render::packed::FrameRequest {
@@ -89,11 +90,11 @@ mod metal {
     impl<const N: usize> super::SceneProgram<N> for MetalScene<N> {
         /// Snapshot every changing input before submitting the scene.
         fn bind(&mut self, values: [f32; N]) -> Scene {
-            let (program, args) = self.schedule.select(self.params, values);
+            let (program, args) = self.schedule.select(&self.params, &values);
             Scene::Metal(MetalFrame {
                 extent: self.extent,
                 program: program.clone(),
-                args: args.collect(),
+                args: args.iter().collect(),
             })
         }
     }
@@ -150,6 +151,7 @@ mod webgpu {
             sampling: Option<impl Into<super::Sampling>>,
         ) -> Result<Self::Program<N>, Box<dyn std::error::Error>> {
             let field = crate::render::packed::packed_kernel(color, [0, 8, 16, 24]);
+            crate::render::contract::check_inputs(&field, &[])?;
             let schedule = crate::render::packed::Schedule::compile(
                 &field,
                 crate::render::packed::FrameRequest {
@@ -175,11 +177,11 @@ mod webgpu {
     impl<const N: usize> super::SceneProgram<N> for WebGpuScene<N> {
         /// Snapshot every changing input before submitting the scene.
         fn bind(&mut self, values: [f32; N]) -> Scene {
-            let (program, args) = self.schedule.select(self.params, values);
+            let (program, args) = self.schedule.select(&self.params, &values);
             Scene::WebGpu(WebGpuFrame {
                 extent: self.extent,
                 program: program.clone(),
-                args: args.collect(),
+                args: args.iter().collect(),
             })
         }
     }

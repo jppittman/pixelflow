@@ -158,7 +158,7 @@ pixelflow_application(
     ],
     proc_macro_deps = [],
     crate_features = [],
-    scenes = ["fixed_scene", "adaptive_scene", "ink_pass", "controls"],
+    scenes = ["fixed_scene", "adaptive_scene", "fit_scene", "ink_pass", "controls"],
     soundtrack = "soundtrack",
     page = [],
     width = 129,

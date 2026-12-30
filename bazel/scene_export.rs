@@ -1,4 +1,4 @@
-//! A clock bound per frame and a reduction bound per schedule.
+//! Frame tables and a clock bound per frame, a reduction bound per schedule.
 use pixelflow_core::{DiscreteManifold, DiscreteParam, Kernel, Lattice, Uniform};
 use pixelflow_graphics::{
     colors::Rgba,
@@ -14,6 +14,7 @@ pub(super) fn build(entry: &str, directory: &Path) -> Result<(), Box<dyn Error>>
     let geometry = match entry {
         "fixed_scene" => Geometry::Fixed(size),
         "adaptive_scene" => Geometry::Adaptive(Viewport::Pixels(size)),
+        "fit_scene" => Geometry::Adaptive(Viewport::Fit(size)),
         "ink_pass" => return Ok(ink(directory)?),
         "controls" => return Ok(scene_build::pointers(directory, 2, [&super::button()])?),
         "soundtrack" => return Ok(super::score(&Start::whole()).export_library(directory)?),
@@ -25,9 +26,12 @@ pub(super) fn build(entry: &str, directory: &Path) -> Result<(), Box<dyn Error>>
         Kernel::x().add(i)
     });
     let ramp = DiscreteManifold::new(vec![1., 0.5, 0.25, 0.125], 4, 1);
+    let ink = DiscreteParam::new([4, 1]);
+    let mask = DiscreteParam::new([1, 2]);
     let color = Rgba::new(
         sum.mul(&Kernel::constant(1. / 1024.)),
-        clock.kernel().mul(&ramp.kernel()),
+        ink.nearest()
+            .add(&clock.kernel().mul(&ramp.kernel()).mul(&mask.nearest())),
         Kernel::y().mul(&Kernel::constant(1. / 32.)),
         1.,
     );
@@ -36,7 +40,8 @@ pub(super) fn build(entry: &str, directory: &Path) -> Result<(), Box<dyn Error>>
         params: [count, clock],
         sampling: None,
     };
-    field.export(geometry, directory)
+    // Export order deliberately differs from the order the shader reads.
+    field.export_with_inputs(geometry, directory, &[mask, ink])
 }
 
 fn ink(directory: &Path) -> std::io::Result<()> {

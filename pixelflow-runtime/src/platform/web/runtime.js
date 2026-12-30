@@ -226,13 +226,13 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
         return entry.bindGroup;
     }
 
-    function writeF32Buffer(device, buffer, memory, ptr, count) {
+    function writeF32Buffer(device, buffer, memory, ptr, count, byteOffset = 0) {
         if (!count) return;
         const view = new Float32Array(memory.buffer, ptr, count);
         const isShared = typeof SharedArrayBuffer !== "undefined" && memory.buffer instanceof SharedArrayBuffer;
         if (!copySharedUploads || !isShared) {
             try {
-                device.queue.writeBuffer(buffer, 0, view);
+                device.queue.writeBuffer(buffer, byteOffset, view);
                 return;
             } catch (error) {
                 if (!isShared || !(error instanceof TypeError)) {
@@ -252,7 +252,7 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
         }
         const copy = uploadScratch.length === count ? uploadScratch : uploadScratch.subarray(0, count);
         copy.set(view);
-        device.queue.writeBuffer(buffer, 0, copy);
+        device.queue.writeBuffer(buffer, byteOffset, copy);
     }
 
     function upload(device, owner, memory, ptr, count) {
@@ -303,7 +303,7 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                     return 2;
                 }
             },
-            async pf_wg_link(kind, srcPtr, srcLen, tablesPtr, tableWords, planes, msgPtr, cap) {
+            async pf_wg_link_v2(kind, srcPtr, srcLen, tablesPtr, tableWords, planes, msgPtr, cap, frameWords) {
                 let tablesBuffer;
                 try {
                     const device = await ensureDevice();
@@ -334,9 +334,10 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                         throw Error("too many WebGPU plane bindings");
                     }
                     const wordCount = tableWords >>> 0;
+                    frameWords >>>= 0;
                     tablesBuffer = createStorage(
                         device,
-                        wordCount * 4,
+                        (wordCount + frameWords) * 4,
                         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
                     );
                     writeF32Buffer(device, tablesBuffer, memory, tablesPtr >>> 0, wordCount);
@@ -377,6 +378,8 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                         pipeline,
                         layout,
                         tablesBuffer,
+                        wordCount,
+                        frameWords,
                         args: {},
                         inputs: Array.from({length: planes}, () => ({})),
                         outBuffer: null,
@@ -390,7 +393,8 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                     return 0;
                 }
             },
-            async pf_wg_render(handle, w, h, argsPtr, argsLen, readbackPtr, readbackLen, msgPtr, cap) {
+            async pf_wg_render_v2(handle, w, h, argsPtr, argsLen, readbackPtr, readbackLen, msgPtr, cap,
+                               updatesPtr, updateCount) {
                 try {
                     const entry = pipelines.get(handle >>> 0);
                     if (!entry || entry.kind !== KIND_SURFACE) {
@@ -400,6 +404,16 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                     const device = await ensureDevice();
                     const memory = getMemory();
                     const args = uploadArgs(device, entry, memory, argsPtr >>> 0, argsLen >>> 0);
+                    // The immutable prefix was installed once. Every update
+                    // addresses words relative to the start of the frame area.
+                    const updates = new Uint32Array(memory.buffer, updatesPtr >>> 0, (updateCount >>> 0) * 3);
+                    for (let i = 0; i < updates.length; i += 3) {
+                        const offset = updates[i], ptr = updates[i + 1], count = updates[i + 2];
+                        if (!count || offset + count > entry.frameWords) {
+                            throw Error("invalid WebGPU frame table update");
+                        }
+                        writeF32Buffer(device, entry.tablesBuffer, memory, ptr, count, (entry.wordCount + offset) * 4);
+                    }
                     const group = ensureBindGroup(device, entry, [args, entry.tablesBuffer]);
                     if (gpuCanvas.width !== (w >>> 0)) gpuCanvas.width = w >>> 0;
                     if (gpuCanvas.height !== (h >>> 0)) gpuCanvas.height = h >>> 0;
