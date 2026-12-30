@@ -234,10 +234,12 @@ impl Archive {
     }
 }
 
+type AssetResolver<'a> = &'a dyn Fn(&[u8]) -> DiscreteManifold;
+
 /// A trusted manifest and the matching executable text of the same build.
 /// The private cursor cannot be built from user-supplied data.
 pub struct Loader<'a> {
-    asset: Option<&'a dyn Fn(&[u8]) -> DiscreteManifold>,
+    asset: Option<AssetResolver<'a>>,
     data: &'a [u8],
     tables: &'a [Arc<[f32]>],
     inputs: Vec<DiscreteParam>,
