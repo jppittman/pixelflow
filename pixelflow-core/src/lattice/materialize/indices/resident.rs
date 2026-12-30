@@ -197,7 +197,7 @@ impl History {
                         owner: i,
                         key: k.clone(),
                         grid: p.input.extent(),
-                        data: p.samples.clone(),
+                        data: p.samples.words.clone().expect("resident samples"),
                     });
                 }
             }
@@ -252,7 +252,7 @@ impl History {
             })
         {
             used.hit(i, image, width * height);
-            p.samples = image.data.clone();
+            p.samples.words = Some(image.data.clone());
         } else {
             // The original producer evaluates each missing local coordinate.
             // A partial row only runs scalar entries compiled during preparation.
@@ -283,7 +283,7 @@ impl History {
                     }
                 }
             }
-            p.samples = Arc::new(out);
+            p.samples.words = Some(Arc::new(out));
         }
         let misses = width * height - used.own - used.other;
         if *TRACE {
@@ -299,7 +299,7 @@ impl History {
                 owner: i,
                 key,
                 grid,
-                data: p.samples.clone(),
+                data: p.samples.buffer().clone(),
             });
         }
         misses != 0
@@ -311,7 +311,7 @@ fn full(p: &mut Producer, region: fn(usize, usize) -> PlaneRegion) {
     let region = region(w, h);
     p.code.with_uniforms(&p.block).collapse_rows(
         region,
-        Arc::make_mut(&mut p.samples).as_mut_slice(),
+        Arc::make_mut(p.samples.buffer()).as_mut_slice(),
         w,
     );
 }
@@ -349,7 +349,7 @@ mod tests {
         let mut plan = Tables::compile_with_search(&u.add(&v), &d, &args);
         let first = plan.bind(&[-3., -3., 10.]);
         assert!(
-            Arc::ptr_eq(&plan.0[0].samples, &plan.0[1].samples),
+            core::ptr::eq(first[0].binding().1, first[1].binding().1),
             "same absolute query should share data"
         );
         let again = plan.bind(&[-2., -1., 10.]);

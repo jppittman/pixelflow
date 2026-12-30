@@ -130,7 +130,7 @@ impl Tables {
                     args,
                     input,
                     gates,
-                    samples: storage(grid),
+                    samples: Storage::new(grid),
                     ready: false,
                     shared: None,
                     resident,

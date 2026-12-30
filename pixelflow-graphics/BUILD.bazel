@@ -1,0 +1,728 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+exports_files(["assets/DejaVuSansMono-Fallback.ttf"])
+
+rust_library(
+    name = "pixelflow_graphics",
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",  # keep
+    ],
+    crate_features = [  # keep
+        "default",
+        "serde",
+        "svg",
+    ],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//actor-scheduler:actor_scheduler",
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+        "@crates//:bitflags",
+        "@crates//:log",
+        "@crates//:serde",  # keep
+        "@crates//:usvg",  # keep
+    ] + select({  # keep
+        "@platforms//os:wasi": [],
+        "//conditions:default": ["@crates//:libc"],
+    }),
+)
+
+rust_test(
+    name = "catalog",
+    srcs = ["tests/catalog.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "cell_grid_gather_parity",
+    srcs = ["tests/cell_grid_gather_parity.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "compound_orientation",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/compound_orientation.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_graphics"],
+)
+
+rust_test(
+    name = "coverage_contract",
+    srcs = ["tests/coverage_contract.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_test(
+    name = "e2e_render_to_file",
+    srcs = [
+        "tests/common/mod.rs",
+        "tests/e2e_render_to_file.rs",
+    ],
+    compile_data = ["Cargo.toml"],
+    crate_root = "tests/e2e_render_to_file.rs",
+    data = glob(["tests/golden/**"]),  # keep
+    edition = "2024",
+    rustc_env = {"CARGO_MANIFEST_DIR": "pixelflow-graphics"},  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "field_literals",
+    srcs = ["tests/field_literals.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "font_antialiasing",
+    srcs = ["tests/font_antialiasing.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "font_orientation_test",
+    srcs = ["tests/font_orientation_test.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "font_rasterization_regression",
+    srcs = ["tests/font_rasterization_regression.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "freetype_oracle",
+    srcs = ["tests/freetype_oracle.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "glyph_area_edge_cases",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/glyph_area_edge_cases.rs",  # keep
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "glyph_atlas_golden",
+    srcs = [
+        "tests/common/mod.rs",
+        "tests/glyph_atlas_golden.rs",
+    ],
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    crate_root = "tests/glyph_atlas_golden.rs",
+    data = glob(["tests/golden/**"]),  # keep
+    edition = "2024",
+    rustc_env = {"CARGO_MANIFEST_DIR": "pixelflow-graphics"},  # keep
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_graphics"],
+)
+
+rust_test(
+    name = "glyph_exact_area",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/glyph_exact_area.rs",  # keep
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "glyph_footprint",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/glyph_footprint.rs",  # keep
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "glyph_optimization_cost",
+    srcs = ["tests/glyph_optimization_cost.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_test(
+    name = "glyph_optimizes_estimate_free",
+    srcs = ["tests/glyph_optimizes_estimate_free.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_test(
+    name = "glyph_paint",
+    srcs = ["tests/glyph_paint.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "integral_fold",
+    srcs = ["tests/integral_fold.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "kernel_glyph_optimize",
+    srcs = ["tests/kernel_glyph_optimize.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_test(
+    name = "loop_blinn_winding",
+    srcs = ["tests/loop_blinn_winding.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "menu",
+    srcs = ["tests/menu.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+    ],
+)
+
+rust_test(
+    name = "open_arguments",
+    srcs = ["tests/open_arguments.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+    ],
+)
+
+rust_test(
+    name = "optimization_fuzz",
+    srcs = ["tests/optimization_fuzz.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+        "@crates//:proptest",
+    ],
+)
+
+rust_test(
+    name = "pixel_contract",
+    srcs = ["tests/pixel_contract.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_graphics"],
+)
+
+rust_test(
+    name = "production_glyph_arena_dump",
+    srcs = ["tests/production_glyph_arena_dump.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-ir:pixelflow_ir",
+    ],
+)
+
+rust_test(
+    name = "radial_transfer",
+    srcs = ["tests/radial_transfer.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_test(
+    name = "raymarch_sphere",
+    srcs = [
+        "tests/common/mod.rs",
+        "tests/raymarch_sphere.rs",
+    ],
+    compile_data = ["Cargo.toml"],
+    crate_root = "tests/raymarch_sphere.rs",
+    data = glob(["tests/golden/**"]),  # keep
+    edition = "2024",
+    rustc_env = {"CARGO_MANIFEST_DIR": "pixelflow-graphics"},  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "render_glyph",
+    srcs = ["tests/render_glyph.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "rendering_contract",
+    srcs = ["tests/rendering_contract.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_graphics"],
+)
+
+rust_test(
+    name = "rgba_refinement",
+    srcs = ["tests/rgba_refinement.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "run_is_a_glyph",
+    srcs = ["tests/run_is_a_glyph.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "scene3d_test",
+    srcs = [
+        "tests/common/mod.rs",
+        "tests/scene3d_test.rs",
+    ],
+    compile_data = ["Cargo.toml"],
+    crate_root = "tests/scene3d_test.rs",
+    data = glob(["tests/golden/**"]),  # keep
+    edition = "2024",
+    rustc_env = {"CARGO_MANIFEST_DIR": "pixelflow-graphics"},  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "scene_allocations",
+    srcs = glob(["tests/**/*.rs"]) + ["//pixelflow-core:tests/support/allocations.rs"],  # keep
+    crate_root = "tests/scene_allocations.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "sibling_reduction_fusion",
+    srcs = ["tests/sibling_reduction_fusion.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+    ],
+)
+
+rust_test(
+    name = "symbolic_transfer",
+    srcs = glob(["tests/**/*.rs"]),  # keep
+    crate_root = "tests/symbolic_transfer.rs",  # keep
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",  # keep
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_binary(
+    name = "font_rendering",
+    srcs = ["benches/font_rendering.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    tags = ["bench"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+        "@crates//:criterion",
+    ],
+)
+
+rust_binary(
+    name = "frame_bake",
+    srcs = ["benches/frame_bake.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    tags = ["bench"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+        "@crates//:criterion",
+    ],
+)
+
+rust_binary(
+    name = "constant_traffic",
+    srcs = ["examples/constant_traffic.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_binary(
+    name = "demand_move_byte_check",
+    srcs = ["examples/demand_move_byte_check.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-ir:pixelflow_ir",
+    ],
+)
+
+rust_binary(
+    name = "font_demo",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/font_demo.rs",  # keep
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_graphics"],
+)
+
+rust_binary(
+    name = "glyph_reuse_probe",
+    srcs = ["examples/glyph_reuse_probe.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_graphics"],
+)
+
+rust_binary(
+    name = "glyph_saturation_cost",
+    srcs = ["examples/glyph_saturation_cost.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+# keep
+rust_binary(
+    name = "menu_example",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/menu.rs",  # keep
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_binary(
+    name = "text_kernel_cost",
+    srcs = ["examples/text_kernel_cost.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-ir:pixelflow_ir",
+    ],
+)
+
+rust_binary(
+    name = "vesper_wardrobe",
+    srcs = glob(["examples/**/*.rs"]),  # keep
+    crate_root = "examples/vesper_wardrobe.rs",  # keep
+    compile_data = ["Cargo.toml"] + glob(["examples/vesper_wardrobe/**/*.paths"]),  # keep
+    edition = "2024",
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
+    name = "pixelflow_graphics_test",
+    compile_data = [
+        "Cargo.toml",
+        "tests/fixtures/DejaVuSansMono-Bold-Map.ttf",  # keep
+    ],
+    crate = ":pixelflow_graphics",
+    edition = "2024",
+    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
+    deps = [
+        "@crates//:proptest",  # keep
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow-search:pixelflow_search",
+        "@crates//:tempfile",  # keep
+    ],
+)
+
+rust_test(
+    name = "vesper_wardrobe_test",
+    compile_data = ["Cargo.toml"],
+    crate = ":vesper_wardrobe",
+    edition = "2024",
+)

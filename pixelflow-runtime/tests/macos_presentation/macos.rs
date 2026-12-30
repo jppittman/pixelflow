@@ -8,6 +8,7 @@ use pixelflow_runtime::display::window_keeper::{Presented, WindowKeeper};
 use pixelflow_runtime::platform::PlatformMemory;
 use pixelflow_runtime::platform::macos::{MetalOps, Presentation};
 use std::ffi::c_void;
+use std::fs::File;
 use std::time::Duration;
 
 type Test = fn(&mut MetalOps);
@@ -101,20 +102,62 @@ pub fn main() {
             })
     };
 
-    // One `MetalOps` for the process, never dropped: its `Drop` terminates `NSApp`, which exits
-    // the process with status 0. Dropped while a failed test unwinds, it would turn the failure
-    // into a pass.
-    let mut ops = std::mem::ManuallyDrop::new(MetalOps::new().expect("MetalOps::new failed"));
+    let mut stage = Stage::take();
     let mut ran = 0;
     for (name, test) in TESTS.iter().filter(|(name, _)| selected(name)) {
         println!("test {name} ...");
         let watchdog = start_watchdog(name);
-        test(&mut ops);
+        test(stage.ops());
         drop(watchdog);
         println!("test {name} ... ok");
         ran += 1;
     }
     println!("test result: ok. {ran} passed; 0 failed");
+}
+
+/// This process's turn at the screen, and the platform ops that exist only within it.
+///
+/// A test runner starts each test of this target in a process of its own, several at once, and
+/// each asks to become the active application. macOS grants that to one of them. A window of a
+/// process that lost stays behind the windows of whatever application is in front, the window
+/// server reports it occluded, and the ops withhold refreshes from an occluded window: a test
+/// that waits for a refresh then waits forever. So the processes take turns, and a turn lasts
+/// from before the ops ask to be active until every window they made is gone.
+///
+/// The stage owns the ops and only lends them, so nothing can hold them, or a window of theirs,
+/// once the turn has passed. The turn is an exclusive lock on one file: the kernel ends it with
+/// the process, however the process ends.
+struct Stage {
+    /// Never dropped: `MetalOps`'s `Drop` terminates `NSApp`, which exits the process with
+    /// status 0. Dropped while a failed test unwinds, it would turn the failure into a pass.
+    ops: std::mem::ManuallyDrop<MetalOps>,
+    /// Declared after the ops, so it is released after them.
+    #[expect(
+        dead_code,
+        reason = "held for its lock, which closing the file releases"
+    )]
+    turn: File,
+}
+
+impl Stage {
+    /// Blocks until no other process holds the turn, then starts the ops.
+    fn take() -> Self {
+        let path = std::env::temp_dir().join("pixelflow-macos-presentation.turn");
+        let turn = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .unwrap_or_else(|e| panic!("cannot open the screen turn {}: {e}", path.display()));
+        turn.lock()
+            .unwrap_or_else(|e| panic!("cannot take the screen turn {}: {e}", path.display()));
+        let ops = std::mem::ManuallyDrop::new(MetalOps::new().expect("MetalOps::new failed"));
+        Self { ops, turn }
+    }
+
+    fn ops(&mut self) -> &mut MetalOps {
+        &mut self.ops
+    }
 }
 
 /// A thread that exits the process, naming `name`, unless dropped within [`WATCHDOG`].

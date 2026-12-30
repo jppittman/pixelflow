@@ -25,6 +25,12 @@
   `register_static_units`, and
   `pixelflow_search::runtime::tiles::invocation::LinkOracle` for e-graph LTO), plus
   `validate_external_desc`.
+- [resident](resident/mod.rs) records ordered calls separately from the
+  interned text dictionary. Its [native adapter](resident/native.rs) sends
+  opaque row contracts through a scene-local `LinkRegistry`. The exact
+  scheduled entry survives contract merging. Tiles with an axis prefix
+  stay private to the layout. The [emitter](../emit/executable/static_text.rs)
+  places native bytes and supplies the target identity.
 - [object.rs](object.rs): ELF64 (with non-executable `.note.GNU-stack`) and Mach-O64 `.o` emission
   with 4 KiB-aligned code, `UnitMetadata` `.pixelflow` codec, and architecture-checked
   `link_shared_object`.

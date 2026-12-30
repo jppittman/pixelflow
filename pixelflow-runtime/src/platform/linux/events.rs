@@ -67,7 +67,7 @@ pub fn map_event(
                 let mut buffer = [0u8; 32];
                 let count = xlib::XLookupString(
                     &key_event as *const _ as *mut _,
-                    buffer.as_mut_ptr() as *mut i8,
+                    buffer.as_mut_ptr() as *mut std::ffi::c_char,
                     buffer.len() as c_int,
                     &mut keysym,
                     ptr::null_mut(),
