@@ -312,10 +312,7 @@ mod tests {
 
     #[test]
     fn linked_samples_refresh_only_the_changed_fold_factor() {
-        use crate::lattice::{
-            backend::sample_centers,
-            manifold::{SearchModel, archive::Samples, jit_cache},
-        };
+        use crate::lattice::{backend::sample_centers, manifold::archive::Samples};
         use crate::raster;
         use alloc::vec;
 
@@ -332,8 +329,8 @@ mod tests {
         })
         .add(&bias.kernel());
 
-        // Recover the chosen row kernels from the ordinary compiler. Re-emit
-        // only for the test linker and verify each entry against the archive.
+        // Match resident rows by bytes and table count. Recompiling with
+        // another search policy can select a different instruction sequence.
         let native = Manifold::compile_regions(
             &sample_centers(&field),
             shape,
@@ -357,31 +354,17 @@ mod tests {
         let (bytes, text) = archive.finish();
         assert!(Loader::tables(&bytes).is_empty());
         let entry = |i: usize, n: usize| {
-            let mut model = SearchModel::default();
-            model.calls.reuse.bytes = 1;
             let entries = [&native, &plan.residual]
                 .into_iter()
-                .map(|p| (p, false))
-                .chain(plan.tables.producer_programs().map(|p| (p, true)));
-            for (program, extracted) in entries {
-                for (shape, code) in &program.codes.resident {
-                    if code.as_bytes() != text[i] || n != program.codes.slots.len() {
-                        continue;
+                .chain(plan.tables.producer_programs());
+            for program in entries {
+                if n != program.codes.slots.len() {
+                    continue;
+                }
+                for (_, code) in &program.codes.resident {
+                    if code.as_bytes() == text[i] {
+                        return Arc::clone(code);
                     }
-                    let source = program.codes.source.kernel();
-                    let row = {
-                        let images = jit_cache::FrameImages::new(Some(&model));
-                        if extracted {
-                            images.extracted(source, *shape)
-                        } else {
-                            images.rows(source, *shape)
-                        }
-                    }
-                    .unwrap()
-                    .kernel;
-                    assert_eq!(row.as_bytes(), text[i]);
-                    return Arc::try_unwrap(row)
-                        .unwrap_or_else(|_| panic!("test entry still shared"));
                 }
             }
             panic!("missing sample entry {i}");
@@ -389,7 +372,7 @@ mod tests {
         let offset = Uniform::new(0.);
         let shift = Uniform::new(1.);
         // SAFETY: the resolver checks the row bytes and the table ABI.
-        let [pass] = unsafe { Loader::new(&data, &[], &entry) }
+        let [pass] = unsafe { Loader::resident_rows(&data, &entry) }
             .samples(&[shift, Uniform::new(0.), offset], &|_| {
                 panic!("unexpected asset")
             });
