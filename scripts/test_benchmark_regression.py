@@ -9,6 +9,7 @@ PATH. The recorded inputs of a real run are in testdata/benchmark_regression/.
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -18,6 +19,38 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).parent))
 import benchmark_regression as br
+
+
+class PairedHistoryTests(unittest.TestCase):
+    def test_student_cdf_at_known_quantiles(self):
+        for df, x in [(1, 6.313752), (2, 2.919986), (3, 2.353363),
+                      (4, 2.131847), (22, 1.717144)]:
+            self.assertAlmostEqual(br.student_cdf(x, df), 0.95, places=6)
+            self.assertAlmostEqual(br.student_cdf(-x, df), 0.05, places=6)
+
+    def test_history_informs_noise_only(self):
+        current = dict(n=3, mean=math.log(1.35), sd=0.01)
+        old = dict(n=3, mean=-4, sd=0.30)
+        probability = br.slowdown_probability(current, [old], 1.25)
+        self.assertLess(probability, 0.95)
+        self.assertGreater(br.slowdown_probability(current, [], 1.25), 0.95)
+        old["mean"] = 4
+        self.assertEqual(probability, br.slowdown_probability(current, [old], 1.25))
+        self.assertEqual(br.slowdown_probability(current, [], 1.35), 0.5)
+
+    def test_history_reuses_other_pushes_once(self):
+        plan = br.AbPlan([br.Candidate("x", 150, 100, 1.5)], {"x": ("pkg", "target")}, "base", 3, 100, 1.25)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "history.json"
+            def record(sha, values):
+                return br.record_history(path, sha, plan, {"x": values}, {"x": [100] * 3})
+
+            self.assertEqual(record("first", [99, 100, 101])[0], [])
+            for _ in range(2):
+                confirmed, report = record("second", [150] * 3)
+                self.assertIn("| 3 | 1 | +50.00%", report)
+                self.assertEqual(len(confirmed), 1)
+            self.assertEqual(len(next(iter(json.loads(path.read_text()).values()))), 2)
 
 
 FAKE_CARGO = """#!{python}
@@ -80,10 +113,17 @@ if args[:1] == ["bench"]:
             ["git", "rev-parse", "HEAD"], cwd=cwd, text=True
         ).strip()
         commit_map = json.loads(commit_samples_env)
-        timings = commit_map.get(sha, {{}})
+        timings = commit_map[sha]
+        state_file = os.environ["FAKE_SAMPLES_STATE"]
+        with open(state_file, encoding="utf-8") as fh:
+            state = json.load(fh)
+        idx = state.get(sha, 0)
         for name, val in timings.items():
             if pattern.search(name):
-                print(f"test {{name}} ... bench: {{val:,}} ns/iter (+/- 10)")
+                print(f"test {{name}} ... bench: {{val + idx - 1:,}} ns/iter (+/- 10)")
+        state[sha] = idx + 1
+        with open(state_file, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
         sys.exit(0)
 
     samples_file = os.environ["FAKE_SAMPLES_STATE"]
@@ -641,6 +681,8 @@ class EndToEndConfirmationTests(unittest.TestCase):
                 "10",
                 "--time-budget-secs",
                 time_budget_secs,
+                "--history",
+                str(tmp / "history.json"),
                 "--report-out",
                 str(report_file),
                 "--step-summary",
@@ -676,9 +718,26 @@ class EndToEndConfirmationTests(unittest.TestCase):
             self.assertEqual(outputs["confirmed"], "false")
             self.assertEqual(outputs["confirmed_count"], "0")
             self.assertFalse(report_file.exists())
+            runs = list(json.loads((Path(tmp) / "history.json").read_text()).values())
+            self.assertEqual(runs[0][0]["n"], 3)
+            self.assertIn("Bayesian slowdown estimates", self.step_summary.read_text())
             # Temporary worktree must be cleaned up.
             worktrees = run_git(repo, "worktree", "list")
             self.assertEqual(len(worktrees.splitlines()), 1)
+
+    def test_noisy_large_median_does_not_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, outputs, report, _ = self.run_confirm_cli(
+                Path(tmp),
+                current_output="test hot/slow ... bench: 1,650 ns/iter (+/- 10)\n",
+                baseline_benches=[{"name": "hot/slow", "value": 1000}],
+                head_timings={"hot/slow": [900, 1600, 2400]},
+                base_timings={"hot/slow": [1000] * 3},
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(outputs["confirmed"], "false")
+            self.assertFalse(report.exists())
+            self.assertIn("P(slowdown > 25%)", self.step_summary.read_text())
 
     def test_real_regression_confirmed_and_reported(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -705,7 +764,8 @@ class EndToEndConfirmationTests(unittest.TestCase):
             self.assertIn("`hot/slow`", report)
             self.assertIn("1,000", report)
             self.assertIn("1,600", report)
-            self.assertIn("+60.0%", report)
+            self.assertIn("+60.1%", report)
+            self.assertIn("99.988%", report)
             worktrees = run_git(repo, "worktree", "list")
             self.assertEqual(len(worktrees.splitlines()), 1)
 
@@ -776,7 +836,7 @@ class EndToEndConfirmationTests(unittest.TestCase):
                 Path(tmp),
                 current_output="test hot/slow ... bench: 1,650 ns/iter (+/- 10)\n",
                 baseline_benches=[{"name": "hot/slow", "value": 1000}],
-                head_timings={"hot/slow": [1600, 1600, 1600]},
+                head_timings={"hot/slow": [1599, 1600, 1601]},
                 base_timings={"hot/slow": [1000, 1000, 1000]},
                 base_ref="0" * 40,
             )
@@ -868,7 +928,7 @@ class EndToEndConfirmationTests(unittest.TestCase):
                 "3,100,000/2,300,000=1.35x",
                 proc.stderr,
             )
-            self.assertIn("reported only, not gating: mixed_lanes_10k_each (1.51x", proc.stderr)
+            self.assertIn("reported only, not gating: mixed_lanes_10k_each (1.49x", proc.stderr)
             self.assertIn("Reported only, not gating", self.step_summary.read_text("utf-8"))
 
     def test_candidate_outside_the_pushs_packages_is_logged_beside_a_confirmed_one(self):
@@ -890,7 +950,7 @@ class EndToEndConfirmationTests(unittest.TestCase):
                     {"name": "hot/slow", "value": 1000},
                     {"name": "cold/noisy", "value": 1000},
                 ],
-                head_timings={"hot/slow": [1600] * 3, "cold/noisy": [9000] * 3},
+                head_timings={"hot/slow": [1599, 1600, 1601], "cold/noisy": [9000] * 3},
                 base_timings={"hot/slow": [1000] * 3, "cold/noisy": [1000] * 3},
                 workspace=(packages, lists),
             )
@@ -913,7 +973,7 @@ class EndToEndConfirmationTests(unittest.TestCase):
                 Path(tmp),
                 current_output="test hot/slow ... bench: 1,650 ns/iter (+/- 10)\n",
                 baseline_benches=[{"name": "hot/slow", "value": 1000}],
-                head_timings={"hot/slow": [1600, 1600, 1600]},
+                head_timings={"hot/slow": [1599, 1600, 1601]},
                 base_timings={},
                 commits=[{"crate-a/src/lib.rs": "pub fn v() -> u32 { 1 }\n"}],
                 base_ref="0" * 40,
@@ -946,7 +1006,7 @@ class EndToEndConfirmationTests(unittest.TestCase):
                     Path(tmp),
                     current_output="test hot/slow ... bench: 1,650 ns/iter (+/- 10)\n",
                     baseline_benches=[{"name": "hot/slow", "value": 1000}],
-                    head_timings={"hot/slow": [1600] * 3},
+                    head_timings={"hot/slow": [1599, 1600, 1601]},
                     base_timings={"hot/slow": [1000] * 3},
                     fail=fail,
                     time_budget_secs=budget,
@@ -964,8 +1024,8 @@ class EndToEndConfirmationTests(unittest.TestCase):
     def test_benchmark_without_a_result_on_one_side_is_listed(self):
         cases = [
             ({}, {"hot/slow": [1000] * 3}, "1", "printed no result on HEAD"),
-            ({"hot/slow": [1600] * 3}, {}, "0", "does not have this benchmark"),
-            ({"hot/slow": [1600] * 3}, {"hot/slow": [0] * 3}, "0", "reads 0 ns/iter"),
+            ({"hot/slow": [1599, 1600, 1601]}, {}, "0", "does not have this benchmark"),
+            ({"hot/slow": [1599, 1600, 1601]}, {"hot/slow": [0] * 3}, "0", "reads 0 ns/iter"),
         ]
         for head, base, failures, reason in cases:
             with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
@@ -996,7 +1056,7 @@ class EndToEndConfirmationTests(unittest.TestCase):
                 baseline_benches=[
                     {"name": "hot/slow", "value": 1000}, {"name": "broken", "value": 1000},
                 ],
-                head_timings={"hot/slow": [1600] * 3},
+                head_timings={"hot/slow": [1599, 1600, 1601]},
                 base_timings={"hot/slow": [1000] * 3},
                 workspace=(packages, lists),
                 fail=["run head crate-a/bench_broken"],

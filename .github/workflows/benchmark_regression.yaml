@@ -156,6 +156,8 @@ jobs:
         run: |
           set -euo pipefail
           git fetch origin +gh-pages:refs/remotes/origin/gh-pages
+          pages="$RUNNER_TEMP/paired-pages"
+          git worktree add --detach "$pages" origin/gh-pages
           python3 scripts/benchmark_regression.py confirm-regressions \
             --current-output benchmark_results/output.txt \
             --gh-pages-ref origin/gh-pages \
@@ -165,7 +167,19 @@ jobs:
             --rounds 3 \
             --max-candidates 10 \
             --time-budget-secs 1200 \
+            --history "$pages/dev/bench/paired-log-ratios-v1.json" \
             --report-out benchmark_results/confirmed_report.md
+          cd "$pages"
+          history_file=dev/bench/paired-log-ratios-v1.json
+          if [[ -f "$history_file" ]]; then
+            git add -- "$history_file"
+            staged=$(git diff --cached --name-only)
+            if [[ -n "$staged" ]]; then
+              git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com \
+                commit -m "Record paired benchmark statistics for $GITHUB_SHA"
+              git push origin HEAD:gh-pages
+            fi
+          fi
 
       - name: Open performance regression issue
         if: steps.scope.outputs.skip_benchmarks != 'true' && (steps.ab_confirm.outputs.confirmed == 'true' || steps.ab_confirm.outputs.report_only_count > 0)
@@ -215,7 +229,7 @@ jobs:
             EXISTING_BODY=$(gh issue view "$EXISTING" --json body --jq '.body // ""')
             EXISTING_COMMENTS=$(gh api --paginate \
               "repos/${{ github.repository }}/issues/${EXISTING}/comments" \
-              --jq '.[].body' || true)
+              --jq '.[].body')
             if printf '%s\n%s\n' "$EXISTING_BODY" "$EXISTING_COMMENTS" | grep -Fq "$MARKER"; then
               echo "Regression for ${FULL_SHA} already reported on issue #${EXISTING}; skipping duplicate comment."
               exit 0
@@ -237,7 +251,7 @@ jobs:
       - name: Fail on confirmed regression
         if: steps.scope.outputs.skip_benchmarks != 'true' && steps.ab_confirm.outputs.confirmed == 'true'
         run: |
-          echo "::error::Confirmed performance regression (>25% on same-runner paired A/B comparison). See issue report and job logs."
+          echo "::error::Confirmed performance regression (at least 95% posterior probability of a slowdown above 25%). See issue report and job logs."
           exit 1
 
       # Red because the gate did not do its job, not because of the commit: no
