@@ -928,7 +928,7 @@ mod tests {
                     base: entry.ctx,
                     index: x,
                 },
-                ScheduledOp::LoadContiguous(x_id, base),
+                ScheduledOp::LoadContiguous(crate::program::LoadStart::Sample(x_id), base),
             );
             for &(y, y_id) in &operands {
                 for op in CompareOp::ALL {

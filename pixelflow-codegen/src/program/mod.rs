@@ -86,6 +86,15 @@ impl DotKind {
     }
 }
 
+/// The first word of a proven in-bounds, unit-stride read.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LoadStart {
+    /// Truncate lane zero of this sample to an integer.
+    Sample(ValueId),
+    /// The enclosing traversal already binds the exact integer address.
+    Sweep(Binder),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ScheduledOp {
     /// A selected closed implementation at the enclosing sample coordinates.
@@ -147,9 +156,9 @@ pub(crate) enum ScheduledOp {
     /// remainder batch), without clamping or crossing a row boundary. Lowered
     /// from `RawGather(Buffer(slot), index)` in the same single walk as
     /// [`ScheduledOp::Broadcast`]; emits one SIMD vector load (`LDR Q` /
-    /// `vmovups` / `v128.load`) starting at lane 0's truncated index.
-    /// Index first, base second, as `Gather`.
-    LoadContiguous(ValueId, ValueId),
+    /// `vmovups` / `v128.load`) starting at the first address.
+    /// Address first, base second, as `Gather`.
+    LoadContiguous(LoadStart, ValueId),
     /// The sixteen bytes of a lookup table's row, the four words from the
     /// word index the first operand holds in lane 0, in every 128-bit lane of
     /// the vector: what [`ScheduledOp::Shuffle`] reads its entries from. The
@@ -796,6 +805,7 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         | ScheduledOp::Table(_)
         | ScheduledOp::Context(_)
         | ScheduledOp::Uniform(..)
+        | ScheduledOp::LoadContiguous(LoadStart::Sweep(_), _)
         | ScheduledOp::Seq(..) => (None, None, None),
         ScheduledOp::Reduce { lo, hi, .. } => (lo.value(), hi.value(), None),
         // A gather's base is a pointer, read through `pointer_operand`; the
@@ -807,7 +817,7 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         | ScheduledOp::ShiftImm(_, a, _)
         | ScheduledOp::Gather(a, _)
         | ScheduledOp::Broadcast(a, _)
-        | ScheduledOp::LoadContiguous(a, _)
+        | ScheduledOp::LoadContiguous(LoadStart::Sample(a), _)
         | ScheduledOp::TableRow(a, _) => (Some(*a), None, None),
         ScheduledOp::Write { value, .. } => (Some(*value), None, None),
         ScheduledOp::Call(_, a, b)

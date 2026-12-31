@@ -712,6 +712,12 @@ trait IsaBackend: Sized + 'static {
     ) -> Result<Self::Lane, CompileError> {
         panic!("target did not advertise halfword arithmetic")
     }
+    /// A whole batch starting at an exact, in-bounds word index.
+    fn load_batch(
+        b: &mut build::Builder<Self>,
+        base: Value<Pointer>,
+        index: Value<Integer>,
+    ) -> Self::Lane;
     // Selection. Operands are values; the driver resolved them.
     fn lane(
         b: &mut build::Builder<Self>,
@@ -4226,6 +4232,58 @@ mod tests {
 
         check::<avx2::Avx2>();
         check::<avx512::Avx512>();
+    }
+
+    #[test]
+    fn a_grid_read_uses_the_integer_column_on_each_native_tier() {
+        use crate::program::half::Grid;
+        use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+
+        fn selected<B: IsaBackend>() -> Function<B> {
+            let mut a = ExprArena::new();
+            let width = lanes_of::<B>() * 4;
+            let buf = a.declare_buffer(BufferDecl {
+                id: BufferIdentity::mint(),
+                width,
+                height: 1,
+            });
+            let x = a.push_var(0);
+            let zero = a.push_const(0.);
+            let root = a.push_gather(buf, x, zero);
+            let model = model_for::<B>();
+            crate::schedule::schedule_for_batches(
+                Grid {
+                    shape: LatticeShape::new([width, 1]),
+                    origin: Some([0.5, 0.]),
+                },
+                lanes_of::<B>(),
+                B::NATIVE,
+                model,
+            )
+            .then(crate::selection::Select(select::Native::<B, _>::new(model)))
+            .run(a.term(root))
+            .expect("select a pixel-center grid read")
+        }
+
+        fn check_x86<B: x86_64::X86>() {
+            use x86_64::{Inst, Op};
+            let f = selected::<B>();
+            let ops = || f.blocks.iter().flat_map(|block| &block.insts);
+            assert!(ops().any(|e| matches!(e.inst, Op::Vector(Inst::LoadBatchIndexed { .. }))));
+            assert!(!ops().any(|e| matches!(
+                e.inst,
+                Op::Vector(Inst::IndexScalar { .. } | Inst::Cvtt { .. })
+            )));
+        }
+        check_x86::<avx2::Avx2>();
+        check_x86::<avx512::Avx512>();
+
+        use aarch64::Inst;
+        let f = selected::<aarch64::Neon>();
+        let ops = || f.blocks.iter().flat_map(|block| &block.insts);
+        assert!(ops().any(|e| matches!(e.inst, Inst::AddLsl2 { .. })));
+        assert!(ops().any(|e| matches!(e.inst, Inst::LdrQ { .. })));
+        assert!(!ops().any(|e| matches!(e.inst, Inst::Coordinate { .. } | Inst::FcvtzsX { .. })));
     }
 
     #[test]

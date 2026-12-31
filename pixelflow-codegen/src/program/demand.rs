@@ -293,8 +293,9 @@ impl ArmBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::program::{BinaryOp, UnaryOp};
+    use crate::program::{BinaryOp, LoadStart, UnaryOp};
     use pixelflow_ir::Variance;
+    use pixelflow_ir::fold::Binder;
 
     fn def(id: u64, op: ScheduledOp) -> Def {
         Def {
@@ -362,7 +363,11 @@ mod tests {
             ScheduledOp::Gather(ValueId(1), ValueId(2)),
             ScheduledOp::Gather2D(ValueId(1), ValueId(2), ValueId(3)),
             ScheduledOp::Broadcast(ValueId(1), ValueId(2)),
-            ScheduledOp::LoadContiguous(ValueId(1), ValueId(2)),
+            ScheduledOp::LoadContiguous(LoadStart::Sample(ValueId(1)), ValueId(2)),
+            ScheduledOp::LoadContiguous(
+                LoadStart::Sweep(Binder::from_slot(0).unwrap()),
+                ValueId(2),
+            ),
             ScheduledOp::TableRow(ValueId(1), ValueId(2)),
         ] {
             let mem_schedule = [def(0, op)];

@@ -392,6 +392,13 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B,
     ) -> Result<B::Lane, CompileError> {
         B::half(&mut self.b, op, [x, y])
     }
+    fn load_sweep(
+        &mut self,
+        base: Value<Pointer>,
+        counter: Value<Integer>,
+    ) -> Result<B::Lane, CompileError> {
+        Ok(B::load_batch(&mut self.b, base, counter))
+    }
     fn lane(&mut self, op: LaneOp<B::Lane>) -> Result<B::Lane, CompileError> {
         B::lane(&mut self.b, op)
     }
