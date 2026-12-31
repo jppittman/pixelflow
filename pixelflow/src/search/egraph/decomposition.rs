@@ -1,4 +1,4 @@
-//! E-class bilinear / affine value-cut decomposition and factoring
+//! E-class bilinear / affine common-factor decomposition and factoring
 //! (`FactorDecomposition`).
 //!
 //! Each e-class carries a canonical [`Decomposition`]:
@@ -8,9 +8,11 @@
 //! commutativity.
 //!
 //! This layer stays strictly algebraic and width-/ISA-agnostic:
-//! 1. **Rank-1 bilinear / Ashenhurst–Curtis factorization:** when a common
-//!    factor `f` divides every term (e.g. `X * Y + X` or `(X * Z + X) + X * Y`),
-//!    factor out `f · residual` in one step without A/C tree blowup.
+//! 1. **Rank-1 bilinear / common-factor factoring:** when a common factor `f`
+//!    divides every term (e.g. `X * Y + X` or `(X * Z + X) + X * Y`), factor
+//!    out `f · residual` in one step without associativity/commutativity tree
+//!    blowup. This is algebraic common-factor factoring over degree-<=2
+//!    monomials, NOT general Ashenhurst–Curtis functional decomposition.
 //! 2. **Canonical linear projection:** [`Decomposition::projection`]
 //!    exposes a discovered covector [`Projection`] (`bias + Σ w_i · x_i`)
 //!    alongside each basis class's [`super::enclosure::Enclosure`] so
@@ -459,9 +461,12 @@ pub(crate) fn eval_node(node: &ENode, child: impl Fn(EClassId) -> Decomposition)
     }
 }
 
-/// Factor an e-class using its canonical [`Decomposition`]: when `bias == 0`
-/// and a common factor `f` divides every term (`>= 2` terms, at least one
-/// bilinear), emit `f * residual`.
+/// Rank-1 bilinear / common-factor factoring over an e-class's canonical
+/// [`Decomposition`]: when `bias == 0` and a common factor `f` divides every
+/// term (`>= 2` terms, at least one bilinear), emit `f * residual`.
+///
+/// This is algebraic common-factor factoring, not general Ashenhurst–Curtis
+/// functional decomposition.
 pub struct FactorDecomposition;
 
 impl FactorDecomposition {
