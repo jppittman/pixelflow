@@ -384,3 +384,90 @@ fn packed_bytes_matmul_handles_arbitrary_odd_shapes_for_all_three_algebras() {
         }
     }
 }
+
+#[test]
+fn real_matmul_lowers_to_2d_outer_product_tile_and_matches_oracle() {
+    const M: usize = 16;
+    const K: usize = 64;
+    const N: usize = 64;
+    const PITCH: usize = N + 3;
+
+    let a_decl = BufferDecl {
+        id: BufferIdentity::mint(),
+        width: K as u32,
+        height: M as u32,
+    };
+    let b_decl = BufferDecl {
+        id: BufferIdentity::mint(),
+        width: N as u32,
+        height: K as u32,
+    };
+    let read = |buf: BufferDecl, x: &Kernel, y: &Kernel| {
+        let mut arena = crate::ir::ExprArena::new();
+        let id = arena.declare_buffer(buf);
+        let x = arena.splice_term(x.term());
+        let y = arena.splice_term(y.term());
+        let g = arena.push_gather(id, x, y);
+        Kernel::from_parts(arena, g)
+    };
+    let product = Contraction::<Real>::matmul(
+        [M as u32, K as u32, N as u32],
+        |row, k| read(a_decl, k, row),
+        |k, col| read(b_decl, col, k),
+    );
+    let selected = crate::search::runtime::optimize_columns(
+        product.canonical().term(),
+        product.shape(),
+        core::num::NonZeroU32::new(4).unwrap(),
+    )
+    .unwrap();
+    let fold = selected.product.expect("matmul must select a tiled fold");
+    assert!(
+        fold.axis_factor(0) > 1 && fold.axis_factor(1) > 1,
+        "matmul must select a 2-D outer-product tile (row x col), got {:?}",
+        fold.axes()
+    );
+
+    let linked = jit_cache::compile(product.canonical(), product.shape()).unwrap();
+    // Exact small integers so f32 FMA and scalar sum agree bit-for-bit.
+    let left: Vec<f32> = (0..M * K)
+        .map(|idx| ((idx * 7 + 3) % 11) as f32 - 5.0)
+        .collect();
+    let right: Vec<f32> = (0..K * N)
+        .map(|idx| ((idx * 5 + 1) % 9) as f32 - 4.0)
+        .collect();
+    let mut ctx: Vec<_> = linked
+        .buffers
+        .iter()
+        .map(|d| {
+            if d.id == a_decl.id {
+                left.as_ptr()
+            } else {
+                assert_eq!(d.id, b_decl.id);
+                right.as_ptr()
+            }
+        })
+        .collect();
+    let origin = [0f32; 2];
+    ctx.extend([origin.as_ptr(), origin.as_ptr()]);
+    let mut out = vec![-999.0f32; M * PITCH];
+    // SAFETY: input buffers, origin, and pitched output outlive the call.
+    unsafe {
+        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), PITCH);
+    }
+    for i in 0..M {
+        for j in 0..PITCH {
+            if j >= N {
+                assert_eq!(out[i * PITCH + j], -999.0, "padding clobbered at ({i},{j})");
+                continue;
+            }
+            let expected: f32 = (0..K).map(|k| left[i * K + k] * right[k * N + j]).sum();
+            assert_eq!(
+                out[i * PITCH + j].to_bits(),
+                expected.to_bits(),
+                "matmul mismatch at ({i},{j}): got {} expected {expected}",
+                out[i * PITCH + j]
+            );
+        }
+    }
+}

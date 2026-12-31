@@ -161,8 +161,6 @@ pub(crate) type CountedLoop<S> =
     LoopHeader<<S as Selection>::Loop, <S as Selection>::Index, Vec<<S as Selection>::Lane>>;
 pub(crate) type FoldLoop<S> =
     LoopHeader<<S as Selection>::Loop, <S as Selection>::Lane, Vec<<S as Selection>::Lane>>;
-pub(crate) type ProductLoop<S> =
-    LoopHeader<<S as Selection>::Loop, <S as Selection>::Lane, Vec<<S as Selection>::Lane>>;
 
 /// How many times a loop's body runs, as far as the program says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,24 +307,6 @@ pub(crate) trait Selection: Sized {
         start: Self::Lane,
         identities: &[Self::Lane],
     ) -> Result<FoldLoop<Self>, CompileError>;
-    fn begin_product(
-        &mut self,
-        _scope: LoopScope,
-        _start: Self::Lane,
-        _identity: Self::Lane,
-        _count: usize,
-    ) -> Result<ProductLoop<Self>, CompileError> {
-        unreachable!("target does not request products")
-    }
-    fn next_product(
-        &mut self,
-        _head: Self::Loop,
-        _done: Self::Lane,
-        _step: Self::Lane,
-        _sums: &[Self::Lane],
-    ) -> Result<(), CompileError> {
-        unreachable!("target does not request products")
-    }
     fn next_fold(
         &mut self,
         head: Self::Loop,
@@ -371,6 +351,7 @@ impl<B: Selection> Pass for Select<B> {
             b: self.0,
             frames: Vec::new(),
             binders: Vec::new(),
+            row_tile: None,
 
             batches: 1,
             scheduled: alloc::vec![0; scoped.folds.len() + 1],
@@ -420,6 +401,8 @@ struct Selector<'s, B: Selection> {
     /// Innermost last. A coordinate read projects an index into a lane,
     /// while a store uses the exact index directly.
     binders: Vec<(Binder, BoundValue<B>)>,
+    /// Active outer row-tile indices and row-level frames when tiling along Y.
+    row_tile: Option<RowTile<B>>,
     /// Peak independent vectors sharing the register file.
     batches: u32,
     /// Scheduled ops selected, per scope.
@@ -470,6 +453,15 @@ struct Frame<B: Selection> {
     pointers: BTreeMap<ValueId, B::Pointer>,
 }
 
+impl<B: Selection> Clone for Frame<B> {
+    fn clone(&self) -> Self {
+        Self {
+            lanes: self.lanes.clone(),
+            pointers: self.pointers.clone(),
+        }
+    }
+}
+
 impl<B: Selection> Frame<B> {
     fn new() -> Self {
         Self {
@@ -477,6 +469,19 @@ impl<B: Selection> Frame<B> {
             pointers: BTreeMap::new(),
         }
     }
+}
+
+/// Active outer row-tile indices and row-level frames when tiling along Y.
+struct RowTile<B: Selection> {
+    binder: Binder,
+    rows: Vec<(B::Index, Frame<B>)>,
+}
+
+/// One point in the active N-D tile of enclosing sweeps.
+struct TilePoint<B: Selection> {
+    coords: Vec<(Binder, B::Index)>,
+    point: Vec<u32>,
+    frame: Frame<B>,
 }
 
 impl<B: Selection> Selector<'_, B> {
@@ -585,9 +590,9 @@ impl<B: Selection> Selector<'_, B> {
             stride,
             factor,
         } = group;
-        let mut batches: Vec<_> = (0..factor)
+        let col_indices: Vec<_> = (0..factor)
             .map(|i| {
-                let column = if i == 0 || self.stream.is_some_and(|s| !s.needs_batch_index) {
+                if i == 0 || self.stream.is_some_and(|s| !s.needs_batch_index) {
                     index
                 } else {
                     let offset = self
@@ -596,16 +601,46 @@ impl<B: Selection> Selector<'_, B> {
                         .as_ref()
                         .map_or(i, |p| p.offsets()[i as usize]);
                     self.b.advance(index, offset * stride)
-                };
-                (column, Frame::new())
+                }
             })
+            .collect();
+        if self.scoped.product.is_some() {
+            let mut tile = if let Some(row_tile) = self.row_tile.take() {
+                let mut pts = Vec::with_capacity(row_tile.rows.len() * col_indices.len());
+                for (dy, (row_idx, row_frame)) in row_tile.rows.iter().enumerate() {
+                    for (dx, &col_idx) in col_indices.iter().enumerate() {
+                        pts.push(TilePoint {
+                            coords: alloc::vec![(row_tile.binder, *row_idx), (binder, col_idx)],
+                            point: alloc::vec![dy as u32, dx as u32],
+                            frame: row_frame.clone(),
+                        });
+                    }
+                }
+                self.row_tile = Some(row_tile);
+                pts
+            } else {
+                col_indices
+                    .iter()
+                    .enumerate()
+                    .map(|(dx, &col_idx)| TilePoint {
+                        coords: alloc::vec![(binder, col_idx)],
+                        point: alloc::vec![dx as u32],
+                        frame: Frame::new(),
+                    })
+                    .collect()
+            };
+            self.batches = self.batches.max(tile.len() as u32);
+            self.tile_body(j, &mut tile)?;
+            return Ok(tile.into_iter().map(|pt| pt.frame.lanes[&body]).collect());
+        }
+        let mut batches: Vec<_> = col_indices
+            .into_iter()
+            .map(|column| (column, Frame::new()))
             .collect();
         self.batches = self.batches.max(factor);
         // Traverse the schedule once. Each item has one independent binding
         // frame per vector. A guarded arm stays intact under its own mask.
-        if self.scoped.product.is_some() {
-            self.product_body(j, binder, &mut batches)?;
-        } else {
+        {
             use crate::codegen::program::half::{Action, Input, Op};
             let mut narrow = BTreeMap::new();
             for item in &flow.items {
@@ -696,14 +731,11 @@ impl<B: Selection> Selector<'_, B> {
             .collect())
     }
 
-    // A single induction variable drives all components. A value independent
-    // of the column binder has just one definition in that iteration.
-    fn product_body(
-        &mut self,
-        j: usize,
-        binder: Binder,
-        batches: &mut [(B::Index, Frame<B>)],
-    ) -> Result<(), CompileError> {
+    // A single induction variable drives all components of the active N-D tile.
+    // Every definition is memoized by its coordinate projection onto the axes
+    // it actually varies with, so X-invariant values share across columns and
+    // Y-invariant values share across rows automatically.
+    fn tile_body(&mut self, j: usize, tile: &mut [TilePoint<B>]) -> Result<(), CompileError> {
         let scope = Scope::Fold(j);
         let fold = &self.scoped.folds[j];
         let mut open = alloc::vec![(fold.analysis.items.iter(), None, Vec::new())];
@@ -724,11 +756,11 @@ impl<B: Selection> Selector<'_, B> {
                         continue;
                     }
                     // Intersect each component's path before joining them.
-                    // Different batches may satisfy disjoint parts of a path.
-                    let mut active = Vec::with_capacity(batches.len());
+                    // Different tile points may satisfy disjoint parts of a path.
+                    let mut active = Vec::with_capacity(tile.len());
                     let mut mask = None;
-                    for (i, (_, values)) in batches.iter().enumerate() {
-                        let (cond, polarity) = self.guard(&arm.guard, Some(values))?;
+                    for (i, pt) in tile.iter().enumerate() {
+                        let (cond, polarity) = self.guard(&arm.guard, Some(&pt.frame))?;
                         let next = match (polarity, parents.get(i).copied()) {
                             (IfArm::True, None) => cond,
                             (IfArm::True, Some(parent)) => {
@@ -755,80 +787,143 @@ impl<B: Selection> Selector<'_, B> {
                 }
                 Item::Def(at) => {
                     let d = &fold.schedule[at];
-                    if let ScheduledOp::Reduce { body, .. } = d.op {
-                        let (source, lo, hi) = self
-                            .scoped
-                            .product
-                            .as_ref()
-                            .expect("selected product")
-                            .domain();
+                    if let ScheduledOp::Reduce {
+                        looping: Looping::Fold(source),
+                        lo,
+                        hi,
+                        body,
+                    } = d.op
+                    {
                         let child = self
                             .scoped
                             .folds
                             .iter()
                             .position(|f| f.parent == scope && f.contains(d.value))
-                            .expect("product body");
-                        let range = Looping::Fold(source)
-                            .range(Bound::Lit(lo), Bound::Lit(hi))
-                            .expect("static domain");
+                            .expect("reduction body");
+                        let range = Looping::Fold(source).range(lo, hi).expect("static domain");
                         self.scheduled[scope_ix(scope)] += 1;
-                        let start = self.constant(Lit::Real(lo as f32))?;
                         let identity = self.constant(source.monoid().identity())?;
-                        let LoopHeader {
-                            head,
-                            counter: lane,
-                            state: acc,
-                        } = self.b.begin_product(
-                            LoopScope {
-                                fold: child,
-                                parent: scope,
-                                count: Count::Exact(range.trips),
-                            },
-                            start,
-                            identity,
-                            batches.len(),
-                        )?;
-                        self.binders.push((source.binder(), Binding::Sample(lane)));
-                        self.product_body(child, binder, batches)?;
+                        let identities = alloc::vec![identity; tile.len()];
+                        let (head, sample, acc) = if self.scoped.folds[child].analysis.index_counter
+                        {
+                            assert_eq!(range.stride, UNIT_STRIDE, "nonunit index reduction");
+                            let start = u32::try_from(lo.lit().expect("literal start"))
+                                .expect("exact fold");
+                            let index = self.b.index(start);
+                            let LoopHeader {
+                                head,
+                                counter: i,
+                                state: acc,
+                            } = self.b.begin_counted(
+                                LoopScope {
+                                    fold: child,
+                                    parent: scope,
+                                    count: Count::Exact(range.trips),
+                                },
+                                index,
+                                &identities,
+                            )?;
+                            (head, Binding::FoldIndex(i), acc)
+                        } else {
+                            let start =
+                                self.constant(Lit::Real(lo.lit().expect("literal start") as f32))?;
+                            let LoopHeader {
+                                head,
+                                counter: lane,
+                                state: acc,
+                            } = self.b.begin_fold(
+                                LoopScope {
+                                    fold: child,
+                                    parent: scope,
+                                    count: Count::Exact(range.trips),
+                                },
+                                start,
+                                &identities,
+                            )?;
+                            (head, Binding::Sample(lane), acc)
+                        };
+                        self.binders.push((source.binder(), sample));
+                        self.tile_body(child, tile)?;
                         self.binders.pop();
                         let mut sums = Vec::with_capacity(acc.len());
-                        for (a, (_, frame)) in acc.into_iter().zip(batches.iter_mut()) {
-                            let sum = self.combine(source, a, frame.lanes[&body])?;
-                            assert!(frame.lanes.insert(d.value, sum).is_none());
+                        for (a, pt) in acc.into_iter().zip(tile.iter_mut()) {
+                            let sum = self.combine(source, a, pt.frame.lanes[&body])?;
+                            assert!(pt.frame.lanes.insert(d.value, sum).is_none());
                             sums.push(sum);
                         }
-                        let stride = self.constant(Lit::Real(range.stride as f32))?;
-                        let step = self.binary(BinaryOp::Add, lane, stride)?;
-                        let end = self.constant(Lit::Real(hi as f32))?;
-                        let done = self.lane(LaneOp::Compare(CompareOp::Ge, step, end))?;
-                        self.b.next_product(head, done, step, &sums)?;
-
+                        match sample {
+                            Binding::FoldIndex(i) => {
+                                let step = self.b.advance(i, 1);
+                                let end = self.b.index(
+                                    u32::try_from(hi.lit().expect("literal end"))
+                                        .expect("exact fold"),
+                                );
+                                self.b.next_counted(head, step..end, &sums)?;
+                            }
+                            Binding::Sample(lane) => {
+                                let stride = self.constant(Lit::Real(range.stride as f32))?;
+                                let step = self.binary(BinaryOp::Add, lane, stride)?;
+                                let end = self
+                                    .constant(Lit::Real(hi.lit().expect("literal end") as f32))?;
+                                let done = self.lane(LaneOp::Compare(CompareOp::Ge, step, end))?;
+                                self.b.next_fold(head, done, step, &sums)?;
+                            }
+                            Binding::Index(_) => unreachable!("sweep in a reduction"),
+                        }
                         continue;
                     }
-                    let shared = d.variance.is_invariant_in(binder.var())
-                        && !matches!(d.op, ScheduledOp::Seq(..) | ScheduledOp::Write { .. });
-                    // When one evaluation feeds multiple product batches, its
-                    // lane is copied into every batch frame and must not stay
-                    // deferred as a single-use op.
-                    let use_kind = if shared && batches.len() > 1 {
+                    let shareable =
+                        !matches!(d.op, ScheduledOp::Seq(..) | ScheduledOp::Write { .. });
+                    let key_of = |pt: &TilePoint<B>| -> Vec<u32> {
+                        pt.coords
+                            .iter()
+                            .zip(&pt.point)
+                            .filter(|((b, _), _)| d.variance.depends_on(b.var()))
+                            .map(|(_, &idx)| idx)
+                            .collect()
+                    };
+                    let shared = shareable
+                        && tile.len() > 1
+                        && tile
+                            .first()
+                            .is_some_and(|pt| key_of(pt).len() < pt.coords.len());
+                    let use_kind = if shared {
                         UseKind::Shared
                     } else {
                         fold.analysis.use_kind(at)
                     };
-                    let mut common = None;
-                    for (column, outer) in batches.iter_mut() {
-                        if let Some(lane) = common {
-                            assert!(outer.lanes.insert(d.value, lane).is_none());
-                            continue;
+                    let mut lane_memo: BTreeMap<Vec<u32>, B::Lane> = BTreeMap::new();
+                    let mut ptr_memo: BTreeMap<Vec<u32>, B::Pointer> = BTreeMap::new();
+                    for pt in tile.iter_mut() {
+                        if shareable {
+                            let key = key_of(pt);
+                            if let Some(&lane) = lane_memo.get(&key) {
+                                assert!(pt.frame.lanes.insert(d.value, lane).is_none());
+                                continue;
+                            }
+                            if let Some(&ptr) = ptr_memo.get(&key) {
+                                assert!(pt.frame.pointers.insert(d.value, ptr).is_none());
+                                continue;
+                            }
                         }
-                        self.binders.push((binder, Binding::Index(*column)));
-                        self.frames.push(core::mem::replace(outer, Frame::new()));
+                        for &(b, idx) in &pt.coords {
+                            self.binders.push((b, Binding::Index(idx)));
+                        }
+                        self.frames
+                            .push(core::mem::replace(&mut pt.frame, Frame::new()));
                         self.definition(scope, d, use_kind)?;
-                        *outer = self.frames.pop().expect("column frame");
-                        if shared {
-                            common = Some(outer.lanes[&d.value]);
+                        pt.frame = self.frames.pop().expect("tile frame");
+                        for _ in 0..pt.coords.len() {
+                            self.binders.pop();
                         }
-                        self.binders.pop();
+                        if shareable {
+                            let key = key_of(pt);
+                            if let Some(&lane) = pt.frame.lanes.get(&d.value) {
+                                lane_memo.insert(key, lane);
+                            } else if let Some(&ptr) = pt.frame.pointers.get(&d.value) {
+                                ptr_memo.insert(key, ptr);
+                            }
+                        }
                     }
                 }
             }
@@ -1139,7 +1234,10 @@ impl<B: Selection> Selector<'_, B> {
                 }
                 let (head, step, args) =
                     if let Some((row, _, lanes)) = store.filter(|(_, col, _)| *col == binder) {
-                        let row = self.binder(row).index();
+                        let row_idx = self
+                            .row_tile
+                            .as_ref()
+                            .map_or_else(|| self.binder(row).index(), |rt| rt.rows[0].0);
                         let batches = (end - start) / stride;
                         // The remainder has its own one-trip scope. Keep nested
                         // reductions single so their loops and feedback stay intact.
@@ -1171,10 +1269,10 @@ impl<B: Selection> Selector<'_, B> {
                         let LoopHeader {
                             head,
                             counter: index,
-                            state: cursor,
+                            state: mut cursor,
                         } = self.b.begin_columns(
                             scope(Count::Exact(u64::from(batches / factor))),
-                            row,
+                            row_idx,
                             seed,
                         )?;
                         if self.stream.is_some() {
@@ -1190,9 +1288,107 @@ impl<B: Selection> Selector<'_, B> {
                                 factor,
                             },
                         )?;
-                        let cursor = self.b.store(cursor, &values, lanes)?;
+                        if let Some(row_tile) = self.row_tile.take() {
+                            let cols = factor as usize;
+                            for (dy, (r_idx, _)) in row_tile.rows.iter().enumerate() {
+                                let slice = &values[dy * cols..(dy + 1) * cols];
+                                if dy == 0 {
+                                    cursor = self.b.store(cursor, slice, lanes)?;
+                                } else {
+                                    let row_cursor = self.b.output(*r_idx, index);
+                                    self.b.store(row_cursor, slice, lanes)?;
+                                }
+                            }
+                            self.row_tile = Some(row_tile);
+                        } else {
+                            cursor = self.b.store(cursor, &values, lanes)?;
+                        }
                         let step = self.b.advance(index, stride * factor);
                         (head, step, Some(cursor))
+                    } else if let Some(row_factor) = self
+                        .scoped
+                        .product
+                        .as_ref()
+                        .map(|p| p.axis_factor(1))
+                        .filter(|&rf| {
+                            rf > 1
+                                && self.scoped.folds.iter().any(|f| {
+                                    f.parent == Scope::Fold(j)
+                                        && f.schedule.iter().any(|d| {
+                                            matches!(d.op, ScheduledOp::Write { row, .. } if row == binder)
+                                        })
+                                })
+                        })
+                    {
+                        let trips = range.expect("literal sweep bounds").trips;
+                        let (head, index) = self
+                            .b
+                            .begin_sweep(scope(Count::Exact(trips / u64::from(row_factor))), seed)?;
+                        let mut row_entries: Vec<_> = (0..row_factor)
+                            .map(|dy| {
+                                let r_idx = if dy == 0 {
+                                    index
+                                } else {
+                                    self.b.advance(index, dy * stride)
+                                };
+                                (r_idx, Frame::new())
+                            })
+                            .collect();
+                        let row_fold = &self.scoped.folds[j];
+                        for &item in &row_fold.analysis.items {
+                            let Item::Def(at) = item else {
+                                unreachable!("row-tiled sweep has no guards")
+                            };
+                            let d = &row_fold.schedule[at];
+                            if matches!(
+                                d.op,
+                                ScheduledOp::Reduce {
+                                    looping: Looping::Sweep { .. },
+                                    ..
+                                }
+                            ) {
+                                self.row_tile = Some(RowTile {
+                                    binder,
+                                    rows: row_entries,
+                                });
+                                self.definition(Scope::Fold(j), d, row_fold.analysis.use_kind(at))?;
+                                row_entries = self.row_tile.take().expect("row tile").rows;
+                            } else {
+                                let shared = d.variance.is_invariant_in(binder.var())
+                                    && !matches!(
+                                        d.op,
+                                        ScheduledOp::Seq(..) | ScheduledOp::Write { .. }
+                                    );
+                                let use_kind = if shared {
+                                    UseKind::Shared
+                                } else {
+                                    row_fold.analysis.use_kind(at)
+                                };
+                                let mut common_lane = None;
+                                let mut common_ptr = None;
+                                for (r_idx, r_frame) in &mut row_entries {
+                                    if let Some(lane) = common_lane {
+                                        assert!(r_frame.lanes.insert(d.value, lane).is_none());
+                                        continue;
+                                    }
+                                    if let Some(ptr) = common_ptr {
+                                        assert!(r_frame.pointers.insert(d.value, ptr).is_none());
+                                        continue;
+                                    }
+                                    self.binders.push((binder, Binding::Index(*r_idx)));
+                                    self.frames.push(core::mem::replace(r_frame, Frame::new()));
+                                    self.definition(Scope::Fold(j), d, use_kind)?;
+                                    *r_frame = self.frames.pop().expect("row frame");
+                                    self.binders.pop();
+                                    if shared {
+                                        common_lane = r_frame.lanes.get(&d.value).copied();
+                                        common_ptr = r_frame.pointers.get(&d.value).copied();
+                                    }
+                                }
+                            }
+                        }
+                        let step = self.b.advance(index, stride * row_factor);
+                        (head, step, None)
                     } else {
                         let trips = range.expect("literal sweep bounds").trips;
                         let (head, index) = self.b.begin_sweep(scope(Count::Exact(trips)), seed)?;

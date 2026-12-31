@@ -47,8 +47,8 @@ impl Pass for AttachProduct {
                 return false;
             }
             let col = &scoped.folds[j];
-            let Some(binder) = col.schedule.iter().find_map(|d| match d.op {
-                ScheduledOp::Write { col, .. } => Some(col),
+            let Some((row_binder, col_binder)) = col.schedule.iter().find_map(|d| match d.op {
+                ScheduledOp::Write { row, col, .. } => Some((row, col)),
                 _ => None,
             }) else {
                 return false;
@@ -61,26 +61,75 @@ impl Pass for AttachProduct {
             if !inner.extra.is_empty() || !inner.schedule.iter().any(|d| d.value == body) {
                 return false;
             }
-            // Product guards can share a broadcast only if its address
-            // and the guards inside the reduction agree across vectors.
-            let guarded_read =
-                |item: &Item| matches!(*item, Item::Def(at) if reads_a_table(&col.schedule[at].op));
+            let row_factor = product.axis_factor(1);
+            if row_factor > 1 {
+                let Scope::Fold(row_j) = col.parent else {
+                    return false;
+                };
+                let row_scope = &scoped.folds[row_j];
+                if !row_scope.analysis.arms.is_empty()
+                    || row_scope.analysis.narrow.is_some()
+                    || col.analysis.narrow.is_some()
+                {
+                    return false;
+                }
+                let parent_schedule = match row_scope.parent {
+                    Scope::Body => &scoped.body.schedule,
+                    Scope::Fold(k) => &scoped.folds[k].schedule,
+                };
+                let row_ok = parent_schedule
+                    .iter()
+                    .any(|d| match d.op {
+                        ScheduledOp::Reduce {
+                            looping: Looping::Sweep { binder, .. },
+                            lo,
+                            hi,
+                            ..
+                        } if binder == row_binder => {
+                            let trips = Looping::Sweep { binder, stride: 1 }
+                                .range(lo, hi)
+                                .map(|r| r.trips);
+                            trips.is_some_and(|t| t.is_multiple_of(u64::from(row_factor)))
+                        }
+                        _ => false,
+                    });
+                if !row_ok {
+                    return false;
+                }
+            }
+            // Product guards can share a table read only if its guard does not
+            // speculate across tiled components. Unguarded reads are always safe.
+            let guarded_read = |schedule: &[crate::codegen::program::Def], item: &Item| {
+                matches!(*item, Item::Def(at) if reads_a_table(&schedule[at].op))
+            };
             if col
                 .analysis
                 .arms
                 .iter()
-                .any(|arm| arm.items.iter().any(guarded_read))
+                .any(|arm| arm.items.iter().any(|it| guarded_read(&col.schedule, it)))
             {
                 return false;
             }
-            if !inner.schedule.iter().any(|d| reads_a_table(&d.op)) {
+            if inner.analysis.arms.is_empty() {
                 return true;
             }
+            let has_guarded_inner_read = inner
+                .analysis
+                .arms
+                .iter()
+                .any(|arm| arm.items.iter().any(|it| guarded_read(&inner.schedule, it)));
+            if !has_guarded_inner_read {
+                return true;
+            }
+            let invariant_axes = |v: crate::ir::Variance| {
+                v.is_invariant_in(col_binder.var())
+                    && (row_factor == 1 || v.is_invariant_in(row_binder.var()))
+            };
             inner.schedule.iter().all(|d| match &d.op {
                 ScheduledOp::Gather(..)
                 | ScheduledOp::Gather2D(..)
                 | ScheduledOp::LoadContiguous(..) => false,
-                op => !reads_a_table(op) || d.variance.is_invariant_in(binder.var()),
+                op => !reads_a_table(op) || invariant_axes(d.variance),
             }) && inner.analysis.arms.iter().all(|arm| {
                 let invariant = |mask| {
                     inner
@@ -88,7 +137,7 @@ impl Pass for AttachProduct {
                         .iter()
                         .chain(&col.schedule)
                         .find(|d| d.value == mask)
-                        .is_none_or(|d| d.variance.is_invariant_in(binder.var()))
+                        .is_none_or(|d| invariant_axes(d.variance))
                 };
                 match &arm.guard {
                     crate::codegen::program::Guard::Edge(mask, _) => invariant(*mask),
