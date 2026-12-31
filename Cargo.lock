@@ -1767,7 +1767,6 @@ dependencies = [
 name = "pixelflow-core"
 version = "0.1.0"
 dependencies = [
- "actor-scheduler",
  "pixelflow-codegen",
  "pixelflow-ir",
  "pixelflow-search",
@@ -1827,6 +1826,7 @@ dependencies = [
 name = "pixelflow-pipeline"
 version = "0.1.0"
 dependencies = [
+ "actor-scheduler",
  "clap",
  "libc",
  "libm",

@@ -604,9 +604,9 @@ mod tests {
             );
 
             let mut bound = Frame::<PlatformPixel>::new(frame_px.0, frame_px.1);
-            request.scene.render(&mut bound, 1);
+            request.scene.render(&mut bound);
             let mut authored = Frame::<PlatformPixel>::new(frame_px.0, frame_px.1);
-            submitted.render(&mut authored, 1);
+            submitted.render(&mut authored);
             assert_eq!(
                 bound.data, authored.data,
                 "a packed scene is device-pixel space; binding it to a {scale}x frame must not \

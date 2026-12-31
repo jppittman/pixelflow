@@ -1,18 +1,20 @@
-use super::super::{EngineTroupe, RendererActor, Troupe};
-use super::{Completion, Renderer};
+use super::super::{EngineTroupe, Troupe};
 use crate::EngineConfig;
 use crate::audio::AudioScene;
 use crate::platform::web::{self, WebOps, WebWorkers};
+use actor_scheduler::RunQueue;
 
 pub(crate) fn configure(config: &mut EngineConfig) {
     let height = config.window.height.max(1) as usize;
     config.performance.render_threads = config.performance.render_threads.clamp(1, 8.min(height));
     // RAF already paces the single outstanding browser request.
     config.performance.target_fps = 1000;
-    web::link(
-        [config.window.width, config.window.height],
-        config.performance.render_threads,
-    );
+    web::link([config.window.width, config.window.height]);
+    // WASI cannot say how many cores there are, so the shared queue starts with one worker.
+    // Only the principal can start threads, so the rest have to be started here.
+    let workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let missing = config.performance.render_threads.saturating_sub(workers);
+    RunQueue::shared().grow(missing, WebWorkers);
 }
 
 pub(crate) fn troupe() -> Troupe {
@@ -21,13 +23,6 @@ pub(crate) fn troupe() -> Troupe {
 
 pub(crate) fn ops() -> WebOps {
     WebOps
-}
-
-pub(crate) fn spawn_renderer(threads: usize, completion: Completion) -> Renderer {
-    (
-        RendererActor::spawn_linked(threads, completion, WebWorkers),
-        None,
-    )
 }
 
 pub(crate) fn play(engine: EngineTroupe) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

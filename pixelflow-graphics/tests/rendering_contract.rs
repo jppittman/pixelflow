@@ -17,7 +17,7 @@ fn solid(color: Color, size: u32) -> (u8, u8, u8, u8) {
     let (r, g, b, a) = color.to_f32_rgba();
     let scene = constant_scene_for::<Rgba8>([r, g, b, a], [size, size]);
     let mut frame = Frame::<Rgba8>::new(size, size);
-    scene.render(&mut frame, 1);
+    scene.render(&mut frame);
     let first = frame.data[0];
     assert!(
         frame.data.iter().all(|p| *p == first),

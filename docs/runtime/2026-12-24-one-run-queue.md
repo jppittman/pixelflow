@@ -1,6 +1,8 @@
 # One run queue
 
-**Status:** Current for the queue and its mailboxes. The migration below has not started.
+**Status:** Current for the queue, its mailboxes, and [frames](#drawing-in-bands), which any
+thread may still draw by calling `Scene::render`. The [table](#what-this-replaces) says what has
+not moved yet.
 
 Every actor in the process shares one queue, `RunQueue::shared()`, with a worker for each core.
 The [README](../../actor-scheduler/README.md#run-queue) describes the queue. This page says what
@@ -33,24 +35,38 @@ Two actors that can each wait for room at the other can stop each other for good
 can fill must form a DAG. An edge that closes a cycle has a bound its ring cannot exceed, and the
 wiring says what the bound is.
 
+The renderer has no such cycle. Requests, tickets and frames all travel towards whoever asked.
+One edge does point back: a drawn pass returns to the renderer to be used again. It never waits.
+When its ring of four is full, the pass is freed instead.
+
 ## Drawing in bands
 
-Nobody waits for a frame. The renderer is a mailbox, and so is each of its helpers.
+Nobody waits for a frame. Three kinds of mailbox pass it along: the renderer, its helpers, and
+one that takes frames home.
 
 1. A render request reaches the renderer with its scene, its frame and its `meta`. The renderer
-   puts them in a pass and sends each helper a ticket for it. Then its turn is over.
+   puts them in a pass and sends a ticket for it to as many helpers as the frame gets threads.
+   Then its turn is over.
 2. A helper draws one band a turn. It claims the next band from the pass, draws it, and goes to
    the back of the queue. Between bands the worker runs whoever else is ready, so a key press
    gets in during a frame.
-3. A helper that finds no band left gives up its ticket. The last ticket given up owns the pass
-   again. That helper takes the frame out and sends it to the renderer.
-4. The renderer sends the response to whoever asked.
+3. A helper that finds no band left sends its ticket home. The last ticket of a pass owns the
+   pass again, so the mailbox that takes it in can take the frame out.
+4. That mailbox sends the response to whoever asked. It answers, and not the renderer, because
+   then no edge that can wait for room points back at the renderer.
 
 The pass owns everything its bands touch, so it borrows from nobody's stack and nothing has to
 join. The frame comes back whatever happened to the request: a paused renderer returns it undrawn.
 
-A frame drawn by a device is not a pass. If submitting it waits for the device, that wait belongs
-on a thread of its own, never on a worker.
+Several frames can be drawn at once, and a short one can come home before a long one that was
+sent first. A caller that cares which frame it got says so in `meta`.
+
+If a band panics, its helper is gone and its pass can never be whole. The mailbox that takes
+frames home notices the missing helper and panics too, which closes the channel to whoever asked.
+
+A frame drawn by a device is not a pass. Submitting it to Metal or WebGPU waits for the device,
+so frame memory that has a device brings one thread with it, and the renderer sends it the scenes
+made for that device. Memory without a device brings no thread.
 
 ## Tables fill on demand
 
@@ -69,12 +85,12 @@ thread that calls them and use no other. Tests, tools and start-up call them. A 
 
 ## What this replaces
 
-| Was | Becomes |
-|---|---|
-| A pool of raster threads for each rendering thread | Band messages on the shared queue |
-| Threads that a large bake borrows, and scoped threads that fill captured tables | The calling thread |
-| Glyphs baked inside the terminal's handler | Tiles filled by the bands that need them |
-| A renderer thread, and a thread forwarding its replies | A mailbox wired to the coordinator |
-| The engine's thread | A mailbox |
-| The PTY parser's thread | A mailbox |
-| The terminal's thread | A mailbox |
+| Was | Becomes | Done |
+|---|---|---|
+| A pool of raster threads for each rendering thread | Band messages on the shared queue | Yes |
+| Threads that a large bake borrows, and scoped threads that fill captured tables | The calling thread | Yes |
+| Glyphs baked inside the terminal's handler | Tiles filled by the bands that need them | |
+| A renderer thread, and a thread forwarding its replies | Mailboxes wired to the coordinator | Yes |
+| The engine's thread | A mailbox | |
+| The PTY parser's thread | A mailbox | |
+| The terminal's thread | A mailbox | |

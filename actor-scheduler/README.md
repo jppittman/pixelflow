@@ -119,9 +119,8 @@ message and keeps what comes back, beside the lanes and the outbox. Send the nod
 thread and the next message runs there. There is one state, so messages still run one at a
 time and in order.
 
-The render coordinator runs this way, and frame pacing is a `Stateful` stepped inline by the
-platform. `EngineCore` and `RenderCore` are handlers whose `Actor` adapters still perform the
-sends.
+The render coordinator and the renderer run this way, and frame pacing is a `Stateful` stepped
+inline by the platform. `EngineCore` is a handler whose `Actor` adapter still performs the sends.
 
 ## Composing transducers
 
@@ -201,7 +200,7 @@ still have theirs inside one.
 
 A mailbox is resting, queued or running, never two of them, so its messages run in order and
 its state needs no lock. For an actor that should run on several workers at once, start several
-mailboxes. The raster workers do this, sharing one counter of bands between their inboxes.
+mailboxes. The renderer's helpers do this, sharing one counter of bands between their inboxes.
 
 A mailbox whose message does not fit in its target rests, and the ring wakes it when the target
 drains. Nothing spins.

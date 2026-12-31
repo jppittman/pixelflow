@@ -1,8 +1,10 @@
 //! Release benchmark on the actual drawable storage, without presentation or vsync.
 use super::game::{Bend, Game};
 use super::*;
+use actor_scheduler::{Message, RunQueue};
+use pixelflow_graphics::render::Frame;
+use pixelflow_graphics::render::renderer::{self, RenderRequest};
 use pixelflow_graphics::render::scene::Scene;
-use pixelflow_graphics::render::{Frame, scene::RenderTarget};
 use pixelflow_runtime::{
     api::public::ColorSpace,
     platform::{PlatformFrame, PlatformMemory},
@@ -41,6 +43,18 @@ fn advance(game: &mut Game, i: usize) {
 #[ignore = "release benchmark on a physical Metal device"]
 fn foldlight_backend_bench() {
     let workers = EngineConfig::default().performance.render_threads;
+    let (reply, frames) = std::sync::mpsc::channel();
+    let (renderer, _seat) = renderer::start(RunQueue::shared(), workers, reply);
+    let render = |scene, frame| -> PlatformFrame {
+        let request = RenderRequest {
+            scene,
+            frame,
+            meta: (),
+        };
+        let sent = renderer.send(Message::Data(request));
+        sent.expect("the renderer is running");
+        frames.recv().expect("the frame comes back").frame
+    };
     for extent in [SIZE, SIZE.map(|v| v * 2)] {
         eprintln!("{extent:?}, {workers} CPU workers, {FRAMES} frames");
         let start = Instant::now();
@@ -75,7 +89,7 @@ fn foldlight_backend_bench() {
         for (j, i) in trace.clone().enumerate() {
             advance(&mut game, i);
             let start = Instant::now();
-            a = PlatformMemory::render_scene(a, &cpu.draw(&game), workers);
+            a = render(cpu.draw(&game), a);
             let wall = start.elapsed();
             if j == 0 {
                 eprintln!("first CPU {wall:?}");
@@ -111,8 +125,8 @@ fn foldlight_backend_bench() {
         for i in 0..TRACE {
             advance(&mut game, i);
             if i.is_multiple_of(50) {
-                a = PlatformMemory::render_scene(a, &cpu.draw(&game), workers);
-                b = PlatformMemory::render_scene(b, &gpu.draw(&game), workers);
+                a = render(cpu.draw(&game), a);
+                b = render(gpu.draw(&game), b);
                 assert_colors(a.as_bytes(), a.pitch(), b.as_bytes(), b.pitch(), a.width);
             }
         }
@@ -163,8 +177,8 @@ fn compare_surfaces(extent: [u32; 2]) {
     game.time = 1.5;
     let second = gpu.draw(&game);
     for (state, scene) in [(Game::new(0), first), (game, second)] {
-        cpu.draw(&state).render(&mut pixels, 2);
-        surface = PlatformMemory::render_scene(surface, &scene, 1);
+        cpu.draw(&state).render(&mut pixels);
+        surface = PlatformMemory::render_scene(surface, &scene);
         assert_colors(
             pixels.as_bytes(),
             pixels.pitch(),

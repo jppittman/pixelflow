@@ -15,13 +15,13 @@
 //! let color = Rgba::rgb(0xffba68);
 //! let program = compile_packed_for::<Rgba8>(&color, [64, 48]);
 //! let mut frame = Frame::<Rgba8>::new(64, 48);
-//! Scene::Packed(program.frame()).render(&mut frame, 2);
+//! Scene::Packed(program.frame()).render(&mut frame);
 //! assert_eq!(&frame.as_bytes()[..4], &[255, 186, 104, 255]);
 //! ```
 //!
 //! For repeated scenes, [`render::scene::SceneLattice`] plans reusable
 //! static fields and [`render::scene::SceneProgram`] binds frame inputs.
-//! CPU workers claim bands aligned to the compiled traversal. On macOS
+//! The [renderer](render::renderer) shares a frame among several threads. On macOS
 //! the `metal` feature also supports a BGRA surface through the runtime.
 //!
 //! ## Maps, unit fields, geometry, noise, warps, and lighting

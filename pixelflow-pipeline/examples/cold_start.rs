@@ -51,6 +51,7 @@ use std::time::Instant;
 use drawing::{painting, read};
 use pixelflow_compiler::kernel;
 use pixelflow_core::lattice::manifold::image::{Drawing, encode_pixels};
+use pixelflow_core::raster::{PitchedPlane, Raster};
 use pixelflow_core::{Kernel, Lattice, Uniform};
 use pixelflow_graphics::{
     Frame,
@@ -66,9 +67,6 @@ use pixelflow_graphics::{
 const REPS: usize = 3;
 const WARMUP_FRAMES: usize = 3;
 const TIMED_FRAMES: usize = 15;
-/// Workers drawing a frame. One, so a row does not depend on what else the
-/// host is running on its other cores.
-const WORKERS: usize = 1;
 
 const SCENES: [(&str, [[u32; 2]; 3]); 3] = [
     ("sphere", [[1280, 720], [1920, 1080], [2560, 1440]]),
@@ -287,7 +285,7 @@ fn live(name: &str, extent: [u32; 2]) {
     });
     let [w, h] = extent;
     let mut frame = Frame::<PlatformPixel>::new(w, h);
-    row.frames(|| program.bind([]).render(&mut frame, WORKERS));
+    row.frames(|| program.bind([]).render(&mut frame));
     let after = compiler_work();
     row.count("saturated", after[0] - before[0]);
     row.count("emitted", after[1] - before[1]);
@@ -297,7 +295,16 @@ fn live(name: &str, extent: [u32; 2]) {
 
 /// Draw a bound pixel program into a dense frame.
 fn draw(program: &pixelflow_core::Manifold, out: &mut [u32], width: usize) {
-    pixelflow_core::raster::render(WORKERS, |pool| pool.pixels(program, out, width, width));
+    let plane = PitchedPlane {
+        width,
+        height: out.len() / width,
+        pitch: width,
+    };
+    let raster = Raster::new(program, plane);
+    let bands = raster.bands();
+    for words in (0..).map_while(|i| bands.words(i)) {
+        raster.pixels(words.start, &mut out[words]);
+    }
 }
 
 fn words(out: &[u32]) -> u64 {
@@ -344,7 +351,7 @@ fn load(extent: [u32; 2], file: &str) {
     // An image's arguments are bound by position; this report draws each at
     // the value its author gave it.
     let args: Vec<f32> = drawing
-        .capture(|_, _| panic!("this image has no planes to fill"))
+        .capture()
         .uniforms()
         .iter()
         .map(|u| u.default.expect("an argument with no default"))

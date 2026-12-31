@@ -1494,7 +1494,7 @@ mod tests {
         drain_engine(&mut engine_scheduler, &mut probe);
         let scene = probe.scenes.pop().expect("app sent a frame");
         let mut frame = Frame::<PlatformPixel>::new(16, 16);
-        scene.render(&mut frame, 1);
+        scene.render(&mut frame);
         let px = frame.data[8 * 16 + 8];
         assert!(
             close(px.r(), r) && close(px.g(), g) && close(px.b(), b),
@@ -1520,7 +1520,7 @@ mod tests {
         drain_engine(&mut engine_scheduler, &mut probe);
         let scene = probe.scenes.pop().expect("app sent a post-resize frame");
         let mut frame = Frame::<PlatformPixel>::new(16, 16);
-        scene.render(&mut frame, 1);
+        scene.render(&mut frame);
         let px = frame.data[8 * 16 + 8];
         assert!(
             close(px.r(), r) && close(px.g(), g) && close(px.b(), b),
@@ -2193,7 +2193,7 @@ mod tests {
         assert!(app.build_scene().is_none());
         app.frame_px = [801, 480];
         let resized = app.build_scene().expect("new frame extent");
-        resized.render(&mut Frame::<PlatformPixel>::new(801, 480), 1);
+        resized.render(&mut Frame::<PlatformPixel>::new(801, 480));
         assert!(app.build_scene().is_none());
     }
 }

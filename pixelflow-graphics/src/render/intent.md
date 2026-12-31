@@ -15,8 +15,8 @@ whose argument snapshot can be rendered into a particular frame.
   uses [ColorCube](../colors.rs) to scale by 255, clamp, truncate, shift and
   combine channels. A whole-colour choice selects one packed word.
 - [Frame<P, M>](frame.rs) stores logical width and height in memory with
-  `pitch >= width`. [Scene](scene.rs) checks the format and hands disjoint
-  CPU claims to the [persistent team](../../../pixelflow-core/src/raster/intent.md).
+  `pitch >= width`. [Scene](scene.rs) checks the format and draws
+  the frame band by band, using core’s [partition](../../../pixelflow-core/src/raster/intent.md).
   The logical columns are writable. Padding must survive.
 - [Schedule](packed.rs) obtains producer plans from [core](../../../pixelflow-core/src/lattice/materialize.rs).
   It consumes one [joint cache selection](../../../pixelflow-search/src/egraph/extract/storage.rs)
@@ -33,7 +33,7 @@ whose argument snapshot can be rendered into a particular frame.
   must hold the program lock through binding and use of the queued values.
 
 ## Contract
-- [Exports](mod.rs) include `Frame`, `Pixel` and core’s `raster`. [Scene contracts](contract.rs)
+- [Exports](mod.rs) include `Frame` and `Pixel`. [Scene contracts](contract.rs)
   expose `SceneLattice::compile_scene` and `SceneProgram::bind` via `scene`.
   `compile_scene_with` accepts an explicit reconstruction policy.
 - `compile_packed_for<P>` prepares general CPU rows and an optional tile.
@@ -42,8 +42,9 @@ whose argument snapshot can be rendered into a particular frame.
 - [CellGridView](cell_grid.rs)
   specializes geometry and binds changing [atlas](../fonts/intent.md) and cell
   snapshots. `CellGridPackedManifold` also supports uniform metrics.
-- [The renderer](renderer/intent.md) delegates to `RenderTarget::render_scene`.
-  `Packed` and `CellGrid` use CPU bands. Surface adapters accept `Metal` or `WebGpu`.
+- `Scene::render` draws on the calling thread. [The renderer](renderer/intent.md)
+  shares the bands of `Packed` and `CellGrid` among workers, and leaves `Metal`
+  and `WebGpu` to `RenderTarget::render_scene`.
 
 ## Enforced by
 [Scene tests](scene.rs) reject crossed formats and check padding and parallel

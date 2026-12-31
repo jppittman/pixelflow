@@ -74,7 +74,7 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | [pixelflow-core](../pixelflow-core/intent.md) | Public kernel operations and how a finite demand becomes a result |
 | [Lattice](../pixelflow-core/src/lattice/intent.md) | Extent, regions, manifold binding, materialized planes and cache lifetime |
 | [Backend adapters](../pixelflow-core/src/lattice/backend/intent.md) | CPU and GPU placement, result shape and stages required for a pull |
-| [Raster](../pixelflow-core/src/raster/intent.md) | Disjoint CPU work partitions, worker ownership and synchronous completion |
+| [Raster](../pixelflow-core/src/raster/intent.md) | The bands a plane divides into, and drawing any one of them |
 
 ## Graphics and assets
 

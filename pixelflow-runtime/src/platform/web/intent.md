@@ -7,15 +7,14 @@ callbacks and WASI workers sharing one memory.
 - [WebOps, WebWaker and WebWorkers](mod.rs) connect the main driver to
   callback dispatch and worker creation. [Session](session.rs) exports the
   Rust side of dispatch, refresh, Tab interest and audio initialization.
-  [Launch](../../engine_troupe/launch/browser.rs) connects renderer completion
-  directly to the coordinator.
+  [Launch](../../engine_troupe/launch/browser.rs) starts the run queue’s workers.
 - [openRuntime](runtime.js) owns page resources, canvas presentation and
   animation callbacks. [Shared memory](shared.js), [thread startup](thread.js),
   [WASI imports](wasi.js) (including the `jit.supports_relaxed_simd`
   `WebAssembly.validate` capability probe) and [callback instances](callback.js)
   host compiled code. [DOM input](input.js) feeds [event translation](events.rs).
-- [PlatformMemory](mod.rs) carries CPU pixels, a persistent [raster team](../../../../pixelflow-core/src/raster/intent.md)
-  and a WebGPU surface. The driver uses one frame and returns it after
+- [PlatformMemory](mod.rs) carries CPU pixels and a WebGPU surface, and knows which
+  holds the picture. The driver uses one frame and returns it after
   presentation. [The audio worklet](worklet.js) pulls an independent
   [prepared mixer](../../audio/backend/intent.md) at the context’s rate.
 
@@ -28,9 +27,9 @@ callbacks and WASI workers sharing one memory.
   arithmetic lowering and program semantics. Keep browser APIs in the host.
 
 ## Contract
-[RenderTarget](mod.rs) validates thread count and packed shifts for CPU
-`Scene::Packed` and `Scene::CellGrid`, or calls the bound `WebGpu` program
-on its surface. [Display](../../display/intent.md) owns request credit and
+[RenderTarget](mod.rs) calls a bound `WebGpu` program on the surface. That
+waits for the principal, so the [renderer](../../../../pixelflow-graphics/src/render/renderer/intent.md)
+does it on a thread of its own. Other scenes are drawn on the run queue. [Display](../../display/intent.md) owns request credit and
 generation. [Foldlight](../../../examples/foldlight/web/intent.md) uses the
 ordinary `EngineTroupe` and [scene contract](../../../../pixelflow-graphics/src/render/intent.md).
 

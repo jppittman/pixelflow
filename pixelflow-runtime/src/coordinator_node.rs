@@ -4,14 +4,14 @@
 //! (`render_coordinator.rs`) leaves `EngineCore` and runs here as a [`Handler`]
 //! ([`CoordinatorCore`]) whose state, [`Coordination`], rests in its node, with its own `Wiring` ([`CoordinatorWiring`]) sending directly to the
 //! renderer and the platform driver. Render completions arrive straight from
-//! the renderer forwarder — no engine round-trip — while window grants, scene submissions, and
+//! the renderer — no engine round-trip — while window grants, scene submissions, and
 //! the "try rendering again" nudge still arrive from the engine shell, which is the one relay
 //! this step leaves in place (`engine_core.rs`'s `coordinator` port).
 //!
 //! # Why two producers, two lanes
 //!
 //! [`CoordinatorData`] (engine shell → coordinator: submit/grant/advance) and
-//! [`RenderResponse`] (renderer forwarder → coordinator: completions) are different producers,
+//! [`RenderResponse`] (renderer → coordinator: completions) are different producers,
 //! so SPSC purity puts them on different lanes even before priority is considered. Management
 //! outranking Data is not incidental, though: a completion frees the render credit and the
 //! buffer the driver is waiting on, so finishing in-flight work before accepting a new
@@ -87,7 +87,7 @@ impl std::fmt::Debug for CoordinatorData {
 }
 
 /// One optional slot per downstream edge. `Default` (all `None`/`false`) is the silent step —
-/// most inputs move state without telling any peer, exactly as `EngineOut`/`RenderCoreOut`.
+/// most inputs move state without telling any peer, exactly as `EngineOut`.
 #[derive(Default)]
 pub(crate) struct CoordinatorOut {
     /// → the renderer. Credit(1) bounds this edge below the reply ring's capacity, so it

@@ -9,6 +9,7 @@
 use super::connection::Connection;
 use crate::platform::{PlatformFrame, PlatformPixel};
 use log::info;
+use pixelflow_graphics::render::scene::RenderTarget;
 use std::ffi::c_void;
 use std::fmt;
 use std::io;
@@ -188,6 +189,8 @@ impl DerefMut for X11Memory {
         }
     }
 }
+
+impl RenderTarget<PlatformPixel> for X11Memory {}
 
 impl X11Memory {
     /// A `width × height` heap block, rows packed: memory every display can show, by copying.

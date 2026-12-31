@@ -1,5 +1,5 @@
-//! The browser principal owns presentation and the only window loan. The
-//! renderer coordinates persistent stripe actors on dedicated WASI threads.
+//! The browser principal owns presentation and the only window loan. Frames
+//! are drawn on the run queue, whose workers are WASI threads.
 use super::{PlatformFrame, PlatformPixel};
 use crate::{
     display::{
@@ -13,8 +13,6 @@ use actor_scheduler::{
     Actor, ActorScheduler, ActorStatus, HandlerError, HandlerResult, SystemStatus, WakeHandler,
     WorkerSpawner,
 };
-use pixelflow_graphics::Pixel;
-use pixelflow_graphics::render::raster::Rasterizers;
 use pixelflow_graphics::render::scene::{RenderTarget, Scene};
 use std::{
     cell::RefCell,
@@ -96,33 +94,22 @@ thread_local! {
     static WAKER:Arc<WebWaker>=Arc::new(WebWaker::new(0));
     static TIMELINE:std::cell::Cell<Option<Instant>>=const {std::cell::Cell::new(None)};
     static EVENTS:RefCell<DriverOut>=RefCell::default();
-    static PROGRAM:RefCell<Option<Program>>=const {RefCell::new(None)};
+    static EXTENT:RefCell<Option<[u32; 2]>>=const {RefCell::new(None)};
 }
 
 pub(crate) fn waker() -> Arc<WebWaker> {
     WAKER.with(Arc::clone)
 }
 
-struct Program {
-    extent: [u32; 2],
-    threads: usize,
-}
-
 /// Link the program before the platform grants its first frame.
-pub(crate) fn link(extent: [u32; 2], threads: usize) {
+pub(crate) fn link(extent: [u32; 2]) {
     assert!(
         extent[0]
             .checked_mul(extent[1])
             .and_then(|pixels| pixels.checked_mul(4))
             .is_some_and(|n| n > 0)
     );
-    assert!(threads > 0 && threads <= extent[1] as usize);
-    PROGRAM.with_borrow_mut(|p| {
-        assert!(
-            p.replace(Program { extent, threads }).is_none(),
-            "duplicate browser program"
-        )
-    });
+    EXTENT.with_borrow_mut(|p| assert!(p.replace(extent).is_none(), "duplicate browser program"));
 }
 
 mod events;
@@ -162,12 +149,11 @@ pub fn dispatch(
     WAKER.with(|w| w.dispatch(inbox, driver))
 }
 
-/// Storage and raster endpoints travel together with the unique window loan.
+/// Both pictures of the canvas travel together with the unique window loan.
 pub struct PlatformMemory {
     pixels: Vec<PlatformPixel>,
     surface: pixelflow_codegen::webgpu::Surface,
-    extent: [u32; 2],
-    raster: Rasterizers,
+    /// Whether the picture is on `surface`, which the device drew last, or in `pixels`.
     gpu: bool,
 }
 impl std::fmt::Debug for PlatformMemory {
@@ -185,22 +171,16 @@ impl Deref for PlatformMemory {
 }
 impl DerefMut for PlatformMemory {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        self.gpu = false;
         &mut self.pixels
     }
 }
 
 impl PlatformMemory {
-    fn new(
-        Program {
-            extent: [width, height],
-            threads,
-        }: Program,
-    ) -> Self {
+    fn new([width, height]: [u32; 2]) -> Self {
         Self {
             pixels: vec![PlatformPixel::default(); (width * height) as usize],
             surface: pixelflow_codegen::webgpu::Surface::new(),
-            extent: [width, height],
-            raster: Rasterizers::new(threads, WebWorkers),
             gpu: false,
         }
     }
@@ -208,65 +188,25 @@ impl PlatformMemory {
 
 impl crate::testing::TestMemory for PlatformMemory {
     fn with_extent(width: u32, height: u32) -> (Self, u32) {
-        let memory = Self::new(Program {
-            extent: [width, height],
-            threads: 1,
-        });
-        (memory, width)
+        (Self::new([width, height]), width)
     }
 }
 
 impl RenderTarget<PlatformPixel> for PlatformMemory {
-    fn render_scene(mut frame: PlatformFrame, scene: &Scene, threads: usize) -> PlatformFrame {
+    /// WebGPU calls leave the principal's thread as messages to it, and wait for its answer.
+    const DEVICE: Option<fn(&Scene) -> bool> = Some(|scene| matches!(scene, Scene::WebGpu(_)));
+
+    fn render_scene(mut frame: PlatformFrame, scene: &Scene) -> PlatformFrame {
+        let Scene::WebGpu(submission) = scene else {
+            scene.render(&mut frame);
+            return frame;
+        };
         let memory = &mut frame.data;
-        assert_eq!(threads, memory.raster.threads());
-        let [w, h] = memory.extent;
-        match scene {
-            Scene::WebGpu(submission) => {
-                memory.gpu = true;
-                submission
-                    .program()
-                    .render(&mut memory.surface)
-                    .expect("render WebGPU scene into canvas");
-            }
-            Scene::Packed(packed) => {
-                memory.gpu = false;
-                assert_eq!(Some(packed.shifts()), PlatformPixel::packed_shifts());
-                let mut target = pixelflow_graphics::render::Frame::<PlatformPixel, _>::from_memory(
-                    memory.pixels.as_mut_slice(),
-                    w,
-                    h,
-                    w,
-                );
-                let pitch = w as usize;
-                memory
-                    .raster
-                    .pixels(packed.manifold(), target.as_u32_slice_mut(), pitch, pitch);
-            }
-            Scene::CellGrid(grid) => {
-                memory.gpu = false;
-                assert_eq!(Some(grid.shifts()), PlatformPixel::packed_shifts());
-                let mut target = pixelflow_graphics::render::Frame::<PlatformPixel, _>::from_memory(
-                    memory.pixels.as_mut_slice(),
-                    w,
-                    h,
-                    w,
-                );
-                let pitch = w as usize;
-                memory.raster.render(
-                    target.as_u32_slice_mut(),
-                    pitch,
-                    grid.band_rows(),
-                    |rows, out| {
-                        grid.collapse_rows(
-                            pixelflow_core::IndexRange::new(0, rows.start, pitch, rows.len()),
-                            out,
-                            pitch,
-                        );
-                    },
-                );
-            }
-        }
+        submission
+            .program()
+            .render(&mut memory.surface)
+            .expect("render WebGPU scene into canvas");
+        memory.gpu = true;
         frame
     }
 }
@@ -276,9 +216,9 @@ pub struct WebOps;
 impl PlatformOps for WebOps {
     const FRAMES: usize = 1;
     fn allocate(&mut self, s: &Surface) -> PlatformFrame {
-        let program = PROGRAM.with_borrow_mut(|p| p.take().expect("browser program not linked"));
-        assert_eq!(program.extent, [s.frame_width, s.frame_height]);
-        let memory = PlatformMemory::new(program);
+        let extent = EXTENT.with_borrow_mut(|p| p.take().expect("browser program not linked"));
+        assert_eq!(extent, [s.frame_width, s.frame_height]);
+        let memory = PlatformMemory::new(extent);
         PlatformFrame::from_memory(memory, s.frame_width, s.frame_height, s.frame_width)
     }
     fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {

@@ -14,9 +14,11 @@ use std::fs::File;
 use std::io::Write;
 use std::time::Instant;
 
+use actor_scheduler::{Message, RunQueue};
 use pixelflow_core::Kernel;
 use pixelflow_graphics::render::color::PlatformPixel;
 use pixelflow_graphics::render::frame::Frame;
+use pixelflow_graphics::render::renderer::{self, RenderRequest};
 use pixelflow_graphics::render::scene::{Scene, compile_platform_packed};
 use pixelflow_graphics::scene3d::{Plane, Ray, Rgba, Sphere, checker, sky};
 
@@ -75,11 +77,11 @@ fn main() {
     println!("Available CPU threads: {cores}\n");
 
     let mut frame = Frame::<PlatformPixel>::new(W as u32, H as u32);
-    scene.render(&mut frame, 1);
+    scene.render(&mut frame);
 
     let single = {
         let start = Instant::now();
-        scene.render(&mut frame, 1);
+        scene.render(&mut frame);
         let elapsed = start.elapsed();
         println!(
             "Single-threaded: {:>7.2}ms ({:>5.1} Mpix/s, {:>5.1} FPS)",
@@ -93,8 +95,17 @@ fn main() {
     println!();
 
     for threads in [2, 4, 8, cores].iter().filter(|&&t| t <= cores) {
+        let (reply, frames) = std::sync::mpsc::channel();
+        let (renderer, _seat) = renderer::start(RunQueue::shared(), *threads, reply);
+        let request = RenderRequest {
+            scene: scene.clone(),
+            frame,
+            meta: (),
+        };
         let start = Instant::now();
-        scene.render(&mut frame, *threads);
+        let sent = renderer.send(Message::Data(request));
+        sent.expect("the renderer is running");
+        frame = frames.recv().expect("the frame comes back").frame;
         let elapsed = start.elapsed();
         println!(
             "{threads:>2}-threaded:      {:>7.2}ms ({:>5.1} Mpix/s, {:>5.1} FPS) - {:.2}x speedup",

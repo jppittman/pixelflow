@@ -8,8 +8,7 @@ can itself be read as a field.
   immutable tables and the meaning of a sample at an index.
 - [Target placement](src/lattice/backend/intent.md) at the point of demand.
   The same kernel can be prepared for different targets and extents.
-- The [raster team](src/raster/intent.md) that partitions CPU output and joins
-  all writers before a caller can read it.
+- The [bands](src/raster/intent.md) a plane divides into, and drawing any of them.
 - Library combinators for [explicit finite quadrature](src/quadrature.rs) and
   [spherical harmonics](src/harmonics.rs). A caller supplies the integration rule.
 
@@ -46,7 +45,7 @@ connect four steps.
   and background colour in core. [Language decision D13](../docs/language/2026-09-25-the-language-is-kernel.md)
   assigns that vocabulary to a consumer.
 - The crate declares `no_std`, while [manifold storage](src/lattice/manifold.rs)
-  and [raster synchronization](src/raster/mod.rs) explicitly use `std`.
+  explicitly uses `std`.
   The public extent remains two `u32` values.
 
 ## Decided in

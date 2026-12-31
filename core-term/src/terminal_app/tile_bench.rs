@@ -1,8 +1,10 @@
 //! Release-only measurement of alternative traversals of a real terminal snapshot.
 use super::*;
 use crate::ansi::{AnsiCommand, commands::CsiCommand};
+use actor_scheduler::{Message, RunQueue};
 use pixelflow_codegen::emit::CompiledKernel;
 use pixelflow_codegen::jit_cache::FrameImages;
+use pixelflow_graphics::render::renderer::{self, RenderRequest};
 use pixelflow_graphics::render::{Frame, Pixel, color::PlatformPixel, packed::packed_kernel};
 use pixelflow_ir::{LatticeShape, OpKind};
 use pixelflow_search::runtime::tiles::{TilePlan, applications};
@@ -87,7 +89,7 @@ fn terminal_tile_search() {
     let [width, height] = [COLS * cw, ROWS * ch];
     let extent = [width as u32, height as u32];
     let mut reference = Frame::<PlatformPixel>::new(extent[0], extent[1]);
-    scene.render(&mut reference, 1);
+    scene.render(&mut reference);
     let cells = &app.cell_buffer.as_ref().expect("terminal cells").cells;
     let atlas = app.atlas.buffer();
     let tile = app.atlas.tile_px() as u32;
@@ -179,7 +181,19 @@ fn terminal_tile_search() {
     );
     let mut shipping = Frame::<PlatformPixel>::new(extent[0], extent[1]);
     for workers in [1, 12] {
-        scene.render(&mut shipping, workers);
+        let (reply, frames) = std::sync::mpsc::channel();
+        let (renderer, _seat) = renderer::start(RunQueue::shared(), workers, reply);
+        let draw = |frame| {
+            let request = RenderRequest {
+                scene: scene.clone(),
+                frame,
+                meta: (),
+            };
+            let sent = renderer.send(Message::Data(request));
+            sent.expect("the renderer is running");
+            frames.recv().expect("the frame comes back").frame
+        };
+        shipping = draw(shipping);
         assert_eq!(shipping.as_bytes(), reference.as_bytes());
         let runs = plans
             .iter()
@@ -247,7 +261,7 @@ fn terminal_tile_search() {
                 let i = (round + step) % times.len();
                 let start = Instant::now();
                 if i == runs.len() {
-                    scene.render(std::hint::black_box(&mut shipping), workers);
+                    shipping = draw(std::hint::black_box(shipping));
                 } else {
                     runs[i].render(std::hint::black_box(&mut output));
                 }

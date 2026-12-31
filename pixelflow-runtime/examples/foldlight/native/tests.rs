@@ -79,7 +79,7 @@ fn render_level() {
     let extent = SIZE.map(|n| n * 2);
     let mut view = Shader::new(Lattice::new(extent));
     let mut pixels = Frame::<PlatformPixel>::new(extent[0], extent[1]);
-    view.draw(&Game::new(0)).render(&mut pixels, 2);
+    view.draw(&Game::new(0)).render(&mut pixels);
     let center = pixels.pitch() * (extent[1] as usize / 2) + extent[0] as usize / 2;
     assert_ne!(pixels.as_slice()[0], pixels.as_slice()[center]);
     if let Some(path) = std::env::var_os("FOLDLIGHT_PREVIEW") {
@@ -94,7 +94,7 @@ fn lighting_controls_change_the_same_scene_independently() {
     let game = Game::new(0);
     let mut render = |lighting| {
         let mut pixels = Frame::<PlatformPixel>::new(SIZE[0], SIZE[1]);
-        view.draw_with(&game, lighting).render(&mut pixels, 2);
+        view.draw_with(&game, lighting).render(&mut pixels);
         pixels
     };
     let lit = render(LIT);
@@ -149,8 +149,8 @@ fn foreground_bounds_preserve_the_painted_scene() {
             for _ in 0..45 {
                 game.step();
             }
-            guarded.draw(&game).render(&mut a, 2);
-            reference.draw(&game).render(&mut b, 2);
+            guarded.draw(&game).render(&mut a);
+            reference.draw(&game).render(&mut b);
             assert!(
                 a.as_bytes()
                     .iter()
@@ -170,7 +170,7 @@ fn retina_preserves_the_entire_playfield() {
         let mut pixels = Frame::<PlatformPixel>::new(extent[0], extent[1]);
         Shader::new(Lattice::new(extent))
             .draw(&game)
-            .render(&mut pixels, 2);
+            .render(&mut pixels);
         pixels
     };
     let normal = render(SIZE);
@@ -218,7 +218,7 @@ fn moon_shadow_switches_sides_across_the_sky() {
                     occlusion: false,
                 },
             )
-            .render(&mut image, 2);
+            .render(&mut image);
             [away, -away].map(|side| {
                 let x = (game::center(i) + side * 12) as usize * 2;
                 let y = game.feet as usize * 2 + 2;

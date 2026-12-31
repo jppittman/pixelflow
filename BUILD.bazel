@@ -68,7 +68,7 @@ rust_library(
     srcs = glob(["pixelflow-core/src/**/*.rs"]),
     crate_root = "pixelflow-core/src/lib.rs",
     edition = "2024",
-    deps = [":actor_scheduler", ":pixelflow_codegen", ":pixelflow_ir", ":pixelflow_search"],
+    deps = [":pixelflow_codegen", ":pixelflow_ir", ":pixelflow_search"],
     visibility = ["//visibility:public"],
 )
 

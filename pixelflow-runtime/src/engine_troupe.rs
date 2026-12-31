@@ -19,11 +19,11 @@ use crate::platform::{ActivePlatform, PlatformMemory, PlatformPixel};
 use actor_scheduler::mealy::{Flush, send_port};
 use actor_scheduler::mealy::{Lanes, NoLane, Node, Transducer};
 use actor_scheduler::{
-    Actor, ActorBuilder, ActorHandle, ActorStatus, ActorTypes, GreenSender, Handler, HandlerError,
-    HandlerResult, Message, RunQueue, SchedulerParams, SendError, SystemStatus, TroupeActor,
-    WorkerSpawner, green_channel,
+    Actor, ActorHandle, ActorStatus, ActorTypes, GreenSender, Handler, HandlerError, HandlerResult,
+    Message, RunQueue, SchedulerParams, SendError, SystemStatus, TroupeActor, WorkerSpawner,
+    green_channel,
 };
-use pixelflow_graphics::render::renderer::{RenderResponse, RendererActor};
+use pixelflow_graphics::render::renderer::{self, RenderResponse, RendererHandle};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -50,11 +50,6 @@ pub struct EngineHandler {
     coordinator: Option<GreenSender<CoordinatorData>>,
     /// Handle to self (for shutdown).
     self_handle: Option<ActorHandle<EngineData, EngineControl, AppManagement>>,
-    /// Handle to the renderer response-forwarding actor (spawned in `with_config`, before the
-    /// run queue, via the free `spawn_renderer` function; kept only for the shutdown
-    /// cascade — the renderer's own live handle belongs to the coordinator's wiring now, see
-    /// `GreenReadyBundle`'s doc).
-    renderer_forwarder: Option<ActorHandle<!, !, !>>,
     /// Handle to the application (for event forwarding).
     app_handle: Option<Registered>,
     /// The pure mediator: decides what to do with each message and returns it as an
@@ -76,8 +71,7 @@ impl ActorTypes for DriverActor<ActivePlatform> {
 }
 
 // Generate troupe structures using macro
-// Note: Renderer is NOT in the troupe - it uses a bootstrap handshake pattern
-// that enforces type-level guarantees about initialization order.
+// Note: Renderer is NOT in the troupe - it is a set of mailboxes on the shared run queue.
 //
 // `driver` is `[expose]` as well as `[main]` now: the render coordinator's own mailbox
 // (`coordinator_node.rs`, step 5c) needs a driver handle of its own, for `Present` and
@@ -99,14 +93,9 @@ impl Actor<EngineData, EngineControl, AppManagement> for EngineHandler {
         // field to hold an `ActorHandle` in.
         let ctrl = match ctrl {
             EngineControl::GreenReady(bundle) => {
-                let GreenReadyBundle {
-                    coordinator,
-                    queue,
-                    forwarder,
-                } = *bundle;
+                let GreenReadyBundle { coordinator, queue } = *bundle;
                 self.coordinator = Some(coordinator);
                 self.queue = Some(queue);
-                self.renderer_forwarder = forwarder;
                 return Ok(());
             }
             other => other,
@@ -120,13 +109,11 @@ impl Actor<EngineData, EngineControl, AppManagement> for EngineHandler {
         // the same reason as `EngineControl::GreenReady` above.
         let mgmt = match mgmt {
             AppManagement::Configure(config) => {
-                // The renderer is spawned by `with_config` itself now, before the run queue —
-                // it needs the coordinator's management-lane sender as its forwarder's target,
-                // which does not exist until bootstrap builds it (`spawn_renderer`). Nothing
-                // engine-side to do with this any more but log; kept as a message rather than
-                // deleted outright in case a future engine-side setting wants to ride it.
+                // `with_config` starts the renderer itself, because it holds the coordinator's
+                // completion sender. Nothing engine-side to do with this but log; kept as a
+                // message in case a future engine-side setting wants to ride it.
                 log::info!(
-                    "Engine configured: {} render threads (renderer already spawned at bootstrap)",
+                    "Engine configured: {} render threads (renderer already started at bootstrap)",
                     config.performance.render_threads
                 );
                 return Ok(());
@@ -241,28 +228,21 @@ impl EngineHandler {
     }
 
     /// The shutdown cascade all three quit paths (`EngineControl::Quit`,
-    /// `AppManagement::Quit`, `DisplayEvent::CloseRequested`) share: the run queue, the
-    /// renderer forwarder, drop the app handle, driver, then self. Any app notification for a
+    /// `AppManagement::Quit`, `DisplayEvent::CloseRequested`) share: the run queue, drop the
+    /// app handle, driver, then self. Any app notification for a
     /// `CloseRequested` has already gone out via the `app` port earlier in [`Self::flush`].
     ///
     /// The renderer itself is *not* sent an explicit `Shutdown` here — it cannot be: its one
     /// live handle belongs to the coordinator's wiring (see `GreenReadyBundle`'s doc), which
     /// this cascade already reaches indirectly. Closing the run queue drops the coordinator's
     /// mailbox and its `CoordinatorWiring` along with it — including that
-    /// sole renderer handle. The renderer's own scheduler sees every one of its lanes
-    /// disconnect and halts gracefully (the same "all disconnected ⇒ normal shutdown" path the
-    /// forwarder below already relies on one hop downstream), so the cascade still reaches it,
-    /// just by the handle dropping rather than a message arriving.
+    /// sole renderer handle. The renderer's mailboxes on the shared queue leave when that
+    /// handle drops, so the cascade still reaches them, just without a message arriving.
     fn shut_down(&mut self) {
         self.queue = None;
         // Closing the queue drops the coordinator's receivers; drop our end too so nothing
         // downstream mistakes a dead node for one still configured.
         self.coordinator = None;
-        if let Some(forwarder) = &self.renderer_forwarder {
-            forwarder
-                .send(Message::Shutdown)
-                .expect("Failed to shutdown renderer forwarder on Quit");
-        }
         self.app_handle = None;
         self.driver
             .send(Message::Shutdown)
@@ -283,7 +263,6 @@ impl TroupeActor<Directory> for EngineHandler {
             queue: None,
             coordinator: None, // Set, with the queue, via EngineControl::GreenReady
             self_handle: Some(dir.engine),
-            renderer_forwarder: None, // Set via EngineControl::GreenReady
             app_handle: None,
             core: EngineCore,
         }
@@ -321,6 +300,17 @@ impl<T: Transducer> Transducer for TabNavigation<T> {
 pub struct EngineTroupe {
     pub(crate) inner: Troupe,
     pub(crate) tab_navigation: Arc<AtomicBool>,
+}
+
+/// Start the renderer on the shared run queue, answering the coordinator directly. It leaves
+/// when the handle drops.
+fn start_renderer(
+    threads: usize,
+    completions: GreenSender<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
+) -> RendererHandle<PlatformPixel, WindowMeta, PlatformMemory> {
+    let (handle, seat) = renderer::start(RunQueue::shared(), threads, completions);
+    seat.keep();
+    handle
 }
 
 /// One worker, because the coordinator is the only mailbox on the queue.
@@ -365,26 +355,20 @@ impl EngineTroupe {
         // The coordinator's two lanes (§5c): data, fed by the engine shell
         // (Submit/Granted/Advance) — 256 covers every vsync-token-bounded frame request plus
         // every buffer grant that could be outstanding; management, fed directly by the
-        // renderer forwarder (`RenderResponse`) — bounded by the render credit (<=1 in
-        // flight), so its capacity is a formality, same as the forwarder's own ring.
+        // renderer (`RenderResponse`) — bounded by the render credit (<=1 in flight), so its
+        // capacity is a formality.
         let (coordinator_data_tx, coordinator_data_rx) =
             green_channel::<CoordinatorData>(256, waker.clone());
         let (coordinator_mgmt_tx, coordinator_mgmt_rx) =
             green_channel::<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>(8, waker);
 
-        // The renderer is spawned here now, not by the engine (§8 of the mesh migration doc):
-        // it needs only `render_threads` from config and the coordinator's management-lane
-        // sender as the forwarder's target, so the `SetRasterizerForwardHandle` round trip that
-        // used to gate `Configure` is gone entirely.
-        let (renderer, forwarder) =
-            launch::spawn_renderer(config.performance.render_threads, coordinator_mgmt_tx);
+        let renderer = start_renderer(config.performance.render_threads, coordinator_mgmt_tx);
 
         init.engine
             .send(Message::Control(EngineControl::GreenReady(Box::new(
                 GreenReadyBundle {
                     coordinator: coordinator_data_tx,
                     queue,
-                    forwarder,
                 },
             ))))
             .map_err(|e| {
@@ -481,7 +465,8 @@ mod tests {
     use crate::coordinator_node::CoordinatorData;
     use crate::display::messages::{DisplayEvent, Surface};
     use actor_scheduler::ActorScheduler;
-    use actor_scheduler::spsc::{SpscReceiver, spsc_channel};
+    use actor_scheduler::mealy::Step;
+    use actor_scheduler::spsc::{SpscReceiver, TryRecvError, spsc_channel};
     use std::time::Instant;
 
     /// Scheduler tuning for the fixture: small, since nothing here approaches a real ring.
@@ -544,7 +529,6 @@ mod tests {
                 queue: None,
                 coordinator: Some(coordinator),
                 self_handle: None,
-                renderer_forwarder: None,
                 app_handle: Some(Registered::Inline(Box::new(SkipFrames))),
                 core: EngineCore,
             };
@@ -760,37 +744,33 @@ mod tests {
         ));
     }
 
-    /// The forwarder's whole reason to exist: turn the renderer's bare `mpsc` responses into
-    /// direct sends on the coordinator's management lane, rather than a bare thread nobody could
-    /// signal. Exercises the actual `RasterizerForwarder`, not a stand-in — simpler now than the
-    /// engine-routed version, since a `GreenSender`'s receiving end is a plain `SpscReceiver`
-    /// and no engine scheduler is needed to observe arrival.
+    /// The renderer answers on the coordinator's own ring, and leaves when the coordinator
+    /// drops its handle, which is all that quitting does to it.
     #[test]
-    fn forwarder_relays_responses_and_exits_when_the_rasterizer_disconnects() {
+    fn the_renderer_answers_the_coordinator_and_leaves_with_its_handle() {
         use crate::display::messages::Generation;
+        use pixelflow_graphics::render::renderer::RenderRequest;
+        use pixelflow_graphics::render::scene::constant_scene_for;
 
-        let waker = {
-            let (handle, _sched) = ActorScheduler::<!, !, !>::new(1, 1);
-            handle.waker()
-        };
-        let (coordinator_tx, mut coordinator_rx) =
-            spsc_channel::<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>(8);
-        let coordinator = GreenSender::new(coordinator_tx, waker);
+        let (bell, bell_rx) = std::sync::mpsc::channel();
+        let inbox = RunQueue::shared().place();
+        let (completions, mut coordinator_rx) = green_channel::<
+            RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>,
+        >(8, inbox.waker());
+        // Stands in for the coordinator, and passes on what reaches its ring.
+        inbox
+            .start(PollFn(move || {
+                loop {
+                    match coordinator_rx.try_recv() {
+                        Ok(response) => bell.send(response).expect("the test listens"),
+                        Err(TryRecvError::Empty) => break Step::Idle,
+                        Err(TryRecvError::Disconnected) => break Step::Halted,
+                    }
+                }
+            }))
+            .keep();
 
-        let (response_tx, response_rx) = std::sync::mpsc::channel();
-
-        let mut builder = ActorBuilder::new(1, None);
-        let self_handle = builder.add_producer();
-        let starter_handle = builder.add_producer();
-        let mut forwarder_sched: ActorScheduler<!, !, !> = builder.build();
-        let mut forwarder = launch::RasterizerForwarder {
-            response_rx,
-            coordinator,
-            self_handle: Some(self_handle),
-        };
-        let thread = std::thread::spawn(move || forwarder_sched.run(&mut forwarder));
-        starter_handle.waker().wake();
-
+        let renderer = start_renderer(2, completions);
         let meta = WindowMeta {
             id: WindowId(1),
             width_px: 4,
@@ -798,32 +778,30 @@ mod tests {
             scale: 1.0,
             generation: Generation::NONE,
         };
-        response_tx
-            .send(RenderResponse {
+        renderer
+            .send(Message::Data(RenderRequest {
+                scene: constant_scene_for::<PlatformPixel>([1.0; 4], [4, 4]),
                 frame: crate::testing::frame(4, 4),
-                render_time: Some(Duration::from_millis(1)),
                 meta,
-            })
-            .expect("forwarder thread should still be listening");
+            }))
+            .expect("the renderer is running");
+        drop(renderer);
 
-        // Dropping the sender is exactly what the real bootstrap path does when the renderer
-        // shuts down; the forwarder must notice and exit rather than parking on an empty
-        // doorbell forever. Joining also proves the queued response was relayed before we read
-        // the coordinator channel: `mpsc` reports disconnection only after queued messages are
-        // drained.
-        drop(response_tx);
-        thread
-            .join()
-            .expect("forwarder must exit once the renderer disconnects");
+        let patience = Duration::from_secs(20);
+        let response = bell_rx.recv_timeout(patience).expect("the frame");
+        assert_eq!((response.meta.width_px, response.meta.height_px), (4, 4));
+        assert!(response.render_time.is_some());
+        assert!(matches!(
+            bell_rx.recv_timeout(patience),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
 
-        let response = coordinator_rx
-            .try_recv()
-            .expect("the forwarder must relay the renderer response");
-        assert_eq!(
-            (response.meta.width_px, response.meta.height_px),
-            (4, 4),
-            "the forwarder must translate the renderer's response into a direct coordinator send"
-        );
+    struct PollFn<F>(F);
+    impl<F: FnMut() -> Step + Send> actor_scheduler::Run for PollFn<F> {
+        fn poll(&mut self) -> Step {
+            (self.0)()
+        }
     }
 
     #[test]
@@ -878,22 +856,6 @@ mod tests {
         }
     }
 
-    struct Never;
-    impl Actor<!, !, !> for Never {
-        fn handle_data(&mut self, msg: !) -> HandlerResult {
-            msg
-        }
-        fn handle_control(&mut self, msg: !) -> HandlerResult {
-            msg
-        }
-        fn handle_management(&mut self, msg: !) -> HandlerResult {
-            msg
-        }
-        fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
-            Ok(ActorStatus::Idle)
-        }
-    }
-
     /// Polls `sched` until it reports a `Shutdown` (`poll_once` returning `true`) or gives up —
     /// bounded so a regression fails fast with a clear message instead of hanging the suite.
     fn eventually_shuts_down<D, C, M, A: Actor<D, C, M>>(
@@ -913,14 +875,12 @@ mod tests {
     fn quit_shuts_down_the_driver_and_every_configured_handle() {
         let (driver, mut driver_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
         let (self_handle, mut self_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
-        let (forwarder, mut forwarder_sched) = ActorScheduler::<!, !, !>::new(1, 1);
 
         let mut engine = EngineHandler {
             driver,
             queue: Some(RunQueue::new(1, QueueThreads)),
             coordinator: None,
             self_handle: Some(self_handle),
-            renderer_forwarder: Some(forwarder),
             app_handle: None,
             core: EngineCore,
         };
@@ -936,10 +896,6 @@ mod tests {
         assert!(
             engine.queue.is_none(),
             "the run queue must be closed on Quit when configured"
-        );
-        assert!(
-            eventually_shuts_down(&mut forwarder_sched, &mut Never),
-            "the renderer forwarder must receive Shutdown on Quit when configured"
         );
         assert!(
             eventually_shuts_down(&mut self_sched, &mut NoopEngine),

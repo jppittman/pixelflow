@@ -48,7 +48,7 @@ fn main() {
     let color = moon(&x, &y, 1., &Rgba::rgb(0x251553));
     let program = compile_packed_for::<Rgba8>(&color, [64, 48]);
     let mut frame = Frame::<Rgba8>::new(64, 48);
-    Scene::Packed(program.frame()).render(&mut frame, 2);
+    Scene::Packed(program.frame()).render(&mut frame);
     assert_ne!(frame.as_slice()[0], frame.as_slice()[24 * 64 + 32]);
 }
 ```
@@ -161,7 +161,7 @@ let lattice = Lattice::frame(64, 48);
 let mut program = lattice.compile_scene(&color, [gain]).expect("compile scene");
 let mut frame = Frame::<PlatformPixel>::new(64, 48);
 for value in [0.25, 0.75] {
-    program.bind([value]).render(&mut frame, 2);
+    program.bind([value]).render(&mut frame);
 }
 ```
 

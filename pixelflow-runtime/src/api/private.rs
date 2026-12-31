@@ -102,20 +102,17 @@ impl From<DisplayEvent>
 /// The run queue bootstrap bundle, handed to the engine in one message by
 /// `EngineControl::GreenReady`.
 ///
-/// Carries the coordinator's input and the two handles needed for the shutdown cascade.
+/// Carries the coordinator's input and the queue, which the shutdown cascade closes.
 ///
 /// The renderer's own live handle is deliberately **not** here. `RendererHandle` is not
 /// `Clone`, and its lanes are single-producer SPSC, so it cannot be shared between the
 /// coordinator (which needs it continuously, for every render) and the engine (which would only
 /// ever touch it once, at shutdown) without breaking that invariant. The coordinator keeps sole
-/// ownership; the renderer's own scheduler halts gracefully once that handle drops with the
-/// run queue — the same disconnect-triggered shutdown the forwarder already relies on one hop
-/// downstream (`engine_troupe.rs`'s `RasterizerForwarder`).
+/// ownership, and the renderer leaves once that handle drops with the run queue.
 #[derive(Debug)]
 pub struct GreenReadyBundle {
     pub(crate) coordinator: actor_scheduler::GreenSender<crate::coordinator_node::CoordinatorData>,
     pub(crate) queue: actor_scheduler::RunQueue,
-    pub(crate) forwarder: Option<actor_scheduler::ActorHandle<!, !, !>>,
 }
 
 // Engine control message (low frequency, configuration/lifecycle)

@@ -25,7 +25,7 @@ pub(crate) struct EngineOut {
     /// coordinator makes it and owns the ports those decisions used to ride.
     pub(crate) coordinator: Option<CoordinatorData>,
     /// Run the shutdown cascade: the run queue (which holds the coordinator),
-    /// the renderer forwarder, app-drop, driver, self.
+    /// app-drop, driver, self.
     pub(crate) quit: bool,
 }
 
