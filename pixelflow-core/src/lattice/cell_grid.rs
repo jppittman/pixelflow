@@ -534,6 +534,35 @@ fn grid_channels<T: Copy>(
     })
 }
 
+/// Compute the atlas tiles that `rows` of a frame of a cell grid sample and
+/// that are not ready, on this thread. Every way of drawing a frame whose
+/// atlas is a [`TileTable`](crate::TileTable) calls this first. An atlas of
+/// values has nothing to compute.
+///
+/// `cell_px` is the height of a cell in the frame's pixels.
+///
+/// # Panics
+///
+/// Panics if a cell names a tile outside the table.
+pub fn fill_tiles(frame: &Manifold, rows: IndexRange, cell_px: f32) {
+    // The kernel's own rounding can move a sample this close to a boundary,
+    // relative to its position, into the cell on the other side.
+    const ROUNDING: f32 = 8.0 * f32::EPSILON;
+    let Some(table) = frame.tiles() else {
+        return;
+    };
+    let (width, cells) = frame
+        .snapshots()
+        .next()
+        .expect("a cell grid reads its cells");
+    let cell = |row: usize| (row as f32 + PIXEL_CENTER) / cell_px;
+    let first = (cell(rows.y0()) * (1.0 - ROUNDING)) as usize;
+    let last = (cell(rows.y0() + rows.rows() - 1) * (1.0 + ROUNDING)) as usize;
+    let end = cells.len().min((last + 1) * width);
+    let (cells, _) = cells[first * width..end].as_chunks::<CELL_STRIDE>();
+    table.fill(cells.iter().map(|cell| (cell[0], cell[1])));
+}
+
 /// The two blocks of memory a cell-grid program reads, identified so that
 /// composing many reads of one buffer still merges to one slot, and so binding
 /// can say which slot is which without inferring it from extents.

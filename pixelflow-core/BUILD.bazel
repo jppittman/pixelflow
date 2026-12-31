@@ -9,7 +9,6 @@ rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
-        "//actor-scheduler:actor_scheduler",
         "//pixelflow-codegen:pixelflow_codegen",
         "//pixelflow-ir:pixelflow_ir",
         "//pixelflow-search:pixelflow_search",

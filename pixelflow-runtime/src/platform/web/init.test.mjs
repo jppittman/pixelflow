@@ -37,6 +37,34 @@ test("invalid ceilings and unsupported messages fail before allocation", () => {
     assert.throws(() => port.start(2, 2), /below initial/);
 });
 
+// (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
+// (func (export "dispatch") (result i32) (drop (call $spawn (i32.const 0))) (i32.const 0))
+const spawnThenFinish = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x0a, 0x02, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f,
+    0x02, 0x15, 0x01, 0x04, ...Buffer.from("wasi"), 0x0c, ...Buffer.from("thread-spawn"), 0x00, 0x00,
+    0x03, 0x02, 0x01, 0x01,
+    0x07, 0x0c, 0x01, 0x08, ...Buffer.from("dispatch"), 0x00, 0x01,
+    0x0a, 0x0b, 0x01, 0x09, 0x00, 0x41, 0x00, 0x10, 0x00, 0x1a, 0x41, 0x00, 0x0b,
+]);
+
+test("the engine is over when its main actor is, whatever its workers do", async t => {
+    let running = 0;
+    // A run queue's worker: it starts and never returns.
+    globalThis.Worker = class {
+        postMessage() { running++; }
+        terminate() { running--; }
+    };
+    globalThis.crossOriginIsolated = true;
+    t.after(() => {
+        delete globalThis.Worker;
+        delete globalThis.crossOriginIsolated;
+    });
+    const {workers} = await runShared(new WebAssembly.Module(spawnThenFinish));
+    assert.equal(workers, 1);
+    assert.equal(running, 0);
+});
+
 test("a queued worker wake after cancellation cannot reach the closed actor", async t => {
     const controller = new AbortController();
     const previous = {Worker: globalThis.Worker, isolated: globalThis.crossOriginIsolated};

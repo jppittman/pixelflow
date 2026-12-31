@@ -39,7 +39,7 @@ pub(crate) fn bind(
 
 fn render(scene: &Scene, size: [u32; 2]) -> Vec<PlatformPixel> {
     let mut frame = Frame::new(size[0], size[1]);
-    scene.render(&mut frame, 2);
+    scene.render(&mut frame);
     frame.as_slice().to_vec()
 }
 

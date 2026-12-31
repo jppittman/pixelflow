@@ -1,16 +1,16 @@
-use crate::ansi::{AnsiBatch, AnsiCommand, AnsiSink};
+use crate::ansi::{AnsiCommand, AnsiSink};
 use crate::color::Color;
-use crate::config::Config;
+use crate::config::{ColorScheme, Config};
 use crate::glyph::Glyph;
 use crate::io::Resize;
 use crate::io::event_monitor_actor::{PtyWriterHandle, WriterControl};
-use crate::io::traits::PtySender;
-use crate::messages::TerminalData;
+use crate::messages::{TerminalAppHandle, TerminalData};
 use crate::term::action::{Selection, SelectionReport};
 use crate::term::{EmulatorAction, EmulatorInput, TerminalEmulator, UserInputAction};
+use actor_scheduler::spsc::{SpscReceiver, spsc_channel};
 use actor_scheduler::{
-    Actor, ActorBuilder, ActorHandle, ActorStatus, HandlerError, HandlerResult, Message, SendError,
-    SystemStatus,
+    Handler, HandlerError, MailboxBuilder, Message, RunQueue, SchedulerParams, Seat, Stateful,
+    TrySendError,
 };
 use pixelflow_core::{CellGridMetrics, CellGridShape, GridCell};
 use pixelflow_graphics::render::cell_grid::{CellGridTables, CellGridView};
@@ -18,18 +18,9 @@ use pixelflow_graphics::render::scene::{Scene, constant_platform_scene};
 use pixelflow_runtime::display::messages::{FrameTarget, Generation};
 use pixelflow_runtime::geometry::{LogicalPoint, PhysicalSize};
 
-/// Adapter to send PTY commands to TerminalApp actor.
-pub struct TerminalAppSender {
-    handle: ActorHandle<TerminalData, EngineEventControl, EngineEventManagement>,
-}
+mod effects;
 
-impl TerminalAppSender {
-    pub fn new(
-        handle: ActorHandle<TerminalData, EngineEventControl, EngineEventManagement>,
-    ) -> Self {
-        Self { handle }
-    }
-}
+use effects::{AppWiring, Effect, Effects};
 
 /// Feeds a PTY batch to the emulator: text as runs, commands one at a time,
 /// keeping every action the commands ask for so none is lost.
@@ -50,27 +41,13 @@ impl AnsiSink for EmulatorSink<'_> {
     }
 }
 
-impl PtySender for TerminalAppSender {
-    fn send(&self, batch: AnsiBatch) -> Result<(), anyhow::Error> {
-        self.handle
-            .send(Message::Data(TerminalData::Pty(batch)))
-            .map_err(|e| anyhow::anyhow!("Failed to send PTY data to app: {}", e))
-    }
-
-    fn send_child_exited(&self) -> Result<(), anyhow::Error> {
-        self.handle
-            .send(Message::Data(TerminalData::ChildExited))
-            .map_err(|e| anyhow::anyhow!("Failed to send child exit to app: {}", e))
-    }
-}
-
 use pixelflow_graphics::fonts::GlyphAtlas;
 use pixelflow_graphics::fonts::loader::{LoadedFont, MmapSource};
 use pixelflow_runtime::api::private::EngineData;
 use pixelflow_runtime::api::public::EngineHandle;
 use pixelflow_runtime::api::public::{AppData, AppManagement};
 use pixelflow_runtime::input::MouseButton;
-use pixelflow_runtime::{EngineEventControl, EngineEventData, EngineEventManagement};
+use pixelflow_runtime::{EngineEvent, EngineEventControl, EngineEventData, EngineEventManagement};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -124,24 +101,30 @@ fn find_font_path() -> std::path::PathBuf {
     workspace_path
 }
 
-/// Terminal application implementing Actor trait.
-///
-/// Receives engine events (frame requests, input) and responds with rendered
-/// terminal content via the engine handle.
+/// How many messages each producer can have waiting in the terminal's data lane.
+const DATA_CAPACITY: usize = 128;
+
+/// How many data messages the terminal takes before it looks for a key press again.
+const DATA_BURST: usize = 10;
+
+/// The terminal's rules, which no message changes. What a message does change
+/// is the [`TerminalApp`] that comes with it.
+struct TerminalActor {
+    config: Config,
+}
+
+/// The state of the terminal: its screen, and what it needs to draw it.
 pub struct TerminalApp {
     pub emulator: TerminalEmulator,
-    pty_writer: PtyWriterHandle,
-    config: Config,
-    engine_tx: EngineHandle,
-    /// Whether the terminal is still running or has begun to close.
-    life: Life,
+    /// The default colors, which blank cells and the border are drawn in.
+    colors: ColorScheme,
     /// Memory-mapped font file.
     loaded_font: Arc<LoadedFont<MmapSource>>,
-    /// Baked glyph coverage tiles, gathered by the scene kernel.
+    /// The slot of each character in the coverage table the scene samples.
     atlas: GlyphAtlas,
     /// Monotonic counter incremented whenever `atlas` is rebuilt (font size or
-    /// display density change). `GlyphAtlas::grow` preserves existing slot
-    /// coordinates and therefore does not bump this generation.
+    /// display density change). An atlas that grows keeps the coordinates of
+    /// its slots, so growth does not bump this generation.
     atlas_generation: u64,
     /// Persistent packed cell buffer patched in place for dirty rows via
     /// copy-on-write (`Arc::make_mut`).
@@ -158,6 +141,10 @@ pub struct TerminalApp {
     /// the last frame, which only exists once this is true; before that, the
     /// solid background is the only honest thing to show.
     has_presented: bool,
+    /// What the current message has asked of the engine and the PTY writer.
+    effects: Effects,
+    /// Returns the word that held the last message's effects, emptied.
+    emptied: SpscReceiver<Effects>,
     /// Currently pressed mouse button, tracked for motion reporting.
     /// Set on MouseClick, cleared on MouseRelease.
     pressed_mouse_button: Option<pixelflow_runtime::input::MouseButton>,
@@ -173,7 +160,7 @@ pub struct TerminalApp {
     clipboard_reads: VecDeque<(Selection, ClipboardRead)>,
     /// Device pixels per point of the current display (backing scale).
     /// The scene stays in point space; this is only a density hint for the
-    /// glyph cache so bakes match the platform's sample lattice.
+    /// atlas so its tiles match the platform's sample lattice.
     density: f32,
     /// The actual render target in device pixels, separate from logical cell layout.
     frame_px: PhysicalSize,
@@ -182,8 +169,8 @@ pub struct TerminalApp {
 
 /// Persistent packed cell buffer reused across incremental frames via
 /// copy-on-write (`Arc::make_mut`). Valid while the grid dimensions and
-/// atlas generation match; `GlyphAtlas::grow` keeps existing slot origins
-/// valid and does not invalidate it.
+/// atlas generation match. An atlas that grows keeps the origins of its
+/// slots, so growth does not invalidate it.
 struct CachedCellBuffer {
     cells: Arc<Vec<f32>>,
     cols: usize,
@@ -226,17 +213,6 @@ impl RowPacker<'_> {
     }
 }
 
-/// Where the terminal is in its life, which decides what a failed send means.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Life {
-    /// The engine and the PTY writer are both expected to be there.
-    Running,
-    /// A quit was asked for, a close was announced, or the engine was found
-    /// shut down. The PTY writer has been told to stop, so finding either
-    /// destination gone is the expected end, not a loss.
-    Closing,
-}
-
 /// What a selection read is for.
 enum ClipboardRead {
     /// Paste the content into the program.
@@ -260,84 +236,16 @@ pub struct TerminalAppParams {
 }
 
 impl TerminalApp {
+    /// End a message: the state for the next one, and what this one asks for.
+    fn finish(mut self: Box<Self>) -> (Box<Self>, Effects) {
+        let empty = self.emptied.try_recv().unwrap_or_default();
+        let effects = std::mem::replace(&mut self.effects, empty);
+        (self, effects)
+    }
+
     /// Send bytes to the shell via the PTY writer's data lane.
     fn write_pty(&mut self, bytes: Vec<u8>) {
-        let sent = self.pty_writer.send(Message::Data(bytes));
-        self.sent_to_writer("input", sent);
-    }
-
-    /// Judges a send to the PTY writer.
-    ///
-    /// Two things stop the writer in order: this app, on closing, and `main`,
-    /// which drops the PTY troupe once the engine troupe has returned. The
-    /// second can happen while this app is still in a handler, before it has
-    /// read its `CloseRequested`. The engine is always gone by then, so with
-    /// the writer missing, whether the engine is there tells a shutdown from
-    /// a loss. Asking it to quit is the question.
-    ///
-    /// # Panics
-    ///
-    /// When the lane timed out, or the writer is gone while the engine still
-    /// runs: either way the shell missed something it was sent.
-    fn sent_to_writer(&mut self, what: &str, sent: Result<(), SendError>) {
-        match (sent, self.life) {
-            (Ok(()), _) => {}
-            (Err(SendError::Disconnected), Life::Closing) => {
-                log::debug!("Terminal is closing; {what} for the PTY writer had nowhere to go");
-            }
-            (Err(e @ SendError::Disconnected), Life::Running) => {
-                let quit = self
-                    .engine_tx
-                    .send(Message::Management(AppManagement::Quit));
-                let engine_runs = self.sent_to_engine("Quit", quit);
-                assert!(
-                    !engine_runs,
-                    "Failed to send {what} to the PTY writer while the engine runs: {e}"
-                );
-            }
-            (Err(e @ SendError::Timeout), _) => {
-                panic!("Failed to send {what} to the PTY writer: {e}")
-            }
-        }
-    }
-
-    /// Judges a send to the engine, answering whether it was delivered.
-    ///
-    /// A disconnected engine has shut down in order (one that failed would
-    /// have stopped the process), and it may do so before its
-    /// `CloseRequested` is handled here. So that is how this terminal learns
-    /// it is closing, and what was sent had no window left to go to.
-    ///
-    /// # Panics
-    ///
-    /// When the lane timed out: the engine is there and did not take it.
-    fn sent_to_engine(&mut self, what: &str, sent: Result<(), SendError>) -> bool {
-        match sent {
-            Ok(()) => true,
-            Err(SendError::Disconnected) => {
-                log::info!("Engine has shut down; {what} had no window to go to");
-                self.close();
-                false
-            }
-            Err(e @ SendError::Timeout) => panic!("Failed to send {what} to the engine: {e}"),
-        }
-    }
-
-    /// Enters [`Life::Closing`], once: stops the PTY writer so no further
-    /// writes race the teardown. The PTY master closes when the process
-    /// exits, which delivers SIGHUP to the child shell.
-    fn close(&mut self) {
-        if self.life == Life::Closing {
-            return;
-        }
-        self.life = Life::Closing;
-        log::info!("[TERM] Closing; shutting down PTY writer");
-        match self.pty_writer.send(Message::Shutdown) {
-            Ok(()) => {}
-            // Already stopped (the process is exiting), which is all this asks.
-            Err(SendError::Disconnected) => log::debug!("PTY writer had already stopped"),
-            Err(e @ SendError::Timeout) => panic!("Failed to shut down the PTY writer: {e}"),
-        }
+        self.effects.push_back(Effect::Writer(Message::Data(bytes)));
     }
 
     /// Reports a mouse event to the program, in whatever encoding it asked for.
@@ -358,92 +266,35 @@ impl TerminalApp {
         }
     }
 
-    /// Hands a user action to the emulator and carries out what it asks for.
-    fn interpret_user_input(&mut self, input: UserInputAction) {
-        if let Some(action) = self.emulator.interpret_input(EmulatorInput::User(input)) {
-            self.perform(action);
-        }
-    }
-
-    /// Carries out what the emulator asked of the world outside it.
-    fn perform(&mut self, action: EmulatorAction) {
-        match action {
-            EmulatorAction::WritePty(bytes) => self.write_pty(bytes),
-            EmulatorAction::ResizePty { cols, rows } => self.resize_pty(cols, rows),
-            EmulatorAction::RequestRedraw => self.send_frame(),
-            EmulatorAction::Quit => self.request_quit(),
-            EmulatorAction::SetTitle(title) => self.request_engine(AppManagement::SetTitle(title)),
-            EmulatorAction::RingBell => self.request_engine(AppManagement::Bell),
-            EmulatorAction::Copy { selection, text } => {
-                self.request_engine(AppManagement::Copy { selection, text })
-            }
-            // The text comes back as `EngineEventManagement::Paste`.
-            EmulatorAction::RequestClipboardContent(selection) => {
-                self.read_selection(selection, ClipboardRead::Paste)
-            }
-            EmulatorAction::ReportSelection { selection, report } => {
-                if !self.config.behavior.allow_clipboard_read {
-                    log::debug!("OSC 52: clipboard reads are disabled; not answering");
-                    return;
-                }
-                self.read_selection(selection, ClipboardRead::Report(report))
-            }
-            EmulatorAction::ToggleFullscreen => {
-                self.request_engine(AppManagement::ToggleFullscreen)
-            }
-        }
-    }
-
     /// Asks the engine for a selection's content, remembering what it is for.
     fn read_selection(&mut self, selection: Selection, purpose: ClipboardRead) {
         self.clipboard_reads.push_back((selection, purpose));
         self.request_engine(AppManagement::RequestPaste(selection));
     }
 
-    /// Delivers a selection's content to the read that asked for it. Content
-    /// nothing asked for is a paste.
-    fn selection_read(&mut self, selection: Selection, text: String) {
-        let purpose = self
-            .clipboard_reads
-            .iter()
-            .position(|(asked, _)| *asked == selection)
-            .and_then(|index| self.clipboard_reads.remove(index))
-            .map(|(_, purpose)| purpose);
-        match purpose {
-            Some(ClipboardRead::Report(report)) => self.write_pty(report.reply(&text)),
-            Some(ClipboardRead::Paste) | None if text.is_empty() => {}
-            Some(ClipboardRead::Paste) | None => {
-                self.interpret_user_input(UserInputAction::PasteText(text))
-            }
-        }
-    }
-
     /// Asks the engine for something the terminal cannot do itself.
     fn request_engine(&mut self, request: AppManagement) {
-        let sent = self.engine_tx.send(Message::Management(request));
-        self.sent_to_engine("a request", sent);
+        self.effects
+            .push_back(Effect::Engine(Message::Management(request)));
     }
 
-    /// Shuts the application down: asks the engine to quit and begins closing.
-    /// An engine that is already gone has quit, which is what was wanted; one
-    /// that is there and does not take the request stops the terminal.
+    /// Shuts the application down: asks the engine to quit and the PTY writer to stop.
     fn request_quit(&mut self) {
-        let sent = self
-            .engine_tx
-            .send(Message::Management(AppManagement::Quit));
-        self.sent_to_engine("Quit", sent);
+        self.request_engine(AppManagement::Quit);
         self.close();
+    }
+
+    /// Stops the PTY writer. It owns the PTY, so that hangs up the child shell.
+    fn close(&mut self) {
+        self.effects.push_back(Effect::Writer(Message::Shutdown));
     }
 
     /// Resize the PTY via the writer's control lane (preempts queued writes).
     fn resize_pty(&mut self, cols: u16, rows: u16) {
-        let sent = self
-            .pty_writer
-            .send(Message::Control(WriterControl::Resize(Resize {
-                cols,
-                rows,
-            })));
-        self.sent_to_writer("a resize", sent);
+        self.effects
+            .push_back(Effect::Writer(Message::Control(WriterControl::Resize(
+                Resize { cols, rows },
+            ))));
     }
 
     /// Creates a headless `TerminalApp` for benchmarks in `core-term/benches/`.
@@ -454,31 +305,10 @@ impl TerminalApp {
         config: Config,
         font_path: std::path::PathBuf,
     ) -> Self {
-        let (pty_writer, _writer_rx) = actor_scheduler::ActorScheduler::<
-            Vec<u8>,
-            WriterControl,
-            crate::io::event_monitor_actor::WriterManagement,
-        >::new(64, 128);
-        let mut engine_builder = actor_scheduler::ActorBuilder::<
-            EngineData,
-            pixelflow_runtime::api::private::EngineControl,
-            AppManagement,
-        >::new(10, None);
-        let engine_tx = engine_builder.add_producer();
-        let _engine_scheduler =
-            engine_builder.build_with_burst(10, actor_scheduler::ShutdownMode::default());
-        Self::new_registered(TerminalAppParamsRegistered {
-            emulator,
-            pty_writer,
-            config,
-            engine_tx: EngineHandle::new_for_test(engine_tx),
-            font_path,
-        })
+        Self::new(emulator, &config, font_path)
     }
 
-    /// Creates a new terminal app (internal - use spawn_terminal_app instead).
-    fn new_registered(params: TerminalAppParamsRegistered) -> Self {
-        let font_path = params.font_path;
+    fn new(emulator: TerminalEmulator, config: &Config, font_path: std::path::PathBuf) -> Self {
         let source = MmapSource::open(&font_path).unwrap_or_else(|e| {
             panic!("Failed to open font file at {}: {}", font_path.display(), e)
         });
@@ -508,18 +338,17 @@ impl TerminalApp {
             )
         }));
 
-        // Bake the ASCII set into the atlas. Density 1.0 until the platform
-        // reports the real backing scale via WindowCreated.
-        let cell_height = params.config.appearance.cell_height_px as f32;
+        // The terminal has no turn yet, so this thread can afford to compute the ASCII
+        // tiles. Density 1.0 until the platform reports the real backing scale
+        // via WindowCreated.
+        let cell_height = config.appearance.cell_height_px as f32;
         let mut atlas = GlyphAtlas::new(cell_height, 1.0, ATLAS_CAPACITY);
         atlas.warm(&loaded_font.font(), ' '..='~');
+        let (_unwired, emptied) = spsc_channel(1);
 
         Self {
-            emulator: params.emulator,
-            pty_writer: params.pty_writer,
-            config: params.config,
-            engine_tx: params.engine_tx,
-            life: Life::Running,
+            emulator,
+            colors: config.colors.clone(),
             loaded_font,
             atlas,
             atlas_generation: 0,
@@ -529,6 +358,8 @@ impl TerminalApp {
             has_presented: false,
             frame_px: PhysicalSize::default(),
             last_drawable: Generation::NONE,
+            effects: Effects::new(),
+            emptied,
             pressed_mouse_button: None,
             last_mouse_cell: None,
             pty_actions: Vec::new(),
@@ -549,18 +380,18 @@ impl TerminalApp {
         self.density = scale as f32;
     }
 
-    /// Rebuild the atlas when its bake parameters no longer match the cell
+    /// Start a new atlas when the old one's parameters no longer match the cell
     /// geometry the emulator is actually using — first frame after a density
     /// change, or a snapshot cell height that differs from the config the
     /// startup atlas was sized from. The atlas is bound to one (font, size,
     /// density); following the snapshot here is what keeps that binding
-    /// honest.
+    /// honest. The frame that draws a tile computes it, so nothing is sampled
+    /// here.
     fn ensure_atlas(&mut self, cell_height: f32) {
         if self.atlas.size_pt() == cell_height && self.atlas.density() == self.density {
             return;
         }
         self.atlas = GlyphAtlas::new(cell_height, self.density, ATLAS_CAPACITY);
-        self.atlas.warm(&self.loaded_font.font(), ' '..='~');
         self.atlas_generation += 1;
     }
 
@@ -572,7 +403,7 @@ impl TerminalApp {
     /// A solid `rgba` over the whole frame, compiled once per frame size.
     ///
     /// `None` when no window has been sized yet: there is nothing to present
-    /// into, so the engine is answered with [`AppData::Skipped`].
+    /// into.
     fn background_scene(&mut self, rgba: [f32; 4]) -> Option<Scene> {
         let frame = self.device_frame()?;
         let hit = self.background.as_ref().filter(|(at, _)| *at == frame);
@@ -591,14 +422,14 @@ impl TerminalApp {
     /// (font size, display scale, tile size) rewrites the uniform block and
     /// keeps the program, so only a window resize or an atlas growth is a
     /// recompile — four channel kernels, sized independently of the grid.
-    /// `None` means nothing has changed since the last frame and the engine
-    /// should be answered with [`AppData::Skipped`] rather than a scene.
+    /// `None` means nothing has changed since the last frame. An engine that
+    /// asked for one is answered with [`AppData::Skipped`] rather than a scene.
     pub fn build_scene(&mut self) -> Option<Scene> {
         self.scene_for(self.last_drawable)
     }
 
     fn scene_for(&mut self, generation: Generation) -> Option<Scene> {
-        let (dbg_r, dbg_g, dbg_b, dbg_a) = self.config.colors.background.to_f32_rgba();
+        let (dbg_r, dbg_g, dbg_b, dbg_a) = self.colors.background.to_f32_rgba();
 
         // Get terminal snapshot
         let snapshot = match self.emulator.get_render_snapshot() {
@@ -674,11 +505,11 @@ impl TerminalApp {
         }
 
         // Precompute default colors once before the row loop.
-        let (dfg_r, dfg_g, dfg_b, _) = self.config.colors.foreground.to_f32_rgba();
+        let (dfg_r, dfg_g, dfg_b, _) = self.colors.foreground.to_f32_rgba();
         let default_fg_rgb = [dfg_r, dfg_g, dfg_b];
         let default_bg_rgb = [dbg_r, dbg_g, dbg_b];
 
-        // Fill or patch the cell buffer FIRST: baking a previously unseen
+        // Fill or patch the cell buffer FIRST: a slot for a previously unseen
         // glyph may grow the atlas, and the program must be compiled against
         // the atlas extents the frame actually binds.
         let font = self.loaded_font.font();
@@ -729,11 +560,18 @@ impl TerminalApp {
                     border,
                     CellGridTables {
                         cells: Arc::clone(&cache.cells),
-                        atlas: self.atlas.buffer(),
+                        atlas: self.atlas.table().into(),
                     },
                 )
                 .into(),
         )
+    }
+
+    /// Send a frame the engine did not ask for, if there is a new one to show.
+    fn send_frame(&mut self) {
+        if let Some(scene) = self.build_scene() {
+            self.deliver_frame(AppData::RenderSurface(scene));
+        }
     }
 
     /// Answer the engine's frame request.
@@ -741,13 +579,6 @@ impl TerminalApp {
     /// Either with a scene, or — when nothing has changed — with
     /// [`AppData::Skipped`], which returns the vsync token without waking the
     /// coordinator. An idle terminal can skip repeated frames.
-    fn send_frame(&mut self) {
-        let data = self
-            .build_scene()
-            .map_or(AppData::Skipped, AppData::RenderSurface);
-        self.deliver_frame(data);
-    }
-
     fn answer_frame(&mut self, target: FrameTarget) {
         let surface = target.surface;
         let extent = surface.physical;
@@ -773,49 +604,94 @@ impl TerminalApp {
             AppData::RenderSurface(_) => Some(self.last_drawable),
             AppData::Skipped => None,
         };
-        let sent = self
-            .engine_tx
-            .send(Message::Data(EngineData::FromApp(data)));
-        // Only a delivered scene counts: synchronized output holds "the last
-        // frame", which must mean one that actually reached the engine.
-        if !self.sent_to_engine("a frame", sent) {
-            return;
-        }
         if let Some(generation) = generation {
             self.has_presented = true;
             self.last_drawable = generation;
         }
+        self.effects
+            .push_back(Effect::Engine(Message::Data(EngineData::FromApp(data))));
     }
 }
 
-impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for TerminalApp {
-    fn handle_data(&mut self, data: TerminalData) -> HandlerResult {
+impl TerminalActor {
+    /// Hands a user action to the emulator and carries out what it asks for.
+    fn interpret_user_input(&self, app: &mut TerminalApp, input: UserInputAction) {
+        if let Some(action) = app.emulator.interpret_input(EmulatorInput::User(input)) {
+            self.perform(app, action);
+        }
+    }
+
+    /// Carries out what the emulator asked of the world outside it.
+    fn perform(&self, app: &mut TerminalApp, action: EmulatorAction) {
+        match action {
+            EmulatorAction::WritePty(bytes) => app.write_pty(bytes),
+            EmulatorAction::ResizePty { cols, rows } => app.resize_pty(cols, rows),
+            EmulatorAction::RequestRedraw => app.send_frame(),
+            EmulatorAction::Quit => app.request_quit(),
+            EmulatorAction::SetTitle(title) => app.request_engine(AppManagement::SetTitle(title)),
+            EmulatorAction::RingBell => app.request_engine(AppManagement::Bell),
+            EmulatorAction::Copy { selection, text } => {
+                app.request_engine(AppManagement::Copy { selection, text })
+            }
+            // The text comes back as `EngineEventManagement::Paste`.
+            EmulatorAction::RequestClipboardContent(selection) => {
+                app.read_selection(selection, ClipboardRead::Paste)
+            }
+            EmulatorAction::ReportSelection { selection, report } => {
+                if !self.config.behavior.allow_clipboard_read {
+                    log::debug!("OSC 52: clipboard reads are disabled; not answering");
+                    return;
+                }
+                app.read_selection(selection, ClipboardRead::Report(report))
+            }
+            EmulatorAction::ToggleFullscreen => app.request_engine(AppManagement::ToggleFullscreen),
+        }
+    }
+
+    /// Delivers a selection's content to the read that asked for it. Content
+    /// nothing asked for is a paste.
+    fn selection_read(&self, app: &mut TerminalApp, (selection, text): (Selection, String)) {
+        let purpose = app
+            .clipboard_reads
+            .iter()
+            .position(|(asked, _)| *asked == selection)
+            .and_then(|index| app.clipboard_reads.remove(index))
+            .map(|(_, purpose)| purpose);
+        match purpose {
+            Some(ClipboardRead::Report(report)) => app.write_pty(report.reply(&text)),
+            Some(ClipboardRead::Paste) | None if text.is_empty() => {}
+            Some(ClipboardRead::Paste) | None => {
+                self.interpret_user_input(app, UserInputAction::PasteText(text))
+            }
+        }
+    }
+
+    fn on_data(&self, app: &mut TerminalApp, data: TerminalData) {
         match data {
             TerminalData::Engine(EngineEventData::RequestFrame { target, .. }) => {
-                self.answer_frame(target);
+                app.answer_frame(target);
             }
             TerminalData::Pty(mut batch) => {
                 // Drawing is left to the next vsync frame request; only the
                 // actions (replies to the shell, title, bell, ...) run now.
-                let mut actions = std::mem::take(&mut self.pty_actions);
+                let mut actions = std::mem::take(&mut app.pty_actions);
                 batch.drain_into(&mut EmulatorSink {
-                    emulator: &mut self.emulator,
+                    emulator: &mut app.emulator,
                     actions: &mut actions,
                 });
                 for action in actions.drain(..) {
-                    self.perform(action);
+                    self.perform(app, action);
                 }
-                self.pty_actions = actions;
+                app.pty_actions = actions;
             }
             TerminalData::ChildExited => {
                 log::info!("PTY child exited, shutting down");
-                self.request_quit();
+                app.request_quit();
             }
         }
-        Ok(())
     }
 
-    fn handle_control(&mut self, ctrl: EngineEventControl) -> HandlerResult {
+    fn on_control(&self, app: &mut TerminalApp, ctrl: EngineEventControl) {
         match ctrl {
             EngineEventControl::WindowCreated {
                 id,
@@ -832,24 +708,24 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
                     physical.height,
                     scale
                 );
-                self.set_density(scale);
-                self.frame_px = physical;
+                app.set_density(scale);
+                app.frame_px = physical;
 
                 // Window is now ready - send initial frame to start VSync loop
-                self.send_frame();
+                app.send_frame();
             }
             EngineEventControl::Resized {
                 id: _,
                 logical,
                 physical,
             } => {
-                self.frame_px = physical;
+                app.frame_px = physical;
                 use crate::term::{ControlEvent, EmulatorInput};
 
                 let input = EmulatorInput::Control(ControlEvent::Resize { size: logical });
 
-                if let Some(action) = self.emulator.interpret_input(input) {
-                    self.perform(action);
+                if let Some(action) = app.emulator.interpret_input(input) {
+                    self.perform(app, action);
                 }
 
                 // PTY layout is ordered. Scene compilation waits for display demand.
@@ -857,21 +733,20 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
             EngineEventControl::CloseRequested => {
                 // The engine is already running its shutdown cascade (vsync,
                 // rasterizer, driver, itself). Our job is local cleanup.
-                self.close();
+                app.close();
             }
             EngineEventControl::ScaleChanged { id, scale } => {
                 // The scene stays in point space (grid, cell metrics, mouse
                 // math are all unchanged); only the glyph cache cares, since
                 // its baked lattices must match the new sample density.
                 log::info!("[TERM] Scale changed: id={}, scale={}", id.0, scale);
-                self.set_density(scale);
-                self.send_frame();
+                app.set_density(scale);
+                app.send_frame();
             }
         }
-        Ok(())
     }
 
-    fn handle_management(&mut self, mgmt: EngineEventManagement) -> HandlerResult {
+    fn on_management(&self, app: &mut TerminalApp, mgmt: EngineEventManagement) {
         match mgmt {
             EngineEventManagement::KeyDown { key, mods, text } => {
                 // A bound chord is the terminal's own command; anything else
@@ -882,61 +757,61 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
                         modifiers: mods,
                         text: text.map(std::borrow::Cow::Owned),
                     });
-                self.interpret_user_input(input);
+                self.interpret_user_input(app, input);
             }
             EngineEventManagement::MouseClick { button, position } => {
-                self.pressed_mouse_button = Some(button);
-                if self.emulator.is_mouse_tracking_active() {
-                    self.report_mouse(position, crate::term::MouseEventKind::Press(button));
-                    return Ok(());
+                app.pressed_mouse_button = Some(button);
+                if app.emulator.is_mouse_tracking_active() {
+                    app.report_mouse(position, crate::term::MouseEventKind::Press(button));
+                    return;
                 }
                 match button {
                     MouseButton::Left => {
-                        self.interpret_user_input(UserInputAction::StartSelection { position })
+                        self.interpret_user_input(app, UserInputAction::StartSelection { position })
                     }
                     MouseButton::Middle => {
-                        self.interpret_user_input(UserInputAction::RequestPrimaryPaste)
+                        self.interpret_user_input(app, UserInputAction::RequestPrimaryPaste)
                     }
                     _ => {}
                 }
             }
             EngineEventManagement::MouseRelease { button, position } => {
-                self.pressed_mouse_button = None;
-                if self.emulator.is_mouse_tracking_active() {
-                    self.report_mouse(position, crate::term::MouseEventKind::Release(button));
-                    return Ok(());
+                app.pressed_mouse_button = None;
+                if app.emulator.is_mouse_tracking_active() {
+                    app.report_mouse(position, crate::term::MouseEventKind::Release(button));
+                    return;
                 }
                 if button == MouseButton::Left {
-                    self.interpret_user_input(UserInputAction::ApplySelectionClear);
+                    self.interpret_user_input(app, UserInputAction::ApplySelectionClear);
                 }
             }
             EngineEventManagement::MouseMove { position, mods: _ } => {
                 // any-event mode (1003) reports all motion; button-event mode
                 // (1002) only motion while a button is held.
-                if self.emulator.reports_all_motion() {
-                    self.report_mouse(
+                if app.emulator.reports_all_motion() {
+                    app.report_mouse(
                         position,
-                        crate::term::MouseEventKind::Motion(self.pressed_mouse_button),
+                        crate::term::MouseEventKind::Motion(app.pressed_mouse_button),
                     );
-                    return Ok(());
+                    return;
                 }
-                if self.emulator.reports_button_motion() {
-                    if let Some(button) = self.pressed_mouse_button {
-                        self.report_mouse(
+                if app.emulator.reports_button_motion() {
+                    if let Some(button) = app.pressed_mouse_button {
+                        app.report_mouse(
                             position,
                             crate::term::MouseEventKind::Motion(Some(button)),
                         );
                     } else {
-                        self.last_mouse_cell = None;
+                        app.last_mouse_cell = None;
                     }
-                    return Ok(());
+                    return;
                 }
-                self.last_mouse_cell = None;
-                if self.emulator.is_mouse_tracking_active() {
-                    return Ok(());
+                app.last_mouse_cell = None;
+                if app.emulator.is_mouse_tracking_active() {
+                    return;
                 }
-                if self.pressed_mouse_button == Some(MouseButton::Left) {
-                    self.interpret_user_input(UserInputAction::ExtendSelection { position });
+                if app.pressed_mouse_button == Some(MouseButton::Left) {
+                    self.interpret_user_input(app, UserInputAction::ExtendSelection { position });
                 }
             }
             EngineEventManagement::MouseScroll {
@@ -947,103 +822,139 @@ impl Actor<TerminalData, EngineEventControl, EngineEventManagement> for Terminal
             } => {
                 log::trace!("Mouse scroll: delta dy={}", dy);
                 // When mouse tracking is active, report scroll as button press events
-                if self.emulator.is_mouse_tracking_active() && dy != 0.0 {
-                    let (col, row) = self.emulator.cell_at(position);
+                if app.emulator.is_mouse_tracking_active() && dy != 0.0 {
+                    let (col, row) = app.emulator.cell_at(position);
                     let kind = if dy < 0.0 {
                         crate::term::MouseEventKind::ScrollUp
                     } else {
                         crate::term::MouseEventKind::ScrollDown
                     };
-                    if let Some(bytes) = self
+                    if let Some(bytes) = app
                         .emulator
                         .encode_mouse_event(crate::term::MouseEncodingParams { col, row, kind })
                     {
-                        self.write_pty(bytes);
+                        app.write_pty(bytes);
                     }
                 } else {
                     // Scrollback navigation: negative dy scrolls up (into history),
                     // positive dy scrolls down (toward live screen)
                     let scroll_lines = -(dy as i32) * SCROLL_LINES_PER_UNIT;
-                    if self.emulator.scroll_viewport(scroll_lines) {
+                    if app.emulator.scroll_viewport(scroll_lines) {
                         // Viewport changed, send frame immediately for responsive scrolling
-                        self.send_frame();
+                        app.send_frame();
                     }
                 }
             }
             EngineEventManagement::FocusGained => {
-                self.interpret_user_input(UserInputAction::FocusGained);
+                self.interpret_user_input(app, UserInputAction::FocusGained);
             }
             EngineEventManagement::FocusLost => {
-                self.interpret_user_input(UserInputAction::FocusLost);
+                self.interpret_user_input(app, UserInputAction::FocusLost);
             }
             EngineEventManagement::Paste { selection, text } => {
-                self.selection_read(selection, text);
+                self.selection_read(app, (selection, text));
             }
             // The terminal opens no audio sink, so it never asks.
             EngineEventManagement::AudioDevices(_) => {}
         }
-        Ok(())
-    }
-
-    fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
-        // No polling needed - PTY data comes in via handle_data
-        Ok(ActorStatus::Idle)
     }
 }
 
-/// Handles returned by [`spawn_terminal_app`]: a keep-alive handle for the
-/// caller, handles for the PTY parser and reader sinks, and the app thread's
-/// join handle.
-pub type TerminalAppHandles = (
-    actor_scheduler::ActorHandle<TerminalData, EngineEventControl, EngineEventManagement>,
-    actor_scheduler::ActorHandle<TerminalData, EngineEventControl, EngineEventManagement>,
-    actor_scheduler::ActorHandle<TerminalData, EngineEventControl, EngineEventManagement>,
-    std::thread::JoinHandle<()>,
-);
+impl
+    Handler<
+        (Box<TerminalApp>, TerminalData),
+        (Box<TerminalApp>, EngineEventControl),
+        (Box<TerminalApp>, EngineEventManagement),
+    > for TerminalActor
+{
+    type Out = (Box<TerminalApp>, Effects);
 
-/// Creates terminal app and spawns it in a thread.
-///
-/// This function handles registration atomically:
-/// 1. Creates the app actor's channel
-/// 2. Registers the app with the engine (sends RegisterApp + CreateWindow)
-/// 3. Spawns the app thread with the registered engine handle
-pub fn spawn_terminal_app(params: TerminalAppParams) -> std::io::Result<TerminalAppHandles> {
-    // Create app actor's channels using ActorBuilder (SPSC - each producer is unique)
-    // ActorHandle is not Clone; each consumer needs its own dedicated handle.
-    let mut builder =
-        ActorBuilder::<TerminalData, EngineEventControl, EngineEventManagement>::new(128, None);
-    let app_handle = builder.add_producer(); // For the caller (returns to main, keep-alive)
-    let parser_handle = builder.add_producer(); // For the PTY parser sink (AnsiCommands)
-    let reader_handle = builder.add_producer(); // For the PTY reader sink (ChildExited)
+    fn handle_data(
+        &self,
+        (mut app, data): (Box<TerminalApp>, TerminalData),
+    ) -> Result<Self::Out, HandlerError> {
+        self.on_data(&mut app, data);
+        Ok(app.finish())
+    }
+
+    fn handle_control(
+        &self,
+        (mut app, ctrl): (Box<TerminalApp>, EngineEventControl),
+    ) -> Result<Self::Out, HandlerError> {
+        self.on_control(&mut app, ctrl);
+        Ok(app.finish())
+    }
+
+    fn handle_management(
+        &self,
+        (mut app, mgmt): (Box<TerminalApp>, EngineEventManagement),
+    ) -> Result<Self::Out, HandlerError> {
+        self.on_management(&mut app, mgmt);
+        Ok(app.finish())
+    }
+}
+
+/// The terminal as the engine's application. An event the terminal has no room for goes back to
+/// the engine, which offers it again.
+struct TerminalAppAdapter(TerminalAppHandle);
+
+impl actor_scheduler::mealy::PortTarget<EngineEvent> for TerminalAppAdapter {
+    fn try_deliver(&self, event: EngineEvent) -> Result<(), TrySendError<EngineEvent>> {
+        let msg = match event {
+            EngineEvent::Data(d) => Message::Data(TerminalData::Engine(d)),
+            EngineEvent::Control(c) => Message::Control(c),
+            EngineEvent::Management(m) => Message::Management(m),
+        };
+        let event = |refused| match refused {
+            Message::Data(TerminalData::Engine(d)) => EngineEvent::Data(d),
+            Message::Control(c) => EngineEvent::Control(c),
+            Message::Management(m) => EngineEvent::Management(m),
+            Message::Data(_) | Message::Shutdown => {
+                unreachable!("only engine events were offered")
+            }
+        };
+        self.0.try_deliver(msg).map_err(|error| match error {
+            TrySendError::Full(refused) => TrySendError::Full(event(refused)),
+            TrySendError::Disconnected(refused) => TrySendError::Disconnected(event(refused)),
+        })
+    }
+}
+
+/// A running terminal, and the PTY's ways to it.
+pub struct TerminalAppHandles {
+    /// Dropping it stops the terminal.
+    pub seat: Seat,
+    /// For the PTY parser, which sends what the shell printed.
+    pub parser: TerminalAppHandle,
+    /// For the PTY reader, which sends the child's exit.
+    pub reader: TerminalAppHandle,
+}
+
+type Mailbox = MailboxBuilder<TerminalData, EngineEventControl, EngineEventManagement>;
+
+/// A place for the terminal on the shared queue, which the engine and the PTY
+/// need a way to before the terminal can be built.
+fn mailbox() -> Mailbox {
+    MailboxBuilder::new(
+        RunQueue::shared().place(),
+        DATA_CAPACITY,
+        SchedulerParams {
+            default_data_burst_limit: DATA_BURST,
+            ..SchedulerParams::DEFAULT
+        },
+    )
+}
+
+/// Registers the terminal with the engine, asks for its window, and starts it
+/// on the shared run queue.
+pub fn spawn_terminal_app(params: TerminalAppParams) -> TerminalAppHandles {
+    let mut builder = mailbox();
+    let parser = builder.add_producer();
+    let reader = builder.add_producer();
     let adapter_handle = builder.add_producer(); // For TerminalAppAdapter (engine→app)
-    let mut app_rx = builder.build_with_burst(10, actor_scheduler::ShutdownMode::default());
 
-    // Register with engine (sends RegisterApp + CreateWindow atomically)
-    use pixelflow_runtime::api::public::{Application, EngineEvent};
+    // Register with the engine, which then creates the window.
     use pixelflow_runtime::{ColorSpace, WindowDescriptor};
-
-    struct TerminalAppAdapter {
-        // Mutex satisfies Sync for Arc<dyn Application + Send + Sync>.
-        // No contention — only the engine actor thread calls send().
-        handle: std::sync::Mutex<
-            actor_scheduler::ActorHandle<TerminalData, EngineEventControl, EngineEventManagement>,
-        >,
-    }
-
-    impl Application for TerminalAppAdapter {
-        fn send(&self, event: EngineEvent) -> Result<(), pixelflow_runtime::error::RuntimeError> {
-            let msg = match event {
-                EngineEvent::Data(d) => Message::Data(TerminalData::Engine(d)),
-                EngineEvent::Control(c) => Message::Control(c),
-                EngineEvent::Management(m) => Message::Management(m),
-            };
-            self.handle
-                .lock()
-                .unwrap()
-                .send(msg)
-                .map_err(|e| pixelflow_runtime::error::RuntimeError::EventSendError(e.to_string()))
-        }
-    }
 
     let window_descriptor = WindowDescriptor {
         width: params.window_config.width,
@@ -1054,35 +965,27 @@ pub fn spawn_terminal_app(params: TerminalAppParams) -> std::io::Result<Terminal
         color_space: ColorSpace::Srgb,
     };
 
-    let app_arc = std::sync::Arc::new(TerminalAppAdapter {
-        handle: std::sync::Mutex::new(adapter_handle),
-    });
     let engine_tx = params
         .unregistered_engine
-        .register(app_arc, window_descriptor)
+        .register(TerminalAppAdapter(adapter_handle), window_descriptor)
         .expect("Failed to register app with engine");
 
     log::info!("[TERM] App registered with engine, window creation requested");
 
-    // Create app with registered engine handle
-    let app_params_registered = TerminalAppParamsRegistered {
+    let seat = TerminalAppParamsRegistered {
         emulator: params.emulator,
         pty_writer: params.pty_writer,
         config: params.config,
         engine_tx,
         font_path: find_font_path(),
-    };
+    }
+    .start(builder);
 
-    let mut app = TerminalApp::new_registered(app_params_registered);
-
-    // Spawn app thread
-    let handle = std::thread::Builder::new()
-        .name("terminal-app".to_string())
-        .spawn(move || {
-            app_rx.run(&mut app);
-        })?;
-
-    Ok((app_handle, parser_handle, reader_handle, handle))
+    TerminalAppHandles {
+        seat,
+        parser,
+        reader,
+    }
 }
 
 /// Parameters after registration (internal use).
@@ -1095,20 +998,35 @@ struct TerminalAppParamsRegistered {
     font_path: std::path::PathBuf,
 }
 
+impl TerminalAppParamsRegistered {
+    /// Put the terminal in its mailbox.
+    fn start(self, mailbox: Mailbox) -> Seat {
+        let mut app = TerminalApp::new(self.emulator, &self.config, self.font_path);
+        let (wiring, emptied) = AppWiring::new(self.engine_tx, self.pty_writer);
+        app.emptied = emptied;
+        let actor = TerminalActor {
+            config: self.config,
+        };
+        mailbox.start(Stateful::new(actor, Box::new(app)), wiring)
+    }
+}
+
 #[cfg(test)]
 mod tile_bench;
 
 #[cfg(test)]
 mod tests {
+    use super::effects::Life;
     use super::*;
-    use crate::io::event_monitor_actor::WriterManagement;
     use crate::term::TerminalEmulator;
+    use actor_scheduler::mealy::{Flush, Wiring};
     use actor_scheduler::{
         Actor, ActorScheduler, ActorStatus, HandlerError, HandlerResult, SystemStatus,
     };
     use pixelflow_runtime::geometry::LogicalSize;
     use pixelflow_runtime::input::{KeySymbol, Modifiers};
     use pixelflow_runtime::{EngineEventControl, EngineEventManagement, WindowId};
+    use std::time::{Duration, Instant};
 
     /// Test double for the PTY writer actor: records what the app sends.
     #[derive(Default)]
@@ -1117,7 +1035,7 @@ mod tests {
         resizes: Vec<Resize>,
     }
 
-    impl Actor<Vec<u8>, WriterControl, WriterManagement> for WriterProbe {
+    impl Actor<Vec<u8>, WriterControl, !> for WriterProbe {
         fn handle_data(&mut self, bytes: Vec<u8>) -> HandlerResult {
             self.data.push(bytes);
             Ok(())
@@ -1127,15 +1045,15 @@ mod tests {
             self.resizes.push(resize);
             Ok(())
         }
-        fn handle_management(&mut self, _msg: WriterManagement) -> HandlerResult {
-            Ok(())
+        fn handle_management(&mut self, msg: !) -> HandlerResult {
+            msg
         }
         fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
             Ok(ActorStatus::Idle)
         }
     }
 
-    type WriterScheduler = ActorScheduler<Vec<u8>, WriterControl, WriterManagement>;
+    type WriterScheduler = ActorScheduler<Vec<u8>, WriterControl, !>;
 
     /// Drain everything the app has sent to the writer so far.
     fn drain_writer(rx: &mut WriterScheduler, probe: &mut WriterProbe) {
@@ -1154,10 +1072,86 @@ mod tests {
             .join("../pixelflow-graphics/assets/DejaVuSansMono-Fallback.ttf")
     }
 
+    /// The terminal without its mailbox: each message runs, and its effects are
+    /// delivered, before the call returns.
+    struct TestApp {
+        actor: TerminalActor,
+        app: Option<Box<TerminalApp>>,
+        wiring: AppWiring,
+    }
+
+    impl TestApp {
+        fn new(params: TerminalAppParamsRegistered) -> Self {
+            let mut app = TerminalApp::new(params.emulator, &params.config, params.font_path);
+            let (wiring, emptied) = AppWiring::new(params.engine_tx, params.pty_writer);
+            app.emptied = emptied;
+            Self {
+                actor: TerminalActor {
+                    config: params.config,
+                },
+                app: Some(Box::new(app)),
+                wiring,
+            }
+        }
+
+        fn take(&mut self) -> Box<TerminalApp> {
+            self.app.take().expect("the last message returned the app")
+        }
+
+        fn settle(&mut self, (app, mut effects): (Box<TerminalApp>, Effects)) {
+            self.app = Some(app);
+            assert_eq!(self.wiring.flush(&mut effects), Flush::Done);
+        }
+
+        /// Deliver what was asked for outside a message.
+        fn flush(&mut self) {
+            let turn = self.take().finish();
+            self.settle(turn);
+        }
+
+        fn handle_data(&mut self, data: TerminalData) -> HandlerResult {
+            let app = self.take();
+            let turn = self.actor.handle_data((app, data))?;
+            self.settle(turn);
+            Ok(())
+        }
+
+        fn handle_control(&mut self, ctrl: EngineEventControl) -> HandlerResult {
+            let app = self.take();
+            let turn = self.actor.handle_control((app, ctrl))?;
+            self.settle(turn);
+            Ok(())
+        }
+
+        fn handle_management(&mut self, mgmt: EngineEventManagement) -> HandlerResult {
+            let app = self.take();
+            let turn = self.actor.handle_management((app, mgmt))?;
+            self.settle(turn);
+            Ok(())
+        }
+    }
+
+    impl std::ops::Deref for TestApp {
+        type Target = TerminalApp;
+        fn deref(&self) -> &TerminalApp {
+            self.app
+                .as_ref()
+                .expect("the last message returned the app")
+        }
+    }
+
+    impl std::ops::DerefMut for TestApp {
+        fn deref_mut(&mut self) -> &mut TerminalApp {
+            self.app
+                .as_mut()
+                .expect("the last message returned the app")
+        }
+    }
+
     // Helper to create a test instance
     // Returns scheduler to keep doorbell channel alive during test
     fn create_test_app() -> (
-        TerminalApp,
+        TestApp,
         WriterScheduler,
         pixelflow_runtime::api::private::EngineActorHandle,
         pixelflow_runtime::api::private::EngineActorScheduler,
@@ -1165,17 +1159,35 @@ mod tests {
         create_test_app_with(Config::default())
     }
 
+    #[test]
+    fn an_event_the_terminal_has_no_room_for_goes_back_to_the_engine() {
+        use actor_scheduler::mealy::PortTarget;
+
+        let (handle, _terminal) =
+            ActorScheduler::<TerminalData, EngineEventControl, EngineEventManagement>::new(1, 1);
+        let port = TerminalAppAdapter(handle);
+        let refused = loop {
+            let event = EngineEvent::Management(EngineEventManagement::FocusGained);
+            if let Err(refused) = port.try_deliver(event) {
+                break refused;
+            }
+        };
+        assert!(matches!(
+            refused,
+            TrySendError::Full(EngineEvent::Management(EngineEventManagement::FocusGained))
+        ));
+    }
+
     fn create_test_app_with(
         config: Config,
     ) -> (
-        TerminalApp,
+        TestApp,
         WriterScheduler,
         pixelflow_runtime::api::private::EngineActorHandle,
         pixelflow_runtime::api::private::EngineActorScheduler,
     ) {
         let emulator = TerminalEmulator::new(80, 24);
-        let (pty_writer, writer_rx) =
-            ActorScheduler::<Vec<u8>, WriterControl, WriterManagement>::new(64, 128);
+        let (pty_writer, writer_rx) = ActorScheduler::<Vec<u8>, WriterControl, !>::new(64, 128);
 
         // Create engine handles with ActorBuilder (SPSC - each producer is unique)
         let mut engine_builder = actor_scheduler::ActorBuilder::<
@@ -1195,7 +1207,7 @@ mod tests {
             engine_tx: EngineHandle::new_for_test(engine_tx_for_test),
             font_path: test_font_path(),
         };
-        let app = TerminalApp::new_registered(params);
+        let app = TestApp::new(params);
 
         (app, writer_rx, engine_tx, engine_scheduler)
     }
@@ -1283,7 +1295,6 @@ mod tests {
     fn ctrl_c_interrupts_yes_flood() {
         use crate::io::event_monitor_actor::PtyTroupe;
         use crate::io::pty::{NixPty, PtyChannel, PtyConfig};
-        use std::time::{Duration, Instant};
 
         let pty = NixPty::spawn_with_config(&PtyConfig {
             command_executable: "/bin/sh",
@@ -1310,31 +1321,22 @@ mod tests {
             engine_rx.run(&mut EngineDiscard);
         });
 
-        // App channels mirror spawn_terminal_app: 4 producers, data burst 10.
-        let mut builder =
-            ActorBuilder::<TerminalData, EngineEventControl, EngineEventManagement>::new(128, None);
+        // The app as spawn_terminal_app starts it, on the shared queue.
+        let mut builder = mailbox();
         let key_tx = builder.add_producer(); // stands in for the engine adapter
         let parser_handle = builder.add_producer();
         let reader_handle = builder.add_producer();
-        let keepalive = builder.add_producer();
-        let mut app_rx = builder.build_with_burst(10, actor_scheduler::ShutdownMode::default());
-
-        let mut app = TerminalApp::new_registered(TerminalAppParamsRegistered {
+        let seat = TerminalAppParamsRegistered {
             emulator: TerminalEmulator::new(80, 24),
             pty_writer,
             config: Config::default(),
             engine_tx: EngineHandle::new_for_test(engine_tx),
             font_path: test_font_path(),
-        });
-        let app_thread = std::thread::spawn(move || {
-            app_rx.run(&mut app);
-        });
+        }
+        .start(builder);
 
         let troupe_handle = troupe
-            .spawn(
-                Box::new(TerminalAppSender::new(parser_handle)),
-                Box::new(TerminalAppSender::new(reader_handle)),
-            )
+            .spawn(parser_handle, reader_handle)
             .expect("spawn pty troupe");
 
         // Engine-adapter stand-in on its own thread (the handle is single-owner):
@@ -1409,9 +1411,8 @@ mod tests {
         }
         stop_vsync.store(true, std::sync::atomic::Ordering::Relaxed);
         adapter_thread.join().expect("adapter thread");
-        drop(troupe_handle); // shuts down reader/parser/writer, joins troupe thread
-        drop(keepalive);
-        app_thread.join().expect("app thread");
+        drop(troupe_handle); // shuts down reader/writer, joins them, evicts the parser
+        drop(seat);
         engine_thread.join().expect("engine thread");
 
         assert!(
@@ -1511,6 +1512,231 @@ mod tests {
         })
     }
 
+    type EngineScheduler = pixelflow_runtime::api::private::EngineActorScheduler;
+
+    /// The real terminal and the real PTY actors around a child, with this
+    /// thread as the engine.
+    struct Running {
+        /// The engine's way to the terminal.
+        events: TerminalAppHandle,
+        engine: EngineScheduler,
+        troupe: crate::io::event_monitor_actor::PtyTroupeHandle,
+        seat: Seat,
+    }
+
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    impl Running {
+        fn around(script: &str) -> Self {
+            use crate::io::event_monitor_actor::PtyTroupe;
+            use crate::io::pty::{NixPty, PtyConfig};
+            let pty = NixPty::spawn_with_config(&PtyConfig {
+                command_executable: "/bin/sh",
+                args: &["-c", script],
+                initial_cols: 80,
+                initial_rows: 24,
+                working_directory: None,
+            })
+            .expect("pty");
+            let mut troupe = PtyTroupe::new(pty).expect("pty troupe");
+            let (engine_tx, engine) = pixelflow_runtime::api::private::create_engine_actor(None);
+            let mut builder = mailbox();
+            let events = builder.add_producer();
+            let parser = builder.add_producer();
+            let reader = builder.add_producer();
+            let seat = TerminalAppParamsRegistered {
+                emulator: TerminalEmulator::new(80, 24),
+                pty_writer: troupe.writer_handle(),
+                config: Config::default(),
+                engine_tx: EngineHandle::new_for_test(engine_tx),
+                font_path: test_font_path(),
+            }
+            .start(builder);
+            Self {
+                events,
+                engine,
+                troupe: troupe.spawn(parser, reader).expect("spawn"),
+                seat,
+            }
+        }
+
+        fn wait_for_quit(&mut self) {
+            let mut probe = EngineProbe::default();
+            wait_until("the terminal to ask the engine to quit", || {
+                self.engine.poll_once(&mut probe);
+                matches!(probe.requests.last(), Some(AppManagement::Quit))
+            });
+        }
+
+        /// Shut down as `main` does, and check that nothing stayed on the queue.
+        fn shut_down(mut self) {
+            drop(self.troupe);
+            drop(self.seat);
+            wait_until("the terminal's mailbox to leave", || {
+                self.events.send(Message::Management(FOCUS)).is_err()
+            });
+            wait_until("the terminal's handle to the engine to go", || {
+                self.engine.poll_once(&mut EngineDiscard)
+            });
+        }
+    }
+
+    const FOCUS: EngineEventManagement = EngineEventManagement::FocusGained;
+
+    #[test]
+    fn a_child_that_exits_quits_the_engine_and_leaves_no_mailbox() {
+        let mut running = Running::around("printf bye");
+        running.wait_for_quit();
+        running.shut_down();
+    }
+
+    #[test]
+    fn a_closed_window_hangs_up_the_child_and_leaves_no_mailbox() {
+        let mut running = Running::around("exec cat");
+        running
+            .events
+            .send(Message::Control(EngineEventControl::CloseRequested))
+            .expect("close");
+        // Closing stops the writer, which owns the PTY. The child is hung up,
+        // and its exit comes back through the reader.
+        running.wait_for_quit();
+        running.shut_down();
+    }
+
+    #[test]
+    fn a_terminal_that_panics_stops_the_parser_and_the_reader_loudly() {
+        let running = Running::around("yes");
+        running
+            .events
+            .send(Message::Control(EngineEventControl::ScaleChanged {
+                id: WindowId(0),
+                scale: f64::NAN,
+            }))
+            .expect("a scale the terminal refuses");
+        wait_until("the engine to find the terminal gone", || {
+            running.events.send(Message::Management(FOCUS)).is_err()
+        });
+        wait_until("the reader to find the parser gone", || {
+            running.troupe.has_stopped()
+        });
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(running.troupe);
+        }));
+        assert!(stopped.is_err(), "the reader's panic reaches the caller");
+    }
+
+    #[test]
+    fn an_engine_that_is_behind_holds_the_terminal_back_and_misses_nothing() {
+        // Tiny enough that one batch of output overfills every lane.
+        let mut engine_builder = actor_scheduler::ActorBuilder::new(2, None);
+        let engine_tx = engine_builder.add_producer();
+        let mut engine: EngineScheduler = engine_builder.build();
+        let (pty_writer, mut writer) = ActorScheduler::new(64, 128);
+        let mut builder = mailbox();
+        let events = builder.add_producer();
+        let _seat = TerminalAppParamsRegistered {
+            emulator: TerminalEmulator::new(80, 24),
+            pty_writer,
+            config: Config::default(),
+            engine_tx: EngineHandle::new_for_test(engine_tx),
+            font_path: test_font_path(),
+        }
+        .start(builder);
+
+        const TITLES: usize = 2000;
+        let output: String = (0..TITLES).map(|n| format!("\x1b]2;{n}\x07")).collect();
+        events
+            .send(Message::Data(pty(output.as_bytes())))
+            .expect("shell output");
+        events
+            .send(Message::Data(pty(b"\x1b[6n")))
+            .expect("a report the shell waits for");
+
+        let mut probe = WriterProbe::default();
+        let mut seen = EngineProbe::default();
+        wait_until("the terminal to answer the shell", || {
+            engine.poll_once(&mut seen);
+            writer.poll_once(&mut probe);
+            !probe.data.is_empty()
+        });
+        drain_engine(&mut engine, &mut seen);
+
+        assert_eq!(probe.data, [b"\x1b[1;1R".to_vec()]);
+        let titles = seen.requests.iter().map(|request| match request {
+            AppManagement::SetTitle(title) => title.parse::<usize>().expect("a number"),
+            other => panic!("only titles were asked for, not {other:?}"),
+        });
+        assert!(titles.eq(0..TITLES), "every title arrives, in order");
+    }
+
+    #[test]
+    fn redraws_during_held_output_tell_the_engine_nothing_until_it_asks() {
+        let (mut app, _writer, _tx, _engine) = create_test_app();
+        app.handle_data(request_frame([800, 600]))
+            .expect("a frame to hold");
+        let output = format!("\x1b[?2026h{}", "\x1b[?1049h\x1b[?1049l".repeat(600));
+        let state = app.take();
+        let (state, effects) = app
+            .actor
+            .handle_data((state, pty(output.as_bytes())))
+            .expect("held output");
+        assert_eq!(effects.len(), 0, "nothing new can be shown");
+
+        let (_state, mut effects) = app
+            .actor
+            .handle_data((state, request_frame([800, 600])))
+            .expect("frame request");
+        assert!(matches!(
+            effects.make_contiguous(),
+            [Effect::Engine(Message::Data(EngineData::FromApp(
+                AppData::Skipped
+            )))]
+        ));
+    }
+
+    #[test]
+    fn a_full_writer_holds_back_every_effect_after_the_one_it_refused() {
+        // Two writes fill the lane; the bell comes after the third.
+        let (pty_writer, mut writer) = ActorScheduler::new(1, 2);
+        let mut engine_builder = actor_scheduler::ActorBuilder::new(10, None);
+        let engine_tx = EngineHandle::new_for_test(engine_builder.add_producer());
+        let mut engine: EngineScheduler = engine_builder.build();
+        let (mut wiring, mut emptied) = AppWiring::new(engine_tx, pty_writer);
+        let write = |byte: u8| Effect::Writer(Message::Data(vec![byte]));
+        let mut effects = Effects::from([
+            write(1),
+            write(2),
+            write(3),
+            Effect::Engine(Message::Management(AppManagement::Bell)),
+        ]);
+
+        let mut heard = EngineProbe::default();
+        assert_eq!(wiring.flush(&mut effects), Flush::Blocked);
+        assert_eq!(effects.len(), 2, "the refused write and the bell remain");
+        engine.poll_once(&mut heard);
+        assert!(heard.requests.is_empty(), "the bell waits its turn");
+
+        let mut written = WriterProbe::default();
+        writer.poll_once(&mut written);
+        assert_eq!(wiring.flush(&mut effects), Flush::Done);
+        writer.poll_once(&mut written);
+        writer.poll_once(&mut written);
+        engine.poll_once(&mut heard);
+        assert_eq!(written.data, [vec![1], vec![2], vec![3]]);
+        assert!(matches!(heard.requests.as_slice(), [AppManagement::Bell]));
+
+        let word = emptied.try_recv().expect("the word comes back");
+        assert!(word.is_empty() && word.capacity() >= 4);
+    }
+
     #[test]
     fn resize_burst_defers_the_scene_until_a_matching_request() {
         let (mut app, _writer, _tx, mut engine) = create_test_app();
@@ -1542,7 +1768,7 @@ mod tests {
         use pixelflow_graphics::render::frame::Frame;
 
         let (mut app, _writer_rx, _tx, mut engine_scheduler) = create_test_app();
-        let (r, g, b, _) = app.config.colors.background.to_f32_rgba();
+        let (r, g, b, _) = app.colors.background.to_f32_rgba();
         let close = |got: u8, want: f32| (got as f32 - want * 255.0).abs() <= 2.0;
 
         // A blank 80x24 screen is spaces on the default background: the JIT
@@ -1555,7 +1781,7 @@ mod tests {
         drain_engine(&mut engine_scheduler, &mut probe);
         let scene = probe.scenes.pop().expect("app sent a frame");
         let mut frame = Frame::<PlatformPixel>::new(16, 16);
-        scene.render(&mut frame, 1);
+        scene.render(&mut frame);
         let px = frame.data[8 * 16 + 8];
         assert!(
             close(px.r(), r) && close(px.g(), g) && close(px.b(), b),
@@ -1580,7 +1806,7 @@ mod tests {
         drain_engine(&mut engine_scheduler, &mut probe);
         let scene = probe.scenes.pop().expect("app sent a post-resize frame");
         let mut frame = Frame::<PlatformPixel>::new(16, 16);
-        scene.render(&mut frame, 1);
+        scene.render(&mut frame);
         let px = frame.data[8 * 16 + 8];
         assert!(
             close(px.r(), r) && close(px.g(), g) && close(px.b(), b),
@@ -2042,6 +2268,20 @@ mod tests {
     }
 
     #[test]
+    fn a_new_density_starts_an_atlas_with_no_glyph_in_it() {
+        let (mut app, _writer_rx, _tx, _engine) = create_test_app();
+        app.set_density(2.0);
+        let height = app.atlas.size_pt();
+        app.ensure_atlas(height);
+        let (x, y) = app.atlas.blank_uv();
+        let pitch = app.atlas.tile_px() as f32 + 2.0;
+        // The last character that startup warms gets the first free slot.
+        let app: &mut TerminalApp = &mut app;
+        let origin = app.atlas.uv(&app.loaded_font.font(), '~');
+        assert_eq!(origin, (x + pitch, y));
+    }
+
+    #[test]
     fn consecutive_single_row_edits_reuse_arc_when_prior_frame_dropped_and_cow_when_held() {
         let (mut app, _writer_rx, _tx, _engine) = create_test_app();
 
@@ -2232,7 +2472,7 @@ mod tests {
         assert!(app.build_scene().is_none());
         app.frame_px = PhysicalSize::new(801, 480);
         let resized = app.build_scene().expect("new frame extent");
-        resized.render(&mut Frame::<PlatformPixel>::new(801, 480), 1);
+        resized.render(&mut Frame::<PlatformPixel>::new(801, 480));
         assert!(app.build_scene().is_none());
     }
 
@@ -2313,7 +2553,7 @@ mod tests {
         drain_engine(&mut engine, &mut probe);
         let scene = probe.scenes.pop().expect("rendered 2x scene");
         let mut frame = Frame::<PlatformPixel>::new(physical.width, physical.height);
-        scene.render(&mut frame, 1);
+        scene.render(&mut frame);
 
         // Background color sample at top-left empty cell (0, 0) -> physical (2, 2).
         let bg = frame.data[2 * frame.pitch() + 2];
@@ -2391,12 +2631,13 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Failed to send input to the PTY writer")]
+    #[should_panic(expected = "the PTY writer is gone while the engine runs")]
     fn it_should_stop_when_input_cannot_reach_a_pty_writer_that_should_be_running() {
         let (mut app, writer_rx, _tx, _engine) = create_test_app();
         drop(writer_rx);
 
         app.write_pty(b"typed".to_vec());
+        app.flush();
     }
 
     /// `main` drops the PTY troupe when the engine troupe returns, which can
@@ -2407,7 +2648,7 @@ mod tests {
         drop(tx);
         drop(engine);
         drop(writer_rx);
-        assert_eq!(app.life, Life::Running, "no close was announced");
+        assert_eq!(app.wiring.life(), Life::Running, "no close was announced");
 
         app.handle_management(EngineEventManagement::KeyDown {
             key: KeySymbol::Char('a'),
@@ -2416,12 +2657,13 @@ mod tests {
         })
         .expect("a key typed as the window closes is not a failure");
 
-        assert_eq!(app.life, Life::Closing);
+        assert_eq!(app.wiring.life(), Life::Closing);
         app.resize_pty(100, 50);
+        app.flush();
     }
 
     #[test]
-    #[should_panic(expected = "Failed to send a resize to the PTY writer")]
+    #[should_panic(expected = "the PTY writer is gone while the engine runs")]
     fn it_should_stop_when_a_control_lane_resize_cannot_reach_the_pty_writer() {
         let (mut app, writer_rx, _tx, _engine) = create_test_app();
         drop(writer_rx);
@@ -2441,7 +2683,7 @@ mod tests {
 
         app.handle_control(EngineEventControl::CloseRequested)
             .expect("close handled");
-        assert_eq!(app.life, Life::Closing);
+        assert_eq!(app.wiring.life(), Life::Closing);
         let mut probe = WriterProbe::default();
         assert!(
             (0..4).any(|_| writer_rx.poll_once(&mut probe)),
@@ -2454,6 +2696,7 @@ mod tests {
 
         app.write_pty(b"typed while closing".to_vec());
         app.resize_pty(100, 50);
+        app.flush();
     }
 
     #[test]
@@ -2463,14 +2706,12 @@ mod tests {
         drop(engine);
 
         app.request_engine(AppManagement::Bell);
+        app.flush();
 
         assert_eq!(
-            app.life,
+            app.wiring.life(),
             Life::Closing,
             "a disconnected engine is how the app learns the terminal is closing"
         );
-        // And a frame that had no engine to go to is not counted as presented.
-        app.deliver_frame(AppData::Skipped);
-        assert!(!app.has_presented);
     }
 }

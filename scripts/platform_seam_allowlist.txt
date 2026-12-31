@@ -68,7 +68,6 @@ pixelflow-core/src/fastmath.rs	#[cfg(target_arch = "x86_64")]
 pixelflow-core/src/fastmath.rs	#[cfg(target_arch = "x86_64")]
 pixelflow-core/src/raster/mod.rs	#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pixelflow-core/src/raster/mod.rs	#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-pixelflow-core/src/raster/mod.rs	#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pixelflow-core/src/raster/mod.rs	#[cfg(target_arch = "wasm32")]
 pixelflow-core/src/raster/mod.rs	#[cfg(target_arch = "wasm32")]
 pixelflow-graphics/src/colors.rs	#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -108,11 +107,6 @@ pixelflow-graphics/src/render/scene.rs	#[cfg(all(feature = "metal", target_os = 
 pixelflow-graphics/src/render/scene.rs	#[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device exports
 pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pixelflow-graphics/src/render/scene.rs	#[cfg(not(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32")))] // cfg-encapsulation: fallback target impl
-pixelflow-graphics/src/render/scene.rs	#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pixelflow-graphics/src/render/scene.rs	#[cfg(target_arch = "wasm32")]
 pixelflow-graphics/src/render/scene.rs	#[cfg(target_arch = "wasm32")] // cfg-encapsulation: WebGPU debug
 pixelflow-graphics/src/render/scene.rs	#[cfg(target_arch = "wasm32")] // cfg-encapsulation: WebGPU guard

@@ -3,7 +3,7 @@
 use super::{Archive, Loader};
 use crate::{
     DiscreteManifold, DiscreteParam, Kernel, Lattice, Manifold, Uniform,
-    lattice::backend::sample_centers, raster,
+    lattice::backend::sample_centers,
 };
 use alloc::{collections::BTreeSet, vec::Vec};
 
@@ -54,10 +54,9 @@ impl Archive {
         self.word(N);
         self.word(params.len());
         self.word(inputs.len());
-        let regions = raster::sample_regions(grid.extent);
         for field in &fields {
             let kernel = sample_centers(field);
-            let program = Manifold::compile_regions(&kernel, grid.extent, regions.iter().copied());
+            let program = Manifold::compile_regions(&kernel, grid.extent, []);
             // Expansion may introduce closed scalar slots. Like a scene,
             // retain their defaults and require every open slot by identity.
             assert!(

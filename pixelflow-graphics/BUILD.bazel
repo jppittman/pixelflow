@@ -492,6 +492,7 @@ rust_test(
     visibility = ["//visibility:public"],
     deps = [
         ":pixelflow_graphics",
+        "//actor-scheduler:actor_scheduler",
         "//pixelflow-core:pixelflow_core",
     ],
 )
@@ -537,6 +538,24 @@ rust_test(
         "//pixelflow-core:pixelflow_core",
         "//pixelflow-ir:pixelflow_ir",
         "//pixelflow-search:pixelflow_search",
+    ],
+)
+
+rust_test(
+    name = "tiles_fill_on_demand",
+    srcs = glob(["tests/**/*.rs"]) + ["//pixelflow-core:tests/support/allocations.rs"],  # keep
+    crate_root = "tests/tiles_fill_on_demand.rs",  # keep
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//actor-scheduler:actor_scheduler",
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-core:pixelflow_core",
     ],
 )
 
@@ -631,7 +650,11 @@ rust_binary(
     edition = "2024",
     tags = ["example"],
     visibility = ["//visibility:public"],
-    deps = [":pixelflow_graphics"],
+    deps = [
+        ":pixelflow_graphics",
+        "//actor-scheduler:actor_scheduler",
+        "//pixelflow-core:pixelflow_core",
+    ],
 )
 
 rust_binary(

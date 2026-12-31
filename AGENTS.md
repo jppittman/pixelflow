@@ -251,7 +251,7 @@ Workspace with 16 member crates:
 | `pixelflow-search` | E-graph optimization. Rewrite rules, saturation, static latency-prior extraction, rule provenance + hindsight labeling, the saturation Guide. |
 | `pixelflow-pipeline` | Measurement harness. JIT bench session, corpus generation (quarantine/split/mint), Guide-program research bins. |
 | `pixelflow-runtime` | Display drivers (macOS Cocoa, X11, Metal, and the web driver under `platform/web/`, which targets `wasm32-wasip1-threads` through the codegen Wasm SIMD128 and WebGPU backends; only the bare `wasm32-unknown-unknown` build is baselined as failing, in `scripts/wasm_status_baseline.txt`), input handling, vsync, render pool. |
-| `actor-scheduler` | Priority channels with `troupe!` macro. Control > Management > Data lanes. |
+| `actor-scheduler` | The shared run queue, its mailboxes and their priority lanes, Control > Management > Data. |
 | `actor-scheduler-macros` | Procedural macros for actor system. |
 | `core-term` | Terminal application: PTY management, ANSI processing, terminal emulator, key translation. |
 | `xtask` | Build tooling: macOS app bundling (`bundle-run`), codegen tasks. |
@@ -604,7 +604,7 @@ handle.send(Message::Data(MyDataMsg))?;           // Lowest (backpressure)
 ## Execution Notes
 
 - **Hot paths:** the loop nest is inside the emitted code — one collapse call per stripe, not one per row or per SIMD batch
-- **Glyph caching:** a glyph bakes once into a tile of the glyph atlas, which the cell-grid kernel samples (`fonts/atlas.rs`)
+- **Glyph caching:** a glyph is computed once into a tile of the glyph atlas (`fonts/atlas.rs`), by the first cell-grid frame that draws it (`render/cell_grid.rs`)
 - **Glyph coverage:** the exact area of the pixel under ink, `min(|Σ_p σ_p·A_p|, 1)` — one fold over a table of monotone quadratic arcs, each piece's area `A_p` written in closed form (`clamped_box_area` in `pixelflow-graphics/src/vector/loop_blinn/formula.rs`, which carries the derivation; `vector/monotone.rs`). Nothing integrates: the IR, the e-graph and `kernel!` have no integral: a closed form is a formula to write down, not a derivation to rediscover under a saturation budget. The closed form bakes the ±½ pixel in the kernel's frame, so a glyph kernel is correct under translation only — a scaling `at` covers a pixel of the wrong size
 - **Antialiasing:** is the area — no ramp, no distance. `Kernel::dx()`/`dy()` remain the symbolic derivatives, resolved before emission, for a kernel that does ramp on a distance
 - **One kernel per scene:** four channel kernels compile together, so shared geometry is emitted once

@@ -35,7 +35,7 @@ a compiled scene to a destination with a known pixel layout.
 [The crate root](src/lib.rs) re-exports [components](src/components/intent.md),
 `Frame`, `Font`, `Color`, `Pixel` and concrete layouts.
 `SceneLattice::compile_scene` prepares repeated draws. `SceneProgram` binds
-each frame. CPU scenes use the [persistent raster team](../pixelflow-core/src/raster/intent.md).
+each frame. CPU scenes are drawn in [bands](../pixelflow-core/src/raster/intent.md).
 Metal and WebGPU scenes require compatible surface targets.
 
 ## Enforced by

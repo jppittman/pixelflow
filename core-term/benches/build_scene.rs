@@ -6,14 +6,17 @@
 //! - Before (full-grid `Vec<f32>` allocation + repacking all 60 rows): ~482.8 µs
 //! - After (dirty-row CoW `Arc<Vec<f32>>` patching 1 row in place):   ~9.9 µs (-98.0%, ~49x faster)
 
+use actor_scheduler::{Message, RunQueue};
 use core_term::ansi::AnsiCommand;
 use core_term::ansi::commands::CsiCommand;
 use core_term::config::Config;
 use core_term::term::{EmulatorInput, TerminalEmulator};
 use core_term::terminal_app::TerminalApp;
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use pixelflow_graphics::render::renderer::{self, RenderRequest};
 use pixelflow_graphics::render::{Frame, color::PlatformPixel, scene::Scene};
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const COLS: usize = 200;
@@ -54,7 +57,7 @@ fn bench_build_scene_single_dirty_row(c: &mut Criterion) {
     };
     let range = grid.grid_range();
     let mut frame = Frame::<PlatformPixel>::new(range.width() as u32, range.rows() as u32);
-    initial.render(&mut frame, 1);
+    initial.render(&mut frame);
     let mut render = c.benchmark_group(format!(
         "terminal_render_{}x{}",
         range.width(),
@@ -62,11 +65,22 @@ fn bench_build_scene_single_dirty_row(c: &mut Criterion) {
     ));
     render.sample_size(30);
     for threads in [1, 12] {
+        let (reply, frames) = mpsc::channel();
+        let (renderer, _seat) = renderer::start(RunQueue::shared(), threads, reply);
+        let mut idle = Some(frame);
         render.bench_function(format!("{threads}_threads"), |b| {
             b.iter(|| {
-                initial.render(black_box(&mut frame), threads);
+                let request = RenderRequest {
+                    scene: initial.clone(),
+                    frame: black_box(idle.take().expect("the frame is home")),
+                    meta: (),
+                };
+                let sent = renderer.send(Message::Data(request));
+                sent.expect("the renderer is running");
+                idle = Some(frames.recv().expect("the frame comes back").frame);
             })
         });
+        frame = idle.expect("the frame is home");
     }
     render.finish();
     drop(initial);

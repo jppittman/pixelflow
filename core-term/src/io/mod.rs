@@ -3,7 +3,7 @@
 //! Pseudo-terminal plumbing: PTY creation ([`pty`]), platform event
 //! notification ([`event`]: epoll on Linux, kqueue on macOS), the self-pipe
 //! waker that bridges the actor scheduler to those polls ([`waker`]), and the
-//! three-actor PTY pipeline ([`event_monitor_actor`]).
+//! PTY pipeline ([`event_monitor_actor`]).
 //!
 //! The pipeline architecture — reader, parser, and writer actors, their
 //! lanes, backpressure, and lifecycle — is documented on

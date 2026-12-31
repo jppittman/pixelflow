@@ -7,10 +7,8 @@
 //!
 //! It holds no actor handles and performs no sends. Every decision comes out as a [`Step`] the
 //! caller delivers, which is what lets the whole protocol — including the resize and
-//! render-in-flight races that are awkward to provoke through a live troupe — be tested as plain
-//! function calls. It is also the precondition for the coordinator becoming its own node
-//! (`docs/runtime/pixelflow-runtime-engine-mesh-migration.md` §8): a node cannot be carved out of
-//! logic that is interleaved with the mediator's handles.
+//! render-in-flight races that are awkward to provoke through a live engine — be tested as plain
+//! function calls. Its mailbox is `coordinator_node.rs`.
 
 use crate::display::messages::{Window, WindowMeta};
 use crate::platform::{PlatformMemory, PlatformPixel};
@@ -110,12 +108,12 @@ impl RenderCoordinator {
     }
 
     /// A held loan from a retired pool cannot serve the new drawable.
+    ///
+    /// The pending scene stays. The application may have answered this resize already, and a scene
+    /// for an older drawable is retired by the next grant.
     pub fn resized(&mut self, extent: [u32; 2]) -> Step {
         log::debug!("Retiring held frame on resize to {extent:?}");
         self.window = None;
-        if matches!(self.pending_scene, Some((Some(_), _))) {
-            self.pending_scene = None;
-        }
         self.advance()
     }
 
@@ -174,16 +172,6 @@ impl RenderCoordinator {
     /// set the latch, or the retry that would have fixed it never happens.
     pub fn request_sent(&mut self) {
         self.awaiting_grant = true;
-    }
-
-    /// A [`Step::Render`] could not be delivered, and the buffer it carried is gone with it.
-    ///
-    /// Gives the credit back so the edge is not permanently blocked by a render that never
-    /// started. It cannot give the buffer back: `send` takes the message by value and
-    /// `SendError` carries nothing, so a failed render send destroys the framebuffer and the
-    /// display cannot recover. See the note in `EngineHandler`'s caller.
-    pub fn render_send_failed(&mut self) {
-        self.render_credit.release();
     }
 
     /// Take the buffer into hand.
@@ -407,6 +395,16 @@ mod tests {
         let _request = expect_render(coord.submit_for(Some(old.next()), scene()));
     }
 
+    #[test]
+    fn a_scene_that_overtakes_its_resize_is_drawn() {
+        let mut coord = RenderCoordinator::new();
+        let window = one_to_one_window();
+        assert_requests_window(coord.submit_for(Some(window.generation), scene()));
+        coord.request_sent();
+        assert_idle(coord.resized([100, 100]));
+        let _request = expect_render(coord.granted(window));
+    }
+
     fn expect_render(step: Step) -> RenderRequest<PlatformPixel, WindowMeta, PlatformMemory> {
         match step {
             Step::Render(request) => request,
@@ -560,22 +558,6 @@ mod tests {
         assert!(coord.holds_buffer(), "the buffer stays here");
     }
 
-    /// The credit is the render bound, so a render that never started must give it back —
-    /// otherwise the edge is blocked forever by a request that was never sent.
-    #[test]
-    fn a_failed_render_send_frees_the_edge() {
-        let mut coord = RenderCoordinator::new();
-        assert_requests_window(coord.submit(scene()));
-        coord.request_sent();
-        let _lost = expect_render(coord.granted(one_to_one_window()));
-
-        coord.render_send_failed();
-
-        // The buffer went with the lost request, so the coordinator has nothing in hand and asks
-        // again rather than sitting on a consumed credit.
-        assert_requests_window(coord.submit(scene()));
-    }
-
     /// The HiDPI case the design doc calls out as uncovered: the frame is the device lattice
     /// and may be denser than the surface's logical size.
     ///
@@ -602,9 +584,9 @@ mod tests {
             );
 
             let mut bound = Frame::<PlatformPixel>::new(frame_px.0, frame_px.1);
-            request.scene.render(&mut bound, 1);
+            request.scene.render(&mut bound);
             let mut authored = Frame::<PlatformPixel>::new(frame_px.0, frame_px.1);
-            submitted.render(&mut authored, 1);
+            submitted.render(&mut authored);
             assert_eq!(
                 bound.data, authored.data,
                 "a packed scene is device-pixel space; binding it to a {scale}x frame must not \

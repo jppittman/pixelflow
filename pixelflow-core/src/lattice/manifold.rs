@@ -55,7 +55,7 @@ use super::uniform::Link;
 pub use super::uniform::{ArityMismatch, OutOfRange, UniformBlock, UnknownUniform, WrongArguments};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-pub use cache::PlaneCache;
+pub use cache::{PlaneCache, TileTable};
 pub(super) use cache::{ProgramLayout, Reuse, Source};
 use pixelflow_search::egraph::decision::SearchModel;
 pub use record::RecordManifold;
@@ -801,6 +801,18 @@ impl Manifold {
         let mut frame = self.clone();
         frame.set_inputs(values);
         frame
+    }
+
+    /// The changing values this frame was given, each with its row width.
+    pub(super) fn snapshots(&self) -> impl Iterator<Item = (usize, &[f32])> {
+        let owners = match &self.directory {
+            Directory::Inline { owners, .. } => &owners[..],
+            Directory::Shared(tables) => &tables.owners,
+            // A scheduled program is closed, so it was given none.
+            Directory::Open | Directory::Pages(_) | Directory::Scheduled { .. } => &[],
+        };
+        let slots = self.codes.slots.iter().zip(owners);
+        slots.filter_map(|(slot, owner)| Some((slot.width as usize, owner.as_ref()?.as_slice())))
     }
 
     /// Replace the changing discrete values, reusing the directory when

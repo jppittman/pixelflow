@@ -1,11 +1,12 @@
-//! `Application::send` is how the engine reports events to the app: each
-//! `EngineEvent` must arrive on the lane its variant names.
+//! An actor with a thread of its own is a port for engine events. Each `EngineEvent` must arrive
+//! on the lane its variant names, or come back whole.
 
+use actor_scheduler::mealy::PortTarget;
 use actor_scheduler::{
-    Actor, ActorScheduler, ActorStatus, HandlerError, HandlerResult, SystemStatus,
+    Actor, ActorScheduler, ActorStatus, HandlerError, HandlerResult, SystemStatus, TrySendError,
 };
 use pixelflow_runtime::api::public::{
-    Application, EngineEvent, EngineEventControl, EngineEventData, EngineEventManagement,
+    EngineEvent, EngineEventControl, EngineEventData, EngineEventManagement,
 };
 use pixelflow_runtime::display::messages::WindowId;
 use pixelflow_runtime::input::{KeySymbol, Modifiers};
@@ -39,14 +40,13 @@ impl Actor<EngineEventData, EngineEventControl, EngineEventManagement> for LaneL
 }
 
 #[test]
-fn application_send_delivers_each_engine_event_on_the_lane_of_its_variant() {
+fn a_port_delivers_each_engine_event_on_the_lane_of_its_variant() {
     let (handle, mut scheduler) = ActorScheduler::new(10, 100);
     let mut log = LaneLog::default();
     let now = Instant::now();
 
-    Application::send(
-        &handle,
-        EngineEvent::Data(EngineEventData::RequestFrame {
+    handle
+        .try_deliver(EngineEvent::Data(EngineEventData::RequestFrame {
             target: pixelflow_runtime::display::messages::FrameTarget {
                 surface: pixelflow_runtime::display::messages::Surface::from_logical(
                     pixelflow_runtime::display::messages::WindowId::PRIMARY,
@@ -58,26 +58,21 @@ fn application_send_delivers_each_engine_event_on_the_lane_of_its_variant() {
             timestamp: now,
             target_timestamp: now + Duration::from_millis(16),
             refresh_interval: Duration::from_millis(16),
-        }),
-    )
-    .expect("data event should be accepted");
-    Application::send(
-        &handle,
-        EngineEvent::Management(EngineEventManagement::KeyDown {
+        }))
+        .expect("data event should be accepted");
+    handle
+        .try_deliver(EngineEvent::Management(EngineEventManagement::KeyDown {
             key: KeySymbol::Enter,
             mods: Modifiers::empty(),
             text: None,
-        }),
-    )
-    .expect("management event should be accepted");
-    Application::send(
-        &handle,
-        EngineEvent::Control(EngineEventControl::ScaleChanged {
+        }))
+        .expect("management event should be accepted");
+    handle
+        .try_deliver(EngineEvent::Control(EngineEventControl::ScaleChanged {
             id: WindowId::PRIMARY,
             scale: 2.0,
-        }),
-    )
-    .expect("control event should be accepted");
+        }))
+        .expect("control event should be accepted");
 
     while log.lanes.len() < 3 {
         assert!(
@@ -88,4 +83,33 @@ fn application_send_delivers_each_engine_event_on_the_lane_of_its_variant() {
 
     // Priority drain: control first, then management, then data.
     assert_eq!(log.lanes, vec!["control", "management", "data"]);
+}
+
+#[test]
+fn an_event_that_does_not_fit_comes_back_as_it_was() {
+    let (handle, scheduler) = ActorScheduler::new(1, 1);
+    let request = || {
+        EngineEvent::Management(EngineEventManagement::KeyDown {
+            key: KeySymbol::Enter,
+            mods: Modifiers::empty(),
+            text: None,
+        })
+    };
+    let refused = loop {
+        if let Err(refused) = handle.try_deliver(request()) {
+            break refused;
+        }
+    };
+    assert!(matches!(
+        refused,
+        TrySendError::Full(EngineEvent::Management(EngineEventManagement::KeyDown {
+            key: KeySymbol::Enter,
+            ..
+        }))
+    ));
+    drop(scheduler);
+    assert!(matches!(
+        handle.try_deliver(request()),
+        Err(TrySendError::Disconnected(EngineEvent::Management(_)))
+    ));
 }

@@ -26,7 +26,7 @@ fn grayscale(value: &Kernel) -> Rgba {
 /// Compile `color` at `[w, h]` and render it single-threaded.
 fn render(color: &Rgba, w: u32, h: u32) -> Frame<Rgba8> {
     let mut frame = Frame::<Rgba8>::new(w, h);
-    Scene::Packed(compile_packed_for::<Rgba8>(color, [w, h]).frame()).render(&mut frame, 1);
+    Scene::Packed(compile_packed_for::<Rgba8>(color, [w, h]).frame()).render(&mut frame);
     frame
 }
 
@@ -155,7 +155,7 @@ fn e2e_solid_color_renders_correctly() {
 
     let (r, g, b, a) = Color::Named(NamedColor::BrightCyan).to_f32_rgba();
     let mut frame = Frame::<Rgba8>::new(SIZE, SIZE);
-    constant_scene_for::<Rgba8>([r, g, b, a], [SIZE, SIZE]).render(&mut frame, 1);
+    constant_scene_for::<Rgba8>([r, g, b, a], [SIZE, SIZE]).render(&mut frame);
 
     for (i, pixel) in frame.data.iter().enumerate() {
         assert_eq!(pixel.r(), 0, "Pixel {i} red should be 0");
@@ -182,7 +182,7 @@ fn e2e_frame_operations() {
     }
 
     let (r, g, b, a) = Color::Named(NamedColor::Red).to_f32_rgba();
-    constant_scene_for::<Rgba8>([r, g, b, a], [SIZE, SIZE]).render(&mut frame, 1);
+    constant_scene_for::<Rgba8>([r, g, b, a], [SIZE, SIZE]).render(&mut frame);
     for pixel in &frame.data {
         assert_eq!(
             (pixel.r(), pixel.g(), pixel.b(), pixel.a()),

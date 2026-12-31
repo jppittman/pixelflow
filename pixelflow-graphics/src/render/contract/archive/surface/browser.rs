@@ -170,6 +170,16 @@ impl super::super::Program {
 }
 
 impl crate::render::packed::PackedFrame {
+    /// Whether [`present`](Self::present) can still succeed. It is false once the page is
+    /// known to have no device, so that later frames can go straight to bands.
+    #[must_use]
+    pub fn may_present(&self) -> bool {
+        match &self.frame.0 {
+            Delivery::Raster(_) => false,
+            Delivery::Canvas(frame) => !matches!(frame.pipeline.program.get(), Some(None)),
+        }
+    }
+
     /// Present directly when a device accepts the linked surface.
     /// Return false when the scene has no linked surface or no device is available.
     ///

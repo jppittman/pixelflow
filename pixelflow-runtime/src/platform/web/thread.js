@@ -28,7 +28,6 @@ self.onmessage = async ({data: {module, memory, tid, argument, modules, reserved
         // wasi-libc establishes the worker's stack and TLS from the spawn
         // argument. Only the original instance may call _initialize.
         exports.wasi_thread_start(tid, argument);
-        postMessage({type: "exited"});
         self.close();
     } catch (error) {
         postMessage({type: "failed", message: String(error), stack: error?.stack ?? ""});

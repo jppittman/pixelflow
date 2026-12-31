@@ -66,7 +66,7 @@ requests compilation. An application must supply a built scene to avoid it.
 
 The [application rule](../BAZEL.md#native-and-web-applications) also builds
 input and sound programs. For pixel-centered scalar planes, record the same
-coordinates as `bake_pixels` and the worker shapes used by the rasterizer.
+coordinates as `bake_pixels`, at the extent of the whole plane.
 Pointer projections reuse the record split and bind the current coordinate
 tables. The [row loader](../pixelflow-core/src/lattice/manifold/archive.rs)
 checks the expanded expression, input layout and each requested shape

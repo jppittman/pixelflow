@@ -146,7 +146,7 @@ impl Run {
     fn sample(&mut self) -> f64 {
         let now = Instant::now();
         for (frame, x) in self.frames.iter_mut().zip(VALUES) {
-            self.program.bind([x]).render(frame, 1);
+            self.program.bind([x]).render(frame);
         }
         let elapsed = now.elapsed().as_nanos();
         assert!(elapsed > 0);

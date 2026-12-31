@@ -164,7 +164,7 @@ fn two_fingers_cancel_and_release_independently() {
 fn render<P: Pixel + Into<Rgba8>>(surface: &Surface) -> Vec<Rgba8> {
     let program = compile_packed_for::<P>(surface.color(), [474, 47]);
     let mut frame = Frame::<P>::new(474, 47);
-    Scene::Packed(program.frame_with(&program.block())).render(&mut frame, 1);
+    Scene::Packed(program.frame_with(&program.block())).render(&mut frame);
     frame.as_slice().iter().copied().map(Into::into).collect()
 }
 
@@ -286,7 +286,7 @@ fn bind_press_feedback_without_rebuilding_a_label_or_changing_its_hit() {
         let mut block = program.block();
         block.set(button.uniform(), button.value(state)).unwrap();
         let mut frame = Frame::<Rgba8>::new(32, 24);
-        Scene::Packed(program.frame_with(&block)).render(&mut frame, 1);
+        Scene::Packed(program.frame_with(&block)).render(&mut frame);
         frame.as_slice().to_vec()
     };
     let picker = menu.pointers(2);
@@ -320,7 +320,7 @@ fn one_live_stencil_controls_the_packed_frame_and_pointer_batch() {
     for values in [[1., 0.], [0., 1.]] {
         let inputs = [mask.snapshot(values.to_vec().into())];
         let hits = picker.sample_with_inputs(&[[0.5, 0.5], [1.5, 0.5]], &inputs);
-        Scene::Packed(program.frame_with_inputs(&inputs, &program.block())).render(&mut frame, 1);
+        Scene::Packed(program.frame_with_inputs(&inputs, &program.block())).render(&mut frame);
         for (i, alpha) in values.into_iter().enumerate() {
             let (id, pixel) = if alpha > 0.5 {
                 (A, Rgba8::new(255, 0, 0, 255))

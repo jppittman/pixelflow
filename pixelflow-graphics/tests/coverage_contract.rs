@@ -435,7 +435,7 @@ fn scene_tables_are_declared_once_and_snapshotted_per_frame() {
     let black = scene.bind_with_inputs([], &[ink.snapshot(Arc::new(vec![0.; 2]))]);
     let red = scene.bind_with_inputs([], &[ink.snapshot(Arc::new(vec![1.; 2]))]);
     for (frame, r) in [(red, 255), (black, 0)] {
-        frame.render(&mut pixels, 1);
+        frame.render(&mut pixels);
         assert!(pixels.as_slice().iter().all(|pixel| pixel.r() == r));
     }
 }
@@ -471,7 +471,7 @@ fn same_size_texture_channels_bind_by_identity_through_scene_program() {
         g.snapshot(Arc::new(vec![0.5; 4])),
     ];
     let mut frame = Frame::<PlatformPixel>::new(4, 2);
-    scene.bind_with_inputs([], &args).render(&mut frame, 1);
+    scene.bind_with_inputs([], &args).render(&mut frame);
     for p in frame.as_slice() {
         assert_eq!([p.r(), p.g(), p.b(), p.a()], [255, 127, 0, 255]);
     }

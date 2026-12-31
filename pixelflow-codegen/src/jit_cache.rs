@@ -52,7 +52,6 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::vec::Vec;
 
@@ -68,32 +67,35 @@ mod images;
 pub(crate) use images::Band;
 pub use images::{FrameImages, Padding};
 
-// Only callers of the same entry wait for compilation. A failed attempt
+// Nobody waits for another caller's build. Callers that find the slot empty
+// each build, and all of them return the first value stored. A failed attempt
 // returns its error and leaves the slot available for a retry.
-struct Slot<T>(Mutex<Option<T>>);
+struct Slot<T>(OnceLock<T>);
 impl<T: Clone> Slot<T> {
     fn get(&self, build: impl FnOnce() -> Result<T, CompileError>) -> Result<T, CompileError> {
-        let mut slot = self.0.lock().expect("jit_cache: poisoned compilation slot");
-        if let Some(value) = slot.as_ref() {
+        if let Some(value) = self.0.get() {
             return Ok(value.clone());
         }
-        let value = build()?;
-        *slot = Some(value.clone());
-        Ok(value)
+        let built = build()?;
+        Ok(self.0.get_or_init(|| built).clone())
     }
 }
 
 struct CpuEntry {
-    code_bytes: AtomicUsize,
     rows: Slot<Arc<CompiledKernel>>,
     extracted: Slot<Arc<CompiledKernel>>,
     pixels: Slot<Option<Arc<PixelTile>>>,
 }
 
 impl CpuEntry {
-    fn record(&self, code: &CompiledKernel) {
-        let bytes = code.as_bytes().len();
-        self.code_bytes.fetch_add(bytes, Ordering::Relaxed);
+    fn code_bytes(&self) -> usize {
+        let rows = [&self.rows, &self.extracted].map(|slot| slot.0.get().map(|code| &**code));
+        let tile = self.pixels.0.get().and_then(Option::as_ref);
+        rows.into_iter()
+            .chain([tile.map(|tile| &tile.code)])
+            .flatten()
+            .map(|code| code.as_bytes().len())
+            .sum()
     }
 }
 
@@ -113,7 +115,7 @@ pub struct CacheStats {
     pub evictions: usize,
     /// Allocated canonical key buffers, excluding map and object overhead.
     pub key_bytes: usize,
-    /// Emitted bytes in resident slots, excluding page padding, external
+    /// Code bytes in resident slots, excluding page padding, external
     /// handles to evicted code and any host-side copies.
     pub code_bytes: usize,
 }
@@ -154,7 +156,7 @@ impl Cache {
         for (key, resident) in &self.entries {
             stats.key_bytes +=
                 key.expanded.capacity() + key.as_written.as_ref().map_or(0, Vec::capacity);
-            stats.code_bytes += resident.entry.code_bytes.load(Ordering::Relaxed);
+            stats.code_bytes += resident.entry.code_bytes();
         }
         stats
     }
@@ -189,10 +191,9 @@ impl Cache {
         });
         let linked = crate::linker::LinkRegistry::global().lookup_compiled(&key);
         let entry = Arc::new(CpuEntry {
-            code_bytes: AtomicUsize::new(0),
-            rows: Slot(Mutex::new(linked)),
-            extracted: Slot(Mutex::new(None)),
-            pixels: Slot(Mutex::new(None)),
+            rows: Slot(linked.map_or_else(OnceLock::new, OnceLock::from)),
+            extracted: Slot(OnceLock::new()),
+            pixels: Slot(OnceLock::new()),
         });
         let resident = Resident {
             last_use: self.clock,
@@ -240,13 +241,7 @@ pub(crate) fn seed_resident_rows(key: &CacheKey, code: &Arc<CompiledKernel>) {
     if let Some(cache_lock) = CACHE.get() {
         let cache = cache_lock.lock().expect("jit_cache: lock poisoned");
         if let Some(resident) = cache.entries.get(key) {
-            let mut rows = resident
-                .entry
-                .rows
-                .0
-                .lock()
-                .expect("jit_cache: poisoned compilation slot");
-            rows.get_or_insert_with(|| Arc::clone(code));
+            resident.entry.rows.0.get_or_init(|| Arc::clone(code));
         }
     }
 }
@@ -619,11 +614,9 @@ fn compile_extracted(kernel: &Kernel, shape: LatticeShape) -> Result<Linked, Com
         buffers,
         uniforms,
     } = lookup(kernel, shape);
-    let code = entry.extracted.get(|| {
-        let code = selected_rows(kernel, shape, Cpu.search_model())?;
-        entry.record(&code);
-        Ok(code)
-    })?;
+    let code = entry
+        .extracted
+        .get(|| selected_rows(kernel, shape, Cpu.search_model()))?;
     Ok(Linked {
         kernel: code,
         buffers,
@@ -641,11 +634,9 @@ fn rows(
         buffers,
         uniforms,
     } = link;
-    let code = entry.rows.get(|| {
-        let code = Cpu.compile_rows(kernel, shape)?.code;
-        entry.record(&code);
-        Ok(Arc::new(code))
-    })?;
+    let code = entry
+        .rows
+        .get(|| Ok(Arc::new(Cpu.compile_rows(kernel, shape)?.code)))?;
     Ok(Linked {
         kernel: code,
         buffers,
@@ -737,11 +728,7 @@ fn pixel_tile_for(
 ) -> Result<Option<Arc<PixelTile>>, CompileError> {
     link.kernel.pixels.get(|| {
         extract_tile(kernel, shape)?
-            .map(|tile| {
-                let pixels = tile.emit()?;
-                link.kernel.record(&pixels.code);
-                Ok(Arc::new(pixels))
-            })
+            .map(|tile| tile.emit().map(Arc::new))
             .transpose()
     })
 }
@@ -1224,7 +1211,7 @@ mod tests {
 
     #[test]
     fn failed_build_can_retry_and_a_negative_tile_decision_is_cached() {
-        let slot = Slot::<Option<usize>>(Mutex::new(None));
+        let slot = Slot::<Option<usize>>(OnceLock::new());
         assert!(matches!(
             slot.get(|| Err(CompileError::Mmap)),
             Err(CompileError::Mmap)
@@ -1233,24 +1220,29 @@ mod tests {
         assert_eq!(slot.get(|| panic!("already decided")).unwrap(), None);
     }
 
+    /// Both callers are inside `build` at once, so neither waited for the
+    /// other's. A slot that held a lock while it built would never open the
+    /// barrier.
     #[test]
-    fn concurrent_requests_build_one_entry() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let builds = AtomicUsize::new(0);
-        let start = std::sync::Barrier::new(8);
-        let slot = Slot(Mutex::new(None));
-        std::thread::scope(|scope| {
-            for _ in 0..8 {
-                scope.spawn(|| {
-                    start.wait();
-                    let value = slot
-                        .get(|| Ok(builds.fetch_add(1, Ordering::Relaxed)))
-                        .unwrap();
-                    assert_eq!(value, 0);
-                });
-            }
+    fn callers_that_race_build_side_by_side_and_share_one_entry() {
+        let both_building = std::sync::Barrier::new(2);
+        let slot = Slot(OnceLock::new());
+        let request = |mine: u32| {
+            slot.get(|| {
+                both_building.wait();
+                Ok(Arc::new(mine))
+            })
+            .unwrap()
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| request(1));
+            (request(0), other.join().unwrap())
         });
-        assert_eq!(builds.load(Ordering::Relaxed), 1);
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(
+            &a,
+            &slot.get(|| panic!("already built")).unwrap()
+        ));
     }
 
     fn kernel_of(kernel: &Kernel) -> Arc<CompiledKernel> {

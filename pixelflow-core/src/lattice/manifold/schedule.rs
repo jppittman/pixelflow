@@ -238,6 +238,12 @@ impl Manifold {
         .then(|| plan.collapse(&[]))
     }
 
+    /// Fill the tables a pixel band reads, which the first one drawn would
+    /// otherwise do while the rest waited for it.
+    pub(crate) fn tabulate_pixels(&self) {
+        self.projected_on(PlaneRegion::pixels(0, 0, 1, 1));
+    }
+
     pub(super) fn projected_on(&self, region: PlaneRegion) -> Option<&Manifold> {
         let Schedule::Indexed {
             plan,
@@ -313,7 +319,6 @@ mod tests {
     #[test]
     fn linked_samples_refresh_only_the_changed_fold_factor() {
         use crate::lattice::{backend::sample_centers, manifold::archive::Samples};
-        use crate::raster;
         use alloc::vec;
 
         let shape = [64, 32];
@@ -331,11 +336,7 @@ mod tests {
 
         // Match resident rows by bytes and table count. Recompiling with
         // another search policy can select a different instruction sequence.
-        let native = Manifold::compile_regions(
-            &sample_centers(&field),
-            shape,
-            raster::sample_regions(shape),
-        );
+        let native = Manifold::compile_regions(&sample_centers(&field), shape, []);
         let Some(Schedule::Indexed { plan, .. }) = native.schedule() else {
             panic!("missing sample schedule");
         };

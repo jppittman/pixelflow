@@ -306,6 +306,18 @@ impl PackedManifold {
         self
     }
 
+    /// This program reading `param` from `table` in every frame.
+    pub(super) fn with_tiles(
+        &self,
+        param: pixelflow_core::DiscreteParam,
+        table: std::sync::Arc<pixelflow_core::TileTable>,
+    ) -> Self {
+        Self {
+            shifts: self.shifts,
+            program: self.program.clone().with_tiles(param, table),
+        }
+    }
+
     pub(super) fn with_tables(
         mut self,
         cache: &pixelflow_core::lattice::manifold::PlaneCache,
@@ -417,7 +429,7 @@ impl PackedFrame {
     pub(super) fn from_bound(frame: Submission, shifts: [u32; 4]) -> Self {
         Self { frame, shifts }
     }
-    /// The bound pixel program for a driver-owned raster pool.
+    /// The bound pixel program.
     #[must_use]
     pub fn manifold(&self) -> &Manifold {
         self.frame.as_ref()
@@ -1093,7 +1105,7 @@ mod cpu_comparison {
     #[test]
     #[ignore = "release benchmark, run alone on an idle CPU"]
     fn psychedelic_cpu_latency() -> Result<(), Box<dyn std::error::Error>> {
-        use crate::render::{color::Bgra8, frame::Frame, scene::Scene};
+        use crate::render::{color::Bgra8, frame::Frame, renderer::tests::Studio, scene::Scene};
         use std::time::Instant;
         const W: usize = 1920;
         const H: usize = 1080;
@@ -1114,6 +1126,7 @@ mod cpu_comparison {
         let mut plane = vec![0; W * H];
         let mut frame = Frame::<Bgra8>::new(extent[0], extent[1]);
         let workers = std::thread::available_parallelism()?.get().min(12);
+        let studio = Studio::new(workers);
         for count in [1, workers] {
             let mut samples = Vec::with_capacity(SAMPLES);
             for i in 0..WARM + SAMPLES {
@@ -1125,7 +1138,7 @@ mod cpu_comparison {
                         .manifold()
                         .collapse_int_rows(PlaneRegion::rows(W, 0, H), &mut plane, W);
                 } else {
-                    Scene::Packed(bound).render(&mut frame, count);
+                    frame = studio.draw(Scene::Packed(bound), frame);
                 }
                 let elapsed = start.elapsed();
                 std::hint::black_box((&plane, &frame));
@@ -1169,7 +1182,7 @@ mod comparison {
     #[test]
     #[ignore = "release benchmark on a physical Metal device"]
     fn psychedelic_latency() -> Result<(), Box<dyn std::error::Error>> {
-        use crate::render::{color::Bgra8, frame::Frame, scene::Scene};
+        use crate::render::{color::Bgra8, frame::Frame, renderer::tests::Studio, scene::Scene};
         use std::time::{Duration, Instant};
         const W: usize = 1920;
         const H: usize = 1080;
@@ -1177,6 +1190,7 @@ mod comparison {
         const SAMPLES: usize = 120;
         let extent = [W as u32, H as u32];
         let workers = std::thread::available_parallelism()?.get().min(12);
+        let studio = Studio::new(workers);
         let start = Instant::now();
         let time = Uniform::new(0.);
         let color = Rgba::from(psychedelic::channels(extent[0], extent[1], time));
@@ -1211,7 +1225,7 @@ mod comparison {
             let serial = start.elapsed();
             let scene = Scene::Packed(bound);
             let start = Instant::now();
-            scene.render(&mut frame, workers);
+            frame = studio.draw(scene, frame);
             let parallel = start.elapsed();
             let start = Instant::now();
             let (pixels, timing) = gpu.profile()?;

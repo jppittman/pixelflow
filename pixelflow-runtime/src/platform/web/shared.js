@@ -63,15 +63,14 @@ export async function runShared(module, signal, {
         if (!actor || mainFinished) throw new Error("thread spawn outside main dispatch");
         const tid = workers.length + 2;
         const worker = new Worker(new URL("./thread.js", import.meta.url), {type: "module"});
-        const exit = Promise.withResolvers();
-        workers.push({worker, exited: exit.promise});
+        workers.push(worker);
         const fail = reason => failure.reject(new Error(`worker ${tid}: ${reason}`));
         worker.onerror = event => fail(event.message || "Unable to start thread.js");
         worker.onmessageerror = () => fail("unreadable control message");
         worker.onmessage = ({data}) => {
             switch (data.type) {
                 case "wake":
-                    // A notification already in transit can outlive the final drain.
+                    // A notification already in transit can outlive the main actor.
                     if (!mainFinished) actor.wake();
                     return;
                 case "bridge": {
@@ -94,7 +93,6 @@ export async function runShared(module, signal, {
                     });
                     return;
                 }
-                case "exited": exit.resolve(); return;
                 case "failed": fail(data.message + "\n" + data.stack); return;
                 default: fail("invalid worker event " + data.type);
             }
@@ -111,15 +109,15 @@ export async function runShared(module, signal, {
         signal?.addEventListener("abort", abort, {once: true});
         await Promise.race([actor.finished, failure.promise]);
         mainFinished = true;
-        // Only the main actor can spawn. Its completion seals the worker list.
-        await Promise.race([Promise.all(workers.map(entry => entry.exited)), failure.promise]);
+        // The process ends with its main thread, as it does natively. The run queue's workers
+        // never return, so there is no waiting for them.
         return {exports: actor.exports, workers: workers.length};
     } finally {
         // Abort and worker failure skip the normal drain. A wake already
         // queued on the main thread can still arrive after terminate().
         mainFinished = true;
         signal?.removeEventListener("abort", abort);
-        for (const {worker} of workers) worker.terminate();
+        for (const worker of workers) worker.terminate();
         actor?.close();
     }
 }

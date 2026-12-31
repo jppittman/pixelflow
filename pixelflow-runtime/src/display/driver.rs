@@ -4,8 +4,7 @@ use actor_scheduler::{Actor, ActorStatus, HandlerError, HandlerResult, SystemSta
 
 /// The Driver Actor - wraps a Platform implementation as an Actor.
 ///
-/// The troupe! macro owns the scheduler. This actor just delegates to the Platform.
-/// Marked [main] in the troupe - runs on the calling thread (GUI/main thread).
+/// It runs on the thread that called `play`, because the OS wants its GUI there.
 pub struct DriverActor<P: Platform> {
     platform: P,
 }

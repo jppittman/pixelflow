@@ -1,5 +1,9 @@
 # Design Doc: pixelflow-runtime Engine — from Mediator to Mesh
 
+> **Implementation update, December 2026.** The engine, the coordinator and the renderer are
+> mailboxes on [one run queue](2026-12-24-one-run-queue.md). Its Cycles section draws the graph
+> that runs. `EngineHandler`, described below, is gone.
+
 ## Metadata
 - **Author**: jppittman (with Claude)
 - **Status**: Draft — plan + topology proof only, no live actor code changed

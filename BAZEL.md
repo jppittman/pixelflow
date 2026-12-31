@@ -184,7 +184,8 @@ factors, the build stores those producers with their residual. On rebinding,
 each producer reuses its previous result when its own inputs match.
 Open discrete inputs still require direct rows. To supply another pass,
 use `Lattice::from_buffer(range, &mut samples).collapse(&bound_pass)`
-to draw into a row-major vector. Pass it to `input.snapshot(Arc::new(samples))`.
+to draw into a row-major vector. `range` is the pass's whole grid, the only
+shape the build stores code for. Pass it to `input.snapshot(Arc::new(samples))`.
 The binding owns those samples while consumers use them.
 
 For one known resolution use `Geometry::Fixed([960, 540])`. This captures

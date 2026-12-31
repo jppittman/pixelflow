@@ -52,7 +52,8 @@ connects those two decisions.
 ## What gets reused
 
 The CPU runtime already **saturates once per structure and extracts for the
-requested lattice**. There are two cache lookups at different stages.
+requested lattice**. There are two cache lookups at different stages. Threads
+that miss together each do the work, and the first result is kept.
 
 ```text
 kernel + extent ── CPU JIT cache hit ───────────────────────────► bind and run
@@ -186,7 +187,7 @@ three experiments that can be evaluated independently.
 2. The [lattice backend](../pixelflow-core/src/lattice/backend/mod.rs) selects CPU
    or Metal for native compilation. Both use the runtime optimizer.
    CPU bake compiles the field and calls `collapse`. Owned tables and borrowed ranges use the same `Lattice::from_buffer(range, out).collapse(&program)` traversal.
-   Native CPU bake shares the calling thread’s persistent raster pool with graphics. It partitions dense storage into contiguous worker ranges and recovers global lattice coordinates at each row boundary. Metal owns its dispatch independently.
+   Bake, collapse and `Scene::render` compute on the calling thread. The renderer divides a frame into contiguous bands for several workers, and each band recovers global lattice coordinates at its row boundaries. Metal owns its dispatch independently.
    Native and WASI share the [Manifold](../pixelflow-core/src/lattice/manifold.rs)
    region compiler, table directory and index ranges. The WASI JIT emits
    SIMD128 entries with a sample origin and output pitch.
@@ -214,12 +215,12 @@ three experiments that can be evaluated independently.
    neither presented frame rate nor energy consumption.
 
 The [WASI driver](../pixelflow-runtime/src/platform/web/mod.rs) drives the main
-actor from browser callbacks (`WebWaker`) and launches the same `troupe!`
-topology machinery as native applications (`WebWorkers`). The
+actor from browser callbacks (`WebWaker`) and starts the same mailboxes
+on the shared run queue as native applications (`WebWorkers`). The
 [browser host](../pixelflow-runtime/src/platform/web/README.md) runs scenes compiled through
 `Lattice<Cpu>` or `Lattice<WebGpu>` and optional audio, running Foldlight
 through the same EngineTroupe, simulation, draw transducer, window keeper and
-coordinator. Native and WASI use the same [persistent raster transducers](../pixelflow-core/src/raster/mod.rs)
+coordinator. Native and WASI use the same [renderer mailboxes](../pixelflow-graphics/src/render/renderer/intent.md)
 to claim bands and populate PlaneCache tiles on demand. Single-row packed frames claim contiguous spans of 1024 words, preserving global X and excluding padding. WebGPU captures
 complete tables from that cache for its first upload. The browser principal submits WebGPU commands. Both platforms skip
 unchanged scene bindings. An AudioWorklet pulls the scene's kernel at the

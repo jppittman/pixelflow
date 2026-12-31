@@ -4,9 +4,10 @@
 //! on a lattice. [`CpuField::bake`] prepares that library at build time.
 //! [`SceneLattice`] explicitly compiles a raw color field for a backend and extent.
 //! [`SceneProgram::bind`] captures the uniform values for one submission.
-//! CPU scenes write packed words directly to the destination. Workers
-//! claim horizontal bands and fill each with a row traversal or complete
-//! tiles. The frame's [`Pixel`] type determines byte order.
+//! CPU scenes write packed words directly to the destination, in bands
+//! that share no word. [`Scene::render`] draws them all on the calling
+//! thread. The [renderer](crate::render::renderer) gives them to several.
+//! The frame's [`Pixel`] type determines byte order.
 //!
 //! A [`Scene::CellGrid`] covers a grid and a constant border. The
 //! [`CellGridView`](crate::render::cell_grid::CellGridView) specializes
@@ -22,29 +23,29 @@ use crate::render::cell_grid::{CellGridPackedFrame, CellGridPackedManifold};
 use crate::render::color::PlatformPixel;
 use crate::render::frame::Frame;
 use crate::render::packed::{PackedFrame, PackedManifold};
-use core::ops::DerefMut;
+use core::ops::{Deref, DerefMut};
+use pixelflow_core::raster::{Bands, PitchedPlane, Raster};
 
 pub use super::contract::*;
 
-/// Storage that can surrender exclusive ownership of a frame during a render.
+/// Memory a frame can be rendered in. Whoever renders owns it until the scene is done.
 pub trait RenderTarget<P: Pixel>: DerefMut<Target = [P]> + Sized {
+    /// Which scenes this memory's own device draws, if it has a device. Rendering one of those
+    /// waits for the device, so the [renderer](crate::render::renderer) keeps a thread for it.
+    const DEVICE: Option<fn(&Scene) -> bool> = None;
+
     /// Return the same frame with the completed scene.
-    fn render_scene(mut frame: Frame<P, Self>, scene: &Scene, threads: usize) -> Frame<P, Self> {
-        scene.render(&mut frame, threads);
+    fn render_scene(mut frame: Frame<P, Self>, scene: &Scene) -> Frame<P, Self> {
+        scene.render(&mut frame);
         frame
     }
 }
 
-#[cfg(not(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32")))] // cfg-encapsulation: fallback target impl
-mod host_targets {
-    use super::*;
-    impl<P: Pixel, M: DerefMut<Target = [P]>> RenderTarget<P> for M {}
-}
+impl<P: Pixel> RenderTarget<P> for Vec<P> {}
+impl<P: Pixel> RenderTarget<P> for Box<[P]> {}
+
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod metal {
-    use super::{Pixel, RenderTarget};
-    impl<P: Pixel> RenderTarget<P> for Vec<P> {}
-    impl<P: Pixel> RenderTarget<P> for Box<[P]> {}
     use super::{Rgba, Scene};
     use pixelflow_codegen::metal::{Program, Surface};
     use pixelflow_core::Uniform;
@@ -127,13 +128,10 @@ pub use metal::{MetalFrame, MetalScene};
 
 #[cfg(target_arch = "wasm32")]
 mod webgpu {
-    use super::{Pixel, RenderTarget, Rgba, Scene};
+    use super::{Rgba, Scene};
     use pixelflow_codegen::webgpu::{Program, Surface};
     use pixelflow_core::Uniform;
     use std::sync::{Arc, Mutex, MutexGuard};
-
-    impl<P: Pixel> RenderTarget<P> for Vec<P> {}
-    impl<P: Pixel> RenderTarget<P> for Box<[P]> {}
 
     /// Compiled WebGPU lattice shared by queued frames, with fixed uniform identities.
     pub struct WebGpuScene<const N: usize> {
@@ -330,183 +328,90 @@ impl core::fmt::Debug for Scene {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-mod packed_render {
-    use super::*;
-
-    pub(super) fn render<P: Pixel + Send, M: DerefMut<Target = [P]>>(
-        packed: &PackedFrame,
-        frame: &mut Frame<P, M>,
-        num_threads: usize,
-    ) {
-        render_bands(
-            packed.shifts(),
-            crate::render::raster::Rasterizers::pixel_claims(
-                packed.manifold(),
-                frame.width,
-                frame.pitch(),
-                frame.height,
-            ),
-            frame,
-            num_threads,
-            |pool, pixels, width, pitch| pool.pixels(packed.manifold(), pixels, width, pitch),
-        );
-    }
-
-    pub(super) fn render_cell_grid<P: Pixel + Send, M: DerefMut<Target = [P]>>(
-        grid: &CellGridPackedFrame,
-        frame: &mut Frame<P, M>,
-        num_threads: usize,
-    ) {
-        render_bands(
-            grid.shifts(),
-            frame.height.div_ceil(grid.band_rows()),
-            frame,
-            num_threads,
-            |pool, pixels, width, pitch| {
-                pool.render(pixels, pitch, grid.band_rows(), |rows, out| {
-                    // SAFETY: restore the worker's mode before returning the loan.
-                    let _guard = unsafe { pixelflow_core::FastMathGuard::new() };
-                    grid.collapse_rows(
-                        pixelflow_core::IndexRange::new(0, rows.start, width, rows.len()),
-                        out,
-                        pitch,
-                    );
-                })
-            },
-        );
-    }
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-mod packed_render {
-    use super::*;
-
-    pub(super) fn render<P: Pixel + Send, M: DerefMut<Target = [P]>>(
-        packed: &PackedFrame,
-        frame: &mut Frame<P, M>,
-        _num_threads: usize,
-    ) {
-        let (width, height, pitch) = (frame.width, frame.height, frame.pitch());
-        if width == 0 || height == 0 {
-            return;
-        }
-        assert_eq!(
-            P::packed_shifts(),
-            Some(packed.shifts()),
-            "packed frame format does not match the shifts its kernel packed \
-             for — compile it with `compile_packed_for::<P>`"
-        );
-        packed.manifold().collapse_int_rows(
-            pixelflow_core::PlaneRegion::rows(width, 0, height),
-            frame.as_u32_slice_mut(),
-            pitch,
-        );
-    }
-
-    pub(super) fn render_cell_grid<P: Pixel + Send, M: DerefMut<Target = [P]>>(
-        grid: &CellGridPackedFrame,
-        frame: &mut Frame<P, M>,
-        _num_threads: usize,
-    ) {
-        let (width, height, pitch) = (frame.width, frame.height, frame.pitch());
-        if width == 0 || height == 0 {
-            return;
-        }
-        assert_eq!(
-            P::packed_shifts(),
-            Some(grid.shifts()),
-            "packed frame format does not match the shifts its kernel packed \
-             for — compile it with `compile_cell_grid_for::<P>`"
-        );
-        grid.collapse_rows(
-            pixelflow_core::IndexRange::new(0, 0, width, height),
-            frame.as_u32_slice_mut(),
-            pitch,
-        );
-    }
+/// A scene that worker threads can draw.
+enum OnCpu<'a> {
+    Packed(&'a PackedFrame),
+    CellGrid(&'a CellGridPackedFrame),
 }
 
 impl Scene {
-    /// Render this scene into `frame` with up to `num_threads` workers.
-    /// Workers pull bands of the height chosen by the lattice, with finished
-    /// pixels landing straight in the frame's memory, `frame.pitch()` apart
-    /// row to row. The padding after each row is never written.
-    pub fn render<P: Pixel + Send, M: DerefMut<Target = [P]>>(
-        &self,
-        frame: &mut Frame<P, M>,
-        num_threads: usize,
-    ) {
+    /// Render this scene into `frame` on the calling thread. Finished pixels land
+    /// straight in the frame's memory, `frame.pitch()` apart row to row. The padding
+    /// after each row is never written.
+    pub fn render<P: Pixel, M: DerefMut<Target = [P]>>(&self, frame: &mut Frame<P, M>) {
+        let plane = plane_of(frame);
+        let bands = self.bands::<P>(plane);
+        for band in 0..bands.count() {
+            let words = bands.words(band).expect("a band below the count");
+            let start = words.start;
+            self.draw(plane, start, &mut frame.as_u32_slice_mut()[words]);
+        }
+    }
+
+    fn on_cpu(&self) -> OnCpu<'_> {
         match self {
             #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: Metal guard
             Self::Metal(_) => panic!("Metal scenes require a Metal surface target"),
             #[cfg(target_arch = "wasm32")] // cfg-encapsulation: WebGPU guard
             Self::WebGpu(_) => panic!("WebGPU scenes require a WebGPU surface target"),
-            Self::Packed(packed) => packed_render::render(packed, frame, num_threads),
-            Self::CellGrid(grid) => packed_render::render_cell_grid(grid, frame, num_threads),
+            Self::Packed(packed) => OnCpu::Packed(packed),
+            Self::CellGrid(grid) => OnCpu::CellGrid(grid),
         }
+    }
+
+    /// The bands of a frame of `P` that a CPU scene is drawn in.
+    pub(crate) fn bands<P: Pixel>(&self, plane: PitchedPlane) -> Bands {
+        let (shifts, bands) = match self.on_cpu() {
+            OnCpu::Packed(packed) => (
+                packed.shifts(),
+                Raster::new(packed.manifold(), plane).bands(),
+            ),
+            OnCpu::CellGrid(grid) => (grid.shifts(), Bands::of_rows(plane, grid.band_rows())),
+        };
+        // The kernel packed its word for the shifts it was compiled with, and a band moves
+        // those bits. Stored as a format of another byte order, every pixel would swap R and B.
+        assert!(
+            bands.count() == 0 || P::packed_shifts() == Some(shifts),
+            "packed frame format does not match the shifts its kernel packed \
+             for — compile it with `compile_packed_for::<P>`"
+        );
+        bands
+    }
+
+    /// Draw one of [`bands`](Self::bands): the words from `start` on.
+    pub(crate) fn draw(&self, plane: PitchedPlane, start: usize, out: &mut [u32]) {
+        match self.on_cpu() {
+            OnCpu::Packed(packed) => Raster::new(packed.manifold(), plane).pixels(start, out),
+            OnCpu::CellGrid(grid) => {
+                // SAFETY: restores the thread's mode when the band is done.
+                let _guard = unsafe { pixelflow_core::FastMathGuard::new() };
+                let PitchedPlane { width, pitch, .. } = plane;
+                let rows =
+                    pixelflow_core::IndexRange::new(0, start / pitch, width, out.len() / pitch);
+                grid.collapse_rows(rows, out, pitch);
+            }
+        }
+    }
+}
+
+/// How `frame` lies in its memory. A frame with no pixels has no rows.
+pub(crate) fn plane_of<P: Pixel, M: Deref<Target = [P]>>(frame: &Frame<P, M>) -> PitchedPlane {
+    PitchedPlane {
+        width: frame.width,
+        height: if frame.width == 0 { 0 } else { frame.height },
+        pitch: frame.pitch(),
     }
 }
 
 #[cfg(test)]
 const STRIPE_ROWS: usize = pixelflow_codegen::jit_cache::DEFAULT_BAND_ROWS as usize;
 
-/// Check the packed format and lend a frame to the rendering thread’s team.
-///
-/// The pool dynamically claims work because band costs vary across a frame.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn render_bands<P: Pixel + Send, M: DerefMut<Target = [P]>>(
-    shifts: [u32; 4],
-    claims: usize,
-    frame: &mut Frame<P, M>,
-    num_threads: usize,
-    draw: impl FnOnce(&mut super::raster::Rasterizers, &mut [u32], usize, usize),
-) {
-    let (width, height, pitch) = (frame.width, frame.height, frame.pitch());
-    if width == 0 || height == 0 {
-        return;
-    }
-    // The kernel packed its word for the shifts it was compiled with;
-    // storing that word as a format with different byte order would swap R
-    // and B in every pixel. The old per-pixel `from_rgba` path converted, so
-    // any `P` worked; this path moves bits, so the formats must match.
-    assert_eq!(
-        P::packed_shifts(),
-        Some(shifts),
-        "packed frame format does not match the shifts its kernel packed \
-         for — compile it with `compile_packed_for::<P>`"
-    );
-    let workers = worker_count(num_threads, claims);
-    // A packed pixel IS a `u32` word here — that is what the kernel's root
-    // computed and what `packed_shifts` above just agreed on. The slice is
-    // the frame's whole storage, `height` rows `pitch` words apart.
-    let pixels: &mut [u32] = frame.as_u32_slice_mut();
-    super::raster::render(workers, |pool| {
-        draw(pool, pixels, width, pitch);
-    });
-}
-
-/// How many workers to actually spawn for a request of `num_threads` over
-/// `stripes` stripes.
-///
-/// A request larger than the machine has cores is honoured as *the machine's
-/// cores*, not as itself. Stripes are pure compute with no I/O to overlap, so
-/// extra threads cannot hide latency; they only add context switches and
-/// evict each other's cache lines, and with a shared cursor there is no
-/// load-imbalance argument left for oversubscribing either — the pull already
-/// covers it. (`PerformanceConfig::default().render_threads` is 12, which on a
-/// four-core host used to mean twelve stripes contending for four cores.)
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn worker_count(num_threads: usize, stripes: usize) -> usize {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    num_threads.clamp(1, cores).min(stripes.max(1))
-}
-
 #[cfg(test)]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod tests {
     use super::*;
     use crate::render::color::Rgba8;
+    use crate::render::renderer::tests::drawn_by;
     use pixelflow_core::{CellGridMetrics, Kernel};
     use std::sync::Arc;
 
@@ -556,7 +461,7 @@ mod tests {
         let scene = scene();
         // 10×10 frame: the 8×8 grid plus a margin of default background.
         let mut frame = Frame::<Rgba8>::new(10, 10);
-        scene.render(&mut frame, 2);
+        scene.render(&mut frame);
 
         let px = |x: usize, y: usize| frame.data[y * 10 + x];
         // Cell (0,0) interior: coverage 1 → pure red.
@@ -629,8 +534,8 @@ mod tests {
         let mut a = Frame::<PlatformPixel>::new(17, 7);
         let mut b = Frame::<PlatformPixel>::new(17, 7);
         for offset in [0., 1., 2.] {
-            cached.bind([offset]).render(&mut a, 1);
-            exact.bind([offset]).render(&mut b, 1);
+            cached.bind([offset]).render(&mut a);
+            exact.bind([offset]).render(&mut b);
             for (x, y) in a
                 .as_bytes()
                 .as_chunks::<68>()
@@ -664,28 +569,14 @@ mod tests {
         let color = Rgba::from(&channels);
         let scene = Scene::Packed(compile_packed_for::<Rgba8>(&color, [w, h]).frame());
         let mut one = Frame::<Rgba8>::new(w, h);
-        scene.render(&mut one, 1);
-        for threads in [2usize, 3, 8, 16] {
-            let mut many = Frame::<Rgba8>::new(w, h);
-            scene.render(&mut many, threads);
+        scene.render(&mut one);
+        for threads in [1usize, 2, 3, 8, 16] {
+            let many = drawn_by(threads, &scene, Frame::<Rgba8>::new(w, h));
             assert_eq!(
                 one.data, many.data,
-                "{threads} workers rendered different pixels than one"
+                "{threads} helpers rendered different pixels than the caller"
             );
         }
-    }
-
-    /// A request past the machine's cores is honoured as the machine's cores,
-    /// and a frame shorter than one stripe never spawns a worker with nothing
-    /// to do.
-    #[test]
-    fn a_request_beyond_the_cores_is_clamped_to_them() {
-        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-        let plenty = usize::MAX;
-        assert_eq!(super::worker_count(plenty, plenty), cores);
-        assert_eq!(super::worker_count(1, plenty), 1);
-        assert_eq!(super::worker_count(plenty, 1), 1);
-        assert_eq!(super::worker_count(0, plenty), 1);
     }
 
     #[test]
@@ -723,7 +614,7 @@ mod tests {
         // is Bgra8). Alpha is byte 3 in both orders, so the assertion below
         // is the one claim that holds whichever platform runs it.
         let mut frame = Frame::<crate::render::color::PlatformPixel>::new(8, 8);
-        Scene::CellGrid(frame_data).render(&mut frame, 1);
+        Scene::CellGrid(frame_data).render(&mut frame);
         assert!(
             frame.data.iter().all(|p| p.0 >> 24 == 255),
             "alpha lane must be opaque regardless of platform byte order"
@@ -745,7 +636,7 @@ mod tests {
         let program = compile_packed_for::<Rgba8>(&Rgba::from(&channels), [8, 8]);
         let scene = Scene::Packed(program.frame());
         let mut frame = Frame::<Rgba8>::new(8, 8);
-        scene.render(&mut frame, 2);
+        scene.render(&mut frame);
 
         for y in 0..8usize {
             for x in 0..8usize {
@@ -778,7 +669,7 @@ mod tests {
         // Authored over a 16-point-wide surface...
         let points = compile_packed_for::<Rgba8>(&Rgba::from(channels(red.clone())), [16, 16]);
         let mut point_frame = Frame::<Rgba8>::new(16, 16);
-        Scene::Packed(points.frame()).render(&mut point_frame, 1);
+        Scene::Packed(points.frame()).render(&mut point_frame);
 
         // ...and sampled on a 2x device grid: x_point = x_device / 2.
         let half = |v: &Kernel| v.mul(&k(0.5));
@@ -787,7 +678,7 @@ mod tests {
             [32, 32],
         );
         let mut device_frame = Frame::<Rgba8>::new(32, 32);
-        Scene::Packed(device.frame()).render(&mut device_frame, 1);
+        Scene::Packed(device.frame()).render(&mut device_frame);
 
         for (x, px) in device_frame.data[..32].iter().enumerate() {
             let expected = (((x as f32 + 0.5) * 0.5 / 16.0) * 255.0) as u8;
@@ -817,9 +708,8 @@ mod tests {
     fn stripe_split_matches_single_threaded() {
         let scene = scene();
         let mut one = Frame::<Rgba8>::new(9, 8);
-        let mut many = Frame::<Rgba8>::new(9, 8);
-        scene.render(&mut one, 1);
-        scene.render(&mut many, 4);
+        scene.render(&mut one);
+        let many = drawn_by(4, &scene, Frame::new(9, 8));
         assert_eq!(one.data, many.data, "thread count must not change pixels");
     }
 
@@ -832,9 +722,7 @@ mod tests {
         threads: usize,
     ) -> Frame<Rgba8> {
         let memory = vec![Rgba8(PADDING); (pitch * h) as usize];
-        let mut frame = Frame::from_memory(memory, w, h, pitch);
-        scene.render(&mut frame, threads);
-        frame
+        drawn_by(threads, scene, Frame::from_memory(memory, w, h, pitch))
     }
 
     /// Never a packed pixel of the scenes below: their alpha is opaque.
@@ -862,7 +750,7 @@ mod tests {
             ("cell grid", scene(), (10, 10)),
         ] {
             let mut dense = Frame::<Rgba8>::new(extent.0, extent.1);
-            scene.render(&mut dense, 1);
+            scene.render(&mut dense);
             for (pitch, threads) in [(extent.0 + 1, 1), (extent.0 + 7, 3), (extent.0 * 2, 8)] {
                 let pitched = render_pitched(&scene, extent, pitch, threads);
                 assert_eq!(pitched.pitch(), pitch as usize);
@@ -929,7 +817,7 @@ mod pixel_format_tests {
         );
         // ...rendered into a Bgra8 frame.
         let mut frame = Frame::<Bgra8>::new(8, 8);
-        Scene::CellGrid(frame_data).render(&mut frame, 1);
+        Scene::CellGrid(frame_data).render(&mut frame);
     }
 
     /// Both packed formats work when the kernel is compiled for them.
@@ -965,12 +853,12 @@ mod pixel_format_tests {
         let rgba_program = compile_cell_grid_for::<Rgba8>(shape, [1.0, 0.0, 0.0, 1.0]);
         let rgba = rgba_program.frame(&rgba_program.params(&metrics), cells.clone(), atlas.clone());
         let mut rf = Frame::<Rgba8>::new(8, 8);
-        Scene::CellGrid(rgba).render(&mut rf, 1);
+        Scene::CellGrid(rgba).render(&mut rf);
 
         let bgra_program = compile_cell_grid_for::<Bgra8>(shape, [1.0, 0.0, 0.0, 1.0]);
         let bgra = bgra_program.frame(&bgra_program.params(&metrics), cells, atlas);
         let mut bf = Frame::<Bgra8>::new(8, 8);
-        Scene::CellGrid(bgra).render(&mut bf, 1);
+        Scene::CellGrid(bgra).render(&mut bf);
 
         // Same color through both formats: the raw words differ (byte order),
         // the decoded channels agree.

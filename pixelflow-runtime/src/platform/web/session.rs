@@ -1,14 +1,14 @@
 //! Browser event-loop session driven by `EngineTroupe::play`, and the audio
 //! sinks that wait on it for a context.
-use super::WebWorkers;
+use super::{WebOps, WebWorkers};
 use crate::{
     EngineTroupe,
     api::public::{SinkDescriptor, WindowId},
     audio::{AudioScene, AudioTarget, backend::worklet::Device},
-    platform::PlatformDriver,
+    engine_troupe::Run,
 };
 use actor_scheduler::{
-    HandlerError, SchedulerFor, WakeHandler, WorkerSpawner,
+    HandlerError, WakeHandler, WorkerSpawner,
     spsc::{SpscReceiver, TryRecvError, spsc_channel},
 };
 use std::{
@@ -99,8 +99,8 @@ impl Sinks {
 }
 
 struct Session {
-    inbox: SchedulerFor<PlatformDriver>,
-    driver: PlatformDriver,
+    run: Run<WebOps>,
+    playing: bool,
     tab_navigation: Arc<AtomicBool>,
 }
 
@@ -113,13 +113,14 @@ fn session<R>(f: impl FnOnce(&mut Session) -> R) -> R {
 }
 
 pub(crate) fn start_session(engine: EngineTroupe) {
-    let (inbox, driver) = engine.inner.launch(WebWorkers);
+    let tab_navigation = Arc::clone(&engine.tab_navigation);
+    let run = engine.raise(WebOps);
     SESSION.with_borrow_mut(|slot| {
         assert!(
             slot.replace(Session {
-                inbox,
-                tab_navigation: engine.tab_navigation,
-                driver,
+                run,
+                playing: true,
+                tab_navigation,
             })
             .is_none(),
             "duplicate browser session"
@@ -135,16 +136,25 @@ extern "C" fn wants_tab() -> bool {
 #[unsafe(no_mangle)]
 extern "C" fn dispatch() -> bool {
     session(|s| {
-        let running = super::dispatch(&mut s.inbox, &mut s.driver);
+        if !s.playing {
+            return false;
+        }
+        s.playing = super::dispatch(&mut s.run.inbox, &mut s.run.driver);
         Sinks::publish();
-        running
+        if !s.playing {
+            s.run.finish().expect("the engine quit on purpose");
+        }
+        s.playing
     })
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn refresh(period_ms: f64) {
     super::refresh(Duration::from_secs_f64(period_ms / 1000.));
-    assert!(dispatch(), "driver stopped during refresh");
+    if !dispatch() {
+        // The host learns that the run has ended from its own callback.
+        super::waker().wake();
+    }
 }
 
 /// The context for `sink` exists and runs at `rate`.

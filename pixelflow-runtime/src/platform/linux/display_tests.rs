@@ -280,7 +280,7 @@ mod shared {
             "the frame is not the segment's memory"
         );
 
-        gradient(width, height).render(&mut frame, 1);
+        gradient(width, height).render(&mut frame);
         assert_eq!(
             frame.data.as_ptr().cast::<u8>(),
             base,

@@ -38,6 +38,7 @@ libc = "0.2.183"
 pprof = { version = "0.15", features = ["flamegraph"], optional = true }
 
 [dev-dependencies]
+actor-scheduler = { path = "../actor-scheduler" }
 pixelflow-compiler = { path = "../pixelflow-compiler" }
 pixelflow-ir = { path = "../pixelflow-ir" }
 

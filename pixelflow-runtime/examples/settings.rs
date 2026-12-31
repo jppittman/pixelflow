@@ -226,7 +226,7 @@ fn input_uses_the_presented_scale_and_only_frame_requests_draw() {
     let mut pixels = pixelflow_graphics::Frame::<pixelflow_graphics::PlatformPixel>::new(640, 360);
     app.frame(target)
         .expect("initial frame")
-        .render(&mut pixels, 1);
+        .render(&mut pixels);
     let meter = 122 * 640 + 320;
     let track = 194 * 640 + 320;
     let before = [meter, track].map(|i| pixels.as_slice()[i]);
@@ -260,7 +260,7 @@ fn input_uses_the_presented_scale_and_only_frame_requests_draw() {
     assert_eq!(app.level, 0.);
     app.frame(target)
         .expect("level changed")
-        .render(&mut pixels, 1);
+        .render(&mut pixels);
     assert_ne!(before[0], pixels.as_slice()[meter]);
     assert_ne!(before[1], pixels.as_slice()[track]);
     send(

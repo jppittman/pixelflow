@@ -38,7 +38,7 @@ const LEVELS: [u8; 8] = [0, 1, 64, 127, 128, 191, 254, 255];
 /// `0xAABBGGRR`).
 fn first_pixel(scene: &Scene) -> u32 {
     let mut frame = Frame::<Rgba8>::new(4, 1);
-    scene.render(&mut frame, 1);
+    scene.render(&mut frame);
     frame.data[0].0
 }
 

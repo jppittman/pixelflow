@@ -337,7 +337,7 @@ impl CpuScene<0> {
 
 #[test]
 fn lattice_plane_preserves_signed_words_and_centered_coordinates_through_the_tail() {
-    use crate::render::Frame;
+    use crate::render::{Frame, renderer::tests::drawn_by};
     use pixelflow_core::{Lattice, lattice::materialize::platform_frame_model};
     use pixelflow_ir::Kernel;
     let shape = [13, 9];
@@ -347,7 +347,7 @@ fn lattice_plane_preserves_signed_words_and_centered_coordinates_through_the_tai
             .unwrap();
     let mut frame = Frame::<PlatformPixel>::new(13, 9);
     for workers in [1, 2] {
-        scene.bind([]).render(&mut frame, workers);
+        frame = drawn_by(workers, &scene.bind([]), frame);
         for (i, pixel) in frame.data.iter().enumerate() {
             let x = (i % 13) as f32 + 0.5;
             let y = (i / 13) as f32 + 0.5;

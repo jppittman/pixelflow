@@ -102,8 +102,8 @@ impl NixPty {
     /// 57,600 calls at 48 threads, and `ttyname` on a slave failed with
     /// `ERANGE` in 2,183 of 3,600 calls with twelve processes opening PTYs.
     ///
-    /// The terminal still spawns its one PTY in `main`, before the troupe's
-    /// threads exist, and hands it to `PtyTroupe::new`.
+    /// The terminal still spawns its one PTY in `main`, before the PTY
+    /// actors exist, and hands it to `PtyTroupe::new`.
     ///
     /// # Parameters
     /// * `config` - Configuration for the PTY and command.
