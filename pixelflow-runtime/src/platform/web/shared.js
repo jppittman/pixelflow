@@ -38,7 +38,7 @@ export class PlatformInitPort {
 // Each WASI thread spawn starts one dedicated worker. All workers use the
 // same Rust heap, with distinct stacks and TLS established by wasi-libc.
 export async function runShared(module, signal, {
-    initial=128, growthPages=1024, init=new PlatformInitPort(), modules={}, principal={}, bridge={}, started,
+    initial=128, growthPages=1024, init=new PlatformInitPort(), modules={}, principal={}, bridge={}, independent = {}, started,
 } = {}) {
     if (!crossOriginIsolated) throw new Error("Shared Wasm needs cross-origin isolation");
     // Reserve growth for WASI thread stacks and the heap independently of
@@ -77,7 +77,10 @@ export async function runShared(module, signal, {
                 case "bridge": {
                     const {ns, fn, args, ctrl} = data;
                     const handler = bridge[ns]?.[fn];
-                    bridgeQueue = bridgeQueue.then(async () => {
+                    // Independent calls own their buffers and publish a fresh handle.
+                    // Do not hold up presentation while a driver compiles a pipeline.
+                    const separate = independent[ns]?.includes(fn);
+                    const pending = (separate ? Promise.resolve() : bridgeQueue).then(async () => {
                         if (!handler) throw new Error(`missing bridge ${ns}.${fn}`);
                         const result = await handler(...args);
                         if (ctrl) {
@@ -92,6 +95,7 @@ export async function runShared(module, signal, {
                         }
                         fail(error?.message ?? String(error));
                     });
+                    if (!separate) bridgeQueue = pending;
                     return;
                 }
                 case "exited": exit.resolve(); return;

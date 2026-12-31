@@ -123,6 +123,70 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
     let copySharedUploads = false;
     let uploadScratch = null;
 
+    // One device and canvas format per bridge. Share immutable pipeline state
+    // across installations, never their captured tables or mutable bindings.
+    const linked = new Map();
+    async function linkPipeline(device, code, kind, planes) {
+        const key = kind + "/" + planes + "/" + code;
+        const existing = linked.get(key);
+        if (existing) {
+            linked.delete(key);
+            linked.set(key, existing);
+            return existing;
+        }
+        const pending = compilePipeline(device, code, kind, planes);
+        linked.set(key, pending);
+        if (linked.size > 16) linked.delete(linked.keys().next().value);
+        try {
+            return await pending;
+        } catch (error) {
+            if (linked.get(key) === pending) linked.delete(key);
+            throw error;
+        }
+    }
+
+    async function compilePipeline(device, code, kind, planes) {
+        const baseKind = kind & 0xff;
+        const argsBufferType = kind & KIND_ARGS_STORAGE ? "read-only-storage" : "uniform";
+        const module = device.createShaderModule({code});
+        const {messages} = await module.getCompilationInfo();
+        const errors = messages.filter(m => m.type === "error");
+        if (errors.length) {
+            throw Error(errors.map(m => m.lineNum + ": " + m.message).join("\n"));
+        }
+        let pipeline, layout;
+        if (baseKind === KIND_SURFACE) {
+            layout = device.createBindGroupLayout({
+                entries: [
+                    {binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: {type: argsBufferType}},
+                    {binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: {type: "read-only-storage"}},
+                ],
+            });
+            pipeline = await device.createRenderPipelineAsync({
+                layout: device.createPipelineLayout({bindGroupLayouts: [layout]}),
+                vertex: {module, entryPoint: "triangle"},
+                fragment: {module, entryPoint: "pixels", targets: [{format}]},
+            });
+        } else {
+            layout = device.createBindGroupLayout({
+                entries: [
+                    {binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: {type: "storage"}},
+                    {binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: {type: argsBufferType}},
+                    ...Array.from({length: planes + 1}, (_, i) => ({
+                        binding: i + 2,
+                        visibility: GPUShaderStage.COMPUTE,
+                        buffer: {type: "read-only-storage"},
+                    })),
+                ],
+            });
+            pipeline = await device.createComputePipelineAsync({
+                layout: device.createPipelineLayout({bindGroupLayouts: [layout]}),
+                compute: {module, entryPoint: "collapse"},
+            });
+        }
+        return {pipeline, layout};
+    }
+
     function destroyStagingBuffer() {
         stagingBuffer?.destroy();
         stagingBuffer = null;
@@ -311,21 +375,9 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                     const code = new TextDecoder().decode(
                         new Uint8Array(memory.buffer, srcPtr >>> 0, srcLen >>> 0).slice(),
                     );
-                    const module = device.createShaderModule({code});
-                    const {messages} = await module.getCompilationInfo();
-                    const errors = messages.filter(m => m.type === "error");
-                    if (errors.length) {
-                        writeDiagnostic(
-                            msgPtr,
-                            cap,
-                            errors.map(m => m.lineNum + ": " + m.message).join("\n"),
-                        );
-                        return 0;
-                    }
                     const rawKind = kind >>> 0;
                     const baseKind = rawKind & 0xff;
                     const argsStorage = Boolean(rawKind & KIND_ARGS_STORAGE);
-                    const argsBufferType = argsStorage ? "read-only-storage" : "uniform";
                     planes >>>= 0;
                     const storageBindings = baseKind === KIND_SURFACE
                         ? (argsStorage ? 2 : 1)
@@ -341,36 +393,7 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
                     );
                     writeF32Buffer(device, tablesBuffer, memory, tablesPtr >>> 0, wordCount);
-                    let pipeline, layout;
-                    if (baseKind === KIND_SURFACE) {
-                        layout = device.createBindGroupLayout({
-                            entries: [
-                                {binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: {type: argsBufferType}},
-                                {binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: {type: "read-only-storage"}},
-                            ],
-                        });
-                        pipeline = await device.createRenderPipelineAsync({
-                            layout: device.createPipelineLayout({bindGroupLayouts: [layout]}),
-                            vertex: {module, entryPoint: "triangle"},
-                            fragment: {module, entryPoint: "pixels", targets: [{format}]},
-                        });
-                    } else {
-                        layout = device.createBindGroupLayout({
-                            entries: [
-                                {binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: {type: "storage"}},
-                                {binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: {type: argsBufferType}},
-                                ...Array.from({length: planes + 1}, (_, i) => ({
-                                    binding: i + 2,
-                                    visibility: GPUShaderStage.COMPUTE,
-                                    buffer: {type: "read-only-storage"},
-                                })),
-                            ],
-                        });
-                        pipeline = await device.createComputePipelineAsync({
-                            layout: device.createPipelineLayout({bindGroupLayouts: [layout]}),
-                            compute: {module, entryPoint: "collapse"},
-                        });
-                    }
+                    const {pipeline, layout} = await linkPipeline(device, code, rawKind, planes);
                     const handle = nextHandle++;
                     pipelines.set(handle, {
                         kind: baseKind,
@@ -661,6 +684,7 @@ export async function openRuntime({mount,signal,fail,platformInit,browserInput=f
         init,
         principal:{display,kernel},
         bridge:{webgpu: webgpuHost.bridge},
+        independent:{webgpu: ["pf_wg_link_v2", "pf_wg_caps"]},
         started(exports,heap) {
             app=exports;
             memory=heap;

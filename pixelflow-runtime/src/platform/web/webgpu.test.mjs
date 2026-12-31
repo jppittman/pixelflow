@@ -927,3 +927,27 @@ test("staging buffer grows cleanly, preserves mapAsync errors, and cleans up on 
 
     host.bridge.pf_wg_release(h3);
 });
+
+test("parallel links share pipeline state and keep independent captures after release", async t => {
+    const {gpu, records} = mockWebGpu({maxStorageBuffersPerShaderStage: 12});
+    installWebGpuGlobals(t, gpu);
+    const memory = new WebAssembly.Memory({initial: 2});
+    const {bridge} = createWebGpuBridge({
+        width: 8, height: 4, getMemory: () => memory,
+        browserInput: false, fail(error) { throw error; },
+    });
+    const len = writeCString(memory, 128, "fn pixels() {}");
+    new Float32Array(memory.buffer, 64, 2).set([13, 21]);
+    const link = ptr => bridge.pf_wg_link_v2(KIND_SURFACE, 128, len, ptr, 1, 0, 512, 256);
+    const [first, second] = await Promise.all([link(64), link(68)]);
+    assert.ok(first && second && first !== second);
+    assert.equal(records.bindGroupLayouts.length, 1);
+    assert.deepEqual(records.buffers.map(b => new Float32Array(b.data.buffer)[0]), [13, 21]);
+    bridge.pf_wg_release(first);
+    assert.equal(await bridge.pf_wg_render_v2(second, 8, 4, 0, 0, 0, 0, 512, 256), 1);
+    bridge.pf_wg_release(second);
+    const third = await link(64);
+    assert.ok(third);
+    assert.equal(records.bindGroupLayouts.length, 1);
+    bridge.pf_wg_release(third);
+});

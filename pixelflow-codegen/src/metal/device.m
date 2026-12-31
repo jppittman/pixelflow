@@ -28,8 +28,20 @@ void *pf_compile(const char *source, char *message, size_t capacity) {
             failure(message, capacity, @"Metal device or queue", nil);
             return NULL;
         }
+        // Pipeline state is immutable. Each program still owns its queue and tables.
+        static NSCache<NSArray *, id<MTLComputePipelineState>> *pipelines;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            pipelines = [NSCache new];
+            pipelines.countLimit = 16;
+        });
+        NSString *text = @(source);
+        NSArray *key = @[@(device.registryID), text];
+        program.pipeline = [pipelines objectForKey:key];
+        if (program.pipeline) return (__bridge_retained void *)program;
+
         NSError *error = nil;
-        id<MTLLibrary> library = [device newLibraryWithSource:@(source) options:nil error:&error];
+        id<MTLLibrary> library = [device newLibraryWithSource:text options:nil error:&error];
         if (!library) {
             failure(message, capacity, @"Metal source", error);
             return NULL;
@@ -44,6 +56,7 @@ void *pf_compile(const char *source, char *message, size_t capacity) {
             failure(message, capacity, @"Metal pipeline", error);
             return NULL;
         }
+        [pipelines setObject:program.pipeline forKey:key];
         return (__bridge_retained void *)program;
     }
 }
