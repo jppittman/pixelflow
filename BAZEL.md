@@ -13,18 +13,9 @@ example, in Bash or Zsh run
 cache="$HOME/.cache/pixelflow"
 mkdir -p "$cache/actions" "$cache/repos"
 shared=(--disk_cache="$cache/actions" --repo_contents_cache="$cache/repos")
-bazel build "${shared[@]}" //pixelflow-codegen:pixelflow_codegen
-bazel test "${shared[@]}" //pixelflow-codegen:jit_cache_sharing
-bazel build "${shared[@]}" --config=dist //:pfbench
-out=$(mktemp -d)
-bazel-bin/pfbench "$out/sample"
+bazel build "${shared[@]}" //pixelflow:pixelflow
+bazel test "${shared[@]}" //pixelflow:pixelflow_test
 ```
-
-The codegen target builds `//pixelflow-ir:pixelflow_ir` and `//pixelflow-search:pixelflow_search` as
-dependencies. The benchmark prints nanoseconds per plane draw, JIT compile
-and IR construction, then writes generated code and pixels to `sample.jit`
-and `sample.pixels`. Use the dist profile for the benchmark only. It enables
-fat LTO, one codegen unit, panic abort and symbol stripping.
 
 ## Compiler diagnostics
 

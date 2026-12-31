@@ -38,7 +38,7 @@
 //!
 //! **No SIMD at all.** This crate holds no vector type and no width: the
 //! batch a collapse executes by is the JIT's, decided at startup by the CPU
-//! (`pixelflow_codegen::isa`), and a buffer here is `f32`s at a pitch.
+//! (`pixelflow::codegen::isa`), and a buffer here is `f32`s at a pitch.
 //! Nothing public names a lane or a vector, and nothing private does either.
 //!
 //! **No expression templates.** Manifolds were once zero-sized types that
@@ -72,34 +72,30 @@ extern crate std;
 // Modules
 // ============================================================================
 
-/// Flush-to-zero / denormals-are-zero, as a scoped guard on the FP control
-/// register.
-pub mod fastmath;
 pub mod harmonics;
 mod kernel_fn;
 pub mod quadrature;
 pub use kernel_fn::KernelFn;
 
-/// Lattice: representable functor for kernel evaluation.
-pub mod lattice;
-pub mod raster;
-
 // ============================================================================
 // Re-exports (The "Prelude")
 // ============================================================================
 
-pub use fastmath::FastMathGuard;
-pub use pixelflow_ir::contraction::{self, Algebra, inner_product};
-pub use pixelflow_ir::{BitMatrix, Bits, Cost, Int, Kernel, Monoid, Uniform};
+pub use pixelflow::FastMathGuard;
+pub use pixelflow::contraction::{self, Algebra, inner_product};
+pub use pixelflow::fastmath;
+pub use pixelflow::lattice;
+pub use pixelflow::raster;
+pub use pixelflow::{BitMatrix, Bits, Cost, Int, Kernel, Monoid, Uniform};
 
 // Lattice types: the compiled object, what binding it produces, the domain,
 // and the buffer a collapse fills.
-pub use lattice::BilinearSampler;
-pub use lattice::exports::*;
-pub use lattice::{
-    Collapse, LatticeBackend, LatticeKernel, Record, RecordField, RecordKernel, RecordTable,
+pub use pixelflow::BilinearSampler;
+pub use pixelflow::lattice::exports::*;
+pub use pixelflow::{
+    Collapse, Cpu, DiscreteManifold, Lattice, LatticeBackend, LatticeKernel, Record, RecordField,
+    RecordKernel, RecordTable,
 };
-pub use lattice::{Cpu, DiscreteManifold, Lattice};
 
 // Macro plumbing, serde-`__private`-style: a `kernel!` expansion runs in the
 // *consumer's* crate, whose extern prelude is only guaranteed to contain the
@@ -116,7 +112,7 @@ pub use lattice::{Cpu, DiscreteManifold, Lattice};
 // not public API — do not use it directly.
 #[doc(hidden)]
 pub mod __macro {
-    pub use pixelflow_ir as ir;
+    pub use pixelflow::__private::ir;
 
     /// The `f32` an argument holds, whichever type of number it is.
     #[inline]

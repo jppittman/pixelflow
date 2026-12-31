@@ -15,7 +15,7 @@ type when the build selects Cocoa.
 ## Never
 - No driver state, OS call, shader selection or message handling in an alias.
   `MetalDisplayDriver` names the window driver even for CPU-rendered scenes.
-  [Metal codegen](../../../../pixelflow-codegen/src/metal/intent.md) is a separate
+  [Metal codegen](../../../../pixelflow/src/codegen/metal/intent.md) is a separate
   computation backend.
 - A new driver implements [PlatformOps](../ops.rs) and uses the common keeper
   and pacing logic. Keep target selection in module declarations and exports.

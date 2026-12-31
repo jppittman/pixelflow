@@ -21,9 +21,9 @@ proc-macro2 = "1"
 # painting (graphics), the painting a kernel, the kernel machine code for
 # every tier (codegen's `aot`). None of it is in the binary but the code.
 pixelflow-graphics = { path = "../pixelflow-graphics", features = ["svg"] }
-pixelflow-codegen = { path = "../pixelflow-codegen" }
 
+pixelflow = { path = "../pixelflow" }
 [dev-dependencies]
-pixelflow-codegen = { path = "../pixelflow-codegen" }
 pixelflow-core = { path = "../pixelflow-core" }
 pixelflow-graphics = { path = "../pixelflow-graphics", features = ["svg"] }
+pixelflow = { path = "../pixelflow" }

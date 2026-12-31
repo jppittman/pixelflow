@@ -30,7 +30,7 @@ They are grouped here because the terminal is their consumer.
   extent (window, column count, tile) recompiles. L4 measured this as
   "conditional, not general". Terminal-shaped kernels leave core (D13).
 - **Lives:** `pixelflow_core::{CellGridProgram, CellGridMetrics,
-  CellGridShape}` (`pixelflow-core/src/lattice/cell_grid.rs`), which today
+  CellGridShape}` (`pixelflow/src/lattice/cell_grid.rs`), which today
   puts terminal logic in pixelflow-core against AGENTS.md's first
   constraint; `pixelflow-graphics/src/render/cell_grid.rs`;
   the-language-is-kernel §1.7, D13; lattice-is-the-index §2, L4.
@@ -196,7 +196,7 @@ They are grouped here because the terminal is their consumer.
   frame changes pixels wherever density ≠ 1, so pins are re-baselined in a
   commit of their own.
 - **Lives:** `GlyphAtlas` (`pixelflow-graphics/src/fonts/atlas.rs`),
-  `BilinearSampler` (`pixelflow-core/src/lattice/mod.rs`);
+  `BilinearSampler` (`pixelflow/src/lattice/mod.rs`);
   the-language-is-kernel §1.7, D10.
 
 ### Zoom level

@@ -50,8 +50,8 @@
 
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
+use pixelflow::Kernel;
 use pixelflow_core::Lattice;
-use pixelflow_ir::Kernel;
 
 /// Wide enough to span several SIMD batches at every supported width
 /// (4, 8 or 16 lanes), so uniform-true and uniform-false batches both exist.

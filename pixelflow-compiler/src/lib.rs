@@ -356,7 +356,7 @@ use proc_macro::TokenStream;
 /// ```
 #[proc_macro]
 pub fn kernel(input: TokenStream) -> TokenStream {
-    pixelflow_frontend::expand_kernel(input.into()).into()
+    pixelflow::__private::frontend::expand_kernel(input.into()).into()
 }
 
 /// The `kernel_raw!` macro: like [`kernel!`](macro@kernel) but **without**
@@ -379,7 +379,7 @@ pub fn kernel(input: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro]
 pub fn kernel_raw(input: TokenStream) -> TokenStream {
-    pixelflow_frontend::expand_kernel_raw(input.into()).into()
+    pixelflow::__private::frontend::expand_kernel_raw(input.into()).into()
 }
 
 /// Verify an input of a generated library while compiling its Rust source.
@@ -387,5 +387,5 @@ pub fn kernel_raw(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn __verify_artifact(input: TokenStream) -> TokenStream {
     let source = proc_macro::Span::call_site().local_file();
-    pixelflow_frontend::verify_artifact(input.into(), source.as_deref()).into()
+    pixelflow::__private::frontend::verify_artifact(input.into(), source.as_deref()).into()
 }

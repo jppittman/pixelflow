@@ -12,11 +12,11 @@ viewport coordinates. [Raster bindings](raster.rs) carry no additional state.
 ## Never
 
 Never request a device during export or for a memory destination. The
-[WebGPU backend](../../../../../../pixelflow-codegen/src/webgpu/mod.rs) owns WGSL and installation.
+[WebGPU backend](../../../../../../pixelflow/src/codegen/webgpu/mod.rs) owns WGSL and installation.
 
 ## Contract
 
-Intern immutable words in the same [scene archive](../../../../../../pixelflow-core/src/lattice/manifold/archive.rs)
+Intern immutable words in the same [scene archive](../../../../../../pixelflow/src/lattice/manifold/archive.rs)
 as the raster schedule. Preserve the shader's slot order and lengths. Assemble
 the device buffer at installation. A raster-only request skips installation
 without changing the library or another frame's backend.

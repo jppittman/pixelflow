@@ -2,12 +2,12 @@
 //! a library method or a derivative written in the syntax is the one
 //! `Kernel`'s method builds — the same arena, by
 //! `Term::canonical` — because both call
-//! `pixelflow_ir::library`'s one definition of it
+//! `pixelflow::ir::library`'s one definition of it
 //! (docs/language/2026-09-25-the-language-is-kernel.md §1.1, B5).
 //!
 //! `fract`, `hypot` and `clamp` are library, not primitives; `DX`, `DY`
 //! and the Hessian family are `Dwrt` chains, one per axis. Each is written
-//! once, in `pixelflow_ir::library`; a copy is a future divergence
+//! once, in `pixelflow::ir::library`; a copy is a future divergence
 //! (AGENTS.md). `kernel_raw!` keeps the lowered
 //! shape, so each comparison is the front end's word and not the
 //! optimizer's. `fold_is_kernel_over.rs` pins the folds the same way.
@@ -43,7 +43,7 @@ fn hypot_is_kernel_hypot() {
 #[test]
 fn clamp_is_kernel_clamp() {
     let written = kernel_raw!(|lo: f32| X.clamp(lo, Y * 2.0))(0.25);
-    let lo = pixelflow_ir::Uniform::new(0.25).kernel();
+    let lo = pixelflow::Uniform::new(0.25).kernel();
     let built = Kernel::x().clamp(&lo, &Kernel::y().mul(&k(2.0)));
     assert_same_program(&written, &built);
 }

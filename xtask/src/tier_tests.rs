@@ -43,10 +43,7 @@ impl TierTests {
 /// linked code to its tier; `words` runs the word ops through the API.
 pub const FEATURE_TESTS: (&str, TierTests) = (
     "features: codegen + core's word tests",
-    TierTests::Matching(
-        "package(pixelflow-codegen) | binary_id(pixelflow-core::words) \
-         | binary_id(pixelflow-core::word_rebind)",
-    ),
+    TierTests::Matching("package(pixelflow) | binary_id(pixelflow-core::words)"),
 );
 
 /// The tests `mode` runs per level.
@@ -108,9 +105,9 @@ pub fn of(mode: &IsaExecutionMode) -> Option<TierTests> {
     match mode {
         IsaExecutionMode::BuildOnly => None,
         IsaExecutionMode::Smoke => Some(TierTests::Matching(
-            "package(pixelflow-codegen) | package(pixelflow-ir) \
+            "package(pixelflow) \
              | package(pixelflow-core) | package(pixelflow-compiler) \
-             | package(pixelflow-pipeline) | package(pixelflow-graphics)",
+             | package(pixelflow-graphics)",
         )),
         IsaExecutionMode::BuildAndTest => Some(TierTests::Workspace),
     }

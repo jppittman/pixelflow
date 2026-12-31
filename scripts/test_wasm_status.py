@@ -27,7 +27,7 @@ REAL_BASELINE = Path(__file__).with_name("wasm_status_baseline.txt")
 BASH = shutil.which("bash")
 
 # As the script labels them, which is also how the baseline names them.
-SEARCH = "pixelflow-search"
+SEARCH = "pixelflow"
 CORE = "pixelflow-core"
 WEB = "pixelflow-runtime web driver"
 LABELS = (SEARCH, CORE, WEB)
@@ -42,13 +42,13 @@ sys.exit(json.loads(os.environ["OUTCOMES"])[label])
 
 # `-p <crate>` is what the fake sees; the web driver's crate is pixelflow-runtime.
 CRATE_TO_LABEL = {
-    "pixelflow-search": SEARCH,
+    "pixelflow": SEARCH,
     "pixelflow-core": CORE,
     "pixelflow-runtime": WEB,
 }
 
 EXPECTED_CALLS = [
-    [["check", "--target", "wasm32-unknown-unknown", "-p", "pixelflow-search"], "x11"],
+    [["check", "--target", "wasm32-unknown-unknown", "-p", "pixelflow", "--lib"], "x11"],
     [["check", "--target", "wasm32-unknown-unknown", "-p", "pixelflow-core"], "x11"],
     [
         [

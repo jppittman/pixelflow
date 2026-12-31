@@ -25,9 +25,9 @@
 //! plane producer (what a scene's write-through cache fills the drawing's
 //! plane with) is saturated, extracted, scheduled and emitted for every ISA
 //! tier at every tile shape the plane is filled at, paired with its `v1alpha4`
-//! linker metadata (`pixelflow_codegen::linker`) and placed in the
+//! linker metadata (`pixelflow::codegen::linker`) and placed in the
 //! executable's text section. On first use those units register through
-//! `pixelflow_codegen::linker::register_static_units` into
+//! `pixelflow::linker::register_static_units` into
 //! `LinkRegistry::global()`, so the plane fills with code that was there at
 //! load. Nothing reads them but the CPU, and no new way of running a kernel
 //! exists for them.
@@ -75,7 +75,8 @@ use quote::quote;
 use syn::parse::{Parse, ParseStream};
 use syn::{Ident, LitFloat, LitStr, Token};
 
-use pixelflow_codegen::{aot, linker};
+use pixelflow::__private::aot;
+use pixelflow::linker;
 use pixelflow_graphics::svg::__macro::{encode_painting, producer_shapes};
 use pixelflow_graphics::svg::{Drawing, Library, View};
 

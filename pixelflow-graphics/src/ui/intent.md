@@ -31,7 +31,7 @@ to the next state and an optional action.
   a [frame](../render/intent.md) and replies only at active pointer positions.
 - [`Surface::pointers` and `captured`](input.rs) prepare a `Picker` per positive
   batch size. `bind` and `sample_with_inputs` update uniforms and tables.
-  [RecordManifold](../../../pixelflow-core/src/lattice/manifold/record.rs)
+  [RecordManifold](../../../pixelflow/src/lattice/manifold/record.rs)
   reports surviving input axes, so an unused coordinate need not be supplied.
 - `State::step` consumes `Input` and returns `(State, Option<Action>)`. Deliver
   `Blur` on a scope change. The application retains state between events.

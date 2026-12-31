@@ -6,7 +6,7 @@ use pixelflow_runtime::audio::AudioScene;
 ///
 /// # Errors
 /// Returns a linker error for an incompatible image.
-pub fn link(scene: AudioScene) -> Result<AudioScene, pixelflow_codegen::linker::LinkerError> {
+pub fn link(scene: AudioScene) -> Result<AudioScene, pixelflow::LinkerError> {
     // SAFETY: the generated linker seals the manifest and call directory together.
     unsafe {
         let image = link_image()?;

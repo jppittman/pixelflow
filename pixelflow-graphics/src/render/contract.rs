@@ -75,7 +75,7 @@ pub struct SceneField<'a, const N: usize> {
 // both describe one output word under the same binding contract.
 struct Output<const N: usize> {
     inputs: Vec<DiscreteParam>,
-    words: pixelflow_ir::Kernel,
+    words: pixelflow::Kernel,
     params: [pixelflow_core::Uniform; N],
     sampling: Option<Sampling>,
 }
@@ -106,7 +106,7 @@ impl<const N: usize> SceneField<'_, N> {
 }
 
 pub(super) fn check_inputs(
-    kernel: &pixelflow_ir::Kernel,
+    kernel: &pixelflow::Kernel,
     inputs: &[DiscreteParam],
 ) -> Result<(), &'static str> {
     let signature = kernel.link_signature();
@@ -210,7 +210,7 @@ impl SceneLattice for pixelflow_core::Lattice {
 /// The authored CPU scene before placement, including its actual pixel layout.
 /// Training and deployment must use the same root for the structural query.
 #[must_use]
-pub fn cpu_scene_kernel(color: &Rgba) -> pixelflow_ir::Kernel {
+pub fn cpu_scene_kernel(color: &Rgba) -> pixelflow::Kernel {
     super::packed::packed_kernel(color, packed_shifts_of::<PlatformPixel>("compile_scene"))
 }
 
@@ -319,7 +319,7 @@ impl CpuScene<0> {
     /// Returns the scene compiler's placement and open-input errors.
     pub fn compile_plane_with_search(
         lattice: &pixelflow_core::Lattice,
-        field: &pixelflow_ir::Kernel,
+        field: &pixelflow::Kernel,
         model: &SearchModel,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         Self::compile_output(
@@ -338,8 +338,8 @@ impl CpuScene<0> {
 #[test]
 fn lattice_plane_preserves_signed_words_and_centered_coordinates_through_the_tail() {
     use crate::render::{Frame, renderer::tests::drawn_by};
+    use pixelflow::Kernel;
     use pixelflow_core::{Lattice, lattice::materialize::platform_frame_model};
-    use pixelflow_ir::Kernel;
     let shape = [13, 9];
     let field = Kernel::x().sub(&Kernel::y().mul(&Kernel::constant(2.)));
     let mut scene =

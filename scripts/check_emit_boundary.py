@@ -69,7 +69,7 @@ import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SRC = REPO_ROOT / "pixelflow-codegen" / "src"
+SRC = REPO_ROOT / "pixelflow" / "src" / "codegen"
 ASSEMBLER = Path("emit") / "asm.rs"
 
 ITEM_KEYWORDS = (

@@ -131,7 +131,7 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 struct Owned {
     raw: NonNull<c_void>,
     #[cfg(feature = "metal")]
-    texture: Option<pixelflow_codegen::metal::Surface>,
+    texture: Option<pixelflow::metal::Surface>,
 }
 
 impl Owned {
@@ -218,8 +218,8 @@ impl IoSurfaceMemory {
     #[cfg(feature = "metal")]
     pub fn render_metal(
         self,
-        program: &mut pixelflow_codegen::metal::Program<pixelflow_codegen::metal::Surface>,
-    ) -> Result<(Self, pixelflow_codegen::metal::Timings), Box<dyn std::error::Error>> {
+        program: &mut pixelflow::metal::Program<pixelflow::metal::Surface>,
+    ) -> Result<(Self, pixelflow::metal::Timings), Box<dyn std::error::Error>> {
         let mut target = self.unlock();
         let raw = target.surface.raw;
         let view = match &mut target.surface.texture {
@@ -227,7 +227,7 @@ impl IoSurfaceMemory {
             slot => {
                 // SAFETY: we own the displaced surface exclusively, unlocked
                 // until render completes, and retain the view with its owner.
-                slot.insert(unsafe { pixelflow_codegen::metal::Surface::new(raw)? })
+                slot.insert(unsafe { pixelflow::metal::Surface::new(raw)? })
             }
         };
         let timing = program.render(view)?;

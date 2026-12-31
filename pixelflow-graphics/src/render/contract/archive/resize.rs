@@ -93,7 +93,7 @@ impl<const N: usize> Output<N> {
             .iter()
             .map(|p| {
                 let decl = p.decl();
-                if !matches!(decl.id.admits(), pixelflow_ir::arena::Admits::Finite) {
+                if !matches!(decl.id.admits(), pixelflow::Admits::Finite) {
                     return Err(format!("unsupported constrained scene input {}", decl.id));
                 }
                 decl.default
@@ -329,7 +329,7 @@ impl<const N: usize> Resize<N> {
 
 #[test]
 fn failed_adaptive_bakes_leave_the_archive_ready_for_retry() {
-    use pixelflow_ir::arena::{Admits, Parameter};
+    use pixelflow::{Admits, Parameter};
     static OPEN: Parameter = Parameter {
         of: "scene",
         name: "open",

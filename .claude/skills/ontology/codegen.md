@@ -15,7 +15,7 @@
   own module with its own chain (note §3). The same rule applies upstream: an ordering stated
   as a type removes the guard that defends it (the phase-typed arena, see
   Legality).
-- **Lives:** `pixelflow-codegen/src/pipeline.rs` (`compile`: the chain's
+- **Lives:** `pixelflow/src/codegen/pipeline.rs` (`compile`: the chain's
   front, `Legalize → Lower → Nest → Own → Layout`) and `emit::native` (its
   back, `Select → Allocate → Assemble`, on the tier's backend; see Pass);
   `scripts/check-emit-boundary.sh`.
@@ -42,7 +42,7 @@
   own output type: ownership is `Own`, between scoping and layout, so
   `ScopedSchedule<A>` carries `()`, then each scope's `Ownership`, then its
   `Flow`, and a stage cannot be handed a nest its predecessor has not run on.
-- **Lives:** `pixelflow-codegen/src/pass.rs` (`Pass`, `Then`);
+- **Lives:** `pixelflow/src/codegen/pass.rs` (`Pass`, `Then`);
   `pipeline.rs` (`Legalize`, `Lower`); `program/{scopes,ownership,layout}.rs`
   (`Nest`, `Own`, `Layout`); `emit/select.rs`, `emit/regalloc/local.rs`,
   `emit/mod.rs` (`Select`, `Allocate`, `Assemble`);
@@ -62,7 +62,7 @@
   discrete-kernel evaluation (broadcast, contiguous load or gather; note §2),
   and every `Def` carries its node's variance to scoping, which places by it.
   Nothing recomputes variance on the schedule.
-- **Lives:** `pixelflow-codegen/src/program/lower.rs` (`arena_to_schedule`);
+- **Lives:** `pixelflow/src/codegen/program/lower.rs` (`arena_to_schedule`);
   a-surviving-reduce-is-a-loop 2a″. Today the combine is emitted by the
   `Reduce` arm in `emit/mod.rs` outside the schedule (see Loop), which
   contradicts this entry.
@@ -81,7 +81,7 @@
 - **Follows:** the schedule is never reordered: values stay in the order
   they were constructed, and an `If`'s arm blocks go immediately before it
   (the `Flow`). Schedule choices make cost non-additive.
-- **Lives:** `pixelflow-codegen/src/program/mod.rs` (`Def`, `ScheduledOp`,
+- **Lives:** `pixelflow/src/codegen/program/mod.rs` (`Def`, `ScheduledOp`,
   `ScopedSchedule`), `program/layout.rs`. The schedule
   reaches the emitter finished: selection walks its `Flow`, and
   the `Allocate` pass (`regalloc::local`) chooses registers and slots, never the order.
@@ -102,7 +102,7 @@
   scope. What crosses a boundary is a park or a carry. Each back edge is
   reconciled at its own head. The frame is a tree. A scope's children are
   found by scanning `folds` for their parent.
-- **Lives:** `pixelflow-codegen/src/program/mod.rs` (`Scope`,
+- **Lives:** `pixelflow/src/codegen/program/mod.rs` (`Scope`,
   `ScopedSchedule<A> { body, folds }`, `ScopeFold`, `ScopeRegion`),
   `program/scopes.rs` (`Nest`, `extract_folds`); a-surviving-reduce-is-a-loop
   §4a–§4b; collapse-is-a-fold §2.2, step 5.
@@ -125,8 +125,8 @@
   the outer bound and read no demand, which lifted each piece's row work above its band select
   (79% of executed instructions). Placement reads no demand: demand weighting
   is deleted (note §1).
-- **Lives:** `pixelflow-codegen/src/emit/regalloc/mod.rs` (`Placement`, `Span`,
-  `Point`, `Where`), `pixelflow-codegen/src/program/scopes.rs` (`Nest`;
+- **Lives:** `pixelflow/src/codegen/emit/regalloc/mod.rs` (`Placement`, `Span`,
+  `Point`, `Where`), `pixelflow/src/codegen/program/scopes.rs` (`Nest`;
   `place_roots` is deleted); a-surviving-reduce-is-a-loop §4b; an-integral-is-a-fold
   §4.
 
@@ -149,7 +149,7 @@
   what it reads from outside, its parent defines ahead of the fold or reads
   from outside in turn, and it reads nothing it does not define or name
   there — which `Own` asserts of every scope (`assert_closed`).
-- **Lives:** `ScopeFold::outer` (`pixelflow-codegen/src/program/mod.rs`),
+- **Lives:** `ScopeFold::outer` (`pixelflow/src/codegen/program/mod.rs`),
   `Nest` and `assert_closed` (`program/scopes.rs`; `place_roots` is deleted), `FoldReads`
   (`program/ownership.rs`). Selection has no root or park of its own: a value
   live into a loop's head is carried in a register or stored and dropped
@@ -172,9 +172,9 @@
 - **Follows:** a nested fold invariant in its enclosing binder runs once:
   `8`@32 went from 536,960 bytes to 12,390. Trip-count weighting multiplies
   cost-model error by the trip count. A leaf is never hoisted.
-- **Lives:** `pixelflow-codegen/src/program/scopes.rs`; `FactorFold`
-  (`pixelflow-search/src/egraph/fold_rules.rs`); `IfHoistUnary`
-  (`pixelflow-search/src/math/round2_rules.rs`);
+- **Lives:** `pixelflow/src/codegen/program/scopes.rs`; `FactorFold`
+  (`pixelflow/src/search/egraph/fold_rules.rs`); `IfHoistUnary`
+  (`pixelflow/src/search/math/round2_rules.rs`);
   a-kept-structure-is-control-flow §1; collapse-is-a-fold §2.2, step 1.
 
 ### Park. Homonym of the actor park
@@ -219,8 +219,8 @@
   (`file.inside(carried)`). Anything inside a loop that writes a carried
   register is a miscompile visible only in pixels. The coldest root, the
   outermost accumulator, goes to a slot first.
-- **Lives:** `plan_carries` (`pixelflow-codegen/src/emit/regalloc/local.rs`), the
-  per-file `type Budget = [usize; 4]` (`pixelflow-codegen/src/emit/regalloc/policy.rs`); escape-hatches step 4;
+- **Lives:** `plan_carries` (`pixelflow/src/codegen/emit/regalloc/local.rs`), the
+  per-file `type Budget = [usize; 4]` (`pixelflow/src/codegen/emit/regalloc/policy.rs`); escape-hatches step 4;
   collapse-is-a-fold step 2½; a-pointer-is-a-value §2.
 
 ### Back edge (head reconciliation)
@@ -235,7 +235,7 @@
   evidence." Either reach it with a test or show it is unneeded and delete
   it.
 - **Lives:** the backward branch of a loop's latch, a sequentialized parallel
-  move (`pixelflow-codegen/src/emit/regalloc/local.rs`), with join invariant 1
+  move (`pixelflow/src/codegen/emit/regalloc/local.rs`), with join invariant 1
   asserted at each latch; a-surviving-reduce-is-a-loop §4b.
 
 ### Value
@@ -248,7 +248,7 @@
   of them. A reload result and an instruction temp are values the input DAG
   did not contain. A value live into a block from several predecessors is a
   block parameter.
-- **Lives:** `ValueId(pub u64)`, `Def` (`pixelflow-codegen/src/program/mod.rs`);
+- **Lives:** `ValueId(pub u64)`, `Def` (`pixelflow/src/codegen/program/mod.rs`);
   `emit::Value<C>`, a typed name, and `build::Def<C>`, the right to define
   one (`emit/{mod,build}.rs`).
   Today an effect (`Write`, `Seq`) is a `Def` with a `ValueId` that defines
@@ -272,7 +272,7 @@
 - **Follows:** carry budgets are per class. Vector-only scratch (temps,
   guard registers, the result role) does not apply to pointers.
 - **Lives:** `program::Class`, `ScheduledOp::class`
-  (`pixelflow-codegen/src/program/mod.rs`), `emit::Class`;
+  (`pixelflow/src/codegen/program/mod.rs`), `emit::Class`;
   a-pointer-is-a-value §1–§2.
 
 ### Pointer (Context)
@@ -290,7 +290,7 @@
   operand. Selection types the base as `Value<Pointer>`, so a wrong class
   is a type error, never a silently wrong address. Loads fell from 45 per batch to 3 per call. Open: fold binders
   as integers in GPRs, the pool anchor as a value, and callee-saved GPRs.
-- **Lives:** `ScheduledOp::Context(u16)` (`pixelflow-codegen/src/program/mod.rs`),
+- **Lives:** `ScheduledOp::Context(u16)` (`pixelflow/src/codegen/program/mod.rs`),
   `emit::Pointer`, the general file's `Members::general` (`emit/register_file.rs`);
   `docs/archive/plans/2026-09-22-a-pointer-is-a-value.md`.
 
@@ -308,7 +308,7 @@
 - **Follows:** a rematerialization is a memory operation, so counted memory
   traffic rose honestly while bytes fell. The pool's anchor is a pointer
   value the allocator should place.
-- **Lives:** `CONST_POOL_ALIGN` (`pixelflow-codegen/src/emit/mod.rs`),
+- **Lives:** `CONST_POOL_ALIGN` (`pixelflow/src/codegen/emit/mod.rs`),
   `Constants` (`emit/mod.rs`); collapse-is-a-fold step 5½. x86 reads each
   entry RIP-relative by its own label and has no anchor; NEON's pool base is
   a `Value<Pointer>` selection defines once (`IsaBackend::Anchors`). It was pinned to
@@ -338,7 +338,7 @@
   clobber `x16`/`x17` across a call; a leaf kernel makes none. Whoever owns a
   resource makes every choice about it; whoever needs a specific one states
   the requirement, not the choice.
-- **Lives:** `Reg`, `Pool` and `Lease` (`pixelflow-codegen/src/emit/regalloc/resource.rs`),
+- **Lives:** `Reg`, `Pool` and `Lease` (`pixelflow/src/codegen/emit/regalloc/resource.rs`),
   minted only by `Pool::mint` and `Leases::new`; `In`, `Out` and `InOut`, the
   borrows an instruction's operand fields hold; `RegisterFile`
   (`emit/register_file.rs`), each backend's `IsaBackend::FILE`. Escape hatches:
@@ -373,7 +373,7 @@
   lowering traffic. Residency is final once the reader is allocated, so
   reload targets are per-instruction roles.
 - **Lives:** the `Allocate` pass (`regalloc::local`)
-  (`pixelflow-codegen/src/emit/regalloc/local.rs`); escape-hatches step 2 and the
+  (`pixelflow/src/codegen/emit/regalloc/local.rs`); escape-hatches step 2 and the
   2026-09-05 block. It does this one value at a time: a value stays in
   its register until the register is needed, the cheapest to give up by
   `EvictionRank` goes, and its store is placed after its definition when it is
@@ -399,8 +399,8 @@
   based at its parent's top: "The frame is a tree, not a max." When they
   were not, the atlas came out blank. The layout owner owns the offsets.
 - **Lives:** `UniformId(pub u64)`, `BufferId(pub u16)`
-  (`pixelflow-ir/src/arena.rs`), `Binder(u8)` (`pixelflow-ir/src/fold.rs`),
-  `FrameSlot` and `SlotName` (`pixelflow-codegen/src/emit/regalloc/resource.rs`):
+  (`pixelflow/src/ir/arena.rs`), `Binder(u8)` (`pixelflow/src/ir/fold.rs`),
+  `FrameSlot` and `SlotName` (`pixelflow/src/codegen/emit/regalloc/resource.rs`):
   a `FrameSlot` is minted only by `Frame`, not `Copy`, at an offset fixed for
   its life. The legacy `Slot` and its `emit/storage.rs` are deleted, as are
   `NestAllocation::{parks, accumulator_slots, binder_slots}`, with the legacy
@@ -418,7 +418,7 @@
   reads them and computes none").
 - **Follows:** "The frame prologue is never guarded." No per-frame heap
   allocation.
-- **Lives:** `regalloc::resource::Frame` (`pixelflow-codegen/src/emit/regalloc/resource.rs`),
+- **Lives:** `regalloc::resource::Frame` (`pixelflow/src/codegen/emit/regalloc/resource.rs`),
   laid out by the `Allocate` pass (`regalloc::local`) from value intervals before any
   instruction is bound; the `a_folds_spill_slots_do_not_alias_its_parents`
   guard (`emit/mod.rs`).
@@ -441,7 +441,7 @@
 - **Follows:** what skipping saves is everything the arm owns. Hoisting must
   not strip exclusivity, which is a DAG fact computed before partitioning.
   An arm owns a root when it owns every scope that reads it (see Root).
-- **Lives:** `pixelflow-codegen/src/program/ownership.rs` (#1311; `Own`, the
+- **Lives:** `pixelflow/src/codegen/program/ownership.rs` (#1311; `Own`, the
   backward pass), `program/layout.rs` (#1312, #1313; `Layout`, `Flow::of`: an
   `If`'s arms go immediately before it);
   AGENTS.md "`If` guards its arms".
@@ -468,10 +468,10 @@
   it. A skipped arm leaves nothing anyone reads (see Park). A runtime guard
   is a symptom: fold it into a type wherever the wrong value would be
   silently representable.
-- **Lives:** `pixelflow-codegen/src/program/layout.rs`, `Flow`
+- **Lives:** `pixelflow/src/codegen/program/layout.rs`, `Flow`
   and `ArmBlock` (`program/mod.rs`); `retired_axis` checked in `compile`
-  (`pixelflow-codegen/src/pipeline.rs`); `FastMathGuard`
-  (`pixelflow-core/src/fastmath.rs`); emit-should-just-emit status
+  (`pixelflow/src/codegen/pipeline.rs`); `FastMathGuard`
+  (`pixelflow/src/fastmath.rs`); emit-should-just-emit status
   (2026-10-05); AGENTS.md "Denote before you build".
 
 ### Loop
@@ -490,7 +490,7 @@
 - **Lives:** decided in `docs/codegen/2026-09-10-a-surviving-reduce-is-a-loop.md`
   (R1: "the accumulate is an ordinary `Binary` def … the allocator learns
   nothing about folds"); selected as blocks by `Selector::fold`
-  (`pixelflow-codegen/src/emit/select.rs`, B3 of
+  (`pixelflow/src/codegen/emit/select.rs`, B3 of
   `docs/archive/plans/2026-10-08-selection-is-a-phase.md`), whose
   `Loop::trips` is a `Trips`: the body's runs per call when every bound is a
   literal, an estimate otherwise. The verbs that once emitted it inline
@@ -509,9 +509,9 @@
   block parameter; that is what a phi is. "Emit the arms as blocks and there
   is nothing to search for."
 - **Lives:** `Block`, `Function` and `build::Builder`
-  (`pixelflow-codegen/src/emit/{mod,build}.rs`), built by B1 of
+  (`pixelflow/src/codegen/emit/{mod,build}.rs`), built by B1 of
   `docs/archive/plans/2026-10-08-selection-is-a-phase.md`.
-  `pixelflow-codegen/src/program/layout.rs`'s blocks have no label,
+  `pixelflow/src/codegen/program/layout.rs`'s blocks have no label,
   parameters or terminating instruction; selection makes the `Block`s from
   them (D3).
 
@@ -537,7 +537,7 @@
   sites to labels, and no label bound twice or bound nowhere. A loop header is
   its block's label. A label is a name, so it is `Copy`; it has no public
   constructor, so it cannot dangle; it is 64-bit, like every id.
-- **Lives:** `emit::asm::Label` (`pixelflow-codegen/src/emit/asm.rs`) — a
+- **Lives:** `emit::asm::Label` (`pixelflow/src/codegen/emit/asm.rs`) — a
   `u64` minted by `Labels::mint`, its only constructor, owned by the program
   (`Function::labels`). Selection mints a block's label with the block, and
   the constant pool's with the pool. Nothing is derived from the id of what
@@ -570,12 +570,12 @@
   of `docs/archive/plans/2026-10-08-selection-is-a-phase.md`. The schedule still has the
   split below: `program::operands()` yields only vector reads, and the base
   comes from a separate `pointer_operand()` (both in
-  `pixelflow-codegen/src/program/mod.rs`); selection joins them
+  `pixelflow/src/codegen/program/mod.rs`); selection joins them
   (`all_operands`). A shift's count is `ShiftCount` in
-  `pixelflow-ir/src/shift.rs`, the one definition of a valid count that the
-  constant folder, the e-graph's `ENode::Shift` (`pixelflow-search/src/egraph/node.rs`)
+  `pixelflow/src/ir/shift.rs`, the one definition of a valid count that the
+  constant folder, the e-graph's `ENode::Shift` (`pixelflow/src/search/egraph/node.rs`)
   and `shift_immediate` all ask; the e-graph's direction tag and its reading of
-  the arena's spelling are in `pixelflow-search/src/egraph/shift.rs`.
+  the arena's spelling are in `pixelflow/src/search/egraph/shift.rs`.
 
 ### Instruction
 
@@ -608,7 +608,7 @@
   verb, `IsaBackend::branch(.., Test, Edges)`, with one test per arm: `any(m)`
   for the true arm, `!all(m)` for the false arm (note §1). A fold's trip test
   reuses `IfArm::False`'s test.
-- **Lives:** `pixelflow-codegen/src/emit/{x86_64,aarch64}.rs` (the
+- **Lives:** `pixelflow/src/codegen/emit/{x86_64,aarch64}.rs` (the
   instructions), `IsaBackend::{branch, jump}` (`emit/mod.rs`, implemented in
   `emit/{avx2,avx512,aarch64}.rs`), `IfArm` (`program/mod.rs`);
   a-surviving-reduce-is-a-loop R0.
@@ -626,7 +626,7 @@
   accumulates the value.
 - **Follows:** whatever builds the program — instruction selection, then the
   allocator inserting its own code — builds a value; nothing writes bytes.
-- **Lives:** `asm::AsmProgram` (`pixelflow-codegen/src/emit/asm.rs`) is the
+- **Lives:** `asm::AsmProgram` (`pixelflow/src/codegen/emit/asm.rs`) is the
   value: `text` and `data` sections of `Item`s, and the `Labels` that minted
   every label in it. The constant pool is its data section. The allocator
   builds the value from the blocks (`Allocated::program`); the push/bind/finish
@@ -647,7 +647,7 @@
   it is the IR's job.
 - **Follows:** it stands alone — its module imports nothing from the rest of
   the crate, and everything above it depends on it, never the reverse.
-- **Lives:** `asm::assemble` (`pixelflow-codegen/src/emit/asm.rs`), which
+- **Lives:** `asm::assemble` (`pixelflow/src/codegen/emit/asm.rs`), which
   imports nothing from the crate (`scripts/check_emit_boundary.py` rule A) and
   is handed the encoder as a closure, so it names no instruction type. It is
   called once, by the `Assemble` pass, on the program the allocator builds.
@@ -665,7 +665,7 @@
 - **Follows:** lowering, scoping, ownership and layout live in `program/`.
   Emit time is about O(n^1.6) in straight-line instruction count, which is
   why code size is a cost axis.
-- **Lives:** `pixelflow-codegen/src/emit/`; CI job `emit-boundary`
+- **Lives:** `pixelflow/src/codegen/emit/`; CI job `emit-boundary`
   (`scripts/check-emit-boundary.sh`, `scripts/check_emit_boundary.py`);
   `2026-09-12-emit-should-just-emit.md`.
 
@@ -703,7 +703,7 @@
   both. `xtask isa-matrix` runs both x86 tiers
   from one build. The tier must be an input to P.
 - **Lives:** `pixelflow_codegen::isa::{Isa, detect}`, `jit_vector_bytes`
-  (`pixelflow-codegen/src/isa/mod.rs`), `emit::native`
+  (`pixelflow/src/codegen/isa/mod.rs`), `emit::native`
   (`pub(crate)`, `emit/mod.rs`, which calls `detect()` itself);
   `2026-09-22-the-isa-is-decided-at-startup.md`; AGENTS.md "SIMD Backend
   Selection".

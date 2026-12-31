@@ -12,7 +12,6 @@ bench = false
 
 [dependencies]
 # Native ISA selection and portable browser kernel compilation.
-pixelflow-codegen = { path = "../pixelflow-codegen" }
 # Core dependencies
 pixelflow-core = { path = "../pixelflow-core" }
 log = "0.4"
@@ -22,6 +21,7 @@ serde = { version = "1.0", features = ["derive"] }
 
 pixelflow-graphics = { path = "../pixelflow-graphics", features = ["serde"] }
 
+pixelflow = { path = "../pixelflow" }
 [dependencies.actor-scheduler]
 path = "../actor-scheduler"
 
@@ -49,7 +49,7 @@ pkg-config = "0.3"
 
 [features]
 audio = []
-metal = ["pixelflow-graphics/metal", "pixelflow-codegen/metal"]
+metal = ["pixelflow-graphics/metal", "pixelflow/metal"]
 display_cocoa = []
 display_x11 = [
     "x11",

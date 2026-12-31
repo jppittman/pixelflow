@@ -26,7 +26,7 @@ input into a grid of cells and answers PixelFlow frame requests.
   frame or supplies the initial background when a drawable exists.
 
 ## Never
-- Keep terminal semantics here. [Grid layout and field construction](../pixelflow-core/src/lattice/cell_grid.rs)
+- Keep terminal semantics here. [Grid layout and field construction](../pixelflow/src/lattice/cell_grid.rs)
   and [scene specialization](../pixelflow-graphics/src/render/cell_grid.rs)
   sit across the rendering boundary. No native emitter, IR construction
   or pixel writes in the app. Compiler crates are [dev dependencies](Cargo.toml).

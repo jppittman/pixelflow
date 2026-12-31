@@ -72,8 +72,6 @@
 mod components;
 pub use components::*;
 pub mod render;
-#[cfg(test)]
-mod test_support;
 
 // Re-export render
 pub use render::color::{

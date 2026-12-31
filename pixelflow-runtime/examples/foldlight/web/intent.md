@@ -18,7 +18,7 @@ Foldlight example, using the same simulation and artwork as [desktop](../native/
 ## Never
 - Keep game logic out of JavaScript. [The shared browser host](../../../src/platform/web/intent.md)
   owns input translation, WASI workers, canvas presentation and the device
-  callbacks. [WebGPU codegen](../../../../pixelflow-codegen/src/webgpu/intent.md)
+  callbacks. [WebGPU codegen](../../../../pixelflow/src/codegen/webgpu/intent.md)
   owns shader generation.
 - Leave device-rate specialization and callback ownership to [the audio adapter](../../../src/audio/backend/intent.md).
   A browser frame request cannot advance the audio clock.

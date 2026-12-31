@@ -6,20 +6,7 @@ rust_proc_macro(
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
-    deps = ["//pixelflow-frontend:pixelflow_frontend"],
-)
-
-rust_test(
-    name = "at_is_contramap",
-    srcs = ["tests/at_is_contramap.rs"],
-    compile_data = ["Cargo.toml"],
-    edition = "2024",
-    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
-    visibility = ["//visibility:public"],
-    deps = [
-        "//pixelflow-core:pixelflow_core",
-        "//pixelflow-ir:pixelflow_ir",
-    ],
+    deps = ["//pixelflow:pixelflow"],
 )
 
 rust_test(
@@ -31,20 +18,6 @@ rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "//pixelflow-core:pixelflow_core",
-    ],
-)
-
-rust_test(
-    name = "binding_times",
-    srcs = ["tests/binding_times.rs"],
-    compile_data = ["Cargo.toml"],
-    edition = "2024",
-    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
-    visibility = ["//visibility:public"],
-    deps = [
-        "//pixelflow-codegen:pixelflow_codegen",
-        "//pixelflow-core:pixelflow_core",
-        "//pixelflow-ir:pixelflow_ir",
     ],
 )
 
@@ -91,20 +64,6 @@ rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "//pixelflow-core:pixelflow_core",
-    ],
-)
-
-rust_test(
-    name = "fold_is_kernel_over",
-    srcs = ["tests/fold_is_kernel_over.rs"],
-    compile_data = ["Cargo.toml"],
-    edition = "2024",
-    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
-    visibility = ["//visibility:public"],
-    deps = [
-        "//pixelflow-core:pixelflow_core",
-        "//pixelflow-ir:pixelflow_ir",
-        "//pixelflow-search:pixelflow_search",
     ],
 )
 
@@ -158,20 +117,6 @@ rust_test(
 )
 
 rust_test(
-    name = "kernel_typed_parameters",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/kernel_typed_parameters.rs",  # keep
-    compile_data = ["Cargo.toml"],
-    edition = "2024",
-    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
-    visibility = ["//visibility:public"],
-    deps = [
-        "//pixelflow-core:pixelflow_core",
-        "//pixelflow-ir:pixelflow_ir",
-    ],
-)
-
-rust_test(
     name = "library_field",
     srcs = ["tests/library_field.rs"],
     compile_data = ["Cargo.toml"],
@@ -204,20 +149,6 @@ rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "//pixelflow-core:pixelflow_core",
-    ],
-)
-
-rust_test(
-    name = "requirements",
-    srcs = ["tests/requirements.rs"],
-    compile_data = ["Cargo.toml"],
-    edition = "2024",
-    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
-    visibility = ["//visibility:public"],
-    deps = [
-        "//pixelflow-core:pixelflow_core",
-        "//pixelflow-ir:pixelflow_ir",
-        "//pixelflow-search:pixelflow_search",
     ],
 )
 
@@ -257,7 +188,7 @@ rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "//pixelflow-core:pixelflow_core",
-        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow:pixelflow",
     ],
 )
 

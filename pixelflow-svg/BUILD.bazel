@@ -8,7 +8,7 @@ rust_proc_macro(
     proc_macro_deps = [],  # keep
     visibility = ["//visibility:public"],
     deps = [
-        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow:pixelflow",
         "//pixelflow-graphics:pixelflow_graphics",
         "@crates//:proc-macro2",
         "@crates//:quote",  # keep
@@ -30,7 +30,7 @@ rust_test(
     proc_macro_deps = [":pixelflow_svg"],
     visibility = ["//visibility:public"],
     deps = [
-        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow:pixelflow",
         "//pixelflow-core:pixelflow_core",
         "//pixelflow-graphics:pixelflow_graphics",
     ],

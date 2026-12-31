@@ -24,7 +24,7 @@ thread and displays the same kind of IOSurface for CPU and Metal frames.
 - AppKit calls belong on the main thread. [CocoaWaker](../waker.rs) enqueues
   a main-queue wake. Return platform observations through `DriverOut`.
 - [The renderer](../../../../pixelflow-graphics/src/render/renderer/intent.md)
-  selects the storage’s render method. [Metal codegen](../../../../pixelflow-codegen/src/metal/intent.md)
+  selects the storage’s render method. [Metal codegen](../../../../pixelflow/src/codegen/metal/intent.md)
   owns the computation and shader. This host supplies the texture and lifetime.
 
 ## Contract

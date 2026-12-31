@@ -14,7 +14,7 @@
 - Keep each implementation in its owning module. In particular, graphics
   callers should not need to know its private `components` path.
 - Scene placement belongs to [render](../render/intent.md) and the
-  [lattice backend](../../../pixelflow-core/src/lattice/backend/intent.md).
+  [lattice backend](../../../pixelflow/src/lattice/backend/intent.md).
   A browser export here does not select WebGPU.
 
 ## Contract

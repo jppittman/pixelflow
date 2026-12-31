@@ -4,7 +4,7 @@ use pixelflow_graphics::{
     colors::Rgba,
     render::scene::{SceneField, Viewport},
 };
-use pixelflow_ir::Monoid;
+use pixelflow::Monoid;
 use pixelflow_runtime::audio::Start;
 use scene_build::{Geometry, Samples};
 use std::{error::Error, path::Path};

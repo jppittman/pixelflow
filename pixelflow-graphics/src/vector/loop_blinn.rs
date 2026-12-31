@@ -749,9 +749,6 @@ fn padding_row() -> [f32; PIECE_ROW_COLS] {
     [0.0f32; PIECE_ROW_COLS]
 }
 
-#[cfg(test)]
-mod adversarial;
-
 mod footprint;
 mod formula;
 pub use footprint::{Filter, coverage_at, coverage_with};

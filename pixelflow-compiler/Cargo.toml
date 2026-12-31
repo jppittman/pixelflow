@@ -18,13 +18,11 @@ workspace = true
 # Forwards to `pixelflow-frontend/saturation-telemetry` (which forwards to
 # `pixelflow-search/saturation-telemetry`): the macro tier's `Saturate` pass
 # emits one JSONL saturation record per e-graph run when this is on.
-saturation-telemetry = ["pixelflow-frontend/saturation-telemetry"]
+saturation-telemetry = ["pixelflow/saturation-telemetry"]
 
 [dependencies]
-pixelflow-frontend = { path = "../pixelflow-frontend" }
 
+pixelflow = { path = "../pixelflow" }
 [dev-dependencies]
-pixelflow-codegen = { path = "../pixelflow-codegen" }
 pixelflow-core = { path = "../pixelflow-core" }
-pixelflow-ir = { path = "../pixelflow-ir" }
-pixelflow-search = { path = "../pixelflow-search" }
+pixelflow = { path = "../pixelflow" }

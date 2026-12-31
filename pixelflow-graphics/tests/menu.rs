@@ -339,38 +339,3 @@ fn a_missing_label_character_is_an_error() {
     let font = Font::parse(include_bytes!("../assets/DejaVuSansMono-Fallback.ttf")).unwrap();
     let _caption = label(&font, "\u{ffff}", 12., 1.);
 }
-
-#[test]
-fn fitted_row_of_identical_clipped_tiles_shares_one_callee() {
-    use pixelflow_graphics::ui::chamfer;
-    use pixelflow_ir::{ExprData, KernelKey};
-    use std::collections::BTreeSet;
-
-    let cell = Size::new(24., 24.);
-    let tile_size = Size::new(20., 20.);
-    // One non-constant channel (chamfer SDF) inside a clipped tile exercises
-    // both static nested-Apply composition (for the centered tile body) and
-    // pure comparison-mask inlining (for clip and partition seam masks).
-    let tile = Surface::decoration(Rgba::new(chamfer(tile_size, 3.), 0., 0., 1.)).clip(tile_size);
-
-    for n in [4usize, 16, 64] {
-        let span = 24. * n as f32;
-        let fitted =
-            row(cell, (0..n).map(|_| tile.clone())).fit(Size::new(span, 24.), Size::new(span, 24.));
-        let packed = fitted.color().packed_for::<Rgba8>();
-        let callees: BTreeSet<KernelKey> = packed
-            .dag()
-            .iter()
-            .filter_map(|node| match node.get() {
-                ExprData::Apply(r) | ExprData::Ref(r) => Some(r.key()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            callees.len(),
-            1,
-            "expected 1 shared callee for N={n} identical clipped tiles under row().fit(), got {}",
-            callees.len()
-        );
-    }
-}

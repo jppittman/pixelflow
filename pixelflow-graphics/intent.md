@@ -11,7 +11,7 @@ a compiled scene to a destination with a known pixel layout.
 - [Coordinate maps](src/coord.rs), [unit fields](src/unit.rs), [SDFs](src/sdf.rs)
   and [lighting](src/lighting.rs) describe geometry and conservative support.
   Use [bounded shader entries](../docs/language/2026-12-22-the-program-states-its-requirement.md#5-bounded-shader-entries)
-  when a consumer can specify the precision it needs. [Coverage tests](tests/coverage_contract.rs)
+  when a consumer can specify the precision it needs. Coverage tests
   check the scalar bound and both byte orders.
   [Foldlight](../pixelflow-runtime/examples/foldlight/art.rs) uses one contour
   for materials and visibility. [Chrome Sphere](../pixelflow-runtime/examples/chrome_sphere.rs)
@@ -25,8 +25,8 @@ a compiled scene to a destination with a known pixel layout.
 ## Never
 - Keep OS events, drawable acquisition, presentation and terminal state out of
   art. [Runtime](../pixelflow-runtime/intent.md) owns the platform.
-- Bind the field at a [lattice](../pixelflow-core/src/lattice/intent.md).
-  [Codegen](../pixelflow-codegen/src/intent.md) owns ISA and shader lowering.
+- Bind the field at a [lattice](../pixelflow/src/lattice/intent.md).
+  [Codegen](../pixelflow/src/codegen/intent.md) owns ISA and shader lowering.
   A scene should express the same artwork on every target.
 - Read the destination order from `Pixel::packed_shifts`. A word prepared for
   one order cannot be stored as another.
@@ -35,7 +35,7 @@ a compiled scene to a destination with a known pixel layout.
 [The crate root](src/lib.rs) re-exports [components](src/components/intent.md),
 `Frame`, `Font`, `Color`, `Pixel` and concrete layouts.
 `SceneLattice::compile_scene` prepares repeated draws. `SceneProgram` binds
-each frame. CPU scenes are drawn in [bands](../pixelflow-core/src/raster/intent.md).
+each frame. CPU scenes use the [persistent raster team](../pixelflow/src/raster/intent.md).
 Metal and WebGPU scenes require compatible surface targets.
 
 ## Enforced by

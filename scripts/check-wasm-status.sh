@@ -49,7 +49,7 @@ check() {
   echo "::endgroup::"
 }
 
-check "pixelflow-search" -p pixelflow-search
+check "pixelflow" -p pixelflow --lib
 check "pixelflow-core" -p pixelflow-core
 DISPLAY_DRIVER=web check "pixelflow-runtime web driver" -p pixelflow-runtime --no-default-features --features display_web
 

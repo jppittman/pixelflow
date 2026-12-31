@@ -1,0 +1,83 @@
+//! PixelFlow: kernels, lattices, and manifolds.
+//!
+//! All compiler internals (`ir`, `search`, `codegen`, `frontend`) are private
+//! to this crate. Downstream crates compose [`Kernel`] values, compile them
+//! into [`Manifold`]s, and evaluate them over [`Lattice`]s.
+
+#![cfg_attr(
+    not(feature = "pipeline"),
+    expect(
+        dead_code,
+        unused_imports,
+        reason = "compiler internals consumed by the opt-in pipeline feature and internal tests"
+    )
+)]
+
+extern crate alloc;
+
+#[cfg(not(feature = "pipeline"))]
+pub(crate) mod codegen;
+#[cfg(feature = "pipeline")]
+#[doc(hidden)]
+pub mod codegen;
+
+pub mod fastmath;
+
+pub(crate) mod frontend;
+
+#[cfg(not(feature = "pipeline"))]
+pub(crate) mod ir;
+#[cfg(feature = "pipeline")]
+#[doc(hidden)]
+pub mod ir;
+
+pub mod lattice;
+
+#[cfg(feature = "pipeline")]
+#[doc(hidden)]
+pub mod pipeline;
+
+pub mod raster;
+
+#[cfg(not(feature = "pipeline"))]
+pub(crate) mod search;
+#[cfg(feature = "pipeline")]
+#[doc(hidden)]
+pub mod search;
+
+#[cfg(test)]
+mod tests;
+
+pub use fastmath::FastMathGuard;
+pub use ir::arena::UniformDecl;
+pub use ir::contraction::{self, Algebra, inner_product};
+pub use ir::{BitMatrix, Bits, Cost, Int, Kernel, Monoid, Uniform};
+
+pub use lattice::BilinearSampler;
+pub use lattice::exports::*;
+pub use lattice::{
+    Collapse, Cpu, DiscreteManifold, Lattice, LatticeBackend, LatticeKernel, Record, RecordField,
+    RecordKernel, RecordTable,
+};
+
+// Platform GPU surfaces and dynamic linker seam for pixelflow-runtime / pixelflow-graphics.
+pub use codegen::gpu::*;
+
+/// Internal plumbing for `pixelflow-compiler`, `pixelflow-svg`, and `pfc`.
+/// Not part of the public API.
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::codegen::__private_emit as emit;
+    pub use crate::codegen::aot;
+    pub mod frontend {
+        pub use crate::frontend::{
+            CompiledEntry, CompiledModule, EntryOutput, UniformKind, compile_pf_source,
+            expand_kernel, expand_kernel_raw, macro_tier, verify_artifact,
+        };
+    }
+    pub mod ir {
+        pub use crate::ir::{
+            Bound, ExprArena, ExprId, Fold, Kernel, Lit, OpKind, arena, fold, library, requirement,
+        };
+    }
+}

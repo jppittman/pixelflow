@@ -310,12 +310,10 @@ dependencies = [
  "libc",
  "log",
  "nix 0.30.1",
- "pixelflow-codegen",
+ "pixelflow",
  "pixelflow-core",
  "pixelflow-graphics",
- "pixelflow-ir",
  "pixelflow-runtime",
- "pixelflow-search",
  "pkg-config",
  "pprof",
  "serde",
@@ -941,15 +939,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b15813163c1d831bf4a13c3610c05c0d03b39feb07f7e09fa234dac9b15aaf39"
 
 [[package]]
-name = "pfc"
-version = "0.1.0"
-dependencies = [
- "pixelflow-codegen",
- "pixelflow-frontend",
- "pixelflow-ir",
-]
-
-[[package]]
 name = "pico-args"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -962,17 +951,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b3cff922bd51709b605d9ead9aa71031d81447142d828eb4a6eba76fe619f9b"
 
 [[package]]
-name = "pixelflow-codegen"
+name = "pixelflow"
 version = "0.1.0"
 dependencies = [
+ "actor-scheduler",
  "cc",
- "criterion",
+ "clap",
+ "hashbrown 0.16.1",
  "libc",
+ "libm",
  "object",
- "pixelflow-ir",
- "pixelflow-search",
+ "once_cell",
+ "pixelflow",
+ "pprof",
+ "proc-macro2",
+ "quote",
+ "rustc-hash",
  "serde",
  "serde_json",
+ "syn 2.0.101",
  "wasm-encoder",
 ]
 
@@ -980,31 +977,15 @@ dependencies = [
 name = "pixelflow-compiler"
 version = "0.1.0"
 dependencies = [
- "pixelflow-codegen",
+ "pixelflow",
  "pixelflow-core",
- "pixelflow-frontend",
- "pixelflow-ir",
- "pixelflow-search",
 ]
 
 [[package]]
 name = "pixelflow-core"
 version = "0.1.0"
 dependencies = [
- "pixelflow-codegen",
- "pixelflow-ir",
- "pixelflow-search",
-]
-
-[[package]]
-name = "pixelflow-frontend"
-version = "0.1.0"
-dependencies = [
- "pixelflow-ir",
- "pixelflow-search",
- "proc-macro2",
- "quote",
- "syn 2.0.101",
+ "pixelflow",
 ]
 
 [[package]]
@@ -1017,11 +998,9 @@ dependencies = [
  "freetype-rs",
  "libc",
  "log",
- "pixelflow-codegen",
+ "pixelflow",
  "pixelflow-compiler",
  "pixelflow-core",
- "pixelflow-ir",
- "pixelflow-search",
  "proptest",
  "serde",
  "tempfile",
@@ -1030,39 +1009,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "pixelflow-ir"
-version = "0.1.0"
-dependencies = [
- "criterion",
- "hashbrown 0.16.1",
- "libm",
- "once_cell",
-]
-
-[[package]]
 name = "pixelflow-ml"
 version = "0.1.0"
 dependencies = [
  "pixelflow-core",
-]
-
-[[package]]
-name = "pixelflow-pipeline"
-version = "0.1.0"
-dependencies = [
- "actor-scheduler",
- "clap",
- "libc",
- "libm",
- "pixelflow-codegen",
- "pixelflow-compiler",
- "pixelflow-core",
- "pixelflow-graphics",
- "pixelflow-ir",
- "pixelflow-search",
- "pprof",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1075,7 +1025,7 @@ dependencies = [
  "env_logger",
  "libc",
  "log",
- "pixelflow-codegen",
+ "pixelflow",
  "pixelflow-compiler",
  "pixelflow-core",
  "pixelflow-graphics",
@@ -1085,20 +1035,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "pixelflow-search"
-version = "0.1.0"
-dependencies = [
- "libm",
- "pixelflow-ir",
- "pixelflow-search",
- "rustc-hash",
-]
-
-[[package]]
 name = "pixelflow-svg"
 version = "0.1.0"
 dependencies = [
- "pixelflow-codegen",
+ "pixelflow",
  "pixelflow-core",
  "pixelflow-graphics",
  "proc-macro2",

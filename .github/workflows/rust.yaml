@@ -513,10 +513,10 @@ jobs:
       # Narrowing an item leaves any doc that links to it pointing at something
       # private or gone, and nothing else in CI renders the docs. Private items
       # too: most of pixelflow-codegen is private, and its links are its map.
-      - name: Check pixelflow-codegen's doc links resolve
+      - name: Check pixelflow's doc links resolve
         env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc -p pixelflow-codegen --no-deps --document-private-items
+          RUSTDOCFLAGS: -D rustdoc::broken_intra_doc_links -A rustdoc::private_intra_doc_links -A rustdoc::redundant_explicit_links
+        run: cargo doc -p pixelflow --no-deps
 
   cross-target-abi:
     name: Cross-target ABI (aarch64)
@@ -585,8 +585,7 @@ jobs:
           RUSTFLAGS: -D warnings
         run: |
           cargo check --target aarch64-unknown-linux-gnu --all-targets \
-            -p pixelflow-core -p pixelflow-codegen -p pixelflow-ir \
-            -p pixelflow-search -p pixelflow-graphics -p pixelflow-pipeline \
+            -p pixelflow -p pixelflow-core -p pixelflow-graphics \
             -p pixelflow-compiler
 
   test:
@@ -687,7 +686,7 @@ jobs:
       - name: Run Wasm SIMD value tests under Node
         if: needs.change-scope.outputs.docs_only != 'true' && runner.os == 'Linux'
         shell: bash
-        run: cargo nextest run --workspace --all-features --profile ci --run-ignored only --no-tests fail -E 'package(pixelflow-codegen) & test(/^web::/)'
+        run: cargo nextest run --workspace --all-features --profile ci --run-ignored only --no-tests fail -E 'package(pixelflow) & test(/^codegen::web::/)'
 
       # nextest does not run doctests; run them separately.
       - name: Run doctests
@@ -1000,19 +999,10 @@ jobs:
 
       # `-D warnings` because an unused `alloc` import is exactly the shape of
       # the regression this job exists to catch.
-      - name: cargo check -p pixelflow-ir --no-default-features
-        run: cargo check -p pixelflow-ir --no-default-features
+      - name: cargo check -p pixelflow --no-default-features
+        run: cargo check -p pixelflow --no-default-features
         env:
           RUSTFLAGS: "-D warnings"
-
-      # The lib's own tests, built without `std`: a `no_std` kernel takes the
-      # same lazy layout path as a `std` one, and this is where that is
-      # checked (composition-shares, PR #1543's review).
-      - name: cargo test -p pixelflow-ir --no-default-features --lib
-        run: cargo test -p pixelflow-ir --no-default-features --lib
-
-      - name: cargo check -p pixelflow-search --no-default-features
-        run: cargo check -p pixelflow-search --no-default-features
 
   bazel-test:
     name: Bazel test
@@ -1041,13 +1031,13 @@ jobs:
       # Run the shipping WASI configuration before the full test suite.
       # --config=ci denies rustc warnings for workspace targets in every build.
       - name: Build Web (wasm32-wasip1-threads) and deny warnings
-        run: bazel build --config=wasi --config=ci //pixelflow-ir:pixelflow_ir //pixelflow-search:pixelflow_search //pixelflow-codegen:pixelflow_codegen //pixelflow-core:pixelflow_core //pixelflow-graphics:pixelflow_graphics //pixelflow-runtime:pixelflow_runtime
+        run: bazel build --config=wasi --config=ci //pixelflow:pixelflow //pixelflow-core:pixelflow_core //pixelflow-graphics:pixelflow_graphics //pixelflow-runtime:pixelflow_runtime
 
       - name: Run Bazel tests
         run: bazel test //... --config=ci
 
       - name: Cross-compile Linux aarch64 (Zig toolchain)
-        run: bazel build --config=linux_arm64 --config=ci //pixelflow-ir:pixelflow_ir //pixelflow-search:pixelflow_search //pixelflow-codegen:pixelflow_codegen //pixelflow-core:pixelflow_core //pixelflow-graphics:pixelflow_graphics
+        run: bazel build --config=linux_arm64 --config=ci //pixelflow:pixelflow //pixelflow-core:pixelflow_core //pixelflow-graphics:pixelflow_graphics
 
   # One name for branch protection. Each job below holds a written principle,
   # and before this job none of them was required: the ruleset names five

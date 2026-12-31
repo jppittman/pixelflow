@@ -35,7 +35,7 @@ alias(
 # gazelle:exclude .claude
 # gazelle:exclude .git
 # gazelle:exclude bazel-*
-# gazelle:exclude pixelflow-codegen/src/emit
+# gazelle:exclude pixelflow/src/codegen/emit
 # gazelle:exclude pixelflow-core/fuzz
 # gazelle:exclude pixelflow-graphics/examples/menu.rs
 # gazelle:rust_override_proc_macro actor-scheduler-macros true
@@ -106,15 +106,6 @@ alias(
     visibility = ["//visibility:public"],
 )
 
-rust_binary(
-    name = "pfbench",
-    srcs = ["pfbench.rs"],
-    deps = [
-        "//pixelflow-codegen:pixelflow_codegen",
-        "//pixelflow-ir:pixelflow_ir",
-    ],
-)
-
 rust_test(
     name = "platform_init_test",
     srcs = ["bazel/platform_init_test.rs"],
@@ -149,12 +140,10 @@ pixelflow_application(
     ],
     compile_data = [],
     deps = [
-        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow:pixelflow",
         "//pixelflow-core:pixelflow_core",
         "//pixelflow-graphics:pixelflow_graphics",
-        "//pixelflow-ir:pixelflow_ir",
         "//pixelflow-runtime:pixelflow_runtime",
-        "//pixelflow-search:pixelflow_search",
     ],
     proc_macro_deps = [],
     crate_features = [],

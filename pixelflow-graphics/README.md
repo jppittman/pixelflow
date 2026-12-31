@@ -194,7 +194,7 @@ moon example bypasses this static-expression planner.
 
 For an explicit cache of finished pixels, bake at the drawable extent.
 Keep that table until the sky or extent changes. Its
-[`kernel()`](../pixelflow-core/src/lattice/mod.rs) is a nearest-neighbor
+[`kernel()`](../pixelflow/src/lattice/mod.rs) is a nearest-neighbor
 sample that carries its own backing data. Use ordinary `select` to choose
 one complete pixel at each point.
 
@@ -428,7 +428,7 @@ to one Metal thread. The backend derives tile indices from the thread's
 position. No additional uniforms or application scheduling are needed.
 Integer-indexed scalar planes retain their original dispatch.
 
-The [`static_fields` pipeline example](../pixelflow-pipeline/examples/static_fields.rs) probes the materialization planner
+The [`static_fields` pipeline example](../pixelflow/src/lib.rs) probes the materialization planner
 separately. It prices distinct expression nodes, so several invocations of
 one fold body can look cheaper than their combined execution. It cannot
 infer glyph identity or atlas reuse across different text runs.

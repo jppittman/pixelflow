@@ -20,8 +20,8 @@
     maps the bytes.
   - Gates compare two computations rather than committed digests.
   - `pipeline::compile` stays outside the law, by name.
-- **Lives:** `pixelflow-codegen/src/{pipeline,jit_cache}.rs`,
-  `pixelflow-search/src/runtime.rs`. Decided in one-pipeline §1.1, amended
+- **Lives:** `pixelflow/src/codegen/{pipeline,jit_cache}.rs`,
+  `pixelflow/src/search/runtime.rs`. Decided in one-pipeline §1.1, amended
   by the-language-is-kernel O1. Today `detect()` is called inside
   `emit/mod.rs` (`native`), `EmitCtx` carries only `max_regs`,
   `jit_cache::compile` emits a declined term as given, and the
@@ -40,8 +40,8 @@
   `DwrtFree` and `macro_tier()` have no job (M1–M3). The chain rule survives
   composition, and `derivative_under_warp.rs` tests the stage.
 - **Lives:** one-pipeline §1.2, §2; the-language-is-kernel D2. Today
-  `pixelflow-search/src/tier.rs` (`Tier::{Runtime, Macro}`) and
-  `pixelflow-frontend/src/lib.rs` (`macro_tier`, `DwrtFree`) still hold the
+  `pixelflow/src/search/tier.rs` (`Tier::{Runtime, Macro}`) and
+  `pixelflow/src/frontend/mod.rs` (`macro_tier`, `DwrtFree`) still hold the
   tier split.
 
 ### Tier. Homonym
@@ -57,9 +57,9 @@
      the interpreter tier, and the frame/row/body hoist tiers.
 - **Is not:** one concept. Sense 5 is not a tier at all; it was a stage.
 - **Follows:** code that reads "tier" must say which.
-- **Lives:** `pixelflow_codegen::isa::Isa` (`pixelflow-codegen/src/isa/mod.rs`);
-  `pixelflow_search::tier::Tier` (`pixelflow-search/src/tier.rs`, to delete,
-  M3); `SaturationConfig` (`pixelflow-search/src/egraph/saturate.rs`).
+- **Lives:** `pixelflow_codegen::isa::Isa` (`pixelflow/src/codegen/isa/mod.rs`);
+  `pixelflow_search::tier::Tier` (`pixelflow/src/search/tier.rs`, to delete,
+  M3); `SaturationConfig` (`pixelflow/src/search/egraph/saturate.rs`).
 
 ### Program, template, instance
 
@@ -84,7 +84,7 @@
   meaning of their own (B6).
 - **Lives:** the-language-is-kernel §1.1, §1.4, §1.7–§1.8, D9. Templates are
   `arena_to_tokens`' output, or `Staged`'s for an entry taking a kernel
-  (`pixelflow-frontend/src/emit/`).
+  (`pixelflow/src/frontend/emit/`).
 
 ### Pass, legalize, Optimize
 
@@ -113,9 +113,9 @@
 - **Follows:** legalize is "a fallback in fact as well as in name". What the
   graph resolved stays resolved, and what it declined, the legalizer lowers.
   An op that reaches a backend without an encoding is a compiler bug.
-- **Lives:** `pixelflow_ir::passes::legalize` (`pixelflow-ir/src/passes.rs`),
+- **Lives:** `pixelflow_ir::passes::legalize` (`pixelflow/src/ir/passes.rs`),
   `pixelflow_ir::optimize::{Optimize, Then, Identity, Rewritten}` and
-  `pipeline!` (`pixelflow-ir/src/optimize.rs`). Decided in
+  `pipeline!` (`pixelflow/src/ir/optimize.rs`). Decided in
   a-kept-structure-is-control-flow §4, a-fold-is-a-node, and
   collapse-is-a-fold §2.3. Today `optimize.rs`'s module doc ("The runtime
   tier is `lower Dwrt`, then `unroll Reduce`, then `saturate`") is stale.
@@ -150,9 +150,9 @@
 - **Follows:** each decline marks a vocabulary gap to close (Buffer became an
   opaque leaf, Reduce a typed node, Param `ENode::Param`). A node that every
   consumer declines is at the wrong layer (`Acc`).
-- **Lives:** `Rewritten::Declined` (`pixelflow-ir/src/optimize.rs`),
-  `Declined` (`pixelflow-search/src/egraph/insert.rs`), `record_decline`
-  (`pixelflow-search/src/telemetry.rs`); one-pipeline M12. Today
+- **Lives:** `Rewritten::Declined` (`pixelflow/src/ir/optimize.rs`),
+  `Declined` (`pixelflow/src/search/egraph/insert.rs`), `record_decline`
+  (`pixelflow/src/search/telemetry.rs`); one-pipeline M12. Today
   `jit_cache` emits a declined term silently, with telemetry only.
 
 ### Rule set and vocabulary
@@ -167,8 +167,8 @@
   `Param`, a Ref unit, a discrete kernel) stay representable but opaque;
   `Gather` is not a node (note §2).
 - **Lives:** one-pipeline §1.1, M4, M5. Today `RuleSet::production()`/
-  `runtime()` (`pixelflow-search/src/egraph/rules.rs`) and `enum Vocabulary`
-  (`pixelflow-search/src/egraph/ops.rs`) still exist.
+  `runtime()` (`pixelflow/src/search/egraph/rules.rs`) and `enum Vocabulary`
+  (`pixelflow/src/search/egraph/ops.rs`) still exist.
 
 ### E-graph (e-node, e-class)
 
@@ -185,8 +185,8 @@
   them. There is one reachable-only `insert(Term)` that declines rather
   than panics. `add` is total: the over-limit `EClassId(0)` sentinel
   asserted false unions and is fixed.
-- **Lives:** `pixelflow-search/src/egraph/{node,graph,insert}.rs`;
-  `pixelflow-ir/src/term.rs` (`Term`); the 2026-09-04
+- **Lives:** `pixelflow/src/search/egraph/{node,graph,insert}.rs`;
+  `pixelflow/src/ir/term.rs` (`Term`); the 2026-09-04
   ir-as-a-trait plan (superseded); a-fold-is-a-node §6. `EClassId(pub(crate) u32)` is
   narrower than the 64-bit rule, with a measured reason in its own doc
   (`egraph/node.rs`).
@@ -204,9 +204,9 @@
   the cell grid and −77% on psychedelic, and chrome does not compile without
   it. The rewrite rules add only about −4% on glyphs. `NodeData::Const` is
   keyed on bits.
-- **Lives:** `pixelflow-ir/src/dag.rs` (`Builder::intern`,
+- **Lives:** `pixelflow/src/ir/dag.rs` (`Builder::intern`,
   `Builder::push_unique`, used only by `internal_test_support.rs`),
-  `ExprArena::intern` (`pixelflow-ir/src/arena.rs`), the e-graph memo;
+  `ExprArena::intern` (`pixelflow/src/ir/arena.rs`), the e-graph memo;
   exprarena-on-dag §5 and Stage C (2026-09-20);
   `2026-09-07-benchmark-correction.md` §A.
 
@@ -240,9 +240,9 @@
     watching". It is not `Provenance::recorded_count`.
   - Zero rounds is silent today, so C1's gate requires that the largest
     saturation run at least one round.
-- **Lives:** `pixelflow-search/src/egraph/{saturate,graph,optimizer}.rs`
+- **Lives:** `pixelflow/src/search/egraph/{saturate,graph,optimizer}.rs`
   (the sweep loop is `Saturation::saturate` in `graph/runner.rs`; the store it sweeps is `EGraph` in `graph.rs`),
-  `pixelflow-search/src/saturate_pass.rs`; `HARD_MINTED_LIMIT` (`graph/runner.rs`);
+  `pixelflow/src/search/saturate_pass.rs`; `HARD_MINTED_LIMIT` (`graph/runner.rs`);
   the 2026-08-31 guide-design-revision §0 and §4.2; one-pipeline §1.1, §1.4,
   M15.
 
@@ -271,10 +271,10 @@
 - **Lives:** `SaturationConfig { max_iterations, max_minted,
   max_applications, safety_ceiling }` and `CLASSICAL_CLASSES_PER_INSERTED_CLASS`,
   `CLASSICAL_CLASS_FLOOR`, `CLASSICAL_CLASS_CEILING`
-  (`pixelflow-search/src/egraph/saturate.rs`); `Budget`
-  (`pixelflow-search/src/egraph/optimizer.rs`) — not the allocator's
+  (`pixelflow/src/search/egraph/saturate.rs`); `Budget`
+  (`pixelflow/src/search/egraph/optimizer.rs`) — not the allocator's
   unrelated `type Budget = [usize; 2]`, the carry budget per register class
-  in `pixelflow-codegen/src/emit/regalloc/policy.rs`;
+  in `pixelflow/src/codegen/emit/regalloc/policy.rs`;
   `2026-09-01-production-budget-determinism.md` (revised 2026-09-08,
   unpinned 2026-09-29); AGENTS.md "A kernel built differently on two
   machines?".
@@ -323,10 +323,10 @@
     of swaps, so a swap-neighbourhood search provably misses the answer.
   - A learned component "emits a decision, not a number" and sits inside
     the DP as a residual (extraction-judge, unbuilt).
-- **Lives:** `pixelflow-search/src/egraph/extract.rs` (`Selection`,
+- **Lives:** `pixelflow/src/search/egraph/extract.rs` (`Selection`,
   `Selection::of_map`, `Extraction` (the reranker's map state only),
   `tree_dp_pass`, `shared_dag_dp_pass`, `settle_in_cost_order`),
-  `pixelflow-search/src/egraph/witness.rs`. Decided in 2026-08-17
+  `pixelflow/src/search/egraph/witness.rs`. Decided in 2026-08-17
   cost-model-domain J2, `2026-09-08-extraction-witnesses.md`, and
   one-pipeline §1.1, §1.4. Today `extract.rs` calls the tree arm "the
   control arm of the objective A/B", but it is what finds the unrolled term
@@ -348,7 +348,7 @@
   smaller in I-cache while costing the same to run" (2026-09-11). Measured
   later, the unrolled form runs 2–10× faster per glyph (one-pipeline §1.4).
 - **Lives:** `TieBreak` (a `pub(crate)` trait), `Insertion`, `Canonical`
-  (`pixelflow-search/src/egraph/extract.rs`). There is no `Content` type; the
+  (`pixelflow/src/search/egraph/extract.rs`). There is no `Content` type; the
   content-ordered research arm that a-surviving-reduce-is-a-loop "What
   decides 2c" calls `Content` is `Canonical` in code. one-pipeline §1.4.
 
@@ -378,7 +378,7 @@
   - "When a metric has been optimized against and lost, the missing term is
     likely to be something that metric's own definition ruled out of
     scope."
-- **Lives:** `pixelflow-search/src/egraph/cost.rs` (`CostModel`,
+- **Lives:** `pixelflow/src/search/egraph/cost.rs` (`CostModel`,
   `CostModel::fold_cost`, called by the extractor);
   `2026-09-01-schedule-cost-model-denotation.md` §2, §9; one-pipeline M14.
   Today `cost.rs`'s "the DP multiplies" is true only of the tree DP.
@@ -423,10 +423,10 @@
     but can never fire wrongly".
   - A unit's leaf carries its variance.
   - Retired bits 2–3 must be refused.
-- **Lives:** `pixelflow_ir::Variance(u64)` (`pixelflow-ir/src/variance.rs`),
+- **Lives:** `pixelflow_ir::Variance(u64)` (`pixelflow/src/ir/variance.rs`),
   computed per node by `variance::table` and carried onto every
-  scheduled `Def` by lowering (`pixelflow-codegen/src/program/lower.rs`),
-  `EGraph::variance` (`pub(crate)`, `pixelflow-search/src/egraph/graph.rs`),
+  scheduled `Def` by lowering (`pixelflow/src/codegen/program/lower.rs`),
+  `EGraph::variance` (`pub(crate)`, `pixelflow/src/search/egraph/graph.rs`),
   `Extraction::chosen_variance` (`extract.rs`); one-name-bound-later §2;
   an-integral-is-a-fold §1 and §3 (that part survived the retraction). Today
   `chosen_variance` returns `[f32; SCALAR_FEATURE_COUNT]`, an NNUE
@@ -445,9 +445,9 @@
 - **Follows:** the `If` cost is the average of its arms (Cost model). Arm
   regions are ownership, not demand: an arm owns what only it reads (Arm
   ownership in codegen.md).
-- **Lives:** nowhere resident. `pixelflow-ir/src/passes/demand.rs` was deleted
+- **Lives:** nowhere resident. `pixelflow/src/ir/passes/demand.rs` was deleted
   2026-10-03 as "a diagnostic that nothing reads" (ce3e9177, #1307; last
-  present at `0459d2b3`). `pixelflow-codegen/src/program/ownership.rs` owns the
+  present at `0459d2b3`). `pixelflow/src/codegen/program/ownership.rs` owns the
   arm regions. Superseded by `docs/language/2026-10-15-kernels-evaluate-kernels.md`
   §1; `2026-09-07-demand-is-a-dag-property.md` keeps its denotation as history
   only, and `2026-10-12-placement-reads-demand.md` is superseded.
@@ -487,7 +487,7 @@
   recompiles "by decision". The saturated graph is cached per structure. The
   cache never evicts; caching was put "later". A unit's key digests minted
   identities, so a program of units needs a structural key before E1.
-- **Lives:** `pixelflow-codegen/src/jit_cache.rs` (`CacheKey`), `pixelflow-ir/src/key.rs` (`canonical`);
+- **Lives:** `pixelflow/src/codegen/jit_cache.rs` (`CacheKey`), `pixelflow/src/ir/key.rs` (`canonical`);
   uniform-slot-identity "Link order"; composition-is-linking §2.1;
   one-pipeline §1.1.
 
@@ -510,7 +510,7 @@
   target-aware.
 - **Lives:** AGENTS.md "Floating point at the edges" and "Precision is on the
   table; range is not"; `OpKind::fold_is_platform_specific`
-  (`pixelflow-ir/src/kind.rs`);
+  (`pixelflow/src/ir/kind.rs`);
   `pixelflow-codegen/tests/{transcendental_jit,trig_range_jit}.rs`.
 
 ### External oracle and the gate
@@ -534,7 +534,7 @@
   (`glyph_optimization_cost.rs`).
 - **Lives:** AGENTS.md "CI is the gate"; `.github/workflows`,
   `scripts/check-*.sh`; `pixelflow-graphics/tests/freetype_oracle.rs`,
-  `pixelflow-graphics/tests/glyph_optimization_cost.rs`; one-pipeline §5.
+  `pixelflow/src/search/runtime.rs`; one-pipeline §5.
 
 ### Guide (candidate, growth)
 
@@ -557,8 +557,8 @@
   feature cell takes the unguided order. The model is one versioned
   artifact, keyed by the rule-set fingerprint.
 - **Lives:** `pixelflow_search::nnue::guide::SaturationGuide` (a trait,
-  `pixelflow-search/src/nnue/guide/mod.rs`),
-  `pixelflow-search/src/egraph/{guided,growth,candidate}.rs`,
+  `pixelflow/src/search/nnue/guide/mod.rs`),
+  `pixelflow/src/search/egraph/{guided,growth,candidate}.rs`,
   `EGraph::predicted_growth` (`pub(crate)`, `graph.rs`). Decided in the
   2026-07-07 guided-saturation redesign, 2026-08-31 guide-design-revision,
   and the 2026-09-02 optimizer-api §1.L4.
@@ -578,7 +578,7 @@
 - **Follows:** the strict bit remains the best predictor (round 4). "The
   library ships the records, not the interpretations." Production builds
   must not journal.
-- **Lives:** `pixelflow-search/src/egraph/{provenance,labeler}.rs`
+- **Lives:** `pixelflow/src/search/egraph/{provenance,labeler}.rs`
   (`labeler::Label` still carries the old name); AGENTS.md "Need rule
   provenance"; the 2026-09-01 guide-return-to-go plan;
   `scripts/check-provenance-journal-scope.sh`.
@@ -598,7 +598,7 @@
   direction a type. A new corpus needs a new acceptance criterion
   (`gen_bench_corpus` was deleted with the interpreter).
 - **Lives:** `pixelflow_pipeline::training::{split, structural}`
-  (`Fence<T: HoldoutSide>` in `pixelflow-pipeline/src/training/split.rs`,
+  (`Fence<T: HoldoutSide>` in `pixelflow/src/pipeline/training/split.rs`,
   `FenceKey` in `structural.rs`); benchmark-correction §A–§C; 2026-08-17
   cost-model-domain J7–J8.
 
@@ -619,7 +619,7 @@
 - **Follows:** "Apply drift, then subtract overhead" is the only composition
   that type-checks. Never re-run a configuration.
 - **Lives:** `pixelflow_pipeline::jit_bench::{CostLabel, LocalNs, SessionNs,
-  SentinelContext}` (`pixelflow-pipeline/src/jit_bench.rs`),
-  `journal::{JournalEntry, ConfigHash}` (`pixelflow-pipeline/src/journal.rs`);
+  SentinelContext}` (`pixelflow/src/pipeline/jit_bench.rs`),
+  `journal::{JournalEntry, ConfigHash}` (`pixelflow/src/pipeline/journal.rs`);
   `2026-08-05-egraph-nnue-research-workflow.md` §0.3; 2026-08-17 J3, J4,
   J15; the 2026-09-01 phase3 registrations.

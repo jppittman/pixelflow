@@ -4,17 +4,18 @@
 can itself be read as a field.
 
 ## Owns
-- The [lattice](src/lattice/intent.md), shape-specialized manifolds, arguments,
+- The [lattice](../pixelflow/src/lattice/intent.md), shape-specialized manifolds, arguments,
   immutable tables and the meaning of a sample at an index.
-- [Target placement](src/lattice/backend/intent.md) at the point of demand.
+- [Target placement](../pixelflow/src/lattice/backend/intent.md) at the point of demand.
   The same kernel can be prepared for different targets and extents.
-- The [bands](src/raster/intent.md) a plane divides into, and drawing any of them.
+- The [raster team](../pixelflow/src/raster/intent.md) that partitions CPU output and joins
+  all writers before a caller can read it.
 - Library combinators for [explicit finite quadrature](src/quadrature.rs) and
   [spherical harmonics](src/harmonics.rs). A caller supplies the integration rule.
 
 ## Never
-- A new language operation belongs in [IR](../pixelflow-ir/intent.md).
-  [Codegen](../pixelflow-codegen/src/intent.md) owns instruction selection,
+- A new language operation belongs in [IR](../pixelflow/intent.md).
+  [Codegen](../pixelflow/src/codegen/intent.md) owns instruction selection,
   vector width, register allocation, shader generation and device programs.
 - Pixel formats and composition belong to [graphics](../pixelflow-graphics/intent.md).
   Device clocks, windows and presentation belong to [runtime](../pixelflow-runtime/intent.md).
@@ -22,7 +23,7 @@ can itself be read as a field.
   a compiled one-point demand. A coordinate change is a kernel application.
 
 ## Contract
-[Crate exports](src/lib.rs) and [lattice exports](src/lattice/native_exports.rs)
+[Crate exports](src/lib.rs) and [lattice exports](../pixelflow/src/lattice/native_exports.rs)
 connect four steps.
 
 - Build a `Kernel` with `Uniform`, `Bits`, `Int`, `Cost`, `BitMatrix` and `Monoid` re-exported from IR.
@@ -34,18 +35,18 @@ connect four steps.
   `DiscreteManifold::kernel` and `BilinearSampler` expose read-back operations.
 
 ## Enforced by
-- [Lattice laws](src/lattice/tests.rs) check `index(collapse(f)) = f`, shape,
+- [Lattice laws](../pixelflow/src/lattice/tests.rs) check `index(collapse(f)) = f`, shape,
   default bindings, rebinding and rejection of absent inputs.
-- [Reference composition](tests/kernel_by_reference.rs) and [bake](tests/kernel_bake.rs)
+- Reference composition and bake
   compare kernel results. [Allocation tests](tests/bind_allocates_nothing.rs)
   measure the hot binding and collapse paths separately from compilation.
 
 ## Behind
-- As of 2026-12-22 [cell grids](src/lattice/cell_grid.rs) still carry geometry
+- As of 2026-12-22 [cell grids](../pixelflow/src/lattice/cell_grid.rs) still carry geometry
   and background colour in core. [Language decision D13](../docs/language/2026-09-25-the-language-is-kernel.md)
   assigns that vocabulary to a consumer.
-- The crate declares `no_std`, while [manifold storage](src/lattice/manifold.rs)
-  explicitly uses `std`.
+- The crate declares `no_std`, while [manifold storage](../pixelflow/src/lattice/manifold.rs)
+  and [raster synchronization](../pixelflow/src/raster/mod.rs) explicitly use `std`.
   The public extent remains two `u32` values.
 
 ## Decided in

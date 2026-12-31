@@ -26,16 +26,13 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
-use pixelflow_codegen::linker::{
-    self, InliningLinker, StaticLinkScope, StaticLinker, StaticUnitDesc,
-};
+use pixelflow::linker::{self, StaticUnitDesc};
 use pixelflow_core::Kernel;
 use pixelflow_core::lattice::manifold::producer_shapes;
 use pixelflow_core::lattice::materialize::producer;
-use pixelflow_ir::arena::{BufferIdentity, ExprArena, ExprId};
-use pixelflow_ir::{ExprData, OpKind};
+
 use usvg::tiny_skia_path::{self, PathSegment, Transform};
 
 use crate::colors::Rgba;
@@ -373,8 +370,8 @@ impl Drawing {
 /// plane producer is compiled for every tier at every tile shape into
 /// `v1alpha4` linker descriptors + linked executable text. On first use
 /// [`Svg::painting`] registers those units through
-/// [`pixelflow_codegen::linker::register_static_units`] into
-/// [`pixelflow_codegen::linker::LinkRegistry::global`] and decodes the
+/// [`pixelflow::codegen::linker::register_static_units`] into
+/// [`pixelflow::codegen::linker::LinkRegistry::global`] and decodes the
 /// 4-channel painting directly from its `v1alpha4` wire IR, so a scene that
 /// caches the drawing at its own density (`compile_scene_with` with
 /// `Automatic`) fills its planes with code that was in the binary at load.
@@ -433,7 +430,7 @@ impl Svg {
     /// kernel, in the drawing's pixel frame.
     ///
     /// The first call registers every build-time compiled producer unit through
-    /// [`pixelflow_codegen::linker::register_static_units`] and decodes the
+    /// [`pixelflow::codegen::linker::register_static_units`] and decodes the
     /// 4-channel painting from its `v1alpha4` wire IR and carried piece-row
     /// tables.
     ///
@@ -441,7 +438,7 @@ impl Svg {
     ///
     /// If the build-time `v1alpha4` metadata, wire IR, or linked native code
     /// fails validation or registration into
-    /// [`pixelflow_codegen::linker::LinkRegistry::global`].
+    /// [`pixelflow::codegen::linker::LinkRegistry::global`].
     #[must_use]
     pub fn painting(&self) -> Rgba {
         let channels = self.channels.get_or_init(|| {
@@ -543,123 +540,15 @@ pub struct EncodedPainting {
 #[doc(hidden)]
 #[must_use]
 pub fn encode_painting(channels: &[Kernel; 4]) -> EncodedPainting {
-    let mut arena = ExprArena::new();
-    let roots: [ExprId; 4] = channels.each_ref().map(|c| arena.splice_term(c.term()));
-    let tuple_root = arena.push_nary(OpKind::Tuple, &roots);
-    let tuple_root = InliningLinker::new()
-        .link(&mut arena, tuple_root, StaticLinkScope::All)
-        .expect("SVG painting contains only inlineable references");
-    let (arena, tuple_root) = arena.compact(tuple_root);
-    let term = arena.term(tuple_root);
-    let canonical = term.canonical_with_ref_ids(|r| {
-        linker::Contract::from_kernel(r.kernel())
-            .portable_key
-            .bits()
-    });
-    let tables: Vec<Vec<u8>> = canonical
-        .buffers
-        .iter()
-        .map(|decl| {
-            let data = channels
-                .iter()
-                .find_map(|c| {
-                    c.buffer_data()
-                        .find(|(id, _)| *id == decl.id)
-                        .map(|(_, data)| data)
-                })
-                .expect("every SVG buffer carries its piece-row table");
-            assert_eq!(
-                data.len(),
-                decl.width as usize * decl.height as usize,
-                "SVG buffer data length matches declared extent"
-            );
-            let mut bytes = Vec::with_capacity(data.len() * size_of::<f32>());
-            for &v in data.iter() {
-                bytes.extend_from_slice(&v.to_bits().to_le_bytes());
-            }
-            bytes
-        })
-        .collect();
-    let contract = linker::Contract::from_term(term);
-    let wire = linker::encode_term(term);
-    let metadata = linker::encode_metadata(&linker::UnitMetadata {
-        contract,
-        export: linker::ExportBinding::anonymous(),
-        body: Some(wire),
-    });
-    EncodedPainting { metadata, tables }
+    let bundle = linker::encode_kernel_bundle(channels);
+    EncodedPainting {
+        metadata: bundle.metadata,
+        tables: bundle.tables,
+    }
 }
 
 fn decode_painting(painting: LinkedPainting) -> [Kernel; 4] {
-    let linker::UnitMetadata {
-        contract,
-        export: _,
-        body: wire,
-    } = linker::decode_metadata(painting.metadata)
-        .expect("include_svg! emitted valid v1alpha4 painting metadata");
-    let wire = wire.expect("include_svg! painting carries v1alpha4 WireIr");
-    let (arena, tuple_root) =
-        linker::decode_term(&wire, |pk| linker::LinkRegistry::global().resolve_ref(pk))
-            .expect("include_svg! painting WireIr decodes");
-    assert_eq!(
-        arena.buffers().len(),
-        painting.tables.len(),
-        "include_svg! painting buffer count matches carried static tables"
-    );
-    assert_eq!(
-        contract.signature.buffers.len(),
-        painting.tables.len(),
-        "include_svg! painting contract buffer count matches carried static tables"
-    );
-
-    let tables: Vec<(BufferIdentity, Arc<[f32]>)> = arena
-        .buffers()
-        .iter()
-        .zip(painting.tables)
-        .map(|(decl, &raw)| {
-            let (chunks, remainder) = raw.as_chunks::<{ size_of::<f32>() }>();
-            assert!(
-                remainder.is_empty(),
-                "include_svg! table byte length is a multiple of 4"
-            );
-            let data: Arc<[f32]> = chunks
-                .iter()
-                .map(|&chunk| f32::from_bits(u32::from_le_bytes(chunk)))
-                .collect();
-            assert_eq!(
-                data.len(),
-                decl.width as usize * decl.height as usize,
-                "include_svg! table element count matches declared buffer extent"
-            );
-            (decl.id, data)
-        })
-        .collect();
-
-    let node = arena.at(tuple_root);
-    assert!(
-        matches!(node.get(), ExprData::Op(OpKind::Tuple)),
-        "include_svg! painting root is a 4-channel tuple"
-    );
-    let child_ids: [ExprId; 4] = node
-        .children()
-        .map(|child| arena.id_of(child))
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("include_svg! painting tuple has 4 channels");
-
-    child_ids.map(|child_id| {
-        let canonical = arena.term(child_id).canonical();
-        let (ch_arena, ch_root) = arena.relink(child_id, &canonical.buffers, &canonical.uniforms);
-        let mut kernel = Kernel::from_parts(ch_arena, ch_root);
-        for decl in &canonical.buffers {
-            let data = tables
-                .iter()
-                .find_map(|(id, data)| (*id == decl.id).then(|| Arc::clone(data)))
-                .expect("every decoded SVG buffer has static table data");
-            kernel = kernel.with_buffer_data(decl.id, data);
-        }
-        kernel
-    })
+    linker::decode_kernel_bundle(painting.metadata, painting.tables)
 }
 
 /// One channel's producer unit at one tile shape, compiled at build time into
@@ -677,8 +566,8 @@ pub struct LinkedUnitDesc {
 #[doc(hidden)]
 pub mod __macro {
     pub use super::{EncodedPainting, LinkedPainting, LinkedUnitDesc, Svg, encode_painting};
-    pub use pixelflow_codegen::__static_tiers as static_tiers;
-    pub use pixelflow_codegen::linker::StaticUnitDesc;
+    pub use pixelflow::__static_tiers as static_tiers;
+    pub use pixelflow::linker::StaticUnitDesc;
     pub use pixelflow_core::lattice::manifold::producer_shapes;
 }
 

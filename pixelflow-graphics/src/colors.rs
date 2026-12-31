@@ -22,8 +22,8 @@
 //! let _channel = channel_from_byte(Channel::of(0.5));
 //! ```
 use crate::render::Pixel;
+use pixelflow::Bits;
 use pixelflow_core::{DiscreteManifold, Kernel, KernelFn};
-use pixelflow_ir::Bits;
 
 fn k(v: f32) -> Kernel {
     Kernel::constant(v)

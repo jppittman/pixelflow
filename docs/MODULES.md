@@ -6,12 +6,12 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 
 | Question | Follow these handoffs |
 | --- | --- |
-| How is a contraction scheduled? | [Algebra and layout](../pixelflow-ir/src/contraction.rs) → [grouping](../pixelflow-search/src/contraction.rs) or [packed plans](../pixelflow-search/src/contraction/rows.rs) → [execution](../pixelflow-codegen/intent.md#contractions) |
-| Where does a function become an executable kernel? | [Front end](#language-and-construction) → [immutable expression](../pixelflow-ir/intent.md) → [search](#equivalence-and-cost) → [scoped program](../pixelflow-codegen/src/program/intent.md) → [target](#computation-backends) |
-| Why did a repeated scene recompile or a plane miss? | [Scene](../pixelflow-graphics/src/render/intent.md) → [lattice](../pixelflow-core/src/lattice/intent.md) → [saturation and extraction](../pixelflow-search/intent.md) → [code and binding](../pixelflow-codegen/src/intent.md). Compare the input identities, extent, selected schedule and lifetime at each boundary. |
-| Where does a WebGPU change go? | The [lattice adapter](../pixelflow-core/src/lattice/backend/intent.md) requests a result. [WebGPU codegen](../pixelflow-codegen/src/webgpu/intent.md) owns compute lowering and the device program. The [browser host](../pixelflow-runtime/src/platform/web/intent.md) supplies the imported calls and presents. A generic kernel never needs to know the WebGPU binding layout. |
-| How could a rule be scored before building its replacement? | [Rule matches](../pixelflow-search/src/egraph/intent.md) → [proposed factored edits](compiler/2026-12-23-rewrite-rules-are-kernels.md) → [measurement and credit assignment](../pixelflow-pipeline/intent.md). |
-| Why did a measurement differ from production? | [Benchmark](../pixelflow-pipeline/src/collapse_bench/intent.md) → [selected backend](../pixelflow-codegen/intent.md) → [program scopes](../pixelflow-codegen/src/program/intent.md) → [cost and demand](../pixelflow-search/src/egraph/intent.md). Check that both paths chose the same program before comparing costs. |
+| How is a contraction scheduled? | [Algebra and layout](../pixelflow/src/ir/contraction.rs) → [grouping](../pixelflow/src/search/contraction.rs) or [packed plans](../pixelflow/src/search/contraction/rows.rs) → [execution](../pixelflow/src/codegen/intent.md#contractions) |
+| Where does a function become an executable kernel? | [Front end](#language-and-construction) → [immutable expression](../pixelflow/intent.md) → [search](#equivalence-and-cost) → [scoped program](../pixelflow/src/codegen/program/intent.md) → [target](#computation-backends) |
+| Why did a repeated scene recompile or a plane miss? | [Scene](../pixelflow-graphics/src/render/intent.md) → [lattice](../pixelflow/src/lattice/intent.md) → [saturation and extraction](../pixelflow/intent.md) → [code and binding](../pixelflow/src/codegen/intent.md). Compare the input identities, extent, selected schedule and lifetime at each boundary. |
+| Where does a WebGPU change go? | The [lattice adapter](../pixelflow/src/lattice/backend/intent.md) requests a result. [WebGPU codegen](../pixelflow/src/codegen/webgpu/intent.md) owns compute lowering and the device program. The [browser host](../pixelflow-runtime/src/platform/web/intent.md) supplies the imported calls and presents. A generic kernel never needs to know the WebGPU binding layout. |
+| How could a rule be scored before building its replacement? | [Rule matches](../pixelflow/src/search/egraph/intent.md) → [proposed factored edits](compiler/2026-12-23-rewrite-rules-are-kernels.md) → [measurement and credit assignment](../pixelflow/intent.md). |
+| Why did a measurement differ from production? | [Benchmark](../pixelflow/src/pipeline/collapse_bench/intent.md) → [selected backend](../pixelflow/intent.md) → [program scopes](../pixelflow/src/codegen/program/intent.md) → [cost and demand](../pixelflow/src/search/egraph/intent.md). Check that both paths chose the same program before comparing costs. |
 | How does an input reach the screen? | [Terminal](#terminal) or [application API](../pixelflow-runtime/src/api/intent.md) → [actors](#actors-and-delivery) → [scene](#graphics-and-assets) → [frame request](../pixelflow-runtime/src/display/intent.md) → [host](#host-and-presentation) |
 
 ## Language and construction
@@ -21,14 +21,14 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | Owner | Look here for |
 | --- | --- |
 | [pixelflow-compiler](../pixelflow-compiler/intent.md) | Proc-macro entry points (`kernel!`, `kernel_raw!`) delegating to `pixelflow-frontend` |
-| [pixelflow-frontend](../pixelflow-frontend/intent.md) | Standalone `.pf` language front end for both proc-macros and AOT compilation |
-| [Parser](../pixelflow-frontend/src/parser/intent.md) | Recognition of tokens, source locations and syntax errors |
-| [AST](../pixelflow-frontend/src/ast/intent.md) | Declarations, expressions, names and the vocabulary passed between stages |
-| [Semantics](../pixelflow-frontend/src/sema/intent.md) | Whole-block validation, type constraints and admissible calls |
-| [Lowering](../pixelflow-frontend/src/lower/intent.md) | One walk over checked entries with a construction site for each stage |
-| [Macro emission](../pixelflow-frontend/src/emit/intent.md) | Rust constructors and the interface exposed to callers |
-| [Stage tests](../pixelflow-frontend/src/tests/intent.md) | Internal checks at pass boundaries |
-| [pixelflow-ir](../pixelflow-ir/intent.md) | Immutable DAG, signatures, argument identity, binders, linking and spatial dependencies |
+| [pixelflow-frontend](../pixelflow/intent.md) | Standalone `.pf` language front end for both proc-macros and AOT compilation |
+| [Parser](../pixelflow/src/frontend/parser/intent.md) | Recognition of tokens, source locations and syntax errors |
+| [AST](../pixelflow/src/frontend/ast/intent.md) | Declarations, expressions, names and the vocabulary passed between stages |
+| [Semantics](../pixelflow/src/frontend/sema/intent.md) | Whole-block validation, type constraints and admissible calls |
+| [Lowering](../pixelflow/src/frontend/lower/intent.md) | One walk over checked entries with a construction site for each stage |
+| [Macro emission](../pixelflow/src/frontend/emit/intent.md) | Rust constructors and the interface exposed to callers |
+| [Stage tests](../pixelflow/src/frontend/tests/intent.md) | Internal checks at pass boundaries |
+| [pixelflow-ir](../pixelflow/intent.md) | Immutable DAG, signatures, argument identity, binders, linking and spatial dependencies |
 
 ## Equivalence and cost
 
@@ -36,15 +36,15 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 
 | Owner | Look here for |
 | --- | --- |
-| [pixelflow-search](../pixelflow-search/intent.md) | Optimization entry points, call boundaries, saturation reuse, traversal and placement candidates |
-| [Equality graph](../pixelflow-search/src/egraph/intent.md) | Admission, congruence, budgets, extraction, sharing and demand |
-| [Mathematics](../pixelflow-search/src/math/intent.md) | Meaning-preserving rules, exact literal semantics and the boundary of a proof |
-| [NNUE](../pixelflow-search/src/nnue/intent.md) | Representing operations and shared subexpressions for statistical scoring |
-| [Guide](../pixelflow-search/src/nnue/guide/intent.md) | Ranking rule applications within an already legal search space |
-| [pixelflow-pipeline](../pixelflow-pipeline/intent.md) | Measurement tools, datasets and experiments |
-| [Collapse benchmark](../pixelflow-pipeline/src/collapse_bench/intent.md) | Kernel fixtures, compilation, execution and observations per run |
-| [Joint timing credit](../pixelflow-pipeline/examples/joint/intent.md) | Paired execution, sparse local queries, budget controls and training evidence |
-| [Training](../pixelflow-pipeline/src/training/intent.md) | Fitting and validating model parameters offline |
+| [pixelflow-search](../pixelflow/intent.md) | Optimization entry points, call boundaries, saturation reuse, traversal and placement candidates |
+| [Equality graph](../pixelflow/src/search/egraph/intent.md) | Admission, congruence, budgets, extraction, sharing and demand |
+| [Mathematics](../pixelflow/src/search/math/intent.md) | Meaning-preserving rules, exact literal semantics and the boundary of a proof |
+| [NNUE](../pixelflow/src/search/nnue/intent.md) | Representing operations and shared subexpressions for statistical scoring |
+| [Guide](../pixelflow/src/search/nnue/guide/intent.md) | Ranking rule applications within an already legal search space |
+| [pixelflow-pipeline](../pixelflow/intent.md) | Measurement tools, datasets and experiments |
+| [Collapse benchmark](../pixelflow/src/pipeline/collapse_bench/intent.md) | Kernel fixtures, compilation, execution and observations per run |
+| [Joint timing credit](../pixelflow/intent.md) | Paired execution, sparse local queries, budget controls and training evidence |
+| [Training](../pixelflow/src/pipeline/training/intent.md) | Fitting and validating model parameters offline |
 | [pixelflow-ml](../pixelflow-ml/intent.md) | Harmonic feature maps and attention experiments sharing the graphics basis |
 
 ## Computation backends
@@ -53,18 +53,18 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 
 | Owner | Look here for |
 | --- | --- |
-| [pixelflow-codegen](../pixelflow-codegen/intent.md) | Computation backend abstraction, compilation and executable artifacts |
-| [Target selection](../pixelflow-codegen/src/intent.md) | Common scheduling, target-specific implementations, JIT and AOT linkage |
-| [Program](../pixelflow-codegen/src/program/intent.md) | Definition ownership, scope nesting and memory layout |
-| [Guards](../pixelflow-codegen/src/guards/intent.md) | Which control paths demand a use of a value |
-| [ISA](../pixelflow-codegen/src/isa/intent.md) | Detecting admissible CPU instruction sets for the running process |
-| [Linker](../pixelflow-codegen/src/linker/intent.md) | `v1alpha1` KernelRef ABI, wire IR codec, static/dynamic linking, and native object emission/loading |
-| [Resident code](../pixelflow-codegen/src/linker/resident/intent.md) | Resolve closed calls against the exact emitted implementations |
-| [Native emission](../pixelflow-codegen/src/emit/intent.md) | Selecting CPU operations and emitting executable code |
-| [Register allocation](../pixelflow-codegen/src/emit/regalloc/intent.md) | Live ranges, physical locations, spills and reloads |
-| [Metal](../pixelflow-codegen/src/metal/intent.md) | Metal shaders, pipeline resources and dispatch |
-| [Web artifacts](../pixelflow-codegen/src/web/intent.md) | SIMD128 and shader exports, portable artifacts and their calling convention |
-| [WebGPU](../pixelflow-codegen/src/webgpu/intent.md) | WGSL compute or fragment programs, resource bindings, staging and device submission |
+| [pixelflow-codegen](../pixelflow/intent.md) | Computation backend abstraction, compilation and executable artifacts |
+| [Target selection](../pixelflow/src/codegen/intent.md) | Common scheduling, target-specific implementations, JIT and AOT linkage |
+| [Program](../pixelflow/src/codegen/program/intent.md) | Definition ownership, scope nesting and memory layout |
+| [Guards](../pixelflow/src/codegen/guards/intent.md) | Which control paths demand a use of a value |
+| [ISA](../pixelflow/src/codegen/isa/intent.md) | Detecting admissible CPU instruction sets for the running process |
+| [Linker](../pixelflow/src/codegen/linker/intent.md) | `v1alpha1` KernelRef ABI, wire IR codec, static/dynamic linking, and native object emission/loading |
+| [Resident code](../pixelflow/src/codegen/linker/resident/intent.md) | Resolve closed calls against the exact emitted implementations |
+| [Native emission](../pixelflow/src/codegen/emit/intent.md) | Selecting CPU operations and emitting executable code |
+| [Register allocation](../pixelflow/src/codegen/emit/regalloc/intent.md) | Live ranges, physical locations, spills and reloads |
+| [Metal](../pixelflow/src/codegen/metal/intent.md) | Metal shaders, pipeline resources and dispatch |
+| [Web artifacts](../pixelflow/src/codegen/web/intent.md) | SIMD128 and shader exports, portable artifacts and their calling convention |
+| [WebGPU](../pixelflow/src/codegen/webgpu/intent.md) | WGSL compute or fragment programs, resource bindings, staging and device submission |
 
 ## Lattice evaluation
 
@@ -73,9 +73,9 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | Owner | Look here for |
 | --- | --- |
 | [pixelflow-core](../pixelflow-core/intent.md) | Public kernel operations and how a finite demand becomes a result |
-| [Lattice](../pixelflow-core/src/lattice/intent.md) | Extent, regions, manifold binding, materialized planes and cache lifetime |
-| [Backend adapters](../pixelflow-core/src/lattice/backend/intent.md) | CPU and GPU placement, result shape and stages required for a pull |
-| [Raster](../pixelflow-core/src/raster/intent.md) | The bands a plane divides into, and drawing any one of them |
+| [Lattice](../pixelflow/src/lattice/intent.md) | Extent, regions, manifold binding, materialized planes and cache lifetime |
+| [Backend adapters](../pixelflow/src/lattice/backend/intent.md) | CPU and GPU placement, result shape and stages required for a pull |
+| [Raster](../pixelflow/src/raster/intent.md) | Disjoint CPU work partitions, worker ownership and synchronous completion |
 
 ## Graphics and assets
 
@@ -139,8 +139,18 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | Owner | Look here for |
 | --- | --- |
 | [xtask](../xtask/intent.md) | ISA test matrix, application bundling and launch diagnostics |
-| [pfc](../pfc/intent.md) | Standalone `.pf` AOT compiler CLI emitting `.o`, `.dylib`, and `.so` artifacts |
+| [pfc](../pixelflow/intent.md) | Standalone `.pf` AOT compiler CLI emitting `.o`, `.dylib`, and `.so` artifacts |
 
 ## Keeping the map current
 
 When adding a workspace member or a `mod.rs`, write its `intent.md` beside the manifest or module, link it from this page and connect it to its parent and collaborators. Include the source that owns the contract and a check that would catch a violation. Run [the intent check](../scripts/check-intent.sh) to catch missing notes and broken paths. Human review still has to establish whether a claim matches the code.
+
+- [IR](../pixelflow/src/ir/intent.md)
+
+- [Search](../pixelflow/src/search/intent.md)
+
+- [Frontend](../pixelflow/src/frontend/intent.md)
+
+- [Pipeline](../pixelflow/src/pipeline/intent.md)
+
+- [Internal compiler tests](../pixelflow/src/tests/intent.md)

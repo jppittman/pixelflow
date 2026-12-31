@@ -1,7 +1,7 @@
 //! Portable fullscreen source is prepared alongside SIMD. A canvas installs
 //! the pipeline once. Plain memory targets never request a browser device.
 use super::super::{Bindings, Projection, Raster, SceneLibrary, Uniform, Viewport};
-use pixelflow_codegen::webgpu::{Program, Shader, Surface};
+use pixelflow::webgpu::{Program, Shader, Surface};
 use pixelflow_core::{DiscreteArgument, Manifold};
 use std::sync::{Arc, Mutex, OnceLock};
 

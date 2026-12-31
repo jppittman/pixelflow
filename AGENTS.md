@@ -29,11 +29,11 @@ For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLA
 - **NO TERMINAL LOGIC GOES IN PIXELFLOW.** PixelFlow is a general-purpose graphics library being extracted to its own crate/repo. Keep it terminal-agnostic.
 - Exporting direct manipulation of fields from pixelflow-core is strictly forbidden. Construct compute kernels at load time and render them.
 - **NO RAW LANE ARITHMETIC.** Do not perform raw operations on SIMD values without explicit direction. ALWAYS build the arena — `Kernel` values and the `kernel!` macro — and let the compiler emit the instructions.
-- **SIMD is an implementation detail.** pixelflow-core holds no vector type and no width. The one width in the workspace is the JIT's (`pixelflow_codegen::jit_vector_bytes()`), and which tier that is — AVX2+FMA as the floor and AVX-512 where the host has it on x86-64; NEON on aarch64 — is decided once, at process startup, by CPUID inside `pixelflow-codegen`'s private `isa` module, never by build flags or public ISA-checking APIs (docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md). Nothing outside `pixelflow-codegen`'s emitters names a lane. Do not change that. pixelflow-core is an algebra; writing it should look like Halide, not assembly. Nothing crosses the compiled kernel's ABI as a vector: a collapse is `fn(ctx, out, pitch)`. Today the lattice's rows, batches and lanes are folds the kernel is wrapped in before it is scheduled (docs/archive/plans/2026-09-16-collapse-is-a-fold.md); that is the CPU schedule baked into a target-agnostic crate, and it moves into the CPU backend's own pass chain (docs/language/2026-10-15-kernels-evaluate-kernels.md §3).
+- **SIMD is an implementation detail.** pixelflow-core holds no vector type and no width. Which tier the JIT emits for — AVX2+FMA as the floor and AVX-512 where the host has it on x86-64; NEON on aarch64 — and its vector width are decided once, at process startup, by CPUID inside `pixelflow-codegen`'s private `isa` module, never by build flags or public ISA-checking APIs (docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md). Nothing outside `pixelflow-codegen`'s emitters names a lane or observes vector width. Do not change that. pixelflow-core is an algebra; writing it should look like Halide, not assembly. Nothing crosses the compiled kernel's ABI as a vector: a collapse is `fn(ctx, out, pitch)`. Today the lattice's rows, batches and lanes are folds the kernel is wrapped in before it is scheduled (docs/archive/plans/2026-09-16-collapse-is-a-fold.md); that is the CPU schedule baked into a target-agnostic crate, and it moves into the CPU backend's own pass chain (docs/language/2026-10-15-kernels-evaluate-kernels.md §3).
 - **Minimal public API** - Do NOT change visibility of internal APIs without explicit permission. Keep `pub(crate)` and private items encapsulated. Compose `Kernel` values instead of exposing internals.
 - **Subtract before you add.** The good version of a primitive is reached by removing machinery, not stacking it. If a type's signature already refuses the wrong shape, you don't need a macro, a lint, or a doc to forbid it — the opinion lives in the types. Reach for a new dependency or a new abstraction only after subtraction has failed.
 
-- **The control plane is 64-bit.** Every index, id, count, extent and bound describing *a program* — `ExprId`, `ValueId`, a fold's ends, a binder slot, a class id — is 64 bits wide. A narrower one needs a **documented reason that came from a profiler**, in the type's own doc, naming the measurement. "It fits today" is not a reason, and neither is a byte budget: see `ExprData`'s size test (`pixelflow-ir/src/expr.rs`), which measures a node and is explicitly not a width to design against.
+- **The control plane is 64-bit.** Every index, id, count, extent and bound describing *a program* — `ExprId`, `ValueId`, a fold's ends, a binder slot, a class id — is 64 bits wide. A narrower one needs a **documented reason that came from a profiler**, in the type's own doc, naming the measurement. "It fits today" is not a reason, and neither is a byte budget: see `ExprData`'s size test (`pixelflow/src/ir/expr.rs`), which measures a node and is explicitly not a width to design against.
 
   This is not about memory being free. It is about **which mistake is recoverable**. A control-plane value sized to the biggest program anyone has written so far is a limit on what the language can express, discovered later by someone whose program is bigger, and by then it is load-bearing.
 
@@ -58,8 +58,8 @@ For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLA
 Do **not** write platform-gnostic code, platform-specific forks, or new `target_os` / `target_arch` / `wasi` / `wasm32` checks without **explicit human authorization**.
 
 - **Three allowed target-selection seams only**:
-  1. `pixelflow-codegen/src/mod.rs` — CPU ISA (`x86_64`, `aarch64`, `wasm32`) and GPU driver/shader codegen (`metal`, `webgpu`).
-  2. `pixelflow-core/src/lattice/` (`lattice/backend/mod.rs`, `lattice/mod.rs`) — `LatticeBackend` (`Cpu`, `Metal`, `WebGpu`).
+  1. `pixelflow/src/codegen/mod.rs` — CPU ISA (`x86_64`, `aarch64`, `wasm32`) and GPU driver/shader codegen (`metal`, `webgpu`).
+  2. `pixelflow/src/lattice/` (`lattice/backend/mod.rs`, `lattice/mod.rs`) — `LatticeBackend` (`Cpu`, `Metal`, `WebGpu`).
   3. `pixelflow-runtime/src/platform/` & `pixelflow-runtime/src/engine_troupe/launch/` — OS drivers (`linux/`, `macos/`, `web/`).
 - **No single-platform files or crates**: Do not add a web-only (or any single-OS) crate, file, or API without an existing parallel for Linux **and** macOS unless a human explicitly authorizes it. All browser host glue belongs inside `pixelflow-runtime/src/platform/web/`.
 - **Never exclude the JIT or threads**: Do not add `cfg` gates that compile out the JIT, threads, rasterizer, or shared graphics/runtime modules on a target. Every target runs the same lattice, JIT, and scheduler architecture behind the three seams.
@@ -82,7 +82,7 @@ instructions do, not a list of defects, and nothing here should be "fixed" by
 spending hot-path instructions to match scalar Rust.
 
 Behavior every target agrees on, pinned by
-`pixelflow-codegen/src/pipeline/tests/transcendental_jit.rs`:
+`pixelflow/src/codegen/pipeline/tests/transcendental_jit.rs`:
 
 | Op | Behavior |
 |---|---|
@@ -101,7 +101,7 @@ literal bitwise ops. (The blend is the last step of `If`, after both guarded arm
 path of its own — see "`If` guards its arms".) Spell a
 true mask `1.0` and `mask & 1.0` is `0x3f800000`, which blends `7.0` against
 `9.0` into `4.5` — a value neither branch held. So a constant mask is its own
-literal: `Lit::Mask(bool)` (`pixelflow-ir/src/lit.rs`), beside `Lit::Real(f32)`,
+literal: `Lit::Mask(bool)` (`pixelflow/src/ir/lit.rs`), beside `Lit::Real(f32)`,
 and the folder's comparison arms yield one. A mask is never spelled as a float,
 the e-graph keys a constant by its typed value, so a true mask and the NaN that
 shares its lane are two e-classes, and the backend is the one place a mask
@@ -195,7 +195,7 @@ off in the last bits. It never licenses an answer **outside the function's
 range**. `sin` returning 8.64e8 is not an imprecise sine, it is not a sine; no
 budget was saved by computing it, and nothing downstream can recover from it.
 So range is a hard property, asserted with no tolerance, while accuracy is a
-tunable. It is pinned on the JIT by `pixelflow-codegen/tests/trig_range_jit.rs`.
+tunable. It is pinned on the JIT by `pixelflow/src/tests/trig_range_jit.rs`.
 
 Where a function cannot be computed over the whole input type, it gets a
 **documented domain** and returns **NaN** outside it. `sin`/`cos`/`tan` are
@@ -332,11 +332,11 @@ A non-additive schedule cost belongs at extraction as a learned residual over th
 a replacement for it, once codegen gives the e-graph schedules to choose. It is denoted, not
 built: docs/compiler/2026-09-01-schedule-cost-model-denotation.md, which also records why a
 model that replaced the table was dropped. Of the groundwork kept for it, only the prior-seeded
-`OpEmbeddings` (`pixelflow-search/src/nnue/factored.rs`) remains, and the Guide uses it. The rest
+`OpEmbeddings` (`pixelflow/src/search/nnue/factored.rs`) remains, and the Guide uses it. The rest
 had no caller and is deleted; a schedule cost brings what it needs when it is built.
 
 The e-graph also records **rule provenance** (node origins + union journal,
-`pixelflow-search/src/egraph/provenance.rs`), enabling hindsight labeling of which rule
+`pixelflow/src/search/egraph/provenance.rs`), enabling hindsight labeling of which rule
 applications were load-bearing for an extraction (`labeler.rs`) — the substrate for the
 saturation Guide (docs/archive/plans/2026-08-31-guide-design-revision.md).
 
@@ -460,7 +460,6 @@ bazel build "${shared[@]}" //:pixelflow_codegen
 bazel test "${shared[@]}" //:jit_cache_sharing
 bazel build "${shared[@]}" --config=clippy //...  # Clippy lints
 bazel build "${shared[@]}" --config=rustfmt //... # Formatting checks
-bazel build "${shared[@]}" --config=dist //:pfbench
 bash scripts/setup-git-hooks.sh                   # Once per clone: activate .githooks/
 bash scripts/check-pre-commit.sh                  # Fast checks on the index; --all for the whole tree
 ```
@@ -494,9 +493,8 @@ All errors must be explicitly handled. No silent failures.
 ### SIMD Backend Selection
 
 Decided once per process, at the first compile, inside `pixelflow-codegen`'s
-private `isa` module (`pixelflow-codegen/src/isa/`; no public ISA-checking API
-is exposed, only `jit_vector_bytes()`, `target_name()`, and seam constructors
-like `ImplTarget::host`): on x86-64 the widest of AVX-512 (needs `avx512f`,
+private `isa` module (`pixelflow/src/codegen/isa/`; no public ISA-checking API,
+vector width, host slot, or `ImplTarget::host` is exposed): on x86-64 the widest of AVX-512 (needs `avx512f`,
 `avx512dq` and `avx512bw`) and AVX2 (needs `avx2` and `fma` — the floor; a host below it is
 refused with the missing feature named), on aarch64 NEON. There is no SSE2 tier
 and no scalar fallback. GFNI, which no tier implies, is probed on its own, and the
@@ -599,7 +597,7 @@ handle.send(Message::Data(MyDataMsg))?;           // Lowest (backpressure)
 - **"this CPU lacks `avx2`" at startup**: the floor. The JIT emits AVX2+FMA or AVX-512 on x86-64 and nothing narrower; the refusal names the feature, and there is no override that lowers it.
 - **Cocoa main thread panic**: Ensure `pixelflow_runtime::run()` called from `fn main()`, not a spawned thread.
 - **Looking for `Field`**: there is none. pixelflow-core holds no vector; the width is the JIT's (`pixelflow_codegen::jit_vector_bytes()`). Compose `Kernel` values and collapse them; there is no per-batch value to hold.
-- **Why did the e-graph pick that?**: Build with the `saturation-telemetry` feature and every production saturation run — macro-tier `kernel!` expansions and runtime-tier `Lattice::bake`/glyph bakes alike — appends a JSONL record (budget, stop reason, cost, wall clock) to `$PIXELFLOW_SATURATION_TELEMETRY` if set, else stderr; see `pixelflow-search/src/telemetry.rs`.
+- **Why did the e-graph pick that?**: Build with the `saturation-telemetry` feature and every production saturation run — macro-tier `kernel!` expansions and runtime-tier `Lattice::bake`/glyph bakes alike — appends a JSONL record (budget, stop reason, cost, wall clock) to `$PIXELFLOW_SATURATION_TELEMETRY` if set, else stderr; see `pixelflow/src/search/telemetry.rs`.
 - **A kernel built differently on two machines?** By design it should not be, and a difference is worth investigating — but it is engineering intent, not a promise to callers: output is promised only within tolerance (`docs/process/2026-10-13-tests-check-the-as-if-contract.md`, item 4). Production saturation budgets are denominated in **rule applications** (`SaturationConfig::max_applications`: 20,000/80,000 blitz/rapid; classical 200,000, rising to 2,000,000 with the input's inserted classes past 625), plus the minted-id cap (`max_minted`: e-class ids ever minted, which only rises) and the iteration cap — all three deterministic functions of the input, with the tier read off the class count the input inserts to. Wall clock is **not** a budget dimension; it is `SaturationConfig::safety_ceiling` (30s/120s, classical 300s–3,000s), a fail-loud assertion that **panics the build** rather than silently truncating saturation and emitting a worse kernel. A panic there means the budget is wrong for that input or the host is pathologically slow — investigate it, don't raise it. `PIXELFLOW_SATURATION_CEILING_MS` (ms; `0`/`off` disables) overrides the ceiling *for diagnosis only*: it can change whether the build panics, never which kernel is emitted. See `docs/archive/plans/2026-09-01-production-budget-determinism.md`.
 - **Need rule provenance (origins, union journal, derivation ancestry, the hindsight labeler)?**: build `pixelflow-search` with `--features provenance-journal` (default OFF; `pixelflow-pipeline` and `pixelflow-search`'s own tests enable it already) — without it, `Provenance::origins`/`applications`/`unions` and friends don't exist as types, they don't just return empty; `Saturation::application_count()` (the saturation budget's denominator) stays available either way. The journal is chosen when the graph is built: `Optimizer::egraph()` keeps one exactly when an observer is attached, and a graph built without one has no journal to query (`EGraph::provenance()` is `None`).
 

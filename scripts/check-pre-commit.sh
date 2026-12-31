@@ -137,7 +137,7 @@ else
     esac
 
     case "$path" in
-      pixelflow-codegen/src/*|scripts/check-emit-boundary.sh|scripts/check_emit_boundary.py)
+      pixelflow/src/codegen/*|scripts/check-emit-boundary.sh|scripts/check_emit_boundary.py)
         run_emit_boundary=1
         ;;
     esac
@@ -154,7 +154,7 @@ else
       AGENTS.md|CLAUDE.md|GEMINI.md|docs/MODULES.md|pixelflow-graphics/README.md|.agents/skills/*|.claude/skills/*|scripts/check_author_docs.py|scripts/author_docs_baseline.txt|scripts/baseline_ratchet.py)
         run_author_docs=1
         ;;
-      pixelflow-graphics/src/*.rs|pixelflow-core/src/*.rs|pixelflow-runtime/src/*.rs|pixelflow-ir/src/*.rs|pixelflow-svg/src/*.rs)
+      pixelflow-graphics/src/*.rs|pixelflow-core/src/*.rs|pixelflow-runtime/src/*.rs|pixelflow/src/*.rs|pixelflow-svg/src/*.rs)
         run_author_docs=1
         ;;
     esac
@@ -195,7 +195,7 @@ else
     esac
 
     case "$path" in
-      pixelflow-codegen/src/*)
+      pixelflow/src/codegen/*)
         run_emit_boundary=1
         ;;
     esac
