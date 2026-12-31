@@ -27,10 +27,7 @@ fn atom(data: &ExprData) -> u64 {
         ExprData::Const(Lit::Mask(_)) => fnv1a64(b"mask"),
         ExprData::Uniform(_) => fnv1a64(b"uniform"),
         ExprData::Buffer(_) => fnv1a64(b"buffer"),
-        ExprData::Reduce(header) => pair(
-            fnv1a64(b"fold"),
-            fnv1a64(header.fold().combine_op().variant_name().as_bytes()),
-        ),
+        ExprData::Fold(_) => fnv1a64(b"fold"),
         ExprData::Ref(_) => fnv1a64(b"ref"),
         ExprData::Apply(_) => fnv1a64(b"apply"),
         ExprData::Placeholder(_) => panic!("attention needs a closed binder"),
@@ -83,7 +80,7 @@ impl Sketch {
             self.atoms |= wide(label);
             let mut tree = match node.get() {
                 ExprData::Const(lit) => pair(label, u64::from(lit.bits())),
-                ExprData::Reduce(h) => pair(label, fnv1a64(&h.to_bits().to_le_bytes())),
+                ExprData::Fold(h) => pair(label, fnv1a64(&h.to_bits().to_le_bytes())),
                 _ => label,
             };
             let mut local = label;

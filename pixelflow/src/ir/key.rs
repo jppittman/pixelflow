@@ -545,7 +545,7 @@ impl<'a> Walk<'a> {
             // `to_bits` field, so a fold over literals keys as it always has.
             // A uniform bound contributes its dense slot, not its default, so
             // every count is one key (L9).
-            ExprData::Reduce(header) => {
+            ExprData::Fold(header) => {
                 self.scratch.push(10);
                 self.scratch
                     .extend_from_slice(&header.to_bits().to_le_bytes());
@@ -755,7 +755,7 @@ mod tests {
     fn folds(k: &crate::ir::Kernel) -> Vec<Term<'_>> {
         k.dag()
             .iter()
-            .filter(|n| matches!(**n, ExprData::Reduce(_)))
+            .filter(|n| matches!(**n, ExprData::Fold(_)))
             .map(|n| Term::new(n, k.env()))
             .collect()
     }
@@ -802,7 +802,7 @@ mod tests {
     /// tell two programs apart on their own.
     #[test]
     fn two_different_programs_are_two_keys() {
-        use crate::ir::fold::{Binder, Bound, Fold, Monoid};
+        use crate::ir::fold::{Binder, Bound, Monoid};
 
         let x_minus_y = {
             let mut a = ExprArena::new();
@@ -839,16 +839,17 @@ mod tests {
         );
 
         let slot = |s: u8| Binder::from_slot(s).expect("a binder slot");
-        let folded = |fold: Fold, hi: u64| {
+        let folded = |binder: Binder, hi: u64| {
             let mut a = ExprArena::new();
             let x = a.push_var(0);
             let body = a.push_binary(OpKind::Mul, x, x);
-            let r = a.push_reduce(fold, Bound::Lit(0), Bound::Lit(hi), body);
+            let r =
+                a.push_monoid_fold((Monoid::SUM, binder), [Bound::Lit(0), Bound::Lit(hi)], body);
             a.term(r).key()
         };
-        let over_three = folded(Fold::new(Monoid::SUM, slot(0)), 3);
-        let over_four = folded(Fold::new(Monoid::SUM, slot(0)), 4);
-        let under_another_binder = folded(Fold::new(Monoid::SUM, slot(1)), 3);
+        let over_three = folded(slot(0), 3);
+        let over_four = folded(slot(0), 4);
+        let under_another_binder = folded(slot(1), 3);
         assert_ne!(over_three, over_four, "a fold's range is part of its key");
         assert_ne!(
             over_three, under_another_binder,
@@ -862,17 +863,18 @@ mod tests {
     /// assembled by hand rather than read back from `to_bits`.
     #[test]
     fn a_folds_key_record_is_tag_ten_then_its_bits() {
-        use crate::ir::fold::{Binder, Bound, Fold, Monoid};
+        use crate::ir::fold::{Binder, Bound, Fold};
 
         let mut a = ExprArena::new();
         let x = a.push_var(0);
+        let init = a.push_const(0.0);
         let body = a.push_binary(OpKind::Mul, x, x);
         let slot1 = Binder::from_slot(1).expect("a binder slot");
-        let r = a.push_reduce(
-            Fold::new(Monoid::SUM, slot1),
-            Bound::Lit(3),
-            Bound::Lit(11),
-            body,
+        let slot2 = Binder::from_slot(2).expect("an acc slot");
+        let r = a.push_fold(
+            Fold::new(slot1, slot2),
+            [Bound::Lit(3), Bound::Lit(11)],
+            [init, body],
         );
         let mut record = vec![10u8];
         record.extend_from_slice(&0x0000_0000_0001_0201_0000_0003_0000_000bu128.to_le_bytes());
@@ -889,10 +891,12 @@ mod tests {
         lo: crate::ir::Bound<UniformDecl>,
         hi: crate::ir::Bound<UniformDecl>,
     ) -> (ExprArena, ExprId) {
-        use crate::ir::fold::{Binder, Fold, Monoid};
+        use crate::ir::fold::{Binder, Fold};
 
         let mut a = ExprArena::new();
         let slot1 = Binder::from_slot(1).expect("a binder slot");
+        let slot2 = Binder::from_slot(2).expect("an acc slot");
+        let init = a.push_const(0.0);
         let body = a.push_var(slot1.var());
         let mut leaf = |bound: crate::ir::Bound<UniformDecl>| {
             bound.map(|decl| {
@@ -901,32 +905,32 @@ mod tests {
             })
         };
         let (lo, hi) = (leaf(lo), leaf(hi));
-        let r = a.push_reduce(Fold::new(Monoid::SUM, slot1), lo, hi, body);
+        let r = a.push_fold(Fold::new(slot1, slot2), [lo, hi], [init, body]);
         (a, r)
     }
 
-    /// A fold whose bound is a value keys as tag ten, its header's bits with the
-    /// bound's count field all ones, the body's canonical id, then the bound's:
-    /// the record assembled by hand, beside the two leaves it names.
     #[test]
     fn a_value_bounded_folds_key_record_is_tag_ten_its_bits_and_its_children() {
         use crate::ir::Bound;
 
         let u = crate::ir::Uniform::new(8.0);
         let (a, r) = counted(Bound::Lit(0), Bound::Value(u.decl()));
-        let mut want = vec![
-            0u8,
-            crate::ir::fold::Binder::from_slot(1).expect("slot").var(),
-        ];
-        // The uniform, at its dense slot 0, with `Admits::Finite` (tag 0).
+        // Canonical 0: Const(0.0) (tag 1, 0u32 LE)
+        let mut want = vec![1u8];
+        want.extend_from_slice(&0.0f32.to_bits().to_le_bytes());
+        // Canonical 1: Var(slot 1)
+        want.push(0);
+        want.push(crate::ir::fold::Binder::from_slot(1).expect("slot").var());
+        // Canonical 2: Uniform at dense slot 0, with `Admits::Finite` (tag 0).
         want.push(8);
         want.extend_from_slice(&0u64.to_le_bytes());
         want.push(0);
+        // Canonical 3: Fold (tag 10, header bits, init=0, step=1, hi=2).
         want.push(10);
         want.extend_from_slice(&0x0000_0000_0001_0201_0000_0000_ffff_ffffu128.to_le_bytes());
-        // The body (canonical 0), then the bound (canonical 1).
         want.extend_from_slice(&0u32.to_le_bytes());
         want.extend_from_slice(&1u32.to_le_bytes());
+        want.extend_from_slice(&2u32.to_le_bytes());
         assert_eq!(a.term(r).canonical().key, want);
     }
 

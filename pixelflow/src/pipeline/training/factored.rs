@@ -631,7 +631,7 @@ pub fn arena_to_kernel_code(arena: &ExprArena, root: ExprId) -> String {
                         "ExprData::Ref({k:?}) reached arena_to_kernel_code — kernel code has \
                          no syntax for a reference; expand_refs first"
                     ),
-                    (ExprData::Reduce(_), _) => panic!(
+                    (ExprData::Fold(_), _) => panic!(
                         "a bounded fold reached arena_to_kernel_code — kernel code has no \
                          syntax for a binder"
                     ),

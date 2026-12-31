@@ -1084,6 +1084,55 @@ impl Kernel {
         Self::adopt(arena, root, body.inner.buffers.clone())
     }
 
+    /// Total left fold: `foldl (λacc i. step(i, acc)) init [range.start..range.end)`.
+    ///
+    /// Both `i` and `acc` are explicit binders in the IR, so the e-graph can
+    /// fuse `acc` directly into `step` (e.g. `MulAdd`, `NegMulAdd`, `Dot`,
+    /// Porter-Duff alpha compositing, Horner's rule).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn fold_over(
+        init: &Kernel,
+        range: core::ops::Range<u32>,
+        step: impl FnOnce(&Kernel, &Kernel) -> Kernel,
+    ) -> Self {
+        let index_scope = BinderScope::enter();
+        let acc_scope = BinderScope::enter();
+        let make_ph = |ph: crate::ir::fold::Placeholder| {
+            let mut b = Builder::new();
+            let r = b.push_placeholder(ph.identity());
+            Self::wrap(b.finish(&[r]), Environment::new(), BTreeMap::new())
+        };
+        let index = make_ph(index_scope.placeholder);
+        let acc = make_ph(acc_scope.placeholder);
+        let step = step(&index, &acc);
+        let mut open = ExprArena::new();
+        let init_id = open.splice_term(init.term());
+        let step_id = open.splice_term(step.term());
+        let (arena, root) = open
+            .close_over_fold(crate::ir::arena::FoldClosure {
+                init: init_id,
+                step: step_id,
+                index: index_scope.placeholder,
+                acc: acc_scope.placeholder,
+                bounds: [
+                    Bound::Lit(u64::from(range.start)),
+                    Bound::Lit(u64::from(range.end)),
+                ],
+            })
+            .unwrap_or_else(|IndexSpaceFull| {
+                panic!(
+                    "more than {} live nested folds: the index space is full",
+                    Binder::COUNT
+                )
+            });
+        let mut buffers = init.inner.buffers.clone();
+        for (id, data) in &step.inner.buffers {
+            buffers.entry(*id).or_insert_with(|| data.clone());
+        }
+        Self::adopt(arena, root, buffers)
+    }
+
     /// `⊕_{i ∈ [lo, hi)} body(i)`: [`Kernel::over`] with bounds that are values
     /// — a per-call count (a [`Uniform`]) or a constant
     /// (docs/language/2026-10-20-a-bound-is-a-value.md §1.2).
@@ -1205,7 +1254,7 @@ impl Kernel {
             ExprData::Param(_) | ExprData::Buffer(_) => Err(BoundRefusal::BoundNotANumber { end }),
             ExprData::Precision(_)
             | ExprData::Op(_)
-            | ExprData::Reduce(_)
+            | ExprData::Fold(_)
             | ExprData::Ref(_)
             | ExprData::Apply(_) => Err(BoundRefusal::BoundArithmetic { end }),
         }
@@ -1358,7 +1407,7 @@ fn is_static_apply_warp(root: Node<'_, ExprData>) -> bool {
                 *n,
                 ExprData::Uniform(_)
                     | ExprData::Buffer(_)
-                    | ExprData::Reduce(_)
+                    | ExprData::Fold(_)
                     | ExprData::Ref(_)
                     | ExprData::Apply(_)
             )
@@ -1401,7 +1450,7 @@ impl Kernel {
             });
             if root.free_index().is_some()
                 || self.dag().iter().any(|n| match *n {
-                    ExprData::Reduce(_) => !*moving_closed,
+                    ExprData::Fold(_) => !*moving_closed,
                     ExprData::Op(OpKind::Dwrt) => true,
                     _ => false,
                 })
@@ -1500,7 +1549,7 @@ impl Kernel {
                 has_reductions: field
                     .root()
                     .descendants()
-                    .any(|n| matches!(*n, ExprData::Reduce(_))),
+                    .any(|n| matches!(*n, ExprData::Fold(_))),
                 composition: linked.as_ref().map(|_| self.term().composition_key()),
             })
         })
@@ -2455,16 +2504,20 @@ mod tests {
     fn a_fold_is_laid_out_body_first_then_the_fold() {
         let fold = Kernel::sum_over(4, |i| Kernel::x().mul(i).add(&Kernel::y()));
         let binder = Binder::from_slot(0).expect("slot 0");
-        let header = FoldHeader::new(Fold::new(Monoid::SUM, binder), Bound::Lit(0), Bound::Lit(4));
+        let acc = Binder::from_slot(1).expect("slot 1");
+        let header = FoldHeader::new(Fold::new(binder, acc), Bound::Lit(0), Bound::Lit(4));
         assert_eq!(
             nodes_of(&fold),
             [
+                (ExprData::Const(Lit::Real(0.0)), alloc::vec![]),
                 (ExprData::Var(Axis::X.var()), alloc::vec![]),
                 (ExprData::Var(binder.var()), alloc::vec![]),
-                (ExprData::Op(OpKind::Mul), alloc::vec![0, 1]),
+                (ExprData::Op(OpKind::Mul), alloc::vec![1, 2]),
                 (ExprData::Var(Axis::Y.var()), alloc::vec![]),
-                (ExprData::Op(OpKind::Add), alloc::vec![2, 3]),
-                (ExprData::Reduce(header), alloc::vec![4]),
+                (ExprData::Op(OpKind::Add), alloc::vec![3, 4]),
+                (ExprData::Var(acc.var()), alloc::vec![]),
+                (ExprData::Op(OpKind::Add), alloc::vec![5, 6]),
+                (ExprData::Fold(header), alloc::vec![0, 7]),
             ],
         );
     }
@@ -2488,7 +2541,7 @@ mod tests {
             .dag()
             .iter()
             .filter(live)
-            .find(|n| matches!(**n, ExprData::Reduce(_)))
+            .find(|n| matches!(**n, ExprData::Fold(_)))
             .expect("a live fold");
         let fours: Vec<Node<'_, ExprData>> = arena
             .dag()
@@ -2507,7 +2560,11 @@ mod tests {
             "the divisor follows the fold: {}",
             arena.display(root)
         );
-        assert_eq!(fold.child_count(), 1, "the fold's one child is its body");
+        assert_eq!(
+            fold.child_count(),
+            2,
+            "the fold's two children are its init and step"
+        );
     }
 
     /// A hand-built arena that names the retired Z axis is refused where it
@@ -2796,7 +2853,7 @@ mod tests {
             .close_fold(open, body, terms)
             .expect("a binder is free");
         assert_eq!(arena.uniforms(), k.uniforms());
-        assert!(matches!(*arena.at(fold), ExprData::Reduce(_)));
+        assert!(matches!(*arena.at(fold), ExprData::Fold(_)));
     }
 
     /// At the sample the term is spliced as it stands, so a name in it
@@ -3164,8 +3221,8 @@ mod tests {
         assert!(
             !nodes_of(&by_values)
                 .iter()
-                .any(|(data, _)| matches!(data, ExprData::Const(_))),
-            "the bounds were read into the header"
+                .any(|(data, _)| matches!(data, ExprData::Const(Lit::Real(v)) if *v == 4.0)),
+            "the upper bound 4.0 was read into the header"
         );
     }
 
@@ -3215,8 +3272,8 @@ mod tests {
         let count = k
             .root()
             .children()
-            .nth(1)
-            .expect("the bound follows the body");
+            .nth(2)
+            .expect("the bound follows init and step");
         assert!(matches!(*count, ExprData::Uniform(_)));
         assert_eq!(k.uniforms(), [m.decl(), n.decl()]);
     }
@@ -3273,7 +3330,7 @@ mod tests {
         let (Bound::Value(()), Bound::Value(())) = (lo, hi) else {
             panic!("two value bounds, got {lo:?} and {hi:?}");
         };
-        let mut bounds = k.root().children().skip(1);
+        let mut bounds = k.root().children().skip(2);
         let (lo, hi) = (bounds.next().expect("lo"), bounds.next().expect("hi"));
         assert_eq!(*lo, *hi);
         assert_eq!(k.root().known_range(), None);

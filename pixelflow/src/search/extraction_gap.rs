@@ -184,7 +184,7 @@ impl Instance {
             for at in graph.candidates(live) {
                 let node = frozen.node(graph.node_id(at));
                 own[graph.slot(at)] = model.node_cost_of(node);
-                folds[graph.slot(at)] = matches!(node, ENode::Reduce { .. });
+                folds[graph.slot(at)] = matches!(node, ENode::Fold { .. });
             }
         }
         let priced = Priced {

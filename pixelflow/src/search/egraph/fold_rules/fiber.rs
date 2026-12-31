@@ -49,15 +49,20 @@ fn is_identity(monoid: Monoid, lit: Lit) -> bool {
     lit == monoid.identity() || (monoid == Monoid::ANY && lit == Lit::Int(0))
 }
 
-fn solve(g: &EGraph, node: &ENode, outer: Option<(Fold, KnownRange)>) -> Option<RewriteAction> {
-    let (fold, _, _, body) = node.as_reduce()?;
+fn solve(
+    g: &EGraph,
+    node: &ENode,
+    outer: Option<(Fold, KnownRange, EClassId, EClassId, Monoid)>,
+) -> Option<RewriteAction> {
+    let (fold, _, _, init, step) = node.as_fold()?;
+    let (monoid, _, body) = super::monoid_step(g, fold.acc(), [init, step])?;
     let inner = node.known_range()?;
     if inner.is_empty() || inner.stride() != 1 {
         return None;
     }
     let span = inner.range();
     let binder = fold.binder();
-    if let Some((b, range)) = outer
+    if let Some((b, range, ..)) = outer
         && (b.binder() == binder
             || range.is_empty()
             || range.range().end - 1 + (span.end - 1) > Fold::EXACT_BOUND)
@@ -72,10 +77,8 @@ fn solve(g: &EGraph, node: &ENode, outer: Option<(Fold, KnownRange)>) -> Option<
             return None;
         };
         let unit = |id| {
-            g.nodes(id).any(|v| {
-                v.literal()
-                    .is_some_and(|lit| is_identity(fold.monoid(), lit))
-            })
+            g.nodes(id)
+                .any(|v| v.literal().is_some_and(|lit| is_identity(monoid, lit)))
         };
         let comparison = || Comparison::read(g, mask);
         let (term, unit, [a, b]) = if unit(no) {
@@ -91,13 +94,11 @@ fn solve(g: &EGraph, node: &ENode, outer: Option<(Fold, KnownRange)>) -> Option<
                 g,
                 [lhs, rhs],
                 binder,
-                outer.map(|(f, _)| f.binder()),
+                outer.map(|(f, ..)| f.binder()),
                 &mut plan,
             ) else {
                 continue;
             };
-            // Check integrality before inversion. A fractional query can
-            // round to an integer when shifted by a large offset.
             let target = HeadRef::Class(rhs);
             let floor = plan.op(OpKind::Floor, alloc::vec![target]);
             let whole = plan.op(OpKind::Eq, alloc::vec![floor, target]);
@@ -111,15 +112,19 @@ fn solve(g: &EGraph, node: &ENode, outer: Option<(Fold, KnownRange)>) -> Option<
                 g,
                 term,
                 Substitution {
-                    binder,
-                    introduces,
-                    leaf: |_: &mut PlanBuilder, _| at,
+                    binder: (binder.var(), introduces),
+                    acc: None,
+                    leaf: |_: &mut PlanBuilder, _, _| at,
                 },
             )?;
             let mut result = plan.op(OpKind::If, alloc::vec![valid, value, HeadRef::Class(unit)]);
-            if let Some((parent_fold, range)) = outer {
+            if let Some((parent_fold, range, parent_init, parent_acc, parent_monoid)) = outer {
                 let (f, lo, hi) = parent_fold.over(range);
-                result = plan.reduce(f, lo, hi, result);
+                let new_step = plan.op(
+                    parent_monoid.op(),
+                    alloc::vec![HeadRef::Class(parent_acc), result],
+                );
+                result = plan.fold(f, [lo, hi], [HeadRef::Class(parent_init), new_step]);
             }
             return Some(RewriteAction::Plan(plan.finish(result)));
         }
@@ -135,11 +140,12 @@ impl Rewrite for UniqueFiber {
         RootShapes::kind(OpKind::Reduce)
     }
     fn apply(&self, g: &EGraph, _: EClassId, node: &ENode) -> Option<RewriteAction> {
-        let (fold, _, _, body) = node.as_reduce()?;
+        let (fold, _, _, init, step) = node.as_fold()?;
         let range = node.known_range()?;
         solve(g, node, None).or_else(|| {
+            let (monoid, acc_c, body) = super::monoid_step(g, fold.acc(), [init, step])?;
             g.nodes(body)
-                .find_map(|inner| solve(g, inner, Some((fold, range))))
+                .find_map(|inner| solve(g, inner, Some((fold, range, init, acc_c, monoid))))
         })
     }
 }

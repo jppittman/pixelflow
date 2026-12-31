@@ -8,6 +8,9 @@ use core::ops::{Deref, DerefMut};
 
 use super::shift::ShiftDirection;
 
+/// Resolved view of an [`ENode::Fold`]: `(fold, lo, hi, init, step)`.
+pub type FoldView = (Fold, Bound<EClassId>, Bound<EClassId>, EClassId, EClassId);
+
 /// Identifier for an equivalence class in the e-graph.
 ///
 /// 32 bits wide, against the control plane's 64-bit rule, for a measured
@@ -145,24 +148,6 @@ impl Operands {
         ids[..classes.len()].copy_from_slice(classes);
         Self {
             len: classes.len() as u8,
-            ids,
-        }
-    }
-
-    /// A fold's children: its body, then each value bound, `lo`'s before
-    /// `hi`'s. Not an operation's operands (no `OpKind::arity` counts them),
-    /// which is why this is a second constructor beside [`Operands::new`] and
-    /// is reached only through [`ENode::reduce`]. The tail stays the zero
-    /// class, so the derived `Eq`, `Hash` and `Ord` hold as for an operation.
-    pub(crate) fn fold(body: EClassId, lo: Bound<EClassId>, hi: Bound<EClassId>) -> Self {
-        let mut ids = [EClassId(0); MAX_OPERANDS];
-        let mut len = 0;
-        for class in core::iter::once(body).chain(lo.value()).chain(hi.value()) {
-            ids[len] = class;
-            len += 1;
-        }
-        Self {
-            len: len as u8,
             ids,
         }
     }
@@ -350,9 +335,12 @@ pub enum ENode {
     /// constructor that keeps the header and the children together, and
     /// [`ENode::as_reduce`] the reader that gives them back as the parts
     /// they are.
-    Reduce {
+    /// A bounded total left fold: `foldl (λacc i. step(i, acc)) init [lo..hi)`.
+    /// Operands are `[init, step, lo?, hi?]` with unused tail slots zeroed;
+    /// `header.arity()` gives the live prefix length (`2..=4`).
+    Fold {
         header: FoldHeader,
-        children: Operands,
+        operands: [EClassId; 4],
     },
     /// A **unit**: a kernel named by content, optimized by itself and linked
     /// in after extraction (`crate::search::runtime`;
@@ -438,24 +426,32 @@ impl ENode {
     /// # Panics
     ///
     /// As [`FoldHeader::new`].
+    /// Construct a bounded total left fold node.
     #[must_use]
-    pub fn reduce(fold: Fold, lo: Bound<EClassId>, hi: Bound<EClassId>, body: EClassId) -> Self {
-        ENode::Reduce {
-            header: FoldHeader::new(fold, lo.erased(), hi.erased()),
-            children: Operands::fold(body, lo, hi),
+    pub fn fold(fold: Fold, [lo, hi]: [Bound<EClassId>; 2], [init, step]: [EClassId; 2]) -> Self {
+        let header = FoldHeader::new(fold, lo.erased(), hi.erased());
+        let mut operands = [EClassId(0); 4];
+        operands[0] = init;
+        operands[1] = step;
+        for (slot, v) in operands[2..]
+            .iter_mut()
+            .zip([lo.value(), hi.value()].into_iter().flatten())
+        {
+            *slot = v;
         }
+        ENode::Fold { header, operands }
     }
 
-    /// This fold's parts, resolved: `(fold, lo, hi, body)`; `None` if this is
-    /// not a fold. The one reader of a fold's children outside this file: no
-    /// site indexes `children` by position.
+    /// This fold's parts, resolved: `(fold, lo, hi, init, step)`; `None` if
+    /// this is not a fold.
     #[must_use]
-    pub fn as_reduce(&self) -> Option<(Fold, Bound<EClassId>, Bound<EClassId>, EClassId)> {
-        let ENode::Reduce { header, children } = self else {
+    pub fn as_fold(&self) -> Option<FoldView> {
+        let ENode::Fold { header, operands } = self else {
             return None;
         };
-        let (lo, hi) = header.attach(children[1..].iter().copied());
-        Some((header.fold(), lo, hi, children[0]))
+        let arity = header.arity();
+        let (lo, hi) = header.attach(operands[2..arity].iter().copied());
+        Some((header.fold(), lo, hi, operands[0], operands[1]))
     }
 
     /// The fold over the counts this fold's value bounds name, when `literal`
@@ -487,10 +483,10 @@ impl ENode {
     /// and only a fold with a value bound reaches the rest.
     #[inline(always)]
     pub(crate) fn literal_twin(&self, literal: impl Fn(EClassId) -> Option<Lit>) -> Option<ENode> {
-        let ENode::Reduce { header, .. } = self else {
+        let ENode::Fold { header, .. } = self else {
             return None;
         };
-        if header.arity() == 1 {
+        if header.arity() == 2 {
             return None;
         }
         self.value_bounded_twin(literal)
@@ -499,12 +495,12 @@ impl ENode {
     /// [`Self::literal_twin`] past its guard: the fold has a value bound.
     #[inline]
     fn value_bounded_twin(&self, literal: impl Fn(EClassId) -> Option<Lit>) -> Option<ENode> {
-        let (fold, lo, hi, body) = self.as_reduce()?;
+        let (fold, lo, hi, init, step) = self.as_fold()?;
         let (lo, hi) = Bound::discover(lo, hi, literal).ok()?;
         let (Bound::Lit(_), Bound::Lit(_)) = (lo, hi) else {
             return None;
         };
-        Some(ENode::reduce(fold, lo, hi, body))
+        Some(ENode::fold(fold, [lo, hi], [init, step]))
     }
 
     /// The operation this node performs, if it is one: an `Op`'s own, the
@@ -533,7 +529,7 @@ impl ENode {
             ENode::Buffer(_) => Some(OpKind::Buffer),
             ENode::Uniform(_) => Some(OpKind::Uniform),
             ENode::Param(_) => Some(OpKind::Param),
-            ENode::Reduce { .. } => Some(OpKind::Reduce),
+            ENode::Fold { .. } => Some(OpKind::Reduce),
             ENode::Op { .. } | ENode::Shift { .. } | ENode::Derivative { .. } => self.op(),
             ENode::Partition { .. }
             | ENode::Extent(_)
@@ -562,8 +558,8 @@ impl ENode {
     #[must_use]
     pub fn known_range(&self) -> Option<KnownRange> {
         match self {
-            ENode::Reduce { header, .. } => header.known_range(),
-            other => panic!("known_range: {other:?} is not a Reduce — only a fold has a range"),
+            ENode::Fold { header, .. } => header.known_range(),
+            other => panic!("known_range: {other:?} is not a Fold — only a fold has a range"),
         }
     }
 
@@ -594,7 +590,8 @@ impl ENode {
             | ENode::Uniform(_)
             | ENode::Param(_)
             | ENode::Ref { .. } => &[],
-            ENode::Op { children, .. } | ENode::Reduce { children, .. } => children,
+            ENode::Op { children, .. } => children,
+            ENode::Fold { header, operands } => &operands[..header.arity()],
             ENode::Shift { operand, .. } | ENode::Derivative { operand, .. } => {
                 core::slice::from_ref(operand)
             }
@@ -616,7 +613,8 @@ impl ENode {
             | ENode::Uniform(_)
             | ENode::Param(_)
             | ENode::Ref { .. } => &mut [],
-            ENode::Op { children, .. } | ENode::Reduce { children, .. } => children,
+            ENode::Op { children, .. } => children,
+            ENode::Fold { header, operands } => &mut operands[..header.arity()],
             ENode::Shift { operand, .. } | ENode::Derivative { operand, .. } => {
                 core::slice::from_mut(operand)
             }
@@ -689,10 +687,21 @@ impl ENode {
             // is not free in the result. Its value bounds are read outside
             // that binding (L3), so what they read is free in the fold,
             // unmasked (L4).
-            ENode::Reduce { header, children } => children[1..].iter().fold(
-                child(children[0]).without(Variance::from_var(header.fold().binder().var())),
-                |acc, &bound| acc.union(child(bound)),
-            ),
+            ENode::Fold { header, operands }
+                if header.known_range().is_some_and(KnownRange::is_empty) =>
+            {
+                child(operands[0])
+            }
+            ENode::Fold { header, operands } => {
+                let fold = header.fold();
+                let bound = Variance::from_var(fold.binder().var())
+                    .union(Variance::from_var(fold.acc().var()));
+                let arity = header.arity();
+                let base = child(operands[0]).union(child(operands[1]).without(bound));
+                operands[2..arity]
+                    .iter()
+                    .fold(base, |v, &b| v.union(child(b)))
+            }
         }
     }
 }
@@ -858,66 +867,93 @@ mod tests {
 
     fn sum(binder_slot: u8) -> Fold {
         let binder = crate::ir::fold::Binder::from_slot(binder_slot).expect("a binder");
-        Fold::new(crate::ir::fold::Monoid::SUM, binder)
+        let acc = crate::ir::fold::Binder::from_slot(binder_slot + 1).expect("an acc binder");
+        Fold::new(binder, acc)
     }
 
-    /// A value bound is a child after the body, lent by the slice
+    /// A value bound is a child after init and step, lent by the slice
     /// canonicalization rewrites, and the node's range is not known.
     #[test]
     fn a_fold_node_holds_a_value_bound_after_its_body() {
         let fold = sum(0);
-        let node = ENode::reduce(fold, Bound::Lit(0), Bound::Value(EClassId(2)), EClassId(1));
-        assert_eq!(node.children_slice(), [EClassId(1), EClassId(2)]);
+        let node = ENode::fold(
+            fold,
+            [Bound::Lit(0), Bound::Value(EClassId(2))],
+            [EClassId(0), EClassId(1)],
+        );
         assert_eq!(
-            node.as_reduce(),
-            Some((fold, Bound::Lit(0), Bound::Value(EClassId(2)), EClassId(1)))
+            node.children_slice(),
+            [EClassId(0), EClassId(1), EClassId(2)]
+        );
+        assert_eq!(
+            node.as_fold(),
+            Some((
+                fold,
+                Bound::Lit(0),
+                Bound::Value(EClassId(2)),
+                EClassId(0),
+                EClassId(1),
+            ))
         );
         assert_eq!(node.known_range(), None);
     }
 
-    /// L4: a fold varies with its body less its own index, and with what its
-    /// value bounds read, unmasked: a bound reading an enclosing fold's index
-    /// leaves that index free in the fold.
+    /// L4: a fold varies with its init, its step less its index and acc, and
+    /// what its value bounds read, unmasked: a bound reading an enclosing
+    /// fold's index leaves that index free in the fold.
     #[test]
     fn a_folds_variance_is_its_bodys_less_its_index_and_its_bounds() {
-        let node = ENode::reduce(
+        let node = ENode::fold(
             sum(0),
-            Bound::Lit(0),
-            Bound::Value(EClassId(2)),
-            EClassId(1),
+            [Bound::Lit(0), Bound::Value(EClassId(2))],
+            [EClassId(0), EClassId(1)],
         );
-        let body = Variance::X.union(Variance::from_var(4));
-        let bound = Variance::from_var(5);
-        let child = |class: EClassId| if class == EClassId(1) { body } else { bound };
+        let body = Variance::X
+            .union(Variance::from_var(4))
+            .union(Variance::from_var(5));
+        let bound = Variance::from_var(6);
+        let child = |class: EClassId| match class.0 {
+            0 => Variance::CONST,
+            1 => body,
+            _ => bound,
+        };
         assert_eq!(
             node.variance(no_unit, child),
-            Variance::X.union(Variance::from_var(5))
+            Variance::X.union(Variance::from_var(6))
         );
     }
 
-    /// A fold over literals has its body as its only child: the bounds are
-    /// the header's, and `as_reduce` gives the parts back.
+    /// A fold over literals has init and step as its only children: the bounds
+    /// are the header's, and `as_fold` gives the parts back.
     #[test]
     fn a_literal_folds_children_are_its_body() {
         let fold = sum(0);
-        let node = ENode::reduce(fold, Bound::Lit(0), Bound::Lit(8), EClassId(5));
-        assert_eq!(node.children_slice(), [EClassId(5)]);
+        let node = ENode::fold(
+            fold,
+            [Bound::Lit(0), Bound::Lit(8)],
+            [EClassId(4), EClassId(5)],
+        );
+        assert_eq!(node.children_slice(), [EClassId(4), EClassId(5)]);
         assert_eq!(
-            node.as_reduce(),
-            Some((fold, Bound::Lit(0), Bound::Lit(8), EClassId(5)))
+            node.as_fold(),
+            Some((fold, Bound::Lit(0), Bound::Lit(8), EClassId(4), EClassId(5)))
         );
         assert_eq!(node.known_range().expect("literal").range(), 0..8);
-        assert_eq!(ENode::Var(0).as_reduce(), None);
+        assert_eq!(ENode::Var(0).as_fold(), None);
     }
 
-    /// Canonicalization rewrites the slice, so the body must be in it: writing
-    /// through `children_slice_mut` reaches the fold's body.
+    /// Canonicalization rewrites the slice, so the step must be in it: writing
+    /// through `children_slice_mut` reaches the fold's step.
     #[test]
     fn a_folds_body_is_reached_through_the_mutable_slice() {
-        let mut node = ENode::reduce(sum(0), Bound::Lit(0), Bound::Lit(8), EClassId(5));
-        node.children_slice_mut()[0] = EClassId(9);
-        let (_, _, _, body) = node.as_reduce().expect("a fold");
-        assert_eq!(body, EClassId(9));
+        let mut node = ENode::fold(
+            sum(0),
+            [Bound::Lit(0), Bound::Lit(8)],
+            [EClassId(4), EClassId(5)],
+        );
+        node.children_slice_mut()[1] = EClassId(9);
+        let (_, _, _, _, step) = node.as_fold().expect("a fold");
+        assert_eq!(step, EClassId(9));
     }
 
     /// What a node costs, pinned as byte counts so a field that grows it

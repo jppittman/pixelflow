@@ -172,12 +172,12 @@ fn render_chosen(eg: &EGraph, choices: &[Option<usize>], class: EClassId) -> Str
                 .collect();
             format!("{op:?}({})", kids.join(", "))
         }
-        ENode::Reduce { header, children } => {
-            let kids: Vec<String> = children
+        ENode::Fold { header, operands } => {
+            let kids: Vec<String> = operands
                 .iter()
                 .map(|&k| render_chosen(eg, choices, k))
                 .collect();
-            format!("Reduce[{header}]({})", kids.join(", "))
+            format!("Fold[{header}]({})", kids.join(", "))
         }
         ENode::Derivative { axis, operand } => format!(
             "Dwrt({}, {})",

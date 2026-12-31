@@ -334,7 +334,7 @@ fn packed_repricing_matches_full_across_panels_and_conditional_diamonds() {
 
 #[test]
 fn packed_fold_repricing_preserves_invariant_and_guarded_work() {
-    use crate::ir::fold::{Binder, Bound, Fold, Monoid};
+    use crate::ir::fold::{Binder, Bound, Fold};
     let binder = Binder::from_slot(0).unwrap();
     let mut g = EGraph::new();
     let x = g.add(ENode::Var(0));
@@ -348,11 +348,14 @@ fn packed_fold_repricing_preserves_invariant_and_guarded_work() {
     let cond = g.add(ENode::apply(OpKind::Lt, &[x, j]));
     let arm = g.add(ENode::apply(OpKind::If, &[cond, choice, neg]));
     let body = g.add(ENode::apply(OpKind::Add, &[choice, arm]));
-    let sum = g.add(ENode::reduce(
-        Fold::new(Monoid::SUM, binder),
-        Bound::Lit(0),
-        Bound::Lit(40),
-        body,
+    let acc = Binder::from_slot(1).expect("acc binder");
+    let acc_c = g.add(ENode::Var(acc.var()));
+    let init = g.add(ENode::constant(0.0));
+    let step = g.add(ENode::apply(OpKind::Add, &[acc_c, body]));
+    let sum = g.add(ENode::fold(
+        Fold::new(binder, acc),
+        [Bound::Lit(0), Bound::Lit(40)],
+        [init, step],
     ));
     let root = g.add(ENode::apply(OpKind::Add, &[sum, outside]));
     g.rebuild();

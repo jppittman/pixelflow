@@ -100,9 +100,10 @@ fn both_uniforms_can_switch_a_direct_evaluation_to_an_exact_x_strip() {
     }
     let scores = quote(4., 4.);
     assert!(scores.materialize < scores.direct);
-    // 20 multiplications and 15 combines per X. The strip also pays for
-    // 8 stores, 32 bytes and 24 reads at the neutral target's gather price.
-    assert_eq!((scores.direct, scores.materialize), (3840, 3720));
+    // 20 multiplications and 20 step adds per X (each fold's step runs N times).
+    // The strip also pays for 8 stores, 32 bytes and 24 reads at the neutral
+    // target's gather price.
+    assert_eq!((scores.direct, scores.materialize), (4320, 3880));
 }
 
 #[test]

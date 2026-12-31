@@ -164,7 +164,7 @@ fn halving_matches_peeling_odd_trip_count() {
 
 #[test]
 fn price_exact_index_forms_without_changing_the_reduction_value() {
-    use crate::ir::{Binder, Bound, ExprData, Fold, Monoid};
+    use crate::ir::{Binder, Bound, ExprData, Monoid};
     use crate::search::runtime::{runtime_optimizer, seed_with_witness};
     let binder = Binder::from_slot(0).unwrap();
     for (monoid, op, lo, hi, step) in [
@@ -190,10 +190,9 @@ fn price_exact_index_forms_without_changing_the_reduction_value() {
             }
             _ => unreachable!(),
         };
-        let r = a.push_reduce(
-            Fold::strided(monoid, binder, step),
-            Bound::Lit(lo),
-            Bound::Lit(hi),
+        let r = a.push_monoid_strided(
+            (monoid, binder, step),
+            [Bound::Lit(lo), Bound::Lit(hi)],
             body,
         );
         let (g, w) = seed_with_witness(a.term(r), &runtime_optimizer(LatticeShape::POINT)).unwrap();
@@ -205,7 +204,7 @@ fn price_exact_index_forms_without_changing_the_reduction_value() {
         if op == OpKind::Mul {
             assert!(b.at(s).descendants().any(|n| n.kind() == OpKind::IMul));
             let combiner = b.at(s).descendants().find_map(|n| match n.get() {
-                ExprData::Reduce(h) => Some(h.fold().combine_op()),
+                ExprData::Fold(_) => n.kids()[1].op(),
                 _ => None,
             });
             assert_eq!(
@@ -213,7 +212,7 @@ fn price_exact_index_forms_without_changing_the_reduction_value() {
                 Some(if monoid == Monoid::SUM {
                     OpKind::IAdd
                 } else {
-                    Fold::new(monoid, binder).combine_op()
+                    monoid.op()
                 })
             );
         }

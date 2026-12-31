@@ -103,10 +103,20 @@ impl Factors {
             }
             let inputs = match n.get() {
                 ExprData::Apply(k) => Some(k.variance()),
-                ExprData::Reduce(h)
+                ExprData::Fold(h)
                     if h.known_range()
                         .is_some_and(crate::ir::fold::KnownRange::is_empty) =>
                 {
+                    if let Some(init) = n.children().next() {
+                        live[init] = true;
+                        let v = scopes[init];
+                        if v != scopes[n]
+                            && !v.depends_on_binder()
+                            && (!init.is_leaf() || matches!(init.get(), ExprData::Ref(_)))
+                        {
+                            boundary[init] = true;
+                        }
+                    }
                     continue;
                 }
                 _ => None,

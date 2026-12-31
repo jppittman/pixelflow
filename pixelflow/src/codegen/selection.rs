@@ -5,16 +5,15 @@ use crate::codegen::error::CompileError;
 use crate::codegen::pass::Pass;
 use crate::codegen::program::{
     BinaryOp, BinaryTranscendental, CompareOp, Def, Flow, Guard, IfArm, Item, LanePair, LoadStart,
-    Looping, ScheduledOp, Scope, ScopedSchedule, UnaryTranscendental, UseKind, ValueId, legal,
+    Looping, ScheduledOp, Scope, ScopedSchedule, UnaryTranscendental, UseKind, ValueId,
 };
 use crate::codegen::program::{ShiftOp, UnaryOp};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use crate::ir::fold::{Binder, Bound, Fold, FoldHeader};
-use crate::ir::kind::{OpKind, OpSet};
+use crate::ir::fold::{Binder, Bound, FoldHeader};
+use crate::ir::kind::OpSet;
 use crate::ir::lit::Lit;
-use crate::ir::passes::saturating_add_in_words;
 
 /// The step beside a value bound: `FoldHeader::new` admits no other there.
 const UNIT_STRIDE: u64 = 1;
@@ -480,6 +479,7 @@ struct RowTile<B: Selection> {
 /// One point in the active N-D tile of enclosing sweeps.
 struct TilePoint<B: Selection> {
     coords: Vec<(Binder, B::Index)>,
+    accs: Vec<(Binder, B::Lane)>,
     point: Vec<u32>,
     frame: Frame<B>,
 }
@@ -611,6 +611,7 @@ impl<B: Selection> Selector<'_, B> {
                     for (dx, &col_idx) in col_indices.iter().enumerate() {
                         pts.push(TilePoint {
                             coords: alloc::vec![(row_tile.binder, *row_idx), (binder, col_idx)],
+                            accs: Vec::new(),
                             point: alloc::vec![dy as u32, dx as u32],
                             frame: row_frame.clone(),
                         });
@@ -624,6 +625,7 @@ impl<B: Selection> Selector<'_, B> {
                     .enumerate()
                     .map(|(dx, &col_idx)| TilePoint {
                         coords: alloc::vec![(binder, col_idx)],
+                        accs: Vec::new(),
                         point: alloc::vec![dx as u32],
                         frame: Frame::new(),
                     })
@@ -788,7 +790,7 @@ impl<B: Selection> Selector<'_, B> {
                 Item::Def(at) => {
                     let d = &fold.schedule[at];
                     if let ScheduledOp::Reduce {
-                        looping: Looping::Fold(source),
+                        looping: Looping::Fold(source, init),
                         lo,
                         hi,
                         body,
@@ -800,10 +802,20 @@ impl<B: Selection> Selector<'_, B> {
                             .iter()
                             .position(|f| f.parent == scope && f.contains(d.value))
                             .expect("reduction body");
-                        let range = Looping::Fold(source).range(lo, hi).expect("static domain");
+                        let range = Looping::Fold(source, init)
+                            .range(lo, hi)
+                            .expect("static domain");
                         self.scheduled[scope_ix(scope)] += 1;
-                        let identity = self.constant(source.monoid().identity())?;
-                        let identities = alloc::vec![identity; tile.len()];
+                        let inits: Vec<B::Lane> = tile
+                            .iter()
+                            .map(|pt| {
+                                pt.frame
+                                    .lanes
+                                    .get(&init)
+                                    .copied()
+                                    .unwrap_or_else(|| self.lookup(init))
+                            })
+                            .collect();
                         let (head, sample, acc) = if self.scoped.folds[child].analysis.index_counter
                         {
                             assert_eq!(range.stride, UNIT_STRIDE, "nonunit index reduction");
@@ -821,7 +833,7 @@ impl<B: Selection> Selector<'_, B> {
                                     count: Count::Exact(range.trips),
                                 },
                                 index,
-                                &identities,
+                                &inits,
                             )?;
                             (head, Binding::FoldIndex(i), acc)
                         } else {
@@ -838,16 +850,22 @@ impl<B: Selection> Selector<'_, B> {
                                     count: Count::Exact(range.trips),
                                 },
                                 start,
-                                &identities,
+                                &inits,
                             )?;
                             (head, Binding::Sample(lane), acc)
                         };
                         self.binders.push((source.binder(), sample));
-                        self.tile_body(child, tile)?;
-                        self.binders.pop();
-                        let mut sums = Vec::with_capacity(acc.len());
                         for (a, pt) in acc.into_iter().zip(tile.iter_mut()) {
-                            let sum = self.combine(source, a, pt.frame.lanes[&body])?;
+                            pt.accs.push((source.acc(), a));
+                        }
+                        self.tile_body(child, tile)?;
+                        for pt in tile.iter_mut() {
+                            pt.accs.pop();
+                        }
+                        self.binders.pop();
+                        let mut sums = Vec::with_capacity(tile.len());
+                        for pt in tile.iter_mut() {
+                            let sum = pt.frame.lanes[&body];
                             assert!(pt.frame.lanes.insert(d.value, sum).is_none());
                             sums.push(sum);
                         }
@@ -872,8 +890,11 @@ impl<B: Selection> Selector<'_, B> {
                         }
                         continue;
                     }
-                    let shareable =
-                        !matches!(d.op, ScheduledOp::Seq(..) | ScheduledOp::Write { .. });
+                    let depends_on_tile_acc = tile.first().is_some_and(|pt| {
+                        pt.accs.iter().any(|(b, _)| d.variance.depends_on(b.var()))
+                    });
+                    let shareable = !depends_on_tile_acc
+                        && !matches!(d.op, ScheduledOp::Seq(..) | ScheduledOp::Write { .. });
                     let key_of = |pt: &TilePoint<B>| -> Vec<u32> {
                         pt.coords
                             .iter()
@@ -909,13 +930,15 @@ impl<B: Selection> Selector<'_, B> {
                         for &(b, idx) in &pt.coords {
                             self.binders.push((b, Binding::Index(idx)));
                         }
+                        for &(b, lane) in &pt.accs {
+                            self.binders.push((b, Binding::Sample(lane)));
+                        }
                         self.frames
                             .push(core::mem::replace(&mut pt.frame, Frame::new()));
                         self.definition(scope, d, use_kind)?;
                         pt.frame = self.frames.pop().expect("tile frame");
-                        for _ in 0..pt.coords.len() {
-                            self.binders.pop();
-                        }
+                        self.binders
+                            .truncate(self.binders.len() - pt.coords.len() - pt.accs.len());
                         if shareable {
                             let key = key_of(pt);
                             if let Some(&lane) = pt.frame.lanes.get(&d.value) {
@@ -1419,12 +1442,12 @@ impl<B: Selection> Selector<'_, B> {
                 self.b.repeat(head, step, limit, args)?;
                 None
             }
-            Looping::Fold(fold) => {
+            Looping::Fold(fold, init) => {
                 let extra = &self.scoped.folds[j].extra;
-                let mut identities = Vec::with_capacity(1 + extra.len());
-                identities.push(self.constant(fold.monoid().identity())?);
+                let mut inits = Vec::with_capacity(1 + extra.len());
+                inits.push(self.lookup(init));
                 for output in extra {
-                    identities.push(self.constant(output.fold.monoid().identity())?);
+                    inits.push(self.lookup(output.init));
                 }
                 let (head, sample, accs) = if self.scoped.folds[j].analysis.index_counter {
                     let r = range.expect("only a literal range can carry an index");
@@ -1438,7 +1461,7 @@ impl<B: Selection> Selector<'_, B> {
                         state: accs,
                     } = self
                         .b
-                        .begin_counted(scope(Count::Exact(r.trips)), index, &identities)?;
+                        .begin_counted(scope(Count::Exact(r.trips)), index, &inits)?;
                     (head, Binding::FoldIndex(i), accs)
                 } else {
                     let seed = self.bound(lo)?;
@@ -1460,27 +1483,28 @@ impl<B: Selection> Selector<'_, B> {
                         head,
                         counter: i,
                         state: accs,
-                    } = self.b.begin_fold(scope(count), start, &identities)?;
+                    } = self.b.begin_fold(scope(count), start, &inits)?;
                     (head, Binding::Sample(i), accs)
                 };
                 let mut roots = Vec::with_capacity(1 + extra.len());
                 roots.push(body);
                 roots.extend(extra.iter().map(|output| output.body));
+                let saved_binders = self.binders.len();
                 self.binders.push((fold.binder(), sample));
-                let values = self.scope(Scope::Fold(j), &roots)?;
-                self.binders.pop();
-                let folds = core::iter::once(fold).chain(extra.iter().map(|output| output.fold));
-                let mut sums = Vec::with_capacity(1 + extra.len());
-                for ((f, acc), value) in folds.zip(accs).zip(values) {
-                    sums.push(self.combine(f, acc, value)?);
+                self.binders.push((fold.acc(), Binding::Sample(accs[0])));
+                for (output, &acc_lane) in extra.iter().zip(&accs[1..]) {
+                    self.binders
+                        .push((output.fold.acc(), Binding::Sample(acc_lane)));
                 }
+                let values = self.scope(Scope::Fold(j), &roots)?;
+                self.binders.truncate(saved_binders);
                 match sample {
                     Binding::FoldIndex(i) => {
                         let step = self.b.advance(i, 1);
                         let end = self.b.index(
                             u32::try_from(hi.lit().expect("literal end")).expect("exact fold"),
                         );
-                        self.b.next_counted(head, step..end, &sums)?;
+                        self.b.next_counted(head, step..end, &values)?;
                     }
                     Binding::Sample(lane) => {
                         let stride = self.constant(Lit::Real(
@@ -1489,11 +1513,11 @@ impl<B: Selection> Selector<'_, B> {
                         let step = self.binary(BinaryOp::Add, lane, stride)?;
                         let end = self.bound(hi)?;
                         let done = self.lane(LaneOp::Compare(CompareOp::Ge, step, end))?;
-                        self.b.next_fold(head, done, step, &sums)?;
+                        self.b.next_fold(head, done, step, &values)?;
                     }
                     Binding::Index(_) => unreachable!("sweep in a reduction"),
                 }
-                Some(sums)
+                Some(values)
             }
         };
 
@@ -1550,23 +1574,6 @@ impl<B: Selection> Selector<'_, B> {
     /// node of the program, so `legalize_back` never met it: a saturating add
     /// this target has no instruction for is written in word arithmetic here,
     /// by the expansion that pass uses.
-    fn combine(
-        &mut self,
-        fold: Fold,
-        acc: B::Lane,
-        value: B::Lane,
-    ) -> Result<B::Lane, CompileError> {
-        let op = fold.combine_op();
-        if op != OpKind::UAddSat {
-            return self.binary(legal(op), acc, value);
-        }
-        if B::NATIVE.contains(op) {
-            return self.lane(LaneOp::SaturatingAdd(acc, value));
-        }
-        let ones = self.constant(Lit::Int(!0))?;
-        saturating_add_in_words([acc, value], ones, |op, a, b| self.binary(legal(op), a, b))
-    }
-
     fn frame(&mut self) -> &mut Frame<B> {
         self.frames.last_mut().expect("a scope is open")
     }

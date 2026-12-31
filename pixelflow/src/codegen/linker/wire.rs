@@ -351,8 +351,9 @@ impl WireIr {
                             offset: node_offset,
                             reason: WireErrorKind::InvalidFoldHeader,
                         })?;
-                    let body = read_child(&mut cur, &nodes, current_id)?;
-                    let value_count = header.arity() - 1;
+                    let init = read_child(&mut cur, &nodes, current_id)?;
+                    let step = read_child(&mut cur, &nodes, current_id)?;
+                    let value_count = header.arity() - 2;
                     let mut values = Vec::with_capacity(value_count);
                     for _ in 0..value_count {
                         values.push(read_child(&mut cur, &nodes, current_id)?);
@@ -364,7 +365,7 @@ impl WireIr {
                             reason,
                         }
                     })?;
-                    arena.push_reduce(header.fold(), lo, hi, body)
+                    arena.push_fold(header.fold(), [lo, hi], [init, step])
                 }
                 11 | 12 => {
                     return Err(LinkerError::InvalidWireIr {
@@ -887,7 +888,7 @@ mod tests {
     use super::*;
     use crate::ir::Kernel;
     use crate::ir::arena::{BufferDecl, BufferIdentity, ExprArena, UniformDecl, UniformIdentity};
-    use crate::ir::fold::{Binder, Bound, Fold, Monoid};
+    use crate::ir::fold::{Binder, Bound, Monoid};
     use crate::ir::kind::OpKind;
     use crate::ir::lit::Lit;
 
@@ -950,20 +951,18 @@ mod tests {
         let binder0 = Binder::from_slot(0).expect("slot 0");
         let idx0 = a.push_var(binder0.var());
         let body_lit = a.push_binary(OpKind::Add, idx0, x);
-        let red_lit = a.push_reduce(
-            Fold::new(Monoid::SUM, binder0),
-            Bound::Lit(0),
-            Bound::Lit(4),
+        let red_lit = a.push_monoid_fold(
+            (Monoid::SUM, binder0),
+            [Bound::Lit(0), Bound::Lit(4)],
             body_lit,
         );
         let binder_max = Binder::from_slot(59).expect("max slot");
         assert_eq!(binder_max.var(), 63);
         let idx_max = a.push_var(binder_max.var());
         let body_val = a.push_binary(OpKind::Mul, idx_max, ul0);
-        let red_val = a.push_reduce(
-            Fold::new(Monoid::SUM, binder_max),
-            Bound::Lit(0),
-            Bound::Value(ul1),
+        let red_val = a.push_monoid_fold(
+            (Monoid::SUM, binder_max),
+            [Bound::Lit(0), Bound::Value(ul1)],
             body_val,
         );
         let empty_tuple = a.push_nary(OpKind::Tuple, &[]);

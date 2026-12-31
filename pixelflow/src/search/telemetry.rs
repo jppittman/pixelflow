@@ -273,7 +273,7 @@ fn latency_prior_cost(arena: &ExprArena, root: ExprId) -> usize {
             // A fold survives extraction; the legalizer unrolls it after.
             // Priced as the node it is, which is what `CostModel` says about
             // it — see `node_op_cost`'s note on why that is a sentinel.
-            ExprData::Reduce(_) => Some(crate::ir::OpKind::Reduce),
+            ExprData::Fold(_) => Some(crate::ir::OpKind::Reduce),
             ExprData::Precision(_) => {
                 panic!("latency_prior_cost: unresolved precision choice after extraction")
             }

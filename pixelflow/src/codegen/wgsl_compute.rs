@@ -894,19 +894,14 @@ mod tests {
 
     #[test]
     fn multi_row_runs_preserve_nested_guards_and_fold_loops_with_balanced_braces() {
-        use crate::ir::fold::{Binder, Bound, Fold, Monoid};
+        use crate::ir::fold::{Binder, Bound, Monoid};
         let mut a = ExprArena::new();
         let x = a.push_var(0);
         let y = a.push_var(1);
         let binder = Binder::from_slot(0).unwrap();
         let i = a.push_var(binder.var());
         let step = a.push_binary(OpKind::Add, i, x);
-        let sum = a.push_reduce(
-            Fold::new(Monoid::SUM, binder),
-            Bound::Lit(0),
-            Bound::Lit(8),
-            step,
-        );
+        let sum = a.push_monoid_fold((Monoid::SUM, binder), [Bound::Lit(0), Bound::Lit(8)], step);
         let cond = a.push_binary(OpKind::Gt, x, y);
         let root = a.push_ternary(OpKind::If, cond, sum, y);
         let wgsl = ComputeSpec {

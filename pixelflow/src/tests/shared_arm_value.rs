@@ -14,7 +14,7 @@
 //! scope, not only the arm; dropping it fails this test.
 
 use crate::codegen::lattice::compile;
-use crate::ir::fold::{Binder, Bound, Fold, Monoid};
+use crate::ir::fold::{Binder, Bound, Monoid};
 use crate::ir::{ExprArena, ExprId, LatticeShape, OpKind};
 
 const ROWS: u32 = 2;
@@ -46,10 +46,9 @@ fn kernel() -> (ExprArena, ExprId) {
     let branch = a.push_ternary(OpKind::If, mask, cubic, three);
 
     let term = a.push_binary(OpKind::Add, v, i);
-    let fold = a.push_reduce(
-        Fold::new(Monoid::SUM, binder),
-        Bound::Lit(0),
-        Bound::Lit(TRIPS),
+    let fold = a.push_monoid_fold(
+        (Monoid::SUM, binder),
+        [Bound::Lit(0), Bound::Lit(TRIPS)],
         term,
     );
 

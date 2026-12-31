@@ -5,7 +5,7 @@
 //! `0.0` (or `1.0`), and extraction may hand back any member of the class.
 //! `lower_dwrt` then cannot read the axis and refuses the whole program.
 
-use crate::ir::{Binder, Bound, ExprArena, ExprData, ExprId, Fold, LatticeShape, Monoid, OpKind};
+use crate::ir::{Binder, Bound, ExprArena, ExprData, ExprId, LatticeShape, Monoid, OpKind};
 use crate::search::egraph::decision::SearchModel;
 use crate::search::runtime::interactions::encode;
 use crate::search::runtime::optimize_runtime_with_search;
@@ -26,12 +26,7 @@ fn derivative_beside_a_zero() -> (ExprArena, ExprId) {
     let step = a.push_binary(OpKind::Add, i, one);
     let phase = a.push_binary(OpKind::Mul, x, step);
     let wave = a.push_unary(OpKind::Sin, phase);
-    let sum = a.push_reduce(
-        Fold::new(Monoid::SUM, binder),
-        Bound::Lit(0),
-        Bound::Lit(5),
-        wave,
-    );
+    let sum = a.push_monoid_fold((Monoid::SUM, binder), [Bound::Lit(0), Bound::Lit(5)], wave);
     let axis = a.push_const(0.0);
     let slope = a.push_binary(OpKind::Dwrt, sum, axis);
 

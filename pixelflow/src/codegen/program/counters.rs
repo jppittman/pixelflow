@@ -31,7 +31,7 @@ impl Pass for PriceCounters<'_> {
             else {
                 panic!("fold opened by a non-reduction");
             };
-            let Looping::Fold(fold) = looping else {
+            let Looping::Fold(fold, _) = looping else {
                 // Lattice sweeps always count indices.
                 continue;
             };

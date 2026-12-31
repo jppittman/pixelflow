@@ -1061,9 +1061,14 @@ impl ConstantFold {
     /// are nonnegative, so the total also bounds every partial sum. Each
     /// bound and the trip count are at most 2^24. Twice the sum fits u64.
     fn index_sum(graph: &EGraph, node: &ENode) -> Option<RewriteAction> {
-        let (fold, _, _, body) = node.as_reduce()?;
+        let (fold, _, _, init, step) = node.as_fold()?;
         let range = node.known_range()?;
-        if fold.monoid() != crate::ir::Monoid::SUM || range.is_empty() {
+        if range.is_empty() {
+            return None;
+        }
+        let (monoid, _, body) =
+            crate::search::egraph::fold_rules::monoid_step(graph, fold.acc(), [init, step])?;
+        if monoid != crate::ir::Monoid::SUM {
             return None;
         }
         let bounds = range.range();
@@ -1219,7 +1224,7 @@ impl Rewrite for ConstantFold {
         // takes more than `MAX_FOLD_ARGUMENTS`, so the prefix always fits.
         let mut buffer = [Lit::Real(0.0); MAX_FOLD_ARGUMENTS];
         let (op, arity) = match node {
-            ENode::Reduce { .. } => return Self::index_sum(egraph, node),
+            ENode::Fold { .. } => return Self::index_sum(egraph, node),
             ENode::Op {
                 op: OpKind::Div,
                 children,
@@ -1339,14 +1344,22 @@ mod platform_specific_fold_tests {
 
     #[test]
     fn exact_index_sums_respect_bounds_stride_and_binder() {
-        use crate::ir::{Binder, Bound, Fold, Monoid};
+        use crate::ir::{Binder, Bound, Fold};
         let mut g = EGraph::new();
         let binder = Binder::from_slot(0).unwrap();
+        let acc = Binder::from_slot(1).unwrap();
         let i = g.add(ENode::Var(binder.var()));
+        let acc_c = g.add(ENode::Var(acc.var()));
         let x = g.add(ENode::Var(0));
         let negative = g.add(ENode::constant(-3.0));
+        let zero = g.add(ENode::constant(0.0));
+        let one = g.add(ENode::constant(1.0));
+        let sum_i = g.add(ENode::apply(OpKind::Add, &[acc_c, i]));
+        let sum_x = g.add(ENode::apply(OpKind::Add, &[acc_c, x]));
+        let prod_i = g.add(ENode::apply(OpKind::Mul, &[acc_c, i]));
         let sum = |lo, hi, step, body| {
-            let node = ENode::reduce(Fold::strided(Monoid::SUM, binder, step), lo, hi, body);
+            let step_c = if body == i { sum_i } else { sum_x };
+            let node = ENode::fold(Fold::strided(binder, acc, step), [lo, hi], [zero, step_c]);
             assert!(ConstantFold.root_shapes().admits(&node));
             match ConstantFold.apply(&g, i, &node) {
                 None => None,
@@ -1373,7 +1386,7 @@ mod platform_specific_fold_tests {
         assert_eq!(sum(Value(negative), Fixed(6), 1, i), None);
         assert_eq!(sum(Fixed(1), Value(x), 1, i), None);
         assert_eq!(sum(Fixed(1), Fixed(6), 1, x), None);
-        let product = ENode::reduce(Fold::new(Monoid::PRODUCT, binder), Fixed(1), Fixed(5), i);
+        let product = ENode::fold(Fold::new(binder, acc), [Fixed(1), Fixed(5)], [one, prod_i]);
         assert!(ConstantFold.apply(&g, i, &product).is_none());
     }
 

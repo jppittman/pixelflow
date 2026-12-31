@@ -46,15 +46,17 @@ fn reference(
                 }
                 0
             }
-            Scoped::Fold { index, trips } => {
-                let (&body, bounds) = deps.split_first().unwrap();
+            Scoped::Fold { index, acc, trips } => {
+                let (&init, rest) = deps.split_first().unwrap();
+                let (&body, bounds) = rest.split_first().unwrap();
+                row.extend(&rows[init]);
                 for &bound in bounds {
                     row.extend(&rows[bound]);
                 }
                 let (inside, outside): (BTreeSet<_>, BTreeSet<_>) = rows[body]
                     .iter()
                     .copied()
-                    .partition(|&j| variance[j].depends_on(index));
+                    .partition(|&j| variance[j].depends_on(index) || variance[j].depends_on(acc));
                 if trips != 0 {
                     row.extend(outside);
                 }
@@ -98,9 +100,10 @@ fn final_price_matches_set_union_across_nested_scopes() {
             let scope = match next(10) {
                 0..=2 => Scoped::If([Demand::Either, Demand::Then, Demand::Else][next(3)]),
                 3 | 4 => {
-                    children.truncate(1 + next(3));
+                    children.truncate(2 + next(2));
                     Scoped::Fold {
                         index: 4,
+                        acc: 5,
                         trips: if run % 11 == 0 {
                             u64::MAX
                         } else {

@@ -60,7 +60,7 @@ impl Pass for Nest {
         for def in &schedule {
             variance[def.value.0 as usize] = def.variance;
         }
-        let (body, pending) = extract_folds(schedule, &variance);
+        let (body, pending) = extract_folds(schedule, &mut variance);
         let mut scoped = ScopedSchedule {
             product: None,
             body: ScopeRegion {
@@ -262,7 +262,7 @@ struct FoldKey {
 }
 
 fn fold_key(looping: Looping, lo: Bound<ValueId>, hi: Bound<ValueId>) -> Option<FoldKey> {
-    let Looping::Fold(fold) = looping else {
+    let Looping::Fold(fold, _) = looping else {
         return None;
     };
     let stride = FoldHeader::new(fold, lo.map(|_| ()), hi.map(|_| ()))
@@ -308,7 +308,7 @@ impl CandidateFold {
 /// operand's variance at every level.
 fn extract_folds(
     schedule: Vec<Def>,
-    variance: &[crate::ir::variance::Variance],
+    variance: &mut Vec<crate::ir::variance::Variance>,
 ) -> (Vec<Def>, Vec<PendingFold>) {
     let top = alloc::vec![false; variance.len()];
     extract_folds_bound_by(
@@ -347,8 +347,8 @@ fn extract_folds(
 /// `placeholder` is that verdict from the level above, by `ValueId`, so a
 /// level never mistakes one for a fold of its own.
 fn extract_folds_bound_by(
-    schedule: Vec<Def>,
-    variance: &[crate::ir::variance::Variance],
+    mut schedule: Vec<Def>,
+    variance: &mut Vec<crate::ir::variance::Variance>,
     bound: crate::ir::variance::Variance,
     placeholder: &[bool],
 ) -> (Vec<Def>, Vec<PendingFold>) {
@@ -366,8 +366,10 @@ fn extract_folds_bound_by(
     // computed here, not somewhere deeper.
     let bound = bound.union(lane_binders(&schedule));
     let deeper = Variance::BINDERS.bits() & !bound.bits();
-    let hoisted =
-        |v: ValueId| placeholder[v.0 as usize] || variance[v.0 as usize].bits() & deeper == 0;
+    let is_hoisted = |v: ValueId, variance: &[Variance]| {
+        placeholder.get(v.0 as usize).copied().unwrap_or(false)
+            || variance[v.0 as usize].bits() & deeper == 0
+    };
 
     let mut candidates: Vec<CandidateFold> = Vec::new();
     // A `Reduce` inside another's closure is that one's child, not this
@@ -422,7 +424,7 @@ fn extract_folds_bound_by(
         mark[body_vid.0 as usize] = true;
         // The root too: a body that *is* another fold's result reads that
         // result from the enclosing scope, and the whole schedule is the placeholder.
-        if hoisted(body_vid) {
+        if is_hoisted(body_vid, variance) {
             placeholder_here[body_vid.0 as usize] = is_fold(body_vid);
         } else {
             stack.push(body_vid);
@@ -443,7 +445,7 @@ fn extract_folds_bound_by(
                     continue;
                 }
                 mark[operand.0 as usize] = true;
-                if hoisted(operand) {
+                if is_hoisted(operand, variance) {
                     placeholder_here[operand.0 as usize] = is_fold(operand);
                     continue;
                 }
@@ -452,7 +454,7 @@ fn extract_folds_bound_by(
         }
         let outer: Vec<ValueId> = schedule
             .iter()
-            .filter(|d| mark[d.value.0 as usize] && hoisted(d.value))
+            .filter(|d| mark[d.value.0 as usize] && is_hoisted(d.value, variance))
             .map(|d| d.value)
             .collect();
         candidates.push(CandidateFold {
@@ -480,9 +482,19 @@ fn extract_folds_bound_by(
         .collect();
 
     if candidates.len() >= 2 {
+        let mut used_binders = bound.bits();
+        for def in &schedule {
+            used_binders |= def.variance.bits();
+            if let ScheduledOp::Reduce { looping, .. } = def.op {
+                used_binders |= looping.binders().bits();
+            }
+        }
         SiblingFusion {
-            schedule: &schedule,
-            hoisted: &hoisted,
+            schedule: &mut schedule,
+            variance,
+            placeholder,
+            deeper,
+            used_binders,
         }
         .run(&mut remaining, &mut candidates);
     }
@@ -491,16 +503,26 @@ fn extract_folds_bound_by(
     for candidate in candidates {
         let fold_schedule: Vec<Def> = schedule
             .iter()
-            .filter(|d| candidate.mark[d.value.0 as usize])
+            .filter(|d| {
+                candidate
+                    .mark
+                    .get(d.value.0 as usize)
+                    .copied()
+                    .unwrap_or(false)
+            })
             .cloned()
             .collect();
-        let inside = bound.union(Variance::from_var(candidate.looping.binder().var()));
+        let mut inside = bound.union(candidate.looping.binders());
+        for extra in &candidate.extra {
+            inside = inside.union(Variance::from_var(extra.fold.acc().var()));
+        }
         let (fold_schedule, children) =
             extract_folds_bound_by(fold_schedule, variance, inside, &candidate.placeholder_here);
         // What the parent computes is read, not recomputed: the closure's
         // hoisted values leave the fold's schedule and become its `outer`.
-        let (outer, fold_schedule): (Vec<Def>, Vec<Def>) =
-            fold_schedule.into_iter().partition(|d| hoisted(d.value));
+        let (outer, fold_schedule): (Vec<Def>, Vec<Def>) = fold_schedule
+            .into_iter()
+            .partition(|d| is_hoisted(d.value, variance));
         pending.push(PendingFold {
             reduce: candidate.reduce,
             extra: candidate.extra,
@@ -513,15 +535,122 @@ fn extract_folds_bound_by(
     (remaining, pending)
 }
 
-/// Fuses co-ranging, independent sibling reductions in one parent scope when
-/// they live in identical guard regions.
-struct SiblingFusion<'a, F> {
-    schedule: &'a [Def],
-    hoisted: &'a F,
+#[derive(Copy, Clone)]
+struct AccRename {
+    old: Binder,
+    new: Binder,
 }
 
-impl<F: Fn(ValueId) -> bool> SiblingFusion<'_, F> {
-    fn run(&self, remaining: &mut Vec<Def>, candidates: &mut Vec<CandidateFold>) {
+/// Fuses co-ranging, independent sibling reductions in one parent scope when
+/// they live in identical guard regions.
+struct SiblingFusion<'a> {
+    schedule: &'a mut Vec<Def>,
+    variance: &'a mut Vec<Variance>,
+    placeholder: &'a [bool],
+    deeper: u64,
+    used_binders: u64,
+}
+
+impl SiblingFusion<'_> {
+    fn is_hoisted(&self, v: ValueId) -> bool {
+        self.placeholder.get(v.0 as usize).copied().unwrap_or(false)
+            || self.variance[v.0 as usize].bits() & self.deeper == 0
+    }
+
+    fn alloc_binder(&mut self) -> Option<Binder> {
+        let b =
+            Binder::all().find(|b| self.used_binders & Variance::from_var(b.var()).bits() == 0)?;
+        self.used_binders |= Variance::from_var(b.var()).bits();
+        Some(b)
+    }
+
+    fn free_binder_count(&self) -> usize {
+        Binder::all()
+            .filter(|b| self.used_binders & Variance::from_var(b.var()).bits() == 0)
+            .count()
+    }
+
+    /// Alpha-rename `old_acc` to `new_acc` across `absorbed`'s accumulator-
+    /// dependent definitions so it can share one loop body with a sibling that
+    /// already binds `old_acc`.
+    fn rename_acc(
+        &mut self,
+        absorbed: &mut CandidateFold,
+        rename: AccRename,
+        remaining: &mut [Def],
+    ) {
+        let AccRename {
+            old: old_acc,
+            new: new_acc,
+        } = rename;
+        let mut remap = alloc::collections::BTreeMap::new();
+        let mut cloned = Vec::new();
+        for def in self.schedule.iter() {
+            let idx = def.value.0 as usize;
+            if !absorbed.mark.get(idx).copied().unwrap_or(false)
+                || self.is_hoisted(def.value)
+                || !def.variance.depends_on(old_acc.var())
+            {
+                continue;
+            }
+            let new_vid = ValueId(self.variance.len() as u64);
+            let new_var = def
+                .variance
+                .without(Variance::from_var(old_acc.var()))
+                .union(Variance::from_var(new_acc.var()));
+            self.variance.push(new_var);
+            remap.insert(def.value, new_vid);
+            let new_op = remap_op(&def.op, &remap, rename);
+            cloned.push(Def {
+                value: new_vid,
+                op: new_op,
+                variance: new_var,
+            });
+            absorbed.mark[idx] = false;
+        }
+        let new_len = self.variance.len();
+        absorbed.mark.resize(new_len, false);
+        absorbed.placeholder_here.resize(new_len, false);
+        for def in &cloned {
+            absorbed.mark[def.value.0 as usize] = true;
+        }
+        self.schedule.extend(cloned);
+        if let Some(&new_body) = remap.get(&absorbed.body) {
+            absorbed.body = new_body;
+        }
+        if let Looping::Fold(f, init) = absorbed.looping
+            && f.acc() == old_acc
+        {
+            let new_fold = crate::ir::fold::Fold::strided(f.binder(), new_acc, f.stride());
+            absorbed.looping = Looping::Fold(new_fold, init);
+            if let Some(rem) = remaining.iter_mut().find(|d| d.value == absorbed.reduce)
+                && let ScheduledOp::Reduce { looping, body, .. } = &mut rem.op
+            {
+                *looping = absorbed.looping;
+                *body = absorbed.body;
+            }
+        }
+        for output in &mut absorbed.extra {
+            if output.fold.acc() == old_acc {
+                output.fold = crate::ir::fold::Fold::strided(
+                    output.fold.binder(),
+                    new_acc,
+                    output.fold.stride(),
+                );
+                if let Some(&new_body) = remap.get(&output.body) {
+                    output.body = new_body;
+                }
+                if let Some(rem) = remaining.iter_mut().find(|d| d.value == output.reduce)
+                    && let ScheduledOp::Reduce { looping, body, .. } = &mut rem.op
+                {
+                    *looping = Looping::Fold(output.fold, output.init);
+                    *body = output.body;
+                }
+            }
+        }
+    }
+
+    fn run(&mut self, remaining: &mut Vec<Def>, candidates: &mut Vec<CandidateFold>) {
         loop {
             let folds = build_fold_reads(candidates);
             let own = Ownership::of(remaining, &folds);
@@ -534,13 +663,44 @@ impl<F: Fn(ValueId) -> bool> SiblingFusion<'_, F> {
             let Some((i, j)) = self.find_pair(&state, candidates) else {
                 break;
             };
-            let absorbed = candidates.remove(j);
-            let Looping::Fold(absorbed_fold) = absorbed.looping else {
+            let mut absorbed = candidates.remove(j);
+            let mut target_accs = Vec::with_capacity(1 + candidates[i].extra.len());
+            if let Looping::Fold(f, _) = candidates[i].looping {
+                target_accs.push(f.acc());
+            }
+            target_accs.extend(candidates[i].extra.iter().map(|o| o.fold.acc()));
+            let mut absorbed_accs = Vec::with_capacity(1 + absorbed.extra.len());
+            if let Looping::Fold(f, _) = absorbed.looping {
+                absorbed_accs.push(f.acc());
+            }
+            absorbed_accs.extend(absorbed.extra.iter().map(|o| o.fold.acc()));
+            for old_acc in absorbed_accs {
+                if target_accs.contains(&old_acc) {
+                    let new_acc = self
+                        .alloc_binder()
+                        .expect("is_legal_pair checked free binders");
+                    self.rename_acc(
+                        &mut absorbed,
+                        AccRename {
+                            old: old_acc,
+                            new: new_acc,
+                        },
+                        remaining,
+                    );
+                }
+            }
+            let new_len = self.variance.len();
+            for c in candidates.iter_mut() {
+                c.mark.resize(new_len, false);
+                c.placeholder_here.resize(new_len, false);
+            }
+            let Looping::Fold(absorbed_fold, absorbed_init) = absorbed.looping else {
                 unreachable!("only Looping::Fold candidates fuse");
             };
             let target = &mut candidates[i];
             target.extra.push(FoldOutput {
                 reduce: absorbed.reduce,
+                init: absorbed_init,
                 body: absorbed.body,
                 fold: absorbed_fold,
             });
@@ -558,7 +718,14 @@ impl<F: Fn(ValueId) -> bool> SiblingFusion<'_, F> {
             target.outer = self
                 .schedule
                 .iter()
-                .filter(|d| target.mark[d.value.0 as usize] && (self.hoisted)(d.value))
+                .filter(|d| {
+                    target
+                        .mark
+                        .get(d.value.0 as usize)
+                        .copied()
+                        .unwrap_or(false)
+                        && self.is_hoisted(d.value)
+                })
                 .map(|d| d.value)
                 .collect();
             let updated_folds = build_fold_reads(candidates);
@@ -585,7 +752,8 @@ impl<F: Fn(ValueId) -> bool> SiblingFusion<'_, F> {
     }
 
     /// Fusion legality: identical loop domain, identical guard region and
-    /// demand union, and mutual independence in the parent schedule DAG.
+    /// demand union, enough free binders for any colliding accumulators, and
+    /// mutual independence in the parent schedule DAG.
     fn is_legal_pair(&self, state: &FusionState<'_>, a: &CandidateFold, b: &CandidateFold) -> bool {
         let Some(key_a) = a.key else {
             return false;
@@ -606,7 +774,109 @@ impl<F: Fn(ValueId) -> bool> SiblingFusion<'_, F> {
         {
             return false;
         }
+        let mut accs_a = Vec::with_capacity(1 + a.extra.len());
+        if let Looping::Fold(f, _) = a.looping {
+            accs_a.push(f.acc());
+        }
+        accs_a.extend(a.extra.iter().map(|o| o.fold.acc()));
+        let mut accs_b = Vec::with_capacity(1 + b.extra.len());
+        if let Looping::Fold(f, _) = b.looping {
+            accs_b.push(f.acc());
+        }
+        accs_b.extend(b.extra.iter().map(|o| o.fold.acc()));
+        let collisions = accs_b.iter().filter(|x| accs_a.contains(x)).count();
+        if collisions > self.free_binder_count() {
+            return false;
+        }
         state.are_independent(a, b)
+    }
+}
+
+fn remap_op(
+    op: &ScheduledOp,
+    remap: &alloc::collections::BTreeMap<ValueId, ValueId>,
+    rename: AccRename,
+) -> ScheduledOp {
+    let AccRename {
+        old: old_acc,
+        new: new_acc,
+    } = rename;
+    let r = |v: ValueId| remap.get(&v).copied().unwrap_or(v);
+    let rb = |b: Bound<ValueId>| b.map(r);
+    match *op {
+        ScheduledOp::Var(b) if b == old_acc => ScheduledOp::Var(new_acc),
+        ScheduledOp::Var(b) => ScheduledOp::Var(b),
+        ScheduledOp::Lanes
+        | ScheduledOp::Argument(_)
+        | ScheduledOp::Const(_)
+        | ScheduledOp::Table(_)
+        | ScheduledOp::Context(_) => op.clone(),
+        ScheduledOp::Uniform(base, idx) => ScheduledOp::Uniform(r(base), idx),
+        ScheduledOp::Unary(u, a) => ScheduledOp::Unary(u, r(a)),
+        ScheduledOp::UnaryTranscendental(u, a) => ScheduledOp::UnaryTranscendental(u, r(a)),
+        ScheduledOp::Popcount(a) => ScheduledOp::Popcount(r(a)),
+        ScheduledOp::NibbleColumns(j, a) => ScheduledOp::NibbleColumns(j, r(a)),
+        ScheduledOp::ShiftImm(d, a, c) => ScheduledOp::ShiftImm(d, r(a), c),
+        ScheduledOp::Binary(b, x, y) => ScheduledOp::Binary(b, r(x), r(y)),
+        ScheduledOp::BinaryTranscendental(b, x, y) => {
+            ScheduledOp::BinaryTranscendental(b, r(x), r(y))
+        }
+        ScheduledOp::Compare(c, x, y) => ScheduledOp::Compare(c, r(x), r(y)),
+        ScheduledOp::MulAdd(a, b, c) => ScheduledOp::MulAdd(r(a), r(b), r(c)),
+        ScheduledOp::NegMulAdd(a, b, c) => ScheduledOp::NegMulAdd(r(a), r(b), r(c)),
+        ScheduledOp::If(m, t, f) => ScheduledOp::If(r(m), r(t), r(f)),
+        ScheduledOp::Gather(idx, base) => ScheduledOp::Gather(r(idx), r(base)),
+        ScheduledOp::Gather2D(x, y, base) => ScheduledOp::Gather2D(r(x), r(y), r(base)),
+        ScheduledOp::Broadcast(idx, base) => ScheduledOp::Broadcast(r(idx), r(base)),
+        ScheduledOp::LoadContiguous(start, base) => {
+            let start = match start {
+                super::LoadStart::Sweep(s) => super::LoadStart::Sweep(s),
+                super::LoadStart::Sample(v) => super::LoadStart::Sample(r(v)),
+            };
+            ScheduledOp::LoadContiguous(start, r(base))
+        }
+        ScheduledOp::TableRow(idx, base) => ScheduledOp::TableRow(r(idx), r(base)),
+        ScheduledOp::Shuffle(a, b) => ScheduledOp::Shuffle(r(a), r(b)),
+        ScheduledOp::SaturatingAdd(a, b) => ScheduledOp::SaturatingAdd(r(a), r(b)),
+        ScheduledOp::MatrixRows(l, a, b) => ScheduledOp::MatrixRows(l, r(a), r(b)),
+        ScheduledOp::MatrixProduct(a, b) => ScheduledOp::MatrixProduct(r(a), r(b)),
+        ScheduledOp::Dot(s, a, b, c) => ScheduledOp::Dot(s, r(a), r(b), r(c)),
+        ScheduledOp::LanewiseMatrixProduct(a, b, c) => {
+            ScheduledOp::LanewiseMatrixProduct(r(a), r(b), r(c))
+        }
+        ScheduledOp::NibbleProduct(j, a, b, c) => ScheduledOp::NibbleProduct(j, r(a), r(b), r(c)),
+        ScheduledOp::Call(c, a, b) => ScheduledOp::Call(c, r(a), r(b)),
+        ScheduledOp::Write {
+            row,
+            col,
+            lane,
+            lanes,
+            value,
+        } => ScheduledOp::Write {
+            row,
+            col,
+            lane,
+            lanes,
+            value: r(value),
+        },
+        ScheduledOp::Seq(a, b) => ScheduledOp::Seq(r(a), r(b)),
+        ScheduledOp::Reduce {
+            looping,
+            lo,
+            hi,
+            body,
+        } => {
+            let looping = match looping {
+                Looping::Fold(f, init) => Looping::Fold(f, r(init)),
+                other => other,
+            };
+            ScheduledOp::Reduce {
+                looping,
+                lo: rb(lo),
+                hi: rb(hi),
+                body: r(body),
+            }
+        }
     }
 }
 
@@ -680,7 +950,7 @@ fn reorder_grouped(remaining: &mut Vec<Def>, candidates: &mut [CandidateFold], f
         if c.extra.is_empty() {
             continue;
         }
-        let Looping::Fold(anchor_fold) = c.looping else {
+        let Looping::Fold(anchor_fold, anchor_init) = c.looping else {
             unreachable!("only Looping::Fold candidates have extra outputs");
         };
         let mut member_positions: Vec<(usize, FoldOutput)> = Vec::with_capacity(c.output_count());
@@ -688,6 +958,7 @@ fn reorder_grouped(remaining: &mut Vec<Def>, candidates: &mut [CandidateFold], f
             positions.get(c.reduce).expect("fused reduce in parent"),
             FoldOutput {
                 reduce: c.reduce,
+                init: anchor_init,
                 body: c.body,
                 fold: anchor_fold,
             },
@@ -709,7 +980,7 @@ fn reorder_grouped(remaining: &mut Vec<Def>, candidates: &mut [CandidateFold], f
         let anchor = ordered_members.next().expect("non-empty fused group");
         c.reduce = anchor.reduce;
         c.body = anchor.body;
-        c.looping = Looping::Fold(anchor.fold);
+        c.looping = Looping::Fold(anchor.fold, anchor.init);
         c.extra = ordered_members.collect();
     }
 
@@ -803,7 +1074,7 @@ mod tests {
     use super::*;
     use crate::codegen::program::{BinaryOp, CompareOp, Own};
     use crate::ir::Lit;
-    use crate::ir::fold::{Fold, Monoid};
+    use crate::ir::fold::Fold;
 
     fn def(id: u64, op: ScheduledOp, variance: Variance) -> Def {
         Def {
@@ -818,7 +1089,7 @@ mod tests {
         for d in &schedule {
             variance[d.value.0 as usize] = d.variance;
         }
-        let (body, pending) = extract_folds(schedule, &variance);
+        let (body, pending) = extract_folds(schedule, &mut variance);
         let mut scoped = ScopedSchedule {
             product: None,
             body: ScopeRegion {
@@ -856,8 +1127,11 @@ mod tests {
     #[test]
     fn coranging_independent_sum_siblings_fuse() {
         let b = Binder::from_slot(0).unwrap();
+        let acc0 = Binder::from_slot(1).unwrap();
+        let acc1 = Binder::from_slot(2).unwrap();
         let bv = Variance::from_var(b.var());
-        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+        let sum0 = Looping::Fold(Fold::new(b, acc0), ValueId(0));
+        let sum1 = Looping::Fold(Fold::new(b, acc1), ValueId(0));
         let schedule = alloc::vec![
             def(0, ScheduledOp::Const(Lit::Real(2.0)), Variance::CONST),
             def(1, ScheduledOp::Const(Lit::Real(3.0)), Variance::CONST),
@@ -877,7 +1151,7 @@ mod tests {
             def(
                 5,
                 ScheduledOp::Reduce {
-                    looping: sum,
+                    looping: sum0,
                     lo: Bound::Lit(0),
                     hi: Bound::Lit(5),
                     body: ValueId(4),
@@ -893,7 +1167,7 @@ mod tests {
             def(
                 7,
                 ScheduledOp::Reduce {
-                    looping: sum,
+                    looping: sum1,
                     lo: Bound::Lit(0),
                     hi: Bound::Lit(5),
                     body: ValueId(6),
@@ -914,8 +1188,9 @@ mod tests {
             scoped.folds[0].extra,
             [FoldOutput {
                 reduce: ValueId(7),
+                init: ValueId(0),
                 body: ValueId(6),
-                fold: Fold::new(Monoid::SUM, b),
+                fold: Fold::new(b, acc1),
             }]
         );
         // Shared def ValueId(3) must appear exactly once in the fused body.
@@ -932,9 +1207,11 @@ mod tests {
     #[test]
     fn coranging_different_monoid_siblings_fuse() {
         let b = Binder::from_slot(0).unwrap();
+        let acc0 = Binder::from_slot(1).unwrap();
+        let acc1 = Binder::from_slot(2).unwrap();
         let bv = Variance::from_var(b.var());
-        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
-        let max = Looping::Fold(Fold::new(Monoid::MAX, b));
+        let sum = Looping::Fold(Fold::new(b, acc0), ValueId(0));
+        let max = Looping::Fold(Fold::new(b, acc1), ValueId(0));
         let schedule = alloc::vec![
             def(0, ScheduledOp::Const(Lit::Real(2.0)), Variance::CONST),
             def(1, ScheduledOp::Var(b), bv),
@@ -982,8 +1259,9 @@ mod tests {
             scoped.folds[0].extra,
             [FoldOutput {
                 reduce: ValueId(5),
+                init: ValueId(0),
                 body: ValueId(4),
-                fold: Fold::new(Monoid::MAX, b),
+                fold: Fold::new(b, acc1),
             }]
         );
     }
@@ -991,8 +1269,11 @@ mod tests {
     #[test]
     fn dependent_siblings_do_not_fuse() {
         let b = Binder::from_slot(0).unwrap();
+        let acc0 = Binder::from_slot(1).unwrap();
+        let acc1 = Binder::from_slot(2).unwrap();
         let bv = Variance::from_var(b.var());
-        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+        let sum0 = Looping::Fold(Fold::new(b, acc0), ValueId(0));
+        let sum1 = Looping::Fold(Fold::new(b, acc1), ValueId(0));
         let schedule = alloc::vec![
             def(0, ScheduledOp::Const(Lit::Real(2.0)), Variance::CONST),
             def(1, ScheduledOp::Var(b), bv),
@@ -1004,7 +1285,7 @@ mod tests {
             def(
                 3,
                 ScheduledOp::Reduce {
-                    looping: sum,
+                    looping: sum0,
                     lo: Bound::Lit(0),
                     hi: Bound::Lit(5),
                     body: ValueId(2),
@@ -1020,7 +1301,7 @@ mod tests {
             def(
                 5,
                 ScheduledOp::Reduce {
-                    looping: sum,
+                    looping: sum1,
                     lo: Bound::Lit(0),
                     hi: Bound::Lit(5),
                     body: ValueId(4),
@@ -1036,8 +1317,11 @@ mod tests {
     #[test]
     fn mismatched_bound_siblings_do_not_fuse() {
         let b = Binder::from_slot(0).unwrap();
+        let acc0 = Binder::from_slot(1).unwrap();
+        let acc1 = Binder::from_slot(2).unwrap();
         let bv = Variance::from_var(b.var());
-        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+        let sum0 = Looping::Fold(Fold::new(b, acc0), ValueId(0));
+        let sum1 = Looping::Fold(Fold::new(b, acc1), ValueId(0));
         let schedule = alloc::vec![
             def(0, ScheduledOp::Const(Lit::Real(2.0)), Variance::CONST),
             def(1, ScheduledOp::Var(b), bv),
@@ -1049,7 +1333,7 @@ mod tests {
             def(
                 3,
                 ScheduledOp::Reduce {
-                    looping: sum,
+                    looping: sum0,
                     lo: Bound::Lit(0),
                     hi: Bound::Lit(5),
                     body: ValueId(2),
@@ -1059,7 +1343,7 @@ mod tests {
             def(
                 4,
                 ScheduledOp::Reduce {
-                    looping: sum,
+                    looping: sum1,
                     lo: Bound::Lit(0),
                     hi: Bound::Lit(6),
                     body: ValueId(2),
@@ -1084,8 +1368,11 @@ mod tests {
     #[test]
     fn siblings_under_incompatible_if_guards_do_not_fuse() {
         let b = Binder::from_slot(0).unwrap();
+        let acc0 = Binder::from_slot(1).unwrap();
+        let acc1 = Binder::from_slot(2).unwrap();
         let bv = Variance::from_var(b.var());
-        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+        let sum0 = Looping::Fold(Fold::new(b, acc0), ValueId(1));
+        let sum1 = Looping::Fold(Fold::new(b, acc1), ValueId(1));
         let schedule = alloc::vec![
             def(0, ScheduledOp::Const(Lit::Real(2.0)), Variance::CONST),
             def(1, ScheduledOp::Const(Lit::Real(0.0)), Variance::CONST),
@@ -1103,7 +1390,7 @@ mod tests {
             def(
                 5,
                 ScheduledOp::Reduce {
-                    looping: sum,
+                    looping: sum0,
                     lo: Bound::Lit(0),
                     hi: Bound::Lit(5),
                     body: ValueId(4),
@@ -1118,7 +1405,7 @@ mod tests {
             def(
                 7,
                 ScheduledOp::Reduce {
-                    looping: sum,
+                    looping: sum1,
                     lo: Bound::Lit(0),
                     hi: Bound::Lit(5),
                     body: ValueId(6),
@@ -1144,8 +1431,11 @@ mod tests {
     #[test]
     fn siblings_under_same_if_guard_fuse() {
         let b = Binder::from_slot(0).unwrap();
+        let acc0 = Binder::from_slot(1).unwrap();
+        let acc1 = Binder::from_slot(2).unwrap();
         let bv = Variance::from_var(b.var());
-        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+        let sum0 = Looping::Fold(Fold::new(b, acc0), ValueId(1));
+        let sum1 = Looping::Fold(Fold::new(b, acc1), ValueId(1));
         let schedule = alloc::vec![
             def(0, ScheduledOp::Const(Lit::Real(2.0)), Variance::CONST),
             def(1, ScheduledOp::Const(Lit::Real(0.0)), Variance::CONST),
@@ -1163,7 +1453,7 @@ mod tests {
             def(
                 5,
                 ScheduledOp::Reduce {
-                    looping: sum,
+                    looping: sum0,
                     lo: Bound::Lit(0),
                     hi: Bound::Lit(5),
                     body: ValueId(4),
@@ -1178,7 +1468,7 @@ mod tests {
             def(
                 7,
                 ScheduledOp::Reduce {
-                    looping: sum,
+                    looping: sum1,
                     lo: Bound::Lit(0),
                     hi: Bound::Lit(5),
                     body: ValueId(6),
@@ -1214,7 +1504,6 @@ mod tests {
     fn six_coranging_siblings_fuse_into_single_loop() {
         let b = Binder::from_slot(0).unwrap();
         let bv = Variance::from_var(b.var());
-        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
         let mut schedule = alloc::vec![
             def(0, ScheduledOp::Const(Lit::Real(2.0)), Variance::CONST),
             def(1, ScheduledOp::Var(b), bv),
@@ -1226,7 +1515,9 @@ mod tests {
         ];
         let mut next = 3u64;
         let mut reduces = Vec::new();
-        for _ in 0..6 {
+        for k in 0..6u8 {
+            let acc = Binder::from_slot(1 + k).unwrap();
+            let sum = Looping::Fold(Fold::new(b, acc), ValueId(0));
             let body = ValueId(next);
             schedule.push(def(
                 next,
@@ -1271,8 +1562,11 @@ mod tests {
     #[test]
     fn fusion_reorders_intervening_outer_def_before_anchor() {
         let b = Binder::from_slot(0).unwrap();
+        let acc0 = Binder::from_slot(1).unwrap();
+        let acc1 = Binder::from_slot(2).unwrap();
         let bv = Variance::from_var(b.var());
-        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+        let sum0 = Looping::Fold(Fold::new(b, acc0), ValueId(0));
+        let sum1 = Looping::Fold(Fold::new(b, acc1), ValueId(0));
         let schedule = alloc::vec![
             def(0, ScheduledOp::Const(Lit::Real(2.0)), Variance::CONST),
             def(1, ScheduledOp::Var(b), bv),
@@ -1285,7 +1579,7 @@ mod tests {
             def(
                 3,
                 ScheduledOp::Reduce {
-                    looping: sum,
+                    looping: sum0,
                     lo: Bound::Lit(0),
                     hi: Bound::Lit(5),
                     body: ValueId(2),
@@ -1307,7 +1601,7 @@ mod tests {
             def(
                 6,
                 ScheduledOp::Reduce {
-                    looping: sum,
+                    looping: sum1,
                     lo: Bound::Lit(0),
                     hi: Bound::Lit(5),
                     body: ValueId(5),
@@ -1345,13 +1639,15 @@ mod tests {
     #[should_panic(expected = "precedes anchor")]
     fn assert_closed_rejects_extra_before_anchor() {
         let b = Binder::from_slot(0).unwrap();
-        let sum = Fold::new(Monoid::SUM, b);
-        let looping = Looping::Fold(sum);
+        let acc = Binder::from_slot(1).unwrap();
+        let sum = Fold::new(b, acc);
+        let looping = Looping::Fold(sum, ValueId(10));
 
         let scoped = ScopedSchedule {
             product: None,
             body: ScopeRegion {
                 schedule: vec![
+                    def(10, ScheduledOp::Const(Lit::Real(0.0)), Variance::CONST),
                     def(
                         1,
                         ScheduledOp::Reduce {
@@ -1380,6 +1676,7 @@ mod tests {
                 reduce: ValueId(2),
                 extra: vec![FoldOutput {
                     reduce: ValueId(1),
+                    init: ValueId(10),
                     body: ValueId(0),
                     fold: sum,
                 }],
@@ -1395,8 +1692,11 @@ mod tests {
     #[test]
     fn disjoint_body_siblings_fuse_into_single_loop() {
         let b = Binder::from_slot(0).unwrap();
+        let acc0 = Binder::from_slot(1).unwrap();
+        let acc1 = Binder::from_slot(2).unwrap();
         let bv = Variance::from_var(b.var());
-        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+        let sum0 = Looping::Fold(Fold::new(b, acc0), ValueId(1));
+        let sum1 = Looping::Fold(Fold::new(b, acc1), ValueId(1));
         // Two co-ranging reductions whose bodies share zero computed
         // binder-dependent definitions (only the loop binder `Var(b)`).
         let schedule = alloc::vec![
@@ -1411,7 +1711,7 @@ mod tests {
             def(
                 4,
                 ScheduledOp::Reduce {
-                    looping: sum,
+                    looping: sum0,
                     lo: Bound::Lit(0),
                     hi: Bound::Lit(8),
                     body: ValueId(3),
@@ -1426,7 +1726,7 @@ mod tests {
             def(
                 6,
                 ScheduledOp::Reduce {
-                    looping: sum,
+                    looping: sum1,
                     lo: Bound::Lit(0),
                     hi: Bound::Lit(8),
                     body: ValueId(5),

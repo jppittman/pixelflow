@@ -62,7 +62,7 @@ impl CostNode<'_> {
     #[must_use]
     pub fn fold(self) -> Option<FoldHeader> {
         match self.0 {
-            ENode::Reduce { header, .. } => Some(*header),
+            ENode::Fold { header, .. } => Some(*header),
             _ => None,
         }
     }
@@ -419,7 +419,7 @@ impl CostModel {
             // length, or the model's pick when a bound is a value; the extractor
             // prices a fold whose bounds it chose as literals through the fold
             // over them (`ENode::literal_twin`).
-            ENode::Reduce { header, .. } => self.fold_cost(header.fold(), self.trips(*header), 0),
+            ENode::Fold { .. } => 0,
         }
     }
 
@@ -442,11 +442,8 @@ impl CostModel {
     /// Saturating: a nest of long folds over an expensive body is a price
     /// past any budget, not an overflow.
     #[must_use]
-    pub fn fold_cost(&self, fold: Fold, trips: u64, body: u64) -> u64 {
-        let combines = trips.saturating_sub(1);
-        trips
-            .saturating_mul(body)
-            .saturating_add(combines.saturating_mul(self.cost(fold.combine_op()) as u64))
+    pub fn fold_cost(&self, _fold: Fold, trips: u64, body: u64) -> u64 {
+        trips.saturating_mul(body)
     }
 
     /// Exact max-plus critical-path latency through `arena` rooted at `root`.
@@ -517,20 +514,17 @@ impl CostModel {
                         .unwrap_or(0);
                     (self.cost(*op) as u64).saturating_add(max_child)
                 }
-                crate::ir::ExprData::Reduce(header) => {
+                crate::ir::ExprData::Fold(_) => {
                     let mut children = node.children();
-                    let body = children.next().expect("a fold has a body");
-                    let body_cp = memo[body].expect("fold body computed before fold");
+                    let init = children.next().expect("a fold has init");
+                    let step = children.next().expect("a fold has step");
+                    let init_cp = memo[init].expect("fold init computed before fold");
+                    let step_cp = memo[step].expect("fold step computed before fold");
                     let bounds_cp = children
                         .map(|c| memo[c].expect("fold bound computed before fold"))
                         .max()
                         .unwrap_or(0);
-                    let combine = if self.trips(*header) > 1 {
-                        self.cost(header.fold().combine_op()) as u64
-                    } else {
-                        0
-                    };
-                    combine.saturating_add(body_cp).saturating_add(bounds_cp)
+                    step_cp.saturating_add(init_cp.max(bounds_cp))
                 }
                 crate::ir::ExprData::Ref(kref) => {
                     let mut sub = crate::ir::ExprArena::new();
@@ -1010,24 +1004,19 @@ mod cost_model_accessors {
     /// 32-bit target; one past 64 bits saturates.
     #[test]
     fn a_folds_price_does_not_depend_on_the_pointers_width() {
-        use crate::ir::fold::{Binder, Fold, Monoid};
+        use crate::ir::fold::{Binder, Fold};
 
         let model = CostModel::latency_prior();
-        let fold = Fold::new(Monoid::SUM, Binder::from_slot(0).expect("a live binder"));
-        let add = model.cost(OpKind::Add) as u64;
+        let fold = Fold::new(
+            Binder::from_slot(0).expect("a live binder"),
+            Binder::from_slot(1).expect("acc binder"),
+        );
         let trips = 1u64 << 33;
         let body = 1u64 << 20;
-        assert_eq!(
-            model.fold_cost(fold, trips, body),
-            trips * body + (trips - 1) * add
-        );
+        assert_eq!(model.fold_cost(fold, trips, body), trips * body);
         assert_eq!(model.fold_cost(fold, u64::MAX, 2), u64::MAX);
     }
 
-    /// A fold's price is [`CostModel::fold_cost`]. The extractor's DP reaches
-    /// it in two halves — `node_op_cost` is the combiner chain, and the DP adds
-    /// the body once per trip. Pinned: with no rewrite rule to choose another
-    /// form, `Σ_{j<40} |X − j|` is priced exactly `fold_cost(fold, 40, − + |·|)`.
     #[test]
     fn the_extractor_prices_a_fold_at_fold_cost() {
         use crate::ir::ExprArena;
@@ -1036,13 +1025,14 @@ mod cost_model_accessors {
         use crate::search::egraph::{Vocabulary, insert};
 
         let binder = Binder::from_slot(0).expect("a live binder");
-        let fold = Fold::new(Monoid::SUM, binder);
+        let acc = Binder::from_slot(1).expect("acc binder");
+        let fold = Fold::new(binder, acc);
         let mut a = ExprArena::new();
         let x = a.push_var(0);
         let j = a.push_var(binder.var());
         let diff = a.push_binary(OpKind::Sub, x, j);
         let body = a.push_unary(OpKind::Abs, diff);
-        let root = a.push_reduce(fold, Bound::Lit(0), Bound::Lit(40), body);
+        let root = a.push_monoid_fold((Monoid::SUM, binder), [Bound::Lit(0), Bound::Lit(40)], body);
 
         let mut egraph = EGraph::new();
         let class = insert(a.term(root), &mut egraph, Vocabulary::Runtime).expect("a fold inserts");
@@ -1050,20 +1040,20 @@ mod cost_model_accessors {
         let dag = extract_dag(&egraph, class, &model);
         let cost = dag.total_cost;
 
-        let body_cost = (model.cost(OpKind::Sub) + model.cost(OpKind::Abs)) as u64;
-        assert_eq!(cost, model.fold_cost(fold, 40, body_cost));
+        let step_cost =
+            (model.cost(OpKind::Sub) + model.cost(OpKind::Abs) + model.cost(OpKind::Add)) as u64;
+        assert_eq!(cost, model.fold_cost(fold, 40, step_cost));
         assert_eq!(
-            model.node_op_cost(&ENode::reduce(fold, Bound::Lit(0), Bound::Lit(40), class)),
-            model.fold_cost(fold, 40, 0),
-            "the node's own share is the fold with its body free"
+            model.node_op_cost(&ENode::fold(
+                fold,
+                [Bound::Lit(0), Bound::Lit(40)],
+                [class, class]
+            )),
+            0,
+            "the fold node's own share is zero once the combiner lives inside step"
         );
     }
 
-    /// A fold whose range is not known is priced at the estimate. The node's
-    /// own share is the combiner chain over `DEFAULT_UNKNOWN_TRIPS`, and the
-    /// extractor totals `Σ_{j<u} |X − j|` at `fold_cost(fold, 32, − + |·|)`:
-    /// the uniform bound costs nothing, and no rule here gives the fold
-    /// another form.
     #[test]
     fn a_fold_whose_range_is_not_known_is_priced_at_the_estimate() {
         use crate::ir::ExprArena;
@@ -1073,7 +1063,8 @@ mod cost_model_accessors {
         use crate::search::egraph::{Vocabulary, insert};
 
         let binder = Binder::from_slot(0).expect("a live binder");
-        let fold = Fold::new(Monoid::SUM, binder);
+        let acc = Binder::from_slot(1).expect("acc binder");
+        let fold = Fold::new(binder, acc);
         let decl = UniformDecl {
             id: UniformIdentity::mint(),
             default: Some(40.0),
@@ -1085,38 +1076,42 @@ mod cost_model_accessors {
         let j = a.push_var(binder.var());
         let diff = a.push_binary(OpKind::Sub, x, j);
         let body = a.push_unary(OpKind::Abs, diff);
-        let root = a.push_reduce(fold, Bound::Lit(0), Bound::Value(bound), body);
+        let root = a.push_monoid_fold(
+            (Monoid::SUM, binder),
+            [Bound::Lit(0), Bound::Value(bound)],
+            body,
+        );
 
         let mut egraph = EGraph::new();
         let class = insert(a.term(root), &mut egraph, Vocabulary::Runtime).expect("a fold inserts");
         let model = CostModel::latency_prior();
-        let body_cost = (model.cost(OpKind::Sub) + model.cost(OpKind::Abs)) as u64;
+        let step_cost =
+            (model.cost(OpKind::Sub) + model.cost(OpKind::Abs) + model.cost(OpKind::Add)) as u64;
 
         let uniform = egraph.add(ENode::Uniform(decl));
         assert_eq!(
-            model.node_op_cost(&ENode::reduce(
+            model.node_op_cost(&ENode::fold(
                 fold,
-                Bound::Lit(0),
-                Bound::Value(uniform),
-                class
+                [Bound::Lit(0), Bound::Value(uniform)],
+                [class, class]
             )),
-            model.fold_cost(fold, DEFAULT_UNKNOWN_TRIPS, 0),
-            "the node's own share is the combiner chain over the estimate"
+            0,
         );
         let dag = extract_dag(&egraph, class, &model);
         assert_eq!(
             dag.total_cost,
-            model.fold_cost(fold, DEFAULT_UNKNOWN_TRIPS, body_cost)
+            model.fold_cost(fold, DEFAULT_UNKNOWN_TRIPS, step_cost)
         );
     }
 
-    /// The unknown count is the model's pick, not the fold's: a model that
-    /// picks another price moves a value-bounded fold and leaves a known one.
     #[test]
     fn a_model_picks_the_trips_of_a_count_it_does_not_know() {
-        use crate::ir::fold::{Binder, Bound, Fold, FoldHeader, Monoid};
+        use crate::ir::fold::{Binder, Bound, Fold, FoldHeader};
 
-        let fold = Fold::new(Monoid::SUM, Binder::from_slot(0).expect("a live binder"));
+        let fold = Fold::new(
+            Binder::from_slot(0).expect("a live binder"),
+            Binder::from_slot(1).expect("acc binder"),
+        );
         let unknown = FoldHeader::new(fold, Bound::Lit(0), Bound::Value(()));
         let known = FoldHeader::new(fold, Bound::Lit(0), Bound::Lit(40));
 

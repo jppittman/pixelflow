@@ -76,7 +76,7 @@ fn match_root(
         | ExprData::Ref(_)
         | ExprData::Precision(_)
         | ExprData::Apply(_)
-        | ExprData::Reduce(_) => false,
+        | ExprData::Fold(_) => false,
         ExprData::Op(_) => match_op(egraph, pat, node, bindings),
     }
 }
@@ -97,7 +97,7 @@ fn root_shapes_of(pat: Node<'_, ExprData>) -> RootShapes {
         | ExprData::Ref(_)
         | ExprData::Precision(_)
         | ExprData::Apply(_)
-        | ExprData::Reduce(_) => RootShapes::nothing(),
+        | ExprData::Fold(_) => RootShapes::nothing(),
     }
 }
 
@@ -118,7 +118,7 @@ fn match_class(
         | ExprData::Ref(_)
         | ExprData::Precision(_)
         | ExprData::Apply(_)
-        | ExprData::Reduce(_) => false,
+        | ExprData::Fold(_) => false,
         ExprData::Op(_) => {
             for node in egraph.nodes(class) {
                 let mut trial = bindings.clone();
@@ -174,7 +174,7 @@ fn collect_metavars(node: Node<'_, ExprData>, out: &mut std::collections::BTreeS
         | ExprData::Buffer(_)
         | ExprData::Uniform(_)
         | ExprData::Ref(_) => {}
-        ExprData::Precision(_) | ExprData::Reduce(_) | ExprData::Op(_) | ExprData::Apply(_) => {
+        ExprData::Precision(_) | ExprData::Fold(_) | ExprData::Op(_) | ExprData::Apply(_) => {
             for c in node.children() {
                 collect_metavars(c, out);
             }

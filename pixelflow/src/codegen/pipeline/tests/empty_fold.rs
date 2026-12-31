@@ -18,7 +18,7 @@
 use crate::codegen::CompileError;
 use crate::codegen::pipeline::compile;
 use crate::ir::arena::{BufferDecl, BufferIdentity};
-use crate::ir::fold::{Binder, Bound, Fold, Monoid};
+use crate::ir::fold::{Binder, Bound, Monoid};
 use crate::ir::{ExprArena, ExprId, LatticeShape, OpKind};
 
 const ROWS: u32 = 2;
@@ -40,10 +40,9 @@ fn kernel() -> (ExprArena, ExprId) {
     let si = a.push_binary(OpKind::Mul, i, eighth);
     let column = a.push_binary(OpKind::Add, sx, sy);
     let body = a.push_binary(OpKind::Add, column, si);
-    let root = a.push_reduce(
-        Fold::new(Monoid::SUM, binder),
-        Bound::Lit(0),
-        Bound::Lit(PIECES),
+    let root = a.push_monoid_fold(
+        (Monoid::SUM, binder),
+        [Bound::Lit(0), Bound::Lit(PIECES)],
         body,
     );
     (a, root)
@@ -100,12 +99,7 @@ fn a_fold_the_kernel_writes_over_nothing_is_its_identity() {
     let [x, y, i] = [0, 1, binder.var()].map(|v| a.push_var(v));
     let body = a.push_binary(OpKind::Mul, i, x);
     let none = |a: &mut ExprArena, monoid| {
-        a.push_reduce(
-            Fold::new(monoid, binder),
-            Bound::Lit(0),
-            Bound::Lit(0),
-            body,
-        )
+        a.push_monoid_fold((monoid, binder), [Bound::Lit(0), Bound::Lit(0)], body)
     };
     let sum = none(&mut a, Monoid::SUM);
     let product = none(&mut a, Monoid::PRODUCT);
@@ -156,10 +150,9 @@ fn dx_of_a_read_addressed_by_a_fold(trips: u64) -> (ExprArena, ExprId) {
         let binder = Binder::from_slot(0).expect("slot 0 exists");
         let [x, i] = [0, binder.var()].map(|v| a.push_var(v));
         let body = a.push_binary(OpKind::Mul, i, x);
-        a.push_reduce(
-            Fold::new(Monoid::PRODUCT, binder),
-            Bound::Lit(0),
-            Bound::Lit(trips),
+        a.push_monoid_fold(
+            (Monoid::PRODUCT, binder),
+            [Bound::Lit(0), Bound::Lit(trips)],
             body,
         )
     });

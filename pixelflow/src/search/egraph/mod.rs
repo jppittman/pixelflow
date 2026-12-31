@@ -147,7 +147,7 @@ pub enum Member<K> {
     Uniform(UniformDecl),
     Apply(OpKind, Vec<K>),
     Shift(ShiftDirection, ShiftCount, K),
-    Reduce(Fold, Bound<K>, Bound<K>, K),
+    Fold(Fold, Bound<K>, Bound<K>, K, K),
 }
 
 impl<K> Member<K> {
@@ -166,9 +166,11 @@ impl<K> Member<K> {
                 count,
                 operand: id(operand),
             },
-            Self::Reduce(fold, lo, hi, body) => {
-                ENode::reduce(fold, lo.map(&mut *id), hi.map(&mut *id), id(body))
-            }
+            Self::Fold(fold, lo, hi, init, step) => ENode::fold(
+                fold,
+                [lo.map(&mut *id), hi.map(&mut *id)],
+                [id(init), id(step)],
+            ),
         }
     }
 }

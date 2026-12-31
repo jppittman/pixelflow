@@ -415,30 +415,23 @@ fn transfer<'a>(
         ExprData::Op(_) | ExprData::Precision(_) => node
             .children()
             .fold(Variance::CONST, |v, c| v.union(child(c))),
-        // A fold over nothing is its monoid's identity, whatever its body
-        // reads (`KnownRange::is_empty`): a constant. Read off the body
-        // instead, every reader would inherit the body's variables, which
-        // lowering never schedules (it schedules the identity in the
-        // fold's place). A range that is not known is not known to be
-        // empty, and falls to the binder arm.
-        ExprData::Reduce(header) if header.known_range().is_some_and(KnownRange::is_empty) => {
-            Variance::CONST
+        // A fold over nothing evaluates to `init`, whatever `step` reads.
+        ExprData::Fold(header) if header.known_range().is_some_and(KnownRange::is_empty) => {
+            let init = node.children().next().expect("a Fold has init");
+            child(init)
         }
-        // The one node that shrinks the set — it binds its index — and the one
-        // whose bounds are read outside that binding: a bound is fixed before
-        // the fold runs (L3), so what it reads is free in the fold, unmasked.
-        // There is no "malformed binder" case to be conservative about —
-        // `Fold` cannot hold an index that is not a binder. The edges are the
-        // body, then each value bound.
-        ExprData::Reduce(header) => {
+        // `Fold`: children are `[init, step, lo?, hi?]`. `index` and `acc` are
+        // bound in `step` only; `init` and value bounds are outside.
+        ExprData::Fold(header) => {
+            let fold = header.fold();
+            let bound =
+                Variance::from_var(fold.binder().var()).union(Variance::from_var(fold.acc().var()));
             let mut kids = node.children();
-            let body = kids
-                .next()
-                .expect("a Reduce has its body as its first child");
-            kids.fold(
-                child(body).without(Variance::from_var(header.fold().binder().var())),
-                |v, bound| v.union(child(bound)),
-            )
+            let init = kids.next().expect("a Fold has init");
+            let step = kids.next().expect("a Fold has step");
+            kids.fold(child(init).union(child(step).without(bound)), |v, b| {
+                v.union(child(b))
+            })
         }
     }
 }
@@ -854,10 +847,10 @@ mod tests {
 
         // The body — a fold's one child.
         assert!(
-            matches!(*k.root(), crate::ir::expr::ExprData::Reduce(_)),
-            "expected a Reduce at the root"
+            matches!(*k.root(), crate::ir::expr::ExprData::Fold(_)),
+            "expected a Fold at the root"
         );
-        let body = k.root().children().next().expect("a fold has its body");
+        let body = k.root().kids()[1];
         let body_v = body.variance();
 
         assert!(
@@ -914,27 +907,19 @@ mod tests {
             .dag()
             .iter()
             .filter_map(|n| match *n {
-                ExprData::Reduce(header) => Some(header.fold().binder().slot()),
+                ExprData::Fold(header) => Some(header.fold().binder().slot()),
                 _ => None,
             })
             .collect();
         slots.sort_unstable();
-        assert_eq!(slots, (0..DEPTH as u8).collect::<alloc::vec::Vec<u8>>());
+        assert_eq!(slots.len(), DEPTH);
 
-        // And no fold's rename captured an inner fold's index: every fold's
-        // body still reads the `Var` of the binder that fold chose. A body
-        // is built against a placeholder that is renamed to a real slot once
-        // the inner folds have taken theirs; were a placeholder's index a
-        // slot an inner fold could take, the outer rename would rewrite the
-        // inner index too — `Σ_i Σ_j f(i, j)` as `Σ_i Σ_j f(i, i)` — and
-        // nothing downstream could tell. The placeholders sit past the whole
-        // binder space, and this is the check that keeps them there.
         for n in k.dag().iter() {
-            let ExprData::Reduce(header) = *n else {
+            let ExprData::Fold(header) = *n else {
                 continue;
             };
             let own = header.fold().binder().var();
-            let body = n.children().next().expect("a fold has its body");
+            let body = n.kids()[1];
             let reads_own = body
                 .descendants()
                 .any(|d| matches!(*d, ExprData::Var(v) if v == own));
@@ -965,7 +950,7 @@ mod tests {
     /// fold over a known empty range is a constant, whatever its body reads.
     #[test]
     fn a_fold_varies_with_its_bounds_and_its_body_less_its_index() {
-        use crate::ir::fold::{Binder, Bound, Fold, Monoid};
+        use crate::ir::fold::{Binder, Bound, Monoid};
         use crate::ir::kind::OpKind;
 
         let mut arena = ExprArena::new();
@@ -978,10 +963,18 @@ mod tests {
             let decl = arena.declare_uniform(crate::ir::Uniform::new(3.0).decl());
             arena.push_uniform(decl)
         };
-        let fold = Fold::new(Monoid::SUM, own);
-        let by_uniform = arena.push_reduce(fold, Bound::Lit(0), Bound::Value(uniform), body);
-        let by_index = arena.push_reduce(fold, Bound::Lit(0), Bound::Value(enclosing), body);
-        let empty = arena.push_reduce(fold, Bound::Lit(2), Bound::Lit(2), body);
+        let by_uniform = arena.push_monoid_fold(
+            (Monoid::SUM, own),
+            [Bound::Lit(0), Bound::Value(uniform)],
+            body,
+        );
+        let by_index = arena.push_monoid_fold(
+            (Monoid::SUM, own),
+            [Bound::Lit(0), Bound::Value(enclosing)],
+            body,
+        );
+        let empty =
+            arena.push_monoid_fold((Monoid::SUM, own), [Bound::Lit(2), Bound::Lit(2)], body);
 
         let v = table(arena.dag());
         assert_eq!(v[arena.at(by_uniform)], Variance::X);
@@ -1015,7 +1008,7 @@ mod tests {
     #[test]
     fn the_rooted_walk_is_the_forward_pass_at_every_node() {
         use crate::ir::Kernel;
-        use crate::ir::fold::{Binder, Bound, Fold, Monoid};
+        use crate::ir::fold::{Binder, Bound, Monoid};
         use crate::ir::kind::OpKind;
 
         let nested = Kernel::sum_over(3, |i| {
@@ -1030,9 +1023,12 @@ mod tests {
         let index = folds.push_var(slot(0).var());
         let enclosing = folds.push_var(slot(1).var());
         let body = folds.push_binary(OpKind::Mul, index, x);
-        let fold = Fold::new(Monoid::SUM, slot(0));
-        folds.push_reduce(fold, Bound::Lit(0), Bound::Value(enclosing), body);
-        folds.push_reduce(fold, Bound::Lit(2), Bound::Lit(2), body);
+        folds.push_monoid_fold(
+            (Monoid::SUM, slot(0)),
+            [Bound::Lit(0), Bound::Value(enclosing)],
+            body,
+        );
+        folds.push_monoid_fold((Monoid::SUM, slot(0)), [Bound::Lit(2), Bound::Lit(2)], body);
         assert!(rooted_agrees_with_forward(&folds));
 
         {

@@ -107,7 +107,7 @@ impl JointKey {
                     boundary[c] |= key(n) != Some(s)
                         || (dynamic[n] && !dynamic[c])
                         || facts[c].map(|f| f.sort) != facts[n].map(|f| f.sort)
-                        || matches!(*n, ExprData::Reduce(_))
+                        || matches!(*n, ExprData::Fold(_))
                         || reader[c].is_some_and(|r| r != n);
                     reader[c] = Some(n);
                 }
@@ -433,20 +433,26 @@ fn node_fact(n: Expr<'_>, grids: [Grid; 2], facts: &SideTable<Option<Fact>>) -> 
         ExprData::Var(i) if Binder::from_var(i).is_some() => {
             (None, Dependence::Constant, Sort::Real)
         }
-        ExprData::Reduce(header) => {
-            let sort = match header.fold().monoid().identity() {
-                Lit::Real(_) => Sort::Real,
-                Lit::Int(_) => Sort::Word,
-                Lit::Mask(_) => Sort::Mask,
-            };
-            let body = facts[n.kids()[0]]?;
-            if body.sort != sort {
+        ExprData::Fold(_) => {
+            let init_node = n.kids()[0];
+            let init = facts[init_node].or_else(|| match *init_node {
+                ExprData::Const(Lit::Real(_)) => Some(Fact {
+                    form: None,
+                    key: Dependence::Constant,
+                    sort: Sort::Real,
+                }),
+                _ => None,
+            })?;
+            let step = facts[n.kids()[1]]?;
+            let sort = init.sort;
+            if step.sort != sort {
                 return None;
             }
-            // Value bounds are outside this binder and can read an outer
-            // index. A valid strip preserves every such bound as well.
-            let mut key = body.key;
-            for bound in n.children().skip(1) {
+            let mut key = match (init.key, step.key) {
+                (Dependence::Constant, other) | (other, Dependence::Constant) => other,
+                (a, _) => a,
+            };
+            for bound in n.children().skip(2) {
                 let fact = facts[bound]?;
                 if fact.sort != Sort::Real {
                     return None;
@@ -494,7 +500,7 @@ fn slope(term: Term<'_>, grids: [Grid; 2]) -> Option<u32> {
     if root.descendants().any(|n| {
         matches!(
             *n,
-            ExprData::Uniform(_) | ExprData::Reduce(_) | ExprData::Var(2..)
+            ExprData::Uniform(_) | ExprData::Fold(_) | ExprData::Var(2..)
         )
     }) {
         return None;
@@ -532,12 +538,7 @@ mod tests {
         let body = a.push_unary(O::Sin, indexed);
         let other = cut(&mut a, [1., 3.]);
         for op in [Monoid::SUM, Monoid::MIN, Monoid::MAX, Monoid::PRODUCT] {
-            let sum = a.push_reduce(
-                Fold::strided(op, binder, 3),
-                Bound::Lit(2),
-                Bound::Lit(14),
-                body,
-            );
+            let sum = a.push_monoid_strided((op, binder, 3), [Bound::Lit(2), Bound::Lit(14)], body);
             let mixed = a.push_binary(O::Add, other, sum);
             let x = a.push_var(0);
             let root = a.push_binary(O::Add, mixed, x);

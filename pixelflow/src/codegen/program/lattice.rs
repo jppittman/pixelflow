@@ -386,8 +386,9 @@ fn reachable_taken_binders(
                     taken[b.slot() as usize] = true;
                 }
             }
-            (ExprData::Reduce(header), _) => {
+            (ExprData::Fold(header), _) => {
                 taken[header.fold().binder().slot() as usize] = true;
+                taken[header.fold().acc().slot() as usize] = true;
             }
             _ => {}
         }
@@ -468,7 +469,7 @@ mod tests {
         let root = arena.splice_term(k.term());
         let (body, t) = collapse(&mut arena, root, domain([8, 3]), 4, SweepOrder::Rows);
 
-        assert!(!matches!(*arena.at(body), ExprData::Reduce(_)));
+        assert!(!matches!(*arena.at(body), ExprData::Fold(_)));
         assert!(!reachable_var(&arena, body, 0), "X is substituted away");
         assert!(!reachable_var(&arena, body, 1), "Y is substituted away");
         assert_eq!((t.extent, t.lanes), ([8, 3], 4));
@@ -487,7 +488,7 @@ mod tests {
         let mut arena = ExprArena::new();
         let root = arena.splice_term(k.term());
 
-        let ExprData::Reduce(header) = *arena.at(root) else {
+        let ExprData::Fold(header) = *arena.at(root) else {
             panic!("sum_over must build a Reduce root");
         };
         assert_eq!(
@@ -499,8 +500,8 @@ mod tests {
         let (body, t) = collapse(&mut arena, root, domain([2, 2]), 4, SweepOrder::Rows);
         assert_eq!(
             [t.row.slot(), t.col.slot(), t.lane.slot()],
-            [1, 2, 3],
-            "slot 0 is taken, so the lattice takes 1, 2, 3 in ascending order"
+            [2, 3, 4],
+            "slots 0..=1 (index + acc) are taken, so the lattice takes 2, 3, 4 in ascending order"
         );
         assert!(
             reachable_var(&arena, body, Binder::from_slot(0).expect("slot 0").var()),

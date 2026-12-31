@@ -72,7 +72,7 @@ fn nested_folds_keep_products_and_per_index_support() {
                 assert_eq!(counts.next(), None);
                 let (a, b) = (u128::from(a), u128::from(b));
                 let xy = bound.row(Variance::COORDS);
-                let adds = a * b + a * b.saturating_sub(1) + a.saturating_sub(1);
+                let adds = a * b + a * b + a;
                 match schedule {
                     FoldSchedule::Projected => {
                         assert_eq!(bound.row(Variance::X)[OpKind::Sin], a * b);
@@ -174,7 +174,7 @@ fn a_lower_bound_can_also_be_an_upper_bound() {
         let fixed = matrix.row(Variance::CONST);
         assert_eq!(fixed[OpKind::Sin], u128::from(b.saturating_sub(a)));
         assert_eq!(fixed[OpKind::Cos], u128::from(7_u32.saturating_sub(b)));
-        assert_eq!(fixed[OpKind::Mul], u128::from(6_u32.saturating_sub(b)));
+        assert_eq!(fixed[OpKind::Mul], u128::from(7_u32.saturating_sub(b)));
     }
 }
 
@@ -184,12 +184,8 @@ fn literal_strides_bind_without_parameters() {
     let i = Binder::from_slot(0).unwrap();
     let idx = arena.push_var(i.var());
     let body = arena.push_unary(OpKind::Sin, idx);
-    let root = arena.push_reduce(
-        Fold::strided(Monoid::SUM, i, 3),
-        Bound::Lit(2),
-        Bound::Lit(17),
-        body,
-    );
+    let root =
+        arena.push_monoid_strided((Monoid::SUM, i, 3), [Bound::Lit(2), Bound::Lit(17)], body);
     let summary = OperationSummary::from_linked(&arena, root);
     drop(arena);
     let symbolic = summary.symbolic(FoldSchedule::Projected).unwrap();
@@ -199,7 +195,7 @@ fn literal_strides_bind_without_parameters() {
         .unwrap();
     assert_eq!(matrix, summary.matrix(|h| h.known_range().unwrap().len()));
     assert_eq!(matrix.row(Variance::CONST)[OpKind::Sin], 5);
-    assert_eq!(matrix.row(Variance::CONST)[OpKind::Add], 4);
+    assert_eq!(matrix.row(Variance::CONST)[OpKind::Add], 5);
 }
 
 #[test]
@@ -267,24 +263,17 @@ fn triangular_and_computed_bounds_refuse_independent_trips() {
     let j = Binder::from_slot(1).unwrap();
     let inside = arena.push_var(i.var());
     let outside = arena.push_var(j.var());
-    let inner = arena.push_reduce(
-        Fold::new(Monoid::SUM, i),
-        Bound::Lit(0),
-        Bound::Value(outside),
+    let inner = arena.push_monoid_fold(
+        (Monoid::SUM, i),
+        [Bound::Lit(0), Bound::Value(outside)],
         inside,
     );
-    let outer = arena.push_reduce(
-        Fold::new(Monoid::SUM, j),
-        Bound::Lit(0),
-        Bound::Lit(4),
-        inner,
-    );
+    let outer = arena.push_monoid_fold((Monoid::SUM, j), [Bound::Lit(0), Bound::Lit(4)], inner);
     let two = arena.push_const(2.);
     let computed = arena.push_binary(OpKind::Add, two, two);
-    let lower = arena.push_reduce(
-        Fold::new(Monoid::SUM, i),
-        Bound::Value(computed),
-        Bound::Lit(7),
+    let lower = arena.push_monoid_fold(
+        (Monoid::SUM, i),
+        [Bound::Value(computed), Bound::Lit(7)],
         inside,
     );
     for (root, end) in [(outer, BoundEnd::Hi), (lower, BoundEnd::Lo)] {

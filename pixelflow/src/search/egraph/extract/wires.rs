@@ -179,7 +179,7 @@ impl Work for Signed {
                 continue;
             };
             let uses = match (port, form) {
-                (0, ENode::Reduce { header, .. }) => costs.trips(*header),
+                (1, ENode::Fold { header, .. }) => costs.trips(*header),
                 _ => 1,
             };
             adjustment = adjustment
