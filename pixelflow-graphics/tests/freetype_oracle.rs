@@ -147,15 +147,20 @@ fn tile_side(size: u32) -> i64 {
 fn draw_glyph(font: &Font, ch: char, size: u32) -> Vec<f32> {
     let extent = tile_side(size);
     let glyph = font.glyph_kernel_scaled(ch, size as f32).expect("glyph");
-    // Manifold::compile runs optimize_runtime and binds the piece table the folds
-    // read, so this asks the JIT the same question a frame does.
-    // `eval_at` takes texel centres directly, which is why the
-    // manifold is compiled at a 1x1 extent rather than the glyph's.
-    let kernel = glyph.kernel();
-    let bound = pixelflow_core::Manifold::compile(&kernel, [1, 1]);
-    (0..extent * extent)
-        .map(|n| bound.eval_at((n % extent) as f32 + 0.5, (n / extent) as f32 + 0.5))
-        .collect()
+    let side = extent as u32;
+    let half = pixelflow_core::Kernel::constant(0.5);
+    let centered = glyph.kernel().at(
+        pixelflow_core::Kernel::x().add(&half),
+        pixelflow_core::Kernel::y().add(&half),
+    );
+    let bound = pixelflow_core::Manifold::compile(&centered, [side, side]);
+    let mut out = vec![0.0f32; (side * side) as usize];
+    bound.collapse_rows(
+        pixelflow_core::PlaneRegion::new(side as usize, side as usize),
+        &mut out,
+        side as usize,
+    );
+    out
 }
 
 fn compare_against_freetype() {

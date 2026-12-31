@@ -46,10 +46,14 @@ fn placed(path: &Outline, [a, b, c, d]: [f32; 4]) -> Outline {
     path.transformed(Affine([d / det, -b / det, -c / det, a / det, 32., 32.]))
 }
 fn render(m: &Manifold, out: &mut [f32]) {
-    m.collapse_rows(PlaneRegion::rows(N, 0, N), out, N);
+    m.collapse_rows(PlaneRegion::new(N, N), out, N);
 }
 fn compile(k: &Kernel) -> Manifold {
-    Manifold::compile(k, [N as u32; 2])
+    let half = Kernel::constant(0.5);
+    Manifold::compile(
+        &k.at(Kernel::x().add(&half), Kernel::y().add(&half)),
+        [N as u32; 2],
+    )
 }
 const ROTATE: [f32; 4] = [0.48, 0.36, -0.36, 0.48];
 fn max_error(path: &Outline, output: &[f32]) -> f64 {

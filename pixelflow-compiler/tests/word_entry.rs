@@ -61,12 +61,20 @@ kernel! {
 
 #[test]
 fn cyclic_words_return_to_values_after_the_last_word_operation() {
-    use pixelflow_core::Manifold;
-    let signed = Manifold::compile(&signed_product(), [1, 1]);
-    let address = Manifold::compile(&address(), [1, 1]);
+    use pixelflow_core::{Kernel, Manifold, Uniform};
+    let ux = Uniform::new(0.0);
+    let signed = Manifold::compile(&signed_product().at(ux.kernel(), Kernel::y()), [1, 1]);
+    let address = Manifold::compile(&address().at(ux.kernel(), Kernel::y()), [1, 1]);
+    let mut sb = signed.block();
+    let mut ab = address.block();
     for n in -1024_i32..=1024 {
         let x = n as f32 + 0.75;
-        assert_eq!(signed.eval_at(x, 0.), 1. - x.trunc());
-        assert_eq!(address.eval_at(x, 0.), (n + 1).rem_euclid(256) as f32);
+        sb.set(ux, x).unwrap();
+        ab.set(ux, x).unwrap();
+        assert_eq!(signed.with_uniforms(&sb).eval(), 1. - x.trunc());
+        assert_eq!(
+            address.with_uniforms(&ab).eval(),
+            (n + 1).rem_euclid(256) as f32
+        );
     }
 }

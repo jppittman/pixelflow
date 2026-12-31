@@ -801,10 +801,10 @@ mod tests {
     /// a non-mask word condition in `If` emits bitwise `and`/`andn`/`or`.
     #[test]
     fn compiled_avx2_uses_vblendvps_for_compare_if_and_bitwise_for_word_if() {
-        let shape = LatticeShape::new([8, 1]);
         let target = Isa::Avx2.guaranteed();
 
         // Compare + If -> vblendvps (and no vandnps).
+        let shape = LatticeShape::new([8, 8]);
         let mut a = ExprArena::new();
         let (x, y) = (a.push_var(0), a.push_var(1));
         let cond = a.push_binary(OpKind::Lt, x, y);

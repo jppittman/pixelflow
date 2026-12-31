@@ -1560,12 +1560,10 @@ mod tests {
             let shape = LatticeShape::new([32, 8]);
             let compiled = crate::codegen::jit_cache::compile(&decoded_k, shape).expect("compile");
             let mut out = vec![0.0f32; 32 * 8];
-            let origin = [0.0f32; 4];
             let uniforms = [u_val];
             let ctx = crate::codegen::emit::CallContext {
                 tables: core::ptr::null(),
                 uniforms: uniforms.as_ptr(),
-                origin: origin.as_ptr(),
             };
             // SAFETY: decoded_k has 0 tables, 1 uniform, and out holds 32*8 floats with pitch 32.
             unsafe { compiled.kernel.call_tables(ctx, out.as_mut_ptr(), 32) };

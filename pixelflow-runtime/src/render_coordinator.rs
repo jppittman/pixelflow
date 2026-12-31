@@ -26,6 +26,10 @@ use pixelflow_graphics::render::scene::Scene;
 /// outstanding: a coordinator holding the buffer renders, and one without it asks. There is no
 /// state in which it wants both.
 #[must_use = "a Step is a decision that only takes effect when the caller delivers it"]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "boxing RenderRequest would heap-allocate on every frame"
+)]
 pub enum Step {
     /// Nothing to do — no kernel to draw, or a render already in flight.
     Idle,

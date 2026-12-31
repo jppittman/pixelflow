@@ -64,14 +64,16 @@ impl Plan<()> {
     }
 
     // Derive the domain before pricing either conversion or induction.
-    pub(super) fn coordinates(nest: &ScopedSchedule<Flow>, grid: Grid) -> Option<Coordinates<'_>> {
+    pub(super) fn coordinates(
+        nest: &ScopedSchedule<Flow>,
+        shape: LatticeShape,
+    ) -> Option<Coordinates<'_>> {
         use BinaryOp as B;
         use OpKind as O;
         use ScheduledOp::*;
         let [row, col] = nest.folds.as_slice() else {
             return None;
         };
-        let origin = grid.origin?;
         if col.parent != Scope::Fold(0)
             || !row.analysis.arms.is_empty()
             || !nest.body.analysis.arms.is_empty()
@@ -110,7 +112,7 @@ impl Plan<()> {
         };
         let rows = domain(row.reduce, r)?;
         let cols = domain(col.reduce, c)?;
-        let [x, y] = grid.shape.indices();
+        let [x, y] = shape.indices();
         if rows != y || cols.stride() != u64::from(lanes) || cols.range() != x.range() {
             return None;
         }
@@ -125,7 +127,6 @@ impl Plan<()> {
             let get = |v| forms.get(&v).copied();
             let value = match d.op {
                 Const(Lit::Real(k)) => Form::literal(k),
-                Uniform(p, i) if matches!(ops[&p], Context(1)) => Form::literal(origin[i as usize]),
                 Var(b) if b == r => Form::index(0, rows),
                 Var(b) if b == c => Form::index(1, cols),
                 Lanes => Form::index(2, KnownRange::new(0..lanes.into(), 1)),
@@ -388,11 +389,8 @@ mod tests {
         column[6].op = Binary(B::Mul, V(6), V(3));
         column[10].op = Binary(B::Mul, V(7), V(3));
         column.retain(|d| ![V(8), V(9), V(12), V(13)].contains(&d.value));
-        let grid = Grid {
-            shape: LatticeShape::new([8, 2]),
-            origin: Some([0., 0.]),
-        };
-        let facts = Plan::coordinates(&nest, grid).expect("fixed grid");
+        let shape = LatticeShape::new([8, 2]);
+        let facts = Plan::coordinates(&nest, shape).expect("fixed grid");
         assert_eq!(facts.upper(V(10)), Some(28));
         assert_eq!(facts.upper(V(14)), Some(32));
         let routes = [Route {
@@ -401,7 +399,7 @@ mod tests {
             exit: [Op::Lower, Op::Upper],
             with_constant: false,
         }];
-        let plans = layouts(&nest, grid, &routes);
+        let plans = layouts(&nest, shape, &routes);
         assert!(plans.iter().any(|p| {
             p.layout
                 .1
@@ -409,17 +407,6 @@ mod tests {
                 .as_ref()
                 .is_some_and(|s| s.limit == u16::MAX)
         }));
-        assert!(
-            layouts(
-                &nest,
-                Grid {
-                    origin: None,
-                    ..grid
-                },
-                &routes
-            )
-            .is_empty()
-        );
     }
 
     #[test]
@@ -448,17 +435,14 @@ mod tests {
                 variance: Variance::CONST,
             },
         );
-        let grid = Grid {
-            shape: LatticeShape::new([8, 2]),
-            origin: Some([0., 0.]),
-        };
+        let shape = LatticeShape::new([8, 2]);
         let routes = [Route {
             order: core::array::from_fn(|i| i),
             enter: Op::Gather,
             exit: [Op::Lower, Op::Upper],
             with_constant: false,
         }];
-        let plans = layouts(&nest, grid, &routes);
+        let plans = layouts(&nest, shape, &routes);
         let stream = plans
             .iter()
             .find_map(|p| p.layout.1.stream.as_ref())
@@ -473,17 +457,14 @@ mod tests {
     #[test]
     fn every_proven_stream_competes_and_shared_words_survive() {
         let mut nest = two_conversions();
-        let grid = Grid {
-            shape: LatticeShape::new([8, 2]),
-            origin: Some([0., 0.]),
-        };
+        let shape = LatticeShape::new([8, 2]);
         let routes = [Route {
             order: core::array::from_fn(|i| i),
             enter: Op::Gather,
             exit: [Op::Lower, Op::Upper],
             with_constant: false,
         }];
-        let options = layouts(&nest, grid, &routes);
+        let options = layouts(&nest, shape, &routes);
         assert_eq!(options.len(), 3);
         assert!(options[0].layout.1.stream.is_none());
         for (trial, value, first) in [(1, V(11), 0), (2, V(15), 4)] {
@@ -507,21 +488,9 @@ mod tests {
                 if value == V(11) { 8 } else { 4 }
             );
         }
-        assert_eq!(
-            layouts(
-                &nest,
-                Grid {
-                    origin: None,
-                    ..grid
-                },
-                &routes
-            )
-            .len(),
-            1
-        );
         // The first conversion now sees the lane index alone and has no matching batch step.
         nest.folds[1].schedule[4].op = Binary(B::Max, V(5), V(0));
-        let later = layouts(&nest, grid, &routes);
+        let later = layouts(&nest, shape, &routes);
         assert_eq!(later.len(), 2);
         assert!(matches!(
             later[1].layout.1.actions[&V(15)],

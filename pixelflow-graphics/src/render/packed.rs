@@ -21,7 +21,7 @@
 //! nothing about colour. This is where byte lanes and pixel formats begin.
 
 use pixelflow::Kernel;
-use pixelflow_core::{Lattice, Manifold, PlaneRegion, UniformBlock};
+use pixelflow_core::{Manifold, PlaneRegion, UniformBlock};
 
 use crate::colors::Rgba;
 
@@ -78,6 +78,7 @@ pub struct PackedManifold {
     /// whoever consumes them must confirm their format agrees.
     pub(super) shifts: [u32; 4],
     pub(super) program: Manifold,
+    pub(super) band_y: Option<pixelflow_core::Uniform>,
 }
 
 impl PackedManifold {
@@ -96,9 +97,31 @@ impl PackedManifold {
     /// JIT's, or a compile failure.
     #[must_use]
     pub fn compile(color: &Rgba, shifts: [u32; 4], extent: [u32; 2]) -> Self {
+        Self::compile_field(&packed_kernel(color, shifts), shifts, extent)
+    }
+
+    /// Compile a previously packed field with its pixel layout.
+    #[must_use]
+    pub fn compile_field(field: &Kernel, shifts: [u32; 4], extent: [u32; 2]) -> Self {
+        let band_y = pixelflow_core::Uniform::new(0.0);
+        let half = Kernel::constant(0.5);
+        let shifted = field.at(
+            Kernel::x().add(&half),
+            Kernel::y().add(&band_y.kernel()).add(&half),
+        );
+        let [w, h] = extent;
+        let band = Manifold::DEFAULT_BAND_ROWS;
+        let mut shapes = Vec::new();
+        if h >= band {
+            shapes.push([w, band]);
+        }
+        if h % band != 0 {
+            shapes.push([w, h % band]);
+        }
         Self {
             shifts,
-            program: Lattice::new(extent).compile_pixels(&packed_kernel(color, shifts)),
+            program: Manifold::compile_regions(&shifted, extent, shapes),
+            band_y: Some(band_y),
         }
     }
 
@@ -111,9 +134,33 @@ impl PackedManifold {
         Self {
             shifts: self.shifts,
             program: self.program.clone().with_tiles(param, table),
+            band_y: self.band_y,
         }
     }
 
+    /// Collapse a horizontal band starting at `band.y0()` into `out`.
+    pub fn collapse_band(&self, band: pixelflow_core::IndexRange, out: &mut [u32], stride: usize) {
+        assert_eq!(
+            band.x0(),
+            0,
+            "PackedManifold::collapse_band expects x0 == 0"
+        );
+        let region = pixelflow_core::PlaneRegion::new(band.width(), band.rows());
+        if let Some(band_y) = self.band_y {
+            let mut block = self.program.block();
+            block.set(band_y, band.y0() as f32).ok();
+            self.program
+                .with_uniforms(&block)
+                .collapse_int_rows(region, out, stride);
+        } else {
+            assert_eq!(
+                band.y0(),
+                0,
+                "PackedManifold without band_y requires y0 == 0"
+            );
+            self.program.collapse_int_rows(region, out, stride);
+        }
+    }
     /// The byte lanes this program's kernel packs into.
     #[must_use]
     pub fn shifts(&self) -> [u32; 4] {
@@ -136,14 +183,20 @@ impl PackedManifold {
     /// Apply discrete snapshots to a program with fixed geometry.
     #[must_use]
     pub fn frame_for(&self, inputs: &[pixelflow_core::DiscreteArgument]) -> PackedFrame {
+        let user_uniforms = self
+            .program
+            .uniforms()
+            .iter()
+            .filter(|d| Some(d.id) != self.band_y.map(pixelflow_core::Uniform::identity))
+            .count();
         assert!(
-            self.program.uniforms().is_empty(),
-            "this program has {} argument(s); supply a uniform block",
-            self.program.uniforms().len()
+            user_uniforms == 0,
+            "this program has {user_uniforms} argument(s); supply a uniform block",
         );
         PackedFrame {
             shifts: self.shifts,
             frame: self.program.with_inputs(inputs),
+            band_y: self.band_y,
         }
     }
 
@@ -163,6 +216,7 @@ impl PackedManifold {
         PackedFrame {
             shifts: self.shifts,
             frame: self.program.with_inputs(inputs).with_uniforms(block),
+            band_y: self.band_y,
         }
     }
 }
@@ -173,12 +227,17 @@ impl PackedManifold {
 pub struct PackedFrame {
     pub(crate) frame: Manifold,
     shifts: [u32; 4],
+    band_y: Option<pixelflow_core::Uniform>,
 }
 
 impl PackedFrame {
     #[cfg(test)]
     pub(super) fn from_bound(frame: Manifold, shifts: [u32; 4]) -> Self {
-        Self { frame, shifts }
+        Self {
+            frame,
+            shifts,
+            band_y: None,
+        }
     }
     /// The bound pixel program.
     #[must_use]
@@ -209,6 +268,27 @@ impl PackedFrame {
     pub fn collapse_rows(&self, region: PlaneRegion, out: &mut [u32], stride: usize) {
         self.manifold().collapse_int_rows(region, out, stride);
     }
+
+    /// Whether this frame supports multi-band rendering starting at `y0 > 0`.
+    pub(crate) fn has_band_y(&self) -> bool {
+        self.band_y.is_some()
+    }
+
+    /// Collapse a horizontal band starting at `band.y0()` into `out`.
+    pub fn collapse_band(&self, band: pixelflow_core::IndexRange, out: &mut [u32], stride: usize) {
+        assert_eq!(band.x0(), 0, "PackedFrame::collapse_band expects x0 == 0");
+        let region = PlaneRegion::new(band.width(), band.rows());
+        if let Some(band_y) = self.band_y {
+            let mut block = self.manifold().block();
+            block.set(band_y, band.y0() as f32).ok();
+            self.manifold()
+                .with_uniforms(&block)
+                .collapse_int_rows(region, out, stride);
+        } else {
+            assert_eq!(band.y0(), 0, "PackedFrame without band_y requires y0 == 0");
+            self.manifold().collapse_int_rows(region, out, stride);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -234,10 +314,7 @@ mod cpu_comparison {
         let shifts = [16, 8, 0, 24];
         let kernel = packed_kernel(&color, shifts);
         let start = Instant::now();
-        let cpu = PackedManifold {
-            shifts,
-            program: Lattice::new(extent).compile_pixels(&kernel),
-        };
+        let cpu = PackedManifold::compile_field(&kernel, shifts, extent);
         eprintln!("compile={:?}", start.elapsed());
         let mut args = cpu.block();
         let mut plane = vec![0; W * H];
@@ -253,7 +330,7 @@ mod cpu_comparison {
                 if count == 1 {
                     bound
                         .manifold()
-                        .collapse_int_rows(PlaneRegion::rows(W, 0, H), &mut plane, W);
+                        .collapse_int_rows(PlaneRegion::new(W, H), &mut plane, W);
                 } else {
                     frame = studio.draw(Scene::Packed(bound), frame);
                 }
@@ -315,10 +392,7 @@ mod comparison {
         let kernel = packed_kernel(&color, shifts);
         let build = start.elapsed();
         let start = Instant::now();
-        let cpu = PackedManifold {
-            shifts,
-            program: Lattice::new(extent).compile_pixels(&kernel),
-        };
+        let cpu = PackedManifold::compile_field(&kernel, shifts, extent);
         let cpu_compile = start.elapsed();
         let start = Instant::now();
         let mut gpu = Lattice::new(extent).on(Metal).compile_pixels(&kernel)?;
@@ -338,7 +412,7 @@ mod comparison {
             let start = Instant::now();
             bound
                 .manifold()
-                .collapse_int_rows(PlaneRegion::rows(W, 0, H), &mut plane, W);
+                .collapse_int_rows(PlaneRegion::new(W, H), &mut plane, W);
             let serial = start.elapsed();
             let scene = Scene::Packed(bound);
             let start = Instant::now();
@@ -422,7 +496,7 @@ mod comparison {
             args.set(time, t)?;
             gpu.set(time, t)?;
             cpu.with_uniforms(&args).collapse_int_rows(
-                PlaneRegion::rows(w as usize, 0, h as usize),
+                PlaneRegion::new(w as usize, h as usize),
                 &mut plane,
                 w as usize,
             );

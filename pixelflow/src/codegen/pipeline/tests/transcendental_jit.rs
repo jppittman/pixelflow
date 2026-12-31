@@ -12,30 +12,86 @@
 use crate::codegen::jit_cache;
 use crate::ir::{ExprArena, Kernel, Lit};
 
-/// One point of a kernel compiled at [`crate::ir::LatticeShape::POINT`],
-/// read back through the origin block.
-fn eval_point(jit: &crate::codegen::emit::CompiledKernel, x: f32, y: f32) -> f32 {
+/// One point of a kernel compiled at [`crate::ir::LatticeShape::POINT`] with
+/// `(X, Y)` bound to two explicit uniforms.
+struct PointJit {
+    code: std::sync::Arc<crate::codegen::emit::CompiledKernel>,
+    x_slot: Option<usize>,
+    y_slot: Option<usize>,
+}
+
+impl PointJit {
+    fn compile(k: &Kernel) -> Result<Self, crate::codegen::CompileError> {
+        let ux = crate::Uniform::new(0.0);
+        let uy = crate::Uniform::new(0.0);
+        let shifted = k.at(ux.kernel(), uy.kernel());
+        let linked = jit_cache::compile(&shifted, crate::ir::LatticeShape::POINT)?;
+        let x_slot = linked.uniforms.iter().position(|d| d.id == ux.identity());
+        let y_slot = linked.uniforms.iter().position(|d| d.id == uy.identity());
+        Ok(Self {
+            code: linked.kernel,
+            x_slot,
+            y_slot,
+        })
+    }
+
+    fn compile_raw(
+        a: &ExprArena,
+        root: crate::ir::ExprId,
+    ) -> Result<Self, crate::codegen::CompileError> {
+        let mut shifted = a.clone();
+        let x_slot = shifted.uniforms().len();
+        let ux = shifted.declare_uniform(crate::ir::arena::UniformDecl {
+            id: crate::ir::arena::UniformIdentity::mint(),
+            default: None,
+        });
+        let uy = shifted.declare_uniform(crate::ir::arena::UniformDecl {
+            id: crate::ir::arena::UniformIdentity::mint(),
+            default: None,
+        });
+        let ex = shifted.push_uniform(ux);
+        let ey = shifted.push_uniform(uy);
+        let sroot = shifted.substitute_vars_with(root, &[(0, ex), (1, ey)]);
+        let code =
+            crate::codegen::pipeline::compile(&shifted, sroot, crate::ir::LatticeShape::POINT)?
+                .code;
+        Ok(Self {
+            code: std::sync::Arc::new(code),
+            x_slot: Some(x_slot),
+            y_slot: Some(x_slot + 1),
+        })
+    }
+}
+
+fn eval_point(jit: &PointJit, x: f32, y: f32) -> f32 {
     let mut out = [0.0f32; 1];
-    let origin = [x, y];
-    // SAFETY: every kernel this file compiles declares no buffer and no
-    // uniform, so `ctx[0]` — the uniform-block slot — is unread; `ctx[1]` is
-    // the origin block, and `out` holds the one sample a single-point
-    // lattice writes.
-    let ctx: [*const f32; 2] = [core::ptr::null(), origin.as_ptr()];
+    let mut block = [0.0f32; 2];
+    if let Some(s) = jit.x_slot {
+        block[s] = x;
+    }
+    if let Some(s) = jit.y_slot {
+        block[s] = y;
+    }
     unsafe {
-        jit.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
+        jit.code.call_tables(
+            crate::codegen::emit::CallContext {
+                tables: core::ptr::null(),
+                uniforms: block.as_ptr(),
+            },
+            out.as_mut_ptr(),
+            1,
+        );
     }
     out[0]
 }
 
-fn eval_points(jit: &crate::codegen::emit::CompiledKernel, inputs: &[(f32, f32)]) -> Vec<f32> {
+fn eval_points(jit: &PointJit, inputs: &[(f32, f32)]) -> Vec<f32> {
     inputs.iter().map(|&(x, y)| eval_point(jit, x, y)).collect()
 }
 
 fn check(name: &str, k: &Kernel, inputs: &[f32], reference: impl Fn(f32) -> f32) {
-    let jit = jit_cache::compile(k, crate::ir::LatticeShape::POINT)
-        .unwrap_or_else(|e| panic!("{name}: kernel failed to compile on this backend: {e}"))
-        .kernel;
+    let jit = PointJit::compile(k)
+        .unwrap_or_else(|e| panic!("{name}: kernel failed to compile on this backend: {e}"));
     for &x in inputs {
         let got = eval_point(&jit, x, 0.0);
         let want = reference(x);
@@ -86,9 +142,7 @@ fn assert_tiers_agree_binary(
     op: crate::ir::OpKind,
     agree: impl Fn(f32, f32) -> bool,
 ) {
-    let jit = jit_cache::compile(k, crate::ir::LatticeShape::POINT)
-        .unwrap_or_else(|e| panic!("{name}: {e}"))
-        .kernel;
+    let jit = PointJit::compile(k).unwrap_or_else(|e| panic!("{name}: {e}"));
     let nan = f32::NAN;
     let inputs: Vec<(f32, f32)> = [
         (1.0f32, nan),
@@ -203,9 +257,7 @@ fn a_folded_mask_blends_like_a_computed_one() {
         .gt(&Kernel::constant(0.0))
         .and(&folded)
         .select(Kernel::constant(7.0), Kernel::constant(9.0));
-    let jit = jit_cache::compile(&k, crate::ir::LatticeShape::POINT)
-        .expect("mask kernel compiles")
-        .kernel;
+    let jit = PointJit::compile(&k).expect("mask kernel compiles");
 
     assert_eq!(
         eval_point(&jit, 1.0, 0.0),
@@ -223,9 +275,7 @@ fn a_folded_mask_blends_like_a_computed_one() {
 fn round_ties_to_even_and_keeps_the_sign_of_zero_on_every_tier() {
     use crate::ir::OpKind;
     let rounded = Kernel::x().round();
-    let jit = jit_cache::compile(&rounded, crate::ir::LatticeShape::POINT)
-        .expect("round compiles")
-        .kernel;
+    let jit = PointJit::compile(&rounded).expect("round compiles");
     // Ties included: every tier's instruction rounds them to even
     // (`vroundps` imm 0x00, `FRINTN`), so the answer is written here and not
     // only compared with the folder, and the folder may fold them.
@@ -452,10 +502,10 @@ fn a_shift_count_that_aliases_to_zero_is_still_refused() {
 /// at all.
 #[test]
 fn a_negative_zero_shift_count_is_the_count_zero() {
-    use crate::ir::{LatticeShape, OpKind};
+    use crate::ir::OpKind;
 
     let lanes = [1.0f32, -2.5, f32::from_bits(0xDEAD_BEEF), f32::MAX];
-    let assert_unmoved = |route: &str, op: OpKind, jit: &crate::codegen::emit::CompiledKernel| {
+    let assert_unmoved = |route: &str, op: OpKind, jit: &PointJit| {
         for x in lanes {
             let got = eval_point(jit, x, 0.0);
             let oracle = op
@@ -476,21 +526,16 @@ fn a_negative_zero_shift_count_is_the_count_zero() {
 
     for op in [OpKind::Shl, OpKind::Shr] {
         let (a, root) = shift_of_x(op, -0.0);
-        let emitted = crate::codegen::pipeline::compile(&a, root, LatticeShape::POINT)
-            .expect("a count of -0.0 compiles")
-            .code;
+        let emitted = PointJit::compile_raw(&a, root).expect("a count of -0.0 compiles");
         assert_unmoved("emit::compile", op, &emitted);
 
-        let optimized = jit_cache::compile(&Kernel::from_parts(a, root), LatticeShape::POINT)
-            .expect("a count of -0.0 compiles")
-            .kernel;
+        let optimized =
+            PointJit::compile(&Kernel::from_parts(a, root)).expect("a count of -0.0 compiles");
         assert_unmoved("jit_cache::compile", op, &optimized);
     }
 
     let (a, root) = shift_of_x(OpKind::Shl, 1.0);
-    let by_one = crate::codegen::pipeline::compile(&a, root, LatticeShape::POINT)
-        .expect("a count of 1 compiles")
-        .code;
+    let by_one = PointJit::compile_raw(&a, root).expect("a count of 1 compiles");
     assert_eq!(
         eval_point(&by_one, 1.0, 0.0).to_bits(),
         1.0f32.to_bits() << 1,
@@ -587,9 +632,8 @@ const EXP_REL_TOL: f32 = 2e-4;
 
 /// Compile `k` once at a point lattice and evaluate it at each `x`.
 fn eval_at(name: &str, k: &Kernel, xs: &[f32]) -> Vec<f32> {
-    let jit = jit_cache::compile(k, crate::ir::LatticeShape::POINT)
-        .unwrap_or_else(|e| panic!("{name}: kernel failed to compile on this backend: {e}"))
-        .kernel;
+    let jit = PointJit::compile(k)
+        .unwrap_or_else(|e| panic!("{name}: kernel failed to compile on this backend: {e}"));
     xs.iter().map(|&x| eval_point(&jit, x, 0.0)).collect()
 }
 
@@ -754,7 +798,7 @@ const EDGES: [f32; 12] = [
 ];
 
 /// `op(X, Y)` as a kernel of its own: one op the optimizer can only keep.
-fn binary_kernel(op: crate::ir::OpKind) -> std::sync::Arc<crate::codegen::emit::CompiledKernel> {
+fn binary_kernel(op: crate::ir::OpKind) -> PointJit {
     let mut arena = ExprArena::new();
     let x = arena.push_var(0);
     let y = arena.push_var(1);
@@ -762,10 +806,8 @@ fn binary_kernel(op: crate::ir::OpKind) -> std::sync::Arc<crate::codegen::emit::
     point(&Kernel::from_parts(arena, root))
 }
 
-fn point(k: &Kernel) -> std::sync::Arc<crate::codegen::emit::CompiledKernel> {
-    jit_cache::compile(k, crate::ir::LatticeShape::POINT)
-        .expect("kernel compiles")
-        .kernel
+fn point(k: &Kernel) -> PointJit {
+    PointJit::compile(k).expect("kernel compiles")
 }
 
 /// The fused op against its meaning run one primitive at a time, each step a

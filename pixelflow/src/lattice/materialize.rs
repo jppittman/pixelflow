@@ -820,9 +820,14 @@ mod tests {
         assert!(alloc::sync::Arc::ptr_eq(&a.kernel, &b.kernel));
         let first = crate::Manifold::compile(&identity, grid);
         let second = crate::Manifold::compile(&scaled, grid);
-        assert_eq!(first.eval_at(3.5, 2.5), 23.5);
-        assert_eq!(second.eval_at(3.5, 2.5), 17.);
-        assert_eq!(first.eval_at(3.5, 2.5), 23.5);
+        let mut out1 = vec![0.; 21 * 18];
+        let mut out2 = vec![0.; 21 * 18];
+        first.collapse_rows(PlaneRegion::new(21, 18), &mut out1, 21);
+        second.collapse_rows(PlaneRegion::new(21, 18), &mut out2, 21);
+        assert_eq!(out1[2 * 21 + 3], 19.0);
+        assert_eq!(out2[2 * 21 + 3], 14.0);
+        first.collapse_rows(PlaneRegion::new(21, 18), &mut out1, 21);
+        assert_eq!(out1[2 * 21 + 3], 19.0);
     }
 
     fn expensive(input: Kernel) -> Kernel {
@@ -839,7 +844,7 @@ mod tests {
         let m = crate::Manifold::compile(&fixed, [1, 1]);
         let mut args = m.block();
         args.set(a, 5.).expect("bind varying input");
-        assert_eq!(m.with_uniforms(&args).eval_at(0., 0.), 3.);
+        assert_eq!(m.with_uniforms(&args).eval(), 3.);
     }
 
     #[test]
@@ -860,7 +865,11 @@ mod tests {
         let mut args = program.block();
         args.set_declared([8.])
             .expect("preserve the scene arguments");
-        assert_eq!(program.with_uniforms(&args).eval_at(2., 0.), 2.);
+        let mut out = [0.; 6];
+        program
+            .with_uniforms(&args)
+            .collapse_rows(PlaneRegion::new(2, 3), &mut out, 2);
+        assert_eq!(out[1], 1.);
     }
 
     #[test]
@@ -887,7 +896,11 @@ mod tests {
         let program = crate::Manifold::compile(&frame, [5, 3]);
         let mut args = program.block();
         args.set(a, 6.).expect("bind live input from a reference");
-        assert_eq!(program.with_uniforms(&args).eval_at(1., 2.), 40.);
+        let mut out = [0.; 15];
+        program
+            .with_uniforms(&args)
+            .collapse_rows(PlaneRegion::new(5, 3), &mut out, 5);
+        assert_eq!(out[2 * 5 + 1], 40.);
     }
 
     #[test]
@@ -943,7 +956,7 @@ mod tests {
         let eager = plan.pixel_program(size);
         let lattice = Lattice::new(size);
         let programs = [
-            lattice.compile(&f),
+            lattice.compile_pixels(&f),
             lattice.compile(&eager),
             lattice.compile(&open).with_cache(&cache),
         ];
@@ -952,11 +965,9 @@ mod tests {
                 let mut block = program.block();
                 block.set(t, value).unwrap();
                 let mut out = vec![0.; 37 * 43];
-                program.with_uniforms(&block).collapse_rows(
-                    PlaneRegion::rows(37, 0, 43),
-                    &mut out,
-                    37,
-                );
+                program
+                    .with_uniforms(&block)
+                    .collapse_rows(PlaneRegion::new(37, 43), &mut out, 37);
                 out
             });
             for (a, (b, c)) in reference.into_iter().zip(baked.into_iter().zip(deferred)) {
@@ -1061,8 +1072,8 @@ mod tests {
         );
         let lattice = Lattice::new(size);
         let programs = [
-            lattice.compile(&field),
-            lattice.compile(&open).with_cache(&cache),
+            lattice.compile_pixels(&field),
+            lattice.compile_pixels(&open).with_cache(&cache),
         ];
         for v in [0., 4., -2.] {
             let [a, b] = programs.each_ref().map(|p| {
@@ -1070,7 +1081,7 @@ mod tests {
                 args.set(t, v).unwrap();
                 let mut out = vec![0.; 64 * 32];
                 p.with_uniforms(&args)
-                    .collapse_rows(PlaneRegion::rows(64, 0, 32), &mut out, 64);
+                    .collapse_rows(PlaneRegion::new(64, 32), &mut out, 64);
                 out
             });
             assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5));
@@ -1356,18 +1367,25 @@ mod tests {
         let cached = plan.pixel_program(extent);
         assert_eq!(cached.linked().buffers().len(), 2);
         let lattice = Lattice::new(extent);
-        let render = |k: &Kernel, t: f32| {
-            let program = lattice.compile(k);
+        let render = |k: &Kernel, centered: bool, t: f32| {
+            let program = if centered {
+                lattice.compile_pixels(k)
+            } else {
+                lattice.compile(k)
+            };
             let mut block = program.block();
             block.set(u, t).expect("live uniform");
             let mut out = [0.; 51];
             program
                 .with_uniforms(&block)
-                .collapse_rows(PlaneRegion::rows(17, 0, 3), &mut out, 17);
+                .collapse_rows(PlaneRegion::new(17, 3), &mut out, 17);
             out
         };
         for t in [-1., 2.] {
-            for (a, b) in render(&field, t).into_iter().zip(render(&cached, t)) {
+            for (a, b) in render(&field, true, t)
+                .into_iter()
+                .zip(render(&cached, false, t))
+            {
                 assert!((a - b).abs() < 1e-5, "{a} vs {b}");
             }
         }
@@ -1387,18 +1405,25 @@ mod tests {
         assert_eq!(plan.selected(EXTENT).len(), 1, "the sky is cached");
         let cached = plan.pixel_program(EXTENT);
         let lattice = Lattice::new(EXTENT);
-        let render = |k: &Kernel, t: f32| {
-            let program = lattice.compile(k);
+        let render = |k: &Kernel, centered: bool, t: f32| {
+            let program = if centered {
+                lattice.compile_pixels(k)
+            } else {
+                lattice.compile(k)
+            };
             let mut block = program.block();
             block.set(u, t).expect("live uniform");
             let mut out = [0.; 51];
             program
                 .with_uniforms(&block)
-                .collapse_rows(PlaneRegion::rows(17, 0, 3), &mut out, 17);
+                .collapse_rows(PlaneRegion::new(17, 3), &mut out, 17);
             out
         };
         for t in [-1., 2.] {
-            for (a, b) in render(&field, t).into_iter().zip(render(&cached, t)) {
+            for (a, b) in render(&field, true, t)
+                .into_iter()
+                .zip(render(&cached, false, t))
+            {
                 assert!((a - b).abs() < 1e-5, "{a} vs {b}");
             }
         }
@@ -1411,7 +1436,7 @@ mod tests {
         let cache = decisions.prepare_shared();
         assert_eq!(cache.resident(), 0);
         let program = crate::Manifold::compile(&open, extent).with_cache(&cache);
-        let result = program.eval_at(1.5, 1.5);
+        let result = program.eval();
         assert!(result.is_finite());
         assert_eq!(cache.resident(), 1);
         assert_eq!(decisions.prepare_shared().resident(), 1);

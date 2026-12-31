@@ -837,6 +837,7 @@ fn lanes() -> usize {
 pub struct BenchProgram {
     image: CompileResult,
     uniforms: Vec<f32>,
+    has_origin: bool,
     shape: LatticeShape,
     ops: usize,
 }
@@ -852,9 +853,21 @@ impl BenchProgram {
         root: ExprId,
         shape: LatticeShape,
     ) -> Result<Self, BenchError> {
-        Self::prepare_lattice(arena.term(root), shape, || {
-            FrameImages::new(None).profile_extracted(arena.term(root), shape)
-        })
+        let mut shifted = arena.clone();
+        let ux = shifted.declare_uniform(crate::ir::Uniform::new(0.0).decl());
+        let uy = shifted.declare_uniform(crate::ir::Uniform::new(0.0).decl());
+        let x0 = shifted.push_var(0);
+        let y0 = shifted.push_var(1);
+        let ox = shifted.push_uniform(ux);
+        let oy = shifted.push_uniform(uy);
+        let sx = shifted.push_binary(crate::ir::OpKind::Add, x0, ox);
+        let sy = shifted.push_binary(crate::ir::OpKind::Add, y0, oy);
+        let sroot = shifted.substitute_vars_with(root, &[(0, sx), (1, sy)]);
+        let mut program = Self::prepare_lattice(shifted.term(sroot), shape, || {
+            FrameImages::new(None).profile_extracted(shifted.term(sroot), shape)
+        })?;
+        program.has_origin = true;
+        Ok(program)
     }
 
     fn prepare_lattice(
@@ -872,6 +885,7 @@ impl BenchProgram {
         Ok(Self {
             image,
             uniforms: uniforms.to_vec(),
+            has_origin: false,
             shape,
             ops: term_op_count(term),
         })
@@ -888,11 +902,38 @@ impl BenchProgram {
     #[inline(always)]
     pub fn call_at(&self, origin: &[f32; 2], out: &mut [f32]) {
         assert_eq!(out.len(), self.pixels(), "wrong benchmark output extent");
-        let ctx = [self.uniforms.as_ptr(), origin.as_ptr()];
         let width = self.shape.extent()[0] as usize;
-        // SAFETY: preparation rejects external buffers and owns all uniform
-        // values. Checked storage covers every row at this scalar pitch.
-        unsafe { self.image.code.call(ctx.as_ptr(), out.as_mut_ptr(), width) }
+        if !self.has_origin {
+            let ctx = [self.uniforms.as_ptr()];
+            // SAFETY: preparation rejects external buffers and owns all uniform
+            // values. Checked storage covers every row at `width`.
+            unsafe { self.image.code.call(ctx.as_ptr(), out.as_mut_ptr(), width) }
+            return;
+        }
+        let n = self.uniforms.len();
+        if n == 2 {
+            let ctx = [origin.as_ptr()];
+            // SAFETY: preparation rejects external buffers and appends only the
+            // two origin uniforms. Checked storage covers every row at `width`.
+            unsafe { self.image.code.call(ctx.as_ptr(), out.as_mut_ptr(), width) }
+            return;
+        }
+        if n <= 32 {
+            let mut stack = [0.0f32; 32];
+            stack[..n - 2].copy_from_slice(&self.uniforms[..n - 2]);
+            stack[n - 2] = origin[0];
+            stack[n - 1] = origin[1];
+            let ctx = [stack.as_ptr()];
+            // SAFETY: `stack[..n]` holds every uniform followed by `(ox, oy)`.
+            unsafe { self.image.code.call(ctx.as_ptr(), out.as_mut_ptr(), width) }
+        } else {
+            let mut buf = self.uniforms.clone();
+            buf[n - 2] = origin[0];
+            buf[n - 1] = origin[1];
+            let ctx = [buf.as_ptr()];
+            // SAFETY: `buf` holds every uniform followed by `(ox, oy)`.
+            unsafe { self.image.code.call(ctx.as_ptr(), out.as_mut_ptr(), width) }
+        }
     }
 }
 

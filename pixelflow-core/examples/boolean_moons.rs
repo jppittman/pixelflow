@@ -36,7 +36,7 @@ fn run<const LEN: usize>(m: &Manifold, inputs: &[DiscreteArgument], width: usize
     assert_eq!(LEN % width, 0);
     let mut result = [0; LEN];
     m.with_inputs(inputs).collapse_int_rows(
-        PlaneRegion::rows(width, 0, LEN / width),
+        PlaneRegion::new(width, LEN / width),
         &mut result,
         width,
     );

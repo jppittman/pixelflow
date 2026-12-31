@@ -10,17 +10,32 @@ use crate::ir::Uniform;
 use crate::ir::arena::{UniformDecl, UniformIdentity};
 use alloc::{sync::Arc, vec::Vec};
 
+const INLINE: usize = 8;
+
+#[derive(Clone, Debug)]
+struct HeapBindings {
+    values: Vec<f32>,
+    open: Vec<bool>,
+    remaining: usize,
+}
+
+#[derive(Clone, Debug)]
+enum Storage {
+    Inline {
+        len: u8,
+        open: u8,
+        data: [f32; INLINE],
+    },
+    Heap(Arc<HeapBindings>),
+}
+
 /// One value per argument of a linked program, in block order.
 #[derive(Clone, Debug)]
 pub struct Bindings {
-    values: Vec<f32>,
+    storage: Storage,
     /// Which argument each slot is. Shared, so that a copy of a block copies
     /// its values and no more.
     arguments: Arc<[UniformIdentity]>,
-    /// Which slots are open, and how many. What `values` holds at an open slot
-    /// is never handed out. Empty once none is open.
-    open: Vec<bool>,
-    remaining: usize,
 }
 
 impl Bindings {
@@ -32,22 +47,62 @@ impl Bindings {
     /// Panics when a declaration carries a value its argument does not take.
     #[must_use]
     pub fn new(decls: &[UniformDecl]) -> Self {
-        let remaining = decls.iter().filter(|d| d.default.is_none()).count();
-        Self {
-            values: decls
+        let storage = if decls.len() <= INLINE {
+            let mut data = [0.0; INLINE];
+            let mut open = 0u8;
+            for (i, d) in decls.iter().enumerate() {
+                match d.default.map(|value| d.id.admit(value)) {
+                    None => {
+                        data[i] = f32::NAN;
+                        open |= 1u8 << i;
+                    }
+                    Some(Ok(value)) => data[i] = value,
+                    Some(Err(refused)) => panic!("{refused}"),
+                }
+            }
+            Storage::Inline {
+                len: decls.len() as u8,
+                open,
+                data,
+            }
+        } else {
+            let remaining = decls.iter().filter(|d| d.default.is_none()).count();
+            let values = decls
                 .iter()
                 .map(|d| match d.default.map(|value| d.id.admit(value)) {
                     None => f32::NAN,
                     Some(Ok(value)) => value,
                     Some(Err(refused)) => panic!("{refused}"),
                 })
-                .collect(),
-            arguments: decls.iter().map(|d| d.id).collect(),
-            open: match remaining {
+                .collect();
+            let open = match remaining {
                 0 => Vec::new(),
                 _ => decls.iter().map(|d| d.default.is_none()).collect(),
-            },
-            remaining,
+            };
+            Storage::Heap(Arc::new(HeapBindings {
+                values,
+                open,
+                remaining,
+            }))
+        };
+        Self {
+            storage,
+            arguments: decls.iter().map(|d| d.id).collect(),
+        }
+    }
+
+    /// A writable copy whose heap storage (when larger than the inline limit)
+    /// is uniquely owned, so the first write updates it in place. Small blocks
+    /// are copied inline with no heap allocation.
+    #[must_use]
+    pub fn detached(&self) -> Self {
+        let storage = match &self.storage {
+            Storage::Inline { .. } => self.storage.clone(),
+            Storage::Heap(heap) => Storage::Heap(Arc::new(heap.as_ref().clone())),
+        };
+        Self {
+            storage,
+            arguments: Arc::clone(&self.arguments),
         }
     }
 
@@ -62,11 +117,21 @@ impl Bindings {
     ///
     /// Panics if the program has no such slot.
     pub fn set(&mut self, slot: usize, value: f32) -> Result<(), Inadmissible> {
-        self.values[slot] = self.arguments[slot].admit(value)?;
-        if self.remaining > 0 && core::mem::take(&mut self.open[slot]) {
-            self.remaining -= 1;
-            if self.remaining == 0 {
-                self.open = Vec::new();
+        let admitted = self.arguments[slot].admit(value)?;
+        match &mut self.storage {
+            Storage::Inline { open, data, .. } => {
+                data[slot] = admitted;
+                *open &= !(1u8 << slot);
+            }
+            Storage::Heap(heap) => {
+                let h = Arc::make_mut(heap);
+                h.values[slot] = admitted;
+                if h.remaining > 0 && core::mem::take(&mut h.open[slot]) {
+                    h.remaining -= 1;
+                    if h.remaining == 0 {
+                        h.open = Vec::new();
+                    }
+                }
             }
         }
         Ok(())
@@ -79,10 +144,18 @@ impl Bindings {
     /// Panics if the program has no such slot.
     #[must_use]
     pub fn get(&self, slot: usize) -> Option<f32> {
-        let value = self.values[slot];
-        match self.open.get(slot) {
-            Some(true) => None,
-            _ => Some(value),
+        match &self.storage {
+            Storage::Inline { open, data, .. } => {
+                let value = data[slot];
+                ((open & (1u8 << slot)) == 0).then_some(value)
+            }
+            Storage::Heap(h) => {
+                let value = h.values[slot];
+                match h.open.get(slot) {
+                    Some(true) => None,
+                    _ => Some(value),
+                }
+            }
         }
     }
 
@@ -92,13 +165,24 @@ impl Bindings {
     ///
     /// [`OpenArguments`] while any argument has no value.
     pub fn values(&self) -> Result<&[f32], OpenArguments> {
-        if self.remaining == 0 {
-            return Ok(&self.values);
+        match &self.storage {
+            Storage::Inline { len, open: 0, data } => Ok(&data[..usize::from(*len)]),
+            Storage::Inline { open, .. } => Err(OpenArguments(
+                self.arguments
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, id)| ((open & (1u8 << i)) != 0).then_some(*id))
+                    .collect(),
+            )),
+            Storage::Heap(h) if h.remaining == 0 => Ok(&h.values),
+            Storage::Heap(h) => Err(OpenArguments(
+                self.arguments
+                    .iter()
+                    .zip(&h.open)
+                    .filter_map(|(id, is_open)| is_open.then_some(*id))
+                    .collect(),
+            )),
         }
-        let open = self.arguments.iter().zip(&self.open);
-        Err(OpenArguments(
-            open.filter(|(_, open)| **open).map(|(id, _)| *id).collect(),
-        ))
     }
 
     /// This block with each slot at the value `from` holds for the same
@@ -119,24 +203,42 @@ impl Bindings {
                 .eq(slots.iter().map(|&slot| &from.arguments[slot])),
             "a block filled with another's arguments"
         );
+        let storage = if slots.len() <= INLINE {
+            let mut data = [0.0; INLINE];
+            for (dst, &slot) in data.iter_mut().zip(slots) {
+                *dst = values[slot];
+            }
+            Storage::Inline {
+                len: slots.len() as u8,
+                open: 0,
+                data,
+            }
+        } else {
+            Storage::Heap(Arc::new(HeapBindings {
+                values: slots.iter().map(|&slot| values[slot]).collect(),
+                open: Vec::new(),
+                remaining: 0,
+            }))
+        };
         Ok(Self {
-            values: slots.iter().map(|&slot| values[slot]).collect(),
+            storage,
             arguments: Arc::clone(&self.arguments),
-            open: Vec::new(),
-            remaining: 0,
         })
     }
 
     /// How many arguments the program reads.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.values.len()
+        match &self.storage {
+            Storage::Inline { len, .. } => usize::from(*len),
+            Storage::Heap(h) => h.values.len(),
+        }
     }
 
     /// Whether the program reads no arguments.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
+        self.len() == 0
     }
 }
 

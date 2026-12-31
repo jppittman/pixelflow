@@ -130,11 +130,17 @@ pub(super) fn obtain(
                 && plane.extent == grid
                 // Page offsets can agree at build time and diverge later.
                 // A scheduled exact plane must retain its own argument identities.
-                && (source != Source::Rows
-                    || schedule.is_none()
-                    || plane.source.codes.source.kernel().link_signature().expanded.uniforms
-                        == body.link_signature().expanded.uniforms)
-                && matches(plane.source.codes.source.kernel(), body, grid, model)
+                && {
+                    let prior = plane
+                        .body
+                        .as_ref()
+                        .unwrap_or_else(|| plane.source.codes.source.kernel());
+                    (source != Source::Rows
+                        || schedule.is_none()
+                        || prior.link_signature().expanded.uniforms
+                            == body.link_signature().expanded.uniforms)
+                        && matches(prior, body, grid, model)
+                }
             {
                 let found = recent.remove(idx).expect("matched entry is in the index");
                 recent.push_back(found);

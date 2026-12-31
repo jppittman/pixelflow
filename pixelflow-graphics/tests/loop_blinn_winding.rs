@@ -617,14 +617,12 @@ fn is_exactly_zero_outside_its_support(band: RangeInclusive<char>, size: f32) {
         if glyph.support.is_empty() {
             continue;
         }
-        // `Lattice::eval_at` binds nothing, so — unlike before S1a — it
-        // cannot serve this kernel's winding table; bind it explicitly.
-        let bound = pixelflow_core::Manifold::compile(&glyph.kernel(), [1, 1]);
+        let k = glyph.kernel();
         assert_zero(
             &format!("{ch:?}@{size}"),
             glyph.support.bounds(),
             &probes_outside(glyph.support),
-            |[x, y]| bound.eval_at(x, y),
+            |[x, y]| pixelflow_core::Lattice::eval_at(&k, x, y),
         );
     }
 }
@@ -637,12 +635,12 @@ fn a_glyph_is_exactly_zero_outside_its_support() {
         for size in [12.0f32, 20.0] {
             let id = font.cmap_lookup(ch).expect("glyph");
             let glyph = font.glyph_scaled_by_id(id, size).expect("glyph");
-            let bound = pixelflow_core::Manifold::compile(&glyph.kernel(), [1, 1]);
+            let k = glyph.kernel();
             assert_zero(
                 &format!("{ch:?}@{size}"),
                 glyph.support.bounds(),
                 &probes_outside(glyph.support),
-                |[x, y]| bound.eval_at(x, y),
+                |[x, y]| pixelflow_core::Lattice::eval_at(&k, x, y),
             );
         }
     }

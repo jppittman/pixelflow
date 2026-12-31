@@ -7,12 +7,9 @@ use crate::codegen::jit_cache::FrameImages;
 use crate::ir::arena::{BufferDecl, BufferIdentity, ExprArena, ExprId};
 use crate::ir::{Kernel, LatticeShape, Lit, Monoid, OpKind, Uniform};
 
-fn eval_point(jit: &CompiledKernel, x: f32, y: f32, block: &[f32]) -> f32 {
+fn eval_point(jit: &CompiledKernel, block: &[f32]) -> f32 {
     let mut out = [0.0f32; 1];
-    let origin = [x, y];
-    let ctx: [*const f32; 2] = [block.as_ptr(), origin.as_ptr()];
-    // SAFETY: `ctx[0]` is the uniform block, `ctx[1]` is the origin block,
-    // and `out` holds one sample for `LatticeShape::POINT`.
+    let ctx: [*const f32; 1] = [block.as_ptr()];
     unsafe {
         jit.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
     }
@@ -22,7 +19,6 @@ fn eval_point(jit: &CompiledKernel, x: f32, y: f32, block: &[f32]) -> f32 {
 fn eval_grid(
     jit: &CompiledKernel,
     extent: [usize; 2],
-    origin: [f32; 2],
     buffers: &[&[f32]],
     uniforms: &[f32],
 ) -> Vec<f32> {
@@ -30,9 +26,6 @@ fn eval_grid(
     let mut out = vec![f32::NAN; w * h];
     let mut ctx: Vec<*const f32> = buffers.iter().map(|b| b.as_ptr()).collect();
     ctx.push(uniforms.as_ptr());
-    ctx.push(origin.as_ptr());
-    // SAFETY: `ctx` matches the compiled kernel's buffer/uniform/origin directory
-    // and `out` has `w * h` elements with pitch `w`.
     unsafe {
         jit.call(ctx.as_ptr(), out.as_mut_ptr(), w);
     }
@@ -80,10 +73,10 @@ fn neg_mul_add_rounds_once_unspilled_and_spilled() {
         Some(Lit::Real(fused_neg(A, B, C)))
     );
 
-    // 1. Unspilled `NegMulAdd(X, Y, U)`.
+    // 1. Unspilled `NegMulAdd(U0, U1, U2)`.
     let mut a = ExprArena::new();
-    let x = a.push_var(0);
-    let y = a.push_var(1);
+    let x = arg_leaf(&mut a);
+    let y = arg_leaf(&mut a);
     let z = arg_leaf(&mut a);
     let root = a.push_ternary(OpKind::NegMulAdd, x, y, z);
 
@@ -92,7 +85,7 @@ fn neg_mul_add_rounds_once_unspilled_and_spilled() {
         .expect("compile unspilled NegMulAdd");
     assert_bits(
         "unspilled NegMulAdd",
-        eval_point(&result.code, A, B, &[C]),
+        eval_point(&result.code, &[A, B, C]),
         fused_neg(A, B, C),
     );
 
@@ -105,8 +98,8 @@ fn neg_mul_add_rounds_once_unspilled_and_spilled() {
     }
 
     let mut a = ExprArena::new();
-    let x = a.push_var(0);
-    let y = a.push_var(1);
+    let x = arg_leaf(&mut a);
+    let y = arg_leaf(&mut a);
     let z = arg_leaf(&mut a);
     let w = arg_leaf(&mut a);
     let ma = a.push_binary(OpKind::Add, x, x);
@@ -132,18 +125,30 @@ fn neg_mul_add_rounds_once_unspilled_and_spilled() {
         .expect("compile spilled NegMulAdd");
     assert_bits(
         "spilled NegMulAdd",
-        eval_point(&result.code, HALF_A, HALF_B, &[C, 0.0]),
+        eval_point(&result.code, &[HALF_A, HALF_B, C, 0.0]),
         fused_neg(A, B, C),
     );
 }
 
 #[test]
 fn neg_fma_fusion_compiles_sub_mul_to_single_rounding_jit() {
+    let ux = Uniform::new(0.0);
+    let uy = Uniform::new(0.0);
     let u = Uniform::new(0.0);
-    let k = u.kernel().sub(&Kernel::x().mul(&Kernel::y()));
+    let k = u.kernel().sub(&ux.kernel().mul(&uy.kernel()));
     let compiled =
         crate::codegen::jit_cache::compile(&k, LatticeShape::POINT).expect("compile c - x * y");
-    let got = eval_point(&compiled.kernel, A, B, &[C]);
+    let mut block = [0.0f32; 3];
+    for (slot, d) in compiled.uniforms.iter().enumerate() {
+        if d.id == ux.identity() {
+            block[slot] = A;
+        } else if d.id == uy.identity() {
+            block[slot] = B;
+        } else if d.id == u.identity() {
+            block[slot] = C;
+        }
+    }
+    let got = eval_point(&compiled.kernel, &block);
     assert_bits("NegFmaFusion end-to-end", got, fused_neg(A, B, C));
 }
 
@@ -171,7 +176,7 @@ fn mixed_polarity_demand_union_executes_bitornot_bit_exact() {
     let result = FrameImages::new(None)
         .profile_extracted(a.term(root), LatticeShape::new([19, 1]))
         .expect("compile BitOrNot demand union");
-    let out = eval_grid(&result.code, [19, 1], [0.0, 0.0], &[&table], &[]);
+    let out = eval_grid(&result.code, [19, 1], &[&table], &[]);
     for col in 0..19 {
         let xf = col as f32;
         let want = if xf < 4.0 || xf >= 10.0 {
@@ -198,7 +203,7 @@ fn product_fold_false_arm_executes_bitandnot_bit_exact() {
     let extent = [16usize, 2];
     let compiled = crate::codegen::jit_cache::compile(&k, LatticeShape::new([16, 2]))
         .expect("compile product fold with nested false arms");
-    let out = eval_grid(&compiled.kernel, extent, [0.0, 0.0], &[], &[]);
+    let out = eval_grid(&compiled.kernel, extent, &[], &[]);
     for row in 0..2 {
         for col in 0..16 {
             let x = col as f32;
@@ -236,7 +241,11 @@ fn gather_boundary_clamping_and_fractional_origin_remain_sound() {
     });
     let x = a.push_var(0);
     let y = a.push_var(1);
-    let root = a.push_gather(buf, x, y);
+    let ox = arg_leaf(&mut a);
+    let oy = arg_leaf(&mut a);
+    let sx = a.push_binary(OpKind::Add, x, ox);
+    let sy = a.push_binary(OpKind::Add, y, oy);
+    let root = a.push_gather(buf, sx, sy);
 
     let result = FrameImages::new(None)
         .profile_extracted(a.term(root), LatticeShape::new([10, 3]))
@@ -248,7 +257,7 @@ fn gather_boundary_clamping_and_fractional_origin_remain_sound() {
         [5.0, 1.0],
         [0.0, 0.0],
     ] {
-        let out = eval_grid(&result.code, [10, 3], origin, &[&table], &[]);
+        let out = eval_grid(&result.code, [10, 3], &[&table], &origin);
         for row in 0..3 {
             for col in 0..10 {
                 let xf = origin[0] + col as f32;

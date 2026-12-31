@@ -140,7 +140,7 @@ fn a_named_fold_can_share_a_field_with_a_precision_choice() {
     for (i, &got) in baked.buffer().iter().enumerate() {
         let x = (i % WIDTH) as f32;
         let y = (i / WIDTH) as f32;
-        let want = direct.eval_at(x, y);
+        let want = Lattice::eval_at(&field, x, y);
         assert!((got - want).abs() < 0.001, "{got} vs {want}");
     }
 }

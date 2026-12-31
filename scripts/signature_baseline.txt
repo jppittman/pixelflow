@@ -207,14 +207,9 @@ pixelflow/src/ir/passes.rs push_deriv_children arguments
 pixelflow/src/ir/passes.rs try_rebuild_roots arguments
 pixelflow/src/ir/passes.rs walk arguments
 pixelflow/src/lattice/cell_grid.rs collapse_channel_rows arguments
-pixelflow/src/lattice/manifold.rs at_index arguments
-pixelflow/src/lattice/manifold.rs at_index like
 pixelflow/src/lattice/manifold.rs check arguments
 pixelflow/src/lattice/manifold.rs from_entries arguments
-pixelflow/src/lattice/manifold.rs pixels arguments
-pixelflow/src/lattice/manifold.rs pixels like
 pixelflow/src/lattice/manifold.rs regions_with arguments
-pixelflow/src/lattice/manifold.rs rows like
 pixelflow/src/lattice/manifold/cache/resident.rs matches arguments
 pixelflow/src/lattice/manifold/cache/resident.rs obtain arguments
 pixelflow/src/lattice/materialize.rs repeated arguments

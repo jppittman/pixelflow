@@ -368,12 +368,10 @@ fn guide_ramps_preserve_trace_states_and_saturated_edges() {
             let trace_value = step as f32 / 800.0;
             args.set(trace, trace_value).unwrap();
             let expected = (trace_value + offset as f32).clamp(0.0, 1.0);
-            for point in [[0., 0.], [2.5, 1.25]] {
-                let actual = ramp.with_uniforms(&args).eval_at(point[0], point[1]);
-                assert!((actual - expected).abs() <= 1.0 / 510.0);
-                if trace_value.abs() >= 1.0 || trace_value == 0.0 {
-                    assert_eq!(actual.to_bits(), expected.to_bits());
-                }
+            let actual = ramp.with_uniforms(&args).eval();
+            assert!((actual - expected).abs() <= 1.0 / 510.0);
+            if trace_value.abs() >= 1.0 || trace_value == 0.0 {
+                assert_eq!(actual.to_bits(), expected.to_bits());
             }
         }
     }

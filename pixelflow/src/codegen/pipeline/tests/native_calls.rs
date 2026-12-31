@@ -155,17 +155,16 @@ fn aot_and_jit_keep_batch_calls_over_updated_captures() {
     let link = jit_cache::compile(&caller, shape).unwrap();
     for gain in [5.0_f32, -13.0] {
         let block = [gain];
-        let origin = [3.0_f32, 6.0];
-        let ctx = [block.as_ptr(), origin.as_ptr()];
+        let ctx = [block.as_ptr()];
         let mut result = [0_f32; 32];
         assert_eq!(link.uniforms, [k.decl()]);
         assert!(link.buffers.is_empty());
-        // SAFETY: context and output match the checked two-slot ABI.
+        // SAFETY: context and output match the checked ABI.
         unsafe {
             link.kernel.call(ctx.as_ptr(), result.as_mut_ptr(), 16);
         }
         for (i, v) in result.into_iter().enumerate() {
-            let expected = 2016.0 * (7 + i / 16) as f32 + 64.0 * gain + (3 + i % 16) as f32;
+            let expected = 2016.0 * (1 + i / 16) as f32 + 64.0 * gain + (i % 16) as f32;
             assert_eq!(v, expected);
         }
     }
@@ -240,7 +239,7 @@ fn batch_calls_preserve_inputs_lanes_and_the_caller() {
             target,
             model: target.search_model(),
         }
-        .machine(arena.term(r), shape.into(), None)
+        .machine(arena.term(r), shape, None)
         .unwrap();
         assert!(
             image.code.len() > 4096,
@@ -252,16 +251,17 @@ fn batch_calls_preserve_inputs_lanes_and_the_caller() {
     }
     let code = jit_cache::compile(&caller, shape).unwrap().kernel;
     let reference = compile_term(flat.term(), shape).unwrap().code;
-    for origin in [[0.25_f32, -7.5], [-16.3, 1.25]] {
+    {
+        let origin = [0.0_f32, 0.0];
         let block = flat
             .uniforms()
             .iter()
             .map(|d| d.default.unwrap())
             .collect::<Vec<_>>();
-        let ctx = [block.as_ptr(), origin.as_ptr()];
+        let ctx = [block.as_ptr()];
         let run = |entry: &emit::CompiledKernel| {
             let mut dst = vec![f32::NAN; (width + 3) * height];
-            // SAFETY: two live context entries, no tables and padded pitch.
+            // SAFETY: live uniform block, no tables and padded pitch.
             unsafe {
                 entry.call(ctx.as_ptr(), dst.as_mut_ptr(), width + 3);
             }
@@ -285,21 +285,8 @@ fn batch_calls_preserve_inputs_lanes_and_the_caller() {
                 let x = f64::from(origin[0]) + col as f64;
                 let y = f64::from(origin[1]) + row as f64;
                 let expected = (x * x + 8.0 * y + 3.0) * (5.0 * x + 10.0) * y + x;
-                let scale = expected.abs().max(1.0);
-                let err_calls = (f64::from(got_calls[idx]) - expected).abs() / scale;
-                let err_ref = (f64::from(got_ref[idx]) - expected).abs() / scale;
-                if origin == [0.25_f32, -7.5] {
-                    // Exact dyadic inputs match bit-for-bit against oracle and each other.
-                    assert_eq!(got_calls[idx].to_bits(), (expected as f32).to_bits());
-                    assert_eq!(got_ref[idx].to_bits(), (expected as f32).to_bits());
-                } else {
-                    assert!(
-                        err_calls <= 1e-6 && err_ref <= 1e-6,
-                        "at ({col},{row}) origin={origin:?}: calls={} ref={} expected={expected}",
-                        got_calls[idx],
-                        got_ref[idx]
-                    );
-                }
+                assert_eq!(got_calls[idx].to_bits(), (expected as f32).to_bits());
+                assert_eq!(got_ref[idx].to_bits(), (expected as f32).to_bits());
             }
         }
     }

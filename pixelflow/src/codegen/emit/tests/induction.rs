@@ -62,11 +62,11 @@ fn exact_fold_indices_preserve_loads_samples_and_accumulation_order() {
                 (Site::IndexCounter, u128::from(!index), vec![1, 6, 6, 6]),
             ]
         );
-        for (lane, actual) in eval_batch(&result.code, &[table.as_ptr()], &[], 0.25, 0.0)
+        for (lane, actual) in eval_batch(&result.code, &[table.as_ptr()], &[], 0.0, 0.0)
             .iter()
             .enumerate()
         {
-            let x = lane as f32 + 0.25;
+            let x = lane as f32;
             let expected = (2..8).fold(0_f32, |acc, i| {
                 acc + (table[i] - table[i + 1] + i as f32 + x)
             });

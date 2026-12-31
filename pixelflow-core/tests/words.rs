@@ -30,7 +30,7 @@ impl Words {
 fn words_of(manifold: &Manifold) -> Vec<u32> {
     let [width, rows] = manifold.extent().map(|e| e as usize);
     let mut out = vec![0; width * rows];
-    manifold.collapse_int_rows(PlaneRegion::rows(width, 0, rows), &mut out, width);
+    manifold.collapse_int_rows(PlaneRegion::new(width, rows), &mut out, width);
     out
 }
 
