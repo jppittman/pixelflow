@@ -35,9 +35,10 @@ input into a grid of cells and answers PixelFlow frame requests.
 ## Contract
 [Library modules](src/lib.rs) expose `spawn_terminal_app`, `TerminalApp`,
 [TerminalData](src/messages.rs), configuration, input and emulation.
-Dropping the returned `seat` stops the terminal, so drop the PTY actors first. The app answers with `AppData::RenderFrame` for a target,
-`RenderSurface` for an untargeted frame or `Skipped`. Returning a scene
-records its generation.
+Dropping the returned `seat` stops the terminal, so drop the PTY actors first.
+The app answers a frame request with `AppData::RenderFrame`, or `Skipped` when
+nothing changed. It sends `RenderSurface` unasked, and only with something new
+to show. Returning a scene records its generation.
 
 ## Enforced by
 - [App tests](src/terminal_app.rs) compare incremental packing against a

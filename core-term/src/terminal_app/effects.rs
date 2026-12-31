@@ -16,7 +16,6 @@ pub(super) type EngineMessage = Message<EngineData, EngineControl, AppManagement
 pub(super) type WriterMessage = Message<Vec<u8>, WriterControl, !>;
 
 /// One thing the terminal asks of a peer.
-#[derive(Debug)]
 pub(super) enum Effect {
     Engine(EngineMessage),
     Writer(WriterMessage),
@@ -52,8 +51,12 @@ impl<Engine: PortTarget<EngineMessage>> Wiring for AppWiring<Engine> {
     fn flush(&mut self, out: &mut Effects) -> Flush {
         while let Some(effect) = out.pop_front() {
             let refused = match effect {
-                Effect::Engine(message) => deliver(message, &self.engine).map(Effect::Engine),
-                Effect::Writer(message) => deliver(message, &self.writer).map(Effect::Writer),
+                Effect::Engine(message) => {
+                    deliver(message, &self.engine, "engine").map(Effect::Engine)
+                }
+                Effect::Writer(message) => {
+                    deliver(message, &self.writer, "PTY writer").map(Effect::Writer)
+                }
             };
             if let Some(effect) = refused {
                 out.push_front(effect);
@@ -70,10 +73,13 @@ impl<Engine: PortTarget<EngineMessage>> Wiring for AppWiring<Engine> {
 ///
 /// A target that is gone is not an error here. The engine and the writer both stop before the
 /// terminal does, and the terminal may still be answering the shell when they do.
-fn deliver<T: std::fmt::Debug>(message: T, target: &impl PortTarget<T>) -> Option<T> {
+///
+/// `T` is not required to be `Debug`, so that what is dropped cannot be logged. It may be a
+/// password or the clipboard.
+fn deliver<T>(message: T, target: &impl PortTarget<T>, peer: &'static str) -> Option<T> {
     let mut port = Some(message);
     if send_port(&mut port, target) == Flush::Disconnected {
-        log::warn!("The program is ending; dropping {port:?}");
+        log::warn!("The {peer} has stopped; dropping a message for it");
         return None;
     }
     port
@@ -96,8 +102,10 @@ fn lock(backlog: &Backlog) -> MutexGuard<'_, VecDeque<EngineMessage>> {
 /// each could wait for the other. So what the engine has no room for waits here, and a mailbox
 /// of its own, the [`EngineCourier`], waits with it.
 ///
-/// Past [`BACKLOG`] messages, a new one replaces the waiting ones it [`supersedes`]. That
-/// bounds what the shell's output can put here. What remains answers something the engine sent.
+/// Past [`BACKLOG`] messages, a new one replaces the waiting ones it [`supersedes`]. A copy that
+/// a clipboard read follows stays, and the terminal limits how many reads the shell may have
+/// unanswered. That bounds what the shell's output can put here. What remains answers something
+/// the engine sent.
 pub(super) struct EngineOutbox {
     backlog: Arc<Backlog>,
     courier: Waker,
@@ -131,12 +139,35 @@ impl PortTarget<EngineMessage> for EngineOutbox {
 
 fn post(backlog: &mut VecDeque<EngineMessage>, message: EngineMessage) {
     if backlog.len() >= BACKLOG {
-        backlog.retain(|waiting| !supersedes(&message, waiting));
+        // A read sees the copies before it, so those stay.
+        let mut seen = backlog
+            .iter()
+            .rposition(|waiting| is_read_before(&message, waiting))
+            .map_or(0, |read| read + 1);
+        backlog.retain(|waiting| {
+            if seen > 0 {
+                seen -= 1;
+                return true;
+            }
+            !supersedes(&message, waiting)
+        });
     }
     backlog.push_back(message);
 }
 
-/// Whether the engine loses nothing by never seeing `old`, given `new`.
+/// Whether `old` reads the selection that `new` writes.
+fn is_read_before(new: &EngineMessage, old: &EngineMessage) -> bool {
+    use AppManagement::{Copy, RequestPaste};
+    matches!(
+        (new, old),
+        (
+            Message::Management(Copy { selection: written, .. }),
+            Message::Management(RequestPaste(read)),
+        ) if written == read
+    )
+}
+
+/// Whether the engine loses nothing by never seeing `old`, given `new` and no read between them.
 ///
 /// A targeted frame and a skipped one each return a frame credit, so neither is ever replaced.
 fn supersedes(new: &EngineMessage, old: &EngineMessage) -> bool {
@@ -171,10 +202,72 @@ impl Run for EngineCourier {
         let Some(message) = self.next.take() else {
             return Step::Idle;
         };
-        self.next = deliver(message, &self.engine);
+        self.next = deliver(message, &self.engine, "engine");
         match self.next {
             None => Step::Ran,
             Some(_) => Step::Blocked,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::term::action::Selection;
+
+    fn copy(selection: Selection, text: &str) -> EngineMessage {
+        let text = text.to_string();
+        Message::Management(AppManagement::Copy { selection, text })
+    }
+
+    fn read(selection: Selection) -> EngineMessage {
+        Message::Management(AppManagement::RequestPaste(selection))
+    }
+
+    /// What the clipboard traffic in `messages` looks like after `bells` other messages.
+    fn clipboard_after(bells: usize, messages: Vec<EngineMessage>) -> Vec<String> {
+        let mut backlog = VecDeque::new();
+        backlog.extend((0..bells).map(|_| EngineMessage::Management(AppManagement::Bell)));
+        for message in messages {
+            post(&mut backlog, message);
+        }
+        backlog
+            .into_iter()
+            .filter_map(|message| match message {
+                Message::Management(AppManagement::Copy { text, .. }) => Some(text),
+                Message::Management(AppManagement::RequestPaste(_)) => Some("read".to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_read_sees_the_copy_before_it_however_long_the_backlog() {
+        for bells in 0..=BACKLOG + 3 {
+            let seen = clipboard_after(
+                bells,
+                vec![
+                    copy(Selection::Clipboard, "old"),
+                    read(Selection::Clipboard),
+                    copy(Selection::Clipboard, "new"),
+                ],
+            );
+            assert_eq!(seen, ["old", "read", "new"], "behind {bells} bells");
+        }
+    }
+
+    #[test]
+    fn a_copy_replaces_those_no_read_can_see() {
+        let seen = clipboard_after(
+            BACKLOG,
+            vec![
+                copy(Selection::Clipboard, "read later"),
+                read(Selection::Clipboard),
+                copy(Selection::Clipboard, "never seen"),
+                read(Selection::Primary),
+                copy(Selection::Clipboard, "last"),
+            ],
+        );
+        assert_eq!(seen, ["read later", "read", "read", "last"]);
     }
 }

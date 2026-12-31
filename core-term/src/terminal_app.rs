@@ -393,7 +393,7 @@ impl TerminalApp {
     /// A solid `rgba` over the whole frame, compiled once per frame size.
     ///
     /// `None` when no window has been sized yet: there is nothing to present
-    /// into, so the engine is answered with [`AppData::Skipped`].
+    /// into.
     fn background_scene(&mut self, rgba: [f32; 4]) -> Option<Scene> {
         let frame = self.device_frame()?;
         let hit = self.background.as_ref().filter(|(at, _)| *at == frame);
@@ -412,8 +412,8 @@ impl TerminalApp {
     /// (font size, display scale, tile size) rewrites the uniform block and
     /// keeps the program, so only a window resize or an atlas growth is a
     /// recompile — four channel kernels, sized independently of the grid.
-    /// `None` means nothing has changed since the last frame and the engine
-    /// should be answered with [`AppData::Skipped`] rather than a scene.
+    /// `None` means nothing has changed since the last frame. An engine that
+    /// asked for one is answered with [`AppData::Skipped`] rather than a scene.
     pub fn build_scene(&mut self) -> Option<Scene> {
         self.scene_for(self.last_drawable)
     }
@@ -552,18 +552,18 @@ impl TerminalApp {
         )
     }
 
+    /// Send a frame the engine did not ask for, if there is a new one to show.
+    fn send_frame(&mut self) {
+        if let Some(scene) = self.build_scene() {
+            self.deliver_frame(AppData::RenderSurface(scene));
+        }
+    }
+
     /// Answer the engine's frame request.
     ///
     /// Either with a scene, or — when nothing has changed — with
     /// [`AppData::Skipped`], which returns the vsync token without waking the
     /// coordinator. An idle terminal can skip repeated frames.
-    fn send_frame(&mut self) {
-        let data = self
-            .build_scene()
-            .map_or(AppData::Skipped, AppData::RenderSurface);
-        self.deliver_frame(data);
-    }
-
     fn answer_frame(&mut self, target: FrameTarget) {
         let surface = target.surface;
         let extent = [surface.frame_width, surface.frame_height];
@@ -1673,6 +1673,31 @@ mod tests {
             "titles nobody could have seen were replaced: {}",
             seen.requests.len()
         );
+    }
+
+    #[test]
+    fn redraws_during_held_output_tell_the_engine_nothing_until_it_asks() {
+        let (mut app, _writer, _tx, _engine) = create_test_app();
+        app.handle_data(request_frame([800, 600]))
+            .expect("a frame to hold");
+        let output = format!("\x1b[?2026h{}", "\x1b[?1049h\x1b[?1049l".repeat(600));
+        let state = app.take();
+        let (state, effects) = app
+            .actor
+            .handle_data((state, pty(output.as_bytes())))
+            .expect("held output");
+        assert_eq!(effects.len(), 0, "nothing new can be shown");
+
+        let (_state, mut effects) = app
+            .actor
+            .handle_data((state, request_frame([800, 600])))
+            .expect("frame request");
+        assert!(matches!(
+            effects.make_contiguous(),
+            [Effect::Engine(Message::Data(EngineData::FromApp(
+                AppData::Skipped
+            )))]
+        ));
     }
 
     #[test]

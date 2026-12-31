@@ -34,8 +34,7 @@ A port declaration generates `{Actor}Out`, `{Actor}Wiring` and its
   and [simple actors](../actor-scheduler/tests/simple_type.rs) compile
   expansions against real traits. [Ports](../actor-scheduler/tests/ports.rs)
   exercise parking and retry.
-- See the [PTY troupe](../core-term/src/io/event_monitor_actor/intent.md)
-  and [engine troupe](../pixelflow-runtime/src/engine_troupe.rs) for how
+- See the [engine troupe](../pixelflow-runtime/src/engine_troupe.rs) for how
   callers supply actor types and platform wakers.
 
 ## Behind

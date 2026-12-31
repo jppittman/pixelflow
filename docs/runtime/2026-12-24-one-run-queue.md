@@ -1,6 +1,7 @@
 # One run queue
 
-**Status:** Current for the queue and its mailboxes. The migration below has not started.
+**Status:** Current for the queue and its mailboxes. The terminal and the PTY parser have moved. The rest
+of the migration below has not started.
 
 Every actor in the process shares one queue, `RunQueue::shared()`, with a worker for each core.
 The [README](../../actor-scheduler/README.md#run-queue) describes the queue. This page says what
@@ -41,8 +42,8 @@ The terminal and the PTY parser are on the queue. The cycles through them are th
   titles, bells and clipboard requests. The engine's side can fill. The terminal's cannot: its
   messages wait in an outbox, and a courier, a mailbox that sends nothing to the terminal, takes
   them to the engine. Past 128 waiting messages, a new title, bell, copy or untargeted frame
-  replaces the older ones it makes pointless, and the shell may have 64 clipboard reads
-  unanswered. Whatever else is waiting answers a message the engine sent.
+  replaces the older ones it makes pointless. A copy that a clipboard read follows stays, and the
+  shell may have 64 reads unanswered. Whatever else is waiting answers a message the engine sent.
 - **Terminal and courier.** The outbox takes every message. The courier only wakes on it.
 - **Terminal, writer, child, reader and parser.** The shell can stop reading its input while its
   output waits for the terminal. The writer takes every write into memory and waits for the shell
