@@ -64,7 +64,7 @@
 //!
 //! `UPDATE_GOLDENS=1 cargo test -p pixelflow-graphics --test glyph_atlas_golden`
 //! (see `tests/common/mod.rs`). The ISA tier is the host's, decided at
-//! startup (`pixelflow_codegen::isa::detect`), so regenerate with no
+//! startup (inside `pixelflow-codegen`'s private `isa` module), so regenerate with no
 //! `PIXELFLOW_ISA` override and say which tier the generating host ran.
 //!
 //! **Last regenerated** when coverage became the exact area under each

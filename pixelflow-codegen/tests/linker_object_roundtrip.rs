@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pixelflow_codegen::aot;
-use pixelflow_codegen::isa;
 use pixelflow_codegen::jit_cache;
 use pixelflow_codegen::linker::{
     ABI_MAGIC, ABI_VERSION, ABI_VERSION_TAG, AbiKind, AbiStage, AbiVersion, CEntryPoint, CManifest,
@@ -96,7 +95,6 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
     let target = ObjectTarget::host();
     let format = target.format;
     let arch = target.arch;
-    let host_isa = IsaTag::from(isa::detect());
 
     let kernel = make_uniform_kernel();
     let aot_artifact = aot::compile(&kernel, extent).expect("aot::compile succeeds");
@@ -149,11 +147,7 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
     let native = registry
         .select_impl(
             unit.contract.portable_key,
-            ImplTarget {
-                isa: host_isa,
-                abi: AbiKind::Collapse,
-                extent: ExtentSpec::Fixed(extent),
-            },
+            ImplTarget::host(AbiKind::Collapse, ExtentSpec::Fixed(extent)),
         )
         .expect("host ISA native impl present");
     assert_eq!(
@@ -301,7 +295,6 @@ fn version_mismatch_and_opaque_unit_behavior() {
     let target = ObjectTarget::host();
     let format = target.format;
     let arch = target.arch;
-    let host_isa = IsaTag::from(isa::detect());
 
     // Distinct kernel so it does not collide in global jit_cache with other tests.
     let kernel = Kernel::x()
@@ -385,11 +378,7 @@ fn version_mismatch_and_opaque_unit_behavior() {
     let native = registry
         .select_impl(
             key,
-            ImplTarget {
-                isa: host_isa,
-                abi: AbiKind::Collapse,
-                extent: ExtentSpec::Fixed(extent),
-            },
+            ImplTarget::host(AbiKind::Collapse, ExtentSpec::Fixed(extent)),
         )
         .expect("opaque unit has host ISA native impl");
     // SAFETY: `native` came from `load_shared_object` (`RTLD_NODELETE`, process-lifetime).
@@ -485,11 +474,10 @@ fn cross_format_emit_produces_valid_elf_and_macho_magic_headers() {
 fn failed_loads_reject_foreign_tier_bad_digest_and_tampered_key_atomically() {
     let extent = [8u32, 4u32];
     let target = ObjectTarget::host();
-    let host_isa = IsaTag::from(isa::detect());
-    let foreign_isa = match host_isa {
-        IsaTag::Neon => IsaTag::Avx2,
-        IsaTag::Avx2 | IsaTag::Avx512 => IsaTag::Neon,
-    };
+    let foreign_isa = [IsaTag::Avx2, IsaTag::Avx512, IsaTag::Neon]
+        .into_iter()
+        .find(|&t| !target.arch.accepts_isa(t))
+        .expect("foreign ISA");
 
     let kernel = Kernel::x()
         .mul(&Kernel::constant(2.25))

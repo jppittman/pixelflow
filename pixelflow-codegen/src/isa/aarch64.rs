@@ -41,6 +41,6 @@ pub(super) use x86_feature;
 #[macro_export]
 macro_rules! __static_tiers {
     (avx2: $avx2:literal, avx512: $avx512:literal, neon: $neon:literal $(,)?) => {
-        &[($crate::isa::Isa::Neon, $crate::__static_text!($neon))]
+        &[($crate::linker::IsaTag::Neon, $crate::__static_text!($neon))]
     };
 }

@@ -29,7 +29,7 @@ For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLA
 - **NO TERMINAL LOGIC GOES IN PIXELFLOW.** PixelFlow is a general-purpose graphics library being extracted to its own crate/repo. Keep it terminal-agnostic.
 - Exporting direct manipulation of fields from pixelflow-core is strictly forbidden. Construct compute kernels at load time and render them.
 - **NO RAW LANE ARITHMETIC.** Do not perform raw operations on SIMD values without explicit direction. ALWAYS build the arena — `Kernel` values and the `kernel!` macro — and let the compiler emit the instructions.
-- **SIMD is an implementation detail.** pixelflow-core holds no vector type and no width. The one width in the workspace is the JIT's (`pixelflow_codegen::jit_vector_bytes()`), and which tier that is — AVX2+FMA as the floor and AVX-512 where the host has it on x86-64; NEON on aarch64 — is decided once, at process startup, by CPUID (`pixelflow_codegen::isa::detect`), never by build flags (docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md). Nothing outside `pixelflow-codegen`'s emitters names a lane. Do not change that. pixelflow-core is an algebra; writing it should look like Halide, not assembly. Nothing crosses the compiled kernel's ABI as a vector: a collapse is `fn(ctx, out, pitch)`. Today the lattice's rows, batches and lanes are folds the kernel is wrapped in before it is scheduled (docs/archive/plans/2026-09-16-collapse-is-a-fold.md); that is the CPU schedule baked into a target-agnostic crate, and it moves into the CPU backend's own pass chain (docs/language/2026-10-15-kernels-evaluate-kernels.md §3).
+- **SIMD is an implementation detail.** pixelflow-core holds no vector type and no width. The one width in the workspace is the JIT's (`pixelflow_codegen::jit_vector_bytes()`), and which tier that is — AVX2+FMA as the floor and AVX-512 where the host has it on x86-64; NEON on aarch64 — is decided once, at process startup, by CPUID inside `pixelflow-codegen`'s private `isa` module, never by build flags or public ISA-checking APIs (docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md). Nothing outside `pixelflow-codegen`'s emitters names a lane. Do not change that. pixelflow-core is an algebra; writing it should look like Halide, not assembly. Nothing crosses the compiled kernel's ABI as a vector: a collapse is `fn(ctx, out, pitch)`. Today the lattice's rows, batches and lanes are folds the kernel is wrapped in before it is scheduled (docs/archive/plans/2026-09-16-collapse-is-a-fold.md); that is the CPU schedule baked into a target-agnostic crate, and it moves into the CPU backend's own pass chain (docs/language/2026-10-15-kernels-evaluate-kernels.md §3).
 - **Minimal public API** - Do NOT change visibility of internal APIs without explicit permission. Keep `pub(crate)` and private items encapsulated. Compose `Kernel` values instead of exposing internals.
 - **Subtract before you add.** The good version of a primitive is reached by removing machinery, not stacking it. If a type's signature already refuses the wrong shape, you don't need a macro, a lint, or a doc to forbid it — the opinion lives in the types. Reach for a new dependency or a new abstraction only after subtraction has failed.
 
@@ -493,8 +493,10 @@ All errors must be explicitly handled. No silent failures.
 
 ### SIMD Backend Selection
 
-Decided once per process, at the first compile, by `pixelflow_codegen::isa::detect()`
-(`pixelflow-codegen/src/isa/`): on x86-64 the widest of AVX-512 (needs `avx512f`,
+Decided once per process, at the first compile, inside `pixelflow-codegen`'s
+private `isa` module (`pixelflow-codegen/src/isa/`; no public ISA-checking API
+is exposed, only `jit_vector_bytes()`, `target_name()`, and seam constructors
+like `ImplTarget::host`): on x86-64 the widest of AVX-512 (needs `avx512f`,
 `avx512dq` and `avx512bw`) and AVX2 (needs `avx2` and `fma` — the floor; a host below it is
 refused with the missing feature named), on aarch64 NEON. There is no SSE2 tier
 and no scalar fallback. GFNI, which no tier implies, is probed on its own, and the

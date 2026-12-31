@@ -1221,7 +1221,7 @@ fn infer_range_sort(term: Term<'_>) -> RangeSort {
 #[derive(Clone, Copy, Debug)]
 pub struct NativeImpl {
     /// Target ISA this machine code was emitted for.
-    pub isa: IsaTag,
+    pub(crate) isa: IsaTag,
     /// Calling convention of `entry`.
     pub abi: AbiKind,
     /// Extent specialization of `entry`.
@@ -1252,11 +1252,19 @@ impl Eq for NativeImpl {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ImplTarget {
     /// Target CPU ISA.
-    pub isa: IsaTag,
+    pub(crate) isa: IsaTag,
     /// Calling convention of the entrypoint.
     pub abi: AbiKind,
     /// Extent specialization of the entrypoint.
     pub extent: ExtentSpec,
+}
+
+impl ImplTarget {
+    /// Construct an explicit execution target key for cross-arch or AOT use.
+    #[must_use]
+    pub const fn new(isa: IsaTag, abi: AbiKind, extent: ExtentSpec) -> Self {
+        Self { isa, abi, extent }
+    }
 }
 
 impl NativeImpl {

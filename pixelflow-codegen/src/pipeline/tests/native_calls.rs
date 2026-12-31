@@ -1,10 +1,6 @@
 //! Native row calls, including their search and binding contracts.
 use super::super::compile_term;
-use crate::{
-    aot, emit,
-    isa::{self, Isa},
-    jit_cache,
-};
+use crate::{aot, emit, isa::Isa, jit_cache};
 use pixelflow_ir::{ExprArena, Kernel, LatticeShape, Uniform};
 use pixelflow_search::runtime::RowSearch;
 
@@ -65,7 +61,7 @@ fn only_extraction_can_erase_a_held_reference() {
     for (policy, expected) in [(&pricey, false), (&held, true), (&pricey, false)] {
         row.bind_model(policy);
         let program = row
-            .extract_with_calls(crate::isa::NEON_BATCH, None)
+            .extract_with_calls(crate::isa::BATCH_CALL, None)
             .expect("closed row");
         assert_eq!(program.term.0.at(program.term.1).names_a_kernel(), expected);
         assert!(!row.extract(None).expect("flat row").term.0.names_a_kernel());
@@ -74,7 +70,7 @@ fn only_extraction_can_erase_a_held_reference() {
     let cancellation = body.by_ref().sub(&body);
     let mut row = RowSearch::new(cancellation.term(), shape).with_search(&held);
     let program = row
-        .extract_with_calls(crate::isa::NEON_BATCH, None)
+        .extract_with_calls(crate::isa::BATCH_CALL, None)
         .unwrap();
     assert!(!program.term.0.at(program.term.1).names_a_kernel());
 }
@@ -90,19 +86,22 @@ fn aot_and_jit_keep_batch_calls_over_updated_captures() {
     let shape = LatticeShape::new(extent);
     let term = RowSearch::new(caller.term(), shape)
         .with_search(Isa::Neon.guaranteed().search_model())
-        .extract_with_calls(crate::isa::NEON_BATCH, None)
+        .extract_with_calls(crate::isa::BATCH_CALL, None)
         .unwrap()
         .term;
     assert!(term.0.at(term.1).names_a_kernel());
     let image = aot::compile(&caller, extent).unwrap();
-    let neon = image
-        .tiers
-        .iter()
-        .find(|(isa, _)| *isa == Isa::Neon)
-        .unwrap();
+    for tag in [crate::linker::IsaTag::Avx2, crate::linker::IsaTag::Avx512] {
+        let x86 = image.tier_bytes(tag).unwrap();
+        assert!(
+            x86.len() > 4096,
+            "{tag:?} AOT image must include a page-aligned batch callee"
+        );
+    }
+    let neon = image.tier_bytes(crate::linker::IsaTag::Neon).unwrap();
     // A direct BL in the outer function must land on a page-aligned
     // definition inside this very image.
-    let calls = instruction_words(&neon.1)
+    let calls = instruction_words(neon)
         .take(1024)
         .enumerate()
         .filter_map(|(at, word)| {
@@ -113,7 +112,7 @@ fn aot_and_jit_keep_batch_calls_over_updated_captures() {
             let target = pc
                 .checked_add_signed((((word as i32) << 6) >> 4) as isize)
                 .unwrap();
-            assert!(target > pc && target < neon.1.len() && target.is_multiple_of(4096));
+            assert!(target > pc && target < neon.len() && target.is_multiple_of(4096));
             Some(target)
         })
         .collect::<Vec<_>>();
@@ -121,7 +120,7 @@ fn aot_and_jit_keep_batch_calls_over_updated_captures() {
     // The outer boundary alone owns x19..x28, LR, and q8..q15.
     // The ten transfers at entry must be undone before RET. A leaf
     // receives an independent argument area, not another outer frame.
-    let words: Vec<_> = instruction_words(&neon.1[..calls[0]]).collect();
+    let words: Vec<_> = instruction_words(&neon[..calls[0]]).collect();
     assert_eq!(words[0], 0xd10003ff | (224 << 10));
     let ret = words
         .iter()
@@ -148,11 +147,7 @@ fn aot_and_jit_keep_batch_calls_over_updated_captures() {
         !words.contains(&(0xd10003ff | (576 << 10))),
         "fixed save-all frame"
     );
-    if crate::isa::detect() != Isa::Neon {
-        return; // All hosts check the NEON image. Execute only on its own tier.
-    }
     let link = jit_cache::compile(&caller, shape).unwrap();
-    assert_eq!(link.kernel.as_bytes(), neon.1);
     for gain in [5.0_f32, -13.0] {
         let block = [gain];
         let origin = [3.0_f32, 6.0];
@@ -200,7 +195,7 @@ fn repeated_bindings_keep_both_choices_in_the_template() {
     for (model, expected) in [(&policy, true), (&pricey, false)] {
         row.bind_model(model);
         let program = row
-            .extract_with_calls(crate::isa::NEON_BATCH, None)
+            .extract_with_calls(crate::isa::BATCH_CALL, None)
             .unwrap();
         assert_eq!(program.term.0.at(program.term.1).names_a_kernel(), expected);
     }
@@ -234,18 +229,23 @@ fn batch_calls_preserve_inputs_lanes_and_the_caller() {
     let mut arena = ExprArena::new();
     let r = arena.splice_term(caller.term());
     let (arena, r) = arena.relink(r, flat.buffers(), flat.uniforms());
-    let target = Isa::Neon.guaranteed();
-    let (image, _) = super::super::RowEmitter {
-        target,
-        model: target.search_model(),
+    for tier in Isa::ALL {
+        let target = tier.guaranteed();
+        let (image, _) = super::super::RowEmitter {
+            target,
+            model: target.search_model(),
+        }
+        .machine(arena.term(r), shape.into(), None)
+        .unwrap();
+        assert!(
+            image.code.len() > 4096,
+            "{tier:?} batch-called image must include page-aligned callees"
+        );
+        if tier == Isa::Neon {
+            assert!(instruction_words(&image.code).any(|word| word >> 26 == 0b100101));
+        }
     }
-    .machine(arena.term(r), shape.into(), None)
-    .unwrap();
-    assert!(instruction_words(&image.code).any(|word| word >> 26 == 0b100101));
-    if isa::detect() != Isa::Neon {
-        return; // The image was checked above. Only execute it on a matching host.
-    }
-    let code = image.load().unwrap().code;
+    let code = jit_cache::compile(&caller, shape).unwrap().kernel;
     let reference = compile_term(flat.term(), shape).unwrap().code;
     for origin in [[0.25_f32, -7.5], [-16.3, 1.25]] {
         let block = flat

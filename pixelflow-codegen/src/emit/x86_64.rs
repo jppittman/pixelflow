@@ -471,6 +471,8 @@ pub(super) trait X86: Sized + 'static {
     fn lane(b: &mut Builder<Self>, op: LaneOp<Self::Held>) -> Result<Self::Held, CompileError>;
     /// [`IsaBackend::materialize`].
     fn lane_name(lane: Self::Held) -> ValueName;
+    /// Convert a held lane (including an AVX-512 opmask) into a vector value.
+    fn as_vector(b: &mut Builder<Self>, lane: Self::Held) -> Value<Vector>;
     /// [`IsaBackend::param_lane`].
     fn param_lane(param: ValueName) -> Self::Held;
     /// [`IsaBackend::store`].
@@ -544,6 +546,8 @@ impl<B: X86> IsaBackend for B {
                 Inst::BroadcastRow { .. } => 0x213_0000_0000,
                 Inst::Fnma { form, .. } => 0x214_0000_0000 | *form as u64,
                 Inst::LoadBatchIndexed { .. } => 0x215_0000_0000,
+                Inst::Call { .. } => 0x216_0000_0000,
+                Inst::Argument { .. } => 0x217_0000_0000,
                 Inst::Extra(extra) => B::extra_token(extra),
             },
         }
@@ -592,6 +596,71 @@ impl<B: X86> IsaBackend for B {
 
     fn param_lane(param: ValueName) -> B::Held {
         B::param_lane(param)
+    }
+
+    fn call(
+        b: &mut Builder<Self>,
+        super::Callee { ctx, symbol }: super::Callee,
+        [x, y]: [Self::Lane; 2],
+    ) -> Result<Self::Lane, CompileError> {
+        let x = B::as_vector(b, x);
+        let y = B::as_vector(b, y);
+        let flags = b.def();
+        let dst = emit(b, |dst| Inst::Call {
+            live: None,
+            dst,
+            ctx,
+            x,
+            y,
+            flags,
+            symbol,
+        });
+        Ok(B::param_lane(dst.name()))
+    }
+
+    fn argument(b: &mut Builder<Self>, base: Value<Pointer>, axis: u8) -> Self::Lane {
+        let dst = emit(b, |dst| Inst::Argument { dst, base, axis });
+        B::param_lane(dst.name())
+    }
+
+    fn call_live<'a, 'm>(
+        inst: &'a mut Op<Bound<'m, Self>, Self>,
+    ) -> Option<&'a mut Option<super::RegisterMask>> {
+        match inst {
+            Op::Vector(Inst::Call { live, .. }) => Some(live),
+            _ => None,
+        }
+    }
+
+    fn encode_caller(
+        inst: &Op<Bound<'_, Self>, Self>,
+        out: &mut Encoding<'_>,
+        defs: &super::Definitions,
+    ) {
+        match inst {
+            Op::Vector(Inst::Call {
+                dst,
+                ctx,
+                x,
+                y,
+                symbol,
+                live,
+                ..
+            }) => {
+                batch_call::<Self>(
+                    out,
+                    CallSite {
+                        symbol: *symbol,
+                        dst: dst.field(),
+                        ctx: ctx.field(),
+                        point: [x.field(), y.field()],
+                        live: live.expect("unbound call liveness"),
+                    },
+                    defs[symbol].writes,
+                );
+            }
+            _ => inst.assemble(out),
+        }
     }
 
     /// `mov p, [ctx + 8·slot]`.
@@ -644,27 +713,20 @@ impl<B: X86> IsaBackend for B {
 
     fn store(
         b: &mut Builder<Self>,
-        base: Value<Pointer>,
+        mut base: Value<Pointer>,
         values: &[Self::Lane],
         lanes: u32,
     ) -> Result<Value<Pointer>, CompileError> {
-        let [value] = values else {
-            unreachable!("x86 emits one vector per column trip")
-        };
         let bytes = i8::try_from(lanes * 4).expect("a vector fits a signed imm8") as u8;
-        B::store(
-            b,
-            Store {
-                base,
-                value: *value,
-                lanes,
-            },
-        );
-        let dst = b.tie(base);
-        let next = dst.write();
-        let flags = b.def();
-        b.push(Op::General(Gp::Bump { dst, bytes, flags }));
-        Ok(next)
+        for &value in values {
+            B::store(b, Store { base, value, lanes });
+            let dst = b.tie(base);
+            let next = dst.write();
+            let flags = b.def();
+            b.push(Op::General(Gp::Bump { dst, bytes, flags }));
+            base = next;
+        }
+        Ok(base)
     }
 
     fn branch(b: &mut Builder<Self>, test: Test<Self>, edges: Edges) -> Result<(), CompileError> {
@@ -1602,6 +1664,165 @@ pub(super) fn patch_rel32(code: &mut [u8], pos: usize, target: usize) {
     code[pos..pos + 4].copy_from_slice(&rel.to_le_bytes());
 }
 
+/// A hardware register number used directly during call-site marshaling.
+#[derive(Copy, Clone)]
+struct Phys(u8);
+
+impl RegField for Phys {
+    fn field(self) -> u8 {
+        self.0
+    }
+}
+
+/// Physical operands fixed by register allocation at an x86-64 batch call site.
+struct CallSite {
+    symbol: u64,
+    dst: u8,
+    ctx: u8,
+    point: [u8; 2],
+    live: super::RegisterMask,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Transfer {
+    Save,
+    Restore,
+}
+
+/// Layout of the temporary stack frame around a single batch call.
+#[derive(Copy, Clone)]
+struct CallFrame {
+    gprs: u64,
+    masks: u64,
+    vectors: u64,
+    gprs_offset: i32,
+    masks_offset: i32,
+    vectors_offset: i32,
+}
+
+fn transfer_call_frame<T: X86>(out: &mut Encoding<'_>, layout: CallFrame, direction: Transfer) {
+    let gpr_op = match direction {
+        Transfer::Save => 0x89,
+        Transfer::Restore => 0x8B,
+    };
+    let mask_op = match direction {
+        Transfer::Save => 0x91,
+        Transfer::Restore => 0x90,
+    };
+    let vec_op = match direction {
+        Transfer::Save => 0x11,
+        Transfer::Restore => 0x10,
+    };
+    let mut disp = layout.gprs_offset;
+    let mut g = layout.gprs;
+    while g != 0 {
+        let reg = Phys(g.trailing_zeros() as u8);
+        let mut inst = EncodedInst::new();
+        inst.push(rex_w_frame(reg));
+        inst.push(gpr_op);
+        frame_operand_with(&mut inst, reg, Imm32(disp));
+        out.bytes(inst.as_bytes());
+        disp += 8;
+        g &= g - 1;
+    }
+    let mut disp = layout.masks_offset;
+    let mut m = layout.masks;
+    while m != 0 {
+        let k = Phys(m.trailing_zeros() as u8);
+        let inst = Vex::m0f(mask_op).xmm().encode(Ext::reg(k), |inst| {
+            frame_operand_with(inst, k, Imm32(disp));
+        });
+        out.bytes(inst.as_bytes());
+        disp += 8;
+        m &= m - 1;
+    }
+    let vec_bytes = i32::try_from(T::VECTOR_BYTES).expect("vector bytes");
+    let mut disp = layout.vectors_offset;
+    let mut v = layout.vectors;
+    while v != 0 {
+        let reg = Phys(v.trailing_zeros() as u8);
+        let inst = Code::<T>::m0f(vec_op).encode(Ext::reg(reg), |inst| {
+            frame_operand_with(inst, reg, Imm32(disp));
+        });
+        out.bytes(inst.as_bytes());
+        disp += vec_bytes;
+        v &= v - 1;
+    }
+}
+
+/// Emit an x86-64 batch call: store `[x, y]` at `[rsp]`, save live clobbered
+/// registers, invoke the linked callee with `(ctx, rsp, lanes)`, restore live
+/// registers, and load the result vector from `[rsp]`.
+fn batch_call<T: X86>(
+    out: &mut Encoding<'_>,
+    CallSite {
+        symbol,
+        dst,
+        ctx,
+        point: [x, y],
+        live,
+    }: CallSite,
+    writes: super::RegisterMask,
+) {
+    let [lv, lg, lm, lf] = live;
+    let [wv, wg, wm, _] = writes;
+    assert_eq!(lf, 0, "flags live across x86-64 batch call");
+    assert_eq!(
+        lv & (1 << dst),
+        0,
+        "saving a call result as an incoming value"
+    );
+    // Argument setup clobbers rdi (7), rsi (6), and rdx (2).
+    const ARG_GPRS: u64 = (1 << 7) | (1 << 6) | (1 << 2);
+    // Callee `Ret` runs `vzeroupper`, zeroing bits 128+ of vector regs 0..15.
+    let gprs = lg & (wg | ARG_GPRS);
+    let masks = lm & wm;
+    let vectors = lv & (wv | 0xFFFF);
+    let vec_bytes = u32::try_from(T::VECTOR_BYTES).expect("vector bytes");
+    let gprs_offset = 2 * vec_bytes;
+    let masks_offset = gprs_offset + 8 * gprs.count_ones();
+    let vectors_offset = (masks_offset + 8 * masks.count_ones()).next_multiple_of(16);
+    // Caller enters with rsp % 16 == 8; add 8 so rsp % 16 == 0 before `call`.
+    let call_frame = vectors_offset + vec_bytes * vectors.count_ones() + 8;
+    let layout = CallFrame {
+        gprs,
+        masks,
+        vectors,
+        gprs_offset: i32::try_from(gprs_offset).expect("call frame offset"),
+        masks_offset: i32::try_from(masks_offset).expect("call frame offset"),
+        vectors_offset: i32::try_from(vectors_offset).expect("call frame offset"),
+    };
+    out.bytes(sub_rsp(call_frame).as_bytes());
+    let store_x = Code::<T>::m0f(0x11).encode(Ext::reg(Phys(x)), |inst| {
+        frame_operand_with(inst, Phys(x), Imm32(0));
+    });
+    let store_y = Code::<T>::m0f(0x11).encode(Ext::reg(Phys(y)), |inst| {
+        frame_operand_with(
+            inst,
+            Phys(y),
+            Imm32(i32::try_from(vec_bytes).expect("vector bytes")),
+        );
+    });
+    out.bytes(store_x.as_bytes());
+    out.bytes(store_y.as_bytes());
+    transfer_call_frame::<T>(out, layout, Transfer::Save);
+    // Move `ctx` to `rdi` before overwriting `rsi` and `rdx` in case `ctx` lives in one of them.
+    out.bytes(&rr(0x89, Phys(7), Phys(ctx)));
+    out.bytes(&rr(0x89, Phys(6), Phys(4)));
+    let lanes = (T::VECTOR_BYTES / F32_BYTES) as u32;
+    out.bytes(&[0xBA]);
+    out.bytes(&lanes.to_le_bytes());
+    out.bytes(&[0xE8]);
+    out.call(symbol, patch_rel32);
+    out.bytes(&[0, 0, 0, 0]);
+    transfer_call_frame::<T>(out, layout, Transfer::Restore);
+    let load_dst = Code::<T>::m0f(0x10).encode(Ext::reg(Phys(dst)), |inst| {
+        frame_operand_with(inst, Phys(dst), Imm32(0));
+    });
+    out.bytes(load_dst.as_bytes());
+    out.bytes(add_rsp(call_frame).as_bytes());
+}
+
 // =============================================================================
 // The vector operations both tiers encode
 // =============================================================================
@@ -2416,6 +2637,22 @@ pub(super) enum Inst<S: Stage, T: X86> {
         base: S::Read<Pointer>,
         index: S::Read<Integer>,
     },
+    /// Direct call to an outlined batch callee.
+    Call {
+        live: Option<super::RegisterMask>,
+        dst: S::Write<Vector>,
+        ctx: S::Read<Pointer>,
+        x: S::Read<Vector>,
+        y: S::Read<Vector>,
+        flags: S::Write<Flags>,
+        symbol: u64,
+    },
+    /// One vector input of a batch callee: `vmovups dst, [base + axis*VECTOR_BYTES]`.
+    Argument {
+        dst: S::Write<Vector>,
+        base: S::Read<Pointer>,
+        axis: u8,
+    },
     /// An instruction only tier `T` has.
     Extra(T::Extra<S>),
 }
@@ -2531,6 +2768,28 @@ impl<T: X86> Inst<Selected, T> {
                 base: f.read(*base),
                 index: f.read(*index),
             },
+            Inst::Call {
+                live,
+                dst,
+                ctx,
+                x,
+                y,
+                flags,
+                symbol,
+            } => Inst::Call {
+                live: *live,
+                dst: f.write(dst),
+                ctx: f.read(*ctx),
+                x: f.read(*x),
+                y: f.read(*y),
+                flags: f.write(flags),
+                symbol: *symbol,
+            },
+            Inst::Argument { dst, base, axis } => Inst::Argument {
+                dst: f.write(dst),
+                base: f.read(*base),
+                axis: *axis,
+            },
             Inst::Extra(extra) => Inst::Extra(T::walk_extra(extra, f)),
         }
     }
@@ -2591,6 +2850,12 @@ impl<'m, T: X86> Inst<Bound<'m, T>, T> {
             Inst::LoadBatchIndexed { dst, base, index } => {
                 Code::<T>::m0f(0x10).rm_scaled4(dst, base, index)
             }
+            Inst::Call { .. } => unreachable!("call requires a linked entry"),
+            Inst::Argument { dst, base, axis } => Code::<T>::m0f(0x10).rm(
+                dst,
+                base,
+                Imm32(i32::from(*axis) * i32::try_from(T::VECTOR_BYTES).expect("vector bytes")),
+            ),
             Inst::Extra(extra) => T::encode_extra(extra),
         }
     }

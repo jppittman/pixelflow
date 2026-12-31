@@ -11,10 +11,7 @@ use pixelflow_ir::{
     contraction::{Contraction, Gf2},
 };
 use pixelflow_search::{
-    contraction::{
-        Weights,
-        rows::updates::{Delta, Inputs, Prices, Traversal},
-    },
+    contraction::rows::updates::{Delta, Inputs, Prices, Traversal},
     egraph::decision::focus::MemberProbe,
 };
 use std::{
@@ -85,15 +82,8 @@ impl Program {
         let product =
             Contraction::<Gf2>::word_planes(left, right).expect("invalid local attention product");
         let prior = crate::platform_search_model();
-        let width =
-            u32::try_from(crate::jit_vector_bytes() / size_of::<u32>()).expect("host width");
-        let selected = Weights::for_target(&prior.costs).select(
-            &product,
-            &prior.costs,
-            width.try_into().expect("zero host width"),
-        );
         let link = FrameImages::new(Some(prior))
-            .rows(&selected.kernel, product.shape())
+            .rows(product.canonical(), product.shape())
             .expect("compile local attention");
         assert!(
             link.uniforms.is_empty(),
@@ -105,11 +95,10 @@ impl Program {
         );
         if std::env::var_os("PF_PATH_AUDIT").is_some() {
             eprintln!(
-                "MEMBER_COMPILE {} {} {} {:?} {}",
+                "MEMBER_COMPILE {} {} {} {}",
                 self.gates.len(),
                 n,
                 TILE,
-                selected.group,
                 link.kernel.as_bytes().len()
             );
         }

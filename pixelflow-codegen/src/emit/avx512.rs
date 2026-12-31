@@ -731,6 +731,10 @@ impl X86 for Avx512 {
         }
     }
 
+    fn as_vector(b: &mut Builder<Self>, lane: Lane) -> Value<Vector> {
+        lane.vector(b)
+    }
+
     fn param_lane(param: ValueName) -> Lane {
         Lane::Vector(param.typed())
     }

@@ -384,26 +384,6 @@ pub fn compile(kernel: &pixelflow_ir::Kernel, shape: LatticeShape) -> Result<Lin
     rows(lookup(kernel, shape), kernel, shape)
 }
 
-/// Select a legal contraction grouping for this target before the normal
-/// optimized compile. The resulting expression and grid use the ordinary
-/// cache key. Only the selected kernel enters runtime search.
-///
-/// # Errors
-/// As for [compile].
-///
-/// # Panics
-/// As for [pixelflow_search::contraction::Weights::select] and [compile].
-pub fn compile_contraction<A: pixelflow_ir::contraction::Algebra>(
-    product: &pixelflow_ir::Contraction<A>,
-) -> Result<Linked, CompileError> {
-    use pixelflow_search::contraction::Weights;
-    let model = crate::platform_cost_model();
-    let lanes = core::num::NonZeroU32::new((crate::jit_vector_bytes() / size_of::<u32>()) as u32)
-        .expect("a SIMD vector holds a word");
-    let selected = Weights::for_target(model).select(product, model, lanes);
-    compile(&selected.kernel, product.shape())
-}
-
 // Sharing an image never shares the request's input identities.
 fn explicit<T>(kernel: &Kernel, program: T) -> Linked<T> {
     let abi = &kernel.link_signature().expanded;
@@ -1010,8 +990,7 @@ mod tests {
                 assert!(visits.contains("allocation.vector_reserve"));
                 bytes.insert(extracted.kernel.as_bytes().to_vec());
             }
-            let neon = crate::isa::target().isa() == crate::isa::Isa::Neon;
-            assert_eq!(bytes.len(), if neon { 2 } else { 1 });
+            assert_eq!(bytes.len(), 2);
             assert!(Arc::ptr_eq(
                 &original.kernel,
                 &compile(&field, shape).unwrap().kernel

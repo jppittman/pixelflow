@@ -94,8 +94,8 @@ fn main() {
     let mut session = BenchSession::new();
 
     println!(
-        "# accuracy per nanosecond — target exp2 on [0,1], tier={} (LANES={})",
-        pixelflow_codegen::isa::target_name(),
+        "# accuracy per nanosecond — target exp2 on [0,1], arch={} (LANES={})",
+        std::env::consts::ARCH,
         pixelflow_codegen::jit_vector_bytes() / 4,
     );
     println!(

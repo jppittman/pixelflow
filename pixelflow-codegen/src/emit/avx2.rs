@@ -441,6 +441,10 @@ impl X86 for Avx2 {
         lane.value().name()
     }
 
+    fn as_vector(_b: &mut Builder<Self>, lane: Lane) -> Value<Vector> {
+        lane.value()
+    }
+
     fn param_lane(param: ValueName) -> Lane {
         Lane::Vector(param.typed())
     }

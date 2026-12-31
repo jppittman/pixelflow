@@ -1,5 +1,5 @@
 //! Which instruction set the JIT emits for: decided once per process, by the
-//! CPU, at the first call to [`detect`].
+//! CPU, at the first call to [`target`].
 //!
 //! Every backend in [`crate::emit`] compiles on every host — emission is a
 //! pure function into bytes — so the target never decided which backends
@@ -55,12 +55,12 @@ const NEON_COUNTERS: induction::Matrix = induction::Matrix {
 };
 
 /// Byte width of the vector the JIT emits for on this host: 64 (AVX-512), 32
-/// (AVX2) or 16 (NEON). The register width of the backend [`detect`]
+/// (AVX2) or 16 (NEON). The register width of the backend `target`
 /// selects, and the one width in the workspace — `pixelflow-core` asks for it
 /// here rather than carrying a vector type of its own to assert against.
 #[must_use]
 pub fn jit_vector_bytes() -> usize {
-    crate::emit::vector_bytes(detect())
+    crate::emit::vector_bytes(target().isa())
 }
 
 /// Fixed-shape cost vector for the host platform this process emits for.
@@ -105,7 +105,7 @@ compile_error!("pixelflow-codegen emits x86-64 (AVX2, AVX-512) and aarch64 (NEON
 /// Each names one backend in [`crate::emit`] and one vector width; the two
 /// x86-64 tiers are ordered, and a host that can run `Avx512` can run `Avx2`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Isa {
+pub(crate) enum Isa {
     /// x86-64, 256-bit `ymm` kernels: AVX2 with FMA3, the floor.
     Avx2,
     /// x86-64, 512-bit `zmm` kernels: AVX-512F with DQ and BW.
@@ -241,7 +241,7 @@ const FEATURES: &[Row] = &[
 /// A feature enters the set through `Target::with` only, which refuses one
 /// the tier cannot have, so no aarch64 target holds an x86 feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Target {
+pub(crate) struct Target {
     tier: Isa,
     /// The union of its features' [`Row::bit`]s.
     features: u64,
@@ -253,7 +253,7 @@ impl Target {
 
     /// The tier: which backend, and how wide.
     #[must_use]
-    pub const fn isa(self) -> Isa {
+    pub(crate) const fn isa(self) -> Isa {
         self.tier
     }
 
@@ -388,20 +388,6 @@ impl fmt::Display for Target {
 /// The environment override, for diagnosis and for CI. See [`target`].
 const OVERRIDE_VAR: &str = "PIXELFLOW_ISA";
 
-/// The tier this process emits for: the widest the host can execute, unless
-/// `PIXELFLOW_ISA` names another it can. Decided on the first call and fixed
-/// for the life of the process.
-///
-/// # Panics
-///
-/// On a host below the floor (x86-64 without AVX2 or without FMA), naming the
-/// missing feature, and on a `PIXELFLOW_ISA` that is no target's name or names
-/// one this host cannot execute.
-#[must_use]
-pub fn detect() -> Isa {
-    target().isa()
-}
-
 /// The name of the target this process emits for, as `PIXELFLOW_ISA` spells
 /// it: the tier, and each optional feature in use (`avx512+gfni`). What a
 /// measurement or a log records, since two processes emit the same code for
@@ -409,9 +395,10 @@ pub fn detect() -> Isa {
 ///
 /// # Panics
 ///
-/// On a host below the floor and on a refused `PIXELFLOW_ISA`, as [`detect`].
+/// On a host below the floor and on a refused `PIXELFLOW_ISA`, as [`target`].
 #[must_use]
-pub fn target_name() -> &'static str {
+#[cfg(test)]
+fn target_name() -> &'static str {
     static NAME: OnceLock<String> = OnceLock::new();
     NAME.get_or_init(|| target().to_string())
 }
@@ -432,7 +419,7 @@ pub fn target_name() -> &'static str {
 /// host cannot execute, naming what is missing or wrong. Each is a refusal
 /// rather than a fallback, so a run always emits what it says it emits.
 #[must_use]
-pub fn target() -> Target {
+pub(crate) fn target() -> Target {
     static TARGET: OnceLock<Target> = OnceLock::new();
     *TARGET.get_or_init(|| {
         let asked = std::env::var_os(OVERRIDE_VAR);
@@ -506,9 +493,10 @@ fn runnable_on(host: Target) -> Vec<Target> {
 }
 
 /// Literal ABI work for a direct NEON batch. Two branches (BL, RET),
-/// three argument moves, two SP updates, a pair store for the inputs,
-/// a result store and a result load. The callee reads each used axis.
-pub const NEON_BATCH: pixelflow_search::runtime::tiles::invocation::Protocol = {
+/// Literal ABI work for an internal batch call: three argument moves, two SP
+/// updates, two input vector stores, a result store and a result load.
+/// The callee reads each used axis.
+pub(crate) const BATCH_CALL: pixelflow_search::runtime::tiles::invocation::Protocol = {
     use pixelflow_search::runtime::tiles::invocation::{Inputs, Protocol};
     Protocol {
         fixed: Inputs {
@@ -525,7 +513,7 @@ pub const NEON_BATCH: pixelflow_search::runtime::tiles::invocation::Protocol = {
 };
 
 /// Literal ABI work for a linked native `KernelFn(ctx, out, pitch)` call.
-pub const COLLAPSE_CALL: pixelflow_search::runtime::tiles::invocation::Protocol = {
+pub(crate) const COLLAPSE_CALL: pixelflow_search::runtime::tiles::invocation::Protocol = {
     use pixelflow_search::runtime::tiles::invocation::{Inputs, Protocol};
     Protocol {
         fixed: Inputs {
@@ -544,13 +532,13 @@ pub const COLLAPSE_CALL: pixelflow_search::runtime::tiles::invocation::Protocol 
 /// Return the static [`Protocol`](pixelflow_search::runtime::tiles::invocation::Protocol)
 /// for a native realization matching `(isa, abi)`.
 #[must_use]
-pub const fn call_protocol(
-    isa: crate::linker::IsaTag,
+pub(crate) const fn call_protocol(
+    _isa: crate::linker::IsaTag,
     abi: crate::linker::AbiKind,
 ) -> pixelflow_search::runtime::tiles::invocation::Protocol {
-    match (isa, abi) {
-        (crate::linker::IsaTag::Neon, crate::linker::AbiKind::BatchCall) => NEON_BATCH,
-        _ => COLLAPSE_CALL,
+    match abi {
+        crate::linker::AbiKind::BatchCall => BATCH_CALL,
+        crate::linker::AbiKind::Collapse => COLLAPSE_CALL,
     }
 }
 

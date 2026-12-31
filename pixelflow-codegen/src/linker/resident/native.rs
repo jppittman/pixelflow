@@ -50,7 +50,7 @@ impl Image {
             })
             .collect();
         for row in &rows {
-            if !matches!(row.tiers, [(tier, _)] if *tier == isa::detect())
+            if !matches!(row.tiers, [(tier, _)] if *tier == crate::linker::IsaTag::from(isa::target().isa()))
                 || row.flags & crate::linker::FLAG_HAS_IR_BODY != 0
                 || row.extent.contains(&0)
             {
@@ -89,7 +89,10 @@ impl Image {
                         return Err(LinkerError::InvalidNativeImpl("empty tile"));
                     }
                     (
-                        code.to_native_impl(isa::detect(), ExtentSpec::Fixed(*extent))?,
+                        code.to_native_impl(
+                            crate::linker::IsaTag::from(isa::target().isa()),
+                            ExtentSpec::Fixed(*extent),
+                        )?,
                         *tables,
                     )
                 }

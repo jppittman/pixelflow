@@ -86,6 +86,212 @@ impl<const N: usize> IndexExpr<N> {
         })
     }
 
+    /// Lower bound after conversion toward zero, when the nonnegative
+    /// index axes and all affine coefficients prove an unsigned result.
+    #[must_use]
+    pub fn unsigned_min(self) -> Option<u32> {
+        self.0.id.iter().all(|&k| k >= 0).then(|| {
+            u32::try_from((self.0.id[0] as u64) >> self.0.frac)
+                .expect("index constant escaped word")
+        })
+    }
+
+    /// Whether every axis slope is an integer and the constant offset is
+    /// either an integer (`frac == 0`) or a half-integer (`frac == 1`).
+    #[must_use]
+    pub fn is_integer_or_half(self) -> bool {
+        self.0.frac == 0 || (self.0.frac == 1 && self.0.id[1..].iter().all(|&c| c & 1 == 0))
+    }
+
+    /// Constant nonnegative integer value when this form depends on no axis.
+    #[must_use]
+    pub fn constant_unsigned(self) -> Option<u32> {
+        (self.0.frac == 0 && self.0.id[0] >= 0 && self.0.id[1..].iter().all(|&c| c == 0))
+            .then(|| u32::try_from(self.0.id[0]).ok())
+            .flatten()
+    }
+
+    /// Exact `floor` for nonnegative integer or half-integer affine forms.
+    #[must_use]
+    pub fn floor(self) -> Option<Self> {
+        if self.0.frac == 0 {
+            return Some(self);
+        }
+        if self.0.frac == 1
+            && self.0.id.iter().all(|&k| k >= 0)
+            && self.0.id[1..].iter().all(|&c| c & 1 == 0)
+        {
+            let mut id = self.0.id;
+            for c in &mut id {
+                *c >>= 1;
+            }
+            return Some(Self(Encoded {
+                id,
+                mag: self.0.mag >> 1,
+                err: 0,
+                frac: 0,
+            }));
+        }
+        None
+    }
+
+    /// Exact `ceil` / `round` when this form is already integer-valued.
+    #[must_use]
+    pub fn integer_only(self) -> Option<Self> {
+        (self.0.frac == 0).then_some(self)
+    }
+
+    /// `min(self, rhs)` when both are integer constants or one constant upper
+    /// bound is a proven no-op over an exact integer affine form.
+    #[must_use]
+    pub fn min(self, rhs: Self) -> Option<Self> {
+        if let (Some(a), Some(b)) = (self.constant_unsigned(), rhs.constant_unsigned()) {
+            return Self::literal(a.min(b) as f32);
+        }
+        if self.0.frac == 0
+            && let Some(bound) = rhs.constant_unsigned()
+            && self.unsigned_max().is_some_and(|hi| hi <= bound)
+        {
+            return Some(self);
+        }
+        if rhs.0.frac == 0
+            && let Some(bound) = self.constant_unsigned()
+            && rhs.unsigned_max().is_some_and(|hi| hi <= bound)
+        {
+            return Some(rhs);
+        }
+        None
+    }
+
+    /// `max(self, rhs)` when both are integer constants or one constant lower
+    /// bound is a proven no-op over an exact integer affine form.
+    #[must_use]
+    pub fn max(self, rhs: Self) -> Option<Self> {
+        if let (Some(a), Some(b)) = (self.constant_unsigned(), rhs.constant_unsigned()) {
+            return Self::literal(a.max(b) as f32);
+        }
+        if self.0.frac == 0
+            && let Some(bound) = rhs.constant_unsigned()
+            && self.unsigned_min().is_some_and(|lo| lo >= bound)
+        {
+            return Some(self);
+        }
+        if rhs.0.frac == 0
+            && let Some(bound) = self.constant_unsigned()
+            && rhs.unsigned_min().is_some_and(|lo| lo >= bound)
+        {
+            return Some(rhs);
+        }
+        None
+    }
+
+    /// Whether this form is a nonnegative integer or half-integer affine
+    /// expression with unit stride (`+1`) along `axis`.
+    #[must_use]
+    pub fn is_unit_stride_in(self, axis: usize) -> bool {
+        let unit = 1i64 << self.0.frac;
+        self.is_integer_or_half()
+            && self.0.id.iter().all(|&k| k >= 0)
+            && self.0.id[axis + 1] == unit
+    }
+
+    /// Whether this form is `col + lane` (with optional `+ 0.5` center offset)
+    /// and no other offset or axis term.
+    #[must_use]
+    pub fn is_bare_sweep(self, col_axis: usize, lane_axis: usize) -> bool {
+        if !self.is_unit_stride_in(lane_axis) {
+            return false;
+        }
+        let unit = 1i64 << self.0.frac;
+        if self.0.id[0] > i64::from(self.0.frac) || self.0.id[col_axis + 1] != unit {
+            return false;
+        }
+        self.0
+            .id
+            .iter()
+            .enumerate()
+            .skip(1)
+            .all(|(i, &c)| i == col_axis + 1 || i == lane_axis + 1 || c == 0)
+    }
+
+    /// Exact nonnegative `[lo, hi]` bounds scaled by 2 (`2 * value`), for
+    /// integer (`frac == 0`) or half-integer (`frac == 1`) affine forms.
+    #[must_use]
+    pub fn half_bounds(self) -> Option<[u64; 2]> {
+        if !self.is_integer_or_half() || !self.0.id.iter().all(|&k| k >= 0) {
+            return None;
+        }
+        let shift = 1 - self.0.frac;
+        let lo = (self.0.id[0] as u64).checked_shl(shift)?;
+        let hi = self.0.mag.checked_shl(shift)?;
+        Some([lo, hi])
+    }
+
+    /// Decide an exact comparison between two nonnegative integer/half-integer
+    /// affine forms when their provable bounds separate completely.
+    #[must_use]
+    pub fn compare(self, op: O, rhs: Self) -> Option<bool> {
+        let [la, ha] = self.half_bounds()?;
+        let [lb, hb] = rhs.half_bounds()?;
+        match op {
+            O::Lt => {
+                if ha < lb {
+                    Some(true)
+                } else if la >= hb {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            O::Le => {
+                if ha <= lb {
+                    Some(true)
+                } else if la > hb {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            O::Gt => {
+                if la > hb {
+                    Some(true)
+                } else if ha <= lb {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            O::Ge => {
+                if la >= hb {
+                    Some(true)
+                } else if ha < lb {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            O::Eq => {
+                if ha < lb || la > hb {
+                    Some(false)
+                } else if la == ha && lb == hb && la == lb {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            O::Ne => {
+                if ha < lb || la > hb {
+                    Some(true)
+                } else if la == ha && lb == hb && la == lb {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Return coefficients in target units only when every value fits
     /// the unsigned lane, with no rounding or wrap before a clamp.
     #[must_use]

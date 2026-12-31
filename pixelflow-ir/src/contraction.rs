@@ -2,8 +2,8 @@
 //! Its canonical term is an ordinary bounded reduction. In particular a
 //! contraction can itself be an operand without an intermediate buffer.
 use crate::{
-    BitMatrix, Bits, Bound, Cost, ExprArena, ExprId, Fold, Int, Kernel, KnownRange, LatticeShape,
-    Monoid, OpKind, arena::BufferDecl,
+    BitMatrix, Bits, Cost, ExprArena, Int, Kernel, KnownRange, LatticeShape, Monoid,
+    arena::BufferDecl,
 };
 use core::marker::PhantomData;
 
@@ -56,25 +56,22 @@ impl WordElement for Cost {}
 impl WordElement for Bits {}
 
 /// The operand types, multiplication and reduction law travel together.
-/// Only the exact associative reductions admit regrouping here.
 pub trait Algebra: sealed::Sealed {
     type Left;
     type Right;
     type Output: Element;
     const SUM: Monoid;
-    const REGROUP: bool;
     fn product(a: Self::Left, b: Self::Right) -> Self::Output;
 }
 
 macro_rules! algebra {
-    ($name:ty, $left:ty, $right:ty, $out:ty, $sum:ident, $regroup:literal, $product:path) => {
+    ($name:ty, $left:ty, $right:ty, $out:ty, $sum:ident, $product:path) => {
         impl sealed::Sealed for $name {}
         impl Algebra for $name {
             type Left = $left;
             type Right = $right;
             type Output = $out;
             const SUM: Monoid = Monoid::$sum;
-            const REGROUP: bool = $regroup;
             fn product(a: $left, b: $right) -> $out {
                 $product(&a, &b)
             }
@@ -82,7 +79,7 @@ macro_rules! algebra {
     };
 }
 
-/// Real sum of products. This picker preserves the original fold.
+/// Real sum of products.
 pub enum Real {}
 /// Addition and multiplication modulo 2^32.
 pub enum Wrapping {}
@@ -102,18 +99,17 @@ pub enum DotUnsignedSigned {}
 /// the right operand four independent eight-bit vectors.
 pub struct Blocks<A>(PhantomData<A>);
 
-algebra!(Real, Kernel, Kernel, Kernel, SUM, false, Kernel::mul);
-algebra!(Wrapping, Int, Int, Int, ISUM, true, Int::mul);
-algebra!(MinPlus, Cost, Cost, Cost, UMIN, true, Cost::add);
-algebra!(Gf2, Bits, Bits, Bits, XOR, true, Bits::and);
-algebra!(Boolean, Bits, Bits, Bits, ANY, true, Bits::and);
+algebra!(Real, Kernel, Kernel, Kernel, SUM, Kernel::mul);
+algebra!(Wrapping, Int, Int, Int, ISUM, Int::mul);
+algebra!(MinPlus, Cost, Cost, Cost, UMIN, Cost::add);
+algebra!(Gf2, Bits, Bits, Bits, XOR, Bits::and);
+algebra!(Boolean, Bits, Bits, Bits, ANY, Bits::and);
 algebra!(
     Blocks<Gf2>,
     BitMatrix,
     Bits,
     Bits,
     XOR,
-    true,
     BitMatrix::xor_of_ands
 );
 algebra!(
@@ -122,7 +118,6 @@ algebra!(
     Bits,
     Bits,
     ANY,
-    true,
     BitMatrix::or_of_ands
 );
 
@@ -136,9 +131,9 @@ fn uidot_term(a: &Bits, b: &Bits) -> Int {
     a.uidot(b, &Int::constant(0))
 }
 
-algebra!(DotSigned, Bits, Bits, Int, ISUM, true, idot_term);
-algebra!(DotUnsigned, Bits, Bits, Int, ISUM, true, udot_term);
-algebra!(DotUnsignedSigned, Bits, Bits, Int, ISUM, true, uidot_term);
+algebra!(DotSigned, Bits, Bits, Int, ISUM, idot_term);
+algebra!(DotUnsigned, Bits, Bits, Int, ISUM, udot_term);
+algebra!(DotUnsignedSigned, Bits, Bits, Int, ISUM, uidot_term);
 
 /// Generic inner product over any [`Algebra`] (semiring):
 /// `⊕_{k ∈ 0..extent} (left(k) ⊗ right(k))`.
@@ -157,26 +152,6 @@ pub fn inner_product<A: Algebra>(
         A::product(left(k), right(k)).encode()
     });
     A::Output::decode(folded)
-}
-
-/// Number of consecutive terms in one body of the shared-index loop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Group {
-    One,
-    Two,
-    Four,
-    Eight,
-}
-impl Group {
-    #[must_use]
-    pub const fn width(self) -> u32 {
-        match self {
-            Self::One => 1,
-            Self::Two => 2,
-            Self::Four => 4,
-            Self::Eight => 8,
-        }
-    }
 }
 
 /// Output lattice and the number of shared indices.
@@ -287,66 +262,6 @@ impl<A: Algebra> Contraction<A> {
     pub fn at(&self, row: &Kernel, column: &Kernel) -> A::Output {
         A::Output::decode(self.kernel.at(column, row))
     }
-
-    /// Width one is always legal, including for an empty reduction.
-    pub fn groups(&self) -> impl Iterator<Item = Group> + '_ {
-        [Group::One, Group::Two, Group::Four, Group::Eight]
-            .into_iter()
-            .filter(|&g| g == Group::One || (A::REGROUP && g.width() <= self.inner))
-    }
-
-    /// Specialize the shared axis. A partial group is a literal epilogue,
-    /// never a speculative read beyond an operand's domain.
-    #[must_use]
-    pub fn lower(&self, group: Group) -> Option<Kernel> {
-        if !self.groups().any(|g| g == group) {
-            return None;
-        }
-        if group == Group::One {
-            return Some(self.kernel.clone());
-        }
-        let mut arena = ExprArena::new();
-        let root = arena.splice_term(self.kernel.term());
-        let node = arena.at(root);
-        let fold = node.fold_header().fold();
-        let body = arena.id_of(node.children().next()?);
-        let var = fold.binder().var();
-        let width = group.width();
-        let end = self.inner - self.inner % width;
-        let index = arena.push_var(var);
-        // close_over chooses a slot unused by any nested fold. It is safe
-        // to substitute this slot throughout the original body.
-        let mut terms = [body; 8];
-        for i in 1..width {
-            let offset = arena.push_const(i as f32);
-            let shifted = arena.push_binary(OpKind::Add, index, offset);
-            terms[i as usize] = arena.substitute_vars_with(body, &[(var, shifted)]);
-        }
-        let op = fold.combine_op();
-        let combined = tree(&mut arena, op, &terms[..width as usize]);
-        let grouped = Fold::strided(A::SUM, fold.binder(), u64::from(width));
-        let mut result =
-            arena.push_reduce(grouped, Bound::Lit(0), Bound::Lit(end.into()), combined);
-        for k in end..self.inner {
-            let offset = arena.push_const(k as f32);
-            let tail = arena.substitute_vars_with(body, &[(var, offset)]);
-            result = arena.push_binary(op, result, tail);
-        }
-        let kernel = Kernel::from_parts(arena, result);
-        #[cfg(feature = "std")]
-        let kernel = kernel.with_reachable_buffers_from(&self.kernel);
-        Some(kernel)
-    }
-}
-
-fn tree(arena: &mut ExprArena, op: OpKind, terms: &[ExprId]) -> ExprId {
-    if let [term] = terms {
-        return *term;
-    }
-    let (l, r) = terms.split_at(terms.len() / 2);
-    let l = tree(arena, op, l);
-    let r = tree(arena, op, r);
-    arena.push_binary(op, l, r)
 }
 
 impl Contraction<Gf2> {

@@ -2,9 +2,9 @@
 //! scene that places the drawing runs it.
 
 use pixelflow_codegen::linker::{
-    AbiKind, Contract, DynamicLinker, ExtentSpec, ImplTarget, IsaTag, LinkRegistry, PortableKey,
+    AbiKind, Contract, DynamicLinker, ExtentSpec, ImplTarget, LinkRegistry, PortableKey,
 };
-use pixelflow_codegen::{aot, isa, linker};
+use pixelflow_codegen::{aot, linker};
 use pixelflow_core::{Kernel, Lattice, Uniform};
 use pixelflow_graphics::colors::Rgba;
 use pixelflow_graphics::render::scene::{Automatic, SceneLattice, SceneProgram};
@@ -27,7 +27,6 @@ fn assert_linked_is_compiled(svg: &Svg, source: &[u8], scale: f32) {
         .tiled();
     assert_eq!(svg.extent(), drawing.extent());
     let producers = drawing.producers();
-    let tier = isa::detect();
     assert!(!svg.__units().is_empty(), "the build linked no producer");
     for linked in svg.__units() {
         let producer_kernel = &producers[linked.channel];
@@ -49,23 +48,22 @@ fn assert_linked_is_compiled(svg: &Svg, source: &[u8], scale: f32) {
             .expect("valid v1alpha4 producer metadata");
         assert_eq!(decoded.contract, expected_contract);
         assert!(decoded.body.is_some(), "producer carries v1alpha4 WireIr");
-        let (_, expected) = compiled
-            .tiers
-            .iter()
-            .find(|(t, _)| *t == tier)
-            .expect("every tier");
-        let (_, code) = linked
-            .unit
-            .tiers
-            .iter()
-            .find(|(t, _)| *t == tier)
-            .expect("the running tier is linked");
         assert!(
-            code.as_bytes() == expected.as_slice(),
-            "channel {} at {:?}: linked code differs from this process's compile",
-            linked.channel,
-            linked.unit.extent
+            !linked.unit.tiers.is_empty(),
+            "channel {} linked no tier",
+            linked.channel
         );
+        for &(tier, code) in linked.unit.tiers {
+            let expected = compiled
+                .tier_bytes(tier)
+                .expect("aot::compile emits every linked tier");
+            assert!(
+                code.as_bytes() == expected,
+                "channel {} at {:?}: linked code differs from this process's compile",
+                linked.channel,
+                linked.unit.extent
+            );
+        }
     }
 }
 
@@ -130,26 +128,17 @@ fn a_scaled_channel_reuses_the_linked_producer_when_its_tile_fits() {
         );
         let compiled = aot::compile(&rescaled, entry.unit.extent).expect("rescaled entry");
         assert_eq!(compiled.digest, entry.unit.cache_digest);
-        let native = isa::detect();
-        let (_, code) = compiled
-            .tiers
-            .iter()
-            .find(|(tier, _)| *tier == native)
-            .expect("native code");
-        let (_, linked) = entry
-            .unit
-            .tiers
-            .iter()
-            .find(|(tier, _)| *tier == native)
-            .expect("linked code");
-        assert!(code.as_slice() == linked.as_bytes());
+        assert!(!entry.unit.tiers.is_empty());
+        for &(tier, linked) in entry.unit.tiers {
+            let code = compiled.tier_bytes(tier).expect("compiled tier");
+            assert!(code == linked.as_bytes());
+        }
         assert_eq!(jit_cache::linked_tile(&rescaled, [1, 1]), None);
     }
 }
 
 #[test]
 fn v1alpha4_units_register_in_global_linker_and_match_the_document() {
-    let host_isa = IsaTag::from(isa::detect());
     for svg in [&SQUARE, &BADGE, &BADGE_LARGE] {
         let _painting = svg.painting();
         let registry = LinkRegistry::global();
@@ -162,21 +151,22 @@ fn v1alpha4_units_register_in_global_linker_and_match_the_document() {
                 registered.body.is_some(),
                 "registered producer carries decoded IR body"
             );
-            let target = ImplTarget {
-                isa: host_isa,
-                abi: AbiKind::Collapse,
-                extent: ExtentSpec::Fixed(entry.unit.extent),
-            };
+            let target = ImplTarget::host(AbiKind::Collapse, ExtentSpec::Fixed(entry.unit.extent));
             let native = registry
                 .select_impl(key, target)
                 .expect("LinkRegistry::global() resolves host-ISA Collapse impl");
-            let (_, expected_tier) = entry
-                .unit
-                .tiers
-                .iter()
-                .find(|(isa, _)| IsaTag::from(*isa) == host_isa)
-                .expect("host tier linked");
-            assert_eq!(native.code_len, expected_tier.as_bytes().len());
+            // SAFETY: `native` came from `LinkRegistry::global()`, registered
+            // from process-lifetime `include_svg!` static text.
+            let native_bytes =
+                unsafe { core::slice::from_raw_parts(native.entry as *const u8, native.code_len) };
+            assert!(
+                entry
+                    .unit
+                    .tiers
+                    .iter()
+                    .any(|(_, code)| code.as_bytes() == native_bytes),
+                "resolved host-ISA impl matches a linked tier"
+            );
         }
     }
 

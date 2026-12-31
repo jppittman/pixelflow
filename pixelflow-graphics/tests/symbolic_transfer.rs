@@ -138,10 +138,10 @@ fn check(name: &str, arm: &str, out: &[f32]) {
 // Interpret instruction words only for the emitting backend under test.
 fn inspect_neon(selected: &Kernel, name: &str, arm: &str) {
     for h in [8, 4] {
-        let linked = pixelflow_codegen::jit_cache::FrameImages::new(None)
-            .rows(selected, pixelflow_ir::LatticeShape::new([960, h]))
+        let artifact = pixelflow_codegen::aot::compile(selected, [960, h]).unwrap();
+        let code = artifact
+            .tier_bytes(pixelflow_codegen::linker::IsaTag::Neon)
             .unwrap();
-        let code = linked.kernel.as_bytes();
         let mut counts = [0u32; 4];
         let (words, tail) = code.as_chunks::<4>();
         assert!(tail.is_empty(), "partial NEON instruction");
@@ -202,9 +202,7 @@ fn compare(trial: Trial) {
             if arm == "packed" {
                 assert_eq!(out, gathered, "byte routing changed the interpolated value");
             }
-            if matches!(trial, Trial::Measure)
-                && pixelflow_codegen::isa::detect() == pixelflow_codegen::isa::Isa::Neon
-            {
+            if matches!(trial, Trial::Measure) {
                 inspect_neon(&selected, name, arm);
             }
             programs.push((arm, program));

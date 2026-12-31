@@ -248,9 +248,8 @@ fn bench(corpus_dir: &std::path::Path, out: &std::path::Path, build: &Build, pas
         .filter(|k| k.extent[0] >= collapse_bench::lanes() as u32)
         .collect();
     eprintln!(
-        "benching {} kernels on {} ({} lanes), {passes} pass(es)",
+        "benching {} kernels ({} lanes), {passes} pass(es)",
         usable.len(),
-        collapse_bench::tier(),
         collapse_bench::lanes()
     );
     let rows = collapse_bench::run_corpus(&usable, passes);

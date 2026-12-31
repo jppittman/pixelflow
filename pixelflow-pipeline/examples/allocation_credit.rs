@@ -5,9 +5,7 @@
 use pixelflow_codegen::{emit::Trips, platform_search_model};
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape};
 use pixelflow_pipeline::{
-    collapse_bench::{corpus, tier},
-    global_refinement::ProductionBaseline,
-    jit_bench::BenchSession,
+    collapse_bench::corpus, global_refinement::ProductionBaseline, jit_bench::BenchSession,
 };
 use pixelflow_search::egraph::decision::SearchModel;
 use serde_json::{Value, json};
@@ -103,7 +101,7 @@ fn main() {
         };
         println!(
             "{}",
-            json!({"tier":tier(),"kernel":name,"family":family,"extent":extent,
+            json!({"kernel":name,"family":family,"extent":extent,
             "term":format!("{:016x}",arena.term(root).key().bits()),"coefficient":key,
             "reps":run.reps,"arms":arms,"delta_ns":delta})
         );

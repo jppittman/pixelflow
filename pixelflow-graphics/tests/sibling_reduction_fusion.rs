@@ -5,7 +5,6 @@
 use std::time::Instant;
 
 use pixelflow_codegen::aot;
-use pixelflow_codegen::isa::Isa;
 use pixelflow_codegen::jit_cache;
 use pixelflow_codegen::linker::IsaTag;
 use pixelflow_core::Kernel;
@@ -178,10 +177,18 @@ fn wgsl_loop_count(kernel: &Kernel) -> usize {
     wgsl.matches("loop {").count()
 }
 
-fn tier_code_bytes(artifact: &aot::Artifact, isa: Isa) -> usize {
+fn tier_name(isa: IsaTag) -> &'static str {
+    match isa {
+        IsaTag::Avx2 => "avx2",
+        IsaTag::Avx512 => "avx512",
+        IsaTag::Neon => "neon",
+    }
+}
+
+fn tier_code_bytes(artifact: &aot::Artifact, isa: IsaTag) -> usize {
     artifact
-        .tier_bytes(IsaTag::from(isa))
-        .unwrap_or_else(|| panic!("missing AOT tier bytes for {}", isa.name()))
+        .tier_bytes(isa)
+        .unwrap_or_else(|| panic!("missing AOT tier bytes for {}", tier_name(isa)))
         .len()
 }
 
@@ -194,34 +201,34 @@ fn derivative_noise_kernels_fuse_on_all_native_tiers_and_web() {
     for (name, expected_loops, kernel) in &kernels {
         let artifact = aot::compile(kernel, [W, H])
             .unwrap_or_else(|e| panic!("aot::compile failed for {name}: {e}"));
-        for isa in Isa::ALL {
+        for isa in [IsaTag::Avx2, IsaTag::Avx512, IsaTag::Neon] {
             let bytes = tier_code_bytes(&artifact, isa);
-            assert!(bytes > 0, "{name} on {} emitted empty code", isa.name());
+            assert!(bytes > 0, "{name} on {} emitted empty code", tier_name(isa));
             if *name == "fbm" || *name == "warped" {
-                base_bytes.insert((name, isa.name()), bytes);
+                base_bytes.insert((name, tier_name(isa)), bytes);
             } else if name.contains("(fbm)") {
-                let base = base_bytes[&("fbm", isa.name())];
+                let base = base_bytes[&("fbm", tier_name(isa))];
                 // Unfused fbm derivatives expand to 1.62x-2.12x base code size;
                 // fused derivatives stay in 1.20x-1.43x across all three tiers.
                 assert!(
                     bytes * 100 < base * 155,
                     "{name} on {} emitted {bytes} B (> 1.55x fbm's {base} B), indicating split loops",
-                    isa.name()
+                    tier_name(isa)
                 );
             } else if name.contains("(warped)") {
-                let base = base_bytes[&("warped", isa.name())];
+                let base = base_bytes[&("warped", tier_name(isa))];
                 // Unfused warped derivatives expand to 2.17x-2.41x base code
                 // size, and the 4/10 AVX2 cap splits them to 1.48x-1.54x.
                 // Always-fuse stays in 1.31x-1.37x (AVX2), 1.41x-1.48x
                 // (AVX-512), and 1.29x-1.34x (NEON).
                 let max_pct = match isa {
-                    Isa::Avx2 | Isa::Neon => 145,
-                    Isa::Avx512 => 155,
+                    IsaTag::Avx2 | IsaTag::Neon => 145,
+                    IsaTag::Avx512 => 155,
                 };
                 assert!(
                     bytes * 100 < base * max_pct,
                     "{name} on {} emitted {bytes} B (> {}.{:02}x warped's {base} B), indicating split loops",
-                    isa.name(),
+                    tier_name(isa),
                     max_pct / 100,
                     max_pct % 100,
                 );
@@ -300,9 +307,9 @@ fn bench_sibling_reduction_fusion() {
     );
     for (name, _expected_loops, kernel) in benchmark_kernels() {
         let artifact = aot::compile(&kernel, [W, H]).expect("aot compile");
-        let avx2_b = tier_code_bytes(&artifact, Isa::Avx2);
-        let avx512_b = tier_code_bytes(&artifact, Isa::Avx512);
-        let neon_b = tier_code_bytes(&artifact, Isa::Neon);
+        let avx2_b = tier_code_bytes(&artifact, IsaTag::Avx2);
+        let avx512_b = tier_code_bytes(&artifact, IsaTag::Avx512);
+        let neon_b = tier_code_bytes(&artifact, IsaTag::Neon);
         let wgsl_loops = wgsl_loop_count(&kernel);
         let eval = eval_jit(&kernel);
         println!(

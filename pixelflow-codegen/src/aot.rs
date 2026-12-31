@@ -41,7 +41,7 @@ use crate::linker::{
 
 /// A tier of linked code: which tier, and its bytes in the binary's text.
 /// What `__static_tiers!` yields for each tier the target links.
-pub type LinkedTier = (Isa, crate::emit::StaticKernel);
+pub type LinkedTier = (IsaTag, crate::emit::StaticKernel);
 
 /// A kernel's row entry at one shape, compiled at build time for every tier.
 #[derive(Debug)]
@@ -54,7 +54,7 @@ pub struct Artifact {
     pub digest: u64,
     /// One `KernelFn` per tier, as position-independent bytes that must be
     /// placed on a 4 KiB boundary.
-    pub tiers: Vec<(Isa, Vec<u8>)>,
+    pub tiers: Vec<(IsaTag, Vec<u8>)>,
 }
 
 impl Artifact {
@@ -69,10 +69,9 @@ impl Artifact {
     /// Look up the emitted machine-code bytes for `isa`, if present.
     #[must_use]
     pub fn tier_bytes(&self, isa: IsaTag) -> Option<&[u8]> {
-        let target = Isa::from(isa);
         self.tiers
             .iter()
-            .find_map(|(tier, bytes)| (*tier == target).then_some(bytes.as_slice()))
+            .find_map(|(tier, bytes)| (*tier == isa).then_some(bytes.as_slice()))
     }
 
     /// Extract all tiers compatible with `arch` as [`ObjectCodeEntry`] records
@@ -83,7 +82,7 @@ impl Artifact {
         self.tiers
             .iter()
             .filter_map(|(tier, bytes)| {
-                let isa = IsaTag::from(*tier);
+                let isa = *tier;
                 arch.accepts_isa(isa).then(|| ObjectCodeEntry {
                     isa,
                     abi: AbiKind::Collapse,
@@ -99,7 +98,7 @@ impl Artifact {
 #[derive(Debug)]
 pub struct AotError {
     /// The tier whose pipeline refused it.
-    pub isa: Isa,
+    pub isa: IsaTag,
     /// What it reported.
     pub error: CompileError,
 }
@@ -109,7 +108,7 @@ impl fmt::Display for AotError {
         write!(
             f,
             "compiling for {} failed: {:?}",
-            self.isa.name(),
+            Isa::from(self.isa).name(),
             self.error
         )
     }
@@ -143,13 +142,16 @@ pub fn compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Artifact, AotError> 
                 &mut search,
                 &kernel.link_signature().expanded,
             )
-            .map_err(|error| AotError { isa, error })?;
+            .map_err(|error| AotError {
+                isa: IsaTag::from(isa),
+                error,
+            })?;
             assert_eq!(
                 tables,
                 kernel.link_signature().expanded.buffers.len(),
                 "the row entry reads the tables its link declares"
             );
-            Ok((isa, machine.code))
+            Ok((IsaTag::from(isa), machine.code))
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Artifact {
@@ -493,7 +495,7 @@ mod tests {
             let linked = compile(&kernel, EXTENT).expect("compiles").tiers;
             let (_, linked) = linked
                 .into_iter()
-                .find(|&(isa, _)| isa == running.isa())
+                .find(|&(isa, _)| isa == IsaTag::from(running.isa()))
                 .expect("every tier is emitted");
             assert!(jit.kernel.as_bytes() == emitted(&kernel, running).code);
             let differs = running.features().any(|has| Some(has) == feature);

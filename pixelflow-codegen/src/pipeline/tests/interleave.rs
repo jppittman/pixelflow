@@ -1,4 +1,5 @@
-use super::super::{Isa, RowEmitter, compile_term_with_schedule, isa};
+use super::super::{RowEmitter, compile_term_with_schedule, isa};
+use crate::isa::Isa;
 use pixelflow_ir::{Kernel, LatticeShape, Monoid};
 use pixelflow_search::egraph::decision::{SearchModel, Site};
 use std::sync::{Arc, Mutex};
@@ -50,14 +51,13 @@ fn interleave_reprices_real_machine_code_only_at_supported_widths() {
                 }
             });
             let image = compile(&trial);
-            let expected: &[u32] = if tier == Isa::Neon { &[1, 2, 4] } else { &[1] };
-            assert_eq!(seen.lock().unwrap().as_slice(), expected);
+            assert_eq!(seen.lock().unwrap().as_slice(), &[1, 2, 4]);
             if trial.interleave == model.interleave {
                 assert_eq!(image, compile(model));
             }
             images.insert(image);
         }
-        assert_eq!(images.len(), if tier == Isa::Neon { 3 } else { 1 });
+        assert_eq!(images.len(), 3);
     }
     // Run only code for the process target. The extra pitch must survive.
     for vectors in [1, 2, 4] {

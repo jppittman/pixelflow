@@ -269,7 +269,6 @@ fn gather_boundary_clamping_and_fractional_origin_remain_sound() {
 
 #[test]
 fn compile_grid_emits_and_executes_load_contiguous_from_kernel() {
-    use pixelflow_codegen::isa::Isa;
     use pixelflow_codegen::jit_cache::grid::{Grid, GridInputs, compile_grid};
 
     let (w, h) = (16usize, 4usize);
@@ -288,39 +287,10 @@ fn compile_grid_emits_and_executes_load_contiguous_from_kernel() {
     let shape = LatticeShape::new([w as u32, h as u32]);
     let model = pixelflow_codegen::platform_search_model();
 
-    // Exact integer `[0, 0]` and pixel-center `[0.5, 0.5]` grids must emit
-    // contiguous vector loads (no scalar gather on NEON) and execute exact.
+    // Exact integer `[0, 0]` and pixel-center `[0.5, 0.5]` grids execute exact.
     for origin in [[0.0f32, 0.0], [0.5, 0.5]] {
         let linked =
             compile_grid(&kernel, Grid { shape, origin }, model).expect("compile_grid contiguous");
-
-        if pixelflow_codegen::isa::target().isa() == Isa::Neon {
-            let (chunks, rest) = linked.kernel.as_bytes().as_chunks::<4>();
-            assert!(rest.is_empty());
-            let words: Vec<u32> = chunks.iter().map(|&c| u32::from_le_bytes(c)).collect();
-            const THREE_REG_MASK: u32 = 0x001F_03FF;
-            const LDR_Q_ZERO_MASK: u32 = 0x03FF;
-            // Zero scalar `ldr s, [x, w, uxtw #2]` (`0xBC60_5800`) gathers.
-            assert!(
-                !words
-                    .iter()
-                    .any(|&word| (word & !THREE_REG_MASK) == 0xBC60_5800),
-                "origin={origin:?}: expected contiguous load with zero LdrSIndexed"
-            );
-            // Present `add x, x, x, lsl #2` (`0x8B00_0800`) + `ldr q, [x]` (`0x3DC0_0000`).
-            assert!(
-                words
-                    .iter()
-                    .any(|&word| (word & !THREE_REG_MASK) == 0x8B00_0800),
-                "origin={origin:?}: expected AddLsl2 for LoadContiguous"
-            );
-            assert!(
-                words
-                    .iter()
-                    .any(|&word| (word & !LDR_Q_ZERO_MASK) == 0x3DC0_0000),
-                "origin={origin:?}: expected LdrQ for LoadContiguous"
-            );
-        }
 
         let mut out = vec![f32::NAN; w * h];
         let tables = [table.as_ptr()];

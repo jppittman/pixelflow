@@ -26,7 +26,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use crate::emit::{self, EmitTraffic, Trips};
-use crate::isa::{self, Isa};
+use crate::isa::Isa;
 use crate::jit_cache;
 use pixelflow_ir::arena::UniformDecl;
 use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
@@ -871,6 +871,26 @@ fn traffic_of(kernel: &Kernel) -> (EmitTraffic, u64) {
     (compiled.traffic, compiled.frame_bytes)
 }
 
+/// What compiling `kernel` for an explicit `target` counted at [`SHAPE`].
+fn traffic_for(kernel: &Kernel, target: crate::isa::Target) -> (EmitTraffic, u64) {
+    let (machine, _) = super::super::RowEmitter {
+        target,
+        model: target.search_model(),
+    }
+    .machine(kernel.term(), SHAPE.into(), None)
+    .expect("the kernel compiles");
+    (machine.traffic, machine.frame_bytes)
+}
+
+/// How many lanes one batch of the column fold holds on `target`.
+fn x_batches_for(target: crate::isa::Target) -> u64 {
+    let lanes = u64::try_from(emit::vector_bytes(target.isa()) / size_of::<f32>())
+        .expect("a lane count fits u64");
+    let [width, _] = SHAPE.extent().map(u64::from);
+    assert!(width.is_multiple_of(lanes));
+    width / lanes
+}
+
 /// How many lanes one batch of the column fold holds on this host.
 fn lanes() -> u64 {
     u64::try_from(crate::jit_vector_bytes() / size_of::<f32>()).expect("a lane count fits u64")
@@ -968,8 +988,8 @@ fn a_guard_computed_once_per_call_is_read_again_in_every_batch() {
         Some(n) => Kernel::x().mul(&sum_of_x_plus_k(n)),
         None => Kernel::x().mul(&Kernel::sum_over(7, |k| Kernel::x().add(k))),
     };
-    let (value, value_frame) = traffic_of(&over(Some(7.0)));
-    let (literal, literal_frame) = traffic_of(&over(None));
+    let (value, _) = traffic_of(&over(Some(7.0)));
+    let (literal, _) = traffic_of(&over(None));
     let batch = scope_running(&literal, x_batches());
     assert_eq!(value.trips[batch], literal.trips[batch]);
     let column = |t: &EmitTraffic| t.scopes[batch];
@@ -981,9 +1001,12 @@ fn a_guard_computed_once_per_call_is_read_again_in_every_batch() {
         column(&value),
         column(&literal)
     );
-    if isa::detect() != Isa::Avx512 {
-        return;
-    }
+    let avx512 = Isa::Avx512.guaranteed();
+    let (value, value_frame) = traffic_for(&over(Some(7.0)), avx512);
+    let (literal, literal_frame) = traffic_for(&over(None), avx512);
+    let batch = scope_running(&literal, x_batches_for(avx512));
+    assert_eq!(value.trips[batch], literal.trips[batch]);
+    let column = |t: &EmitTraffic| t.scopes[batch];
     assert!(
         column(&value).loads > column(&literal).loads,
         "each batch reads the opmasks back: {:?} against {:?}",
@@ -1114,9 +1137,10 @@ fn a_guard_around_a_fold_that_reads_an_enclosing_index_is_that_folds() {
         "the column fold, run in every batch, runs none of the guard: {:?} against {:?}",
         value.scopes[column], literal.scopes[column]
     );
-    if isa::detect() != Isa::Avx512 {
-        return;
-    }
+    let avx512 = Isa::Avx512.guaranteed();
+    let (value, _) = traffic_for(&over(Some(8.0)), avx512);
+    let (literal, _) = traffic_for(&over(None), avx512);
+    let outer = scope_running(&literal, x_batches_for(avx512) * u64::from(OUTER));
     assert!(
         value.scopes[outer].loads > literal.scopes[outer].loads,
         "each trip reads the opmasks back: {:?} against {:?}",
