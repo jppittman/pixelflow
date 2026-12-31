@@ -60,7 +60,7 @@ defaults. The WASI JIT emits SIMD128 for the required traversal shapes.
 
 The browser runs the same `EngineTroupe`, `Simulation.then(Draw.on_some())`,
 frame pacing, window keeper, green coordinator and renderer actor as the
-desktop. The principal drives `WebOps` via `WebWaker` and browser callbacks.
+desktop. The principal runs the driver’s mailbox and `WebOps` from browser callbacks.
 It starts a WASI thread for the WebGPU device and eight for the shared run
 queue. The engine, the coordinator and the renderer are mailboxes there. The
 renderer answers the coordinator's management lane directly.

@@ -1,6 +1,6 @@
 use crate::api::private::WindowId;
-use crate::display::messages::{DisplayControl, DisplayData, DisplayEvent, DisplayMgmt, Surface};
-use crate::display::ops::{DriverOut, PlatformOps};
+use crate::display::messages::{DisplayControl, DisplayEvent, DisplayMgmt, Surface, Window};
+use crate::display::ops::{DriverOut, PlatformOps, Pump};
 use crate::error::RuntimeError;
 use crate::geometry::LogicalSize;
 use crate::input::Selection;
@@ -10,7 +10,7 @@ use crate::platform::macos::sys;
 use crate::platform::macos::window::MacWindow;
 use crate::platform::macos::window::Presentation;
 use crate::platform::{PlatformFrame, PlatformMemory};
-use actor_scheduler::{ActorStatus, HandlerError, HandlerResult, SystemStatus};
+use actor_scheduler::{HandlerError, HandlerResult};
 
 use std::collections::HashMap;
 
@@ -107,8 +107,7 @@ impl PlatformOps for MetalOps {
         )
     }
 
-    fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
-        let DisplayData::Present { window } = msg;
+    fn present(&mut self, window: Window) -> Result<Option<Window>, HandlerError> {
         log::trace!("MetalOps: Presenting frame for window {:?}", window.id);
         let Some(win) = self.windows.get_mut(&window.id) else {
             // The window is gone; the frame was never shown, so it is free at once.
@@ -116,19 +115,18 @@ impl PlatformOps for MetalOps {
                 "MetalOps: Window {:?} not found, returning its frame unshown",
                 window.id
             );
-            out.blitted(window);
-            return Ok(());
+            return Ok(Some(window));
         };
         // Not released here: the frame this displaces is always still in use right after the
-        // swap. It is given back from `handle_os`.
+        // swap. It is given back from `pump`.
         win.present(window);
-        Ok(())
+        Ok(None)
     }
 
     fn handle_control(&mut self, msg: DisplayControl, out: &mut DriverOut) -> HandlerResult {
         match msg {
-            DisplayControl::Pacing(_) | DisplayControl::Rendered(_) => {
-                unreachable!("platform consumes pacing events")
+            DisplayControl::FrameAnswered | DisplayControl::FrameRate(_) => {
+                unreachable!("the driver paces itself")
             }
             DisplayControl::SetTitle { id, title } => {
                 if let Some(win) = self.windows.get_mut(&id) {
@@ -236,7 +234,7 @@ impl PlatformOps for MetalOps {
                     return Err(HandlerError::new(format!("macOS: {id:?} is not open")));
                 }
             }
-            // Answered by `PlatformActor` from its keeper; the ops hold no buffer.
+            // Answered by the driver from its keeper; the ops hold no buffer.
             DisplayMgmt::RequestWindow => {}
             DisplayMgmt::RequestAudioDevices => {
                 // Every request is answered, so an application never waits.
@@ -265,56 +263,20 @@ impl PlatformOps for MetalOps {
         Ok(())
     }
 
-    fn handle_os(
-        &mut self,
-        status: SystemStatus,
-        out: &mut DriverOut,
-    ) -> Result<ActorStatus, HandlerError> {
-        // Logic for event loop interaction
-        // The CocoaWaker posts an NSEvent when messages arrive, so distantFuture is safe.
+    fn pump(&mut self, pump: Pump<'_>, out: &mut DriverOut) -> HandlerResult {
         unsafe {
-            // Only the FIRST wait may block (when the scheduler says Idle).
-            // Everything already queued is then drained without blocking:
-            // a handle_os pass must empty the NSEvent queue, or wake events pile
-            // up ahead of real input and a KeyDown can sit behind an
-            // unbounded backlog (the "can't Ctrl-C out of `yes`" wedge).
-            // This mirrors LinuxOps::handle_os's `while XPending > 0` drain.
-            let first_until_date: sys::Id = match status {
-                SystemStatus::Idle => {
-                    // Block until an event arrives (waker will post NSEvent when messages come)
-                    let cls = sys::class(b"NSDate\0");
-                    sys::send(cls, sys::sel(b"distantFuture\0"))
-                }
-                SystemStatus::Busy => {
-                    // Immediate return
-                    let cls = sys::class(b"NSDate\0");
-                    sys::send(cls, sys::sel(b"distantPast\0"))
-                }
-            };
-            let distant_past: sys::Id = {
-                let cls = sys::class(b"NSDate\0");
-                sys::send(cls, sys::sel(b"distantPast\0"))
+            // Only the FIRST look may wait, for an event or for the CocoaWaker's. Everything
+            // already queued is then drained without blocking: a pass must empty the NSEvent
+            // queue, or a KeyDown can sit behind an unbounded backlog (the "can't Ctrl-C out of
+            // `yes`" wedge).
+            let date = |name| sys::send::<sys::Id>(sys::class(b"NSDate\0"), name);
+            let distant_past = date(sys::sel(b"distantPast\0"));
+            let mut until_date = match pump {
+                Pump::Wait(_) => date(sys::sel(b"distantFuture\0")),
+                Pump::Look => distant_past,
             };
 
             let mode = cocoa::make_nsstring(PUMP_MODE);
-
-            // Poll for window resize
-            for (id, mac_window) in self.windows.iter_mut() {
-                if let Some(logical) = mac_window.poll_resize() {
-                    let physical = mac_window.pixel_size();
-                    out.event(DisplayEvent::Resized {
-                        surface: Surface {
-                            id: *id,
-                            logical,
-                            physical,
-                            scale: mac_window.scale_factor(),
-                        },
-                    });
-                }
-            }
-
-            let mut until_date = first_until_date;
-            let mut processed_any = false;
 
             loop {
                 let event = self.app.take_event(u64::MAX, until_date, mode);
@@ -324,14 +286,10 @@ impl PlatformOps for MetalOps {
                 if event.is_null() {
                     break;
                 }
-                processed_any = true;
 
                 let ty = event.type_();
                 match ty {
                     event_type::APPLICATION_DEFINED => {
-                        // A CocoaWaker wake token was just dequeued; allow the
-                        // next wake() to post a fresh one.
-                        super::waker::consume_wake_token();
                         log::trace!("MetalOps: Received WakeUp event");
                     }
                     event_type::APP_KIT_DEFINED | event_type::SYSTEM_DEFINED => {
@@ -368,6 +326,21 @@ impl PlatformOps for MetalOps {
             // Release mode string
             sys::send::<()>(mode, sys::sel(b"release\0"));
 
+            // Poll for window resize
+            for (id, mac_window) in self.windows.iter_mut() {
+                if let Some(logical) = mac_window.poll_resize() {
+                    let physical = mac_window.pixel_size();
+                    out.event(DisplayEvent::Resized {
+                        surface: Surface {
+                            id: *id,
+                            logical,
+                            physical,
+                            scale: mac_window.scale_factor(),
+                        },
+                    });
+                }
+            }
+
             // Report windows the user closed during event routing (the click
             // on the close button runs windowWillClose: synchronously inside
             // sendEvent: above). CloseRequested triggers the engine's full
@@ -376,7 +349,6 @@ impl PlatformOps for MetalOps {
             for ptr in crate::platform::macos::window::drain_closed_windows() {
                 if let Some(id) = self.window_map.remove(&ptr) {
                     self.windows.remove(&id);
-                    processed_any = true;
                     out.event(DisplayEvent::CloseRequested { id });
                 }
             }
@@ -397,7 +369,6 @@ impl PlatformOps for MetalOps {
                         .get(&id)
                         .expect("window_map entry without a matching window");
                     let physical = win.pixel_size();
-                    processed_any = true;
                     out.event(DisplayEvent::Resized {
                         surface: Surface {
                             id,
@@ -413,27 +384,17 @@ impl PlatformOps for MetalOps {
             // Give back every displaced frame the window server has let go of. This pass is the
             // transition the release follows: a message, an event, or a display refresh woke it.
             for win in self.windows.values_mut() {
-                processed_any |= win.release_unused(out);
-                if let Some(tick) = win.take_refresh() {
-                    processed_any = true;
-                    if out
+                win.release_unused(out);
+                if let Some(tick) = win.take_refresh()
+                    && out
                         .refresh
                         .is_none_or(|prev| tick.timestamp > prev.timestamp)
-                    {
-                        out.refresh = Some(tick);
-                    }
+                {
+                    out.refresh = Some(tick);
                 }
             }
-
-            // Busy after real work so the scheduler re-drains its lanes before
-            // blocking on the doorbell (a dequeued wake event usually means
-            // messages are waiting).
-            Ok(if processed_any {
-                ActorStatus::Busy
-            } else {
-                ActorStatus::Idle
-            })
         }
+        Ok(())
     }
 }
 

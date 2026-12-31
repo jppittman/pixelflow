@@ -22,7 +22,7 @@ use std::sync::{Mutex, OnceLock};
 /// platform pump has not yet reported to the engine. AppKit invokes the
 /// delegate synchronously on the main thread while the pump routes the click
 /// through `sendEvent:`; the pump drains this queue at the end of the same
-/// handle_os pass and emits `DisplayEvent::CloseRequested`.
+/// pump and emits `DisplayEvent::CloseRequested`.
 /// `kCAGravityTopLeft`.
 const CONTENTS_GRAVITY_TOP_LEFT: &str = "topLeft";
 
@@ -305,7 +305,7 @@ impl MacWindow {
         self.link.observe();
     }
 
-    pub(super) fn take_refresh(&self) -> Option<crate::vsync_actor::Refresh> {
+    pub(super) fn take_refresh(&self) -> Option<crate::display::ops::Refresh> {
         let refresh = self.link.take_refresh()?;
         // SAFETY: AppKit owns this live window on the main thread.
         let state: usize = unsafe { sys::send(self.window.0, sys::sel(b"occlusionState\0")) };
@@ -380,21 +380,19 @@ impl MacWindow {
 
     /// Give back, through `out`, every displaced frame the window server no longer reads,
     /// locked again so it can be lent. Each leaves `held` as it is given back, so none is given
-    /// back twice. Returns whether any was.
+    /// back twice.
     ///
-    /// Called at every `handle_os` pass, which the display link's refresh wakes while anything
+    /// Called at every pump, which the display link's refresh wakes while anything
     /// is held; there is no other clock.
-    pub fn release_unused(&mut self, out: &mut DriverOut) -> bool {
-        let before = self.held.len();
+    pub fn release_unused(&mut self, out: &mut DriverOut) {
         let mut i = 0;
         while i < self.held.len() {
             match self.held[i].surface.is_in_use() {
                 true => i += 1,
-                false => out.blitted(self.held.swap_remove(i).lock()),
+                false => out.released.push(self.held.swap_remove(i).lock()),
             }
         }
         self.link.follow(self.held.len());
-        self.held.len() != before
     }
 
     /// Whether a frame is shown, how many displaced frames are held, and whether the display

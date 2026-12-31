@@ -12,14 +12,14 @@
 //! passing on the wrong path.
 
 use super::LinuxOps;
+use super::waker::X11Waker;
 use crate::api::public::{WindowDescriptor, WindowId};
-use crate::display::messages::{DisplayData, DisplayEvent, DisplayMgmt, Surface, Window};
-use crate::display::ops::{DriverEmit, DriverOut, PlatformOps};
+use crate::display::messages::{DisplayControl, DisplayEvent, DisplayMgmt, Surface, Window};
+use crate::display::ops::{DriverOut, PlatformOps, Pump};
 use crate::display::window_keeper::{Presented, WindowKeeper};
 use crate::platform::linux::memory::{MemoryKind, X11Memory};
-use crate::platform::linux::waker::X11Waker;
-use actor_scheduler::SystemStatus;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use actor_scheduler::Bell;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use x11::xlib;
 
@@ -74,10 +74,10 @@ impl Session {
         )
         .expect("creating the X window");
         let surface = out
-            .emits
+            .events
             .iter()
-            .find_map(|emit| match emit {
-                DriverEmit::Event(DisplayEvent::WindowCreated { surface }) => Some(*surface),
+            .find_map(|event| match event {
+                DisplayEvent::WindowCreated { surface } => Some(*surface),
                 _ => None,
             })
             .expect("Create reports WindowCreated");
@@ -107,22 +107,16 @@ impl Session {
         keeper.pending_grant().expect("a fresh pool lends a frame")
     }
 
-    /// Present `window` and return what the present emitted.
-    fn present(&mut self, window: Window) -> Vec<DriverEmit> {
-        let mut out = DriverOut::default();
-        self.ops
-            .handle_data(DisplayData::Present { window }, &mut out)
-            .expect("Present");
-        out.emits
+    /// Present `window`, returning it if it is free at once.
+    fn present(&mut self, window: Window) -> Option<Window> {
+        self.ops.present(window).expect("Present")
     }
 
     /// One non-blocking pass of the event pump, returning the frames it released.
     fn pump(&mut self) -> Vec<Window> {
         let mut out = DriverOut::default();
-        self.ops
-            .handle_os(SystemStatus::Busy, &mut out)
-            .expect("handle_os");
-        released(out.emits)
+        self.ops.pump(Pump::Look, &mut out).expect("pump");
+        out.released
     }
 
     /// Pump until nothing is in flight, returning every frame released on the way.
@@ -160,16 +154,6 @@ impl MemoryKindName {
             MemoryKind::Heap => Self::Heap,
         }
     }
-}
-
-fn released(emits: Vec<DriverEmit>) -> Vec<Window> {
-    emits
-        .into_iter()
-        .filter_map(|emit| match emit {
-            DriverEmit::Blitted(window) => Some(window),
-            DriverEmit::Event(_) => None,
-        })
-        .collect()
 }
 
 mod shared {
@@ -322,7 +306,7 @@ mod shared {
 
         let emitted = session.present(window);
         assert!(
-            released(emitted).is_empty(),
+            emitted.is_none(),
             "a shared frame came back from the put itself, before the server read it"
         );
         assert_eq!(session.ops.in_flight.len(), 1);
@@ -348,6 +332,80 @@ mod shared {
             keeper.pending_grant().is_some(),
             "the released frame lends again"
         );
+    }
+
+    /// Rings land everywhere around the driver's last look at its mailbox, and each must end the
+    /// wait that follows. A lost one hangs here, with a window and without.
+    #[test]
+    fn a_ring_ends_every_wait() {
+        const RINGS: usize = 2_000;
+        let mut session = open();
+        let bell = Arc::new(Bell::new(Some(Arc::new(session.ops.waker.clone()))));
+        let window = session.surface.id;
+        for _ in 0..2 {
+            let (ring, rung) = std::sync::mpsc::channel();
+            let ringer = std::thread::spawn({
+                let bell = Arc::clone(&bell);
+                move || {
+                    for _ in 0..RINGS {
+                        ring.send(()).expect("the driver listens");
+                        bell.ring();
+                    }
+                }
+            });
+            let mut heard = 0;
+            while heard < RINGS {
+                assert!(bell.answer(), "nobody sent a shutdown");
+                heard += rung.try_iter().count();
+                if heard < RINGS && !bell.is_rung() {
+                    let mut out = DriverOut::default();
+                    let wait = Pump::Wait(&bell);
+                    session.ops.pump(wait, &mut out).expect("pump");
+                }
+            }
+            ringer.join().expect("the ringer finished");
+            if session.ops.window.is_some() {
+                let destroy = DisplayMgmt::Destroy { id: window };
+                session
+                    .ops
+                    .handle_management(destroy, &mut DriverOut::default())
+                    .expect("the window was open");
+            }
+        }
+    }
+
+    /// Whether the server has the window mapped, after a round trip.
+    fn mapped(session: &Session) -> bool {
+        let window = session.ops.window.as_ref().expect("a window").window;
+        session.sync();
+        // SAFETY: the window is live on this connection, and the attributes are plain data.
+        let attributes = unsafe {
+            let mut attributes: xlib::XWindowAttributes = std::mem::zeroed();
+            let status = xlib::XGetWindowAttributes(session.display(), window, &mut attributes);
+            assert_ne!(status, 0, "the server knows the window");
+            attributes
+        };
+        attributes.map_state != xlib::IsUnmapped
+    }
+
+    #[test]
+    fn hiding_unmaps_the_window_and_showing_maps_it_again() {
+        let mut session = Session::open(MemoryKindName::Shared);
+        let id = session.surface.id;
+        let control = |session: &mut Session, msg| {
+            session
+                .ops
+                .handle_control(msg, &mut DriverOut::default())
+                .expect("a window message")
+        };
+        assert!(mapped(&session), "a created window is shown");
+        control(&mut session, DisplayControl::HideWindow { id });
+        assert!(!mapped(&session));
+        control(&mut session, DisplayControl::ShowWindow { id });
+        assert!(mapped(&session));
+        // Nothing is retained to repaint, so a redraw request changes nothing here.
+        control(&mut session, DisplayControl::RequestRedraw { id });
+        assert!(mapped(&session));
     }
 
     #[test]
@@ -395,7 +453,7 @@ mod shared {
                 let Presented::Blit(lent) = keeper.presented(lent) else {
                     panic!("a frame of the current size was superseded");
                 };
-                for back in released(session.present(lent)) {
+                if let Some(back) = session.present(lent) {
                     keeper.rest(back);
                 }
             } else {
@@ -439,13 +497,10 @@ mod heap {
         );
         let generation = window.generation;
 
-        let back = released(session.present(window));
-        assert_eq!(
-            back.len(),
-            1,
-            "a heap frame comes back from the present itself"
-        );
-        assert_eq!(back[0].generation, generation);
+        let back = session
+            .present(window)
+            .expect("a heap frame comes back from the present itself");
+        assert_eq!(back.generation, generation);
         assert!(
             session.ops.in_flight.is_empty(),
             "a heap frame waited for an event"

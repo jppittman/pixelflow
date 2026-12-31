@@ -10,9 +10,6 @@ workspace = true
 [lib]
 bench = false
 
-[dependencies]
-actor-scheduler-macros = { path = "../actor-scheduler-macros" }
-
 [dev-dependencies]
 criterion = "0.5"
 
@@ -39,7 +36,6 @@ harness = false
 [[bench]]
 name = "bench_optimize_spsc"
 harness = false
-
 
 [[bench]]
 name = "bench_mealy"

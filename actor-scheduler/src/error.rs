@@ -20,15 +20,6 @@ impl std::fmt::Display for SendError {
 
 impl std::error::Error for SendError {}
 
-impl<T> From<crate::spsc::TrySendError<T>> for SendError {
-    fn from(err: crate::spsc::TrySendError<T>) -> Self {
-        match err {
-            crate::spsc::TrySendError::Full(_) => SendError::Timeout,
-            crate::spsc::TrySendError::Disconnected(_) => SendError::Disconnected,
-        }
-    }
-}
-
 /// Error from an actor handler. Every handler failure panics — there is no recoverable
 /// severity to select, because every build profile sets `panic = "abort"`, so a "recoverable"
 /// error was never actually recoverable: nothing could unwind to a supervisor that might
@@ -61,17 +52,6 @@ impl std::error::Error for HandlerError {}
 
 /// Result type for actor handlers.
 pub type HandlerResult = Result<(), HandlerError>;
-
-/// Result of draining messages from a channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DrainStatus {
-    /// Channel empty, all messages processed
-    Empty,
-    /// Hit burst limit, more messages may be available
-    More,
-    /// Channel disconnected (senders dropped)
-    Disconnected,
-}
 
 #[cfg(test)]
 mod tests {

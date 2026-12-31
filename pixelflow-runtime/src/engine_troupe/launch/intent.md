@@ -5,7 +5,7 @@
 
 ## Owns
 - [Native launch](native.rs) queries [codegen’s ISA selection](../../../../pixelflow/src/codegen/isa/intent.md)
-  at startup and builds a troupe with a host waker. [Linux](linux.rs)
+  at startup and gives the driver a bell with a host waker. [Linux](linux.rs)
   shares its `X11Waker` with `LinuxOps`. [macOS](macos.rs) supplies
   `CocoaWaker` and `MetalOps`. The caller runs the driver on the main thread.
 - Native `spawn_renderer` starts a [renderer](../../../../pixelflow-graphics/src/render/renderer/intent.md)
@@ -25,14 +25,15 @@
   to the application. Launch does not pick how a kernel is evaluated.
 
 ## Contract
-[The private module](mod.rs) selects `configure`, `troupe`, `ops`, `spawn_renderer`
-and `play`. The common result includes the renderer handle and an optional
-forwarder. Audio is not part of launch. An application opens it with a message.
+[The private module](mod.rs) selects `configure`, `bell` and `play`.
+[EngineTroupe](../../engine_troupe.rs) starts every mailbox the same way everywhere.
+Native `play` lends its thread to the driver, then waits until all of them and the renderer’s have left. The browser may not wait, so its
+session evicts them when the driver stops.
+Audio is not part of launch. An application opens it with a message.
 
 ## Enforced by
-[Engine tests](../../engine_troupe.rs) cover forwarding, disconnection and
-shutdown. [Topology tests](../../../tests/target_topology.rs) check the intended
-mesh. [Browser checks](../../../../scripts/foldlight-tabs.mjs) exercise callback startup.
+[Whole runs](../tests.rs) cover quitting, dying actors and full rings on a fake
+platform. [Browser checks](../../../../scripts/foldlight-tabs.mjs) exercise callback startup.
 
 ## Behind
 As of 2026-12-22 native startup retains an extra response channel and thread.

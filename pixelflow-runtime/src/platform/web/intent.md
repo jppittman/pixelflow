@@ -4,8 +4,8 @@
 callbacks and WASI workers sharing one memory.
 
 ## Owns
-- [WebOps, WebWaker and WebWorkers](mod.rs) connect the main driver to
-  callback dispatch and worker creation. [Session](session.rs) exports the
+- [WebOps and WebWorkers](mod.rs) connect the main driver to
+  callback dispatch and worker creation. A ring asks the page for a callback. [Session](session.rs) exports the
   Rust side of dispatch, refresh, Tab interest and the
   audio sinks waiting for a context.
   [Launch](../../engine_troupe/launch/browser.rs) connects renderer completion
@@ -20,7 +20,7 @@ callbacks and WASI workers sharing one memory.
   [prepared scene](../../audio/backend/intent.md) at the context’s rate.
 
 ## Never
-- Never wait for a worker handshake on the browser principal. Prepare
+- Never wait on the browser principal, for a worker or in the pump. Prepare
   audio before transferring a device to its single callback owner.
 - Do not build a second browser expression language. [Lattice placement](../../../../pixelflow/src/lattice/backend/intent.md)
   selects WASI CPU or WebGPU. [Wasm codegen](../../../../pixelflow/src/codegen/web/intent.md)
@@ -28,8 +28,8 @@ callbacks and WASI workers sharing one memory.
   arithmetic lowering and program semantics. Keep browser APIs in the host.
 
 ## Contract
-[RenderTarget](mod.rs) draws `Scene::WebGpu` submissions to the browser canvas
-surface and renders CPU packed frames and cell grids via SIMD bands.
+Workers draw packed frames and cell grids into [platform memory](mod.rs).
+The principal presents those pixels to the canvas.
 [Display](../../display/intent.md) owns request credit and
 generation. [Foldlight](../../../examples/foldlight/web/intent.md) uses the
 ordinary `EngineTroupe` and [scene contract](../../../../pixelflow-graphics/src/render/intent.md).

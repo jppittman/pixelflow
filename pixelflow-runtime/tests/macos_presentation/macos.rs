@@ -1,9 +1,9 @@
 //! The tests, and the runner that calls them on the main thread.
 
-use actor_scheduler::SystemStatus;
+use actor_scheduler::Bell;
 use pixelflow_runtime::api::public::{ColorSpace, WindowDescriptor};
 use pixelflow_runtime::display::messages::{DisplayEvent, DisplayMgmt, Surface, Window, WindowId};
-use pixelflow_runtime::display::ops::{DriverEmit, DriverOut, PlatformOps};
+use pixelflow_runtime::display::ops::{DriverOut, PlatformOps, Pump};
 use pixelflow_runtime::display::window_keeper::{Presented, WindowKeeper};
 use pixelflow_runtime::platform::PlatformMemory;
 use pixelflow_runtime::platform::macos::{MetalOps, Presentation};
@@ -52,7 +52,7 @@ fn native_refresh(ops: &mut MetalOps) {
     let mut count = 0;
     while count < 6 {
         let mut out = DriverOut::default();
-        ops.handle_os(SystemStatus::Idle, &mut out)
+        ops.pump(Pump::Wait(&Bell::new(None)), &mut out)
             .expect("pump refresh");
         let Some(sample) = out.refresh else { continue };
         assert!(sample.target_timestamp > sample.timestamp);
@@ -255,7 +255,7 @@ fn nsstring(s: Id) -> String {
         .into_owned()
 }
 
-// --- Driving the ops the way `PlatformActor` does ---
+// --- Driving the ops the way the driver does ---
 
 fn open(ops: &mut MetalOps, width: u32, height: u32) -> Surface {
     let mut out = DriverOut::default();
@@ -267,10 +267,10 @@ fn open(ops: &mut MetalOps, width: u32, height: u32) -> Surface {
     };
     ops.handle_management(DisplayMgmt::Create { settings }, &mut out)
         .expect("Create failed");
-    out.emits
+    out.events
         .into_iter()
-        .find_map(|emit| match emit {
-            DriverEmit::Event(DisplayEvent::WindowCreated { surface }) => Some(surface),
+        .find_map(|event| match event {
+            DisplayEvent::WindowCreated { surface } => Some(surface),
             _ => None,
         })
         .expect("no WindowCreated")
@@ -298,42 +298,26 @@ fn lend(keeper: &mut WindowKeeper) -> Option<Window> {
 }
 
 fn present(ops: &mut MetalOps, keeper: &mut WindowKeeper, window: Window) {
-    let mut out = DriverOut::default();
     if let Presented::Blit(window) = keeper.presented(window) {
-        ops.handle_data(
-            pixelflow_runtime::display::messages::DisplayData::Present { window },
-            &mut out,
-        )
-        .expect("Present failed");
+        let free = ops.present(window).expect("Present failed");
+        assert!(free.is_none(), "a present returned its frame at once");
     }
-    assert!(
-        out.emits.is_empty(),
-        "a present returned something at once: {:?}",
-        out.emits
-    );
 }
 
-/// One `handle_os` pass, blocking until something wakes the pump. The frames it gives back.
+/// One pump, blocking until something wakes it. The frames it gives back.
 fn pass(ops: &mut MetalOps) -> (Vec<Window>, Vec<DisplayEvent>) {
-    drain(ops, SystemStatus::Idle)
+    drain(ops, Pump::Wait(&Bell::new(None)))
 }
 
-fn drain(ops: &mut MetalOps, status: SystemStatus) -> (Vec<Window>, Vec<DisplayEvent>) {
+fn drain(ops: &mut MetalOps, pump: Pump<'_>) -> (Vec<Window>, Vec<DisplayEvent>) {
     let mut out = DriverOut::default();
-    ops.handle_os(status, &mut out).expect("handle_os failed");
-    let (mut released, mut events) = (Vec::new(), Vec::new());
-    for emit in out.emits {
-        match emit {
-            DriverEmit::Blitted(window) => released.push(window),
-            DriverEmit::Event(event) => events.push(event),
-        }
-    }
-    (released, events)
+    ops.pump(pump, &mut out).expect("pump failed");
+    (out.released, out.events)
 }
 
-/// One `handle_os` pass that does not wait for anything.
+/// One pump that does not wait for anything.
 fn pass_now(ops: &mut MetalOps) -> (Vec<Window>, Vec<DisplayEvent>) {
-    drain(ops, SystemStatus::Busy)
+    drain(ops, Pump::Look)
 }
 
 fn state(ops: &MetalOps, id: WindowId) -> Presentation {

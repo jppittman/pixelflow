@@ -41,9 +41,9 @@ jobs:
         test-suite: [actor-scheduler, other-crates]
         include:
           - test-suite: actor-scheduler
-            cargo-args: "-p actor-scheduler -p actor-scheduler-macros"
+            cargo-args: "-p actor-scheduler"
           - test-suite: other-crates
-            cargo-args: "--workspace --exclude actor-scheduler --exclude actor-scheduler-macros"
+            cargo-args: "--workspace --exclude actor-scheduler"
 
     steps:
       - name: Checkout code

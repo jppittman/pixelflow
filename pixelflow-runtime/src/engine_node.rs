@@ -170,10 +170,10 @@ mod tests {
     };
     use crate::driver_line::DriverMessage;
     use crate::geometry::{LogicalSize, PhysicalSize};
-    use crate::vsync_actor::VsyncCommand;
-    use actor_scheduler::mealy::{NoLane, Node, Step};
+    use actor_scheduler::mealy::{Inbox, Node, Step};
     use actor_scheduler::spsc::{SpscReceiver, SpscSender, spsc_channel};
-    use actor_scheduler::{ActorBuilder, ActorScheduler, Message, Run, RunQueue, SchedulerParams};
+    use actor_scheduler::{Bell, Mail, MailboxBuilder, Message, Run, RunQueue, SchedulerParams};
+    use std::sync::Arc;
     use std::sync::mpsc::{Receiver, channel};
     use std::time::{Duration, Instant};
 
@@ -206,12 +206,10 @@ mod tests {
         }
     }
 
-    fn returns_the_token(driver: &Option<DriverMessage>) -> bool {
+    fn answers_the_request(driver: &Option<DriverMessage>) -> bool {
         matches!(
             driver,
-            Some(Message::Control(DisplayControl::Pacing(
-                VsyncCommand::ReturnToken
-            )))
+            Some(Message::Control(DisplayControl::FrameAnswered))
         )
     }
 
@@ -223,14 +221,14 @@ mod tests {
             out.coordinator,
             Some(CoordinatorData::SubmitFor(generation, _)) if generation == TARGET.generation
         ));
-        assert!(returns_the_token(&out.driver));
+        assert!(answers_the_request(&out.driver));
         assert!(out.app.is_none());
     }
 
     #[test]
-    fn a_skipped_frame_returns_the_token_and_still_nudges_the_coordinator() {
+    fn a_skipped_frame_answers_the_request_and_still_nudges_the_coordinator() {
         let out = Hosted(Answers(|_| None)).step(tick()).unwrap();
-        assert!(returns_the_token(&out.driver));
+        assert!(answers_the_request(&out.driver));
         assert!(matches!(out.coordinator, Some(CoordinatorData::Advance)));
     }
 
@@ -251,18 +249,27 @@ mod tests {
     struct Rig {
         node: Box<dyn Run>,
         input: SpscSender<EngineData>,
+        control: SpscSender<EngineControl>,
         app: SpscReceiver<EngineEvent>,
         coordinator: SpscReceiver<CoordinatorData>,
-        driver: ActorScheduler<DisplayData, DisplayControl, DisplayMgmt>,
+        /// Rings, and says when the driver is to stop.
+        driver: Arc<Bell>,
+        to_driver: Mail<DisplayData, DisplayControl, DisplayMgmt>,
         quits: Receiver<()>,
     }
 
     impl Rig {
         fn new() -> Self {
             let (input, data) = spsc_channel(16);
+            let (control, commands) = spsc_channel(2);
             let (to_app, app) = spsc_channel(2);
             let (to_coordinator, coordinator) = spsc_channel(2);
-            let mut driver = ActorBuilder::new(2, None);
+            let bell = Arc::new(Bell::new(None));
+            let mut driver = MailboxBuilder::<DisplayData, DisplayControl, DisplayMgmt, ()>::hosted(
+                Arc::clone(&bell),
+                2,
+                SchedulerParams::DEFAULT,
+            );
             let (asked, quits) = channel();
             let wiring = EngineWiring {
                 app: to_app,
@@ -270,8 +277,8 @@ mod tests {
                 driver: DriverLine::new(driver.add_producer(), asked),
             };
             let lanes = actor_scheduler::mealy::Lanes {
-                control: NoLane::new(),
-                management: NoLane::new(),
+                control: commands,
+                management: spsc_channel(1).1,
                 data,
             };
             Self {
@@ -281,9 +288,11 @@ mod tests {
                     wiring,
                 )),
                 input,
+                control,
                 app,
                 coordinator,
-                driver: driver.build(),
+                driver: bell,
+                to_driver: driver.mail(),
                 quits,
             }
         }
@@ -294,26 +303,8 @@ mod tests {
                 .expect("the input ring has room");
         }
 
-        fn driver_stopped(&mut self) -> bool {
-            struct Ignore;
-            impl actor_scheduler::Actor<DisplayData, DisplayControl, DisplayMgmt> for Ignore {
-                fn handle_data(&mut self, _: DisplayData) -> actor_scheduler::HandlerResult {
-                    Ok(())
-                }
-                fn handle_control(&mut self, _: DisplayControl) -> actor_scheduler::HandlerResult {
-                    Ok(())
-                }
-                fn handle_management(&mut self, _: DisplayMgmt) -> actor_scheduler::HandlerResult {
-                    Ok(())
-                }
-                fn handle_os(
-                    &mut self,
-                    _: actor_scheduler::SystemStatus,
-                ) -> Result<actor_scheduler::ActorStatus, HandlerError> {
-                    Ok(actor_scheduler::ActorStatus::Idle)
-                }
-            }
-            self.driver.poll_once(&mut Ignore)
+        fn driver_stopped(&self) -> bool {
+            !self.driver.answer()
         }
     }
 
@@ -346,6 +337,34 @@ mod tests {
         ));
         assert_eq!(rig.quits.try_recv(), Ok(()));
         assert!(rig.driver_stopped());
+    }
+
+    #[test]
+    fn a_quit_on_the_control_lane_ends_the_run_on_purpose() {
+        let mut rig = Rig::new();
+        rig.control
+            .try_send(EngineControl::Quit)
+            .expect("the control ring has room");
+        assert!(!rig.driver_stopped());
+        assert_eq!(rig.node.poll(), Step::Ran);
+        assert_eq!(rig.quits.try_recv(), Ok(()));
+        assert!(rig.driver_stopped());
+    }
+
+    #[test]
+    fn a_refresh_rate_on_the_control_lane_overtakes_data_on_its_way_to_the_driver() {
+        let mut rig = Rig::new();
+        rig.feed(DisplayEvent::FocusGained { id: ID });
+        rig.control
+            .try_send(EngineControl::UpdateRefreshRate(30.))
+            .expect("the control ring has room");
+        assert_eq!(rig.node.poll(), Step::Ran);
+        assert!(matches!(
+            rig.to_driver.take(),
+            Ok(Lane::Control(DisplayControl::FrameRate(rate))) if rate == 30.
+        ));
+        assert!(rig.app.try_recv().is_err(), "the event waits its turn");
+        assert!(!rig.driver_stopped());
     }
 
     #[test]

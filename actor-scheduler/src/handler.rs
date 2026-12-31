@@ -75,6 +75,12 @@ impl<A, S, D, C, M> Stateful<A, S, D, C, M> {
     pub fn state(&self) -> &S {
         self.state.as_ref().expect(KEPT_BY_A_FAILED_HANDLER)
     }
+
+    /// The state between messages, for the thread that runs the actor and shares a resource
+    /// with it, such as a connection to the window server.
+    pub fn state_mut(&mut self) -> &mut S {
+        self.state.as_mut().expect(KEPT_BY_A_FAILED_HANDLER)
+    }
 }
 
 const KEPT_BY_A_FAILED_HANDLER: &str = "a failed handler kept the actor's state";

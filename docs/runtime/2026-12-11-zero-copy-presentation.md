@@ -111,7 +111,7 @@ destructures the field irrefutably, so a second color space does not
 compile until every platform shows it.
 
 **Release is a fact the OS reports, not a step we perform.** A frame comes
-back to the pool (`DriverEmit::Blitted`) exactly when the OS has finished
+back to the pool (`DriverOut::released`) exactly when the OS has finished
 reading it, and not before:
 
 | Backend | Released when |
@@ -121,7 +121,7 @@ reading it, and not before:
 | macOS | it has been displaced as the layer's contents, and `IOSurfaceIsInUse` is false at a transition (below) |
 | test mock | immediately |
 
-`Blitted`'s meaning narrows from "the platform copied it" to "the OS no longer
+A release's meaning narrows from "the platform copied it" to "the OS no longer
 reads it". The keeper is unchanged by this: it rests whatever comes back.
 
 **Every release is a transition on an input.** The platform is a Mealy
@@ -131,7 +131,7 @@ the window server still reads a surface is a state, `IOSurfaceIsInUse`, with
 no notification when it changes. So the macOS backend reads that state at
 transitions it already makes, and never on a clock of its own:
 
-- every `handle_os` pass, which follows every message the actor receives
+- every `pump`, which follows every message the driver receives
   (a request, a present, an event);
 - every refresh of the display, delivered by the view's display link as a
   source on the main run loop, *while the backend holds a displaced
@@ -206,12 +206,12 @@ pull protocol.
    the platform thread, whatever the frame size.
 
 7. **Release arrives through the loop that already runs.** On X11 the
-   completion is an X event, read by the `XNextEvent` pump in `handle_os`
+   completion is an X event, read by the `XNextEvent` pump in `pump`
    like every other event. On macOS a displaced surface is returned at the
    first transition (§2) at which the window server no longer reads it: a
-   `handle_os` pass, or a display-link refresh while something is held.
-   Nothing polls a side channel, nothing waits on a deadline, and no
-   handler but `handle_os` and `handle_data` touches release.
+   `pump`, or a display-link refresh while something is held.
+   Nothing polls a side channel, nothing waits on a deadline, and nothing
+   but `pump` and `present` touches release.
 
 8. **On macOS presentation leaves Metal.** The view's layer becomes a plain
    `CALayer` whose `contents` is an `IOSurface`; `contentsScale` is the
@@ -280,7 +280,7 @@ generation wherever it is.
   logged at `info` once; it is never revisited.
 - `Present` is `XShmPutImage(…, send_event = True)` and `XFlush`. The frame
   waits in the ops, keyed by segment, until its `ShmCompletion` arrives in
-  `handle_os`. The heap path is `XPutImage` from the frame and releases at
+  `pump`. The heap path is `XPutImage` from the frame and releases at
   once.
 - No `XSync` on the present path.
 - **A CI job under Xvfb** (`xvfb-run`), so this backend is tested at all.
@@ -330,7 +330,7 @@ Settled by a spike against XQuartz (X.Org, MIT-SHM 1.2), 2026-12-11:
 - `n = 3` on macOS.
 - The display link (`-[NSView displayLinkWithTarget:selector:]`) runs while
   a displaced surface is held and is paused otherwise. Its callback posts the
-  existing coalesced wake event, so the pump returns and `handle_os` reads
+  existing coalesced wake event, so the pump returns and `pump` reads
   `IOSurfaceIsInUse`.
 - Metal leaves the presentation path entirely.
 - Tests: the collapse writes into the surface's base address; a displaced
@@ -358,14 +358,14 @@ P3), 2026-12-11:
   contents, commit) at 2560×1600, against a 16 MB copy today.
 - **A displaced surface is always still in use right after the swap**
   (300 of 300) and on the next main-loop turn, and is freed about 4–22 ms
-  later (one composite and some). So `Blitted` is never emitted at
+  later (one composite and some). So a release is never reported at
   displacement. The ops hold displaced surfaces and release each at the
   first pass where `IOSurfaceIsInUse` is false. `IOSurfaceGetUseCount` is no
   signal: it counts only this process's own increments.
 - **The window server sends nothing when it lets go,** and with the
   renderer waiting for that frame, no other input may arrive. So release
   needs an input that follows it: the display refresh (§2). An earlier draft
-  of this page woke `handle_os` on a few-millisecond deadline instead. That
+  of this page woke `pump` on a few-millisecond deadline instead. That
   is a clock feeding the machine inputs that did not happen, and it is
   refused.
 - **`n = 3` on macOS.** At the next frame's start the displaced surface was

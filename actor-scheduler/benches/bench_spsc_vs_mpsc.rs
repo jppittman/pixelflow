@@ -5,13 +5,38 @@
 //!
 //! Run: cargo bench -p actor-scheduler --bench bench_spsc_vs_mpsc
 
-use actor_scheduler::sharded::InboxBuilder;
+use actor_scheduler::mealy::Inbox;
+use actor_scheduler::sharded::{InboxBuilder, ShardedInbox};
 use actor_scheduler::spsc;
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TrySendError};
 use std::thread;
+
+/// The most messages a sharded consumer takes before it yields its thread.
+const DRAIN_BURST: usize = 256;
+
+/// Whether any producer of a sharded inbox can still send.
+enum Producers {
+    Live,
+    Gone,
+}
+
+/// Take up to [`DRAIN_BURST`] messages, round-robin across the shards.
+///
+/// The inbox hands over one message a call, so the burst is a loop here. It stops early at the
+/// first empty pass, which is when the consumer has nothing better to do than yield.
+fn drain_burst(inbox: &mut ShardedInbox<u64>, mut each: impl FnMut(u64)) -> Producers {
+    for _ in 0..DRAIN_BURST {
+        match inbox.take() {
+            Ok(v) => each(v),
+            Err(spsc::TryRecvError::Empty) => return Producers::Live,
+            Err(spsc::TryRecvError::Disconnected) => return Producers::Gone,
+        }
+    }
+    Producers::Live
+}
 
 // ─── Single-producer throughput ───────────────────────────────────────────
 
@@ -150,13 +175,8 @@ fn bench_multi_producer_throughput(c: &mut Criterion) {
                     let consumer = thread::spawn(move || {
                         let mut total = 0u64;
                         loop {
-                            match inbox.drain(256, |v| {
-                                total += v;
-                                Ok(())
-                            }) {
-                                Ok(actor_scheduler::sharded::DrainStatus::Disconnected) => break,
-                                Ok(_) => {}
-                                Err(_) => break,
+                            if let Producers::Gone = drain_burst(&mut inbox, |v| total += v) {
+                                break;
                             }
                             thread::yield_now();
                         }
@@ -312,7 +332,11 @@ fn bench_send_latency_contended(c: &mut Criterion) {
                 let stop_c = stop.clone();
                 let _consumer = thread::spawn(move || {
                     while !stop_c.load(Ordering::Relaxed) {
-                        inbox.drain(256, |_v: u64| Ok(())).ok();
+                        if let Producers::Gone = drain_burst(&mut inbox, |v| {
+                            black_box(v);
+                        }) {
+                            break;
+                        }
                         thread::yield_now();
                     }
                 });

@@ -247,7 +247,7 @@ purity deliberately), issue #1204 (migrate two hand-written `*Out`/`*Wiring` pai
 macro — the macro has tests but no production caller), PR #994 (macOS signed/notarized DMG, parked on
 five Apple credentials that do not exist as repo secrets).
 
-**State:** stable, low-drama, under-documented relative to its size. The `ports!` gap in #1204 is the
+**State (the macro has since been deleted):** stable, low-drama, under-documented relative to its size. The `ports!` gap in #1204 is the
 "trait-first" rule from CLAUDE.md applied in reverse — the generator exists and the two sites that pay
 for it still hand-roll the pattern.
 

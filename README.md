@@ -68,7 +68,7 @@ The terminal gives a concrete example. At a 10×16 cell size, the compiler can p
 | Draw shapes, light a scene or render text | [Graphics](pixelflow-graphics/README.md) · [Chrome sphere](pixelflow-runtime/examples/chrome_sphere.rs) |
 | Handle input, frames and sound | [Runtime](pixelflow-runtime/README.md) · [Actor scheduler](actor-scheduler/README.md) |
 | Understand optimization | [Search](pixelflow-search/README.md) · [IR](pixelflow-ir/src/) · [Code generation](pixelflow-codegen/src/) |
-| Reproduce timings | [Foldlight benchmark](docs/results/2026-12-14-foldlight.md) · [Terminal benchmark](core-term/src/terminal_app/tile_bench.rs) |
+| Reproduce timings | [Foldlight benchmark](docs/results/2026-12-14-foldlight.md) · [Terminal benchmark](core-term/benches/build_scene.rs) |
 | Follow the research | [Compiler and runtime map](docs/MASTER_PLAN.md) · [Design records](docs/README.md) · [Training tools](pixelflow-pipeline/) |
 
 ## Develop

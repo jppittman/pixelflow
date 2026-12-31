@@ -616,14 +616,6 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
-    /// Test-only constructor for creating EngineHandle directly.
-    ///
-    /// This bypasses the registration API for testing purposes only.
-    #[doc(hidden)]
-    pub fn new_for_test(inner: EngineActorHandle) -> Self {
-        Self { inner }
-    }
-
     /// Send a message to the engine (delegates to inner ActorHandle).
     ///
     /// This allows EngineHandle to be used anywhere ActorHandle is expected.

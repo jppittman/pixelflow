@@ -12,7 +12,6 @@ bench = false
 
 [dependencies]
 anyhow = "1.0"
-bitflags = { version = "2.9", features = ["serde"] }
 env_logger = { version = "0.11", default-features = false, features = ["color"] }
 libc = "0.2"
 log = "0.4"

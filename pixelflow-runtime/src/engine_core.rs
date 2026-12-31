@@ -1,5 +1,5 @@
 //! The engine routes platform observations to the application and consumes its replies.
-//! The platform owns pacing and frame credits. The coordinator owns render scheduling.
+//! The driver owns pacing. The coordinator owns render scheduling.
 //! [`EngineWiring`](crate::engine_node::EngineWiring) delivers each returned word.
 
 use crate::api::private::{EngineControl, EngineData};
@@ -10,7 +10,6 @@ use crate::api::public::{
 use crate::coordinator_node::CoordinatorData;
 use crate::display::messages::{DisplayControl, DisplayEvent, DisplayMgmt};
 use crate::driver_line::DriverMessage;
-use crate::vsync_actor::VsyncCommand;
 use actor_scheduler::{Handler, HandlerError, Message};
 
 /// One optional slot per downstream edge. Default (all `None`, `quit: false`) is the silent
@@ -32,25 +31,19 @@ impl EngineCore {
     fn step_app_data(&self, app_data: AppData, out: &mut EngineOut) {
         match app_data {
             AppData::RenderFrame { target, scene } => {
-                out.driver = Some(Message::Control(DisplayControl::Pacing(
-                    VsyncCommand::ReturnToken,
-                )));
+                out.driver = Some(Message::Control(DisplayControl::FrameAnswered));
                 out.coordinator = Some(CoordinatorData::SubmitFor(target.generation, scene));
             }
             AppData::RenderSurface(scene) => {
                 log::debug!("Engine: Received RenderSurface from app");
                 // The app has provided its compute graph, so permit VSync to request another
                 // frame without waiting for rasterization to finish.
-                out.driver = Some(Message::Control(DisplayControl::Pacing(
-                    VsyncCommand::ReturnToken,
-                )));
+                out.driver = Some(Message::Control(DisplayControl::FrameAnswered));
                 out.coordinator = Some(CoordinatorData::Submit(scene));
             }
             AppData::Skipped => {
-                // App says nothing to render - return token anyway
-                out.driver = Some(Message::Control(DisplayControl::Pacing(
-                    VsyncCommand::ReturnToken,
-                )));
+                // Nothing to render is an answer too.
+                out.driver = Some(Message::Control(DisplayControl::FrameAnswered));
             }
         }
     }
@@ -205,7 +198,6 @@ impl Handler<EngineData, EngineControl, AppManagement> for EngineCore {
                 target_timestamp,
                 refresh_interval,
             } => {
-                // The platform consumed a frame credit before issuing this request.
                 out.app = Some(EngineEvent::Data(EngineEventData::RequestFrame {
                     target,
                     timestamp,
@@ -227,10 +219,8 @@ impl Handler<EngineData, EngineControl, AppManagement> for EngineCore {
         let mut out = EngineOut::default();
         match ctrl {
             EngineControl::Quit => out.quit = true,
-            EngineControl::UpdateRefreshRate(rr) => {
-                out.driver = Some(Message::Control(DisplayControl::Pacing(
-                    VsyncCommand::UpdateRefreshRate(rr),
-                )));
+            EngineControl::UpdateRefreshRate(rate) => {
+                out.driver = Some(Message::Control(DisplayControl::FrameRate(rate)));
             }
         }
         Ok(out)
@@ -376,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn render_surface_returns_the_vsync_token_and_submits_to_the_coordinator() {
+    fn render_surface_answers_the_frame_request_and_submits_to_the_coordinator() {
         let core = EngineCore;
         let out = core
             .handle_data(EngineData::FromApp(AppData::RenderSurface(manifold())))
@@ -385,11 +375,9 @@ mod tests {
         assert!(
             matches!(
                 out.driver,
-                Some(Message::Control(DisplayControl::Pacing(
-                    VsyncCommand::ReturnToken
-                )))
+                Some(Message::Control(DisplayControl::FrameAnswered))
             ),
-            "submitting a scene must release the token so vsync can ask again"
+            "submitting a scene must answer the request so the driver can ask again"
         );
         assert!(
             matches!(out.coordinator, Some(CoordinatorData::Submit(_))),
@@ -512,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn skipped_frame_returns_the_token_without_touching_the_coordinator() {
+    fn skipped_frame_answers_the_request_without_touching_the_coordinator() {
         let core = EngineCore;
         let out = core
             .handle_data(EngineData::FromApp(AppData::Skipped))
@@ -520,9 +508,7 @@ mod tests {
 
         assert!(matches!(
             out.driver,
-            Some(Message::Control(DisplayControl::Pacing(
-                VsyncCommand::ReturnToken
-            )))
+            Some(Message::Control(DisplayControl::FrameAnswered))
         ));
         assert!(
             out.coordinator.is_none(),
@@ -612,6 +598,19 @@ mod tests {
             out.quit,
             "EngineControl::Quit must trigger the shutdown cascade"
         );
+    }
+
+    #[test]
+    fn a_refresh_rate_update_reaches_the_driver_and_nobody_else() {
+        let core = EngineCore;
+        let out = core
+            .handle_control(EngineControl::UpdateRefreshRate(120.))
+            .unwrap();
+        assert!(matches!(
+            out.driver,
+            Some(Message::Control(DisplayControl::FrameRate(rate))) if rate == 120.
+        ));
+        assert!(out.app.is_none() && out.coordinator.is_none() && !out.quit);
     }
 
     #[test]

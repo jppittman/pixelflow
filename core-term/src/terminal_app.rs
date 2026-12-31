@@ -2,14 +2,15 @@ use crate::ansi::{AnsiCommand, AnsiSink};
 use crate::color::Color;
 use crate::config::{ColorScheme, Config};
 use crate::glyph::Glyph;
-use crate::io::Resize;
-use crate::io::event_monitor_actor::{PtyWriterHandle, WriterControl};
+use crate::io::writer::PtyWriterHandle;
+use crate::io::{Resize, Running};
 use crate::messages::{TerminalAppHandle, TerminalData};
 use crate::term::action::{Selection, SelectionReport};
 use crate::term::{EmulatorAction, EmulatorInput, TerminalEmulator, UserInputAction};
+use actor_scheduler::mealy::PortTarget;
 use actor_scheduler::spsc::{SpscReceiver, spsc_channel};
 use actor_scheduler::{
-    Handler, HandlerError, MailboxBuilder, Message, RunQueue, SchedulerParams, Seat, Stateful,
+    Handler, HandlerError, MailboxBuilder, Message, RunQueue, SchedulerParams, Stateful,
     TrySendError,
 };
 use pixelflow_graphics::render::cell_grid::{
@@ -21,7 +22,7 @@ use pixelflow_runtime::geometry::{LogicalPoint, LogicalSize, PhysicalSize};
 
 mod effects;
 
-use effects::{AppWiring, Effect, Effects};
+use effects::{AppWiring, Effect, Effects, EngineMessage, WriterMessage};
 
 /// Feeds a PTY batch to the emulator: text as runs, commands one at a time,
 /// keeping every action the commands ask for so none is lost.
@@ -45,7 +46,6 @@ impl AnsiSink for EmulatorSink<'_> {
 use pixelflow_graphics::fonts::GlyphAtlas;
 use pixelflow_graphics::fonts::loader::{LoadedFont, MmapSource};
 use pixelflow_runtime::api::private::EngineData;
-use pixelflow_runtime::api::public::EngineHandle;
 use pixelflow_runtime::api::public::{AppData, AppManagement};
 use pixelflow_runtime::input::MouseButton;
 use pixelflow_runtime::{EngineEvent, EngineEventControl, EngineEventData, EngineEventManagement};
@@ -292,10 +292,8 @@ impl TerminalApp {
 
     /// Resize the PTY via the writer's control lane (preempts queued writes).
     fn resize_pty(&mut self, cols: u16, rows: u16) {
-        self.effects
-            .push_back(Effect::Writer(Message::Control(WriterControl::Resize(
-                Resize { cols, rows },
-            ))));
+        let size = Message::Control(Resize { cols, rows });
+        self.effects.push_back(Effect::Writer(size));
     }
 
     /// Creates a headless `TerminalApp` for benchmarks in `core-term/benches/`.
@@ -899,7 +897,7 @@ impl
 /// the engine, which offers it again.
 struct TerminalAppAdapter(TerminalAppHandle);
 
-impl actor_scheduler::mealy::PortTarget<EngineEvent> for TerminalAppAdapter {
+impl PortTarget<EngineEvent> for TerminalAppAdapter {
     fn try_deliver(&self, event: EngineEvent) -> Result<(), TrySendError<EngineEvent>> {
         let msg = match event {
             EngineEvent::Data(d) => Message::Data(TerminalData::Engine(d)),
@@ -921,13 +919,12 @@ impl actor_scheduler::mealy::PortTarget<EngineEvent> for TerminalAppAdapter {
     }
 }
 
-/// A running terminal, and the PTY's ways to it.
+/// A running terminal, and the PTY's way to it.
 pub struct TerminalAppHandles {
-    /// Dropping it stops the terminal.
-    pub seat: Seat,
-    /// For the PTY parser, which sends what the shell printed.
-    pub parser: TerminalAppHandle,
-    /// For the PTY reader, which sends the child's exit.
+    /// Drop the PTY reader, which sends to the terminal, before this, and the
+    /// writer, which the terminal sends to, after it.
+    pub running: Running,
+    /// For the PTY reader, which sends what the shell printed and its exit.
     pub reader: TerminalAppHandle,
 }
 
@@ -940,7 +937,7 @@ fn mailbox() -> Mailbox {
         RunQueue::shared().place(),
         DATA_CAPACITY,
         SchedulerParams {
-            default_data_burst_limit: DATA_BURST,
+            data_burst: DATA_BURST,
             ..SchedulerParams::DEFAULT
         },
     )
@@ -950,7 +947,6 @@ fn mailbox() -> Mailbox {
 /// on the shared run queue.
 pub fn spawn_terminal_app(params: TerminalAppParams) -> TerminalAppHandles {
     let mut builder = mailbox();
-    let parser = builder.add_producer();
     let reader = builder.add_producer();
     let adapter_handle = builder.add_producer(); // For TerminalAppAdapter (engine→app)
 
@@ -972,7 +968,7 @@ pub fn spawn_terminal_app(params: TerminalAppParams) -> TerminalAppHandles {
 
     log::info!("[TERM] App registered with engine, window creation requested");
 
-    let seat = TerminalAppParamsRegistered {
+    let running = TerminalAppParamsRegistered {
         emulator: params.emulator,
         pty_writer: params.pty_writer,
         config: params.config,
@@ -981,33 +977,34 @@ pub fn spawn_terminal_app(params: TerminalAppParams) -> TerminalAppHandles {
     }
     .start(builder);
 
-    TerminalAppHandles {
-        seat,
-        parser,
-        reader,
-    }
+    TerminalAppHandles { running, reader }
 }
 
 /// Parameters after registration (internal use).
-struct TerminalAppParamsRegistered {
+struct TerminalAppParamsRegistered<E, W> {
     emulator: TerminalEmulator,
-    pty_writer: PtyWriterHandle,
+    pty_writer: W,
     config: Config,
-    engine_tx: EngineHandle,
+    engine_tx: E,
     /// The font file to memory-map.
     font_path: std::path::PathBuf,
 }
 
-impl TerminalAppParamsRegistered {
+impl<E, W> TerminalAppParamsRegistered<E, W>
+where
+    E: PortTarget<EngineMessage> + Send + 'static,
+    W: PortTarget<WriterMessage> + Send + 'static,
+{
     /// Put the terminal in its mailbox.
-    fn start(self, mailbox: Mailbox) -> Seat {
+    fn start(self, mailbox: Mailbox) -> Running {
         let mut app = TerminalApp::new(self.emulator, &self.config, self.font_path);
-        let (wiring, emptied) = AppWiring::new(self.engine_tx, self.pty_writer);
-        app.emptied = emptied;
+        let (wiring, ends) = AppWiring::new(self.engine_tx, self.pty_writer);
+        app.emptied = ends.emptied;
         let actor = TerminalActor {
             config: self.config,
         };
-        mailbox.start(Stateful::new(actor, Box::new(app)), wiring)
+        let seat = mailbox.start(Stateful::new(actor, Box::new(app)), wiring);
+        Running::new(seat, ends.gone)
     }
 }
 
@@ -1016,46 +1013,36 @@ mod tests {
     use super::effects::Life;
     use super::*;
     use crate::term::TerminalEmulator;
+    use actor_scheduler::HandlerResult;
     use actor_scheduler::mealy::{Flush, Wiring};
-    use actor_scheduler::{
-        Actor, ActorScheduler, ActorStatus, HandlerError, HandlerResult, SystemStatus,
-    };
+    use actor_scheduler::spsc::{SpscSender, TryRecvError};
+    use pixelflow_runtime::geometry::LogicalSize;
     use pixelflow_runtime::input::{KeySymbol, Modifiers};
     use pixelflow_runtime::{EngineEventControl, EngineEventManagement, WindowId};
     use std::time::{Duration, Instant};
 
-    /// Test double for the PTY writer actor: records what the app sends.
+    /// The PTY writer's inbox, read by hand.
+    type WriterInbox = SpscReceiver<WriterMessage>;
+    /// The engine's inbox, read by hand.
+    type EngineInbox = SpscReceiver<EngineMessage>;
+
+    /// What the app has sent the PTY writer.
     #[derive(Default)]
     struct WriterProbe {
         data: Vec<Vec<u8>>,
         resizes: Vec<Resize>,
     }
 
-    impl Actor<Vec<u8>, WriterControl, !> for WriterProbe {
-        fn handle_data(&mut self, bytes: Vec<u8>) -> HandlerResult {
-            self.data.push(bytes);
-            Ok(())
-        }
-        fn handle_control(&mut self, msg: WriterControl) -> HandlerResult {
-            let WriterControl::Resize(resize) = msg;
-            self.resizes.push(resize);
-            Ok(())
-        }
-        fn handle_management(&mut self, msg: !) -> HandlerResult {
-            msg
-        }
-        fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
-            Ok(ActorStatus::Idle)
-        }
-    }
-
-    type WriterScheduler = ActorScheduler<Vec<u8>, WriterControl, !>;
-
     /// Drain everything the app has sent to the writer so far.
-    fn drain_writer(rx: &mut WriterScheduler, probe: &mut WriterProbe) {
-        for _ in 0..4 {
-            if rx.poll_once(probe) {
-                break;
+    fn drain_writer(rx: &mut WriterInbox, probe: &mut WriterProbe) {
+        while let Ok(message) = rx.try_recv() {
+            match message {
+                Message::Data(bytes) => probe.data.push(bytes),
+                Message::Control(resize) => probe.resizes.push(resize),
+                Message::Management(crate::io::Ready) => {
+                    panic!("only the writer tells itself that")
+                }
+                Message::Shutdown => panic!("nothing asked the terminal to close"),
             }
         }
     }
@@ -1073,14 +1060,19 @@ mod tests {
     struct TestApp {
         actor: TerminalActor,
         app: Option<Box<TerminalApp>>,
-        wiring: AppWiring,
+        wiring: AppWiring<SpscSender<EngineMessage>, SpscSender<WriterMessage>>,
     }
 
     impl TestApp {
-        fn new(params: TerminalAppParamsRegistered) -> Self {
+        fn new(
+            params: TerminalAppParamsRegistered<
+                SpscSender<EngineMessage>,
+                SpscSender<WriterMessage>,
+            >,
+        ) -> Self {
             let mut app = TerminalApp::new(params.emulator, &params.config, params.font_path);
-            let (wiring, emptied) = AppWiring::new(params.engine_tx, params.pty_writer);
-            app.emptied = emptied;
+            let (wiring, ends) = AppWiring::new(params.engine_tx, params.pty_writer);
+            app.emptied = ends.emptied;
             Self {
                 actor: TerminalActor {
                     config: params.config,
@@ -1144,24 +1136,15 @@ mod tests {
         }
     }
 
-    // Helper to create a test instance
-    // Returns scheduler to keep doorbell channel alive during test
-    fn create_test_app() -> (
-        TestApp,
-        WriterScheduler,
-        pixelflow_runtime::api::private::EngineActorHandle,
-        pixelflow_runtime::api::private::EngineActorScheduler,
-    ) {
+    /// A terminal, and the inboxes of the two peers it sends to.
+    fn create_test_app() -> (TestApp, WriterInbox, EngineInbox) {
         create_test_app_with(Config::default())
     }
 
     #[test]
     fn an_event_the_terminal_has_no_room_for_goes_back_to_the_engine() {
-        use actor_scheduler::mealy::PortTarget;
-
-        let (handle, _terminal) =
-            ActorScheduler::<TerminalData, EngineEventControl, EngineEventManagement>::new(1, 1);
-        let port = TerminalAppAdapter(handle);
+        let mut terminal = mailbox();
+        let port = TerminalAppAdapter(terminal.add_producer());
         let refused = loop {
             let event = EngineEvent::Management(EngineEventManagement::FocusGained);
             if let Err(refused) = port.try_deliver(event) {
@@ -1174,43 +1157,22 @@ mod tests {
         ));
     }
 
-    fn create_test_app_with(
-        config: Config,
-    ) -> (
-        TestApp,
-        WriterScheduler,
-        pixelflow_runtime::api::private::EngineActorHandle,
-        pixelflow_runtime::api::private::EngineActorScheduler,
-    ) {
-        let emulator = TerminalEmulator::new(80, 24);
-        let (pty_writer, writer_rx) = ActorScheduler::<Vec<u8>, WriterControl, !>::new(64, 128);
-
-        // Create engine handles with ActorBuilder (SPSC - each producer is unique)
-        let mut engine_builder = actor_scheduler::ActorBuilder::<
-            pixelflow_runtime::api::private::EngineData,
-            pixelflow_runtime::api::private::EngineControl,
-            pixelflow_runtime::api::public::AppManagement,
-        >::new(10, None);
-        let engine_tx = engine_builder.add_producer(); // For test inspection
-        let engine_tx_for_test = engine_builder.add_producer(); // For EngineHandle
-        let engine_scheduler =
-            engine_builder.build_with_burst(10, actor_scheduler::ShutdownMode::default());
-
-        let params = TerminalAppParamsRegistered {
-            emulator,
+    fn create_test_app_with(config: Config) -> (TestApp, WriterInbox, EngineInbox) {
+        let (pty_writer, writer) = spsc_channel(128);
+        let (engine_tx, engine) = spsc_channel(128);
+        let app = TestApp::new(TerminalAppParamsRegistered {
+            emulator: TerminalEmulator::new(80, 24),
             pty_writer,
             config,
-            engine_tx: EngineHandle::new_for_test(engine_tx_for_test),
+            engine_tx,
             font_path: test_font_path(),
-        };
-        let app = TestApp::new(params);
-
-        (app, writer_rx, engine_tx, engine_scheduler)
+        });
+        (app, writer, engine)
     }
 
     #[test]
     fn it_should_resize_the_emulator_and_forward_a_pty_resize_on_control_resize() {
-        let (mut app, mut writer_rx, _, _scheduler) = create_test_app();
+        let (mut app, mut writer_rx, _engine) = create_test_app();
 
         // Initial size is 80x24
         let snapshot_initial = app.emulator.get_render_snapshot().expect("Snapshot");
@@ -1248,49 +1210,24 @@ mod tests {
         );
     }
 
-    /// Engine double that discards every message, so the app's frame sends
-    /// never block. Runs on its own thread like the real engine actor.
+    /// An engine that takes every message and does nothing.
     struct EngineDiscard;
 
-    impl
-        Actor<
-            pixelflow_runtime::api::private::EngineData,
-            pixelflow_runtime::api::private::EngineControl,
-            pixelflow_runtime::api::public::AppManagement,
-        > for EngineDiscard
-    {
-        fn handle_data(
-            &mut self,
-            _msg: pixelflow_runtime::api::private::EngineData,
-        ) -> HandlerResult {
+    impl PortTarget<EngineMessage> for EngineDiscard {
+        fn try_deliver(&self, _: EngineMessage) -> Result<(), TrySendError<EngineMessage>> {
             Ok(())
-        }
-        fn handle_control(
-            &mut self,
-            _msg: pixelflow_runtime::api::private::EngineControl,
-        ) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_management(
-            &mut self,
-            _msg: pixelflow_runtime::api::public::AppManagement,
-        ) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_os(&mut self, _hint: SystemStatus) -> Result<ActorStatus, HandlerError> {
-            Ok(ActorStatus::Idle)
         }
     }
 
-    /// End-to-end regression for "can't Ctrl-C out of `yes`": real PTY troupe,
-    /// real TerminalApp actor on a real scheduler, production-shaped producer
-    /// set and burst limits. Floods the pipeline with `yes` output, then
+    /// End-to-end regression for "can't Ctrl-C out of `yes`": the real PTY and
+    /// terminal mailboxes on the shared queue, with production's producers and
+    /// burst limits. Floods the pipeline with `yes` output, then
     /// injects the exact KeyDown the X11 mapper produces for Ctrl+C and
     /// asserts the child dies (i.e. 0x03 reached the PTY line discipline).
     #[test]
     fn ctrl_c_interrupts_yes_flood() {
-        use crate::io::event_monitor_actor::PtyTroupe;
-        use crate::io::pty::{NixPty, PtyChannel, PtyConfig};
+        use crate::io::pty::{NixPty, PtyConfig};
+        use crate::io::{reader, writer};
 
         let pty = NixPty::spawn_with_config(&PtyConfig {
             command_executable: "/bin/sh",
@@ -1302,38 +1239,22 @@ mod tests {
         .expect("spawn pty running yes");
         let child = pty.child_pid();
 
-        let mut troupe = PtyTroupe::new(pty).expect("pty troupe");
-        let pty_writer = troupe.writer_handle();
-
-        // Engine double on its own thread (real engine drains fast; so does this).
-        let mut engine_builder = actor_scheduler::ActorBuilder::<
-            pixelflow_runtime::api::private::EngineData,
-            pixelflow_runtime::api::private::EngineControl,
-            pixelflow_runtime::api::public::AppManagement,
-        >::new(1024, None);
-        let engine_tx = engine_builder.add_producer();
-        let mut engine_rx = engine_builder.build();
-        let engine_thread = std::thread::spawn(move || {
-            engine_rx.run(&mut EngineDiscard);
-        });
+        let output = pty.try_clone().expect("clone");
+        let (pty_writer, writing) = writer::start(pty).expect("writer");
 
         // The app as spawn_terminal_app starts it, on the shared queue.
         let mut builder = mailbox();
         let key_tx = builder.add_producer(); // stands in for the engine adapter
-        let parser_handle = builder.add_producer();
-        let reader_handle = builder.add_producer();
-        let seat = TerminalAppParamsRegistered {
+        let from_reader = builder.add_producer();
+        let running = TerminalAppParamsRegistered {
             emulator: TerminalEmulator::new(80, 24),
             pty_writer,
             config: Config::default(),
-            engine_tx: EngineHandle::new_for_test(engine_tx),
+            engine_tx: EngineDiscard,
             font_path: test_font_path(),
         }
         .start(builder);
-
-        let troupe_handle = troupe
-            .spawn(parser_handle, reader_handle)
-            .expect("spawn pty troupe");
+        let reading = reader::start(output, from_reader).expect("reader");
 
         // Engine-adapter stand-in on its own thread (the handle is single-owner):
         // hammers the adapter shard with RequestFrame at ~155Hz so the app is
@@ -1407,9 +1328,9 @@ mod tests {
         }
         stop_vsync.store(true, std::sync::atomic::Ordering::Relaxed);
         adapter_thread.join().expect("adapter thread");
-        drop(troupe_handle); // shuts down reader/writer, joins them, evicts the parser
-        drop(seat);
-        engine_thread.join().expect("engine thread");
+        drop(reading);
+        drop(running);
+        drop(writing);
 
         assert!(
             dead,
@@ -1419,7 +1340,7 @@ mod tests {
 
     #[test]
     fn it_should_write_the_typed_character_to_the_pty_on_keydown() {
-        let (mut app, mut writer_rx, _, _scheduler) = create_test_app();
+        let (mut app, mut writer_rx, _engine) = create_test_app();
 
         // Simulate KeyDown
         let key_event = EngineEventManagement::KeyDown {
@@ -1437,56 +1358,22 @@ mod tests {
         assert_eq!(probe.data, vec![vec![b'a']]);
     }
 
-    /// Test double for the engine actor: records the scenes the app renders
-    /// and the requests it makes.
+    /// The scenes the app rendered and the requests it made.
     #[derive(Default)]
     struct EngineProbe {
         scenes: Vec<Scene>,
-        requests: Vec<pixelflow_runtime::api::public::AppManagement>,
+        requests: Vec<AppManagement>,
     }
 
-    impl
-        Actor<
-            EngineData,
-            pixelflow_runtime::api::private::EngineControl,
-            pixelflow_runtime::api::public::AppManagement,
-        > for EngineProbe
-    {
-        fn handle_data(&mut self, msg: EngineData) -> HandlerResult {
-            if let EngineData::FromApp(
-                AppData::RenderSurface(scene) | AppData::RenderFrame { scene, .. },
-            ) = msg
-            {
-                self.scenes.push(scene);
-            }
-            Ok(())
-        }
-        fn handle_control(
-            &mut self,
-            _msg: pixelflow_runtime::api::private::EngineControl,
-        ) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_management(
-            &mut self,
-            msg: pixelflow_runtime::api::public::AppManagement,
-        ) -> HandlerResult {
-            self.requests.push(msg);
-            Ok(())
-        }
-        fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
-            Ok(ActorStatus::Idle)
-        }
-    }
-
-    /// Drain the frame(s) the app has sent to the engine so far.
-    fn drain_engine(
-        rx: &mut pixelflow_runtime::api::private::EngineActorScheduler,
-        probe: &mut EngineProbe,
-    ) {
-        for _ in 0..4 {
-            if rx.poll_once(probe) {
-                break;
+    /// Drain everything the app has sent to the engine so far.
+    fn drain_engine(rx: &mut EngineInbox, probe: &mut EngineProbe) {
+        while let Ok(message) = rx.try_recv() {
+            match message {
+                Message::Data(EngineData::FromApp(
+                    AppData::RenderSurface(scene) | AppData::RenderFrame { scene, .. },
+                )) => probe.scenes.push(scene),
+                Message::Management(request) => probe.requests.push(request),
+                _ => {}
             }
         }
     }
@@ -1508,16 +1395,15 @@ mod tests {
         })
     }
 
-    type EngineScheduler = pixelflow_runtime::api::private::EngineActorScheduler;
-
-    /// The real terminal and the real PTY actors around a child, with this
-    /// thread as the engine.
-    struct Running {
+    /// The real terminal and the real PTY mailboxes around a child, with this
+    /// thread as the engine. The fields drop as `main`'s do.
+    struct Session {
         /// The engine's way to the terminal.
         events: TerminalAppHandle,
-        engine: EngineScheduler,
-        troupe: crate::io::event_monitor_actor::PtyTroupeHandle,
-        seat: Seat,
+        engine: EngineInbox,
+        reading: Running,
+        terminal: Running,
+        writing: Running,
     }
 
     const PATIENCE: Duration = Duration::from_secs(10);
@@ -1530,10 +1416,10 @@ mod tests {
         }
     }
 
-    impl Running {
+    impl Session {
         fn around(script: &str) -> Self {
-            use crate::io::event_monitor_actor::PtyTroupe;
             use crate::io::pty::{NixPty, PtyConfig};
+            use crate::io::{reader, writer};
             let pty = NixPty::spawn_with_config(&PtyConfig {
                 command_executable: "/bin/sh",
                 args: &["-c", script],
@@ -1542,46 +1428,48 @@ mod tests {
                 working_directory: None,
             })
             .expect("pty");
-            let mut troupe = PtyTroupe::new(pty).expect("pty troupe");
-            let (engine_tx, engine) = pixelflow_runtime::api::private::create_engine_actor(None);
+            let output = pty.try_clone().expect("clone");
+            let (pty_writer, writing) = writer::start(pty).expect("writer");
+            let (engine_tx, engine) = spsc_channel(128);
             let mut builder = mailbox();
             let events = builder.add_producer();
-            let parser = builder.add_producer();
-            let reader = builder.add_producer();
-            let seat = TerminalAppParamsRegistered {
+            let from_reader = builder.add_producer();
+            let terminal = TerminalAppParamsRegistered {
                 emulator: TerminalEmulator::new(80, 24),
-                pty_writer: troupe.writer_handle(),
+                pty_writer,
                 config: Config::default(),
-                engine_tx: EngineHandle::new_for_test(engine_tx),
+                engine_tx,
                 font_path: test_font_path(),
             }
             .start(builder);
             Self {
                 events,
                 engine,
-                troupe: troupe.spawn(parser, reader).expect("spawn"),
-                seat,
+                reading: reader::start(output, from_reader).expect("reader"),
+                terminal,
+                writing,
             }
         }
 
         fn wait_for_quit(&mut self) {
             let mut probe = EngineProbe::default();
             wait_until("the terminal to ask the engine to quit", || {
-                self.engine.poll_once(&mut probe);
+                drain_engine(&mut self.engine, &mut probe);
                 matches!(probe.requests.last(), Some(AppManagement::Quit))
             });
         }
 
         /// Shut down as `main` does, and check that nothing stayed on the queue.
         fn shut_down(mut self) {
-            drop(self.troupe);
-            drop(self.seat);
-            wait_until("the terminal's mailbox to leave", || {
-                self.events.send(Message::Management(FOCUS)).is_err()
-            });
-            wait_until("the terminal's handle to the engine to go", || {
-                self.engine.poll_once(&mut EngineDiscard)
-            });
+            drop(self.reading);
+            drop(self.terminal);
+            drop(self.writing);
+            assert!(self.events.send(Message::Management(FOCUS)).is_err());
+            drain_engine(&mut self.engine, &mut EngineProbe::default());
+            assert!(matches!(
+                self.engine.try_recv(),
+                Err(TryRecvError::Disconnected)
+            ));
         }
     }
 
@@ -1589,60 +1477,52 @@ mod tests {
 
     #[test]
     fn a_child_that_exits_quits_the_engine_and_leaves_no_mailbox() {
-        let mut running = Running::around("printf bye");
-        running.wait_for_quit();
-        running.shut_down();
+        let mut session = Session::around("printf bye");
+        session.wait_for_quit();
+        session.shut_down();
     }
 
     #[test]
     fn a_closed_window_hangs_up_the_child_and_leaves_no_mailbox() {
-        let mut running = Running::around("exec cat");
-        running
+        let mut session = Session::around("exec cat");
+        session
             .events
             .send(Message::Control(EngineEventControl::CloseRequested))
             .expect("close");
         // Closing stops the writer, which owns the PTY. The child is hung up,
         // and its exit comes back through the reader.
-        running.wait_for_quit();
-        running.shut_down();
+        session.wait_for_quit();
+        session.shut_down();
     }
 
     #[test]
-    fn a_terminal_that_panics_stops_the_parser_and_the_reader_loudly() {
-        let running = Running::around("yes");
-        running
+    fn a_terminal_that_panics_takes_the_reader_with_it() {
+        let session = Session::around("yes");
+        session
             .events
             .send(Message::Control(EngineEventControl::ScaleChanged {
                 id: WindowId(0),
                 scale: f64::NAN,
             }))
             .expect("a scale the terminal refuses");
-        wait_until("the engine to find the terminal gone", || {
-            running.events.send(Message::Management(FOCUS)).is_err()
+        // Nothing is left to keep reading `yes` for.
+        wait_until("both to leave the queue", || {
+            session.terminal.has_left() && session.reading.has_left()
         });
-        wait_until("the reader to find the parser gone", || {
-            running.troupe.has_stopped()
-        });
-        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(running.troupe);
-        }));
-        assert!(stopped.is_err(), "the reader's panic reaches the caller");
     }
 
     #[test]
     fn an_engine_that_is_behind_holds_the_terminal_back_and_misses_nothing() {
-        // Tiny enough that one batch of output overfills every lane.
-        let mut engine_builder = actor_scheduler::ActorBuilder::new(2, None);
-        let engine_tx = engine_builder.add_producer();
-        let mut engine: EngineScheduler = engine_builder.build();
-        let (pty_writer, mut writer) = ActorScheduler::new(64, 128);
+        // Tiny enough that one batch of output overfills it.
+        let (engine_tx, mut engine) = spsc_channel(2);
+        let (pty_writer, mut writer) = spsc_channel(128);
         let mut builder = mailbox();
         let events = builder.add_producer();
-        let _seat = TerminalAppParamsRegistered {
+        let _running = TerminalAppParamsRegistered {
             emulator: TerminalEmulator::new(80, 24),
             pty_writer,
             config: Config::default(),
-            engine_tx: EngineHandle::new_for_test(engine_tx),
+            engine_tx,
             font_path: test_font_path(),
         }
         .start(builder);
@@ -1659,8 +1539,8 @@ mod tests {
         let mut probe = WriterProbe::default();
         let mut seen = EngineProbe::default();
         wait_until("the terminal to answer the shell", || {
-            engine.poll_once(&mut seen);
-            writer.poll_once(&mut probe);
+            drain_engine(&mut engine, &mut seen);
+            drain_writer(&mut writer, &mut probe);
             !probe.data.is_empty()
         });
         drain_engine(&mut engine, &mut seen);
@@ -1675,7 +1555,7 @@ mod tests {
 
     #[test]
     fn redraws_during_held_output_tell_the_engine_nothing_until_it_asks() {
-        let (mut app, _writer, _tx, _engine) = create_test_app();
+        let (mut app, _writer, _engine) = create_test_app();
         app.handle_data(request_frame([800, 600]))
             .expect("a frame to hold");
         let output = format!("\x1b[?2026h{}", "\x1b[?1049h\x1b[?1049l".repeat(600));
@@ -1700,12 +1580,10 @@ mod tests {
 
     #[test]
     fn a_full_writer_holds_back_every_effect_after_the_one_it_refused() {
-        // Two writes fill the lane; the bell comes after the third.
-        let (pty_writer, mut writer) = ActorScheduler::new(1, 2);
-        let mut engine_builder = actor_scheduler::ActorBuilder::new(10, None);
-        let engine_tx = EngineHandle::new_for_test(engine_builder.add_producer());
-        let mut engine: EngineScheduler = engine_builder.build();
-        let (mut wiring, mut emptied) = AppWiring::new(engine_tx, pty_writer);
+        // Two writes fill the inbox; the bell comes after the third.
+        let (pty_writer, mut writer) = spsc_channel(2);
+        let (engine_tx, mut engine) = spsc_channel(2);
+        let (mut wiring, mut ends) = AppWiring::new(engine_tx, pty_writer);
         let write = |byte: u8| Effect::Writer(Message::Data(vec![byte]));
         let mut effects = Effects::from([
             write(1),
@@ -1717,25 +1595,24 @@ mod tests {
         let mut heard = EngineProbe::default();
         assert_eq!(wiring.flush(&mut effects), Flush::Blocked);
         assert_eq!(effects.len(), 2, "the refused write and the bell remain");
-        engine.poll_once(&mut heard);
+        drain_engine(&mut engine, &mut heard);
         assert!(heard.requests.is_empty(), "the bell waits its turn");
 
         let mut written = WriterProbe::default();
-        writer.poll_once(&mut written);
+        drain_writer(&mut writer, &mut written);
         assert_eq!(wiring.flush(&mut effects), Flush::Done);
-        writer.poll_once(&mut written);
-        writer.poll_once(&mut written);
-        engine.poll_once(&mut heard);
+        drain_writer(&mut writer, &mut written);
+        drain_engine(&mut engine, &mut heard);
         assert_eq!(written.data, [vec![1], vec![2], vec![3]]);
         assert!(matches!(heard.requests.as_slice(), [AppManagement::Bell]));
 
-        let word = emptied.try_recv().expect("the word comes back");
+        let word = ends.emptied.try_recv().expect("the word comes back");
         assert!(word.is_empty() && word.capacity() >= 4);
     }
 
     #[test]
     fn resize_burst_defers_the_scene_until_a_matching_request() {
-        let (mut app, _writer, _tx, mut engine) = create_test_app();
+        let (mut app, _writer, mut engine) = create_test_app();
         for w in [700, 720, 750] {
             app.handle_control(EngineEventControl::Resized {
                 id: WindowId(0),
@@ -1756,14 +1633,31 @@ mod tests {
     }
 
     #[test]
-    fn scene_paints_default_background_and_recompiles_on_resize() {
-        // The app compiles its kernel for the PLATFORM's pixel format, so
-        // the frame must be that format too — a hardcoded one was correct
-        // only while rendering converted per pixel.
+    fn a_program_that_holds_its_first_frame_gets_the_background_to_look_at() {
+        use pixelflow_graphics::render::{Frame, Pixel, color::PlatformPixel};
+        let (mut app, _writer, mut engine) = create_test_app();
+        app.handle_data(pty(b"\x1b[?2026hhidden"))
+            .expect("held output");
+        app.handle_data(request_frame([320, 200]))
+            .expect("frame request");
+        let mut probe = EngineProbe::default();
+        drain_engine(&mut engine, &mut probe);
+        let scene = probe.scenes.pop().expect("a background");
+        assert_eq!(scene.extent(), [320, 200]);
+        let mut frame = Frame::<PlatformPixel>::new(320, 200);
+        scene.render(&mut frame);
+        let (r, g, b, a) = app.colors.background.to_f32_rgba();
+        let background = PlatformPixel::from_rgba(r, g, b, a);
+        assert!(frame.data.iter().all(|&pixel| pixel == background));
+    }
+
+    #[test]
+    fn scene_paints_default_background_at_each_size() {
+        // The grid is packed for the platform's pixel format, so the frame must be that too.
         use pixelflow_graphics::render::color::PlatformPixel;
         use pixelflow_graphics::render::frame::Frame;
 
-        let (mut app, _writer_rx, _tx, mut engine_scheduler) = create_test_app();
+        let (mut app, _writer_rx, mut engine) = create_test_app();
         let (r, g, b, _) = app.colors.background.to_f32_rgba();
         let close = |got: u8, want: f32| (got as f32 - want * 255.0).abs() <= 2.0;
 
@@ -1774,7 +1668,7 @@ mod tests {
         app.handle_data(request_frame([800, 600]))
             .expect("request frame");
         let mut probe = EngineProbe::default();
-        drain_engine(&mut engine_scheduler, &mut probe);
+        drain_engine(&mut engine, &mut probe);
         let scene = probe.scenes.pop().expect("app sent a frame");
         let mut frame = Frame::<PlatformPixel>::new(16, 16);
         scene.render(&mut frame);
@@ -1785,11 +1679,8 @@ mod tests {
             (px.r(), px.g(), px.b()),
         );
 
-        // A resize is a recompile: the cell buffer the next frame builds is
-        // always sized to the CURRENT terminal snapshot, so a program whose
-        // geometry failed to move with it would panic on the length
-        // mismatch the moment the next frame binds it. Rendering
-        // successfully after the resize is itself the proof.
+        // The next frame's cells have the size of the current snapshot. A layout that had not
+        // moved with it would panic on the length mismatch when the renderer binds them.
         let resize = EngineEventControl::Resized {
             id: WindowId(0),
             logical: LogicalSize::new(500, 320),
@@ -1799,7 +1690,7 @@ mod tests {
         app.handle_data(request_frame([500, 320]))
             .expect("request frame after resize");
         let mut probe = EngineProbe::default();
-        drain_engine(&mut engine_scheduler, &mut probe);
+        drain_engine(&mut engine, &mut probe);
         let scene = probe.scenes.pop().expect("app sent a post-resize frame");
         let mut frame = Frame::<PlatformPixel>::new(16, 16);
         scene.render(&mut frame);
@@ -1819,7 +1710,7 @@ mod tests {
 
     #[test]
     fn a_device_status_request_from_the_shell_is_answered_on_the_pty() {
-        let (mut app, mut writer_rx, _tx, _engine) = create_test_app();
+        let (mut app, mut writer_rx, _engine) = create_test_app();
 
         app.handle_data(pty(b"\x1b[6n")).expect("pty data");
 
@@ -1830,7 +1721,7 @@ mod tests {
 
     #[test]
     fn a_bell_from_the_shell_rings_the_engine_bell() {
-        let (mut app, _writer_rx, _tx, mut engine) = create_test_app();
+        let (mut app, _writer_rx, mut engine) = create_test_app();
 
         app.handle_data(pty(b"\x07")).expect("pty data");
 
@@ -1844,7 +1735,7 @@ mod tests {
 
     #[test]
     fn a_title_from_the_shell_sets_the_window_title() {
-        let (mut app, _writer_rx, _tx, mut engine) = create_test_app();
+        let (mut app, _writer_rx, mut engine) = create_test_app();
 
         app.handle_data(pty(b"\x1b]2;build: ok\x07"))
             .expect("pty data");
@@ -1860,7 +1751,7 @@ mod tests {
     #[test]
     fn the_paste_binding_asks_the_engine_for_the_clipboard() {
         use pixelflow_runtime::input::{KeySymbol, Modifiers};
-        let (mut app, _writer_rx, _tx, mut engine) = create_test_app();
+        let (mut app, _writer_rx, mut engine) = create_test_app();
 
         // As X11 reports Ctrl+Shift+V: the shifted keysym, and what it typed.
         app.handle_management(EngineEventManagement::KeyDown {
@@ -1882,7 +1773,7 @@ mod tests {
 
     #[test]
     fn pasted_text_reaches_the_shell_bracketed_when_it_asked() {
-        let (mut app, mut writer_rx, _tx, _engine) = create_test_app();
+        let (mut app, mut writer_rx, _engine) = create_test_app();
 
         app.handle_data(pty(b"\x1b[?2004h")).expect("pty data");
         app.handle_management(clipboard_answer(Selection::Clipboard, "ls\n"))
@@ -1902,7 +1793,7 @@ mod tests {
 
     #[test]
     fn an_osc_52_query_is_answered_with_the_clipboard() {
-        let (mut app, mut writer_rx, _tx, mut engine) = create_test_app();
+        let (mut app, mut writer_rx, mut engine) = create_test_app();
 
         app.handle_data(pty(b"\x1b]52;c;?\x07")).expect("pty data");
         let mut requests = EngineProbe::default();
@@ -1923,7 +1814,7 @@ mod tests {
     fn an_osc_52_query_goes_unanswered_when_clipboard_reads_are_off() {
         let mut config = Config::default();
         config.behavior.allow_clipboard_read = false;
-        let (mut app, mut writer_rx, _tx, mut engine) = create_test_app_with(config);
+        let (mut app, mut writer_rx, mut engine) = create_test_app_with(config);
 
         app.handle_data(pty(b"\x1b]52;c;?\x07")).expect("pty data");
 
@@ -1940,7 +1831,7 @@ mod tests {
 
     #[test]
     fn each_clipboard_answer_goes_to_the_read_that_asked_for_it() {
-        let (mut app, mut writer_rx, _tx, _engine) = create_test_app();
+        let (mut app, mut writer_rx, _engine) = create_test_app();
 
         // A query of the primary selection, then a clipboard query and a
         // clipboard paste. The primary owner answers last.
@@ -1976,7 +1867,7 @@ mod tests {
 
     #[test]
     fn an_empty_clipboard_pastes_nothing() {
-        let (mut app, mut writer_rx, _tx, _engine) = create_test_app();
+        let (mut app, mut writer_rx, _engine) = create_test_app();
 
         app.handle_data(pty(b"\x1b[?2004h")).expect("pty data");
         app.handle_management(clipboard_answer(Selection::Clipboard, ""))
@@ -1989,7 +1880,7 @@ mod tests {
 
     #[test]
     fn focus_changes_reach_the_shell_once_it_asks_for_them() {
-        let (mut app, mut writer_rx, _tx, _engine) = create_test_app();
+        let (mut app, mut writer_rx, _engine) = create_test_app();
 
         app.handle_management(EngineEventManagement::FocusLost)
             .expect("focus lost");
@@ -2005,7 +1896,7 @@ mod tests {
     #[test]
     fn the_zoom_binding_resizes_the_pty_and_the_next_frame_draws_at_the_new_size() {
         use pixelflow_runtime::input::{KeySymbol, Modifiers};
-        let (mut app, mut writer_rx, _tx, mut engine) = create_test_app();
+        let (mut app, mut writer_rx, mut engine) = create_test_app();
         app.handle_control(EngineEventControl::Resized {
             id: WindowId(0),
             logical: LogicalSize::new(800, 480),
@@ -2042,7 +1933,7 @@ mod tests {
 
     #[test]
     fn a_mouse_drag_selects_and_becomes_the_primary_selection() {
-        let (mut app, _writer_rx, _tx, mut engine) = create_test_app();
+        let (mut app, _writer_rx, mut engine) = create_test_app();
         app.handle_data(pty(b"hello world")).expect("pty data");
 
         // Default cells are 10x16 points: drag across "hello" on row 0.
@@ -2081,7 +1972,7 @@ mod tests {
     #[test]
     fn a_middle_click_pastes_the_primary_selection_and_f11_toggles_fullscreen() {
         use pixelflow_runtime::input::{KeySymbol, Modifiers};
-        let (mut app, _writer_rx, _tx, mut engine) = create_test_app();
+        let (mut app, _writer_rx, mut engine) = create_test_app();
 
         app.handle_management(EngineEventManagement::MouseClick {
             button: MouseButton::Middle,
@@ -2152,8 +2043,8 @@ mod tests {
     #[test]
     fn incremental_dirty_row_updates_match_full_rebuild_for_typing_cursor_selection_and_scrollback()
     {
-        let (mut inc, _w1, _tx1, _e1) = create_test_app();
-        let (mut full, _w2, _tx2, _e2) = create_test_app();
+        let (mut inc, _w1, _e1) = create_test_app();
+        let (mut full, _w2, _e2) = create_test_app();
 
         // Initial blank frame.
         assert_incremental_matches_full(&mut inc, &mut full, "initial");
@@ -2224,8 +2115,8 @@ mod tests {
 
     #[test]
     fn incremental_cell_buffer_invalidates_and_matches_full_rebuild_on_resize_and_dpi_change() {
-        let (mut inc, _w1, _tx1, _e1) = create_test_app();
-        let (mut full, _w2, _tx2, _e2) = create_test_app();
+        let (mut inc, _w1, _e1) = create_test_app();
+        let (mut full, _w2, _e2) = create_test_app();
 
         inc.handle_data(pty(b"row zero\r\nrow one"))
             .expect("inc pty");
@@ -2265,7 +2156,7 @@ mod tests {
 
     #[test]
     fn a_new_density_starts_an_atlas_with_no_glyph_in_it() {
-        let (mut app, _writer_rx, _tx, _engine) = create_test_app();
+        let (mut app, _writer_rx, _engine) = create_test_app();
         app.set_density(2.0);
         let height = app.atlas.size_pt();
         app.ensure_atlas(height);
@@ -2279,7 +2170,7 @@ mod tests {
 
     #[test]
     fn consecutive_single_row_edits_reuse_arc_when_prior_frame_dropped_and_cow_when_held() {
-        let (mut app, _writer_rx, _tx, _engine) = create_test_app();
+        let (mut app, _writer_rx, _engine) = create_test_app();
 
         // First frame populates the cache.
         app.handle_data(pty(b"hello")).expect("pty 0");
@@ -2343,7 +2234,7 @@ mod tests {
     }
     #[test]
     fn it_should_deduplicate_mode_1003_hover_motion_within_the_same_cell() {
-        let (mut app, mut writer_rx, _, _scheduler) = create_test_app();
+        let (mut app, mut writer_rx, _engine) = create_test_app();
         // Enable DEC mode 1003 (any-event motion) + SGR mode 1006.
         app.handle_data(pty(b"\x1b[?1003h\x1b[?1006h"))
             .expect("enable mode 1003 + 1006");
@@ -2387,7 +2278,7 @@ mod tests {
 
     #[test]
     fn it_should_deduplicate_mode_1002_drag_motion_and_reset_when_inactive() {
-        let (mut app, mut writer_rx, _, _scheduler) = create_test_app();
+        let (mut app, mut writer_rx, _engine) = create_test_app();
         // Enable DEC mode 1002 (button-event motion) + SGR mode 1006.
         app.handle_data(pty(b"\x1b[?1002h\x1b[?1006h"))
             .expect("enable mode 1002 + 1006");
@@ -2462,7 +2353,7 @@ mod tests {
     #[test]
     fn clean_frame_resizes_even_when_grid_dimensions_hold() {
         use pixelflow_graphics::render::{Frame, color::PlatformPixel};
-        let (mut app, _writer_rx, _tx, _engine) = create_test_app();
+        let (mut app, _writer_rx, _engine) = create_test_app();
         app.frame_px = Some(PhysicalSize::new(800, 480));
         drop(app.build_scene().expect("initial frame"));
         assert!(app.build_scene().is_none());
@@ -2474,7 +2365,7 @@ mod tests {
 
     #[test]
     fn device_frame_preserves_exact_physical_bounds_across_scales() {
-        let (mut app, _writer_rx, _tx, _engine) = create_test_app();
+        let (mut app, _writer_rx, _engine) = create_test_app();
         assert_eq!(app.device_frame(), None);
 
         // Fractional DPI (1.25x, 1.5x) and integer DPI (1.0x, 2.0x):
@@ -2505,7 +2396,7 @@ mod tests {
     #[test]
     fn hidpi_2x_window_renders_full_grid_without_clipping() {
         use pixelflow_graphics::render::{Frame, color::PlatformPixel};
-        let (mut app, _writer_rx, _tx, mut engine) = create_test_app();
+        let (mut app, _writer_rx, mut engine) = create_test_app();
 
         // 80x24 grid with 10x16 logical cells = 800x384 logical, 1600x768 physical at 2.0x.
         let logical = LogicalSize::new(800, 384);
@@ -2571,7 +2462,7 @@ mod tests {
 
     #[test]
     fn hidpi_pointer_events_target_correct_cells_for_selection_and_mouse_tracking() {
-        let (mut app, mut writer_rx, _tx, mut engine) = create_test_app();
+        let (mut app, mut writer_rx, mut engine) = create_test_app();
         app.handle_data(pty(b"0123456789")).expect("pty data");
 
         // Logical x=10..19 -> cell col 1 ('1'); logical x=40..49 -> cell col 4 ('4').
@@ -2626,7 +2517,7 @@ mod tests {
 
     #[test]
     fn clamped_origin_drag_extends_selection_to_column_zero_and_reports_sgr_origin() {
-        let (mut app, mut writer_rx, _tx, mut engine) = create_test_app();
+        let (mut app, mut writer_rx, mut engine) = create_test_app();
         app.handle_data(pty(b"0123456789")).expect("pty data");
 
         // Platform drivers clamp negative pointer coordinates to LogicalPoint::new(0, 0)
@@ -2687,41 +2578,19 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "the PTY writer is gone while the engine runs")]
+    #[should_panic(expected = "the PTY writer is gone while the terminal runs")]
     fn it_should_stop_when_input_cannot_reach_a_pty_writer_that_should_be_running() {
-        let (mut app, writer_rx, _tx, _engine) = create_test_app();
+        let (mut app, writer_rx, _engine) = create_test_app();
         drop(writer_rx);
 
         app.write_pty(b"typed".to_vec());
         app.flush();
     }
 
-    /// `main` drops the PTY troupe when the engine troupe returns, which can
-    /// be before this app has read its `CloseRequested`.
     #[test]
-    fn it_should_begin_closing_when_input_finds_both_the_engine_and_the_writer_shut_down() {
-        let (mut app, writer_rx, tx, engine) = create_test_app();
-        drop(tx);
-        drop(engine);
-        drop(writer_rx);
-        assert_eq!(app.wiring.life(), Life::Running, "no close was announced");
-
-        app.handle_management(EngineEventManagement::KeyDown {
-            key: KeySymbol::Char('a'),
-            mods: Modifiers::empty(),
-            text: Some("a".to_string()),
-        })
-        .expect("a key typed as the window closes is not a failure");
-
-        assert_eq!(app.wiring.life(), Life::Closing);
-        app.resize_pty(100, 50);
-        app.flush();
-    }
-
-    #[test]
-    #[should_panic(expected = "the PTY writer is gone while the engine runs")]
+    #[should_panic(expected = "the PTY writer is gone while the terminal runs")]
     fn it_should_stop_when_a_control_lane_resize_cannot_reach_the_pty_writer() {
-        let (mut app, writer_rx, _tx, _engine) = create_test_app();
+        let (mut app, writer_rx, _engine) = create_test_app();
         drop(writer_rx);
 
         // Default cells are 10x16, so this is a change of grid and a PTY resize.
@@ -2735,14 +2604,13 @@ mod tests {
 
     #[test]
     fn it_should_let_sends_to_a_stopped_writer_go_once_the_close_was_announced() {
-        let (mut app, mut writer_rx, _tx, _engine) = create_test_app();
+        let (mut app, mut writer_rx, _engine) = create_test_app();
 
         app.handle_control(EngineEventControl::CloseRequested)
             .expect("close handled");
         assert_eq!(app.wiring.life(), Life::Closing);
-        let mut probe = WriterProbe::default();
         assert!(
-            (0..4).any(|_| writer_rx.poll_once(&mut probe)),
+            matches!(writer_rx.try_recv(), Ok(Message::Shutdown)),
             "closing shuts the PTY writer down"
         );
         drop(writer_rx);
@@ -2757,8 +2625,7 @@ mod tests {
 
     #[test]
     fn it_should_begin_closing_when_it_finds_the_engine_has_shut_down() {
-        let (mut app, _writer_rx, tx, engine) = create_test_app();
-        drop(tx);
+        let (mut app, _writer_rx, engine) = create_test_app();
         drop(engine);
 
         app.request_engine(AppManagement::Bell);

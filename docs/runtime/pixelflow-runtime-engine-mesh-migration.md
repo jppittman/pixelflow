@@ -2,7 +2,8 @@
 
 > **Implementation update, December 2026.** The engine, the coordinator and the renderer are
 > mailboxes on [one run queue](2026-12-24-one-run-queue.md). Its Cycles section draws the graph
-> that runs. `EngineHandler`, described below, is gone.
+> that runs. `EngineHandler`, described below, is gone. The rest is superseded too: the driver is a
+> mailbox on the thread that called `play`, and the `Topology` check and its test are deleted.
 
 ## Metadata
 - **Author**: jppittman (with Claude)

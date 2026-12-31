@@ -1,19 +1,30 @@
 //! # PTY I/O
 //!
-//! Pseudo-terminal plumbing: PTY creation ([`pty`]), platform event
-//! notification ([`event`]: epoll on Linux, kqueue on macOS), the self-pipe
-//! waker that bridges the actor scheduler to those polls ([`waker`]), and the
-//! PTY pipeline ([`event_monitor_actor`]).
+//! Two mailboxes on the shared run queue carry bytes between a shell and the
+//! terminal, and one thread waits on descriptors for both:
 //!
-//! The pipeline architecture — reader, parser, and writer actors, their
-//! lanes, backpressure, and lifecycle — is documented on
-//! [`event_monitor_actor`].
+//! ```text
+//!            AnsiBatch, ChildExited          bytes, Resize
+//!   app ◀──────────────────────── reader       app ────────▶ writer
+//!                                  ▲  │                       ▲  │
+//!                            Ready │  │ arm             Ready │  │ arm
+//!                                  │  ▼                       │  ▼
+//!                                        poller
+//! ```
+//!
+//! Neither mailbox waits. Each does a bounded piece of work and then says when
+//! it wants its next turn: after everybody else's, or when the descriptor is
+//! ready. The reader reads nothing while the app has no room for what it read
+//! last, so the shell feels the app's backpressure through the kernel's buffer.
 
-pub mod event_monitor_actor;
 mod held_child;
+mod mailbox;
+mod poller;
 pub mod pty;
-pub mod traits;
-pub mod waker;
+pub mod reader;
+pub mod writer;
+
+pub use mailbox::{Ready, Running};
 
 /// Represents dimensions for a resize command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +38,6 @@ pub struct Resize {
 #[cfg(test)]
 mod pty_tests;
 
-// Platform-specific event monitoring implementations
 #[cfg(target_os = "linux")]
 #[path = "spawn_linux.rs"]
 mod spawn;
@@ -35,24 +45,9 @@ mod spawn;
 #[path = "spawn_macos.rs"]
 mod spawn;
 
-#[cfg(target_os = "macos")]
-pub mod kqueue;
-
 #[cfg(target_os = "linux")]
-pub mod epoll;
-
-// Platform-agnostic re-exports. `Event`/`EventFlags` alias the platform types
-// so poll loops can be written once; the flag names match epoll on both.
+#[path = "epoll.rs"]
+mod monitor;
 #[cfg(target_os = "macos")]
-pub mod event {
-    pub use super::kqueue::*;
-    pub type Event = KqueueEvent;
-    pub type EventFlags = KqueueFlags;
-}
-
-#[cfg(target_os = "linux")]
-pub mod event {
-    pub use super::epoll::*;
-    pub type Event = EpollEvent;
-    pub type EventFlags = EpollFlags;
-}
+#[path = "kqueue.rs"]
+mod monitor;

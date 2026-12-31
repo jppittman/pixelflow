@@ -28,7 +28,7 @@ through `Dispatch::event(state: &mut Self, …)` — the dispatch callback recei
 `'static`, so it is not one either.)
 
 So `WaylandOps` must **stage**: dispatch callbacks write into a buffer the ops
-owns, and `handle_os` drains it into the caller's `out`. The driver retains
+owns, and `pump` drains it into the caller's `out`. The driver retains
 state between dispatch and drain. It is no longer pure.
 
 What survives, and what does not:
@@ -101,16 +101,16 @@ and there isn't one on Linux to test.
 Two rows are new work rather than translation, and neither is attributable to
 the library — raw FFI pays both identically.
 
-### `Blitted` becomes an asynchronous emit
+### A release becomes an asynchronous report
 
-X11's `Present` is synchronous: `XPutImage` copies, so the buffer is reusable
-immediately and `out.blitted(window)` fires inside `handle_data`. Wayland
-forbids reuse until `wl_buffer.release` arrives, so `Blitted` must be emitted
-from a *later* `handle_os`.
+X11's `present` is synchronous: `XPutImage` copies, so the buffer is reusable
+immediately and `present` returns it. Wayland
+forbids reuse until `wl_buffer.release` arrives, so a *later* `pump` must report
+the window in `DriverOut::released`.
 
-The architecture already permits this — `PlatformActor::flush` runs after every
-handler, `handle_os` included, and `DriverEmit::Blitted` goes no further than
-`WindowKeeper::rest`. What changes is timing: the keeper is bufferless for
+The seam already permits this: `present` returns `None`, and
+[`PlatformOps::pump`](../../pixelflow-runtime/src/display/ops.rs) reports the
+release. What changes is timing: the keeper is bufferless for
 longer than under X11, so **two buffers**, not one, or the engine stalls
 waiting for a release.
 
@@ -126,10 +126,10 @@ frame callback (vsync)
 callback. Rotation must not assume frame-then-release ordering, in either
 direction.
 
-### The `Idle` contract needs a hand-rolled poll
+### `Pump::Wait` needs a hand-rolled poll
 
-X11's `handle_os` blocks in `XNextEvent` when the scheduler reports
-`SystemStatus::Idle`, and `X11Waker` interrupts it *in band* by posting a
+X11's `pump` blocks in `XNextEvent` when the driver passes
+`Pump::Wait(bell)`, and `X11Waker` interrupts it *in band* by posting a
 `ClientMessage` into the same connection. Wayland has no in-band injection: you
 cannot post an event into your own connection from another thread.
 
@@ -169,24 +169,17 @@ The job is affordable, which the measurements above establish: `weston
 --backend=headless` needs no GPU, and `weston` + `libwayland-dev` +
 `wayland-protocols` are stock packages.
 
-There is also a smaller structural change. `platform/mod.rs` selects
-`ActivePlatform` by `target_os` alone:
-
-```rust
-#[cfg(target_os = "linux")]
-pub type ActivePlatform = crate::display::platform::PlatformActor<linux::LinuxOps>;
-```
-
-while `build.rs` already emits `use_x11_display`. A second Linux driver forces
-that selection onto the cfg — small, but it touches the X11 path, so it lands
-on its own.
+There is also a smaller structural change. `platform/mod.rs` selects the
+driver by `target_os` alone, while `build.rs` already emits `use_x11_display`.
+A second Linux driver forces that selection onto the cfg — small, but it
+touches the X11 path, so it lands on its own.
 
 ## Phasing
 
 1. **Spike — done.** Recorded above: the whole present path round-trips under
    weston headless.
 2. **The seam.** `display_wayland` feature, `use_wayland_display` in
-   `build.rs`, `ActivePlatform` selected by cfg rather than `target_os`, the
+   `build.rs`, the driver selected by cfg rather than `target_os`, the
    coverage-ledger entry, and a CI job that builds it and runs weston headless.
    Nothing renders yet; the gate is honest first.
 3. **The driver.** `WaylandOps: PlatformOps` — staged `DriverOut`, shm pool,

@@ -43,14 +43,13 @@ See [Foldlight native](examples/foldlight/native/intent.md) and
 [Foldlight web](examples/foldlight/web/intent.md) for the two startup sequences.
 
 ## Enforced by
-[Topology tests](tests/target_topology.rs) model the actor graph.
 [Whole runs](src/engine_troupe/tests.rs) check every way to stop.
-[Platform tests](tests/platform_actor_tests.rs) check demand and loan order.
+[Driver tests](src/display/driver.rs) check demand, loan order and a full engine.
 [Fixtures](src/testing/intent.md) use actual frame types.
 [Platform checks](../scripts/check-cfg-encapsulation.sh) guard target boundaries.
 
 ## Behind
-As of 2026-12-22 [traits](src/traits.rs) defines a second `EngineEvent`.
+As of 2026-12-31 nothing checks that the edges which can wait form a DAG.
 
 ## Decided in
 [One run queue](../docs/runtime/2026-12-24-one-run-queue.md) ·

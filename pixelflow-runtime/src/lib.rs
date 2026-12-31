@@ -18,8 +18,6 @@ pub mod platform;
 pub mod render_coordinator;
 pub mod testing;
 pub use error::RuntimeError;
-pub mod traits;
-pub mod vsync_actor;
 
 // Re-export public API types at crate root (new, preferred)
 pub use api::public::*;
