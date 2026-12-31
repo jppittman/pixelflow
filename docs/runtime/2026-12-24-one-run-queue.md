@@ -92,6 +92,15 @@ The renderer has no such cycle. Requests, tickets and frames all travel towards 
 One edge does point back: a drawn pass returns to the renderer to be used again. It never waits.
 When its ring of four is full, the pass is freed instead.
 
+### The PTY's cycles
+
+- **Reader and parser.** The reader sends filled buffers and the parser sends them back. There are
+  eight buffers and each ring holds all eight, so neither ring can fill.
+- **Terminal, writer, child, reader and parser.** The shell can stop reading its input while its
+  output waits for the terminal. The writer takes every write into memory and waits for the shell
+  only when it has nothing to receive, so the terminal's edge to it always drains. That memory is
+  not bounded: it holds what the shell has been sent and has not read.
+
 ## Drawing in bands
 
 Nobody waits for a frame. Three kinds of mailbox pass it along: the renderer, its helpers, and
@@ -150,8 +159,8 @@ thread that calls them and use no other. Tests, tools and start-up call them. A 
 |---|---|---|
 | A pool of raster threads for each rendering thread | Band messages on the shared queue | Yes |
 | Threads that a large bake borrows, and scoped threads that fill captured tables | The calling thread | Yes |
-| Glyphs baked inside the terminal's handler | Tiles filled by the bands that need them | |
+| Glyphs baked inside the terminal's handler | Tiles filled by the bands that need them | Yes |
 | A renderer thread, and a thread forwarding its replies | Mailboxes wired to the coordinator | Yes |
 | The engine's thread, and the coordinator's own queue | Two mailboxes and one, on the shared queue | Yes |
-| The PTY parser's thread | A mailbox | |
-| The terminal's thread | A mailbox | |
+| The PTY parser's thread | A mailbox | Yes |
+| The terminal's thread | A mailbox | Yes |
