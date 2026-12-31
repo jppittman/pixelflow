@@ -4,7 +4,7 @@ use pixelflow_runtime::display::messages::Surface;
 use pixelflow_runtime::display::messages::{DisplayControl, DisplayData, DisplayMgmt};
 use pixelflow_runtime::display::ops::{DriverOut, PlatformOps};
 use pixelflow_runtime::display::platform::PlatformActor;
-use pixelflow_runtime::geometry::{LogicalSize, PhysicalSize};
+use pixelflow_runtime::geometry::LogicalSize;
 use pixelflow_runtime::pixel::PlatformFrame;
 use std::sync::{Arc, Mutex};
 
@@ -34,7 +34,7 @@ impl PlatformOps for MockOps {
 
     fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
         self.push_log("Allocate");
-        pixelflow_runtime::testing::frame(surface.physical.width, surface.physical.height)
+        pixelflow_runtime::testing::frame(surface.physical.width(), surface.physical.height())
     }
 
     fn handle_data(&mut self, msg: DisplayData, _out: &mut DriverOut) -> HandlerResult {
@@ -146,7 +146,7 @@ fn platform_ops_emit_without_an_engine() {
     impl PlatformOps for EmittingOps {
         const FRAMES: usize = 1;
         fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
-            pixelflow_runtime::testing::frame(surface.physical.width, surface.physical.height)
+            pixelflow_runtime::testing::frame(surface.physical.width(), surface.physical.height())
         }
         fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
             let DisplayData::Present { window } = msg;
@@ -236,12 +236,7 @@ fn check_demanded_pool<const N: usize>() {
 
     impl<const N: usize> RetinaOps<N> {
         fn surface(size: LogicalSize) -> Surface {
-            Surface {
-                id: WindowId(1),
-                logical: size,
-                physical: PhysicalSize::new(size.width * 2, size.height * 2),
-                scale: 2.0,
-            }
+            Surface::from_logical(WindowId(1), size, 2.0)
         }
     }
 
@@ -252,8 +247,8 @@ fn check_demanded_pool<const N: usize>() {
             self.allocated
                 .lock()
                 .unwrap()
-                .push((surface.physical.width, surface.physical.height));
-            pixelflow_runtime::testing::frame(surface.physical.width, surface.physical.height)
+                .push((surface.physical.width(), surface.physical.height()));
+            pixelflow_runtime::testing::frame(surface.physical.width(), surface.physical.height())
         }
         fn handle_data(&mut self, _: DisplayData, _out: &mut DriverOut) -> HandlerResult {
             Ok(())
@@ -269,7 +264,7 @@ fn check_demanded_pool<const N: usize>() {
         fn handle_management(&mut self, msg: DisplayMgmt, out: &mut DriverOut) -> HandlerResult {
             if let DisplayMgmt::Create { settings } = msg {
                 out.event(DisplayEvent::WindowCreated {
-                    surface: Self::surface(LogicalSize::new(settings.width, settings.height)),
+                    surface: Self::surface(settings.size),
                 });
             }
             Ok(())
@@ -295,8 +290,7 @@ fn check_demanded_pool<const N: usize>() {
     actor
         .handle_management(DisplayMgmt::Create {
             settings: pixelflow_runtime::api::public::WindowDescriptor {
-                width: 40,
-                height: 30,
+                size: LogicalSize::new(40, 30),
                 ..Default::default()
             },
         })
@@ -409,7 +403,7 @@ fn request_window_grants_spare_buffer_before_present_blits_in_same_pass() {
         const FRAMES: usize = 2;
 
         fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
-            pixelflow_runtime::testing::frame(surface.physical.width, surface.physical.height)
+            pixelflow_runtime::testing::frame(surface.physical.width(), surface.physical.height())
         }
 
         fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {

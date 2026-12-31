@@ -105,8 +105,8 @@ impl Transducer for PsychedelicApp {
         };
         let t = timestamp.duration_since(self.start).as_secs_f32();
         let (width, height) = (
-            target.surface.physical.width,
-            target.surface.physical.height,
+            target.surface.physical.width(),
+            target.surface.physical.height(),
         );
         Ok(Some(self.scene.at(width, height, t)))
     }
@@ -139,9 +139,9 @@ fn main() -> anyhow::Result<()> {
     };
 
     use pixelflow_runtime::WindowDescriptor;
+    use pixelflow_runtime::geometry::LogicalSize;
     let window = WindowDescriptor {
-        width: WIDTH,
-        height: HEIGHT,
+        size: LogicalSize::new(WIDTH, HEIGHT),
         title: "Psychedelic Shader".into(),
         resizable: true,
         ..Default::default()

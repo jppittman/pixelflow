@@ -67,8 +67,7 @@ pub extern "C" fn start() {
     })
     .expect("start Foldlight engine");
     let window = WindowDescriptor {
-        width,
-        height,
+        size: pixelflow_runtime::geometry::LogicalSize::new(width, height),
         title: TITLE.into(),
         resizable: false,
         ..Default::default()

@@ -39,7 +39,7 @@ impl PlatformOps for Screen {
     const FRAMES: usize = 2;
 
     fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
-        crate::testing::frame(surface.physical.width, surface.physical.height)
+        crate::testing::frame(surface.physical.width(), surface.physical.height())
     }
 
     fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
@@ -58,11 +58,7 @@ impl PlatformOps for Screen {
     fn handle_management(&mut self, msg: DisplayMgmt, out: &mut DriverOut) -> HandlerResult {
         if let DisplayMgmt::Create { settings } = msg {
             out.event(DisplayEvent::WindowCreated {
-                surface: Surface::from_logical(
-                    WindowId::PRIMARY,
-                    LogicalSize::new(settings.width, settings.height),
-                    1.0,
-                ),
+                surface: Surface::from_logical(WindowId::PRIMARY, settings.size, 1.0),
             });
             for event in self.input.drain(..) {
                 out.event(event);
@@ -152,8 +148,7 @@ fn engine() -> EngineTroupe {
 
 fn window() -> WindowDescriptor {
     WindowDescriptor {
-        width: SIDE,
-        height: SIDE,
+        size: LogicalSize::new(SIDE, SIDE),
         ..Default::default()
     }
 }
@@ -431,7 +426,7 @@ fn the_run_lasts_until_the_renderer_has_finished_its_frame_and_left() {
         Err(RecvTimeoutError::Disconnected)
     );
     let response = drawn.try_recv().expect("the frame came home first");
-    assert_eq!(response.meta.logical.width, LARGE);
+    assert_eq!(response.meta.logical.width(), LARGE);
     assert!(response.render_time.is_some());
     assert!(matches!(drawn.try_recv(), Err(TryRecvError::Disconnected)));
 }

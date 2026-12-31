@@ -16,7 +16,7 @@ use pixelflow_core::{CellGridMetrics, CellGridShape, GridCell};
 use pixelflow_graphics::render::cell_grid::{CellGridTables, CellGridView};
 use pixelflow_graphics::render::scene::{Scene, constant_platform_scene};
 use pixelflow_runtime::display::messages::{FrameTarget, Generation};
-use pixelflow_runtime::geometry::{LogicalPoint, PhysicalSize};
+use pixelflow_runtime::geometry::{LogicalPoint, LogicalSize, PhysicalSize};
 
 mod effects;
 
@@ -163,7 +163,7 @@ pub struct TerminalApp {
     /// atlas so its tiles match the platform's sample lattice.
     density: f32,
     /// The actual render target in device pixels, separate from logical cell layout.
-    frame_px: PhysicalSize,
+    frame_px: Option<PhysicalSize>,
     last_drawable: Generation,
 }
 
@@ -356,7 +356,7 @@ impl TerminalApp {
             scene: CellGridView::default(),
             background: None,
             has_presented: false,
-            frame_px: PhysicalSize::default(),
+            frame_px: None,
             last_drawable: Generation::NONE,
             effects: Effects::new(),
             emptied,
@@ -397,7 +397,7 @@ impl TerminalApp {
 
     /// No frame exists before the first window event or at zero extent.
     fn device_frame(&self) -> Option<PhysicalSize> {
-        (self.frame_px.width > 0 && self.frame_px.height > 0).then_some(self.frame_px)
+        self.frame_px.filter(|s| !s.is_empty())
     }
 
     /// A solid `rgba` over the whole frame, compiled once per frame size.
@@ -587,7 +587,7 @@ impl TerminalApp {
             self.deliver_frame(AppData::Skipped);
             return;
         }
-        self.frame_px = extent;
+        self.frame_px = Some(extent);
         self.set_density(surface.scale);
         let data = self
             .scene_for(target.generation)
@@ -702,14 +702,14 @@ impl TerminalActor {
                 log::info!(
                     "[TERM] Window created: id={}, {}x{} points ({}x{} px), scale={}",
                     id.0,
-                    logical.width,
-                    logical.height,
-                    physical.width,
-                    physical.height,
+                    logical.width(),
+                    logical.height(),
+                    physical.width(),
+                    physical.height(),
                     scale
                 );
                 app.set_density(scale);
-                app.frame_px = physical;
+                app.frame_px = Some(physical);
 
                 // Window is now ready - send initial frame to start VSync loop
                 app.send_frame();
@@ -719,7 +719,7 @@ impl TerminalActor {
                 logical,
                 physical,
             } => {
-                app.frame_px = physical;
+                app.frame_px = Some(physical);
                 use crate::term::{ControlEvent, EmulatorInput};
 
                 let input = EmulatorInput::Control(ControlEvent::Resize { size: logical });
@@ -957,8 +957,7 @@ pub fn spawn_terminal_app(params: TerminalAppParams) -> TerminalAppHandles {
     use pixelflow_runtime::{ColorSpace, WindowDescriptor};
 
     let window_descriptor = WindowDescriptor {
-        width: params.window_config.width,
-        height: params.window_config.height,
+        size: LogicalSize::new(params.window_config.width, params.window_config.height),
         title: params.window_config.title.clone(),
         resizable: true,
         // Terminal palettes (xterm's, 24-bit SGR) are authored in sRGB.
@@ -1020,7 +1019,6 @@ mod tests {
     use actor_scheduler::{
         Actor, ActorScheduler, ActorStatus, HandlerError, HandlerResult, SystemStatus,
     };
-    use pixelflow_runtime::geometry::LogicalSize;
     use pixelflow_runtime::input::{KeySymbol, Modifiers};
     use pixelflow_runtime::{EngineEventControl, EngineEventManagement, WindowId};
     use std::time::{Duration, Instant};
@@ -2464,10 +2462,10 @@ mod tests {
     fn clean_frame_resizes_even_when_grid_dimensions_hold() {
         use pixelflow_graphics::render::{Frame, color::PlatformPixel};
         let (mut app, _writer_rx, _tx, _engine) = create_test_app();
-        app.frame_px = PhysicalSize::new(800, 480);
+        app.frame_px = Some(PhysicalSize::new(800, 480));
         drop(app.build_scene().expect("initial frame"));
         assert!(app.build_scene().is_none());
-        app.frame_px = PhysicalSize::new(801, 480);
+        app.frame_px = Some(PhysicalSize::new(801, 480));
         let resized = app.build_scene().expect("new frame extent");
         resized.render(&mut Frame::<PlatformPixel>::new(801, 480));
         assert!(app.build_scene().is_none());
@@ -2511,7 +2509,7 @@ mod tests {
         // 80x24 grid with 10x16 logical cells = 800x384 logical, 1600x768 physical at 2.0x.
         let logical = LogicalSize::new(800, 384);
         let physical = logical.to_physical(2.0);
-        assert_eq!(physical, PhysicalSize::new(1600, 768));
+        assert_eq!((physical.width(), physical.height()), (1600, 768));
 
         app.handle_control(EngineEventControl::WindowCreated {
             id: WindowId::PRIMARY,
@@ -2549,7 +2547,7 @@ mod tests {
 
         drain_engine(&mut engine, &mut probe);
         let scene = probe.scenes.pop().expect("rendered 2x scene");
-        let mut frame = Frame::<PlatformPixel>::new(physical.width, physical.height);
+        let mut frame = Frame::<PlatformPixel>::new(physical.width(), physical.height());
         scene.render(&mut frame);
 
         // Background color sample at top-left empty cell (0, 0) -> physical (2, 2).
@@ -2575,10 +2573,9 @@ mod tests {
         let (mut app, mut writer_rx, _tx, mut engine) = create_test_app();
         app.handle_data(pty(b"0123456789")).expect("pty data");
 
-        // At 2.0x scale, physical x=20..39 maps to logical x=10..19 -> cell col 1 ('1').
-        // Physical x=80..99 maps to logical x=40..49 -> cell col 4 ('4').
-        let start = LogicalPoint::from_physical(21, 1, 2.0);
-        let end = LogicalPoint::from_physical(81, 1, 2.0);
+        // Logical x=10..19 -> cell col 1 ('1'); logical x=40..49 -> cell col 4 ('4').
+        let start = LogicalPoint::new(10, 0);
+        let end = LogicalPoint::new(40, 0);
         for event in [
             EngineEventManagement::MouseClick {
                 button: MouseButton::Left,
@@ -2606,25 +2603,86 @@ mod tests {
                     text,
                 } if text == "1234"
             )),
-            "expected '1234' selected via 2.0x physical->logical pointer conversion, got {:?}",
+            "expected '1234' selected via logical pointer coordinates, got {:?}",
             engine_probe.requests
         );
 
-        // Enable SGR mouse tracking and test fractional 1.5x physical click:
-        // Cell (3, 2) with 10x16 logical cells starts at logical (30, 32) -> physical (45, 48).
+        // Enable SGR mouse tracking and test cell (3, 2) at logical (30, 32).
         app.handle_data(pty(b"\x1b[?1000h\x1b[?1006h"))
             .expect("enable mouse tracking");
-        let click_15x = LogicalPoint::from_physical(45, 48, 1.5);
+        let click = LogicalPoint::new(30, 32);
         app.handle_management(EngineEventManagement::MouseClick {
             button: MouseButton::Left,
-            position: click_15x,
+            position: click,
         })
-        .expect("1.5x click");
+        .expect("mouse click");
 
         let mut writer_probe = WriterProbe::default();
         drain_writer(&mut writer_rx, &mut writer_probe);
         // SGR coordinates are 1-based: col 3 -> 4, row 2 -> 3.
         assert_eq!(writer_probe.data, vec![b"\x1b[<0;4;3M".to_vec()]);
+    }
+
+    #[test]
+    fn clamped_origin_drag_extends_selection_to_column_zero_and_reports_sgr_origin() {
+        let (mut app, mut writer_rx, _tx, mut engine) = create_test_app();
+        app.handle_data(pty(b"0123456789")).expect("pty data");
+
+        // Platform drivers clamp negative pointer coordinates to LogicalPoint::new(0, 0)
+        // at the driver boundary (covered by driver event tests in pixelflow-runtime).
+        // Verify that dragging from col 4 ('4') to the clamped origin selects through col 0.
+        for event in [
+            EngineEventManagement::MouseClick {
+                button: MouseButton::Left,
+                position: LogicalPoint::new(45, 5),
+            },
+            EngineEventManagement::MouseMove {
+                position: LogicalPoint::new(0, 0),
+                mods: Modifiers::empty(),
+            },
+            EngineEventManagement::MouseRelease {
+                button: MouseButton::Left,
+                position: LogicalPoint::new(0, 0),
+            },
+        ] {
+            app.handle_management(event).expect("drag past edge");
+        }
+
+        let mut engine_probe = EngineProbe::default();
+        drain_engine(&mut engine, &mut engine_probe);
+        assert!(
+            engine_probe.requests.iter().any(|r| matches!(
+                r,
+                AppManagement::Copy {
+                    selection: Selection::Primary,
+                    text,
+                } if text == "01234"
+            )),
+            "dragging past the left edge must extend selection to column 0 ('01234'), got {:?}",
+            engine_probe.requests
+        );
+
+        // With SGR button-event mouse tracking enabled, a drag clamped to (0, 0)
+        // reports column 1, row 1 (1-based) rather than saturating to the far right.
+        app.handle_data(pty(b"\x1b[?1002h\x1b[?1006h"))
+            .expect("enable button-event mouse tracking");
+        app.handle_management(EngineEventManagement::MouseClick {
+            button: MouseButton::Left,
+            position: LogicalPoint::new(45, 5),
+        })
+        .expect("press");
+        app.handle_management(EngineEventManagement::MouseMove {
+            position: LogicalPoint::new(0, 0),
+            mods: Modifiers::empty(),
+        })
+        .expect("drag to clamped origin");
+
+        let mut writer_probe = WriterProbe::default();
+        drain_writer(&mut writer_rx, &mut writer_probe);
+        assert_eq!(
+            writer_probe.data,
+            vec![b"\x1b[<0;5;1M".to_vec(), b"\x1b[<32;1;1M".to_vec()]
+        );
     }
 
     #[test]

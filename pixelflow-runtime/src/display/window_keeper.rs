@@ -166,8 +166,8 @@ impl WindowKeeper {
             .surface;
         self.needs_pool = false;
         let lattice = (
-            surface.physical.width as usize,
-            surface.physical.height as usize,
+            surface.physical.width() as usize,
+            surface.physical.height() as usize,
         );
         for _ in 0..self.frames {
             let frame = allocate(&surface);
@@ -222,8 +222,8 @@ impl WindowKeeper {
             log::debug!(
                 "Discarding superseded buffer {} ({}x{} logical, {}x{} physical) - buffer {} is current",
                 window.generation,
-                window.logical.width,
-                window.logical.height,
+                window.logical.width(),
+                window.logical.height(),
                 window.frame.width,
                 window.frame.height,
                 self.generation
@@ -265,7 +265,7 @@ impl WindowKeeper {
 /// platform.
 #[cfg(test)]
 pub(crate) fn frame_at(surface: &Surface) -> PlatformFrame {
-    crate::testing::frame(surface.physical.width, surface.physical.height)
+    crate::testing::frame(surface.physical.width(), surface.physical.height())
 }
 
 #[cfg(test)]
@@ -559,7 +559,7 @@ mod tests {
                 physical: PhysicalSize::new(800, 600),
                 scale: 2.0,
             },
-            |surface| crate::testing::frame(surface.logical.width, surface.logical.height),
+            |surface| crate::testing::frame(surface.logical.width(), surface.logical.height()),
         );
     }
 }

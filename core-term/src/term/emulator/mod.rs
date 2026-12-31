@@ -320,8 +320,8 @@ impl TerminalEmulator {
     pub fn cell_at(&self, position: LogicalPoint) -> (usize, usize) {
         let cell_px = |size: usize| u32::try_from(size.max(1)).unwrap_or(u32::MAX);
         (
-            (position.x / cell_px(self.layout.cell_width_px)) as usize,
-            (position.y / cell_px(self.layout.cell_height_px)) as usize,
+            (position.x() / cell_px(self.layout.cell_width_px)) as usize,
+            (position.y() / cell_px(self.layout.cell_height_px)) as usize,
         )
     }
 

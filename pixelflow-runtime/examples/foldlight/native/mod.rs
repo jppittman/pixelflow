@@ -27,8 +27,7 @@ pub(super) fn play(mut troupe: EngineTroupe, [width, height]: [u32; 2]) -> anyho
     #[cfg(not(feature = "audio"))]
     let playback = None;
     let window = WindowDescriptor {
-        width,
-        height,
+        size: pixelflow_runtime::geometry::LogicalSize::new(width, height),
         title: TITLE.into(),
         resizable: true,
         ..Default::default()

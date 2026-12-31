@@ -2,20 +2,19 @@
 //!
 //! PixelFlow separates two coordinate spaces across every platform boundary:
 //! - **Logical space** ([`LogicalSize`], [`LogicalPoint`]): density-independent
-//!   points used for application layout, PTY grid sizing, and pointer hit-testing.
-//! - **Physical space** ([`PhysicalSize`]): authoritative device pixels of the
-//!   platform's framebuffer / sample lattice.
+//!   points used for application layout and pointer hit-testing.
+//! - **Physical space** ([`PhysicalSize`]): authoritative
+//!   device pixels of the platform's framebuffer / sample lattice.
 //!
-//! Encoding the space in distinct types ensures physical pixel extents and
-//! logical point extents cannot be silently conflated across backends.
-
-use serde::{Deserialize, Serialize};
+//! Encoding the space in distinct types with private fields ensures physical
+//! pixel extents and logical point extents cannot be silently conflated across
+//! backends.
 
 /// A 2D extent in density-independent logical points (layout and input space).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogicalSize {
-    pub width: u32,
-    pub height: u32,
+    width: u32,
+    height: u32,
 }
 
 impl LogicalSize {
@@ -23,6 +22,18 @@ impl LogicalSize {
     #[must_use]
     pub const fn new(width: u32, height: u32) -> Self {
         Self { width, height }
+    }
+
+    /// Width in logical points.
+    #[must_use]
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    /// Height in logical points.
+    #[must_use]
+    pub const fn height(self) -> u32 {
+        self.height
     }
 
     /// Returns `true` when either dimension is zero.
@@ -42,18 +53,18 @@ impl LogicalSize {
             scale.is_finite() && scale > 0.0,
             "invalid display scale: {scale}"
         );
-        PhysicalSize {
-            width: (f64::from(self.width) * scale).round() as u32,
-            height: (f64::from(self.height) * scale).round() as u32,
-        }
+        PhysicalSize::new(
+            (f64::from(self.width) * scale).round() as u32,
+            (f64::from(self.height) * scale).round() as u32,
+        )
     }
 }
 
 /// A 2D extent in device pixels (framebuffer / sample lattice space).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhysicalSize {
-    pub width: u32,
-    pub height: u32,
+    width: u32,
+    height: u32,
 }
 
 impl PhysicalSize {
@@ -61,6 +72,18 @@ impl PhysicalSize {
     #[must_use]
     pub const fn new(width: u32, height: u32) -> Self {
         Self { width, height }
+    }
+
+    /// Width in device pixels.
+    #[must_use]
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    /// Height in device pixels.
+    #[must_use]
+    pub const fn height(self) -> u32 {
+        self.height
     }
 
     /// Returns `true` when either dimension is zero.
@@ -96,10 +119,10 @@ impl PhysicalSize {
 }
 
 /// A 2D pointer coordinate in density-independent logical points (top-left origin).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogicalPoint {
-    pub x: u32,
-    pub y: u32,
+    x: u32,
+    y: u32,
 }
 
 impl LogicalPoint {
@@ -109,40 +132,28 @@ impl LogicalPoint {
         Self { x, y }
     }
 
-    /// Converts a signed physical device-pixel coordinate into a logical point at `scale`.
-    ///
-    /// Negative coordinates (e.g. pointer dragged past the top or left window edge)
-    /// clamp to `0`. Positive coordinates floor after dividing by `scale` so every
-    /// device pixel inside a cell maps to that cell rather than spilling into the next.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `scale` is not finite or not strictly positive.
+    /// X coordinate in logical points.
     #[must_use]
-    pub fn from_physical(x: i32, y: i32, scale: f64) -> Self {
-        assert!(
-            scale.is_finite() && scale > 0.0,
-            "invalid display scale: {scale}"
-        );
-        let lx = (f64::from(x.max(0)) / scale).floor() as u32;
-        let ly = (f64::from(y.max(0)) / scale).floor() as u32;
-        Self { x: lx, y: ly }
+    pub const fn x(self) -> u32 {
+        self.x
+    }
+
+    /// Y coordinate in logical points.
+    #[must_use]
+    pub const fn y(self) -> u32 {
+        self.y
     }
 
     /// Converts floating-point logical coordinates (such as Cocoa `NSPoint` after Y-flip)
-    /// into a [`LogicalPoint`], clamping negative or non-finite values to `0`.
+    /// into a [`LogicalPoint`].
+    ///
+    /// Negative values, `-inf`, and `NaN` clamp to `0`; values above `u32::MAX` (including
+    /// `+inf`) saturate to `u32::MAX`.
     #[must_use]
     pub fn from_logical_f64(x: f64, y: f64) -> Self {
-        let clamp = |v: f64| {
-            if v.is_finite() && v > 0.0 {
-                v.floor() as u32
-            } else {
-                0
-            }
-        };
         Self {
-            x: clamp(x),
-            y: clamp(y),
+            x: x.floor() as u32,
+            y: y.floor() as u32,
         }
     }
 
@@ -197,47 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn physical_pointer_maps_every_pixel_in_a_cell_to_the_expected_logical_point() {
-        // At 2.0x scale, a 10pt cell spans device pixels [0..20).
-        // Pixel 19 (rightmost pixel of cell 0) must stay at logical x=9, not round up to 10.
-        assert_eq!(
-            LogicalPoint::from_physical(0, 0, 2.0),
-            LogicalPoint::new(0, 0)
-        );
-        assert_eq!(
-            LogicalPoint::from_physical(19, 31, 2.0),
-            LogicalPoint::new(9, 15)
-        );
-        assert_eq!(
-            LogicalPoint::from_physical(20, 32, 2.0),
-            LogicalPoint::new(10, 16)
-        );
-
-        // Fractional scales: 1.5x (10pt cell = 15px) and 1.25x (10pt cell = 12.5px).
-        assert_eq!(
-            LogicalPoint::from_physical(14, 23, 1.5),
-            LogicalPoint::new(9, 15)
-        );
-        assert_eq!(
-            LogicalPoint::from_physical(15, 24, 1.5),
-            LogicalPoint::new(10, 16)
-        );
-        assert_eq!(
-            LogicalPoint::from_physical(12, 19, 1.25),
-            LogicalPoint::new(9, 15)
-        );
-        assert_eq!(
-            LogicalPoint::from_physical(13, 20, 1.25),
-            LogicalPoint::new(10, 16)
-        );
-    }
-
-    #[test]
-    fn negative_pointer_coordinates_clamp_to_zero() {
-        assert_eq!(
-            LogicalPoint::from_physical(-10, -25, 2.0),
-            LogicalPoint::new(0, 0)
-        );
+    fn negative_and_non_finite_pointer_coordinates_clamp_or_saturate() {
         assert_eq!(
             LogicalPoint::from_logical_f64(-3.5, -0.1),
             LogicalPoint::new(0, 0)
@@ -245,6 +216,10 @@ mod tests {
         assert_eq!(
             LogicalPoint::from_logical_f64(f64::NAN, f64::NEG_INFINITY),
             LogicalPoint::new(0, 0)
+        );
+        assert_eq!(
+            LogicalPoint::from_logical_f64(f64::INFINITY, 12.9),
+            LogicalPoint::new(u32::MAX, 12)
         );
         assert_eq!(
             LogicalPoint::from_logical_i32(-5, 42),

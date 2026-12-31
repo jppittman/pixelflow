@@ -153,8 +153,8 @@ impl PlatformOps for LinuxOps {
     fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
         self.memory.frame(
             &self.connection,
-            surface.physical.width,
-            surface.physical.height,
+            surface.physical.width(),
+            surface.physical.height(),
         )
     }
 
@@ -234,7 +234,9 @@ impl PlatformOps for LinuxOps {
             DisplayMgmt::Create { settings } => {
                 info!(
                     "X11: Creating window '{}' {}x{}",
-                    settings.title, settings.width, settings.height
+                    settings.title,
+                    settings.size.width(),
+                    settings.size.height()
                 );
                 match X11Window::new(&settings, &self.waker, &self.connection) {
                     Ok(window) => {

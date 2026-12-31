@@ -11,6 +11,7 @@
 //! function calls. Its mailbox is `coordinator_node.rs`.
 
 use crate::display::messages::{Window, WindowMeta};
+use crate::geometry::PhysicalSize;
 use crate::platform::{PlatformMemory, PlatformPixel};
 use actor_scheduler::mealy::Credit;
 use pixelflow_graphics::render::renderer::{RenderRequest, RenderResponse};
@@ -111,7 +112,7 @@ impl RenderCoordinator {
     ///
     /// The pending scene stays. The application may have answered this resize already, and a scene
     /// for an older drawable is retired by the next grant.
-    pub fn resized(&mut self, extent: [u32; 2]) -> Step {
+    pub fn resized(&mut self, extent: PhysicalSize) -> Step {
         log::debug!("Retiring held frame on resize to {extent:?}");
         self.window = None;
         self.advance()
@@ -388,7 +389,7 @@ mod tests {
         window.generation = old.next();
         assert_requests_window(coord.submit_for(Some(old), scene()));
         coord.request_sent();
-        assert_idle(coord.resized([100, 100]));
+        assert_idle(coord.resized(PhysicalSize::new(100, 100)));
         assert_idle(coord.submit_for(Some(old), scene()));
         assert_idle(coord.granted(window));
         assert!(coord.holds_buffer());
@@ -401,7 +402,7 @@ mod tests {
         let window = one_to_one_window();
         assert_requests_window(coord.submit_for(Some(window.generation), scene()));
         coord.request_sent();
-        assert_idle(coord.resized([100, 100]));
+        assert_idle(coord.resized(PhysicalSize::new(100, 100)));
         let _request = expect_render(coord.granted(window));
     }
 
@@ -500,7 +501,7 @@ mod tests {
             coord.request_sent();
             assert_idle(coord.granted(one_to_one_window()));
             assert!(coord.holds_buffer());
-            assert_idle(coord.resized([50, 50]));
+            assert_idle(coord.resized(PhysicalSize::new(50, 50)));
             assert!(!coord.holds_buffer());
             assert_requests_window(coord.submit(small.bind([])));
             coord.request_sent();

@@ -18,6 +18,7 @@ mod tests {
     use pixelflow_runtime::api::public::WindowDescriptor;
     use pixelflow_runtime::display::messages::{DisplayControl, DisplayEvent, DisplayMgmt};
     use pixelflow_runtime::display::ops::{DriverEmit, DriverOut, PlatformOps};
+    use pixelflow_runtime::geometry::LogicalSize;
     use pixelflow_runtime::platform::macos::MetalOps;
 
     #[test]
@@ -29,8 +30,7 @@ mod tests {
 
         let settings = WindowDescriptor {
             title: "Integration Test Window".to_string(),
-            width: 800,
-            height: 600,
+            size: LogicalSize::new(800, 600),
             ..Default::default()
         };
 
@@ -52,12 +52,12 @@ mod tests {
             panic!("Expected WindowCreated event, found: {:?}", out.emits);
         };
         assert!(
-            surface.physical.width >= surface.logical.width,
+            surface.physical.width() >= surface.logical.width(),
             "the lattice is at least as dense as the layout ({}x{} points, {}x{} pixels)",
-            surface.logical.width,
-            surface.logical.height,
-            surface.physical.width,
-            surface.physical.height
+            surface.logical.width(),
+            surface.logical.height(),
+            surface.physical.width(),
+            surface.physical.height()
         );
 
         let win_id = surface.id;

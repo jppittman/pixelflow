@@ -35,6 +35,35 @@ use pixelflow_runtime::geometry::{LogicalPoint, LogicalSize};
 pub use pixelflow_runtime::input::Selection;
 use serde::{Deserialize, Serialize};
 
+mod serde_logical_point {
+    use pixelflow_runtime::geometry::LogicalPoint;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct RawPoint {
+        x: u32,
+        y: u32,
+    }
+
+    pub fn serialize<S: Serializer>(
+        point: &LogicalPoint,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        RawPoint {
+            x: point.x(),
+            y: point.y(),
+        }
+        .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<LogicalPoint, D::Error> {
+        let raw = RawPoint::deserialize(deserializer)?;
+        Ok(LogicalPoint::new(raw.x, raw.y))
+    }
+}
+
 // --- User Input Actions ---
 
 /// Represents user-initiated actions that serve as input to the terminal emulator.
@@ -153,7 +182,10 @@ pub enum UserInputAction {
     ///
     /// Coordinates are in logical points (after DPI scaling). The emulator
     /// converts to cell coordinates (grid position) using its Layout.
-    StartSelection { position: LogicalPoint },
+    StartSelection {
+        #[serde(with = "serde_logical_point")]
+        position: LogicalPoint,
+    },
 
     /// Extend an ongoing selection.
     ///
@@ -171,7 +203,10 @@ pub enum UserInputAction {
     /// # Fields
     ///
     /// - `position`: Mouse position in logical points (e.g., mouse drag)
-    ExtendSelection { position: LogicalPoint },
+    ExtendSelection {
+        #[serde(with = "serde_logical_point")]
+        position: LogicalPoint,
+    },
 
     /// Finalize and potentially clear a selection.
     ///

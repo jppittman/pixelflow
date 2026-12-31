@@ -226,9 +226,9 @@ impl PlatformOps for WebOps {
         let memory = PlatformMemory::new(extent);
         PlatformFrame::from_memory(
             memory,
-            s.physical.width,
-            s.physical.height,
-            s.physical.width,
+            s.physical.width(),
+            s.physical.height(),
+            s.physical.width(),
         )
     }
     fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
@@ -266,11 +266,7 @@ impl PlatformOps for WebOps {
             DisplayMgmt::Create { settings } => {
                 ready();
                 out.event(DisplayEvent::WindowCreated {
-                    surface: Surface::from_logical(
-                        WindowId::PRIMARY,
-                        crate::geometry::LogicalSize::new(settings.width, settings.height),
-                        1.,
-                    ),
+                    surface: Surface::from_logical(WindowId::PRIMARY, settings.size, 1.),
                 });
             }
             // The context picks the rate, and a page has none before a gesture,

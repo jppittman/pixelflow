@@ -12,6 +12,7 @@
 
 use crate::display::messages::{DisplayControl, DisplayData, DisplayMgmt, Window, WindowMeta};
 use crate::driver_line::DriverLine;
+use crate::geometry::PhysicalSize;
 use crate::platform::{PlatformMemory, PlatformPixel};
 use crate::render_coordinator::{Completed, RenderCoordinator, Step};
 use crate::vsync_actor::RenderedResponse;
@@ -37,7 +38,7 @@ pub(crate) enum CoordinatorData {
     /// The driver granted the buffer this coordinator asked for.
     Granted(Window),
     /// The driver replaced its pool. Retire incompatible loans.
-    Resized([u32; 2]),
+    Resized(PhysicalSize),
     /// Re-drive the pull protocol with nothing new to offer: retries a request lost in transit,
     /// or is the first chance to render after a window appears or resizes.
     Advance,
@@ -454,7 +455,7 @@ mod node_tests {
 
     #[derive(Default)]
     struct RendererSpy {
-        requests: Vec<WindowMeta>,
+        requests: Vec<(crate::pixel::PlatformFrame, WindowMeta)>,
     }
 
     impl
@@ -468,7 +469,7 @@ mod node_tests {
             &mut self,
             req: RenderRequest<PlatformPixel, WindowMeta, PlatformMemory>,
         ) -> HandlerResult {
-            self.requests.push(req.meta);
+            self.requests.push((req.frame, req.meta));
             Ok(())
         }
         fn handle_control(&mut self, _msg: RenderControl) -> HandlerResult {
@@ -525,7 +526,7 @@ mod node_tests {
                 return false;
             };
             self.blitted
-                .push((window.logical.width, window.logical.height));
+                .push((window.logical.width(), window.logical.height()));
             self.keeper.rest(window);
             self.grant();
             true
@@ -541,7 +542,7 @@ mod node_tests {
                         self.presenting.push_back(window);
                     } else {
                         self.blitted
-                            .push((window.logical.width, window.logical.height));
+                            .push((window.logical.width(), window.logical.height()));
                         self.keeper.rest(window);
                     }
                 }
@@ -580,7 +581,7 @@ mod node_tests {
         driver_sched: ActorScheduler<DisplayData, DisplayControl, DisplayMgmt>,
         driver_spy: DriverSpy,
         /// Renders the renderer has been asked for and not yet answered, oldest first.
-        in_flight: VecDeque<WindowMeta>,
+        in_flight: VecDeque<(crate::pixel::PlatformFrame, WindowMeta)>,
         request_log: Vec<Size>,
     }
 
@@ -638,10 +639,10 @@ mod node_tests {
         fn pump(&mut self) {
             loop {
                 let _ = self.render_sched.poll_once(&mut self.render_spy);
-                for meta in self.render_spy.requests.drain(..) {
+                for (frame, meta) in self.render_spy.requests.drain(..) {
                     self.request_log
-                        .push((meta.logical.width, meta.logical.height));
-                    self.in_flight.push_back(meta);
+                        .push((meta.logical.width(), meta.logical.height()));
+                    self.in_flight.push_back((frame, meta));
                 }
 
                 let _ = self.driver_sched.poll_once(&mut self.driver_spy);
@@ -677,12 +678,12 @@ mod node_tests {
         /// renderer's actual contract.
         fn complete_render(&mut self) {
             self.pump();
-            let meta = self
+            let (frame, meta) = self
                 .in_flight
                 .pop_front()
                 .expect("a render must be outstanding to complete");
             let sent = self.mgmt_tx.try_send(RenderResponse {
-                frame: crate::testing::frame(meta.logical.width, meta.logical.height),
+                frame,
                 render_time: Some(Duration::from_millis(1)),
                 meta,
             });

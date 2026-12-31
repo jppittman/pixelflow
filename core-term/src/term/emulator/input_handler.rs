@@ -96,8 +96,11 @@ fn fit_to_window(emulator: &mut TerminalEmulator, size: LogicalSize) -> Emulator
     let cols = cols.max(MIN_GRID_DIMENSION);
     let rows = rows.max(MIN_GRID_DIMENSION);
     trace!(
-        "TerminalEmulator: fitting {}x{} cells to {}x{} logical px",
-        cols, rows, size.width, size.height
+        "TerminalEmulator: fitting {}x{} cells to {}x{} logical pt",
+        cols,
+        rows,
+        size.width(),
+        size.height()
     );
     emulator.resize(cols, rows);
     EmulatorAction::ResizePty {

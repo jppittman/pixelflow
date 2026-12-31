@@ -30,7 +30,7 @@ fn create_test_emulator(cols: usize, rows: usize) -> TerminalEmulator {
     TerminalEmulator::new(cols, rows)
 }
 
-/// Helper to create a ControlEvent::Resize with logical pixel dimensions based on cols/rows.
+/// Helper to create a ControlEvent::Resize with logical point dimensions based on cols/rows.
 /// Uses default cell dimensions from CONFIG (10x16 px).
 fn resize_event(cols: usize, rows: usize) -> ControlEvent {
     ControlEvent::Resize {
@@ -38,7 +38,7 @@ fn resize_event(cols: usize, rows: usize) -> ControlEvent {
     }
 }
 
-/// Helper to create a UserInputAction::StartSelection with logical pixel coordinates from cell coords.
+/// Helper to create a UserInputAction::StartSelection with logical point coordinates from cell coords.
 /// Uses default cell dimensions from CONFIG (10x16 px).
 fn start_selection_at(col: usize, row: usize) -> UserInputAction {
     UserInputAction::StartSelection {
@@ -49,7 +49,7 @@ fn start_selection_at(col: usize, row: usize) -> UserInputAction {
     }
 }
 
-/// Helper to create a UserInputAction::ExtendSelection with logical pixel coordinates from cell coords.
+/// Helper to create a UserInputAction::ExtendSelection with logical point coordinates from cell coords.
 /// Uses default cell dimensions from CONFIG (10x16 px).
 fn extend_selection_to(col: usize, row: usize) -> UserInputAction {
     UserInputAction::ExtendSelection {

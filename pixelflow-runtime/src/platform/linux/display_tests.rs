@@ -64,8 +64,7 @@ impl Session {
         ops.handle_management(
             DisplayMgmt::Create {
                 settings: WindowDescriptor {
-                    width: WINDOW.0,
-                    height: WINDOW.1,
+                    size: crate::geometry::LogicalSize::new(WINDOW.0, WINDOW.1),
                     title: "pixelflow x11 display test".into(),
                     resizable: true,
                     ..WindowDescriptor::default()
@@ -267,7 +266,7 @@ mod shared {
     fn the_collapse_writes_into_the_segment_the_server_shows() {
         let mut session = open();
         let surface = session.surface;
-        let (width, height) = (surface.physical.width, surface.physical.height);
+        let (width, height) = (surface.physical.width(), surface.physical.height());
         let mut frame = session.ops.allocate(&surface);
 
         // The frame's memory is the segment itself: the same address the server reads.

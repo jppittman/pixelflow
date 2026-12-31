@@ -101,7 +101,7 @@ impl Window {
 /// ([`PhysicalSize`]), which is denser on a HiDPI display. Carrying both as distinct types
 /// lets the driver allocate the exact device-pixel buffer and the app size its layout in
 /// points without unit confusion or fractional-DPI rounding drift.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 pub struct Surface {
     pub id: WindowId,
     /// Logical layout size in points — what the app lays out in.
@@ -266,7 +266,7 @@ pub enum DisplayControl {
     ///
     /// # Contract
     ///
-    /// **Sender**: Provides new width and height in logical pixels.
+    /// **Sender**: Provides new width and height in logical points.
     ///
     /// **Receiver**: Requests the OS to resize the window. The actual resize may:
     /// - Complete immediately or queue for event processing
@@ -276,7 +276,7 @@ pub enum DisplayControl {
     /// # Arguments
     ///
     /// - `id`: Window identifier
-    /// - `size`: New size in logical pixels
+    /// - `size`: New size in logical points
     SetSize { id: WindowId, size: LogicalSize },
 
     /// Change the mouse cursor icon.

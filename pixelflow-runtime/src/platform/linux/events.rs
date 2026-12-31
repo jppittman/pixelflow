@@ -7,6 +7,41 @@ use std::ffi::c_int;
 use std::ptr;
 use x11::{keysym, xlib};
 
+/// A 2D pointer coordinate in signed device pixels reported by X11.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PhysicalPoint {
+    x: i32,
+    y: i32,
+}
+
+impl PhysicalPoint {
+    /// Creates a physical point from signed device-pixel coordinates.
+    #[must_use]
+    const fn new(x: i32, y: i32) -> Self {
+        Self { x, y }
+    }
+
+    /// Converts this signed physical device-pixel coordinate into a [`LogicalPoint`] at `scale`.
+    ///
+    /// Negative coordinates (e.g. pointer dragged past the top or left window edge)
+    /// clamp to `0`. Positive coordinates floor after dividing by `scale` so every
+    /// device pixel inside a point maps to that point rather than spilling into the next.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `scale` is not finite or not strictly positive.
+    #[must_use]
+    fn to_logical(self, scale: f64) -> LogicalPoint {
+        assert!(
+            scale.is_finite() && scale > 0.0,
+            "invalid display scale: {scale}"
+        );
+        let lx = (f64::from(self.x.max(0)) / scale).floor() as u32;
+        let ly = (f64::from(self.y.max(0)) / scale).floor() as u32;
+        LogicalPoint::new(lx, ly)
+    }
+}
+
 pub fn map_event(
     event: &xlib::XEvent,
     window: &mut super::window::X11Window,
@@ -239,7 +274,7 @@ fn handle_motion_notify(e: xlib::XMotionEvent, id: WindowId, scale_factor: f64) 
     let modifiers = extract_modifiers(e.state);
     DisplayEvent::MouseMove {
         id,
-        position: LogicalPoint::from_physical(e.x, e.y, scale_factor),
+        position: PhysicalPoint::new(e.x, e.y).to_logical(scale_factor),
         modifiers,
     }
 }
@@ -263,7 +298,7 @@ fn handle_button_press(
     scale_factor: f64,
 ) -> Option<DisplayEvent> {
     let modifiers = extract_modifiers(state);
-    let position = LogicalPoint::from_physical(e.x, e.y, scale_factor);
+    let position = PhysicalPoint::new(e.x, e.y).to_logical(scale_factor);
     match e.button {
         4 => Some(DisplayEvent::MouseScroll {
             id,
@@ -309,7 +344,7 @@ fn handle_button_release(
     scale_factor: f64,
 ) -> Option<DisplayEvent> {
     let modifiers = extract_modifiers(state);
-    let position = LogicalPoint::from_physical(e.x, e.y, scale_factor);
+    let position = PhysicalPoint::new(e.x, e.y).to_logical(scale_factor);
     Some(DisplayEvent::MouseButtonRelease {
         id,
         button: map_button(e.button)?,
@@ -443,6 +478,7 @@ fn named_key(keysym_val: u32) -> Option<KeySymbol> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry::LogicalPoint;
 
     fn key(keysym_val: u32, text: &str) -> KeySymbol {
         xkeysym_to_keysymbol(xlib::KeySym::from(keysym_val), text)
@@ -523,9 +559,9 @@ mod tests {
                 Some(DisplayEvent::MouseButtonPress {
                     id: WindowId::PRIMARY,
                     button,
-                    position: LogicalPoint { x: 15, y: 25 },
+                    position,
                     ..
-                }) if button == expected
+                }) if button == expected && position == LogicalPoint::new(15, 25)
             ));
 
             let release = handle_button_release(e, WindowId::PRIMARY, 0, 1.0);
@@ -534,9 +570,9 @@ mod tests {
                 Some(DisplayEvent::MouseButtonRelease {
                     id: WindowId::PRIMARY,
                     button,
-                    position: LogicalPoint { x: 15, y: 25 },
+                    position,
                     ..
-                }) if button == expected
+                }) if button == expected && position == LogicalPoint::new(15, 25)
             ));
         }
     }
@@ -559,9 +595,9 @@ mod tests {
                     id: WindowId::PRIMARY,
                     dx,
                     dy,
-                    position: LogicalPoint { x: 40, y: 50 },
+                    position,
                     ..
-                }) if dx == expected_dx && dy == expected_dy
+                }) if dx == expected_dx && dy == expected_dy && position == LogicalPoint::new(40, 50)
             ));
 
             assert!(handle_button_release(e, WindowId::PRIMARY, 0, 1.0).is_none());
@@ -578,7 +614,7 @@ mod tests {
             (1.5, 1200, 900, 800, 600),
             (2.0, 1600, 1200, 800, 600),
         ] {
-            let mut physical_size = PhysicalSize::default();
+            let mut physical_size = PhysicalSize::new(0, 0);
             let event = handle_configure_notify(
                 configure_event(phys_w, phys_h),
                 &mut physical_size,
@@ -645,6 +681,85 @@ mod tests {
                 Some(DisplayEvent::MouseScroll { position, .. }) if position == expected
             ));
         }
+    }
+
+    #[test]
+    fn x11_negative_pointer_coordinates_clamp_to_origin() {
+        let cases = [
+            (1.0, (-10, -25), LogicalPoint::new(0, 0)),
+            (1.5, (-10, -25), LogicalPoint::new(0, 0)),
+            (2.0, (-10, -25), LogicalPoint::new(0, 0)),
+            (2.0, (-1, 200), LogicalPoint::new(0, 100)),
+            (2.0, (200, -1), LogicalPoint::new(100, 0)),
+        ];
+
+        for (scale, (px, py), expected) in cases {
+            let motion = handle_motion_notify(motion_event(px, py), WindowId::PRIMARY, scale);
+            assert!(matches!(
+                motion,
+                DisplayEvent::MouseMove {
+                    id: WindowId::PRIMARY,
+                    position,
+                    ..
+                } if position == expected
+            ));
+
+            let click = button_event(1, px, py);
+            assert!(matches!(
+                handle_button_press(click, WindowId::PRIMARY, 0, scale),
+                Some(DisplayEvent::MouseButtonPress { position, .. }) if position == expected
+            ));
+            assert!(matches!(
+                handle_button_release(click, WindowId::PRIMARY, 0, scale),
+                Some(DisplayEvent::MouseButtonRelease { position, .. }) if position == expected
+            ));
+
+            let scroll = button_event(4, px, py);
+            assert!(matches!(
+                handle_button_press(scroll, WindowId::PRIMARY, 0, scale),
+                Some(DisplayEvent::MouseScroll { position, .. }) if position == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn physical_pointer_maps_every_pixel_in_a_cell_to_the_expected_logical_point() {
+        // At 2.0x scale, a 10pt cell spans device pixels [0..20).
+        // Pixel 19 (rightmost pixel of cell 0) must stay at logical x=9, not round up to 10.
+        assert_eq!(
+            PhysicalPoint::new(0, 0).to_logical(2.0),
+            LogicalPoint::new(0, 0)
+        );
+        assert_eq!(
+            PhysicalPoint::new(19, 31).to_logical(2.0),
+            LogicalPoint::new(9, 15)
+        );
+        assert_eq!(
+            PhysicalPoint::new(20, 32).to_logical(2.0),
+            LogicalPoint::new(10, 16)
+        );
+
+        // Fractional scales: 1.5x (10pt cell = 15px) and 1.25x (10pt cell = 12.5px).
+        assert_eq!(
+            PhysicalPoint::new(14, 23).to_logical(1.5),
+            LogicalPoint::new(9, 15)
+        );
+        assert_eq!(
+            PhysicalPoint::new(15, 24).to_logical(1.5),
+            LogicalPoint::new(10, 16)
+        );
+        assert_eq!(
+            PhysicalPoint::new(12, 19).to_logical(1.25),
+            LogicalPoint::new(9, 15)
+        );
+        assert_eq!(
+            PhysicalPoint::new(13, 20).to_logical(1.25),
+            LogicalPoint::new(10, 16)
+        );
+        assert_eq!(
+            PhysicalPoint::new(-10, -25).to_logical(2.0),
+            LogicalPoint::new(0, 0)
+        );
     }
 
     #[test]

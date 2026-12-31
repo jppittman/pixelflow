@@ -363,7 +363,7 @@ mod tests {
             while rig.node.poll() == Step::Ran {}
             assert!(matches!(
                 rig.coordinator.try_recv(),
-                Ok(CoordinatorData::Resized([width, 8])) if width == expected
+                Ok(CoordinatorData::Resized(size)) if size == PhysicalSize::new(expected, 8)
             ));
             rig.app.try_recv().expect("the application hears of it too");
         }
