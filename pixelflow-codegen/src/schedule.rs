@@ -1,13 +1,19 @@
 //! From a term to a guarded loop nest at the target vector width.
+mod product;
+pub(crate) mod rows;
 use crate::error::CompileError;
 use crate::pass::Pass;
 use crate::program::{
     Batches, Collapse, Domain, Factored, Layout, Lowered, Nest, Own, arena_to_schedule,
 };
+use crate::program::{Flow, ScopedSchedule};
 use core::marker::PhantomData;
 use pixelflow_ir::arena::{ExprArena, ExprId, UniformDecl, UniformId, UniformIdentity};
 use pixelflow_ir::kind::{OpKind, OpSet};
-use pixelflow_ir::{ExprData, LatticeShape, Node, Term};
+use pixelflow_ir::{ExprData, Node, Term};
+use pixelflow_search::{egraph::decision::SearchModel, runtime::ProductFold};
+use product::AttachProduct;
+pub(crate) use rows::Rows;
 
 /// The two per-call scalars every collapse reads: where the lattice's sample
 /// `(0, 0)` lies, `x0` then `y0`.
@@ -163,24 +169,6 @@ impl Pass for Back {
             ..factored
         })
     }
-}
-
-/// Legalization of a collapse of a lattice of `shape` on a target of
-/// `lanes` lanes, which has an instruction for the optional ops in `native`:
-/// the kernel comes back spelled through the target's traversal, every op a
-/// backend can emit. The traversal sits between the IR's two halves of
-/// legalization (`pixelflow_ir::passes`'s module doc for why).
-pub(crate) fn legalization<'a>(
-    shape: LatticeShape,
-    lanes: u32,
-    native: impl Into<Native>,
-) -> impl Pass<Input = Term<'a>, Output = Factored> {
-    legalization_for(
-        shape.into(),
-        lanes,
-        native,
-        Batches::Independent(crate::platform_search_model()),
-    )
 }
 
 /// Post-`Collapse` variance-guided affine hoisting across the column loop:
@@ -412,7 +400,7 @@ impl Pass for HoistAffine {
     }
 }
 
-fn legalization_for<'a, 'm>(
+pub(crate) fn legalization_for<'a, 'm>(
     grid: crate::program::half::Grid,
     lanes: u32,
     native: impl Into<Native>,
@@ -478,34 +466,90 @@ impl Pass for BindArguments<'_> {
     }
 }
 
-/// Every target enters selection with the same ownership and arm layout.
-/// `native` is as for [`legalization`].
-pub(crate) fn schedule<'a>(
-    shape: LatticeShape,
-    lanes: u32,
-    native: impl Into<Native>,
-) -> impl Pass<Input = Term<'a>, Output = crate::program::ScopedSchedule<crate::program::Flow>> {
-    schedule_for_batches(
-        shape,
-        lanes,
-        native,
-        Batches::Independent(crate::platform_search_model()),
-    )
+/// Instruction selection accepts only the result of the entire pass chain.
+/// No mutable access to the finished schedule escapes this module.
+pub(crate) struct Ready(ScopedSchedule<Flow>, u32);
+
+impl Ready {
+    pub(crate) fn lanes(&self) -> u32 {
+        self.1
+    }
 }
 
-pub(crate) fn schedule_for_batches<'a, 'm>(
+impl core::ops::Deref for Ready {
+    type Target = ScopedSchedule<Flow>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+pub(crate) fn schedule_for_batches(
     grid: impl Into<crate::program::half::Grid>,
     lanes: u32,
     native: impl Into<Native>,
+    model: &SearchModel,
+) -> Schedule<'_> {
+    Schedule {
+        grid: grid.into(),
+        lanes,
+        native: native.into(),
+        model,
+        product: None,
+        batches: Batches::Independent(model),
+    }
+}
+
+pub(crate) struct Schedule<'m> {
+    grid: crate::program::half::Grid,
+    lanes: u32,
+    native: Native,
+    model: &'m SearchModel,
+    product: Option<ProductFold>,
     batches: Batches<'m>,
-) -> impl Pass<Input = Term<'a>, Output = crate::program::ScopedSchedule<crate::program::Flow>> {
-    let native = native.into();
-    legalization_for(grid.into(), lanes, native, batches)
-        .then(Lower(native.xor))
-        .then(BindArguments(batches))
-        .then(Nest)
-        .then(Own)
-        .then(Layout)
+}
+
+impl Schedule<'_> {
+    pub(crate) fn product(mut self, product: Option<ProductFold>) -> Self {
+        if product.is_some() {
+            self.batches = Batches::Product;
+        }
+        self.product = product;
+        self
+    }
+    fn definition(mut self) -> Self {
+        self.batches = Batches::Callee;
+        self
+    }
+    fn caller(mut self) -> Self {
+        self.batches = Batches::Caller(self.model);
+        self
+    }
+}
+
+impl<'a> Pass for Schedule<'a> {
+    type Input = Term<'a>;
+    type Output = Ready;
+    fn run(self, term: Self::Input) -> Result<Ready, CompileError> {
+        let Self {
+            grid,
+            lanes,
+            native,
+            batches,
+            product,
+            model,
+        } = self;
+        let scoped = legalization_for(grid, lanes, native, batches)
+            .then(Lower(native.xor))
+            .then(BindArguments(batches))
+            .then(Nest)
+            .then(Own)
+            .then(Layout)
+            .then(AttachProduct(product))
+            .then(crate::program::JoinGuards(model))
+            .then(crate::program::PriceCounters(model))
+            .run(term)?;
+        Ok(Ready(scoped, lanes))
+    }
 }
 
 #[cfg(test)]

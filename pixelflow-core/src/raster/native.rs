@@ -8,6 +8,16 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+impl Rasterizers {
+    fn resize(&mut self, count: usize, host: impl WorkerSpawner) {
+        assert!(count > 0);
+        self.active = count;
+        self.queue
+            .grow(count.saturating_sub(self.actors.len()), host);
+        self.seat(count);
+    }
+}
+
 /// Relative compilation and tabulation prices for this raster target.
 pub(crate) const PRODUCT_RATES: Rates = Rates::SIMD;
 

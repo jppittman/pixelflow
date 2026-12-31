@@ -16,6 +16,7 @@ filegroup(
 
 _DISPLAY_RUSTC_FLAGS = [
     "--check-cfg=cfg(test)",
+    '--check-cfg=cfg(feature,values("audio","default","metal"))',
     "--check-cfg=cfg(use_cocoa_display)",
     "--check-cfg=cfg(use_x11_display)",
     "--check-cfg=cfg(use_web_display)",

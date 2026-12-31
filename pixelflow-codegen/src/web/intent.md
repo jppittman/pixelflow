@@ -23,6 +23,8 @@
   (two `i8x16.swizzle` over nibble tables of its columns' ors), and lowers with `LoweringTarget::WASM`
   so `atan2` uses exact `f32x4.div` ratios instead of `1.0 / d * n`. A saturating add and `BitMatXor`
   arrive as word arithmetic.
+  Both module ABIs use the [row scheduler](../schedule/rows.rs). An exact counted reduction
+  uses an i32 loop local and converts it to a lane only when the body reads the coordinate.
   A value live across a back edge must survive the loop. A partial last batch stores only live lanes.
 - [WGSL generation](../wgsl.rs) consumes the same argument and table order and specializes
   the [sample body](../shader.rs) to a fragment position using `LoweringTarget::GPU` for domain-guarded

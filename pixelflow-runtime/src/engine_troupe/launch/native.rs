@@ -1,6 +1,6 @@
 use super::super::*;
 use super::{Completion, Renderer};
-use actor_scheduler::ActorScheduler;
+use actor_scheduler::{ActorBuilder, ActorScheduler};
 
 pub(crate) fn configure(_config: &mut EngineConfig) {}
 

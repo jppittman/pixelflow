@@ -932,8 +932,8 @@ impl Dialect for Msl<'_> {
     const TO_BITS: &str = "as_type<uint>";
     const TO_REAL: &str = "as_type<float>";
     const TO_SIGNED: &str = "as_type<int>";
-    fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
-        cost_vector()
+    fn search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+        metal_search_model()
     }
     fn trunc(value: String) -> String {
         format!("uint(int({value}))")

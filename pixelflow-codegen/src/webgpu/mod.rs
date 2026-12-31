@@ -195,13 +195,7 @@ impl Backend for WebGpuCompiler<'_> {
         core::num::NonZeroU32::MIN
     }
     fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel {
-        static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
-            std::sync::LazyLock::new(|| {
-                pixelflow_search::egraph::decision::SearchModel::from_cost_model(
-                    cost_model().clone(),
-                )
-            });
-        &MODEL
+        crate::wgsl::search_model()
     }
 
     fn emit(

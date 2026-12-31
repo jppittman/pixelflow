@@ -87,6 +87,15 @@ supported clock and partial pull without further emission. An explicit
 
 ## Choosing the compilation entry
 
+AOT and JIT use the same [row selection](../pixelflow-codegen/src/schedule/rows.rs)
+and [scheduler](../pixelflow-codegen/src/schedule.rs). Target capabilities
+determine which representations are legal and how operations lower. For
+each selected term, the scheduler binds arguments, nests loops, assigns
+ownership, lays out guards, validates products, joins guards and prices
+loop counters. This includes each retained callee. Only that chain constructs
+`Ready`, the input to [instruction selection](../pixelflow-codegen/src/selection.rs)
+for native code, Wasm SIMD, WGSL and Metal.
+
 For an arena of source expressions, use `pixelflow_codegen::lattice::compile`,
 `compile_term` or `compile_term_with_schedule`. These replace the old
 `emit` exports and run row selection with the caller's input slots.
@@ -125,7 +134,7 @@ that execution reused prepared code.
 | --- | --- | --- |
 | [Linked scenes](compiler/2026-12-24-linked-cpu-scenes.md) and [live preparation](../pixelflow-graphics/src/render/contract.rs) | The build runs ordinary placement, image pricing, row search and emission. The [layout](../pixelflow-core/src/lattice/manifold/cache/layout/archive.rs) restores captures and producer slots. Open frame tables retain their declared shapes and bind by position across fresh identities. | Resize schedules precompiled spans and reuses eligible cache pages. Fixed libraries select a declared extent. CPU and WebGPU frames retain snapshots of the same inputs. A new table value requires no new shader. Missing coverage is an error. |
 | [Scalar sample libraries](../pixelflow-core/src/lattice/manifold/archive/samples.rs) and [lattice schedules](../pixelflow-core/src/lattice/manifold/schedule.rs) | Scalar passes use the ordinary lattice compiler. The archive preserves selected index producers and the residual alongside direct rows. | Each linked producer reuses its result while its own input bits and sampling origin match. A completed pass belongs to its caller. Open discrete inputs still use direct rows. |
-| [Native JIT](../pixelflow-codegen/src/jit_cache.rs) and [AOT](../pixelflow-codegen/src/aot.rs) | [rows_machine](../pixelflow-codegen/src/pipeline.rs) uses [RowSearch](../pixelflow-search/src/runtime.rs), restores binding order and emits for the chosen target. | Ordinary extraction can be reused across tiers in a job. A product reduction can depend on the lane count. Machine code still depends on ISA and shape. |
+| [Native JIT](../pixelflow-codegen/src/jit_cache.rs) and [AOT](../pixelflow-codegen/src/aot.rs) | The [native driver](../pixelflow-codegen/src/pipeline.rs) uses [RowSearch](../pixelflow-search/src/runtime.rs), restores binding order and emits for the chosen target. | Ordinary extraction can be reused across tiers in a job. A product reduction can depend on the lane count. Machine code still depends on ISA and shape. |
 | [Certified choices before frame placement](../pixelflow-core/src/lattice/materialize.rs) | Frame and row selection lower open derivatives before choosing a representation. Frame placement prices [direct and sampled implementations](compiler/2026-12-25-bounded-transfer-tables.md) per shared site at the actual extent, then plans storage for the winner. [Transfer coordinates](compiler/2026-12-25-bounded-transfer-tables.md#discovering-coordinates-from-the-dag) from the source and derivative DAGs enter that same comparison. Selected splicing skips rejected subgraphs within each trial. [Static discovery](../pixelflow-search/src/runtime/tiles/frontier.rs) has no extent and uses a single sample. | Keep unrelated names available for placement. A linked copy serves only to price the candidate. Resolve any new choices introduced by a lookup before quoting it. Product discovery leaves unresolved fields to row selection. |
 | [Bounded nonlinear coordinates](compiler/2026-12-26-bounded-labels.md) | The default CPU frame extractor can share one closed table across different moving maps. [Grouped read trials](../pixelflow-search/src/egraph/extract/grouped.rs) price simultaneous substitutions through the whole root. |
 | [Joint coordinate classes](compiler/2026-12-25-joint-coordinate-classes.md) | A closed grid can emit one immutable row over a joint integer key. The [CPU frame extractor](../pixelflow-search/src/egraph/extract/storage.rs) also prices closed subexpressions under [moving overlays](../pixelflow-graphics/src/render/contract/archive.rs) against direct work and spatial planes. | Prove every variable path, including intermediate values on the extended producer. Compare pitched output and change just the read price in [coverage tests](../pixelflow-graphics/tests/coverage_contract.rs). |

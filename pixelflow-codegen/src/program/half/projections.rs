@@ -1,9 +1,9 @@
-//! Exact semantics for fixed NEON projections. No entry/exit pairings,
+//! Exact semantics for fixed halfword projections. No entry/exit pairings,
 //! sample layout, lookup masks or prices are specified by this catalogue.
 use crate::packed::register_map::{BITS, Matrix};
 use crate::program::HalfOp as Op;
 
-pub(in crate::emit) fn dictionary() -> impl IntoIterator<Item = (Op, Matrix)> {
+pub(crate) fn dictionary() -> impl IntoIterator<Item = (Op, Matrix)> {
     const H: usize = u16::BITS as usize;
     const W: usize = u32::BITS as usize;
     let uzp1 = Matrix::new(|i| Some(i / H * W + i % H));

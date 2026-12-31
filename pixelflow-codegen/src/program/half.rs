@@ -31,6 +31,7 @@ pub(crate) enum Op {
 
 mod induction;
 pub(crate) use induction::Induction;
+pub(crate) mod projections;
 pub(crate) mod route;
 use crate::packed::register_map::{Mask, Tables};
 use route::{HALF, Route, SAMPLES};

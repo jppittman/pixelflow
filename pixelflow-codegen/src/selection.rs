@@ -282,23 +282,17 @@ pub(crate) trait Selection: Sized {
     ) -> Result<(), CompileError>;
     fn begin_counted(
         &mut self,
-        _scope: LoopScope,
-        _start: Self::Index,
-        _identities: &[Self::Lane],
-    ) -> Result<CountedLoop<Self>, CompileError> {
-        unreachable!("target has no counted reduction")
-    }
+        scope: LoopScope,
+        start: Self::Index,
+        identities: &[Self::Lane],
+    ) -> Result<CountedLoop<Self>, CompileError>;
     fn next_counted(
         &mut self,
-        _head: Self::Loop,
-        _remaining: core::ops::Range<Self::Index>,
-        _sums: &[Self::Lane],
-    ) -> Result<(), CompileError> {
-        unreachable!("target has no counted reduction")
-    }
-    fn fold_coordinate(&mut self, _index: Self::Index) -> Result<Self::Lane, CompileError> {
-        unreachable!("target has no counted reduction")
-    }
+        head: Self::Loop,
+        remaining: core::ops::Range<Self::Index>,
+        sums: &[Self::Lane],
+    ) -> Result<(), CompileError>;
+    fn fold_coordinate(&mut self, index: Self::Index) -> Result<Self::Lane, CompileError>;
     fn begin_fold(
         &mut self,
         scope: LoopScope,
@@ -342,13 +336,13 @@ pub(crate) fn scope_ix(scope: Scope) -> usize {
 
 pub(crate) struct Select<B: Selection>(pub B);
 impl<B: Selection> Pass for Select<B> {
-    type Input = ScopedSchedule<Flow>;
+    type Input = crate::schedule::Ready;
     type Output = B::Output;
 
     /// # Errors
     ///
     /// [`CompileError::BudgetExceeded`] when the backend refuses a constant.
-    fn run(self, scoped: ScopedSchedule<Flow>) -> Result<B::Output, CompileError> {
+    fn run(self, scoped: Self::Input) -> Result<B::Output, CompileError> {
         let mut streams = scoped
             .folds
             .iter()

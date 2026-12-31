@@ -4,7 +4,7 @@ use crate::{
     CompileError,
     pass::Pass,
     program::{BinaryOp, CompareOp, Comparison, IfArm, Relation, Scope, ShiftOp, UnaryOp},
-    schedule::{Native, schedule_for_batches},
+    schedule::Native,
     selection::{Count, LaneOp, LoopHeader, LoopScope, Select, Selection},
 };
 use pixelflow_ir::kind::{OpKind, OpSet};
@@ -234,6 +234,7 @@ enum BackEdge {
     Sweep(Index),
     Columns(Index, u32),
     Fold(Lane, Vec<Lane>),
+    Counted(Index, Vec<Lane>),
 }
 
 fn mem(offset: u32) -> MemArg {
@@ -405,6 +406,21 @@ impl Code {
         self.push(LocalSet(id));
         id
     }
+    fn accumulators(&mut self, identities: &[Lane]) -> Vec<Lane> {
+        identities
+            .iter()
+            .map(|identity| Lane::Vector(self.copy(identity.local(), ValType::V128)))
+            .collect()
+    }
+
+    fn update_accumulators(&mut self, accs: &[Lane], sums: &[Lane]) {
+        assert_eq!(accs.len(), sums.len(), "accumulator count mismatch");
+        for (&acc, &sum) in accs.iter().zip(sums) {
+            self.push(LocalGet(sum.local()));
+            self.push(LocalSet(acc.local()));
+        }
+    }
+
     fn begin_loop(&mut self, scope: LoopScope) {
         // Wasm loop bodies run at least once. Empty ranges must have
         // folded away or be protected by a dominating dynamic guard.
@@ -587,6 +603,7 @@ impl Code {
 }
 
 struct Simd<'a> {
+    costs: &'a pixelflow_ir::PlatformCostVector,
     code: &'a mut Code,
     abi: Abi,
     profile: SimdProfile,
@@ -610,7 +627,7 @@ impl Selection for Simd<'_> {
         .with(OpKind::BitMatOr);
 
     fn cost_vector(&self) -> &pixelflow_ir::PlatformCostVector {
-        self.profile.cost_vector()
+        self.costs
     }
 
     fn index(&mut self, value: u32) -> Index {
@@ -833,12 +850,25 @@ impl Selection for Simd<'_> {
             }
             LaneOp::Uniform { base, element } => c.uniform(self.abi, base, element)?,
             LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
-            LaneOp::Dot(..) => crate::selection::not_native("a byte dot product"),
-            LaneOp::MatrixRows { .. }
-            | LaneOp::MatrixProduct { .. }
-            | LaneOp::LanewiseMatrixProduct { .. } => {
-                crate::selection::not_native("a bit matrix product")
+            LaneOp::Dot(kind, ..) => {
+                panic!("unlegalized {kind:?} byte dot product reached SIMD128")
             }
+            LaneOp::MatrixRows { pair, m0, m1 } => panic!(
+                "unlegalized {pair:?} matrix rows in SIMD128 locals {} and {}",
+                m0.local(),
+                m1.local()
+            ),
+            LaneOp::MatrixProduct { rows, x } => panic!(
+                "unlegalized SIMD128 matrix product of locals {} and {}",
+                rows.local(),
+                x.local()
+            ),
+            LaneOp::LanewiseMatrixProduct { low, high, x } => panic!(
+                "unlegalized SIMD128 lanewise product of locals {}, {} and {}",
+                low.local(),
+                high.local(),
+                x.local()
+            ),
             LaneOp::NibbleColumns(crate::program::NibbleJoin::Xor, _)
             | LaneOp::NibbleProduct {
                 join: crate::program::NibbleJoin::Xor,
@@ -988,6 +1018,40 @@ impl Selection for Simd<'_> {
         c.push(End);
         Ok(())
     }
+    fn begin_counted(
+        &mut self,
+        scope: LoopScope,
+        start: Index,
+        identities: &[Lane],
+    ) -> Result<LoopHeader<BackEdge, Index, Vec<Lane>>, CompileError> {
+        let c = &mut self.code;
+        let index = Index(c.copy(start.0, ValType::I32));
+        let accs = c.accumulators(identities);
+        c.begin_loop(scope);
+        Ok(LoopHeader {
+            head: BackEdge::Counted(index, accs.clone()),
+            counter: index,
+            state: accs,
+        })
+    }
+
+    fn fold_coordinate(&mut self, index: Index) -> Result<Lane, CompileError> {
+        Ok(self.coordinate(index))
+    }
+
+    fn next_counted(
+        &mut self,
+        head: BackEdge,
+        remaining: core::ops::Range<Index>,
+        sums: &[Lane],
+    ) -> Result<(), CompileError> {
+        let BackEdge::Counted(index, accs) = head else {
+            panic!("expected an integer reduction")
+        };
+        self.code.update_accumulators(&accs, sums);
+        self.repeat(BackEdge::Sweep(index), remaining.start, remaining.end, None)
+    }
+
     fn begin_fold(
         &mut self,
         scope: LoopScope,
@@ -996,10 +1060,7 @@ impl Selection for Simd<'_> {
     ) -> Result<LoopHeader<BackEdge, Lane, Vec<Lane>>, CompileError> {
         let c = &mut self.code;
         let index = Lane::Vector(c.copy(start.local(), ValType::V128));
-        let accs: Vec<Lane> = identities
-            .iter()
-            .map(|&identity| Lane::Vector(c.copy(identity.local(), ValType::V128)))
-            .collect();
+        let accs = c.accumulators(identities);
         c.begin_loop(scope);
         Ok(LoopHeader {
             head: BackEdge::Fold(index, accs.clone()),
@@ -1017,14 +1078,10 @@ impl Selection for Simd<'_> {
         let BackEdge::Fold(index, accs) = head else {
             panic!("expected a reduction")
         };
-        assert_eq!(accs.len(), sums.len(), "accumulator count mismatch");
         let c = &mut self.code;
         c.push(LocalGet(step.local()));
         c.push(LocalSet(index.local()));
-        for (&acc, &sum) in accs.iter().zip(sums) {
-            c.push(LocalGet(sum.local()));
-            c.push(LocalSet(acc.local()));
-        }
+        c.update_accumulators(&accs, sums);
         c.push(LocalGet(done.local()));
         c.push(V128AnyTrue);
         c.push(I32Eqz);
@@ -1071,21 +1128,34 @@ pub(super) fn pixels(
         }
         Abi::Directory => (extent, 0),
     };
+    let rows = crate::schedule::Rows::independent(
+        core::num::NonZeroU32::new(LANES).expect("SIMD lanes"),
+        model,
+    );
+    let ready = rows.prepare(
+        Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
+        term.into(),
+        LatticeShape::new(shape).into(),
+    )?;
+    assert_eq!(
+        ready.schedule.lanes(),
+        LANES,
+        "SIMD schedule width mismatch"
+    );
+    assert_eq!(ready.tables, tables.len(), "SIMD table ABI mismatch");
+    assert!(
+        ready.definitions.is_empty(),
+        "unexpected SIMD batch definitions"
+    );
     let target = Simd {
+        costs: ready.model.costs.platform_vector(),
         code: &mut code,
         abi,
         profile,
         tables,
         width: w,
     };
-    schedule_for_batches(
-        LatticeShape::new(shape),
-        LANES,
-        Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
-        crate::program::Batches::Independent(model),
-    )
-    .then(Select(target))
-    .run(term)?;
+    Select(target).run(ready.schedule)?;
     if let Abi::Linear { .. } = abi {
         code.instructions.extend([
             LocalGet(OUT),
@@ -1144,6 +1214,80 @@ pub(super) fn minimum_pages([w, h]: [u32; 2], words: u32, uniforms: usize) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn price_guards_and_integer_reductions_for_both_module_abis() {
+        use pixelflow_ir::{
+            ExprArena,
+            fold::{Binder, Bound, Fold, Monoid},
+        };
+        use pixelflow_search::egraph::decision::{Site, induction};
+        use std::sync::{Arc, Mutex};
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let mask = a.push_binary(OpKind::Lt, x, y);
+        let sum = a.push_binary(OpKind::Add, x, y);
+        let left = a.push_ternary(OpKind::If, mask, sum, y);
+        let times = a.push_binary(OpKind::Mul, x, y);
+        let right = a.push_ternary(OpKind::If, mask, times, x);
+        let guarded = a.push_binary(OpKind::Add, left, right);
+        let slot = Binder::from_slot(0).unwrap();
+        let i = a.push_var(slot.var());
+        let body = a.push_binary(OpKind::Mul, i, x);
+        let reduction = a.push_reduce(
+            Fold::new(Monoid::SUM, slot),
+            Bound::Lit(2),
+            Bound::Lit(8),
+            body,
+        );
+        let root = a.push_binary(OpKind::Add, guarded, reduction);
+        let profile = SimdProfile::Baseline;
+        for abi in [Abi::Directory, Abi::Linear { pages: 1 }] {
+            let modules = [false, true].map(|integer| {
+                let seen = Arc::new(Mutex::new(Vec::new()));
+                let log = seen.clone();
+                let mut model = profile
+                    .search_model()
+                    .reweighted([(("guards.separate", "tests"), 1)])
+                    .unwrap()
+                    .observe(move |row| log.lock().unwrap().push(row.site));
+                let charge = |expensive| induction::Weights {
+                    setup: u32::from(expensive),
+                    ..induction::Weights::ZERO
+                };
+                model.induction = induction::Matrix {
+                    sample: charge(integer),
+                    index: charge(!integer),
+                };
+                let bytes = pixels(
+                    a.term(root),
+                    LatticeShape::new([8, 2]),
+                    &[],
+                    Target { abi, profile },
+                    &model,
+                )
+                .unwrap();
+                let events = seen.lock().unwrap();
+                for site in [
+                    Site::JoinGuards,
+                    Site::SeparateGuards,
+                    Site::IndexCounter,
+                    Site::SampleCounter,
+                ] {
+                    assert!(
+                        events.contains(&site),
+                        "missing decision {site:?} in {events:?}"
+                    );
+                }
+                bytes
+            });
+            assert_ne!(
+                modules[0], modules[1],
+                "counter prices must change the emitted loop"
+            );
+        }
+    }
 
     #[test]
     fn simd_profile_invariants_and_relaxed_mul_add_cost() {
@@ -1319,17 +1463,18 @@ mod tests {
         for profile in SimdProfile::ALL {
             let mut code = Code::default();
             let target = Simd {
+                costs: profile.cost_vector(),
                 code: &mut code,
                 abi: Abi::Directory,
                 profile,
                 tables: &[],
                 width: 7,
             };
-            schedule_for_batches(
+            crate::schedule::schedule_for_batches(
                 LatticeShape::new([7, 2]),
                 LANES,
                 Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
-                crate::program::Batches::Independent(profile.search_model()),
+                profile.search_model(),
             )
             .then(Select(target))
             .run(a.term(root))
@@ -1373,17 +1518,18 @@ mod tests {
         for profile in SimdProfile::ALL {
             let mut code = Code::default();
             let target = Simd {
+                costs: profile.cost_vector(),
                 code: &mut code,
                 abi: Abi::Directory,
                 profile,
                 tables: &[],
                 width: 4,
             };
-            schedule_for_batches(
+            crate::schedule::schedule_for_batches(
                 LatticeShape::new([4, 1]),
                 LANES,
                 Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
-                crate::program::Batches::Independent(profile.search_model()),
+                profile.search_model(),
             )
             .then(Select(target))
             .run(a.term(root))

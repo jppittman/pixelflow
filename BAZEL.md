@@ -26,6 +26,17 @@ and IR construction, then writes generated code and pixels to `sample.jit`
 and `sample.pixels`. Use the dist profile for the benchmark only. It enables
 fat LTO, one codegen unit, panic abort and symbol stripping.
 
+## Compiler diagnostics
+
+Use `--config=ci` to treat Rust warnings in workspace targets as errors. This applies to
+the WASI and Linux cross-builds as well as native tests. External dependencies retain
+their own lint policies.
+
+Saturation logging is opt-in. Add `--action_env=PIXELFLOW_SATURATION_TELEMETRY=-`
+to print expansion records on stderr. For a program built with telemetry support,
+set `PIXELFLOW_SATURATION_TELEMETRY` to a writable path to append JSONL records.
+An invalid destination is a hard error.
+
 ## Runtime and browser applications
 
 Build the runtime with `bazel build -c opt //pixelflow-runtime:pixelflow_runtime`. The graph
