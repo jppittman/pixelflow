@@ -51,6 +51,46 @@ struct Pipeline {
     program: OnceLock<Option<Mutex<Resident>>>,
 }
 
+impl Pipeline {
+    fn resident(&self) -> &Option<Mutex<Resident>> {
+        self.program.get_or_init(|| {
+            let params: Vec<_> = self.slots.iter().map(|&(p, _)| p).collect();
+            Program::resident(self.data, &params, &self.captures)
+                .expect("install linked WebGPU surface")
+                .map(|program| {
+                    Mutex::new(Resident {
+                        program,
+                        previous: Arc::default(),
+                    })
+                })
+        })
+    }
+}
+
+impl<const N: usize> super::super::super::CpuScene<N> {
+    /// Install the build-time shader before the first frame needs it.
+    /// Calls must run on a WebGPU bridge worker. All schedules of this
+    /// library share the same device pipeline, including after a resize.
+    ///
+    /// # Errors
+    /// Returns an error for a raster-only scene or an unavailable device.
+    ///
+    /// # Panics
+    /// Fails immediately if the browser rejects the linked image.
+    pub fn install_surface(&self) -> Result<(), &'static str> {
+        let pipeline = self
+            .surface
+            .0
+            .as_ref()
+            .ok_or("scene has no linked WebGPU surface")?;
+        pipeline
+            .resident()
+            .as_ref()
+            .map(|_| ())
+            .ok_or("WebGPU device unavailable")
+    }
+}
+
 struct Resident {
     program: Program<Surface>,
     // Keep the last snapshots alive so storage identity cannot be recycled
@@ -186,17 +226,7 @@ impl crate::render::packed::PackedFrame {
             inputs,
             ..
         } = frame.as_ref();
-        let Some(program) = pipeline.program.get_or_init(|| {
-            let params: Vec<_> = pipeline.slots.iter().map(|&(p, _)| p).collect();
-            Program::resident(pipeline.data, &params, &pipeline.captures)
-                .expect("install linked WebGPU surface")
-                .map(|program| {
-                    Mutex::new(Resident {
-                        program,
-                        previous: Arc::default(),
-                    })
-                })
-        }) else {
+        let Some(program) = pipeline.resident() else {
             return false;
         };
         let mut resident = program.lock().expect("surface poisoned");
