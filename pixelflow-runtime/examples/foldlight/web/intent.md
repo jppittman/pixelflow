@@ -33,7 +33,6 @@ frames can skip presentation while controls remain active.
 [Offline verification](verify.js) exercises a jump, periodic music, silence
 and restart and rejects unwanted standalone audio programs.
 [Tab checks](../../../../scripts/foldlight-tabs.mjs) exercise browser startup.
-[Native replay](../native/tests.rs) separately checks the shared frame logic.
 
 ## Behind
 As of 2026-12-22 the browser duplicates `field` and `Shader::new` from the

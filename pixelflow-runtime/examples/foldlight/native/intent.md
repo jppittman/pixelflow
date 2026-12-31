@@ -29,9 +29,7 @@ room pixels for [the browser example](../web/intent.md). It does not launch
 the desktop event loop in export mode.
 
 ## Enforced by
-[Replay tests](tests.rs) send frame requests without opening a window and
-check lighting and support bounds. [Game tests](../game_tests.rs) check
-contacts, movement and reachability.
+[Game tests](../game_tests.rs) check contacts, movement and reachability.
 
 ## Behind
 As of 2026-12-22 `field` and `Shader::new` are duplicated in the executable
