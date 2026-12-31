@@ -138,7 +138,7 @@ fn parsed_attrs(seq: &[u8]) -> Option<Vec<Attribute>> {
 }
 
 #[test]
-fn pict_sgr_pairwise_matches_oracle() {
+fn every_pairwise_sgr_combination_parses_to_what_the_oracle_predicts() {
     let factors = sgr_factors();
     let level_counts: Vec<usize> = factors.iter().map(Vec::len).collect();
     let rows = pairwise(&level_counts);
