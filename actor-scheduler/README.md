@@ -120,7 +120,7 @@ thread and the next message runs there. There is one state, so messages still ru
 time and in order.
 
 The render coordinator and the renderer run this way, and frame pacing is a `Stateful` stepped
-inline by the platform. `EngineCore` is a handler whose `Actor` adapter still performs the sends.
+inline by the platform. `EngineCore` is a handler that runs in two mailboxes.
 
 ## Composing transducers
 

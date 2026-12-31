@@ -61,9 +61,9 @@ defaults. The WASI JIT emits SIMD128 for the required traversal shapes.
 The browser runs the same `EngineTroupe`, `Simulation.then(Draw.on_some())`,
 frame pacing, window keeper, green coordinator and renderer actor as the
 desktop. The principal drives `WebOps` via `WebWaker` and browser callbacks.
-It starts a WASI thread each for the engine, the coordinator's queue and the
-WebGPU device, and eight for the shared run queue. The renderer is a set of
-mailboxes there and answers the coordinator's management lane directly.
+It starts a WASI thread for the WebGPU device and eight for the shared run
+queue. The engine, the coordinator and the renderer are mailboxes there. The
+renderer answers the coordinator's management lane directly.
 
 The driver grants one reusable Rust frame. The renderer's helpers
 claim row bands dynamically as on native. SIMD reads populate only demanded

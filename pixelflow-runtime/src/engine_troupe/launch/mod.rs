@@ -4,27 +4,23 @@ mod native;
 pub(super) use native::configure;
 #[cfg(not(target_os = "wasi"))]
 pub(super) use native::play;
-#[cfg(not(target_os = "wasi"))]
-pub(super) use native::troupe;
 #[cfg(target_os = "wasi")]
 mod browser;
 #[cfg(target_os = "wasi")]
+pub(super) use crate::platform::web::waker;
+#[cfg(target_os = "wasi")]
 pub(super) use browser::configure;
 #[cfg(target_os = "wasi")]
-pub(super) use browser::ops;
-#[cfg(target_os = "wasi")]
 pub(super) use browser::play;
-#[cfg(target_os = "wasi")]
-pub(super) use browser::troupe;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub(super) use linux::ops;
+use linux::ops;
 #[cfg(target_os = "linux")]
-use linux::waker;
+pub(super) use linux::waker;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub(super) use macos::ops;
+use macos::ops;
 #[cfg(target_os = "macos")]
-use macos::waker;
+pub(super) use macos::waker;

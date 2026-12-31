@@ -5,7 +5,7 @@
 
 ## Owns
 - [Native launch](native.rs) queries [codegen’s ISA selection](../../../../pixelflow-codegen/src/isa/intent.md)
-  at startup and builds a troupe with a host waker. [Linux](linux.rs)
+  at startup and gives the driver a host waker. [Linux](linux.rs)
   shares its `X11Waker` with `LinuxOps`. [macOS](macos.rs) supplies
   `CocoaWaker` and `MetalOps`. The caller runs the driver on the main thread.
 - [Browser launch](browser.rs) links dimensions, clamps requested threads to 1
@@ -22,19 +22,20 @@
   to the application. Launch does not pick how a kernel is evaluated.
 
 ## Contract
-[The private module](mod.rs) selects `configure`, `troupe`, `ops` and `play`.
-[EngineTroupe](../../engine_troupe.rs) starts the [renderer](../../../../pixelflow-graphics/src/render/renderer/intent.md)
-the same way everywhere, answering the coordinator directly. Native `play_with_audio` lives in [the device adapter](../../audio/device.rs).
+[The private module](mod.rs) selects `configure`, `waker` and `play`.
+[EngineTroupe](../../engine_troupe.rs) starts every mailbox the same way everywhere.
+Native `play` waits until all of them have left. The browser may not wait, so its
+session evicts them when the driver stops.
+Native `play_with_audio` lives in [the device adapter](../../audio/device.rs).
 Browser `play_with_audio` starts the same session with an [audio scene](../../audio/backend/intent.md).
 
 ## Enforced by
-[Engine tests](../../engine_troupe.rs) cover the renderer’s answers, disconnection and
-shutdown. [Topology tests](../../../tests/target_topology.rs) check the intended
+[Whole runs](../tests.rs) cover quitting, dying actors and full rings on a fake
+platform. [Topology tests](../../../tests/target_topology.rs) check the
 mesh. [Browser checks](../../../../scripts/foldlight-tabs.mjs) exercise callback startup.
 
 ## Behind
-As of December 2026 the coordinator has a queue of its own, which quitting
-closes. The renderer is on the shared one and leaves when its handle drops.
+As of December 2026 nothing runs the browser’s stop path in a test.
 
 ## Decided in
 [Engine mesh](../../../../docs/runtime/pixelflow-runtime-engine-mesh-migration.md) ·

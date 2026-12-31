@@ -6,7 +6,7 @@ use std::sync::Arc;
 pub(crate) fn ops() -> LinuxOps {
     LinuxOps::new().expect("create Linux platform")
 }
-pub(super) fn waker() -> Arc<X11Waker> {
+pub(crate) fn waker() -> Arc<X11Waker> {
     let waker = X11Waker::new();
     set_shared_waker(waker.clone());
     Arc::new(waker)

@@ -225,8 +225,8 @@ three experiments that can be evaluated independently.
    neither presented frame rate nor energy consumption.
 
 The [WASI driver](../pixelflow-runtime/src/platform/web/mod.rs) drives the main
-actor from browser callbacks (`WebWaker`) and launches the same `troupe!`
-topology machinery as native applications (`WebWorkers`). The
+actor from browser callbacks (`WebWaker`) and starts the same mailboxes
+on the shared run queue as native applications (`WebWorkers`). The
 [browser host](../pixelflow-runtime/src/platform/web/README.md) runs scenes compiled through
 `Lattice<Cpu>` or `Lattice<WebGpu>` and optional audio windows, running Foldlight
 through the same EngineTroupe, simulation, draw transducer, window keeper and

@@ -10,7 +10,7 @@ use crate::term::action::{Selection, SelectionReport};
 use crate::term::{EmulatorAction, EmulatorInput, TerminalEmulator, UserInputAction};
 use actor_scheduler::{
     Actor, ActorBuilder, ActorHandle, ActorStatus, HandlerError, HandlerResult, Message,
-    SystemStatus,
+    SystemStatus, TrySendError,
 };
 use pixelflow_core::{CellGridMetrics, CellGridShape, GridCell};
 use pixelflow_graphics::render::cell_grid::{CellGridTables, CellGridView};
@@ -69,7 +69,7 @@ use pixelflow_runtime::api::private::EngineData;
 use pixelflow_runtime::api::public::EngineHandle;
 use pixelflow_runtime::api::public::{AppData, AppManagement};
 use pixelflow_runtime::input::MouseButton;
-use pixelflow_runtime::{EngineEventControl, EngineEventData, EngineEventManagement};
+use pixelflow_runtime::{EngineEvent, EngineEventControl, EngineEventData, EngineEventManagement};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -924,6 +924,34 @@ fn saturate_u16(px: u32) -> u16 {
     u16::try_from(px).unwrap_or(u16::MAX)
 }
 
+/// The terminal as the engine's application. An event the terminal has no room for goes back to
+/// the engine, which offers it again.
+struct TerminalAppAdapter(
+    actor_scheduler::ActorHandle<TerminalData, EngineEventControl, EngineEventManagement>,
+);
+
+impl actor_scheduler::mealy::PortTarget<EngineEvent> for TerminalAppAdapter {
+    fn try_deliver(&self, event: EngineEvent) -> Result<(), TrySendError<EngineEvent>> {
+        let msg = match event {
+            EngineEvent::Data(d) => Message::Data(TerminalData::Engine(d)),
+            EngineEvent::Control(c) => Message::Control(c),
+            EngineEvent::Management(m) => Message::Management(m),
+        };
+        let event = |refused| match refused {
+            Message::Data(TerminalData::Engine(d)) => EngineEvent::Data(d),
+            Message::Control(c) => EngineEvent::Control(c),
+            Message::Management(m) => EngineEvent::Management(m),
+            Message::Data(_) | Message::Shutdown => {
+                unreachable!("only engine events were offered")
+            }
+        };
+        self.0.try_deliver(msg).map_err(|error| match error {
+            TrySendError::Full(refused) => TrySendError::Full(event(refused)),
+            TrySendError::Disconnected(refused) => TrySendError::Disconnected(event(refused)),
+        })
+    }
+}
+
 /// Handles returned by [`spawn_terminal_app`]: a keep-alive handle for the
 /// caller, handles for the PTY parser and reader sinks, and the app thread's
 /// join handle.
@@ -938,7 +966,7 @@ pub type TerminalAppHandles = (
 ///
 /// This function handles registration atomically:
 /// 1. Creates the app actor's channel
-/// 2. Registers the app with the engine (sends RegisterApp + CreateWindow)
+/// 2. Registers the app with the engine, which then creates the window
 /// 3. Spawns the app thread with the registered engine handle
 pub fn spawn_terminal_app(params: TerminalAppParams) -> std::io::Result<TerminalAppHandles> {
     // Create app actor's channels using ActorBuilder (SPSC - each producer is unique)
@@ -951,32 +979,8 @@ pub fn spawn_terminal_app(params: TerminalAppParams) -> std::io::Result<Terminal
     let adapter_handle = builder.add_producer(); // For TerminalAppAdapter (engine→app)
     let mut app_rx = builder.build_with_burst(10, actor_scheduler::ShutdownMode::default());
 
-    // Register with engine (sends RegisterApp + CreateWindow atomically)
-    use pixelflow_runtime::api::public::{Application, EngineEvent};
+    // Register with the engine, which then creates the window.
     use pixelflow_runtime::{ColorSpace, WindowDescriptor};
-
-    struct TerminalAppAdapter {
-        // Mutex satisfies Sync for Arc<dyn Application + Send + Sync>.
-        // No contention — only the engine actor thread calls send().
-        handle: std::sync::Mutex<
-            actor_scheduler::ActorHandle<TerminalData, EngineEventControl, EngineEventManagement>,
-        >,
-    }
-
-    impl Application for TerminalAppAdapter {
-        fn send(&self, event: EngineEvent) -> Result<(), pixelflow_runtime::error::RuntimeError> {
-            let msg = match event {
-                EngineEvent::Data(d) => Message::Data(TerminalData::Engine(d)),
-                EngineEvent::Control(c) => Message::Control(c),
-                EngineEvent::Management(m) => Message::Management(m),
-            };
-            self.handle
-                .lock()
-                .unwrap()
-                .send(msg)
-                .map_err(|e| pixelflow_runtime::error::RuntimeError::EventSendError(e.to_string()))
-        }
-    }
 
     let window_descriptor = WindowDescriptor {
         width: params.window_config.width,
@@ -987,12 +991,9 @@ pub fn spawn_terminal_app(params: TerminalAppParams) -> std::io::Result<Terminal
         color_space: ColorSpace::Srgb,
     };
 
-    let app_arc = std::sync::Arc::new(TerminalAppAdapter {
-        handle: std::sync::Mutex::new(adapter_handle),
-    });
     let engine_tx = params
         .unregistered_engine
-        .register(app_arc, window_descriptor)
+        .register(TerminalAppAdapter(adapter_handle), window_descriptor)
         .expect("Failed to register app with engine");
 
     log::info!("[TERM] App registered with engine, window creation requested");
@@ -1095,6 +1096,25 @@ mod tests {
         pixelflow_runtime::api::private::EngineActorScheduler,
     ) {
         create_test_app_with(Config::default())
+    }
+
+    #[test]
+    fn an_event_the_terminal_has_no_room_for_goes_back_to_the_engine() {
+        use actor_scheduler::mealy::PortTarget;
+
+        let (handle, _terminal) =
+            ActorScheduler::<TerminalData, EngineEventControl, EngineEventManagement>::new(1, 1);
+        let port = TerminalAppAdapter(handle);
+        let refused = loop {
+            let event = EngineEvent::Management(EngineEventManagement::FocusGained);
+            if let Err(refused) = port.try_deliver(event) {
+                break refused;
+            }
+        };
+        assert!(matches!(
+            refused,
+            TrySendError::Full(EngineEvent::Management(EngineEventManagement::FocusGained))
+        ));
     }
 
     fn create_test_app_with(

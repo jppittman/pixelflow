@@ -70,7 +70,7 @@ impl WebWaker {
     }
 }
 
-/// Launch a troupe's non-main actors through the browser's WASI thread host.
+/// Start run queue workers through the browser's WASI thread host.
 /// JavaScript stops the threads that are left when the main driver finishes.
 pub struct WebWorkers;
 
@@ -80,7 +80,7 @@ impl WorkerSpawner for WebWorkers {
         drop(
             std::thread::Builder::new()
                 .spawn(worker)
-                .expect("cannot start troupe worker"),
+                .expect("cannot start a worker"),
         );
     }
 }
@@ -127,23 +127,19 @@ pub fn refresh(interval: Duration) {
         clock.set(Some(now));
         now
     });
+    // A driver that is still delivering earlier events reads only the latest refresh.
     EVENTS.with_borrow_mut(|out| {
-        assert!(
-            out.refresh
-                .replace(Refresh {
-                    timestamp,
-                    target_timestamp: timestamp + interval,
-                    refresh_interval: interval
-                })
-                .is_none(),
-            "refresh already queued"
-        )
+        out.refresh = Some(Refresh {
+            timestamp,
+            target_timestamp: timestamp + interval,
+            refresh_interval: interval,
+        });
     });
 }
 
 /// Drain one turn on the browser principal.
 pub fn dispatch(
-    inbox: &mut actor_scheduler::SchedulerFor<super::PlatformDriver>,
+    inbox: &mut ActorScheduler<DisplayData, DisplayControl, DisplayMgmt>,
     driver: &mut super::PlatformDriver,
 ) -> bool {
     WAKER.with(|w| w.dispatch(inbox, driver))

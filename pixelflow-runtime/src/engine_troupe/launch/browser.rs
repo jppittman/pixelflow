@@ -1,4 +1,4 @@
-use super::super::{EngineTroupe, Troupe};
+use super::super::{EngineTroupe, Played, Run, judge};
 use crate::EngineConfig;
 use crate::audio::AudioScene;
 use crate::platform::web::{self, WebOps, WebWorkers};
@@ -17,26 +17,23 @@ pub(crate) fn configure(config: &mut EngineConfig) {
     RunQueue::shared().grow(missing, WebWorkers);
 }
 
-pub(crate) fn troupe() -> Troupe {
-    Troupe::new_with_waker(Some(web::waker()))
-}
-
-pub(crate) fn ops() -> WebOps {
-    WebOps
-}
-
-pub(crate) fn play(engine: EngineTroupe) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub(crate) fn play(engine: EngineTroupe) -> Played {
     web::start_session(engine, AudioScene::default());
     Ok(())
 }
 
 impl EngineTroupe {
     /// Run the engine with an independent browser AudioWorklet render target.
-    pub fn play_with_audio(
-        self,
-        scene: AudioScene,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    pub fn play_with_audio(self, scene: AudioScene) -> Played {
         web::start_session(self, scene);
         Ok(())
+    }
+}
+
+impl Run<WebOps> {
+    /// How the run ended. The page may not wait for the mailboxes, so the host stops their threads.
+    pub(crate) fn finish(&self) -> Played {
+        self.evict();
+        judge(self.quits.try_iter())
     }
 }

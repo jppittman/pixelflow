@@ -74,8 +74,8 @@ cargo test --release -p pixelflow-runtime --example settings
 ## Follow a frame
 
 [Foldlight](examples/foldlight.rs) composes two stateful
-[transducers](../actor-scheduler/README.md#composing-transducers) on the
-engine thread.
+[transducers](../actor-scheduler/README.md#composing-transducers) in the
+engine's mailbox.
 
 ```rust
 use pixelflow_runtime::actor::mealy::Transducer;
@@ -95,7 +95,7 @@ let _handle = troupe
    and returns a `Scene`. The lattice selects CPU or Metal. The game uses
    the same [geometry and materials](../pixelflow-graphics/README.md#compose-a-scene)
    on both.
-4. [The engine](src/engine_troupe.rs) treats `None` on a frame request as
+4. [The engine](src/engine_node.rs) treats `None` on a frame request as
    a skipped frame and returns the pacing credit. Returning a scene for
    any other event is an error.
 

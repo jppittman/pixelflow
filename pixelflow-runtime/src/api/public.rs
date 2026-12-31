@@ -1,5 +1,11 @@
+use crate::api::private::EngineActorHandle;
+use crate::engine_core::{EngineCore, EngineOut};
+use crate::engine_node::{EngineInput, EngineMailbox, EngineWiring, Hosted, NoApp};
+use crate::error::RuntimeError;
 use crate::input::{KeySymbol, Modifiers, MouseButton, Selection};
-// use pixelflow_render::Frame;
+use actor_scheduler::mealy::{PortTarget, Transducer};
+use actor_scheduler::{ActorHandle, Message, TrySendError};
+use pixelflow_graphics::render::scene::Scene;
 
 /// Window ID wrapper for identifying windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -366,39 +372,32 @@ impl std::fmt::Debug for AppData {
     }
 }
 
-/// Application trait that defines the logic.
-pub trait Application {
-    fn send(&self, event: EngineEvent) -> Result<(), crate::error::RuntimeError>;
-}
-
-impl Application
-    for actor_scheduler::ActorHandle<EngineEventData, EngineEventControl, EngineEventManagement>
+/// An actor on a thread of its own hears each event on the lane its variant names.
+impl PortTarget<EngineEvent>
+    for ActorHandle<EngineEventData, EngineEventControl, EngineEventManagement>
 {
-    fn send(&self, event: EngineEvent) -> Result<(), crate::error::RuntimeError> {
+    fn try_deliver(&self, event: EngineEvent) -> Result<(), TrySendError<EngineEvent>> {
         let msg = match event {
-            EngineEvent::Control(ctrl) => actor_scheduler::Message::Control(ctrl),
-            EngineEvent::Management(mgmt) => actor_scheduler::Message::Management(mgmt),
-            EngineEvent::Data(data) => actor_scheduler::Message::Data(data),
+            EngineEvent::Control(ctrl) => Message::Control(ctrl),
+            EngineEvent::Management(mgmt) => Message::Management(mgmt),
+            EngineEvent::Data(data) => Message::Data(data),
         };
-        self.send(msg)
-            .map_err(|e| crate::error::RuntimeError::EventSendError(e.to_string()))
+        let event = |refused| match refused {
+            Message::Control(ctrl) => EngineEvent::Control(ctrl),
+            Message::Management(mgmt) => EngineEvent::Management(mgmt),
+            Message::Data(data) => EngineEvent::Data(data),
+            Message::Shutdown => unreachable!("no event is a shutdown"),
+        };
+        self.try_deliver(msg).map_err(|error| match error {
+            TrySendError::Full(refused) => TrySendError::Full(event(refused)),
+            TrySendError::Disconnected(refused) => TrySendError::Disconnected(event(refused)),
+        })
     }
 }
 
-/// A serialized application. Returning None on a frame request releases its credit.
-pub type SceneApp = dyn actor_scheduler::mealy::Transducer<
-        Input = EngineEvent,
-        Output = Option<pixelflow_graphics::render::scene::Scene>,
-    > + Send;
-
 /// Application management commands (change title, etc.)
+#[derive(Debug)]
 pub enum AppManagement {
-    /// Configure the engine with initial settings (sent on startup).
-    Configure(crate::config::EngineConfig),
-    /// Register the application handle so the engine can send events back to the app.
-    RegisterApp(std::sync::Arc<dyn Application + Send + Sync>),
-    /// Transfer exclusive ownership of an inline machine to the engine.
-    RegisterMachine(Box<SceneApp>),
     /// Request window creation.
     ///
     /// # Contract
@@ -423,37 +422,6 @@ pub enum AppManagement {
     ToggleFullscreen,
     SetCursorIcon(CursorIcon),
     Quit,
-}
-
-impl std::fmt::Debug for AppManagement {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            AppManagement::Configure(config) => f.debug_tuple("Configure").field(config).finish(),
-            AppManagement::RegisterMachine(_) => f.write_str("RegisterMachine"),
-            AppManagement::RegisterApp(_) => f.debug_tuple("RegisterApp").field(&"<app>").finish(),
-            AppManagement::CreateWindow(descriptor) => {
-                f.debug_tuple("CreateWindow").field(descriptor).finish()
-            }
-            AppManagement::SetTitle(s) => f.debug_tuple("SetTitle").field(s).finish(),
-            AppManagement::ResizeRequest(w, h) => {
-                f.debug_tuple("ResizeRequest").field(&(w, h)).finish()
-            }
-            AppManagement::Copy { selection, text } => f
-                .debug_struct("Copy")
-                .field("selection", selection)
-                .field("text", text)
-                .finish(),
-            AppManagement::RequestPaste(selection) => {
-                f.debug_tuple("RequestPaste").field(selection).finish()
-            }
-            AppManagement::Bell => f.write_str("Bell"),
-            AppManagement::ToggleFullscreen => f.write_str("ToggleFullscreen"),
-            AppManagement::SetCursorIcon(icon) => {
-                f.debug_tuple("SetCursorIcon").field(icon).finish()
-            }
-            AppManagement::Quit => f.write_str("Quit"),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -507,82 +475,72 @@ impl Default for WindowDescriptor {
 /// This handle enforces correct initialization: you must call `register()`
 /// before you can send frames or management commands. This makes improper
 /// initialization inexpressible at the type level.
+///
+/// It holds the place of the mailbox that hears the driver. Registering starts that mailbox with
+/// the application already in it, or with a port to it. Dropping the handle ends the run.
 pub struct UnregisteredEngineHandle {
-    inner: actor_scheduler::ActorHandle<
-        crate::api::private::EngineData,
-        crate::api::private::EngineControl,
-        AppManagement,
-    >,
+    pub(crate) events: EngineMailbox,
+    pub(crate) wiring: EngineWiring<NoApp>,
+    pub(crate) commands: EngineActorHandle,
 }
 
 impl UnregisteredEngineHandle {
-    /// Create from raw actor handle (internal use only)
-    pub(crate) fn new(
-        handle: actor_scheduler::ActorHandle<
-            crate::api::private::EngineData,
-            crate::api::private::EngineControl,
-            AppManagement,
-        >,
-    ) -> Self {
-        Self { inner: handle }
-    }
-
-    /// Register application and create window.
+    /// Send the engine's events to `app`, and create a window for it.
     ///
-    /// This atomically sends both RegisterApp and CreateWindow messages,
-    /// ensuring the engine knows about your app before creating the window.
-    ///
-    /// Returns a full `EngineHandle` that can send frames and commands.
+    /// `app` hands back an event it has no room for, and the engine offers it again once the
+    /// application has caught up. An application that is gone ends the run.
     ///
     /// The app will receive `WindowCreated` event via its control channel
     /// when the window is ready.
     pub fn register(
         self,
-        app: std::sync::Arc<dyn Application + Send + Sync>,
+        app: impl PortTarget<EngineEvent> + Send + 'static,
         window: WindowDescriptor,
-    ) -> Result<EngineHandle, crate::error::RuntimeError> {
-        self.register_with(AppManagement::RegisterApp(app), window)
+    ) -> Result<EngineHandle, RuntimeError> {
+        let Self {
+            events,
+            wiring,
+            commands,
+        } = self;
+        open(events, EngineCore, wiring.for_app(app));
+        create(commands, window)
     }
 
-    /// Run the composed application on the engine thread. Only frame requests
-    /// expect output. The engine accounts for both rendered and skipped frames.
+    /// Run the composed application in the engine's own mailbox, where its state lives. Only
+    /// frame requests expect output. The engine accounts for both rendered and skipped frames.
     pub fn register_transducer<T>(
         self,
         app: T,
         window: WindowDescriptor,
-    ) -> Result<EngineHandle, crate::error::RuntimeError>
+    ) -> Result<EngineHandle, RuntimeError>
     where
-        T: actor_scheduler::mealy::Transducer<
-                Input = EngineEvent,
-                Output = Option<pixelflow_graphics::render::scene::Scene>,
-            > + Send
-            + 'static,
+        T: Transducer<Input = EngineEvent, Output = Option<Scene>> + Send + 'static,
     {
-        self.register_with(AppManagement::RegisterMachine(Box::new(app)), window)
+        open(self.events, Hosted(app), self.wiring);
+        create(self.commands, window)
     }
-    fn register_with(
-        self,
-        registration: AppManagement,
-        window: WindowDescriptor,
-    ) -> Result<EngineHandle, crate::error::RuntimeError> {
-        use actor_scheduler::Message;
-        // Send RegisterApp first
-        self.inner
-            .send(Message::Management(registration))
-            .map_err(|e| {
-                crate::error::RuntimeError::InitError(format!("Failed to register app: {}", e))
-            })?;
+}
 
-        // Then send CreateWindow
-        self.inner
-            .send(Message::Management(AppManagement::CreateWindow(window)))
-            .map_err(|e| {
-                crate::error::RuntimeError::InitError(format!("Failed to create window: {}", e))
-            })?;
+/// Start the mailbox that hears the driver.
+fn open<App>(
+    mailbox: EngineMailbox,
+    engine: impl Transducer<Input = EngineInput, Output = EngineOut> + Send + 'static,
+    wiring: EngineWiring<App>,
+) where
+    App: PortTarget<EngineEvent> + Send + 'static,
+{
+    // Whoever runs the driver evicts it.
+    mailbox.start(engine, wiring).keep();
+}
 
-        // Return full handle
-        Ok(EngineHandle { inner: self.inner })
-    }
+fn create(
+    commands: EngineActorHandle,
+    window: WindowDescriptor,
+) -> Result<EngineHandle, RuntimeError> {
+    commands
+        .send(Message::Management(AppManagement::CreateWindow(window)))
+        .map_err(|e| RuntimeError::InitError(format!("Failed to create window: {e}")))?;
+    Ok(EngineHandle { inner: commands })
 }
 
 /// Registered engine handle - full access to engine API.
@@ -590,11 +548,7 @@ impl UnregisteredEngineHandle {
 /// This handle is returned by `UnregisteredEngineHandle::register()` and
 /// provides all engine functionality (sending frames, management commands).
 pub struct EngineHandle {
-    inner: actor_scheduler::ActorHandle<
-        crate::api::private::EngineData,
-        crate::api::private::EngineControl,
-        AppManagement,
-    >,
+    inner: EngineActorHandle,
 }
 
 impl EngineHandle {
@@ -602,13 +556,7 @@ impl EngineHandle {
     ///
     /// This bypasses the registration API for testing purposes only.
     #[doc(hidden)]
-    pub fn new_for_test(
-        inner: actor_scheduler::ActorHandle<
-            crate::api::private::EngineData,
-            crate::api::private::EngineControl,
-            AppManagement,
-        >,
-    ) -> Self {
+    pub fn new_for_test(inner: EngineActorHandle) -> Self {
         Self { inner }
     }
 

@@ -1,6 +1,6 @@
 # One run queue
 
-**Status:** Current for the queue, its mailboxes, and [frames](#drawing-in-bands), which any
+**Status:** Current for the queue, its mailboxes, the engine, and [frames](#drawing-in-bands), which any
 thread may still draw by calling `Scene::render`. The [table](#what-this-replaces) says what has
 not moved yet.
 
@@ -29,11 +29,53 @@ sends may wait.
 does `Message::Shutdown`. `Seat::keep` leaves the mailbox until its senders are gone. Two
 mailboxes that send to each other keep each other alive, so somebody must hold the seat of one.
 
+The queue drops a mailbox whose actor panics and goes on. Its peers find its channels closed.
+Whoever needs that peer must treat this as an error, or a frame disappears without a word.
+
+### How the engine stops
+
+The driver stops when it is told to quit, or when a mailbox that sends to it is dropped without
+being told to leave. Either way `play` then evicts both engine mailboxes. The coordinator leaves
+once neither can send to it, and the renderer leaves with the coordinator. `play` returns after
+the last of them has let go of the driver, so nothing of the engine is left on the queue. It
+returns an error unless somebody quit.
+
+A browser page may not wait. There `play` has already returned, the same steps happen in the
+callback that sees the driver stop, and the page then stops the workers.
+
 ## Cycles
 
 Two actors that can each wait for room at the other can stop each other for good. The edges that
 can fill must form a DAG. An edge that closes a cycle has a bound its ring cannot exceed, and the
 wiring says what the bound is.
+
+### The engine's cycles
+
+```text
+driver ──▶ events ──▶ application ──▶ commands ──▶ driver
+              └──────────▶ coordinator ◀──┘
+                            │  ▲   └──▶ driver
+                            ▼  │
+                          renderer
+```
+
+The engine is two mailboxes. *Events* hears the driver and *commands* hears the application.
+Both run `EngineCore`, which has no state. An application registered as a transducer lives in the
+events mailbox. Any other application is a port that hands back an event it has no room for.
+
+| Cycle | What keeps it moving |
+|---|---|
+| driver, events, application, commands, driver | The driver never waits for the engine. It keeps the events that do not fit, in order, and reads no more from the OS until they are gone. Meanwhile it goes on taking messages. |
+| driver, events, driver, when the application is in the mailbox | As above. The events mailbox sends the driver only pacing credit, which the driver has given out. |
+| driver, events, coordinator, driver | As above. The coordinator also has at most one window request and the frames it was lent on the way to the driver, so that ring cannot fill. |
+| application, events, application | Events and commands are separate mailboxes. An application waiting to send a command never waits for the mailbox that is waiting for the application. |
+| coordinator, renderer, coordinator | One frame at a time. The ring for finished frames holds eight. |
+
+What the driver keeps is short. While it holds anything it reads no OS events, so only its answers
+to messages can add to it, such as a paste. `tests/target_topology.rs` checks that the edges which
+can wait form a DAG.
+
+### The renderer's cycles
 
 The renderer has no such cycle. Requests, tickets and frames all travel towards whoever asked.
 One edge does point back: a drawn pass returns to the renderer to be used again. It never waits.
@@ -92,6 +134,6 @@ thread that calls them and use no other. Tests, tools and start-up call them. A 
 | Threads that a large bake borrows, and scoped threads that fill captured tables | The calling thread | Yes |
 | Glyphs baked inside the terminal's handler | Tiles filled by the bands that need them | |
 | A renderer thread, and a thread forwarding its replies | Mailboxes wired to the coordinator | Yes |
-| The engine's thread | A mailbox | |
+| The engine's thread, and the coordinator's own queue | Two mailboxes and one, on the shared queue | Yes |
 | The PTY parser's thread | A mailbox | |
 | The terminal's thread | A mailbox | |

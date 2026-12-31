@@ -9,10 +9,10 @@
   (Data). `RequestFrame` carries timing and a [FrameTarget](../display/messages.rs)
   combining logical and physical geometry with the pool generation.
 - [Engine messages](private.rs) connect engine, driver and coordinator. This
-  includes `EngineData`, `EngineControl`, `GreenReadyBundle`, producer handles,
-  scheduler construction and the display event queue sizes.
-- Registration consumes `UnregisteredEngineHandle`. Both paths send registration
-  before `CreateWindow` and return an `EngineHandle` only after both sends succeed.
+  includes `EngineData`, `EngineControl`, producer handles and
+  scheduler construction.
+- Registration consumes `UnregisteredEngineHandle`. Both paths start the
+  mailbox that hears the driver, ask for the window and return an `EngineHandle`.
 
 ## Never
 - Never infer target identity from width and height. A replacement pool can
@@ -24,18 +24,20 @@
 
 ## Contract
 - [Modules](mod.rs) are re-exported selectively at the [crate root](../lib.rs).
-  `register` takes an external `Application`. `register_transducer` takes an
-  `EngineEvent -> Option<Scene>` machine hosted on the engine thread.
-- [EngineHandler](../engine_troupe.rs) pairs inline output with the request’s
+  `register` takes a `PortTarget<EngineEvent>`, which hands back an event
+  it has no room for. `register_transducer` takes an
+  `EngineEvent -> Option<Scene>` machine that lives in the engine’s mailbox.
+- [The mailbox](../engine_node.rs) pairs inline output with the request’s
   target as `AppData::RenderFrame` or `Skipped`. External callers also have
   `RenderSurface`, which omits the generation. [EngineCore](../engine_core.rs)
   returns the pacing token for all three. `Skipped` submits no scene.
-- `AppManagement` carries configuration, window, clipboard and quit commands.
-  `Application::send` reports `RuntimeError`. `EngineHandle::send` returns the
+- `AppManagement` carries window, clipboard and quit commands.
+  `EngineHandle::send` returns the
   actor scheduler’s `SendError`.
 
 ## Enforced by
-[Lane tests](../../tests/application_send_tests.rs) check event dispatch.
+[Lane tests](../../tests/application_send_tests.rs) check event dispatch
+and refusal.
 [Core tests](../engine_core.rs) check skips and submissions. [Coordinator tests](../render_coordinator.rs)
 reject stale scenes even on same-size replacement.
 
