@@ -197,7 +197,7 @@ fn bytes_written_to_the_pty_are_read_back_from_the_childs_stdout() {
 }
 
 #[test]
-fn pty_child_acquires_controlling_terminal() {
+fn pty_child_is_given_the_pty_as_its_controlling_terminal() {
     // /dev/tty resolves only through the controlling terminal. The spawn
     // path acquires the ctty via setsid + first-tty-open (posix_spawn has no
     // TIOCSCTTY); if that dance broke, the redirect below would fail and
@@ -217,7 +217,7 @@ fn pty_child_acquires_controlling_terminal() {
 }
 
 #[test]
-fn pty_child_gets_default_sigpipe() {
+fn pty_child_has_the_default_sigpipe_disposition() {
     // Rust ignores SIGPIPE and ignored dispositions survive exec; the spawn
     // path must reset it or `foo | head`-style pipelines never terminate.
     // `yes` only exits here by dying of SIGPIPE when `head` closes the pipe.
@@ -275,7 +275,7 @@ fn pty_resize_returns_ok_for_a_running_child() {
 }
 
 #[test]
-fn pty_child_termination_on_drop() {
+fn pty_child_is_terminated_when_the_pty_is_dropped() {
     let config = PtyConfig {
         command_executable: "sleep",
         args: &["2"], // Arg for sleep is just the duration
@@ -287,7 +287,7 @@ fn pty_child_termination_on_drop() {
     let pty = match NixPty::spawn_with_config(&config) {
         Ok(p) => p,
         Err(e) => panic!(
-            "test_pty_child_termination_on_drop: Failed to spawn PTY: {:?}",
+            "pty_child_is_terminated_when_the_pty_is_dropped: Failed to spawn PTY: {:?}",
             e
         ),
     };
@@ -329,7 +329,7 @@ fn pty_child_termination_on_drop() {
         Err(e) => {
             // Other errors from kill check.
             panic!(
-                "test_pty_child_termination_on_drop: Error checking child process {}: {:?}",
+                "pty_child_is_terminated_when_the_pty_is_dropped: Error checking child process {}: {:?}",
                 child_pid, e
             );
         }
