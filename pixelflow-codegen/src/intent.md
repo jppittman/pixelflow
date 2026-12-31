@@ -6,18 +6,20 @@
 · [Lattice clients](../../pixelflow-core/src/lattice/backend/intent.md)
 
 ## Owns
-- [Backend](backend.rs) runs runtime optimization and restores the canonical argument order for clients of
-  `Backend::compile`. The native [row pipeline](pipeline.rs) and [AOT builder](aot.rs) use
-  [RowSearch](../../pixelflow-search/src/runtime.rs) and the same `linked` step.
-  AOT reuses the ordinary extraction across tiers. NEON can request a product for a width divisible
-  by two vectors. The native pipeline checks the selected reduction and memory guards before use.
+- [Row selection](schedule/rows.rs) uses [RowSearch](../../pixelflow-search/src/runtime.rs)
+  for native, browser and shader programs. Targets supply lane width, prices, retained call
+  conventions and legal packed projections. [Backend](backend.rs) restores canonical slots.
+  [AOT](aot.rs) can reuse an ordinary extraction across tiers. A winning mixed-width layout
+  keeps the exact schedule used to price it.
 - [Packed host execution](packed.rs) owns the plan and its scratch storage.
   The [row product](../../pixelflow-search/src/contraction/rows/panel.rs) also
   runs inside [incremental extraction](../../pixelflow-search/src/egraph/extract/incremental/product.rs).
   Keep host calibration here. The shared loop receives packed words and
   a compile-time join operation, with no dependency on a target ISA.
 - [Scheduling](schedule.rs) legalizes the term, chooses a collapse, legalizes reads and guards,
-  then runs `Lower → Nest → Own → Layout`. The [program](program/intent.md) records scopes and
+  then runs `Lower → BindArguments → Nest → Own → Layout → AttachProduct → JoinGuards → PriceCounters`.
+  [Product validation](schedule/product.rs) checks memory guards against the final scopes.
+  The [program](program/intent.md) records scopes and
   uses [guard paths](guards/intent.md) to place computations demanded by conditional arms.
 - [Selection](selection.rs) walks that schedule. [Native emission](emit/intent.md) builds a machine function
   for the [process ISA](isa/intent.md). [SIMD128](web/intent.md) builds a module with typed locals.
@@ -33,6 +35,8 @@
 
 ## Contract
 - [Typed passes](pass.rs) compose with `then`. A failed stage ends the chain.
+  Only the scheduler constructs `Ready`. Every `Select` consumes it. A raw guard layout
+  cannot enter selection. The same rule covers separately scheduled call definitions.
   Each implementation of `Selection` supplies its target operations to `Select`.
 - On x86-64 and AArch64, `emit` and `aot` select native implementations. On wasm32 they select
   [the executable adapter](web/executable.rs) and [Wasm linkage](web/aot.rs).

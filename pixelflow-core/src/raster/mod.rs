@@ -1,27 +1,69 @@
-//! Raster bands as messages on a run queue. The sender lends one synchronous
-//! pass; workers claim disjoint bands until the lattice is covered.
-extern crate std;
+//! A manifold drawn over a pitched plane: all of it, or any band of it.
+//!
+//! Nothing here starts a thread. [`Bands`] says how a plane divides into pieces that share no
+//! word, and whoever wants several threads gives each of them different bands.
 use crate::lattice::manifold::Manifold;
-use actor_scheduler::{
-    GreenSender, HandlerError, RunQueue, WorkerSpawner, green_channel,
-    mealy::{Flush, Inbox, Node, Transducer, Wiring},
-    spsc::{SpscReceiver, TryRecvError},
-};
-use alloc::vec::Vec;
-use std::{
-    ops::Range,
-    sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use crate::{IndexRange, PlaneRegion};
+use core::ops::Range;
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod native;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-pub use native::render;
+pub(crate) use native::PRODUCT_RATES;
+#[cfg(target_arch = "wasm32")]
+mod wasi;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use wasi::PRODUCT_RATES;
 
-use crate::{IndexRange, PlaneRegion};
+/// Where a plane's samples lie in memory.
+#[derive(Clone, Copy, Debug)]
+pub struct PitchedPlane {
+    /// Samples in a row.
+    pub width: usize,
+    /// Rows.
+    pub height: usize,
+    /// Words from the start of one row to the next. The ones past `width` are padding.
+    pub pitch: usize,
+}
+
+/// A division of a plane's words into bands. No two share a word, and together they cover every
+/// sample.
+#[derive(Clone, Copy, Debug)]
+pub struct Bands {
+    len: usize,
+    band: usize,
+}
+
+impl Bands {
+    /// Bands of `rows` whole rows, their padding included. The last may be shorter.
+    #[must_use]
+    pub fn of_rows(plane: PitchedPlane, rows: usize) -> Self {
+        Self {
+            len: plane
+                .pitch
+                .checked_mul(plane.height)
+                .expect("raster length overflow"),
+            band: plane
+                .pitch
+                .checked_mul(rows.min(plane.height))
+                .expect("raster band overflow")
+                .max(1),
+        }
+    }
+
+    /// How many there are.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.len.div_ceil(self.band)
+    }
+
+    /// The words of one band, or `None` past the last.
+    #[must_use]
+    pub fn words(&self, index: usize) -> Option<Range<usize>> {
+        let start = index.checked_mul(self.band)?;
+        (start < self.len).then(|| start..start.saturating_add(self.band).min(self.len))
+    }
+}
 
 /// A destination word determines the sample convention and store ABI.
 trait Sample: Send + Sized {
@@ -30,7 +72,7 @@ trait Sample: Send + Sized {
 
 impl Sample for f32 {
     fn write(program: &Manifold, range: IndexRange, out: &mut [Self], pitch: usize) {
-        // SAFETY: restore the worker's mode before returning the loan. Both
+        // SAFETY: restore the caller's mode afterwards. Both
         // destinations run under the same denormal mode, so one manifold
         // renders to the same values whichever word it lands in.
         let _guard = unsafe { crate::FastMathGuard::new() };
@@ -40,7 +82,7 @@ impl Sample for f32 {
 
 impl Sample for u32 {
     fn write(program: &Manifold, range: IndexRange, out: &mut [Self], pitch: usize) {
-        // SAFETY: restore the worker's mode before returning the loan.
+        // SAFETY: restore the caller's mode afterwards.
         let _guard = unsafe { crate::FastMathGuard::new() };
         program.collapse_int_rows(
             PlaneRegion::pixels(range.x0(), range.y0(), range.width(), range.rows()),
@@ -50,87 +92,87 @@ impl Sample for u32 {
     }
 }
 
-struct Raster<'a> {
+/// A program and the plane it is drawn over.
+pub struct Raster<'a> {
     program: &'a Manifold,
+    plane: PitchedPlane,
     origin: [usize; 2],
-    width: usize,
-    pitch: usize,
-    chunk: usize,
-}
-
-fn chunk([width, height]: [usize; 2], pitch: usize, band: usize) -> usize {
-    // A shallow dense plane can expose fewer bands than workers.
-    // Pitched planes keep whole rows so no claim starts in padding.
-    let wide = width == pitch && width >= 16 * Manifold::SPAN_WORDS && height <= band;
-    if height == 1 || wide {
-        Manifold::SPAN_WORDS
-    } else {
-        pitch
-            .checked_mul(band.min(height.max(1)))
-            .expect("raster band overflow")
-    }
-}
-
-// Single-worker dispatch always uses the complete extent. A pool also
-// needs these exact worker claims. Split spans can straddle a row seam.
-pub(crate) fn sample_regions(extent: [u32; 2]) -> Vec<[u32; 2]> {
-    assert!(!extent.contains(&0), "empty sample extent");
-    let [width, height] = extent.map(|n| n as usize);
-    let step = chunk([width, height], width, Manifold::DEFAULT_BAND_ROWS as usize);
-    if step < width {
-        return (0..=step.ilog2()).map(|i| [1 << i, 1]).collect();
-    }
-    let rows = step / width;
-    [rows, height % rows]
-        .into_iter()
-        .filter(|&h| h > 0 && h < height)
-        .map(|h| [extent[0], h as u32])
-        .collect()
 }
 
 impl<'a> Raster<'a> {
-    fn new(program: &'a Manifold, width: usize, pitch: usize, height: usize) -> Self {
-        let chunk = chunk([width, height], pitch, program.preferred_band_rows());
+    /// `program` sampled over the whole of `plane`, from the origin.
+    #[must_use]
+    pub fn new(program: &'a Manifold, plane: PitchedPlane) -> Self {
+        assert!(plane.pitch >= plane.width, "invalid pitched raster");
         Self {
             program,
+            plane,
             origin: [0, 0],
+        }
+    }
+
+    /// The bands this program is drawn in. The tables they share are full when
+    /// this returns, so no band waits for another.
+    #[must_use]
+    pub fn bands(&self) -> Bands {
+        self.program.tabulate_pixels();
+        let PitchedPlane {
             width,
+            height,
             pitch,
-            chunk,
+        } = self.plane;
+        let band_rows = self.program.preferred_band_rows();
+        // A shallow dense plane can have fewer bands than there are threads.
+        // Pitched planes keep whole rows so no band starts in padding.
+        let wide = width == pitch && width >= 16 * Manifold::SPAN_WORDS && height <= band_rows;
+        let rows = Bands::of_rows(self.plane, band_rows);
+        match height {
+            1 => Bands {
+                len: width,
+                band: Manifold::SPAN_WORDS,
+            },
+            _ if wide => Bands {
+                band: Manifold::SPAN_WORDS,
+                ..rows
+            },
+            _ => rows,
         }
     }
 
-    fn claims(&self, height: usize) -> usize {
-        self.len(height).div_ceil(self.chunk)
+    /// Draw packed pixels into `out`, which begins at word `start` of the plane. Padding is
+    /// never written.
+    pub fn pixels(&self, start: usize, out: &mut [u32]) {
+        self.fill(start, out);
     }
 
-    fn len(&self, height: usize) -> usize {
-        if height == 1 {
-            return self.width;
+    /// Rows of `range`, back to back.
+    fn dense(program: &'a Manifold, range: IndexRange) -> Self {
+        let plane = PitchedPlane {
+            width: range.width(),
+            height: range.rows(),
+            pitch: range.width(),
+        };
+        Self {
+            origin: [range.x0(), range.y0()],
+            ..Self::new(program, plane)
         }
-        self.pitch
-            .checked_mul(height)
-            .expect("raster length overflow")
-    }
-
-    fn dispatch<T: Sample>(&self, pool: &mut Rasterizers, output: &mut [T]) {
-        let len = self.len(output.len() / self.pitch);
-        pool.render(&mut output[..len], 1, self.chunk, |range, out| {
-            self.fill(range.start, out)
-        });
     }
 
     fn fill<T: Sample>(&self, mut start: usize, mut out: &mut [T]) {
         while !out.is_empty() {
-            let x = start % self.pitch;
-            let y = start / self.pitch;
-            let complete = if x == 0 { out.len() / self.pitch } else { 0 };
-            let count = if complete > 0 {
-                complete * self.pitch
+            let x = start % self.plane.pitch;
+            let y = start / self.plane.pitch;
+            let complete = if x == 0 {
+                out.len() / self.plane.pitch
             } else {
-                out.len().min(self.pitch - x)
+                0
             };
-            let count = if complete <= 1 && self.pitch == self.width {
+            let count = if complete > 0 {
+                complete * self.plane.pitch
+            } else {
+                out.len().min(self.plane.pitch - x)
+            };
+            let count = if complete <= 1 && self.plane.pitch == self.plane.width {
                 self.program.row_prefix(count)
             } else {
                 count
@@ -141,11 +183,11 @@ impl<'a> Raster<'a> {
                 IndexRange::new(
                     self.origin[0].checked_add(x).expect("raster X overflow"),
                     self.origin[1].checked_add(y).expect("raster Y overflow"),
-                    count.min(self.width - x),
+                    count.min(self.plane.width - x),
                     complete.max(1),
                 ),
                 region,
-                self.pitch,
+                self.plane.pitch,
             );
             start += count;
             out = rest;
@@ -153,291 +195,19 @@ impl<'a> Raster<'a> {
     }
 }
 
-/// Collapse one row from X = `start` on the calling thread, which need not
-/// have a raster pool.
+/// Collapse one row from X = `start`.
 pub(crate) fn row(program: &Manifold, start: usize, out: &mut [f32]) {
     let width = start.checked_add(out.len()).expect("raster X overflow");
-    Raster::new(program, width, width, 1).fill(start, out);
+    let plane = PitchedPlane {
+        width,
+        height: 1,
+        pitch: width,
+    };
+    Raster::new(program, plane).fill(start, out);
 }
 
 pub(crate) fn rasterize(program: &Manifold, range: IndexRange, out: &mut [f32]) {
-    let raster = Raster {
-        origin: [range.x0(), range.y0()],
-        ..Raster::new(program, range.width(), range.width(), range.rows())
-    };
-    host::dispatch(&raster, out);
-}
-
-#[cfg(target_arch = "wasm32")]
-mod wasi;
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-use native as host;
-#[cfg(target_arch = "wasm32")]
-use wasi as host;
-
-pub(crate) use host::PRODUCT_RATES;
-
-struct Pass<'a> {
-    next: AtomicUsize,
-    rows: usize,
-    band: usize,
-    draw: &'a (dyn Fn(Range<usize>) + Sync),
-}
-
-impl Pass<'_> {
-    /// Claim the next band, if any is left.
-    fn claim(&self) -> Option<Range<usize>> {
-        let i = self.next.fetch_add(1, Ordering::Relaxed);
-        if i >= self.rows.div_ceil(self.band) {
-            return None;
-        }
-        let start = i * self.band;
-        Some(start..start.saturating_add(self.band).min(self.rows))
-    }
-}
-
-#[derive(Default)]
-struct Progress {
-    pending: usize,
-    failed: bool,
-}
-
-#[derive(Default)]
-struct Fence {
-    progress: Mutex<Progress>,
-    done: Condvar,
-}
-
-struct Loan {
-    pass: *const (),
-    fence: Arc<Fence>,
-    finished: bool,
-}
-
-// SAFETY: the only constructor registers this non-cloneable loan under a
-// Join before publishing it. The shared Pass is Sync and the sender waits
-// for every Loan to drop, even when send or a draw panics.
-unsafe impl Send for Loan {}
-
-impl Drop for Loan {
-    fn drop(&mut self) {
-        let mut state = self
-            .fence
-            .progress
-            .lock()
-            .expect("raster completion poisoned");
-        state.failed |= !self.finished;
-        state.pending -= 1;
-        if state.pending == 0 {
-            self.fence.done.notify_one();
-        }
-    }
-}
-
-struct Join<'a> {
-    fence: &'a Arc<Fence>,
-    pass: &'a Pass<'a>,
-}
-impl Drop for Join<'_> {
-    fn drop(&mut self) {
-        let state = self
-            .fence
-            .progress
-            .lock()
-            .expect("raster completion poisoned");
-        let state = self
-            .fence
-            .done
-            .wait_while(state, |s| s.pending != 0)
-            .expect("raster completion poisoned");
-        let failed = state.failed;
-        drop(state);
-        if failed && !std::thread::panicking() {
-            panic!("rasterizer abandoned a frame loan");
-        }
-    }
-}
-
-/// One band of a pass on loan to the inbox that handed it out.
-struct Band {
-    pass: *const (),
-    rows: Range<usize>,
-}
-
-// SAFETY: as for `Loan`. A band is drawn before its inbox is asked for
-// another, so the loan it came from is still out.
-unsafe impl Send for Band {}
-
-/// The bands of whichever pass is on loan, shared with every other worker's
-/// inbox through the pass's counter. The loan goes back once none are left.
-struct Bands {
-    loans: SpscReceiver<Loan>,
-    loan: Option<Loan>,
-}
-
-impl Inbox for Bands {
-    type Item = Band;
-    fn take(&mut self) -> Result<Band, TryRecvError> {
-        loop {
-            let Some(mut loan) = self.loan.take() else {
-                self.loan = Some(self.loans.try_recv()?);
-                continue;
-            };
-            let pass = loan.pass;
-            // SAFETY: the Join surrounding the pass outlives the loan.
-            if let Some(rows) = unsafe { &*pass.cast::<Pass<'_>>() }.claim() {
-                self.loan = Some(loan);
-                return Ok(Band { pass, rows });
-            }
-            loan.finished = true;
-        }
-    }
-}
-
-/// Draws bands. It has no state, so the workers share one.
-struct Rasterizer;
-impl Transducer for Rasterizer {
-    type Input = Band;
-    type Output = ();
-    fn step(&mut self, band: Band) -> Result<(), HandlerError> {
-        // SAFETY: the band's loan is out until its inbox is asked for more.
-        (unsafe { &*band.pass.cast::<Pass<'_>>() }.draw)(band.rows);
-        Ok(())
-    }
-}
-
-struct Drawn;
-impl Wiring for Drawn {
-    type Out = ();
-    fn flush(&mut self, (): &mut ()) -> Flush {
-        Flush::Done
-    }
-}
-
-/// A single producer and the workers its bands run on. Dropping the producer
-/// closes their run queue. The host owns the execution resources.
-pub struct Rasterizers {
-    active: usize,
-    actors: Vec<GreenSender<Loan>>,
-    queue: RunQueue,
-    fence: Arc<Fence>,
-}
-
-impl Rasterizers {
-    /// Start persistent workers on the supplied platform host.
-    pub fn new(count: usize, host: impl WorkerSpawner) -> Self {
-        let mut pool = Self {
-            active: count,
-            actors: Vec::new(),
-            queue: RunQueue::new(count, host),
-            fence: Arc::default(),
-        };
-        pool.seat(count);
-        pool
-    }
-
-    fn resize(&mut self, count: usize, host: impl WorkerSpawner) {
-        assert!(count > 0);
-        self.active = count;
-        self.queue
-            .grow(count.saturating_sub(self.actors.len()), host);
-        self.seat(count);
-    }
-
-    /// Give every worker a mailbox to draw from.
-    fn seat(&mut self, count: usize) {
-        let queue = &self.queue;
-        self.actors.extend((self.actors.len()..count).map(|_| {
-            let place = queue.place();
-            let (tx, loans) = green_channel(2, place.waker());
-            place
-                .start(Node::new(Rasterizer, Bands { loans, loan: None }, Drawn))
-                .keep();
-            tx
-        }));
-    }
-    /// Number of workers available to the current pass.
-    #[must_use]
-    pub fn threads(&self) -> usize {
-        self.active
-    }
-
-    /// Number of independent tickets for a packed frame.
-    #[must_use]
-    pub fn pixel_claims(program: &Manifold, width: usize, pitch: usize, height: usize) -> usize {
-        Raster::new(program, width, pitch, height).claims(height)
-    }
-
-    /// Collapse a bound pixel manifold over disjoint pitched bands.
-    pub fn pixels(&mut self, program: &Manifold, pixels: &mut [u32], width: usize, pitch: usize) {
-        assert!(
-            pitch >= width && width > 0 && pixels.len().is_multiple_of(pitch),
-            "invalid pitched raster"
-        );
-        Raster::new(program, width, pitch, pixels.len() / pitch).dispatch(self, pixels);
-    }
-
-    /// Render one pitched output. Each callback receives exclusive rows,
-    /// including their padding. The kernel owns the logical width.
-    pub fn render<T: Send>(
-        &mut self,
-        pixels: &mut [T],
-        pitch: usize,
-        band: usize,
-        draw: impl Fn(Range<usize>, &mut [T]) + Sync,
-    ) {
-        assert!(
-            pitch > 0 && pixels.len().is_multiple_of(pitch),
-            "incomplete pitched rows"
-        );
-        let height = pixels.len() / pitch;
-        let address = pixels.as_mut_ptr().expose_provenance();
-        self.run(height, band, |rows| {
-            // SAFETY: the pass only lends disjoint whole rows of this slice
-            // and joins all loans before returning, including during unwind.
-            let words = unsafe {
-                std::slice::from_raw_parts_mut(
-                    std::ptr::with_exposed_provenance_mut::<T>(address).add(rows.start * pitch),
-                    rows.len() * pitch,
-                )
-            };
-            draw(rows, words);
-        });
-    }
-
-    /// Cover each row exactly once. All writes are published before return.
-    pub fn run(&mut self, rows: usize, band: usize, draw: impl Fn(Range<usize>) + Sync) {
-        assert!(band > 0 && rows <= isize::MAX as usize);
-        let pass = Pass {
-            next: AtomicUsize::new(0),
-            rows,
-            band,
-            draw: &draw,
-        };
-        let join = Join {
-            fence: &self.fence,
-            pass: &pass,
-        };
-        for actor in self.actors[..self.active].iter().take(rows.div_ceil(band)) {
-            let mut state = self
-                .fence
-                .progress
-                .lock()
-                .expect("raster completion poisoned");
-            if state.failed {
-                break;
-            }
-            state.pending += 1;
-            drop(state);
-            let loan = Loan {
-                pass: std::ptr::from_ref(join.pass).cast(),
-                fence: self.fence.clone(),
-                finished: false,
-            };
-            actor.send(loan).expect("rasterizer unavailable");
-        }
-        drop(join);
-    }
+    Raster::dense(program, range).fill(0, out);
 }
 
 #[cfg(test)]

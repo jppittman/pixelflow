@@ -1,10 +1,8 @@
 # Grandfathered platform-cfg-encapsulation violations -- see
-# check_cfg_encapsulation.py's module docstring. Regenerate with
+# check_cfg_encapsulation.py's module docstring. This list only shrinks:
+# fix one, then drop its line with
 # `python3 scripts/check_cfg_encapsulation.py --update-baseline`.
 # Format: <path>\t<cfg line>\t<item line>
-core-term/build.rs	#[cfg(not(target_os = "macos"))]	fn create_macos_app_bundle() {
-core-term/build.rs	#[cfg(target_os = "macos")]	fn create_macos_app_bundle() {
-core-term/build.rs	#[cfg(target_os = "macos")]	fn find_workspace_root(manifest_dir: &std::path::Path) -> std::path::PathBuf {
 core-term/src/io/traits.rs	#[cfg(unix)]	impl<T> EventSource for T where T: std::io::Read + std::os::unix::io::AsRawFd + Send {}
 core-term/src/io/traits.rs	#[cfg(unix)]	pub trait EventSource: std::io::Read + std::os::unix::io::AsRawFd + Send {}
 core-term/src/io/waker.rs	#[cfg(target_os = "linux")]	use crate::io::event::EpollFlags as EventFlags;
@@ -21,7 +19,6 @@ pixelflow-codegen/src/emit/executable.rs	#[cfg(unix)]	unsafe {
 pixelflow-codegen/src/emit/executable/unix.rs	#[cfg(all(target_os = "linux", target_arch = "aarch64"))]	fn sync_instruction_cache(ptr: *mut u8, len: usize) {
 pixelflow-codegen/src/emit/executable/unix.rs	#[cfg(all(target_os = "macos", target_arch = "aarch64"))]	fn sync_instruction_cache(ptr: *mut u8, len: usize) {
 pixelflow-codegen/src/emit/executable/unix.rs	#[cfg(not(target_arch = "aarch64"))]	fn sync_instruction_cache(_ptr: *mut u8, _len: usize) {}
-pixelflow-codegen/src/emit/mod.rs	#[cfg(target_arch = "x86_64")]	fn dwrt_of_gather_refuses_to_compile() {
 pixelflow-core/src/fastmath.rs	#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]	_phantom: (),
 pixelflow-core/src/fastmath.rs	#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]	{
 pixelflow-core/src/fastmath.rs	#[cfg(target_arch = "aarch64")]	const FPCR_FZ: u64 = 1 << 24;
@@ -36,19 +33,6 @@ pixelflow-core/src/fastmath.rs	#[cfg(target_arch = "x86_64")]	unsafe fn restore_
 pixelflow-core/src/fastmath.rs	#[cfg(target_arch = "x86_64")]	unsafe fn set_fp_fast_mode_x86() -> u32 {
 pixelflow-core/src/fastmath.rs	#[cfg(target_arch = "x86_64")]	unsafe {
 pixelflow-core/src/fastmath.rs	#[cfg(target_arch = "x86_64")]	{
-pixelflow-core/src/lattice/mod.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	fn bilinear_arena(
-pixelflow-core/src/lattice/mod.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	impl BilinearSampler {
-pixelflow-core/src/lattice/mod.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	impl DiscreteManifold {
-pixelflow-core/src/lattice/mod.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	pub fn bake(&self, kernel: &pixelflow_ir::Kernel) -> DiscreteManifold {
-pixelflow-core/src/lattice/mod.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	pub fn collapse(&self, manifold: &manifold::BoundManifold) -> DiscreteManifold {
-pixelflow-core/src/lattice/mod.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	pub fn eval_at(kernel: &pixelflow_ir::Kernel, x: f32, y: f32) -> f32 {
-pixelflow-core/src/lattice/mod.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	pub fn scanline(kernel: &pixelflow_ir::Kernel, width: usize, y0: usize) -> DiscreteManifold {
-pixelflow-core/src/lattice/mod.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	pub struct BilinearSampler {
-pixelflow-core/src/lib.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	pub use lattice::BilinearSampler;
-pixelflow-core/src/lib.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	pub use lattice::cell_grid::{
-pixelflow-core/src/lib.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	pub use lattice::manifold::{
-pixelflow-core/src/lib.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	pub use lattice::union::IndexRange;
-pixelflow-core/src/lib.rs	#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]	compile_error!(
 pixelflow-graphics/src/fonts/loader.rs	#[cfg(unix)]	fn mmap_source() {
 pixelflow-graphics/src/fonts/loader.rs	#[cfg(unix)]	impl Drop for MmapInner {
 pixelflow-graphics/src/fonts/loader.rs	#[cfg(unix)]	impl MmapInner {
@@ -65,30 +49,6 @@ pixelflow-graphics/src/fonts/loader.rs	#[cfg(windows)]	unsafe impl Send for Mmap
 pixelflow-graphics/src/fonts/loader.rs	#[cfg(windows)]	unsafe impl Sync for MmapInner {}
 pixelflow-graphics/src/render/color.rs	#[cfg(any(target_os = "linux", target_os = "macos"))]	pub type PlatformPixel = Bgra8;
 pixelflow-graphics/src/render/color.rs	#[cfg(not(any(target_os = "macos", target_os = "linux")))]	pub type PlatformPixel = Rgba8;
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	CellGrid(CellGridPackedFrame),
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	Packed(PackedFrame),
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	Self::CellGrid(_) => f.debug_tuple("Scene::CellGrid").finish(),
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	Self::CellGrid(grid) => {
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	Self::Packed(_) => f.debug_tuple("Scene::Packed").finish(),
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	Self::Packed(packed) => {
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	const STRIPE_ROWS: usize = 8;
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	fn claim<'a>(
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	fn packed_shifts_of<P: Pixel>(what: &str) -> [u32; 4] {
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	fn render_bands<P: Pixel + Send, M: DerefMut<Target = [P]>>(
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	fn worker_count(num_threads: usize, stripes: usize) -> usize {
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	impl From<CellGridPackedFrame> for Scene {
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	impl From<PackedFrame> for Scene {
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	pub fn compile_cell_grid_for<P: Pixel>(
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	pub fn compile_packed_for<P: Pixel>(color: &Rgba, frame: [u32; 2]) -> PackedManifold {
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	pub fn compile_platform_cell_grid(
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	pub fn compile_platform_packed(color: &Rgba, frame: [u32; 2]) -> PackedManifold {
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	pub fn constant_platform_scene(rgba: [f32; 4], frame: [u32; 2]) -> Scene {
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	pub fn constant_scene_for<P: Pixel>(rgba: [f32; 4], frame: [u32; 2]) -> Scene {
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	use crate::render::cell_grid::{CellGridPackedFrame, CellGridPackedManifold};
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	use crate::render::color::PlatformPixel;
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	use crate::render::packed::{PackedFrame, PackedManifold};
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	use crate::scene3d::Rgba;
-pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]	use pixelflow_core::{CellGridShape, FastMathGuard, IndexRange, PlaneRegion};
 pixelflow-pipeline/src/collapse_bench/mod.rs	#[cfg(target_os = "linux")]	{
 pixelflow-pipeline/src/jit_bench.rs	#[cfg(not(any(target_os = "macos", target_os = "linux")))]	pub(crate) fn nanos_now() -> u64 {
 pixelflow-pipeline/src/jit_bench.rs	#[cfg(not(target_os = "macos"))]	eprintln!(
@@ -99,15 +59,6 @@ pixelflow-pipeline/src/jit_bench.rs	#[cfg(target_os = "macos")]	struct MachTimeb
 pixelflow-pipeline/src/jit_bench.rs	#[cfg(target_os = "macos")]	unsafe extern "C" {
 pixelflow-pipeline/src/jit_bench.rs	#[cfg(target_os = "macos")]	unsafe extern "C" {
 pixelflow-pipeline/src/jit_bench.rs	#[cfg(target_os = "macos")]	{
-pixelflow-runtime/src/engine_troupe.rs	#[cfg(not(any(target_os = "macos", target_os = "linux")))]	let mut troupe = Self::new();
-pixelflow-runtime/src/engine_troupe.rs	#[cfg(not(any(target_os = "macos", target_os = "linux")))]	{
-pixelflow-runtime/src/engine_troupe.rs	#[cfg(target_os = "linux")]	let mut troupe = {
-pixelflow-runtime/src/engine_troupe.rs	#[cfg(target_os = "linux")]	{
-pixelflow-runtime/src/engine_troupe.rs	#[cfg(target_os = "macos")]	let mut troupe = {
-pixelflow-runtime/src/engine_troupe.rs	#[cfg(target_os = "macos")]	{
-pixelflow-runtime/src/lib.rs	#[cfg(all(use_web_display, target_arch = "wasm32"))]	pub fn pixelflow_dispatch_event(
-pixelflow-runtime/src/lib.rs	#[cfg(all(use_web_display, target_arch = "wasm32"))]	pub fn pixelflow_init_worker(
-pixelflow-runtime/src/lib.rs	#[cfg(all(use_web_display, target_arch = "wasm32"))]	use wasm_bindgen::prelude::*;
 pixelflow-runtime/src/platform/waker.rs	#[cfg(all(target_os = "macos", not(use_cocoa_display)))]	pub(crate) fn consume_wake_token() {}
 xtask/src/main.rs	#[cfg(not(target_arch = "x86_64"))]	{
 xtask/src/main.rs	#[cfg(target_arch = "x86_64")]	const ISA_LEVELS: &[IsaLevel] = &[

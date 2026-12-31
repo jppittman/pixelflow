@@ -21,7 +21,7 @@ pub struct CompileResult {
 }
 
 impl crate::jit_cache::Cpu {
-    // The web backend has its own optimizer and no native row witness.
+    // Web entries use independent rows and cannot reuse a native band witness.
     pub(crate) fn compile_band(
         &self,
         kernel: &pixelflow_ir::Kernel,
@@ -46,12 +46,8 @@ impl crate::jit_cache::Cpu {
     ) -> Result<CompileResult, CompileError> {
         let abi = &kernel.link_signature().expanded;
         use crate::backend::Backend;
-        let optimized = pixelflow_search::runtime::RowPricing {
-            lanes: self.row_lanes(),
-            model,
-        }
-        .optimize(kernel.term(), shape)
-        .map_err(CompileError::Optimization)?;
+        let optimized =
+            crate::schedule::Rows::independent(self.row_lanes(), model).extract(kernel, shape)?;
         let linked = crate::backend::linked(&optimized, abi);
         self.scheduled_emit(linked.0.term(linked.1), shape, model)
     }

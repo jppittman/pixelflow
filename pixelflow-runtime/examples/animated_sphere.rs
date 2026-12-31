@@ -15,16 +15,13 @@
 //! Resizing does recompile, because the camera's frame size is spent when the
 //! rays are built; that is once per resize, not once per frame.
 
-use actor_scheduler::Message;
+use actor_scheduler::{HandlerError, mealy::Transducer};
 use pixelflow_core::{Kernel, Uniform, UniformBlock};
 use pixelflow_graphics::render::packed::PackedManifold;
 use pixelflow_graphics::render::scene::{Scene, compile_platform_packed};
 use pixelflow_graphics::scene3d::{Plane, Ray, Rgba, Sphere, checker, sky};
-use pixelflow_runtime::api::private::EngineData;
-use pixelflow_runtime::api::public::{AppData, EngineEvent, EngineEventData};
-use pixelflow_runtime::{Application, EngineConfig, EngineTroupe, RuntimeError, WindowConfig};
-use std::sync::Arc;
-use std::sync::Mutex;
+use pixelflow_runtime::api::public::{EngineEvent, EngineEventData};
+use pixelflow_runtime::{EngineConfig, EngineTroupe, WindowConfig};
 use std::time::Instant;
 
 const WIDTH: u32 = 1920;
@@ -109,47 +106,28 @@ impl CompiledScene {
 /// at that timestamp and drawable size.
 struct AnimatedSphereApp {
     start: Instant,
-    /// Handle to send frames back to the engine. `Mutex` satisfies `Sync` for
-    /// `Arc<dyn Application + Send + Sync>`; only the engine actor thread
-    /// calls `send`, so there is no contention.
-    engine_handle: Mutex<pixelflow_runtime::api::private::EngineActorHandle>,
-    /// The compiled scene, behind the same kind of uncontended lock.
-    scene: Mutex<CompiledScene>,
+    scene: CompiledScene,
 }
 
-impl Application for AnimatedSphereApp {
-    fn send(&self, event: EngineEvent) -> Result<(), RuntimeError> {
-        match event {
-            // The engine is ready for a frame — this is the pull.
-            EngineEvent::Data(EngineEventData::RequestFrame {
-                timestamp, target, ..
-            }) => {
-                let t = timestamp.duration_since(self.start).as_secs_f32();
-                let (width, height) = (
-                    target.surface.physical.width(),
-                    target.surface.physical.height(),
-                );
-                let scene = self
-                    .scene
-                    .lock()
-                    .expect("scene lock poisoned")
-                    .at(width, height, t);
-                self.engine_handle
-                    .lock()
-                    .expect("engine handle lock poisoned")
-                    .send(Message::Data(EngineData::FromApp(AppData::RenderFrame {
-                        target,
-                        scene,
-                    })))
-                    .map_err(|e| RuntimeError::EventSendError(e.to_string()))?;
-            }
+impl Transducer for AnimatedSphereApp {
+    type Input = EngineEvent;
+    type Output = Option<Scene>;
 
-            EngineEvent::Control(ctrl) => {
-                log::debug!("App received Control event: {ctrl:?}");
-            }
-            _ => log::debug!("App received other event"),
-        }
-        Ok(())
+    fn step(&mut self, event: EngineEvent) -> Result<Option<Scene>, HandlerError> {
+        // The engine is ready for a frame — this is the pull.
+        let EngineEvent::Data(EngineEventData::RequestFrame {
+            timestamp, target, ..
+        }) = event
+        else {
+            log::debug!("App received {event:?}");
+            return Ok(None);
+        };
+        let t = timestamp.duration_since(self.start).as_secs_f32();
+        let (width, height) = (
+            target.surface.physical.width(),
+            target.surface.physical.height(),
+        );
+        Ok(Some(self.scene.at(width, height, t)))
     }
 }
 
@@ -174,19 +152,11 @@ fn main() -> anyhow::Result<()> {
     let unregistered_handle = troupe.engine_handle();
     let start = Instant::now();
 
-    // The raw handle must be obtained before registration: the app needs it
-    // to answer `RequestFrame`.
-    let engine_handle_for_app = troupe.raw_engine_handle();
-
     let compiled = Instant::now();
     let scene = CompiledScene::new(WIDTH, HEIGHT);
     println!("Compiled the scene once in {:?}", compiled.elapsed());
 
-    let app = AnimatedSphereApp {
-        start,
-        engine_handle: Mutex::new(engine_handle_for_app),
-        scene: Mutex::new(scene),
-    };
+    let app = AnimatedSphereApp { start, scene };
 
     use pixelflow_runtime::WindowDescriptor;
     use pixelflow_runtime::geometry::LogicalSize;
@@ -196,7 +166,7 @@ fn main() -> anyhow::Result<()> {
         resizable: true,
         ..Default::default()
     };
-    let _engine_handle = unregistered_handle.register(Arc::new(app), window)?;
+    let _engine_handle = unregistered_handle.register_transducer(app, window)?;
 
     println!("Running... (close window to exit)");
     troupe.play().map_err(|e| anyhow::anyhow!("{}", e))?;

@@ -26,6 +26,17 @@ and IR construction, then writes generated code and pixels to `sample.jit`
 and `sample.pixels`. Use the dist profile for the benchmark only. It enables
 fat LTO, one codegen unit, panic abort and symbol stripping.
 
+## Compiler diagnostics
+
+Use `--config=ci` to treat Rust warnings in workspace targets as errors. This applies to
+the WASI and Linux cross-builds as well as native tests. External dependencies retain
+their own lint policies.
+
+Saturation logging is opt-in. Add `--action_env=PIXELFLOW_SATURATION_TELEMETRY=-`
+to print expansion records on stderr. For a program built with telemetry support,
+set `PIXELFLOW_SATURATION_TELEMETRY` to a writable path to append JSONL records.
+An invalid destination is a hard error.
+
 ## Runtime and browser applications
 
 Build the runtime with `bazel build -c opt //pixelflow-runtime:pixelflow_runtime`. The graph
@@ -87,14 +98,16 @@ the pinned Node toolchain and uses the memory import declared by that binary.
 The web target stages a flat `web_dist` with the page, JavaScript runtime,
 layout, license and compressed Wasm. The package action uses Bash, gzip,
 awk and wc. Publishing and HTTP policy belong to the consumer.
-To migrate from `pixelflow_web`, keep its target name in `web` and register
-the soundtrack once alongside the other application programs.
+To migrate from the removed `pixelflow_web` rule, use `pixelflow_application`
+with the web target's existing name in `web` and the shared Rust entry in `crate_root`.
+Declare audio in `soundtrack` so both builds use the target's linked library.
 
 ### Linked scenes
 
-Build the scene in an exporter binary. Put the artwork and its immutable
-assets in that target's dependencies. The application depends on the
-generated Rust library and needs no copy of the artwork constructor.
+Each entry in `scenes` builds a `pixelflow_scene` library. To share one
+library between applications, declare it separately with its own exporter
+and add it to each application's `deps`. The exporter owns the artwork
+constructor and its immutable assets.
 
 ```starlark
 load("@pixelflow//:bazel/scene.bzl", "pixelflow_scene")
@@ -144,6 +157,18 @@ crate retains its library. Use `landmark::link()?` for an independent instance. 
 their original slots when binding each frame. Only the clock changes
 between frames in this example.
 
+For changing images or text, declare one `DiscreteParam` per plane and
+sample it in the field. Supply the parameters to `export_with_inputs`
+(or `scene_build::write_with_inputs`) in the order the application will use.
+At playback, `scene.bind_with_inputs(values, &planes)` takes one
+`Arc<Vec<f32>>` per parameter in that order. Each plane is row-major with
+the declared extent. Queued frames retain their snapshots, so a new label
+can replace its own plane while sharing the others. Changing the samples
+does not change the schedule. The source equivalent is
+`field.compile_with_inputs(&lattice, &params)`. See the
+[fixture](bazel/scene_export.rs) for a scene mixing two inputs, a captured
+texture, a clock and a scheduled reduction.
+
 For a family of scalar passes, give `scene_build::sample_library` one
 `scene_build::Samples` per variant. Declare the output fields, ordered
 parameters, ordered input tables and immutable assets at build time.
@@ -159,19 +184,21 @@ factors, the build stores those producers with their residual. On rebinding,
 each producer reuses its previous result when its own inputs match.
 Open discrete inputs still require direct rows. To supply another pass,
 use `Lattice::from_buffer(range, &mut samples).collapse(&bound_pass)`
-to draw into a row-major vector. Pass it to `input.snapshot(Arc::new(samples))`.
+to draw into a row-major vector. `range` is the pass's whole grid, the only
+shape the build stores code for. Pass it to `input.snapshot(Arc::new(samples))`.
 The binding owns those samples while consumers use them.
 
 For one known resolution use `Geometry::Fixed([960, 540])`. This captures
 the ordinary scene compiler's result and rejects any other resolution.
 
-Declare each program once in `pixelflow_application`.
 The [example application](bazel/linked_scene_app.rs) calls
-`pixelflow_runtime::application!(run)` once at crate scope. The platform
-supplies the entry point and calls the same `fn run()` on both builds. Bazel
-builds the scene for each consumer. No scene files need to be copied into
-the page or loaded by application JavaScript. Treat the generated Rust,
-tables and executable text as trusted outputs of one build.
+`pixelflow_runtime::application!(playback::run)` once at crate scope.
+[One declaration](BUILD.bazel) supplies both executables with the same
+crate root, features, assets and program dependencies. The platform
+supplies the entry point and calls the same `playback::run` on both builds.
+Bazel builds the libraries for each consumer. No scene files need to be
+copied into the page or loaded by application JavaScript. Treat the generated
+Rust, tables and executable text as trusted outputs of one build.
 
 Native builds use the local OS, architecture and CPU tier. Build locally
 on the deployment tier. A mismatch fails before execution.
@@ -190,10 +217,15 @@ before binding it. Scheduling the library again retains device support.
 Run `bazel test -c opt //:linked_scene_test //:linked_scene_web_test` to
 exercise the [same exporter](bazel/scene_export.rs) and
 [playback assertions](bazel/linked_scene_test.rs) on both targets.
+The assertions cover fixed and resizable scenes and a scalar pass with
+an open input table. They rebind the inputs, render retained frames and
+check that the compiler counters stay unchanged.
 The web test loads the compressed distribution through the browser host,
 starts the application with real WASI workers and verifies two animated frames.
-A separate recording bridge checks GPU calls. Build the same application
-as a native binary with `bazel build -c opt //:linked_scene_native`.
+A recording bridge checks pixel and fitted viewports, verifies that
+successful GPU presentation invokes no CPU kernels, then disables the
+device and checks the retained frames against expected pixels. It does
+not execute WGSL on a physical GPU. Build the same application as a native binary with `bazel build -c opt //:linked_scene_native`.
 
 ### Platform initialization
 

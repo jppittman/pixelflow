@@ -41,6 +41,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import baseline_ratchet as ratchet
+
 ROOT = Path(__file__).resolve().parent.parent
 
 INSTRUCTIONS = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "docs/MODULES.md", "pixelflow-graphics/README.md"]
@@ -358,6 +360,9 @@ def main() -> int:
     for doc, name in stale:
         failures.append(f"FAIL: scripts/{BASELINE.name} lists `{name}` for {doc}, which no longer fails; delete the line")
 
+    # The baseline only shrinks: a line the merge base does not have fails too.
+    grown = ratchet.report_growth(ROOT, BASELINE, "\t") if BASELINE.is_file() else 0
+
     if failures:
         print("\n".join(failures), file=sys.stderr)
         print(
@@ -365,6 +370,8 @@ def main() -> int:
             "The code is the source of truth; these documents teach it.",
             file=sys.stderr,
         )
+        return 1
+    if grown:
         return 1
     print(f"OK: {paths_checked} paths and {names_checked} names across {len(docs)} author documents resolve")
     return 0

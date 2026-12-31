@@ -163,7 +163,7 @@ let lattice = Lattice::frame(w, h);
 let mut program = lattice.compile_scene(&scene, [gain])?;
 
 let mut frame = Frame::<PlatformPixel>::new(w as u32, h as u32);
-program.bind([0.75]).render(&mut frame, num_threads);
+program.bind([0.75]).render(&mut frame);
 ```
 
 - `lattice` here is `Lattice::frame(w, h)` with `w, h: usize`; `Frame::new`

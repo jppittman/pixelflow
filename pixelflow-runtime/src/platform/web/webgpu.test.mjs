@@ -362,7 +362,7 @@ test("pf_wg_caps reports negotiated device capabilities into Wasm memory", async
     assert.deepEqual(Array.from(sentinel), [0xdeadbeef, 0xcafebabe]);
 });
 
-test("pf_wg_caps returns 0 gracefully when adapter is unavailable and pf_wg_link reports diagnostic", async t => {
+test("pf_wg_caps returns 0 gracefully when adapter is unavailable and pf_wg_link_v2 reports diagnostic", async t => {
     installWebGpuGlobals(t, {
         async requestAdapter() { return null; },
         getPreferredCanvasFormat() { return "rgba8unorm"; },
@@ -377,9 +377,47 @@ test("pf_wg_caps returns 0 gracefully when adapter is unavailable and pf_wg_link
     });
     assert.equal(await host.bridge.pf_wg_caps(64, 2), 0);
     const srcLen = writeCString(memory, 128, "// empty");
-    const handle = await host.bridge.pf_wg_link(1, 128, srcLen, 0, 0, 0, 512, 256);
+    const handle = await host.bridge.pf_wg_link_v2(1, 128, srcLen, 0, 0, 0, 512, 256);
     assert.equal(handle, 0);
     assert.match(readCString(memory, 512, 256), /WebGPU adapter unavailable/);
+});
+
+test("surface draws update only changed frame tables while keeping captures and the pipeline", async t => {
+    const {gpu, records} = mockWebGpu();
+    installWebGpuGlobals(t, gpu);
+    const memory = new WebAssembly.Memory({initial: 1, maximum: 1, shared: true});
+    const {bridge} = createWebGpuBridge({
+        width: 8, height: 4, getMemory: () => memory, browserInput: false,
+        fail(err) { throw err; },
+    });
+    const srcLen = writeCString(memory, 128, "// surface");
+    const msg = 512;
+    const captured = 1024, first = 1100, second = 1200, updates = 1300;
+    new Float32Array(memory.buffer, captured, 2).set([42, 43]);
+    new Float32Array(memory.buffer, first, 3).set([1, 2, 3]);
+    new Float32Array(memory.buffer, second, 1).set([4]);
+    const handle = await bridge.pf_wg_link_v2(KIND_SURFACE, 128, srcLen, captured, 2, 0, msg, 256, 4);
+    assert.ok(handle);
+    const draw = (...words) => {
+        new Uint32Array(memory.buffer, updates, words.length).set(words);
+        return bridge.pf_wg_render_v2(handle, 8, 4, 0, 0, 0, 0, msg, 256, updates, words.length / 3);
+    };
+    assert.equal(await draw(0, first, 3, 3, second, 1), 1);
+    const table = records.bindGroups[0].entries[1].resource.buffer;
+    const values = new Float32Array(table.data.buffer);
+    assert.deepEqual([...values], [42, 43, 1, 2, 3, 4]);
+    new Float32Array(memory.buffer, second, 1).set([5]);
+    assert.equal(await draw(3, second, 1), 1);
+    assert.equal(await draw(), 1);
+    assert.deepEqual([...values], [42, 43, 1, 2, 3, 5]);
+    assert.deepEqual(records.writes.map(w => [w.offset, w.byteLength]), [[0, 8], [8, 12], [20, 4], [20, 4]]);
+    assert.equal(records.bindGroups.length, 1);
+    assert.equal(records.bindGroupLayouts.length, 1);
+    assert.equal(await draw(3, first, 3), 0);
+    assert.match(readCString(memory, msg, 256), /invalid WebGPU frame table update/);
+    assert.equal(records.draws, 3);
+    bridge.pf_wg_release(handle);
+    assert.equal(table.destroyed, true);
 });
 
 test("pf_wg_caps reports a rejected device request to the caller", async t => {
@@ -426,7 +464,7 @@ test("fragment and compute pipelines bind uniform args with 16-byte vec4f paddin
     const msgPtr = 512;
 
     // Surface with uniform args (default): binding 0 is "uniform", binding 1 is "read-only-storage".
-    const surfHandle = await host.bridge.pf_wg_link(KIND_SURFACE, srcPtr, srcLen, 0, 0, 0, msgPtr, 256);
+    const surfHandle = await host.bridge.pf_wg_link_v2(KIND_SURFACE, srcPtr, srcLen, 0, 0, 0, msgPtr, 256);
     assert.equal(surfHandle, 1);
     assert.deepEqual(records.bindGroupLayouts[0].entries, [
         {binding: 0, visibility: GPU_SHADER_STAGE.FRAGMENT, buffer: {type: "uniform"}},
@@ -434,7 +472,7 @@ test("fragment and compute pipelines bind uniform args with 16-byte vec4f paddin
     ]);
 
     // Render with 0 args -> minimum 16-byte UNIFORM buffer.
-    assert.equal(await host.bridge.pf_wg_render(surfHandle, 8, 4, 0, 0, 0, 0, msgPtr, 256), 1);
+    assert.equal(await host.bridge.pf_wg_render_v2(surfHandle, 8, 4, 0, 0, 0, 0, msgPtr, 256), 1);
     let surfArgsBuf = records.bindGroups.at(-1).entries[0].resource.buffer;
     assert.equal(surfArgsBuf.size, 16);
     assert.equal(surfArgsBuf.usage, GPU_BUFFER_USAGE.UNIFORM | GPU_BUFFER_USAGE.COPY_DST);
@@ -444,7 +482,7 @@ test("fragment and compute pipelines bind uniform args with 16-byte vec4f paddin
     const inputFloats = new Float32Array([1.25, -2.5, 3.75, 4.0, 5.5]);
     new Float32Array(memory.buffer, argsPtr, inputFloats.length).set(inputFloats);
     assert.equal(
-        await host.bridge.pf_wg_render(surfHandle, 19, 11, argsPtr, inputFloats.length, 0, 0, msgPtr, 256),
+        await host.bridge.pf_wg_render_v2(surfHandle, 19, 11, argsPtr, inputFloats.length, 0, 0, msgPtr, 256),
         1,
     );
     assert.deepEqual([host.canvas().width, host.canvas().height], [19, 11]);
@@ -457,16 +495,16 @@ test("fragment and compute pipelines bind uniform args with 16-byte vec4f paddin
     );
 
     // Compute with uniform args allows planes + 2 <= 12 (i.e. 10 planes succeeds, 11 fails).
-    const compTenPlanes = await host.bridge.pf_wg_link(1, srcPtr, srcLen, 0, 0, 10, msgPtr, 256);
+    const compTenPlanes = await host.bridge.pf_wg_link_v2(1, srcPtr, srcLen, 0, 0, 10, msgPtr, 256);
     assert.equal(compTenPlanes, 2);
     assert.equal(records.bindGroupLayouts[1].entries[1].buffer.type, "uniform");
-    const compElevenPlanes = await host.bridge.pf_wg_link(1, srcPtr, srcLen, 0, 0, 11, msgPtr, 256);
+    const compElevenPlanes = await host.bridge.pf_wg_link_v2(1, srcPtr, srcLen, 0, 0, 11, msgPtr, 256);
     assert.equal(compElevenPlanes, 0);
     assert.match(readCString(memory, msgPtr, 256), /too many WebGPU plane bindings/);
 
     // Compute with storage args fallback (KIND_ARGS_STORAGE): binding 1 is read-only-storage,
     // consuming one extra storage slot (10 planes exceeds limit 12 because 10 + 3 = 13 > 12).
-    const compStorageFail = await host.bridge.pf_wg_link(
+    const compStorageFail = await host.bridge.pf_wg_link_v2(
         1 | KIND_ARGS_STORAGE,
         srcPtr,
         srcLen,
@@ -477,7 +515,7 @@ test("fragment and compute pipelines bind uniform args with 16-byte vec4f paddin
         256,
     );
     assert.equal(compStorageFail, 0);
-    const compStorageOk = await host.bridge.pf_wg_link(
+    const compStorageOk = await host.bridge.pf_wg_link_v2(
         1 | KIND_ARGS_STORAGE,
         srcPtr,
         srcLen,
@@ -491,7 +529,7 @@ test("fragment and compute pipelines bind uniform args with 16-byte vec4f paddin
     assert.equal(records.bindGroupLayouts[2].entries[1].buffer.type, "read-only-storage");
 
     // Submit 2D dispatch on uniform compute pipeline (0 planes) and storage fallback pipeline.
-    const compUniform = await host.bridge.pf_wg_link(1, srcPtr, srcLen, 0, 0, 0, msgPtr, 256);
+    const compUniform = await host.bridge.pf_wg_link_v2(1, srcPtr, srcLen, 0, 0, 0, msgPtr, 256);
     assert.equal(compUniform, 4);
     const cmdPtr = 2048;
     const outPtr = 4096;
@@ -511,7 +549,7 @@ test("fragment and compute pipelines bind uniform args with 16-byte vec4f paddin
     assert.equal(readback[0], ((120 << 16) | 17) >>> 0);
 
     // Storage fallback compute pipeline uses GPUBufferUsage.STORAGE for args.
-    const compStorageZeroPlanes = await host.bridge.pf_wg_link(
+    const compStorageZeroPlanes = await host.bridge.pf_wg_link_v2(
         1 | KIND_ARGS_STORAGE,
         srcPtr,
         srcLen,
@@ -581,8 +619,8 @@ test("steady-state 1080p render and submit loops have zero MAP_READ, bindGroup, 
     const planePtr = outPtr + frameBytes + 4096;
     new Float32Array(memory.buffer, planePtr, 16).fill(3.5);
 
-    const surfHandle = await host.bridge.pf_wg_link(KIND_SURFACE, srcPtr, srcLen, tablePtr, 8, 0, msgPtr, 256);
-    const compHandle = await host.bridge.pf_wg_link(1, srcPtr, srcLen, tablePtr, 8, 1, msgPtr, 256);
+    const surfHandle = await host.bridge.pf_wg_link_v2(KIND_SURFACE, srcPtr, srcLen, tablePtr, 8, 0, msgPtr, 256);
+    const compHandle = await host.bridge.pf_wg_link_v2(1, srcPtr, srcLen, tablePtr, 8, 1, msgPtr, 256);
     assert.ok(surfHandle > 0 && compHandle > 0);
 
     // Command: [handle, cols, rows, outBytes, argsPtr, argsLen, inputsLen=1, planePtr, planeLen]
@@ -591,7 +629,7 @@ test("steady-state 1080p render and submit loops have zero MAP_READ, bindGroup, 
     ]);
 
     // Warmup iteration for both render readback and compute submit.
-    assert.equal(await host.bridge.pf_wg_render(surfHandle, width, height, argsPtr, 4, outPtr, frameBytes, msgPtr, 256), 1);
+    assert.equal(await host.bridge.pf_wg_render_v2(surfHandle, width, height, argsPtr, 4, outPtr, frameBytes, msgPtr, 256), 1);
     assert.equal(await host.bridge.pf_wg_submit(cmdPtr, 9, outPtr, frameBytes, msgPtr, 256), 1);
 
     const mapReadBuffers = () => records.buffers.filter(b => (b.usage & GPU_BUFFER_USAGE.MAP_READ) !== 0);
@@ -604,7 +642,7 @@ test("steady-state 1080p render and submit loops have zero MAP_READ, bindGroup, 
     // 60 steady-state 1080p pulls.
     for (let i = 0; i < 60; i++) {
         assert.equal(await host.bridge.pf_wg_submit(cmdPtr, 9, outPtr, frameBytes, msgPtr, 256), 1);
-        assert.equal(await host.bridge.pf_wg_render(surfHandle, width, height, argsPtr, 4, outPtr, frameBytes, msgPtr, 256), 1);
+        assert.equal(await host.bridge.pf_wg_render_v2(surfHandle, width, height, argsPtr, 4, outPtr, frameBytes, msgPtr, 256), 1);
     }
 
     assert.equal(mapReadBuffers().length - warmupMapReadCount, 0);
@@ -628,7 +666,7 @@ test("steady-state 1080p render and submit loops have zero MAP_READ, bindGroup, 
     const sentinel = new Uint8Array(memory.buffer, smallOutPtr, smallBytes + 16);
     sentinel.fill(0xaa);
     assert.equal(
-        await host.bridge.pf_wg_render(surfHandle, smallW, smallH, argsPtr, 4, smallOutPtr, smallBytes, msgPtr, 256),
+        await host.bridge.pf_wg_render_v2(surfHandle, smallW, smallH, argsPtr, 4, smallOutPtr, smallBytes, msgPtr, 256),
         1,
     );
     assert.deepEqual(staging.mappedRanges.at(-1), {offset: 0, len: smallBytesPerRow * smallH});
@@ -673,9 +711,9 @@ test("bind group cache invalidates when args, input, output, or chained buffers 
     const cmdPtr = 4096;
     const outPtr = 8192;
 
-    const pA = await host.bridge.pf_wg_link(1, srcPtr, srcLen, 0, 0, 0, msgPtr, 256);
-    const pB = await host.bridge.pf_wg_link(1, srcPtr, srcLen, 0, 0, 0, msgPtr, 256);
-    const pConsumer = await host.bridge.pf_wg_link(1, srcPtr, srcLen, 0, 0, 1, msgPtr, 256);
+    const pA = await host.bridge.pf_wg_link_v2(1, srcPtr, srcLen, 0, 0, 0, msgPtr, 256);
+    const pB = await host.bridge.pf_wg_link_v2(1, srcPtr, srcLen, 0, 0, 0, msgPtr, 256);
+    const pConsumer = await host.bridge.pf_wg_link_v2(1, srcPtr, srcLen, 0, 0, 1, msgPtr, 256);
 
     // 1. Initial submit with host plane input -> 1 bindGroup.
     new Uint32Array(memory.buffer, cmdPtr, 9).set([
@@ -770,8 +808,8 @@ test("SharedArrayBuffer uploads fall back to reusable non-shared scratch when wr
     const cmdPtr = 4096;
     const outPtr = 8192;
 
-    // 1. pf_wg_link table upload hits TypeError once, logs warning once, remembers fallback mode, and succeeds via scratch.
-    const handle = await host.bridge.pf_wg_link(1, srcPtr, srcLen, tablePtr, 4, 1, msgPtr, 256);
+    // 1. pf_wg_link_v2 table upload hits TypeError once, logs warning once, remembers fallback mode, and succeeds via scratch.
+    const handle = await host.bridge.pf_wg_link_v2(1, srcPtr, srcLen, tablePtr, 4, 1, msgPtr, 256);
     assert.equal(handle, 1);
     assert.equal(records.writeAttempts.filter(w => w.shared).length, 1);
     assert.equal(warnings.length, 1);
@@ -840,8 +878,8 @@ test("staging buffer grows cleanly, preserves mapAsync errors, and cleans up on 
     const cmdPtr = 2048;
     const outPtr = 4096;
 
-    const h1 = await host.bridge.pf_wg_link(1, srcPtr, srcLen, 0, 0, 0, msgPtr, 256);
-    const h2 = await host.bridge.pf_wg_link(1, srcPtr, srcLen, 0, 0, 0, msgPtr, 256);
+    const h1 = await host.bridge.pf_wg_link_v2(1, srcPtr, srcLen, 0, 0, 0, msgPtr, 256);
+    const h2 = await host.bridge.pf_wg_link_v2(1, srcPtr, srcLen, 0, 0, 0, msgPtr, 256);
     const mapReadBuffers = () => records.buffers.filter(b => (b.usage & GPU_BUFFER_USAGE.MAP_READ) !== 0);
 
     // 1. Initial 64-byte staging buffer.
@@ -875,7 +913,7 @@ test("staging buffer grows cleanly, preserves mapAsync errors, and cleans up on 
     assert.equal(secondStaging.destroyed, true);
 
     // 5. Re-linking after full release allocates a fresh staging buffer, which device.lost destroys.
-    const h3 = await host.bridge.pf_wg_link(1, srcPtr, srcLen, 0, 0, 0, msgPtr, 256);
+    const h3 = await host.bridge.pf_wg_link_v2(1, srcPtr, srcLen, 0, 0, 0, msgPtr, 256);
     new Uint32Array(memory.buffer, cmdPtr, 7).set([h3, 1, 1, 64, argsPtr, 0, 0]);
     assert.equal(await host.bridge.pf_wg_submit(cmdPtr, 7, outPtr, 64, msgPtr, 256), 1);
     const thirdStaging = mapReadBuffers()[2];

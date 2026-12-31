@@ -84,7 +84,7 @@ fn main() {
     let mut frame = Frame::<PlatformPixel>::new(W, H);
     for i in 0..60 {
         // Values in the order the uniforms were named above.
-        program.bind([i as f32 / 60.0, 100.0 + i as f32]).render(&mut frame, 1);
+        program.bind([i as f32 / 60.0, 100.0 + i as f32]).render(&mut frame);
     }
 }
 ```
@@ -360,7 +360,7 @@ let program = compile_platform_packed(&color, [W, H]);
 let mut block = program.block();
 PetalsNArgs { n: 24 }.write_into(&mut block).expect("the block is this program's own");
 let scene = Scene::Packed(program.frame_with(&block));
-scene.render(&mut frame, 1);
+scene.render(&mut frame);
 ```
 
 Limits of this route, all measured or read from the engine:

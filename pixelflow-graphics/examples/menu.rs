@@ -101,7 +101,7 @@ fn main() {
     }
     block.set(volume, requested).expect("volume binding");
     let mut frame = Frame::<Rgba8>::new(960, 480);
-    Scene::Packed(program.frame_with(&block)).render(&mut frame, 2);
+    Scene::Packed(program.frame_with(&block)).render(&mut frame);
     png::write_png(&path, 960, 480, frame.as_bytes());
     println!("wrote {path} with Ward focused and volume set to {requested:.3}");
 }

@@ -2,8 +2,8 @@ use crate::platform::{linux::LinuxOps, waker::X11Waker};
 use std::sync::{Arc, OnceLock};
 
 /// The one waker of a process's engine, on its way from the troupe that rings it to the platform
-/// that targets it at its window. They are built in two places (`troupe`, then the driver
-/// actor's constructor), and this is the hand-off between them.
+/// that targets it at its window. They are built in two places (`EngineTroupe::with_config`,
+/// then `play`), and this is the hand-off between them.
 struct WakerHandoff(OnceLock<X11Waker>);
 
 impl WakerHandoff {
@@ -44,7 +44,7 @@ pub(crate) fn ops() -> LinuxOps {
     LinuxOps::new(ENGINE_WAKER.take()).expect("create Linux platform")
 }
 
-pub(super) fn waker() -> Arc<X11Waker> {
+pub(crate) fn waker() -> Arc<X11Waker> {
     Arc::new(ENGINE_WAKER.make())
 }
 

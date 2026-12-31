@@ -127,7 +127,8 @@ impl super::Object {
             source,
             r#"
 use pixelflow_codegen::linker::{{resident::{{Entry, Image}}, StaticUnitDesc}};
-unsafe fn link_image() -> Result<Image, pixelflow_codegen::linker::LinkerError> {{
+fn link_image() -> Result<Image, pixelflow_codegen::linker::LinkerError> {{
+    // SAFETY: the exporter generated SLOT and ENTRIES together with the layout.
     unsafe {{ Image::link(SLOT, ENTRIES) }}
 }}
 static ENTRIES: &[Entry] = &["#

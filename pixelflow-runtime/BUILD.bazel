@@ -16,6 +16,7 @@ filegroup(
 
 _DISPLAY_RUSTC_FLAGS = [
     "--check-cfg=cfg(test)",
+    '--check-cfg=cfg(feature,values("audio","default","metal"))',
     "--check-cfg=cfg(use_cocoa_display)",
     "--check-cfg=cfg(use_x11_display)",
     "--check-cfg=cfg(use_web_display)",
@@ -188,6 +189,7 @@ rust_binary(
     tags = ["example"],
     visibility = ["//visibility:public"],
     deps = [
+        "//actor-scheduler:actor_scheduler",
         "//pixelflow-core:pixelflow_core",
         "//pixelflow-graphics:pixelflow_graphics",
     ],
@@ -201,6 +203,7 @@ rust_binary(
     tags = ["example"],
     visibility = ["//visibility:public"],
     deps = [
+        "//actor-scheduler:actor_scheduler",
         "//pixelflow-core:pixelflow_core",
         "//pixelflow-graphics:pixelflow_graphics",
     ],
@@ -214,6 +217,7 @@ rust_binary(
     tags = ["example"],
     visibility = ["//visibility:public"],
     deps = [
+        "//actor-scheduler:actor_scheduler",
         "//pixelflow-core:pixelflow_core",
         "//pixelflow-graphics:pixelflow_graphics",
     ],

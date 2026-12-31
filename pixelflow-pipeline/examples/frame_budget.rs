@@ -13,8 +13,8 @@
 //! [`GlyphAtlas`] at the cell height (density 1.0, 128 slots, ASCII warmed),
 //! a cell buffer of ten floats per cell (`u0 v0 fg rgba bg rgba`),
 //! `compile_platform_cell_grid` for the shape, `params` for the metric,
-//! `frame` into a [`Scene::CellGrid`], and [`Scene::render`] into a
-//! `Frame::<PlatformPixel>` with `threads` workers.
+//! `frame` into a [`Scene::CellGrid`], and the renderer mailbox drawing a
+//! `Frame::<PlatformPixel>` with `threads` threads.
 //!
 //! **Frame mode** prints one TSV row per configuration, columns
 //! `isa cores path grid cell threads workers content median_ms p90_ms min_ms
@@ -22,27 +22,21 @@
 //!
 //! - `grid` is `COLSxROWS` and `cell` is `WIDTHxHEIGHT` in device pixels. The
 //!   frame is the grid and nothing else, so `grid × cell` is its size.
-//! - `workers` restates `render_bands`' arithmetic
-//!   (`pixelflow-graphics/src/render/scene.rs`, `worker_count`) so the row
-//!   says how many threads actually ran. A `threads` larger than `cores`
+//! - `workers` restates the renderer's arithmetic
+//!   (`pixelflow-graphics/src/render/renderer/actor.rs`) so the row says how
+//!   many helpers a frame was given. A `threads` larger than `cores`
 //!   prints `skipped` in the measurement columns rather than silently running
 //!   fewer.
 //! - `median_ms`, `p90_ms` and `min_ms` are over [`TIMED_RENDERS`] renders,
-//!   each an `Instant` around one `Scene::render` after [`WARMUP_RENDERS`]
+//!   each an `Instant` around one request and its answer after [`WARMUP_RENDERS`]
 //!   untimed ones. The warm-ups compile the lazily compiled stripe shapes
 //!   (`manifold.rs`, `Codes::with`) so no compile lands in a timed render, and
 //!   the run refuses to go on if one did: `jit_cache::entry_count()` must be
 //!   the same before and after the timed renders. The median of an even count
 //!   is the mean of the middle two; `p90` is the nearest rank.
 //! - `allocs_per_frame` is the median over the timed renders of heap
-//!   allocations during `Scene::render` alone, counted by a global allocator
-//!   across every thread. It is not zero, and the header's `spawn_control`
-//!   lines say where it goes: `worker_count` calls `available_parallelism()`
-//!   once per render (on Linux it reads the cgroup quota from files, which
-//!   allocates), and `render_bands` spawns its workers with
-//!   `std::thread::scope` (a spawn allocates). The control is the same call
-//!   and the same `workers` count of no-op scoped spawns, so `allocs_per_frame`
-//!   minus both is the render path's own. The cell `Vec` of the fill is
+//!   allocations during that round trip, counted by a global allocator
+//!   across every thread. The cell `Vec` of the fill is
 //!   today's per-frame debt, built untimed and reported by `fill_us`, not
 //!   here; the `Arc::new` around it is built by [`Face::scene`] and is in
 //!   neither column.
@@ -78,7 +72,7 @@
 //! `min(render_threads, cores)` as in production. Each step prints `face_ms`
 //! (the face build: `GlyphAtlas::new` + warm ASCII), `program_ms`
 //! (`compile_platform_cell_grid`), their sum `build_ms`, `first_frame_ms` (the
-//! first `Scene::render`, lazily compiled stripe shapes included) and the
+//! first request and its answer, lazily compiled stripe shapes included) and the
 //! `jit_cache::entry_count()` delta the step added. The frame mode and zoom
 //! mode are separate processes so neither warms the other's JIT or optimizer
 //! caches.
@@ -105,14 +99,17 @@ use std::collections::BTreeSet;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
+use actor_scheduler::{Message, RunQueue, Seat};
 use pixelflow_codegen::fnv1a64;
 use pixelflow_core::{CELL_STRIDE, CellGridMetrics, CellGridShape};
 use pixelflow_graphics::fonts::{Font, GlyphAtlas, loop_blinn};
 use pixelflow_graphics::render::Frame;
 use pixelflow_graphics::render::cell_grid::{CellGridPackedManifold, CellGridPackedParams};
 use pixelflow_graphics::render::color::PlatformPixel;
+use pixelflow_graphics::render::renderer::{self, RenderRequest, RenderResponse, RendererHandle};
 use pixelflow_graphics::render::scene::{Scene, compile_platform_cell_grid};
 
 struct Counting;
@@ -141,9 +138,9 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// Heap allocations `f` makes on any thread. Threads `f` spawns see the flag
-/// through the spawn and are joined before it returns, so relaxed accesses
-/// suffice; it is not reentrant, and nothing here runs two at once.
+/// Heap allocations made on any thread while `f` runs. Whoever draws for `f`
+/// sees the flag through the request it is sent, so relaxed accesses suffice;
+/// it is not reentrant, and nothing here runs two at once.
 fn allocations_during(f: impl FnOnce()) -> usize {
     ALLOCATIONS.store(0, Ordering::Relaxed);
     COUNTING.store(true, Ordering::Relaxed);
@@ -194,15 +191,13 @@ const STRIPE_ROWS: u32 = 8;
 /// one cell still has a one-cell grid.
 const MIN_GRID_DIMENSION: u32 = 1;
 /// `PerformanceConfig::default().render_threads`
-/// (`pixelflow-runtime/src/config.rs`). The renderer clamps it to the cores
-/// (`worker_count`), so production draws on `min(this, cores)`.
+/// (`pixelflow-runtime/src/config.rs`). The renderer clamps it to the cores,
+/// so production draws on `min(this, cores)`.
 const PRODUCTION_RENDER_THREADS: usize = 12;
 
 const WARMUP_RENDERS: usize = 10;
 const TIMED_RENDERS: usize = 60;
 const FILL_SAMPLES: usize = 60;
-/// Runs of the spawn control, after one untimed; their median is printed.
-const SPAWN_CONTROL_SAMPLES: usize = 9;
 const MS_PER_SECOND: f64 = 1e3;
 const US_PER_SECOND: f64 = 1e6;
 /// The nearest-rank percentile `p90_ms` reports, as a fraction of the samples.
@@ -431,8 +426,7 @@ fn cores() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
-/// How many workers `render_bands` actually spawns for `threads` over a frame
-/// `frame_h` rows tall (`scene.rs`, `worker_count`).
+/// How many helpers the renderer gives a frame `frame_h` rows tall.
 fn workers(threads: usize, frame_h: u32) -> usize {
     let stripes = frame_h.div_ceil(STRIPE_ROWS).max(1) as usize;
     threads.clamp(1, cores()).min(stripes)
@@ -688,7 +682,7 @@ impl<'a> Face<'a> {
         Scene::CellGrid(compiled.program.frame(
             &compiled.params,
             Arc::new(cells),
-            self.atlas.buffer(),
+            self.atlas.table(),
         ))
     }
 }
@@ -715,6 +709,36 @@ fn p90(sorted: &[f64]) -> f64 {
     sorted[(sorted.len() * P90_NUMERATOR).div_ceil(P90_DENOMINATOR) - 1]
 }
 
+/// A renderer and the thread that waits for it.
+struct Studio {
+    renderer: RendererHandle<PlatformPixel>,
+    frames: Receiver<RenderResponse<PlatformPixel>>,
+    _seat: Seat,
+}
+
+impl Studio {
+    fn new(threads: usize) -> Self {
+        let (reply, frames) = std::sync::mpsc::channel();
+        let (renderer, _seat) = renderer::start(RunQueue::shared(), threads, reply);
+        Self {
+            renderer,
+            frames,
+            _seat,
+        }
+    }
+
+    fn draw(&self, scene: &Scene, frame: Frame<PlatformPixel>) -> Frame<PlatformPixel> {
+        let request = RenderRequest {
+            scene: scene.clone(),
+            frame,
+            meta: (),
+        };
+        let sent = self.renderer.send(Message::Data(request));
+        sent.expect("the renderer is running");
+        self.frames.recv().expect("the frame comes back").frame
+    }
+}
+
 /// What [`render_samples`] measured for one scene at one thread count.
 struct Measured {
     median_ms: f64,
@@ -723,11 +747,13 @@ struct Measured {
     allocs_per_frame: usize,
 }
 
-/// `Scene::render` into `frame`, [`WARMUP_RENDERS`] untimed and then
-/// [`TIMED_RENDERS`] timed.
-fn render_samples(scene: &Scene, frame: &mut Frame<PlatformPixel>, threads: usize) -> Measured {
+/// `scene` drawn into `frame` by a renderer, [`WARMUP_RENDERS`] times untimed
+/// and then [`TIMED_RENDERS`] timed.
+fn render_samples(scene: &Scene, [w, h]: [u32; 2], threads: usize) -> Measured {
+    let mut frame = Frame::<PlatformPixel>::new(w, h);
+    let studio = Studio::new(threads);
     for _ in 0..WARMUP_RENDERS {
-        scene.render(frame, threads);
+        frame = studio.draw(scene, frame);
     }
     assert!(
         frame.data.iter().any(|px| *px != frame.data[0]),
@@ -738,7 +764,9 @@ fn render_samples(scene: &Scene, frame: &mut Frame<PlatformPixel>, threads: usiz
     let entries_before = pixelflow_codegen::jit_cache::entry_count();
     for _ in 0..TIMED_RENDERS {
         let started = Instant::now();
-        let counted = allocations_during(|| scene.render(frame, threads));
+        let mut drawn = None;
+        let counted = allocations_during(|| drawn = Some(studio.draw(scene, frame)));
+        frame = drawn.expect("the frame comes back");
         times.push(seconds_since(started) * MS_PER_SECOND);
         allocs.push(counted);
     }
@@ -838,65 +866,6 @@ fn print_cmap(mapped: &[char]) {
     );
 }
 
-/// Allocations of `workers` no-op scoped spawns: the thread machinery
-/// `render_bands` pays before it draws a stripe. The median of
-/// [`SPAWN_CONTROL_SAMPLES`] runs after one untimed.
-fn spawn_allocations(workers: usize) -> usize {
-    let run = || {
-        allocations_during(|| {
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| {});
-                }
-            });
-        })
-    };
-    run();
-    let mut samples: Vec<usize> = (0..SPAWN_CONTROL_SAMPLES).map(|_| run()).collect();
-    samples.sort_unstable();
-    samples[samples.len() / 2]
-}
-
-/// Allocations of one `std::thread::available_parallelism()`, which
-/// `worker_count` calls on every render. On Linux it reads the cgroup quota
-/// from files each time, and a file read allocates.
-fn parallelism_allocations() -> usize {
-    allocations_during(|| drop(std::hint::black_box(std::thread::available_parallelism())))
-}
-
-/// The `spawn_control` header lines for the worker counts a matrix will run:
-/// what `render_bands` allocates for its threads before any stripe is drawn.
-fn print_spawn_control(worker_counts: &BTreeSet<usize>) {
-    println!(
-        "# spawn_control: allocations of that many no-op std::thread::scope spawns, plus one \
-         available_parallelism() call (worker_count's, once per render); allocs_per_frame minus \
-         their sum is the render path's own"
-    );
-    println!(
-        "# spawn_control available_parallelism {}",
-        parallelism_allocations()
-    );
-    for &count in worker_counts {
-        println!(
-            "# spawn_control workers={count} {}",
-            spawn_allocations(count)
-        );
-    }
-}
-
-/// Every worker count a frame row will run on, skipped rows excepted.
-fn matrix_workers(grids: &[GridSize], heights: &[u32], thread_counts: &[usize]) -> BTreeSet<usize> {
-    let mut counts = BTreeSet::new();
-    for grid in grids {
-        for &height in heights {
-            for &threads in thread_counts.iter().filter(|&&t| t <= cores()) {
-                counts.insert(workers(threads, grid.rows * height));
-            }
-        }
-    }
-    counts
-}
-
 fn frame_mode(font: &Font, font_path: &str, font_bytes: &[u8]) {
     let grids = list_knob(GRID_VAR, &DEFAULT_GRIDS, GridSize::parse);
     let heights = list_knob(CELL_HEIGHT_VAR, &DEFAULT_CELL_HEIGHTS, parse_height);
@@ -915,7 +884,6 @@ fn frame_mode(font: &Font, font_path: &str, font_bytes: &[u8]) {
     for (counts, &height) in counts.iter().zip(&heights) {
         print_piece_counts(counts, height);
     }
-    print_spawn_control(&matrix_workers(&grids, &heights, &thread_counts));
     if contents.contains(&Content::Typical) {
         for &grid in &grids {
             let inked = layout(Content::Typical, grid, ' ')
@@ -958,7 +926,6 @@ fn frame_mode(font: &Font, font_path: &str, font_bytes: &[u8]) {
             eprintln!("# compiling {} cells of {}", grid.label(), cell.label());
             let view = Viewport::tight(grid, cell);
             let compiled = face.compile(view);
-            let mut frame = Frame::<PlatformPixel>::new(view.frame_px[0], view.frame_px[1]);
             for &content in &contents {
                 let chars = layout(content, grid, counts.heaviest);
                 let fill = fill_us(&mut face, &chars, grid);
@@ -976,7 +943,7 @@ fn frame_mode(font: &Font, font_path: &str, font_bytes: &[u8]) {
                         println!("{key}\tskipped\tskipped\tskipped\tskipped\tskipped");
                         continue;
                     }
-                    let m = render_samples(&scene, &mut frame, threads);
+                    let m = render_samples(&scene, view.frame_px, threads);
                     println!(
                         "{key}\t{:.3}\t{:.3}\t{:.3}\t{}\t{fill:.1}",
                         m.median_ms, m.p90_ms, m.min_ms, m.allocs_per_frame
@@ -1015,9 +982,10 @@ impl ZoomRun<'_> {
         let chars = layout(Content::Dense, view.grid, ' ');
         let cells = face.fill(&chars, view.grid);
         let scene = face.scene(&compiled, cells);
-        let mut frame = Frame::<PlatformPixel>::new(view.frame_px[0], view.frame_px[1]);
+        let frame = Frame::<PlatformPixel>::new(view.frame_px[0], view.frame_px[1]);
+        let studio = Studio::new(self.threads);
         let started = Instant::now();
-        scene.render(&mut frame, self.threads);
+        drop(studio.draw(&scene, frame));
         let first_frame_ms = seconds_since(started) * MS_PER_SECOND;
 
         let entries = pixelflow_codegen::jit_cache::entry_count();

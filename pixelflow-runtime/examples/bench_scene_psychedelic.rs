@@ -16,9 +16,11 @@
 
 use std::time::Instant;
 
+use actor_scheduler::{Message, RunQueue};
 use pixelflow_core::{Kernel, Uniform};
 use pixelflow_graphics::render::Frame;
 use pixelflow_graphics::render::color::Rgba8;
+use pixelflow_graphics::render::renderer::{self, RenderRequest};
 use pixelflow_graphics::render::scene::{Scene, compile_packed_for};
 use pixelflow_graphics::scene3d::Rgba;
 
@@ -84,14 +86,26 @@ fn packed_scene() -> Scene {
 /// Median ns/pixel over `runs` frames, after `warm` warm-up frames.
 fn time_ns_per_px(scene: &Scene, threads: usize, warm: usize, runs: usize) -> f64 {
     let mut frame = Frame::<Rgba8>::new(WIDTH as u32, HEIGHT as u32);
+    let (reply, frames) = std::sync::mpsc::channel();
+    let (renderer, _seat) = renderer::start(RunQueue::shared(), threads, reply);
+    let draw = |frame| {
+        let request = RenderRequest {
+            scene: scene.clone(),
+            frame,
+            meta: (),
+        };
+        let sent = renderer.send(Message::Data(request));
+        sent.expect("the renderer is running");
+        frames.recv().expect("the frame comes back").frame
+    };
     for _ in 0..warm {
-        scene.render(&mut frame, threads);
+        frame = draw(frame);
         std::hint::black_box(&frame.data[0]);
     }
     let mut samples = Vec::with_capacity(runs);
     for _ in 0..runs {
         let t = Instant::now();
-        scene.render(&mut frame, threads);
+        frame = draw(frame);
         samples.push(t.elapsed().as_nanos());
         std::hint::black_box(&frame.data[0]);
     }

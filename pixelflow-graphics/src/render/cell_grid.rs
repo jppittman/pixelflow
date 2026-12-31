@@ -10,14 +10,19 @@
 //! [`CellGridPackedManifold`] accepts a uniform block. Both compile the same
 //! channel expressions and paint the complement of the covered index range.
 //!
+//! A coverage atlas can be a [`TileTable`], whose tiles are computed when they
+//! are first drawn. [`CellGridPackedFrame::collapse_rows`] computes those its
+//! rows sample before it draws them, so every way of drawing a frame does.
+//!
 //! The terminal's text grid is the production caller; sprite grids and
 //! tile-based scenes are the same primitive.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use pixelflow_core::lattice::cell_grid::fill_tiles;
 use pixelflow_core::{
     CellGridInputs, CellGridKernels, CellGridMetrics, CellGridShape, CellGridSlots, IndexRange,
-    PlaneRegion, UniformBlock,
+    PlaneRegion, TileTable, UniformBlock,
 };
 
 use crate::render::packed::{PackedFrame, PackedManifold, pack_scalar};
@@ -35,17 +40,64 @@ struct Specialization {
     metrics: CellGridMetrics,
     grid: [u32; 2],
     packed: PackedManifold,
+    tiled: Tiled,
     inputs: CellGridInputs,
     border: u32,
 }
 
-/// The two tables a frame samples. Either has the other's type, so each is
-/// named where it is bound.
+/// The two tables a frame samples.
 pub struct CellGridTables {
     /// Per-cell glyph and color data, row by row.
     pub cells: Arc<Vec<f32>>,
-    /// The glyph atlas.
-    pub atlas: Arc<Vec<f32>>,
+    /// The coverage atlas.
+    pub atlas: CellAtlas,
+}
+
+/// The coverage a grid samples.
+#[derive(Clone)]
+pub enum CellAtlas {
+    /// Row-major texels.
+    Texels(Arc<Vec<f32>>),
+    /// Tiles, which the frame computes when it first draws them.
+    Tiles(Arc<TileTable>),
+}
+
+impl From<Arc<Vec<f32>>> for CellAtlas {
+    fn from(texels: Arc<Vec<f32>>) -> Self {
+        Self::Texels(texels)
+    }
+}
+
+impl From<Arc<TileTable>> for CellAtlas {
+    fn from(tiles: Arc<TileTable>) -> Self {
+        Self::Tiles(tiles)
+    }
+}
+
+/// A program reading the tile table that the last frame did, so that binding
+/// the table allocates only when it is another one.
+#[derive(Default)]
+struct Tiled(Mutex<Option<(Arc<TileTable>, PackedManifold)>>);
+
+impl Tiled {
+    /// `frame` of the program that `bind` makes for `table`.
+    fn frame(
+        &self,
+        table: Arc<TileTable>,
+        bind: impl FnOnce(Arc<TileTable>) -> PackedManifold,
+        frame: impl FnOnce(&PackedManifold) -> PackedFrame,
+    ) -> PackedFrame {
+        let mut last = self.0.lock().expect("tile binding poisoned");
+        let current = last.take().filter(|(at, _)| Arc::ptr_eq(at, &table));
+        let (_, program) =
+            last.insert(current.unwrap_or_else(|| (Arc::clone(&table), bind(table))));
+        frame(program)
+    }
+}
+
+/// Pixel rows per row of cells.
+fn cell_px(metrics: &CellGridMetrics) -> f32 {
+    metrics.cell_h * metrics.scale
 }
 
 impl CellGridView {
@@ -87,6 +139,7 @@ impl CellGridView {
                     shape,
                     metrics,
                     packed,
+                    tiled: Tiled::default(),
                     inputs: kernels.inputs,
                     border,
                     grid,
@@ -94,13 +147,22 @@ impl CellGridView {
             }
         };
         view.border = border;
+        let cells = view.inputs.cells.snapshot(tables.cells);
+        let frame = match tables.atlas {
+            CellAtlas::Texels(texels) => view
+                .packed
+                .frame_for(&[cells, view.inputs.atlas.snapshot(texels)]),
+            CellAtlas::Tiles(table) => view.tiled.frame(
+                table,
+                |table| view.packed.with_tiles(view.inputs.atlas, table),
+                |program| program.frame_for(&[cells]),
+            ),
+        };
         CellGridPackedFrame {
-            frame: view.packed.frame_for(&[
-                view.inputs.cells.snapshot(tables.cells),
-                view.inputs.atlas.snapshot(tables.atlas),
-            ]),
+            frame,
             grid: view.grid,
             border,
+            cell_px: cell_px(&metrics),
         }
     }
 }
@@ -120,6 +182,7 @@ pub struct CellGridPackedManifold {
     /// data, and a program is not recompiled to change its background.
     border: u32,
     packed: PackedManifold,
+    tiled: Tiled,
 }
 
 /// One metric, laid out for one packed program: the argument values its
@@ -131,6 +194,7 @@ pub struct CellGridPackedManifold {
 pub struct CellGridPackedParams {
     block: UniformBlock,
     grid: [u32; 2],
+    cell_px: f32,
 }
 
 impl CellGridPackedParams {
@@ -172,6 +236,7 @@ impl CellGridPackedManifold {
             slots,
             border: pack_scalar(default_bg, shifts),
             packed,
+            tiled: Tiled::default(),
         }
     }
 
@@ -203,13 +268,14 @@ impl CellGridPackedManifold {
         CellGridPackedParams {
             block,
             grid: self.shape.grid_extent(metrics),
+            cell_px: cell_px(metrics),
         }
     }
 
     /// Bind one frame's data. `cells` is `CELL_STRIDE` `f32`s per cell,
-    /// row-major; `atlas` is the coverage atlas, row-major texels. Both are
-    /// `Arc`s so a frame in flight keeps its data alive while the caller
-    /// prepares the next one.
+    /// row-major; `atlas` is the coverage atlas, row-major texels or a
+    /// [`TileTable`]. Both are `Arc`s so a frame in flight keeps its data
+    /// alive while the caller prepares the next one.
     ///
     /// `params` holds the metrics, which have no value of their own, and goes
     /// through [`PackedManifold::frame_with`]: the plain `bind` refuses a
@@ -224,18 +290,24 @@ impl CellGridPackedManifold {
         &self,
         params: &CellGridPackedParams,
         cells: Arc<Vec<f32>>,
-        atlas: Arc<Vec<f32>>,
+        atlas: impl Into<CellAtlas>,
     ) -> CellGridPackedFrame {
-        CellGridPackedFrame {
-            frame: self.packed.frame_with_inputs(
-                &[
-                    self.inputs.cells.snapshot(cells),
-                    self.inputs.atlas.snapshot(atlas),
-                ],
-                &params.block,
+        let cells = self.inputs.cells.snapshot(cells);
+        let frame = match atlas.into() {
+            CellAtlas::Texels(texels) => self
+                .packed
+                .frame_with_inputs(&[cells, self.inputs.atlas.snapshot(texels)], &params.block),
+            CellAtlas::Tiles(table) => self.tiled.frame(
+                table,
+                |table| self.packed.with_tiles(self.inputs.atlas, table),
+                |program| program.frame_with_inputs(&[cells], &params.block),
             ),
+        };
+        CellGridPackedFrame {
+            frame,
             grid: params.grid,
             border: self.border,
+            cell_px: params.cell_px,
         }
     }
 }
@@ -257,6 +329,8 @@ pub struct CellGridPackedFrame {
     /// stack, once per frame.
     grid: [u32; 2],
     border: u32,
+    /// Pixel rows per row of cells.
+    cell_px: f32,
 }
 
 impl CellGridPackedFrame {
@@ -287,10 +361,14 @@ impl CellGridPackedFrame {
     /// over `band ∩ grid_range()`; the rest of the band is painted with the
     /// border word.
     ///
+    /// Tiles of the atlas that these rows sample and nobody has computed are
+    /// computed here first, on this thread.
+    ///
     /// # Panics
     ///
     /// Panics if the band starts at a column other than 0, its width is zero,
-    /// `stride` is less than it, or `out` cannot hold the band.
+    /// `stride` is less than it, or `out` cannot hold the band. Panics if a
+    /// cell names a tile outside a [`TileTable`].
     pub fn collapse_rows(&self, band: IndexRange, out: &mut [u32], stride: usize) {
         assert_eq!(
             band.x0(),
@@ -299,6 +377,7 @@ impl CellGridPackedFrame {
         );
         let claim = self.grid_range().intersect(&band);
         if !claim.is_empty() {
+            fill_tiles(self.frame.manifold(), claim, self.cell_px);
             self.frame.collapse_rows(
                 PlaneRegion::rows(claim.width(), claim.y0(), claim.rows()),
                 out,
@@ -315,6 +394,7 @@ mod tests {
     use crate::render::Pixel;
     use crate::render::color::Rgba8;
     use crate::render::packed::packed_kernel;
+    use crate::render::renderer::tests::drawn_by;
     use pixelflow_core::{CellGridFrame, CellGridProgram};
     use pixelflow_ir::arena::BufferIdentity;
     use pixelflow_ir::{ExprArena, ExprId};
@@ -496,7 +576,7 @@ mod tests {
             border,
             CellGridTables {
                 cells: cells.clone(),
-                atlas: atlas.clone(),
+                atlas: atlas.clone().into(),
             },
         );
         assert_eq!(fixed.band_rows(), 4);
@@ -508,8 +588,8 @@ mod tests {
         );
         let scene = Scene::CellGrid(fixed);
         for workers in [1, 3, 12] {
-            let mut pixels = Frame::<PlatformPixel>::new(11, 23);
-            scene.render(&mut pixels, workers);
+            let pixels = Frame::<PlatformPixel>::new(11, 23);
+            let mut pixels = drawn_by(workers, &scene, pixels);
             assert_eq!(pixels.as_u32_slice_mut(), expected.as_slice());
         }
     }
@@ -532,7 +612,7 @@ mod tests {
                 border,
                 CellGridTables {
                     cells: cells.clone(),
-                    atlas: atlas.clone(),
+                    atlas: atlas.clone().into(),
                 },
             );
             let program = &view.current.as_ref().unwrap().packed;

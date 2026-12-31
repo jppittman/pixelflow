@@ -578,6 +578,10 @@ impl<B: X86> IsaBackend for B {
     );
     const POOL_REACH: u64 = i32::MAX as u64 / 4;
 
+    fn load_batch(b: &mut Builder<Self>, base: Value<Pointer>, index: Value<Integer>) -> B::Held {
+        B::param_lane(load_indexed(b, base, index).name())
+    }
+
     fn lane(b: &mut Builder<Self>, op: LaneOp<B::Held>) -> Result<B::Held, CompileError> {
         B::lane(b, op)
     }
@@ -1187,6 +1191,14 @@ pub(super) fn load_contiguous<B: X86>(
     index: Value<Vector>,
 ) -> Value<Vector> {
     let index = emit(b, |dst| Inst::Cvtt { dst, src: index });
+    load_indexed(b, base, index)
+}
+
+fn load_indexed<B: X86>(
+    b: &mut Builder<B>,
+    base: Value<Pointer>,
+    index: Value<Integer>,
+) -> Value<Vector> {
     emit(b, |dst| Inst::LoadBatchIndexed { dst, base, index })
 }
 

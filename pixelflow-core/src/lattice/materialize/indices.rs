@@ -434,7 +434,7 @@ impl Tables {
             return Vec::new();
         }
         // SAFETY: gate comparisons and producers must see the same
-        // subnormal inputs as raster workers. Restore the binding thread's
+        // subnormal inputs as the threads that draw. Restore the binding thread's
         // floating-point mode before returning the immutable snapshot.
         let _guard = unsafe { crate::FastMathGuard::new() };
         let trace = *TRACE;

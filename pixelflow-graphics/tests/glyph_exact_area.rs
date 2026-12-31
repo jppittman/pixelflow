@@ -243,7 +243,7 @@ fn tiles<'f>(font: &'f Font, size: usize) -> Box<dyn FnMut(char) -> Vec<f64> + '
     let mut atlas = GlyphAtlas::new(size as f32, 1.0, 128);
     assert_eq!(atlas.tile_px(), size, "a tile is one texel per pixel");
     atlas.warm(font, ' '..='~');
-    let buffer = atlas.buffer();
+    let buffer = atlas.table().samples();
     Box::new(move |ch| {
         let (u, v) = atlas.uv(font, ch);
         let (u, v) = (u as usize, v as usize);

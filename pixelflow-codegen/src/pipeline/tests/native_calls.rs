@@ -1,5 +1,5 @@
 //! Native row calls, including their search and binding contracts.
-use super::super::{batch_machine, compile_term};
+use super::super::compile_term;
 use crate::{
     aot, emit,
     isa::{self, Isa},
@@ -235,14 +235,11 @@ fn batch_calls_preserve_inputs_lanes_and_the_caller() {
     let r = arena.splice_term(caller.term());
     let (arena, r) = arena.relink(r, flat.buffers(), flat.uniforms());
     let target = Isa::Neon.guaranteed();
-    let (image, _) = batch_machine(
-        super::super::RowEmitter {
-            target,
-            model: target.search_model(),
-        },
-        arena.term(r),
-        shape,
-    )
+    let (image, _) = super::super::RowEmitter {
+        target,
+        model: target.search_model(),
+    }
+    .machine(arena.term(r), shape.into(), None)
     .unwrap();
     assert!(instruction_words(&image.code).any(|word| word >> 26 == 0b100101));
     if isa::detect() != Isa::Neon {

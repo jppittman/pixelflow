@@ -6,11 +6,13 @@
 //! 3. Compile a scene and send it
 //! 4. Run the event loop
 
+use actor_scheduler::{TrySendError, mealy::PortTarget};
 use pixelflow_core::Kernel;
 use pixelflow_graphics::render::scene::{Scene, compile_platform_packed};
 use pixelflow_graphics::scene3d::{Plane, Ray, Rgba, Sphere, checker, sky};
-use pixelflow_runtime::{EngineConfig, EngineTroupe, WindowConfig, api::public::AppData};
-use std::sync::Arc;
+use pixelflow_runtime::{
+    EngineConfig, EngineEvent, EngineTroupe, WindowConfig, api::public::AppData,
+};
 
 const W: u32 = 1920;
 const H: u32 = 1080;
@@ -60,11 +62,8 @@ fn main() -> anyhow::Result<()> {
 
     /// The window shows one still frame, so the app has nothing to answer.
     struct DummyApp;
-    impl pixelflow_runtime::Application for DummyApp {
-        fn send(
-            &self,
-            _event: pixelflow_runtime::EngineEvent,
-        ) -> Result<(), pixelflow_runtime::RuntimeError> {
+    impl PortTarget<EngineEvent> for DummyApp {
+        fn try_deliver(&self, _event: EngineEvent) -> Result<(), TrySendError<EngineEvent>> {
             Ok(())
         }
     }
@@ -77,7 +76,7 @@ fn main() -> anyhow::Result<()> {
         resizable: false,
         ..Default::default()
     };
-    let engine_handle = unregistered_handle.register(Arc::new(DummyApp), window)?;
+    let engine_handle = unregistered_handle.register(DummyApp, window)?;
 
     use actor_scheduler::Message;
     use pixelflow_runtime::api::private::EngineData;

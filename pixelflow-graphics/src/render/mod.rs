@@ -5,7 +5,6 @@ pub mod frame;
 pub mod packed;
 pub mod pixel;
 pub mod psychedelic;
-pub use pixelflow_core::raster;
 pub mod renderer;
 pub mod scene;
 

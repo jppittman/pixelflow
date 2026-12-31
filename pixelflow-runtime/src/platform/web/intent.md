@@ -8,15 +8,14 @@ callbacks and WASI workers sharing one memory.
   callback dispatch and worker creation. [Session](session.rs) exports the
   Rust side of dispatch, refresh, Tab interest and the
   audio sinks waiting for a context.
-  [Launch](../../engine_troupe/launch/browser.rs) connects renderer completion
-  directly to the coordinator.
+  [Launch](../../engine_troupe/launch/browser.rs) starts the run queue’s workers.
 - [openRuntime](runtime.js) owns page resources, canvas presentation and
   animation callbacks. [Shared memory](shared.js), [thread startup](thread.js),
   [WASI imports](wasi.js) (including the `jit.supports_relaxed_simd`
   `WebAssembly.validate` capability probe) and [callback instances](callback.js)
   host compiled code. [DOM input](input.js) feeds [event translation](events.rs).
-- [PlatformMemory](mod.rs) carries CPU pixels, a persistent [raster team](../../../../pixelflow-core/src/raster/intent.md)
-  and a WebGPU surface. The driver uses one frame and returns it after
+- [PlatformMemory](mod.rs) carries CPU pixels and a WebGPU surface, and knows which
+  holds the picture. The driver uses one frame and returns it after
   presentation. [The audio worklet](worklet.js) pulls an independent
   [prepared scene](../../audio/backend/intent.md) at the context’s rate.
 
@@ -29,14 +28,19 @@ callbacks and WASI workers sharing one memory.
   arithmetic lowering and program semantics. Keep browser APIs in the host.
 
 ## Contract
-[RenderTarget](mod.rs) validates thread count and packed shifts for CPU
-`Scene::Packed` and `Scene::CellGrid`, or calls the bound `WebGpu` program
-on its surface. [Display](../../display/intent.md) owns request credit and
+[RenderTarget](mod.rs) draws a `WebGpu` program on the surface, and gives a linked
+`Scene::Packed` a chance to [present directly](../../../../pixelflow-graphics/src/render/contract/archive/surface/intent.md).
+Both wait for the principal, so the [renderer](../../../../pixelflow-graphics/src/render/renderer/intent.md)
+does them on a thread of its own. If the page has no device, that thread draws the first linked
+frame with its SIMD program. Later ones, like all other scenes, are drawn on the run queue.
+When the main driver finishes, [the host](shared.js) reports the exit and stops the
+remaining workers without waiting, since the run queue’s never return.
+[Display](../../display/intent.md) owns request credit and
 generation. [Foldlight](../../../examples/foldlight/web/intent.md) uses the
 ordinary `EngineTroupe` and [scene contract](../../../../pixelflow-graphics/src/render/intent.md).
 
 ## Enforced by
-[Input tests](input.test.mjs), [WASI tests](wasi.test.mjs), [WebGPU host tests](webgpu.test.mjs),
+[Startup and exit tests](init.test.mjs), [input tests](input.test.mjs), [WASI tests](wasi.test.mjs), [WebGPU host tests](webgpu.test.mjs),
 [browser checks](../../../../scripts/foldlight-tabs.mjs) and [offline audio](../../../examples/foldlight/web/verify.js)
 exercise distinct host boundaries. [Build packaging](build.sh) targets threaded WASI.
   [The Bazel rule](../../../../bazel/app.bzl) compiles the threaded cdylib and

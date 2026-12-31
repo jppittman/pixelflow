@@ -11,7 +11,6 @@ pixelflow-codegen/src/emit/aarch64.rs alu arguments
 pixelflow-codegen/src/emit/aarch64.rs reach arguments
 pixelflow-codegen/src/emit/aarch64.rs repeat arguments
 pixelflow-codegen/src/emit/aarch64.rs store arguments
-pixelflow-codegen/src/emit/mod.rs machine arguments
 pixelflow-codegen/src/emit/mod.rs repeat arguments
 pixelflow-codegen/src/emit/mod.rs store arguments
 pixelflow-codegen/src/emit/regalloc/local.rs plan_carries arguments
@@ -95,12 +94,6 @@ pixelflow-core/src/lattice/quotient/action.rs field like
 pixelflow-core/src/lattice/union.rs new arguments
 pixelflow-core/src/lattice/union.rs new like
 pixelflow-core/src/lattice/union.rs paint_complement arguments
-pixelflow-core/src/raster/mod.rs new arguments
-pixelflow-core/src/raster/mod.rs new like
-pixelflow-core/src/raster/mod.rs pixel_claims arguments
-pixelflow-core/src/raster/mod.rs pixel_claims like
-pixelflow-core/src/raster/mod.rs pixels arguments
-pixelflow-core/src/raster/mod.rs render arguments
 pixelflow-core/src/raster/mod.rs write arguments
 pixelflow-core/src/raster/mod.rs write arguments
 pixelflow-core/src/raster/mod.rs write arguments
@@ -148,7 +141,6 @@ pixelflow-graphics/src/render/pixel.rs from_rgba like
 pixelflow-graphics/src/render/pixel.rs from_rgba like
 pixelflow-graphics/src/render/psychedelic.rs channel arguments
 pixelflow-graphics/src/render/psychedelic.rs channel like
-pixelflow-graphics/src/render/scene.rs render_bands arguments
 pixelflow-graphics/src/scene3d.rs checker like
 pixelflow-graphics/src/scene3d.rs height_normal_vec3 arguments
 pixelflow-graphics/src/scene3d.rs height_normal_vec3 like

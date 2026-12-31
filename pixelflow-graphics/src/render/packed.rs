@@ -21,10 +21,11 @@
 //! nothing about colour. This is where byte lanes and pixel formats begin.
 
 use pixelflow_core::lattice::materialize::SearchModel;
-use pixelflow_core::{Lattice, Manifold, PlaneRegion, UniformBlock};
+use pixelflow_core::{Lattice, Manifold, PlaneRegion, Uniform, UniformBlock};
 use pixelflow_ir::Kernel;
 use pixelflow_ir::arena::UniformDecl;
 
+use super::contract::surface::Submission;
 use crate::colors::Rgba;
 pub use crate::colors::{ColorCube, color_cube_for};
 #[cfg(test)]
@@ -83,6 +84,20 @@ pub fn packed_kernel(color: &Rgba, shifts: [u32; 4]) -> Kernel {
 pub(super) struct Variant<P> {
     pub(super) program: P,
     pub(super) slots: Vec<usize>,
+}
+
+// The selected residual can read a subset of the arguments its producers need.
+// Keep that mapping separate from each frame's values.
+pub(super) struct Bindings<'a> {
+    pub params: &'a [Uniform],
+    pub slots: &'a [usize],
+    pub values: &'a [f32],
+}
+
+impl Bindings<'_> {
+    pub(super) fn iter(&self) -> impl Iterator<Item = (Uniform, f32)> + '_ {
+        self.slots.iter().map(|&i| (self.params[i], self.values[i]))
+    }
 }
 
 /// At most two compiled programs. Choose the schedule before binding, once
@@ -200,26 +215,27 @@ impl<P> Schedule<P> {
     ///
     /// Panics on a value its input does not take, naming it: here, at the
     /// caller's `bind`, before a frame is queued or a program locked.
-    pub(super) fn select<const N: usize>(
-        &mut self,
-        params: [pixelflow_core::Uniform; N],
-        values: [f32; N],
-    ) -> (
-        &mut P,
-        impl Iterator<Item = (pixelflow_core::Uniform, f32)> + '_,
-    ) {
-        for (param, value) in params.iter().zip(values) {
+    pub(super) fn select<'a, const N: usize>(
+        &'a mut self,
+        params: &'a [Uniform; N],
+        values: &'a [f32; N],
+    ) -> (&'a mut P, Bindings<'a>) {
+        for (param, &value) in params.iter().zip(values) {
             if let Err(refused) = param.identity().admit(value) {
                 panic!("{refused}");
             }
         }
         let variant = match &mut self.temporal {
-            Some((guard, variant)) if guard.matches(&values) => variant,
+            Some((guard, variant)) if guard.matches(values) => variant,
             _ => &mut self.general,
         };
         (
             &mut variant.program,
-            variant.slots.iter().map(move |&i| (params[i], values[i])),
+            Bindings {
+                params,
+                slots: &variant.slots,
+                values,
+            },
         )
     }
 }
@@ -290,6 +306,18 @@ impl PackedManifold {
         self
     }
 
+    /// This program reading `param` from `table` in every frame.
+    pub(super) fn with_tiles(
+        &self,
+        param: pixelflow_core::DiscreteParam,
+        table: std::sync::Arc<pixelflow_core::TileTable>,
+    ) -> Self {
+        Self {
+            shifts: self.shifts,
+            program: self.program.clone().with_tiles(param, table),
+        }
+    }
+
     pub(super) fn with_tables(
         mut self,
         cache: &pixelflow_core::lattice::manifold::PlaneCache,
@@ -322,10 +350,6 @@ impl PackedManifold {
                 ),
             },
         }
-    }
-
-    pub(super) fn program(&self) -> &Manifold {
-        &self.program
     }
 
     /// The byte lanes this program's kernel packs into.
@@ -368,9 +392,8 @@ impl PackedManifold {
             self.program.uniforms().len()
         );
         PackedFrame {
-            surface: Default::default(),
             shifts: self.shifts,
-            frame: self.program.with_inputs(inputs),
+            frame: self.program.with_inputs(inputs).into(),
         }
     }
 
@@ -388,9 +411,8 @@ impl PackedManifold {
         block: &UniformBlock,
     ) -> PackedFrame {
         PackedFrame {
-            surface: Default::default(),
             shifts: self.shifts,
-            frame: self.program.with_inputs(inputs).with_uniforms(block),
+            frame: self.program.with_inputs(inputs).with_uniforms(block).into(),
         }
     }
 }
@@ -399,27 +421,18 @@ impl PackedManifold {
 /// and the values of the arguments it was bound with. Cheap to clone.
 #[derive(Clone)]
 pub struct PackedFrame {
-    pub(crate) surface: super::contract::surface::Submission,
+    pub(crate) frame: Submission,
     shifts: [u32; 4],
-    frame: Manifold,
 }
 
 impl PackedFrame {
-    pub(super) fn from_bound(
-        frame: Manifold,
-        shifts: [u32; 4],
-        surface: super::contract::surface::Submission,
-    ) -> Self {
-        Self {
-            frame,
-            shifts,
-            surface,
-        }
+    pub(super) fn from_bound(frame: Submission, shifts: [u32; 4]) -> Self {
+        Self { frame, shifts }
     }
-    /// The bound pixel program for a driver-owned raster pool.
+    /// The bound pixel program.
     #[must_use]
     pub fn manifold(&self) -> &Manifold {
-        &self.frame
+        self.frame.as_ref()
     }
 
     /// The byte lanes these words are packed into.
@@ -439,8 +452,7 @@ impl PackedFrame {
     /// Panics if `block` was laid out for a different program.
     #[must_use]
     pub fn with_uniforms(mut self, block: &UniformBlock) -> Self {
-        self.surface = Default::default();
-        self.frame = self.frame.with_uniforms(block);
+        self.frame = self.manifold().with_uniforms(block).into();
         self
     }
 
@@ -459,7 +471,7 @@ impl PackedFrame {
     /// Panics if the region's width or row count is zero, `stride` is less
     /// than the width, or `out` cannot hold the band.
     pub fn collapse_rows(&self, region: PlaneRegion, out: &mut [u32], stride: usize) {
-        self.frame.collapse_int_rows(region, out, stride);
+        self.manifold().collapse_int_rows(region, out, stride);
     }
 }
 
@@ -660,9 +672,10 @@ mod tests {
             )
             .unwrap();
             for offset in [0., 0.25, -0., -1., 0.] {
-                let (arity, args) = schedule.select(params, [7., offset]);
+                let frame = [7., offset];
+                let (arity, args) = schedule.select(&params, &frame);
                 let repeated = offset.to_bits() == default.to_bits();
-                let values: Vec<_> = args.map(|(_, v)| v.to_bits()).collect();
+                let values: Vec<_> = args.iter().map(|(_, v)| v.to_bits()).collect();
                 assert_eq!(*arity, values.len());
                 assert_eq!(
                     values,
@@ -1092,7 +1105,7 @@ mod cpu_comparison {
     #[test]
     #[ignore = "release benchmark, run alone on an idle CPU"]
     fn psychedelic_cpu_latency() -> Result<(), Box<dyn std::error::Error>> {
-        use crate::render::{color::Bgra8, frame::Frame, scene::Scene};
+        use crate::render::{color::Bgra8, frame::Frame, renderer::tests::Studio, scene::Scene};
         use std::time::Instant;
         const W: usize = 1920;
         const H: usize = 1080;
@@ -1113,6 +1126,7 @@ mod cpu_comparison {
         let mut plane = vec![0; W * H];
         let mut frame = Frame::<Bgra8>::new(extent[0], extent[1]);
         let workers = std::thread::available_parallelism()?.get().min(12);
+        let studio = Studio::new(workers);
         for count in [1, workers] {
             let mut samples = Vec::with_capacity(SAMPLES);
             for i in 0..WARM + SAMPLES {
@@ -1121,10 +1135,10 @@ mod cpu_comparison {
                 let start = Instant::now();
                 if count == 1 {
                     bound
-                        .frame
+                        .manifold()
                         .collapse_int_rows(PlaneRegion::rows(W, 0, H), &mut plane, W);
                 } else {
-                    Scene::Packed(bound).render(&mut frame, count);
+                    frame = studio.draw(Scene::Packed(bound), frame);
                 }
                 let elapsed = start.elapsed();
                 std::hint::black_box((&plane, &frame));
@@ -1168,7 +1182,7 @@ mod comparison {
     #[test]
     #[ignore = "release benchmark on a physical Metal device"]
     fn psychedelic_latency() -> Result<(), Box<dyn std::error::Error>> {
-        use crate::render::{color::Bgra8, frame::Frame, scene::Scene};
+        use crate::render::{color::Bgra8, frame::Frame, renderer::tests::Studio, scene::Scene};
         use std::time::{Duration, Instant};
         const W: usize = 1920;
         const H: usize = 1080;
@@ -1176,6 +1190,7 @@ mod comparison {
         const SAMPLES: usize = 120;
         let extent = [W as u32, H as u32];
         let workers = std::thread::available_parallelism()?.get().min(12);
+        let studio = Studio::new(workers);
         let start = Instant::now();
         let time = Uniform::new(0.);
         let color = Rgba::from(psychedelic::channels(extent[0], extent[1], time));
@@ -1205,12 +1220,12 @@ mod comparison {
             let bound = cpu.frame_with(&args);
             let start = Instant::now();
             bound
-                .frame
+                .manifold()
                 .collapse_int_rows(PlaneRegion::rows(W, 0, H), &mut plane, W);
             let serial = start.elapsed();
             let scene = Scene::Packed(bound);
             let start = Instant::now();
-            scene.render(&mut frame, workers);
+            frame = studio.draw(scene, frame);
             let parallel = start.elapsed();
             let start = Instant::now();
             let (pixels, timing) = gpu.profile()?;

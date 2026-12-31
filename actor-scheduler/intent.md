@@ -37,7 +37,7 @@ wakeups and execution time, outside the [kernel language](../docs/DENOTATION.md#
 - [RunQueue](src/run_queue.rs) shares workers between mailboxes, one message a
   turn, first come first served. A mailbox is resting, queued or running and
   never two of them. A full target rests its sender until the ring drains.
-  Dropping the queue drops its mailboxes.
+  Dropping the queue drops its mailboxes. Only a worker blocks on its lock.
   `RunQueue::shared` serves the process. Dropping a `Seat` or sending
   `Message::Shutdown` evicts one mailbox. `MailboxBuilder` pairs the queue
   with ordinary `ActorHandle` producers.

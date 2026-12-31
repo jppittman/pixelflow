@@ -28,7 +28,9 @@
 - **Is:** an actor handles messages and OS status:
   `handle_os(SystemStatus) -> Result<ActorStatus, HandlerError>`. A troupe is
   a group of actors with a shared directory and two-phase initialization,
-  declared with `troupe!`.
+  declared with `troupe!`, which nothing outside `actor-scheduler` uses. An
+  actor that never waits is a `Handler` on the shared run queue instead
+  (`docs/runtime/2026-12-24-one-run-queue.md`).
 - **Is not:** a loop around `actor.park(hint)` with `ActorStatus` returned
   from park. That description is stale; the persona file that carried it
   is deleted.

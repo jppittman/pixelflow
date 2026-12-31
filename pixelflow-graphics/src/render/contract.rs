@@ -1,6 +1,8 @@
 //! Binding and presentation contract shared by native and browser targets.
-use super::{Pixel, scene::Scene};
+use super::{Pixel, packed::Bindings, scene::Scene};
 use pixelflow_core::lattice::materialize::{Domains, SearchModel, Tables, configured_frame_model};
+use pixelflow_core::{DiscreteArgument, DiscreteParam, Manifold, Uniform};
+use std::sync::Arc;
 
 /// Rebind a compiled scene without changing its lattice.
 pub trait SceneProgram<const N: usize> {
@@ -9,8 +11,23 @@ pub trait SceneProgram<const N: usize> {
     /// # Panics
     ///
     /// Panics on a value its input does not take, NaN and the infinities
-    /// among them.
+    /// among them. For programs with tables, use [Self::bind_with_inputs].
     fn bind(&mut self, values: [f32; N]) -> Scene;
+
+    /// Table identities in declaration order for this linked program.
+    fn inputs(&self) -> &[DiscreteParam] {
+        &[]
+    }
+
+    /// Capture the scalar values and one snapshot per table identity.
+    /// The caller may supply the snapshots in any order.
+    ///
+    /// # Panics
+    /// Rejects missing, extra or foreign tables and invalid scalar values.
+    fn bind_with_inputs(&mut self, values: [f32; N], tables: &[DiscreteArgument]) -> Scene {
+        assert!(tables.is_empty(), "scene has no table inputs");
+        self.bind(values)
+    }
 }
 use crate::{
     colors::Rgba,
@@ -56,44 +73,115 @@ pub struct SceneField<'a, const N: usize> {
 
 // Once the channel layout is fixed, a packed color and a raw scalar
 // both describe one output word under the same binding contract.
-struct CpuOutput<const N: usize> {
+struct Output<const N: usize> {
+    inputs: Vec<DiscreteParam>,
     words: pixelflow_ir::Kernel,
     params: [pixelflow_core::Uniform; N],
     sampling: Option<Sampling>,
 }
 
+impl<const N: usize> SceneField<'_, N> {
+    fn output(&self, inputs: &[DiscreteParam]) -> Result<Output<N>, &'static str> {
+        let words = cpu_scene_kernel(self.color);
+        check_inputs(&words, inputs)?;
+        Ok(Output {
+            inputs: inputs.to_vec(),
+            words,
+            params: self.params,
+            sampling: self.sampling,
+        })
+    }
+
+    /// Compile a fixed lattice with the same table declarations as an exported scene.
+    ///
+    /// # Errors
+    /// Rejects ambiguous or missing tables and propagates scheduling errors.
+    pub fn compile_with_inputs(
+        &self,
+        lattice: &pixelflow_core::Lattice,
+        inputs: &[DiscreteParam],
+    ) -> Result<CpuScene<N>, Box<dyn std::error::Error>> {
+        CpuScene::compile_output(lattice, &self.output(inputs)?, None)
+    }
+}
+
+pub(super) fn check_inputs(
+    kernel: &pixelflow_ir::Kernel,
+    inputs: &[DiscreteParam],
+) -> Result<(), &'static str> {
+    let signature = kernel.link_signature();
+    let slots = &signature.expanded.buffers;
+    let captured = |id| kernel.buffer_data().any(|(key, _)| key == id);
+    for (i, input) in inputs.iter().enumerate() {
+        if inputs[..i].contains(input) {
+            return Err("duplicate scene table");
+        }
+        if !slots.iter().any(|d| input.matches(d) && !captured(d.id)) {
+            return Err("unknown or captured scene table");
+        }
+    }
+    if slots
+        .iter()
+        .any(|d| !captured(d.id) && !inputs.iter().any(|p| p.matches(d)))
+    {
+        return Err("missing scene table");
+    }
+    Ok(())
+}
+
 // Every schedule binds the same way. A page is one view of the
 // residual with a snapshot of its projected producers.
+#[derive(Clone)]
 struct Page {
-    packed: PackedManifold,
+    code: Manifold,
     block: pixelflow_core::UniformBlock,
     tables: Tables,
     coordinates: Option<[f32; 3]>,
 }
+
 struct Program {
+    raster: Raster,
+    queue: surface::Queue,
+}
+
+#[derive(Clone)]
+struct Raster {
     extent: [u32; 2],
     size: [u32; 2],
-    pages: Vec<Page>,
+    pages: Arc<[Page]>,
 }
+
 impl Program {
-    fn fixed(packed: PackedManifold, tables: Tables) -> Self {
-        let size = packed.program.extent();
-        let block = packed.block();
+    fn new(extent: [u32; 2], size: [u32; 2], pages: Vec<Page>) -> Self {
         Self {
-            extent: size,
+            raster: Raster {
+                extent,
+                size,
+                pages: pages.into(),
+            },
+            queue: Default::default(),
+        }
+    }
+
+    fn fixed(code: Manifold, tables: Tables) -> Self {
+        let size = code.extent();
+        let block = code.block();
+        Self::new(
             size,
-            pages: vec![Page {
-                packed,
+            size,
+            vec![Page {
+                code,
                 block,
                 tables,
                 coordinates: None,
             }],
-        }
+        )
     }
 }
 
 /// CPU scene compiled for the platform pixel layout.
 pub struct CpuScene<const N: usize> {
+    inputs: Vec<DiscreteParam>,
     schedule: super::packed::Schedule<Program>,
     params: [pixelflow_core::Uniform; N],
     pinned: Vec<(usize, u32)>,
@@ -143,31 +231,20 @@ impl<const N: usize> CpuScene<N> {
 
     fn compile(
         lattice: &pixelflow_core::Lattice,
-        CpuField {
-            color,
-            params,
-            sampling,
-        }: CpuField<'_, N>,
+        field: CpuField<'_, N>,
         explicit: Option<&SearchModel>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::compile_output(
-            lattice,
-            CpuOutput {
-                words: cpu_scene_kernel(color),
-                params,
-                sampling,
-            },
-            explicit,
-        )
+        Self::compile_output(lattice, &field.output(&[])?, explicit)
     }
 
     fn compile_output(
         lattice: &pixelflow_core::Lattice,
-        CpuOutput {
+        Output {
             words: field,
+            inputs,
             params,
             sampling,
-        }: CpuOutput<N>,
+        }: &Output<N>,
         explicit: Option<&SearchModel>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let configured = match explicit {
@@ -176,31 +253,32 @@ impl<const N: usize> CpuScene<N> {
         };
         let policy = explicit.or(configured.as_ref());
         let schedule = super::packed::Schedule::compile(
-            &field,
+            field,
             crate::render::packed::FrameRequest {
                 extent: lattice.extent,
-                params: &params,
-                sampling,
+                params,
+                sampling: *sampling,
                 domains: Domains::WithIndices,
                 policy,
             },
             |kernel, cache, choices| -> Result<_, Box<dyn std::error::Error>> {
                 let tables = match policy {
-                    Some(_) => Tables::compile_with_search(kernel, choices, &params),
-                    None => Tables::compile(kernel, choices, &params),
+                    Some(_) => Tables::compile_with_search(kernel, choices, params),
+                    None => Tables::compile(kernel, choices, params),
                 };
                 if std::env::var_os("PF_PATH_AUDIT").is_some() {
                     let (outputs, entries) = tables.size();
                     eprintln!("INDEX_TABLES {outputs} {entries}");
                 }
-                let program =
+                let packed =
                     PackedManifold::on_lattice(kernel, lattice, policy).with_tables(cache, &tables);
-                Ok(Program::fixed(program, tables))
+                Ok(Program::fixed(packed.program, tables))
             },
         )?;
         Ok(Self {
             schedule,
-            params,
+            inputs: inputs.clone(),
+            params: *params,
             pinned: Vec::new(),
             surface: Default::default(),
         })
@@ -226,9 +304,10 @@ impl<const N: usize> CpuScene<N> {
     pub fn variants(&self) -> impl Iterator<Item = (&pixelflow_core::Manifold, &Tables, &[usize])> {
         self.schedule.programs().flat_map(|(program, slots)| {
             program
+                .raster
                 .pages
                 .iter()
-                .map(move |page| (page.packed.program(), &page.tables, slots))
+                .map(move |page| (&page.code, &page.tables, slots))
         })
     }
 }
@@ -245,8 +324,9 @@ impl CpuScene<0> {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         Self::compile_output(
             lattice,
-            CpuOutput {
+            &Output {
                 words: field.bits().into_kernel(),
+                inputs: Vec::new(),
                 params: [],
                 sampling: None,
             },
@@ -257,7 +337,7 @@ impl CpuScene<0> {
 
 #[test]
 fn lattice_plane_preserves_signed_words_and_centered_coordinates_through_the_tail() {
-    use crate::render::Frame;
+    use crate::render::{Frame, renderer::tests::drawn_by};
     use pixelflow_core::{Lattice, lattice::materialize::platform_frame_model};
     use pixelflow_ir::Kernel;
     let shape = [13, 9];
@@ -267,7 +347,7 @@ fn lattice_plane_preserves_signed_words_and_centered_coordinates_through_the_tai
             .unwrap();
     let mut frame = Frame::<PlatformPixel>::new(13, 9);
     for workers in [1, 2] {
-        scene.bind([]).render(&mut frame, workers);
+        frame = drawn_by(workers, &scene.bind([]), frame);
         for (i, pixel) in frame.data.iter().enumerate() {
             let x = (i % 13) as f32 + 0.5;
             let y = (i / 13) as f32 + 0.5;
@@ -278,6 +358,26 @@ fn lattice_plane_preserves_signed_words_and_centered_coordinates_through_the_tai
 
 impl<const N: usize> SceneProgram<N> for CpuScene<N> {
     fn bind(&mut self, values: [f32; N]) -> Scene {
+        self.bind_with_inputs(values, &[])
+    }
+
+    fn inputs(&self) -> &[DiscreteParam] {
+        &self.inputs
+    }
+
+    fn bind_with_inputs(&mut self, values: [f32; N], tables: &[DiscreteArgument]) -> Scene {
+        assert_eq!(tables.len(), self.inputs.len(), "scene table count");
+        let inputs: Vec<_> = self
+            .inputs
+            .iter()
+            .map(|param| {
+                tables
+                    .iter()
+                    .find(|arg| param.matches(&arg.binding().0))
+                    .expect("missing scene table")
+                    .clone()
+            })
+            .collect();
         for &(i, bits) in &self.pinned {
             assert_eq!(
                 values[i].to_bits(),
@@ -285,9 +385,22 @@ impl<const N: usize> SceneProgram<N> for CpuScene<N> {
                 "schedule argument {i} changed during execution"
             );
         }
-        let (program, args) = self.schedule.select(self.params, values);
-        for (arg, value) in args {
-            for page in &mut program.pages {
+        let (program, bindings) = self.schedule.select(&self.params, &values);
+        let frame = program.bind(&self.surface, bindings, &inputs);
+        super::packed::PackedFrame::from_bound(
+            frame,
+            packed_shifts_of::<PlatformPixel>("bound frame"),
+        )
+        .into()
+    }
+}
+
+impl Raster {
+    fn bind(&mut self, bindings: Bindings<'_>, inputs: &[DiscreteArgument]) -> Manifold {
+        let values = bindings.values;
+        let pages = Arc::make_mut(&mut self.pages);
+        for (arg, value) in bindings.iter() {
+            for page in &mut *pages {
                 page.block.set(arg, value).expect("bind CPU scene uniform");
             }
         }
@@ -299,29 +412,16 @@ impl<const N: usize> SceneProgram<N> for CpuScene<N> {
                 slots.extend(coordinates);
                 &slots[..]
             } else {
-                &values[..]
+                values
             };
-            page.packed
-                .program
-                .with_inputs(&page.tables.bind(values))
+            page.code
+                .with_inputs(&page.tables.bind_with_inputs(values, &page.code, inputs))
                 .with_uniforms(&page.block)
         };
-        let shifts = program.pages[0].packed.shifts;
-        let frame = if let [page] = program.pages.as_mut_slice() {
-            bind(page)
-        } else {
-            pixelflow_core::Manifold::join_pages(
-                program.extent,
-                program.size,
-                program.pages.iter_mut().map(bind).collect(),
-            )
-        };
-        super::packed::PackedFrame::from_bound(
-            frame,
-            shifts,
-            self.surface.bind(program.extent, &values),
-        )
-        .into()
+        if let [page] = pages {
+            return bind(page);
+        }
+        Manifold::join_pages(self.extent, self.size, pages.iter_mut().map(bind).collect())
     }
 }
 

@@ -72,7 +72,7 @@ fn main() -> anyhow::Result<()> {
                 block.set(arg, v).expect("reference uniform");
             }
             pixelflow_graphics::render::scene::Scene::Packed(cpu.frame_with(&block))
-                .render(&mut frame, 2);
+                .render(&mut frame);
             std::fs::write(dir.join(format!("room{room}.rgba")), frame.as_bytes())?;
         }
         return Ok(());

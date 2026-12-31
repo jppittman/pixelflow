@@ -71,7 +71,7 @@ impl Manifold {
                         .unwrap_or(at);
                     BindingLayout::Plane(Box::new(PlaneLayout {
                         first_reader,
-                        tile: plane.tile,
+                        tile: plane.tiles.tile(),
                         edges: plane.edges,
                         source: plane.source.program_layout(params, &[]),
                         gates: input.reader.gates.clone(),

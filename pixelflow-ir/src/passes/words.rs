@@ -1,4 +1,4 @@
-//! The word ops a target may or may not have an instruction for: `Lookup`,
+//! Word legalization. The optional instructions are `Lookup`,
 //! `Popcount`, `UAddSat`, the bit matrix products `BitMatXor` and `BitMatOr`,
 //! and the byte dot products `IDot`, `UDot` and `UIDot`.
 //!
@@ -66,10 +66,25 @@ fn is_optional(node: Node<'_, ExprData>) -> bool {
     )
 }
 
+/// In `Z/(2^32)`, `x + 0 = 0 + x = x` and `x * 1 = 1 * x = x`. Only the
+/// literal disappears, so even a guarded table read still has its reader.
+fn wrapping_unit(data: &ExprData) -> Option<Lit> {
+    match data {
+        ExprData::Op(OpKind::IAdd) => Some(Lit::Int(0)),
+        ExprData::Op(OpKind::IMul) => Some(Lit::Int(1)),
+        _ => None,
+    }
+}
+
+fn needs_lowering(node: Node<'_, ExprData>) -> bool {
+    is_optional(node)
+        || wrapping_unit(node.get())
+            .is_some_and(|unit| node.children().any(|child| *child == ExprData::Const(unit)))
+}
+
 impl LoweringTarget {
-    /// Every optional op of `arena`, each kept where `keep` says the target has an
-    /// instruction for it and written in word arithmetic where it does not. The
-    /// identity when the arena holds none.
+    /// Eliminate wrapping units and expand optional operations unless the
+    /// target keeps them. Only optional operations are submitted to `keep`.
     pub(super) fn expand_words_owned(
         self,
         arena: &ExprArena,
@@ -77,7 +92,7 @@ impl LoweringTarget {
         keep: &dyn Fn(Node<'_, ExprData>) -> bool,
     ) -> (ExprArena, ExprId) {
         let mixed_dot = self.mixed_dot;
-        if !arena.dag().iter().any(is_optional) {
+        if !arena.dag().iter().any(needs_lowering) {
             return (arena.clone(), root);
         }
         let kept: BTreeSet<ExprId> = arena
@@ -156,6 +171,16 @@ impl LoweringTarget {
                     ),
                     MixedDot::ThroughSigned => mixed_dot_through_signed(arena, [acc, a, b]),
                 }),
+                (_, &[a, b]) => {
+                    let unit = wrapping_unit(data)?;
+                    match (arena.at(a).get(), arena.at(b).get()) {
+                        (ExprData::Const(Lit::Mask(_) | Lit::Real(_)), _)
+                        | (_, ExprData::Const(Lit::Mask(_) | Lit::Real(_))) => None,
+                        (ExprData::Const(c), _) if *c == unit => Some(b),
+                        (_, ExprData::Const(c)) if *c == unit => Some(a),
+                        _ => None,
+                    }
+                }
                 _ => None,
             }
         });
@@ -385,6 +410,54 @@ pub fn saturating_add_in_words<T: Copy, E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapping_units_leave_the_same_word_in_either_order() {
+        let mut arena = ExprArena::new();
+        let x = arena.push_var(0);
+        let bits = arena.push_unary(OpKind::Bits, x);
+        let zero = word(&mut arena, 0);
+        let one = word(&mut arena, 1);
+        let product = arena.push_binary(OpKind::IMul, one, bits);
+        let sum = arena.push_binary(OpKind::IAdd, product, zero);
+        let unit = arena.push_binary(OpKind::IAdd, zero, one);
+        let scaled = arena.push_binary(OpKind::IMul, sum, unit);
+        let root = arena.push_binary(OpKind::IAdd, zero, scaled);
+        for target in [LoweringTarget::CPU, LoweringTarget::GPU] {
+            let (out, output) = target.expand_words_owned(&arena, root, &|_| {
+                panic!("wrapping units have no target choice")
+            });
+            assert!(out.at(output).subtree_eq(arena.at(bits)));
+        }
+    }
+
+    #[test]
+    fn only_typed_wrapping_units_disappear() {
+        let mut arena = ExprArena::new();
+        let x = arena.push_var(0);
+        let bits = arena.push_unary(OpKind::Bits, x);
+        let zero = word(&mut arena, 0);
+        let one = word(&mut arena, 1);
+        for (op, operand, literal) in [
+            (OpKind::IMul, bits, Lit::Int(0)),
+            (OpKind::IAdd, bits, Lit::Int(1)),
+            (OpKind::IAdd, bits, Lit::Mask(false)),
+            (OpKind::IAdd, bits, Lit::Real(0.0)),
+            (OpKind::IMul, bits, Lit::Real(f32::from_bits(1))),
+            (OpKind::IAdd, zero, Lit::Mask(false)),
+            (OpKind::IMul, one, Lit::Real(1.0)),
+            (OpKind::Add, x, Lit::Real(0.0)),
+            (OpKind::Mul, x, Lit::Real(1.0)),
+        ] {
+            let constant = arena.push_lit(literal);
+            let root = arena.push_binary(op, operand, constant);
+            let (out, output) = LoweringTarget::CPU.expand_words_owned(&arena, root, &|_| false);
+            assert!(
+                out.at(output).subtree_eq(arena.at(root)),
+                "{op:?} with {literal:?}"
+            );
+        }
+    }
 
     /// The expansion is the op's meaning, evaluated by the folder on every
     /// pair of words around each power of two, where a carry, a sign or the

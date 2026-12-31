@@ -7,7 +7,6 @@
 //! [`Neon`] is the machine the compiler targets: it selects [`Inst`]s over
 //! values and leaves the registers to the allocator.
 
-pub(super) mod projections;
 use super::asm::Encoding;
 use super::build::{Builder, Def, Spiller};
 use super::regalloc::resource::{FrameBytes, FrameSlot, Reg};
@@ -2249,6 +2248,12 @@ impl IsaBackend for Neon {
             }
         }))
     }
+    fn load_batch(b: &mut Builder<Self>, base: Value<Pointer>, index: Value<Integer>) -> NeonLane {
+        let base = define(b, |dst| Inst::AddLsl2 { dst, base, index });
+        let addr = Mem { base, offset: 0 };
+        NeonLane::Reg(define(b, |dst| Inst::LdrQ { dst, addr }))
+    }
+
     fn lane(b: &mut Builder<Self>, op: LaneOp<NeonLane>) -> Result<NeonLane, CompileError> {
         Ok(match op {
             LaneOp::Const(value) => {
@@ -2369,9 +2374,7 @@ impl IsaBackend for Neon {
             LaneOp::TableRow { base, index } | LaneOp::LoadContiguous { base, index } => {
                 let index = materialize(b, index)?;
                 let index = scalar_index(b, index);
-                let base = define(b, |dst| Inst::AddLsl2 { dst, base, index });
-                let addr = Mem { base, offset: 0 };
-                NeonLane::Reg(define(b, |dst| Inst::LdrQ { dst, addr }))
+                Self::load_batch(b, base, index)
             }
             LaneOp::SaturatingAdd(x, y) => {
                 let x = materialize(b, x)?;

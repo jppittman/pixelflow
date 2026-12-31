@@ -3,8 +3,9 @@ use crate::display::messages::{DisplayControl, DisplayData, DisplayEvent, Displa
 use crate::display::ops::{DriverEmit, DriverOut, PlatformOps};
 use crate::display::window_keeper::{WindowInput, WindowKeeper, WindowOutput};
 use crate::vsync_actor::{self, Vsync, VsyncInput, VsyncOutput};
-use actor_scheduler::mealy::Transducer;
+use actor_scheduler::mealy::{Flush, Transducer, send_port};
 use actor_scheduler::{Actor, ActorStatus, HandlerError, HandlerResult, Message, SystemStatus};
+use std::collections::VecDeque;
 
 enum PlatformInput {
     Pacing(VsyncInput),
@@ -80,9 +81,19 @@ pub trait Platform: Actor<DisplayData, DisplayControl, DisplayMgmt> + Send + 'st
 /// buffers exist and who is holding each. So two things never reach the ops at all:
 /// [`DisplayMgmt::RequestWindow`], answered from the keeper, and the buffer coming back from a
 /// blit, which returns to it.
+///
+/// It never waits for the engine. What the engine has no room for stays here in order, and no
+/// more OS events are read until all of it is delivered, so the backlog holds one batch of them
+/// and the answers to what the driver was asked meanwhile. The driver's own lanes are drained
+/// throughout, which is what lets every actor that sends to it make progress.
+///
+/// It is also the engine's clock. A mailbox has none, so the driver wakes it on every refresh, and
+/// it can then notice an application that has stopped listening.
 pub struct PlatformActor<Ops: PlatformOps> {
     ops: Ops,
     engine_handle: EngineActorHandle,
+    /// Not delivered yet, oldest first.
+    backlog: VecDeque<EngineData>,
     core: PlatformCore,
     /// Reused across steps so a step's emits can be drained without reallocating the buffer.
     out: DriverOut,
@@ -94,6 +105,7 @@ impl<Ops: PlatformOps> PlatformActor<Ops> {
         Self {
             ops,
             engine_handle,
+            backlog: VecDeque::new(),
             core: PlatformCore {
                 keeper: WindowKeeper::new(Ops::FRAMES),
                 vsync: vsync_actor::started(f64::from(
@@ -112,10 +124,7 @@ impl<Ops: PlatformOps> PlatformActor<Ops> {
                     .materialize(|surface| self.ops.allocate(surface));
                 self.apply(WindowInput::EndBatch)?;
             }
-            Effect::Engine(msg) => self
-                .engine_handle
-                .send(Message::Data(msg))
-                .expect("platform lost engine"),
+            Effect::Engine(msg) => self.backlog.push_back(msg),
             Effect::Blit(data) => self.ops.handle_data(data, &mut self.out)?,
             Effect::Report(tx, fps) => tx.send(fps).expect("FPS receiver disconnected"),
             Effect::Idle => {}
@@ -133,9 +142,7 @@ impl<Ops: PlatformOps> PlatformActor<Ops> {
                     {
                         self.apply(WindowInput::SurfaceChanged(surface))?;
                     }
-                    self.engine_handle
-                        .send(Message::Data(EngineData::FromDriver(event)))
-                        .expect("deliver platform event");
+                    self.backlog.push_back(EngineData::FromDriver(event));
                 }
                 DriverEmit::Blitted(window) => self.apply(WindowInput::Released(window))?,
             }
@@ -146,9 +153,31 @@ impl<Ops: PlatformOps> PlatformActor<Ops> {
         );
         self.out.emits = emits;
         if let Some(tick) = self.out.refresh.take() {
+            self.engine_handle.waker().wake();
             self.apply(VsyncInput::Data(tick))?;
         }
-        self.apply(WindowInput::EndBatch)
+        self.apply(WindowInput::EndBatch)?;
+        self.deliver();
+        Ok(())
+    }
+
+    /// Hand the engine what it has room for.
+    fn deliver(&mut self) {
+        while let Some(msg) = self.backlog.pop_front() {
+            let mut port = Some(Message::Data(msg));
+            match send_port(&mut port, &self.engine_handle) {
+                Flush::Done => {}
+                Flush::Blocked => {
+                    if let Some(Message::Data(msg)) = port {
+                        self.backlog.push_front(msg);
+                    }
+                    // No refresh is read until this fits.
+                    self.engine_handle.waker().wake();
+                    return;
+                }
+                Flush::Disconnected => panic!("platform lost engine"),
+            }
+        }
     }
 }
 
@@ -174,6 +203,11 @@ impl<Ops: PlatformOps> Actor<DisplayData, DisplayControl, DisplayMgmt> for Platf
         self.flush()
     }
     fn handle_os(&mut self, status: SystemStatus) -> Result<ActorStatus, HandlerError> {
+        self.deliver();
+        if !self.backlog.is_empty() {
+            std::thread::yield_now();
+            return Ok(ActorStatus::Busy);
+        }
         let status = self.ops.handle_os(status, &mut self.out)?;
         self.flush()?;
         Ok(status)
@@ -245,5 +279,93 @@ mod tests {
             }
         }
         assert_eq!(count, 240);
+    }
+
+    /// Has one event for every key it is given.
+    struct Keys(std::sync::mpsc::Receiver<char>);
+    impl PlatformOps for Keys {
+        const FRAMES: usize = 1;
+        fn allocate(
+            &mut self,
+            _: &crate::display::messages::Surface,
+        ) -> crate::pixel::PlatformFrame {
+            unreachable!("no window")
+        }
+        fn handle_data(&mut self, _: DisplayData, _: &mut DriverOut) -> HandlerResult {
+            Ok(())
+        }
+        fn handle_control(&mut self, _: DisplayControl, _: &mut DriverOut) -> HandlerResult {
+            Ok(())
+        }
+        fn handle_management(&mut self, _: DisplayMgmt, _: &mut DriverOut) -> HandlerResult {
+            Ok(())
+        }
+        fn handle_os(
+            &mut self,
+            _: SystemStatus,
+            out: &mut DriverOut,
+        ) -> Result<ActorStatus, HandlerError> {
+            for key in self.0.try_iter() {
+                out.event(DisplayEvent::PasteData {
+                    selection: crate::input::Selection::Primary,
+                    text: key.into(),
+                });
+            }
+            Ok(ActorStatus::Idle)
+        }
+    }
+
+    #[test]
+    fn a_full_engine_delays_events_without_holding_the_driver_or_reordering_them() {
+        use crate::api::private::EngineControl;
+        use crate::api::public::AppManagement;
+        use actor_scheduler::ActorScheduler;
+
+        #[derive(Default)]
+        struct Heard(String);
+        impl Actor<EngineData, EngineControl, AppManagement> for Heard {
+            fn handle_data(&mut self, msg: EngineData) -> HandlerResult {
+                if let EngineData::FromDriver(DisplayEvent::PasteData { text, .. }) = msg {
+                    self.0.push_str(&text);
+                }
+                Ok(())
+            }
+            fn handle_control(&mut self, _: EngineControl) -> HandlerResult {
+                Ok(())
+            }
+            fn handle_management(&mut self, _: AppManagement) -> HandlerResult {
+                Ok(())
+            }
+            fn handle_os(&mut self, _: SystemStatus) -> Result<ActorStatus, HandlerError> {
+                Ok(ActorStatus::Idle)
+            }
+        }
+
+        let (keyboard, keys) = std::sync::mpsc::channel();
+        let (to_engine, mut engine) = ActorScheduler::new(2, 2);
+        let mut driver = PlatformActor::new(Keys(keys), to_engine);
+        let press = |keys: &str| {
+            keys.chars()
+                .for_each(|key| keyboard.send(key).expect("ops"))
+        };
+        let mut heard = Heard::default();
+
+        press("abcde");
+        driver
+            .handle_os(SystemStatus::Idle)
+            .expect("reads the batch");
+        press("f");
+        assert_eq!(
+            driver.handle_os(SystemStatus::Idle).expect("does not wait"),
+            ActorStatus::Busy
+        );
+        driver
+            .handle_control(DisplayControl::Bell)
+            .expect("commands are still taken");
+        while heard.0.len() < 6 {
+            assert!(!engine.poll_once(&mut heard));
+            driver.handle_os(SystemStatus::Idle).expect("delivers");
+        }
+        assert_eq!(heard.0, "abcdef");
     }
 }

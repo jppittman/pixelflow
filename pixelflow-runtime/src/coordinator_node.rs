@@ -1,66 +1,35 @@
-//! The render coordinator runs as a mailbox on the shared run queue.
+//! The render coordinator as a mailbox on the shared run queue.
 //!
-//! Step 5c of `docs/runtime/pixelflow-runtime-engine-mesh-migration.md` §8: [`RenderCoordinator`]
-//! (`render_coordinator.rs`) leaves `EngineCore` and runs here as a [`Handler`]
-//! ([`CoordinatorCore`]) whose state, [`Coordination`], rests in its node, with its own `Wiring` ([`CoordinatorWiring`]) sending directly to the
-//! renderer and the platform driver. Render completions arrive straight from
-//! the renderer forwarder — no engine round-trip — while window grants, scene submissions, and
-//! the "try rendering again" nudge still arrive from the engine shell, which is the one relay
-//! this step leaves in place (`engine_core.rs`'s `coordinator` port).
+//! [`RenderCoordinator`] decides, [`CoordinatorCore`] says which port each decision goes to, and
+//! [`Coordination`] is the state the mailbox keeps between messages.
 //!
-//! # Why two producers, two lanes
+//! [`CoordinatorInbox`] takes finished frames before anything the engine sent. A finished frame
+//! frees the render credit and the buffer the driver is waiting for, so work already started ends
+//! before more begins.
 //!
-//! [`CoordinatorData`] (engine shell → coordinator: submit/grant/advance) and
-//! [`RenderResponse`] (renderer forwarder → coordinator: completions) are different producers,
-//! so SPSC purity puts them on different lanes even before priority is considered. Management
-//! outranking Data is not incidental, though: a completion frees the render credit and the
-//! buffer the driver is waiting on, so finishing in-flight work before accepting a new
-//! submission drains what is already committed before taking on more.
-//!
-//! # The delivery-feedback seam dissolved
-//!
-//! [`RenderCoordinator::request_sent`]/`render_send_failed` existed because `EngineHandler`'s own
-//! sends could fail *after* the core had already decided — a pure core cannot see a send
-//! outcome, so the shell had to report it back in. Under `Wiring`, delivery is flush's problem: a
-//! blocked port parks in the `Node`'s outbox and retries on its own, so the core never needs to
-//! learn about a transient failure. [`Coordination::route`] therefore calls
-//! [`RenderCoordinator::request_sent`] the moment it decides to ask — delivery is now
-//! guaranteed-or-parked, so "an ask is in flight" is already true at the moment of emission.
-//! `render_send_failed` has no counterpart here: a renderer that is truly *gone* surfaces as
-//! [`Flush::Disconnected`], which panics — there is no supervisor to escalate to, and a
-//! recoverable outcome was never on offer once every build profile sets `panic = "abort"`. That
-//! is still strictly better than the old warn-and-release-credit path right up to the panic: the
-//! render's buffer is retained rather than destroyed (see [`CoordinatorWiring`]'s `render` port),
-//! so the crash is at least legible from a core dump.
+//! A port the renderer or the driver has no room for keeps its message until they do. So a
+//! window request counts as sent the moment it is decided.
 
 use crate::display::messages::{DisplayControl, DisplayData, DisplayMgmt, Window, WindowMeta};
+use crate::driver_line::DriverLine;
 use crate::geometry::PhysicalSize;
 use crate::platform::{PlatformMemory, PlatformPixel};
 use crate::render_coordinator::{Completed, RenderCoordinator, Step};
 use crate::vsync_actor::RenderedResponse;
-use actor_scheduler::mealy::{Flush, Wiring, all, send_port};
-use actor_scheduler::{ActorHandle, Handler, HandlerError, Message, Stateful};
+use actor_scheduler::mealy::{Flush, Inbox, Lane, Wiring, all, send_port};
+use actor_scheduler::sharded::ShardedInbox;
+use actor_scheduler::spsc::{SpscReceiver, TryRecvError};
+use actor_scheduler::{Handler, HandlerError, Message, Stateful};
 use pixelflow_graphics::render::renderer::{RenderRequest, RenderResponse, RendererHandle};
+use pixelflow_graphics::render::scene::Scene;
 use std::time::{Duration, Instant};
 
-/// A manifold as it travels between the app and the renderer.
-///
-/// Duplicates `render_coordinator`'s own private alias of the same name rather than exporting
-/// it: that module's `Scene` is deliberately not part of even this crate's wider surface, and
-/// re-exporting it just to share one line would widen `RenderCoordinator`'s API for a type
-/// alias, not a capability.
-use pixelflow_graphics::render::scene::Scene;
-
-/// Frame counter logging cadence — moved verbatim from the old `EngineCore` copy: the telemetry
-/// edge (`rendered`, below) is a coordinator → platform edge now, so the counter that stamps it
-/// lives with the coordinator (§7.3 of the migration doc).
+/// Frames between two log lines about render time.
 const LOG_FRAME_INTERVAL: u64 = 60;
 
-/// Input on the coordinator's data lane. Producer: the engine shell. Window grants, scene
-/// submissions, and the "something might be drawable now" nudge all still arrive by way of
-/// `EngineCore`'s `coordinator` port (driver `WindowGranted`, app `RenderSurface`, and the
-/// vsync-tick / window-lifecycle advance, respectively) rather than directly from their
-/// original sources — keeping this lane single-producer.
+/// What the engine tells the coordinator. One engine mailbox relays the driver's grants and
+/// geometry, and the other the application's scenes. Nothing orders the two: a scene can overtake
+/// the resize it answers, and its generation says so.
 pub(crate) enum CoordinatorData {
     /// A new kernel from the app. Keep-latest — see [`RenderCoordinator::submit`].
     Submit(Scene),
@@ -88,7 +57,7 @@ impl std::fmt::Debug for CoordinatorData {
 }
 
 /// One optional slot per downstream edge. `Default` (all `None`/`false`) is the silent step —
-/// most inputs move state without telling any peer, exactly as `EngineOut`/`RenderCoreOut`.
+/// most inputs move state without telling any peer, exactly as `EngineOut`.
 #[derive(Default)]
 pub(crate) struct CoordinatorOut {
     /// → the renderer. Credit(1) bounds this edge below the reply ring's capacity, so it
@@ -105,9 +74,7 @@ pub(crate) struct CoordinatorOut {
     pub(crate) rendered: Option<RenderedResponse>,
 }
 
-/// Owns the render coordinator plus the one piece of state that used to live on `EngineCore`:
-/// the frame counter, because its only consumer — FPS telemetry — is a coordinator → platform edge
-/// now (§7.3 of the migration doc).
+/// The render coordinator, and the count of frames that stamps its telemetry.
 pub(crate) struct Coordination {
     render: RenderCoordinator,
     frame_number: u64,
@@ -121,8 +88,7 @@ impl Coordination {
         }
     }
 
-    /// Whether the buffer is currently in hand. Test-only window into otherwise-private state,
-    /// mirroring `RenderCoordinator::holds_buffer` (and the old `EngineCore::holds_buffer`).
+    /// Whether the buffer is currently in hand.
     #[cfg(test)]
     pub(crate) fn holds_buffer(&self) -> bool {
         self.render.holds_buffer()
@@ -130,8 +96,8 @@ impl Coordination {
 
     /// Map a `render_coordinator::Step` onto the port it belongs on.
     ///
-    /// Calls `request_sent` the instant a `RequestWindow` is decided, not once it is delivered —
-    /// see the module doc's "the delivery-feedback seam dissolved".
+    /// Calls `request_sent` the instant a `RequestWindow` is decided, because the port keeps the
+    /// request until it is delivered.
     fn route(&mut self, step: Step, out: &mut CoordinatorOut) {
         match step {
             Step::Idle => {}
@@ -168,7 +134,7 @@ impl Coordination {
 }
 
 /// A finished draw, on its way back from the renderer.
-type Drawn = RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>;
+pub(crate) type Drawn = RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>;
 
 /// The coordinator's decisions. Everything it remembers is the [`Coordination`] it is lent.
 pub(crate) struct CoordinatorCore;
@@ -228,11 +194,39 @@ impl Handler<(Coordination, CoordinatorData), (Coordination, !), (Coordination, 
     }
 }
 
+/// What the coordinator hears, finished frames first. At most one is ever due, so they cannot
+/// starve the engine.
+///
+/// It is empty for good once the engine has left, and then the coordinator leaves too.
+pub(crate) struct CoordinatorInbox {
+    pub(crate) drawn: SpscReceiver<Drawn>,
+    pub(crate) requests: ShardedInbox<CoordinatorData>,
+}
+
+impl Inbox for CoordinatorInbox {
+    type Item = Lane<!, Drawn, CoordinatorData>;
+
+    /// # Panics
+    ///
+    /// Panics if the renderer is gone. The coordinator holds its handle, so it cannot have left
+    /// on purpose, and the frame it was drawing is lost.
+    fn take(&mut self) -> Result<Self::Item, TryRecvError> {
+        match self.drawn.try_recv() {
+            Ok(drawn) => Ok(Lane::Management(drawn)),
+            Err(TryRecvError::Empty) => self.requests.take().map(Lane::Data),
+            Err(TryRecvError::Disconnected) => panic!("the renderer is gone"),
+        }
+    }
+}
+
 /// Where a coordinator step's output goes: the renderer, the driver (present + window
 /// requests and render samples).
+///
+/// The driver never waits for anyone, and each message to it is about a frame it lent or was
+/// asked for, so none of these ports stays full.
 pub(crate) struct CoordinatorWiring {
     pub(crate) renderer: RendererHandle<PlatformPixel, WindowMeta, PlatformMemory>,
-    pub(crate) driver: ActorHandle<DisplayData, DisplayControl, DisplayMgmt>,
+    pub(crate) driver: DriverLine,
 }
 
 impl Wiring for CoordinatorWiring {
@@ -248,10 +242,7 @@ impl Wiring for CoordinatorWiring {
             out.render = Some(request);
         }
 
-        // Parked-and-retained replaces the old `send_render`/`present_cooked_frame` path's
-        // destroyed-on-failure hazard (see the NOTE that used to live on
-        // `EngineHandler::send_render`) — the payload is the ping-pong buffer's only copy, so
-        // losing it here would freeze the display for good.
+        // The payload is the buffer's only copy, so losing it here would freeze the display.
         let mut present_msg = out
             .present
             .take()
@@ -412,9 +403,8 @@ mod tests {
         assert!(format!("{:?}", CoordinatorData::Granted(one_to_one_window())).contains("Granted"));
     }
 
-    /// The delivery-feedback seam dissolved (module doc): `route` calls `request_sent` the
-    /// instant it decides to ask, not once wiring confirms delivery — so a second submission
-    /// arriving before any reply must not repeat the ask.
+    /// `route` calls `request_sent` the instant it decides to ask, not once wiring confirms
+    /// delivery — so a second submission arriving before any reply must not repeat the ask.
     #[test]
     fn a_request_window_step_latches_immediately_on_emission() {
         let mut core = coordinator();
@@ -436,13 +426,9 @@ mod tests {
 #[cfg(test)]
 mod node_tests {
     //! The coordinator as a real `Node`: a real driver scheduler + spy (owning a real
-    //! `WindowKeeper`, exactly as `engine_troupe.rs`'s old `Rig` did) and a real renderer
-    //! scheduler + spy on the other side, with `node.poll()` standing in for a worker.
-    //!
-    //! These are the render-protocol interaction tests that used to live in `engine_troupe.rs`'s
-    //! `Rig`, driving `EngineHandler` directly — moved here verbatim in name and intent now that
-    //! the coordinator is its own `Node` rather than logic embedded in the engine. They found
-    //! real races (see each test's own doc); losing that coverage in the move is not acceptable.
+    //! `WindowKeeper`) and a real renderer scheduler + spy on the other side, with `node.poll()`
+    //! standing in for a worker. Several of these found real races, which each test's own doc
+    //! describes.
 
     use super::*;
     use crate::api::public::WindowId;
@@ -452,11 +438,10 @@ mod node_tests {
     /// Frames per window, as both platforms choose today: what these tests pin must hold with
     /// a spare frame in the pool, the way production runs.
     const FRAMES: usize = 2;
-    use actor_scheduler::mealy::{Lanes, NoLane, Node, Prioritized, Step as NodeStep};
-    use actor_scheduler::spsc::{SpscReceiver, SpscSender, spsc_channel};
-    use actor_scheduler::{
-        Actor, ActorScheduler, ActorStatus, HandlerResult, SchedulerParams, SystemStatus,
-    };
+    use actor_scheduler::mealy::{Node, Step as NodeStep};
+    use actor_scheduler::sharded::InboxBuilder;
+    use actor_scheduler::spsc::{SpscSender, spsc_channel};
+    use actor_scheduler::{Actor, ActorScheduler, ActorStatus, HandlerResult, SystemStatus};
     use pixelflow_graphics::render::renderer::{RenderControl, RenderManagement};
     use std::collections::VecDeque;
 
@@ -581,15 +566,7 @@ mod node_tests {
         }
     }
 
-    type CoordinatorNode = Node<
-        Coordinator,
-        CoordinatorWiring,
-        Prioritized<
-            NoLane<!>,
-            SpscReceiver<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
-            SpscReceiver<CoordinatorData>,
-        >,
-    >;
+    type CoordinatorNode = Node<Coordinator, CoordinatorWiring, CoordinatorInbox>;
 
     struct Rig {
         node: CoordinatorNode,
@@ -613,19 +590,20 @@ mod node_tests {
             let (driver, driver_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
             let (renderer, render_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
 
-            let (data_tx, data_rx) = spsc_channel::<CoordinatorData>(64);
-            let (mgmt_tx, mgmt_rx) =
-                spsc_channel::<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>(64);
+            let mut requests = InboxBuilder::new(64);
+            let data_tx = requests.add_producer();
+            let (mgmt_tx, drawn) = spsc_channel(64);
 
             let node = Node::new(
                 coordinator(),
-                Lanes {
-                    control: NoLane::new(),
-                    management: mgmt_rx,
-                    data: data_rx,
-                }
-                .by_priority(SchedulerParams::DEFAULT),
-                CoordinatorWiring { renderer, driver },
+                CoordinatorInbox {
+                    drawn,
+                    requests: requests.build(),
+                },
+                CoordinatorWiring {
+                    renderer,
+                    driver: DriverLine::new(driver, std::sync::mpsc::channel().0),
+                },
             );
 
             Self {
@@ -643,7 +621,7 @@ mod node_tests {
         }
 
         /// Drain the node's own outbox and lanes until it goes quiet — one input's worth of
-        /// work, mirroring the old `Rig::feed`'s synchronous `handle_data` call.
+        /// work.
         fn drain_node(&mut self) {
             while let NodeStep::Ran = self.node.poll() {}
         }

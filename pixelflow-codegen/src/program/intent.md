@@ -8,11 +8,10 @@
 ## Owns
 - [Collapse](lattice.rs) factors a `Domain` into a traversal between the two halves of
   [legalization](../schedule.rs). [Lowering](lower.rs) gives real definitions a `ValueId`.
-  The [sweep matrix](../../../pixelflow-search/src/runtime/tiles/sweep.rs) prices the order of
-  the two loops over independent, complete SIMD batches. Adjacent products remain grouped
-  and mixed-width rows keep the tail in its original scope. Both orders use the same
-  coordinates and pitched output. Reduction bounds and accumulator order stay fixed.
-  `Bits` and `Float` reinterpretations reuse their operand's identity without emitting an instruction.
+  The [sweep matrix](../../../pixelflow-search/src/runtime/tiles/sweep.rs) orders independent SIMD batches.
+  Both orders preserve grouped products, mixed-width tails, coordinates, pitch, reduction bounds and accumulator order.
+  `Bits` and `Float` reuse their operand's identity without emitting an instruction.
+  A proven contiguous read takes its first address from a sample or the integer column of each grouped batch.
   A `RawLookup` the target keeps defines two values, a `TableRow` placed by its row's variance and a `Shuffle`.
   A kept bit matrix product splits likewise: `MatrixRows` or `UnionColumns` read the matrix alone, and
   `MatrixProduct`, `LanewiseMatrixProduct` or `UnionProduct` reads the operand.
@@ -22,17 +21,15 @@
 - [Demand](demand.rs) combines sibling requests whose predicates are available and whose other readers permit it.
   A nested use contributes the first mask below its owner. Deeper predicates can depend on
   skipped work. A direct use or opposing arms of the same predicate require the value.
-- [Coordinate induction](half/induction.rs) requires a bound origin and
-  [exact index differences](../../../pixelflow-search/src/representation/indices.rs).
-  Keep the original layout eligible. Charge every step and restore any ordinary
-  readers before crediting removed conversion work.
+- [Coordinate induction](half/induction.rs) needs a bound origin and [exact index differences](../../../pixelflow-search/src/representation/indices.rs).
+  Keep the original layout eligible. Charge every step and restore ordinary readers before crediting conversion work.
 - [Mixed-width columns](half.rs) prove integer bounds and enumerate layouts for
   complete groups. [Projection composition](half/route.rs) uses the [packed
   matrix compiler](../packed.rs) to verify order and high bits, including
   constant output bits. The [precision extractor](../../../pixelflow-search/src/runtime/precision.rs)
   prices every legal layout and keeps its actual schedule. Narrow products
   retain all carries up to the proven shift. Partial output uses the original store.
-- [Counter pricing](counters.rs) runs after product selection on native schedules.
+- [Counter pricing](counters.rs) runs after guard joining. Native, SIMD128 and shader selectors all implement integer latches.
   It compares exact index and sample counters for nonempty unit-step reductions
   with literal bounds. The [selector](../selection.rs) consumes that choice.
   [Layout](layout.rs) groups work before each select, true arm first, preserving blend and fold order.
@@ -75,6 +72,7 @@
 
 ## Decided in
 [Variance and scopes](../../../docs/DENOTATION.md#7-variance-is-factorization-the-schedule-is-a-factorization-of-the-domain)
+· [Contiguous load addresses](../../../docs/codegen/2026-12-31-contiguous-load-addresses.md)
 · [Schedule design](../../../docs/codegen/2026-10-15-a-schedule-is-a-factorization.md)
 · [Value bounds](../../../docs/language/2026-10-20-a-bound-is-a-value.md)
 · [Guard measurements](../../../docs/results/2026-12-15-foldlight-demand-unions.md)

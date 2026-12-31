@@ -9,6 +9,7 @@ rust_library(
     compile_data = ["Cargo.toml"],
     edition = "2024",
     rustc_flags = [
+        "--check-cfg=cfg(test)",
         "--check-cfg=cfg(use_cocoa_display)",
         "--check-cfg=cfg(use_x11_display)",
     ] + select({
@@ -156,6 +157,7 @@ rust_binary(
     visibility = ["//visibility:public"],
     deps = [
         ":core_term",
+        "//actor-scheduler:actor_scheduler",
         "//pixelflow-graphics:pixelflow_graphics",
         "@crates//:criterion",
     ],

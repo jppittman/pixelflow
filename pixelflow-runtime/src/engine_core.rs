@@ -1,6 +1,6 @@
 //! The engine routes platform observations to the application and consumes its replies.
 //! The platform owns pacing and frame credits. The coordinator owns render scheduling.
-//! EngineHandler delivers each returned word and manages application registration.
+//! [`EngineWiring`](crate::engine_node::EngineWiring) delivers each returned word.
 
 use crate::api::private::{EngineControl, EngineData};
 use crate::api::public::{
@@ -9,48 +9,48 @@ use crate::api::public::{
 };
 use crate::coordinator_node::CoordinatorData;
 use crate::display::messages::{DisplayControl, DisplayEvent, DisplayMgmt};
+use crate::driver_line::DriverMessage;
 use crate::vsync_actor::VsyncCommand;
-use actor_scheduler::{Handler, HandlerError};
+use actor_scheduler::{Handler, HandlerError, Message};
 
 /// One optional slot per downstream edge. Default (all `None`, `quit: false`) is the silent
 /// step — most inputs move state without telling any peer.
 #[derive(Default)]
 pub(crate) struct EngineOut {
     pub(crate) app: Option<EngineEvent>,
-    pub(crate) driver_control: Option<DisplayControl>,
-    pub(crate) driver_mgmt: Option<DisplayMgmt>,
-
-    /// → the render coordinator's data lane (`coordinator_node.rs`). Replaces the old
-    /// `renderer`/`driver_data`/`vsync_data` ports outright: this type relays a decision, the
-    /// coordinator makes it and owns the ports those decisions used to ride.
+    pub(crate) driver: Option<DriverMessage>,
     pub(crate) coordinator: Option<CoordinatorData>,
-    /// Run the shutdown cascade: the run queue (which holds the coordinator),
-    /// the renderer forwarder, app-drop, driver, self.
+    /// End the run.
     pub(crate) quit: bool,
 }
 
-/// Pure engine mediator: the app/driver/vsync relay decisions, with no actor handle or channel
-/// in it. No self-port — retries of a dropped `RequestWindow` are the coordinator's own concern
-/// now, not this type's.
+/// The relay decisions between application, driver and coordinator, with no channel in them.
+/// It keeps nothing, so two mailboxes run it (`engine_node.rs`).
 pub(crate) struct EngineCore;
 
 impl EngineCore {
     fn step_app_data(&self, app_data: AppData, out: &mut EngineOut) {
         match app_data {
             AppData::RenderFrame { target, scene } => {
-                out.driver_control = Some(DisplayControl::Pacing(VsyncCommand::ReturnToken));
+                out.driver = Some(Message::Control(DisplayControl::Pacing(
+                    VsyncCommand::ReturnToken,
+                )));
                 out.coordinator = Some(CoordinatorData::SubmitFor(target.generation, scene));
             }
             AppData::RenderSurface(scene) => {
                 log::debug!("Engine: Received RenderSurface from app");
                 // The app has provided its compute graph, so permit VSync to request another
                 // frame without waiting for rasterization to finish.
-                out.driver_control = Some(DisplayControl::Pacing(VsyncCommand::ReturnToken));
+                out.driver = Some(Message::Control(DisplayControl::Pacing(
+                    VsyncCommand::ReturnToken,
+                )));
                 out.coordinator = Some(CoordinatorData::Submit(scene));
             }
             AppData::Skipped => {
                 // App says nothing to render - return token anyway
-                out.driver_control = Some(DisplayControl::Pacing(VsyncCommand::ReturnToken));
+                out.driver = Some(Message::Control(DisplayControl::Pacing(
+                    VsyncCommand::ReturnToken,
+                )));
             }
         }
     }
@@ -228,14 +228,9 @@ impl Handler<EngineData, EngineControl, AppManagement> for EngineCore {
         match ctrl {
             EngineControl::Quit => out.quit = true,
             EngineControl::UpdateRefreshRate(rr) => {
-                out.driver_control =
-                    Some(DisplayControl::Pacing(VsyncCommand::UpdateRefreshRate(rr)));
-            }
-            // Handle-carrying: the shell intercepts this before the core ever sees it, since a
-            // pure core has no field to hold the handle in. Only the type split arriving with
-            // the port/wiring phase removes this arm.
-            EngineControl::GreenReady(..) => {
-                unreachable!("handled by the engine shell")
+                out.driver = Some(Message::Control(DisplayControl::Pacing(
+                    VsyncCommand::UpdateRefreshRate(rr),
+                )));
             }
         }
         Ok(out)
@@ -244,47 +239,37 @@ impl Handler<EngineData, EngineControl, AppManagement> for EngineCore {
     fn handle_management(&self, mgmt: AppManagement) -> Result<EngineOut, HandlerError> {
         let mut out = EngineOut::default();
         match mgmt {
-            // Handle-carrying / bootstrap messages: the shell intercepts these before the core
-            // ever sees them, since a pure core has no field to hold a handle or an `Arc<dyn
-            // Application>` in. Only the type split arriving with the port/wiring phase removes
-            // these arms.
-            AppManagement::Configure(_) => {
-                unreachable!("handled by the engine shell")
-            }
-            AppManagement::RegisterApp(_) | AppManagement::RegisterMachine(_) => {
-                unreachable!("handled by the engine shell")
-            }
             AppManagement::SetTitle(title) => {
-                out.driver_control = Some(DisplayControl::SetTitle {
+                out.driver = Some(Message::Control(DisplayControl::SetTitle {
                     id: WindowId::PRIMARY,
                     title,
-                });
+                }));
             }
             AppManagement::ResizeRequest(size) => {
-                out.driver_control = Some(DisplayControl::SetSize {
+                out.driver = Some(Message::Control(DisplayControl::SetSize {
                     id: WindowId::PRIMARY,
                     size,
-                });
+                }));
             }
             AppManagement::Copy { selection, text } => {
-                out.driver_control = Some(DisplayControl::Copy { selection, text });
+                out.driver = Some(Message::Control(DisplayControl::Copy { selection, text }));
             }
             AppManagement::RequestPaste(selection) => {
-                out.driver_control = Some(DisplayControl::RequestPaste { selection });
+                out.driver = Some(Message::Control(DisplayControl::RequestPaste { selection }));
             }
             AppManagement::ToggleFullscreen => {
-                out.driver_control = Some(DisplayControl::ToggleFullscreen {
+                out.driver = Some(Message::Control(DisplayControl::ToggleFullscreen {
                     id: WindowId::PRIMARY,
-                });
+                }));
             }
             AppManagement::Bell => {
-                out.driver_control = Some(DisplayControl::Bell);
+                out.driver = Some(Message::Control(DisplayControl::Bell));
             }
             AppManagement::SetCursorIcon(icon) => {
-                out.driver_control = Some(DisplayControl::SetCursor {
+                out.driver = Some(Message::Control(DisplayControl::SetCursor {
                     id: WindowId::PRIMARY,
                     cursor: icon,
-                });
+                }));
             }
             AppManagement::CreateWindow(descriptor) => {
                 // Engine assigns the window ID (for now, just use PRIMARY for single window)
@@ -296,18 +281,18 @@ impl Handler<EngineData, EngineControl, AppManagement> for EngineCore {
                     descriptor.size.height(),
                     descriptor.title
                 );
-                out.driver_mgmt = Some(DisplayMgmt::Create {
+                out.driver = Some(Message::Management(DisplayMgmt::Create {
                     settings: descriptor,
-                });
+                }));
             }
             AppManagement::CreateSink(settings) => {
-                out.driver_mgmt = Some(DisplayMgmt::CreateSink { settings });
+                out.driver = Some(Message::Management(DisplayMgmt::CreateSink { settings }));
             }
             AppManagement::RequestAudioDevices => {
-                out.driver_mgmt = Some(DisplayMgmt::RequestAudioDevices);
+                out.driver = Some(Message::Management(DisplayMgmt::RequestAudioDevices));
             }
             AppManagement::DestroySink(id) => {
-                out.driver_mgmt = Some(DisplayMgmt::Destroy { id });
+                out.driver = Some(Message::Management(DisplayMgmt::Destroy { id }));
             }
             AppManagement::Quit => out.quit = true,
         }
@@ -317,14 +302,7 @@ impl Handler<EngineData, EngineControl, AppManagement> for EngineCore {
 
 #[cfg(test)]
 mod tests {
-    //! `EngineCore` in isolation — no handles, no threads, no scheduler. Mirrors
-    //! `vsync_actor.rs`'s `mod tests` for `VsyncCore` and `coordinator_node.rs`'s `mod tests`
-    //! for `CoordinatorCore`.
-    //!
-    //! What used to live here and doesn't any more: everything about the render protocol itself
-    //! (request/render/present, resize races, `holds_buffer`) — that is `CoordinatorCore`'s
-    //! contract now, pinned in `coordinator_node.rs`. What is left is the relay: does the right
-    //! input produce the right `CoordinatorData` on the `coordinator` port.
+    //! `EngineCore` alone: which port each input fires, with no mailbox and no channel.
 
     use super::*;
     use crate::api::public::{AudioDevice, SinkDescriptor};
@@ -406,8 +384,10 @@ mod tests {
 
         assert!(
             matches!(
-                out.driver_control,
-                Some(DisplayControl::Pacing(VsyncCommand::ReturnToken))
+                out.driver,
+                Some(Message::Control(DisplayControl::Pacing(
+                    VsyncCommand::ReturnToken
+                )))
             ),
             "submitting a scene must release the token so vsync can ask again"
         );
@@ -427,10 +407,10 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            out.driver_control,
-            Some(DisplayControl::RequestPaste {
+            out.driver,
+            Some(Message::Control(DisplayControl::RequestPaste {
                 selection: crate::input::Selection::Primary
-            })
+            }))
         ));
     }
 
@@ -461,10 +441,10 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            out.driver_control,
-            Some(DisplayControl::ToggleFullscreen {
+            out.driver,
+            Some(Message::Control(DisplayControl::ToggleFullscreen {
                 id: WindowId::PRIMARY
-            })
+            }))
         ));
     }
 
@@ -476,8 +456,8 @@ mod tests {
             .handle_management(AppManagement::RequestAudioDevices)
             .unwrap();
         assert!(matches!(
-            out.driver_mgmt,
-            Some(DisplayMgmt::RequestAudioDevices)
+            out.driver,
+            Some(Message::Management(DisplayMgmt::RequestAudioDevices))
         ));
         let offered = AudioDevice {
             name: "hw:1".into(),
@@ -504,7 +484,7 @@ mod tests {
                 scene: scene.clone(),
             }))
             .unwrap();
-        let Some(DisplayMgmt::CreateSink { settings }) = out.driver_mgmt else {
+        let Some(Message::Management(DisplayMgmt::CreateSink { settings })) = out.driver else {
             panic!("the driver was not asked to open the sink");
         };
         assert_eq!(settings.id, HEADPHONES);
@@ -515,8 +495,8 @@ mod tests {
             .handle_management(AppManagement::DestroySink(HEADPHONES))
             .unwrap();
         assert!(matches!(
-            out.driver_mgmt,
-            Some(DisplayMgmt::Destroy { id: HEADPHONES })
+            out.driver,
+            Some(Message::Management(DisplayMgmt::Destroy { id: HEADPHONES }))
         ));
     }
 
@@ -525,7 +505,10 @@ mod tests {
         let core = EngineCore;
         let out = core.handle_management(AppManagement::Bell).unwrap();
 
-        assert!(matches!(out.driver_control, Some(DisplayControl::Bell)));
+        assert!(matches!(
+            out.driver,
+            Some(Message::Control(DisplayControl::Bell))
+        ));
     }
 
     #[test]
@@ -536,8 +519,10 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            out.driver_control,
-            Some(DisplayControl::Pacing(VsyncCommand::ReturnToken))
+            out.driver,
+            Some(Message::Control(DisplayControl::Pacing(
+                VsyncCommand::ReturnToken
+            )))
         ));
         assert!(
             out.coordinator.is_none(),
@@ -636,7 +621,10 @@ mod tests {
             .handle_management(AppManagement::SetTitle("hello".into()))
             .unwrap();
         assert!(
-            matches!(out.driver_control, Some(DisplayControl::SetTitle { .. })),
+            matches!(
+                out.driver,
+                Some(Message::Control(DisplayControl::SetTitle { .. }))
+            ),
             "SetTitle must relay to the driver's control port"
         );
     }
@@ -728,8 +716,7 @@ mod tests {
             .unwrap();
         assert!(out.app.is_none());
         assert!(out.coordinator.is_none());
-        assert!(out.driver_control.is_none());
-        assert!(out.driver_mgmt.is_none());
+        assert!(out.driver.is_none());
         assert!(!out.quit);
     }
 }

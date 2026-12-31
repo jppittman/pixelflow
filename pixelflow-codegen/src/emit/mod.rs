@@ -3,7 +3,7 @@
 //! ## Phases
 //!
 //! A schedule becomes machine code in three phases, `Pass`es run in a row
-//! by `machine` on the backend of the tier it names:
+//! by `Link::machine` on the backend of the tier it names:
 //! - **Selection** (`Select`) walks the scoped schedule and builds a
 //!   `Function`: blocks of instructions over values, which no register has
 //!   been chosen for.
@@ -105,7 +105,7 @@ pub(crate) trait ColumnPrices {
 use register_file::RegisterFile;
 
 use crate::pass::Pass;
-use crate::program::{Flow, IfArm, Scope, ScopedSchedule};
+use crate::program::{IfArm, Scope};
 
 use alloc::vec::Vec;
 use core::marker::PhantomData;
@@ -712,6 +712,12 @@ trait IsaBackend: Sized + 'static {
     ) -> Result<Self::Lane, CompileError> {
         panic!("target did not advertise halfword arithmetic")
     }
+    /// A whole batch starting at an exact, in-bounds word index.
+    fn load_batch(
+        b: &mut build::Builder<Self>,
+        base: Value<Pointer>,
+        index: Value<Integer>,
+    ) -> Self::Lane;
     // Selection. Operands are values; the driver resolved them.
     fn lane(
         b: &mut build::Builder<Self>,
@@ -885,63 +891,8 @@ pub struct CompileResult {
 // The one place a target decides anything
 // =============================================================================
 
-/// The target advertises physical projections. Deriving legal schedules
-/// from these matrices belongs to the program builder.
-pub(crate) fn half_dictionary()
--> impl IntoIterator<Item = (crate::program::HalfOp, crate::packed::register_map::Matrix)> {
-    aarch64::projections::dictionary()
-}
-
 pub(crate) fn supports_half(target: isa::Target, batches: u32) -> bool {
     target.isa() == Isa::Neon && aarch64::Neon::COLUMN_FACTORS.contains(&batches)
-}
-
-/// Run `front`, the stages that make a scoped schedule, and then the emitter
-/// on it, for `target`, on its tier's backend, stopping at the bytes
-/// ([`Machine`]).
-///
-/// Every backend compiles on every host — emission is a pure function of the
-/// program into a `Vec<u8>`, and an x86 machine is perfectly capable of
-/// computing NEON instruction words. So the target does not decide which
-/// backends *exist*; it decides which one is *instantiated*. The JIT names
-/// the target `isa::target` read off CPUID at startup and maps the
-/// result ([`Machine::load`]); `crate::aot` names each tier's guaranteed target
-/// in turn and links the bytes instead. Each arm monomorphizes [`compile_on`] against one
-/// concrete backend: static dispatch inside the compile, no `dyn`, no vtable.
-/// The one `match` a compile takes is this, and it runs once per kernel, not
-/// once per instruction.
-///
-/// `prices` answers what the emitter chooses by: which arms are guarded, which
-/// values a loop carries and which register is given up. The caller supplies it,
-/// and the emitter names nothing of where it comes from ([`Prices`]).
-///
-/// `front` is built once the backend is chosen, from the lane count its
-/// register file gives: the width of a vector is the backend's to state.
-///
-/// No arm carries a `cfg`: the other architecture's backend is typechecked
-/// and unit-tested on this host. There is no tier below AVX2+FMA on x86-64
-/// (docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md).
-///
-/// Genuinely host-bound code lives in [`executable`] (the `KernelFn` ABI types
-/// and the `mmap`/`mprotect` that makes bytes callable) and nowhere else.
-pub(crate) fn machine<P, F, M>(
-    target: isa::Target,
-    front: F,
-    input: P::Input,
-    prices: &M,
-) -> Result<Machine, CompileError>
-where
-    P: Pass<Output = ScopedSchedule<Flow>>,
-    F: FnOnce(u32, crate::schedule::Native) -> P,
-    M: Prices + ColumnPrices,
-{
-    Link::Entry(Default::default()).machine_linked(target, Lowering { front, input }, prices)
-}
-
-/// The front-end pass builder and the expression it will consume.
-pub(crate) struct Lowering<F, T> {
-    pub front: F,
-    pub input: T,
 }
 
 static EMISSIONS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -954,36 +905,19 @@ pub fn emission_count() -> usize {
 }
 
 impl Link {
-    pub(crate) fn machine_linked<P, F, M>(
+    /// Both AOT and JIT lower a completed schedule. The emitter owns
+    /// instruction selection, register allocation and assembly only.
+    pub(crate) fn machine<M: Prices + ColumnPrices>(
         self,
         target: isa::Target,
-        Lowering { front, input }: Lowering<F, P::Input>,
+        schedule: crate::schedule::Ready,
         prices: &M,
-    ) -> Result<Machine, CompileError>
-    where
-        P: Pass<Output = ScopedSchedule<Flow>>,
-        F: FnOnce(u32, crate::schedule::Native) -> P,
-        M: Prices + ColumnPrices,
-    {
+    ) -> Result<Machine, CompileError> {
         EMISSIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let link = self;
-        let front = |lanes| front(lanes, native_schedule(target));
         match target.isa() {
-            Isa::Avx2 => compile_on::<avx2::Avx2, P, _, _>(
-                crate::emit::Lowering { front, input },
-                prices,
-                link,
-            ),
-            Isa::Avx512 => compile_on::<avx512::Avx512, P, _, _>(
-                crate::emit::Lowering { front, input },
-                prices,
-                link,
-            ),
-            Isa::Neon => compile_on::<aarch64::Neon, P, _, _>(
-                crate::emit::Lowering { front, input },
-                prices,
-                link,
-            ),
+            Isa::Avx2 => compile_on::<avx2::Avx2, _>(schedule, prices, self),
+            Isa::Avx512 => compile_on::<avx512::Avx512, _>(schedule, prices, self),
+            Isa::Neon => compile_on::<aarch64::Neon, _>(schedule, prices, self),
         }
     }
 }
@@ -1032,7 +966,7 @@ pub(crate) fn cost_vector(target: isa::Target) -> &'static pixelflow_ir::Platfor
 }
 
 /// Bytes in one vector register of `isa`'s backend: the batch the lattice's
-/// lane fold is executed by. The arms mirror [`machine`]'s.
+/// lane fold is executed by. The arms mirror [`Link::machine`]'s.
 #[must_use]
 pub(crate) fn vector_bytes(isa: Isa) -> usize {
     match isa {
@@ -1088,19 +1022,16 @@ fn lanes_of<B: IsaBackend>() -> u32 {
     (B::FILE.vector_bytes() / core::mem::size_of::<f32>() as u64) as u32
 }
 
-/// `front` at `B`'s lane count, then select, allocate, assemble: the chain on
-/// one backend.
-fn compile_on<B, P, F, M>(
-    Lowering { front, input }: Lowering<F, P::Input>,
+fn compile_on<B: IsaBackend, M: Prices + ColumnPrices>(
+    schedule: crate::schedule::Ready,
     prices: &M,
     link: Link,
-) -> Result<Machine, CompileError>
-where
-    B: IsaBackend,
-    P: Pass<Output = ScopedSchedule<Flow>>,
-    F: FnOnce(u32) -> P,
-    M: Prices + ColumnPrices,
-{
+) -> Result<Machine, CompileError> {
+    assert_eq!(
+        schedule.lanes(),
+        lanes_of::<B>(),
+        "schedule and emitter widths differ"
+    );
     let pool = match &link {
         Link::Entry(defs) if !defs.is_empty() => {
             regalloc::resource::Pool::<B>::with_file(B::CALLER_FILE)
@@ -1110,10 +1041,7 @@ where
     };
     let mut frame = regalloc::resource::Frame::empty(B::FILE.vector_bytes());
     let frame_bytes = FrameBytes::pending();
-    front(lanes_of::<B>())
-        .then(crate::selection::Select(select::Native::<B, M>::new(
-            prices,
-        )))
+    crate::selection::Select(select::Native::<B, M>::new(prices))
         .then(regalloc::LinearScan {
             pool: &pool,
             frame: &mut frame,
@@ -1121,7 +1049,7 @@ where
             prices,
         })
         .then(Assemble::<B>(PhantomData, link))
-        .run(input)
+        .run(schedule)
 }
 
 /// Lay the allocated blocks out and encode them: a [`Machine`].
@@ -1203,7 +1131,7 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::program::{BinaryOp, Layout, Nest, Own};
+    use crate::program::BinaryOp;
     use pixelflow_ir::LatticeShape;
     use pixelflow_ir::arena::{ExprArena, ExprId};
     use pixelflow_ir::lit::Lit;
@@ -1224,20 +1152,7 @@ mod tests {
         term: pixelflow_ir::Term<'_>,
         shape: LatticeShape,
     ) -> Result<CompileResult, CompileError> {
-        let scoped = Nest.then(Own).then(Layout);
-        let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
-            .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
-            .run(term)
-            .expect("legalize");
-        let mut result = compile_on::<B, _, _, _>(
-            crate::emit::Lowering {
-                front: |_| scoped,
-                input: lowered,
-            },
-            model_for::<B>(),
-            Link::Entry(Default::default()),
-        )?
-        .load()?;
+        let mut result = machine_for::<B>(term, shape)?.load()?;
         result.code.tables = term.env().buffers.len();
         Ok(result)
     }
@@ -3571,19 +3486,14 @@ mod tests {
         term: pixelflow_ir::Term<'_>,
         shape: LatticeShape,
     ) -> Result<Machine, CompileError> {
-        let scoped = Nest.then(Own).then(Layout);
-        let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
-            .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
-            .run(term)
-            .expect("legalize");
-        compile_on::<B, _, _, _>(
-            crate::emit::Lowering {
-                front: |_| scoped,
-                input: lowered,
-            },
+        let schedule = crate::schedule::schedule_for_batches(
+            shape,
+            lanes_of::<B>(),
+            B::NATIVE,
             model_for::<B>(),
-            Link::Entry(Default::default()),
         )
+        .run(term)?;
+        compile_on::<B, _>(schedule, model_for::<B>(), Link::Entry(Default::default()))
     }
 
     /// Helper: check `LinearScan` FMA re-tying on any x86 tier (`Avx2` or
@@ -4325,6 +4235,58 @@ mod tests {
     }
 
     #[test]
+    fn a_grid_read_uses_the_integer_column_on_each_native_tier() {
+        use crate::program::half::Grid;
+        use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+
+        fn selected<B: IsaBackend>() -> Function<B> {
+            let mut a = ExprArena::new();
+            let width = lanes_of::<B>() * 4;
+            let buf = a.declare_buffer(BufferDecl {
+                id: BufferIdentity::mint(),
+                width,
+                height: 1,
+            });
+            let x = a.push_var(0);
+            let zero = a.push_const(0.);
+            let root = a.push_gather(buf, x, zero);
+            let model = model_for::<B>();
+            crate::schedule::schedule_for_batches(
+                Grid {
+                    shape: LatticeShape::new([width, 1]),
+                    origin: Some([0.5, 0.]),
+                },
+                lanes_of::<B>(),
+                B::NATIVE,
+                model,
+            )
+            .then(crate::selection::Select(select::Native::<B, _>::new(model)))
+            .run(a.term(root))
+            .expect("select a pixel-center grid read")
+        }
+
+        fn check_x86<B: x86_64::X86>() {
+            use x86_64::{Inst, Op};
+            let f = selected::<B>();
+            let ops = || f.blocks.iter().flat_map(|block| &block.insts);
+            assert!(ops().any(|e| matches!(e.inst, Op::Vector(Inst::LoadBatchIndexed { .. }))));
+            assert!(!ops().any(|e| matches!(
+                e.inst,
+                Op::Vector(Inst::IndexScalar { .. } | Inst::Cvtt { .. })
+            )));
+        }
+        check_x86::<avx2::Avx2>();
+        check_x86::<avx512::Avx512>();
+
+        use aarch64::Inst;
+        let f = selected::<aarch64::Neon>();
+        let ops = || f.blocks.iter().flat_map(|block| &block.insts);
+        assert!(ops().any(|e| matches!(e.inst, Inst::AddLsl2 { .. })));
+        assert!(ops().any(|e| matches!(e.inst, Inst::LdrQ { .. })));
+        assert!(!ops().any(|e| matches!(e.inst, Inst::Coordinate { .. } | Inst::FcvtzsX { .. })));
+    }
+
+    #[test]
     fn load_contiguous_emits_single_vector_load_on_all_native_isas_and_executes_exact() {
         use crate::pass::Pass;
         use crate::program::ScheduledOp;
@@ -4426,7 +4388,7 @@ mod tests {
             },
             lanes,
             native_schedule(target),
-            crate::program::Batches::Independent(target.search_model()),
+            target.search_model(),
         )
         .run(arena.term(root))
         .expect("schedule grid Gather");
@@ -4445,16 +4407,8 @@ mod tests {
             "expected ScheduledOp::LoadContiguous in grid-scheduled Gather"
         );
 
-        struct Ready;
-        impl Pass for Ready {
-            type Input = crate::program::ScopedSchedule<crate::program::Flow>;
-            type Output = Self::Input;
-            fn run(self, s: Self::Input) -> Result<Self::Output, CompileError> {
-                Ok(s)
-            }
-        }
-
-        let machine = machine(target, |_, _| Ready, scoped, target.search_model())
+        let machine = Link::Entry(Default::default())
+            .machine(target, scoped, target.search_model())
             .expect("emit LoadContiguous");
         let loaded = machine.load().expect("load executable");
         let mut out = alloc::vec![f32::NAN; 32];
@@ -4952,7 +4906,6 @@ mod tests {
     #[test]
     fn x86_coordinate_zeroes_merge_operand_in_instruction_selection() {
         use crate::emit::x86_64::{Inst, Op, X86};
-        use crate::program::{Layout, Nest, Own};
         use pixelflow_ir::{Kernel, LatticeShape};
 
         fn check_backend<B: X86>() {
@@ -5021,18 +4974,17 @@ mod tests {
             // immediately preceded by `Inst::Zero` targeting its `merge` reg.
             let kernel = Kernel::x().add(&Kernel::y());
             let shape = LatticeShape::new([64, 8]);
-            let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
-                .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
-                .run(kernel.term())
-                .expect("legalize");
-            let selected = Nest
-                .then(Own)
-                .then(Layout)
-                .then(crate::selection::Select(select::Native::<B, _>::new(
-                    model_for::<B>(),
-                )))
-                .run(lowered)
-                .expect("select");
+            let selected = crate::schedule::schedule_for_batches(
+                shape,
+                lanes_of::<B>(),
+                B::NATIVE,
+                model_for::<B>(),
+            )
+            .then(crate::selection::Select(select::Native::<B, _>::new(
+                model_for::<B>(),
+            )))
+            .run(kernel.term())
+            .expect("select");
             allocate_and_inspect(selected, |alloc, _machine| {
                 let mut seen = 0usize;
                 for block in &alloc.blocks {

@@ -6,9 +6,11 @@
 
 mod common;
 
+use actor_scheduler::{Message, RunQueue};
 use pixelflow_core::Kernel;
 use pixelflow_graphics::render::color::Rgba8;
 use pixelflow_graphics::render::frame::Frame;
+use pixelflow_graphics::render::renderer::{self, RenderRequest};
 use pixelflow_graphics::render::scene::{Scene, compile_packed_for};
 use pixelflow_graphics::scene3d::{Hit, Plane, Ray, Rgba, Sphere, checker, sky};
 
@@ -41,7 +43,7 @@ fn chrome_color(width: usize, height: usize) -> Rgba {
 fn render(color: &Rgba, width: usize, height: usize) -> Frame<Rgba8> {
     let program = compile_packed_for::<Rgba8>(color, [width as u32, height as u32]);
     let mut frame = Frame::<Rgba8>::new(width as u32, height as u32);
-    Scene::Packed(program.frame()).render(&mut frame, 1);
+    Scene::Packed(program.frame()).render(&mut frame);
     frame
 }
 
@@ -59,7 +61,7 @@ fn color_chrome_sphere() {
     let scene = Scene::Packed(program.frame());
     let mut frame = Frame::<Rgba8>::new(W as u32, H as u32);
     let start = std::time::Instant::now();
-    scene.render(&mut frame, 1);
+    scene.render(&mut frame);
     let elapsed = start.elapsed();
     println!(
         "packed chrome sphere: {elapsed:?} ({:.2} Mpix/s)",
@@ -177,18 +179,26 @@ fn sky_only() {
     );
 }
 
-/// Which worker draws which stripe is a scheduling decision, and no
+/// Which helper draws which band is a scheduling decision, and no
 /// scheduling decision may be visible in the pixels.
 #[test]
-fn work_stealing_matches_single_threaded() {
+fn a_shared_frame_matches_the_callers() {
     const W: usize = 64;
     const H: usize = 64;
 
     let program = compile_packed_for::<Rgba8>(&chrome_color(W, H), [W as u32, H as u32]);
     let scene = Scene::Packed(program.frame());
     let mut one = Frame::<Rgba8>::new(W as u32, H as u32);
-    let mut many = Frame::<Rgba8>::new(W as u32, H as u32);
-    scene.render(&mut one, 1);
-    scene.render(&mut many, 12);
+    scene.render(&mut one);
+    let (reply, frames) = std::sync::mpsc::channel();
+    let (renderer, _seat) = renderer::start(RunQueue::shared(), 12, reply);
+    let request = RenderRequest {
+        scene,
+        frame: Frame::<Rgba8>::new(W as u32, H as u32),
+        meta: (),
+    };
+    let sent = renderer.send(Message::Data(request));
+    sent.expect("a renderer");
+    let many = frames.recv().expect("a frame").frame;
     assert_eq!(one.data, many.data, "thread count must not change pixels");
 }

@@ -4,8 +4,8 @@
 use crate::error::CompileError;
 use crate::pass::Pass;
 use crate::program::{
-    BinaryOp, BinaryTranscendental, CompareOp, Def, Flow, Guard, IfArm, Item, LanePair, Looping,
-    ScheduledOp, Scope, ScopedSchedule, UnaryTranscendental, UseKind, ValueId, legal,
+    BinaryOp, BinaryTranscendental, CompareOp, Def, Flow, Guard, IfArm, Item, LanePair, LoadStart,
+    Looping, ScheduledOp, Scope, ScopedSchedule, UnaryTranscendental, UseKind, ValueId, legal,
 };
 use crate::program::{ShiftOp, UnaryOp};
 use alloc::collections::BTreeMap;
@@ -223,6 +223,16 @@ pub(crate) trait Selection: Sized {
         panic!("narrow schedule reached an unsupported selector")
     }
     fn lane(&mut self, op: LaneOp<Self::Lane, Self::Pointer>) -> Result<Self::Lane, CompileError>;
+    /// Read a batch at an exact integer word index. A target using only
+    /// sampled addresses can convert this restricted index losslessly.
+    fn load_sweep(
+        &mut self,
+        base: Self::Pointer,
+        counter: Self::Index,
+    ) -> Result<Self::Lane, CompileError> {
+        let index = self.coordinate(counter);
+        self.lane(LaneOp::LoadContiguous { base, index })
+    }
     /// Select a lane op with target-agnostic consumer information from the
     /// schedule. Backends that defer single-use definitions override this;
     /// others inherit [`Self::lane`].
@@ -282,23 +292,17 @@ pub(crate) trait Selection: Sized {
     ) -> Result<(), CompileError>;
     fn begin_counted(
         &mut self,
-        _scope: LoopScope,
-        _start: Self::Index,
-        _identities: &[Self::Lane],
-    ) -> Result<CountedLoop<Self>, CompileError> {
-        unreachable!("target has no counted reduction")
-    }
+        scope: LoopScope,
+        start: Self::Index,
+        identities: &[Self::Lane],
+    ) -> Result<CountedLoop<Self>, CompileError>;
     fn next_counted(
         &mut self,
-        _head: Self::Loop,
-        _remaining: core::ops::Range<Self::Index>,
-        _sums: &[Self::Lane],
-    ) -> Result<(), CompileError> {
-        unreachable!("target has no counted reduction")
-    }
-    fn fold_coordinate(&mut self, _index: Self::Index) -> Result<Self::Lane, CompileError> {
-        unreachable!("target has no counted reduction")
-    }
+        head: Self::Loop,
+        remaining: core::ops::Range<Self::Index>,
+        sums: &[Self::Lane],
+    ) -> Result<(), CompileError>;
+    fn fold_coordinate(&mut self, index: Self::Index) -> Result<Self::Lane, CompileError>;
     fn begin_fold(
         &mut self,
         scope: LoopScope,
@@ -342,13 +346,13 @@ pub(crate) fn scope_ix(scope: Scope) -> usize {
 
 pub(crate) struct Select<B: Selection>(pub B);
 impl<B: Selection> Pass for Select<B> {
-    type Input = ScopedSchedule<Flow>;
+    type Input = crate::schedule::Ready;
     type Output = B::Output;
 
     /// # Errors
     ///
     /// [`CompileError::BudgetExceeded`] when the backend refuses a constant.
-    fn run(self, scoped: ScopedSchedule<Flow>) -> Result<B::Output, CompileError> {
+    fn run(self, scoped: Self::Input) -> Result<B::Output, CompileError> {
         let mut streams = scoped
             .folds
             .iter()
@@ -431,7 +435,7 @@ enum Binding<L, I> {
 impl<L, I> Binding<L, I> {
     fn index(self) -> I {
         let Self::Index(index) = self else {
-            unreachable!("a store must use traversal indices")
+            unreachable!("a sweep address must use a traversal index")
         };
         index
     }
@@ -1004,7 +1008,11 @@ impl<B: Selection> Selector<'_, B> {
                 self.b
                     .lane_with_use(LaneOp::Broadcast { base, index }, use_kind)?
             }
-            ScheduledOp::LoadContiguous(index, base) => {
+            ScheduledOp::LoadContiguous(LoadStart::Sweep(binder), base) => {
+                let (base, index) = (self.pointer(*base), self.binder(*binder).index());
+                self.b.load_sweep(base, index)?
+            }
+            ScheduledOp::LoadContiguous(LoadStart::Sample(index), base) => {
                 let (base, index) = (self.pointer(*base), self.lookup(*index));
                 self.b
                     .lane_with_use(LaneOp::LoadContiguous { base, index }, use_kind)?

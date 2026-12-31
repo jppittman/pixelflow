@@ -64,6 +64,8 @@ Do **not** write platform-gnostic code, platform-specific forks, or new `target_
 - **No single-platform files or crates**: Do not add a web-only (or any single-OS) crate, file, or API without an existing parallel for Linux **and** macOS unless a human explicitly authorizes it. All browser host glue belongs inside `pixelflow-runtime/src/platform/web/`.
 - **Never exclude the JIT or threads**: Do not add `cfg` gates that compile out the JIT, threads, rasterizer, or shared graphics/runtime modules on a target. Every target runs the same lattice, JIT, and scheduler architecture behind the three seams.
 
+The seams are enforced by `scripts/check-platform-seams.sh` (CI job `Platform seams`): a platform `cfg` in a non-test file outside them fails. The cfgs that were already outside when the check was written are listed in `scripts/platform_seam_allowlist.txt`, which only shrinks: adding a line to it fails the same check, so the way to get a new one past CI is to put it in a seam.
+
 ### Floating point at the edges
 
 **Rust already ships reasonably fast IEEE-754 arithmetic.** `f32::min`,
@@ -249,7 +251,7 @@ Workspace with 16 member crates:
 | `pixelflow-search` | E-graph optimization. Rewrite rules, saturation, static latency-prior extraction, rule provenance + hindsight labeling, the saturation Guide. |
 | `pixelflow-pipeline` | Measurement harness. JIT bench session, corpus generation (quarantine/split/mint), Guide-program research bins. |
 | `pixelflow-runtime` | Display drivers (macOS Cocoa, X11, Metal, and the web driver under `platform/web/`, which targets `wasm32-wasip1-threads` through the codegen Wasm SIMD128 and WebGPU backends; only the bare `wasm32-unknown-unknown` build is baselined as failing, in `scripts/wasm_status_baseline.txt`), input handling, vsync, render pool. |
-| `actor-scheduler` | Priority channels with `troupe!` macro. Control > Management > Data lanes. |
+| `actor-scheduler` | The shared run queue, its mailboxes and their priority lanes, Control > Management > Data. |
 | `actor-scheduler-macros` | Procedural macros for actor system. |
 | `core-term` | Terminal application: PTY management, ANSI processing, terminal emulator, key translation. |
 | `xtask` | Build tooling: macOS app bundling (`bundle-run`), codegen tasks. |
@@ -390,6 +392,17 @@ And the corollary to that: **when a bug ships green, the retrospective is about
 the gate, not the author.** "Should have looked harder" is not a finding.
 "This class of bug is invisible to every job we run" is one, and it has a fix.
 
+The checks that hold a written principle (platform seams, cfg encapsulation,
+signatures, module intent, emit boundary, the ISA matrix and the rest) report
+through one job, `Charter checks`, which fails when any of them failed, was
+cancelled, or was skipped on a CL that is not docs-only. That is the one name
+branch protection needs for all of them; requiring it is a repository setting,
+not something this file can do. A new job in `rust.yaml` is either added to
+that job's `needs:` or listed in `scripts/check_charter_jobs.py` with the
+reason it does not gate a merge, and the job fails until it is one or the
+other. A baseline or allow-list beside a check only shrinks
+(`scripts/baseline_ratchet.py`): a dead line fails and so does an added one.
+
 A CL that touches only `docs/` and Markdown skips the build-and-test jobs
 (`scripts/ci-change-scope.sh` classifies the diff; the four metadata jobs still
 run). The skip is a job-level `if`, so the required checks report "skipped" and
@@ -512,8 +525,9 @@ and the examples. Change a style rule there; this is its table of contents.
   builder.
 - **Trait first.** A second way of doing something is a second `impl`.
 - **Platform `cfg` is encapsulation, not sprinkle.** It gates a whole file or
-  module, or selects one in `mod.rs` (`scripts/check-cfg-encapsulation.sh`). See
-  also "Platform boundary" above.
+  module, or selects one in `mod.rs` (`scripts/check-cfg-encapsulation.sh`). Which
+  files may hold one at all is "Platform boundary" above
+  (`scripts/check-platform-seams.sh`).
 - **`#[expect(lint, reason = "...")]`**, never `#[allow]`.
 
 ## Common Patterns
@@ -590,7 +604,7 @@ handle.send(Message::Data(MyDataMsg))?;           // Lowest (backpressure)
 ## Execution Notes
 
 - **Hot paths:** the loop nest is inside the emitted code — one collapse call per stripe, not one per row or per SIMD batch
-- **Glyph caching:** a glyph bakes once into a tile of the glyph atlas, which the cell-grid kernel samples (`fonts/atlas.rs`)
+- **Glyph caching:** a glyph is computed once into a tile of the glyph atlas (`fonts/atlas.rs`), by the first cell-grid frame that draws it (`render/cell_grid.rs`)
 - **Glyph coverage:** the exact area of the pixel under ink, `min(|Σ_p σ_p·A_p|, 1)` — one fold over a table of monotone quadratic arcs, each piece's area `A_p` written in closed form (`clamped_box_area` in `pixelflow-graphics/src/vector/loop_blinn/formula.rs`, which carries the derivation; `vector/monotone.rs`). Nothing integrates: the IR, the e-graph and `kernel!` have no integral: a closed form is a formula to write down, not a derivation to rediscover under a saturation budget. The closed form bakes the ±½ pixel in the kernel's frame, so a glyph kernel is correct under translation only — a scaling `at` covers a pixel of the wrong size
 - **Antialiasing:** is the area — no ramp, no distance. `Kernel::dx()`/`dy()` remain the symbolic derivatives, resolved before emission, for a kernel that does ramp on a distance
 - **One kernel per scene:** four channel kernels compile together, so shared geometry is emitted once

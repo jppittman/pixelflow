@@ -37,6 +37,12 @@
 - [Word tables](words.rs) are inputs whose samples are words. `WordParam` reads them as `Bits` through `at` and `lookup`. `capture` fixes the table. `WordValues` rebinds it per call
   without a recompile. The [byte table example](../../examples/byte_tables.rs) shows both.
 
+- [Tiles](manifold/cache/tiles.rs) are the one protocol by which workers fill
+  shared storage. A tile is cold, started or ready, and nobody waits for one.
+  Cached planes and [TileTable](manifold/cache/table.rs) both use it. The table
+  holds one kernel per slot, takes new ones while others read it, and computes a slot when a reader calls `fill`.
+  `Manifold::with_tiles` binds it. `cell_grid::fill_tiles` names the slots a band of a grid reads.
+
 - [Shared planes](manifold/cache/resident.rs) are weakly indexed. A digest narrows the candidates. [Prices](../../../pixelflow-search/src/runtime/tiles/cache_cost.rs) can decline a comparison. A hit still
   needs the same source, grid, compiled shape, argument bits and captured data. Each binding keeps its own slot.
 
@@ -59,6 +65,7 @@
 [Law and binding tests](tests.rs) cover nonzero origins, tails and uniform identity.
 [Record tests](../../tests/record_shared_mask.rs) retain the shared mask’s owner.
 [Word tests](../../tests/words.rs) compare table lookups, bit counts, costs, bit matrices and word folds with scalar Rust. [Rebinding a word table](../../tests/word_rebind.rs) leaves the optimizer and code cache counters unchanged.
+[Tile table tests](manifold/cache/table.rs) cover abandoned slots, growth and inserts during a read.
 [Raster tests](../raster/tests.rs) carry open arguments through an image.
 [Product tests](../../tests/quotient.rs) compare a scalar oracle, partial groups, different monoids and changing snapshots. Floating reductions can regroup.
 
