@@ -498,43 +498,9 @@ impl Manifold {
         ) {
             return program;
         }
-        if let Some(program) = Self::spatial_pixels(kernel, extent) {
-            return program;
-        }
         let (linked, tile) =
             jit_cache::compile_pixels(kernel, shape).expect("compile CPU pixel traversal");
         Self::from_link(kernel, shape, linked, tile).scheduled(kernel)
-    }
-
-    /// Factor uniform-independent spatial layers out of a repeated pixel
-    /// kernel before compiling its band schedule.
-    fn spatial_pixels(kernel: &Kernel, extent: [u32; 2]) -> Option<Self> {
-        if extent[0] <= 1 || extent[1] <= 1 {
-            return None;
-        }
-        let abi = &kernel.link_signature().expanded;
-        if abi.uniforms.is_empty() || abi.buffers.len() != kernel.buffer_data().count() {
-            return None;
-        }
-        let params: Vec<_> = kernel.linked_uniforms().collect();
-        let model = super::materialize::platform_frame_model().focused("frame", kernel.term());
-        let ((field, decisions), _) = super::materialize::Plan::frame(
-            kernel,
-            super::materialize::Frame {
-                extent,
-                varying: &params,
-                sampling: None,
-                frames: core::num::NonZeroU32::MAX,
-                model: &model,
-                domains: super::materialize::Domains::Spatial,
-            },
-        )
-        .ok()?;
-        let cache = decisions.prepare_shared();
-        if cache.is_empty() {
-            return None;
-        }
-        Some(Self::compile_pixel_bands(&field, extent, Self::DEFAULT_BAND_ROWS).with_cache(&cache))
     }
 
     /// Default height of a worker claim when no tile wins.

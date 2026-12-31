@@ -213,10 +213,6 @@ struct Binding {
 }
 
 impl PlaneCache {
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     #[cfg(test)]
     fn new(recipes: &[(DiscreteParam, Kernel, [u32; 2])]) -> Self {
         Self::build(recipes, Source::Bounded, None)

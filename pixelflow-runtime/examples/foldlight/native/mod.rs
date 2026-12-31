@@ -4,8 +4,6 @@ pub(super) use pixelflow_runtime::input::KeySymbol;
 #[cfg(test)]
 #[path = "../game_tests.rs"]
 mod game_tests;
-#[cfg(test)]
-mod tests;
 
 use cpu::compile;
 mod cpu;
