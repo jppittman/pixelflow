@@ -222,7 +222,7 @@ impl Drop for NixPty {
         let pid = match self.child_pid {
             Some(p) => p,
             None => {
-                // This is a clone (Read Thread), so we don't manage the child process.
+                // This is the reader's clone, which does not own the child.
                 return;
             }
         };
@@ -295,7 +295,11 @@ impl Read for NixPty {
 /// Writes what the child will read. A child that has hung up is an `EIO`.
 impl Write for NixPty {
     fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-        Ok(nix::unistd::write(&self.master_fd, buf)?)
+        match nix::unistd::write(&self.master_fd, buf) {
+            // The kernel says so when the child left its input full, and it always will.
+            Err(nix::Error::EAGAIN) if self.hung_up()? => Err(nix::Error::EIO.into()),
+            written => Ok(written?),
+        }
     }
 
     fn flush(&mut self) -> IoResult<()> {
@@ -310,6 +314,18 @@ impl AsFd for NixPty {
 }
 
 impl NixPty {
+    /// Whether nobody has the child's side of the PTY open.
+    fn hung_up(&self) -> nix::Result<bool> {
+        let mut master = libc::pollfd {
+            fd: self.master_fd.as_raw_fd(),
+            events: libc::POLLHUP,
+            revents: 0,
+        };
+        // SAFETY: `master` is the one entry the call may touch, and outlives it.
+        nix::Error::result(unsafe { libc::poll(&mut master, 1, 0) })?;
+        Ok(master.revents & libc::POLLHUP != 0)
+    }
+
     /// Resizes the PTY window and tells the child.
     pub fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
         Self::set_pty_size_internal(&*self.master_fd, cols, rows).with_context(|| {

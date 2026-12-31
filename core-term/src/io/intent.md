@@ -17,7 +17,7 @@ boundary for starting a shell, moving bytes and resizing the PTY.
   parses at most 4096 bytes. A full app stops it, which stops the child. EOF
   and a failed read are the child's exit, told once and after its output.
 - [Writer](writer.rs) is a mailbox that owns the primary PTY. One turn writes at
-  most 4096 bytes and keeps the rest in order. A hangup (`EIO`) drops them. Any
+  most 4096 bytes and keeps the rest in order. A hangup drops them. Any
   other write or resize failure is a handler error.
 - [Mailbox](mailbox.rs) is what the two share. `Again` says when a mailbox wants
   its next `Ready`: after everybody waiting now, or when the descriptor is

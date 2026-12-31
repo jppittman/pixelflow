@@ -150,6 +150,7 @@ impl Wiring for WriterWiring {
 mod tests {
     use super::*;
     use crate::io::pty::PtyConfig;
+    use std::time::{Duration, Instant};
 
     const SIZE: Resize = Resize {
         cols: 100,
@@ -192,6 +193,33 @@ mod tests {
         let (writer, again) = typed(writer).expect("another write");
         assert_eq!(again, None);
         assert!(writer.pending.is_empty(), "nothing waits for a dead child");
+    }
+
+    #[test]
+    fn input_left_unread_by_a_child_that_hung_up_is_dropped() {
+        // It lives on without a terminal, as a daemon does.
+        let pty = NixPty::spawn_with_config(&PtyConfig {
+            command_executable: "/bin/sh",
+            args: &[
+                "-c",
+                "stty raw; sleep 0.2; exec 0<&- 1>&- 2>&-; exec sleep 60",
+            ],
+            initial_cols: 80,
+            initial_rows: 24,
+            working_directory: None,
+        })
+        .expect("pty");
+        let paste = vec![b'x'; 1 << 20];
+        let (mut writer, mut again) = PtyWriter
+            .handle_data((writer_on(pty), paste))
+            .expect("a write");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while again.is_some() {
+            assert!(Instant::now() < deadline, "waiting for nobody to read");
+            std::thread::sleep(Duration::from_millis(1));
+            (writer, again) = writer.write().expect("another write");
+        }
+        assert!(writer.pending.is_empty());
     }
 
     #[test]
