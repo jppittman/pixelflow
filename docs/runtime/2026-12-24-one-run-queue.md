@@ -1,6 +1,7 @@
 # One run queue
 
-**Status:** Current for the queue and its mailboxes. The migration below has not started.
+**Status:** Current for the queue and its mailboxes, and for glyph tiles. The rest of the migration
+below has not started.
 
 Every actor in the process shares one queue, `RunQueue::shared()`, with a worker for each core.
 The [README](../../actor-scheduler/README.md#run-queue) describes the queue. This page says what
@@ -61,7 +62,8 @@ An actor does not bake. It says what it wants drawn, and the bands that need a s
   cells name that are still empty.
 - **Nobody waits for a tile.** A tile is empty, started or ready. Whoever needs a tile that
   another worker has started computes it as well. Both write the same samples, and only a ready
-  tile is read.
+  tile is read. The [tile protocol](../../pixelflow-core/src/lattice/manifold/cache/tiles.rs)
+  says why that is safe.
 - **A frame keeps its atlas.** Growing the atlas makes a new one. Frames in flight keep theirs.
 
 `Lattice::bake`, `Lattice::collapse` and `Scene::render` are functions. They compute on the

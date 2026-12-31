@@ -11,17 +11,19 @@ placement to [vector coverage](../vector/intent.md) and reusable coverage tables
 - [`text`](text.rs) places outlines by advances. A run sums signed areas in
   one frame before the nonzero fill rule clamps the result. A scale changes
   the pixel footprint, so apply it to geometry before the coverage fold.
-- [`GlyphAtlas`](atlas.rs) gives one font and size a shared coverage buffer.
-  `uv` bakes a new tile at pixel centres or returns the reserved blank for an
-  unavailable glyph. `buffer` shares a snapshot. Growth preserves earlier
-  slot origins and increments `epoch`. [The terminal](../../../core-term/src/terminal_app.rs)
-  binds atlas and cell snapshots together.
+- [`GlyphAtlas`](atlas.rs) gives one font and size a shared [tile table](../../../pixelflow-core/src/lattice/manifold/cache/table.rs).
+  `uv` assigns a tile and records its outline, or returns the reserved blank
+  for an unavailable glyph. It samples nothing. The [frame](../render/cell_grid.rs)
+  that draws a tile computes it. `warm` computes tiles on the calling thread.
+  Growth preserves earlier slot origins and increments `epoch`.
+  [The terminal](../../../core-term/src/terminal_app.rs) binds the table and
+  its cell snapshot together.
 
 ## Never
 - Leave monotone splitting, area and winding to [vector](../vector/loop_blinn.rs).
   Keep colour packing, terminal state and native instruction selection outside.
 - Treat each atlas as specific to a font. A codepoint alone cannot identify
-  an outline across faces. A table snapshot must remain valid after growth.
+  an outline across faces. A frame's table must remain valid after growth.
 
 ## Contract
 [Exports](mod.rs) include `Font`, `text`, `GlyphAtlas` and the shared outline,
@@ -35,6 +37,8 @@ placement to [vector coverage](../vector/intent.md) and reusable coverage tables
 [Area checks](../../tests/glyph_exact_area.rs), [FreeType](../../tests/freetype_oracle.rs)
 and [atlas goldens](../../tests/glyph_atlas_golden.rs) cover distinct references.
 [Atlas tests](atlas.rs) check missing glyphs, repeated lookups and growth.
+[Tile tests](../../tests/tiles_fill_on_demand.rs) compare cold frames with
+baked ones across threads, new glyphs and growth.
 
 ## Behind
 None.

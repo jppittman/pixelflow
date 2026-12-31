@@ -1,14 +1,18 @@
 //! Cached lattices are filled by collapsing their producer at the demanded
-//! pixel-center origin. Workers publish complete tiles independently.
+//! pixel-center origin. Workers publish complete tiles independently, by the
+//! protocol in [`tiles`].
 use super::super::materialize::domain::{Reader, readers};
 use super::*;
 use crate::IndexRange;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use pixelflow_search::runtime::tiles::resident_step;
 
 mod layout;
 pub(crate) use layout::ProgramLayout;
 mod resident;
+mod table;
+mod tiles;
+pub use table::TileTable;
+use tiles::{Claim, Patch, Tiles};
 
 /// A platform producer may share a physical plane with other platform
 /// schedules. An explicit policy shares only inside its own frame plan,
@@ -22,20 +26,11 @@ pub(crate) enum Reuse<'a> {
 
 const SIDE: usize = 16;
 
-// Monotone for the lifetime of a plane. STARTED is a scheduling hint,
-// never exclusive ownership. Any reader can finish an abandoned tile.
-const COLD: u8 = 0;
-const STARTED: u8 = 1;
-const READY: u8 = 2;
-
 pub(super) struct Plane {
     extent: [u32; 2],
     source: Manifold,
-    tile: [usize; 2],
     edges: Edges,
-    pixels: Vec<AtomicU32>,
-    states: Vec<AtomicU8>,
-    count: AtomicUsize,
+    tiles: Tiles,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -145,93 +140,66 @@ impl Plane {
         Self::reserved(program, grid, edges)
     }
     fn reserved(program: Manifold, grid: [u32; 2], edges: Edges) -> Self {
-        let [tw, th] = program.extent().map(|n| n as usize);
-        let [w, h] = grid.map(|n| n as usize);
+        let tile = program.extent().map(|n| n as usize);
         Self {
             extent: grid,
             source: program,
-            tile: [tw, th],
             edges,
-            pixels: (0..w * h).map(|_| AtomicU32::new(0)).collect(),
-            states: (0..w.div_ceil(tw) * h.div_ceil(th))
-                .map(|_| AtomicU8::new(COLD))
-                .collect(),
-            count: AtomicUsize::new(0),
+            tiles: Tiles::cold(grid.map(|n| n as usize), tile),
         }
     }
-    fn full(&self) -> bool {
-        self.count.load(Ordering::Acquire) == self.pixels.len()
+
+    fn published(&self) -> usize {
+        self.tiles.len() - self.tiles.missing()
     }
 
     fn fill(&self, rect: IndexRange, mut defer: impl FnMut(usize)) {
-        let [w, h] = self.extent.map(|n| n as usize);
-        let [tw, th] = self.tile;
+        let [w, h] = self.tiles.extent();
+        let [tw, th] = self.tiles.tile();
         let rect = rect.intersect(&IndexRange::new(0, 0, w, h));
         if rect.is_empty() {
             return;
         }
         for row in rect.y0() / th..(rect.y0() + rect.rows()).div_ceil(th) {
             for col in rect.x0() / tw..(rect.x0() + rect.width()).div_ceil(tw) {
-                let index = row * w.div_ceil(tw) + col;
-                let state = &self.states[index];
-                if state.load(Ordering::Acquire) == READY {
-                    continue;
-                }
-                match state.compare_exchange(COLD, STARTED, Ordering::Acquire, Ordering::Acquire) {
-                    Ok(_) => self.compute(index),
-                    Err(STARTED) => defer(index),
-                    Err(READY) => {}
-                    Err(_) => unreachable!("invalid tile state"),
+                let index = row * self.tiles.columns() + col;
+                match self.tiles.claim(index) {
+                    Claim::Ready => {}
+                    Claim::First => self.compute(index),
+                    Claim::Started => defer(index),
                 }
             }
         }
     }
 
     fn finish(&self, index: usize) {
-        if self.states[index].load(Ordering::Acquire) != READY {
+        if !self.tiles.ready(index) {
             self.compute(index);
         }
     }
 
     fn compute(&self, index: usize) {
-        let [w, h] = self.extent.map(|n| n as usize);
-        let [tw, th] = self.tile;
-        let cols = w.div_ceil(tw);
-        let (col, row) = (index % cols, index / cols);
-        let state = &self.states[index];
-        let (x, y) = (col * tw, row * th);
-        let width = tw.min(w - x);
-        let rows = th.min(h - y);
-        let (rw, rh) = match self.edges {
-            Edges::Padded => (tw, th),
-            Edges::Partial => (width, rows),
+        let at = self.tiles.range(index);
+        let [width, rows] = match self.edges {
+            Edges::Padded => self.tiles.tile(),
+            Edges::Partial => [at.width(), at.rows()],
         };
         let region = PlaneRegion {
-            width: rw,
-            rows: rh,
-            origin: [x as f32 + PIXEL_CENTER, y as f32 + PIXEL_CENTER],
+            width,
+            rows,
+            origin: [at.x0() as f32 + PIXEL_CENTER, at.y0() as f32 + PIXEL_CENTER],
             pixel_origin: None,
         };
         let mut scratch = [0.; SIDE * SIDE];
-        self.source.collapse_rows(region, &mut scratch, rw);
-        if state.load(Ordering::Acquire) == READY {
-            return;
-        }
-        // Concurrent misses evaluate the same closed program at the
-        // same origin. They can repeat identical stores. Even masked
-        // JIT lanes can gather a cold word, so every store is atomic.
-        for dy in 0..rows {
-            let base = (y + dy) * w + x;
-            let start = dy * rw;
-            for dx in 0..width {
-                self.pixels[base + dx].store(scratch[start + dx].to_bits(), Ordering::Relaxed);
-            }
-        }
-        // Publish only after all rows. The count's acquire/release
-        // chain carries every tile's writes to the full-plane shortcut.
-        if state.swap(READY, Ordering::AcqRel) != READY {
-            self.count.fetch_add(width * rows, Ordering::AcqRel);
-        }
+        self.source.collapse_rows(region, &mut scratch, width);
+        self.tiles.publish(
+            index,
+            Patch {
+                at,
+                samples: &scratch,
+                pitch: width,
+            },
+        );
     }
 }
 
@@ -335,19 +303,13 @@ impl PlaneCache {
     /// Planes with at least one published tile.
     #[must_use]
     pub fn resident(&self) -> usize {
-        self.0
-            .iter()
-            .filter(|p| p.plane.count.load(Ordering::Acquire) > 0)
-            .count()
+        self.0.iter().filter(|p| p.plane.published() > 0).count()
     }
     /// Published and reserved scalar sample counts across all producers.
     #[must_use]
     pub fn samples(&self) -> (usize, usize) {
         self.0.iter().fold((0, 0), |(used, total), p| {
-            (
-                used + p.plane.count.load(Ordering::Acquire),
-                total + p.plane.pixels.len(),
-            )
+            (used + p.plane.published(), total + p.plane.tiles.len())
         })
     }
     /// Supply complete tables to a backend that copies them at link time.
@@ -386,7 +348,11 @@ impl PlaneCache {
             .collect();
         // Only full-table consumers need a barrier here. Row rendering
         // continues to publish individual tiles on demand.
-        let pending: Vec<_> = needed.iter().copied().filter(|p| !p.plane.full()).collect();
+        let pending: Vec<_> = needed
+            .iter()
+            .copied()
+            .filter(|p| !p.plane.tiles.complete())
+            .collect();
         if !pending.is_empty() {
             dispatch(pending.len(), &|index| {
                 let p = pending[index];
@@ -394,25 +360,17 @@ impl PlaneCache {
                 p.plane
                     .fill(IndexRange::new(0, 0, w, h), |i| p.plane.finish(i));
             });
-            // Publication precedes the accounting increment on a racing worker.
+            // Publication precedes the accounting on a racing worker.
             assert!(
-                pending.iter().all(|p| p
-                    .plane
-                    .states
+                pending
                     .iter()
-                    .all(|s| s.load(Ordering::Acquire) == READY)),
+                    .map(|p| &p.plane.tiles)
+                    .all(|tiles| (0..tiles.count()).all(|i| tiles.ready(i))),
                 "incomplete GPU capture"
             );
         }
         for p in needed {
-            result = p.param.capture(
-                result,
-                p.plane
-                    .pixels
-                    .iter()
-                    .map(|word| f32::from_bits(word.load(Ordering::Relaxed)))
-                    .collect(),
-            );
+            result = p.param.capture(result, p.plane.tiles.values().collect());
         }
         result
     }
@@ -420,6 +378,9 @@ impl PlaneCache {
 
 pub(super) struct Resident {
     inputs: Vec<Input>,
+    // Which tiles a frame reads depends on its other inputs, so its owner
+    // fills them. The kernel only gathers.
+    table: Option<Arc<TileTable>>,
     // Cached and captured pointers. Only frame parameters have empty slots.
     bases: Vec<Option<usize>>,
 }
@@ -507,14 +468,18 @@ impl Resident {
     }
 
     pub(super) fn count(&self) -> usize {
-        self.inputs.len()
+        self.inputs.len() + usize::from(self.table.is_some())
+    }
+
+    pub(super) fn table(&self) -> Option<&TileTable> {
+        self.table.as_deref()
     }
 
     pub(super) fn prepare(&self, values: &[f32], region: PlaneRegion) {
         if let Some(first) = self
             .inputs
             .iter()
-            .position(|p| !p.plane.full() && p.needed(values))
+            .position(|p| !p.plane.tiles.complete() && p.needed(values))
         {
             self.populate(first, values, region);
         }
@@ -530,7 +495,7 @@ impl Resident {
         let mut len = 0;
         for input in &self.inputs[first..] {
             let plane = input.plane.as_ref();
-            if plane.full() || !input.needed(values) {
+            if plane.tiles.complete() || !input.needed(values) {
                 continue;
             }
             let extent = plane.extent.map(|n| n as usize);
@@ -568,8 +533,8 @@ impl Manifold {
                 .iter()
                 .any(|q| Arc::ptr_eq(&q.plane, &p.plane))
             {
-                result.0 += p.plane.count.load(Ordering::Acquire);
-                result.1 += p.plane.pixels.len();
+                result.0 += p.plane.published();
+                result.1 += p.plane.tiles.len();
             }
         }
         result
@@ -643,7 +608,7 @@ impl Manifold {
                 [d.width, d.height],
                 "plane shape disagreement"
             );
-            bases[slot] = Some(input.plane.pixels.as_ptr().expose_provenance());
+            bases[slot] = Some(input.plane.tiles.base());
             inputs.push(input);
         }
         assert_eq!(
@@ -661,14 +626,61 @@ impl Manifold {
                 owners: Vec::new(),
             }));
         }
-        self.cache = Some(Arc::new(Resident { inputs, bases }));
+        self.cache = Some(Arc::new(Resident {
+            inputs,
+            table: None,
+            bases,
+        }));
         self
+    }
+
+    /// Bind `param` to `table` for every frame of this program. Frames supply
+    /// the remaining inputs.
+    ///
+    /// A tile that is not ready reads as zero, so whoever collapses a frame
+    /// calls [`TileTable::fill`] first with the slots it reads.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the program does not read `param`, if the table has another
+    /// extent, or if inputs are already bound.
+    #[must_use]
+    pub fn with_tiles(mut self, param: DiscreteParam, table: Arc<TileTable>) -> Self {
+        assert!(
+            matches!(self.directory, Directory::Open) && self.cache.is_none(),
+            "inputs already bound"
+        );
+        assert_eq!(
+            param.extent.map(|n| n as usize),
+            table.extent(),
+            "tile table extent disagreement"
+        );
+        let slot = self
+            .codes
+            .slots
+            .iter()
+            .position(|d| param.matches(d))
+            .expect("the program does not read this table");
+        let mut bases = self.codes.captured.clone();
+        bases[slot] = Some(table.base());
+        self.cache = Some(Arc::new(Resident {
+            inputs: Vec::new(),
+            table: Some(table),
+            bases,
+        }));
+        self
+    }
+
+    /// The table bound by [`Self::with_tiles`].
+    pub(crate) fn tiles(&self) -> Option<&TileTable> {
+        self.cache.as_ref()?.table()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn equal_camera_defaults_do_not_alias_distinct_projection_slots() {
@@ -820,9 +832,7 @@ mod tests {
         let grid = [137, 139];
         let p = DiscreteParam::new(grid);
         let cache = PlaneCache::new(&[(p, Kernel::x().add(&Kernel::y()), grid)]);
-        for tile in &cache.0[0].plane.states {
-            tile.store(STARTED, Ordering::Relaxed);
-        }
+        cache.0[0].plane.tiles.abandon();
         let program = Manifold::compile(&p.nearest(), grid).with_cache(&cache);
         let mut out = alloc::vec![0.; 137 * 139];
         program.collapse_rows(PlaneRegion::rows(137, 0, 139), &mut out, 137);
@@ -837,27 +847,27 @@ mod tests {
         let grid = [19, 23];
         let body = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(64.)));
         let mut plane = Plane::new(&body, grid, Source::Bounded);
-        assert_eq!(plane.tile, [16, 16]);
+        assert_eq!(plane.tiles.tile(), [16, 16]);
         plane.edges = Edges::Padded;
         let request = |rect| plane.fill(rect, |_| panic!("single owner of each tile"));
         request(IndexRange::new(18, 22, 1, 1));
         // Only the lower right 3 by 7 cells were requested. The producer
         // also evaluated padding, which has no destination.
-        assert_eq!(plane.count.load(Ordering::Acquire), 3 * 7);
+        assert_eq!(plane.published(), 3 * 7);
         let check = |complete: bool| {
-            for (i, cell) in plane.pixels.iter().enumerate() {
+            for (i, cell) in plane.tiles.values().enumerate() {
                 let (x, y) = (i % 19, i / 19);
                 let expected = if complete || (x >= 16 && y >= 16) {
                     x as f32 + 0.5 + (y as f32 + 0.5) * 64.
                 } else {
                     0.
                 };
-                assert_eq!(cell.load(Ordering::Relaxed), expected.to_bits(), "{x}, {y}");
+                assert_eq!(cell.to_bits(), expected.to_bits(), "{x}, {y}");
             }
         };
         check(false);
         request(IndexRange::new(0, 0, 19, 23));
-        assert!(plane.full());
+        assert!(plane.tiles.complete());
         check(true);
     }
 
@@ -865,17 +875,17 @@ mod tests {
     fn a_busy_tile_leaves_other_tiles_available() {
         let grid = [32, 16];
         let plane = Plane::new(&Kernel::x(), grid, Source::Bounded);
-        plane.states[0].store(STARTED, Ordering::Relaxed);
+        assert!(matches!(plane.tiles.claim(0), Claim::First));
         let mut deferred = None;
         plane.fill(IndexRange::new(0, 0, 32, 16), |i| {
             assert!(deferred.replace(i).is_none());
         });
         assert_eq!(deferred, Some(0));
-        assert_eq!(plane.states[1].load(Ordering::Acquire), READY);
-        assert_eq!(plane.count.load(Ordering::Acquire), 256);
+        assert!(plane.tiles.ready(1));
+        assert_eq!(plane.published(), 256);
         plane.finish(0);
         plane.finish(0);
-        assert!(plane.full());
+        assert!(plane.tiles.complete());
     }
 
     #[test]

@@ -688,7 +688,7 @@ impl<'a> Face<'a> {
         Scene::CellGrid(compiled.program.frame(
             &compiled.params,
             Arc::new(cells),
-            self.atlas.buffer(),
+            self.atlas.table(),
         ))
     }
 }

@@ -290,6 +290,18 @@ impl PackedManifold {
         self
     }
 
+    /// This program reading `param` from `table` in every frame.
+    pub(super) fn with_tiles(
+        &self,
+        param: pixelflow_core::DiscreteParam,
+        table: std::sync::Arc<pixelflow_core::TileTable>,
+    ) -> Self {
+        Self {
+            shifts: self.shifts,
+            program: self.program.clone().with_tiles(param, table),
+        }
+    }
+
     pub(super) fn with_tables(
         mut self,
         cache: &pixelflow_core::lattice::manifold::PlaneCache,

@@ -397,10 +397,11 @@ and horizontal `kern` format 0. Complex script shaping is outside this API.
 
 For repeated glyphs, `lattice.bake_pixels(&glyph.kernel())` samples at pixel
 centers. Keep coverage independent of ink and paper to reuse it across
-palette changes. [`GlyphAtlas`](src/fonts/atlas.rs) bakes glyphs on first use
-into a single floating-point coverage buffer with a one-texel apron per tile
-for bilinear sampling. Build a separate atlas per font, size, and display
-density.
+palette changes. [`GlyphAtlas`](src/fonts/atlas.rs) assigns each glyph a tile
+of one floating-point coverage table on first use, with a one-texel apron per
+tile for bilinear sampling. The first frame that draws a tile computes it. Call
+`warm` to compute tiles before the first frame. Build a separate atlas per
+font, size, and display density.
 
 ### Cell grids
 
@@ -409,7 +410,7 @@ glyphs before submitting the shape since allocation can grow the atlas.
 Scale, cell size, density and tile size specialize the view too. The field
 derives reciprocals and texel offsets from literals. For animated metrics,
 `CellGridPackedManifold::params` keeps those inputs as uniforms. Use `GridCell::write_row` for changed rows
-and bind the cell and atlas snapshots for each submitted frame.
+and bind the cell snapshot and `GlyphAtlas::table` for each submitted frame.
 The caller tracks dirty content. `matches` covers geometry, metrics and
 border only.
 

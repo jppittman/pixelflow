@@ -89,7 +89,7 @@ fn terminal_tile_search() {
     let mut reference = Frame::<PlatformPixel>::new(extent[0], extent[1]);
     scene.render(&mut reference, 1);
     let cells = &app.cell_buffer.as_ref().expect("terminal cells").cells;
-    let atlas = app.atlas.buffer();
+    let atlas = app.atlas.table().samples();
     let tile = app.atlas.tile_px() as u32;
     let shape = CellGridShape {
         cols: COLS as u32,
