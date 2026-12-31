@@ -132,11 +132,28 @@ The survivors get a **same-runner paired A/B run** within a 20-minute budget:
 `HEAD` and the push's `before` commit (`github.event.before`, falling back to
 `HEAD~1` if `before` is unavailable in history, in a detached `git worktree`
 with its own `CARGO_TARGET_DIR`) are benchmarked back-to-back across 3 paired
-rounds on the same VM. If every gated candidate's paired median stays within
-**25%** and nothing failed to be measured, the job concludes `success`.
+rounds on the same VM. Each round contributes log(HEAD time / base time).
+The workflow publishes the count, mean and sample standard deviation of those
+log ratios by package, target, benchmark and commit in
+`gh-pages:dev/bench/paired-log-ratios-v1.json`. This includes candidates
+that did not reproduce. Retrying a commit replaces its entry. A single valid
+pair is recorded with null deviation and reported as a measurement failure.
 
-When a gated candidate's paired median reproduces a slowdown above **25%**, the job
-fails and reports the affected benchmark names and paired timings to the single
+The model assumes independent normal log ratios with a separate flat prior
+on each push's mean and a common noise variance. A scaled inverse chi-square
+prior with two degrees of freedom and scale log(1.05) supplies a starting
+noise estimate even for identical rounded timings. The 5% scale is a modeling
+choice. Each of the last nine eligible observations and the current push adds
+n − 1 degrees of freedom and (n − 1) times the sample variance to the residual
+sum of squares. The current mean has a Student t posterior centered on the
+current sample mean, with scale sqrt(residual sum / total df / current n).
+Past slowdowns do not shift that center. Pairing cancels shared machine speed.
+Correlated rounds and systematic ordering effects can still bias the result.
+
+Both gated and report-only benchmarks require at least **95% posterior
+probability** that the current mean log ratio exceeds log(1.25) to trigger
+an issue. This probability is conditional on the model. Only a gated
+regression fails the job for performance. The workflow reports to the single
 open `performance-regression` issue (creating one if none is open). Each report
 embeds an HTML comment marker (`<!-- benchmark-regression-sha:<full-sha> -->`);
 before commenting, the workflow queries the open issue body and all paginated

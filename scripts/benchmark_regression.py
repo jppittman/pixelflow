@@ -24,6 +24,7 @@ from dataclasses import dataclass
 import enum
 import itertools
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -630,44 +631,6 @@ def run_filtered_bench(
     return parse_bencher_output(proc.stdout)
 
 
-def evaluate_paired_samples(
-    candidates: list[Candidate],
-    head_samples: dict[str, list[float]],
-    base_samples: dict[str, list[float]],
-    threshold: float,
-) -> list[ConfirmedRegression]:
-    """Return confirmed regressions where paired median exceeds `threshold`.
-
-    Every candidate must have at least one pair, and no base sample may be 0.
-    """
-    confirmed: list[ConfirmedRegression] = []
-    for cand in candidates:
-        heads = head_samples[cand.name]
-        bases = base_samples[cand.name]
-        n_pairs = min(len(heads), len(bases))
-        pairs = ", ".join(
-            f"{format_ns(h)}/{format_ns(b)}={h / b:.2f}x"
-            for h, b in zip(heads[:n_pairs], bases[:n_pairs])
-        )
-        print(f"samples (HEAD/base per round): {cand.name}: {pairs}", file=sys.stderr)
-        head_med = statistics.median(heads[:n_pairs])
-        base_med = statistics.median(bases[:n_pairs])
-        paired_ratio = head_med / base_med
-        if paired_ratio > threshold:
-            confirmed.append(
-                ConfirmedRegression(
-                    name=cand.name,
-                    head_median_ns=head_med,
-                    base_median_ns=base_med,
-                    paired_ratio=paired_ratio,
-                    baseline_ratio=cand.ratio,
-                    rounds_completed=n_pairs,
-                )
-            )
-    confirmed.sort(key=lambda r: r.paired_ratio, reverse=True)
-    return confirmed
-
-
 def format_ns(value: float) -> str:
     if value >= 1000:
         return f"{round(value):,}"
@@ -736,7 +699,7 @@ def render_confirmed_markdown(
         f"Same-runner paired A/B confirmation (`HEAD` vs `{base_label}`) reproduced "
         f"**{len(confirmed)}** regression(s) above **+{pct}%**:",
         "",
-        f"| Benchmark | `{base_label}` median (ns/iter) | `HEAD` median (ns/iter) | Paired change | Rounds | Single-sample vs `gh-pages` |",
+        f"| Benchmark | `{base_label}` median (ns/iter) | `HEAD` median (ns/iter) | Geometric change | Rounds | Single-sample vs `gh-pages` |",
         "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for item in confirmed:
@@ -763,25 +726,145 @@ def add_worktree(repo_root: Path, worktree_dir: Path, commit: str) -> None:
         raise RuntimeError(f"`git worktree add` failed (exit {proc.returncode})")
 
 
+POSTERIOR_CUTOFF = 0.95
+HISTORY_PUSHES = 9
+PRIOR_DF = 2
+PRIOR_LOG_SCALE = math.log1p(0.05)
+
+
+def student_cdf(x: float, df: int) -> float:
+    """Integrate the integer-df Student density without a SciPy dependency.
+
+    With t = sqrt(df) tan(theta), the density is proportional to
+    cos(theta) ** (df - 1). Integration by parts reduces it to df 1 or 2.
+    """
+    if df < 1 or not math.isfinite(x):
+        raise ValueError(f"invalid Student t parameters: {x=}, {df=}")
+    theta = math.atan(x / math.sqrt(df))
+    sine, cosine = math.sin(theta), math.cos(theta)
+    if df % 2:
+        area = theta / math.pi
+        term = sine * cosine / math.pi
+        start = 1
+    else:
+        area = sine / 2
+        term = sine * cosine**2 / 4
+        start = 2
+    for degree in range(start, df, 2):
+        area += term
+        term *= cosine**2 * (degree + 1) / (degree + 2)
+    # Roundoff can put the extreme tails a few ulps outside [0, 1].
+    return min(1.0, max(0.0, 0.5 + area))
+
+
+def slowdown_probability(current: dict, previous: list[dict], threshold: float) -> float:
+    """P(current log effect > log threshold) with a flat prior per push.
+
+    The shared variance has a scaled inverse-chi-squared prior. Marginalizing
+    each push's own mean leaves only within-push residuals to update it.
+    """
+    df = PRIOR_DF
+    residual = PRIOR_DF * PRIOR_LOG_SCALE**2
+    for run in [current, *previous]:
+        n, sd = run["n"], run["sd"]
+        if not isinstance(n, int) or n < 2 or not math.isfinite(sd) or sd < 0:
+            raise ValueError(f"invalid paired summary: {run}")
+        df += n - 1
+        residual += (n - 1) * sd**2
+    scale = math.sqrt(residual / (df * current["n"]))
+    return student_cdf((current["mean"] - math.log(threshold)) / scale, df)
+
+
+def record_history(
+    path: Path | None, sha: str, plan: AbPlan, heads: dict, bases: dict,
+) -> tuple[list[ConfirmedRegression], str]:
+    """Keep one summary per benchmark and commit, including dismissed candidates."""
+    if path and not sha:
+        raise ValueError("paired history requires --head-sha")
+    history = json.loads(path.read_text(encoding="utf-8")) if path and path.exists() else {}
+    if not isinstance(history, dict):
+        raise ValueError(f"invalid paired history in {path}")
+    confirmed = []
+    rows = []
+    for candidate in plan.candidates:
+        name = candidate.name
+        samples = heads[name]
+        if not samples:
+            continue
+        target = plan.name_to_target[name]
+        key = json.dumps([*target, name])
+        runs = history.setdefault(key, [])
+        # Reruns replace the original point and cannot borrow future observations.
+        index = next((i for i, run in enumerate(runs) if run["head"] == sha), len(runs))
+        prior = [run for run in runs[:index] if run["n"] > 1][-HISTORY_PUSHES:]
+        logs = [math.log(h / b) for h, b in zip(samples, bases[name], strict=True)]
+        current = {
+            "head": sha, "base": plan.base_commit, "n": len(logs),
+            "mean": statistics.mean(logs),
+            "sd": statistics.stdev(logs) if len(logs) > 1 else None,
+        }
+        runs[index:index + 1] = [current]
+        pairs = ", ".join(
+            f"{format_ns(h)}/{format_ns(b)}={h / b:.2f}x"
+            for h, b in zip(samples, bases[name], strict=True)
+        )
+        print(f"samples (HEAD/base per round): {name}: {pairs}", file=sys.stderr)
+        ratio = math.exp(current["mean"])
+        if len(logs) < 2:
+            probability_text = "Insufficient pairs"
+        else:
+            probability = slowdown_probability(current, prior, plan.threshold)
+            probability_text = f"{probability:.3%}" if probability < 0.99999 else ">99.999%"
+            if probability >= POSTERIOR_CUTOFF:
+                confirmed.append(ConfirmedRegression(
+                    name=name,
+                    head_median_ns=statistics.median(samples),
+                    base_median_ns=statistics.median(bases[name]),
+                    paired_ratio=ratio,
+                    baseline_ratio=candidate.ratio,
+                    rounds_completed=len(logs),
+                ))
+        rows.append(
+            f"| `{name}` | {len(logs)} | {len(prior)} | {ratio - 1:+.2%} | {probability_text} |"
+        )
+    if not rows:
+        return [], ""
+    confirmed.sort(key=lambda r: r.paired_ratio, reverse=True)
+    if path:
+        path.write_text(json.dumps(history, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    return confirmed, "\n".join([
+        "### Bayesian slowdown estimates",
+        "",
+        f"Report when the posterior probability of a slowdown above {plan.threshold - 1:+.1%} "
+        f"reaches {POSTERIOR_CUTOFF:.0%}. The model assumes independent normal log ratios "
+        "with stable within-run noise. Earlier pushes inform noise only.",
+        "",
+        f"| Benchmark | Pairs | Prior pushes | Geometric change | P(slowdown > {plan.threshold - 1:.0%}) |",
+        "| --- | ---: | ---: | ---: | ---: |",
+        *rows, "",
+    ])
+
+
 def run_paired_confirmation(
-    repo_root: Path, plan: AbPlan
-) -> tuple[list[ConfirmedRegression], list[Unmeasured]]:
+    repo_root: Path, plan: AbPlan, history_path: Path | None, head_sha: str
+) -> tuple[list[ConfirmedRegression], list[Unmeasured], str]:
     """Run paired HEAD vs `plan.base_commit` benchmarks on the same runner VM.
 
-    Returns the candidates above the threshold and those with no paired sample.
+    Returns the candidates above the threshold and those with no paired sample, plus the history report.
     """
     candidates = plan.candidates
     resolved_base = plan.base_commit
     rounds = plan.rounds
-    threshold = plan.threshold
     deadline = time.monotonic() + plan.time_budget_secs
 
     by_target: dict[tuple[str, str], list[str]] = {}
     for cand in candidates:
         by_target.setdefault(plan.name_to_target[cand.name], []).append(cand.name)
 
+    if rounds < 2:
+        raise ValueError("Bayesian confirmation requires at least two rounds")
     if not by_target:
-        return [], []
+        return [], [], ""
 
     # Why a benchmark has no paired sample yet; the first reason is kept.
     why: dict[str, tuple[Cause, str]] = {}
@@ -884,6 +967,8 @@ def run_paired_confirmation(
                             Cause.EXCLUDED,
                             f"the base {resolved_base[:8]} does not have this benchmark",
                         )
+                    elif head_res[name] <= 0:
+                        note([name], Cause.FAILED, "HEAD reads 0 ns/iter, no log ratio")
                     elif base_res[name] <= 0:
                         note([name], Cause.EXCLUDED, "the base reads 0 ns/iter, so no ratio")
                     else:
@@ -899,13 +984,15 @@ def run_paired_confirmation(
         )
         shutil.rmtree(tmp_root, ignore_errors=True)
 
-    sampled = [c for c in candidates if head_samples[c.name]]
     unmeasured = [Unmeasured(c, *why[c.name]) for c in candidates if not head_samples[c.name]]
+    for candidate in candidates:
+        if len(head_samples[candidate.name]) == 1:
+            unmeasured.append(Unmeasured(
+                candidate, Cause.FAILED, "only one valid pair, need at least two"
+            ))
     log_unmeasured(unmeasured)
-    return (
-        evaluate_paired_samples(sampled, head_samples, base_samples, threshold),
-        unmeasured,
-    )
+    confirmed, report = record_history(history_path, head_sha, plan, head_samples, base_samples)
+    return confirmed, unmeasured, report
 
 
 def cmd_classify_changes(args: argparse.Namespace) -> int:
@@ -1017,7 +1104,7 @@ def cmd_confirm_regressions(args: argparse.Namespace) -> int:
     )
     log_unmeasured(triage.unmeasured)
 
-    slower, not_sampled = run_paired_confirmation(
+    slower, not_sampled, uncertainty = run_paired_confirmation(
         repo_root,
         AbPlan(
             candidates=triage.gated + triage.report_only,
@@ -1027,6 +1114,8 @@ def cmd_confirm_regressions(args: argparse.Namespace) -> int:
             time_budget_secs=args.time_budget_secs,
             threshold=args.threshold,
         ),
+        args.history,
+        args.head_sha,
     )
     unmeasured = triage.unmeasured + not_sampled
     failures = [item for item in unmeasured if item.cause is Cause.FAILED]
@@ -1050,6 +1139,9 @@ def cmd_confirm_regressions(args: argparse.Namespace) -> int:
     if unmeasured:
         sections.append(render_unmeasured_markdown(unmeasured))
 
+    if uncertainty:
+        sections.append(uncertainty)
+
     if (confirmed or reported) and args.report_out:
         report_path = Path(args.report_out)
         report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1058,7 +1150,7 @@ def cmd_confirm_regressions(args: argparse.Namespace) -> int:
 
     if not confirmed:
         print(
-            "no gated candidate reproduced above threshold on the same runner",
+            "no gated candidate reached the posterior probability cutoff on the same runner",
             file=sys.stderr,
         )
 
@@ -1099,6 +1191,7 @@ def build_parser() -> argparse.ArgumentParser:
     confirm.add_argument(
         "--time-budget-secs", type=float, default=DEFAULT_TIME_BUDGET_SECS
     )
+    confirm.add_argument("--history", type=Path, help="Persistent paired log-ratio summaries")
     confirm.add_argument("--report-out", default="")
     confirm.add_argument(
         "--step-summary", default=os.environ.get("GITHUB_STEP_SUMMARY", "")
