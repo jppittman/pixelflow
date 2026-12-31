@@ -724,6 +724,7 @@ rust_binary(
     tags = ["example"],
     visibility = ["//visibility:public"],
     deps = [
+        "//actor-scheduler:actor_scheduler",
         "//pixelflow-codegen:pixelflow_codegen",
         "//pixelflow-core:pixelflow_core",
         "//pixelflow-graphics:pixelflow_graphics",

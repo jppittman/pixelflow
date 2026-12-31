@@ -251,7 +251,7 @@ Workspace with 16 member crates:
 | `pixelflow-search` | E-graph optimization. Rewrite rules, saturation, static latency-prior extraction, rule provenance + hindsight labeling, the saturation Guide. |
 | `pixelflow-pipeline` | Measurement harness. JIT bench session, corpus generation (quarantine/split/mint), Guide-program research bins. |
 | `pixelflow-runtime` | Display drivers (macOS Cocoa, X11, Metal, and the web driver under `platform/web/`, which targets `wasm32-wasip1-threads` through the codegen Wasm SIMD128 and WebGPU backends; only the bare `wasm32-unknown-unknown` build is baselined as failing, in `scripts/wasm_status_baseline.txt`), input handling, vsync, render pool. |
-| `actor-scheduler` | Priority channels with `troupe!` macro. Control > Management > Data lanes. |
+| `actor-scheduler` | The shared run queue, its mailboxes and their priority lanes, Control > Management > Data. |
 | `actor-scheduler-macros` | Procedural macros for actor system. |
 | `core-term` | Terminal application: PTY management, ANSI processing, terminal emulator, key translation. |
 | `xtask` | Build tooling: macOS app bundling (`bundle-run`), codegen tasks. |

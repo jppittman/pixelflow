@@ -157,6 +157,7 @@ rust_binary(
     visibility = ["//visibility:public"],
     deps = [
         ":core_term",
+        "//actor-scheduler:actor_scheduler",
         "//pixelflow-graphics:pixelflow_graphics",
         "@crates//:criterion",
     ],

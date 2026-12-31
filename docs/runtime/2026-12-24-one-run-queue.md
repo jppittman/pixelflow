@@ -1,8 +1,6 @@
 # One run queue
 
-**Status:** Current for the queue, its mailboxes, the engine, glyph tiles, and [frames](#drawing-in-bands),
-which any thread may still draw by calling `Scene::render`. The [table](#what-this-replaces) says what has
-not moved yet.
+**Status:** Current. Any thread may still draw a frame by itself, by calling `Scene::render`.
 
 Every actor in the process shares one queue, `RunQueue::shared()`, with a worker for each core.
 The [README](../../actor-scheduler/README.md#run-queue) describes the queue. This page says what
@@ -142,6 +140,8 @@ An actor does not bake. It says what it wants drawn, and the bands that need a s
   another worker has started computes it as well. Both write the same samples, and only a ready
   tile is read. The [tile protocol](../../pixelflow-core/src/lattice/manifold/cache/tiles.rs)
   says why that is safe.
+- **Index tables come first.** The turn that divides a frame into bands also fills the tables
+  that a scene's indices select, because every band reads them.
 - **Nor for a program.** Two workers that need the same program at once each compile it. The
   [code cache](../../pixelflow-codegen/src/jit_cache.rs) and the
   [graph cache](../../pixelflow-search/src/runtime.rs) keep the first result, and hold no lock
@@ -155,12 +155,12 @@ thread that calls them and use no other. Tests, tools and start-up call them. A 
 
 ## What this replaces
 
-| Was | Becomes | Done |
-|---|---|---|
-| A pool of raster threads for each rendering thread | Band messages on the shared queue | Yes |
-| Threads that a large bake borrows, and scoped threads that fill captured tables | The calling thread | Yes |
-| Glyphs baked inside the terminal's handler | Tiles filled by the bands that need them | Yes |
-| A renderer thread, and a thread forwarding its replies | Mailboxes wired to the coordinator | Yes |
-| The engine's thread, and the coordinator's own queue | Two mailboxes and one, on the shared queue | Yes |
-| The PTY parser's thread | A mailbox | Yes |
-| The terminal's thread | A mailbox | Yes |
+| Was | Is |
+|---|---|
+| A pool of raster threads for each rendering thread | Band messages on the shared queue |
+| Threads that a large bake borrows, and scoped threads that fill captured tables | The calling thread |
+| Glyphs baked inside the terminal's handler | Tiles filled by the bands that need them |
+| A renderer thread, and a thread forwarding its replies | Mailboxes wired to the coordinator |
+| The engine's thread, and the coordinator's own queue | Two mailboxes and one, on the shared queue |
+| The PTY parser's thread | A mailbox |
+| The terminal's thread | A mailbox |
