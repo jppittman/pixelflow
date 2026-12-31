@@ -14,7 +14,8 @@ input into a grid of cells and answers PixelFlow frame requests.
 - `scene_for` packs changed rows of the snapshot. It invalidates the cell
   buffer on grid size or atlas generation changes, uses `Arc::make_mut`
   to preserve in-flight frames and binds the atlas shape *after* glyph
-  insertion can grow it.
+  insertion can grow it. It assigns glyphs their atlas slots and computes no
+  coverage. Only startup does, for ASCII, before any actor runs.
 - Skip a clean frame only when generation, geometry and border agree.
   Reject a stale requested extent. Synchronized output holds an existing
   frame or supplies the initial background when a drawable exists.

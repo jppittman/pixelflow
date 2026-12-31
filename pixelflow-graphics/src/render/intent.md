@@ -40,8 +40,10 @@ whose argument snapshot can be rendered into a particular frame.
   Repeated CPU scenes instead prepare the [worker shapes](../../../pixelflow-core/src/lattice/manifold.rs)
   they submit. Both consult the same [tile cache](../../../pixelflow-codegen/src/jit_cache.rs).
 - [CellGridView](cell_grid.rs)
-  specializes geometry and binds changing [atlas](../fonts/intent.md) and cell
-  snapshots. `CellGridPackedManifold` also supports uniform metrics.
+  specializes geometry and binds a changing [atlas](../fonts/intent.md) and cell
+  snapshot. `CellGridPackedManifold` also supports uniform metrics. Either
+  frame's `collapse_rows` first computes the atlas tiles its rows sample, so
+  no caller has to.
 - `Scene::render` draws on the calling thread. [The renderer](renderer/intent.md)
   shares the bands of `Packed` and `CellGrid` among workers, and leaves `Metal`
   and `WebGpu` to `RenderTarget::render_scene`.

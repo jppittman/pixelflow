@@ -1,7 +1,7 @@
 # One run queue
 
-**Status:** Current for the queue, its mailboxes, the engine, and [frames](#drawing-in-bands), which any
-thread may still draw by calling `Scene::render`. The [table](#what-this-replaces) says what has
+**Status:** Current for the queue, its mailboxes, the engine, glyph tiles, and [frames](#drawing-in-bands),
+which any thread may still draw by calling `Scene::render`. The [table](#what-this-replaces) says what has
 not moved yet.
 
 Every actor in the process shares one queue, `RunQueue::shared()`, with a worker for each core.
@@ -131,7 +131,14 @@ An actor does not bake. It says what it wants drawn, and the bands that need a s
   cells name that are still empty.
 - **Nobody waits for a tile.** A tile is empty, started or ready. Whoever needs a tile that
   another worker has started computes it as well. Both write the same samples, and only a ready
-  tile is read.
+  tile is read. The [tile protocol](../../pixelflow-core/src/lattice/manifold/cache/tiles.rs)
+  says why that is safe.
+- **Nor for a program.** Two workers that need the same program at once each compile it. The
+  [code cache](../../pixelflow-codegen/src/jit_cache.rs) and the
+  [graph cache](../../pixelflow-search/src/runtime.rs) keep the first result, and hold no lock
+  while they compute one. A kernel with named parts still optimizes them on scoped threads that
+  its caller joins. A glyph has none. A worker must not compile one that does until that
+  [fan-out](../../pixelflow-search/src/runtime.rs) is gone.
 - **A frame keeps its atlas.** Growing the atlas makes a new one. Frames in flight keep theirs.
 
 `Lattice::bake`, `Lattice::collapse` and `Scene::render` are functions. They compute on the

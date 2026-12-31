@@ -115,7 +115,7 @@ fn glyph_atlas_coverage_is_unchanged() {
     let font = Font::parse(FONT_DATA).expect("parse font");
     let mut atlas = GlyphAtlas::new(CELL_HEIGHT_PT, DENSITY, ATLAS_CAPACITY);
     atlas.warm(&font, ' '..='~');
-    let buffer = atlas.buffer();
+    let buffer = atlas.table().samples();
 
     // The shape itself is committed structure, not just the golden: a shape
     // change would otherwise present as a wall of mismatched texels with no

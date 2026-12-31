@@ -257,7 +257,7 @@ fn cell_grid_packed_manifold_and_view_parity_rgba8_bgra8_native_and_scaled() {
             border,
             CellGridTables {
                 cells: cells.clone(),
-                atlas: atlas.clone(),
+                atlas: atlas.clone().into(),
             },
         );
         let mut view_out = vec![0u32; w * h];

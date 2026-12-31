@@ -12,7 +12,7 @@
 //!      │
 //! Atlas Layer (GlyphAtlas)
 //!      ↓
-//!      │  Lattice::bake_pixels f32 AA coverage tiles in one buffer
+//!      │  f32 AA coverage tiles in one table, computed when first drawn
 //!      │
 //! Coverage Layer (loop_blinn)
 //!      ↓
@@ -67,11 +67,11 @@
 //!
 //! ## Layer 3: Glyph Atlas (`atlas` module)
 //!
-//! Analytical evaluation walks every curve per sample. [`GlyphAtlas`] bakes
-//! glyphs on first use into a uniform grid of square tiles in a single
-//! row-major `f32` coverage buffer (with a one-texel zero apron per tile so
-//! bilinear taps fade cleanly at tile edges). See the [`atlas`] module docs
-//! for the tile layout and growth protocol.
+//! Analytical evaluation walks every curve per sample. [`GlyphAtlas`] gives
+//! each glyph a square tile of one [`TileTable`](pixelflow_core::TileTable)
+//! on first use, and the frame that first draws the tile computes it. A tile
+//! has a one-texel zero apron so bilinear taps fade cleanly at its edges. See
+//! the [`atlas`] module docs for growth.
 //!
 //! ```
 //! use pixelflow_graphics::fonts::{Font, atlas::GlyphAtlas};

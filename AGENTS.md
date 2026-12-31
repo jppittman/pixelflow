@@ -587,7 +587,7 @@ handle.send(Message::Data(MyDataMsg))?;           // Lowest (backpressure)
 ## Execution Notes
 
 - **Hot paths:** the loop nest is inside the emitted code — one collapse call per stripe, not one per row or per SIMD batch
-- **Glyph caching:** a glyph bakes once into a tile of the glyph atlas, which the cell-grid kernel samples (`fonts/atlas.rs`)
+- **Glyph caching:** a glyph is computed once into a tile of the glyph atlas (`fonts/atlas.rs`), by the first cell-grid frame that draws it (`render/cell_grid.rs`)
 - **Glyph coverage:** the exact area of the pixel under ink, `min(|Σ_p σ_p·A_p|, 1)` — one fold over a table of monotone quadratic arcs, each piece's area `A_p` written in closed form (`fonts/loop_blinn.rs`, `RisingArc::pixel_area`; `fonts/monotone.rs`). Nothing integrates: the IR, the e-graph and `kernel!` have no integral: a closed form is a formula to write down, not a derivation to rediscover under a saturation budget. The closed form bakes the ±½ pixel in the kernel's frame, so a glyph kernel is correct under translation only — a scaling `at` covers a pixel of the wrong size
 - **Antialiasing:** is the area — no ramp, no distance. `Kernel::dx()`/`dy()` remain the symbolic derivatives, resolved before emission, for a kernel that does ramp on a distance
 - **One kernel per scene:** four channel kernels compile together, so shared geometry is emitted once

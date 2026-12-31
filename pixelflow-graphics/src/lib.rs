@@ -58,8 +58,9 @@
 //! ## Text and grids
 //!
 //! [`fonts::text()`] combines signed areas across a run of TrueType glyphs.
-//! For repeated glyphs, [`fonts::GlyphAtlas`] caches pixel-center coverage
-//! in one floating-point buffer. [`render::cell_grid::CellGridView`]
+//! For repeated glyphs, [`fonts::GlyphAtlas`] keeps pixel-center coverage
+//! in one floating-point table, whose tiles are computed by the first frame
+//! that draws them. [`render::cell_grid::CellGridView`]
 //! specializes extents and metrics, then accepts fresh cell and atlas
 //! snapshots. [`render::scene::compile_cell_grid_for`] also supports
 //! animated metrics through uniforms.

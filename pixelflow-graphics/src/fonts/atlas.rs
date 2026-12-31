@@ -1,77 +1,57 @@
-//! # GlyphAtlas: baked glyph coverage tiles in one buffer
+//! # GlyphAtlas: which glyph is in which slot of a tile table
 //!
-//! The glyph-side half of the JIT cell-grid scene
-//! ([`pixelflow_core::CellGridProgram`]): a uniform grid of square tiles,
-//! one baked glyph per tile, in a single row-major `f32` coverage buffer a
-//! cell-grid kernel gathers from. This module owns everything with a `char`
-//! in it — slot assignment, bake-on-miss, the em-box convention — so the
-//! core sampler only ever sees floats.
+//! The glyph-side half of the cell-grid scene
+//! ([`crate::render::cell_grid`]): a [`TileTable`] of glyph coverage, one
+//! square tile per glyph. This module owns everything with a `char` in it,
+//! which is the slot of each character and the em-box convention. The table
+//! only ever sees kernels and floats.
 //!
-//! ## Tile layout
+//! ## Tiles fill on demand
 //!
-//! Every tile is `tile_px × tile_px` texels of content (the glyph's square
-//! em-box baked at texel centers) inside a `(tile_px + 2)²` slot: a
-//! one-texel zero apron on every side, which is exactly the reach of the
-//! cell-grid kernel's bilinear taps — coverage fades to zero at tile edges
-//! instead of bleeding into a neighbor.
+//! [`GlyphAtlas::uv`] gives a new character a slot and records its outline
+//! there. It builds no kernel and samples nothing. The frame that draws the
+//! character computes the tile, on whichever thread draws that band first, so
+//! a glyph can be added while other threads draw from the same table.
 //!
 //! ## Growth
 //!
-//! Slots are assigned on first use ([`GlyphAtlas::uv`] bakes on miss). A
-//! full atlas doubles its slot rows into a fresh buffer; the `epoch` bumps
+//! A full atlas moves to a table with twice the slot rows. The `epoch` bumps
 //! so scene programs compiled against the old extents know to recompile.
-//! The buffer is handed out as an `Arc` snapshot — frames in flight keep
-//! whatever buffer they were built with.
+//! Frames in flight keep the table they were built with.
 
 use crate::fonts::ttf::Font;
-use pixelflow_core::Lattice;
+use crate::vector::{Outline, loop_blinn};
+use pixelflow_core::TileTable;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Zero-coverage apron, in texels, on every side of a tile — the reach of a
-/// bilinear tap at the tile's edge.
-const PAD: usize = 1;
-
-/// Baked glyph coverage tiles in one gatherable buffer.
+/// Slots of glyph coverage, assigned to characters on first use.
 pub struct GlyphAtlas {
-    /// Row-major coverage texels, `width × height`. `Arc` so frames in
-    /// flight pin the buffer they were built against; baking a new glyph
-    /// clones on write when shared.
-    buffer: Arc<Vec<f32>>,
-    /// Buffer extents in texels.
-    width: usize,
-    height: usize,
-    /// Content texels per tile edge (the glyph bake extent).
+    /// Shared with every frame built against it.
+    table: Arc<TileTable>,
+    /// Texels per tile edge.
     tile_px: usize,
-    /// Slot pitch in texels (`tile_px + 2·PAD`).
-    slot_px: usize,
-    /// Slots per atlas row.
-    slots_per_row: usize,
-    /// Total slot capacity.
-    capacity: usize,
-    /// `char` → slot. `None` records "font has no glyph" so a missing char
-    /// is looked up (and logged by the caller) once, not per frame.
+    /// Texel origin of each character's tile. One the font has no glyph for
+    /// is recorded at the blank tile, so it is looked up once.
     ///
     /// An atlas is bound to ONE font: the map is keyed by `char` alone, so
     /// feeding `uv` different fonts would serve stale tiles. Callers that
     /// switch fonts build a new atlas (core-term does, via the same path
     /// that rebuilds on cell-size and density changes).
-    slots: HashMap<char, Option<usize>>,
-    /// Next unassigned slot. Slot 0 is the reserved blank.
-    next_slot: usize,
+    slots: HashMap<char, (f32, f32)>,
     /// Point-space glyph square (the cell height, by convention).
     size_pt: f32,
-    /// Texels per point the tiles are baked at.
+    /// Texels per point the tiles are sampled at.
     density: f32,
-    /// Bumped whenever the buffer's EXTENTS change (growth). A scene
+    /// Bumped whenever the table's EXTENTS change (growth). A scene
     /// program compiled against this atlas must recompile when it moves.
     epoch: u64,
 }
 
 impl GlyphAtlas {
-    /// An atlas for glyphs baked at `size_pt × density` texels, with room
-    /// for `capacity` glyphs before the first growth. Slot 0 is a reserved
-    /// all-zero tile ([`GlyphAtlas::blank_uv`]).
+    /// An atlas for glyphs sampled at `size_pt × density` texels, with room
+    /// for `capacity` tiles before the first growth. One of them is a
+    /// reserved all-zero tile ([`GlyphAtlas::blank_uv`]).
     ///
     /// # Panics
     ///
@@ -87,25 +67,14 @@ impl GlyphAtlas {
             "invalid atlas density: {density}"
         );
         let tile_px = (size_pt * density).round().max(1.0) as usize;
-        let slot_px = tile_px + 2 * PAD;
-        // Squarish layout: slots_per_row ≈ √capacity, then round capacity up
-        // to fill whole rows.
+        // Squarish layout: ≈ √capacity slots per row, in whole rows.
         let capacity = capacity.max(2);
-        let slots_per_row = (capacity as f32).sqrt().ceil() as usize;
-        let slot_rows = capacity.div_ceil(slots_per_row);
-        let capacity = slots_per_row * slot_rows;
-        let width = slots_per_row * slot_px;
-        let height = slot_rows * slot_px;
+        let columns = (capacity as f32).sqrt().ceil() as usize;
+        let rows = capacity.div_ceil(columns);
         Self {
-            buffer: Arc::new(vec![0.0; width * height]),
-            width,
-            height,
+            table: Arc::new(TileTable::new(tile_px, [columns, rows])),
             tile_px,
-            slot_px,
-            slots_per_row,
-            capacity,
             slots: HashMap::new(),
-            next_slot: 1, // slot 0 stays blank
             size_pt,
             density,
             epoch: 0,
@@ -115,16 +84,16 @@ impl GlyphAtlas {
     /// Atlas width in texels.
     #[must_use]
     pub fn width(&self) -> usize {
-        self.width
+        self.table.extent()[0]
     }
 
     /// Atlas height in texels.
     #[must_use]
     pub fn height(&self) -> usize {
-        self.height
+        self.table.extent()[1]
     }
 
-    /// Texels per point the tiles are baked at.
+    /// Texels per point the tiles are sampled at.
     #[must_use]
     pub fn density(&self) -> f32 {
         self.density
@@ -136,112 +105,83 @@ impl GlyphAtlas {
         self.size_pt
     }
 
-    /// Content texels per tile edge (the glyph bake extent) — the scene
-    /// metric's `tile_w`/`tile_h`.
+    /// Content texels per tile edge, the scene metric's `tile_w`/`tile_h`.
     #[must_use]
     pub fn tile_px(&self) -> usize {
         self.tile_px
     }
 
-    /// Bumped whenever the buffer's extents change; a scene program
+    /// Bumped whenever the table's extents change; a scene program
     /// compiled against other extents must recompile.
     #[must_use]
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
 
-    /// A snapshot of the coverage buffer for binding into a frame.
+    /// The coverage table for binding into a frame. The frame computes the
+    /// tiles it draws, and later glyphs go into the same table until it grows.
     #[must_use]
-    pub fn buffer(&self) -> Arc<Vec<f32>> {
-        self.buffer.clone()
+    pub fn table(&self) -> Arc<TileTable> {
+        Arc::clone(&self.table)
     }
 
     /// Texel origin of the reserved all-zero tile.
     #[must_use]
     pub fn blank_uv(&self) -> (f32, f32) {
-        self.slot_origin(0)
+        self.table.blank()
     }
 
-    /// Texel origin of `ch`'s tile content, baking it on first use. Returns
+    /// Texel origin of `ch`'s tile content. The first use assigns the tile
+    /// and records its outline, without sampling it. Returns
     /// [`GlyphAtlas::blank_uv`] for characters the font has no glyph for.
-    pub fn uv(&mut self, font: &Font, ch: char) -> (f32, f32) {
-        if let Some(&slot) = self.slots.get(&ch) {
-            return match slot {
-                Some(s) => self.slot_origin(s),
-                None => self.blank_uv(),
-            };
-        }
-        let baked = font
-            .glyph_kernel_scaled(ch, self.tile_px as f32)
-            .map(|glyph| Lattice::frame(self.tile_px, self.tile_px).bake_pixels(&glyph.kernel()));
-        let Some(baked) = baked else {
-            self.slots.insert(ch, None);
-            return self.blank_uv();
-        };
-
-        if self.next_slot == self.capacity {
-            self.grow();
-        }
-        let slot = self.next_slot;
-        self.next_slot += 1;
-        self.slots.insert(ch, Some(slot));
-
-        let (u, v) = self.slot_origin(slot);
-        let (u, v) = (u as usize, v as usize);
-        let buf = Arc::make_mut(&mut self.buffer);
-        let src = baked.buffer();
-        for row in 0..self.tile_px {
-            let dst_start = (v + row) * self.width + u;
-            let src_start = row * self.tile_px;
-            buf[dst_start..dst_start + self.tile_px]
-                .copy_from_slice(&src[src_start..src_start + self.tile_px]);
-        }
-        (u as f32, v as f32)
-    }
-
-    /// Pre-bake a set of characters (typically ASCII at startup).
-    pub fn warm(&mut self, font: &Font, chars: impl IntoIterator<Item = char>) {
-        for ch in chars {
-            let _ = self.uv(font, ch);
-        }
-    }
-
-    /// Content origin (inside the apron) of a slot, in texels.
-    fn slot_origin(&self, slot: usize) -> (f32, f32) {
-        let sx = (slot % self.slots_per_row) * self.slot_px + PAD;
-        let sy = (slot / self.slots_per_row) * self.slot_px + PAD;
-        (sx as f32, sy as f32)
-    }
-
-    /// Double the slot rows into a fresh buffer, copying existing texels.
     ///
     /// # Panics
     ///
-    /// Panics if growth would push the buffer past 2^24 texels — the
-    /// cell-grid kernel computes gather indices in `f32`, which is exact
-    /// only below that, so a larger atlas would silently alias texels.
-    fn grow(&mut self) {
-        let old_rows = self.height / self.slot_px;
-        let new_rows = old_rows * 2;
-        let new_height = new_rows * self.slot_px;
-        assert!(
-            self.width * new_height <= 1 << 24,
-            "GlyphAtlas: growing past 2^24 texels ({}x{new_height}) would \
-             exceed the exactly f32-indexable gather range",
-            self.width
-        );
-        let mut grown = vec![0.0; self.width * new_height];
-        grown[..self.buffer.len()].copy_from_slice(&self.buffer);
-        self.buffer = Arc::new(grown);
-        self.height = new_height;
-        self.capacity = self.slots_per_row * new_rows;
+    /// Panics if the atlas would outgrow [`TileTable::new`]'s limit.
+    pub fn uv(&mut self, font: &Font, ch: char) -> (f32, f32) {
+        if let Some(&origin) = self.slots.get(&ch) {
+            return origin;
+        }
+        let origin = match self.outline(font, ch) {
+            Some(outline) => self.insert(outline),
+            None => self.blank_uv(),
+        };
+        self.slots.insert(ch, origin);
+        origin
+    }
+
+    /// Assign tiles to a set of characters and compute them on this thread,
+    /// for a program that has time before its first frame.
+    pub fn warm(&mut self, font: &Font, chars: impl IntoIterator<Item = char>) {
+        let origins: Vec<_> = chars.into_iter().map(|ch| self.uv(font, ch)).collect();
+        self.table.fill(origins.into_iter());
+    }
+
+    fn outline(&self, font: &Font, ch: char) -> Option<Outline> {
+        font.outline_scaled_by_id(font.cmap_lookup(ch)?, self.tile_px as f32)
+    }
+
+    fn insert(&mut self, outline: Outline) -> (f32, f32) {
+        let outline = Arc::new(outline);
+        let record = |table: &TileTable| {
+            let outline = Arc::clone(&outline);
+            table.insert(move || loop_blinn::glyph(&outline).kernel())
+        };
+        if let Some(origin) = record(&self.table) {
+            return origin;
+        }
+        self.table = Arc::new(self.table.grown());
         self.epoch += 1;
+        record(&self.table).expect("a table that grew has a free slot")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Texels of zero coverage around a tile's content.
+    const PAD: usize = 1;
 
     const FONT_BYTES: &[u8] = include_bytes!("../../assets/DejaVuSansMono-Fallback.ttf");
 
@@ -259,7 +199,7 @@ mod tests {
         // The blank tile really is blank (content + apron).
         let (u, v) = atlas.blank_uv();
         let (u, v) = (u as usize, v as usize);
-        let buf = atlas.buffer();
+        let buf = atlas.table().samples();
         for row in 0..18 {
             for col in 0..18 {
                 let texel = buf[(v - PAD + row) * atlas.width() + (u - PAD + col)];
@@ -274,7 +214,7 @@ mod tests {
         let mut atlas = GlyphAtlas::new(16.0, 1.0, 8);
         let (u, v) = atlas.uv(&font, 'A');
         let (u, v) = (u as usize, v as usize);
-        let buf = atlas.buffer();
+        let buf = atlas.table().samples();
         let tile = 16;
         let ink: f32 = (0..tile)
             .flat_map(|r| (0..tile).map(move |c| (r, c)))
@@ -314,7 +254,7 @@ mod tests {
         // 'a' keeps its slot and its texels.
         assert_eq!(atlas.uv(&font, 'a'), a_uv);
         let (u, v) = (a_uv.0 as usize, a_uv.1 as usize);
-        let buf = atlas.buffer();
+        let buf = atlas.table().samples();
         let ink: f32 = (0..8)
             .flat_map(|r| (0..8).map(move |c| (r, c)))
             .map(|(r, c)| buf[(v + r) * atlas.width() + (u + c)])
@@ -323,14 +263,29 @@ mod tests {
     }
 
     #[test]
-    fn frames_in_flight_keep_their_buffer() {
+    fn a_new_glyph_shares_the_table_and_growth_leaves_the_old_one_alone() {
         let font = font();
         let mut atlas = GlyphAtlas::new(8.0, 1.0, 4);
         let _ = atlas.uv(&font, 'x');
-        let snapshot = atlas.buffer();
-        let before: Vec<f32> = snapshot.as_ref().clone();
-        // New bakes clone-on-write; the snapshot must not change.
+        let held = atlas.table();
+        let before = held.samples();
         let _ = atlas.uv(&font, 'y');
-        assert_eq!(*snapshot, before, "in-flight frame's buffer mutated");
+        assert!(
+            Arc::ptr_eq(&held, &atlas.table()),
+            "a glyph copied the table"
+        );
+        for ch in 'a'..='f' {
+            let _ = atlas.uv(&font, ch);
+        }
+        assert!(!Arc::ptr_eq(&held, &atlas.table()), "the atlas never grew");
+        assert_eq!(held.extent(), [20, 20]);
+        let after = held.samples();
+        let (x, blank) = (atlas.uv(&font, 'x'), atlas.blank_uv());
+        for (u, v) in [x, blank].map(|(u, v)| (u as usize, v as usize)) {
+            for row in v..v + 8 {
+                let at = row * 20 + u;
+                assert_eq!(after[at..at + 8], before[at..at + 8]);
+            }
+        }
     }
 }

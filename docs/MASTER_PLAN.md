@@ -52,7 +52,8 @@ connects those two decisions.
 ## What gets reused
 
 The CPU runtime already **saturates once per structure and extracts for the
-requested lattice**. There are two cache lookups at different stages.
+requested lattice**. There are two cache lookups at different stages. Threads
+that miss together each do the work, and the first result is kept.
 
 ```text
 kernel + extent ── CPU JIT cache hit ───────────────────────────► bind and run

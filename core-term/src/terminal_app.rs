@@ -134,11 +134,11 @@ pub struct TerminalApp {
     engine_tx: EngineHandle,
     /// Memory-mapped font file.
     loaded_font: Arc<LoadedFont<MmapSource>>,
-    /// Baked glyph coverage tiles, gathered by the scene kernel.
+    /// The slot of each character in the coverage table the scene samples.
     atlas: GlyphAtlas,
     /// Monotonic counter incremented whenever `atlas` is rebuilt (font size or
-    /// display density change). `GlyphAtlas::grow` preserves existing slot
-    /// coordinates and therefore does not bump this generation.
+    /// display density change). An atlas that grows keeps the coordinates of
+    /// its slots, so growth does not bump this generation.
     atlas_generation: u64,
     /// Persistent packed cell buffer patched in place for dirty rows via
     /// copy-on-write (`Arc::make_mut`).
@@ -170,7 +170,7 @@ pub struct TerminalApp {
     clipboard_reads: VecDeque<(Selection, ClipboardRead)>,
     /// Device pixels per point of the current display (backing scale).
     /// The scene stays in point space; this is only a density hint for the
-    /// glyph cache so bakes match the platform's sample lattice.
+    /// atlas so its tiles match the platform's sample lattice.
     density: f32,
     /// The actual render target in device pixels, separate from logical cell layout.
     frame_px: [u32; 2],
@@ -179,8 +179,8 @@ pub struct TerminalApp {
 
 /// Persistent packed cell buffer reused across incremental frames via
 /// copy-on-write (`Arc::make_mut`). Valid while the grid dimensions and
-/// atlas generation match; `GlyphAtlas::grow` keeps existing slot origins
-/// valid and does not invalidate it.
+/// atlas generation match. An atlas that grows keeps the origins of its
+/// slots, so growth does not invalidate it.
 struct CachedCellBuffer {
     cells: Arc<Vec<f32>>,
     cols: usize,
@@ -421,8 +421,9 @@ impl TerminalApp {
             )
         }));
 
-        // Bake the ASCII set into the atlas. Density 1.0 until the platform
-        // reports the real backing scale via WindowCreated.
+        // No actor runs yet, so this thread can afford to compute the ASCII
+        // tiles. Density 1.0 until the platform reports the real backing scale
+        // via WindowCreated.
         let cell_height = params.config.appearance.cell_height_px as f32;
         let mut atlas = GlyphAtlas::new(cell_height, 1.0, ATLAS_CAPACITY);
         atlas.warm(&loaded_font.font(), ' '..='~');
@@ -461,18 +462,18 @@ impl TerminalApp {
         self.density = scale as f32;
     }
 
-    /// Rebuild the atlas when its bake parameters no longer match the cell
+    /// Start a new atlas when the old one's parameters no longer match the cell
     /// geometry the emulator is actually using — first frame after a density
     /// change, or a snapshot cell height that differs from the config the
     /// startup atlas was sized from. The atlas is bound to one (font, size,
     /// density); following the snapshot here is what keeps that binding
-    /// honest.
+    /// honest. The frame that draws a tile computes it, so nothing is sampled
+    /// here.
     fn ensure_atlas(&mut self, cell_height: f32) {
         if self.atlas.size_pt() == cell_height && self.atlas.density() == self.density {
             return;
         }
         self.atlas = GlyphAtlas::new(cell_height, self.density, ATLAS_CAPACITY);
-        self.atlas.warm(&self.loaded_font.font(), ' '..='~');
         self.atlas_generation += 1;
     }
 
@@ -585,7 +586,7 @@ impl TerminalApp {
         let default_fg_rgb = [dfg_r, dfg_g, dfg_b];
         let default_bg_rgb = [dbg_r, dbg_g, dbg_b];
 
-        // Fill or patch the cell buffer FIRST: baking a previously unseen
+        // Fill or patch the cell buffer FIRST: a slot for a previously unseen
         // glyph may grow the atlas, and the program must be compiled against
         // the atlas extents the frame actually binds.
         let font = self.loaded_font.font();
@@ -636,7 +637,7 @@ impl TerminalApp {
                     border,
                     CellGridTables {
                         cells: Arc::clone(&cache.cells),
-                        atlas: self.atlas.buffer(),
+                        atlas: self.atlas.table().into(),
                     },
                 )
                 .into(),
@@ -2008,6 +2009,19 @@ mod tests {
             inc.cell_buffer.as_ref().unwrap().atlas_generation,
             inc.atlas_generation
         );
+    }
+
+    #[test]
+    fn a_new_density_starts_an_atlas_with_no_glyph_in_it() {
+        let (mut app, _writer_rx, _tx, _engine) = create_test_app();
+        app.set_density(2.0);
+        let height = app.atlas.size_pt();
+        app.ensure_atlas(height);
+        let (x, y) = app.atlas.blank_uv();
+        let pitch = app.atlas.tile_px() as f32 + 2.0;
+        // The last character that startup warms gets the first free slot.
+        let origin = app.atlas.uv(&app.loaded_font.font(), '~');
+        assert_eq!(origin, (x + pitch, y));
     }
 
     #[test]

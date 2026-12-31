@@ -98,9 +98,8 @@ fn bench_pixelflow_with_caching(c: &mut Criterion) {
     group.bench_function("cache_warmup_alphabet", |b| {
         b.iter(|| {
             let mut atlas = GlyphAtlas::new(16.0, 1.0, 32);
-            for ch in 'A'..='Z' {
-                black_box(atlas.uv(&font, ch));
-            }
+            atlas.warm(&font, 'A'..='Z');
+            black_box(atlas.table());
         });
     });
 
