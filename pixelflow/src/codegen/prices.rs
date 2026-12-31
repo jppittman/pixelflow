@@ -68,19 +68,18 @@ impl Prices for SearchModel {
         self.carry_benefit(value, across, inputs)
     }
 
-    fn vector_reserve(&self, batches: u128) -> u128 {
-        self.vector_reserve(reserve::Inputs { fixed: 1, batches })
+    fn vector_reserve(&self) -> u128 {
+        self.vector_reserve(reserve::Inputs { fixed: 1 })
     }
 
-    fn general_reserve(&self, batches: u128) -> u128 {
-        self.general_reserve(reserve::Inputs { fixed: 1, batches })
+    fn general_reserve(&self) -> u128 {
+        self.general_reserve(reserve::Inputs { fixed: 1 })
     }
 
-    fn opmask_reserve(&self, available: usize, batches: u128) -> u128 {
+    fn opmask_reserve(&self, available: usize) -> u128 {
         self.opmask_reserve(opmask::Inputs {
             available: available as u128,
             fixed: 1,
-            batches,
         })
     }
 

@@ -627,7 +627,7 @@ mod tests {
             .expect("48-value pressure regression");
         let stock = crate::codegen::platform_search_model().allocation;
         let mut trial = stock;
-        trial.vector_reserve.batches = 0;
+        trial.vector_reserve.fixed = 0;
         trial.general_reserve.fixed = 0;
         let run = BenchSession::new()
             .interleave_allocations(

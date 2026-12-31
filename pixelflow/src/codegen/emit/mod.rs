@@ -615,8 +615,6 @@ struct Constant {
 ///   invariant 2 takes its location from the path that defines it.
 /// - No phase inserts a phi for it.
 struct Function<B: IsaBackend> {
-    /// Largest number of independent vector bodies live together.
-    batches: u32,
     blocks: Vec<Block<Pushed<B::Inst<Selected>>>>,
     entry: Entry,
     loops: Vec<Loop>,

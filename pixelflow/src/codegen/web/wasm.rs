@@ -1095,7 +1095,7 @@ impl Selection for Simd<'_> {
         c.push(End);
         Ok(())
     }
-    fn finish(self, _: Vec<u64>, _: u32) {}
+    fn finish(self, _: Vec<u64>) {}
 }
 
 /// The name every emitted module exports its one function under.

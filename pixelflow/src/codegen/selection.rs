@@ -314,7 +314,7 @@ pub(crate) trait Selection: Sized {
         step: Self::Lane,
         sums: &[Self::Lane],
     ) -> Result<(), CompileError>;
-    fn finish(self, scheduled: Vec<u64>, batches: u32) -> Self::Output;
+    fn finish(self, scheduled: Vec<u64>) -> Self::Output;
 }
 
 pub(crate) fn scope_ix(scope: Scope) -> usize {
@@ -352,8 +352,6 @@ impl<B: Selection> Pass for Select<B> {
             frames: Vec::new(),
             binders: Vec::new(),
             row_tile: None,
-
-            batches: 1,
             scheduled: alloc::vec![0; scoped.folds.len() + 1],
         };
         for plan in scoped
@@ -379,7 +377,7 @@ impl<B: Selection> Pass for Select<B> {
             }
         }
         selector.scope(Scope::Body, &[])?;
-        Ok(selector.b.finish(selector.scheduled, selector.batches))
+        Ok(selector.b.finish(selector.scheduled))
     }
 }
 
@@ -403,8 +401,6 @@ struct Selector<'s, B: Selection> {
     binders: Vec<(Binder, BoundValue<B>)>,
     /// Active outer row-tile indices and row-level frames when tiling along Y.
     row_tile: Option<RowTile<B>>,
-    /// Peak independent vectors sharing the register file.
-    batches: u32,
     /// Scheduled ops selected, per scope.
     scheduled: Vec<u64>,
 }
@@ -642,7 +638,6 @@ impl<B: Selection> Selector<'_, B> {
             .into_iter()
             .map(|column| (column, Frame::new()))
             .collect();
-        self.batches = self.batches.max(factor);
         // Traverse the schedule once. Each item has one independent binding
         // frame per vector. A guarded arm stays intact under its own mask.
         {

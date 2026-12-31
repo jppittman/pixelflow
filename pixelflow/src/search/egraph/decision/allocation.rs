@@ -27,8 +27,6 @@ pub mod reserve {
     crate::search::decision::features! {
         /// One body, whatever its width.
         fixed,
-        /// Independent vectors interleaved in the body.
-        batches,
     }
 }
 
@@ -39,8 +37,6 @@ pub mod opmask {
         available,
         /// One body, whatever its width.
         fixed,
-        /// Independent vectors interleaved in the body.
-        batches,
     }
 }
 
@@ -249,19 +245,12 @@ impl Matrix {
         // the 2026-09-04 and 05 blocks, where three principled replacements
         // lost to it): 16 vector registers carry 9. The body needs the widest
         // instruction's operands (a `MulAdd` reads three and writes one) and
-        // the reloads and copies the allocator inserts beside it. Interleaved
-        // vectors each need their own, and share the loop's invariants.
-        vector_reserve: reserve::Weights {
-            fixed: 0,
-            batches: 7,
-        },
+        // the reloads and copies the allocator inserts beside it.
+        vector_reserve: reserve::Weights { fixed: 7 },
         // Five leaves x86's nine members four carries: the context pointer,
         // `out` and `pitch`, which are leased like any other value, and one
         // more. aarch64 keeps the same reserve.
-        general_reserve: reserve::Weights {
-            fixed: 5,
-            batches: 0,
-        },
+        general_reserve: reserve::Weights { fixed: 5 },
         // Retain the whole target bank for the body until repriced.
         opmask_reserve: opmask::Weights {
             available: 1,

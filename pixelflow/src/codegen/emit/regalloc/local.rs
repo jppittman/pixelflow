@@ -615,16 +615,15 @@ impl<'m, B: IsaBackend, M: Prices> RegisterAllocator<'m, B> for LinearScan<'m, B
         let reads = live.index_reads();
         layout(&mut live.lives, frame, &choices)?;
         let hoisted = live.lives.iter().filter(|life| life.hoisted).count() as u64;
-        let batches = function.batches.into();
         let beyond = |file, reserve| {
             carry_capacity(pool.file.members(file).len(), floor[file as usize], reserve)
         };
         let budget = [
-            beyond(FileId::Vector, prices.vector_reserve(batches)),
-            beyond(FileId::General, prices.general_reserve(batches)),
+            beyond(FileId::Vector, prices.vector_reserve()),
+            beyond(FileId::General, prices.general_reserve()),
             beyond(
                 FileId::Opmask,
-                prices.opmask_reserve(pool.file.members(FileId::Opmask).len(), batches),
+                prices.opmask_reserve(pool.file.members(FileId::Opmask).len()),
             ),
             0, // Flags cannot survive a block boundary.
         ];
@@ -2493,7 +2492,7 @@ mod tests {
         let reads = alloc::vec![4; bank.len()];
         let needed = 3; // Two mask reads and one write.
         let plan = |prices: &SearchModel| {
-            let reserve = Prices::opmask_reserve(prices, bank.len(), 1);
+            let reserve = Prices::opmask_reserve(prices, bank.len());
             let masks = carry_capacity(bank.len(), needed, reserve);
             plan_carries(&live, &reads, [0, 0, masks, 0], prices)
         };
