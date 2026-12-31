@@ -20,7 +20,7 @@ pub struct Domain {
 }
 
 /// Rewrite a term under a vocabulary, a backend and a cost function.
-/// Terms outside the vocabulary produce [`Rewritten::Declined`].
+/// Terms outside the vocabulary or over the class cap produce [`Rewritten::Declined`].
 pub struct Saturate<B = Optimizer, C = CostModel> {
     backend: B,
     costs: C,
@@ -116,8 +116,15 @@ impl<B: Backend, C: CostFunction> Saturate<B, C> {
 
 impl<B: Backend, C: CostFunction> Optimize for Saturate<B, C> {
     fn optimize(&mut self, arena: &ExprArena, root: ExprId) -> Rewritten {
-        let Ok(alternatives) = self.explore(arena.term(root)) else {
-            return Rewritten::Declined;
+        let alternatives = match self.explore(arena.term(root)) {
+            Ok(alternatives) => alternatives,
+            Err(declined) => {
+                #[cfg(feature = "saturation-telemetry")]
+                crate::search::telemetry::record_decline(self.tier, declined);
+                #[cfg(not(feature = "saturation-telemetry"))]
+                let _ = declined;
+                return Rewritten::Declined;
+            }
         };
         let result = alternatives.extract(&self.costs, self.shape);
         let (extracted, extracted_root) = (result.arena, result.root);
