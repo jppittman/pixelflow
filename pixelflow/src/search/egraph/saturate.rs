@@ -13,7 +13,7 @@ use super::graph::{Limits, Saturation};
 
 /// Safety limits for one saturation run, chess-clock style: several
 /// independent limits, any one tripping ends the run. This is the policy
-/// knob; [`Saturation::saturate_budgeted`] is the mechanism both the AOT macro
+/// knob; `Saturation::saturate_budgeted` is the mechanism both the AOT macro
 /// tier (`pixelflow-compiler`) and the runtime tier
 /// ([`crate::search::runtime::optimize_runtime`]) drive with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,7 +56,7 @@ const SAFETY_CEILING_PER_APPLICATION: std::time::Duration = std::time::Duration:
 
 /// Minimum wall-clock safety ceiling for tiny application budgets, so a single
 /// OS scheduling preemption or debug-mode call overhead cannot trip the
-/// assertion. Matches [`SaturationConfig::compatibility`]; all production
+/// assertion. Matches `SaturationConfig::compatibility`; all production
 /// presets (30 s / 120 s / 300 s) stay well above it.
 const SAFETY_CEILING_FLOOR: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -220,7 +220,7 @@ impl SaturationConfig {
 pub struct InputSize {
     /// E-classes the input inserted to ([`EGraph::num_classes`](super::EGraph::num_classes)
     /// right after insertion). Picks the tier, and sizes the classical class
-    /// cap ([`SaturationConfig::classical_for`]).
+    /// cap (`SaturationConfig::classical_for`).
     pub classes: usize,
 }
 

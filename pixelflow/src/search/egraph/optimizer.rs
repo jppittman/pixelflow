@@ -480,7 +480,7 @@ impl Optimizer {
     }
 
     /// Withhold one named rewrite application (and, under
-    /// [`MaskScope::AllMatchingCandidate`](super::graph::MaskScope::AllMatchingCandidate),
+    /// `MaskScope::AllMatchingCandidate`,
     /// every later application that would re-derive the same thing), so a
     /// harness can measure what that application was worth:
     /// `Δ_a = R(τ\a,B) − R(τ,B)`
@@ -588,7 +588,7 @@ impl Optimizer {
     }
 
     /// The limits this optimizer's budget resolves to for an input of these
-    /// sizes — the *environment* an [`anytime`](super::anytime) curve holds
+    /// sizes — the *environment* an `anytime` curve holds
     /// fixed while it varies only the application dimension.
     #[must_use]
     pub fn limits_for(&self, input: InputSize) -> Limits {

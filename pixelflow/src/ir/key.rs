@@ -16,7 +16,7 @@
 //! (docs/language/2026-09-09-composition-is-linking.md §2), so it belongs at the
 //! bottom of the dependency graph where every crate can see it.
 //!
-//! The identity is the whole [`Canonical`], not its `key` field. The bytes
+//! The identity is the whole [`Canonical`](crate::ir::key::Canonical), not its `key` field. The bytes
 //! answer *what code to emit*, which is deliberately blind to which memory a
 //! slot binds; the two tables beside them answer *which memory*, and a
 //! reference has to carry both. The compile cache keys on the bytes alone
@@ -26,7 +26,7 @@
 //! [`KernelKey`] is the fixed-size digest of the whole form, which is what
 //! lets an identity be a leaf in an arena. It is **not** a substitute for it:
 //! a digest can collide, so anything keyed on one keeps the full form and
-//! compares it (see [`KernelStore`](crate::ir::store::KernelStore)).
+//! compares it (see [`KernelStore`]).
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -583,7 +583,7 @@ impl<'a> Walk<'a> {
 /// The dense slot of `decl` in `table`, appending it on first sight. A
 /// control-plane index, so 64 bits; a caller whose id type is narrower
 /// narrows it, and says why. A search, so its cost is the table's length:
-/// fine for a buffer table, which [`ExprArena::declare_buffer`] bounds by
+/// fine for a buffer table, which [`ExprArena::declare_buffer`](crate::ir::ExprArena::declare_buffer) bounds by
 /// `BufferId`; a uniform table is unbounded and is indexed instead
 /// ([`Walk::uniform_slot`]).
 fn dense_slot<T: PartialEq + Copy>(table: &mut Vec<T>, decl: T) -> u64 {

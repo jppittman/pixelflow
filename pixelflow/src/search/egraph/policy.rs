@@ -133,7 +133,7 @@ pub struct Binding {
 
 pub enum Change {
     /// Entries 0 and 1 are the match and replacement. Var(i) names
-    /// bindings[substitution[i]]. Equal bindings share a slot.
+    /// `bindings[substitution[i]]`. Equal bindings share a slot.
     Template {
         pattern: TemplatePattern,
         substitution: Vec<usize>,

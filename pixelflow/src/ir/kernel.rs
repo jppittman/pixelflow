@@ -1,7 +1,7 @@
 //! `Kernel` — the language's runtime value.
 //!
 //! A `Kernel` is a handle to a term: its graph, laid out as a
-//! [`Rooted`](crate::ir::Rooted), with its declarations. It is the value the front
+//! [`Rooted`], with its declarations. It is the value the front
 //! end (the `kernel!` macro) produces and the thing consumers compose — `sum`,
 //! `at`, `select`, arithmetic — and read through [`Kernel::term`]; it has no
 //! arena form (docs/compiler/2026-12-14-one-term-two-phases.md). This is the
