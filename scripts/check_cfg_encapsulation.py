@@ -46,8 +46,9 @@ The baseline only shrinks, and three failures hold it to that:
           pre-approve the next violation spelled the same way, so it has to
           go: `--update-baseline` drops dead lines and never adds one.
   grown   a baseline line the merge base does not have (baseline_ratchet.py).
-          A violation that moved to another file keeps its line, edited by
-          hand to the new path.
+          When git reports the whole file as renamed, its lines are edited
+          by hand to the new path; a violation moved into another file is
+          fixed instead.
 """
 import re
 import sys

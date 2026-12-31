@@ -145,11 +145,7 @@ impl Loader<'_> {
         let (program, mut tables) = unsafe { Producers::load(self, params) };
         tables.share_outputs();
         let codes = &program.codes;
-        assert!(
-            codes.parameters == program.cache.as_ref().map_or(0, |c| c.count()) + tables.size().0
-                && codes.tile.is_none()
-                && codes.strip.is_none()
-        );
+        assert!(codes.tile.is_none() && codes.strip.is_none());
         assert!(
             codes
                 .resident
@@ -360,7 +356,14 @@ impl SpanPlan {
         }
         let mut pages = Vec::new();
         let mut active = cache::PageCache::default();
-        let indices = self.tables.inputs();
+        // The same residual consumes both scheduled indices and user inputs.
+        // Projecting the camera must leave every frame slot open.
+        let frame: Vec<_> = self
+            .program
+            .open_inputs()
+            .copied()
+            .map(DiscreteParam::for_declaration)
+            .collect();
         for y in (0..extent[1]).step_by(size[1] as usize) {
             for x in (0..extent[0]).step_by(size[0] as usize) {
                 let shape = [(extent[0] - x).min(size[0]), (extent[1] - y).min(size[1])];
@@ -370,7 +373,7 @@ impl SpanPlan {
                     entry,
                     camera: core::array::from_fn(|i| (camera[i], values[i])),
                 };
-                let page = active.bind(&self.active, binding, &indices);
+                let page = active.bind(&self.active, binding, &frame);
                 pages.push((page, self.tables.clone(), values));
             }
         }
@@ -523,6 +526,73 @@ impl Pages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resizing_linked_pages_keeps_frame_tables_open() {
+        let mut model = SearchModel::default();
+        model.calls.reuse.bytes = 1;
+        let size = [65, 1];
+        let input = DiscreteParam::new(size);
+        let field = input.nearest();
+        let mut archive = Archive::default();
+        archive.set_inputs(&[input]);
+        archive
+            .frame_spans(
+                SpanSource {
+                    residual: &field,
+                    params: &[],
+                    cache: &PlaneCache::default(),
+                    tables: &Producers::default(),
+                },
+                &model,
+                size,
+            )
+            .unwrap();
+        let layout = archive.take_layout();
+        let (data, text) = archive.finish();
+        assert!(Loader::tables(&data).is_empty());
+        let entries = core::cell::RefCell::new([SPAN, POINT].into_iter());
+        let entry = |i: usize, n: usize| {
+            assert_eq!(n, 1);
+            let shape = entries.borrow_mut().next().unwrap();
+            let row = jit_cache::FrameImages::new(Some(&model))
+                .rows(&field, LatticeShape::new(shape))
+                .unwrap()
+                .kernel;
+            assert_eq!(row.as_bytes(), &text[i]);
+            Arc::try_unwrap(row).unwrap_or_else(|_| panic!("test entry still shared"))
+        };
+        let linked = DiscreteParam::new(size);
+        // SAFETY: the resolver checks both entries against the original bytes.
+        let mut loader = unsafe { Loader::new(&layout, &[], &entry) }.with_inputs(&[linked]);
+        let mut plan = loader.spans(&[]);
+        loader.finish();
+        let mut draw = |width, value| {
+            let extent = [width, 1];
+            let camera = [(); 3].map(|_| Uniform::new(0.));
+            let grid = PageGrid {
+                extent,
+                size,
+                camera,
+            };
+            let args = [linked.snapshot(Arc::new(alloc::vec![value; 65]))];
+            let pages = plan
+                .pages(grid, &[], |_| [0.; 3])
+                .unwrap()
+                .into_iter()
+                .map(|(m, mut tables, _)| m.with_inputs(&tables.bind_with_inputs(&[], &m, &args)))
+                .collect();
+            Manifold::join_pages(extent, size, pages)
+        };
+        let old = draw(68, 4.);
+        let new = draw(130, 9.);
+        for (frame, expected) in [(new, 9.), (old, 4.)] {
+            let width = frame.extent()[0] as usize;
+            let mut samples = alloc::vec![0.; width];
+            frame.collapse_rows(PlaneRegion::rows(width, 0, 1), &mut samples, width);
+            assert_eq!(samples, alloc::vec![expected; width]);
+        }
+    }
 
     #[test]
     fn incremental_prices_match_full_scores_across_changed_counts_and_sizes() {

@@ -96,6 +96,10 @@ class AgainstGit(unittest.TestCase):
         self.git("commit", "-q", "-m", subject)
 
     def test_a_revert_may_restore_entries(self):
+        self.baseline.write_text("a.rs f like\na.rs g like\na.rs h like\n", encoding="utf-8")
+        self.commit_all("before g and h were paid down")
+        self.baseline.write_text("a.rs f like\n", encoding="utf-8")
+        self.commit_all("refactor: pay down g and h")
         self.pin_base()
         self.baseline.write_text("a.rs f like\na.rs g like\n", encoding="utf-8")
         self.commit_all('Revert "refactor: pay down g"')
@@ -105,6 +109,12 @@ class AgainstGit(unittest.TestCase):
         self.baseline.write_text("a.rs f like\na.rs h like\n", encoding="utf-8")
         self.commit_all("revert(search): restore h")
         self.assertEqual(ratchet.report_growth(self.root, self.baseline, " "), 0)
+
+    def test_a_revert_may_not_add_an_entry_the_baseline_never_held(self):
+        self.pin_base()
+        self.baseline.write_text("a.rs f like\na.rs new like\n", encoding="utf-8")
+        self.commit_all("revert(search): anything at all")
+        self.assertEqual(ratchet.report_growth(self.root, self.baseline, " "), 1)
 
     def test_a_change_that_is_not_only_reverts_may_not_grow(self):
         self.pin_base()

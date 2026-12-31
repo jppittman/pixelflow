@@ -22,7 +22,9 @@ would otherwise pay for a new violation in another.
 A revert is exempt. Reverting a change that paid a baseline down puts its
 lines back, and the automatic-revert workflow opens that revert as a pull
 request, so a ratchet that refused it would block the revert. When every
-commit since the merge base is a revert, growth is reported and not failed.
+commit since the merge base is a revert, a line the baseline held at some
+earlier commit is reported and not failed. A line it never held still fails:
+a commit's title is not evidence that it restores anything.
 
 The base is the merge base of HEAD and `$CHARTER_BASE`, or of HEAD and
 `origin/main` when that is unset. A base that cannot be resolved is a failure,
@@ -98,6 +100,14 @@ def is_revert(root, commit):
     return bool(subjects) and all(REVERT_SUBJECT.match(subject) for subject in subjects)
 
 
+def removed_before(root, commit, relative_path):
+    """Every line that left the baseline at or before `commit`."""
+    found = git(root, "log", "--format=", "--unified=0", "-p", commit, "--", relative_path)
+    if found.returncode != 0:
+        raise RatchetError(f"cannot read the history of {relative_path}: {found.stderr.strip()}")
+    return frozenset(line[1:] for line in found.stdout.splitlines() if line.startswith("-"))
+
+
 def git(root, *args):
     return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
 
@@ -140,15 +150,18 @@ def report_growth(root, baseline_path, separator):
             return 0
         now = entries(baseline_path.read_text(encoding="utf-8"))
         new = grown(base, now, separator, renames_since(root, commit))
-        reverting = bool(new) and is_revert(root, commit)
+        restored = []
+        if new and is_revert(root, commit):
+            held = removed_before(root, commit, relative_path)
+            restored = [key for key in new if key in held]
+            new = [key for key in new if key not in held]
     except RatchetError as error:
         print(f"FAIL [base] {error}")
         return 1
-    if reverting:
-        for key in new:
-            print(f"note [revert] {key}")
-        print(f"\n{relative_path} regains {len(new)} entries; every commit since {commit[:9]} is a revert.")
-        return 0
+    for key in restored:
+        print(f"note [revert] {key}")
+    if restored:
+        print(f"\n{relative_path} regains {len(restored)} entries; every commit since {commit[:9]} is a revert.")
     for key in new:
         print(f"FAIL [grown] {key}")
     if new:

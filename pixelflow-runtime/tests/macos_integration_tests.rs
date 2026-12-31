@@ -52,12 +52,12 @@ mod tests {
             panic!("Expected WindowCreated event, found: {:?}", out.emits);
         };
         assert!(
-            surface.frame_width >= surface.width_px,
+            surface.physical.width >= surface.logical.width,
             "the lattice is at least as dense as the layout ({}x{} points, {}x{} pixels)",
-            surface.width_px,
-            surface.height_px,
-            surface.frame_width,
-            surface.frame_height
+            surface.logical.width,
+            surface.logical.height,
+            surface.physical.width,
+            surface.physical.height
         );
 
         let win_id = surface.id;

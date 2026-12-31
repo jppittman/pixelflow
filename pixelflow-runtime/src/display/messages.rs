@@ -1,7 +1,36 @@
 pub use crate::api::private::WindowId;
 use crate::api::public::{AudioDevice, CursorIcon, SinkDescriptor, WindowDescriptor};
+use crate::geometry::{LogicalPoint, LogicalSize, PhysicalSize};
 use crate::input::{KeySymbol, Modifiers, MouseButton, Selection};
 use crate::pixel::PlatformFrame;
+use std::num::NonZeroU32;
+
+/// The stream format reported for or requested by an audio sink.
+///
+/// Unlike [`Surface`], audio streams have no logical/physical display scaling:
+/// `frames` is the block length, `channels` is the interleaved channel count,
+/// and `sample_rate` is the sampling frequency in Hz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AudioFormat {
+    /// Frames per audio block.
+    pub frames: u32,
+    /// Interleaved channel count (e.g. 1 = mono, 2 = stereo).
+    pub channels: u32,
+    /// Sample rate in Hz (e.g. 48_000).
+    pub sample_rate: NonZeroU32,
+}
+
+impl AudioFormat {
+    /// Constructs an audio format from block frame count, channel count, and sample rate in Hz.
+    #[must_use]
+    pub const fn new(frames: u32, channels: u32, sample_rate: NonZeroU32) -> Self {
+        Self {
+            frames,
+            channels,
+            sample_rate,
+        }
+    }
+}
 
 /// A frame buffer together with everything needed to identify it.
 ///
@@ -15,10 +44,8 @@ pub struct Window {
     pub id: WindowId,
     /// Current frame buffer for rendering.
     pub frame: PlatformFrame,
-    /// Width in physical pixels.
-    pub width_px: u32,
-    /// Height in physical pixels.
-    pub height_px: u32,
+    /// Logical layout extent in density-independent points.
+    pub logical: LogicalSize,
     /// Display scale factor (e.g., 2.0 for Retina).
     pub scale: f64,
     /// Which buffer this is. Carried by the buffer rather than tracked alongside it: a returned
@@ -39,8 +66,7 @@ impl Window {
         let Window {
             id,
             frame,
-            width_px,
-            height_px,
+            logical,
             scale,
             generation,
         } = self;
@@ -48,8 +74,7 @@ impl Window {
             frame,
             WindowMeta {
                 id,
-                width_px,
-                height_px,
+                logical,
                 scale,
                 generation,
             },
@@ -62,8 +87,7 @@ impl Window {
         Self {
             id: meta.id,
             frame,
-            width_px: meta.width_px,
-            height_px: meta.height_px,
+            logical: meta.logical,
             scale: meta.scale,
             generation: meta.generation,
         }
@@ -72,25 +96,44 @@ impl Window {
 
 /// The geometry the platform reported for a window.
 ///
-/// Two extents, deliberately both named: the scene is authored in **point space**, and the
-/// buffer is the platform's **sample lattice**, which is denser on a HiDPI display. They are
-/// equal on a 1:1 display, which is exactly what makes conflating them a bug that only
-/// appears on hardware the author may not have. Carrying both is what lets the driver allocate
-/// the right buffer and the coordinator derive the point→pixel warp from the buffer it is
-/// handed, rather than from a scale factor tracked somewhere on the side.
-#[derive(Debug, Clone, Copy)]
+/// Two extents, deliberately both typed: the scene is laid out in **logical point space**
+/// ([`LogicalSize`]), and the buffer is the platform's **physical sample lattice**
+/// ([`PhysicalSize`]), which is denser on a HiDPI display. Carrying both as distinct types
+/// lets the driver allocate the exact device-pixel buffer and the app size its layout in
+/// points without unit confusion or fractional-DPI rounding drift.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Surface {
     pub id: WindowId,
-    /// Logical width in points — what the app lays out in.
-    pub width_px: u32,
-    /// Logical height in points.
-    pub height_px: u32,
-    /// Frame-buffer width in device pixels.
-    pub frame_width: u32,
-    /// Frame-buffer height in device pixels.
-    pub frame_height: u32,
+    /// Logical layout size in points — what the app lays out in.
+    pub logical: LogicalSize,
+    /// Authoritative frame-buffer size in device pixels.
+    pub physical: PhysicalSize,
     /// Display scale factor (e.g. 2.0 for Retina).
     pub scale: f64,
+}
+
+impl Surface {
+    /// Constructs a surface from an authoritative physical device-pixel extent (e.g. X11).
+    #[must_use]
+    pub fn from_physical(id: WindowId, physical: PhysicalSize, scale: f64) -> Self {
+        Self {
+            id,
+            logical: physical.to_logical(scale),
+            physical,
+            scale,
+        }
+    }
+
+    /// Constructs a surface from a logical point extent and display scale (e.g. macOS).
+    #[must_use]
+    pub fn from_logical(id: WindowId, logical: LogicalSize, scale: f64) -> Self {
+        Self {
+            id,
+            logical,
+            physical: logical.to_physical(scale),
+            scale,
+        }
+    }
 }
 
 /// Geometry and pool identity sampled together at the display tick.
@@ -140,8 +183,7 @@ impl std::fmt::Display for Generation {
 #[derive(Debug, Clone, Copy)]
 pub struct WindowMeta {
     pub id: WindowId,
-    pub width_px: u32,
-    pub height_px: u32,
+    pub logical: LogicalSize,
     pub scale: f64,
     /// Which buffer this render was aimed at, so a completion arriving after a resize can be
     /// recognised as aimed at a buffer that no longer exists.
@@ -234,13 +276,8 @@ pub enum DisplayControl {
     /// # Arguments
     ///
     /// - `id`: Window identifier
-    /// - `width`: New width in logical pixels
-    /// - `height`: New height in logical pixels
-    SetSize {
-        id: WindowId,
-        width: u32,
-        height: u32,
-    },
+    /// - `size`: New size in logical pixels
+    SetSize { id: WindowId, size: LogicalSize },
 
     /// Change the mouse cursor icon.
     ///
@@ -474,10 +511,10 @@ pub enum DisplayEvent {
     },
     /// A new audio sink was opened by the platform.
     ///
-    /// Geometry only, reusing [`Surface`] directly (`width_px` = frames per block,
-    /// `height_px` = channels, `scale` = sample rate). No sample buffer travels on this edge.
+    /// A stream format negotiated by the audio backend.
     SinkCreated {
-        surface: Surface,
+        id: WindowId,
+        format: AudioFormat,
     },
     /// The answer to one [`DisplayMgmt::RequestAudioDevices`].
     AudioDevices {
@@ -504,29 +541,25 @@ pub enum DisplayEvent {
     MouseButtonPress {
         id: WindowId,
         button: MouseButton,
-        x: i32,
-        y: i32,
+        position: LogicalPoint,
         modifiers: Modifiers,
     },
     MouseButtonRelease {
         id: WindowId,
         button: MouseButton,
-        x: i32,
-        y: i32,
+        position: LogicalPoint,
         modifiers: Modifiers,
     },
     MouseMove {
         id: WindowId,
-        x: i32,
-        y: i32,
+        position: LogicalPoint,
         modifiers: Modifiers,
     },
     MouseScroll {
         id: WindowId,
         dx: f32,
         dy: f32,
-        x: i32,
-        y: i32,
+        position: LogicalPoint,
         modifiers: Modifiers,
     },
     FocusGained {
@@ -543,4 +576,30 @@ pub enum DisplayEvent {
     CloseRequested {
         id: WindowId,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sink_created_event_carries_audio_format() {
+        let rate = NonZeroU32::new(48_000).expect("non-zero sample rate");
+        let format = AudioFormat::new(128, 2, rate);
+        let event = DisplayEvent::SinkCreated {
+            id: WindowId(3),
+            format,
+        };
+        assert!(matches!(
+            event,
+            DisplayEvent::SinkCreated {
+                id: WindowId(3),
+                format: AudioFormat {
+                    frames: 128,
+                    channels: 2,
+                    sample_rate,
+                },
+            } if sample_rate == rate
+        ));
+    }
 }

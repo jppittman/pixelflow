@@ -415,6 +415,17 @@ impl Texture {
         Self(Self::planes::<4>(bytes, width, height))
     }
 
+    /// Sample three independently replaceable planes as one opaque texture.
+    ///
+    /// # Panics
+    /// Each channel must describe the same grid.
+    #[must_use]
+    pub fn rgb_inputs([r, g, b]: [pixelflow_core::DiscreteParam; 3]) -> Self {
+        assert_eq!(r.extent(), g.extent());
+        assert_eq!(g.extent(), b.extent());
+        Self([r.bilinear(), g.bilinear(), b.bilinear(), k(1.)])
+    }
+
     /// Read interleaved RGB bytes. Panics on a size mismatch or empty texture.
     #[must_use]
     pub fn from_rgb8(bytes: &[u8], width: usize, height: usize) -> Self {

@@ -1014,6 +1014,39 @@ jobs:
       - name: cargo check -p pixelflow-search --no-default-features
         run: cargo check -p pixelflow-search --no-default-features
 
+  bazel-test:
+    name: Bazel test
+    needs: change-scope
+    if: needs.change-scope.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libasound2-dev libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config libfreetype6-dev
+
+      - name: Set up Bazel
+        uses: bazel-contrib/setup-bazel@0.12.0
+        with:
+          bazelisk-cache: true
+          disk-cache: ${{ github.workflow }}-bazel
+          repository-cache: true
+
+      - name: Run Bazel tests
+        run: bazel test //... --config=ci
+
+      - name: Build Web (wasm32-wasip1-threads)
+        run: bazel build --config=wasi --config=ci //pixelflow-ir:pixelflow_ir //pixelflow-search:pixelflow_search //pixelflow-codegen:pixelflow_codegen //pixelflow-core:pixelflow_core //pixelflow-graphics:pixelflow_graphics //pixelflow-runtime:pixelflow_runtime
+
+      - name: Cross-compile Linux aarch64 (Zig toolchain)
+        run: bazel build --config=linux_arm64 --config=ci //pixelflow-ir:pixelflow_ir //pixelflow-search:pixelflow_search //pixelflow-codegen:pixelflow_codegen //pixelflow-core:pixelflow_core //pixelflow-graphics:pixelflow_graphics
+
   # One name for branch protection. Each job below holds a written principle,
   # and before this job none of them was required: the ruleset names five
   # checks, so a red `Platform seams` or `Emit boundary` merged like a green
@@ -1055,6 +1088,7 @@ jobs:
       - x11-display
       - isa-matrix
       - no-std
+      - bazel-test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code

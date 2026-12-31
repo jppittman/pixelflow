@@ -1,0 +1,54 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_proc_macro", "rust_test")
+
+rust_proc_macro(
+    name = "pixelflow_svg",
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    proc_macro_deps = [],  # keep
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-graphics:pixelflow_graphics",
+        "@crates//:proc-macro2",
+        "@crates//:quote",  # keep
+        "@crates//:syn",
+    ],
+)
+
+rust_test(
+    name = "include_svg",
+    srcs = ["tests/include_svg.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "tests/assets/badge.svg",
+        "tests/assets/motifs.svg",
+        "tests/assets/rig.svg",
+        "tests/assets/square.svg",
+    ],
+    edition = "2024",
+    proc_macro_deps = [":pixelflow_svg"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-graphics:pixelflow_graphics",
+    ],
+)
+
+rust_binary(
+    name = "badge",
+    srcs = ["examples/badge.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "tests/assets/badge.svg",  # keep
+    ],
+    edition = "2024",
+    proc_macro_deps = [":pixelflow_svg"],
+    tags = ["example"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pixelflow-core:pixelflow_core",
+        "//pixelflow-graphics:pixelflow_graphics",
+    ],
+)

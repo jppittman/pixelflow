@@ -4,6 +4,8 @@
 
 ## Owns
 
+- [Axis support](../docs/compiler/2026-12-28-axis-support.md) defines rectangular cardinality for coordinates and fold indices.
+
 - Define input domains and exact rational absolute error requirements for scalar entries.
 - [Kernel composition](src/kernel.rs), [declared inputs](src/arena.rs) and [typed literals](src/lit.rs). Construction may share an existing subexpression. Applying a coordinate map changes the argument of a function.
 - [DAG identity and lifetimes](src/dag.rs), the [canonical key](src/key.rs), [interned definitions](src/store.rs) and the ordering of expanded arguments. A live `KernelRef` owns a definition. The store holds weak entries.

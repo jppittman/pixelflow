@@ -20,6 +20,7 @@ pub(crate) struct ProgramLayout {
 enum BindingLayout {
     Capture(Vec<u32>),
     Index(usize),
+    Argument,
     Plane(Box<PlaneLayout>),
 }
 
@@ -58,6 +59,8 @@ impl Manifold {
                         "duplicate table reader"
                     );
                     BindingLayout::Index(index)
+                } else if self.open_inputs().any(|input| input == decl) {
+                    BindingLayout::Argument
                 } else {
                     // with_cached_planes installs the remaining inputs in ABI order.
                     let (at, input) = readers.next().expect("unidentified frame buffer");

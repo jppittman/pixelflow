@@ -7,7 +7,7 @@ use pixelflow_core::{
     lattice::manifold::{PageGrid, SpanSource, archive::SpanPlan},
 };
 
-pub(super) const MAGIC: u32 = 0x50465304;
+pub(super) const MAGIC: u32 = 0x50465306;
 
 /// The authored reference extent and its mapping to an arbitrary drawable.
 #[derive(Clone, Copy, Debug)]
@@ -41,11 +41,9 @@ impl<const N: usize> CpuField<'_, N> {
     /// unsupported bounds or a scene the target cannot prepare. On error the
     /// archive remains available for another attempt.
     pub fn bake(&self, viewport: Viewport, archive: &mut Archive) -> Result<Vec<u8>, String> {
-        let configured = configured_frame_model(cpu_scene_kernel(self.color).term());
-        let model = configured
-            .as_ref()
-            .unwrap_or_else(|| pixelflow_core::lattice::materialize::platform_frame_model());
-        self.bake_with_search(viewport, archive, model)
+        self.output(archive.inputs())?
+            .bake(viewport, archive, None)
+            .map(|(layout, _)| layout)
     }
 
     /// Price the whole parametric plan with one policy.
@@ -58,26 +56,39 @@ impl<const N: usize> CpuField<'_, N> {
         archive: &mut Archive,
         model: &SearchModel,
     ) -> Result<Vec<u8>, String> {
+        self.output(archive.inputs())?
+            .bake(viewport, archive, Some(model))
+            .map(|(layout, _)| layout)
+    }
+}
+
+impl<const N: usize> Output<N> {
+    pub(super) fn bake(
+        self,
+        viewport: Viewport,
+        archive: &mut Archive,
+        explicit: Option<&SearchModel>,
+    ) -> Result<(Vec<u8>, Projection), String> {
         let size = viewport.size();
         if size.contains(&0) {
             return Err("empty reference size".into());
         }
-        let defaults = viewport.coordinates(size, [0, 0]);
-        let camera = defaults.map(Uniform::new);
-        let [cx, cy, scale] = camera.map(Uniform::kernel);
-        let axis = |v: Kernel, shift: Kernel, n: u32| {
-            let shifted = v.add(&shift);
-            match viewport {
-                Viewport::Pixels(_) => shifted,
-                Viewport::Fit(_) => shifted.mul(&scale).add(&Kernel::constant(n as f32 * 0.5)),
-            }
+        let configured = match explicit {
+            Some(_) => None,
+            None => configured_frame_model(self.words.term()),
         };
-        let field = cpu_scene_kernel(self.color).at(
-            axis(Kernel::x(), cx, size[0]),
-            axis(Kernel::y(), cy, size[1]),
-        );
+        let model = explicit
+            .or(configured.as_ref())
+            .unwrap_or_else(|| pixelflow_core::lattice::materialize::platform_frame_model());
+        let (field, camera) = viewport.project(self.words);
         let mut params = self.params.to_vec();
         params.extend(camera);
+        let projection = Projection {
+            words: field,
+            params,
+            view: viewport,
+        };
+        let params = &projection.params;
         let inputs = params
             .iter()
             .map(|p| {
@@ -89,8 +100,9 @@ impl<const N: usize> CpuField<'_, N> {
                     .ok_or_else(|| format!("missing linked default for {}", decl.id))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        archive.try_layout(|archive| {
+        let layout = archive.try_layout(|archive| {
             archive.word(MAGIC as usize);
+            write_inputs(archive);
             archive.word(N);
             for n in size {
                 archive.word(n as usize);
@@ -101,55 +113,76 @@ impl<const N: usize> CpuField<'_, N> {
             }
             let request = crate::render::packed::FrameRequest {
                 extent: size,
-                params: &params,
+                params,
                 sampling: self.sampling,
                 domains: Domains::Paged(camera.map(|p| p.identity())),
                 policy: Some(model),
             };
             let mut variants = 0;
-            let selected = Schedule::compile(&field, request, |residual, cache, choices| {
-                let tables = Tables::compile_with_search(residual, choices, &params);
-                if std::env::var_os("PF_PATH_AUDIT").is_some() {
-                    eprintln!(
-                        "FRAME_PLAN {} {} {:?} {:?}",
-                        variants,
-                        choices.planes.len(),
-                        tables.size(),
-                        cache.samples()
-                    );
-                }
-                archive.frame_spans(
-                    SpanSource {
-                        residual,
-                        params: &params,
-                        cache,
-                        tables: &tables,
-                    },
-                    model,
-                    size,
-                )?;
-                variants += 1;
-                Ok(())
-            })
-            .map_err(|e| e.to_string())?;
+            let selected =
+                Schedule::compile(&projection.words, request, |residual, cache, choices| {
+                    let tables = Tables::compile_with_search(residual, choices, params);
+                    if std::env::var_os("PF_PATH_AUDIT").is_some() {
+                        eprintln!(
+                            "FRAME_PLAN {} {} {:?} {:?}",
+                            variants,
+                            choices.planes.len(),
+                            tables.size(),
+                            cache.samples()
+                        );
+                    }
+                    archive.frame_spans(
+                        SpanSource {
+                            residual,
+                            params,
+                            cache,
+                            tables: &tables,
+                        },
+                        model,
+                        size,
+                    )?;
+                    variants += 1;
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
             let guard = selected.guard().map(|g| g.parts());
             assert_eq!(variants, 1 + usize::from(guard.is_some()));
             let (slot, bits) = guard.map_or((0, 0), |(i, b)| (i + 1, b));
             archive.word(slot);
             archive.word(bits as usize);
-            Ok(())
-        })
+            Ok::<_, String>(())
+        })?;
+        Ok((layout, projection))
     }
 }
 
 impl Viewport {
-    fn size(self) -> [u32; 2] {
+    pub(super) fn size(self) -> [u32; 2] {
         match self {
             Self::Pixels(size) | Self::Fit(size) => size,
         }
     }
 
-    fn coordinates(self, extent: [u32; 2], origin: [u32; 2]) -> [f32; 3] {
+    pub(super) fn project(self, kernel: Kernel) -> (Kernel, [Uniform; 3]) {
+        let size = self.size();
+        let defaults = self.coordinates(size, [0, 0]);
+        let camera = defaults.map(Uniform::new);
+        let [cx, cy, scale] = camera.map(Uniform::kernel);
+        let axis = |v: Kernel, shift: Kernel, n: u32| {
+            let shifted = v.add(&shift);
+            match self {
+                Viewport::Pixels(_) => shifted,
+                Viewport::Fit(_) => shifted.mul(&scale).add(&Kernel::constant(n as f32 * 0.5)),
+            }
+        };
+        let field = kernel.at(
+            axis(Kernel::x(), cx, size[0]),
+            axis(Kernel::y(), cy, size[1]),
+        );
+        (field, camera)
+    }
+
+    pub(super) fn coordinates(self, extent: [u32; 2], origin: [u32; 2]) -> [f32; 3] {
         let [x, y] = origin.map(|v| v as f32);
         match self {
             Self::Pixels(_) => [x, y, 1.],
@@ -163,6 +196,7 @@ impl Viewport {
 }
 
 pub(super) struct Resize<const N: usize> {
+    inputs: Vec<DiscreteParam>,
     params: [Uniform; N],
     camera: [Uniform; 3],
     viewport: Viewport,
@@ -177,6 +211,8 @@ impl<const N: usize> Resize<N> {
         size: [u32; 2],
         guard: Option<BindingGuard>,
     ) -> Self {
+        let inputs = read_inputs(&mut reader);
+        let mut reader = reader.with_inputs(&inputs);
         assert_eq!(reader.word(), N, "frame input arity");
         assert!(!size.contains(&0));
         for n in size {
@@ -203,6 +239,7 @@ impl<const N: usize> Resize<N> {
         counts.dedup();
         assert!(counts.iter().all(|&i| i < N), "viewport in trip count");
         Self {
+            inputs,
             params,
             camera,
             viewport,
@@ -259,27 +296,19 @@ impl<const N: usize> Resize<N> {
                         block.set(u, v).map_err(|e| e.to_string())?;
                     }
                 }
-                let packed = PackedManifold {
-                    program,
-                    shifts: packed_shifts_of::<PlatformPixel>("scheduled scene"),
-                };
                 pages.push(Page {
-                    packed,
+                    code: program,
                     block,
                     tables,
                     coordinates: Some(coordinates),
                 });
             }
-            let reads = pages[0].packed.program.uniforms();
+            let reads = pages[0].code.uniforms();
             let slots = (0..N)
                 .filter(|&i| reads.iter().any(|d| d.id == params[i].identity()))
                 .collect();
             Ok(Variant {
-                program: Program {
-                    extent,
-                    size,
-                    pages,
-                },
+                program: Program::new(extent, size, pages),
                 slots,
             })
         };
@@ -289,9 +318,11 @@ impl<const N: usize> Resize<N> {
             None => None,
         };
         Ok(CpuScene {
+            inputs: self.inputs.clone(),
             schedule: Schedule { general, temporal },
             params,
             pinned,
+            surface: Default::default(),
         })
     }
 }

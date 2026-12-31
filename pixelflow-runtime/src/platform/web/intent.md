@@ -29,9 +29,11 @@ callbacks and WASI workers sharing one memory.
   arithmetic lowering and program semantics. Keep browser APIs in the host.
 
 ## Contract
-[RenderTarget](mod.rs) validates thread count and packed shifts for CPU
-`Scene::Packed` and `Scene::CellGrid`, or calls the bound `WebGpu` program
-on its surface. [Display](../../display/intent.md) owns request credit and
+[RenderTarget](mod.rs) gives a linked `Scene::Packed` submission a chance
+to [present directly](../../../../pixelflow-graphics/src/render/contract/archive/surface/intent.md)
+before requesting its CPU manifold. A missing device uses the same frame's
+SIMD program. CPU packed frames and cell grids check thread count and pixel
+layout. A live `WebGpu` program draws to its surface. [Display](../../display/intent.md) owns request credit and
 generation. [Foldlight](../../../examples/foldlight/web/intent.md) uses the
 ordinary `EngineTroupe` and [scene contract](../../../../pixelflow-graphics/src/render/intent.md).
 

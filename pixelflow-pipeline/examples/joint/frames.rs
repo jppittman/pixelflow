@@ -340,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn local_price_removes_only_the_selected_reduction_tables() {
+    fn local_price_changes_only_the_selected_fold_projection() {
         use pixelflow_codegen::dag_attention::{
             budget, learned_frame_prior,
             local::{Gate, Key, Local},
@@ -352,29 +352,29 @@ mod tests {
                 *v ^= 1;
             }
         }
-        alt.insert(("calls.materialize", "read"), 1_000_000);
+        alt.insert(("calls.materialize", "residual"), 1_000_000);
         let mut p = Local {
             local_revision: 1,
             applications: 768.try_into().unwrap(),
             template: Policy::new(&stock, &alt).with_frame_prior(),
             gates: vec![],
         };
-        // The inline stripe on the fitting scenes is already cheap.
-        // Use two profitable sibling offers so losing either is observable.
+        // Both folds can tabulate the center at i or the squared distance
+        // at (x, i). Distinct trip counts identify each choice in the layout.
         let build = |p: &Local| {
             let t = Uniform::new(0.);
             let u = t.kernel();
-            let distance = |axis: &Kernel, i: &Kernel| {
+            let distance = |i: &Kernel| {
                 let a = i.add(&u);
                 let b = a.mul(&a).add(&a);
-                let d = axis.sub(&b.mul(&b));
+                let d = Kernel::x().sub(&b.mul(&b));
                 d.mul(&d).add(&Kernel::y())
             };
-            let left = Kernel::min_over(8, |i| distance(&Kernel::x(), i));
-            let right = Kernel::max_over(5, |i| distance(&Kernel::y(), i));
+            let left = Kernel::min_over(8, distance);
+            let right = Kernel::max_over(5, distance);
             let color = Rgba::new(
                 left.mul(&Kernel::constant(0.001)),
-                right.mul(&Kernel::constant(0.001)),
+                right.mul(&Kernel::constant(1. / 1_048_576.)),
                 0.5,
                 1.,
             );
@@ -390,8 +390,8 @@ mod tests {
             .expect("sibling offers");
             Run::ready(program, t)
         };
-        let full = build(&p);
-        // Raise the read price only at the minimum.
+        let ordinal = build(&p);
+        // Raise the price of the remaining pixel arithmetic only at the minimum.
         p.gates.push(Gate {
             scope: "index".into(),
             row: "calls.materialize".into(),
@@ -404,12 +404,15 @@ mod tests {
         let split = build(&p);
         p.gates[0].keys.clear();
         p.gates[0].bias = true;
-        let direct = build(&p);
-        assert!(split.variants[0].sizes.0 > 0);
-        assert!(split.variants[0].sizes.0 < full.variants[0].sizes.0);
-        assert_eq!(direct.variants[0].sizes, (0, 0));
-        assert_ne!(full.variants[0].residual, split.variants[0].residual);
-        assert_ne!(direct.variants[0].residual, split.variants[0].residual);
+        let mixed = build(&p);
+        let width = SHAPE[0] as usize;
+        assert_eq!(ordinal.variants[0].sizes, (2, 8 + 5));
+        assert_eq!(split.variants[0].sizes, (2, 8 * width + 5));
+        assert_eq!(mixed.variants[0].sizes, (2, (8 + 5) * width));
+        assert_ne!(ordinal.variants[0].residual, split.variants[0].residual);
+        assert_ne!(mixed.variants[0].residual, split.variants[0].residual);
+        assert_eq!(ordinal.diff(&split), 0);
+        assert_eq!(ordinal.diff(&mixed), 0);
     }
 
     #[test]
@@ -418,17 +421,11 @@ mod tests {
         let stock = base.coefficients();
         let mut alt = stock.clone();
         for (key, v) in &mut alt {
-            if !pixelflow_pipeline::dag_attention::budget(key.0) {
+            if !pixelflow_pipeline::dag_attention::budget(key.0) && key.0 != "calls.materialize" {
                 *v ^= 1;
             }
         }
-        alt.insert(("calls.materialize", "read"), 1_000_000);
-        // Disable every other difference in the active row.
-        for (key, v) in &mut alt {
-            if key.0 == "calls.materialize" && key.1 != "read" {
-                *v = stock[key];
-            }
-        }
+        alt.insert(("calls.materialize", "residual"), 1_000_000);
         let mut policy = Policy::new(&stock, &alt).with_frame_prior();
         let q = Suite::REGULAR.query(0);
         let off = Suite::REGULAR.query(1);
@@ -440,14 +437,14 @@ mod tests {
         c.bias = support(off, bit);
         let (color, _) = scene(0);
         let selected = policy.frame_model(cpu_scene_kernel(&color).term());
-        assert_eq!(selected.calls.materialize.read, 1_000_000);
+        assert_eq!(selected.calls.materialize.residual, 1_000_000);
         assert_eq!(
             policy
                 .frame_model(cpu_scene_kernel(&scene(1).0).term())
                 .calls
                 .materialize
-                .read,
-            base.calls.materialize.read
+                .residual,
+            base.calls.materialize.residual
         );
         let observed = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
         let seen = observed.clone();
@@ -467,8 +464,8 @@ mod tests {
             hits.iter().any(|r| r.starts_with("allocation.")),
             "{hits:?}"
         );
-        assert!(cheap.variants[0].sizes.0 > 0);
-        assert_eq!(costly.variants[0].sizes, (0, 0));
+        assert_eq!(cheap.variants[0].sizes, (1, 8));
+        assert_eq!(costly.variants[0].sizes, (1, 8 * SHAPE[0] as usize));
         assert_ne!(cheap.variants[0].residual, costly.variants[0].residual);
         assert!(Run::new(0, base).same(&cheap));
         assert_eq!(cheap.diff(&costly), 0);

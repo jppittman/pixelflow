@@ -9,7 +9,7 @@
 mod imp {
     use crate::api::public::{AudioDevice, SinkDescriptor};
     use crate::audio::timeline::Moment;
-    use crate::display::messages::Surface;
+    use crate::display::messages::AudioFormat;
     use crate::error::RuntimeError;
     use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
     use std::num::NonZeroU32;
@@ -217,7 +217,7 @@ mod imp {
     pub struct LinuxAudioSink {
         closed: Arc<AtomicBool>,
         thread: Option<JoinHandle<()>>,
-        surface: Surface,
+        format: AudioFormat,
     }
 
     impl LinuxAudioSink {
@@ -251,20 +251,13 @@ mod imp {
             Ok(Self {
                 closed,
                 thread: Some(thread),
-                surface: Surface {
-                    id,
-                    width_px: FRAMES as u32,
-                    height_px: CHANNELS as u32,
-                    frame_width: FRAMES as u32,
-                    frame_height: CHANNELS as u32,
-                    scale: f64::from(RATE.get()),
-                },
+                format: AudioFormat::new(FRAMES as u32, CHANNELS as u32, RATE),
             })
         }
 
         #[must_use]
-        pub fn surface(&self) -> Surface {
-            self.surface
+        pub fn format(&self) -> AudioFormat {
+            self.format
         }
     }
 
@@ -282,7 +275,7 @@ mod imp {
 #[cfg(not(feature = "audio"))]
 mod imp {
     use crate::api::public::{AudioDevice, SinkDescriptor};
-    use crate::display::messages::Surface;
+    use crate::display::messages::AudioFormat;
     use crate::error::RuntimeError;
 
     /// None, since no sink can be opened.
@@ -293,7 +286,7 @@ mod imp {
 
     /// Stub Linux audio sink used when `pixelflow-runtime` is built without
     /// the `audio` feature, avoiding an unconditional `-lasound` link.
-    pub struct LinuxAudioSink(Surface);
+    pub struct LinuxAudioSink(AudioFormat);
 
     impl LinuxAudioSink {
         pub fn open(_settings: SinkDescriptor) -> Result<Self, RuntimeError> {
@@ -303,7 +296,7 @@ mod imp {
         }
 
         #[must_use]
-        pub fn surface(&self) -> Surface {
+        pub fn format(&self) -> AudioFormat {
             self.0
         }
     }

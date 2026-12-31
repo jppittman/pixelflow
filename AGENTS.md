@@ -235,7 +235,7 @@ copy is a future divergence.
 
 ## Workspace Structure
 
-Cargo workspace with 16 member crates:
+Workspace with 16 member crates:
 
 | Crate | Purpose |
 |-------|---------|
@@ -427,9 +427,9 @@ the lint.
 
 ### Which tests to run
 
-Use Bazel for covered tests and `cargo test -p <crate>` for other tests
-while iterating. Run `cargo test --workspace` once before pushing. CI runs every feature, OS and ISA tier, and
-postsubmit runs what is too slow for either. Do not run the workspace suite
+Use `bazel test //... --config=unit` by default while iterating. Run
+`bazel test //...` once before pushing. CI runs every feature, OS and ISA tier, and
+postsubmit runs what is too slow for either. Do not run the full suite
 after each edit. A test has 30 seconds; one that needs more is made cheaper or
 goes to the postsubmit tier. The tiers, and what each slow test is worth, are
 in `docs/process/TESTING.md`.
@@ -448,45 +448,21 @@ terminal output when the UI or runtime behavior changed.
 
 ### Build Commands
 
-Use Bazel first for the compiler libraries, runtime, graphics, scheduler,
-threaded WASI applications, JIT sharing test and collapse benchmark. Direct Cargo builds reuse less work
-across worktrees. Share a local cache as described in [BAZEL.md](BAZEL.md).
+Use Bazel for building and testing. Share a local cache as described in
+[BAZEL.md](BAZEL.md).
 
 ```bash
 cache="$HOME/.cache/pixelflow"
 shared=(--disk_cache="$cache/actions" --repo_contents_cache="$cache/repos")
+bazel test "${shared[@]}" //... --config=unit     # Default while iterating
+bazel test "${shared[@]}" //...                   # Once, before pushing
 bazel build "${shared[@]}" //:pixelflow_codegen
 bazel test "${shared[@]}" //:jit_cache_sharing
+bazel build "${shared[@]}" --config=clippy //...  # Clippy lints
+bazel build "${shared[@]}" --config=rustfmt //... # Formatting checks
 bazel build "${shared[@]}" --config=dist //:pfbench
-```
-
-Use Cargo for remaining targets, feature combinations, linting and the
-pre-push workspace suite. Report Bazel failures before trying another tool.
-
-Cargo keeps a separate copy of every affected crate for each combination of
-features, profile settings and `RUSTFLAGS`, and never deletes the old ones.
-
-- Do not set `RUSTFLAGS` or `CARGO_PROFILE_*` for routine builds. The dev
-  profile already keeps debuginfo small.
-- Use the default features or `--all-features`. Name individual features only
-  when the change is about them.
-- If you point `CARGO_TARGET_DIR` at a scratch directory, delete it when the
-  task ends. Keep results outside it. If you will not edit and rebuild there,
-  set `CARGO_INCREMENTAL=0` too: incremental state is most of the directory.
-
-```bash
-cargo build                       # Auto-detects display driver
-cargo build --release             # opt-level=3
-cargo build --profile dist        # LTO, strip, codegen-units=1
-cargo test -p pixelflow-core      # While iterating: the crate you are changing
-cargo test --workspace            # Once, before pushing (about a minute)
-cargo bench -p pixelflow-core     # Benchmarks
-cargo clippy --workspace --all-targets --all-features -- -D warnings  # What CI lints
-bash scripts/setup-git-hooks.sh   # Once per clone: activate .githooks/
-bash scripts/check-pre-commit.sh  # Fast checks on the index; --all for the whole tree
-cargo run --release -p core-term  # Run terminal directly
-cargo bundle-run            # macOS bundled app
-cargo bundle-run --features profiling  # Flamegraph on exit
+bash scripts/setup-git-hooks.sh                   # Once per clone: activate .githooks/
+bash scripts/check-pre-commit.sh                  # Fast checks on the index; --all for the whole tree
 ```
 
 ### Build Profiles
@@ -607,7 +583,6 @@ handle.send(Message::Data(MyDataMsg))?;           // Lowest (backpressure)
 
 ### macOS
 - Cocoa MUST run on main thread
-- `cargo bundle-run` creates `CoreTerm.app`
 - PTY I/O: kqueue-based on dedicated thread
 
 ### Linux
@@ -622,7 +597,7 @@ handle.send(Message::Data(MyDataMsg))?;           // Lowest (backpressure)
 - **"this CPU lacks `avx2`" at startup**: the floor. The JIT emits AVX2+FMA or AVX-512 on x86-64 and nothing narrower; the refusal names the feature, and there is no override that lowers it.
 - **Cocoa main thread panic**: Ensure `pixelflow_runtime::run()` called from `fn main()`, not a spawned thread.
 - **Looking for `Field`**: there is none. pixelflow-core holds no vector; the width is the JIT's (`pixelflow_codegen::jit_vector_bytes()`). Compose `Kernel` values and collapse them; there is no per-batch value to hold.
-- **Why did the e-graph pick that?**: Build with `--features saturation-telemetry` (e.g. `cargo run -p core-term --features saturation-telemetry`) and every production saturation run — macro-tier `kernel!` expansions and runtime-tier `Lattice::bake`/glyph bakes alike — appends a JSONL record (budget, stop reason, cost, wall clock) to `$PIXELFLOW_SATURATION_TELEMETRY` if set, else stderr; see `pixelflow-search/src/telemetry.rs`.
+- **Why did the e-graph pick that?**: Build with the `saturation-telemetry` feature and every production saturation run — macro-tier `kernel!` expansions and runtime-tier `Lattice::bake`/glyph bakes alike — appends a JSONL record (budget, stop reason, cost, wall clock) to `$PIXELFLOW_SATURATION_TELEMETRY` if set, else stderr; see `pixelflow-search/src/telemetry.rs`.
 - **A kernel built differently on two machines?** By design it should not be, and a difference is worth investigating — but it is engineering intent, not a promise to callers: output is promised only within tolerance (`docs/process/2026-10-13-tests-check-the-as-if-contract.md`, item 4). Production saturation budgets are denominated in **rule applications** (`SaturationConfig::max_applications`: 20,000/80,000 blitz/rapid; classical 200,000, rising to 2,000,000 with the input's inserted classes past 625), plus the minted-id cap (`max_minted`: e-class ids ever minted, which only rises) and the iteration cap — all three deterministic functions of the input, with the tier read off the class count the input inserts to. Wall clock is **not** a budget dimension; it is `SaturationConfig::safety_ceiling` (30s/120s, classical 300s–3,000s), a fail-loud assertion that **panics the build** rather than silently truncating saturation and emitting a worse kernel. A panic there means the budget is wrong for that input or the host is pathologically slow — investigate it, don't raise it. `PIXELFLOW_SATURATION_CEILING_MS` (ms; `0`/`off` disables) overrides the ceiling *for diagnosis only*: it can change whether the build panics, never which kernel is emitted. See `docs/archive/plans/2026-09-01-production-budget-determinism.md`.
 - **Need rule provenance (origins, union journal, derivation ancestry, the hindsight labeler)?**: build `pixelflow-search` with `--features provenance-journal` (default OFF; `pixelflow-pipeline` and `pixelflow-search`'s own tests enable it already) — without it, `Provenance::origins`/`applications`/`unions` and friends don't exist as types, they don't just return empty; `Saturation::application_count()` (the saturation budget's denominator) stays available either way. The journal is chosen when the graph is built: `Optimizer::egraph()` keeps one exactly when an observer is attached, and a graph built without one has no journal to query (`EGraph::provenance()` is `None`).
 

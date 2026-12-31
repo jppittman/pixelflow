@@ -27,8 +27,9 @@ have a foreign signature and are skipped too.
 does not list fails, and so does a line in it that is no longer true, so the
 list only shrinks: `--update-baseline` drops fixed lines and never adds one.
 A line the merge base does not have fails too (baseline_ratchet.py), so one
-cannot be added by hand either. A function that moved keeps its line, edited
-by hand to the new path.
+cannot be added by hand either. When git reports the whole file as renamed,
+its lines are edited by hand to the new path; a function moved into another
+file is fixed instead.
 """
 import re
 import subprocess

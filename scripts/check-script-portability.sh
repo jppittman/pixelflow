@@ -15,8 +15,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # One construct per line: its name, a tab, an extended regex. Kept out of this
 # file so the table is not read as a script that uses what it lists.
 constructs=scripts/bash4_constructs.txt
-if [[ ! -s "$constructs" ]]; then
-  echo "$constructs is missing or empty, so nothing would be checked" >&2
+if ! grep -q '^[^#]' "$constructs"; then
+  echo "$constructs is missing or lists nothing, so nothing would be checked" >&2
   exit 2
 fi
 

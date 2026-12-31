@@ -14,9 +14,16 @@ use anyhow::{Context, Result};
 use nix::sys::signal::{Signal, kill};
 use nix::sys::wait::waitpid;
 use nix::unistd::Pid;
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::io::Error as IoError;
-use std::os::unix::io::{AsFd, OwnedFd};
+use std::os::unix::io::OwnedFd;
+
+/// The slave side of a PTY: the parent's fd on it, and the path the child
+/// opens it by.
+pub(super) struct Slave {
+    pub(super) fd: OwnedFd,
+    pub(super) path: CString,
+}
 
 /// A spawned child that has not run yet, and the parent's slave fd.
 ///
@@ -43,8 +50,9 @@ impl HeldChild {
     ///
     /// Takes the slave fd by value: after this call the caller has no slave
     /// fd to keep open past the child's start.
-    pub(super) fn spawn(config: &PtyConfig, slave_fd: OwnedFd) -> Result<Self> {
-        let child = posix_spawn(config, &slave_fd)?;
+    pub(super) fn spawn(config: &PtyConfig, slave: Slave) -> Result<Self> {
+        let Slave { fd: slave_fd, path } = slave;
+        let child = posix_spawn(config, &path)?;
         Ok(Self { slave_fd, child })
     }
 
@@ -85,14 +93,10 @@ impl Drop for Stopped {
 
 /// Spawn the PTY child via `posix_spawnp`, never `fork`; see
 /// `NixPty::spawn_with_config` for why.
-fn posix_spawn(config: &PtyConfig, slave_fd: &OwnedFd) -> Result<Stopped> {
+fn posix_spawn(config: &PtyConfig, slave_path: &CStr) -> Result<Stopped> {
     use std::os::unix::ffi::OsStringExt;
 
     // All heap work happens here in the parent, before the spawn call.
-    let slave_path =
-        nix::unistd::ttyname(slave_fd.as_fd()).context("Failed to resolve PTY slave path")?;
-    let slave_path = CString::new(slave_path.into_os_string().into_vec())
-        .context("PTY slave path contains NUL")?;
     let exe = CString::new(config.command_executable).context("Command executable contains NUL")?;
     let working_directory = config
         .working_directory

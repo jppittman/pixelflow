@@ -1,10 +1,63 @@
 import {installInput,replaceCanvas} from "./input.js";
 import {PlatformInitPort,runShared} from "./shared.js";
 
-async function asset(path) {
-    const response = await fetch(path);
-    if (!response.ok) throw Error(path+" HTTP "+response.status);
-    return response;
+export function loadBundle(request = fetch, onInstallProgress) {
+    async function asset(path) {
+        let response = await request(path);
+        // Only a local static distribution can substitute the packaged file.
+        if (path === "play.wasm" && response.status === 404 && !response.redirected) {
+            response = unpackReactor(await asset("play.wasm.gz"));
+        }
+        if (!response.ok) throw Error(path+" HTTP "+response.status);
+        if (path === "play.wasm") {
+            return trackInstallation(response, await manifest, onInstallProgress);
+        }
+        return response;
+    }
+    // Distributors rewrite the reactor request to a CDN and use the in-flight
+    // manifest to track download progress during streaming compilation.
+    const manifest=asset("layout.json").then(response => response.json());
+    return Promise.all([manifest, WebAssembly.compileStreaming(asset("play.wasm"))]);
+}
+
+// Count the decoded bytes that reach the compiler. Content-Length can describe
+// the compressed transfer. Older layouts round the image up to a Wasm page.
+function trackInstallation(response, {imageBytes, imagePages}, report) {
+    const total = imageBytes ?? imagePages * 65536;
+    if (!Number.isSafeInteger(total) || total <= 0) throw Error("Invalid Wasm image size");
+    const minimum = imageBytes ?? total - 65535;
+    let loaded = 0;
+    let percent = 0;
+    report?.(0);
+    const stream = response.body.pipeThrough(new TransformStream({
+        transform(chunk, controller) {
+            loaded += chunk.byteLength;
+            if (loaded > total) throw Error("Wasm image exceeds its layout");
+            const next = Math.min(99, Math.floor(100 * loaded / total));
+            if (next !== percent) {
+                percent = next;
+                report?.(percent);
+            }
+            controller.enqueue(chunk);
+        },
+        flush() {
+            if (loaded < minimum) throw Error("Incomplete Wasm image");
+            report?.(100);
+        },
+    }));
+    return new Response(stream, {headers: response.headers});
+}
+
+function unpackReactor(packed) {
+    // Fetch has already decoded any HTTP content encoding. A bare gzip file
+    // still needs decompression before the browser can compile its stream.
+    const encoded = packed.headers.get("Content-Encoding") ?? "";
+    const body = /\bgzip\b/i.test(encoded)
+        ? packed.body
+        : packed.body.pipeThrough(new DecompressionStream("gzip"));
+    return new Response(body, {
+        headers: {"Content-Type": "application/wasm"},
+    });
 }
 
 export const OPTIONAL_FEATURES = Object.freeze([
@@ -75,11 +128,11 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
         stagingBuffer = null;
     }
 
-    async function ensureDevice() {
+    async function availableDevice() {
         if (!devicePromise) {
             devicePromise = (async () => {
                 const adapter = await navigator.gpu?.requestAdapter();
-                if (!adapter) throw Error("WebGPU adapter unavailable");
+                if (!adapter) return null;
                 const device = await adapter.requestDevice(negotiateDeviceDescriptor(adapter));
                 caps = readGpuCaps(device);
                 device.lost.then(info => {
@@ -105,6 +158,12 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
             })();
         }
         return devicePromise;
+    }
+
+    async function ensureDevice() {
+        const device = await availableDevice();
+        if (!device) throw Error("WebGPU adapter unavailable");
+        return device;
     }
 
     function writeDiagnostic(msgPtr, cap, text) {
@@ -167,13 +226,13 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
         return entry.bindGroup;
     }
 
-    function writeF32Buffer(device, buffer, memory, ptr, count) {
+    function writeF32Buffer(device, buffer, memory, ptr, count, byteOffset = 0) {
         if (!count) return;
         const view = new Float32Array(memory.buffer, ptr, count);
         const isShared = typeof SharedArrayBuffer !== "undefined" && memory.buffer instanceof SharedArrayBuffer;
         if (!copySharedUploads || !isShared) {
             try {
-                device.queue.writeBuffer(buffer, 0, view);
+                device.queue.writeBuffer(buffer, byteOffset, view);
                 return;
             } catch (error) {
                 if (!isShared || !(error instanceof TypeError)) {
@@ -193,7 +252,7 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
         }
         const copy = uploadScratch.length === count ? uploadScratch : uploadScratch.subarray(0, count);
         copy.set(view);
-        device.queue.writeBuffer(buffer, 0, copy);
+        device.queue.writeBuffer(buffer, byteOffset, copy);
     }
 
     function upload(device, owner, memory, ptr, count) {
@@ -229,23 +288,22 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
             return {...caps};
         },
         bridge: {
-            async pf_wg_caps(outPtr, words) {
+            async pf_wg_caps(outPtr, words, msgPtr, cap) {
                 const ptr = outPtr >>> 0;
                 const count = words >>> 0;
-                if (!ptr || count < 2) {
-                    return 0;
-                }
                 try {
-                    await ensureDevice();
+                    if (!ptr || count < 2) throw Error("invalid WebGPU capability buffer");
+                    if (!await availableDevice()) return 0;
                     const dest = new Uint32Array(getMemory().buffer, ptr, 2);
                     dest[0] = caps.featureBits >>> 0;
                     dest[1] = caps.maxStorageBuffersPerShaderStage >>> 0;
                     return 1;
-                } catch {
-                    return 0;
+                } catch (error) {
+                    writeDiagnostic(msgPtr, cap, error?.message ?? error);
+                    return 2;
                 }
             },
-            async pf_wg_link(kind, srcPtr, srcLen, tablesPtr, tableWords, planes, msgPtr, cap) {
+            async pf_wg_link_v2(kind, srcPtr, srcLen, tablesPtr, tableWords, planes, msgPtr, cap, frameWords) {
                 let tablesBuffer;
                 try {
                     const device = await ensureDevice();
@@ -276,9 +334,10 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                         throw Error("too many WebGPU plane bindings");
                     }
                     const wordCount = tableWords >>> 0;
+                    frameWords >>>= 0;
                     tablesBuffer = createStorage(
                         device,
-                        wordCount * 4,
+                        (wordCount + frameWords) * 4,
                         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
                     );
                     writeF32Buffer(device, tablesBuffer, memory, tablesPtr >>> 0, wordCount);
@@ -319,6 +378,8 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                         pipeline,
                         layout,
                         tablesBuffer,
+                        wordCount,
+                        frameWords,
                         args: {},
                         inputs: Array.from({length: planes}, () => ({})),
                         outBuffer: null,
@@ -332,7 +393,8 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                     return 0;
                 }
             },
-            async pf_wg_render(handle, w, h, argsPtr, argsLen, readbackPtr, readbackLen, msgPtr, cap) {
+            async pf_wg_render_v2(handle, w, h, argsPtr, argsLen, readbackPtr, readbackLen, msgPtr, cap,
+                               updatesPtr, updateCount) {
                 try {
                     const entry = pipelines.get(handle >>> 0);
                     if (!entry || entry.kind !== KIND_SURFACE) {
@@ -342,7 +404,19 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                     const device = await ensureDevice();
                     const memory = getMemory();
                     const args = uploadArgs(device, entry, memory, argsPtr >>> 0, argsLen >>> 0);
+                    // The immutable prefix was installed once. Every update
+                    // addresses words relative to the start of the frame area.
+                    const updates = new Uint32Array(memory.buffer, updatesPtr >>> 0, (updateCount >>> 0) * 3);
+                    for (let i = 0; i < updates.length; i += 3) {
+                        const offset = updates[i], ptr = updates[i + 1], count = updates[i + 2];
+                        if (!count || offset + count > entry.frameWords) {
+                            throw Error("invalid WebGPU frame table update");
+                        }
+                        writeF32Buffer(device, entry.tablesBuffer, memory, ptr, count, (entry.wordCount + offset) * 4);
+                    }
                     const group = ensureBindGroup(device, entry, [args, entry.tablesBuffer]);
+                    if (gpuCanvas.width !== (w >>> 0)) gpuCanvas.width = w >>> 0;
+                    if (gpuCanvas.height !== (h >>> 0)) gpuCanvas.height = h >>> 0;
                     const texture = gpuContext.getCurrentTexture();
                     const encoder = device.createCommandEncoder();
                     const pass = encoder.beginRenderPass({
@@ -474,12 +548,8 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
 }
 
 // One page owns one reactor and one outstanding frame loan.
-export async function openRuntime({mount,signal,fail,platformInit,browserInput=false,onRenderer=()=>{}}) {
-    const manifest=asset("layout.json").then(r=>r.json());
-    const [layout,module] = await Promise.all([
-        manifest,
-        WebAssembly.compileStreaming(asset("play.wasm")),
-    ]);
+export async function openRuntime({mount,signal,fail,platformInit,browserInput=false,onRenderer=()=>{},onInstallProgress}) {
+    const [layout,module] = await loadBundle(path => fetch(path, {signal}), onInstallProgress);
     const init = new PlatformInitPort();
     if (layout.platformInit !== undefined) init.send(layout.platformInit);
     if (platformInit !== undefined) init.send(platformInit);

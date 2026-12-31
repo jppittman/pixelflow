@@ -7,6 +7,10 @@
 
 ## Owns
 
+- The [generated library check](src/lib.rs) compares a sibling file against
+  the digest supplied by the [resident linker](../pixelflow-codegen/src/linker/resident/intent.md).
+  Its [regression test](src/tests/front_end.rs) swaps files of the same size.
+
 - [Parsing](src/parser/intent.md) maps tokens into the [shared vocabulary](src/ast/intent.md).
   [Analysis](src/sema/intent.md) checks names, types, calls and binding times and evaluates constants.
 - [Lowering](src/lower/intent.md) walks an entry through a `Site`. [Emission](src/emit/intent.md) replays

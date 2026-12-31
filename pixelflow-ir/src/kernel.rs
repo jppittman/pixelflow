@@ -163,6 +163,8 @@ impl From<&Kernel> for Kernel {
 pub struct LinkSignature {
     /// Expanded graph bytes and the declarations in their ABI order.
     pub expanded: crate::key::Canonical,
+    /// Whether a reduction is reachable through any linked precision alternative.
+    pub has_reductions: bool,
     /// Call boundaries that can change extraction even for identical expansions.
     pub composition: Option<Vec<u8>>,
 }
@@ -543,6 +545,17 @@ impl Kernel {
     #[must_use]
     pub fn uniforms(&self) -> &[UniformDecl] {
         &self.inner.env.uniforms
+    }
+
+    /// Arguments of the linked expression in its expanded binding order.
+    /// Includes parameters captured by calls and preserves their original domains.
+    #[cfg(feature = "std")]
+    pub fn linked_uniforms(&self) -> impl ExactSizeIterator<Item = Uniform> + '_ {
+        self.link_signature()
+            .expanded
+            .uniforms
+            .iter()
+            .map(|&decl| Uniform { decl })
     }
 
     // ─────────────────────────── leaves ───────────────────────────
@@ -1497,10 +1510,13 @@ impl Kernel {
     pub fn link_signature(&self) -> &LinkSignature {
         self.inner.signature.get_or_init(|| {
             let linked = self.root().names_a_kernel().then(|| self.linked());
+            let field = linked.as_ref().unwrap_or(self);
             alloc::boxed::Box::new(LinkSignature {
-                expanded: linked
-                    .as_ref()
-                    .map_or_else(|| self.term().canonical(), |k| k.term().canonical()),
+                expanded: field.term().canonical(),
+                has_reductions: field
+                    .root()
+                    .descendants()
+                    .any(|n| matches!(*n, ExprData::Reduce(_))),
                 composition: linked.as_ref().map(|_| self.term().composition_key()),
             })
         })

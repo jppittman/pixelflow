@@ -10,9 +10,10 @@ use pixelflow_search::egraph::decision::SearchModel;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A shared, shape-specialized SIMD program.
+#[derive(Clone)]
 pub struct CompiledKernel {
     id: usize,
-    bytes: Box<[u8]>,
+    bytes: std::borrow::Cow<'static, [u8]>,
 }
 /// Result expected by the common compile cache.
 pub struct CompileResult {
@@ -93,27 +94,37 @@ pub(crate) fn supports_relaxed_simd_flag() -> u32 {
     supports_relaxed_simd()
 }
 
+static EMISSIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Modules emitted by this process, excluding linked programs.
+#[must_use]
+pub fn emission_count() -> usize {
+    EMISSIONS.load(Ordering::Relaxed)
+}
+
 fn emit_module(
     term: pixelflow_ir::Term<'_>,
     shape: LatticeShape,
     model: &SearchModel,
 ) -> Result<CompileResult, CompileError> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    EMISSIONS.fetch_add(1, Ordering::Relaxed);
     let bytes = crate::web::host_profile()
         .executable_with_schedule(term, shape, model)
         .unwrap_or_else(|e| panic!("Wasm kernel emission failed: {e}"));
-    let id = NEXT
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .expect("exhausted Wasm JIT ids");
     Ok(CompileResult {
-        code: CompiledKernel {
-            id,
-            bytes: bytes.into_boxed_slice(),
-        },
+        code: CompiledKernel::new(bytes.into()),
     })
 }
 
 impl CompiledKernel {
+    pub(crate) fn new(bytes: std::borrow::Cow<'static, [u8]>) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("exhausted Wasm JIT ids");
+        Self { id, bytes }
+    }
+
     /// Emitted Wasm module bytes (parallel to native `CompiledKernel::as_bytes`).
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {

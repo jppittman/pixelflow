@@ -14,12 +14,17 @@ const fn parameter(name: &'static str) -> Parameter {
     }
 }
 static STEP_SECONDS: Parameter = parameter("seconds per sample");
+static DEVICE_RATE: Parameter = parameter("samples per second");
 static WHOLE: Parameter = parameter("whole seconds since a start");
 static SAMPLES: Parameter = parameter("samples into the second");
 
-/// The seconds between two samples. Each sink sets it for its device, so one
-/// extraction serves every rate.
+/// Each sink supplies the correctly rounded step once. A kernel division
+/// may use an estimated reciprocal, which loses phase near sample boundaries.
 pub(super) static STEP: LazyLock<Uniform> = LazyLock::new(|| Uniform::open(&STEP_SECONDS));
+
+/// The sink sets this once. Keep its exact integer rate so converting to
+/// another sample clock never has to recover it from a rounded reciprocal.
+pub(super) static RATE: LazyLock<Uniform> = LazyLock::new(|| Uniform::open(&DEVICE_RATE));
 
 /// The whole seconds a stopped start reads, at sample zero. The samples after
 /// it are less than a second, so its time stays negative.
@@ -27,6 +32,7 @@ const STOPPED: i64 = -1;
 
 pub(super) fn set_rate(arguments: &mut UniformBlock, rate: NonZeroU32) {
     bind(arguments, *STEP, (rate.get() as f32).recip());
+    bind(arguments, *RATE, rate.get() as f32);
 }
 
 /// A whole number of samples. Integers add exactly in any order, so where a
@@ -113,10 +119,7 @@ impl Start {
         let Elapsed { whole, samples } = self.input.elapsed;
         Time {
             whole: whole.kernel(),
-            rest: count(&samples.kernel())
-                .add(&count(&Kernel::x()))
-                .to_real()
-                .mul(&STEP.kernel()),
+            samples: count(&samples.kernel()).add(&count(&Kernel::x())),
         }
     }
 
@@ -150,16 +153,52 @@ impl Start {
 #[derive(Clone)]
 pub struct Time {
     whole: Kernel,
-    /// In `[0, 1)`.
-    rest: Kernel,
+    /// Zero-based device sample in this second.
+    samples: Int,
 }
 
 impl Time {
+    fn rest(&self) -> Kernel {
+        self.samples.to_real().mul(&STEP.kernel())
+    }
+
+    /// The preceding sample and fractional distance to the next one in
+    /// a recording that loops every `seconds` at `source_hz` samples per second.
+    /// Both are relative to this start, independent of the device clock.
+    /// Gate playback with [Self::started] when the start can be stopped.
+    ///
+    /// # Panics
+    /// Panics when a loop contains more than 2²⁴ samples. A larger index
+    /// cannot address every sample of a discrete kernel.
+    #[must_use]
+    pub fn sample_position(&self, source_hz: NonZeroU32, seconds: NonZeroU32) -> (Kernel, Kernel) {
+        let hz = source_hz.get();
+        assert!(
+            u64::from(hz) * u64::from(seconds.get()) <= 1 << 24,
+            "inexact sample index"
+        );
+        let clock = RATE.kernel();
+        let source = Int::constant(hz as i32);
+        let second = Self {
+            whole: self.whole.clone(),
+            samples: Int::constant(0),
+        } % seconds.get() as f32;
+        // A rounded quotient only chooses a nearby tap. Its signed remainder
+        // is small even when both products wrap, so the difference of their
+        // low words recovers the phase without adding it to a large float.
+        let tap = count(&self.rest().mul(&source.to_real()).round());
+        let residual = self.samples.mul(&source).sub(&tap.mul(&count(&clock)));
+        let delta = residual.to_real().mul(&STEP.kernel());
+        let carry = delta.floor();
+        let index = count(&second).mul(&source).add(&tap).add(&count(&carry));
+        (index.to_real(), delta.sub(&carry))
+    }
+
     /// Seconds since the start. Precise while a sound is short. To repeat one,
     /// take `time % period` instead, which stays precise however long it plays.
     #[must_use]
     pub fn seconds(&self) -> Kernel {
-        self.whole.add(&self.rest)
+        self.whole.add(&self.rest())
     }
 
     /// The mask that is true once it has started, and until it is stopped.
@@ -188,7 +227,7 @@ impl Rem<f32> for Time {
         // rounded too, so it can be a cycle out either way. The second wrap
         // makes up for the first, and the ends are clamped after it.
         let wrap = |t: &Kernel| t.mul(&rate).floor().mul_add(&cycle, t);
-        let t = wrap(&wrap(&self.whole).add(&self.rest)).max(&zero);
+        let t = wrap(&wrap(&self.whole).add(&self.rest())).max(&zero);
         t.ge(&length).select(t.sub(&length), &t)
     }
 }
@@ -235,5 +274,53 @@ impl Input {
         bind(arguments, self.elapsed.whole, whole as f32);
         bind(arguments, self.elapsed.samples, rest as f32);
         usize::try_from(rate - rest).unwrap_or(usize::MAX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::AudioScene;
+    use std::time::Duration;
+
+    #[test]
+    fn sample_position_keeps_phase_across_large_indices_and_wrapped_products() {
+        let start = Start::in_phase();
+        let hz = 44_100u32;
+        let length = 179u32;
+        let (index, fraction) = start
+            .time()
+            .sample_position(hz.try_into().unwrap(), length.try_into().unwrap());
+        let sink = 192_000u32;
+        // A ramp sampled near its wrap distinguishes adjacent taps as well
+        // as the sub-sample phase. The numerator here exceeds 2³².
+        let last = Kernel::constant((hz * length - 1) as f32);
+        let signal = index.ge(&last).select(
+            &fraction,
+            index.lt(&Kernel::constant(1.)).select(fraction.neg(), 0.),
+        );
+        let mut target = AudioScene::new(signal, [&start]).prepare(sink.try_into().unwrap());
+        let now = Instant::now();
+        start.play_at(now);
+        let mut block = [0.; 16];
+        let end = now + Duration::from_secs(u64::from(length));
+        target.render(
+            end - Duration::from_secs_f64(8. / f64::from(sink)),
+            &mut block,
+        );
+        for (i, actual) in block.into_iter().enumerate() {
+            let distance = (i as f64 - 8.) * f64::from(hz) / f64::from(sink);
+            let expected = if (-1.0..0.).contains(&distance) {
+                1. + distance
+            } else if (0.0..1.).contains(&distance) {
+                -distance
+            } else {
+                0.
+            };
+            assert!(
+                (f64::from(actual) - expected).abs() < 1e-6,
+                "sample {i}: {actual} != {expected}"
+            );
+        }
     }
 }

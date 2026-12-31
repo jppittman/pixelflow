@@ -48,14 +48,11 @@ fn application_send_delivers_each_engine_event_on_the_lane_of_its_variant() {
         &handle,
         EngineEvent::Data(EngineEventData::RequestFrame {
             target: pixelflow_runtime::display::messages::FrameTarget {
-                surface: pixelflow_runtime::display::messages::Surface {
-                    id: pixelflow_runtime::display::messages::WindowId::PRIMARY,
-                    width_px: 800,
-                    height_px: 600,
-                    frame_width: 800,
-                    frame_height: 600,
-                    scale: 1.,
-                },
+                surface: pixelflow_runtime::display::messages::Surface::from_logical(
+                    pixelflow_runtime::display::messages::WindowId::PRIMARY,
+                    pixelflow_runtime::geometry::LogicalSize::new(800, 600),
+                    1.,
+                ),
                 generation: pixelflow_runtime::display::messages::Generation::NONE.next(),
             },
             timestamp: now,
