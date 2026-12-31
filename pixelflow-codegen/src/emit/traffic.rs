@@ -350,28 +350,24 @@ mod tests {
 
     #[test]
     fn counted_carries_respond_to_the_active_register_budget() {
-        use crate::emit::{FileId, Isa, IsaBackend, Link, avx2::Avx2 as B, compile_on, lanes_of};
-        use crate::pass::Pass;
-        use crate::program::{Layout, Nest, Own};
+        use crate::emit::{FileId, Isa, IsaBackend, Link, avx2::Avx2 as B, compile_on};
         use pixelflow_ir::{Kernel, LatticeShape};
         use pixelflow_search::egraph::decision::SearchModel;
         let kernel = Kernel::x().add(&Kernel::y().sqrt());
         let compile = |prices: &SearchModel| {
             let shape = LatticeShape::new([256, 8]);
-            let lowered = crate::schedule::legalization(shape, lanes_of::<B>(), B::NATIVE)
-                .then(crate::schedule::Lower(crate::program::XorLayout::Rows))
-                .run(kernel.term())
-                .expect("legalize");
-            compile_on::<B, _, _, _>(
-                crate::emit::Lowering {
-                    front: |_| Nest.then(Own).then(Layout),
-                    input: lowered,
-                },
+            use crate::pass::Pass;
+            let schedule = crate::schedule::schedule_for_batches(
+                shape,
+                crate::emit::lanes_of::<B>(),
+                B::NATIVE,
                 prices,
-                Link::Entry(Default::default()),
             )
-            .expect("compile")
-            .traffic
+            .run(kernel.term())
+            .expect("schedule");
+            compile_on::<B, _>(schedule, prices, Link::Entry(Default::default()))
+                .expect("compile")
+                .traffic
         };
         let stock = Isa::Avx2.guaranteed().search_model();
         let general = u32::try_from(B::FILE.members(FileId::General).len()).expect("general file");

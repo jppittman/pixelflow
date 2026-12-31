@@ -976,11 +976,13 @@ jobs:
           disk-cache: ${{ github.workflow }}-bazel
           repository-cache: true
 
+      # Run the shipping WASI configuration before the full test suite.
+      # --config=ci denies rustc warnings for workspace targets in every build.
+      - name: Build Web (wasm32-wasip1-threads) and deny warnings
+        run: bazel build --config=wasi --config=ci //pixelflow-ir:pixelflow_ir //pixelflow-search:pixelflow_search //pixelflow-codegen:pixelflow_codegen //pixelflow-core:pixelflow_core //pixelflow-graphics:pixelflow_graphics //pixelflow-runtime:pixelflow_runtime
+
       - name: Run Bazel tests
         run: bazel test //... --config=ci
-
-      - name: Build Web (wasm32-wasip1-threads)
-        run: bazel build --config=wasi --config=ci //pixelflow-ir:pixelflow_ir //pixelflow-search:pixelflow_search //pixelflow-codegen:pixelflow_codegen //pixelflow-core:pixelflow_core //pixelflow-graphics:pixelflow_graphics //pixelflow-runtime:pixelflow_runtime
 
       - name: Cross-compile Linux aarch64 (Zig toolchain)
         run: bazel build --config=linux_arm64 --config=ci //pixelflow-ir:pixelflow_ir //pixelflow-search:pixelflow_search //pixelflow-codegen:pixelflow_codegen //pixelflow-core:pixelflow_core //pixelflow-graphics:pixelflow_graphics

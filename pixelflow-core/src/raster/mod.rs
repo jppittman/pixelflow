@@ -336,14 +336,6 @@ impl Rasterizers {
         pool
     }
 
-    fn resize(&mut self, count: usize, host: impl WorkerSpawner) {
-        assert!(count > 0);
-        self.active = count;
-        self.queue
-            .grow(count.saturating_sub(self.actors.len()), host);
-        self.seat(count);
-    }
-
     /// Give every worker a mailbox to draw from.
     fn seat(&mut self, count: usize) {
         let queue = &self.queue;

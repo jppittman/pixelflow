@@ -7,7 +7,7 @@ use crate::pass::Pass;
 use pixelflow_ir::fold::Binder;
 use pixelflow_search::egraph::decision::{SearchModel, induction};
 
-/// Only targets supporting scalar index latches enter this pass.
+/// Price the two legal representations of an exact reduction counter.
 pub(crate) struct PriceCounters<'a>(pub(crate) &'a SearchModel);
 
 impl Pass for PriceCounters<'_> {

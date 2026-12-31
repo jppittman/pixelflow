@@ -11,7 +11,6 @@ pixelflow-codegen/src/emit/aarch64.rs alu arguments
 pixelflow-codegen/src/emit/aarch64.rs reach arguments
 pixelflow-codegen/src/emit/aarch64.rs repeat arguments
 pixelflow-codegen/src/emit/aarch64.rs store arguments
-pixelflow-codegen/src/emit/mod.rs machine arguments
 pixelflow-codegen/src/emit/mod.rs repeat arguments
 pixelflow-codegen/src/emit/mod.rs store arguments
 pixelflow-codegen/src/emit/regalloc/local.rs plan_carries arguments

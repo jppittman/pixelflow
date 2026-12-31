@@ -3,7 +3,7 @@
 //! host checks the source it emits.
 use crate::shader::{Sort, sample};
 use crate::wgsl::{
-    COST_VECTOR, MIN_STORAGE_BUFFERS_PER_SHADER_STAGE, TableBindings, Wgsl, WgslCaps, WgslOptions,
+    MIN_STORAGE_BUFFERS_PER_SHADER_STAGE, TableBindings, Wgsl, WgslCaps, WgslOptions,
 };
 use pixelflow_ir::{ExprArena, ExprId};
 
@@ -54,11 +54,7 @@ pub(crate) enum VerticalRuns {
 
 #[must_use]
 pub(crate) fn cost_model() -> &'static pixelflow_search::egraph::CostModel {
-    static MODEL: std::sync::LazyLock<pixelflow_search::egraph::CostModel> =
-        std::sync::LazyLock::new(|| {
-            pixelflow_search::egraph::CostModel::from_platform_vector(COST_VECTOR)
-        });
-    &MODEL
+    &crate::wgsl::search_model().costs
 }
 
 #[derive(Clone, Copy)]

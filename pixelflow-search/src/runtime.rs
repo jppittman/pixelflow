@@ -112,7 +112,7 @@
 //! declines records why, once per term that declines. Point it at a file
 //! with
 //! `PIXELFLOW_SATURATION_TELEMETRY=/path/to/log.jsonl cargo run --features saturation-telemetry`,
-//! or leave it unset to see records on stderr.
+//! or set it to `-` for stderr. An unset variable disables output.
 
 mod alternatives;
 pub mod interactions;

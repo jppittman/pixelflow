@@ -9,7 +9,8 @@ const NANOS_PER_SECOND: f64 = 1e9;
 
 #[link(wasm_import_module = "kernel")]
 unsafe extern "C" {
-    safe fn ready(sink: u64, device: *mut Device);
+    // JavaScript passes this opaque handle back to the Rust callbacks.
+    safe fn ready(sink: u64, device: *mut core::ffi::c_void);
     fn prepare(id: usize, ptr: *const u8, len: usize);
 }
 
@@ -42,7 +43,8 @@ impl Device {
                 reported: AtomicBool::new(false),
                 target,
                 output: [0.; BLOCK_SAMPLES],
-            })),
+            }))
+            .cast(),
         );
     }
 }

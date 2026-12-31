@@ -19,9 +19,9 @@ use crate::platform::{ActivePlatform, PlatformMemory, PlatformPixel};
 use actor_scheduler::mealy::{Flush, send_port};
 use actor_scheduler::mealy::{Lanes, NoLane, Node, Transducer};
 use actor_scheduler::{
-    Actor, ActorBuilder, ActorHandle, ActorStatus, ActorTypes, GreenSender, Handler, HandlerError,
-    HandlerResult, Message, RunQueue, SchedulerParams, SendError, SystemStatus, TroupeActor,
-    WorkerSpawner, green_channel,
+    Actor, ActorHandle, ActorStatus, ActorTypes, GreenSender, Handler, HandlerError, HandlerResult,
+    Message, RunQueue, SchedulerParams, SendError, SystemStatus, TroupeActor, WorkerSpawner,
+    green_channel,
 };
 use pixelflow_graphics::render::renderer::{RenderResponse, RendererActor};
 use std::sync::{
@@ -772,7 +772,7 @@ mod tests {
 
         let (response_tx, response_rx) = std::sync::mpsc::channel();
 
-        let mut builder = ActorBuilder::new(1, None);
+        let mut builder = actor_scheduler::ActorBuilder::new(1, None);
         let self_handle = builder.add_producer();
         let starter_handle = builder.add_producer();
         let mut forwarder_sched: ActorScheduler<!, !, !> = builder.build();

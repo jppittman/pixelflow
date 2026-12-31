@@ -37,10 +37,10 @@
   An encoder borrows `In`, `Out` or `InOut`. A fixed field in an instruction word creates no extra operand.
 
 ## Contract
-- `machine` supplies the lane count and `native_ops` to the front. [Legalization](../../../pixelflow-ir/src/passes/words.rs)
+- The target supplies lane count and `native_ops` to the shared scheduler. [Legalization](../../../pixelflow-ir/src/passes/words.rs)
   writes an optional operation outside that set, or a lookup or `BitMatOr` whose table varies by lane, as word
   arithmetic. A fold's step is no node, so [selection](../selection.rs) expands a saturating one itself.
-  Every other word operation reaches the encoder as itself. `machine` then runs `Select<Native<B>> → LinearScan → Assemble`.
+  Every other word operation reaches the encoder as itself. `Link::machine` checks the schedule width and runs `Select<Native<B>> → LinearScan → Assemble`.
   `Function` carries typed operands. `Selected` and `Bound` distinguish the two instruction stages.
 - The low-level `compile` returns a `CompileResult` with traffic observations.
   `CompiledKernel::call` takes context, output address and pitch for the entire extent.

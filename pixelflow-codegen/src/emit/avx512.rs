@@ -1182,7 +1182,7 @@ mod tests {
     #[test]
     fn compiled_avx512_emits_kxorw_for_mask_bitxor() {
         use crate::isa::Isa;
-        use crate::schedule::schedule;
+        use crate::pass::Pass;
         use pixelflow_ir::{ExprArena, LatticeShape, OpKind};
 
         let mut a = ExprArena::new();
@@ -1194,13 +1194,17 @@ mod tests {
         let root = a.push_ternary(OpKind::If, xored, x, y);
 
         let target = Isa::Avx512.guaranteed();
-        let compiled = super::super::machine(
-            target,
-            |lanes, native| schedule(LatticeShape::new([16, 1]), lanes, native),
-            a.term(root),
+        let schedule = crate::schedule::schedule_for_batches(
+            LatticeShape::new([16, 1]),
+            16,
+            super::super::native_schedule(target),
             target.search_model(),
         )
-        .expect("avx512 compile");
+        .run(a.term(root))
+        .expect("schedule");
+        let compiled = super::super::Link::Entry(Default::default())
+            .machine(target, schedule, target.search_model())
+            .expect("avx512 compile");
 
         let has_kxorw = compiled.code.windows(4).any(|w| {
             w[0] == 0xC5 && (w[1] & 0x87) == 0x84 && w[2] == 0x47 && (w[3] & 0xC0) == 0xC0

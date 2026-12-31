@@ -237,6 +237,14 @@ pub(crate) fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
     &COST_VECTOR
 }
 
+pub(crate) fn search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+    use pixelflow_search::egraph::{CostModel, decision::SearchModel};
+    static MODEL: std::sync::LazyLock<SearchModel> = std::sync::LazyLock::new(|| {
+        SearchModel::from_cost_model(CostModel::from_platform_vector(*cost_vector()))
+    });
+    &MODEL
+}
+
 impl Dialect for Wgsl<'_> {
     const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Popcount);
     const LET: &str = "let ";
@@ -248,8 +256,8 @@ impl Dialect for Wgsl<'_> {
     const TO_BITS: &str = "bitcast<u32>";
     const TO_REAL: &str = "bitcast<f32>";
     const TO_SIGNED: &str = "bitcast<i32>";
-    fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
-        cost_vector()
+    fn search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+        search_model()
     }
     fn trunc(value: String) -> String {
         format!("u32(i32({value}))")

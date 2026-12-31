@@ -40,9 +40,8 @@ impl Variant {
         let &start = OFFSETS.get(self.0).ok_or("unknown sample variant")?;
         let &end = OFFSETS.get(self.0 + 1).ok_or("unknown sample variant")?;
         static IMAGE: std::sync::OnceLock<Result<Image, String>> = std::sync::OnceLock::new();
-        // SAFETY: the directory and the image are generated together.
         let image = IMAGE
-            .get_or_init(|| unsafe { link_image() }.map_err(|e| e.to_string()))
+            .get_or_init(|| link_image().map_err(|e| e.to_string()))
             .as_ref()
             .map_err(Clone::clone)?;
         let resolve = |i, n| image.resolve(i, n);

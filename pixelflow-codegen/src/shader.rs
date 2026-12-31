@@ -8,7 +8,7 @@ use crate::{
         BinaryOp, BinaryTranscendental, Comparison, IfArm, MaskOp, Relation, Scope, ShiftOp,
         UnaryOp, UnaryTranscendental,
     },
-    schedule::{Native, schedule},
+    schedule::{Native, Rows},
     selection::{Count, LaneOp, LoopHeader, LoopScope, Select, Selection},
 };
 use pixelflow_ir::kind::OpSet;
@@ -33,7 +33,7 @@ pub(crate) trait Dialect {
     const ROUND: &'static str;
     const RSQRT: &'static str;
     const POPCOUNT: &'static str;
-    fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector;
+    fn search_model() -> &'static pixelflow_search::egraph::decision::SearchModel;
     fn trunc(value: String) -> String;
     fn int_to_float(bits: String) -> String;
     const TO_BITS: &'static str;
@@ -82,9 +82,17 @@ pub(crate) fn sample<D: Dialect>(
         output: None,
     };
     let native = Native::from(Shader::<D>::NATIVE).with_lowering(LoweringTarget::GPU);
-    let (body, lane) = schedule(LatticeShape::new([1, 1]), 1, native)
-        .then(Select(target))
-        .run(arena.term(root))?;
+    let rows = Rows::independent(core::num::NonZeroU32::MIN, D::search_model());
+    let ready = rows.prepare(
+        native,
+        arena.term(root).into(),
+        LatticeShape::new([1, 1]).into(),
+    )?;
+    assert!(
+        ready.definitions.is_empty(),
+        "unexpected shader batch definitions"
+    );
+    let (body, lane) = Select(target).run(ready.schedule)?;
     let value = match want {
         Sort::Real if lane.sort == Sort::Mask => {
             return Err("shader expected Real, got Mask".into());
@@ -194,6 +202,66 @@ impl<D: Dialect> Shader<D> {
             depth: self.blocks.len() - 1,
         }
     }
+    fn open_reduction(&mut self, index: Lane, identities: &[Lane]) -> (Loop, Vec<Lane>) {
+        // A zero seed can mean SUM or ANY. Preserve all feedback bits.
+        let accs: Vec<_> = identities
+            .iter()
+            .map(|&seed| {
+                self.read(seed);
+                self.feedback(Sort::Word, seed.bits::<D>())
+            })
+            .collect();
+        self.lines.push(D::LOOP.into());
+        self.blocks.push(self.lines.len());
+        (Loop::Fold(index, accs.clone()), accs)
+    }
+
+    fn close_reduction(&mut self, head: Loop, progress: Progress, sums: &[Lane]) {
+        let (step, done) = match progress {
+            Progress::Counted { next, limit } => {
+                self.read(next);
+                (next.name(), format!("{} >= {limit}u", next.name()))
+            }
+            Progress::Sample { next, done } => {
+                self.read(next);
+                self.read(done);
+                (next.real::<D>(), done.mask::<D>())
+            }
+        };
+        let Loop::Fold(index, accs) = head else {
+            panic!("expected a reduction")
+        };
+        assert_eq!(accs.len(), sums.len(), "accumulator count mismatch");
+        let mut line = format!("{} = {step};", index.name());
+        for (acc, &sum) in accs.iter().zip(sums) {
+            self.read(sum);
+            write!(line, " {} = {};", acc.name(), sum.bits::<D>()).unwrap();
+        }
+        write!(line, " if ({done}) {{ break; }} }}").unwrap();
+        self.lines.push(line);
+        self.blocks.pop().expect("missing shader block");
+    }
+}
+
+enum Progress {
+    Counted { next: Lane, limit: u32 },
+    Sample { next: Lane, done: Lane },
+}
+
+/// The grid is one invocation. A counted reduction introduces a mutable
+/// integer inside that invocation, independent of its coordinates.
+#[derive(Clone, Copy)]
+enum Index {
+    Literal(u32),
+    Counter(Lane),
+}
+impl Index {
+    fn literal(self) -> u32 {
+        let Self::Literal(value) = self else {
+            panic!("expected a literal shader index")
+        };
+        value
+    }
 }
 
 enum Loop {
@@ -203,23 +271,37 @@ enum Loop {
 
 impl<D: Dialect> Selection for Shader<D> {
     type Output = (String, Lane);
-    type Index = u32;
+    type Index = Index;
     type Lane = Lane;
     type Pointer = Address;
     type Loop = Loop;
     type Arm = ();
     const NATIVE: OpSet = D::NATIVE;
     fn cost_vector(&self) -> &pixelflow_ir::PlatformCostVector {
-        D::cost_vector()
+        D::search_model().costs.platform_vector()
     }
-    fn index(&mut self, v: u32) -> u32 {
-        v
+    fn index(&mut self, value: u32) -> Index {
+        Index::Literal(value)
     }
-    fn coordinate(&mut self, i: u32) -> Lane {
-        self.real(format!("{i}.0f"))
+    fn coordinate(&mut self, index: Index) -> Lane {
+        match index {
+            Index::Literal(i) => self.real(format!("{i}.0f")),
+            Index::Counter(i) => {
+                self.read(i);
+                self.real(D::int_to_float(i.name()))
+            }
+        }
     }
-    fn advance(&mut self, i: u32, stride: u32) -> u32 {
-        i + stride
+    fn advance(&mut self, index: Index, stride: u32) -> Index {
+        match index {
+            Index::Literal(i) => {
+                Index::Literal(i.checked_add(stride).expect("shader index overflow"))
+            }
+            Index::Counter(i) => {
+                self.read(i);
+                Index::Counter(self.word(format!("{} + {stride}u", i.name())))
+            }
+        }
     }
     fn context(&mut self, slot: u32) -> Result<Address, CompileError> {
         Ok(match slot {
@@ -501,21 +583,25 @@ impl<D: Dialect> Selection for Shader<D> {
         self.lines.push("}".into());
         self.blocks.pop().expect("missing shader block");
     }
-    fn begin_sweep(&mut self, scope: LoopScope, index: u32) -> Result<(Loop, u32), CompileError> {
+    fn begin_sweep(
+        &mut self,
+        scope: LoopScope,
+        index: Index,
+    ) -> Result<(Loop, Index), CompileError> {
         assert_eq!(scope.count, Count::Exact(1));
         Ok((Loop::Sample, index))
     }
-    fn output(&mut self, row: u32, col: u32) -> Address {
-        assert_eq!((row, col), (0, 0));
+    fn output(&mut self, row: Index, col: Index) -> Address {
+        assert_eq!((row.literal(), col.literal()), (0, 0));
         Address::Output
     }
     fn begin_columns(
         &mut self,
         scope: LoopScope,
-        row: u32,
-        index: u32,
-    ) -> Result<LoopHeader<Loop, u32, Address>, CompileError> {
-        assert_eq!((scope.count, row), (Count::Exact(1), 0));
+        row: Index,
+        index: Index,
+    ) -> Result<LoopHeader<Loop, Index, Address>, CompileError> {
+        assert_eq!((scope.count, row.literal()), (Count::Exact(1), 0));
         Ok(LoopHeader {
             head: Loop::Sample,
             counter: index,
@@ -525,11 +611,11 @@ impl<D: Dialect> Selection for Shader<D> {
     fn repeat(
         &mut self,
         head: Loop,
-        step: u32,
-        end: u32,
+        step: Index,
+        end: Index,
         _: Option<Address>,
     ) -> Result<(), CompileError> {
-        assert!(matches!(head, Loop::Sample) && step == end);
+        assert!(matches!(head, Loop::Sample) && step.literal() == end.literal());
         Ok(())
     }
     fn store(
@@ -547,6 +633,42 @@ impl<D: Dialect> Selection for Shader<D> {
         );
         Ok(out)
     }
+    fn begin_counted(
+        &mut self,
+        _: LoopScope,
+        start: Index,
+        identities: &[Lane],
+    ) -> Result<LoopHeader<Loop, Index, Vec<Lane>>, CompileError> {
+        let index = self.feedback(Sort::Word, format!("{}u", start.literal()));
+        let (head, state) = self.open_reduction(index, identities);
+        Ok(LoopHeader {
+            head,
+            counter: Index::Counter(index),
+            state,
+        })
+    }
+    fn fold_coordinate(&mut self, index: Index) -> Result<Lane, CompileError> {
+        Ok(self.coordinate(index))
+    }
+    fn next_counted(
+        &mut self,
+        head: Loop,
+        remaining: core::ops::Range<Index>,
+        sums: &[Lane],
+    ) -> Result<(), CompileError> {
+        let Index::Counter(step) = remaining.start else {
+            panic!("expected an advanced reduction counter")
+        };
+        self.close_reduction(
+            head,
+            Progress::Counted {
+                next: step,
+                limit: remaining.end.literal(),
+            },
+            sums,
+        );
+        Ok(())
+    }
     fn begin_fold(
         &mut self,
         _: LoopScope,
@@ -554,22 +676,12 @@ impl<D: Dialect> Selection for Shader<D> {
         identities: &[Lane],
     ) -> Result<LoopHeader<Loop, Lane, Vec<Lane>>, CompileError> {
         self.read(start);
-        for &identity in identities {
-            self.read(identity);
-        }
         let index = self.feedback(Sort::Real, start.real::<D>());
-        // A zero seed can mean SUM or ANY. Preserve every bit on the
-        // back edge, including the all-ones mask produced by a quantifier.
-        let accs: Vec<Lane> = identities
-            .iter()
-            .map(|&identity| self.feedback(Sort::Word, identity.bits::<D>()))
-            .collect();
-        self.lines.push(D::LOOP.into());
-        self.blocks.push(self.lines.len());
+        let (head, state) = self.open_reduction(index, identities);
         Ok(LoopHeader {
-            head: Loop::Fold(index, accs.clone()),
+            head,
             counter: index,
-            state: accs,
+            state,
         })
     }
     fn next_fold(
@@ -579,22 +691,7 @@ impl<D: Dialect> Selection for Shader<D> {
         step: Lane,
         sums: &[Lane],
     ) -> Result<(), CompileError> {
-        let Loop::Fold(index, accs) = head else {
-            panic!("expected a reduction")
-        };
-        assert_eq!(accs.len(), sums.len(), "accumulator count mismatch");
-        for &sum in sums {
-            self.read(sum);
-        }
-        self.read(step);
-        self.read(done);
-        let mut line = format!("{} = {};", index.name(), step.real::<D>());
-        for (acc, &sum) in accs.iter().zip(sums) {
-            write!(line, " {} = {};", acc.name(), sum.bits::<D>()).unwrap();
-        }
-        write!(line, " if ({}) {{ break; }} }}", done.mask::<D>()).unwrap();
-        self.lines.push(line);
-        self.blocks.pop().expect("missing shader block");
+        self.close_reduction(head, Progress::Sample { next: step, done }, sums);
         Ok(())
     }
     fn finish(self, _: Vec<u64>, _: u32) -> Self::Output {

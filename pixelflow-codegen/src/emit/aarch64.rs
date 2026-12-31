@@ -7,7 +7,6 @@
 //! [`Neon`] is the machine the compiler targets: it selects [`Inst`]s over
 //! values and leaves the registers to the allocator.
 
-pub(super) mod projections;
 use super::asm::Encoding;
 use super::build::{Builder, Def, Spiller};
 use super::regalloc::resource::{FrameBytes, FrameSlot, Reg};

@@ -1809,7 +1809,7 @@ mod tests {
     #[test]
     fn grid_origin_reaches_load_contiguous_through_full_schedule_pipeline() {
         use crate::pass::Pass;
-        use crate::program::{Batches, half::Grid};
+        use crate::program::half::Grid;
         use crate::schedule::schedule_for_batches;
         use pixelflow_ir::LatticeShape;
         use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
@@ -1833,7 +1833,7 @@ mod tests {
                     },
                     4,
                     OpSet::EMPTY,
-                    Batches::Independent(crate::platform_search_model()),
+                    crate::platform_search_model(),
                 )
                 .run(a.term(root))
                 .expect("schedule gather");

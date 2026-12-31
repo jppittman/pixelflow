@@ -32,7 +32,7 @@
   constant output bits. The [precision extractor](../../../pixelflow-search/src/runtime/precision.rs)
   prices every legal layout and keeps its actual schedule. Narrow products
   retain all carries up to the proven shift. Partial output uses the original store.
-- [Counter pricing](counters.rs) runs after product selection on native schedules.
+- [Counter pricing](counters.rs) runs after guard joining. Native, SIMD128 and shader selectors all implement integer latches.
   It compares exact index and sample counters for nonempty unit-step reductions
   with literal bounds. The [selector](../selection.rs) consumes that choice.
   [Layout](layout.rs) groups work before each select, true arm first, preserving blend and fold order.

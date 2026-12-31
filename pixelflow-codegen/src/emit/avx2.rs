@@ -533,8 +533,8 @@ mod tests {
     use super::*;
     use crate::emit::IsaBackend;
     use crate::isa::Isa;
+    use crate::pass::Pass;
     use crate::program::{BinaryOp, CompareOp};
-    use crate::schedule::schedule;
     use pixelflow_ir::{ExprArena, LatticeShape, OpKind};
 
     #[derive(Copy, Clone)]
@@ -805,13 +805,17 @@ mod tests {
         let (x, y) = (a.push_var(0), a.push_var(1));
         let cond = a.push_binary(OpKind::Lt, x, y);
         let root = a.push_ternary(OpKind::If, cond, x, y);
-        let compiled = super::super::machine(
-            target,
-            |lanes, native| schedule(shape, lanes, native),
-            a.term(root),
+        let schedule = crate::schedule::schedule_for_batches(
+            shape,
+            8,
+            super::super::native_schedule(target),
             target.search_model(),
         )
-        .expect("avx2 compile");
+        .run(a.term(root))
+        .expect("schedule");
+        let compiled = super::super::Link::Entry(Default::default())
+            .machine(target, schedule, target.search_model())
+            .expect("avx2 compile");
         assert!(
             has_vblendvps(&compiled.code),
             "Compare+If on AVX2 should emit vblendvps"
@@ -826,13 +830,17 @@ mod tests {
         let (x, y) = (b.push_var(0), b.push_var(1));
         let word_cond = b.push_unary(OpKind::TruncToInt, x);
         let root = b.push_ternary(OpKind::If, word_cond, x, y);
-        let compiled = super::super::machine(
-            target,
-            |lanes, native| schedule(shape, lanes, native),
-            b.term(root),
+        let schedule = crate::schedule::schedule_for_batches(
+            shape,
+            8,
+            super::super::native_schedule(target),
             target.search_model(),
         )
-        .expect("avx2 compile");
+        .run(b.term(root))
+        .expect("schedule");
+        let compiled = super::super::Link::Entry(Default::default())
+            .machine(target, schedule, target.search_model())
+            .expect("avx2 compile");
         assert!(
             !has_vblendvps(&compiled.code),
             "non-mask word If on AVX2 must not emit vblendvps"
