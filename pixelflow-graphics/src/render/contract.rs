@@ -2,7 +2,28 @@
 use super::{Pixel, packed::Bindings, scene::Scene};
 use pixelflow_core::lattice::materialize::{Domains, SearchModel, Tables, configured_frame_model};
 use pixelflow_core::{DiscreteArgument, DiscreteParam, Manifold, Uniform};
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+static LINKED_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Require linked scenes and pointer projections in this process. Call at
+/// application startup, before creating workers. This one-way switch rejects
+/// attempts to compile a source scene or picker, including on a cache hit.
+/// Scheduling, frame binding and device installation remain available.
+pub fn require_linked_scenes() {
+    LINKED_ONLY.store(true, Ordering::Release);
+}
+
+#[track_caller]
+pub(crate) fn check_source(kind: &str) {
+    assert!(
+        !LINKED_ONLY.load(Ordering::Acquire),
+        "attempted to compile {kind} during linked playback"
+    );
+}
 
 /// Rebind a compiled scene without changing its lattice.
 pub trait SceneProgram<const N: usize> {
@@ -17,6 +38,22 @@ pub trait SceneProgram<const N: usize> {
     /// Table identities in declaration order for this linked program.
     fn inputs(&self) -> &[DiscreteParam] {
         &[]
+    }
+
+    /// Bind snapshots in the declaration order of a linked scene. The scene
+    /// supplies its own table identities, including after a reschedule.
+    ///
+    /// # Panics
+    /// Rejects a wrong table count, extent or invalid scalar binding.
+    fn bind_samples(&mut self, values: [f32; N], samples: &[Arc<Vec<f32>>]) -> Scene {
+        let params = self.inputs();
+        assert_eq!(params.len(), samples.len(), "wrong scene table count");
+        let tables: Vec<_> = params
+            .iter()
+            .zip(samples)
+            .map(|(p, data)| p.snapshot(Arc::clone(data)))
+            .collect();
+        self.bind_with_inputs(values, &tables)
     }
 
     /// Capture the scalar values and one snapshot per table identity.
@@ -454,3 +491,63 @@ pub use SceneField as CpuField;
 mod archive;
 pub(crate) use archive::surface;
 pub use archive::{Geometry, LinkedScene, SceneLibrary, Viewport};
+
+type Loader<const N: usize> = fn([u32; 2]) -> Result<CpuScene<N>, String>;
+
+/// Retain the most recent viewport of a linked program across frames.
+/// Changing inputs only snapshots the new arguments. A resize or a change
+/// of presentation target requests a fresh schedule from the same library.
+pub struct SceneSchedule<const N: usize> {
+    load: Loader<N>,
+    current: Mutex<Option<View<N>>>,
+}
+
+struct View<const N: usize> {
+    extent: [u32; 2],
+    gpu: bool,
+    scene: CpuScene<N>,
+}
+
+impl<const N: usize> SceneSchedule<N> {
+    /// Construct an empty cache for the supplied library entry point.
+    pub const fn new(load: Loader<N>) -> Self {
+        Self {
+            load,
+            current: Mutex::new(None),
+        }
+    }
+
+    /// Create a privately owned schedule, for example for an animated view.
+    ///
+    /// # Errors
+    /// Propagates errors from the linked library.
+    pub fn open(&self, extent: [u32; 2], gpu: bool) -> Result<CpuScene<N>, String> {
+        let scene = (self.load)(extent)?;
+        Ok(if gpu { scene } else { scene.raster_only() })
+    }
+
+    /// Schedule on demand and bind the frame's immutable inputs.
+    ///
+    /// # Errors
+    /// Propagates any error linking or scheduling the requested extent.
+    ///
+    /// # Panics
+    /// Rejects poisoned state and malformed bindings as in [SceneProgram::bind_samples].
+    pub fn bind(
+        &self,
+        extent: [u32; 2],
+        gpu: bool,
+        values: [f32; N],
+        tables: &[Arc<Vec<f32>>],
+    ) -> Result<Scene, String> {
+        let mut current = self.current.lock().expect("scene schedule poisoned");
+        let view = match current.as_mut() {
+            Some(view) if view.extent == extent && view.gpu == gpu => view,
+            _ => {
+                let scene = self.open(extent, gpu)?;
+                current.insert(View { extent, gpu, scene })
+            }
+        };
+        Ok(view.scene.bind_samples(values, tables))
+    }
+}

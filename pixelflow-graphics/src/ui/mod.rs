@@ -17,11 +17,13 @@ mod catalog;
 mod input;
 mod layout;
 mod paint;
+mod regions;
 pub use caption::{Faces, Mnemonic, label};
 pub use catalog::{Browse, Catalog, Choices, Listing};
 pub use input::{Action, Direction, Hit, Input, Key, Phase, Picker, Pointer, State};
 pub use layout::{Size, chamfer, column, row};
 pub use paint::{Button, Style, meter};
+pub use regions::{Cell, RegionField, RegionPicker, Regions};
 
 /// The on-lattice representation of a menu answer. Tags and identifiers
 /// are exact small integers in the flat real record ABI.

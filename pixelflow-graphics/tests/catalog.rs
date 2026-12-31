@@ -78,3 +78,104 @@ fn placed_rows_and_cut_corners_agree_in_both_byte_orders() {
     check::<Rgba8>([255, 0, 0, 255], [0, 0, 255, 255]);
     check::<Bgra8>([0, 0, 255, 255], [255, 0, 0, 255]);
 }
+
+#[test]
+fn one_field_accepts_new_geometry_without_recompiling_either_projection() {
+    use pixelflow_core::Lattice;
+    use pixelflow_graphics::{
+        render::{
+            color::PlatformPixel,
+            scene::{SceneField, SceneProgram},
+        },
+        ui::{RegionField, Regions},
+    };
+    let field = RegionField::<4>::default();
+    let menu = field.surface(|cell| {
+        Rgba::rgb(0xffffff).select(
+            &cell
+                .material
+                .gt(&1.5.into())
+                .and(&cell.distance.lt(&0.0.into())),
+            &Rgba::rgb(0),
+        )
+    });
+    let mut scene = SceneField {
+        color: menu.color(),
+        params: [],
+        sampling: None,
+    }
+    .compile_with_inputs(&Lattice::new([24, 16]), &[field.input()])
+    .unwrap();
+    let points = [[2.5, 2.5], [5.5, 5.5], [8.5, 8.5], [11.5, 8.5], [19.5, 8.5]];
+    let picker = menu.pointers(points.len());
+    let mut rows = Regions::<&str, 4>::default();
+    rows.rectangle(Some("box"), [8., 8., 12., 12.], 3., 0., 1.);
+    rows.disc("disc", [8.5, 8.5], 3., 2.);
+    rows.rectangle(None, [5.5, 5.5, 2., 2.], 0., 0., 2.);
+    let mut moved = Regions::<&str, 4>::default();
+    // The wide button must keep its own distance even where its local
+    // coordinates would select the narrower first row.
+    moved.disc("narrow", [0., 0.], 1., 1.);
+    moved.rectangle(Some("wide"), [15.5, 8.5, 12., 4.], 0., 0., 2.);
+    let first = scene.bind_samples([], &[rows.samples()]);
+    let second = scene.bind_samples([], &[moved.samples()]);
+    let white = |scene: Scene| {
+        let mut frame = Frame::<PlatformPixel>::new(24, 16);
+        scene.render(&mut frame, 1);
+        points.map(|[x, y]| {
+            frame.as_u32_slice()[y as usize * frame.pitch() + x as usize] & 0x00ff_ffff
+                == 0x00ff_ffff
+        })
+    };
+    assert_eq!(white(second), [false, false, false, true, true]);
+    assert_eq!(white(first), [false, true, true, false, false]);
+    let answers = rows.bind(&field, picker);
+    assert_eq!(
+        answers.sample(&points),
+        [None, None, Some(&"disc"), Some(&"box"), None]
+    );
+}
+
+#[test]
+#[should_panic(expected = "region capacity")]
+fn region_overflow_is_an_error() {
+    let mut cells = pixelflow_graphics::ui::Regions::<_, 1>::default();
+    cells.disc(1, [0., 0.], 1., 0.);
+    cells.disc(2, [0., 0.], 1., 0.);
+}
+
+#[test]
+fn scheduling_depends_on_viewport_and_target_only() {
+    use pixelflow_core::{DiscreteParam, Lattice};
+    use pixelflow_graphics::render::scene::{CpuScene, SceneField, SceneSchedule};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    static LOADS: AtomicUsize = AtomicUsize::new(0);
+    fn load(extent: [u32; 2]) -> Result<CpuScene<0>, String> {
+        LOADS.fetch_add(1, Ordering::Relaxed);
+        let input = DiscreteParam::new([1, 1]);
+        let color = Rgba::new(input.nearest(), 0., 0., 1.);
+        SceneField {
+            color: &color,
+            params: [],
+            sampling: None,
+        }
+        .compile_with_inputs(&Lattice::new(extent), &[input])
+        .map_err(|err| err.to_string())
+    }
+    let program = SceneSchedule::new(load);
+    let frame = |w, gpu, value| {
+        program
+            .bind([w, 5], gpu, [], &[Arc::new(vec![value])])
+            .unwrap()
+    };
+    let _first = frame(17, false, 0.);
+    let _second = frame(17, false, 1.);
+    assert_eq!(LOADS.load(Ordering::Relaxed), 1);
+    let _resized = frame(31, false, 1.);
+    assert_eq!(LOADS.load(Ordering::Relaxed), 2);
+    let _device = frame(31, true, 1.);
+    assert_eq!(LOADS.load(Ordering::Relaxed), 3);
+}

@@ -135,6 +135,7 @@ impl<P> Schedule<P> {
             &pixelflow_core::lattice::materialize::Decisions,
         ) -> Result<P, Box<dyn std::error::Error>>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        super::contract::check_source("a scene");
         use pixelflow_core::lattice::materialize::Plan;
         let original = field;
         use pixelflow_core::lattice::materialize::{Sampling, platform_frame_model};

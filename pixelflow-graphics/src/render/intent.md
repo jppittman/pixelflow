@@ -4,6 +4,9 @@
 whose argument snapshot can be rendered into a particular frame.
 
 ## Owns
+- [SceneSchedule](contract.rs) selects a linked viewport and binds snapshots
+  in declaration order. Applications can require linked scenes at startup to
+  reject source scene and picker compilation across worker threads.
 - [CpuScene and SceneLibrary](contract/archive.rs) freeze selected variants
   and restore the same [binding contract](contract.rs). An [adaptive
   build](contract/archive/resize.rs) supplies a continuous field with a

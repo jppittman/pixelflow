@@ -101,6 +101,7 @@ impl Surface {
 
 impl Picker {
     fn new(field: &RecordKernel<Reply>, count: usize) -> Self {
+        crate::render::scene::check_source("a pointer projection");
         Self::prepare(field, count, |grid, reply| grid.compile(reply))
     }
 
