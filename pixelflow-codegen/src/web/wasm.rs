@@ -531,12 +531,16 @@ impl Code {
     /// The four words from the one lane 0 of `index` names, which legalization
     /// clamped to the first word of a row.
     fn table_row(&mut self, address: Address, index: Lane) {
-        let Address::Table { base, .. } = address else {
-            panic!("expected a table")
-        };
         self.push(LocalGet(index.local()));
         self.push(I32x4TruncSatF32x4U);
         self.push(I32x4ExtractLane(0));
+        self.load_batch(address);
+    }
+    /// Consume the first word index on the stack and push a full batch.
+    fn load_batch(&mut self, address: Address) {
+        let Address::Table { base, .. } = address else {
+            panic!("expected a table")
+        };
         self.push(I32Const(2));
         self.push(I32Shl);
         self.push(LocalGet(base));
@@ -672,6 +676,12 @@ impl Selection for Simd<'_> {
             base: c.save(ValType::I32),
             last: len.checked_sub(1).expect("empty table"),
         })
+    }
+
+    fn load_sweep(&mut self, base: Address, counter: Index) -> Result<Lane, CompileError> {
+        self.code.push(LocalGet(counter.0));
+        self.code.load_batch(base);
+        Ok(self.code.lane())
     }
 
     fn lane(&mut self, op: LaneOp<Lane, Address>) -> Result<Lane, CompileError> {
@@ -1440,6 +1450,53 @@ mod tests {
         assert_eq!(code.locals, vec![ValType::V128]);
         assert!(code.instructions.iter().any(|op| matches!(op, F32x4Gt)));
         assert!(!code.instructions.iter().any(|op| matches!(op, F32x4Lt)));
+    }
+
+    #[test]
+    fn a_grid_read_indexes_v128_load_with_the_integer_column() {
+        use crate::program::half::Grid;
+        use pixelflow_ir::arena::{BufferDecl, BufferIdentity, ExprArena};
+
+        let mut a = ExprArena::new();
+        let width = 2 * LANES;
+        let buf = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width,
+            height: 1,
+        });
+        let x = a.push_var(0);
+        let zero = a.push_const(0.);
+        let root = a.push_gather(buf, x, zero);
+        for profile in SimdProfile::ALL {
+            let mut code = Code::default();
+            let target = Simd {
+                costs: profile.cost_vector(),
+                code: &mut code,
+                abi: Abi::Directory,
+                profile,
+                tables: &[(0, width)],
+                width,
+            };
+            crate::schedule::schedule_for_batches(
+                Grid {
+                    shape: LatticeShape::new([width, 1]),
+                    origin: Some([0.5, 0.]),
+                },
+                LANES,
+                Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
+                profile.search_model(),
+            )
+            .then(Select(target))
+            .run(a.term(root))
+            .expect("select a pixel-center grid read");
+            assert!(code.instructions.iter().any(|op| matches!(op, V128Load(_))));
+            assert!(
+                !code
+                    .instructions
+                    .iter()
+                    .any(|op| matches!(op, I32x4TruncSatF32x4U | F32ConvertI32U | F32x4Floor))
+            );
+        }
     }
 
     #[test]

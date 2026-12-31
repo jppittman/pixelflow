@@ -247,10 +247,12 @@ impl Plan<()> {
             }
             let mut plan = self.clone();
             plan.replace_conversion(out, &col.schedule);
-            let needs_batch_index = col
-                .schedule
-                .iter()
-                .any(|d| matches!(d.op, Var(v) if v == c) && !skip.contains(&d.value));
+            // A direct load reads the integer counter even when induction
+            // removed its last conversion to a floating sample.
+            let needs_batch_index = col.schedule.iter().any(|d| {
+                matches!(d.op, Var(v) | LoadContiguous(LoadStart::Sweep(v), _) if v == c)
+                    && !skip.contains(&d.value)
+            });
             plan.stream = Some(Induction {
                 seed,
                 step,
@@ -417,6 +419,54 @@ mod tests {
                 &routes
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_sweep_load_keeps_the_batch_index_after_coordinate_induction() {
+        let mut nest = two_conversions();
+        // Keep one private conversion and combine twice its value with a table read.
+        let col = &mut nest.folds[1];
+        let Var(c) = col.schedule[0].op else {
+            panic!("missing column")
+        };
+        col.schedule.retain(|d| !matches!(d.value, V(7 | 12..=14)));
+        for d in &mut col.schedule {
+            match d.value {
+                V(15) => d.op = LoadContiguous(LoadStart::Sweep(c), V(21)),
+                V(16) => d.op = Binary(B::IAdd, V(11), V(11)),
+                V(17) => d.op = Binary(B::BitXor, V(16), V(15)),
+                _ => {}
+            }
+        }
+        col.outer.push(V(21));
+        nest.body.schedule.insert(
+            0,
+            Def {
+                value: V(21),
+                op: Table(0),
+                variance: Variance::CONST,
+            },
+        );
+        let grid = Grid {
+            shape: LatticeShape::new([8, 2]),
+            origin: Some([0., 0.]),
+        };
+        let routes = [Route {
+            order: core::array::from_fn(|i| i),
+            enter: Op::Gather,
+            exit: [Op::Lower, Op::Upper],
+            with_constant: false,
+        }];
+        let plans = layouts(&nest, grid, &routes);
+        let stream = plans
+            .iter()
+            .find_map(|p| p.layout.1.stream.as_ref())
+            .expect("induction");
+        assert!(stream.skip.contains(&V(4)), "the sample was eliminated");
+        assert!(
+            stream.needs_batch_index,
+            "the second read must use column four"
         );
     }
 

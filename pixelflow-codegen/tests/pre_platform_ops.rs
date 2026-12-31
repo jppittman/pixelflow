@@ -375,3 +375,59 @@ fn compile_grid_emits_and_executes_load_contiguous_from_kernel() {
         }
     }
 }
+
+#[test]
+fn grid_read_keeps_shared_fractional_samples_and_partial_stores() {
+    use pixelflow_codegen::jit_cache::grid::{Grid, GridInputs, compile_grid};
+
+    // All tiers have a partial last batch. The padded table can supply its
+    // entire vector. The tight one must respect the upper clamp.
+    const WIDTH: usize = 17;
+    const PITCH: usize = WIDTH + 3;
+    const HEIGHT: usize = 2;
+    const GUARD: f32 = -1.;
+    for len in [WIDTH, 32] {
+        let mut a = ExprArena::new();
+        let buf = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: len as u32,
+            height: 1,
+        });
+        let x = a.push_var(0);
+        let zero = a.push_const(0.);
+        let read = a.push_gather(buf, x, zero);
+        let root = a.push_binary(OpKind::Add, read, x);
+        let kernel = Kernel::from_parts(a, root);
+        let table: Vec<_> = (0..len).map(|i| 4. * i as f32).collect();
+        let tables = [table.as_ptr()];
+        for x0 in [0., 0.5, 1.5] {
+            let grid = Grid {
+                shape: LatticeShape::new([WIDTH as u32, HEIGHT as u32]),
+                origin: [x0, 0.],
+            };
+            let linked = compile_grid(&kernel, grid, pixelflow_codegen::platform_search_model())
+                .expect("compile a shared grid read");
+            let mut out = [GUARD; HEIGHT * PITCH];
+            // SAFETY: the single live table matches the declaration, the
+            // kernel uses no uniforms, and each output row has PITCH words.
+            unsafe {
+                linked.kernel.call(
+                    GridInputs {
+                        tables: tables.as_ptr(),
+                        uniforms: core::ptr::null(),
+                    },
+                    out.as_mut_ptr(),
+                    PITCH,
+                );
+            }
+            for row in out.as_chunks::<PITCH>().0 {
+                for (i, &value) in row[..WIDTH].iter().enumerate() {
+                    let x = i as f32 + x0;
+                    let expected = table[(x as usize).min(len - 1)] + x;
+                    assert_bits(&format!("len={len} x0={x0} i={i}"), value, expected);
+                }
+                assert!(row[WIDTH..].iter().all(|&v| v == GUARD));
+            }
+        }
+    }
+}
