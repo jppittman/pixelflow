@@ -9,8 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Maximum number of outstanding VSync tick requests.
-const MAX_TOKENS: u32 = 100;
+/// One request being composed and at most one waiting. Window grants
+/// share the engine's data lane with refreshes. A deeper queue can delay
+/// presentation by many expensive frames even when the GPU is idle.
+const MAX_TOKENS: u32 = 2;
 
 /// Messages TO the VSync actor (commands) - Control lane
 #[derive(Debug, Clone, Default)]
@@ -245,6 +247,30 @@ mod tests {
         assert!(observe(&mut v, 2017));
         assert!(!observe(&mut v, 2034));
     }
+    #[test]
+    fn slow_composition_cannot_queue_a_history_of_refreshes() {
+        let mut v = started(60.);
+        let start = Instant::now();
+        let at = |i| tick(start + Duration::from_millis(i * 17_u64), 60);
+        let mut requests = Vec::new();
+        for i in 0..120 {
+            if let VsyncOutput::Request(sample) = v.step(VsyncInput::Data(at(i))).unwrap() {
+                requests.push(sample);
+            }
+        }
+        assert_eq!(requests, [at(0), at(1)]);
+        v.step(VsyncInput::Control(VsyncCommand::ReturnToken))
+            .unwrap();
+        assert!(matches!(
+            v.step(VsyncInput::Data(at(120))).unwrap(),
+            VsyncOutput::Request(sample) if sample == at(120)
+        ));
+        assert!(matches!(
+            v.step(VsyncInput::Data(at(121))).unwrap(),
+            VsyncOutput::Idle
+        ));
+    }
+
     #[test]
     fn restart_and_limit_changes_reset_phase() {
         let mut v = started(1.);

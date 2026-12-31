@@ -10,8 +10,8 @@
 //! things about it. None of them ever constructed `VsyncActor`, so no change to
 //! `vsync_actor.rs` could fail them. Three ways that went wrong, all of them worth naming:
 //!
-//! - **The mock drifted into a false spec.** It hardcoded `MAX_TOKENS = 3` (production is
-//!   100) and replenished credit on `RenderedResponse` — which production deliberately does
+//! - **The mock drifted into a false spec.** It hardcoded `MAX_TOKENS = 3` (production then
+//!   allowed 100) and replenished credit on `RenderedResponse` — which production deliberately does
 //!   *not* do, as `rendered_response_does_not_return_a_token` in `vsync_actor.rs` pins. Four
 //!   tests asserted that behavior, so the suite documented the opposite of the contract.
 //! - **Cross-lane ordering was asserted as a barrier.** `shutdown_command_stops_tick_processing`

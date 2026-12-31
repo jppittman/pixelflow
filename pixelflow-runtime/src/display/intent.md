@@ -10,6 +10,8 @@ observations into frame requests, exclusive frame loans and presentations.
   [DriverActor](driver.rs) hosts it on the troupe’s calling thread.
 - `PlatformCore` composes [pacing](../vsync_actor.rs) with [WindowKeeper](window_keeper.rs).
   A tick can issue one request with available credit and a nonempty target.
+  At most one request waits behind the current composition. Once credit
+  returns, the next display observation supplies the time for the new frame.
   [Submission or skip](../engine_core.rs) returns pacing credit. The actual
   frame stays borrowed until the platform releases it.
 - [FrameTarget](messages.rs) captures logical size, scale, physical extent
