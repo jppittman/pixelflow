@@ -152,6 +152,8 @@ pub(crate) fn derive(eg: &mut Saturation, root: Id, rule: super::RuleIdx) -> Opt
             }
             if let N::Op { .. } = node {
                 stack.extend_from_slice(node.children_slice());
+            } else if let Some((_, _, _, init, _)) = node.as_fold() {
+                stack.push(init);
             }
             if matches!(node, N::Op { .. } | N::Fold { .. }) {
                 if spine.len() == SPINE_LIMIT {
@@ -390,7 +392,7 @@ impl Walk {
                         optimizer.product_price(problem, priced_sel, lanes, [col_block, row_block]);
                     let vectors = col_block * row_block;
                     let input = product::Inputs {
-                        work: price as u128 * u128::from(extent),
+                        work: price as u128 * u128::from(extent) * u128::from(height),
                         startup: price as u128 * u128::from(width * row_block),
                         groups: u128::from((extent / width) * (height / row_block)),
                         vectors: u128::from(vectors),
@@ -439,7 +441,7 @@ impl Walk {
         let lookup = |id| self.packs.get(&(g.find(id), 0, block)).map(|&v| g.find(v));
         let mut pending = vec![(selected.selection.root(), g.find(packed))];
         let mut seen = BTreeSet::new();
-        let mut found = None;
+        let mut found: Option<ProductFold> = None;
         while let Some((scalar, tuple)) = pending.pop() {
             if !seen.insert(scalar) {
                 continue;
@@ -448,28 +450,37 @@ impl Walk {
                 return None;
             }
             let node = g.canonical_node(map[&scalar]);
-            if let Some((fold, Bound::Lit(lo), Bound::Lit(hi), _init, step)) = node.as_fold() {
-                if found.is_some() {
-                    return None;
-                }
-                let product = g.nodes(tuple).find_map(|p| {
-                    let (f, l, h, _pi, ps) = p.as_fold()?;
+            if let Some((fold, Bound::Lit(lo), Bound::Lit(hi), init, step)) = node.as_fold() {
+                let (product, pi) = g.nodes(tuple).find_map(|p| {
+                    let (f, l, h, pi, ps) = p.as_fold()?;
                     if (f, l, h) != (fold, Bound::Lit(lo), Bound::Lit(hi)) {
                         return None;
                     }
                     let offsets = offsets(g, ps, step, block)?;
-                    Some(ProductFold {
-                        fold,
-                        lo,
-                        hi,
-                        axes: vec![AxisTile {
-                            axis: 0,
-                            factor: block,
-                        }],
-                        offsets,
-                    })
+                    Some((
+                        ProductFold {
+                            fold,
+                            lo,
+                            hi,
+                            axes: vec![AxisTile {
+                                axis: 0,
+                                factor: block,
+                            }],
+                            offsets,
+                        },
+                        pi,
+                    ))
                 })?;
-                found = Some(product);
+                if let Some(existing) = &found {
+                    if existing.offsets != product.offsets {
+                        return None;
+                    }
+                } else {
+                    found = Some(product);
+                }
+                if lookup(init) == Some(g.find(pi)) {
+                    pending.push((init, g.find(pi)));
+                }
             } else if let N::Op { op, children } = node {
                 let expected: Vec<_> =
                     children.iter().map(|&v| lookup(v)).collect::<Option<_>>()?;

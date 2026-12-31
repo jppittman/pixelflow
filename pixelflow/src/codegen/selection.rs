@@ -631,7 +631,9 @@ impl<B: Selection> Selector<'_, B> {
                     })
                     .collect()
             };
-            self.batches = self.batches.max(tile.len() as u32);
+            // A product tile evaluates shared operands and accumulator updates
+            // sequentially per k-step; its tile points live as loop carries,
+            // not `7 * tile.len()` simultaneous scratch temporaries.
             self.tile_body(j, &mut tile)?;
             return Ok(tile.into_iter().map(|pt| pt.frame.lanes[&body]).collect());
         }
