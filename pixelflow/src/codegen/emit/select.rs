@@ -121,13 +121,12 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B,
     fn cost_vector(&self) -> &crate::ir::PlatformCostVector {
         self.prices.costs()
     }
-    fn finish(mut self, scheduled: Vec<u64>, batches: u32) -> Self::Output {
+    fn finish(mut self, scheduled: Vec<u64>) -> Self::Output {
         assert!(self.induction.is_none(), "unconsumed loop argument");
         assert!(self.loops.is_empty(), "unclosed loop");
         B::ret(&mut self.b);
         let mut function = self.b.finish();
         function.scheduled = scheduled;
-        function.batches = batches;
         function
     }
     fn constant_is_rematerializable(&self) -> bool {
