@@ -255,6 +255,7 @@ impl PlatformOps for WebOps {
 }
 
 mod session;
+pub(crate) mod worklet;
 pub(crate) use session::start_session;
 
 pub(super) fn set_memory_limit(_: std::num::NonZeroU64) -> std::io::Result<()> {

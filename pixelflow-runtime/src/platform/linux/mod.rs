@@ -5,6 +5,7 @@ mod memory;
 pub mod platform;
 mod refresh;
 mod screen_format;
+pub mod waker;
 pub mod window;
 
 pub use audio::LinuxAudioSink;

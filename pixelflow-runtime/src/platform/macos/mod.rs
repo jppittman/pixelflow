@@ -7,6 +7,7 @@ pub mod events;
 pub mod platform;
 mod surface;
 pub mod sys;
+pub mod waker;
 pub mod window;
 
 pub use audio::MacAudioSink;

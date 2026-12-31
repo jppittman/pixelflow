@@ -28,8 +28,8 @@ observations into frame requests, exclusive frame loans and presentations.
   device's clock, so no sound is presented and none uses visual credit.
 
 ## Contract
-[Exports](mod.rs) include `DriverActor`, `DisplayEvent`, `Platform` and the
-[conditional driver alias](drivers/intent.md). [Messages](messages.rs) define
+[Exports](mod.rs) include `DriverActor`, `DisplayEvent`, and `Platform`.
+[Messages](messages.rs) define
 `DisplayData`, `DisplayControl`, `DisplayMgmt`, `Surface` and `Window`.
 [The coordinator](../render_coordinator.rs) tears the window into a frame
 and opaque metadata and rejoins them on return. `Presented` distinguishes a

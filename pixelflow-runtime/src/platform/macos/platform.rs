@@ -331,7 +331,7 @@ impl PlatformOps for MetalOps {
                     event_type::APPLICATION_DEFINED => {
                         // A CocoaWaker wake token was just dequeued; allow the
                         // next wake() to post a fresh one.
-                        crate::platform::waker::consume_wake_token();
+                        super::waker::consume_wake_token();
                         log::trace!("MetalOps: Received WakeUp event");
                     }
                     event_type::APP_KIT_DEFINED | event_type::SYSTEM_DEFINED => {

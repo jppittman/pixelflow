@@ -56,6 +56,6 @@
   wake eventfd. The staging field is a `DriverOut`, not a second type. No
   per-frame heap allocation (ping-pong buffers).
 - **Lives:** `PlatformOps`, `DriverOut`
-  (`pixelflow-runtime/src/display/ops.rs`), `display/drivers/`,
-  `platform/{linux,macos}/`; `docs/runtime/2026-09-03-wayland-driver.md`;
+  (`pixelflow-runtime/src/display/ops.rs`),
+  `platform/{linux,macos,web}/`; `docs/runtime/2026-09-03-wayland-driver.md`;
   AGENTS.md "Platform Notes". The Wayland driver is unbuilt.

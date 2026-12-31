@@ -109,7 +109,6 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | Owner | Look here for |
 | --- | --- |
 | [Display](../pixelflow-runtime/src/display/intent.md) | Refresh, drawable geometry, generations and frame ownership |
-| [Driver names](../pixelflow-runtime/src/display/drivers/intent.md) | Cocoa selection and the concrete Metal display actor alias |
 | [Platform](../pixelflow-runtime/src/platform/intent.md) | Common host interface and platform selection |
 | [Linux](../pixelflow-runtime/src/platform/linux/intent.md) | X11 events, host windows and audio |
 | [macOS](../pixelflow-runtime/src/platform/macos/intent.md) | AppKit, platform surfaces and native audio |

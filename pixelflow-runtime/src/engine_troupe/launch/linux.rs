@@ -1,4 +1,5 @@
-use crate::platform::{linux::LinuxOps, waker::X11Waker};
+use super::super::{EngineConfig, EngineTroupe, Played};
+use crate::platform::linux::{LinuxOps, waker::X11Waker};
 use std::sync::{Arc, OnceLock};
 
 /// The one waker of a process's engine, on its way from the troupe that rings it to the platform
@@ -40,8 +41,12 @@ impl WakerHandoff {
 
 static ENGINE_WAKER: WakerHandoff = WakerHandoff::new();
 
-pub(crate) fn ops() -> LinuxOps {
-    LinuxOps::new(ENGINE_WAKER.take()).expect("create Linux platform")
+pub(crate) fn configure(_config: &mut EngineConfig) {}
+
+pub(crate) fn play(engine: EngineTroupe) -> Played {
+    engine
+        .raise(LinuxOps::new(ENGINE_WAKER.take()).expect("create Linux platform"))
+        .play()
 }
 
 pub(crate) fn waker() -> Arc<X11Waker> {

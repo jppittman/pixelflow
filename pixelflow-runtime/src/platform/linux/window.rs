@@ -4,13 +4,13 @@
 
 use super::connection::Connection;
 use super::memory::SharedSegment;
+use super::waker::X11Waker;
 use crate::api::public::{ColorSpace, CursorIcon, WindowDescriptor};
 use crate::display::messages::{Surface, WindowId};
 use crate::error::RuntimeError;
 use crate::geometry::{LogicalSize, PhysicalSize};
 use crate::input::Selection;
 use crate::platform::PlatformFrame;
-use crate::platform::waker::X11Waker;
 use log::info;
 use std::ffi::{CStr, CString};
 use std::mem;

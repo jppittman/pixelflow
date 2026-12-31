@@ -1,10 +1,10 @@
 //! Browser event-loop session driven by `EngineTroupe::play`, and the audio
 //! sinks that wait on it for a context.
-use super::{WebOps, WebWorkers};
+use super::{WebOps, WebWorkers, worklet::Device};
 use crate::{
     EngineTroupe,
     api::public::{SinkDescriptor, WindowId},
-    audio::{AudioScene, AudioTarget, backend::worklet::Device},
+    audio::{AudioScene, AudioTarget},
     engine_troupe::Run,
 };
 use actor_scheduler::{

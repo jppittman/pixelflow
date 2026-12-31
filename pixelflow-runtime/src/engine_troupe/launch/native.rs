@@ -1,11 +1,5 @@
 use super::super::*;
 
-pub(crate) fn configure(_config: &mut EngineConfig) {}
-
-pub(crate) fn play(engine: EngineTroupe) -> Played {
-    engine.raise(super::ops()).play()
-}
-
 impl<Ops: PlatformOps> Run<Ops> {
     /// Drive the driver on this thread until it stops, and wait until every mailbox has left.
     pub(crate) fn play(mut self) -> Played {

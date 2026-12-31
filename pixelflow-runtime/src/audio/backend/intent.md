@@ -12,7 +12,7 @@
   they read the platform's name for it. Each prepares the scene off the
   driver's thread and measures when the samples it pulls are heard.
 - [The browser session](../../platform/web/session.rs) receives each context's rate.
-  [Device::publish](worklet.rs) sends the signal's resident modules to
+  [Device::publish](../../platform/web/worklet.rs) sends the signal's resident modules to
   the host before transferring one device pointer to the processor. The
   [worklet](../../platform/web/worklet.js) owns the independent callback.
 

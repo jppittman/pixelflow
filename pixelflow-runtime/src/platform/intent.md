@@ -37,10 +37,9 @@ and [driver coverage](../../../scripts/check-driver-cfg-coverage.sh) guard the
 selection boundary. Real host tests live with each target.
 
 ## Behind
-As of 2026-12-22 ops selection uses `target_os` while native wake implementations
-and [the Cocoa alias](../display/drivers/intent.md) also use driver flags.
-Check [build selection](../../build.rs), wake paths and exports together when
-introducing a target or changing feature combinations.
+As of 2026-12-31 ops, memory, waker and launch selection all use `target_os`
+behind `platform/{linux,macos,web}` and `engine_troupe/launch/`. Check
+[build selection](../../build.rs) when introducing a target.
 
 ## Decided in
 [Presentation](../../../docs/runtime/2026-12-11-zero-copy-presentation.md) ·

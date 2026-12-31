@@ -42,7 +42,6 @@ pixelflow-graphics/src/render/packed.rs	#[cfg(all(test, feature = "metal", targe
 pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pixelflow-graphics/src/render/scene.rs	#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pixelflow-runtime/src/audio/backend/mod.rs	#[cfg(all(test, not(target_os = "wasi")))]
-pixelflow-runtime/src/audio/backend/mod.rs	#[cfg(target_os = "wasi")]
 pixelflow/src/codegen/emit/executable.rs	#[cfg(all(test, unix))]
 pixelflow/src/codegen/emit/executable.rs	#[cfg(any(target_os = "linux", target_os = "macos"))]
 pixelflow/src/codegen/emit/executable.rs	#[cfg(any(target_os = "linux", target_os = "macos"))]
