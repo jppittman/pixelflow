@@ -202,13 +202,23 @@ pub(crate) fn derive(eg: &mut Saturation, root: Id, rule: super::RuleIdx) -> Opt
     Some(Walk { row, packs })
 }
 
+/// One tiled enclosing axis of a multi-accumulator fold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AxisTile {
+    /// Enclosing axis (`0` = column/X, `1` = row/Y, or an outer fold axis).
+    pub axis: u8,
+    /// Number of adjacent steps fused along this axis (`>= 1`).
+    pub factor: u32,
+}
+
 #[derive(Clone, Debug)]
-/// A reduction over a product of adjacent SIMD batches. The component
-/// offsets are read in order from the selected tree of pairs.
+/// A reduction over the Cartesian product of tiled enclosing axes.
+/// Each accumulator corresponds to one point in `∏_a (0..axes[a].factor)`.
 pub struct ProductFold {
     pub(crate) fold: Fold,
     pub(crate) lo: u64,
     pub(crate) hi: u64,
+    pub(crate) axes: Vec<AxisTile>,
     pub(crate) offsets: Vec<u32>,
 }
 fn offsets(graph: &FrozenGraph, id: Id, body: Id, depth: u32) -> Option<Vec<u32>> {
@@ -256,47 +266,85 @@ impl Walk {
             };
             shape.extent()[axis as usize]
         };
-        assert_eq!(bound(h), shape.extent()[1]);
+        let height = bound(h);
+        assert_eq!(height, shape.extent()[1]);
         use super::decision::{Site, product};
         let policy = optimizer.extraction();
         let (rows, choices): (Vec<_>, Vec<_>) = g
             .nodes(col)
-            .filter_map(|n| {
+            .flat_map(|n| {
                 let N::Collect {
                     axis: 0,
-                    block,
+                    block: col_block,
                     children: [body, w],
                 } = *n
                 else {
                     unreachable!("column collection")
                 };
-                let width = block.checked_mul(lanes)?;
-                if !bound(w).is_multiple_of(width) {
-                    return None;
+                let mut per_col = Vec::new();
+                let Some(width) = col_block.checked_mul(lanes) else {
+                    return per_col;
+                };
+                let extent = bound(w);
+                if !extent.is_multiple_of(width) {
+                    return per_col;
                 }
-                let reduction = if block == 1 {
+                let base_fold = if col_block == 1 {
                     None
                 } else {
-                    Some(self.product(g, selected, body, block)?)
+                    match self.product(g, selected, body, col_block) {
+                        Some(p) => Some(p),
+                        None => return per_col,
+                    }
                 };
-                let price = optimizer.product_price(problem, selected, lanes, block);
-                let extent = bound(w);
-                let input = product::Inputs {
-                    work: price as u128 * u128::from(extent),
-                    startup: price as u128 * u128::from(width),
-                    groups: u128::from(extent / width),
-                    vectors: u128::from(block),
-                };
-                let site = Site::Product(block);
+                let site = Site::Product(col_block);
                 let local = policy.evaluator.candidate(g, n);
-                Some((
-                    (
-                        site,
-                        input.row(),
-                        local.row(site, product::COLUMNS, policy.product.row()),
-                    ),
-                    (block, reduction),
-                ))
+                let row_candidates: &[u32] = if col_block == 1 { &[1] } else { &[1, 2, 4] };
+                for &row_block in row_candidates {
+                    if row_block > 1
+                        && (!height.is_multiple_of(row_block) || col_block * row_block > 8)
+                    {
+                        continue;
+                    }
+                    let reduction = base_fold.as_ref().map(|p| {
+                        let mut axes = Vec::new();
+                        if row_block > 1 {
+                            axes.push(AxisTile {
+                                axis: 1,
+                                factor: row_block,
+                            });
+                        }
+                        axes.push(AxisTile {
+                            axis: 0,
+                            factor: col_block,
+                        });
+                        ProductFold {
+                            fold: p.fold,
+                            lo: p.lo,
+                            hi: p.hi,
+                            axes,
+                            offsets: p.offsets.clone(),
+                        }
+                    });
+                    let price =
+                        optimizer.product_price(problem, selected, lanes, [col_block, row_block]);
+                    let vectors = col_block * row_block;
+                    let input = product::Inputs {
+                        work: price as u128 * u128::from(extent),
+                        startup: price as u128 * u128::from(width * row_block),
+                        groups: u128::from((extent / width) * (height / row_block)),
+                        vectors: u128::from(vectors),
+                    };
+                    per_col.push((
+                        (
+                            site,
+                            input.row(),
+                            local.row(site, product::COLUMNS, policy.product.row()),
+                        ),
+                        (vectors, row_block, col_block, reduction),
+                    ));
+                }
+                per_col
             })
             .unzip();
         policy
@@ -304,8 +352,10 @@ impl Walk {
             .schedule(product::COLUMNS, &rows)
             .into_iter()
             .zip(choices)
-            .min_by_key(|(score, (block, _))| (*score, *block))
-            .and_then(|(_, (_, fold))| fold)
+            .min_by_key(|(score, (vectors, row_block, col_block, _))| {
+                (*score, *vectors, *row_block, *col_block)
+            })
+            .and_then(|(_, (_, _, _, fold))| fold)
     }
 
     fn product(
@@ -346,6 +396,10 @@ impl Walk {
                         fold,
                         lo,
                         hi,
+                        axes: vec![AxisTile {
+                            axis: 0,
+                            factor: block,
+                        }],
                         offsets,
                     })
                 })?;
@@ -370,6 +424,19 @@ impl ProductFold {
     #[must_use]
     pub fn domain(&self) -> (Fold, u64, u64) {
         (self.fold, self.lo, self.hi)
+    }
+    /// Tiled enclosing axes in outer-to-inner order.
+    #[must_use]
+    pub fn axes(&self) -> &[AxisTile] {
+        &self.axes
+    }
+    /// Tile factor along `axis` (`1` when not tiled along that axis).
+    #[must_use]
+    pub fn axis_factor(&self, axis: u8) -> u32 {
+        self.axes
+            .iter()
+            .find(|t| t.axis == axis)
+            .map_or(1, |t| t.factor)
     }
     /// Vector indices in output order relative to the column group.
     #[must_use]
@@ -443,17 +510,21 @@ mod tests {
             Bound::Lit(64),
             v,
         );
-        let at = |w| {
+        let at = |w, h| {
             crate::search::runtime::optimize_columns(
                 a.term(f),
-                LatticeShape::new([w, 32]),
+                LatticeShape::new([w, h]),
                 core::num::NonZeroU32::new(4).unwrap(),
             )
             .unwrap()
             .product
         };
-        assert!(at(12).is_none());
-        assert_eq!(at(64).unwrap().offsets(), [0, 1, 2, 3]);
+        assert!(at(12, 32).is_none());
+        // Single row: pure 1-D column product across 4 adjacent vectors.
+        assert_eq!(at(64, 1).unwrap().offsets(), [0, 1, 2, 3]);
+        // Multi-row: 2-D outer-product tile fuses both rows and columns.
+        let tiled = at(64, 32).unwrap();
+        assert!(tiled.axis_factor(0) > 1 && tiled.axis_factor(1) > 1);
         // Reuse the frozen product graph and reprice the legal widths.
         use crate::search::egraph::decision::{SearchModel, product};
         let mut policy = SearchModel::default();

@@ -822,17 +822,26 @@ impl Optimizer {
         problem: Problem<'_>,
         selected: &Optimized,
         lanes: u32,
-        block: u32,
+        tile: [u32; 2],
     ) -> u64 {
+        let [col_block, row_block] = tile;
         selected
             .selection
             .price_evaluations(problem, &self.cost, |deps| {
                 let count = self.shape.evals(deps);
-                if deps.depends_on_x() {
+                if deps.depends_on_x() && deps.depends_on_y() {
                     return count / u64::from(lanes);
                 }
+                if deps.depends_on_x() {
+                    return count / (u64::from(lanes) * u64::from(row_block));
+                }
                 if deps.depends_on_binder() {
-                    return count / (u64::from(lanes) * u64::from(block));
+                    let divisor = if deps.depends_on_y() {
+                        u64::from(lanes) * u64::from(col_block)
+                    } else {
+                        u64::from(lanes) * u64::from(col_block) * u64::from(row_block)
+                    };
+                    return count / divisor;
                 }
                 count
             })

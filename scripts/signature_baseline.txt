@@ -140,11 +140,9 @@ pixelflow/src/codegen/emit/aarch64.rs store arguments
 pixelflow/src/codegen/emit/mod.rs repeat arguments
 pixelflow/src/codegen/emit/mod.rs store arguments
 pixelflow/src/codegen/emit/regalloc/local.rs plan_carries arguments
-pixelflow/src/codegen/emit/select.rs begin_product arguments
 pixelflow/src/codegen/emit/select.rs loop_head arguments
 pixelflow/src/codegen/emit/select.rs loop_params arguments
 pixelflow/src/codegen/emit/select.rs next_fold arguments
-pixelflow/src/codegen/emit/select.rs next_product arguments
 pixelflow/src/codegen/emit/select.rs repeat arguments
 pixelflow/src/codegen/emit/x86_64.rs alu arguments
 pixelflow/src/codegen/emit/x86_64.rs arithmetic arguments
@@ -175,10 +173,8 @@ pixelflow/src/codegen/program/lower.rs define arguments
 pixelflow/src/codegen/program/scopes.rs extract_folds_bound_by arguments
 pixelflow/src/codegen/schedule.rs legalization_for arguments
 pixelflow/src/codegen/schedule.rs schedule_for_batches arguments
-pixelflow/src/codegen/selection.rs begin_product arguments
 pixelflow/src/codegen/selection.rs items arguments
 pixelflow/src/codegen/selection.rs next_fold arguments
-pixelflow/src/codegen/selection.rs next_product arguments
 pixelflow/src/codegen/selection.rs repeat arguments
 pixelflow/src/codegen/shader.rs next_fold arguments
 pixelflow/src/codegen/shader.rs repeat arguments

@@ -301,33 +301,6 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B,
         step: Self::Lane,
         sums: &[Self::Lane],
     ) -> Result<(), CompileError> {
-        self.next_product(head, done, step, sums)
-    }
-    fn begin_product(
-        &mut self,
-        scope: LoopScope,
-        start: Self::Lane,
-        identity: Self::Lane,
-        count: usize,
-    ) -> Result<LoopHeader<Loop, Self::Lane, Vec<Self::Lane>>, CompileError> {
-        let start = B::materialize(&mut self.b, start)?;
-        let id = B::materialize(&mut self.b, identity)?;
-        let mut seeds = alloc::vec![id; count + 1];
-        seeds[0] = start;
-        let (head, params) = self.loop_params(scope.fold, scope.parent, scope.count, seeds);
-        Ok(LoopHeader {
-            head,
-            counter: B::param_lane(params[0]),
-            state: params[1..].iter().copied().map(B::param_lane).collect(),
-        })
-    }
-    fn next_product(
-        &mut self,
-        head: Loop,
-        done: Self::Lane,
-        step: Self::Lane,
-        sums: &[Self::Lane],
-    ) -> Result<(), CompileError> {
         let mut args = Vec::with_capacity(sums.len() + 1);
         args.push(B::materialize(&mut self.b, step)?);
         for &sum in sums {
