@@ -197,14 +197,6 @@ pub struct CellGridPackedParams {
     cell_px: f32,
 }
 
-impl CellGridPackedParams {
-    /// The frame indices the grid covers at this metric.
-    #[must_use]
-    pub fn grid_range(&self) -> IndexRange {
-        IndexRange::new(0, 0, self.grid[0] as usize, self.grid[1] as usize)
-    }
-}
-
 fn compile_channels<S>(
     extent: [u32; 2],
     kernels: &CellGridKernels<S>,
@@ -238,18 +230,6 @@ impl CellGridPackedManifold {
             packed,
             tiled: Tiled::default(),
         }
-    }
-
-    /// The shape this program was compiled for.
-    #[must_use]
-    pub fn shape(&self) -> &CellGridShape {
-        &self.shape
-    }
-
-    /// The byte lanes this program's kernel packs into.
-    #[must_use]
-    pub fn shifts(&self) -> [u32; 4] {
-        self.packed.shifts()
     }
 
     /// Lay `metrics` out for this program: the block its kernel reads, plus

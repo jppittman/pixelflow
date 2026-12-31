@@ -28,10 +28,9 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::OnceLock;
 
-use pixelflow::linker::{self, StaticUnitDesc};
+use pixelflow::__private::linker::{self, StaticUnitDesc};
+use pixelflow::__private::{producer, producer_shapes};
 use pixelflow_core::Kernel;
-use pixelflow_core::lattice::manifold::producer_shapes;
-use pixelflow_core::lattice::materialize::producer;
 
 use usvg::tiny_skia_path::{self, PathSegment, Transform};
 
@@ -566,9 +565,9 @@ pub struct LinkedUnitDesc {
 #[doc(hidden)]
 pub mod __macro {
     pub use super::{EncodedPainting, LinkedPainting, LinkedUnitDesc, Svg, encode_painting};
+    pub use pixelflow::__private::linker::StaticUnitDesc;
+    pub use pixelflow::__private::producer_shapes;
     pub use pixelflow::__static_tiers as static_tiers;
-    pub use pixelflow::linker::StaticUnitDesc;
-    pub use pixelflow_core::lattice::manifold::producer_shapes;
 }
 
 impl Layer {

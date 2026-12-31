@@ -19,7 +19,6 @@ pub mod dynamic_link;
 #[cfg(unix)]
 pub mod loader;
 pub mod object;
-pub mod resident;
 pub mod static_link;
 pub mod v1alpha1;
 pub mod wire;

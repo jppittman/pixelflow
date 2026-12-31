@@ -4,8 +4,7 @@
 that binds a changing simulation to a reusable scene at the drawable extent.
 
 ## Owns
-- [Native selection](mod.rs) uses the [CPU lattice](cpu.rs) by default and
-  [Metal placement](metal.rs) on macOS with `metal`. Both pass a lattice to
+- [Native selection](mod.rs) uses the [CPU lattice](cpu.rs) and passes a lattice to
   [Shader::new](../../foldlight.rs) to compile the same [art](../art.rs).
 - `play` registers a resizable window and [the application](../draw.rs) using
   [register_transducer](../../../src/api/intent.md). The `audio` feature adds
@@ -32,8 +31,7 @@ the desktop event loop in export mode.
 ## Enforced by
 [Replay tests](tests.rs) send frame requests without opening a window and
 check lighting and support bounds. [Game tests](../game_tests.rs) check
-contacts, movement and reachability. [The benchmark](../bench.rs) measures
-render work into platform memory separately from presentation and input.
+contacts, movement and reachability.
 
 ## Behind
 As of 2026-12-22 `field` and `Shader::new` are duplicated in the executable

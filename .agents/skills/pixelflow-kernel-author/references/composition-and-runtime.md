@@ -188,11 +188,7 @@ program.bind([0.75]).render(&mut frame);
   `PlatformPixel`); never hardcode channel bit shifts in scene code.
 - **Backends:**
   - Default `Lattice::frame(w, h)` → CPU JIT (`Scene::Packed`).
-  - macOS with `metal` feature: `lattice.on(pixelflow_core::Metal).compile_scene(...)`
-    → `Scene::Metal` (submit through `pixelflow-runtime` to an IOSurface; do not
-    call CPU `Scene::render` on `Scene::Metal`).
-  - Web: same scene compiles via `Lattice<Cpu>` (WASI SIMD128) or
-    `Lattice<WebGpu>` (WGSL) through `pixelflow-runtime`.
+  - Web: compiles via `Lattice<Cpu>` (WASI SIMD128) through `pixelflow-runtime`.
 
 ### Rigid 2-D Frames (`pixelflow_graphics::space::Space`) & `KernelFn`
 

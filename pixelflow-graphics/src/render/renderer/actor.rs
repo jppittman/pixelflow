@@ -13,17 +13,16 @@ use super::messages::{
 };
 use super::pass::{Band, Pass, Ticket};
 use crate::render::Pixel;
-use crate::render::scene::RenderTarget;
 use actor_scheduler::mealy::{Flush, Inbox, Node, PortTarget, Transducer, Wiring, all, send_port};
 use actor_scheduler::spsc::{SpscReceiver, SpscSender, TryRecvError, spsc_channel};
 use actor_scheduler::{
     GreenSender, Handler, HandlerError, MailboxBuilder, RunQueue, SchedulerParams, Seat, Stateful,
-    WorkerSpawner, green_channel,
+    green_channel,
 };
+use core::ops::DerefMut;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
-use std::time::Instant;
 
 /// Requests that can wait behind the frames being drawn.
 const REQUESTS: usize = 16;
@@ -66,7 +65,6 @@ pub(super) struct Dispatch<P: Pixel, Meta, M> {
     /// The answer to a [`RenderManagement::GetConfig`], with where it goes.
     pub(super) report: Option<(Sender<RenderConfig>, RenderConfig)>,
     pub(super) undrawn: Option<Return<P, Meta, M>>,
-    pub(super) device: Option<RenderRequest<P, Meta, M>>,
     pub(super) pass: Option<Ticket<P, Meta, M>>,
     /// Helpers to be given a ticket for `pass`. At least one.
     pub(super) tickets: usize,
@@ -77,7 +75,6 @@ impl<P: Pixel, Meta, M> Default for Dispatch<P, Meta, M> {
         Self {
             report: None,
             undrawn: None,
-            device: None,
             pass: None,
             tickets: 0,
         }
@@ -92,7 +89,7 @@ impl<P, Meta, M>
     > for Renderer<P, Meta, M>
 where
     P: Pixel,
-    M: RenderTarget<P>,
+    M: DerefMut<Target = [P]>,
 {
     type Out = (Rendering<P, Meta, M>, Dispatch<P, Meta, M>);
 
@@ -109,10 +106,6 @@ where
                 render_time: None,
                 meta,
             }));
-            return Ok((state, out));
-        }
-        if M::DEVICE.is_some_and(|draws| draws(&request.scene)) {
-            out.device = Some(request);
             return Ok((state, out));
         }
         let mut pass = state
@@ -162,7 +155,6 @@ struct RendererWiring<P: Pixel, Meta, M> {
     /// First, so that it closes before the others when the renderer goes. [`Returns`] relies on
     /// that to tell a helper that left from one that died.
     returns: GreenSender<Return<P, Meta, M>>,
-    device: Option<GreenSender<RenderRequest<P, Meta, M>>>,
     helpers: Vec<GreenSender<Ticket<P, Meta, M>>>,
 }
 
@@ -198,16 +190,8 @@ impl<P: Pixel, Meta, M> Wiring for RendererWiring<P, Meta, M> {
             // A requester that has gone no longer wants to know.
             requester.send(config).ok();
         }
-        let device = match &self.device {
-            Some(device) => send_port(&mut out.device, device),
-            None => {
-                assert!(out.device.is_none(), "this frame's memory has no device");
-                Flush::Done
-            }
-        };
         all([
             send_port(&mut out.undrawn, &self.returns),
-            device,
             self.flush_pass(out),
         ])
     }
@@ -266,41 +250,7 @@ impl<P: Pixel, Meta, M> Transducer for Helper<P, Meta, M> {
     }
 }
 
-/// Renders whole scenes by waiting for the frame memory's device, on a thread of its own.
-struct Device<P: Pixel, Meta, M> {
-    /// The queue this mailbox is alone on. It goes when the mailbox does, and its thread with it.
-    _thread: RunQueue,
-    _frame: Produces<(P, Meta, M)>,
-}
-
-impl<P: Pixel, Meta, M: RenderTarget<P>> Transducer for Device<P, Meta, M> {
-    type Input = RenderRequest<P, Meta, M>;
-    type Output = Option<Return<P, Meta, M>>;
-
-    fn step(&mut self, request: Self::Input) -> Result<Self::Output, HandlerError> {
-        let RenderRequest { scene, frame, meta } = request;
-        let started = Instant::now();
-        let frame = M::render_scene(frame, &scene);
-        Ok(Some(Return::Frame(RenderResponse {
-            frame,
-            render_time: Some(started.elapsed()),
-            meta,
-        })))
-    }
-}
-
-struct DeviceThread;
-
-impl WorkerSpawner for DeviceThread {
-    fn spawn(&self, worker: impl FnOnce() + Send + 'static) {
-        std::thread::Builder::new()
-            .name("render-device".into())
-            .spawn(worker)
-            .expect("start the thread that waits for the device");
-    }
-}
-
-/// The one port of a helper or a device.
+/// The one port of a helper.
 struct Home<P: Pixel, Meta, M>(GreenSender<Return<P, Meta, M>>);
 
 impl<P: Pixel, Meta, M> Wiring for Home<P, Meta, M> {
@@ -359,7 +309,7 @@ struct Finished<P: Pixel, Meta, M> {
     spare: Option<Ticket<P, Meta, M>>,
 }
 
-impl<P: Pixel, Meta, M: RenderTarget<P>> Transducer for Finisher<P, Meta, M> {
+impl<P: Pixel, Meta, M: DerefMut<Target = [P]>> Transducer for Finisher<P, Meta, M> {
     type Input = Return<P, Meta, M>;
     type Output = Finished<P, Meta, M>;
 
@@ -452,7 +402,7 @@ pub fn start<P, Meta, M, Reply>(
 where
     P: Pixel,
     Meta: Send + 'static,
-    M: RenderTarget<P> + Send + 'static,
+    M: DerefMut<Target = [P]> + Send + 'static,
     Reply: PortTarget<RenderResponse<P, Meta, M>> + Send + 'static,
 {
     let threads = threads.max(1);
@@ -478,20 +428,6 @@ where
         to_helper
     });
     let tickets = tickets.collect();
-
-    let device = M::DEVICE.map(|_| {
-        let thread = RunQueue::new(1, DeviceThread);
-        let place = thread.place();
-        let (to_device, requests) = green_channel(TICKETS, place.waker());
-        let (done, from_device) = returns_from();
-        hands.push(from_device);
-        let device = Device {
-            _thread: thread,
-            _frame: PhantomData,
-        };
-        place.start(Node::new(device, requests, Home(done))).keep();
-        to_device
-    });
 
     let (spare, spares) = spsc_channel(SPARES);
     let returns = Returns {
@@ -520,7 +456,6 @@ where
     };
     let wiring = RendererWiring {
         returns: undrawn,
-        device,
         helpers: tickets,
     };
     let seat = mailbox.start(Stateful::new(renderer, state), wiring);

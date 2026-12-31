@@ -122,31 +122,3 @@ pub(crate) fn front_end(
 fn expand(input: TokenStream, optimizer: &mut dyn Optimize) -> TokenStream {
     front_end(input, optimizer).unwrap_or_else(syn::Error::into_compile_error)
 }
-
-/// Check a generated library's sibling file against its export-time digest.
-/// Its existing `include_bytes!` also tracks the file as a Rust dependency.
-#[doc(hidden)]
-#[must_use]
-pub fn verify_artifact(input: TokenStream, source: Option<&std::path::Path>) -> TokenStream {
-    use syn::parse::Parser;
-
-    let verify = |tokens: syn::parse::ParseStream<'_>| {
-        let file: syn::LitStr = tokens.parse()?;
-        tokens.parse::<syn::Token![,]>()?;
-        let expected: syn::LitInt = tokens.parse()?;
-        let path = source.ok_or_else(|| tokens.error("missing generated source path"))?;
-        let name = file.value();
-        let bytes = std::fs::read(path.with_file_name(&name))
-            .map_err(|err| syn::Error::new(file.span(), format!("cannot read {name}: {err}")))?;
-        if crate::ir::key::fnv1a64(&bytes) != expected.base10_parse::<u64>()? {
-            return Err(syn::Error::new(
-                file.span(),
-                format!("{name} does not match its generated Rust source"),
-            ));
-        }
-        Ok(TokenStream::new())
-    };
-    verify
-        .parse2(input)
-        .unwrap_or_else(syn::Error::into_compile_error)
-}

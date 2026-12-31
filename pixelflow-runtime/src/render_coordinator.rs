@@ -234,22 +234,6 @@ impl RenderCoordinator {
             }
         }
 
-        // The app and driver race during resize. Keep the loan for the next
-        // scene, or until the driver reports that its pool was replaced.
-        #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: resize guard
-        if let Some((_, Scene::Metal(scene))) = &self.pending_scene {
-            let size = [window.frame.width, window.frame.height];
-            if scene.extent().map(|n| n as usize) != size {
-                log::warn!(
-                    "Discarding Metal scene {:?} incompatible with frame {size:?}",
-                    scene.extent()
-                );
-                self.pending_scene = None;
-                self.hold(window);
-                return Step::Idle;
-            }
-        }
-
         // Take the edge's single credit *before* taking the window apart — a refusal has to hand
         // both halves back intact.
         //
@@ -478,36 +462,6 @@ mod tests {
             !coord.holds_buffer(),
             "the buffer left with the render request"
         );
-    }
-
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    mod metal_tests {
-        use super::*;
-        #[test]
-        fn metal_resize_keeps_the_loan_until_a_matching_scene_or_pool_replacement() {
-            use pixelflow_graphics::render::scene::{SceneLattice, SceneProgram};
-            let color = pixelflow_graphics::scene3d::Rgba::from([
-                Kernel::x(),
-                Kernel::y(),
-                Kernel::constant(0.),
-                Kernel::constant(1.),
-            ]);
-            let mut small = pixelflow_core::Lattice::new([50, 50])
-                .on(pixelflow_core::Metal)
-                .compile_scene(&color, [])
-                .expect("compile test scene");
-            let mut coord = RenderCoordinator::new();
-            assert_requests_window(coord.submit(small.bind([])));
-            coord.request_sent();
-            assert_idle(coord.granted(one_to_one_window()));
-            assert!(coord.holds_buffer());
-            assert_idle(coord.resized(PhysicalSize::new(50, 50)));
-            assert!(!coord.holds_buffer());
-            assert_requests_window(coord.submit(small.bind([])));
-            coord.request_sent();
-            assert_idle(coord.granted(one_to_one_window()));
-            let _request = expect_render(coord.submit(scene()));
-        }
     }
 
     /// The one-outstanding-render bound. A second scene arriving mid-render must not start

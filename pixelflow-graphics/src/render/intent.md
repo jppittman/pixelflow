@@ -4,12 +4,6 @@
 whose argument snapshot can be rendered into a particular frame.
 
 ## Owns
-- [CpuScene and SceneLibrary](contract/archive.rs) freeze selected variants
-  and restore the same [binding contract](contract.rs). An [adaptive
-  build](contract/archive/resize.rs) supplies a continuous field with a
-  stated coordinate map for other extents. A fixed-only archive rejects
-  unprepared sizes. A different scene or set of immutable captures needs
-  its own family. A new plan never mutates one already in flight.
 - [Pixel](pixel.rs) specifies byte positions. [Colour](color.rs) supplies
   `Rgba8`, `Bgra8`, `PlatformPixel` and input colours. [Packing](packed.rs)
   uses [ColorCube](../colors.rs) to scale by 255, clamp, truncate, shift and
@@ -18,11 +12,6 @@ whose argument snapshot can be rendered into a particular frame.
   `pitch >= width`. [Scene](scene.rs) checks the format and hands disjoint
   CPU claims to the [persistent team](../../../pixelflow/src/raster/intent.md).
   The logical columns are writable. Padding must survive.
-- [Schedule](packed.rs) obtains producer plans from [core](../../../pixelflow/src/lattice/materialize.rs).
-  It consumes one [joint cache selection](../../../pixelflow/src/search/egraph/extract/storage.rs)
-  per root and prepares a general program and optionally one guarded program. Selection
-  happens once at bind time. A specialized argument is omitted only on an
-  exact bit match. Check open arguments across the program and its planes.
 
 ## Never
 - Do not emit shader code here. [Lattice adapters](../../../pixelflow/src/lattice/backend/intent.md)
@@ -33,24 +22,19 @@ whose argument snapshot can be rendered into a particular frame.
   must hold the program lock through binding and use of the queued values.
 
 ## Contract
-- [Exports](mod.rs) include `Frame`, `Pixel` and core’s `raster`. [Scene contracts](contract.rs)
-  expose `SceneLattice::compile_scene` and `SceneProgram::bind` via `scene`.
-  `compile_scene_with` accepts an explicit reconstruction policy.
-  `SceneProgram` erases the backend for scalar bindings. A `CpuScene` can
-  also accept open tables via `bind_with_inputs`. A scene is one submission
-  with its pixel layout, coverage and device lifetime. [Manifold](../../../pixelflow/src/lattice/manifold.rs)
-  already snapshots the scalar and table arguments of a CPU kernel.
-- `compile_packed_for<P>` prepares general CPU rows and an optional tile.
-  Repeated CPU scenes instead prepare the [worker shapes](../../../pixelflow/src/lattice/manifold.rs)
-  they submit. Both consult the same [tile cache](../../../pixelflow/src/codegen/jit_cache.rs).
+- [Exports](mod.rs) include `Frame`, `Pixel` and core’s `raster`. [Scene](scene.rs)
+  exposes `Scene`, `RenderTarget`, `compile_packed_for`, `compile_platform_packed`,
+  `constant_scene_for`, `constant_platform_scene`, `compile_cell_grid_for` and
+  `compile_platform_cell_grid`. [Manifold](../../../pixelflow/src/lattice/manifold.rs)
+  snapshots the scalar and table arguments of a CPU kernel.
+- `compile_packed_for<P>` prepares general CPU rows and an optional tile,
+  consulting the [tile cache](../../../pixelflow/src/codegen/jit_cache.rs).
 - [CellGridView](cell_grid.rs)
   specializes geometry and binds changing [atlas](../fonts/intent.md) and cell
   snapshots. `CellGridPackedManifold` also supports uniform metrics.
 - [The renderer](renderer/intent.md) delegates to `RenderTarget::render_scene`.
-  A [linked surface](contract/archive/surface/intent.md) can present a
-  `Packed` frame directly. CPU bands consume the same frame for memory or
-  fallback. `CellGrid` uses CPU bands. Surface adapters also accept `Metal`
-  and `WebGpu`.
+  CPU bands consume `Packed` and `CellGrid` frames. Surface adapters also accept
+  `Metal` and `WebGpu`.
 
 ## Enforced by
 [Scene tests](scene.rs) reject crossed formats and check padding and parallel

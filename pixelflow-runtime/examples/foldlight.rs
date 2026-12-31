@@ -10,9 +10,8 @@ mod native;
 #[path = "foldlight/sound.rs"]
 pub mod sound;
 
-use pixelflow_core::{Lattice, Uniform};
+use pixelflow_core::Uniform;
 
-use pixelflow_graphics::render::scene::{SceneLattice, SceneProgram};
 use pixelflow_graphics::scene3d::Rgba;
 
 use pixelflow_runtime::{EngineConfig, EngineTroupe, WindowConfig, WindowDescriptor};
@@ -22,29 +21,13 @@ const TITLE: &str = "Foldlight";
 
 #[path = "foldlight/draw.rs"]
 mod draw;
-use draw::Shader;
+use draw::{Binder, Shader};
 
 use game::PARAMETERS;
 
 fn field(extent: [u32; 2]) -> (Rgba, [Uniform; PARAMETERS]) {
     let params = std::array::from_fn(|_| Uniform::new(0.));
     (art::scene(extent, params.map(Uniform::kernel)), params)
-}
-
-impl<P: SceneProgram<PARAMETERS>> Shader<P> {
-    fn new<B>(lattice: Lattice<B>) -> Self
-    where
-        Lattice<B>: SceneLattice<Program<PARAMETERS> = P>,
-    {
-        let extent = lattice.extent;
-        let (color, params) = field(extent);
-        Self {
-            program: lattice
-                .compile_scene(&color, params)
-                .expect("compile Foldlight scene"),
-            extent,
-        }
-    }
 }
 #[path = "foldlight/simulation.rs"]
 mod simulation;

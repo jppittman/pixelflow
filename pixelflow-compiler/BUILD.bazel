@@ -22,18 +22,6 @@ rust_test(
 )
 
 rust_test(
-    name = "crop_reaches_the_planner",
-    srcs = ["tests/crop_reaches_the_planner.rs"],
-    compile_data = ["Cargo.toml"],
-    edition = "2024",
-    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
-    visibility = ["//visibility:public"],
-    deps = [
-        "//pixelflow-core:pixelflow_core",
-    ],
-)
-
-rust_test(
     name = "derivative_under_warp",
     srcs = ["tests/derivative_under_warp.rs"],
     compile_data = ["Cargo.toml"],

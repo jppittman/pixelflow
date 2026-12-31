@@ -41,14 +41,9 @@ extern crate std;
 
 mod cache;
 pub use cache::producer_shapes;
-pub mod archive;
-pub mod image;
 mod record;
 mod schedule;
-mod spans;
-pub use spans::{PageGrid, SpanSource};
 mod strip;
-use strip::PixelStrip;
 mod term;
 use super::EXACT_F32_INDEX;
 use super::uniform::Link;
@@ -57,10 +52,11 @@ use crate::search::egraph::decision::SearchModel;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 pub use cache::{PlaneCache, TileTable};
-pub(super) use cache::{ProgramLayout, Reuse, Source};
+pub(super) use cache::{Reuse, Source};
 pub use record::RecordManifold;
 use std::collections::HashMap;
 use std::sync::RwLock;
+use strip::PixelStrip;
 
 use crate::codegen::{
     emit::{CallContext, CompiledKernel},
@@ -199,15 +195,12 @@ enum Directory {
         tables: Arc<Tables>,
         plan: Arc<schedule::Schedule>,
     },
-    /// A joined frame delegates every read to the owning page's directory.
-    Pages(Arc<spans::Pages>),
 }
 
 impl Directory {
     fn bases(&self) -> *const *const f32 {
         let words: &[usize] = match self {
             Self::Open => panic!("missing discrete arguments"),
-            Self::Pages(_) => panic!("joined frames have page-local arguments"),
             Self::Inline { bases, .. } => bases,
             Self::Shared(tables) | Self::Scheduled { tables, .. } => &tables.bases,
         };
@@ -230,7 +223,6 @@ impl Directory {
         }
         match self {
             Self::Open => unreachable!("directory was initialized above"),
-            Self::Pages(_) => panic!("bind discrete inputs before joining pages"),
             Self::Scheduled { .. } => panic!("a closed program has no discrete inputs"),
             Self::Inline { bases, owners } => (bases, owners),
             Self::Shared(tables) => {
@@ -400,7 +392,6 @@ pub struct Manifold {
     uniforms: Arc<Bindings>,
     directory: Directory,
     cache: Option<Arc<cache::Resident>>,
-    cover: Option<spans::Cover>,
 }
 
 impl Manifold {
@@ -507,9 +498,43 @@ impl Manifold {
         ) {
             return program;
         }
+        if let Some(program) = Self::spatial_pixels(kernel, extent) {
+            return program;
+        }
         let (linked, tile) =
             jit_cache::compile_pixels(kernel, shape).expect("compile CPU pixel traversal");
         Self::from_link(kernel, shape, linked, tile).scheduled(kernel)
+    }
+
+    /// Factor uniform-independent spatial layers out of a repeated pixel
+    /// kernel before compiling its band schedule.
+    fn spatial_pixels(kernel: &Kernel, extent: [u32; 2]) -> Option<Self> {
+        if extent[0] <= 1 || extent[1] <= 1 {
+            return None;
+        }
+        let abi = &kernel.link_signature().expanded;
+        if abi.uniforms.is_empty() || abi.buffers.len() != kernel.buffer_data().count() {
+            return None;
+        }
+        let params: Vec<_> = kernel.linked_uniforms().collect();
+        let model = super::materialize::platform_frame_model().focused("frame", kernel.term());
+        let ((field, decisions), _) = super::materialize::Plan::frame(
+            kernel,
+            super::materialize::Frame {
+                extent,
+                varying: &params,
+                sampling: None,
+                frames: core::num::NonZeroU32::MAX,
+                model: &model,
+                domains: super::materialize::Domains::Spatial,
+            },
+        )
+        .ok()?;
+        let cache = decisions.prepare_shared();
+        if cache.is_empty() {
+            return None;
+        }
+        Some(Self::compile_pixel_bands(&field, extent, Self::DEFAULT_BAND_ROWS).with_cache(&cache))
     }
 
     /// Default height of a worker claim when no tile wins.
@@ -658,7 +683,7 @@ impl Manifold {
         linked: jit_cache::Linked<Option<Arc<PixelTile>>>,
         compiled: Vec<(LatticeShape, Arc<CompiledKernel>)>,
     ) -> Self {
-        SourceProgram::Open(kernel.clone()).bind(extent, linked, compiled)
+        SourceProgram(kernel.clone()).bind(extent, linked, compiled)
     }
 }
 
@@ -712,10 +737,7 @@ impl SourceProgram {
             Directory::Open
         };
         let slots: Arc<[BufferDecl]> = linked.buffers.into();
-        let declared = match &source {
-            SourceProgram::Open(kernel) => kernel.uniforms(),
-            SourceProgram::Linked(_) => &linked.uniforms,
-        };
+        let declared = source.0.uniforms();
         let link = Arc::new(Link::new(linked.uniforms.clone(), declared));
         Manifold {
             codes: Arc::new(Codes {
@@ -736,7 +758,6 @@ impl SourceProgram {
             extent,
             directory,
             cache: None,
-            cover: None,
             uniforms: Arc::new(defaults),
         }
     }
@@ -809,7 +830,7 @@ impl Manifold {
             Directory::Inline { owners, .. } => &owners[..],
             Directory::Shared(tables) => &tables.owners,
             // A scheduled program is closed, so it was given none.
-            Directory::Open | Directory::Pages(_) | Directory::Scheduled { .. } => &[],
+            Directory::Open | Directory::Scheduled { .. } => &[],
         };
         let slots = self.codes.slots.iter().zip(owners);
         slots.filter_map(|(slot, owner)| Some((slot.width as usize, owner.as_ref()?.as_slice())))
@@ -821,10 +842,6 @@ impl Manifold {
     /// # Panics
     /// Each open parameter must receive exactly one value of its declared shape.
     pub fn set_inputs(&mut self, values: &[DiscreteArgument]) {
-        assert!(
-            !matches!(self.directory, Directory::Pages(_)),
-            "bind page inputs before joining"
-        );
         let cached = self.cache.as_deref();
         let open = self.codes.parameters - cached.map_or(0, cache::Resident::count);
         if values.is_empty() {
@@ -906,24 +923,13 @@ pub struct Bands {
     pub rows: u32,
 }
 
-// Linked entries own their immutable source tables. A closed plan has no
-// fallback compiler and cannot turn a new extent into an implicit JIT.
-enum SourceProgram {
-    Open(Kernel),
-    Linked(Vec<(BufferIdentity, Arc<[f32]>)>),
-}
+struct SourceProgram(Kernel);
 impl SourceProgram {
     fn kernel(&self) -> &Kernel {
-        match self {
-            Self::Open(k) => k,
-            Self::Linked(_) => panic!("closed scene has no source for a new compilation"),
-        }
+        &self.0
     }
     fn captures(&self) -> HashMap<BufferIdentity, &Arc<[f32]>> {
-        match self {
-            Self::Open(k) => k.buffer_data().collect(),
-            Self::Linked(tables) => tables.iter().map(|(id, t)| (*id, t)).collect(),
-        }
+        self.0.buffer_data().collect()
     }
 }
 struct ShapeCache {
@@ -1053,10 +1059,6 @@ impl Manifold {
     #[must_use]
     pub fn with_uniforms(&self, block: &UniformBlock) -> Self {
         assert!(
-            !matches!(self.directory, Directory::Pages(_)),
-            "bind page arguments before joining"
-        );
-        assert!(
             Arc::ptr_eq(&block.link, &self.codes.link),
             "Manifold::with_uniforms: the block was laid out for a different program"
         );
@@ -1152,18 +1154,6 @@ impl Manifold {
     fn check(&self, what: &str, region: PlaneRegion, stride: usize, out_len: usize) {
         let (width, rows) = (region.width, region.rows);
         assert!(width > 0 && rows > 0, "{what}: empty region {width}×{rows}");
-        if self.cover.is_some() {
-            let [x, y] = region
-                .pixel_origin
-                .expect("scheduled programs require pixel centers");
-            assert!(
-                x.checked_add(width)
-                    .is_some_and(|right| right <= self.extent[0] as usize)
-                    && y.checked_add(rows)
-                        .is_some_and(|bottom| bottom <= self.extent[1] as usize),
-                "{what}: outside scheduled frame"
-            );
-        }
         assert!(
             stride >= width,
             "{what}: stride {stride} is narrower than the {width} samples a row holds"
@@ -1193,20 +1183,6 @@ impl Manifold {
             unsafe { bound.collapse(region, out, stride) };
             return;
         }
-        if let Directory::Pages(pages) = &self.directory {
-            // SAFETY: every intersection is inside the checked output region.
-            unsafe {
-                pages.draw(
-                    self.extent,
-                    spans::Destination {
-                        region,
-                        out,
-                        stride,
-                    },
-                )
-            };
-            return;
-        }
         let uniforms = self
             .uniforms
             .values()
@@ -1214,21 +1190,6 @@ impl Manifold {
         let tables = self.directory.bases();
         if let Some(cache) = &self.cache {
             cache.prepare(uniforms, region);
-        }
-        if let Some(cover) = self.cover {
-            // SAFETY: check() proved the complete output span. The cover
-            // validates each resident shape and stays inside that span.
-            unsafe {
-                cover.execute(
-                    self,
-                    spans::Destination {
-                        region,
-                        out,
-                        stride,
-                    },
-                )
-            };
-            return;
         }
         if let Some(strip) = &self.codes.strip
             && let Some(rows) = strip.rows(region, self.extent)

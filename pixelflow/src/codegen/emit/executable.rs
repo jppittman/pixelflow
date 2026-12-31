@@ -2,13 +2,11 @@
 //!
 //! This module handles the mmap/mprotect dance to create executable code at runtime.
 
-mod static_text;
 use super::call::CallContext;
 use crate::codegen::error::CompileError;
 use crate::codegen::linker::{
     AbiKind, ExtentSpec, ImplTarget, IsaTag, KernelFn, LinkerError, NativeImpl,
 };
-pub(crate) use static_text::place;
 
 /// One kernel's emitted code, at one lattice shape, held as executable memory.
 ///
@@ -141,12 +139,6 @@ impl StaticKernel {
     #[must_use]
     pub const unsafe fn new(code: &'static [u8]) -> Self {
         Self(code)
-    }
-
-    /// The linked bytes. Internal to this crate only.
-    #[must_use]
-    pub(crate) fn as_bytes(self) -> &'static [u8] {
-        self.0
     }
 
     /// Expose this build-time linked tier as a validated [`NativeImpl`] for

@@ -4,7 +4,7 @@ use super::domain;
 use crate::Kernel;
 use crate::{
     Manifold, PlaneRegion, Uniform, UniformBlock,
-    lattice::manifold::{DiscreteArgument, DiscreteParam, ProgramLayout},
+    lattice::manifold::{DiscreteArgument, DiscreteParam},
 };
 use alloc::{sync::Arc, vec, vec::Vec};
 
@@ -120,59 +120,7 @@ struct Producer {
 #[derive(Default, Clone)]
 pub struct Tables(Vec<Producer>);
 
-/// Physical binding and demand layout for comparing compiled frame variants.
-/// This records the wiring alongside the code. Compare the emitted entries
-/// and the scene's specialization guard separately.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TableLayout {
-    updates: Vec<Option<CellSpans>>,
-    windows: Vec<Option<resident::Layout>>,
-    residual: ProgramLayout,
-    producers: Vec<(ProgramLayout, Vec<domain::Gate>)>,
-}
-
 impl Tables {
-    /// Describe one variant without filling its planes or binding a frame.
-    /// Identities are relative to the supplied scene arguments and the
-    /// table order, so separate compilations can be compared directly.
-    ///
-    /// # Panics
-    /// A residual with unaccounted input slots or a mismatched table
-    /// parameter list does not describe a compiled frame variant.
-    #[must_use]
-    pub fn layout(&self, program: &Manifold, params: &[Uniform]) -> TableLayout {
-        let inputs: Vec<_> = self.0.iter().map(|p| p.input).collect();
-        let residual = program.program_layout(params, &inputs);
-        let producers = self
-            .0
-            .iter()
-            .map(|p| {
-                for &(slot, u) in &p.args {
-                    assert_eq!(
-                        params[slot].identity(),
-                        u.identity(),
-                        "index binding changed"
-                    );
-                }
-                (p.code.program_layout(params, &[]), p.gates.clone())
-            })
-            .collect();
-        TableLayout {
-            updates: self
-                .0
-                .iter()
-                .map(|p| p.update.as_ref().map(|u| u.spans.clone()))
-                .collect(),
-            windows: self
-                .0
-                .iter()
-                .map(|p| p.resident.as_ref().map(|w| w.layout(params)))
-                .collect(),
-            residual,
-            producers,
-        }
-    }
-
     /// Compile one entry per distinct index factor of a closed field.
     ///
     /// # Panics
@@ -341,11 +289,6 @@ impl Decisions {
 }
 
 impl Tables {
-    #[cfg(test)]
-    pub(crate) fn producer_programs(&self) -> impl Iterator<Item = &Manifold> {
-        self.0.iter().map(|p| &p.code)
-    }
-
     /// All prepared producer entries in table order.
     pub fn resident_entries(&self) -> impl Iterator<Item = &crate::codegen::emit::CompiledKernel> {
         self.0.iter().flat_map(|p| {
@@ -380,16 +323,6 @@ impl Tables {
     #[must_use]
     pub fn size(&self) -> (usize, usize) {
         (self.0.len(), self.0.iter().map(|p| p.samples.len).sum())
-    }
-
-    /// Keep the last value of each ordinary table across bindings and
-    /// across page schedules. Moving windows have their own origin key.
-    pub(crate) fn share_outputs(&mut self) {
-        for p in &mut self.0 {
-            if p.resident.is_none() {
-                p.shared = Some(Arc::default());
-            }
-        }
     }
 
     /// Supply the residual's live arguments alongside its projected tables.
@@ -555,59 +488,6 @@ mod tests {
     fn distance(index: &Kernel, u: &Kernel) -> Kernel {
         let delta = Kernel::x().sub(&term(index, u));
         delta.mul(&delta).add(&Kernel::y())
-    }
-
-    #[test]
-    fn frame_layout_uses_argument_positions_and_gate_limits_instead_of_ids() {
-        let layout = |arg_slot: usize, threshold, n| {
-            let shape = [64, 12];
-            let params = [Uniform::new(0.), Uniform::new(0.)];
-            let arg = params[arg_slot].kernel();
-            let active = params[1 - arg_slot]
-                .kernel()
-                .gt(&Kernel::constant(threshold));
-            let field = active.select(Kernel::min_over(n, |i| distance(i, &arg)), 0.);
-            let model = SearchModel::default();
-            let (k, d) = schedule(&field, shape, &params, &model);
-            let mut tables = Tables::compile_with_search(&k, &d, &params);
-            assert_eq!(tables.size().0, 1);
-            let program = tables.attach(
-                Manifold::compile_pixel_bands_with_search(
-                    &k,
-                    crate::lattice::manifold::Bands {
-                        extent: shape,
-                        rows: 4,
-                    },
-                    &model,
-                ),
-                &d.prepare_shared_with_search(),
-            );
-            let first = tables.layout(&program, &params);
-            let bound = program.with_inputs(&tables.bind(&[3., 2.]));
-            assert_eq!(first, tables.layout(&bound, &params));
-            first
-        };
-        let reference = layout(0, 1., 8);
-        assert_eq!(reference, layout(0, 1., 8));
-        assert_ne!(reference, layout(1, 1., 8));
-        assert_ne!(reference, layout(0, 0., 8));
-        assert_ne!(reference, layout(0, 1., 7));
-    }
-
-    #[test]
-    fn frame_layout_compares_capture_contents_and_rebound_plane_inputs() {
-        let shape = [8, 8];
-        let layout = |value, default| {
-            let slot = DiscreteParam::new(shape);
-            let arg = Uniform::new(default);
-            let input = slot.capture(slot.nearest(), Arc::from(vec![value; 64]));
-            let program = Manifold::compile(&input.add(&arg.kernel()), shape);
-            Tables::default().layout(&program, &[])
-        };
-        let original = layout(3., 0.);
-        assert_eq!(original, layout(3., 0.));
-        assert_ne!(original, layout(2., 0.));
-        assert_ne!(original, layout(3., 1.));
     }
 
     #[test]
@@ -783,57 +663,6 @@ mod tests {
                 let buffers = k.buffer_data().collect::<Vec<_>>();
                 assert_eq!(buffers.len(), 1);
                 assert_eq!(buffers[0].1.len(), 126);
-            }
-        }
-    }
-
-    #[test]
-    fn static_strip_is_archived_once_before_a_same_key_tint() {
-        use crate::lattice::manifold::{
-            Bands,
-            archive::{Archive, Loader},
-        };
-        let t = Uniform::new(0.);
-        let shape = [64, 32];
-        let key = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(2.)));
-        let mut p = key;
-        for _ in 0..4 {
-            p = p.sin();
-        }
-        let field = p.add(&t.kernel());
-        let (k, d) = schedule(&field, shape, &[t], &SearchModel::default());
-        let tables = Tables::compile_with_search(&k, &d, &[t]);
-        assert_eq!(tables.size(), (0, 0));
-        let code = tables.attach(
-            Manifold::compile_pixel_bands_with_search(
-                &k,
-                Bands {
-                    extent: shape,
-                    rows: 8,
-                },
-                &d.model,
-            ),
-            &d.prepare_shared_with_search(),
-        );
-        let mut archive = Archive::default();
-        tables.store(&code, &[t], &mut archive);
-        let _layout = archive.take_layout();
-        let (data, text) = archive.finish();
-        let strips = Loader::tables(&data);
-        assert_eq!(strips.len(), 1);
-        assert_eq!(strips[0].len(), 126);
-        assert_eq!(text.len(), 1, "static producer leaked into the runtime");
-        for tint in [0., 0.25] {
-            let mut block = code.block();
-            block.set(t, tint).unwrap();
-            let frame = code.with_uniforms(&block);
-            for y in [24, 0, 8, 16] {
-                let mut out = [0.; 64 * 8];
-                frame.collapse_rows(PlaneRegion::rows(64, y, 8), &mut out, 64);
-                for (i, pixel) in out.iter().enumerate() {
-                    let j = i % 64 + 2 * (y + i / 64);
-                    assert_eq!(*pixel, strips[0][j] + tint);
-                }
             }
         }
     }
@@ -1087,75 +916,6 @@ mod tests {
         );
         let (mut shared, _) = plan_for(&guarded.add(&k), [32, 4], &[input]);
         assert_eq!(shared.bind(&[2.])[0].binding().1[0], 36.);
-    }
-}
-
-mod archive;
-
-#[cfg(test)]
-#[test]
-fn aot_cells_are_captures_without_runtime_producers() {
-    use crate::lattice::manifold::archive::{Archive, Loader};
-    use crate::search::runtime::tiles::BakedCells;
-
-    let param = DiscreteParam::new([3, 2]);
-    let shift = Uniform::new(0.);
-    let value = param
-        .nearest()
-        .at(Kernel::x().add(&shift.kernel()), Kernel::y())
-        .linked();
-    let producer = Kernel::x()
-        .add(&Kernel::y().mul(&Kernel::constant(10.)))
-        .add(&Kernel::constant(1.));
-    for sparse in [false, true] {
-        let choices = Decisions {
-            baked: vec![BakedCells {
-                decl: param.declaration(),
-                producer: producer.clone(),
-                rows: sparse.then(|| Arc::from([(0, 2), (1, 3)])),
-            }],
-            ..Default::default()
-        };
-        let (field, d) = choices.bake(value.clone());
-        let mut tables = Tables::compile_with_search(&field, &d, &[shift]);
-        assert_eq!(tables.size(), (0, 0));
-        assert!(tables.bind(&[0.]).is_empty());
-        assert!(tables.bind(&[1.]).is_empty());
-        let program = tables.attach(
-            Manifold::compile_pixel_bands_with_search(
-                &field,
-                crate::lattice::manifold::Bands {
-                    extent: [3, 2],
-                    rows: 2,
-                },
-                &d.model,
-            ),
-            &d.prepare_shared_with_search(),
-        );
-        let mut archive = Archive::default();
-        tables.store(&program, &[shift], &mut archive);
-        let _layout = archive.take_layout();
-        let (data, text) = archive.finish();
-        assert_eq!(text.len(), 1, "only the reader belongs in the linked code");
-        let captures = Loader::tables(&data);
-        assert_eq!(captures.len(), 1);
-        let expected = if sparse {
-            [1., 2., 0., 0., 12., 13.]
-        } else {
-            [1., 2., 3., 11., 12., 13.]
-        };
-        assert_eq!(captures[0].as_ref(), expected);
-        for dx in [0usize, 1, 0] {
-            let mut block = program.block();
-            block.set(shift, dx as f32).unwrap();
-            let mut out = [0.; 6];
-            program
-                .with_uniforms(&block)
-                .collapse_rows(PlaneRegion::rows(3, 0, 2), &mut out, 3);
-            for (i, y) in out.iter().enumerate() {
-                assert_eq!(*y, expected[3 * (i / 3) + (i % 3 + dx).min(2)]);
-            }
-        }
     }
 }
 

@@ -1,7 +1,11 @@
 //! The same draw transducer retains each backend's program until the extent changes.
 use super::{game::PARAMETERS, simulation::Snapshot};
 use actor_scheduler::{HandlerError, mealy::Transducer};
-use pixelflow_graphics::render::scene::{Scene, SceneProgram};
+use pixelflow_graphics::render::scene::Scene;
+
+pub(super) trait Binder {
+    fn bind(&mut self, values: [f32; PARAMETERS]) -> Scene;
+}
 
 pub(super) struct Shader<P> {
     pub(super) program: P,
@@ -9,7 +13,7 @@ pub(super) struct Shader<P> {
 }
 
 /// Compose the application once for desktop, browser and replay.
-pub(super) fn application<P: SceneProgram<PARAMETERS>>(
+pub(super) fn application<P: Binder>(
     audio: Option<super::simulation::Audio>,
     compile: fn([u32; 2]) -> Shader<P>,
 ) -> impl Transducer<Input = pixelflow_runtime::EngineEvent, Output = Option<Scene>> {
@@ -26,7 +30,7 @@ struct Draw<P> {
     compile: fn([u32; 2]) -> Shader<P>,
     view: Option<Shader<P>>,
 }
-impl<P: SceneProgram<PARAMETERS>> Transducer for Draw<P> {
+impl<P: Binder> Transducer for Draw<P> {
     type Input = Snapshot;
     type Output = Scene;
     fn step(&mut self, Snapshot { extent, values }: Snapshot) -> Result<Scene, HandlerError> {

@@ -55,7 +55,6 @@ display_x11 = [
     "x11",
 ]
 display_web = []
-webgpu = []
 
 # Forwards to `pixelflow-core/saturation-telemetry` — see
 # `pixelflow-search/src/telemetry.rs`. `cargo run -p core-term --features

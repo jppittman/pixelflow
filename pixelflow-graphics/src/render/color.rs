@@ -414,12 +414,6 @@ impl Pixel for Bgra8 {
 // Platform-specific type aliases
 // =============================================================================
 
-/// Pixel format for X11 (XImage with ZPixmap on little-endian).
-pub type X11Pixel = Bgra8;
-
-/// Pixel format for Web (ImageData).
-pub type WebPixel = Rgba8;
-
 /// The platform's framebuffer pixel format, and with it the byte order every
 /// packed kernel packs for ([`Pixel::packed_shifts`]). BGRA on both
 /// desktops: what an X11 `ZPixmap` is on little-endian, and what the macOS

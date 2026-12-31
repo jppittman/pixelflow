@@ -2,8 +2,7 @@
 use pixelflow_compiler::kernel;
 use pixelflow_core::{Kernel, Lattice};
 use pixelflow_graphics::{
-    render::packed::{ColorCube, packed_kernel},
-    scene3d::Rgba as Color,
+    colors::ColorCube, render::packed::packed_kernel, scene3d::Rgba as Color,
 };
 
 kernel! {

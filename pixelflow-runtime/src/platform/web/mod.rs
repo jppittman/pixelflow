@@ -13,7 +13,6 @@ use actor_scheduler::{
     Actor, ActorScheduler, ActorStatus, HandlerError, HandlerResult, SystemStatus, WakeHandler,
     WorkerSpawner,
 };
-use pixelflow_graphics::render::scene::{RenderTarget, Scene};
 use std::{
     cell::RefCell,
     ops::{Deref, DerefMut},
@@ -148,9 +147,6 @@ pub fn dispatch(
 /// Both pictures of the canvas travel together with the unique window loan.
 pub struct PlatformMemory {
     pixels: Vec<PlatformPixel>,
-    surface: pixelflow::webgpu::Surface,
-    /// Whether the picture is on `surface`, which the device drew last, or in `pixels`.
-    gpu: bool,
 }
 impl std::fmt::Debug for PlatformMemory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -167,7 +163,6 @@ impl Deref for PlatformMemory {
 }
 impl DerefMut for PlatformMemory {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.gpu = false;
         &mut self.pixels
     }
 }
@@ -176,8 +171,6 @@ impl PlatformMemory {
     fn new([width, height]: [u32; 2]) -> Self {
         Self {
             pixels: vec![PlatformPixel::default(); (width * height) as usize],
-            surface: pixelflow::webgpu::Surface::new(),
-            gpu: false,
         }
     }
 }
@@ -185,34 +178,6 @@ impl PlatformMemory {
 impl crate::testing::TestMemory for PlatformMemory {
     fn with_extent(width: u32, height: u32) -> (Self, u32) {
         (Self::new([width, height]), width)
-    }
-}
-
-impl RenderTarget<PlatformPixel> for PlatformMemory {
-    /// WebGPU calls leave the principal's thread as messages to it, and wait for its answer.
-    const DEVICE: Option<fn(&Scene) -> bool> = Some(|scene| match scene {
-        Scene::WebGpu(_) => true,
-        Scene::Packed(packed) => packed.may_present(),
-        Scene::CellGrid(_) => false,
-    });
-
-    fn render_scene(mut frame: PlatformFrame, scene: &Scene) -> PlatformFrame {
-        let memory = &mut frame.data;
-        memory.gpu = match scene {
-            Scene::WebGpu(submission) => {
-                submission
-                    .program()
-                    .render(&mut memory.surface)
-                    .expect("render WebGPU scene into canvas");
-                true
-            }
-            Scene::Packed(packed) => packed.present(&mut memory.surface),
-            Scene::CellGrid(_) => false,
-        };
-        if !memory.gpu {
-            scene.render(&mut frame);
-        }
-        frame
     }
 }
 
@@ -234,7 +199,7 @@ impl PlatformOps for WebOps {
     fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
         let DisplayData::Present { window } = msg;
         let m = &window.frame.data;
-        present(m.pixels.as_ptr(), m.gpu);
+        present(m.pixels.as_ptr(), false);
         out.blitted(window);
         Ok(())
     }

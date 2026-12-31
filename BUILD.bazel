@@ -1,12 +1,7 @@
 load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
-load("@rules_shell//shell:sh_test.bzl", "sh_test")
-load("//:bazel/app.bzl", "pixelflow_application")
-load("//:bazel/scene.bzl", "scene_node")
-
 exports_files([
-    "bazel/linked_scene_test.mjs",
     "Cargo.lock",
     "Cargo.toml",
     "LICENSE.md",
@@ -113,56 +108,4 @@ rust_test(
         "//pixelflow-runtime:pixelflow_runtime",
         "@crates//:serde_json",
     ],
-)
-
-scene_node(
-    name = "scene_node",
-    visibility = ["//visibility:public"],
-)
-
-rust_library(
-    name = "scene_build",
-    srcs = ["bazel/scene_build.rs"],
-    compile_data = ["bazel/sample_library.rs", "bazel/pointer_library.rs"],
-    deps = ["//pixelflow-core:pixelflow_core", "//pixelflow-graphics:pixelflow_graphics"],
-    visibility = ["//visibility:public"],
-)
-
-pixelflow_application(
-    name = "linked_scene_native",
-    web = "linked_scene_web",
-    crate_name = "linked_scene_native",
-    crate_root = "bazel/linked_scene_app.rs",
-    srcs = [
-        "bazel/linked_scene_app.rs",
-        "bazel/linked_scene_test.rs",
-        "bazel/scene_export.rs",
-    ],
-    compile_data = [],
-    deps = [
-        "//pixelflow:pixelflow",
-        "//pixelflow-core:pixelflow_core",
-        "//pixelflow-graphics:pixelflow_graphics",
-        "//pixelflow-runtime:pixelflow_runtime",
-    ],
-    proc_macro_deps = [],
-    crate_features = [],
-    scenes = ["fixed_scene", "adaptive_scene", "fit_scene", "ink_pass", "controls"],
-    soundtrack = "soundtrack",
-    page = [],
-    width = 129,
-    height = 7,
-)
-
-rust_test(
-    name = "linked_scene_test",
-    crate = ":linked_scene_native",
-    crate_features = ["linked-scenes"],
-)
-
-sh_test(
-    name = "linked_scene_web_test",
-    srcs = ["bazel/linked_scene_test.sh"],
-    args = ["$(rootpath :scene_node)"],
-    data = [":scene_node", ":linked_scene_web", "bazel/linked_scene_test.mjs"],
 )

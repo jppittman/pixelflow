@@ -6,8 +6,6 @@ use super::*;
 use crate::IndexRange;
 use crate::search::runtime::tiles::resident_step;
 
-mod layout;
-pub(crate) use layout::ProgramLayout;
 mod resident;
 mod table;
 mod tiles;
@@ -37,7 +35,6 @@ pub(super) struct Plane {
 pub(crate) enum Source {
     Rows,
     Bounded,
-    Extracted,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -104,7 +101,7 @@ impl Plane {
                     step: Self::step(grid),
                 },
             ),
-            Source::Rows | Source::Extracted => None,
+            Source::Rows => None,
         };
         let (shapes, edges) = match &padded {
             Some((tile, _)) => (alloc::vec![*tile], Edges::Padded),
@@ -112,28 +109,18 @@ impl Plane {
         };
         let mut shapes = shapes.into_iter();
         let step = shapes.next().expect("a plane has a whole tile");
-        let mut program =
-            Manifold::regions_with(body, step, shapes, |kernel, shape| match source {
-                Source::Extracted => {
-                    assert!(
-                        schedule.is_none(),
-                        "pre-extracted plane has no scheduling choice"
-                    );
-                    images.extracted(kernel, shape)
-                }
-                Source::Rows | Source::Bounded => {
-                    if let Some((tile, entry)) = &padded {
-                        assert_eq!(*tile, shape.extent(), "padded image extent");
-                        Ok(jit_cache::Linked {
-                            kernel: entry.kernel.clone(),
-                            buffers: entry.buffers.clone(),
-                            uniforms: entry.uniforms.clone(),
-                        })
-                    } else {
-                        images.rows(kernel, shape)
-                    }
-                }
-            });
+        let mut program = Manifold::regions_with(body, step, shapes, |kernel, shape| {
+            if let Some((tile, entry)) = &padded {
+                assert_eq!(*tile, shape.extent(), "padded image extent");
+                Ok(jit_cache::Linked {
+                    kernel: entry.kernel.clone(),
+                    buffers: entry.buffers.clone(),
+                    uniforms: entry.uniforms.clone(),
+                })
+            } else {
+                images.rows(kernel, shape)
+            }
+        });
         Arc::get_mut(&mut program.codes)
             .expect("fresh plane entries")
             .retain_policy(schedule.cloned());
@@ -226,6 +213,10 @@ struct Binding {
 }
 
 impl PlaneCache {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     #[cfg(test)]
     fn new(recipes: &[(DiscreteParam, Kernel, [u32; 2])]) -> Self {
         Self::build(recipes, Source::Bounded, None)
@@ -239,10 +230,6 @@ impl PlaneCache {
         reuse: Option<Reuse<'_>>,
     ) -> Self {
         Self::build(recipes, source, reuse)
-    }
-
-    pub(super) fn extracted(recipes: &[(DiscreteParam, Kernel, [u32; 2])]) -> Self {
-        Self::build(recipes, Source::Extracted, None)
     }
 
     fn build(
@@ -352,83 +339,6 @@ pub(super) struct Resident {
     table: Option<Arc<TileTable>>,
     // Cached and captured pointers. Only frame parameters have empty slots.
     bases: Vec<Option<usize>>,
-}
-
-// A plane's identity includes only the page parameters read by its source.
-// The reference allocations stay live. Keep one additional working set for
-// the active schedule, including any X/Y projections shared across pages.
-#[derive(Default)]
-pub(super) struct PageCache {
-    active: alloc::collections::BTreeMap<(usize, Vec<u32>), Arc<Plane>>,
-}
-
-/// A scheduled page and its bindings for the three coordinate parameters.
-pub(super) struct PageBinding {
-    pub(super) entry: Manifold,
-    pub(super) camera: [(crate::Uniform, f32); 3],
-}
-
-impl PageCache {
-    pub(super) fn bind(
-        &mut self,
-        previous: &Self,
-        binding: PageBinding,
-        frame: &[DiscreteParam],
-    ) -> Manifold {
-        let PageBinding {
-            entry: mut base,
-            camera,
-        } = binding;
-        let Some(template) = base.cache.take() else {
-            assert!(frame.is_empty());
-            return base;
-        };
-        let mut readers = template.inputs.iter();
-        let page = base.install(frame, |_| {
-            let input = readers.next().expect("missing page reader");
-            let plane = &input.plane;
-            let source = &plane.source;
-            let mut key = Vec::new();
-            let mut fixed = true;
-            for (u, v) in camera {
-                if source.uniforms().iter().any(|decl| decl.id == u.identity()) {
-                    key.push(v.to_bits());
-                    fixed &= u.decl().default.map(f32::to_bits) == Some(v.to_bits());
-                }
-            }
-            let bound = if fixed {
-                plane.clone()
-            } else {
-                let id = (Arc::as_ptr(plane) as usize, key);
-                let prior = previous.active.get(&id);
-                self.active
-                    .entry(id)
-                    .or_insert_with(|| {
-                        if let Some(p) = prior {
-                            return Arc::clone(p);
-                        }
-                        let mut block = source.block();
-                        for (u, v) in camera {
-                            if source.uniforms().iter().any(|decl| decl.id == u.identity()) {
-                                block.set(u, v).expect("bind projected coordinate");
-                            }
-                        }
-                        Arc::new(Plane::reserved(
-                            source.with_uniforms(&block),
-                            plane.extent,
-                            plane.edges,
-                        ))
-                    })
-                    .clone()
-            };
-            Input {
-                plane: bound,
-                reader: input.reader.clone(),
-            }
-        });
-        assert!(readers.next().is_none(), "extra page reader");
-        page
-    }
 }
 
 impl Resident {
@@ -681,79 +591,6 @@ mod tests {
     }
 
     #[test]
-    fn pages_reuse_only_their_projected_coordinates_and_keep_old_frames_alive() {
-        use crate::Uniform;
-        let grid = [65, 3];
-        let x = DiscreteParam::new([65, 1]);
-        let y = DiscreteParam::new([1, 3]);
-        let camera = [0., 0., 1.].map(Uniform::new);
-        let [dx, dy, scale] = camera.map(Uniform::kernel);
-        let cache = PlaneCache::new(&[
-            (x, Kernel::x().add(&dx).mul(&scale), x.extent()),
-            (y, Kernel::y().add(&dy).mul(&scale), y.extent()),
-        ]);
-        let field = x.nearest().add(&y.nearest());
-        let images = jit_cache::FrameImages::new(None);
-        let program =
-            Manifold::regions_with(&field, [64, 1], [[1, 1]], |k, shape| images.rows(k, shape))
-                .with_cache(&cache);
-        let mut current = PageCache::default();
-        let mut bind = |extent: [u32; 2], z: f32| {
-            let mut fresh = PageCache::default();
-            let mut frames = Vec::new();
-            for j in (0..extent[1]).step_by(3) {
-                for i in (0..extent[0]).step_by(65) {
-                    let values = [i as f32, j as f32, z];
-                    let mut page = fresh.bind(
-                        &current,
-                        PageBinding {
-                            entry: program.clone(),
-                            camera: core::array::from_fn(|k| (camera[k], values[k])),
-                        },
-                        &[],
-                    );
-                    page.extent = [(extent[0] - i).min(grid[0]), (extent[1] - j).min(grid[1])];
-                    page.cover = Some(spans::Cover::Points);
-                    frames.push(page);
-                }
-            }
-            let additional = fresh.active.len();
-            current = fresh;
-            (Manifold::join_pages(extent, grid, frames), additional)
-        };
-        let (one, _) = bind(grid, 1.);
-        let render = |m: &Manifold, z: f32| {
-            let [w, h] = m.extent.map(|v| v as usize);
-            let pitch = w + 5;
-            let mut pixels = alloc::vec![-1.;h*pitch];
-            for start in (0..h).step_by(2).rev() {
-                m.collapse_rows(
-                    PlaneRegion::rows(w, start, 2.min(h - start)),
-                    &mut pixels[start * pitch..],
-                    pitch,
-                );
-            }
-            for (j, row) in pixels.chunks_exact(pitch).enumerate() {
-                for (i, &v) in row[..w].iter().enumerate() {
-                    assert_eq!(v, (i + j + 1) as f32 * z, "pixel {i},{j}");
-                }
-                assert!(row[w..].iter().all(|&v| v == -1.));
-            }
-        };
-        render(&one, 1.);
-        assert_eq!(one.resident_samples(), (68, 68));
-        let (two, allocated) = bind([128, 5], 1.);
-        assert_eq!(allocated, 2, "one extra X and one extra Y projection");
-        assert_eq!(two.resident_samples(), (68, 68));
-        let (later, allocated) = bind([131, 7], 2.);
-        assert_eq!(allocated, 6, "three X projections and three Y projections");
-        assert_eq!(later.resident_samples(), (0, 68));
-        render(&later, 2.);
-        render(&two, 1.);
-        render(&one, 1.);
-    }
-
-    #[test]
     fn resident_planes_coexist_with_frame_arguments_and_survive_rebinding() {
         let grid = [5, 3];
         let [cached, live] = [(); 2].map(|_| DiscreteParam::new(grid));
@@ -990,7 +827,7 @@ mod tests {
         let prior = {
             let a = make(0., Source::Bounded);
             let b = make(-0., Source::Bounded);
-            let c = make(0., Source::Extracted);
+            let c = make(0., Source::Rows);
             let d = make(0., Source::Bounded);
             assert!(!Arc::ptr_eq(&a.0[0].plane, &b.0[0].plane));
             assert!(!Arc::ptr_eq(&a.0[0].plane, &c.0[0].plane));

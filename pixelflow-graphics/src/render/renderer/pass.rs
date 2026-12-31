@@ -3,7 +3,8 @@
 use super::{RenderRequest, RenderResponse};
 use crate::render::Pixel;
 use crate::render::frame::Frame;
-use crate::render::scene::{RenderTarget, Scene, plane_of};
+use crate::render::scene::{Scene, plane_of};
+use core::ops::DerefMut;
 use pixelflow_core::raster::{Bands, PitchedPlane};
 use std::ops::Range;
 use std::ptr::NonNull;
@@ -48,7 +49,7 @@ unsafe impl Send for Words {}
 // SAFETY: as for `Send`.
 unsafe impl Sync for Words {}
 
-impl<P: Pixel, Meta, M: RenderTarget<P>> Pass<P, Meta, M> {
+impl<P: Pixel, Meta, M: DerefMut<Target = [P]>> Pass<P, Meta, M> {
     /// A pass with nothing to draw.
     pub(super) fn idle() -> Self {
         Self {

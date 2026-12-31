@@ -42,7 +42,7 @@ pub(super) use x86_feature;
 macro_rules! __static_tiers {
     (avx2: $avx2:literal, avx512: $avx512:literal, neon: $neon:literal $(,)?) => {
         $crate::__private::aot::LinkedTiers::__from_raw(&[(
-            $crate::linker::IsaTag::Neon,
+            $crate::__private::linker::IsaTag::Neon,
             $crate::__static_text!($neon),
         )])
     };

@@ -37,9 +37,7 @@
   [Bindings](../../../../pixelflow/src/ir/bindings.rs) checks open arguments.
 - Linked surfaces resolve open table declarations to frame argument positions at export.
   The fragment program reads immutable captures followed by the used frame tables in one
-  storage binding. A draw writes only changed snapshots into the latter region. The
-  [surface](../../../../pixelflow-graphics/src/render/contract/archive/surface/browser.rs)
-  retains the last submitted snapshots so restoring an older frame restores its tables.
+  storage binding. A draw writes only changed snapshots into the latter region.
 - `Batch::push` borrows a staged program exclusively and orders inputs by declaration. A sample slice must
   match the declared length. An `Input::Output` must name an earlier dispatch with the declared extent.
   `Batch::collapse` reads back only the final plane. Failed link, render or submission returns a diagnostic.

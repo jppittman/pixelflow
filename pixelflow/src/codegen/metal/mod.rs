@@ -327,13 +327,6 @@ pub struct Program<T = f32> {
     args: crate::ir::Bindings,
 }
 impl Program {
-    /// Compile a real contraction through the unified fold pipeline.
-    pub fn contraction(
-        product: &crate::ir::Contraction<crate::ir::contraction::Real>,
-    ) -> Result<Self, Error> {
-        Self::compile(product.canonical(), product.shape())
-    }
-
     /// Demand one complete plane, keeping its shared storage immutable.
     pub fn into_plane(mut self) -> Result<Plane, Error> {
         self.take_plane()
@@ -361,16 +354,6 @@ impl Program {
 }
 
 impl Program<u32> {
-    /// Compile an exact contraction on integer lattice coordinates.
-    pub fn word_contraction<A: crate::ir::contraction::Algebra>(
-        product: &crate::ir::Contraction<A>,
-    ) -> Result<Self, Error>
-    where
-        A::Output: crate::ir::contraction::WordElement,
-    {
-        Self::words(product.canonical(), product.shape())
-    }
-
     /// Compile a packed GF(2) product with one indexed invocation per output word.
     pub fn packed(
         product: crate::ir::contraction::PackedRows,
@@ -404,15 +387,6 @@ impl Program<u32> {
         match self.pipeline.1 {
             Grid::Frame => None,
             Grid::Runs { tile, .. } => Some(tile),
-        }
-    }
-
-    /// Samples per thread for the selected vertical run, or no run for a frame.
-    #[must_use]
-    pub fn run_height(&self) -> Option<u32> {
-        match self.pipeline.1 {
-            Grid::Frame => None,
-            Grid::Runs { rows, .. } => Some(rows),
         }
     }
 

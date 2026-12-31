@@ -54,6 +54,3 @@ use linux::set_memory_limit;
 use macos::set_memory_limit;
 #[cfg(target_os = "wasi")]
 use web::set_memory_limit;
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod entry;

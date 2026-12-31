@@ -21,36 +21,10 @@
 //! nothing about colour. This is where byte lanes and pixel formats begin.
 
 use pixelflow::Kernel;
-use pixelflow::UniformDecl;
-use pixelflow_core::lattice::materialize::SearchModel;
-use pixelflow_core::{Lattice, Manifold, PlaneRegion, Uniform, UniformBlock};
+use pixelflow_core::{Lattice, Manifold, PlaneRegion, UniformBlock};
 
-use super::contract::surface::Submission;
 use crate::colors::Rgba;
-pub use crate::colors::{ColorCube, color_cube_for};
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
-mod surface {
-    use super::*;
-    /// Compile for the BGRA IOSurface used by the macOS platform driver.
-    pub fn compile_surface(
-        color: &Rgba,
-        extent: [u32; 2],
-    ) -> Result<pixelflow::metal::Program<pixelflow::metal::Surface>, Box<dyn std::error::Error>>
-    {
-        Lattice::new(extent)
-            .on(pixelflow_core::Metal)
-            .compile_surface(&surface_kernel(color))
-    }
-
-    pub(crate) fn surface_kernel(color: &Rgba) -> Kernel {
-        packed_kernel(color, [16, 8, 0, 24])
-    }
-}
-#[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: surface API
-pub use surface::compile_surface;
-#[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: shared BGRA encoder
-pub(super) use surface::surface_kernel;
 /// A colour packed to one `u32` pixel: each leaf's four channels packed to a
 /// byte exactly as `Pixel::from_rgba` does — `(x·255).clamp(0, 255)` then
 /// truncate toward zero — shifted to its byte lane and OR-folded, and each
@@ -73,167 +47,6 @@ pub(super) use surface::surface_kernel;
 #[must_use]
 pub fn packed_kernel(color: &Rgba, shifts: [u32; 4]) -> Kernel {
     color.packed(shifts)
-}
-
-// Positions in the frame's public argument list that the linked code
-// actually consumes. A fixed branch can remove several at once.
-pub(super) struct Variant<P> {
-    pub(super) program: P,
-    pub(super) slots: Vec<usize>,
-}
-
-// The selected residual can read a subset of the arguments its producers need.
-// Keep that mapping separate from each frame's values.
-pub(super) struct Bindings<'a> {
-    pub params: &'a [Uniform],
-    pub slots: &'a [usize],
-    pub values: &'a [f32],
-}
-
-impl Bindings<'_> {
-    pub(super) fn iter(&self) -> impl Iterator<Item = (Uniform, f32)> + '_ {
-        self.slots.iter().map(|&i| (self.params[i], self.values[i]))
-    }
-}
-
-/// At most two compiled programs. Choose the schedule before binding, once
-/// per frame. The general field remains valid for every binding.
-pub(super) struct Schedule<P> {
-    pub(super) general: Variant<P>,
-    pub(super) temporal: Option<(
-        pixelflow_core::lattice::materialize::BindingGuard,
-        Variant<P>,
-    )>,
-}
-
-/// The frame contract and the storage domains supported by this target.
-pub(super) struct FrameRequest<'a> {
-    pub extent: [u32; 2],
-    pub params: &'a [pixelflow_core::Uniform],
-    pub sampling: Option<pixelflow_core::lattice::materialize::Sampling>,
-    pub domains: pixelflow_core::lattice::materialize::Domains,
-    pub policy: Option<&'a SearchModel>,
-}
-
-impl<P> Schedule<P> {
-    pub(super) fn compile(
-        field: &Kernel,
-        FrameRequest {
-            extent,
-            params,
-            sampling,
-            domains,
-            policy,
-        }: FrameRequest<'_>,
-        mut compile: impl FnMut(
-            &Kernel,
-            &pixelflow_core::lattice::manifold::PlaneCache,
-            &pixelflow_core::lattice::materialize::Decisions,
-        ) -> Result<P, Box<dyn std::error::Error>>,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        use pixelflow_core::lattice::materialize::Plan;
-        let original = field;
-        use pixelflow_core::lattice::materialize::{Sampling, platform_frame_model};
-        let frames = match &sampling {
-            Some(Sampling::Fixed(r)) => r.frames,
-            Some(Sampling::Inferred(p)) => p.frames,
-            // A changing argument can select the same exact specialization
-            // more than once even when filtering has not been authorized.
-            None if !params.is_empty() => core::num::NonZeroU32::MAX,
-            None => core::num::NonZeroU32::MIN,
-        };
-        let model = policy.unwrap_or_else(|| platform_frame_model());
-        let frame = model.focused("frame", field.term());
-        let model = frame.as_ref();
-        let ((general, decisions), guarded) = Plan::frame(
-            field,
-            pixelflow_core::lattice::materialize::Frame {
-                extent,
-                varying: params,
-                sampling,
-                frames,
-                model,
-                domains,
-            },
-        )
-        .map_err(|e| format!("frame placement failed {e:?}"))?;
-        let mut build =
-            |kernel: &Kernel, decisions: &pixelflow_core::lattice::materialize::Decisions| {
-                let reads = &kernel.link_signature().expanded.uniforms;
-                let read = reads.iter().chain(decisions.uniforms());
-                pixelflow_core::OpenArguments::none_beyond(read, params)?;
-                let mut slots = Vec::new();
-                for (i, param) in params.iter().enumerate() {
-                    if reads.contains(&param.decl()) {
-                        slots.push(i);
-                    } else if matches!(domains, pixelflow_core::lattice::materialize::Domains::Paged(camera) if camera.contains(&param.identity()))
-                    {
-                        // A projection may use only one axis. These private
-                        // schedule slots never enter the frame-input ABI.
-                        continue;
-                    } else if !original
-                        .link_signature()
-                        .expanded
-                        .uniforms
-                        .contains(&param.decl())
-                    {
-                        return Err(format!("unknown scene input {param:?}").into());
-                    }
-                }
-                let cache = match policy {
-                    Some(_) => decisions.prepare_shared_with_search(),
-                    None => decisions.prepare_shared(),
-                };
-                let program = compile(kernel, &cache, decisions)?;
-                Ok::<_, Box<dyn std::error::Error>>(Variant { program, slots })
-            };
-        let general = build(&general, &decisions)?;
-        let temporal = match guarded {
-            Some((guard, kernel, decisions)) => Some((guard, build(&kernel, &decisions)?)),
-            None => None,
-        };
-        Ok(Self { general, temporal })
-    }
-
-    pub(super) fn guard(&self) -> Option<pixelflow_core::lattice::materialize::BindingGuard> {
-        self.temporal.as_ref().map(|(g, _)| *g)
-    }
-
-    pub(super) fn programs(&self) -> impl Iterator<Item = (&P, &[usize])> {
-        std::iter::once(&self.general)
-            .chain(self.temporal.iter().map(|(_, v)| v))
-            .map(|v| (&v.program, v.slots.as_slice()))
-    }
-
-    /// The program for `values`, and what to bind on it.
-    ///
-    /// # Panics
-    ///
-    /// Panics on a value its input does not take, naming it: here, at the
-    /// caller's `bind`, before a frame is queued or a program locked.
-    pub(super) fn select<'a, const N: usize>(
-        &'a mut self,
-        params: &'a [Uniform; N],
-        values: &'a [f32; N],
-    ) -> (&'a mut P, Bindings<'a>) {
-        for (param, &value) in params.iter().zip(values) {
-            if let Err(refused) = param.identity().admit(value) {
-                panic!("{refused}");
-            }
-        }
-        let variant = match &mut self.temporal {
-            Some((guard, variant)) if guard.matches(values) => variant,
-            _ => &mut self.general,
-        };
-        (
-            &mut variant.program,
-            Bindings {
-                params,
-                slots: &variant.slots,
-                values,
-            },
-        )
-    }
 }
 
 /// The scalar half of [`packed_kernel`]'s pack: one `[0, 1]` RGBA value as
@@ -283,23 +96,10 @@ impl PackedManifold {
     /// JIT's, or a compile failure.
     #[must_use]
     pub fn compile(color: &Rgba, shifts: [u32; 4], extent: [u32; 2]) -> Self {
-        Self::compile_field(&packed_kernel(color, shifts), shifts, extent)
-    }
-
-    /// Compile a previously packed field with its pixel layout.
-    #[must_use]
-    pub fn compile_field(field: &Kernel, shifts: [u32; 4], extent: [u32; 2]) -> Self {
         Self {
             shifts,
-            program: Lattice::new(extent).compile_pixels(field),
+            program: Lattice::new(extent).compile_pixels(&packed_kernel(color, shifts)),
         }
-    }
-
-    /// Supply the selected local producers before taking frame snapshots.
-    #[must_use]
-    pub fn with_cache(mut self, cache: &pixelflow_core::lattice::manifold::PlaneCache) -> Self {
-        self.program = self.program.with_cache(cache);
-        self
     }
 
     /// This program reading `param` from `table` in every frame.
@@ -314,56 +114,10 @@ impl PackedManifold {
         }
     }
 
-    pub(super) fn with_tables(
-        mut self,
-        cache: &pixelflow_core::lattice::manifold::PlaneCache,
-        tables: &pixelflow_core::lattice::materialize::Tables,
-    ) -> Self {
-        self.program = tables.attach(self.program, cache);
-        self
-    }
-
-    pub(super) fn on_lattice(
-        field: &Kernel,
-        lattice: &Lattice,
-        policy: Option<&SearchModel>,
-    ) -> Self {
-        Self {
-            shifts: super::pixel::packed_shifts_of::<super::color::PlatformPixel>("compile_scene"),
-            program: match policy {
-                Some(model) => Manifold::compile_pixel_bands_with_search(
-                    field,
-                    pixelflow_core::lattice::manifold::Bands {
-                        extent: lattice.extent,
-                        rows: Manifold::DEFAULT_BAND_ROWS,
-                    },
-                    model,
-                ),
-                None => Manifold::compile_pixel_bands(
-                    field,
-                    lattice.extent,
-                    Manifold::DEFAULT_BAND_ROWS,
-                ),
-            },
-        }
-    }
-
     /// The byte lanes this program's kernel packs into.
     #[must_use]
     pub fn shifts(&self) -> [u32; 4] {
         self.shifts
-    }
-
-    /// The pixel extents this manifold was compiled for.
-    #[must_use]
-    pub fn extent(&self) -> [u32; 2] {
-        self.program.extent()
-    }
-
-    /// The kernel's arguments, in the order the block holds them.
-    #[must_use]
-    pub fn uniforms(&self) -> &[UniformDecl] {
-        self.program.uniforms()
     }
 
     /// A block with every argument at its default — set what moved through
@@ -389,7 +143,7 @@ impl PackedManifold {
         );
         PackedFrame {
             shifts: self.shifts,
-            frame: self.program.with_inputs(inputs).into(),
+            frame: self.program.with_inputs(inputs),
         }
     }
 
@@ -408,7 +162,7 @@ impl PackedManifold {
     ) -> PackedFrame {
         PackedFrame {
             shifts: self.shifts,
-            frame: self.program.with_inputs(inputs).with_uniforms(block).into(),
+            frame: self.program.with_inputs(inputs).with_uniforms(block),
         }
     }
 }
@@ -417,39 +171,25 @@ impl PackedManifold {
 /// and the values of the arguments it was bound with. Cheap to clone.
 #[derive(Clone)]
 pub struct PackedFrame {
-    pub(crate) frame: Submission,
+    pub(crate) frame: Manifold,
     shifts: [u32; 4],
 }
 
 impl PackedFrame {
-    pub(super) fn from_bound(frame: Submission, shifts: [u32; 4]) -> Self {
+    #[cfg(test)]
+    pub(super) fn from_bound(frame: Manifold, shifts: [u32; 4]) -> Self {
         Self { frame, shifts }
     }
     /// The bound pixel program.
     #[must_use]
     pub fn manifold(&self) -> &Manifold {
-        self.frame.as_ref()
+        &self.frame
     }
 
     /// The byte lanes these words are packed into.
     #[must_use]
     pub fn shifts(&self) -> [u32; 4] {
         self.shifts
-    }
-
-    /// The same compiled program with its arguments taken from `block` — how
-    /// an animated scene stays compiled: the channel kernels read time as a
-    /// [`Uniform`](pixelflow::ir::Uniform), the program is compiled once, and
-    /// each frame writes its timestamp into a block. Baking the time into the
-    /// kernel as a constant would recompile the scene every frame instead.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `block` was laid out for a different program.
-    #[must_use]
-    pub fn with_uniforms(mut self, block: &UniformBlock) -> Self {
-        self.frame = self.manifold().with_uniforms(block).into();
-        self
     }
 
     /// Collapse the pixel rows `y0 .. y0 + rows` at pixel-center coordinates,

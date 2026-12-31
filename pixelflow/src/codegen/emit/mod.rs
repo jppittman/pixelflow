@@ -75,7 +75,6 @@ pub use crate::codegen::pipeline::compile_rows_with_schedule;
 #[cfg(test)]
 use crate::codegen::pipeline::{compile, compile_term};
 pub use call::CallContext;
-pub(crate) use executable::place;
 pub use executable::{CompiledKernel, Page, StaticKernel};
 pub(crate) use traffic::Trips;
 pub use traffic::{EmitTraffic, ScopeTraffic};

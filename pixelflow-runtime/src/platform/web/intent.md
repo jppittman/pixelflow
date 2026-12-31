@@ -29,21 +29,17 @@ callbacks and WASI workers sharing one memory.
   arithmetic lowering and program semantics. Keep browser APIs in the host.
 
 ## Contract
-[RenderTarget](mod.rs) gives a linked `Scene::Packed` submission a chance
-to [present directly](../../../../pixelflow-graphics/src/render/contract/archive/surface/intent.md)
-before requesting its CPU manifold. A missing device uses the same frame's
-SIMD program. CPU packed frames and cell grids check thread count and pixel
-layout. A live `WebGpu` program draws to its surface. [Display](../../display/intent.md) owns request credit and
+[RenderTarget](mod.rs) draws `Scene::WebGpu` submissions to the browser canvas
+surface and renders CPU packed frames and cell grids via SIMD bands.
+[Display](../../display/intent.md) owns request credit and
 generation. [Foldlight](../../../examples/foldlight/web/intent.md) uses the
 ordinary `EngineTroupe` and [scene contract](../../../../pixelflow-graphics/src/render/intent.md).
 
 ## Enforced by
 [Input tests](input.test.mjs), [WASI tests](wasi.test.mjs), [WebGPU host tests](webgpu.test.mjs),
 [browser checks](../../../../scripts/foldlight-tabs.mjs) and [offline audio](../../../examples/foldlight/web/verify.js)
-exercise distinct host boundaries. [Build packaging](build.sh) targets threaded WASI.
-  [The Bazel rule](../../../../bazel/app.bzl) compiles the threaded cdylib and
-  pairs the matching host with its [compressed payload](package.sh). The caller
-  owns publication and locking.
+exercise distinct host boundaries. [Build packaging](build.sh) targets threaded WASI. The caller
+owns publication and locking.
 
 ## Behind
 As of 2026-12-22 surface geometry is fixed at launch. `createWebGpuBridge`

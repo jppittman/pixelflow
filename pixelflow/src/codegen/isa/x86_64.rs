@@ -101,9 +101,12 @@ pub(super) fn widest() -> Result<Isa, &'static str> {
 macro_rules! __static_tiers {
     (avx2: $avx2:literal, avx512: $avx512:literal, neon: $neon:literal $(,)?) => {
         $crate::__private::aot::LinkedTiers::__from_raw(&[
-            ($crate::linker::IsaTag::Avx2, $crate::__static_text!($avx2)),
             (
-                $crate::linker::IsaTag::Avx512,
+                $crate::__private::linker::IsaTag::Avx2,
+                $crate::__static_text!($avx2),
+            ),
+            (
+                $crate::__private::linker::IsaTag::Avx512,
                 $crate::__static_text!($avx512),
             ),
         ])

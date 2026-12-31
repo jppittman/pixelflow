@@ -7,18 +7,6 @@ use crate::codegen::{
 use crate::ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
 use std::{ffi::CStr, sync::Arc};
 
-/// Fixed-shape platform cost vector for WebGPU (WGSL).
-#[must_use]
-pub fn cost_vector() -> &'static crate::ir::PlatformCostVector {
-    crate::codegen::wgsl::cost_vector()
-}
-
-/// Cost model for WebGPU (WGSL).
-#[must_use]
-pub fn cost_model() -> &'static crate::search::egraph::CostModel {
-    crate::codegen::wgsl_compute::cost_model()
-}
-
 type Error = Box<dyn std::error::Error>;
 
 const KIND_SURFACE: u32 = 0;
@@ -26,9 +14,6 @@ const KIND_COMPUTE_REAL: u32 = 1;
 const KIND_COMPUTE_WORD: u32 = 2;
 const KIND_ARGS_STORAGE: u32 = 1 << 8;
 const DIAGNOSTIC_BYTES: usize = 4096;
-// A surface archive indexes either the immutable scene dictionary or the
-// caller's frame arguments. The host layout puts the immutable prefix first.
-const FRAME_SLOT: u32 = 1 << 31;
 
 #[link(wasm_import_module = "webgpu")]
 unsafe extern "C" {
@@ -110,34 +95,13 @@ pub(crate) fn device_caps() -> Result<WgslCaps, Error> {
 
 /// WebGPU canvas presentation target owned by the browser platform driver.
 #[derive(Debug, Default)]
-pub struct Surface {
-    readback: Option<Vec<u8>>,
-}
+pub struct Surface;
 
 impl Surface {
     /// Create a presentation-only canvas surface.
     #[must_use]
     pub fn new() -> Self {
-        Self { readback: None }
-    }
-
-    /// Create a canvas surface that captures RGBA readback bytes for parity tests.
-    #[must_use]
-    pub fn with_readback(extent: [u32; 2]) -> Self {
-        let len = usize::try_from(extent[0])
-            .ok()
-            .and_then(|w| w.checked_mul(usize::try_from(extent[1]).ok()?))
-            .and_then(|px| px.checked_mul(4))
-            .expect("WebGPU readback surface overflow");
-        Self {
-            readback: Some(vec![0; len]),
-        }
-    }
-
-    /// Read back the most recently rendered RGBA pixels when readback is enabled.
-    #[must_use]
-    pub fn pixels(&self) -> Option<&[u8]> {
-        self.readback.as_deref()
+        Self
     }
 }
 
@@ -247,120 +211,16 @@ impl Backend for WebGpuCompiler<'_> {
     }
 }
 
-/// Frame tables share a single storage binding with the constant tables.
-/// The shader orders the reads, while each slot names the caller's input.
-#[derive(Default)]
-struct FrameTables {
-    slots: Vec<(u32, u32)>,
-    words: u32,
-}
-
-impl FrameTables {
-    fn push(&mut self, index: u32, words: u32) -> Result<(), Error> {
-        if index >= FRAME_SLOT || words == 0 {
-            return Err("invalid WebGPU frame table".into());
-        }
-        self.words = self
-            .words
-            .checked_add(words)
-            .filter(|&n| n <= u32::MAX / 4)
-            .ok_or("WebGPU frame table overflow")?;
-        self.slots.push((index, words));
-        Ok(())
-    }
-
-    fn updates(&self, inputs: &[Option<&[f32]>]) -> Result<Vec<[u32; 3]>, Error> {
-        let mut offset = 0;
-        let mut updates = Vec::new();
-        for &(slot, words) in &self.slots {
-            let input = inputs
-                .get(slot as usize)
-                .ok_or("missing WebGPU frame table")?;
-            if let Some(data) = input {
-                if data.len() != words as usize {
-                    return Err("invalid WebGPU frame table length".into());
-                }
-                updates.push([offset, data.as_ptr() as u32, words]);
-            }
-            offset += words;
-        }
-        Ok(updates)
-    }
-}
-
 /// Device-independent result of a WebGPU compilation.
-pub struct Shader {
+struct Shader {
     kind: u32,
     source: String,
     tables: Vec<Arc<[f32]>>,
-    frame: FrameTables,
     planes: usize,
     workgroups: [u32; 2],
 }
 
 impl Shader {
-    /// Prepare a portable surface without requesting a device.
-    pub fn surface(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
-        Self::surface_with_inputs(kernel, extent, |_| None)
-    }
-
-    /// Resolve open buffer identities to stable positions in the frame's
-    /// argument list. Unused positions require no storage or upload.
-    pub fn surface_with_inputs(
-        kernel: &Kernel,
-        extent: [u32; 2],
-        mut position: impl FnMut(&BufferDecl) -> Option<usize>,
-    ) -> Result<Self, Error> {
-        let mut slots = Vec::new();
-        let mut shader = Compilation {
-            shape: LatticeShape::new(extent),
-            target: Target::Surface,
-            caps: WgslCaps::default(),
-        }
-        .prepare(kernel, Some(&mut slots))?;
-        for decl in slots {
-            let index =
-                position(&decl).ok_or_else(|| format!("missing WebGPU input {:?}", decl.id))?;
-            shader
-                .frame
-                .push(u32::try_from(index)?, decl.width * decl.height)?;
-        }
-        Ok(shader)
-    }
-
-    /// Write the device program and record its slots in the scene dictionary.
-    /// The device buffer is assembled in shader order only at installation.
-    pub fn write(
-        &self,
-        mut output: impl std::io::Write,
-        mut intern: impl FnMut(&[f32]) -> usize,
-    ) -> std::io::Result<()> {
-        output.write_all(&self.kind.to_le_bytes())?;
-        output.write_all(
-            &u32::try_from(self.source.len())
-                .map_err(std::io::Error::other)?
-                .to_le_bytes(),
-        )?;
-        output.write_all(self.source.as_bytes())?;
-        for table in &self.tables {
-            let index = u32::try_from(intern(table)).map_err(std::io::Error::other)?;
-            if index >= FRAME_SLOT {
-                return Err(std::io::Error::other("surface dictionary too large"));
-            }
-            output.write_all(&index.to_le_bytes())?;
-            output.write_all(
-                &u32::try_from(table.len())
-                    .map_err(std::io::Error::other)?
-                    .to_le_bytes(),
-            )?;
-        }
-        for &(index, words) in &self.frame.slots {
-            output.write_all(&(FRAME_SLOT | index).to_le_bytes())?;
-            output.write_all(&words.to_le_bytes())?;
-        }
-        Ok(())
-    }
-
     fn install(&self) -> Result<u32, Error> {
         let Self {
             kind,
@@ -383,7 +243,7 @@ impl Shader {
                 *planes,
                 message.as_mut_ptr(),
                 message.len(),
-                self.frame.words,
+                0,
             )
         };
         if handle == 0 {
@@ -401,7 +261,6 @@ pub struct Program<T = f32> {
     workgroups: [u32; 2],
     identities: Vec<crate::ir::arena::UniformIdentity>,
     args: crate::ir::Bindings,
-    frame: FrameTables,
     out: Vec<T>,
 }
 
@@ -419,13 +278,6 @@ impl<T> Drop for Program<T> {
 }
 
 impl Program {
-    /// Compile a real contraction through the unified fold pipeline.
-    pub fn contraction(
-        product: &crate::ir::Contraction<crate::ir::contraction::Real>,
-    ) -> Result<Self, Error> {
-        Self::compile(product.canonical(), product.shape())
-    }
-
     /// Compile a real-valued compute kernel over index coordinates.
     pub fn compile(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         Self::build(kernel, shape, Target::Compute(ComputeKind::RealIndices))
@@ -442,29 +294,6 @@ impl Program {
 }
 
 impl Program<u32> {
-    /// Compile an exact contraction on integer lattice coordinates.
-    pub fn word_contraction<A: crate::ir::contraction::Algebra>(
-        product: &crate::ir::Contraction<A>,
-    ) -> Result<Self, Error>
-    where
-        A::Output: crate::ir::contraction::WordElement,
-    {
-        Self::words(product.canonical(), product.shape())
-    }
-
-    /// Compile a packed GF(2) product with one indexed invocation per output word.
-    pub fn packed(
-        product: crate::ir::contraction::PackedRows,
-        inputs: [&[u32]; 2],
-    ) -> Result<Self, Error> {
-        let kernel = crate::codegen::packed::bound_kernel(product, inputs)?;
-        Self::words(&kernel, product.shape())
-    }
-
-    fn words(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
-        Self::build(kernel, shape, Target::Compute(ComputeKind::WordIndices))
-    }
-
     /// Compile a packed-word compute kernel sampled at pixel centers.
     pub fn pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         Self::build(kernel, shape, Target::Compute(ComputeKind::WordPixels))
@@ -472,98 +301,17 @@ impl Program<u32> {
 }
 
 impl Program<Surface> {
-    /// Install a portable surface once. Its viewport is a draw-time property.
-    /// A valid surface without a browser device returns `Ok(None)`.
-    ///
-    /// # Errors
-    /// Reports corrupt surface data, device setup and pipeline installation failures.
-    pub fn resident(
-        data: &[u8],
-        params: &[crate::ir::Uniform],
-        captures: &[Arc<[f32]>],
-    ) -> Result<Option<Self>, Error> {
-        let (header, body) = data.split_at_checked(8).ok_or("missing surface header")?;
-        let kind = u32::from_le_bytes(header[..4].try_into()?);
-        let len = u32::from_le_bytes(header[4..].try_into()?) as usize;
-        let (source, tables) = body
-            .split_at_checked(len)
-            .ok_or("truncated surface source")?;
-        let (slots, tail) = tables.as_chunks::<8>();
-        if kind & !KIND_ARGS_STORAGE != KIND_SURFACE || !tail.is_empty() {
-            return Err("invalid surface image".into());
-        }
-        let mut tables = Vec::with_capacity(slots.len());
-        let mut frame = FrameTables::default();
-        for slot in slots {
-            let index = u32::from_le_bytes(slot[..4].try_into()?);
-            let len = u32::from_le_bytes(slot[4..].try_into()?);
-            if index & FRAME_SLOT != 0 {
-                frame.push(index & !FRAME_SLOT, len)?;
-                continue;
-            }
-            let table = captures
-                .get(index as usize)
-                .filter(|t| t.len() == len as usize && frame.slots.is_empty())
-                .ok_or("invalid surface capture")?;
-            tables.push(Arc::clone(table));
-        }
-        let source = std::str::from_utf8(source)?;
-        if device_words()?.is_none() {
-            return Ok(None);
-        }
-        let shader = Shader {
-            kind,
-            source: source.to_owned(),
-            tables,
-            frame,
-            planes: 0,
-            workgroups: [0, 0],
-        };
-        let decls: Vec<_> = params.iter().map(|p| p.decl()).collect();
-        Ok(Some(Self {
-            output: std::marker::PhantomData,
-            handle: shader.install()?,
-            frame: shader.frame,
-            extent: [0, 0],
-            workgroups: [0, 0],
-            identities: decls.iter().map(|d| d.id).collect(),
-            args: crate::ir::Bindings::new(&decls),
-            out: Vec::new(),
-        }))
-    }
-
-    /// Set the drawable extent of a fullscreen fragment program.
-    pub fn resize(&mut self, extent: [u32; 2]) {
-        self.extent = extent;
-    }
-
     /// Compile an RGBA fragment shader for direct canvas presentation.
     pub fn rgba(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
         Self::build(kernel, LatticeShape::new(extent), Target::Surface)
     }
 
     /// Draw the compiled scene onto the browser WebGPU canvas surface.
-    pub fn render(&mut self, target: &mut Surface) -> Result<(), Error> {
-        self.render_with_inputs(target, &[])
-    }
-
-    /// Draw after updating the supplied frame arguments. Omitted snapshots
-    /// (`None`) keep their previous contents in the resident device table.
-    pub fn render_with_inputs(
-        &mut self,
-        target: &mut Surface,
-        inputs: &[Option<&[f32]>],
-    ) -> Result<(), Error> {
-        let updates = self.frame.updates(inputs)?;
+    pub fn render(&mut self, _target: &mut Surface) -> Result<(), Error> {
         let [w, h] = self.extent;
-        let (ptr, len) = match target.readback.as_mut() {
-            Some(buf) => (buf.as_mut_ptr(), buf.len()),
-            None => (std::ptr::null_mut(), 0),
-        };
         let mut message = [0u8; DIAGNOSTIC_BYTES];
         let args = self.args.values()?;
-        // SAFETY: the update descriptors and their sample slices, args and
-        // optional readback buffer are borrowed for the synchronous call.
+        // SAFETY: args and message are borrowed for the synchronous call.
         let ok = unsafe {
             pf_wg_render_v2(
                 self.handle,
@@ -571,12 +319,12 @@ impl Program<Surface> {
                 h,
                 args.as_ptr(),
                 args.len(),
-                ptr,
-                len,
+                std::ptr::null_mut(),
+                0,
                 message.as_mut_ptr(),
                 message.len(),
-                updates.as_ptr(),
-                updates.len(),
+                std::ptr::null(),
+                0,
             )
         };
         if !ok {
@@ -768,7 +516,6 @@ impl<T> Program<T> {
             handle,
             extent: shape.extent(),
             workgroups: shader.workgroups,
-            frame: shader.frame,
             identities: plan.uniforms.iter().map(|u| u.id).collect(),
             args: crate::ir::Bindings::new(&plan.uniforms),
             out: Vec::new(),
@@ -874,7 +621,6 @@ impl Compilation {
             kind,
             source,
             tables: captures,
-            frame: FrameTables::default(),
             planes: planes.len(),
             workgroups,
         })

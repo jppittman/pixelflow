@@ -340,10 +340,9 @@ kernel! {
   kernel argument's uniforms in parameter order).
 - `Args` and a block exist on the scalar path (`Lattice::compile`) and on
   the packed compiles. `write_into` refuses a block whose program declares
-  any uniform other than the entry's own. `SceneLattice::compile_scene` binds by `Uniform`
-  handle instead and cannot see an entry's own uniforms: one left unlisted
-  keeps its default on every frame, silently. For a colour scene pass host
-  `Uniform`s in as `impl Fn` or field-function parameters.
+  any uniform other than the entry's own. For a colour scene pass host
+  `Uniform`s in as `impl Fn` or field-function parameters and bind them on
+  the program's `UniformBlock`.
 
 ---
 

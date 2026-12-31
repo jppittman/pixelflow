@@ -1,8 +1,7 @@
 //! A compiled field is valid at arbitrary origins. A finite table is valid
 //! only on its proven domain. Carry that distinction through collapse.
-use super::archive::{Archive, Loader};
 use super::std::{self, sync::OnceLock};
-use super::{Arc, Directory, Kernel, Manifold, PlaneRegion, ProgramLayout};
+use super::{Arc, Directory, Kernel, Manifold, PlaneRegion};
 use crate::lattice::materialize::{Domains, Frame, Plan, Tables, platform_frame_model};
 use crate::{DiscreteManifold, IndexRange, Lattice, Uniform};
 use alloc::vec::Vec;
@@ -59,16 +58,6 @@ impl Indexed {
             args,
         }
     }
-
-    // Each linked family owns its snapshots. Producer keys contain only
-    // scalar arguments, so pixel centers and ordinals need distinct owners.
-    fn share_outputs(mut self) -> Self {
-        let mut pixels = self.tables.clone();
-        self.tables.share_outputs();
-        pixels.share_outputs();
-        self.pixel_tables = Some(pixels);
-        self
-    }
 }
 
 impl Schedule {
@@ -116,37 +105,6 @@ impl Manifold {
             };
         }
         self
-    }
-
-    // Keep direct rows for arbitrary origins. The index plan uses the
-    // expanded direct slot order rather than the sample family's argument order.
-    pub(super) fn store_sample(&self, params: &[Uniform], w: &mut Archive) {
-        let indexed = match self.schedule() {
-            Some(Schedule::Indexed { plan, .. }) => Some(plan),
-            _ => None,
-        };
-        w.word(indexed.is_some().into());
-        self.program_layout(params, &[]).store(self, w);
-        if let Some(plan) = indexed {
-            let slots: Vec<_> = self.codes.source.kernel().linked_uniforms().collect();
-            plan.tables.store(&plan.residual, &slots, w);
-        }
-    }
-
-    pub(super) fn load_sample(r: &mut Loader<'_>, params: &[Uniform]) -> Self {
-        match r.word() {
-            0 => return ProgramLayout::load(r, params, &[]),
-            1 => (),
-            tag => panic!("invalid sample schedule {tag}"),
-        }
-        let mut slots = Vec::new();
-        let direct = r.load_program(params, &[], |u| slots.push(u));
-        // SAFETY: store_sample follows the tagged direct layout with exactly
-        // one Tables record using the direct layout's expanded slots.
-        let (residual, tables) = unsafe { Tables::load(r, &slots) };
-        assert_eq!(direct.extent, residual.extent, "sample residual extent");
-        let plan = Indexed::new(tables, residual, &slots).share_outputs();
-        direct.with_schedule(Some(Schedule::indexed(Arc::new(plan))))
     }
 
     fn schedule(&self) -> Option<&Schedule> {
@@ -313,120 +271,6 @@ mod tests {
             let y = (p / 32) as f32;
             let want = (0..8).map(|i| (x + i as f32) * (y - i as f32)).sum::<f32>();
             assert_eq!(got, want);
-        }
-    }
-
-    #[test]
-    fn linked_samples_refresh_only_the_changed_fold_factor() {
-        use crate::lattice::{backend::sample_centers, manifold::archive::Samples};
-        use alloc::vec;
-
-        let shape = [64, 32];
-        let grid = Lattice::new(shape);
-        let phase = Uniform::new(0.);
-        let bias = Uniform::new(1.);
-        let fixed = Uniform::new(1.);
-        let wave = |v: Kernel| v.sin().sin().sin();
-        let field = Kernel::sum_over(8, |i| {
-            let x = Kernel::x().add(&phase.kernel()).sub(i);
-            let y = Kernel::y().sub(&fixed.kernel()).sub(i);
-            wave(x).mul(&wave(y))
-        })
-        .add(&bias.kernel());
-
-        // Match resident rows by bytes and table count. Recompiling with
-        // another search policy can select a different instruction sequence.
-        let native = Manifold::compile_regions(&sample_centers(&field), shape, []);
-        let Some(Schedule::Indexed { plan, .. }) = native.schedule() else {
-            panic!("missing sample schedule");
-        };
-        assert_eq!(plan.tables.size(), (2, 8 * (64 + 32)));
-        let mut archive = Archive::default();
-        archive.samples(
-            &grid,
-            Samples {
-                fields: [field],
-                params: vec![bias, Uniform::new(0.), phase],
-                inputs: vec![],
-                assets: vec![],
-            },
-        );
-        let data = archive.take_layout();
-        let (bytes, text) = archive.finish();
-        assert!(Loader::tables(&bytes).is_empty());
-        let entry = |i: usize, n: usize| {
-            let entries = [&native, &plan.residual]
-                .into_iter()
-                .chain(plan.tables.producer_programs());
-            for program in entries {
-                if n != program.codes.slots.len() {
-                    continue;
-                }
-                for (_, code) in &program.codes.resident {
-                    if code.as_bytes() == text[i] {
-                        return Arc::clone(code);
-                    }
-                }
-            }
-            panic!("missing sample entry {i}");
-        };
-        let offset = Uniform::new(0.);
-        let shift = Uniform::new(1.);
-        // SAFETY: the resolver checks the row bytes and the table ABI.
-        let [pass] = unsafe { Loader::resident_rows(&data, &entry) }
-            .samples(&[shift, Uniform::new(0.), offset], &|_| {
-                panic!("unexpected asset")
-            });
-        let bind = |p: &Manifold, x, b, value| {
-            let mut block = p.block();
-            block.set(x, value).unwrap();
-            block.set(b, 3.).unwrap();
-            p.with_uniforms(&block)
-        };
-        let first = bind(&pass, offset, shift, 0.25);
-        let next = bind(&pass, offset, shift, 1.5);
-        let ordinal = PlaneRegion::ordinal(64, 32);
-        let pixels = PlaneRegion::rows(64, 0, 32);
-        let owners = |p: &Manifold, region| {
-            let residual = p.projected_on(region).expect("lost sample projection");
-            let Directory::Inline { owners, .. } = &residual.directory else {
-                panic!("expected two projected tables");
-            };
-            let owner = |n| {
-                owners
-                    .iter()
-                    .flatten()
-                    .find(|v| v.len() == n)
-                    .unwrap()
-                    .clone()
-            };
-            (owner(8 * 64), owner(8 * 32))
-        };
-        let (x, y) = owners(&first, ordinal);
-        let (px, py) = owners(&first, pixels);
-        assert!(!Arc::ptr_eq(&x, &px) && !Arc::ptr_eq(&y, &py));
-        let (x2, y2) = owners(&next, ordinal);
-        let (px2, py2) = owners(&next, pixels);
-        assert!(!Arc::ptr_eq(&x, &x2) && Arc::ptr_eq(&y, &y2));
-        assert!(!Arc::ptr_eq(&px, &px2) && Arc::ptr_eq(&py, &py2));
-        for (bound, value) in [(&next, 1.5), (&first, 0.25)] {
-            let reference = bind(&native, phase, bias, value);
-            assert_eq!(
-                grid.collapse(bound).buffer(),
-                grid.collapse(&reference).buffer()
-            );
-            let mut out = vec![0.; 64 * 32];
-            bound.collapse_rows(pixels, &mut out, 64);
-            for (at, got) in out.into_iter().enumerate() {
-                let x = (at % 64) as f32 + 1. + value;
-                let y = (at / 64) as f32;
-                let wave = |v: f32| v.sin().sin().sin();
-                let expected = (0..8)
-                    .map(|i| wave(x - i as f32) * wave(y - i as f32))
-                    .sum::<f32>()
-                    + 3.;
-                assert!((got - expected).abs() < 0.001, "{got} vs {expected}");
-            }
         }
     }
 

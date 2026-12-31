@@ -19,8 +19,6 @@
 //! assert_eq!(&frame.as_bytes()[..4], &[255, 186, 104, 255]);
 //! ```
 //!
-//! For repeated scenes, [`render::scene::SceneLattice`] plans reusable
-//! static fields and [`render::scene::SceneProgram`] binds frame inputs.
 //! The [renderer](render::renderer) shares a frame among several threads. On macOS
 //! the `metal` feature also supports a BGRA surface through the runtime.
 //!
@@ -74,6 +72,4 @@ pub use components::*;
 pub mod render;
 
 // Re-export render
-pub use render::color::{
-    AttrFlags, Bgra8, Color, NamedColor, Pixel, PlatformPixel, Rgba8, WebPixel, X11Pixel,
-};
+pub use render::color::{AttrFlags, Bgra8, Color, NamedColor, Pixel, PlatformPixel, Rgba8};

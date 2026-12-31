@@ -143,6 +143,10 @@ pub struct Cpu;
 mod backend;
 mod record;
 pub use record::{Record, RecordField, RecordKernel, RecordTable};
+#[cfg(not(feature = "pipeline"))]
+pub(crate) mod materialize;
+#[cfg(feature = "pipeline")]
+#[doc(hidden)]
 pub mod materialize;
 pub mod quotient;
 #[cfg(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32"))]

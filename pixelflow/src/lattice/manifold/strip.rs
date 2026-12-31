@@ -126,7 +126,6 @@ mod tests {
             Vec::new(),
         );
         let codes = Arc::get_mut(&mut plane.codes).unwrap();
-        codes.source = SourceProgram::Linked(Vec::new());
         codes.strip = Some(strip);
         let pitch = 1024 + 13;
         let mut out = alloc::vec![u32::MAX; pitch * 2];
