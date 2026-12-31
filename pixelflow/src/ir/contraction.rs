@@ -62,6 +62,21 @@ pub trait Algebra: sealed::Sealed {
     type Output: Element;
     const SUM: Monoid;
     fn product(a: Self::Left, b: Self::Right) -> Self::Output;
+    /// Fold `⊕_{k ∈ 0..extent} (left(k) ⊗ right(k))` into a [`Kernel`].
+    ///
+    /// Defaults to `Kernel::over(Self::SUM, ...)` for monoidal semirings;
+    /// dot-product algebras override this to accumulate directly into the
+    /// hardware dot-product accumulator (`IDot`/`UDot`/`UIDot`) without a
+    /// redundant wrapping addition.
+    fn fold_over(
+        extent: u32,
+        left: impl FnOnce(&Kernel) -> Self::Left,
+        right: impl FnOnce(&Kernel) -> Self::Right,
+    ) -> Kernel {
+        Kernel::over(Self::SUM, 0..extent, |k| {
+            Self::product(left(k), right(k)).encode()
+        })
+    }
 }
 
 macro_rules! algebra {
@@ -121,19 +136,34 @@ algebra!(
     BitMatrix::or_of_ands
 );
 
-fn idot_term(a: &Bits, b: &Bits) -> Int {
-    a.idot(b, &Int::constant(0))
-}
-fn udot_term(a: &Bits, b: &Bits) -> Int {
-    a.udot(b, &Int::constant(0))
-}
-fn uidot_term(a: &Bits, b: &Bits) -> Int {
-    a.uidot(b, &Int::constant(0))
+macro_rules! dot_algebra {
+    ($name:ty, $dot:ident) => {
+        impl sealed::Sealed for $name {}
+        impl Algebra for $name {
+            type Left = Bits;
+            type Right = Bits;
+            type Output = Int;
+            const SUM: Monoid = Monoid::ISUM;
+            fn product(a: Bits, b: Bits) -> Int {
+                a.$dot(&b, &Int::constant(0))
+            }
+            fn fold_over(
+                extent: u32,
+                left: impl FnOnce(&Kernel) -> Bits,
+                right: impl FnOnce(&Kernel) -> Bits,
+            ) -> Kernel {
+                let zero = Int::constant(0).encode();
+                Kernel::fold_over(&zero, 0..extent, |k, acc| {
+                    left(k).$dot(&right(k), &Int::decode(acc.clone())).encode()
+                })
+            }
+        }
+    };
 }
 
-algebra!(DotSigned, Bits, Bits, Int, ISUM, idot_term);
-algebra!(DotUnsigned, Bits, Bits, Int, ISUM, udot_term);
-algebra!(DotUnsignedSigned, Bits, Bits, Int, ISUM, uidot_term);
+dot_algebra!(DotSigned, idot);
+dot_algebra!(DotUnsigned, udot);
+dot_algebra!(DotUnsignedSigned, uidot);
 
 /// Generic inner product over any [`Algebra`] (semiring):
 /// `⊕_{k ∈ 0..extent} (left(k) ⊗ right(k))`.
@@ -148,10 +178,7 @@ pub fn inner_product<A: Algebra>(
     left: impl FnOnce(&Kernel) -> A::Left,
     right: impl FnOnce(&Kernel) -> A::Right,
 ) -> A::Output {
-    let folded = Kernel::over(A::SUM, 0..extent, |k| {
-        A::product(left(k), right(k)).encode()
-    });
-    A::Output::decode(folded)
+    A::Output::decode(A::fold_over(extent, left, right))
 }
 
 /// Output lattice and the number of shared indices.
@@ -219,7 +246,7 @@ impl<A: Algebra> Contraction<A> {
             let zero = arena.push_lit(A::SUM.identity());
             Kernel::from_parts(arena, zero)
         } else {
-            Kernel::over(A::SUM, 0..inner, |k| A::product(left(k), right(k)).encode())
+            A::fold_over(inner, left, right)
         };
         Self {
             kernel,
