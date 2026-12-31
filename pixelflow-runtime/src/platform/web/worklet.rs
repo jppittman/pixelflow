@@ -1,6 +1,6 @@
 //! Device adapter for AudioWorkletProcessors on the shared WASI heap.
-use super::super::{AudioTarget, BLOCK_SAMPLES, NotANumber, timeline::Moment};
 use crate::api::public::WindowId;
+use crate::audio::{AudioTarget, BLOCK_SAMPLES, NotANumber, timeline::Moment};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 

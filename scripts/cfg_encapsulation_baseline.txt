@@ -27,7 +27,6 @@ pixelflow-graphics/src/fonts/loader.rs	#[cfg(windows)]	unsafe impl Send for Mmap
 pixelflow-graphics/src/fonts/loader.rs	#[cfg(windows)]	unsafe impl Sync for MmapInner {}
 pixelflow-graphics/src/render/color.rs	#[cfg(any(target_os = "linux", target_os = "macos"))]	pub type PlatformPixel = Bgra8;
 pixelflow-graphics/src/render/color.rs	#[cfg(not(any(target_os = "macos", target_os = "linux")))]	pub type PlatformPixel = Rgba8;
-pixelflow-runtime/src/platform/waker.rs	#[cfg(all(target_os = "macos", not(use_cocoa_display)))]	pub(crate) fn consume_wake_token() {}
 pixelflow/src/codegen/emit/executable.rs	#[cfg(any(target_os = "linux", target_os = "macos"))]	type NativeCodePage = unix::UnixCodePage;
 pixelflow/src/codegen/emit/executable.rs	#[cfg(target_arch = "aarch64")]	{
 pixelflow/src/codegen/emit/executable.rs	#[cfg(target_arch = "x86_64")]	{

@@ -17,7 +17,7 @@ use crate::display::messages::{DisplayData, DisplayEvent, DisplayMgmt, Surface, 
 use crate::display::ops::{DriverEmit, DriverOut, PlatformOps};
 use crate::display::window_keeper::{Presented, WindowKeeper};
 use crate::platform::linux::memory::{MemoryKind, X11Memory};
-use crate::platform::waker::X11Waker;
+use crate::platform::linux::waker::X11Waker;
 use actor_scheduler::SystemStatus;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};

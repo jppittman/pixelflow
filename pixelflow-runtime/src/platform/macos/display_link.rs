@@ -2,10 +2,11 @@
 //! A refresh supplies timing and wakes the pump to reclaim displaced surfaces.
 //! Standalone presentation probes only need wakeups while surfaces are held.
 
+use super::waker::CocoaWaker;
 use crate::platform::macos::cocoa;
 use crate::platform::macos::platform::PUMP_MODE;
 use crate::platform::macos::sys::{self, BOOL, Id, NO, YES};
-use crate::platform::waker::{CocoaWaker, EventLoopWaker};
+use crate::platform::waker::EventLoopWaker;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 

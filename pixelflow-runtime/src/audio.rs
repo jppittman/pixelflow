@@ -45,7 +45,7 @@ use std::time::Instant;
 use timeline::{Clock, Moment};
 
 /// The longest run of samples one call of the kernel fills.
-const BLOCK_SAMPLES: usize = 256;
+pub(crate) const BLOCK_SAMPLES: usize = 256;
 
 /// A mono signal and the starts it reads. Any number of sinks may sample it.
 #[derive(Clone)]
@@ -239,7 +239,7 @@ impl Player {
 
 /// One sink's compiled view of a scene, pulled by a device or offline.
 pub struct AudioTarget {
-    signal: Manifold,
+    pub(crate) signal: Manifold,
     arguments: UniformBlock,
     players: Vec<Player>,
     sampled: Vec<sampled::Receiver>,
