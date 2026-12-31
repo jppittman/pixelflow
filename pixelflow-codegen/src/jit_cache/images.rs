@@ -199,7 +199,7 @@ impl<'m> FrameImages<'m> {
                 Stage::Rows => &e.rows,
                 Stage::Extracted => &e.extracted,
             };
-            slot.0.lock().expect("poisoned row slot").clone()
+            slot.0.get().cloned()
         });
         let scope = match stage {
             Stage::Rows => "row",
@@ -260,11 +260,7 @@ impl<'m> FrameImages<'m> {
             };
             let code = if global {
                 let owner = lookup(k, shape).kernel;
-                owner.rows.get(|| {
-                    let code = build()?;
-                    owner.record(&code);
-                    Ok(code)
-                })?
+                owner.rows.get(build)?
             } else {
                 build()?
             };
@@ -301,9 +297,7 @@ impl<'m> FrameImages<'m> {
     ) -> Result<Linked<Option<Arc<PixelTile>>>, CompileError> {
         let key = plan(k, shape).key;
         let slot = cache().entries.get(&key).map(|e| Arc::clone(&e.entry));
-        let image = slot
-            .and_then(|e| e.pixels.0.lock().expect("poisoned pixel slot").clone())
-            .flatten();
+        let image = slot.and_then(|e| e.pixels.0.get().cloned()).flatten();
         let model = self.model().focused("tile", k.term());
         if let Some(tile) = image {
             let offer = Image {

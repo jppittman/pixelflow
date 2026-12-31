@@ -52,7 +52,7 @@
   requested width. [Native rows](../pixelflow-codegen/src/pipeline.rs) and [AOT](../pixelflow-codegen/src/aot.rs)
   supply the traversal constraints.
 - `saturation_cache_stats` reports a structure and policy cache with default limits of 256 keys and
-  a soft 24 MiB. A hit still requires selection and restoring current bindings. Compiled code has a
+  a soft 24 MiB. Threads that reach a new structure together each saturate it, and the first graph is kept. A hit still requires selection and restoring current bindings. Compiled code has a
   [separate cache](../pixelflow-codegen/src/jit_cache.rs).
 
 ## Enforced by

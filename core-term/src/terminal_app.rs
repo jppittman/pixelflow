@@ -137,8 +137,8 @@ pub struct TerminalApp {
     /// The slot of each character in the coverage table the scene samples.
     atlas: GlyphAtlas,
     /// Monotonic counter incremented whenever `atlas` is rebuilt (font size or
-    /// display density change). `GlyphAtlas::grow` preserves existing slot
-    /// coordinates and therefore does not bump this generation.
+    /// display density change). An atlas that grows keeps the coordinates of
+    /// its slots, so growth does not bump this generation.
     atlas_generation: u64,
     /// Persistent packed cell buffer patched in place for dirty rows via
     /// copy-on-write (`Arc::make_mut`).
@@ -179,8 +179,8 @@ pub struct TerminalApp {
 
 /// Persistent packed cell buffer reused across incremental frames via
 /// copy-on-write (`Arc::make_mut`). Valid while the grid dimensions and
-/// atlas generation match; `GlyphAtlas::grow` keeps existing slot origins
-/// valid and does not invalidate it.
+/// atlas generation match. An atlas that grows keeps the origins of its
+/// slots, so growth does not invalidate it.
 struct CachedCellBuffer {
     cells: Arc<Vec<f32>>,
     cols: usize,

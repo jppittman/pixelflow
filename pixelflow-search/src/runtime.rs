@@ -95,6 +95,8 @@
 //! **One saturation per structure.** A unit is saturated through the same
 //! structure-keyed cache as any term, so a glyph that recurs — across fonts
 //! over fresh uniforms, across zoom levels, across programs — saturates once.
+//! Threads that reach a new structure together each saturate it, and one graph
+//! is kept.
 //! **Units run in parallel**, on scoped workers pulling from one index, and
 //! the result does not depend on how many there are: each unit's output is a
 //! function of its structure, the optimizer's fingerprint and the shape (the
@@ -1439,9 +1441,8 @@ struct Saturated {
 /// A saturated graph as one caller got it.
 struct Obtained {
     saturated: Arc<Saturated>,
-    /// Present only for the caller whose call ran the saturation, so the
-    /// record is written once per saturation, by the caller that paid for it,
-    /// and shared state never decides who that is.
+    /// Present only for the caller whose saturation the cache kept, so the
+    /// record is written once per graph, by a caller that paid for it.
     #[cfg(feature = "saturation-telemetry")]
     ran_here: Option<SaturationFacts>,
 }
@@ -1538,6 +1539,24 @@ pub fn seed_with_witness(
 /// One structure's saturation, or its decline, shared by every caller that
 /// asks for it.
 type Slot = Arc<OnceLock<Result<Arc<Saturated>, Declined>>>;
+
+/// The result `slot` keeps, which is `saturate`'s when nobody stored one
+/// before it. No lock is held while it runs, so callers never wait for each
+/// other's.
+fn obtain(
+    slot: &Slot,
+    saturate: impl FnOnce() -> Result<Saturated, Declined>,
+) -> Result<Obtained, Declined> {
+    let kept = |slot: &Slot| slot.get().map(|r| r.clone().map(Obtained::cached));
+    if let Some(ready) = kept(slot) {
+        return ready;
+    }
+    let ran = saturate().map(Arc::new);
+    match slot.set(ran.clone()) {
+        Ok(()) => ran.map(Obtained::fresh),
+        Err(_) => kept(slot).expect("a slot refuses a second result"),
+    }
+}
 
 /// What the saturation cache keys on: a term's canonical structure and the
 /// configuration that saturated it.
@@ -1738,10 +1757,10 @@ pub fn saturation_cache_stats() -> SaturationCacheStats {
 /// this process has not seen the structure before. The decline is memoized
 /// like a result.
 ///
-/// **Once per structure, however many ask at once.** Each key holds one slot,
-/// and the first caller to reach it saturates while the rest wait on it —
-/// so the units of one program, or two programs compiling at once, never
-/// saturate one structure twice. Resident frozen graphs are bounded by both
+/// **Nobody waits for another caller's saturation.** Each key holds one slot.
+/// Callers that find it empty at the same time each saturate, and all of them
+/// go on with the first graph stored, so they extract from the same one.
+/// Every later caller reuses it. Resident frozen graphs are bounded by both
 /// entry count and a byte budget (default 256 keys / 24 MiB, tunable via
 /// `PF_SATURATION_CAPACITY` and `PF_SATURATION_BYTES`); eviction releases only
 /// the cache reference while live callers keep their `Arc<Saturated>`.
@@ -1806,28 +1825,15 @@ impl Job<'_> {
         // Drop evicted frozen graphs outside the global lock.
         drop(evicted);
 
-        // Outside the map's lock, so distinct structures saturate concurrently;
-        // inside the slot's, so one structure saturates once.
-        let mut ran_here = false;
-        let result = slot
-            .get_or_init(|| {
-                ran_here = true;
-                self.execute_with_definitions(canon, optimizer, definitions)
-                    .map(Arc::new)
-            })
-            .clone();
-        if ran_here {
-            let bytes = result.as_ref().map_or(0, |sat| sat.heap_bytes);
+        obtain(&slot, || {
+            let ran = self.execute_with_definitions(canon, optimizer, definitions);
+            let bytes = ran.as_ref().map_or(0, |sat| sat.heap_bytes);
             let evicted = {
                 let mut cache = saturation_cache();
                 cache.record_bytes(&key, &slot, bytes)
             };
             drop(evicted);
-        }
-        let saturated = result?;
-        Ok(match ran_here {
-            true => Obtained::fresh(saturated),
-            false => Obtained::cached(saturated),
+            ran
         })
     }
 }
@@ -2081,6 +2087,37 @@ mod tests {
         assert_eq!(Arc::strong_count(&s2), 2);
         drop(evicted);
         assert_eq!(Arc::strong_count(&s2), 1);
+    }
+
+    /// Both callers are inside `saturate` at once, so neither waited for the
+    /// other's. A slot that made the second wait would never open the barrier.
+    #[test]
+    fn callers_that_race_saturate_side_by_side_and_share_one_graph() {
+        let slot: Slot = Arc::new(OnceLock::new());
+        let both_saturating = std::sync::Barrier::new(2);
+        let field = Kernel::x().sin().add(&Kernel::y());
+        let request = || {
+            obtain(&slot, || {
+                both_saturating.wait();
+                let leaves = BTreeMap::new();
+                let job = Job {
+                    term: field.term(),
+                    leaves: &leaves,
+                    alternatives: &[],
+                };
+                let mut optimizer = runtime_optimizer(LatticeShape::new([16, 16]));
+                job.execute_with_definitions(&job.term.canonical(), &mut optimizer, &[])
+            })
+            .expect("an admitted term")
+            .saturated
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let other = scope.spawn(request);
+            (request(), other.join().expect("the other caller"))
+        });
+        assert!(Arc::ptr_eq(&a, &b));
+        let later = obtain(&slot, || panic!("already saturated")).expect("the kept graph");
+        assert!(Arc::ptr_eq(&a, &later.saturated));
     }
 
     #[test]

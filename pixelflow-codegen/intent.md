@@ -33,6 +33,7 @@
 - `jit_cache::compile` returns `Linked` code and the caller's bindings. The key includes canonical expanded
   structure, sharing, composition and lattice shape. One process has one target, so the key omits it. Rebinding sample data may reuse code. A resize changes the key.
 - Rows, pre-extracted rows and pixel plans occupy distinct lazy slots. A key hit can still need compilation.
+  Threads that need an empty slot together each build it, outside any lock, and all return the first one stored.
   A failed build can be retried. A successful decision to use ordinary rows can be cached.
 - `compile_pixels` requests ordinary rows and an optional pixel tile. `plan_pixels` requests just the tile.
   `extract_tile` separates discovery from emission, and `emit_rows` accepts an extracted, linked expression.

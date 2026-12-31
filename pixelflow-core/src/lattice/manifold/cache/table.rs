@@ -97,7 +97,8 @@ impl TileTable {
     }
 
     /// Make the slots that `origins` name readable on this thread. Computes
-    /// those that are not ready and never waits for another thread.
+    /// those that are not ready, compiling their kernels here, and never waits
+    /// for a thread that is computing the same slot or the same program.
     ///
     /// # Panics
     ///

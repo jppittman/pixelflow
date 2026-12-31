@@ -64,6 +64,12 @@ An actor does not bake. It says what it wants drawn, and the bands that need a s
   another worker has started computes it as well. Both write the same samples, and only a ready
   tile is read. The [tile protocol](../../pixelflow-core/src/lattice/manifold/cache/tiles.rs)
   says why that is safe.
+- **Nor for a program.** Two workers that need the same program at once each compile it. The
+  [code cache](../../pixelflow-codegen/src/jit_cache.rs) and the
+  [graph cache](../../pixelflow-search/src/runtime.rs) keep the first result, and hold no lock
+  while they compute one. A kernel with named parts still optimizes them on scoped threads that
+  its caller joins. A glyph has none. A worker must not compile one that does until that
+  [fan-out](../../pixelflow-search/src/runtime.rs) is gone.
 - **A frame keeps its atlas.** Growing the atlas makes a new one. Frames in flight keep theirs.
 
 `Lattice::bake`, `Lattice::collapse` and `Scene::render` are functions. They compute on the
