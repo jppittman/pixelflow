@@ -776,7 +776,9 @@ impl Codes {
         let policy = {
             let table = self.compiled.read().expect("Manifold: code table poisoned");
             if let Some((_, code)) = table.entries.iter().find(|(s, _)| *s == shape) {
-                return f(code);
+                let code = Arc::clone(code);
+                drop(table);
+                return f(&code);
             }
             table.schedule.clone()
         };
@@ -793,6 +795,7 @@ impl Codes {
         if !table.entries.iter().any(|(s, _)| *s == shape) {
             table.entries.push((shape, Arc::clone(&linked.kernel)));
         }
+        drop(table);
         f(&linked.kernel)
     }
 
@@ -807,7 +810,9 @@ impl Codes {
         let policy = {
             let table = self.compiled.read().expect("Manifold: code table poisoned");
             if let Some((_, code)) = table.linearized.iter().find(|(k, _)| *k == lin) {
-                return f(code);
+                let code = Arc::clone(code);
+                drop(table);
+                return f(&code);
             }
             table.schedule.clone()
         };
@@ -826,6 +831,7 @@ impl Codes {
         if !table.linearized.iter().any(|(k, _)| *k == lin) {
             table.linearized.push((lin, Arc::clone(&linked.kernel)));
         }
+        drop(table);
         f(&linked.kernel)
     }
 }
