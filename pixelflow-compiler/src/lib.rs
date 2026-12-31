@@ -381,11 +381,3 @@ pub fn kernel(input: TokenStream) -> TokenStream {
 pub fn kernel_raw(input: TokenStream) -> TokenStream {
     pixelflow::__private::frontend::expand_kernel_raw(input.into()).into()
 }
-
-/// Verify an input of a generated library while compiling its Rust source.
-#[doc(hidden)]
-#[proc_macro]
-pub fn __verify_artifact(input: TokenStream) -> TokenStream {
-    let source = proc_macro::Span::call_site().local_file();
-    pixelflow::__private::frontend::verify_artifact(input.into(), source.as_deref()).into()
-}

@@ -357,5 +357,3 @@ impl Evaluation<'_> {
         );
     }
 }
-
-mod archive;

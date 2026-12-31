@@ -203,27 +203,6 @@ pub(crate) fn linked_tier_to_native_impl(
     code.to_native_impl(isa, extent)
 }
 
-/// Identifier for a same-build, host-specific library, including optional CPU features.
-#[must_use]
-pub(crate) fn host_slot() -> usize {
-    crate::codegen::isa::target().slot_index()
-}
-
-/// Reconnect one resident entry without copying, mapping or compiling code.
-///
-/// # Safety
-/// The native text and table count must be paired by the same trusted build
-/// that emitted the entry. Never link an image supplied at runtime.
-#[must_use]
-pub unsafe fn resident(
-    slot: usize,
-    code: crate::codegen::emit::StaticKernel,
-    tables: usize,
-) -> crate::codegen::emit::CompiledKernel {
-    assert_eq!(slot, host_slot(), "incompatible scene CPU target");
-    code.compiled(tables)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

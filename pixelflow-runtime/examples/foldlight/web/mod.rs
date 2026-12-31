@@ -11,10 +11,11 @@ mod simulation;
 #[path = "../sound.rs"]
 pub mod sound;
 
-use draw::Shader;
+use draw::{Binder, Shader};
 use game::PARAMETERS;
-use pixelflow_core::{Lattice, Uniform};
-use pixelflow_graphics::render::scene::{SceneLattice, SceneProgram};
+use pixelflow_core::Uniform;
+use pixelflow_graphics::render::packed::PackedManifold;
+use pixelflow_graphics::render::scene::{Scene, compile_platform_packed};
 use pixelflow_graphics::scene3d::Rgba;
 use pixelflow_runtime::{EngineConfig, EngineTroupe, WindowConfig, WindowDescriptor};
 
@@ -26,27 +27,30 @@ fn field(extent: [u32; 2]) -> (Rgba, [Uniform; PARAMETERS]) {
     (art::scene(extent, params.map(Uniform::kernel)), params)
 }
 
-impl<P: SceneProgram<PARAMETERS>> Shader<P> {
-    fn new<B>(lattice: Lattice<B>) -> Self
-    where
-        Lattice<B>: SceneLattice<Program<PARAMETERS> = P>,
-    {
-        let extent = lattice.extent;
-        let (color, params) = field(extent);
-        Self {
-            program: lattice
-                .compile_scene(&color, params)
-                .expect("compile Foldlight scene"),
-            extent,
+struct CpuBinder {
+    program: PackedManifold,
+    params: [Uniform; PARAMETERS],
+}
+
+impl Binder for CpuBinder {
+    fn bind(&mut self, values: [f32; PARAMETERS]) -> Scene {
+        let mut block = self.program.block();
+        for (u, v) in self.params.into_iter().zip(values) {
+            block.set(u, v).expect("foldlight uniform");
         }
+        Scene::Packed(self.program.frame_with(&block))
     }
 }
 
-fn compile(extent: [u32; 2]) -> Shader<impl SceneProgram<PARAMETERS>> {
-    #[cfg(feature = "webgpu")]
-    return Shader::new(Lattice::new(extent).on(pixelflow_core::WebGpu));
-    #[cfg(not(feature = "webgpu"))]
-    return Shader::new(Lattice::new(extent));
+fn compile(extent: [u32; 2]) -> Shader<impl Binder> {
+    let (color, params) = field(extent);
+    Shader {
+        program: CpuBinder {
+            program: compile_platform_packed(&color, extent),
+            params,
+        },
+        extent,
+    }
 }
 
 #[unsafe(no_mangle)]

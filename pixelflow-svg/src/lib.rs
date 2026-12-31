@@ -76,7 +76,7 @@ use syn::parse::{Parse, ParseStream};
 use syn::{Ident, LitFloat, LitStr, Token};
 
 use pixelflow::__private::aot;
-use pixelflow::linker;
+use pixelflow::__private::linker;
 use pixelflow_graphics::svg::__macro::{encode_painting, producer_shapes};
 use pixelflow_graphics::svg::{Drawing, Library, View};
 

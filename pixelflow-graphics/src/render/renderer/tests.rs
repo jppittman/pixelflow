@@ -6,7 +6,7 @@ use crate::render::Pixel;
 use crate::render::color::{Bgra8, Rgba8};
 use crate::render::frame::Frame;
 use crate::render::packed::PackedFrame;
-use crate::render::scene::{RenderTarget, Scene, compile_packed_for, constant_scene_for};
+use crate::render::scene::{Scene, compile_packed_for, constant_scene_for};
 use actor_scheduler::mealy::{PortTarget, Step};
 use actor_scheduler::spsc::spsc_channel;
 use actor_scheduler::{Handler, Message, Run, RunQueue, Seat, TrySendError, WorkerSpawner};
@@ -14,10 +14,9 @@ use pixelflow::Parameter;
 use pixelflow_core::{Kernel, Manifold, Uniform};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
-use std::thread::ThreadId;
 use std::time::Duration;
 
 const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
@@ -66,7 +65,7 @@ pub(crate) struct Studio<P: Pixel, M = Vec<P>> {
     _seat: Seat,
 }
 
-impl<P: Pixel, M: RenderTarget<P> + Send + 'static> Studio<P, M> {
+impl<P: Pixel, M: DerefMut<Target = [P]> + Send + 'static> Studio<P, M> {
     pub(crate) fn new(threads: usize) -> Self {
         let (reply, frames) = mpsc::channel();
         let (renderer, _seat) = start(RunQueue::shared(), threads, reply);
@@ -94,7 +93,7 @@ impl<P: Pixel, M: RenderTarget<P> + Send + 'static> Studio<P, M> {
 pub(crate) fn drawn_by<P, M>(threads: usize, scene: &Scene, frame: Frame<P, M>) -> Frame<P, M>
 where
     P: Pixel,
-    M: RenderTarget<P> + Send + 'static,
+    M: DerefMut<Target = [P]> + Send + 'static,
 {
     Studio::new(threads).draw(scene.clone(), frame)
 }
@@ -251,7 +250,6 @@ impl DerefMut for Inline {
         &mut self.0
     }
 }
-impl RenderTarget<Rgba8> for Inline {}
 
 #[test]
 fn a_frame_whose_pixels_move_with_it_is_drawn_where_it_rests() {
@@ -508,7 +506,6 @@ impl DerefMut for Witness {
         &mut self.pixels
     }
 }
-impl RenderTarget<Rgba8> for Witness {}
 
 impl Drop for Witness {
     fn drop(&mut self) {
@@ -607,7 +604,7 @@ fn unbound(extent: [u32; 2]) -> Scene {
     let words = color.packed_for::<Rgba8>();
     let program = Manifold::compile_pixel_bands(&words, extent, 8);
     let shifts = Rgba8::packed_shifts().expect("a packed format");
-    Scene::Packed(PackedFrame::from_bound(program.into(), shifts))
+    Scene::Packed(PackedFrame::from_bound(program, shifts))
 }
 
 #[test]
@@ -660,80 +657,4 @@ fn a_frame_of_the_wrong_format_closes_the_reply() {
         meta: (),
     };
     assert!(renderer.send(Message::Data(next)).is_err());
-}
-
-// ── devices ─────────────────────────────────────────────────────────────────
-
-/// Memory whose device draws every scene, and remembers on which threads it waited.
-struct DeviceMemory {
-    pixels: Vec<Rgba8>,
-    waited: Arc<Mutex<Vec<ThreadId>>>,
-}
-
-impl Deref for DeviceMemory {
-    type Target = [Rgba8];
-    fn deref(&self) -> &[Rgba8] {
-        &self.pixels
-    }
-}
-impl DerefMut for DeviceMemory {
-    fn deref_mut(&mut self) -> &mut [Rgba8] {
-        &mut self.pixels
-    }
-}
-impl RenderTarget<Rgba8> for DeviceMemory {
-    const DEVICE: Option<fn(&Scene) -> bool> = Some(|_| true);
-
-    fn render_scene(mut frame: Frame<Rgba8, Self>, _scene: &Scene) -> Frame<Rgba8, Self> {
-        let waited = &frame.data.waited;
-        let mut waited = waited.lock().expect("no device panicked");
-        waited.push(std::thread::current().id());
-        drop(waited);
-        frame.data.fill(Rgba8(7));
-        frame
-    }
-}
-
-/// Runs the queue's worker, and says which thread that is.
-struct Named(mpsc::Sender<ThreadId>);
-
-impl WorkerSpawner for Named {
-    fn spawn(&self, worker: impl FnOnce() + Send + 'static) {
-        self.0
-            .send(std::thread::spawn(worker).thread().id())
-            .expect("the test listens");
-    }
-}
-
-#[test]
-fn a_device_is_waited_for_on_one_thread_that_is_not_the_queues() {
-    let (name, names) = mpsc::channel();
-    let queue = RunQueue::new(1, Named(name));
-    let worker = names.recv().expect("one worker");
-    let waited = Arc::new(Mutex::new(Vec::new()));
-    let (reply, frames) = mpsc::channel();
-    let (renderer, seat) = start(&queue, 2, reply);
-    for _ in 0..3 {
-        let memory = DeviceMemory {
-            pixels: vec![Rgba8::default(); 64],
-            waited: waited.clone(),
-        };
-        renderer
-            .send(Message::Data(RenderRequest {
-                scene: constant_scene_for::<Rgba8>(RED, [8, 8]),
-                frame: Frame::from_memory(memory, 8, 8, 8),
-                meta: (),
-            }))
-            .expect("a renderer");
-    }
-    for _ in 0..3 {
-        let response = frames.recv_timeout(PATIENCE).expect("a frame");
-        assert!(response.render_time.is_some());
-        assert!(response.frame.data.iter().all(|p| p.0 == 7));
-    }
-    let waited = waited.lock().expect("no device panicked");
-    assert_eq!(waited.len(), 3);
-    assert!(waited.iter().all(|&id| id == waited[0] && id != worker));
-    drop(seat);
-    assert_gone(&frames);
 }

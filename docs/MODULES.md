@@ -59,7 +59,6 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | [Guards](../pixelflow/src/codegen/guards/intent.md) | Which control paths demand a use of a value |
 | [ISA](../pixelflow/src/codegen/isa/intent.md) | Detecting admissible CPU instruction sets for the running process |
 | [Linker](../pixelflow/src/codegen/linker/intent.md) | `v1alpha1` KernelRef ABI, wire IR codec, static/dynamic linking, and native object emission/loading |
-| [Resident code](../pixelflow/src/codegen/linker/resident/intent.md) | Resolve closed calls against the exact emitted implementations |
 | [Native emission](../pixelflow/src/codegen/emit/intent.md) | Selecting CPU operations and emitting executable code |
 | [Register allocation](../pixelflow/src/codegen/emit/regalloc/intent.md) | Live ranges, physical locations, spills and reloads |
 | [Metal](../pixelflow/src/codegen/metal/intent.md) | Metal shaders, pipeline resources and dispatch |
@@ -88,8 +87,7 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | [Vector](../pixelflow-graphics/src/vector/intent.md) | Oriented contours, winding and fractional coverage |
 | [Fonts](../pixelflow-graphics/src/fonts/intent.md) | Face and glyph identity, layout, text kernels and reusable glyph artifacts |
 | [UI](../pixelflow-graphics/src/ui/intent.md) | Colour, interaction and labels in a common coordinate system |
-| [Render](../pixelflow-graphics/src/render/intent.md) | Scene contracts, specialization, coverage, byte packing and placement |
-| [Linked presentation](../pixelflow-graphics/src/render/contract/archive/surface/intent.md) | Binding a prepared surface to a raster frame |
+| [Render](../pixelflow-graphics/src/render/intent.md) | Packed scenes, cell grids, byte packing and frame targets |
 | [Renderer actor](../pixelflow-graphics/src/render/renderer/intent.md) | Accepting owned frames, rendering a bound scene and handing off completion |
 | [Image comparisons](../pixelflow-graphics/tests/common/intent.md) | Shared RGB verification for integration fixtures |
 | [pixelflow-svg](../pixelflow-svg/intent.md) | Compile-time SVG inclusion, frozen layers and linked producers |

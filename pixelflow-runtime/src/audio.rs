@@ -33,7 +33,6 @@
 //! ```
 
 pub(crate) mod backend;
-mod library;
 mod sampled;
 mod slot;
 mod start;
@@ -54,7 +53,7 @@ pub struct AudioScene {
     signal: Kernel,
     starts: Vec<start::Input>,
     sampled: Vec<sampled::Input>,
-    source: library::Source,
+    image: Option<&'static [u8]>,
 }
 
 impl std::fmt::Debug for AudioScene {
@@ -102,7 +101,7 @@ impl AudioScene {
             signal,
             starts,
             sampled: Vec::new(),
-            source: library::Source::Live,
+            image: None,
         }
     }
 
@@ -115,7 +114,7 @@ impl AudioScene {
     #[must_use]
     pub fn sampled_window(&mut self, rate: NonZeroU32) -> SampledWindow {
         assert!(
-            matches!(self.source, library::Source::Live),
+            self.image.is_none(),
             "add samples before linking the signal"
         );
         let (input, field, window) = sampled::Input::new(rate);
@@ -136,7 +135,7 @@ impl AudioScene {
     #[must_use]
     pub fn with_image(self, image: &'static [u8]) -> Self {
         Self {
-            source: library::Source::Extracted(image),
+            image: Some(image),
             ..self
         }
     }
@@ -147,7 +146,7 @@ impl AudioScene {
     /// Panics if the signal cannot be compiled, or was not the one exported.
     #[must_use]
     pub fn prepare(&self, rate: NonZeroU32) -> AudioTarget {
-        let signal = self.source.program(&self.signal);
+        let signal = Lattice::compile_row(&self.signal, BLOCK_SAMPLES as u32, self.image);
         let mut arguments = signal.block();
         start::set_rate(&mut arguments, rate);
         let sampled = self

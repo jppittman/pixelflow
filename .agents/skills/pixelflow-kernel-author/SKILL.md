@@ -46,7 +46,7 @@ stroke, a fold, and what a frame should cost.
    `kernel!` entry, where it reads as an equation, masks are type checked,
    and scalar entries get an `<Entry>Args` struct.
 2. **Never write imperative pixel/sample loops or hand-rolled SIMD.**
-   Evaluate fields via `Lattice` / `SceneLattice` / `AudioScene`, never scalar
+   Evaluate fields via `Lattice` / `compile_packed_for` / `AudioScene`, never scalar
    `for y .. for x ..` loops or platform `#[cfg]` SIMD intrinsics.
 3. **Never reach for retired APIs, and there is no `Camera` struct.**
    Deleted: `Field`, `Manifold::eval_raw`, `Fix`, `Jet2`/`Jet3`, `Z`/`W` axes.

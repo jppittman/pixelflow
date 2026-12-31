@@ -40,7 +40,7 @@ Metal and WebGPU scenes require compatible surface targets.
 
 ## Enforced by
 [Rendering](tests/rendering_contract.rs), [pixel layout](tests/pixel_contract.rs),
-[scene allocation](tests/scene_allocations.rs), [FreeType](tests/freetype_oracle.rs)
+[FreeType](tests/freetype_oracle.rs)
 and [golden-image checks](tests/common/intent.md) cover different boundaries.
 The [manifest](Cargo.toml) has no dependency on a window runtime or terminal.
 

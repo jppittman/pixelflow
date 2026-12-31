@@ -14,7 +14,7 @@ use pixelflow::__private::aot;
 use pixelflow::__private::frontend::{
     CompiledEntry, CompiledModule, EntryOutput, UniformKind, compile_pf_source, macro_tier,
 };
-use pixelflow::linker::{
+use pixelflow::__private::linker::{
     ExportBinding, ObjectArch, ObjectFormat, ObjectTarget, ObjectUnit, UniformSort,
     link_shared_object, param_bindings_for_kernel, write_object,
 };

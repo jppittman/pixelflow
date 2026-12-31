@@ -1,21 +1,13 @@
-//! # Scenes and frame targets
+//! # Scenes
 //!
-//! For CPU playback, [`LinkedScene::scene`] schedules a built [`SceneLibrary`]
-//! on a lattice. [`CpuField::bake`] prepares that library at build time.
-//! [`SceneLattice`] explicitly compiles a raw color field for a backend and extent.
-//! [`SceneProgram::bind`] captures the uniform values for one submission.
-//! CPU scenes write packed words directly to the destination, in bands
-//! that share no word. [`Scene::render`] draws them all on the calling
+//! Packed scenes write finished pixel words directly to the destination, in
+//! bands that share no word. [`Scene::render`] draws them all on the calling
 //! thread. The [renderer](crate::render::renderer) gives them to several.
 //! The frame's [`Pixel`] type determines byte order.
 //!
 //! A [`Scene::CellGrid`] covers a grid and a constant border. The
 //! [`CellGridView`](crate::render::cell_grid::CellGridView) specializes
 //! metrics at resize. [`compile_cell_grid_for`] supports animated metrics.
-//!
-//! On macOS with the `metal` feature, the runtime's [`RenderTarget`]
-//! implementation can also submit a Metal scene to a BGRA surface. On WASI,
-//! it can submit a WebGPU scene to the browser canvas surface.
 
 use crate::colors::Rgba;
 use crate::render::Pixel;
@@ -23,205 +15,13 @@ use crate::render::cell_grid::{CellGridPackedFrame, CellGridPackedManifold};
 use crate::render::color::PlatformPixel;
 use crate::render::frame::Frame;
 use crate::render::packed::{PackedFrame, PackedManifold};
+use crate::render::pixel::packed_shifts_of;
 use core::ops::{Deref, DerefMut};
 use pixelflow_core::raster::{Bands, PitchedPlane, Raster};
 
-pub use super::contract::*;
-
-/// Memory a frame can be rendered in. Whoever renders owns it until the scene is done.
-pub trait RenderTarget<P: Pixel>: DerefMut<Target = [P]> + Sized {
-    /// Which scenes this memory's own device draws, if it has a device. Rendering one of those
-    /// waits for the device, so the [renderer](crate::render::renderer) keeps a thread for it.
-    const DEVICE: Option<fn(&Scene) -> bool> = None;
-
-    /// Return the same frame with the completed scene.
-    fn render_scene(mut frame: Frame<P, Self>, scene: &Scene) -> Frame<P, Self> {
-        scene.render(&mut frame);
-        frame
-    }
-}
-
-impl<P: Pixel> RenderTarget<P> for Vec<P> {}
-impl<P: Pixel> RenderTarget<P> for Box<[P]> {}
-
-#[cfg(all(feature = "metal", target_os = "macos"))]
-mod metal {
-    use super::{Rgba, Scene};
-    use pixelflow::metal::{Program, Surface};
-    use pixelflow_core::Uniform;
-    use std::sync::{Arc, Mutex, MutexGuard};
-
-    /// Compiled lattice shared by queued frames, with fixed uniform identities.
-    pub struct MetalScene<const N: usize> {
-        extent: [u32; 2],
-        schedule: crate::render::packed::Schedule<Arc<Mutex<Program<Surface>>>>,
-        params: [Uniform; N],
-    }
-    impl super::SceneLattice for pixelflow_core::Lattice<pixelflow_core::Metal> {
-        type Program<const N: usize> = MetalScene<N>;
-        fn compile_scene_with<const N: usize>(
-            &self,
-            color: &Rgba,
-            params: [Uniform; N],
-            sampling: Option<impl Into<super::Sampling>>,
-        ) -> Result<Self::Program<N>, Box<dyn std::error::Error>> {
-            let field = crate::render::packed::surface_kernel(color);
-            crate::render::contract::check_inputs(&field, &[])?;
-            let schedule = crate::render::packed::Schedule::compile(
-                &field,
-                crate::render::packed::FrameRequest {
-                    extent: self.extent,
-                    params: &params,
-                    sampling: sampling.map(Into::into),
-                    domains: pixelflow_core::lattice::materialize::Domains::Spatial,
-                    policy: None,
-                },
-                |kernel, cache, _| {
-                    self.compile_surface(&cache.capture(kernel))
-                        .map(|p| Arc::new(Mutex::new(p)))
-                },
-            )?;
-            Ok(MetalScene {
-                extent: self.extent,
-                schedule,
-                params,
-            })
-        }
-    }
-    impl<const N: usize> super::SceneProgram<N> for MetalScene<N> {
-        /// Snapshot every changing input before submitting the scene.
-        fn bind(&mut self, values: [f32; N]) -> Scene {
-            let (program, args) = self.schedule.select(&self.params, &values);
-            Scene::Metal(MetalFrame {
-                extent: self.extent,
-                program: program.clone(),
-                args: args.iter().collect(),
-            })
-        }
-    }
-
-    /// Immutable bindings for one submission.
-    #[derive(Clone)]
-    pub struct MetalFrame {
-        extent: [u32; 2],
-        program: Arc<Mutex<Program<Surface>>>,
-        args: Vec<(Uniform, f32)>,
-    }
-    impl MetalFrame {
-        /// Texture size required by this dispatch.
-        #[must_use]
-        pub fn extent(&self) -> [u32; 2] {
-            self.extent
-        }
-        /// Bind on the rendering thread and retain exclusive access through completion.
-        pub fn program(&self) -> MutexGuard<'_, Program<Surface>> {
-            let mut program = self.program.lock().expect("Metal renderer poisoned");
-            for &(arg, value) in &self.args {
-                program.set(arg, value).expect("bind Metal scene uniform");
-            }
-            program
-        }
-    }
-}
-#[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device exports
-pub use metal::{MetalFrame, MetalScene};
-
-#[cfg(target_arch = "wasm32")]
-mod webgpu {
-    use super::{Rgba, Scene};
-    use pixelflow::webgpu::{Program, Surface};
-    use pixelflow_core::Uniform;
-    use std::sync::{Arc, Mutex, MutexGuard};
-
-    /// Compiled WebGPU lattice shared by queued frames, with fixed uniform identities.
-    pub struct WebGpuScene<const N: usize> {
-        extent: [u32; 2],
-        schedule: crate::render::packed::Schedule<Arc<Mutex<Program<Surface>>>>,
-        params: [Uniform; N],
-    }
-
-    impl super::SceneLattice for pixelflow_core::Lattice<pixelflow_core::WebGpu> {
-        type Program<const N: usize> = WebGpuScene<N>;
-        fn compile_scene_with<const N: usize>(
-            &self,
-            color: &Rgba,
-            params: [Uniform; N],
-            sampling: Option<impl Into<super::Sampling>>,
-        ) -> Result<Self::Program<N>, Box<dyn std::error::Error>> {
-            let field = crate::render::packed::packed_kernel(color, [0, 8, 16, 24]);
-            crate::render::contract::check_inputs(&field, &[])?;
-            let schedule = crate::render::packed::Schedule::compile(
-                &field,
-                crate::render::packed::FrameRequest {
-                    extent: self.extent,
-                    params: &params,
-                    sampling: sampling.map(Into::into),
-                    domains: pixelflow_core::lattice::materialize::Domains::Spatial,
-                    policy: None,
-                },
-                |kernel, cache, _| {
-                    self.compile_surface(&cache.capture(kernel))
-                        .map(|p| Arc::new(Mutex::new(p)))
-                },
-            )?;
-            Ok(WebGpuScene {
-                extent: self.extent,
-                schedule,
-                params,
-            })
-        }
-    }
-
-    impl<const N: usize> super::SceneProgram<N> for WebGpuScene<N> {
-        /// Snapshot every changing input before submitting the scene.
-        fn bind(&mut self, values: [f32; N]) -> Scene {
-            let (program, args) = self.schedule.select(&self.params, &values);
-            Scene::WebGpu(WebGpuFrame {
-                extent: self.extent,
-                program: program.clone(),
-                args: args.iter().collect(),
-            })
-        }
-    }
-
-    /// Immutable bindings for one WebGPU submission.
-    #[derive(Clone)]
-    pub struct WebGpuFrame {
-        extent: [u32; 2],
-        program: Arc<Mutex<Program<Surface>>>,
-        args: Vec<(Uniform, f32)>,
-    }
-
-    impl WebGpuFrame {
-        /// Surface size required by this submission.
-        #[must_use]
-        pub fn extent(&self) -> [u32; 2] {
-            self.extent
-        }
-
-        /// Bind on the rendering thread and retain exclusive access through completion.
-        pub fn program(&self) -> MutexGuard<'_, Program<Surface>> {
-            let mut program = self.program.lock().expect("WebGPU renderer poisoned");
-            for &(arg, value) in &self.args {
-                program.set(arg, value).expect("bind WebGPU scene uniform");
-            }
-            program
-        }
-    }
-}
-#[cfg(target_arch = "wasm32")] // cfg-encapsulation: device exports
-pub use webgpu::{WebGpuFrame, WebGpuScene};
-
-/// A frame's compiled program and input bindings. Use [`Scene::render`]
-/// for CPU scenes or submit to a compatible [`RenderTarget`].
+/// A frame's compiled program and input bindings.
 #[derive(Clone)]
 pub enum Scene {
-    /// A snapshot of a Metal surface program and its uniforms.
-    #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: Metal variant
-    Metal(MetalFrame),
-    /// A snapshot of a WebGPU surface program and its uniforms.
-    #[cfg(target_arch = "wasm32")] // cfg-encapsulation: WebGPU variant
-    WebGpu(WebGpuFrame),
     /// A program that answers for the whole frame.
     Packed(PackedFrame),
     /// A cell grid: a program that answers for the grid's own index range,
@@ -242,6 +42,13 @@ impl From<CellGridPackedFrame> for Scene {
     fn from(frame: CellGridPackedFrame) -> Self {
         Self::CellGrid(frame)
     }
+}
+
+/// Compile a color field for CPU rendering at the frame extent.
+/// The pixel type `P` determines the byte order.
+#[must_use]
+pub fn compile_packed_for<P: Pixel>(color: &Rgba, frame: [u32; 2]) -> PackedManifold {
+    PackedManifold::compile(color, packed_shifts_of::<P>("compile_packed_for"), frame)
 }
 
 /// [`compile_packed_for`] with THIS platform's pixel byte order.
@@ -318,20 +125,10 @@ pub fn compile_platform_cell_grid(
 impl core::fmt::Debug for Scene {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: Metal debug
-            Self::Metal(_) => f.write_str("Scene::Metal"),
-            #[cfg(target_arch = "wasm32")] // cfg-encapsulation: WebGPU debug
-            Self::WebGpu(_) => f.write_str("Scene::WebGpu"),
             Self::Packed(_) => f.debug_tuple("Scene::Packed").finish(),
             Self::CellGrid(_) => f.debug_tuple("Scene::CellGrid").finish(),
         }
     }
-}
-
-/// A scene that worker threads can draw.
-enum OnCpu<'a> {
-    Packed(&'a PackedFrame),
-    CellGrid(&'a CellGridPackedFrame),
 }
 
 impl Scene {
@@ -348,25 +145,14 @@ impl Scene {
         }
     }
 
-    fn on_cpu(&self) -> OnCpu<'_> {
-        match self {
-            #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: Metal guard
-            Self::Metal(_) => panic!("Metal scenes require a Metal surface target"),
-            #[cfg(target_arch = "wasm32")] // cfg-encapsulation: WebGPU guard
-            Self::WebGpu(_) => panic!("WebGPU scenes require a WebGPU surface target"),
-            Self::Packed(packed) => OnCpu::Packed(packed),
-            Self::CellGrid(grid) => OnCpu::CellGrid(grid),
-        }
-    }
-
     /// The bands of a frame of `P` that a CPU scene is drawn in.
     pub(crate) fn bands<P: Pixel>(&self, plane: PitchedPlane) -> Bands {
-        let (shifts, bands) = match self.on_cpu() {
-            OnCpu::Packed(packed) => (
+        let (shifts, bands) = match self {
+            Self::Packed(packed) => (
                 packed.shifts(),
                 Raster::new(packed.manifold(), plane).bands(),
             ),
-            OnCpu::CellGrid(grid) => (grid.shifts(), Bands::of_rows(plane, grid.band_rows())),
+            Self::CellGrid(grid) => (grid.shifts(), Bands::of_rows(plane, grid.band_rows())),
         };
         // The kernel packed its word for the shifts it was compiled with, and a band moves
         // those bits. Stored as a format of another byte order, every pixel would swap R and B.
@@ -380,9 +166,9 @@ impl Scene {
 
     /// Draw one of [`bands`](Self::bands): the words from `start` on.
     pub(crate) fn draw(&self, plane: PitchedPlane, start: usize, out: &mut [u32]) {
-        match self.on_cpu() {
-            OnCpu::Packed(packed) => Raster::new(packed.manifold(), plane).pixels(start, out),
-            OnCpu::CellGrid(grid) => {
+        match self {
+            Self::Packed(packed) => Raster::new(packed.manifold(), plane).pixels(start, out),
+            Self::CellGrid(grid) => {
                 // SAFETY: restores the thread's mode when the band is done.
                 let _guard = unsafe { pixelflow_core::FastMathGuard::new() };
                 let PitchedPlane { width, pitch, .. } = plane;
@@ -475,78 +261,6 @@ mod tests {
         // Outside the grid: the default background (0.25 → ~64).
         let m = px(9, 9);
         assert!(m.r() >= 62 && m.r() <= 66, "margin r = {}", m.r());
-    }
-
-    #[test]
-    fn reconstruction_follows_each_source_through_its_own_warp() {
-        use pixelflow_core::{Uniform, lattice::materialize::Plan};
-        let (x, y) = (Kernel::x(), Kernel::y());
-        let shift = Uniform::new(0.);
-        let ink = |v: Kernel| (0..24).fold(v, |p, _| p.sin());
-        let first = ink(x.add(&y));
-        let second = ink(x.mul(&y));
-        let exact = ink(x.sub(&y));
-        let u = x.add(&shift.kernel());
-        let bounded =
-            |v: &Kernel, r: f32| v.sub(&Kernel::constant(r)).abs().lt(&Kernel::constant(r));
-        let guard = bounded(&u, 4.).and(&bounded(&y, 8.));
-        let color = |k: Kernel| Rgba::new(k, 0., 0., 1.);
-        let layer = color(first.at(&u, &y))
-            .mix(0.5, &color(second.at(&y, &u)))
-            .select(&guard, &color(exact.at(&u, &y)));
-        let (field, decisions) = Plan::repeated(
-            &crate::render::packed::packed_kernel(&layer, PlatformPixel::packed_shifts().unwrap()),
-            [32, 32],
-            &[shift],
-            Automatic {
-                frames: 120.try_into().unwrap(),
-            },
-        )
-        .unwrap();
-        assert_eq!(decisions.planes.len(), 2);
-        let mut sizes: Vec<_> = field
-            .buffers()
-            .iter()
-            .map(|d| [d.width, d.height])
-            .collect();
-        sizes.sort_unstable();
-        assert_eq!(sizes, [[8, 16], [16, 8]]);
-    }
-
-    #[test]
-    fn filtered_scene_moves_a_nested_plane_under_the_regular_binder() {
-        use pixelflow_core::{Lattice, Uniform};
-        let shift = Uniform::new(0.);
-        let body = (0..28)
-            .fold(Kernel::x().add(&Kernel::y()), |v, _| v.sin())
-            .abs();
-        let moving = body.at(Kernel::x().add(&shift.kernel()), Kernel::y());
-        let ink = Rgba::new(moving, 0., 0., 1.);
-        let lattice = Lattice::frame(17, 7);
-        let contract = Reconstruction {
-            grid: [17, 7],
-            frames: 120.try_into().unwrap(),
-        };
-        let mut cached = lattice
-            .compile_scene_with(&ink, [shift], Some(contract))
-            .unwrap();
-        let mut exact = lattice.compile_scene(&ink, [shift]).unwrap();
-        let mut a = Frame::<PlatformPixel>::new(17, 7);
-        let mut b = Frame::<PlatformPixel>::new(17, 7);
-        for offset in [0., 1., 2.] {
-            cached.bind([offset]).render(&mut a);
-            exact.bind([offset]).render(&mut b);
-            for (x, y) in a
-                .as_bytes()
-                .as_chunks::<68>()
-                .0
-                .iter()
-                .zip(b.as_bytes().as_chunks::<68>().0.iter())
-            {
-                let valid = (17 - offset as usize) * 4;
-                assert_eq!(&x[..valid], &y[..valid]);
-            }
-        }
     }
 
     /// Which worker draws which stripe is a scheduling decision, and no

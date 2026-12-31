@@ -1,7 +1,6 @@
 //! Split a CPU record demand at the existing scalar ABI. Cache the binding
 //! permutation beside each program, never beside shared machine code.
 
-use super::archive::{Archive, Loader};
 use super::std::collections::HashSet;
 use super::{Directory, DiscreteArgument, Link, Manifold, UniformBlock};
 use crate::ir::arena::{BufferDecl, UniformDecl};
@@ -114,33 +113,6 @@ impl<R: Record> LatticeKernel<Cpu> for RecordKernel<R> {
 }
 
 impl<R: Record> RecordKernel<R> {
-    /// Compile a single row and record all of its possible worker spans.
-    /// The application's argument and table identities remain local.
-    ///
-    /// # Panics
-    /// Requires a nonempty single row and compilable output fields.
-    #[must_use]
-    pub fn export_line(&self, grid: &Lattice, archive: &mut Archive) -> RecordManifold<R> {
-        let extent = grid.extent;
-        assert_eq!(extent[1], 1, "expected a record line");
-        self.prepare_with(grid, |_, kernel| {
-            archive.compile_blocks(kernel, extent, Manifold::spans(extent))
-        })
-    }
-
-    /// Bind one row recorded by [Self::export_line] to the current inputs.
-    ///
-    /// # Panics
-    /// Rejects a different extent or a different output expression.
-    #[must_use]
-    pub fn link_line(&self, grid: &Lattice, loader: &mut Loader<'_>) -> RecordManifold<R> {
-        let extent = grid.extent;
-        assert_eq!(extent[1], 1, "expected a record line");
-        self.prepare_with(grid, |_, kernel| {
-            loader.blocks(kernel, extent, Manifold::spans(extent))
-        })
-    }
-
     fn prepare_with(
         &self,
         grid: &Lattice,

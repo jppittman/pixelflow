@@ -447,14 +447,6 @@ cargo bench -p pixelflow-graphics --bench font_rendering
 cargo bench -p pixelflow-graphics --bench frame_bake
 ```
 
-On a Mac with a Metal device, compare the rendered surfaces and measure
-both backends with the [Foldlight benchmark](../pixelflow-runtime/examples/foldlight/bench.rs).
-
-```sh
-cargo test --release -p pixelflow-runtime --features metal --example foldlight metal_surface_matches_cpu
-cargo test --release -p pixelflow-runtime --features metal --example foldlight foldlight_backend_bench -- --ignored --nocapture
-```
-
 ## License
 
 [Apache License 2.0](../LICENSE.md)

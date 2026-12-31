@@ -49,13 +49,6 @@ pub(super) struct Window {
     pub(super) last: Option<Key>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct Layout {
-    group: usize,
-    slots: Vec<usize>,
-    origins: [ProgramLayout; 2],
-}
-
 // Defaults not supplied by the frame remain part of the immutable
 // identity. Dynamic slots instead contribute their bits on every bind.
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
@@ -111,17 +104,6 @@ impl Families {
 }
 
 impl Window {
-    pub(super) fn layout(&self, params: &[Uniform]) -> Layout {
-        Layout {
-            group: self.group,
-            slots: self.slots.clone(),
-            origins: self
-                .origins
-                .each_ref()
-                .map(|o| o.code.program_layout(params, &[])),
-        }
-    }
-
     // Integer labels in this range and every local address are exactly
     // representable. Larger translations retain ordinary spatial sampling.
     fn key(&mut self, values: &[f32], grid: [u32; 2]) -> Option<Key> {

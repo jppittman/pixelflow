@@ -1,6 +1,6 @@
 //! Discover reusable expressions on the final grid and on local sampling grids.
 use super::manifold::Reuse;
-pub use crate::codegen::{configured_frame_model, platform_frame_model};
+pub use crate::codegen::platform_frame_model;
 pub use crate::search::egraph::decision::SearchModel;
 use crate::{Kernel, Uniform};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -30,7 +30,7 @@ pub struct Reconstruction {
 pub(super) mod domain;
 mod indices;
 pub use crate::search::runtime::tiles::Domains;
-pub use indices::{TableLayout, Tables};
+pub use indices::Tables;
 pub(super) mod window;
 
 /// Permission to filter bounded continuous applications at drawable density.

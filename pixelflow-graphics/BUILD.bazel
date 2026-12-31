@@ -280,19 +280,6 @@ rust_test(
 )
 
 rust_test(
-    name = "open_arguments",
-    srcs = ["tests/open_arguments.rs"],
-    compile_data = ["Cargo.toml"],
-    edition = "2024",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":pixelflow_graphics",
-        "//pixelflow-core:pixelflow_core",
-        "//pixelflow:pixelflow",
-    ],
-)
-
-rust_test(
     name = "optimization_fuzz",
     srcs = ["tests/optimization_fuzz.rs"],
     compile_data = ["Cargo.toml"],
@@ -399,19 +386,6 @@ rust_test(
     deps = [
         ":pixelflow_graphics",
         "//actor-scheduler:actor_scheduler",
-        "//pixelflow-core:pixelflow_core",
-    ],
-)
-
-rust_test(
-    name = "scene_allocations",
-    srcs = glob(["tests/**/*.rs"]) + ["//pixelflow-core:tests/support/allocations.rs"],  # keep
-    crate_root = "tests/scene_allocations.rs",  # keep
-    compile_data = ["Cargo.toml"],
-    edition = "2024",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":pixelflow_graphics",
         "//pixelflow-core:pixelflow_core",
     ],
 )

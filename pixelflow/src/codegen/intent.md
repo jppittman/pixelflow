@@ -14,7 +14,7 @@
 - [Native scene linkage](aot.rs) requires an exact process target match
   (`aot::host_slot` / `aot::resident`) and wraps resident text without
   copying or recompiling. Treat the manifest and all its entries as one
-  trusted build output. See [scene scheduling](../../../pixelflow-graphics/src/render/contract/archive.rs).
+  trusted build output.
 - The implementation of a collapse. [Search](../../../pixelflow/src/search/intent.md) supplies an expression or traversal.
   [Scheduling](program/intent.md) places values, loops and guarded work. Each target supplies operations and storage.
 - [Native CPU code](emit/intent.md) for the process [target](isa/intent.md), a tier and its optional CPU features,

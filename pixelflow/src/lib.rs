@@ -60,19 +60,19 @@ pub use lattice::{
     RecordKernel, RecordTable,
 };
 
-// Platform GPU surfaces and dynamic linker seam for pixelflow-runtime / pixelflow-graphics.
-pub use codegen::gpu::*;
-
-/// Internal plumbing for `pixelflow-compiler`, `pixelflow-svg`, and `pfc`.
+/// Internal plumbing for `pixelflow-compiler`, `pixelflow-svg`, `pixelflow-graphics`, and `pfc`.
 /// Not part of the public API.
 #[doc(hidden)]
 pub mod __private {
     pub use crate::codegen::__private_emit as emit;
     pub use crate::codegen::aot;
+    pub use crate::codegen::linker;
+    pub use crate::lattice::manifold::producer_shapes;
+    pub use crate::lattice::materialize::producer;
     pub mod frontend {
         pub use crate::frontend::{
             CompiledEntry, CompiledModule, EntryOutput, UniformKind, compile_pf_source,
-            expand_kernel, expand_kernel_raw, macro_tier, verify_artifact,
+            expand_kernel, expand_kernel_raw, macro_tier,
         };
     }
     pub mod ir {

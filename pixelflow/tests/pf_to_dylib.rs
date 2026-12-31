@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pixelflow::linker::{ObjectArch, ObjectFormat};
+use pixelflow::__private::linker::{ObjectArch, ObjectFormat};
 
 fn host_format() -> ObjectFormat {
     match std::env::consts::OS {

@@ -31,56 +31,6 @@ pub mod dag_attention;
 #[cfg(feature = "dag-policy")]
 pub mod dag_query;
 
-/// Optional policy for the authored CPU scene. Read once per process and
-/// project once per root, before placement. Never reload at frame binding.
-///
-/// # Panics
-/// An explicitly requested, unavailable or incompatible model is an error.
-#[must_use]
-pub fn configured_frame_model(
-    field: crate::ir::Term<'_>,
-) -> Option<crate::search::egraph::decision::SearchModel> {
-    #[cfg(feature = "dag-policy")]
-    {
-        enum Installed {
-            Global(dag_attention::Policy),
-            Local(Box<crate::search::egraph::decision::SearchModel>),
-        }
-        static POLICY: std::sync::LazyLock<Option<Installed>> = std::sync::LazyLock::new(|| {
-            std::env::var_os("PF_FRAME_POLICY").map(|path| {
-                let raw = std::fs::read(path).expect("read frame policy");
-                let value: serde_json::Value =
-                    serde_json::from_slice(&raw).expect("frame checkpoint");
-                if value.get("local_revision").is_some() {
-                    let local: dag_attention::local::Local =
-                        serde_json::from_slice(&raw).expect("local checkpoint");
-                    return Installed::Local(Box::new(local.model()));
-                }
-                let head: dag_attention::Policy =
-                    serde_json::from_slice(&raw).expect("global checkpoint");
-                head.validate();
-                assert!(
-                    head.fixed_caps,
-                    "PF_FRAME_POLICY must preserve search limits"
-                );
-                Installed::Global(head)
-            })
-        });
-        POLICY.as_ref().map(|head| match head {
-            Installed::Global(head) => head.frame_model(field),
-            Installed::Local(model) => model.as_ref().clone(),
-        })
-    }
-    #[cfg(not(feature = "dag-policy"))]
-    {
-        let _ = field;
-        assert!(
-            std::env::var_os("PF_FRAME_POLICY").is_none(),
-            "PF_FRAME_POLICY requires pixelflow-codegen/dag-policy"
-        );
-        None
-    }
-}
 mod error;
 // Select native host services separately from the portable browser compiler.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -359,15 +309,6 @@ const HOST_OBJECT_FORMAT: linker::ObjectFormat = linker::ObjectFormat::Elf;
 const HOST_OBJECT_ARCH: linker::ObjectArch = linker::ObjectArch::AArch64;
 #[cfg(target_arch = "x86_64")]
 const HOST_OBJECT_ARCH: linker::ObjectArch = linker::ObjectArch::X86_64;
-
-/// Platform GPU surfaces and dynamic linker seam (selected at this seam).
-pub mod gpu {
-    pub use super::linker::{self, LinkerError};
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    pub use super::metal;
-    #[cfg(target_arch = "wasm32")]
-    pub use super::webgpu;
-}
 
 /// Native static-text macro plumbing (selected at this seam).
 pub mod __private_emit {

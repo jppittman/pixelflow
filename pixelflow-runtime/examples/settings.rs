@@ -2,11 +2,14 @@
 //! Drag the brightness slider, or move focus with Tab and adjust with ←/→.
 //! Use R to reset. Run with `cargo run --release -p pixelflow-runtime --example settings`.
 use actor_scheduler::{HandlerError, mealy::Transducer};
-use pixelflow_core::{Lattice, Uniform};
+use pixelflow_core::Uniform;
 use pixelflow_graphics::{
     Font,
     colors::Rgba,
-    render::scene::{CpuScene, Scene, SceneLattice, SceneProgram},
+    render::{
+        packed::PackedManifold,
+        scene::{Scene, compile_platform_packed},
+    },
     ui::{
         Action, Button, Direction, Id, Input, Key, Phase, Picker, Size, State, Style, Surface,
         label, meter,
@@ -30,7 +33,7 @@ const DEFAULT: f32 = 0.6;
 struct View {
     extent: [u32; 2],
     pixels_per_point: [f32; 2],
-    program: CpuScene<2>,
+    program: PackedManifold,
     visible: Picker,
     drag: Picker,
     shown: Option<(Generation, [f32; 2])>,
@@ -90,9 +93,7 @@ impl Settings {
                 .clone()
                 .fit(Size::new(320., 180.), Size::new(w, h));
             let color = screen.color().over(&Rgba::rgb(0x101927));
-            let program = Lattice::new(extent)
-                .compile_scene(&color, [self.brightness, self.reset.uniform()])
-                .expect("compile menu");
+            let program = compile_platform_packed(&color, extent);
             self.view = Some(View {
                 extent,
                 program,
@@ -114,7 +115,10 @@ impl Settings {
             return None;
         }
         view.shown = Some(next);
-        Some(view.program.bind(values))
+        let mut block = view.program.block();
+        block.set(self.brightness, values[0]).expect("brightness");
+        block.set(self.reset.uniform(), values[1]).expect("reset");
+        Some(Scene::Packed(view.program.frame_with(&block)))
     }
 
     fn pointer(&self, phase: Phase, x: u32, y: u32) -> Option<Input> {

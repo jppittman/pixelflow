@@ -3,7 +3,6 @@ use super::{
     Id, Surface,
     fields::{self, Reply},
 };
-use pixelflow_core::lattice::manifold::archive::{Archive, Loader};
 use pixelflow_core::{
     DiscreteArgument, DiscreteParam, Lattice, RecordKernel, RecordManifold, UniformBlock,
 };
@@ -61,28 +60,6 @@ impl Surface {
     #[must_use]
     pub fn pointers(&self, count: usize) -> Picker {
         Picker::new(&self.reply, count)
-    }
-
-    /// Record the input projection beside an authored surface. The pointer
-    /// coordinates and any open tables are supplied by the running application.
-    ///
-    /// # Panics
-    /// Rejects an empty batch or an input projection that cannot compile.
-    pub fn export_pointers(&self, count: usize, archive: &mut Archive) {
-        drop(Picker::prepare(&self.reply, count, |grid, field| {
-            field.export_line(grid, archive)
-        }));
-    }
-
-    /// Bind a recorded projection to this surface's live input identities.
-    ///
-    /// # Panics
-    /// Rejects a different batch size or a different hit expression.
-    #[must_use]
-    pub fn link_pointers(&self, count: usize, loader: &mut Loader<'_>) -> Picker {
-        Picker::prepare(&self.reply, count, |grid, field| {
-            field.link_line(grid, loader)
-        })
     }
 
     /// Observe the value map of a captured slider, even outside its clip.

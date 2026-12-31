@@ -4,7 +4,7 @@ use pixelflow_graphics::render::scene::Scene;
 use pixelflow_runtime::api::public::{EngineEvent, EngineEventData};
 use std::time::Instant;
 
-impl<P: SceneProgram<PARAMETERS>> Shader<P> {
+impl<P: Binder> Shader<P> {
     pub(super) fn draw_with(&mut self, g: &Game, lighting: Lighting) -> Scene {
         self.program.bind(game::values(g, lighting))
     }
@@ -18,7 +18,7 @@ fn replay_frame_requests_without_an_engine() {
     use actor_scheduler::mealy::Transducer;
     use pixelflow_runtime::display::messages::Generation;
     use std::time::Duration;
-    let mut app = draw::application(None, |size| Shader::new(Lattice::new(size)));
+    let mut app = draw::application(None, cpu::compile);
     let start = Instant::now();
     let frame = |i, generation| {
         let interval = Duration::from_millis(16);
@@ -74,7 +74,7 @@ fn replay_frame_requests_without_an_engine() {
 fn render_level() {
     use pixelflow_graphics::render::{Frame, color::PlatformPixel};
     let extent = SIZE.map(|n| n * 2);
-    let mut view = Shader::new(Lattice::new(extent));
+    let mut view = cpu::compile(extent);
     let mut pixels = Frame::<PlatformPixel>::new(extent[0], extent[1]);
     view.draw(&Game::new(0)).render(&mut pixels);
     let center = pixels.pitch() * (extent[1] as usize / 2) + extent[0] as usize / 2;
@@ -87,7 +87,7 @@ fn render_level() {
 #[test]
 fn lighting_controls_change_the_same_scene_independently() {
     use pixelflow_graphics::render::{Frame, color::PlatformPixel};
-    let mut view = Shader::new(Lattice::new(SIZE));
+    let mut view = cpu::compile(SIZE);
     let game = Game::new(0);
     let mut render = |lighting| {
         let mut pixels = Frame::<PlatformPixel>::new(SIZE[0], SIZE[1]);
@@ -131,12 +131,13 @@ fn foreground_bounds_preserve_the_painted_scene() {
     let all = scene.fold(&|channels| Rgba::from(channels), &|_, foreground, _| {
         foreground
     });
-    let compile = |color: &Rgba| Shader {
-        program: Lattice::new(extent).compile_scene(color, params).unwrap(),
-        extent,
+    let compile = |color: &Rgba| {
+        let program = pixelflow_graphics::render::scene::compile_platform_packed(color, extent);
+        let block = program.block();
+        (program, block)
     };
-    let mut guarded = compile(&scene);
-    let mut reference = compile(&all);
+    let (guarded, mut guarded_block) = compile(&scene);
+    let (reference, mut reference_block) = compile(&all);
     let mut a = Frame::<PlatformPixel>::new(extent[0], extent[1]);
     let mut b = Frame::<PlatformPixel>::new(extent[0], extent[1]);
     for room in 0..game::ROOMS.len() {
@@ -146,8 +147,13 @@ fn foreground_bounds_preserve_the_painted_scene() {
             for _ in 0..45 {
                 game.step();
             }
-            guarded.draw(&game).render(&mut a);
-            reference.draw(&game).render(&mut b);
+            let values = game::values(&game, LIT);
+            for (u, v) in params.into_iter().zip(values) {
+                guarded_block.set(u, v).unwrap();
+                reference_block.set(u, v).unwrap();
+            }
+            Scene::Packed(guarded.frame_with(&guarded_block)).render(&mut a);
+            Scene::Packed(reference.frame_with(&reference_block)).render(&mut b);
             assert!(
                 a.as_bytes()
                     .iter()
@@ -165,9 +171,7 @@ fn retina_preserves_the_entire_playfield() {
     let game = Game::new(0);
     let render = |extent: [u32; 2]| {
         let mut pixels = Frame::<PlatformPixel>::new(extent[0], extent[1]);
-        Shader::new(Lattice::new(extent))
-            .draw(&game)
-            .render(&mut pixels);
+        cpu::compile(extent).draw(&game).render(&mut pixels);
         pixels
     };
     let normal = render(SIZE);
@@ -190,17 +194,9 @@ fn retina_preserves_the_entire_playfield() {
 }
 
 #[test]
-fn discovers_static_background() {
-    let (color, _) = field(SIZE);
-    let k = pixelflow_graphics::render::packed::packed_kernel(&color, [16, 8, 0, 24]);
-    let p = pixelflow_core::lattice::materialize::Plan::discover(&k);
-    assert_eq!(p.selected(SIZE).len(), 3);
-}
-
-#[test]
 fn moon_shadow_switches_sides_across_the_sky() {
     use pixelflow_graphics::render::{Frame, color::PlatformPixel};
-    let mut view = Shader::new(Lattice::new(SIZE));
+    let mut view = cpu::compile(SIZE);
     let mut image = Frame::<PlatformPixel>::new(SIZE[0], SIZE[1]);
     let mut game = Game::new(0);
     for (i, away) in [(0, -1), (5, 1)] {
