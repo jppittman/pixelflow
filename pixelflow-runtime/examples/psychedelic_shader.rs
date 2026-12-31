@@ -18,15 +18,13 @@
 //! (`UniformBlock`). Baking the timestamp in as a constant would mean a JIT
 //! compile per frame.
 
-use actor_scheduler::Message;
+use actor_scheduler::{HandlerError, mealy::Transducer};
 use pixelflow_core::{Uniform, UniformBlock};
 use pixelflow_graphics::render::packed::PackedManifold;
 use pixelflow_graphics::render::scene::{Scene, compile_platform_packed};
 use pixelflow_graphics::scene3d::Rgba;
-use pixelflow_runtime::api::private::EngineData;
-use pixelflow_runtime::api::public::{AppData, EngineEvent, EngineEventData};
-use pixelflow_runtime::{Application, EngineConfig, EngineTroupe, RuntimeError, WindowConfig};
-use std::sync::{Arc, Mutex};
+use pixelflow_runtime::api::public::{EngineEvent, EngineEventData};
+use pixelflow_runtime::{EngineConfig, EngineTroupe, WindowConfig};
 use std::time::Instant;
 
 const WIDTH: u32 = 1920;
@@ -89,38 +87,25 @@ impl CompiledScene {
 
 struct PsychedelicApp {
     start: Instant,
-    // Mutex satisfies Sync for Arc<dyn Application + Send + Sync>.
-    // No contention — only the engine actor thread calls send().
-    engine_handle: Mutex<pixelflow_runtime::api::private::EngineActorHandle>,
-    /// The compiled shader, behind the same kind of uncontended lock.
-    scene: Mutex<CompiledScene>,
+    scene: CompiledScene,
 }
 
-impl Application for PsychedelicApp {
-    fn send(&self, event: EngineEvent) -> Result<(), RuntimeError> {
+impl Transducer for PsychedelicApp {
+    type Input = EngineEvent;
+    type Output = Option<Scene>;
+
+    fn step(&mut self, event: EngineEvent) -> Result<Option<Scene>, HandlerError> {
+        // The engine is ready for a frame — this is the pull.
         let EngineEvent::Data(EngineEventData::RequestFrame {
             timestamp, target, ..
         }) = event
         else {
-            return Ok(());
+            log::debug!("App received {event:?}");
+            return Ok(None);
         };
         let t = timestamp.duration_since(self.start).as_secs_f32();
         let (width, height) = (target.surface.frame_width, target.surface.frame_height);
-        let scene = self
-            .scene
-            .lock()
-            .expect("scene lock poisoned")
-            .at(width, height, t);
-
-        self.engine_handle
-            .lock()
-            .expect("engine handle lock poisoned")
-            .send(Message::Data(EngineData::FromApp(AppData::RenderFrame {
-                target,
-                scene,
-            })))
-            .map_err(|e| RuntimeError::EventSendError(e.to_string()))?;
-        Ok(())
+        Ok(Some(self.scene.at(width, height, t)))
     }
 }
 
@@ -144,12 +129,10 @@ fn main() -> anyhow::Result<()> {
     let mut troupe = EngineTroupe::with_config(config)?;
     let unregistered_handle = troupe.engine_handle();
     let start = Instant::now();
-    let engine_handle_for_app = troupe.raw_engine_handle();
 
     let app = PsychedelicApp {
         start,
-        engine_handle: Mutex::new(engine_handle_for_app),
-        scene: Mutex::new(CompiledScene::new(WIDTH, HEIGHT)),
+        scene: CompiledScene::new(WIDTH, HEIGHT),
     };
 
     use pixelflow_runtime::WindowDescriptor;
@@ -160,7 +143,7 @@ fn main() -> anyhow::Result<()> {
         resizable: true,
         ..Default::default()
     };
-    let _engine_handle = unregistered_handle.register(Arc::new(app), window)?;
+    let _engine_handle = unregistered_handle.register_transducer(app, window)?;
 
     println!("Running... (close window to exit)");
     troupe.play().map_err(|e| anyhow::anyhow!("{}", e))?;

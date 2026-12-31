@@ -63,7 +63,7 @@ impl Program {
     }
     fn sample(&mut self) -> f64 {
         let t = Instant::now();
-        self.scene.bind([]).render(&mut self.frame, 1);
+        self.scene.bind([]).render(&mut self.frame);
         std::hint::black_box(&self.frame.data);
         let ns = t.elapsed().as_nanos();
         assert!(ns > 0, "empty scene clock");

@@ -6,8 +6,9 @@ observations into frame requests, exclusive frame loans and presentations.
 ## Owns
 - [PlatformOps](ops.rs) supplies allocation and host effects. Ops return
   `DriverOut` with ordered events, released windows and the latest refresh.
-  [PlatformActor](platform.rs) delivers those observations to the engine.
-  [DriverActor](driver.rs) hosts it on the troupe’s calling thread.
+  [PlatformActor](platform.rs) offers those observations to the
+  engine. It keeps what does not fit, and reads no OS events until that is gone.
+  [DriverActor](driver.rs) hosts it on the thread that calls `play`.
 - `PlatformCore` composes [pacing](../vsync_actor.rs) with [WindowKeeper](window_keeper.rs).
   A tick can issue one request with available credit and a nonempty target.
   [Submission or skip](../engine_core.rs) returns pacing credit. The actual

@@ -61,14 +61,14 @@ defaults. The WASI JIT emits SIMD128 for the required traversal shapes.
 The browser runs the same `EngineTroupe`, `Simulation.then(Draw.on_some())`,
 frame pacing, window keeper, green coordinator and renderer actor as the
 desktop. The principal drives `WebOps` via `WebWaker` and browser callbacks.
-It starts three dedicated WASI threads for the engine, coordinator host and
-renderer. The renderer returns responses directly to the coordinator's
-management lane. This avoids a synchronous setup handshake on the UI thread.
+It starts a WASI thread for the WebGPU device and eight for the shared run
+queue. The engine, the coordinator and the renderer are mailboxes there. The
+renderer answers the coordinator's management lane directly.
 
-The driver grants one reusable Rust frame. Eight persistent raster actors
+The driver grants one reusable Rust frame. The renderer's helpers
 claim row bands dynamically as on native. SIMD reads populate only demanded
-cache tiles. The first WebGPU draw completes the required tables on the
-same workers before uploading them. The renderer waits for every loan.
+cache tiles. Compiling a WebGPU scene completes the required tables on the
+thread that compiles it before uploading them. Nothing waits for a CPU frame.
 The principal copies the completed pixels to Canvas 2D while it owns the
 frame. For WebGPU the renderer returns bound arguments with the loan and
 the principal submits the shader to the canvas. JavaScript worker messages

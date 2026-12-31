@@ -350,33 +350,10 @@ impl PlaneCache {
             )
         })
     }
-    /// Supply complete tables to a backend that copies them at link time.
+    /// Supply complete tables to a backend that copies them at link time. The calling thread
+    /// computes what no draw has filled yet.
     #[must_use]
     pub fn capture(&self, field: &Kernel) -> Kernel {
-        self.capture_with(field, |count, fill| {
-            if count == 1 {
-                fill(0);
-                return;
-            }
-            let workers = std::thread::available_parallelism()
-                .expect("capture worker count")
-                .get()
-                .min(count);
-            std::thread::scope(|scope| {
-                let run = |i| (i..count).step_by(workers).for_each(fill);
-                for i in 1..workers {
-                    scope.spawn(move || run(i));
-                }
-                run(0);
-            });
-        })
-    }
-
-    pub(super) fn capture_with(
-        &self,
-        field: &Kernel,
-        dispatch: impl FnOnce(usize, &(dyn Fn(usize) + Sync)),
-    ) -> Kernel {
         let mut result = field.clone();
         let linked = field.linked();
         let needed: Vec<_> = self
@@ -386,24 +363,20 @@ impl PlaneCache {
             .collect();
         // Only full-table consumers need a barrier here. Row rendering
         // continues to publish individual tiles on demand.
-        let pending: Vec<_> = needed.iter().copied().filter(|p| !p.plane.full()).collect();
-        if !pending.is_empty() {
-            dispatch(pending.len(), &|index| {
-                let p = pending[index];
-                let [w, h] = p.param.extent.map(|n| n as usize);
-                p.plane
-                    .fill(IndexRange::new(0, 0, w, h), |i| p.plane.finish(i));
-            });
-            // Publication precedes the accounting increment on a racing worker.
-            assert!(
-                pending.iter().all(|p| p
-                    .plane
-                    .states
-                    .iter()
-                    .all(|s| s.load(Ordering::Acquire) == READY)),
-                "incomplete GPU capture"
-            );
+        for p in &needed {
+            let [w, h] = p.param.extent.map(|n| n as usize);
+            p.plane
+                .fill(IndexRange::new(0, 0, w, h), |i| p.plane.finish(i));
         }
+        // Publication precedes the accounting increment on a racing worker.
+        assert!(
+            needed.iter().all(|p| p
+                .plane
+                .states
+                .iter()
+                .all(|s| s.load(Ordering::Acquire) == READY)),
+            "incomplete GPU capture"
+        );
         for p in needed {
             result = p.param.capture(
                 result,

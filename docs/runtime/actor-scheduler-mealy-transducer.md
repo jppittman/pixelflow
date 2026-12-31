@@ -9,8 +9,8 @@
 > the one returned. State then belongs to the mailbox rather than to a thread, so an actor
 > can move between threads and a stateless one can run on several.
 > [`RunQueue`](../../actor-scheduler/README.md#run-queue) schedules those mailboxes and replaces
-> `Host`, which §5.1 to §5.4 describe. It is the shared queue §5.2 deferred. The render
-> coordinator and the raster bands run on it.
+> `Host`, which §5.1 to §5.4 describe. It is the shared queue §5.2 deferred. The engine,
+> the render coordinator and the renderer run on it.
 >
 > A `Node` is now an actor, its inbox, its wiring and its undelivered output. The continuation
 > slot (§2.3, `[self]` in §7.2), the dedicated-thread driver and the OS hook (§5) had no users

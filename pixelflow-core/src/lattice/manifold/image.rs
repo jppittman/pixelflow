@@ -213,8 +213,9 @@ impl Drawing {
         [self.cache.resident(), used, total]
     }
     /// Resolve all inputs for a device with immutable storage.
-    pub fn capture(&self, dispatch: impl FnOnce(usize, &(dyn Fn(usize) + Sync))) -> Kernel {
-        self.cache.capture_with(&self.field, dispatch)
+    #[must_use]
+    pub fn capture(&self) -> Kernel {
+        self.cache.capture(&self.field)
     }
     /// Apply the image's declared arguments to a pixel frame.
     ///

@@ -5,17 +5,14 @@
 
 ## Owns
 - [Native launch](native.rs) queries [codegen’s ISA selection](../../../../pixelflow-codegen/src/isa/intent.md)
-  at startup and builds a troupe with a host waker. [Linux](linux.rs)
+  at startup and gives the driver a host waker. [Linux](linux.rs)
   shares its `X11Waker` with `LinuxOps`. [macOS](macos.rs) supplies
   `CocoaWaker` and `MetalOps`. The caller runs the driver on the main thread.
-- Native `spawn_renderer` starts a [renderer](../../../../pixelflow-graphics/src/render/renderer/intent.md)
-  with setup, starts and wakes `RasterizerForwarder`, then registers the
-  response sender. The forwarder sends completed frames straight to
-  [the coordinator](../../coordinator_node.rs) and has a shutdown handle.
-- [Browser launch](browser.rs) links dimensions and workers, clamps requested
-  threads to 1 through the smaller of eight and the height (at least one), and relies
-  on animation frames for pacing. `spawn_linked` takes the existing completion
-  sender. [Web session](../../platform/web/session.rs) owns callback startup.
+- [Browser launch](browser.rs) links dimensions, clamps requested threads to 1
+  through the smaller of eight and the height (at least one), and starts the
+  workers the [shared queue](../../../../docs/runtime/2026-12-24-one-run-queue.md)
+  is missing, because WASI cannot count cores. It relies on animation frames for
+  pacing. [Web session](../../platform/web/session.rs) owns callback startup.
 
 ## Never
 - Never wait for a worker handshake on the browser principal. It must return
@@ -25,20 +22,21 @@
   to the application. Launch does not pick how a kernel is evaluated.
 
 ## Contract
-[The private module](mod.rs) selects `configure`, `troupe`, `ops`, `spawn_renderer`
-and `play`. The common result includes the renderer handle and an optional
-forwarder. Native `play_with_audio` lives in [the device adapter](../../audio/device.rs).
+[The private module](mod.rs) selects `configure`, `waker` and `play`.
+[EngineTroupe](../../engine_troupe.rs) starts every mailbox the same way everywhere.
+Native `play` waits until all of them and the renderer’s have left. The browser may not wait, so its
+session evicts them when the driver stops.
+Native `play_with_audio` lives in [the device adapter](../../audio/device.rs).
 Browser `play_with_audio` starts the same session with an [audio scene](../../audio/backend/intent.md).
 
 ## Enforced by
-[Engine tests](../../engine_troupe.rs) cover forwarding, disconnection and
-shutdown. [Topology tests](../../../tests/target_topology.rs) check the intended
+[Whole runs](../tests.rs) cover quitting, dying actors and full rings on a fake
+platform. [Topology tests](../../../tests/target_topology.rs) check the
 mesh. [Browser checks](../../../../scripts/foldlight-tabs.mjs) exercise callback startup.
 
 ## Behind
-As of 2026-12-22 native startup retains an extra response channel and thread.
-Any direct connection must preserve shutdown order, bounded completion and
-the browser’s nonblocking initialization.
+As of December 2026 nothing runs the browser’s stop path in a test.
+Nor does CI run the main thread’s wakes in a browser while workers hold the queue’s lock.
 
 ## Decided in
 [Engine mesh](../../../../docs/runtime/pixelflow-runtime-engine-mesh-migration.md) ·

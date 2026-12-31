@@ -8,8 +8,3 @@ pub(crate) const PRODUCT_RATES: Rates = Rates {
     group: 3,
     ..Rates::SIMD
 };
-
-// Standalone WASI bakes have no browser worker spawner.
-pub(super) fn dispatch(raster: &super::Raster<'_>, out: &mut [f32]) {
-    raster.fill(0, out);
-}

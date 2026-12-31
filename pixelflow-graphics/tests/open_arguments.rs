@@ -87,7 +87,7 @@ fn refuses_nan_and_draws_on(lattice: impl SceneLattice, draw: impl FnOnce(Scene)
 fn a_scene_refuses_nan_at_bind_and_draws_on() {
     refuses_nan_and_draws_on(Lattice::new([4, 4]), |scene| {
         let mut frame = Frame::<PlatformPixel>::new(4, 4);
-        scene.render(&mut frame, 1);
+        scene.render(&mut frame);
     });
 }
 

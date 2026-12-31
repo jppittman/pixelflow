@@ -315,6 +315,7 @@ mod tests {
     use crate::render::Pixel;
     use crate::render::color::Rgba8;
     use crate::render::packed::packed_kernel;
+    use crate::render::renderer::tests::drawn_by;
     use pixelflow_core::{CellGridFrame, CellGridProgram};
     use pixelflow_ir::arena::BufferIdentity;
     use pixelflow_ir::{ExprArena, ExprId};
@@ -508,8 +509,8 @@ mod tests {
         );
         let scene = Scene::CellGrid(fixed);
         for workers in [1, 3, 12] {
-            let mut pixels = Frame::<PlatformPixel>::new(11, 23);
-            scene.render(&mut pixels, workers);
+            let pixels = Frame::<PlatformPixel>::new(11, 23);
+            let mut pixels = drawn_by(workers, &scene, pixels);
             assert_eq!(pixels.as_u32_slice_mut(), expected.as_slice());
         }
     }

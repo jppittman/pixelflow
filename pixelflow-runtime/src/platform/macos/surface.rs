@@ -18,6 +18,9 @@ use crate::api::public::ColorSpace;
 use crate::platform::PlatformPixel;
 use crate::platform::macos::sys::Id;
 use pixelflow_graphics::render::color::Pixel;
+use pixelflow_graphics::render::scene::RenderTarget;
+#[cfg(feature = "metal")]
+use pixelflow_graphics::render::scene::Scene;
 use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
@@ -264,14 +267,17 @@ impl IoSurfaceMemory {
     }
 }
 
+#[cfg(not(feature = "metal"))]
+impl RenderTarget<PlatformPixel> for IoSurfaceMemory {}
+
 #[cfg(feature = "metal")]
-impl pixelflow_graphics::render::scene::RenderTarget<PlatformPixel> for IoSurfaceMemory {
+impl RenderTarget<PlatformPixel> for IoSurfaceMemory {
+    const DEVICE: Option<fn(&Scene) -> bool> = Some(|scene| matches!(scene, Scene::Metal(_)));
+
     fn render_scene(
         mut frame: crate::platform::PlatformFrame,
-        scene: &pixelflow_graphics::render::scene::Scene,
-        threads: usize,
+        scene: &Scene,
     ) -> crate::platform::PlatformFrame {
-        use pixelflow_graphics::render::scene::Scene;
         if let Scene::Metal(submission) = scene {
             (frame.data, _) = frame
                 .data
@@ -279,7 +285,7 @@ impl pixelflow_graphics::render::scene::RenderTarget<PlatformPixel> for IoSurfac
                 .expect("render Metal scene into IOSurface");
             return frame;
         }
-        scene.render(&mut frame, threads);
+        scene.render(&mut frame);
         frame
     }
 }
@@ -500,8 +506,8 @@ mod tests {
             height,
             surface.pitch() as u32,
         );
-        scene.render(&mut surface, 2);
-        scene.render(&mut heap, 2);
+        scene.render(&mut surface);
+        scene.render(&mut heap);
 
         let pitch = surface.pitch();
         let word = |frame: &[PlatformPixel], x: usize, y: usize| frame[y * pitch + x].0;
@@ -584,7 +590,7 @@ mod metal_tests {
         let cpu = compile_platform_packed(&color, extent);
         let mut frame = Frame::<PlatformPixel>::new(37, 11);
         pixelflow_graphics::render::scene::Scene::Packed(cpu.frame_with(&cpu.block()))
-            .render(&mut frame, 1);
+            .render(&mut frame);
         for _ in 0..2 {
             (memory, _) = memory.render_metal(&mut program)?;
             assert_eq!(raw, memory.as_io_surface());

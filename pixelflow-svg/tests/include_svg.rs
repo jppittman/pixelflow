@@ -271,7 +271,7 @@ fn moved(svg: &Svg) -> [Box<dyn SceneProgram<1>>; 2] {
 
 fn render(program: &mut dyn SceneProgram<1>, offset: f32) -> Vec<u8> {
     let mut frame = Frame::<PlatformPixel>::new(W, H);
-    program.bind([offset]).render(&mut frame, 2);
+    program.bind([offset]).render(&mut frame);
     frame.as_bytes().to_vec()
 }
 
@@ -423,7 +423,7 @@ fn placed_groups_are_the_document_in_user_space() {
             .over(&Rgba::clear());
         let mut program = lattice.compile_scene(&scene, []).expect("compiles");
         let mut frame = Frame::<PlatformPixel>::new(80, 40);
-        program.bind([]).render(&mut frame, 2);
+        program.bind([]).render(&mut frame);
         frame.as_bytes().to_vec()
     };
     let whole = user(&RIG);
