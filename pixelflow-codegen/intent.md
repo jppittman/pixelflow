@@ -51,7 +51,7 @@
   apply only where this backend assigns physical registers.
 - [Linked rows](src/aot.rs) are emitted for what each tier guarantees, so a host with an optional feature can link code
   that differs in bytes from its JIT's and agrees in value.
-- `jit_vector_bytes()` gives the selected CPU or Wasm width. GPU grids have their own traversal and launch rules.
+- `jit_vector_bytes()` gives the selected CPU or Wasm width. `isa` is private to this crate; no public API lets callers query, name, or branch on the host ISA (`ImplTarget::host` follows `ObjectTarget::host` / `PlatformPixel`). GPU grids have their own traversal and launch rules.
 
 ## Enforced by
 - [Cache sharing](tests/jit_cache_sharing.rs), [optimizer errors](tests/optimization_errors.rs)

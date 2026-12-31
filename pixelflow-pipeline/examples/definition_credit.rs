@@ -9,7 +9,7 @@ mod fixtures;
 use pixelflow_codegen::platform_search_model;
 use pixelflow_ir::LatticeShape;
 use pixelflow_pipeline::{
-    collapse_bench::{corpus, tier},
+    collapse_bench::corpus,
     decision_credit::gradient_times_four,
     global_refinement::ProductionBaseline,
     jit_bench::{
@@ -187,7 +187,7 @@ fn main() {
     let fitted = fit(sum);
     println!(
         "{}",
-        json!({"stage":"fit","seed":initial_seed,"target":tier(),"columns":definition::COLUMNS,"defer_gradient_x4":sum,
+        json!({"stage":"fit","seed":initial_seed,"columns":definition::COLUMNS,"defer_gradient_x4":sum,
         "rematerialize":fitted.allocation.rematerialize.row(),"materialize":fitted.allocation.materialize.row()})
     );
     for (name, _, k) in fixtures::evaluation() {

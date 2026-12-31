@@ -92,11 +92,9 @@ pub mod emit;
 pub mod emit;
 mod guards;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub mod isa;
+mod isa;
 pub mod jit_cache;
 pub mod linker;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub use isa::Target;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use isa::jit_vector_bytes;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -117,7 +115,7 @@ mod host_policy {
 
     /// Host CPU ISA tag for the running native process.
     pub(crate) fn host_isa() -> Option<super::linker::IsaTag> {
-        Some(super::linker::IsaTag::from(super::isa::detect()))
+        Some(super::linker::IsaTag::from(super::isa::target().isa()))
     }
 
     /// Host native object container target (format + architecture).
@@ -133,7 +131,7 @@ mod host_policy {
         impls: &[super::linker::NativeImpl],
     ) -> Option<pixelflow_search::runtime::tiles::invocation::Protocol> {
         use super::linker::{AbiKind, IsaTag};
-        let host_isa = IsaTag::from(super::isa::detect());
+        let host_isa = IsaTag::from(super::isa::target().isa());
         // Prefer an internal BatchCall realization on the host ISA when present;
         // otherwise fall back to a host-ISA Collapse realization.
         if impls
@@ -165,7 +163,7 @@ mod host_policy {
         tables: usize,
     ) -> Result<super::emit::CompiledKernel, super::linker::LinkerError> {
         let validated = native.validate()?;
-        let host = super::linker::IsaTag::from(super::isa::detect());
+        let host = super::linker::IsaTag::from(super::isa::target().isa());
         let runnable = validated.isa == host
             || matches!(
                 (host, validated.isa),
@@ -337,6 +335,18 @@ mod host_object_target {
                 format: HOST_OBJECT_FORMAT,
                 arch: HOST_OBJECT_ARCH,
             }
+        }
+    }
+
+    impl linker::ImplTarget {
+        /// Execution target for the running platform's CPU ISA.
+        #[must_use]
+        pub fn host(abi: linker::AbiKind, extent: linker::ExtentSpec) -> Self {
+            Self::new(
+                linker::IsaTag::from(super::isa::target().isa()),
+                abi,
+                extent,
+            )
         }
     }
 }

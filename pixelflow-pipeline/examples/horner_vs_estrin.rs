@@ -404,8 +404,7 @@ fn production_polys() -> [(&'static str, &'static [f32]); 4] {
 
 fn main() {
     println!(
-        "# horner vs estrin — tier={} (LANES={}), arch={}",
-        pixelflow_codegen::isa::target_name(),
+        "# horner vs estrin — LANES={}, arch={}",
         lanes(),
         std::env::consts::ARCH,
     );

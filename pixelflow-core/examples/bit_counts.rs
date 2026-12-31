@@ -54,7 +54,6 @@ fn main() {
         (0..SUMMED).fold(0u32, |sum, i| sum.wrapping_add(term(x >> i)))
     };
 
-    println!("target {}", pixelflow_codegen::isa::target_name());
     println!("kernel          ns per 1000 lane counts");
     for case in [
         Case {

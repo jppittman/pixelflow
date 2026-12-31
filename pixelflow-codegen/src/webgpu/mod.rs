@@ -411,14 +411,11 @@ impl<T> Drop for Program<T> {
 }
 
 impl Program {
-    /// Compile a real contraction with the device opcode prices.
+    /// Compile a real contraction through the unified fold pipeline.
     pub fn contraction(
         product: &pixelflow_ir::Contraction<pixelflow_ir::contraction::Real>,
     ) -> Result<Self, Error> {
-        Self::compile(
-            &pixelflow_search::contraction::device(product, cost_model()),
-            product.shape(),
-        )
+        Self::compile(product.canonical(), product.shape())
     }
 
     /// Compile a real-valued compute kernel over index coordinates.
@@ -444,10 +441,7 @@ impl Program<u32> {
     where
         A::Output: pixelflow_ir::contraction::WordElement,
     {
-        Self::words(
-            &pixelflow_search::contraction::device(product, cost_model()),
-            product.shape(),
-        )
+        Self::words(product.canonical(), product.shape())
     }
 
     /// Compile a packed GF(2) product with one indexed invocation per output word.

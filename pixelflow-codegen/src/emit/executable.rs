@@ -121,7 +121,7 @@ impl CompiledKernel {
 /// emitted in the executable text section on a 4 KiB boundary — the one
 /// placement condition emitted code has (`Machine`). Which tiers a binary
 /// carries is the target architecture's (`__static_tiers!`); which one runs is
-/// still [`crate::isa::detect`]'s, at startup. It is not called directly:
+/// still `crate::isa::target`'s, at startup. It is not called directly:
 /// [`crate::linker::register_static_units`] installs it into
 /// [`crate::linker::LinkRegistry::global`] as the compile of the kernel it was
 /// emitted from.
@@ -156,7 +156,7 @@ impl StaticKernel {
     /// or violate [`crate::linker::KERNEL_CODE_ALIGN`].
     pub fn to_native_impl(
         self,
-        isa: crate::isa::Isa,
+        isa: IsaTag,
         extent: ExtentSpec,
     ) -> Result<NativeImpl, LinkerError> {
         let ptr = self.0.as_ptr();
@@ -164,7 +164,7 @@ impl StaticKernel {
         // bytes placed in executable `.text` on a 4 KiB boundary.
         let entry: KernelFn = unsafe { core::mem::transmute_copy(&ptr) };
         let target = ImplTarget {
-            isa: IsaTag::from(isa),
+            isa,
             abi: AbiKind::Collapse,
             extent,
         };

@@ -15,22 +15,39 @@
 //! optimizer, and the instruction appears because extraction kept the op.
 //!
 //! Runs live on both `x86_64` and `aarch64` against independent Rust oracles;
-//! NEON machine-word checks run when the startup ISA probe selects `Isa::Neon`.
+//! NEON machine-word checks compile explicitly for NEON on every host.
 
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
-use pixelflow_codegen::emit::CompileResult;
-use pixelflow_codegen::isa::{Isa, detect};
+use std::sync::OnceLock;
+
+use pixelflow_codegen::aot;
 use pixelflow_codegen::lattice::{compile, compile_term};
+use pixelflow_codegen::linker::IsaTag;
 use pixelflow_ir::arena::{ExprArena, UniformDecl, UniformIdentity};
 use pixelflow_ir::fold::{Binder, Bound, Fold, Monoid};
 use pixelflow_ir::{Kernel, LatticeShape, OpKind};
 
-fn text_words(result: &CompileResult) -> Vec<u32> {
-    let text_bytes: usize = result.traffic.scopes.iter().map(|s| s.bytes as usize).sum();
-    let (chunks, rest) = result.code.as_bytes()[..text_bytes].as_chunks::<4>();
+fn neon_text_words(kernel: &Kernel, shape: LatticeShape) -> Vec<u32> {
+    let artifact = aot::compile(kernel, shape.extent()).expect("aot neon");
+    let code = artifact.tier_bytes(IsaTag::Neon).expect("neon tier");
+    let (chunks, rest) = code.as_chunks::<4>();
     assert!(rest.is_empty(), "AArch64 text is 4-byte aligned");
-    chunks.iter().map(|&c| u32::from_le_bytes(c)).collect()
+    let words: Vec<u32> = chunks.iter().map(|&c| u32::from_le_bytes(c)).collect();
+    let end = words
+        .iter()
+        .rposition(|&w| w == 0xD65F_03C0)
+        .expect("AArch64 RET")
+        + 1;
+    words[..end].to_vec()
+}
+
+fn neon_text_words_arena(
+    arena: &ExprArena,
+    root: pixelflow_ir::ExprId,
+    shape: LatticeShape,
+) -> Vec<u32> {
+    neon_text_words(&Kernel::from_parts(arena.clone(), root), shape)
 }
 
 // Mask out Rd (4:0), Rn (9:5), Rm/M (20:16), L (21), H (11) for indexed-element ops.
@@ -55,7 +72,28 @@ const FCMEQ_ZERO_OP: u32 = 0x4EA0_D800;
 const FCMLE_ZERO_OP: u32 = 0x6EA0_D800;
 const FCMLT_ZERO_OP: u32 = 0x4EA0_E800;
 
-/// Expected comparison outcome for the host ISA's documented hardware contract
+/// Whether this JIT's `Gt`/`Ge` treats NaN as true (observed directly by
+/// evaluating `NaN > 1.0`).
+fn gt_nan_is_true() -> bool {
+    static RESULT: OnceLock<bool> = OnceLock::new();
+    *RESULT.get_or_init(|| {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let one = a.push_const(1.0);
+        let cmp = a.push_binary(OpKind::Gt, x, one);
+        let t = a.push_const(1.0);
+        let f = a.push_const(-1.0);
+        let root = a.push_ternary(OpKind::If, cmp, t, f);
+        let compiled = compile(&a, root, LatticeShape::new([4, 1])).expect("compile Gt probe");
+        let origin = [f32::NAN, 0.0];
+        let mut out = [0.0f32; 4];
+        let ctx = [core::ptr::null::<f32>(), origin.as_ptr()];
+        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), 4) };
+        out[0] > 0.0
+    })
+}
+
+/// Expected comparison outcome for the host JIT's documented hardware contract
 /// (`AGENTS.md`, "Floating point at the edges"): NEON compares are ordered on
 /// `Gt`/`Ge` (false for NaN), whereas x86 uses unordered `NLE_US`/`NLT_US`
 /// (true for NaN).
@@ -63,7 +101,7 @@ fn host_compare(op: OpKind, lhs: f32, rhs: f32) -> bool {
     if lhs.is_nan() || rhs.is_nan() {
         return match op {
             OpKind::Ne => true,
-            OpKind::Gt | OpKind::Ge => matches!(detect(), Isa::Avx2 | Isa::Avx512),
+            OpKind::Gt | OpKind::Ge => gt_nan_is_true(),
             OpKind::Lt | OpKind::Le | OpKind::Eq => false,
             _ => unreachable!("unexpected compare op {op:?}"),
         };
@@ -147,8 +185,8 @@ fn transcendentals_execute_accurately_and_use_indexed_element_packs_on_neon() {
             }
         }
 
-        if detect() == Isa::Neon {
-            let words = text_words(&compiled);
+        {
+            let words = neon_text_words(&kernel, LatticeShape::new([WIDTH as u32, ROWS as u32]));
             let elem_ops = words
                 .iter()
                 .filter(|&&w| {
@@ -253,8 +291,8 @@ fn ten_coeff_high_pressure_exercises_all_four_pack_lanes_dedup_and_high_regs() {
         }
     }
 
-    if detect() == Isa::Neon {
-        let words = text_words(&compiled);
+    {
+        let words = neon_text_words_arena(&a, acc, LatticeShape::new([WIDTH as u32, ROWS as u32]));
         let elem_words: Vec<u32> = words
             .iter()
             .copied()
@@ -371,8 +409,8 @@ fn neg_mul_add_packs_into_fmls_elem_across_all_four_lanes_and_high_regs() {
         }
     }
 
-    if detect() == Isa::Neon {
-        let words = text_words(&compiled);
+    {
+        let words = neon_text_words_arena(&a, acc, LatticeShape::new([WIDTH as u32, ROWS as u32]));
         let fmls_words: Vec<u32> = words
             .iter()
             .copied()
@@ -510,8 +548,8 @@ fn compare_zero_both_orders_and_all_edge_values_match_oracle() {
                 }
             }
 
-            if detect() == Isa::Neon {
-                let words = text_words(&compiled);
+            {
+                let words = neon_text_words_arena(&a, root, LatticeShape::new([4, 1]));
                 let expected = if zero_on_lhs {
                     lhs_zero_op
                 } else {
@@ -568,8 +606,9 @@ fn fabd_fuses_single_local_sub_and_never_duplicates_shared_sub() {
             }
         }
 
-        if detect() == Isa::Neon {
-            let words = text_words(&compiled);
+        {
+            let words =
+                neon_text_words_arena(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]));
             let fabd = words
                 .iter()
                 .filter(|&&w| (w & !THREE_REG_MASK) == FABD_OP)
@@ -613,8 +652,9 @@ fn fabd_fuses_single_local_sub_and_never_duplicates_shared_sub() {
             }
         }
 
-        if detect() == Isa::Neon {
-            let words = text_words(&compiled);
+        {
+            let words =
+                neon_text_words_arena(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]));
             let fabd = words
                 .iter()
                 .filter(|&&w| (w & !THREE_REG_MASK) == FABD_OP)
@@ -673,8 +713,8 @@ fn atan2_and_absolute_compares_fuse_facgt_facge_and_preserve_shared_abs() {
             }
         }
 
-        if detect() == Isa::Neon {
-            let words = text_words(&compiled);
+        {
+            let words = neon_text_words(&k, LatticeShape::new([WIDTH as u32, ROWS as u32]));
             let fac = words
                 .iter()
                 .filter(|&&w| {
@@ -765,8 +805,8 @@ fn atan2_and_absolute_compares_fuse_facgt_facge_and_preserve_shared_abs() {
                         );
                     }
 
-                    if detect() == Isa::Neon {
-                        let words = text_words(&compiled);
+                    {
+                        let words = neon_text_words_arena(&a, root, LatticeShape::new([4, 1]));
                         let fac = words
                             .iter()
                             .filter(|&&w| {
@@ -824,8 +864,9 @@ fn atan2_and_absolute_compares_fuse_facgt_facge_and_preserve_shared_abs() {
             }
         }
 
-        if detect() == Isa::Neon {
-            let words = text_words(&compiled);
+        {
+            let words =
+                neon_text_words_arena(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]));
             let fac = words
                 .iter()
                 .filter(|&&w| {

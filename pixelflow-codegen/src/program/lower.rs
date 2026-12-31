@@ -13,6 +13,7 @@ use pixelflow_ir::fold::{Binder, Bound, BoundEnd, BoundRefusal, IndexDomain, Kno
 use pixelflow_ir::kind::OpKind;
 use pixelflow_ir::variance::Variance;
 use pixelflow_ir::{ExprData, Lit, Node, ShiftCount, SideTable};
+use pixelflow_search::representation::IndexExpr;
 
 use super::lattice::{Coordinates, Traversal};
 use super::{
@@ -20,95 +21,33 @@ use super::{
     UnaryTranscendental, ValueId, legal, not_legal,
 };
 
-/// Largest non-negative integer up to which every consecutive integer is
-/// exactly representable in IEEE-754 `f32` (`2^24`).
-const EXACT_INT_MAX: u64 = 1 << 24;
+/// Maximum affine index axes tracked during lowering: 3 lattice axes
+/// (`row`, `col`, `lane`) plus up to 8 user fold binders, plus the constant column.
+const INDEX_AXES: usize = 12;
+const ROW_AXIS: usize = 0;
+const COL_AXIS: usize = 1;
+const LANE_AXIS: usize = 2;
+const FIRST_FOLD_AXIS: usize = 3;
 
-/// Largest integer `n` for which `n + 0.5` is exact in IEEE-754 `f32` (`2^23 - 1`),
-/// so `(n + 0.5) + k == (n + k) + 0.5` with zero rounding error.
-const EXACT_HALF_MAX: u64 = (1 << 23) - 1;
+type IndexForm = IndexExpr<INDEX_AXES>;
 
-/// Closed non-negative exact-integer interval `[lo, hi]` (`0 <= lo <= hi <= EXACT_INT_MAX`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct IntRange {
-    lo: u64,
-    hi: u64,
+#[derive(Clone, Copy)]
+struct IndexBinding {
+    axis: usize,
+    range: KnownRange,
 }
 
-impl IntRange {
-    const fn point(v: u64) -> Self {
-        Self { lo: v, hi: v }
-    }
-
-    fn add(self, other: Self, limit: u64) -> Option<Self> {
-        let lo = self.lo.checked_add(other.lo)?;
-        let hi = self.hi.checked_add(other.hi)?;
-        (hi <= limit).then_some(Self { lo, hi })
-    }
-
-    fn sub(self, other: Self) -> Option<Self> {
-        let lo = self.lo.checked_sub(other.hi)?;
-        let hi = self.hi.checked_sub(other.lo)?;
-        Some(Self { lo, hi })
-    }
-
-    fn mul(self, other: Self) -> Option<Self> {
-        let lo = self.lo.checked_mul(other.lo)?;
-        let hi = self.hi.checked_mul(other.hi)?;
-        (hi <= EXACT_INT_MAX).then_some(Self { lo, hi })
-    }
-
-    fn join(self, other: Self) -> Self {
-        Self {
-            lo: self.lo.min(other.lo),
-            hi: self.hi.max(other.hi),
-        }
-    }
-}
-
-/// Static range recorded for one user-fold binder slot across reachable `Reduce` nodes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FoldBinderRange {
+#[derive(Clone, Copy)]
+enum FoldAxis {
     Unseen,
-    Known(IntRange),
+    Known(IndexBinding),
     Unknown,
-}
-
-/// Exact affine index proof propagated in a single pass alongside schedule lowering.
-///
-/// Tracks only provably non-negative, finite, exact `f32` integer (or exact
-/// half-integer) expressions of lane index `l ∈ [0, L)` so that
-/// [`ScheduledOp::LoadContiguous`] fires only if every lane `k ∈ [0, L)` truncates
-/// to `trunc(idx[0]) + k` and stays strictly within `[0, buf_len)` without
-/// clamping or crossing a row boundary. Both contiguous forms also record
-/// how to obtain `trunc(idx[0])` at the load, independently of other uses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IndexFact {
-    Unknown,
-    /// Lane-uniform exact integer in `range`.
-    Uniform(IntRange),
-    /// Lane-uniform exact half-integer `n + 0.5` with `n` in `range` (`hi <= EXACT_HALF_MAX`).
-    UniformHalf(IntRange),
-    /// Unit-stride contiguous exact integer `base + l` (`base ∈ range`, `hi + (L - 1) <= EXACT_INT_MAX`).
-    Contiguous(IntRange, LoadStart),
-    /// Unit-stride contiguous exact half-integer `base + 0.5 + l` (`base ∈ range`, `hi + (L - 1) <= EXACT_HALF_MAX`).
-    HalfContiguous(IntRange, LoadStart),
-}
-
-impl IndexFact {
-    /// The integer address in lane zero is always zero.
-    fn starts_at_zero(self) -> bool {
-        match self {
-            Self::Contiguous(r, _) | Self::HalfContiguous(r, _) => r == IntRange::point(0),
-            _ => false,
-        }
-    }
 }
 
 struct IndexContext<'a> {
     traversal: Option<&'a Traversal>,
     origin_slots: [UniformId; 2],
-    fold_ranges: [FoldBinderRange; Binder::COUNT],
+    fold_axes: [FoldAxis; Binder::COUNT],
 }
 
 impl IndexContext<'_> {
@@ -120,230 +59,122 @@ impl IndexContext<'_> {
                 && t.extent[1] > 0
         })
     }
-}
 
-/// The last lane that will be read, even on a partial store, and the address
-/// of a newly computed series. A step preserving the address keeps its input's.
-struct IndexStep {
-    last_lane: u64,
-    start: LoadStart,
-}
-
-impl IndexStep {
-    fn exact_contiguous(&self, range: IntRange) -> IndexFact {
-        match range.hi.checked_add(self.last_lane) {
-            Some(end) if end <= EXACT_INT_MAX => IndexFact::Contiguous(range, self.start),
-            _ => IndexFact::Unknown,
-        }
-    }
-
-    fn exact_half_contiguous(&self, range: IntRange) -> IndexFact {
-        match range.hi.checked_add(self.last_lane) {
-            Some(end) if end <= EXACT_HALF_MAX => IndexFact::HalfContiguous(range, self.start),
-            _ => IndexFact::Unknown,
-        }
-    }
-
-    fn binary(&self, op: OpKind, lhs: IndexFact, rhs: IndexFact) -> IndexFact {
-        match (op, lhs, rhs) {
-            (OpKind::Add, IndexFact::Uniform(ra), IndexFact::Uniform(rb)) => ra
-                .add(rb, EXACT_INT_MAX)
-                .map_or(IndexFact::Unknown, IndexFact::Uniform),
-            (OpKind::Add, IndexFact::Uniform(ra), IndexFact::UniformHalf(rb))
-            | (OpKind::Add, IndexFact::UniformHalf(rb), IndexFact::Uniform(ra)) => ra
-                .add(rb, EXACT_HALF_MAX)
-                .map_or(IndexFact::Unknown, IndexFact::UniformHalf),
-            (OpKind::Add, IndexFact::Uniform(ra), IndexFact::Contiguous(rb, _))
-            | (OpKind::Add, IndexFact::Contiguous(rb, _), IndexFact::Uniform(ra)) => ra
-                .add(rb, EXACT_INT_MAX)
-                .map_or(IndexFact::Unknown, |r| self.exact_contiguous(r)),
-            (OpKind::Add, IndexFact::UniformHalf(ra), IndexFact::Contiguous(rb, _))
-            | (OpKind::Add, IndexFact::Contiguous(rb, _), IndexFact::UniformHalf(ra))
-            | (OpKind::Add, IndexFact::Uniform(ra), IndexFact::HalfContiguous(rb, _))
-            | (OpKind::Add, IndexFact::HalfContiguous(rb, _), IndexFact::Uniform(ra)) => ra
-                .add(rb, EXACT_HALF_MAX)
-                .map_or(IndexFact::Unknown, |r| self.exact_half_contiguous(r)),
-            (OpKind::Sub, IndexFact::Uniform(ra), IndexFact::Uniform(rb)) => {
-                ra.sub(rb).map_or(IndexFact::Unknown, IndexFact::Uniform)
-            }
-            (OpKind::Sub, IndexFact::UniformHalf(ra), IndexFact::Uniform(rb)) => ra
-                .sub(rb)
-                .map_or(IndexFact::Unknown, IndexFact::UniformHalf),
-            (OpKind::Sub, IndexFact::Contiguous(ra, _), IndexFact::Uniform(rb)) => ra
-                .sub(rb)
-                .map_or(IndexFact::Unknown, |r| self.exact_contiguous(r)),
-            (OpKind::Sub, IndexFact::HalfContiguous(ra, _), IndexFact::Uniform(rb)) => ra
-                .sub(rb)
-                .map_or(IndexFact::Unknown, |r| self.exact_half_contiguous(r)),
-            (OpKind::Mul, IndexFact::Uniform(ra), IndexFact::Uniform(rb)) => {
-                ra.mul(rb).map_or(IndexFact::Unknown, IndexFact::Uniform)
-            }
-            (
-                OpKind::Mul,
-                IndexFact::Contiguous(r, start),
-                IndexFact::Uniform(IntRange { lo: 1, hi: 1 }),
-            )
-            | (
-                OpKind::Mul,
-                IndexFact::Uniform(IntRange { lo: 1, hi: 1 }),
-                IndexFact::Contiguous(r, start),
-            ) => IndexFact::Contiguous(r, start),
-            (OpKind::Max, IndexFact::Uniform(ra), IndexFact::Uniform(rb)) => {
-                IndexFact::Uniform(IntRange {
-                    lo: ra.lo.max(rb.lo),
-                    hi: ra.hi.max(rb.hi),
-                })
-            }
-            // Lower clamp is a provable no-op when every lane already sits at or above `rb.hi`.
-            (OpKind::Max, IndexFact::Contiguous(ra, start), IndexFact::Uniform(rb))
-            | (OpKind::Max, IndexFact::Uniform(rb), IndexFact::Contiguous(ra, start))
-                if ra.lo >= rb.hi =>
-            {
-                IndexFact::Contiguous(ra, start)
-            }
-            (OpKind::Min, IndexFact::Uniform(ra), IndexFact::Uniform(rb)) => {
-                IndexFact::Uniform(IntRange {
-                    lo: ra.lo.min(rb.lo),
-                    hi: ra.hi.min(rb.hi),
-                })
-            }
-            // Upper clamp is a provable no-op when even lane `L - 1` stays at or below `rb.lo`.
-            (OpKind::Min, IndexFact::Contiguous(ra, start), IndexFact::Uniform(rb))
-            | (OpKind::Min, IndexFact::Uniform(rb), IndexFact::Contiguous(ra, start))
-                if ra
-                    .hi
-                    .checked_add(self.last_lane)
-                    .is_some_and(|end| end <= rb.lo) =>
-            {
-                IndexFact::Contiguous(ra, start)
-            }
-            _ => IndexFact::Unknown,
-        }
-    }
-}
-
-fn literal_index_fact(v: f32) -> IndexFact {
-    if !v.is_finite() || v < 0.0 {
-        return IndexFact::Unknown;
-    }
-    if v.fract() == 0.0 && v <= EXACT_INT_MAX as f32 {
-        return IndexFact::Uniform(IntRange::point(v as u64));
-    }
-    if v.fract() == 0.5 && v.floor() <= EXACT_HALF_MAX as f32 {
-        return IndexFact::UniformHalf(IntRange::point(v.floor() as u64));
-    }
-    IndexFact::Unknown
-}
-
-impl IndexContext<'_> {
-    fn fact_of(
+    fn eval(
         &self,
         node: Node<'_, ExprData>,
         value: ValueId,
-        facts: &SideTable<IndexFact>,
-    ) -> IndexFact {
-        let Some(t) = self.active_traversal() else {
-            return IndexFact::Unknown;
-        };
-        let mut step = IndexStep {
-            last_lane: u64::from(t.lanes - 1),
-            start: LoadStart::Sample(value),
-        };
-        let kids = node.kids();
-        match (node.get(), &*kids) {
-            (ExprData::Const(Lit::Real(v)), _) => literal_index_fact(*v),
-            (ExprData::Uniform(u), _) => match t.fixed_origin {
-                Some([x0, _]) if *u == self.origin_slots[0] => literal_index_fact(x0),
-                Some([_, y0]) if *u == self.origin_slots[1] => literal_index_fact(y0),
-                _ => IndexFact::Unknown,
-            },
-            (ExprData::Var(i), _) => match Binder::from_var(*i) {
-                Some(b) if b == t.lane => step.exact_contiguous(IntRange::point(0)),
-                Some(b) if b == t.col => {
-                    let w = u64::from(t.extent[0]);
-                    let l = u64::from(t.lanes);
-                    let rem = w % l;
-                    let Some(col_max) = w.checked_sub(if rem == 0 { l } else { rem }) else {
-                        return IndexFact::Unknown;
-                    };
-                    if col_max <= EXACT_INT_MAX {
-                        IndexFact::Uniform(IntRange { lo: 0, hi: col_max })
-                    } else {
-                        IndexFact::Unknown
-                    }
-                }
-                Some(b) if b == t.row => {
-                    let Some(row_max) = u64::from(t.extent[1]).checked_sub(1) else {
-                        return IndexFact::Unknown;
-                    };
-                    if row_max <= EXACT_INT_MAX {
-                        IndexFact::Uniform(IntRange { lo: 0, hi: row_max })
-                    } else {
-                        IndexFact::Unknown
-                    }
-                }
-                Some(b) => match self.fold_ranges[b.slot() as usize] {
-                    FoldBinderRange::Known(r) => IndexFact::Uniform(r),
-                    _ => IndexFact::Unknown,
-                },
-                None => IndexFact::Unknown,
-            },
-            (ExprData::Op(OpKind::Floor), &[a]) => match facts[a] {
-                IndexFact::Uniform(r) | IndexFact::UniformHalf(r) => IndexFact::Uniform(r),
-                // The load already truncates these nonnegative samples.
-                IndexFact::Contiguous(r, start) | IndexFact::HalfContiguous(r, start) => {
-                    IndexFact::Contiguous(r, start)
-                }
-                IndexFact::Unknown => IndexFact::Unknown,
-            },
-            (ExprData::Op(OpKind::Ceil | OpKind::Round), &[a]) => match facts[a] {
-                IndexFact::Uniform(r) => IndexFact::Uniform(r),
-                fact @ IndexFact::Contiguous(..) => fact,
-                _ => IndexFact::Unknown,
-            },
-            (
-                ExprData::Op(
-                    op @ (OpKind::Add | OpKind::Sub | OpKind::Mul | OpKind::Max | OpKind::Min),
-                ),
-                &[a, b],
-            ) => {
-                // Only the bound column itself can stand for the address.
-                // A row or fold counter may have exactly the same range.
-                if *op == OpKind::Add
-                    && [(a, b), (b, a)].into_iter().any(|(counter, offset)| {
-                        matches!(*counter, ExprData::Var(i) if i == t.col.var())
-                            && facts[offset].starts_at_zero()
-                    })
-                {
-                    step.start = LoadStart::Sweep(t.col);
-                }
-                step.binary(*op, facts[a], facts[b])
-            }
-            (ExprData::Op(op), args) if op.meaning().is_some() => op
-                .meaning()
-                .and_then(|m| {
-                    m.eval(
-                        |i| args.get(i).map(|&kid| facts[kid]),
-                        // No index fact survives a unary step: the fact of an
-                        // `Abs` is `Unknown`, as the arm below says of the op.
-                        |_, _| Some(IndexFact::Unknown),
-                        |prim, l, r| Some(step.binary(prim, l, r)),
-                    )
-                })
-                .unwrap_or(IndexFact::Unknown),
-            _ => IndexFact::Unknown,
-        }
-    }
-
-    fn load_start(&self, fact: IndexFact, decl: BufferDecl) -> Option<LoadStart> {
+        facts: &SideTable<Option<(IndexForm, LoadStart)>>,
+    ) -> Option<(IndexForm, LoadStart)> {
         let t = self.active_traversal()?;
-        let (range, start) = match fact {
-            IndexFact::Contiguous(r, s) | IndexFact::HalfContiguous(r, s) => (r, s),
+        let kids = node.kids();
+        let default_start = LoadStart::Sample(value);
+        let (form, start) = match (node.get(), &*kids) {
+            (ExprData::Const(Lit::Real(v)), _) if !v.is_sign_negative() => {
+                (IndexForm::literal(*v)?, default_start)
+            }
+            (ExprData::Uniform(u), _) => match t.fixed_origin {
+                Some([x0, _]) if *u == self.origin_slots[0] && !x0.is_sign_negative() => {
+                    (IndexForm::literal(x0)?, default_start)
+                }
+                Some([_, y0]) if *u == self.origin_slots[1] && !y0.is_sign_negative() => {
+                    (IndexForm::literal(y0)?, default_start)
+                }
+                _ => return None,
+            },
+            (ExprData::Var(i), _) => {
+                let b = Binder::from_var(*i)?;
+                let form = if b == t.lane {
+                    IndexForm::index(LANE_AXIS, KnownRange::new(0..u64::from(t.lanes), 1))?
+                } else if b == t.col {
+                    let l = u64::from(t.lanes);
+                    let end = u64::from(t.extent[0]).next_multiple_of(l);
+                    IndexForm::index(COL_AXIS, KnownRange::new(0..end, l))?
+                } else if b == t.row {
+                    IndexForm::index(ROW_AXIS, KnownRange::new(0..u64::from(t.extent[1]), 1))?
+                } else if let FoldAxis::Known(binding) = self.fold_axes[b.slot() as usize] {
+                    IndexForm::index(binding.axis, binding.range)?
+                } else {
+                    return None;
+                };
+                (form, default_start)
+            }
+            (ExprData::Op(OpKind::Floor), &[a]) => {
+                let (fa, sa) = facts[a]?;
+                (fa.floor()?, sa)
+            }
+            (ExprData::Op(OpKind::Ceil | OpKind::Round), &[a]) => {
+                let (fa, sa) = facts[a]?;
+                (fa.integer_only()?, sa)
+            }
+            (ExprData::Op(op @ (OpKind::Add | OpKind::Sub | OpKind::Mul)), &[a, b]) => {
+                let (fa, sa) = facts[a]?;
+                let (fb, sb) = facts[b]?;
+                let form = fa.binary(*op, fb)?;
+                let start = if *op == OpKind::Mul && fb.constant_unsigned() == Some(1) {
+                    sa
+                } else if *op == OpKind::Mul && fa.constant_unsigned() == Some(1) {
+                    sb
+                } else {
+                    default_start
+                };
+                (form, start)
+            }
+            (ExprData::Op(OpKind::Min), &[a, b]) => {
+                let (fa, sa) = facts[a]?;
+                let (fb, sb) = facts[b]?;
+                let form = fa.min(fb)?;
+                let start = if fa.constant_unsigned().is_some() && fb.constant_unsigned().is_none()
+                {
+                    sb
+                } else {
+                    sa
+                };
+                (form, start)
+            }
+            (ExprData::Op(OpKind::Max), &[a, b]) => {
+                let (fa, sa) = facts[a]?;
+                let (fb, sb) = facts[b]?;
+                let form = fa.max(fb)?;
+                let start = if fa.constant_unsigned().is_some() && fb.constant_unsigned().is_none()
+                {
+                    sb
+                } else {
+                    sa
+                };
+                (form, start)
+            }
+            (ExprData::Op(op), args) if op.meaning().is_some() => {
+                let form = op.meaning()?.eval(
+                    |i| args.get(i).and_then(|&kid| facts[kid]).map(|(f, _)| f),
+                    |_, _| None,
+                    |prim, l, r| l.binary(prim, r),
+                )?;
+                (form, default_start)
+            }
             _ => return None,
         };
+        let start = if form.is_bare_sweep(COL_AXIS, LANE_AXIS) {
+            LoadStart::Sweep(t.col)
+        } else {
+            start
+        };
+        Some((form, start))
+    }
+
+    fn load_start(
+        &self,
+        fact: Option<(IndexForm, LoadStart)>,
+        decl: BufferDecl,
+    ) -> Option<LoadStart> {
+        self.active_traversal()?;
+        let (form, start) = fact?;
+        if !form.is_unit_stride_in(LANE_AXIS) {
+            return None;
+        }
+        let max_lane = u64::from(form.unsigned_max()?);
         let len = u64::from(decl.width).checked_mul(u64::from(decl.height))?;
-        let end = range.hi.checked_add(u64::from(t.lanes))?;
-        (end <= len).then_some(start)
+        (max_lane < len).then_some(start)
     }
 }
 
@@ -442,6 +273,12 @@ impl<'a> ValueFolds<'a> {
             readers: Some(readers),
             folds,
         }
+    }
+
+    fn contains(&self, node: Node<'a, ExprData>) -> bool {
+        self.readers
+            .as_ref()
+            .is_some_and(|r| !matches!(r[node], ValueFold::Not))
     }
 
     /// Record `reader`'s reads of these folds, and check each.
@@ -634,33 +471,41 @@ pub(crate) fn arena_to_schedule(
     let lane = traversal.map(|t| t.lane);
     let lattice = traversal.map_or(Variance::CONST, Traversal::variance);
     let mut value_folds = Vec::new();
-    let has_buffers = !arena.buffers().is_empty();
-    let mut fold_ranges = [FoldBinderRange::Unseen; Binder::COUNT];
+    let mut fold_axes = [FoldAxis::Unseen; Binder::COUNT];
+    let mut next_axis = FIRST_FOLD_AXIS;
     for n in arena.dag().iter().filter(|&n| reachable[n]) {
         if let ExprData::Reduce(header) = *n {
             let (lo, hi) = header.attach(n.children().skip(1));
             if lo.value().is_some() || hi.value().is_some() {
                 value_folds.push(n);
-                if has_buffers {
-                    fold_ranges[header.fold().binder().slot() as usize] = FoldBinderRange::Unknown;
-                }
-            } else if has_buffers {
+                fold_axes[header.fold().binder().slot() as usize] = FoldAxis::Unknown;
+            } else {
                 let slot = header.fold().binder().slot() as usize;
                 if let Some(range) = n.known_range()
-                    && let Some([first, last]) = IndexDomain::from(range).bounds()
-                    && last <= EXACT_INT_MAX
+                    && IndexDomain::from(range).bounds().is_some()
                 {
-                    let bounds = IntRange {
-                        lo: first,
-                        hi: last,
-                    };
-                    fold_ranges[slot] = match fold_ranges[slot] {
-                        FoldBinderRange::Unseen => FoldBinderRange::Known(bounds),
-                        FoldBinderRange::Known(prev) => FoldBinderRange::Known(prev.join(bounds)),
-                        FoldBinderRange::Unknown => FoldBinderRange::Unknown,
+                    fold_axes[slot] = match fold_axes[slot] {
+                        FoldAxis::Unseen if next_axis < INDEX_AXES - 1 => {
+                            let axis = next_axis;
+                            next_axis += 1;
+                            FoldAxis::Known(IndexBinding { axis, range })
+                        }
+                        FoldAxis::Known(prev) if prev.range == range => FoldAxis::Known(prev),
+                        FoldAxis::Known(prev) => {
+                            let a = IndexDomain::from(prev.range).bounds();
+                            let b = IndexDomain::from(range).bounds();
+                            match (a, b) {
+                                (Some([l1, h1]), Some([l2, h2])) => FoldAxis::Known(IndexBinding {
+                                    axis: prev.axis,
+                                    range: KnownRange::new(l1.min(l2)..(h1.max(h2) + 1), 1),
+                                }),
+                                _ => FoldAxis::Unknown,
+                            }
+                        }
+                        _ => FoldAxis::Unknown,
                     };
                 } else {
-                    fold_ranges[slot] = FoldBinderRange::Unknown;
+                    fold_axes[slot] = FoldAxis::Unknown;
                 }
             }
         }
@@ -670,10 +515,14 @@ pub(crate) fn arena_to_schedule(
     let index_ctx = IndexContext {
         traversal,
         origin_slots: origin,
-        fold_ranges,
+        fold_axes,
     };
-    let mut index_facts = (has_buffers && index_ctx.active_traversal().is_some())
-        .then(|| arena.dag().side_table(IndexFact::Unknown));
+    let mut index_facts: Option<SideTable<Option<(IndexForm, LoadStart)>>> = index_ctx
+        .active_traversal()
+        .is_some()
+        .then(|| arena.dag().side_table(None));
+    let mut const_masks: SideTable<Option<bool>> = arena.dag().side_table(None);
+    let mut has_value_fold: SideTable<bool> = arena.dag().side_table(false);
 
     // What every value varies with, read once: each def carries its
     // node's, and a `RawGather` whose index lacks the lane binder's bit is
@@ -712,6 +561,70 @@ pub(crate) fn arena_to_schedule(
             mapped
         };
 
+        // Eliminate provably redundant clamps (`Floor`/`Ceil`/`Round`/`Min`/`Max`)
+        // and selects (`If` with a range-decided mask) directly from `IndexExpr`.
+        if let Some(facts) = index_facts.as_mut() {
+            let bypassed = match (n.get(), &*kids) {
+                (ExprData::Op(OpKind::Floor | OpKind::Ceil | OpKind::Round), &[a])
+                    if facts[a].is_some_and(|(f, _)| f.integer_only().is_some()) =>
+                {
+                    Some(a)
+                }
+                (ExprData::Op(OpKind::Min), &[a, b]) => match (facts[a], facts[b]) {
+                    (Some((fa, _)), Some((fb, _))) => {
+                        if fa.compare(OpKind::Le, fb) == Some(true) {
+                            Some(a)
+                        } else if fb.compare(OpKind::Le, fa) == Some(true) {
+                            Some(b)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                },
+                (ExprData::Op(OpKind::Max), &[a, b]) => match (facts[a], facts[b]) {
+                    (Some((fa, _)), Some((fb, _))) => {
+                        if fa.compare(OpKind::Ge, fb) == Some(true) {
+                            Some(a)
+                        } else if fb.compare(OpKind::Ge, fa) == Some(true) {
+                            Some(b)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                },
+                (ExprData::Op(OpKind::BitAnd), &[a, b]) => match (const_masks[a], const_masks[b]) {
+                    (Some(true), _) => Some(b),
+                    (_, Some(true)) => Some(a),
+                    _ => None,
+                },
+                (ExprData::Op(OpKind::BitOr), &[a, b]) => match (const_masks[a], const_masks[b]) {
+                    (Some(false), _) => Some(b),
+                    (_, Some(false)) => Some(a),
+                    _ => None,
+                },
+                (ExprData::Op(OpKind::If), &[cond, then_arm, else_arm])
+                    if !has_value_fold[then_arm] && !has_value_fold[else_arm] =>
+                {
+                    match const_masks[cond] {
+                        Some(true) => Some(then_arm),
+                        Some(false) => Some(else_arm),
+                        None => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(target) = bypassed {
+                id_map[n] = map_child(target);
+                facts[n] = facts[target];
+                const_masks[n] = const_masks[target];
+                has_value_fold[n] = has_value_fold[target];
+                continue;
+            }
+        }
+        has_value_fold[n] = folds.contains(n) || kids.iter().any(|&c| has_value_fold[c]);
+
         let sched_op = match (n.get(), &*kids) {
             (ExprData::Precision(_), _) => panic!("unresolved precision reached native emission"),
             (ExprData::Placeholder(identity), _) => {
@@ -731,7 +644,12 @@ pub(crate) fn arena_to_schedule(
                 Some(b) if lane == Some(b) => ScheduledOp::Lanes,
                 Some(b) => ScheduledOp::Var(b),
             },
-            (ExprData::Const(lit), _) => ScheduledOp::Const(*lit),
+            (ExprData::Const(lit), _) => {
+                if let Lit::Mask(b) = *lit {
+                    const_masks[n] = Some(b);
+                }
+                ScheduledOp::Const(*lit)
+            }
             (ExprData::Param(i), _) => {
                 panic!("ExprData::Param({i}) reached the JIT emitter: a `Param` has no value")
             }
@@ -897,7 +815,30 @@ pub(crate) fn arena_to_schedule(
                  means this schedule was built without the lowering pipeline."
             ),
             (ExprData::Op(op), &[a, b]) => match CompareOp::of(*op) {
-                Some(compare) => ScheduledOp::Compare(compare, map_child(a), map_child(b)),
+                Some(compare) => {
+                    if let Some(val) = index_facts
+                        .as_ref()
+                        .and_then(|facts| facts[a].zip(facts[b]))
+                        .and_then(|((fa, _), (fb, _))| fa.compare(*op, fb))
+                    {
+                        const_masks[n] = Some(val);
+                        ScheduledOp::Const(Lit::Mask(val))
+                    } else {
+                        ScheduledOp::Compare(compare, map_child(a), map_child(b))
+                    }
+                }
+                None if *op == OpKind::BitAnd
+                    && (const_masks[a] == Some(false) || const_masks[b] == Some(false)) =>
+                {
+                    const_masks[n] = Some(false);
+                    ScheduledOp::Const(Lit::Mask(false))
+                }
+                None if *op == OpKind::BitOr
+                    && (const_masks[a] == Some(true) || const_masks[b] == Some(true)) =>
+                {
+                    const_masks[n] = Some(true);
+                    ScheduledOp::Const(Lit::Mask(true))
+                }
                 None => match BinaryTranscendental::of(*op) {
                     Some(trans) => {
                         ScheduledOp::BinaryTranscendental(trans, map_child(a), map_child(b))
@@ -983,7 +924,7 @@ pub(crate) fn arena_to_schedule(
         next_id += 1;
         id_map[n] = vid;
         if let Some(facts) = index_facts.as_mut() {
-            facts[n] = index_ctx.fact_of(n, vid, facts);
+            facts[n] = index_ctx.eval(n, vid, facts);
         }
         schedule.push(Def {
             value: vid,
@@ -1959,5 +1900,103 @@ mod tests {
         assert!(!has_load_contiguous([16, 4], [16, 4], Some([-0.5, 0.0])));
         assert!(!has_load_contiguous([16, 4], [16, 4], Some([0.25, 0.0])));
         assert!(!has_load_contiguous([19, 4], [19, 4], Some([0.0, 0.0])));
+    }
+
+    #[test]
+    fn provable_index_ranges_eliminate_redundant_clamps_and_selects() {
+        use crate::program::{BinaryOp, UnaryOp};
+        use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+
+        // 1. Matmul-shaped Gather(A, k, row) and Gather(B, col + lane, k)
+        //    inside a 0..8 fold on an 8x4 lattice emit zero Floor/Min/Max clamps.
+        let t = flat_traversal([8, 4], 4);
+        let mut a = ExprArena::new();
+        let buf_a = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 8,
+            height: 4,
+        });
+        let buf_b = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 8,
+            height: 8,
+        });
+        let k = Binder::from_slot(3).expect("slot 3");
+        let kv = a.push_var(k.var());
+        let r = a.push_var(t.row.var());
+        let c = a.push_var(t.col.var());
+        let l = a.push_var(t.lane.var());
+        let x = a.push_binary(OpKind::Add, c, l);
+        let ba = a.push_buffer(buf_a);
+        let bb = a.push_buffer(buf_b);
+        let ga = a.push_ternary(OpKind::Gather, ba, kv, r);
+        let gb = a.push_ternary(OpKind::Gather, bb, x, kv);
+        let prod = a.push_binary(OpKind::Mul, ga, gb);
+        let sum = a.push_reduce(
+            Fold::new(Monoid::SUM, k),
+            Bound::Lit(0),
+            Bound::Lit(8),
+            prod,
+        );
+        let lowered = pixelflow_ir::passes::expand_gather(&mut a, sum);
+        let (schedule, _) = arena_to_schedule(
+            &a,
+            lowered,
+            AFTER_ONE_UNIFORM,
+            Some(&t),
+            crate::program::XorLayout::Rows,
+        );
+        assert!(
+            !schedule.iter().any(|d| matches!(
+                d.op,
+                ScheduledOp::Unary(UnaryOp::Floor, _)
+                    | ScheduledOp::Binary(BinaryOp::Min | BinaryOp::Max, _, _)
+            )),
+            "in-bounds matmul gathers must emit zero Floor/Min/Max clamps: {schedule:?}"
+        );
+        assert!(
+            schedule
+                .iter()
+                .any(|d| matches!(d.op, ScheduledOp::Broadcast(..))),
+            "A(k, Y) must lower to Broadcast"
+        );
+        assert!(
+            schedule
+                .iter()
+                .any(|d| matches!(d.op, ScheduledOp::LoadContiguous(..))),
+            "B(X, k) must lower to LoadContiguous"
+        );
+
+        // 2. Provably true/false comparisons and If selects vanish completely.
+        let mut s = ExprArena::new();
+        let sv = s.push_var(k.var());
+        let sr = s.push_var(t.row.var());
+        let eight = s.push_const(8.0);
+        let four = s.push_const(4.0);
+        let cond_k = s.push_binary(OpKind::Lt, sv, eight); // always true for k in 0..8
+        let cond_r = s.push_binary(OpKind::Lt, sr, four); // always true for row in 0..4
+        let both = s.push_binary(OpKind::BitAnd, cond_k, cond_r);
+        let ten = s.push_const(10.0);
+        let twenty = s.push_const(20.0);
+        let selected = s.push_ternary(OpKind::If, both, ten, twenty);
+        let root = s.push_reduce(
+            Fold::new(Monoid::SUM, k),
+            Bound::Lit(0),
+            Bound::Lit(8),
+            selected,
+        );
+        let (sched, _) = arena_to_schedule(
+            &s,
+            root,
+            AFTER_ONE_UNIFORM,
+            Some(&t),
+            crate::program::XorLayout::Rows,
+        );
+        assert!(
+            !sched
+                .iter()
+                .any(|d| matches!(d.op, ScheduledOp::Compare(..) | ScheduledOp::If(..))),
+            "provably constant select must emit zero Compare/If ops: {sched:?}"
+        );
     }
 }

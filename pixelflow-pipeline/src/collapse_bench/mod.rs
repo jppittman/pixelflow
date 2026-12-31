@@ -105,14 +105,6 @@ const SENTINEL_WINDOW: usize = 3;
 /// corpus, so its cost moves only when the machine does.
 const SENTINEL_EXTENT: [u32; 2] = [256, 32];
 
-/// Which target this process emits for, the ISA tier and any optional feature in
-/// use: the one the JIT selected at startup from the CPU (or
-/// `PIXELFLOW_ISA`), which is what a row's timings belong to.
-#[must_use]
-pub fn tier() -> &'static str {
-    pixelflow_codegen::isa::target_name()
-}
-
 /// Compile a corpus kernel the way `Lattice::bake` does — runtime
 /// optimization at the kernel's own shape, then emit — and hand back the
 /// emitter's report.
@@ -251,7 +243,7 @@ impl CollapseSession {
             git_ref: String::new(),
             git_sha: String::new(),
             profile: String::new(),
-            tier: tier().to_string(),
+            tier: String::new(),
             pass,
             kernel: kernel.name.clone(),
             family: kernel.family.clone(),

@@ -888,19 +888,16 @@ fn the_absolute_fusions_agree_between_tiers_and_mark_where_targets_differ() {
     let k = Kernel::from_parts(arena, root);
     assert_tiers_agree_binary("abs_diff", &k, OpKind::AbsDiff, same_bits_or_both_nan);
 
-    for op in [OpKind::AbsGt, OpKind::AbsGe] {
+    for (op, base_op) in [(OpKind::AbsGt, OpKind::Gt), (OpKind::AbsGe, OpKind::Ge)] {
         assert!(op.fold_is_platform_specific(&[f32::NAN, 1.0]));
         assert!(op.fold_is_platform_specific(&[1.0, f32::NAN]));
         // This target's answer is its `Gt`/`Ge`'s: the hardware's, recorded.
-        let unordered = match crate::isa::detect() {
-            crate::isa::Isa::Avx2 | crate::isa::Isa::Avx512 => u32::MAX,
-            crate::isa::Isa::Neon => 0,
-        };
         let fused = binary_kernel(op);
+        let base = binary_kernel(base_op);
         for (a, b) in [(f32::NAN, 1.0f32), (1.0, f32::NAN), (f32::NAN, f32::NAN)] {
             assert_eq!(
                 eval_point(&fused, a, b).to_bits(),
-                unordered,
+                eval_point(&base, a, b).to_bits(),
                 "{op:?}({a}, {b})"
             );
         }

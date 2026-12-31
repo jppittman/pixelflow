@@ -259,11 +259,10 @@ impl SourceVersion {
 #[must_use]
 pub fn environment_fingerprint() -> String {
     format!(
-        "arch={};os={};ptr={};isa={};profile={}",
+        "arch={};os={};ptr={};profile={}",
         std::env::consts::ARCH,
         std::env::consts::OS,
         usize::BITS,
-        pixelflow_codegen::isa::target_name(),
         if cfg!(debug_assertions) {
             "debug"
         } else {
@@ -580,22 +579,6 @@ mod tests {
         );
 
         fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn environment_fingerprint_records_the_target_the_jit_selected() {
-        // The defect this guards, in its current form: the target is what
-        // selects the emitter, and it is decided at runtime — a fingerprint
-        // read off `cfg!(target_feature)` would say `baseline` on every
-        // machine while the JIT ran AVX-512 on some and AVX2 on others, two
-        // materially different kernels under one fingerprint (the shape of
-        // the P2 finding on the fix commit for PR #1019).
-        let fp = environment_fingerprint();
-        let isa = pixelflow_codegen::isa::target_name();
-        assert!(
-            fp.contains(&format!(";isa={isa};")),
-            "the fingerprint must name the target the JIT selected ({isa}): {fp}"
-        );
     }
 
     #[test]

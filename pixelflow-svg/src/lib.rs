@@ -75,7 +75,6 @@ use quote::quote;
 use syn::parse::{Parse, ParseStream};
 use syn::{Ident, LitFloat, LitStr, Token};
 
-use pixelflow_codegen::isa::Isa;
 use pixelflow_codegen::{aot, linker};
 use pixelflow_graphics::svg::__macro::{encode_painting, producer_shapes};
 use pixelflow_graphics::svg::{Drawing, Library, View};
@@ -285,15 +284,17 @@ fn linked_unit(
     let uniforms = u32::try_from(contract.signature.uniforms.len())
         .expect("SVG producer uniform count fits u32");
 
-    let code = |isa: Isa| -> Literal {
-        let (_, bytes) = artifact
-            .tiers
-            .iter()
-            .find(|(tier, _)| *tier == isa)
+    let code = |isa: linker::IsaTag| -> Literal {
+        let bytes = artifact
+            .tier_bytes(isa)
             .expect("aot::compile emits every tier");
         Literal::byte_string(bytes)
     };
-    let (avx2, avx512, neon) = (code(Isa::Avx2), code(Isa::Avx512), code(Isa::Neon));
+    let (avx2, avx512, neon) = (
+        code(linker::IsaTag::Avx2),
+        code(linker::IsaTag::Avx512),
+        code(linker::IsaTag::Neon),
+    );
     let [w, h] = artifact.extent;
     quote! {
         ::pixelflow_graphics::svg::__macro::LinkedUnitDesc {

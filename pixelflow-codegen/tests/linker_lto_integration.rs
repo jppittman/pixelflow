@@ -19,7 +19,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pixelflow_codegen::aot;
-use pixelflow_codegen::isa;
 use pixelflow_codegen::jit_cache;
 use pixelflow_codegen::linker::{
     self, CostMatrix, DynamicLinker, ExtentSpec, ImplTarget, LinkRegistry, LinkerError,
@@ -33,6 +32,22 @@ use pixelflow_search::egraph::{CostModel, DEFAULT_UNKNOWN_TRIPS};
 use pixelflow_search::runtime::tiles::ApplicationSearch;
 use pixelflow_search::runtime::tiles::invocation::{LinkOracle, Protocol, RefContract, Weights};
 use pixelflow_search::runtime::{OptimizationError, RowSearch};
+
+fn collapse_protocol() -> Protocol {
+    use pixelflow_search::runtime::tiles::invocation::Inputs;
+    Protocol {
+        fixed: Inputs {
+            body: 0,
+            branches: 2,
+            moves: 3,
+            stack: 2,
+            loads: 1,
+            stores: 2,
+            calls: 1,
+        },
+        coordinate_loads: 1,
+    }
+}
 
 fn shared_ext(format: ObjectFormat) -> &'static str {
     match format {
@@ -188,15 +203,10 @@ fn opaque_dylib_prices_via_cost_matrix_refuses_inlining_and_rejects_dwrt() {
     );
 
     // Executing the loaded opaque native code directly matches JIT bit-for-bit.
-    let host_isa = linker::IsaTag::from(isa::detect());
     let native = registry
         .select_impl(
             key,
-            ImplTarget {
-                isa: host_isa,
-                abi: linker::AbiKind::Collapse,
-                extent: ExtentSpec::Fixed(extent),
-            },
+            ImplTarget::host(linker::AbiKind::Collapse, ExtentSpec::Fixed(extent)),
         )
         .expect("opaque unit carries host-ISA native impl");
     // SAFETY: `native` came from `load_shared_object` (`RTLD_NODELETE`).
@@ -255,7 +265,7 @@ fn opaque_dylib_prices_via_cost_matrix_refuses_inlining_and_rejects_dwrt() {
     let oracle = TestOpaqueOracle {
         key: opaque_key,
         contract: oracle_contract.clone(),
-        protocol: isa::call_protocol(host_isa, linker::AbiKind::Collapse),
+        protocol: collapse_protocol(),
     };
 
     // 1. `CostModel::with_oracle(&oracle)` prices `ENode::Ref` from the ABI
@@ -397,10 +407,7 @@ fn ir_carrying_dylib_allows_inline_vs_call_choice_from_abi_cost_matrix() {
         calls: 1,
         ..Weights::ZERO
     };
-    let protocol = isa::call_protocol(
-        linker::IsaTag::from(isa::detect()),
-        linker::AbiKind::Collapse,
-    );
+    let protocol = collapse_protocol();
 
     let build_caller = |kref: pixelflow_ir::KernelRef| {
         let mut a = ExprArena::new();

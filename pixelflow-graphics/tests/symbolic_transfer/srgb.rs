@@ -135,9 +135,7 @@ fn compare(trial: Trial) {
         let program = Lattice::new(SIZE).compile_pixels(&selected);
         render(&program, &mut out);
         check(arm, &out);
-        if matches!(trial, Trial::Measure)
-            && pixelflow_codegen::isa::detect() == pixelflow_codegen::isa::Isa::Neon
-        {
+        if matches!(trial, Trial::Measure) {
             inspect_neon(&selected, name, arm);
         }
         programs.push((arm, program));

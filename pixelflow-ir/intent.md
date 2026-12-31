@@ -43,4 +43,4 @@
 
 ## Contractions
 
-A [Contraction](src/contraction.rs) carries its algebra, output lattice and bounded shared axis. Only exact associative sums permit regrouping. [PackedRows](src/contraction/rows.rs) validates whole-word GF(2) storage and can produce an indexed kernel for any expression backend.
+A [Contraction](src/contraction.rs) is a typed constructor for an ordinary bounded `Reduce` fold carrying its algebra, output lattice and shared axis, compiled through the same fold pipeline as every other reduction. [PackedRows](src/contraction/rows.rs) validates whole-word GF(2) storage and can produce an indexed kernel for any expression backend.

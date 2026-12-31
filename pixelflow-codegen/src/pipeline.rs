@@ -2,7 +2,7 @@
 //! selection, register allocation and assembly for the host ISA.
 
 use crate::emit::{self, CompileResult};
-use crate::isa::{self, Isa, Target};
+use crate::isa::{self, Target};
 use crate::jit_cache::grid::Grid;
 use crate::{
     error::CompileError,
@@ -270,9 +270,9 @@ pub mod lattice {
 
 /// The target and its effective row emission prices after selection.
 #[derive(Clone, Copy)]
-struct RowEmitter<'m> {
-    target: Target,
-    model: &'m pixelflow_search::egraph::decision::SearchModel,
+pub(crate) struct RowEmitter<'m> {
+    pub(crate) target: Target,
+    pub(crate) model: &'m pixelflow_search::egraph::decision::SearchModel,
 }
 
 /// Only arbitrary-origin rows can share a witness across band extents.
@@ -289,8 +289,8 @@ fn row_target(target: Target, shape: LatticeShape) -> pixelflow_search::runtime:
             .expect("SIMD width");
     pixelflow_search::runtime::RowTarget {
         lanes,
-        product: target.isa() == Isa::Neon && shape.extent()[0].is_multiple_of(2 * lanes.get()),
-        calls: (target.isa() == Isa::Neon).then_some(isa::NEON_BATCH),
+        product: shape.extent()[0].is_multiple_of(2 * lanes.get()),
+        calls: Some(isa::BATCH_CALL),
     }
 }
 
@@ -1220,11 +1220,24 @@ pub(crate) mod tests {
         assert!(scoped.product.is_some());
         let reference = compile(arena, *root, shape).unwrap();
         let linked = crate::jit_cache::compile(&kernel, shape).unwrap();
-        if crate::isa::detect() == crate::isa::Isa::Neon {
+        for tier in isa::Isa::ALL {
+            let target = tier.guaranteed();
+            let tier_ref = RowEmitter {
+                target,
+                model: target.search_model(),
+            }
+            .machine(arena.term(*root), shape.into(), None)
+            .unwrap()
+            .0;
+            let mut tier_search = pixelflow_search::runtime::RowSearch::for_kernel(&kernel, shape)
+                .with_oracle(crate::linker::LinkRegistry::global());
+            let tier_linked =
+                rows_machine(target, &mut tier_search, &kernel.link_signature().expanded)
+                    .unwrap()
+                    .0;
             assert_ne!(
-                reference.code.as_bytes(),
-                linked.kernel.as_bytes(),
-                "the JIT must actually lower the product"
+                tier_ref.code, tier_linked.code,
+                "{tier:?} pipeline must actually lower the product"
             );
         }
         let origin = [2.0f32, 5.0];
@@ -1435,6 +1448,65 @@ pub(crate) mod tests {
         ] {
             assert_eq!(ready(&lowered(words, xor)), [false, false]);
             assert!(ready(&lowered(words, or)).is_empty());
+        }
+    }
+
+    #[test]
+    fn neon_grid_emits_load_contiguous_for_integer_and_half_origins() {
+        use pixelflow_ir::Kernel;
+        use pixelflow_ir::arena::{BufferDecl, BufferIdentity};
+
+        let (w, h) = (16u32, 4u32);
+        let mut a = ExprArena::new();
+        let buf = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: w,
+            height: h,
+        });
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let root = a.push_gather(buf, x, y);
+        let kernel = Kernel::from_parts(a, root);
+        let shape = LatticeShape::new([w, h]);
+        let neon = isa::Isa::Neon.guaranteed();
+
+        for origin in [[0.0f32, 0.0], [0.5, 0.5]] {
+            let (machine, _) = RowEmitter {
+                target: neon,
+                model: neon.search_model(),
+            }
+            .machine(
+                kernel.term(),
+                crate::program::half::Grid {
+                    shape,
+                    origin: Some(origin),
+                },
+                None,
+            )
+            .expect("neon grid compiles");
+            let (chunks, rest) = machine.code.as_chunks::<4>();
+            assert!(rest.is_empty());
+            let words: Vec<u32> = chunks.iter().map(|&c| u32::from_le_bytes(c)).collect();
+            const THREE_REG_MASK: u32 = 0x001F_03FF;
+            const LDR_Q_ZERO_MASK: u32 = 0x03FF;
+            assert!(
+                !words
+                    .iter()
+                    .any(|&word| (word & !THREE_REG_MASK) == 0xBC60_5800),
+                "origin={origin:?}: expected contiguous load with zero LdrSIndexed"
+            );
+            assert!(
+                words
+                    .iter()
+                    .any(|&word| (word & !THREE_REG_MASK) == 0x8B00_0800),
+                "origin={origin:?}: expected AddLsl2 for LoadContiguous"
+            );
+            assert!(
+                words
+                    .iter()
+                    .any(|&word| (word & !LDR_Q_ZERO_MASK) == 0x3DC0_0000),
+                "origin={origin:?}: expected LdrQ for LoadContiguous"
+            );
         }
     }
 }

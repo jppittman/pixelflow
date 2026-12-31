@@ -17,13 +17,13 @@ mod incompatible_target {{
 }}
 use pixelflow_codegen::emit::StaticKernel;
 const SLOT: usize = {slot};
-const TIER: pixelflow_codegen::isa::Isa = pixelflow_codegen::isa::Isa::{tier};
+const TIER: pixelflow_codegen::linker::IsaTag = pixelflow_codegen::linker::IsaTag::{tier};
 const TEXT: &[u8] = include_bytes!("scene.text");
 static CODE: &[StaticKernel] = &["#,
         os = std::env::consts::OS,
         arch = std::env::consts::ARCH,
         slot = crate::aot::host_slot(),
-        tier = match crate::isa::detect() {
+        tier = match crate::isa::target().isa() {
             crate::isa::Isa::Neon => "Neon",
             crate::isa::Isa::Avx2 => "Avx2",
             crate::isa::Isa::Avx512 => "Avx512",

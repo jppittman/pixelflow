@@ -10,7 +10,7 @@
 - [`FEATURES`](mod.rs) has one row for each feature no tier implies: the narrowest tier it needs, its CPUID name and its probe.
   `Target` is a tier and a set of them. `Target::with` is the one way in and refuses a feature the tier cannot have.
   `Isa::guaranteed` is a tier with none.
-- `target()` reads the probe and `PIXELFLOW_ISA` on first use, and `detect()` is its tier. A `OnceLock` makes the result stable
+- `target()` reads the probe and `PIXELFLOW_ISA` on first use; `isa` is private to `pixelflow-codegen` (no public API exposes, names, or branches on the host ISA). A `OnceLock` makes the result stable
   for every subsequent compile and lookup in the [process cache](../jit_cache.rs).
 
 - The target's [cost vector](../../../pixelflow-ir/src/cost.rs) supplies operation,
@@ -26,6 +26,7 @@
   counter on equal prices. The [schedule](../program/counters.rs) owns eligibility.
 
 ## Never
+- No public API exposes `Isa`, `Target`, or a host-ISA check; callers resolve host implementations through seam constructors (`ImplTarget::host`, matching `ObjectTarget::host` and `PlatformPixel`).
 - Compiler flags and build-host features cannot choose the running process's tier.
   A host below the floor, an unknown override or a request the host cannot execute triggers a diagnostic panic.
 - The ISA probe owns no register layout or instruction encoding, and names no operation. What a feature makes native is
@@ -35,7 +36,7 @@
 
 ## Contract
 - `Isa::ALL` enumerates the tiers available to [ahead-of-time emission](../aot.rs), which uses what each guarantees.
-  `target_name()` gives the override spelling. An override names a target exactly: a tier, then `+feature` for
+  `PIXELFLOW_ISA` names a target override: a tier, then `+feature` for
   each in any order. `avx512` has none. Parsing trims whitespace and ignores ASCII case, and a refusal names the offending part.
 - An unset override selects the widest runnable tier with every feature the host has. A host supporting both x86 tiers can request `avx2`.
   The [native machine](../emit/mod.rs) dispatches on the target and supplies `vector_bytes`.

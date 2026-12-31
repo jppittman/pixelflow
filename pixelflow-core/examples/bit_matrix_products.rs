@@ -87,7 +87,6 @@ fn main() {
     let x = x.xor(&Kernel::y().trunc_to_int());
     let x_at = |x: u32, y: u32| x.wrapping_mul(SPREAD) ^ y;
 
-    println!("target {}", pixelflow_codegen::isa::target_name());
     println!("rule  matrix          ns per 1000 lane products");
     for (rule, (product, over, join)) in RULES {
         let at = {

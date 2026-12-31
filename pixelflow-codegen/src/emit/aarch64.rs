@@ -2127,8 +2127,6 @@ impl IsaBackend for Neon {
         16,
     );
     const POOL_REACH: u64 = 4096;
-    // The NEON store advances one cursor over these complete groups.
-    const COLUMN_FACTORS: &'static [u32] = &[1, 2, 4];
 
     fn call(
         b: &mut Builder<Self>,

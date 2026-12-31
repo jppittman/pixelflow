@@ -7,7 +7,7 @@ mod fixtures;
 
 use pixelflow_codegen::platform_search_model;
 use pixelflow_ir::{Bindings, Kernel, LatticeShape, Term};
-use pixelflow_pipeline::{collapse_bench::tier, jit_bench::BenchSession};
+use pixelflow_pipeline::jit_bench::BenchSession;
 use pixelflow_search::egraph::decision::SearchModel;
 use serde_json::json;
 use std::{env, fs, path::Path, time::Instant};
@@ -172,7 +172,7 @@ fn main() {
     println!(
         "{}",
         json!({
-            "arm":arm, "name":name, "family":family, "index":index, "tier":tier(),
+            "arm":arm, "name":name, "family":family, "index":index,
             "extent":shape.extent(), "origin":ORIGIN, "reps":reps, "samples_ns":elapsed,
             "compile_ns":done.duration_since(start).as_nanos(),
             "selection_ns":emitting.duration_since(start).as_nanos(),

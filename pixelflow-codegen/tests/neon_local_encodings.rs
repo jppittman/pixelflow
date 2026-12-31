@@ -6,20 +6,30 @@
 //! 4. `LDR St, [Xn, Wm, UXTW #2]` + `ZIP1` gather without GP value round-trips.
 //!
 //! Executes live on any host ISA (`x86_64` or `aarch64`) against an independent
-//! Rust oracle; NEON-specific machine-word assertions run when the startup ISA
-//! probe selects `Isa::Neon`.
+//! Rust oracle; NEON-specific machine-word assertions compile explicitly for
+//! NEON on every host.
 
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
-use pixelflow_codegen::isa::{Isa, detect};
+use pixelflow_codegen::aot;
 use pixelflow_codegen::lattice::compile;
+use pixelflow_codegen::linker::IsaTag;
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity, ExprArena, UniformDecl, UniformIdentity};
-use pixelflow_ir::{LatticeShape, Lit, OpKind};
+use pixelflow_ir::{Kernel, LatticeShape, Lit, OpKind};
 
-fn text_words(code: &[u8]) -> Vec<u32> {
+fn neon_text_words(arena: &ExprArena, root: pixelflow_ir::ExprId, shape: LatticeShape) -> Vec<u32> {
+    let kernel = Kernel::from_parts(arena.clone(), root);
+    let artifact = aot::compile(&kernel, shape.extent()).expect("aot neon");
+    let code = artifact.tier_bytes(IsaTag::Neon).expect("neon tier");
     let (chunks, rest) = code.as_chunks::<4>();
     assert!(rest.is_empty(), "AArch64 text is 4-byte aligned");
-    chunks.iter().map(|&c| u32::from_le_bytes(c)).collect()
+    let words: Vec<u32> = chunks.iter().map(|&c| u32::from_le_bytes(c)).collect();
+    let end = words
+        .iter()
+        .rposition(|&w| w == 0xD65F_03C0)
+        .expect("AArch64 RET")
+        + 1;
+    words[..end].to_vec()
 }
 
 /// Every representative `MOVI`/`MVNI` bit pattern executes bit-exact across
@@ -83,14 +93,8 @@ fn mod_imm_constants_execute_bit_exact_and_skip_constant_pool_on_neon() {
             );
         }
 
-        if detect() == Isa::Neon {
-            let text_bytes: usize = compiled
-                .traffic
-                .scopes
-                .iter()
-                .map(|s| s.bytes as usize)
-                .sum();
-            let words = text_words(&compiled.code.as_bytes()[..text_bytes]);
+        {
+            let words = neon_text_words(&a, root, LatticeShape::new([WIDTH as u32, 1]));
             assert!(
                 words.iter().any(|&w| (w & !RD_MASK) == expected_word),
                 "constant {bits:#010x} did not emit expected ModImm {expected_word:#010x}; \
@@ -165,26 +169,18 @@ fn multi_batch_stores_preserve_layout_and_emit_stp_on_neon() {
             }
         }
 
-        if detect() == Isa::Neon && width >= 16 {
-            let text_bytes: usize = compiled
-                .traffic
-                .scopes
-                .iter()
-                .map(|s| s.bytes as usize)
-                .sum();
-            let words = text_words(&compiled.code.as_bytes()[..text_bytes]);
+        if width >= 16 {
+            let words = neon_text_words(&a, root, LatticeShape::new([width as u32, ROWS as u32]));
             if words.iter().any(|&w| (w & STP_POST_MASK) == STP_POST_OP) {
                 saw_stp_post = true;
             }
         }
     }
 
-    if detect() == Isa::Neon {
-        assert!(
-            saw_stp_post,
-            "expected post-indexed STP Q on wide NEON column loops"
-        );
-    }
+    assert!(
+        saw_stp_post,
+        "expected post-indexed STP Q on wide NEON column loops"
+    );
 }
 
 /// `LaneOp::Uniform` at offset 0, non-zero offset, and page-aligned offset
@@ -239,14 +235,8 @@ fn uniform_offset_zero_and_page_aligned_use_ld1r_and_match_oracle() {
             }
         }
 
-        if detect() == Isa::Neon && expect_ld1r {
-            let text_bytes: usize = compiled
-                .traffic
-                .scopes
-                .iter()
-                .map(|s| s.bytes as usize)
-                .sum();
-            let words = text_words(&compiled.code.as_bytes()[..text_bytes]);
+        if expect_ld1r {
+            let words = neon_text_words(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]));
             assert!(
                 words.iter().any(|&w| (w & LD1R_MASK) == LD1R_OP),
                 "slot={target_slot} expected LD1R in NEON text: {words:#010x?}"
@@ -315,16 +305,10 @@ fn broadcast_and_gather_execute_bit_exact_with_simd_loads_on_neon() {
             }
         }
 
-        if detect() == Isa::Neon {
+        {
             const LD1R_MASK: u32 = 0xFFFF_FC00;
             const LD1R_OP: u32 = 0x4D40_C800;
-            let text_bytes: usize = compiled
-                .traffic
-                .scopes
-                .iter()
-                .map(|s| s.bytes as usize)
-                .sum();
-            let words = text_words(&compiled.code.as_bytes()[..text_bytes]);
+            let words = neon_text_words(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]));
             assert!(
                 words.iter().any(|&w| (w & LD1R_MASK) == LD1R_OP),
                 "broadcast expected LD1R in NEON text: {words:#010x?}"
@@ -416,7 +400,7 @@ fn broadcast_and_gather_execute_bit_exact_with_simd_loads_on_neon() {
             }
         }
 
-        if detect() == Isa::Neon {
+        {
             const THREE_REG_MASK: u32 = 0x001F_03FF;
             const LDR_S_INDEXED_OP: u32 = 0xBC60_5800;
             const LDR_W_INDEXED_OP: u32 = 0xB860_5800;
@@ -425,13 +409,7 @@ fn broadcast_and_gather_execute_bit_exact_with_simd_loads_on_neon() {
             const ZIP1_4S_OP: u32 = 0x4E80_3800;
             const ZIP1_2D_OP: u32 = 0x4EC0_3800;
 
-            let text_bytes: usize = compiled
-                .traffic
-                .scopes
-                .iter()
-                .map(|s| s.bytes as usize)
-                .sum();
-            let words = text_words(&compiled.code.as_bytes()[..text_bytes]);
+            let words = neon_text_words(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]));
 
             let ldr_s_count = words
                 .iter()

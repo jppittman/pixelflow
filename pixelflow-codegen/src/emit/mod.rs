@@ -676,22 +676,18 @@ trait IsaBackend: Sized + 'static {
     /// An outer entry may borrow additional registers under its ABI prologue.
     const CALLER_FILE: RegisterFile = Self::FILE;
     fn call_live<'a, 'm>(
-        _inst: &'a mut Self::Inst<Bound<'m, Self>>,
-    ) -> Option<&'a mut Option<RegisterMask>> {
-        None
-    }
+        inst: &'a mut Self::Inst<Bound<'m, Self>>,
+    ) -> Option<&'a mut Option<RegisterMask>>;
     fn encode_caller(
-        _inst: &Self::Inst<Bound<'_, Self>>,
-        _out: &mut Encoding<'_>,
-        _defs: &Definitions,
-    ) {
-        panic!("ISA has no internal call convention")
-    }
+        inst: &Self::Inst<Bound<'_, Self>>,
+        out: &mut Encoding<'_>,
+        defs: &Definitions,
+    );
     /// How many pool entries an instruction can reach. aarch64:
     /// `ldr q, [p, #imm12·16]`, so 4096. x86: `i32::MAX / 4`.
     const POOL_REACH: u64;
     /// Implemented store group sizes, in increasing tie order.
-    const COLUMN_FACTORS: &'static [u32] = &[1];
+    const COLUMN_FACTORS: &'static [u32] = &[1, 2, 4];
     /// The optional ops (`Lookup`, `Popcount`, `UAddSat`, the bit matrix
     /// products) every machine of this tier has an instruction for. With what
     /// a target's features add ([`native_ops`]), these are what
@@ -747,15 +743,11 @@ trait IsaBackend: Sized + 'static {
     /// A block parameter, read back as a lane.
     fn param_lane(param: ValueName) -> Self::Lane;
     fn call(
-        _b: &mut build::Builder<Self>,
-        _callee: Callee,
-        _point: [Self::Lane; 2],
-    ) -> Result<Self::Lane, CompileError> {
-        panic!("ISA has no batch call ABI")
-    }
-    fn argument(_b: &mut build::Builder<Self>, _out: Value<Pointer>, _axis: u8) -> Self::Lane {
-        panic!("ISA has no batch input ABI")
-    }
+        b: &mut build::Builder<Self>,
+        callee: Callee,
+        point: [Self::Lane; 2],
+    ) -> Result<Self::Lane, CompileError>;
+    fn argument(b: &mut build::Builder<Self>, out: Value<Pointer>, axis: u8) -> Self::Lane;
     fn context(
         b: &mut build::Builder<Self>,
         ctx: Value<Pointer>,
@@ -1099,9 +1091,9 @@ pub(crate) struct Machine {
     writes: RegisterMask,
     pub(crate) code: Vec<u8>,
     spill_count: u64,
-    frame_bytes: u64,
+    pub(crate) frame_bytes: u64,
     hoisted_values: u64,
-    traffic: EmitTraffic,
+    pub(crate) traffic: EmitTraffic,
 }
 
 impl AsRef<[u8]> for Machine {

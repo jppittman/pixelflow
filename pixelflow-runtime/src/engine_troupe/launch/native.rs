@@ -1,8 +1,6 @@
 use super::super::*;
 
-pub(crate) fn configure(_config: &mut EngineConfig) {
-    log::info!("JIT target: {}", pixelflow_codegen::isa::target_name());
-}
+pub(crate) fn configure(_config: &mut EngineConfig) {}
 
 pub(crate) fn play(engine: EngineTroupe) -> Played {
     engine.raise(super::ops()).play()

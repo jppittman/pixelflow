@@ -16,10 +16,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pixelflow_codegen::isa;
 use pixelflow_codegen::jit_cache;
 use pixelflow_codegen::linker::{
-    AbiKind, DynamicLinker, ExtentSpec, ImplTarget, InliningLinker, IsaTag, KERNEL_CODE_ALIGN,
+    AbiKind, DynamicLinker, ExtentSpec, ImplTarget, InliningLinker, KERNEL_CODE_ALIGN,
     LinkRegistry, LinkerError, ObjectArch, ObjectFormat, StaticLinkScope, StaticLinker,
     UniformSort, compiled_kernel_from_impl, load_shared_object,
 };
@@ -83,7 +82,6 @@ fn pf_to_dylib_dynamic_and_static_inlining_bit_exact() {
     let pitch = width;
 
     let format = ObjectFormat::host();
-    let host_isa = IsaTag::from(isa::detect());
 
     let dir = TempDir::new("ring_dylib");
     let pf_path = dir.path.join("ring.pf");
@@ -124,11 +122,7 @@ fn pf_to_dylib_dynamic_and_static_inlining_bit_exact() {
     let native = registry
         .select_impl(
             unit.contract.portable_key,
-            ImplTarget {
-                isa: host_isa,
-                abi: AbiKind::Collapse,
-                extent: ExtentSpec::Fixed(extent),
-            },
+            ImplTarget::host(AbiKind::Collapse, ExtentSpec::Fixed(extent)),
         )
         .expect("host ISA native impl present");
     assert_eq!(
@@ -279,7 +273,6 @@ fn no_ir_produces_opaque_shared_object_that_runs_bit_exact_and_refuses_inlining(
     let pitch = width;
 
     let format = ObjectFormat::host();
-    let host_isa = IsaTag::from(isa::detect());
 
     let dir = TempDir::new("opaque_disc");
     let pf_path = dir.path.join("disc.pf");
@@ -339,11 +332,7 @@ fn no_ir_produces_opaque_shared_object_that_runs_bit_exact_and_refuses_inlining(
     let native = registry
         .select_impl(
             key,
-            ImplTarget {
-                isa: host_isa,
-                abi: AbiKind::Collapse,
-                extent: ExtentSpec::Fixed(extent),
-            },
+            ImplTarget::host(AbiKind::Collapse, ExtentSpec::Fixed(extent)),
         )
         .expect("opaque unit has host ISA native impl");
     // SAFETY: `native` came from `load_shared_object` (`RTLD_NODELETE`, process-lifetime).
@@ -386,7 +375,6 @@ fn pfc_exposes_parameter_slot_bindings_for_reordered_and_dropped_params() {
     let pitch = width;
 
     let format = ObjectFormat::host();
-    let host_isa = IsaTag::from(isa::detect());
 
     let dir = TempDir::new("reordered_params");
     let pf_path = dir.path.join("linear.pf");
@@ -454,11 +442,7 @@ fn pfc_exposes_parameter_slot_bindings_for_reordered_and_dropped_params() {
     let native = registry
         .select_impl(
             unit.contract.portable_key,
-            ImplTarget {
-                isa: host_isa,
-                abi: AbiKind::Collapse,
-                extent: ExtentSpec::Fixed(extent),
-            },
+            ImplTarget::host(AbiKind::Collapse, ExtentSpec::Fixed(extent)),
         )
         .expect("host ISA native impl present");
 
@@ -631,12 +615,7 @@ fn entries_with_identical_math_load_without_collision_and_keep_distinct_bindings
     let pitch = width;
 
     let format = ObjectFormat::host();
-    let host_isa = IsaTag::from(isa::detect());
-    let target_impl = ImplTarget {
-        isa: host_isa,
-        abi: AbiKind::Collapse,
-        extent: ExtentSpec::Fixed(extent),
-    };
+    let target_impl = ImplTarget::host(AbiKind::Collapse, ExtentSpec::Fixed(extent));
 
     let dir = TempDir::new("same_math_exports");
 

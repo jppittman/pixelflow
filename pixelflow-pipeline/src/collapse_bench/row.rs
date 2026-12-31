@@ -128,8 +128,7 @@ pub struct Row {
     pub git_sha: String,
     /// `release` or `bench`.
     pub profile: String,
-    /// The target it was emitted for, [`super::tier`]: the ISA tier and any
-    /// optional feature in use, as `avx512` or `avx512+gfni`.
+    /// Optional external label supplied by the benchmark harness.
     pub tier: String,
     /// Which sweep of the corpus this row came from; two passes of one build
     /// are this harness's A/A floor.
