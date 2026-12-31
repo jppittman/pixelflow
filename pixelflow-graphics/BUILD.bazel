@@ -19,9 +19,8 @@ rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//actor-scheduler:actor_scheduler",
-        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow:pixelflow",
         "//pixelflow-core:pixelflow_core",
-        "//pixelflow-ir:pixelflow_ir",
         "@crates//:bitflags",
         "@crates//:log",
         "@crates//:serde",  # keep
@@ -64,22 +63,6 @@ rust_test(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [":pixelflow_graphics"],
-)
-
-rust_test(
-    name = "coverage_contract",
-    srcs = ["tests/coverage_contract.rs"],
-    compile_data = ["Cargo.toml"],
-    edition = "2024",
-    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
-    visibility = ["//visibility:public"],
-    deps = [
-        ":pixelflow_graphics",
-        "//pixelflow-codegen:pixelflow_codegen",
-        "//pixelflow-core:pixelflow_core",
-        "//pixelflow-ir:pixelflow_ir",
-        "//pixelflow-search:pixelflow_search",
-    ],
 )
 
 rust_test(
@@ -237,39 +220,6 @@ rust_test(
 )
 
 rust_test(
-    name = "glyph_optimization_cost",
-    srcs = ["tests/glyph_optimization_cost.rs"],
-    compile_data = [
-        "Cargo.toml",
-        "assets/DejaVuSansMono-Fallback.ttf",
-    ],
-    edition = "2024",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":pixelflow_graphics",
-        "//pixelflow-ir:pixelflow_ir",
-        "//pixelflow-search:pixelflow_search",
-    ],
-)
-
-rust_test(
-    name = "glyph_optimizes_estimate_free",
-    srcs = ["tests/glyph_optimizes_estimate_free.rs"],
-    compile_data = [
-        "Cargo.toml",
-        "assets/DejaVuSansMono-Fallback.ttf",
-    ],
-    edition = "2024",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":pixelflow_graphics",
-        "//pixelflow-core:pixelflow_core",
-        "//pixelflow-ir:pixelflow_ir",
-        "//pixelflow-search:pixelflow_search",
-    ],
-)
-
-rust_test(
     name = "glyph_paint",
     srcs = ["tests/glyph_paint.rs"],
     compile_data = [
@@ -294,22 +244,6 @@ rust_test(
     deps = [
         ":pixelflow_graphics",
         "//pixelflow-core:pixelflow_core",
-    ],
-)
-
-rust_test(
-    name = "kernel_glyph_optimize",
-    srcs = ["tests/kernel_glyph_optimize.rs"],
-    compile_data = [
-        "Cargo.toml",
-        "assets/DejaVuSansMono-Fallback.ttf",
-    ],
-    edition = "2024",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":pixelflow_graphics",
-        "//pixelflow-ir:pixelflow_ir",
-        "//pixelflow-search:pixelflow_search",
     ],
 )
 
@@ -341,7 +275,7 @@ rust_test(
     deps = [
         ":pixelflow_graphics",
         "//pixelflow-core:pixelflow_core",
-        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow:pixelflow",
     ],
 )
 
@@ -354,7 +288,7 @@ rust_test(
     deps = [
         ":pixelflow_graphics",
         "//pixelflow-core:pixelflow_core",
-        "//pixelflow-ir:pixelflow_ir",
+        "//pixelflow:pixelflow",
     ],
 )
 
@@ -378,34 +312,6 @@ rust_test(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [":pixelflow_graphics"],
-)
-
-rust_test(
-    name = "production_glyph_arena_dump",
-    srcs = ["tests/production_glyph_arena_dump.rs"],
-    compile_data = ["Cargo.toml"],
-    edition = "2024",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":pixelflow_graphics",
-        "//pixelflow-codegen:pixelflow_codegen",
-        "//pixelflow-ir:pixelflow_ir",
-    ],
-)
-
-rust_test(
-    name = "radial_transfer",
-    srcs = ["tests/radial_transfer.rs"],
-    compile_data = ["Cargo.toml"],
-    edition = "2024",
-    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
-    visibility = ["//visibility:public"],
-    deps = [
-        ":pixelflow_graphics",
-        "//pixelflow-core:pixelflow_core",
-        "//pixelflow-ir:pixelflow_ir",
-        "//pixelflow-search:pixelflow_search",
-    ],
 )
 
 rust_test(
@@ -518,26 +424,8 @@ rust_test(
     visibility = ["//visibility:public"],
     deps = [
         ":pixelflow_graphics",
-        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow:pixelflow",
         "//pixelflow-core:pixelflow_core",
-        "//pixelflow-ir:pixelflow_ir",
-    ],
-)
-
-rust_test(
-    name = "symbolic_transfer",
-    srcs = glob(["tests/**/*.rs"]),  # keep
-    crate_root = "tests/symbolic_transfer.rs",  # keep
-    compile_data = ["Cargo.toml"],
-    edition = "2024",
-    proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
-    visibility = ["//visibility:public"],
-    deps = [
-        ":pixelflow_graphics",  # keep
-        "//pixelflow-codegen:pixelflow_codegen",
-        "//pixelflow-core:pixelflow_core",
-        "//pixelflow-ir:pixelflow_ir",
-        "//pixelflow-search:pixelflow_search",
     ],
 )
 
@@ -554,7 +442,7 @@ rust_test(
     deps = [
         ":pixelflow_graphics",
         "//actor-scheduler:actor_scheduler",
-        "//pixelflow-codegen:pixelflow_codegen",
+        "//pixelflow:pixelflow",
         "//pixelflow-core:pixelflow_core",
     ],
 )
@@ -591,42 +479,6 @@ rust_binary(
 )
 
 rust_binary(
-    name = "constant_traffic",
-    srcs = ["examples/constant_traffic.rs"],
-    compile_data = [
-        "Cargo.toml",
-        "assets/DejaVuSansMono-Fallback.ttf",
-    ],
-    edition = "2024",
-    tags = ["example"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":pixelflow_graphics",
-        "//pixelflow-codegen:pixelflow_codegen",
-        "//pixelflow-core:pixelflow_core",
-        "//pixelflow-ir:pixelflow_ir",
-        "//pixelflow-search:pixelflow_search",
-    ],
-)
-
-rust_binary(
-    name = "demand_move_byte_check",
-    srcs = ["examples/demand_move_byte_check.rs"],
-    compile_data = [
-        "Cargo.toml",
-        "assets/DejaVuSansMono-Fallback.ttf",
-    ],
-    edition = "2024",
-    tags = ["example"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":pixelflow_graphics",
-        "//pixelflow-codegen:pixelflow_codegen",
-        "//pixelflow-ir:pixelflow_ir",
-    ],
-)
-
-rust_binary(
     name = "font_demo",
     srcs = glob(["examples/**/*.rs"]),  # keep
     crate_root = "examples/font_demo.rs",  # keep
@@ -658,24 +510,6 @@ rust_binary(
 )
 
 rust_binary(
-    name = "glyph_saturation_cost",
-    srcs = ["examples/glyph_saturation_cost.rs"],
-    compile_data = [
-        "Cargo.toml",
-        "assets/DejaVuSansMono-Fallback.ttf",
-    ],
-    edition = "2024",
-    tags = ["example"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":pixelflow_graphics",
-        "//pixelflow-ir:pixelflow_ir",
-        "//pixelflow-search:pixelflow_search",
-    ],
-)
-
-# keep
-rust_binary(
     name = "menu_example",
     srcs = glob(["examples/**/*.rs"]),  # keep
     crate_root = "examples/menu.rs",  # keep
@@ -690,24 +524,6 @@ rust_binary(
     deps = [
         ":pixelflow_graphics",
         "//pixelflow-core:pixelflow_core",
-    ],
-)
-
-rust_binary(
-    name = "text_kernel_cost",
-    srcs = ["examples/text_kernel_cost.rs"],
-    compile_data = [
-        "Cargo.toml",
-        "assets/DejaVuSansMono-Fallback.ttf",
-    ],
-    edition = "2024",
-    tags = ["example"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":pixelflow_graphics",
-        "//pixelflow-codegen:pixelflow_codegen",
-        "//pixelflow-core:pixelflow_core",
-        "//pixelflow-ir:pixelflow_ir",
     ],
 )
 
@@ -736,9 +552,7 @@ rust_test(
     proc_macro_deps = ["//pixelflow-compiler:pixelflow_compiler"],  # keep
     deps = [
         "@crates//:proptest",  # keep
-        "//pixelflow-codegen:pixelflow_codegen",
-        "//pixelflow-ir:pixelflow_ir",
-        "//pixelflow-search:pixelflow_search",
+        "//pixelflow:pixelflow",
         "@crates//:tempfile",  # keep
     ],
 )

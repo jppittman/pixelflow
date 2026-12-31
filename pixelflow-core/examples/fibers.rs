@@ -1,8 +1,6 @@
-//! Measure a weighted finite sum before and after extraction. The scalar
-//! reference below only verifies the outputs of the compiled lattice.
+//! Measure a weighted finite sum through the compiled lattice.
 use pixelflow_core::{DiscreteManifold as D, Kernel as K, Lattice};
-use pixelflow_ir::{LatticeShape, OpKind};
-use pixelflow_search::runtime::optimize_runtime;
+
 fn main() {
     for n in [4, 17, 64, 127] {
         let z = K::constant(0.);
@@ -19,8 +17,6 @@ fn main() {
         })
         .linked();
         let size = 2 * n + 1;
-        let p = optimize_runtime(k.term(), LatticeShape::new([size as u32, 1])).unwrap();
-        let ops = p.0.dag().iter().map(|node| node.kind()).collect::<Vec<_>>();
         let result = Lattice::index(size).bake(&k);
         for (t, &v) in result.buffer().iter().enumerate() {
             let expected: usize = (0..n)
@@ -37,11 +33,6 @@ fn main() {
                 .collapse(&program);
         }
         assert_eq!(dst, result.buffer());
-        println!(
-            "n={n} nodes={} folds={} elapsed={:?}",
-            ops.len(),
-            ops.iter().filter(|o| **o == OpKind::Reduce).count(),
-            start.elapsed()
-        );
+        println!("n={n} elapsed={:?}", start.elapsed());
     }
 }

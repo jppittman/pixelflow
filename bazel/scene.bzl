@@ -74,6 +74,6 @@ def pixelflow_scene(name, exporter, visibility = None, entry = "", deps = []):
         compile_data = [image, text],
         proc_macro_deps = [Label("//pixelflow-compiler:pixelflow_compiler")],
         edition = "2024",
-        deps = [Label("//pixelflow-codegen:pixelflow_codegen"), Label("//pixelflow-core:pixelflow_core"), Label("//pixelflow-graphics:pixelflow_graphics")] + deps,
+        deps = [Label("//pixelflow:pixelflow"), Label("//pixelflow-core:pixelflow_core"), Label("//pixelflow-graphics:pixelflow_graphics")] + deps,
         visibility = visibility,
     )

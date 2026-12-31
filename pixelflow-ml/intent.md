@@ -8,7 +8,7 @@
 
 ## Never
 - No rendering backend, lane type or lattice schedule. Feed composed expressions through [core](../pixelflow-core/intent.md) like other kernels.
-- Compiler guides live in [search](../pixelflow-search/src/nnue/intent.md). Their datasets, training and benchmarks live in [pipeline](../pixelflow-pipeline/src/training/intent.md). The crate name does not make it their owner.
+- Compiler guides live in [search](../pixelflow/src/search/nnue/intent.md). Their datasets, training and benchmarks live in [pipeline](../pixelflow/src/pipeline/training/intent.md). The crate name does not make it their owner.
 
 ## Contract
 - [Feature selection](Cargo.toml) exposes [graphics](src/lib.rs) by default. With `graphics` disabled the crate provides no feature maps.

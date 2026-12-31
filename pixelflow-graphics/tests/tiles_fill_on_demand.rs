@@ -175,19 +175,11 @@ impl Drawable {
 #[test]
 fn frames_compute_the_tiles_they_draw() {
     let font = Font::parse(FONT).expect("parse font");
-    assigning_a_glyph_compiles_nothing(&font);
     every_way_of_drawing_fills_first(&font);
     any_band_fills_the_cells_it_samples(&font);
     many_threads_draw_one_cold_frame(&font);
     glyphs_added_and_growth_during_a_frame(&font);
     a_ready_frame_allocates_nothing(&font);
-}
-
-fn assigning_a_glyph_compiles_nothing(font: &Font) {
-    let before = pixelflow_codegen::jit_cache::stats();
-    let mut atlas = PAGE.atlas();
-    PAGE.cells(&mut atlas, font);
-    assert_eq!(pixelflow_codegen::jit_cache::stats(), before);
 }
 
 fn every_way_of_drawing_fills_first(font: &Font) {

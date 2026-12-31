@@ -20,8 +20,8 @@ that binds a changing simulation to a reusable scene at the drawable extent.
   management in [launch](../../../src/engine_troupe/launch/intent.md).
   No backend should implement an independent simulation.
 - [Graphics](../../../../pixelflow-graphics/src/render/intent.md) binds colours
-  and frame arguments. [Lattice placement](../../../../pixelflow-core/src/lattice/backend/intent.md)
-  delegates computation to [codegen](../../../../pixelflow-codegen/src/intent.md).
+  and frame arguments. [Lattice placement](../../../../pixelflow/src/lattice/backend/intent.md)
+  delegates computation to [codegen](../../../../pixelflow/src/codegen/intent.md).
 
 ## Contract
 [The executable](../../foldlight.rs) constructs `EngineTroupe`, then calls

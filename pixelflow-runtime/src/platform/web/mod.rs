@@ -148,7 +148,7 @@ pub fn dispatch(
 /// Both pictures of the canvas travel together with the unique window loan.
 pub struct PlatformMemory {
     pixels: Vec<PlatformPixel>,
-    surface: pixelflow_codegen::webgpu::Surface,
+    surface: pixelflow::webgpu::Surface,
     /// Whether the picture is on `surface`, which the device drew last, or in `pixels`.
     gpu: bool,
 }
@@ -176,7 +176,7 @@ impl PlatformMemory {
     fn new([width, height]: [u32; 2]) -> Self {
         Self {
             pixels: vec![PlatformPixel::default(); (width * height) as usize],
-            surface: pixelflow_codegen::webgpu::Surface::new(),
+            surface: pixelflow::webgpu::Surface::new(),
             gpu: false,
         }
     }

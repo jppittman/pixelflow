@@ -10,8 +10,8 @@ use crate::render::scene::{RenderTarget, Scene, compile_packed_for, constant_sce
 use actor_scheduler::mealy::{PortTarget, Step};
 use actor_scheduler::spsc::spsc_channel;
 use actor_scheduler::{Handler, Message, Run, RunQueue, Seat, TrySendError, WorkerSpawner};
+use pixelflow::Parameter;
 use pixelflow_core::{Kernel, Manifold, Uniform};
-use pixelflow_ir::arena::Parameter;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -600,7 +600,7 @@ fn unbound(extent: [u32; 2]) -> Scene {
     static ABSENT: Parameter = Parameter {
         of: "hero",
         name: "pose",
-        admits: pixelflow_ir::arena::Admits::Finite,
+        admits: pixelflow::Admits::Finite,
     };
     let open = Uniform::open(&ABSENT).kernel();
     let color = Rgba::from(&[(); 4].map(|()| open.clone()));

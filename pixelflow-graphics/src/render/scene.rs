@@ -47,7 +47,7 @@ impl<P: Pixel> RenderTarget<P> for Box<[P]> {}
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod metal {
     use super::{Rgba, Scene};
-    use pixelflow_codegen::metal::{Program, Surface};
+    use pixelflow::metal::{Program, Surface};
     use pixelflow_core::Uniform;
     use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -129,7 +129,7 @@ pub use metal::{MetalFrame, MetalScene};
 #[cfg(target_arch = "wasm32")]
 mod webgpu {
     use super::{Rgba, Scene};
-    use pixelflow_codegen::webgpu::{Program, Surface};
+    use pixelflow::webgpu::{Program, Surface};
     use pixelflow_core::Uniform;
     use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -404,7 +404,7 @@ pub(crate) fn plane_of<P: Pixel, M: Deref<Target = [P]>>(frame: &Frame<P, M>) ->
 }
 
 #[cfg(test)]
-const STRIPE_ROWS: usize = pixelflow_codegen::jit_cache::DEFAULT_BAND_ROWS as usize;
+const STRIPE_ROWS: usize = 8;
 
 #[cfg(test)]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

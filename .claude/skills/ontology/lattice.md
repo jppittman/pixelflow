@@ -31,8 +31,8 @@
   back on the index. The lattice's traversal is the schedule's and runs after
   extraction, so no rule reaches it (L4, open).
 - **Lives:** `pixelflow_core::Lattice { extent: [u32; AXES] }`, `AXES =
-  COORD_AXES = 2` (`pixelflow-core/src/lattice/mod.rs`);
-  `pixelflow_ir::LatticeShape` (`pixelflow-ir/src/variance.rs`). Decided in
+  COORD_AXES = 2` (`pixelflow/src/lattice/mod.rs`);
+  `pixelflow_ir::LatticeShape` (`pixelflow/src/ir/variance.rs`). Decided in
   lattice-is-the-index "The shape", §1, §7 (L1 #1194, L2 #1196),
   collapse-is-a-fold §2, and one-pipeline §4.
   `Lattice::eval_at` compiles at `[1, 1]` and places the point through the
@@ -55,8 +55,8 @@
   band height costs one extraction and one emit, not a saturation. A frame
   stripes into at most two heights. An extent that is not a lane multiple
   adds a remainder arm.
-- **Lives:** `LatticeShape` (`pixelflow-ir/src/variance.rs`), `pixelflow-codegen/src/jit_cache.rs`, the
-  structure-keyed saturation cache in `pixelflow-search/src/runtime.rs`,
+- **Lives:** `LatticeShape` (`pixelflow/src/ir/variance.rs`), `pixelflow/src/codegen/jit_cache.rs`, the
+  structure-keyed saturation cache in `pixelflow/src/search/runtime.rs`,
   `Manifold::compile(extent)`. Decided in collapse-is-a-fold §2.5 and
   one-pipeline §4.
 
@@ -80,7 +80,7 @@
   name must not mean two things in two crates, so graphics' re-export of the
   trait is gone.
 - **Lives:** `pixelflow_core::Manifold` (`BoundManifold` is retired with bind, kernels-evaluate-kernels §2)
-  (`pixelflow-core/src/lattice/manifold.rs`). Decided in kernel-with-a-lattice
+  (`pixelflow/src/lattice/manifold.rs`). Decided in kernel-with-a-lattice
   "The shape", S1, S4b-1, S4b-2. `eval_at` on the retired bound manifold is a 1×1
   `collapse_rows`, not a per-batch entry.
 
@@ -93,7 +93,7 @@
   `CompileWorkspace` and `MAP_JIT` are deleted).
 - **Follows:** core holds it only in private fields. The width it was
   compiled for belongs to the JIT.
-- **Lives:** `pixelflow-codegen/src/emit/executable.rs` (there is no
+- **Lives:** `pixelflow/src/codegen/emit/executable.rs` (there is no
   `compiled_kernel.rs`; an earlier entry named one). Renamed from
   `JitManifold` in S4b-1.
 
@@ -124,8 +124,8 @@
   broadcast versus gather, and the tail (kernels-evaluate-kernels §2). The whole 2.3× win over LLVM was hoisting.
   No vector crosses the ABI. The remainder is the same fold, shorter, with a
   masked or lane-wise store. A band of a new height is a new shape.
-- **Lives:** `Lattice::collapse` (`pixelflow-core/src/lattice/mod.rs`),
-  `collapse_rows` on the retired `BoundManifold` (`pixelflow-core/src/lattice/manifold.rs`),
+- **Lives:** `Lattice::collapse` (`pixelflow/src/lattice/mod.rs`),
+  `collapse_rows` on the retired `BoundManifold` (`pixelflow/src/lattice/manifold.rs`),
   `pixelflow_ir::passes::lattice::{collapse, pack}`
   (`pixelflow-ir/src/passes/lattice.rs`). Decided in collapse-is-a-fold
   §2.1–§2.5 and step 5 (JP: "I'd literally insert folds to iterate over the
@@ -146,9 +146,9 @@
   `alu(Seq)` emits no bytes. A SEQ fold's accumulator slot is one dead
   vector, "what 'no special case' costs". Because binders are fields, no
   substitution rewrites them (L3, open).
-- **Lives:** `ExprNode::Write`, `push_write` (`pixelflow-ir/src/arena.rs`),
-  `ScheduledOp::{Write, Seq}` (`pixelflow-codegen/src/program/mod.rs`),
-  `IsaBackend::store` (`pixelflow-codegen/src/emit/mod.rs`);
+- **Lives:** `ExprNode::Write`, `push_write` (`pixelflow/src/ir/arena.rs`),
+  `ScheduledOp::{Write, Seq}` (`pixelflow/src/codegen/program/mod.rs`),
+  `IsaBackend::store` (`pixelflow/src/codegen/emit/mod.rs`);
   collapse-is-a-fold §2.4, step 3.
 
 ### Lane, batch, width (SIMD). Homonym of the actor lane
@@ -168,8 +168,8 @@
 - **Follows:** a lane-uniform value is a broadcast, and a value varying by
   lane alone is invariant over the call, so it is a body root (step 5½).
   `pack(L)` is the CPU module's pass that takes L (§3).
-- **Lives:** `ScheduledOp::Lanes` (`pixelflow-codegen/src/program/mod.rs`),
-  `jit_vector_bytes()` (`pixelflow-codegen/src/isa/mod.rs`); AGENTS.md "SIMD
+- **Lives:** `ScheduledOp::Lanes` (`pixelflow/src/codegen/program/mod.rs`),
+  `jit_vector_bytes()` (`pixelflow/src/codegen/isa/mod.rs`); AGENTS.md "SIMD
   is an implementation detail"; collapse-is-a-fold §1a, §2.2.
 
 ### pack (strip-mine)
@@ -185,7 +185,7 @@
   unrolled. Unifying them waits for a lattice fold to enter the e-graph (L2,
   Q6).
 - **Lives:** `passes::lattice::pack` (`pixelflow-ir/src/passes/lattice.rs`),
-  `Fold::strided` (`pixelflow-ir/src/fold.rs`); collapse-is-a-fold §2.3;
+  `Fold::strided` (`pixelflow/src/ir/fold.rs`); collapse-is-a-fold §2.3;
   one-pipeline §1.5.
 
 ### Execution rule (stripe)
@@ -216,7 +216,7 @@
   `CachedGlyph`, `CachedText`, the atlas and `BilinearSampler` become the
   font's programs and are deleted (D10).
 - **Lives:** `DiscreteManifold`, `BilinearSampler`
-  (`pixelflow-core/src/lattice/mod.rs`); kernel-with-a-lattice S4b-1;
+  (`pixelflow/src/lattice/mod.rs`); kernel-with-a-lattice S4b-1;
   composition-is-linking §2. Today `CachedGlyph` and `CachedText` are
   deleted, with their `cache.rs`; `GlyphAtlas`
   (`pixelflow-graphics/src/fonts/atlas.rs`) and `BilinearSampler` are live.
@@ -231,9 +231,9 @@
 - **Follows:** the cache keys on shape alone. `(x0 + i)` is its own node, so
   the lane-uniform half of the address hoists. The origin block is read
   only by the body, so it is never a carry candidate.
-- **Lives:** `emit::origin()` (defined in `pixelflow-codegen/src/pipeline.rs`,
+- **Lives:** `emit::origin()` (defined in `pixelflow/src/codegen/pipeline.rs`,
   re-exported from `emit/mod.rs`; one process-global pair of minted
-  identities), `PlaneRegion` (`pixelflow-core/src/lattice/manifold.rs`),
+  identities), `PlaneRegion` (`pixelflow/src/lattice/manifold.rs`),
   `passes::lattice::Domain`; lattice-is-the-index L2; collapse-is-a-fold
   §2.1, step 5. Today `PlaneRegion` carries the pixel-centre convention:
   `PlaneRegion::rows` sets the origin to `(½, y0 + ½)`, so a coordinate
@@ -256,9 +256,9 @@
   handles only a leading rectangle, an artifact of the two cases that wrote
   it.
 - **Lives:** `pixelflow_core::IndexRange`, `IndexRange::paint_complement`
-  (`pixelflow-core/src/lattice/union.rs`, a file still named for the deleted
+  (`pixelflow/src/lattice/union.rs`, a file still named for the deleted
   type), `PlaneRegion`, `CellGridShape::grid_range`
-  (`pixelflow-core/src/lattice/cell_grid.rs`, a hand-derived region spelled
+  (`pixelflow/src/lattice/cell_grid.rs`, a hand-derived region spelled
   as a band). Decided in lattice-is-the-index §3, §7 and one-conditional
   §5.
 
@@ -283,9 +283,9 @@
   Not R1's "fold region is a span" (retracted). Not 09-07's "region of equal
   demand", which became arm regions in code.
 - **Follows:** whenever code says "region", ask which sense it means.
-- **Lives:** `pixelflow-codegen/src/program/ownership.rs`,
-  `pixelflow-codegen/src/program/mod.rs` (`ScopeRegion`), `PlaneRegion`
-  (`pixelflow-core/src/lattice/manifold.rs`).
+- **Lives:** `pixelflow/src/codegen/program/ownership.rs`,
+  `pixelflow/src/codegen/program/mod.rs` (`ScopeRegion`), `PlaneRegion`
+  (`pixelflow/src/lattice/manifold.rs`).
 
 ### Scene (channel kernels, pack, colour)
 
@@ -316,7 +316,7 @@
   bakes ±½ in, so a scaling `at` covers a pixel of the wrong size.
 - **Lives:** `2026-09-23-an-integral-is-a-fold.md` §2 (that part survives
   its supersession); AGENTS.md "Glyph coverage"; `SAMPLE_CENTER`,
-  `PlaneRegion::rows` (`pixelflow-core/src/lattice/manifold.rs`). Today a
+  `PlaneRegion::rows` (`pixelflow/src/lattice/manifold.rs`). Today a
   pixel band's centres are built into the band's origin (`i + ½`, `j + ½`)
   by `PlaneRegion::rows`, not by a contramap on the kernel, which
   contradicts "pixel-centre sampling is a contramap".

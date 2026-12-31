@@ -1,0 +1,94 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+rust_library(
+    name = "pixelflow",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = [
+            "src/bin/**",
+            "src/pipeline/**",
+        ],
+    ),
+    compile_data = [
+        "Cargo.toml",
+        "src/corpus_split.toml",
+        "src/search/egraph/graph/clock.rules",
+        "src/search/egraph/graph/clock.weights",
+    ],
+    crate_features = [
+        "hash-memo",
+        "schedule-model",
+    ] + select({
+        "@platforms//os:wasi": [],
+        "//conditions:default": ["dag-policy"],
+    }),
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//actor-scheduler:actor_scheduler",
+        "@crates//:hashbrown",
+        "@crates//:libc",
+        "@crates//:libm",
+        "@crates//:object",
+        "@crates//:once_cell",
+        "@crates//:proc-macro2",
+        "@crates//:quote",
+        "@crates//:rustc-hash",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:syn",
+        "@crates//:wasm-encoder",
+    ],
+)
+
+rust_binary(
+    name = "pfc",
+    srcs = ["src/bin/pfc.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "src/corpus_split.toml",
+        "src/search/egraph/graph/clock.rules",
+        "src/search/egraph/graph/clock.weights",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow"],
+)
+
+rust_test(
+    name = "pixelflow_test",
+    crate = ":pixelflow",
+    crate_features = [
+        "hash-memo",
+        "schedule-model",
+        "provenance-journal",
+        "native-api",
+    ] + select({
+        "@platforms//os:wasi": [],
+        "//conditions:default": ["dag-policy"],
+    }),
+    data = [
+        "Cargo.toml",
+        "//:docs/results/2026-09-01-train-guide-report.md",
+    ],
+    edition = "2024",
+    rustc_env = {"CARGO_MANIFEST_DIR": "pixelflow"},
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "pf_to_dylib",
+    srcs = ["tests/pf_to_dylib.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "src/corpus_split.toml",
+        "src/search/egraph/graph/clock.rules",
+        "src/search/egraph/graph/clock.weights",
+    ],
+    data = [":pfc"],
+    edition = "2024",
+    rustc_env = {"CARGO_BIN_EXE_pfc": "$(rootpath :pfc)"},
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow"],
+)

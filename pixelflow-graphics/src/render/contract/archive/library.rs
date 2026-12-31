@@ -5,7 +5,7 @@ use pixelflow_graphics::render::scene::SceneLibrary;
 ///
 /// # Errors
 /// Returns a linker error if the image is incompatible.
-pub fn link() -> Result<SceneLibrary<INPUTS>, pixelflow_codegen::linker::LinkerError> {
+pub fn link() -> Result<SceneLibrary<INPUTS>, pixelflow::LinkerError> {
     let (layout, tables) = include_bytes!("scene.bin")[..CPU_LEN].split_at(LAYOUT_LEN);
     // SAFETY: the build sealed this layout and capture dictionary with
     // the exact ordered calls resolved below.

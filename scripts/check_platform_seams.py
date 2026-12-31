@@ -46,8 +46,8 @@ HEADER = """\
 """
 
 SEAMS = (
-    "pixelflow-codegen/src/mod.rs",
-    "pixelflow-core/src/lattice/",
+    "pixelflow/src/codegen/mod.rs",
+    "pixelflow/src/lattice/",
     "pixelflow-runtime/src/platform/",
     "pixelflow-runtime/src/engine_troupe/launch/",
 )

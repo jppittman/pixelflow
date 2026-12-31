@@ -57,7 +57,7 @@ AUTHOR_CRATES = [
     "pixelflow-graphics/src",
     "pixelflow-core/src",
     "pixelflow-runtime/src",
-    "pixelflow-ir/src",
+    "pixelflow/src",
     "pixelflow-svg/src",
 ]
 GRAPHICS = ROOT / "pixelflow-graphics" / "src"

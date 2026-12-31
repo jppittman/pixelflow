@@ -12,9 +12,9 @@ def cfgs(source):
 class Seams(unittest.TestCase):
     def test_a_seam_is_one_file_or_everything_under_a_directory(self):
         for path in (
-            "pixelflow-codegen/src/mod.rs",
-            "pixelflow-core/src/lattice/mod.rs",
-            "pixelflow-core/src/lattice/backend/metal.rs",
+            "pixelflow/src/codegen/mod.rs",
+            "pixelflow/src/lattice/mod.rs",
+            "pixelflow/src/lattice/backend/metal.rs",
             "pixelflow-runtime/src/platform/web/mod.rs",
             "pixelflow-runtime/src/engine_troupe/launch/mod.rs",
         ):
@@ -22,9 +22,9 @@ class Seams(unittest.TestCase):
 
     def test_a_neighbor_of_a_seam_is_not_one(self):
         for path in (
-            "pixelflow-codegen/src/mod.rs.bak",
-            "pixelflow-codegen/src/isa/mod.rs",
-            "pixelflow-core/src/lattice.rs",
+            "pixelflow/src/codegen/mod.rs.bak",
+            "pixelflow/src/codegen/isa/mod.rs",
+            "pixelflow/src/lattice.rs",
             "pixelflow-runtime/src/platform.rs",
             "pixelflow-graphics/src/render/scene.rs",
         ):

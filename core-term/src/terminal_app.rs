@@ -1012,9 +1012,6 @@ impl TerminalAppParamsRegistered {
 }
 
 #[cfg(test)]
-mod tile_bench;
-
-#[cfg(test)]
 mod tests {
     use super::effects::Life;
     use super::*;

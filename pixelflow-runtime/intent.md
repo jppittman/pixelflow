@@ -27,8 +27,8 @@ for a frame or a device clock asks for the next interval of audio.
 
 ## Never
 - The application owns game and terminal state. [Graphics](../pixelflow-graphics/intent.md)
-  owns colour and packing. [Core](../pixelflow-core/src/lattice/intent.md)
-  prepares lattice demands. [Codegen](../pixelflow-codegen/src/intent.md)
+  owns colour and packing. [Core](../pixelflow/src/lattice/intent.md)
+  prepares lattice demands. [Codegen](../pixelflow/src/codegen/intent.md)
   owns machine and shader generation, including WebGPU.
 - Keep input and refresh handling independent of per-pixel work. Only the driver
   has a thread, and only a thread may wait for room to send. Return a

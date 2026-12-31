@@ -28,7 +28,7 @@
 - Never give a kernel one `f32` of elapsed time. [Time](../start.rs) is whole
   seconds and samples, both exact, and a block ends at each whole second.
 - Leave actual audio device calls to [platform](../../platform/intent.md)
-  and compiled sample loops to [core](../../../../pixelflow-core/src/lattice/intent.md).
+  and compiled sample loops to [core](../../../../pixelflow/src/lattice/intent.md).
 
 ## Contract
 - [`AudioScene::prepare`](../../audio.rs) uses `Lattice::compile_row`,

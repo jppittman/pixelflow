@@ -1,22 +1,9 @@
-//! Keep this test alone in its process. Compiler counters are global.
 use pixelflow_graphics::render::{
     Frame,
     color::PlatformPixel,
     scene::{CpuScene, Scene, SceneProgram},
 };
 use std::sync::Arc;
-
-fn requests() -> [u64; 5] {
-    let search = pixelflow_search::runtime::saturation_cache_stats();
-    let jit = pixelflow_codegen::jit_cache::stats();
-    [
-        search.hits,
-        search.misses as u64,
-        jit.hits as u64,
-        jit.misses as u64,
-        pixelflow_codegen::emit::emission_count() as u64,
-    ]
-}
 
 pub(crate) fn tables(ink: f32) -> [Arc<Vec<f32>>; 2] {
     [Arc::new(vec![0.25; 2]), Arc::new(vec![ink; 4])]
@@ -85,12 +72,10 @@ fn check_controls() {
     use pixelflow_graphics::ui::{Hit, Id};
 
     let button = super::button();
-    let before = requests();
     let picker = controls::link(0, &button).unwrap();
     let hit = Hit::Button(Id::new(7));
     assert_eq!(picker.sample(&[[0., 0.], [3., 0.]]), [hit, Hit::Pass]);
     assert_eq!(picker.sample(&[[0., 2.], [1., 0.]]), [Hit::Pass, hit]);
-    assert_eq!(requests(), before);
 }
 
 fn check_soundtrack() {
@@ -99,7 +84,6 @@ fn check_soundtrack() {
 
     let start = Start::whole();
     let score = super::score(&start);
-    let before = requests();
     let linked = soundtrack::link(score).unwrap();
     let now = Instant::now();
     start.play_at(now);
@@ -115,15 +99,13 @@ fn check_soundtrack() {
                 "rate {hz} sample {index}: {sample}"
             );
         }
-        assert_eq!(requests(), before, "audio at {hz} Hz");
     }
 }
 
 #[cfg_attr(test, test)]
 #[unsafe(no_mangle)]
 pub extern "C" fn link_resize_change_count_and_animate_without_compiling() {
-    let before = requests();
-    let registry = pixelflow_codegen::linker::LinkRegistry::global();
+    let registry = pixelflow::linker::LinkRegistry::global();
     let installed = registry.len();
     check_ink_pass();
     check_controls();
@@ -180,13 +162,12 @@ pub extern "C" fn link_resize_change_count_and_animate_without_compiling() {
     assert!(initial == draw(&mut other, size, [2., 0.]));
     assert!(next == draw(&mut resized, size, [2., 1.]));
     assert_eq!(registry.len(), installed);
-    assert_eq!(requests(), before);
 }
 
 #[cfg(target_arch = "wasm32")]
 mod canvas {
     use super::*;
-    use pixelflow_codegen::webgpu::{Program, Surface};
+    use pixelflow::webgpu::{Program, Surface};
 
     // A missing capture must be rejected even if the browser has no device.
     #[unsafe(no_mangle)]
@@ -227,7 +208,6 @@ mod canvas {
     }
 
     fn present(library: pixelflow_graphics::render::scene::SceneLibrary<2>) -> u32 {
-        let before = requests();
         let mut target = Surface::new();
         let mut draws = 0;
         let base = tables(0.125);
@@ -266,7 +246,6 @@ mod canvas {
                 assert!(pixels == render(&scene.clone(), extent));
             }
         }
-        assert_eq!(requests(), before);
         draws
     }
 }

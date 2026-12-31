@@ -11,7 +11,7 @@ placement to [vector coverage](../vector/intent.md) and reusable coverage tables
 - [`text`](text.rs) places outlines by advances. A run sums signed areas in
   one frame before the nonzero fill rule clamps the result. A scale changes
   the pixel footprint, so apply it to geometry before the coverage fold.
-- [`GlyphAtlas`](atlas.rs) gives one font and size a shared [tile table](../../../pixelflow-core/src/lattice/manifold/cache/table.rs).
+- [`GlyphAtlas`](atlas.rs) gives one font and size a shared [tile table](../../../pixelflow/src/lattice/manifold/cache/table.rs).
   `uv` assigns a tile and records its outline, or returns the reserved blank
   for an unavailable glyph. It samples nothing. The [frame](../render/cell_grid.rs)
   that draws a tile computes it. `warm` computes tiles on the calling thread.

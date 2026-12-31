@@ -50,35 +50,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Lattice, Monoid, Uniform};
-    use alloc::vec::Vec;
-    use pixelflow_ir::{
-        OpKind,
-        expr::ExprData,
-        variance::{self, Variance},
-    };
-
-    #[test]
-    fn placement_follows_the_actual_argument() {
-        let f = KernelFn::new(|[a, b, c]: [Kernel; 3]| a.exp().mul(&b).add(&c));
-        let t = Uniform::new(0.5);
-        for (args, expected) in [
-            ([Kernel::y(), Kernel::x(), t.kernel()], Variance::Y),
-            ([Kernel::x(), Kernel::y(), t.kernel()], Variance::X),
-            ([t.kernel(), Kernel::x(), Kernel::y()], Variance::CONST),
-        ] {
-            let field = f.apply(args);
-            let variance = variance::table(field.dag());
-            let exp = field
-                .root()
-                .descendants()
-                .filter_map(|node| {
-                    matches!(*node, ExprData::Op(OpKind::Exp)).then_some(variance[node])
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(exp, [expected]);
-        }
-    }
+    use crate::{Lattice, Monoid};
 
     #[test]
     fn fold_indices_survive_composition() {

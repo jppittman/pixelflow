@@ -1,14 +1,14 @@
 //! A scene states every input that has no value of its own.
+use pixelflow::Parameter;
 use pixelflow_core::{Kernel, Lattice, Uniform};
 use pixelflow_graphics::colors::Rgba;
 use pixelflow_graphics::render::scene::{Automatic, Scene, SceneLattice, SceneProgram};
 use pixelflow_graphics::render::{Frame, color::PlatformPixel};
-use pixelflow_ir::arena::Parameter;
 
 static POSE: Parameter = Parameter {
     of: "hero",
     name: "pose",
-    admits: pixelflow_ir::arena::Admits::Finite,
+    admits: pixelflow::Admits::Finite,
 };
 
 fn lit_by(level: &Kernel) -> Rgba {

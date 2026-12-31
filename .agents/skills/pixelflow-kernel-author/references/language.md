@@ -1,8 +1,8 @@
 # `kernel!` Language Reference
 
-Verified against `pixelflow-frontend` (`src/parser/`, `src/sema/`, `src/ast/name.rs`),
+Verified against `pixelflow-frontend` (`pixelflow/src/frontend/parser/`, `pixelflow/src/frontend/sema/`, `pixelflow/src/frontend/ast/name.rs`),
 which the `pixelflow-compiler` proc-macro crate delegates to, and `pixelflow-ir`
-(`src/kind.rs`).
+(`pixelflow/src/ir/kind.rs`).
 
 ## Two Forms
 

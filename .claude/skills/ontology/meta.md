@@ -25,9 +25,9 @@
   Exceptions known to be live today:
   - Effects (`Write`, `Seq`) as `Def`s that define no value.
   - The selector's fold (`emit/select.rs`) branching on
-    `monoid != SEQ`, and `Fold::combine_op` (`pixelflow-ir/src/fold.rs`) as
+    `monoid != SEQ`, and `Fold::combine_op` (`pixelflow/src/ir/fold.rs`) as
     "one narrow door".
-  - `Rules::tabulation` in `lower_dwrt` (`pixelflow-ir/src/passes.rs`; see
+  - `Rules::tabulation` in `lower_dwrt` (`pixelflow/src/ir/passes.rs`; see
     Dwrt).
 
 ### A convention written in a comment
@@ -65,16 +65,16 @@
   Today these are narrower than
   64 bits with no profiler reason:
   - `ExprId(pub u32)`, `BufferId(pub u16)`, `BufferIdentity(u32)` (justified
-    as "on the way out") and `Var(u8)` (`pixelflow-ir/src/arena.rs`).
-  - `Binder(u8)` (`pixelflow-ir/src/fold.rs`).
-  - `LatticeShape([u32; _])` (`pixelflow-ir/src/variance.rs`).
-  - The DAG's `Id(u32)` and `DagIdentity(u32)` (`pixelflow-ir/src/dag.rs`).
-  - `ScheduledOp::Context(u16)` (`pixelflow-codegen/src/program/mod.rs`).
-  - The string `Label` (`pixelflow-codegen/src/emit/mod.rs`).
+    as "on the way out") and `Var(u8)` (`pixelflow/src/ir/arena.rs`).
+  - `Binder(u8)` (`pixelflow/src/ir/fold.rs`).
+  - `LatticeShape([u32; _])` (`pixelflow/src/ir/variance.rs`).
+  - The DAG's `Id(u32)` and `DagIdentity(u32)` (`pixelflow/src/ir/dag.rs`).
+  - `ScheduledOp::Context(u16)` (`pixelflow/src/codegen/program/mod.rs`).
+  - The string `Label` (`pixelflow/src/codegen/emit/mod.rs`).
 
   Narrower than 64 bits *with* a profiler reason, written in the type's own
   doc as the rule asks: `EClassId(pub(crate) u32)`
-  (`pixelflow-search/src/egraph/node.rs`; the doc carries the measurement).
+  (`pixelflow/src/search/egraph/node.rs`; the doc carries the measurement).
 
 ### Fold and dispatch (style). Homonym of the IR's Fold
 

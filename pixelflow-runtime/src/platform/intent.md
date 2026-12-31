@@ -22,7 +22,7 @@ supplies OS or browser operations, pixel storage and event-loop wakeups.
   in [display](../display/intent.md). Ops place observations in [DriverOut](../display/ops.rs).
   A wakeup conveys readiness without carrying an application message.
 - Keep arithmetic, ISA selection and shader generation in
-  [codegen](../../../pixelflow-codegen/src/intent.md). Platform memory implements
+  [codegen](../../../pixelflow/src/codegen/intent.md). Platform memory implements
   the [render target](../../../pixelflow-graphics/src/render/intent.md) contract
   so the same actor can present either CPU pixels or a device submission.
 

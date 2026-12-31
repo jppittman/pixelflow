@@ -83,7 +83,7 @@ impl<const N: usize> CpuScene<N> {
         w.word(N);
         for p in self.params {
             let d = p.decl();
-            assert!(matches!(d.id.admits(), pixelflow_ir::arena::Admits::Finite));
+            assert!(matches!(d.id.admits(), pixelflow::Admits::Finite));
             w.word(
                 d.default
                     .expect("frame parameter must have a default")
@@ -313,9 +313,9 @@ fn packed_gradient_is_one_closed_capture_across_worker_bands() {
 #[test]
 fn moving_overlay_keeps_one_closed_gradient_in_the_frame() {
     use crate::unit::Unit;
+    use pixelflow::Kernel;
     use pixelflow_compiler::kernel;
     use pixelflow_core::{Lattice, PlaneRegion};
-    use pixelflow_ir::Kernel;
     let lattice = Lattice::new([960, 540]);
     let shade = Unit::smooth_coverage(kernel!(|| X * (1.0 / 2048.0) + Y * (1.0 / 1024.0)));
     let center = Uniform::new(112.);

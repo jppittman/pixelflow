@@ -522,7 +522,7 @@ is `cargo run -p pixelflow-codegen --example byte_probe`, parent against head, u
 `witness.rs`, `math/algebra.rs`, `math/fusion.rs`, `math/trig.rs`, `nnue/mod.rs`; in
 codegen, `select.rs`, `program/lower.rs`, `program/mod.rs`; the compiler's `emit/arena.rs`,
 `lower.rs`, `sema.rs`; pipeline corpus and training formats and three bins; graphics
-`cell_grid.rs`, `packed.rs`, `test_support.rs`; and the docs `CLAUDE.md:62-72`,
+`cell_grid.rs`, `packed.rs`, `test_support.rs` (deleted); and the docs `CLAUDE.md:62-72`,
 `DENOTATION.md:443-452`, the-language-is-kernel `:175-181`, ontology `:560-568`, `:586-598` and
 `:670-684`, `pixelflow-ir/intent.md:10-18` and `:53-67`, desloppify's
 `pixelflow-architecture/SKILL.md:34-41`. #1323 touches compiler `emit`/`lower`/`parser`/
@@ -532,7 +532,7 @@ ontology `:248-254`, `:275-282`, `:290-297`. #1432 (T2) touches `kind.rs`, `pass
 `program/lower.rs`, both `intent.md`s, `cost.rs` (`:146`, `:494`) and `ops.rs`, and
 shares files with A2–A4 but no hunk. #1427 rewrites the compiler's `ast`/`parser`/`sema`/
 `symbol`/`lower`/`emit`, its `intent.md` and seventeen tests, among them
-`rustc_is_the_oracle.rs`, `fold_is_kernel_over.rs`, `binding_times.rs`,
+`rustc_is_the_oracle.rs`, `fold_is_kernel_over.rs` (deleted), `binding_times.rs`,
 `kernel_typed_parameters.rs` and `items_block.rs`, and keeps the structural path A5 deletes
 (made `pub(crate)`).
 
@@ -551,8 +551,8 @@ A5's deletion, which removes code #1427 only re-scopes.
 Where each CL stands is tracked in Linear (project *Typed kernel construction*, milestone *Admitted user folds and non-escaping binders*; the A-series below is built unless Linear says otherwise), not in this document. "Outcome" below records what was built and measured, not a status.
 
 - **A0. Re-baseline production.** No code. Cold `GlyphAtlas::warm(' '..='~')` at tiles
-  16 and 32, and `⌨`, through `Glyph::bake` (`pixelflow-pipeline/examples/glyph_compile_report.rs`,
-  `glyph_phase_split.rs`, `frame_budget.rs`) with `--features saturation-telemetry`:
+  16 and 32, and `⌨`, through `Glyph::bake` (`pixelflow-pipeline/examples/glyph_compile_report.rs` (deleted),
+  `glyph_phase_split.rs`, `frame_budget.rs` (deleted)) with `--features saturation-telemetry`:
   programs, saturations, defs, bytes, compile and bake time, both x86 tiers, in a dated
   `docs/results/` note. Every later number is against it. **Outcome:**
   [`2026-10-20-production-glyph-baseline.md`](../results/2026-10-20-production-glyph-baseline.md).
@@ -654,7 +654,7 @@ Where each CL stands is tracked in Linear (project *Typed kernel construction*, 
   refuse a value bound by name today and learn the marker:
   `pixelflow-graphics/src/render/cell_grid.rs`'s and
   `pixelflow-graphics/tests/production_glyph_arena_dump.rs:171`'s `dump_arena`,
-  `pixelflow-graphics/src/test_support.rs`'s `program_digest`,
+  `pixelflow-graphics/src/test_support.rs` (deleted)'s `program_digest`,
   `pixelflow-pipeline/src/collapse_bench/corpus.rs`,
   `pixelflow-pipeline/src/bin/corpus_gaps.rs`, and the compiler's `arena_to_tokens`; the
   training corpus bumps its format version. The guard handles a rule-made out-of-domain
@@ -715,7 +715,7 @@ Where each CL stands is tracked in Linear (project *Typed kernel construction*, 
   `n: usize` entry parameter; decision 1 is B5's. Gate: `tests/rustc_is_the_oracle.rs`
   gains a triangular case and a per-call count case (`fn rust_sum(n: usize, x: f32)`, in
   decision 2's spelling); the `Args` write refuses `2²⁴ + 1`;
-  `tests/fold_is_kernel_over.rs` green; byte_probe empty.
+  `tests/fold_is_kernel_over.rs` (deleted) green; byte_probe empty.
   **Outcome:** a bound's names are typed where the fold is written: a literal or a `usize`
   const (`+ - * /` over them), an enclosing fold's index (a triangular `0..i`), or an
   entry parameter `n: usize` of the items form, a uniform declared in parameter order as
@@ -727,7 +727,7 @@ Where each CL stands is tracked in Linear (project *Typed kernel construction*, 
   panics on one before writing anything; a raw block write that names no count makes the
   fold NaN by the guard, up to the optimizer's algebraic rules, which are not sound at NaN
   (Linear JP-12). `rustc_is_the_oracle.rs` has the
-  triangular and per-call cases, and `fold_is_kernel_over.rs` the same two against
+  triangular and per-call cases, and `fold_is_kernel_over.rs` (deleted) the same two against
   `over_values`. byte_probe empty in both columns under `PIXELFLOW_ISA=avx512` and
   `=avx2`; the 29 font programs' keys, digests and saturation telemetry, the extraction
   fields included, unchanged.

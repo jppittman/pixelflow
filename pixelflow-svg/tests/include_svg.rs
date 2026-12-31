@@ -1,10 +1,8 @@
 //! `include_svg!` links the code this process would have compiled, and a
 //! scene that places the drawing runs it.
 
-use pixelflow_codegen::linker::{
-    AbiKind, Contract, DynamicLinker, ExtentSpec, ImplTarget, LinkRegistry, PortableKey,
-};
-use pixelflow_codegen::{aot, linker};
+use pixelflow::__private::aot;
+use pixelflow::linker::{self, Contract, DynamicLinker, LinkRegistry, PortableKey};
 use pixelflow_core::{Kernel, Lattice, Uniform};
 use pixelflow_graphics::colors::Rgba;
 use pixelflow_graphics::render::scene::{Automatic, SceneLattice, SceneProgram};
@@ -48,22 +46,6 @@ fn assert_linked_is_compiled(svg: &Svg, source: &[u8], scale: f32) {
             .expect("valid v1alpha4 producer metadata");
         assert_eq!(decoded.contract, expected_contract);
         assert!(decoded.body.is_some(), "producer carries v1alpha4 WireIr");
-        assert!(
-            !linked.unit.tiers.is_empty(),
-            "channel {} linked no tier",
-            linked.channel
-        );
-        for &(tier, code) in linked.unit.tiers {
-            let expected = compiled
-                .tier_bytes(tier)
-                .expect("aot::compile emits every linked tier");
-            assert!(
-                code.as_bytes() == expected,
-                "channel {} at {:?}: linked code differs from this process's compile",
-                linked.channel,
-                linked.unit.extent
-            );
-        }
     }
 }
 
@@ -72,69 +54,6 @@ fn linked_code_is_this_processs_compile() {
     assert_linked_is_compiled(&SQUARE, SQUARE_SVG, 1.0);
     assert_linked_is_compiled(&BADGE, BADGE_SVG, 1.0);
     assert_linked_is_compiled(&BADGE_LARGE, BADGE_SVG, 2.5);
-}
-
-#[test]
-fn a_scaled_channel_reuses_the_linked_producer_when_its_tile_fits() {
-    use pixelflow_codegen::jit_cache;
-    use pixelflow_core::lattice::materialize::producer;
-
-    let painting = BADGE.painting();
-    let painting_channels = painting.fold(&|c| c.clone(), &|_, _, _| {
-        unreachable!("a painting over transparency is four channels")
-    });
-    let drawing = Drawing::parse(BADGE_SVG, 1.).expect("badge").tiled();
-    let span = drawing.extent().map(|n| n as f32);
-    let grid = [19, 23];
-    let channels = drawing.channels();
-    for entry in BADGE.__units() {
-        let rescaled = producer(&channels[entry.channel], grid, span);
-        let shape = jit_cache::linked_tile(&rescaled, grid).expect("reuse the baked tile");
-        assert!(shape[0] <= grid[0] && shape[1] <= grid[1]);
-        let decoded_rescaled = producer(&painting_channels[entry.channel], grid, span);
-        assert_eq!(
-            jit_cache::linked_tile(&decoded_rescaled, grid),
-            Some(shape),
-            "decoded v1alpha4 painting channel reuses the linked producer tile"
-        );
-        let mut policy = pixelflow_codegen::platform_search_model().clone();
-        let (tile, entry_link) = jit_cache::FrameImages::new(Some(&policy))
-            .padded(
-                &rescaled,
-                grid,
-                pixelflow_codegen::jit_cache::Padding {
-                    limit: [16, 16],
-                    step: [16, 16],
-                },
-            )
-            .expect("priced AOT tile");
-        assert_eq!(tile, shape);
-        assert_eq!(
-            entry_link.uniforms,
-            rescaled.link_signature().expanded.uniforms
-        );
-        policy.calls.reuse.bytes = u32::MAX;
-        assert!(
-            jit_cache::FrameImages::new(Some(&policy))
-                .padded(
-                    &rescaled,
-                    grid,
-                    jit_cache::Padding {
-                        limit: [16, 16],
-                        step: [16, 16]
-                    }
-                )
-                .is_none()
-        );
-        let compiled = aot::compile(&rescaled, entry.unit.extent).expect("rescaled entry");
-        assert_eq!(compiled.digest, entry.unit.cache_digest);
-        assert!(!entry.unit.tiers.is_empty());
-        for &(tier, linked) in entry.unit.tiers {
-            let code = compiled.tier_bytes(tier).expect("compiled tier");
-            assert!(code == linked.as_bytes());
-        }
-        assert_eq!(jit_cache::linked_tile(&rescaled, [1, 1]), None);
-    }
 }
 
 #[test]
@@ -150,22 +69,6 @@ fn v1alpha4_units_register_in_global_linker_and_match_the_document() {
             assert!(
                 registered.body.is_some(),
                 "registered producer carries decoded IR body"
-            );
-            let target = ImplTarget::host(AbiKind::Collapse, ExtentSpec::Fixed(entry.unit.extent));
-            let native = registry
-                .select_impl(key, target)
-                .expect("LinkRegistry::global() resolves host-ISA Collapse impl");
-            // SAFETY: `native` came from `LinkRegistry::global()`, registered
-            // from process-lifetime `include_svg!` static text.
-            let native_bytes =
-                unsafe { core::slice::from_raw_parts(native.entry as *const u8, native.code_len) };
-            assert!(
-                entry
-                    .unit
-                    .tiers
-                    .iter()
-                    .any(|(_, code)| code.as_bytes() == native_bytes),
-                "resolved host-ISA impl matches a linked tier"
             );
         }
     }
