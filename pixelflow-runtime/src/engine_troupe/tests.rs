@@ -12,12 +12,12 @@ use crate::display::ops::DriverOut;
 use crate::pixel::PlatformFrame;
 use crate::testing::black_scene;
 use crate::vsync_actor::Refresh;
-use actor_scheduler::mealy::{PortTarget, Step};
+use actor_scheduler::mealy::PortTarget;
 use actor_scheduler::spsc::{SpscSender, TryRecvError, spsc_channel};
 use actor_scheduler::{ActorStatus, HandlerResult, SystemStatus, TrySendError};
 use pixelflow_graphics::render::scene::{Scene, constant_scene_for};
 use std::sync::atomic::AtomicUsize;
-use std::sync::mpsc::{RecvTimeoutError, Sender};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 const SIDE: u32 = 8;
@@ -28,6 +28,8 @@ struct Screen {
     shown: Arc<AtomicUsize>,
     /// Closes the window once this many frames have been shown.
     close_after: usize,
+    /// What the user does as soon as there is a window.
+    input: Vec<DisplayEvent>,
 }
 
 const NEVER: usize = usize::MAX;
@@ -65,6 +67,9 @@ impl PlatformOps for Screen {
                     scale: 1.0,
                 },
             });
+            for event in self.input.drain(..) {
+                out.event(event);
+            }
         }
         Ok(())
     }
@@ -93,10 +98,15 @@ struct Running {
 
 impl Running {
     fn start(engine: EngineTroupe, close_after: usize) -> Self {
+        Self::start_with(engine, close_after, Vec::new())
+    }
+
+    fn start_with(engine: EngineTroupe, close_after: usize, input: Vec<DisplayEvent>) -> Self {
         let shown = Arc::<AtomicUsize>::default();
         let screen = Screen {
             shown: Arc::clone(&shown),
             close_after,
+            input,
         };
         let (end, ended) = channel();
         std::thread::spawn(move || {
@@ -364,60 +374,69 @@ fn an_application_that_leaves_ends_the_run() {
     Running::start(engine, NEVER).fails();
 }
 
-/// The renderer answers on the coordinator's own ring, and leaves when the coordinator
-/// drops its handle, which is all that quitting does to it.
+/// The application stops listening without leaving, and the user closes the window. The ring
+/// between them is full, so the application cannot be told, and the run may not go on for ever.
 #[test]
-fn the_renderer_answers_the_coordinator_and_leaves_with_its_handle() {
+fn an_application_that_stops_listening_ends_the_run() {
+    // Behind a port that is full, and behind an engine mailbox that is full too.
+    let stuck = [3, 2 * LANE_ROOM].map(|unheard| {
+        let mut engine = engine();
+        let (port, events) = spsc_channel(1);
+        let handle = engine
+            .engine_handle()
+            .register(External(port), window())
+            .expect("registers");
+        let id = WindowId::PRIMARY;
+        let mut input = vec![DisplayEvent::CloseRequested { id }];
+        input.resize_with(unheard + 1, || DisplayEvent::FocusGained { id });
+        input.rotate_left(1);
+        let running = Running::start_with(engine, NEVER, input);
+        (running, handle, events)
+    });
+    for (running, _handle, _events) in stuck {
+        running.fails();
+    }
+}
+
+/// The renderer answers on the coordinator's own ring. It leaves when the coordinator drops its
+/// handle, and whoever waits for the run to end waits for the frame it is drawing.
+#[test]
+fn the_run_lasts_until_the_renderer_has_finished_its_frame_and_left() {
     use crate::display::messages::Generation;
     use pixelflow_graphics::render::renderer::RenderRequest;
 
-    let (bell, bell_rx) = std::sync::mpsc::channel();
-    let inbox = RunQueue::shared().place();
-    let (completions, mut coordinator_rx) = green_channel::<
-        RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>,
-    >(8, inbox.waker());
-    // Stands in for the coordinator, and passes on what reaches its ring.
-    inbox
-        .start(PollFn(move || {
-            loop {
-                match coordinator_rx.try_recv() {
-                    Ok(response) => bell.send(response).expect("the test listens"),
-                    Err(TryRecvError::Empty) => break Step::Idle,
-                    Err(TryRecvError::Disconnected) => break Step::Halted,
-                }
-            }
-        }))
-        .keep();
-
-    let renderer = start_renderer(2, completions);
+    const LARGE: u32 = 2048;
+    let (coordinator, mut drawn) = green_channel(8, RunQueue::shared().place().waker());
+    let (running, quits) = channel();
+    let renderer = start_renderer(
+        2,
+        Completions {
+            coordinator,
+            _quits: running,
+        },
+    );
     let meta = WindowMeta {
         id: WindowId(1),
-        width_px: 4,
-        height_px: 4,
+        width_px: LARGE,
+        height_px: LARGE,
         scale: 1.0,
         generation: Generation::NONE,
     };
     renderer
         .send(Message::Data(RenderRequest {
-            scene: constant_scene_for::<PlatformPixel>([1.0; 4], [4, 4]),
-            frame: crate::testing::frame(4, 4),
+            scene: constant_scene_for::<PlatformPixel>([1.0; 4], [LARGE; 2]),
+            frame: crate::testing::frame(LARGE, LARGE),
             meta,
         }))
         .expect("the renderer is running");
     drop(renderer);
 
-    let response = bell_rx.recv_timeout(PATIENCE).expect("the frame");
-    assert_eq!((response.meta.width_px, response.meta.height_px), (4, 4));
-    assert!(response.render_time.is_some());
-    assert!(matches!(
-        bell_rx.recv_timeout(PATIENCE),
+    assert_eq!(
+        quits.recv_timeout(PATIENCE),
         Err(RecvTimeoutError::Disconnected)
-    ));
-}
-
-struct PollFn<F>(F);
-impl<F: FnMut() -> Step + Send> actor_scheduler::Run for PollFn<F> {
-    fn poll(&mut self) -> Step {
-        (self.0)()
-    }
+    );
+    let response = drawn.try_recv().expect("the frame came home first");
+    assert_eq!(response.meta.width_px, LARGE);
+    assert!(response.render_time.is_some());
+    assert!(matches!(drawn.try_recv(), Err(TryRecvError::Disconnected)));
 }

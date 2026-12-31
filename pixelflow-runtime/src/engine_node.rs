@@ -12,6 +12,8 @@ use crate::engine_core::{EngineCore, EngineOut};
 use actor_scheduler::mealy::{Flush, Lane, PortTarget, Transducer, Wiring, all, send_port};
 use actor_scheduler::{GreenSender, Handler, HandlerError, MailboxBuilder, TrySendError};
 use pixelflow_graphics::render::scene::Scene;
+use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 pub(crate) type EngineInput = Lane<EngineControl, AppManagement, EngineData>;
 
@@ -67,6 +69,46 @@ where
     }
 }
 
+/// How long an application may have no room for an event, which is about as long as
+/// `ActorHandle::send` would wait for it.
+const APP_PATIENCE: Duration = Duration::from_secs(3);
+
+/// An application's port, which counts as gone once it has been full for [`APP_PATIENCE`].
+///
+/// A full port is offered its event again when the driver sees a refresh, so a window whose
+/// application has stopped listening cannot outlive its patience.
+pub(crate) struct Patient<App> {
+    app: App,
+    full_since: Cell<Option<Instant>>,
+}
+
+impl<App> Patient<App> {
+    pub(crate) fn new(app: App) -> Self {
+        Self {
+            app,
+            full_since: Cell::new(None),
+        }
+    }
+}
+
+impl<App: PortTarget<EngineEvent>> PortTarget<EngineEvent> for Patient<App> {
+    fn try_deliver(&self, event: EngineEvent) -> Result<(), TrySendError<EngineEvent>> {
+        let since = self.full_since.take();
+        match self.app.try_deliver(event) {
+            Err(TrySendError::Full(event)) => {
+                let since = since.unwrap_or_else(Instant::now);
+                if since.elapsed() >= APP_PATIENCE {
+                    log::error!("the application took no event for {APP_PATIENCE:?}");
+                    return Err(TrySendError::Disconnected(event));
+                }
+                self.full_since.set(Some(since));
+                Err(TrySendError::Full(event))
+            }
+            heard => heard,
+        }
+    }
+}
+
 /// Where an [`EngineOut`] goes.
 pub(crate) struct EngineWiring<App> {
     pub(crate) app: App,
@@ -89,11 +131,13 @@ impl<App: PortTarget<EngineEvent>> Wiring for EngineWiring<App> {
     type Out = EngineOut;
 
     /// `quit` waits for `app`, because the application hears that the window is closing before
-    /// anything closes. An application that has left ends the run, and it did not ask to.
+    /// anything closes. An application that has left ends the run. That is never a quit, not even
+    /// when the event it missed was the window closing.
     fn flush(&mut self, out: &mut EngineOut) -> Flush {
         let mut app = send_port(&mut out.app, &self.app);
         if app == Flush::Disconnected {
             out.app = None;
+            out.quit = false;
             self.driver.stop();
             app = Flush::Done;
         }
@@ -331,6 +375,16 @@ mod tests {
         let mut rig = Rig::new();
         drop(std::mem::replace(&mut rig.app, spsc_channel(1).1));
         rig.feed(DisplayEvent::FocusGained { id: ID });
+        assert_eq!(rig.node.poll(), Step::Ran);
+        assert!(rig.driver_stopped());
+        assert!(rig.quits.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_window_that_closes_after_the_application_left_is_not_a_quit() {
+        let mut rig = Rig::new();
+        drop(std::mem::replace(&mut rig.app, spsc_channel(1).1));
+        rig.feed(DisplayEvent::CloseRequested { id: ID });
         assert_eq!(rig.node.poll(), Step::Ran);
         assert!(rig.driver_stopped());
         assert!(rig.quits.try_recv().is_err());

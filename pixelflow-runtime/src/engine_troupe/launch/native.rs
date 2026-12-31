@@ -13,8 +13,9 @@ impl<Ops: PlatformOps> Run<Ops> {
     pub(crate) fn play(mut self) -> Played {
         self.inbox.run(&mut self.driver);
         self.evict();
-        // Every mailbox that sends to the driver holds a sender of this channel. The driver's
-        // rings outlive them all, because they are still here in `self`.
+        // Every mailbox that sends to the driver holds a sender of this channel, and so does the
+        // last of the renderer's to leave. The driver's rings outlive them all, because they are
+        // still here in `self`.
         judge(self.quits.iter())
     }
 }

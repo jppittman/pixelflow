@@ -1,6 +1,6 @@
 use crate::api::private::EngineActorHandle;
 use crate::engine_core::{EngineCore, EngineOut};
-use crate::engine_node::{EngineInput, EngineMailbox, EngineWiring, Hosted, NoApp};
+use crate::engine_node::{EngineInput, EngineMailbox, EngineWiring, Hosted, NoApp, Patient};
 use crate::error::RuntimeError;
 use crate::input::{KeySymbol, Modifiers, MouseButton, Selection};
 use actor_scheduler::mealy::{PortTarget, Transducer};
@@ -488,7 +488,8 @@ impl UnregisteredEngineHandle {
     /// Send the engine's events to `app`, and create a window for it.
     ///
     /// `app` hands back an event it has no room for, and the engine offers it again once the
-    /// application has caught up. An application that is gone ends the run.
+    /// application has caught up. An application that is gone ends the run, and so does one that
+    /// makes no room for three seconds.
     ///
     /// The app will receive `WindowCreated` event via its control channel
     /// when the window is ready.
@@ -502,7 +503,7 @@ impl UnregisteredEngineHandle {
             wiring,
             commands,
         } = self;
-        open(events, EngineCore, wiring.for_app(app));
+        open(events, EngineCore, wiring.for_app(Patient::new(app)));
         create(commands, window)
     }
 

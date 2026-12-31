@@ -86,6 +86,9 @@ pub trait Platform: Actor<DisplayData, DisplayControl, DisplayMgmt> + Send + 'st
 /// more OS events are read until all of it is delivered, so the backlog holds one batch of them
 /// and the answers to what the driver was asked meanwhile. The driver's own lanes are drained
 /// throughout, which is what lets every actor that sends to it make progress.
+///
+/// It is also the engine's clock. A mailbox has none, so the driver wakes it on every refresh, and
+/// it can then notice an application that has stopped listening.
 pub struct PlatformActor<Ops: PlatformOps> {
     ops: Ops,
     engine_handle: EngineActorHandle,
@@ -150,6 +153,7 @@ impl<Ops: PlatformOps> PlatformActor<Ops> {
         );
         self.out.emits = emits;
         if let Some(tick) = self.out.refresh.take() {
+            self.engine_handle.waker().wake();
             self.apply(VsyncInput::Data(tick))?;
         }
         self.apply(WindowInput::EndBatch)?;
@@ -167,6 +171,8 @@ impl<Ops: PlatformOps> PlatformActor<Ops> {
                     if let Some(Message::Data(msg)) = port {
                         self.backlog.push_front(msg);
                     }
+                    // No refresh is read until this fits.
+                    self.engine_handle.waker().wake();
                     return;
                 }
                 Flush::Disconnected => panic!("platform lost engine"),

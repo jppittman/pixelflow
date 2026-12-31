@@ -133,7 +133,7 @@ impl Coordination {
 }
 
 /// A finished draw, on its way back from the renderer.
-type Drawn = RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>;
+pub(crate) type Drawn = RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>;
 
 /// The coordinator's decisions. Everything it remembers is the [`Coordination`] it is lent.
 pub(crate) struct CoordinatorCore;

@@ -19,16 +19,38 @@
 //! An actor that panics loses its own mailbox and nobody else's. The panic is reported as usual,
 //! and its peers find their channels closed. A build that aborts on panic stops the process.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, TryLockError};
 
 use crate::mealy::{Inbox, Lane, Lanes, Node, PortTarget, Step, Transducer, Wiring};
 use crate::sharded::InboxBuilder;
 use crate::spsc::{SpscReceiver, SpscSender, TrySendError, spsc_channel};
 use crate::{ActorHandle, SchedulerParams, SendError, Waker, WorkerSpawner};
+
+thread_local! {
+    /// Whether this thread works for a [`RunQueue`], and so belongs to nobody's event loop.
+    static IS_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Take a lock that is held for a few loads and stores at a time.
+///
+/// Anybody may wake a mailbox, and one of them is a browser's main thread, which traps when it
+/// blocks. So only a worker blocks here. Any other thread polls until the holder is done.
+pub(crate) fn lock_briefly<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    if IS_WORKER.get() {
+        return lock.lock().expect("a lock's holder panicked");
+    }
+    loop {
+        match lock.try_lock() {
+            Ok(guard) => return guard,
+            Err(TryLockError::WouldBlock) => std::thread::yield_now(),
+            Err(TryLockError::Poisoned(_)) => panic!("a lock's holder panicked"),
+        }
+    }
+}
 
 /// An actor with its mailbox: what waits in the queue and what a worker runs.
 pub trait Run: Send {
@@ -187,7 +209,7 @@ struct State {
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().expect("a worker panicked")
+        lock_briefly(&self.state)
     }
 
     fn push(&self, slot: Arc<Slot>) {
@@ -216,6 +238,7 @@ impl Shared {
     }
 
     fn work(&self) {
+        IS_WORKER.set(true);
         let _leave = Leave(self);
         let mut unfinished = None;
         while let Some(slot) = self.next(unfinished.take()) {
@@ -305,7 +328,7 @@ impl Slot {
     }
 
     fn node(&self) -> MutexGuard<'_, Option<Box<dyn Run>>> {
-        self.node.lock().expect("an actor panicked")
+        lock_briefly(&self.node)
     }
 
     /// Run one message. Returns the slot if it should go back in the queue.

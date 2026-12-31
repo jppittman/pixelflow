@@ -24,7 +24,7 @@
 ## Contract
 [The private module](mod.rs) selects `configure`, `waker` and `play`.
 [EngineTroupe](../../engine_troupe.rs) starts every mailbox the same way everywhere.
-Native `play` waits until all of them have left. The browser may not wait, so its
+Native `play` waits until all of them and the renderer’s have left. The browser may not wait, so its
 session evicts them when the driver stops.
 Native `play_with_audio` lives in [the device adapter](../../audio/device.rs).
 Browser `play_with_audio` starts the same session with an [audio scene](../../audio/backend/intent.md).
@@ -36,6 +36,7 @@ mesh. [Browser checks](../../../../scripts/foldlight-tabs.mjs) exercise callback
 
 ## Behind
 As of December 2026 nothing runs the browser’s stop path in a test.
+Nor does CI run the main thread’s wakes in a browser while workers hold the queue’s lock.
 
 ## Decided in
 [Engine mesh](../../../../docs/runtime/pixelflow-runtime-engine-mesh-migration.md) ·

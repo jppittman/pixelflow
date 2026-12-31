@@ -23,6 +23,10 @@ A thread of its own is for an actor that breaks the third promise: the platform'
 the PTY reader and writer, and audio devices. Its decisions are still a static handler. Its
 sends may wait.
 
+Anybody may wake a mailbox, including a browser's main thread, which traps if it blocks. So a
+thread that is not a worker never blocks on the queue's lock. It polls the lock, which is held for
+a few loads and stores.
+
 ## How a mailbox leaves
 
 `Place::start` and `MailboxBuilder::start` return a `Seat`. Dropping it evicts the mailbox, as
@@ -36,9 +40,12 @@ Whoever needs that peer must treat this as an error, or a frame disappears witho
 
 The driver stops when it is told to quit, or when a mailbox that sends to it is dropped without
 being told to leave. Either way `play` then evicts both engine mailboxes. The coordinator leaves
-once neither can send to it, and the renderer leaves with the coordinator. `play` returns after
-the last of them has let go of the driver, so nothing of the engine is left on the queue. It
-returns an error unless somebody quit.
+once neither can send to it, and the renderer leaves with the coordinator, after the frame it is
+drawing. `play` returns when the last mailbox of all these has left, so nothing of the engine is
+on the queue then. It returns an error unless somebody quit.
+
+One kind of failed run ends sooner. If a render helper panics, `play` does not wait for the other
+helpers, which leave after the band they are drawing.
 
 A browser page may not wait. There `play` has already returned, the same steps happen in the
 callback that sees the driver stop, and the page then stops the workers.
@@ -63,9 +70,13 @@ The engine is two mailboxes. *Events* hears the driver and *commands* hears the 
 Both run `EngineCore`, which has no state. An application registered as a transducer lives in the
 events mailbox. Any other application is a port that hands back an event it has no room for.
 
+Such an application has to keep listening. If its port stays full for three seconds, the engine
+treats it as gone and the run fails, even if the window is closing. A mailbox has no clock, so the
+driver wakes the events mailbox on every refresh, and it then looks at how long it has waited.
+
 | Cycle | What keeps it moving |
 |---|---|
-| driver, events, application, commands, driver | The driver never waits for the engine. It keeps the events that do not fit, in order, and reads no more from the OS until they are gone. Meanwhile it goes on taking messages. |
+| driver, events, application, commands, driver | The driver never waits for the engine. It keeps the events that do not fit, in order, and reads no more from the OS until they are gone. Meanwhile it goes on taking messages. An application that never makes room ends the run after three seconds. |
 | driver, events, driver, when the application is in the mailbox | As above. The events mailbox sends the driver only pacing credit, which the driver has given out. |
 | driver, events, coordinator, driver | As above. The coordinator also has at most one window request and the frames it was lent on the way to the driver, so that ring cannot fill. |
 | application, events, application | Events and commands are separate mailboxes. An application waiting to send a command never waits for the mailbox that is waiting for the application. |

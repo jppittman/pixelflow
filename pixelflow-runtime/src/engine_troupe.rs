@@ -12,7 +12,9 @@
 use crate::api::private::EngineActorHandle;
 use crate::api::public::UnregisteredEngineHandle;
 use crate::config::{EngineConfig, PerformanceConfig};
-use crate::coordinator_node::{CoordinatorData, CoordinatorInbox, CoordinatorWiring, coordinator};
+use crate::coordinator_node::{
+    CoordinatorData, CoordinatorInbox, CoordinatorWiring, Drawn, coordinator,
+};
 use crate::display::driver::DriverActor;
 use crate::display::messages::{DisplayControl, DisplayData, DisplayMgmt, WindowMeta};
 use crate::display::ops::PlatformOps;
@@ -23,14 +25,14 @@ use crate::engine_node::{EngineMailbox, EngineWiring, NoApp};
 use crate::error::RuntimeError;
 use crate::platform::{PlatformMemory, PlatformPixel};
 use crate::vsync_actor::VsyncCommand;
-use actor_scheduler::mealy::{Node, Transducer};
+use actor_scheduler::mealy::{Node, PortTarget, Transducer};
 use actor_scheduler::sharded::InboxBuilder;
 use actor_scheduler::{
     ActorBuilder, ActorScheduler, GreenSender, HandlerError, MailboxBuilder, Message, RunQueue,
-    SchedulerParams, WakeHandler, green_channel,
+    SchedulerParams, TrySendError, WakeHandler, green_channel,
 };
-use pixelflow_graphics::render::renderer::{self, RenderResponse, RendererHandle};
-use std::sync::mpsc::{Receiver, channel};
+use pixelflow_graphics::render::renderer::{self, RendererHandle};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -110,17 +112,32 @@ impl<Ops: PlatformOps> Run<Ops> {
 fn judge(quits: impl Iterator<Item = ()>) -> Played {
     if quits.count() == 0 {
         return Err(
-            "the engine stopped before anyone quit: an actor or the application is gone".into(),
+            "the engine stopped before anyone quit: an actor or the application is gone, or the \
+             application stopped listening"
+                .into(),
         );
     }
     Ok(())
+}
+
+/// Where finished frames go. The renderer's last mailbox to leave drops this, and `play` waits for
+/// that as it waits for every [`DriverLine`].
+struct Completions {
+    coordinator: GreenSender<Drawn>,
+    _quits: Sender<()>,
+}
+
+impl PortTarget<Drawn> for Completions {
+    fn try_deliver(&self, drawn: Drawn) -> Result<(), TrySendError<Drawn>> {
+        self.coordinator.try_deliver(drawn)
+    }
 }
 
 /// Start the renderer on the shared run queue, answering the coordinator directly. It leaves
 /// when the handle drops.
 fn start_renderer(
     threads: usize,
-    completions: GreenSender<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
+    completions: Completions,
 ) -> RendererHandle<PlatformPixel, WindowMeta, PlatformMemory> {
     let (handle, seat) = renderer::start(RunQueue::shared(), threads, completions);
     seat.keep();
@@ -163,6 +180,10 @@ impl EngineTroupe {
         let (to_app, from_app) = (wiring(), wiring());
 
         let (completions, drawn) = green_channel(COMPLETION_ROOM, place.waker());
+        let completions = Completions {
+            coordinator: completions,
+            _quits: asked.clone(),
+        };
         let renderer = start_renderer(performance.render_threads, completions);
         place
             .start(Node::new(

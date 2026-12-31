@@ -24,7 +24,7 @@
 //! - Slots are `ptr::write` / `ptr::read` (no double-drop)
 
 use crate::cache_padded::{CACHE_LINE, CachePadded};
-use crate::run_queue::Slot;
+use crate::run_queue::{Slot, lock_briefly};
 use std::cell::{Cell, UnsafeCell};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
@@ -129,7 +129,7 @@ impl<T> RingBuffer<T> {
         let Some(slot) = Slot::current() else {
             return;
         };
-        *self.sender.lock().expect("ring poisoned") = Some(slot);
+        *lock_briefly(&self.sender) = Some(slot);
         self.waiting.store(true, Ordering::Relaxed);
         fence(Ordering::SeqCst);
     }
@@ -141,7 +141,7 @@ impl<T> RingBuffer<T> {
         if !self.waiting.load(Ordering::Relaxed) || !self.waiting.swap(false, Ordering::AcqRel) {
             return;
         }
-        let sender = self.sender.lock().expect("ring poisoned").take();
+        let sender = lock_briefly(&self.sender).take();
         if let Some(slot) = sender {
             slot.wake();
         }
