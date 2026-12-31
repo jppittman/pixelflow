@@ -1,4 +1,4 @@
-use super::actor::{Dispatch, Renderer, Rendering, Return};
+use super::actor::{Dispatch, Renderer, Rendering, Return, seats};
 use super::pass::{Band, Pass};
 use super::*;
 use crate::colors::Rgba;
@@ -156,6 +156,16 @@ fn a_pass_gets_a_ticket_per_thread_helper_or_band_whichever_is_fewest() {
     let mut empty = red(8);
     empty.frame = Frame::new(8, 0);
     assert_eq!(tickets(8, 8, empty), 1, "an empty frame has to come home");
+}
+
+#[test]
+fn helpers_beyond_the_cores_are_not_seated() {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    assert_eq!((seats(1), seats(usize::MAX)), (1, cores));
+    // Nor does `start` try to: it could not hold this many.
+    let scene = constant_scene_for::<Rgba8>(RED, [8, 8]);
+    let frame = drawn_by(usize::MAX, &scene, Frame::<Rgba8>::new(8, 8));
+    assert!(frame.data.iter().all(|p| p.r() == 255));
 }
 
 #[test]
@@ -468,6 +478,91 @@ fn a_renderer_evicted_mid_frame_returns_that_frame_and_leaves() {
     assert_eq!(response.frame.data, expected.data);
     assert_gone(&frames);
     assert!(renderer.send(Message::Data(red(8))).is_err());
+}
+
+/// Holds its worker until the other end is dropped.
+struct Gate(Receiver<()>);
+
+impl Run for Gate {
+    fn poll(&mut self) -> Step {
+        self.0.recv().expect_err("nobody sends");
+        Step::Halted
+    }
+}
+
+/// Memory that says so when it goes with something drawn in it.
+struct Witness {
+    pixels: Vec<Rgba8>,
+    id: usize,
+    drawn: mpsc::Sender<usize>,
+}
+
+impl Deref for Witness {
+    type Target = [Rgba8];
+    fn deref(&self) -> &[Rgba8] {
+        &self.pixels
+    }
+}
+impl DerefMut for Witness {
+    fn deref_mut(&mut self) -> &mut [Rgba8] {
+        &mut self.pixels
+    }
+}
+impl RenderTarget<Rgba8> for Witness {}
+
+impl Drop for Witness {
+    fn drop(&mut self) {
+        if self.pixels.iter().any(|p| p.0 != 0) {
+            self.drawn.send(self.id).expect("the test listens");
+        }
+    }
+}
+
+/// The two short frames fill the first helper's ring, so the renderer waits with the last frame
+/// while the second helper is free to draw all of it.
+#[test]
+fn a_renderer_evicted_with_a_full_ring_returns_every_frame_it_drew() {
+    const HEIGHTS: [u32; 4] = [256, 1, 1, 16];
+    let scenes = HEIGHTS.map(|h| constant_scene_for::<Rgba8>(RED, [8, h]));
+    for turn in 0..120 {
+        let queue = queue(1);
+        let (open, gate) = mpsc::channel();
+        queue.place().start(Gate(gate)).keep();
+        let (reply, frames) = mpsc::channel();
+        let (renderer, seat) = start(&queue, 2, reply);
+        let (drawn, drawings) = mpsc::channel();
+        for (id, (scene, h)) in scenes.iter().zip(HEIGHTS).enumerate() {
+            let memory = Witness {
+                pixels: vec![Rgba8(0); 8 * h as usize],
+                id,
+                drawn: drawn.clone(),
+            };
+            renderer
+                .send(Message::Data(RenderRequest {
+                    scene: scene.clone(),
+                    frame: Frame::from_memory(memory, 8, h, 8),
+                    meta: id,
+                }))
+                .expect("a renderer");
+        }
+        drop(drawn);
+        queue.place().start(Evictor(turn, Some(seat))).keep();
+        drop(open);
+
+        let mut returned = Vec::new();
+        loop {
+            match frames.recv_timeout(PATIENCE) {
+                Ok(response) => returned.push(response.meta),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => panic!("a mailbox outlived its renderer"),
+            }
+        }
+        drop(renderer);
+        let mut drawn: Vec<usize> = drawings.iter().collect();
+        returned.sort_unstable();
+        drawn.sort_unstable();
+        assert_eq!(drawn, returned, "evicted on turn {turn}");
+    }
 }
 
 #[test]

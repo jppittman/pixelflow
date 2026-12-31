@@ -233,29 +233,16 @@ impl<T> SpscSender<T> {
     /// buffer is full, or `Err(TrySendError::Disconnected(msg))` if the
     /// consumer has been dropped.
     pub fn try_send(&self, msg: T) -> Result<(), TrySendError<T>> {
+        if self.is_full() {
+            return Err(TrySendError::Full(msg));
+        }
+        // Asked second, because a ring that filled and then lost its consumer is not "full".
         if self.is_disconnected() {
             return Err(TrySendError::Disconnected(msg));
         }
 
-        let tail = self.cached_tail.get();
-
-        // Check if buffer is full using cached head
-        if tail - self.cached_head.get() >= self.ring.cap {
-            // Refresh head from the consumer's atomic
-            self.cached_head.set(self.ring.head.load(Ordering::Acquire));
-            if tail - self.cached_head.get() >= self.ring.cap {
-                self.ring.wait_for_room();
-                self.cached_head.set(self.ring.head.load(Ordering::Acquire));
-                if self.is_disconnected() {
-                    return Err(TrySendError::Disconnected(msg));
-                }
-                if tail - self.cached_head.get() >= self.ring.cap {
-                    return Err(TrySendError::Full(msg));
-                }
-            }
-        }
-
         // Write the message into the slot
+        let tail = self.cached_tail.get();
         let idx = tail & self.ring.mask;
         // Safety: we verified tail - head < cap, so this slot is not occupied
         // by the consumer. Only we write to slots at tail.
@@ -270,6 +257,28 @@ impl<T> SpscSender<T> {
             .store(self.cached_tail.get(), Ordering::Release);
 
         Ok(())
+    }
+
+    /// Whether [`try_send`](Self::try_send) would hand a message back as [`TrySendError::Full`].
+    ///
+    /// Only this sender fills the ring, so room seen here is still there when it sends. A
+    /// mailbox that is told the ring is full rests and is woken as if a send had been refused.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        let fits = || self.cached_tail.get() - self.cached_head.get() < self.ring.cap;
+        let refresh = || {
+            self.cached_head.set(self.ring.head.load(Ordering::Acquire));
+        };
+        if fits() {
+            return false;
+        }
+        refresh();
+        if fits() {
+            return false;
+        }
+        self.ring.wait_for_room();
+        refresh();
+        !fits() && !self.is_disconnected()
     }
 
     /// Returns true if the consumer has been dropped.
@@ -403,6 +412,21 @@ mod tests {
         tx.try_send(30).unwrap();
         assert_eq!(rx.try_recv().unwrap(), 20);
         assert_eq!(rx.try_recv().unwrap(), 30);
+    }
+
+    #[test]
+    fn is_full_until_a_receive_or_the_receiver_leaves() {
+        let (tx, mut rx) = spsc_channel::<u32>(2);
+        tx.try_send(1).unwrap();
+        assert!(!tx.is_full());
+        tx.try_send(2).unwrap();
+        assert!(tx.is_full());
+        rx.try_recv().unwrap();
+        assert!(!tx.is_full());
+        tx.try_send(3).unwrap();
+        drop(rx);
+        assert!(!tx.is_full(), "nobody is left to make room");
+        assert!(matches!(tx.try_send(4), Err(TrySendError::Disconnected(4))));
     }
 
     #[test]

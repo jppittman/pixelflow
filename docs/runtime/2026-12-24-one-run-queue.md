@@ -46,7 +46,8 @@ one that takes frames home.
 
 1. A render request reaches the renderer with its scene, its frame and its `meta`. The renderer
    puts them in a pass and sends a ticket for it to as many helpers as the frame gets threads.
-   Then its turn is over.
+   Then its turn is over. It sends all the tickets or, while one of those helpers has no room,
+   none. A renderer can therefore be evicted at any time without taking a started frame with it.
 2. A helper draws one band a turn. It claims the next band from the pass, draws it, and goes to
    the back of the queue. Between bands the worker runs whoever else is ready, so a key press
    gets in during a frame.

@@ -68,7 +68,7 @@ pub(super) struct Dispatch<P: Pixel, Meta, M> {
     pub(super) undrawn: Option<Return<P, Meta, M>>,
     pub(super) device: Option<RenderRequest<P, Meta, M>>,
     pub(super) pass: Option<Ticket<P, Meta, M>>,
-    /// Helpers still to be given a ticket for `pass`.
+    /// Helpers to be given a ticket for `pass`. At least one.
     pub(super) tickets: usize,
 }
 
@@ -167,18 +167,26 @@ struct RendererWiring<P: Pixel, Meta, M> {
 }
 
 impl<P: Pixel, Meta, M> RendererWiring<P, Meta, M> {
+    /// Give out every ticket of a pass, or none while a helper has no room for its own.
+    ///
+    /// A renderer that waited with some tickets out would share a frame it can be evicted with.
+    /// The helpers could draw it, and its last owner would be an outbox that nobody delivers.
     fn flush_pass(&self, out: &mut Dispatch<P, Meta, M>) -> Flush {
-        while out.tickets > 1 {
-            let mut ticket = out.pass.clone();
-            let flush = send_port(&mut ticket, &self.helpers[out.tickets - 1]);
-            if flush != Flush::Done {
-                return flush;
-            }
-            out.tickets -= 1;
+        let Some(pass) = &out.pass else {
+            return Flush::Done;
+        };
+        let [first, others @ ..] = &self.helpers[..out.tickets] else {
+            unreachable!("a pass has a ticket");
+        };
+        if first.is_full() || others.iter().any(GreenSender::is_full) {
+            return Flush::Blocked;
         }
+        let shared = all(others
+            .iter()
+            .map(|helper| send_port(&mut Some(Arc::clone(pass)), helper)));
         // The renderer's own hold goes with the last ticket. Dropped here instead, it could
         // outlive every ticket sent, and the last one home would not own the pass.
-        send_port(&mut out.pass, &self.helpers[0])
+        all([shared, send_port(&mut out.pass, first)])
     }
 }
 
@@ -405,6 +413,11 @@ where
 // Starting
 // ────────────────────────────────────────────────────────────────────────────
 
+/// How many helpers to seat for `threads`.
+pub(super) fn seats(threads: usize) -> usize {
+    std::thread::available_parallelism().map_or(threads, |cores| threads.min(cores.get()))
+}
+
 /// Start a renderer on `queue`. Every request sent to the handle comes back through `reply`.
 ///
 /// Up to `threads` helpers draw a frame together, and no more than the machine has cores, since
@@ -443,7 +456,7 @@ where
     Reply: PortTarget<RenderResponse<P, Meta, M>> + Send + 'static,
 {
     let threads = threads.max(1);
-    let helpers = std::thread::available_parallelism().map_or(threads, |n| threads.min(n.get()));
+    let helpers = seats(threads);
     // The seats below are kept: each of these mailboxes leaves when the one before it does.
     let home = queue.place();
     let returns_from = || green_channel(TICKETS, home.waker());

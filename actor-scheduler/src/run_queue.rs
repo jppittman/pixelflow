@@ -404,6 +404,13 @@ impl<T> GreenSender<T> {
         self.waker.0.wake();
         Ok(())
     }
+
+    /// Whether the inbox has no room for a message. A wiring that must fill several inboxes or
+    /// none asks each first, as [`SpscSender::is_full`] explains.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.tx.is_full()
+    }
 }
 
 impl<T> PortTarget<T> for GreenSender<T> {

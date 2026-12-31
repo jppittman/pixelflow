@@ -71,7 +71,7 @@ impl WebWaker {
 }
 
 /// Launch a troupe's non-main actors through the browser's WASI thread host.
-/// JavaScript observes each worker exit after `wasi_thread_start` returns.
+/// JavaScript stops the threads that are left when the main driver finishes.
 pub struct WebWorkers;
 
 impl WorkerSpawner for WebWorkers {

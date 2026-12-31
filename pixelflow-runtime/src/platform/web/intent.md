@@ -29,12 +29,15 @@ callbacks and WASI workers sharing one memory.
 ## Contract
 [RenderTarget](mod.rs) calls a bound `WebGpu` program on the surface. That
 waits for the principal, so the [renderer](../../../../pixelflow-graphics/src/render/renderer/intent.md)
-does it on a thread of its own. Other scenes are drawn on the run queue. [Display](../../display/intent.md) owns request credit and
+does it on a thread of its own. Other scenes are drawn on the run queue.
+When the main driver finishes, [the host](shared.js) reports the exit and stops the
+remaining workers without waiting, since the run queue’s never return.
+[Display](../../display/intent.md) owns request credit and
 generation. [Foldlight](../../../examples/foldlight/web/intent.md) uses the
 ordinary `EngineTroupe` and [scene contract](../../../../pixelflow-graphics/src/render/intent.md).
 
 ## Enforced by
-[Input tests](input.test.mjs), [WASI tests](wasi.test.mjs), [WebGPU host tests](webgpu.test.mjs),
+[Startup and exit tests](init.test.mjs), [input tests](input.test.mjs), [WASI tests](wasi.test.mjs), [WebGPU host tests](webgpu.test.mjs),
 [browser checks](../../../../scripts/foldlight-tabs.mjs) and [offline audio](../../../examples/foldlight/web/verify.js)
 exercise distinct host boundaries. [Build packaging](build.sh) targets threaded WASI.
   [The Bazel rule](../../../../bazel/app.bzl) compiles the threaded cdylib and

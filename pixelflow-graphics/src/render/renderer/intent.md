@@ -38,7 +38,7 @@ metadata, and return the frame and metadata.
 ## Enforced by
 [Tests](tests.rs) cover metadata, borrowed memory, empty frames, pause, thread
 limits, turns between bands, full rings, renderers sharing a queue, eviction in
-the middle of a frame, panicking bands and a stand-in device.
+the middle of a frame and behind a full ring, panicking bands and a stand-in device.
 [Runtime integration](../../../../pixelflow-runtime/src/coordinator_node.rs)
 checks the request and return path through the coordinator.
 
