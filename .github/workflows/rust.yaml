@@ -179,14 +179,23 @@ jobs:
   # blocking like the other metadata jobs above -- and it's baselined against
   # ~200 pre-existing files so it only gates NEW violations, not a retroactive
   # audit of the whole tree.
+  #
+  # The baseline only shrinks, and the check is what holds it to that: a line
+  # that matches nothing fails, and so does a line the merge base does not
+  # have (scripts/baseline_ratchet.py). The second needs the base commit,
+  # hence the full history and CHARTER_BASE -- here and on the two jobs below.
   cfg-encapsulation:
     name: Platform cfg encapsulation
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
+      - name: Checkout code and CL history
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Check platform cfg only gates a whole file/mod, or a single-line dispatch item in mod.rs
+        env:
+          CHARTER_BASE: ${{ github.event.pull_request.base.sha }}
         run: bash scripts/check-cfg-encapsulation.sh
 
   # The style rules on signatures that clippy cannot hold: its argument limit
@@ -197,11 +206,47 @@ jobs:
     name: Function signatures
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout code and CL history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check argument counts, like parameters and ignored doc examples
+        env:
+          CHARTER_BASE: ${{ github.event.pull_request.base.sha }}
+        run: bash scripts/check-signatures.sh
+
+  # Which target a build is for is decided in three seams (AGENTS.md,
+  # "Platform boundary"). The job above this pair asks what shape a platform
+  # cfg has; this one asks where it is. A cfg outside the seams fails unless
+  # scripts/platform_seam_allowlist.txt lists it, and that list only shrinks.
+  platform-seams:
+    name: Platform seams
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code and CL history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check platform cfg appears only in the three seams or on the allow-list
+        env:
+          CHARTER_BASE: ${{ github.event.pull_request.base.sha }}
+        run: bash scripts/check-platform-seams.sh
+
+  # These scripts run under bash 5 here and under bash 3.2 on a Mac, where the
+  # pre-commit hook runs them. A bash 4 builtin is green in this workflow and
+  # `command not found` there, so running the script proves nothing: this
+  # reads the scripts for the constructs instead.
+  script-portability:
+    name: Script portability (bash 3.2)
+    runs-on: ubuntu-latest
+    steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Check argument counts, like parameters and ignored doc examples
-        run: bash scripts/check-signatures.sh
+      - name: Check no shell script needs a bash newer than macOS ships
+        run: bash scripts/check-script-portability.sh
 
   # A plan, a design or the agent instructions must not name a source file
   # the tree does not have.
@@ -221,6 +266,23 @@ jobs:
 
       - name: Check plans, designs and agent instructions cite source paths that exist
         run: bash scripts/check-doc-paths.sh
+
+  # The documents an author learns the engine from (AGENTS.md, the skills,
+  # the graphics README) name only paths and items the tree has. Its baseline
+  # only shrinks (scripts/baseline_ratchet.py), hence the CL history.
+  author-docs:
+    name: Author document names
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code and CL history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check author documents cite paths and names that exist
+        env:
+          CHARTER_BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 -B scripts/check_author_docs.py
 
   # Every module directory carries an intent.md shaped to the template in
   # docs/process/2026-10-15-intent-lives-with-the-module.md, naming only files
@@ -986,3 +1048,55 @@ jobs:
 
       - name: Cross-compile Linux aarch64 (Zig toolchain)
         run: bazel build --config=linux_arm64 --config=ci //pixelflow-ir:pixelflow_ir //pixelflow-search:pixelflow_search //pixelflow-codegen:pixelflow_codegen //pixelflow-core:pixelflow_core //pixelflow-graphics:pixelflow_graphics
+
+  # One name for branch protection. Each job below holds a written principle,
+  # and before this job none of them was required: the ruleset names five
+  # checks, so a red `Platform seams` or `Emit boundary` merged like a green
+  # one. Requiring `Charter checks` requires them all, and a check added later
+  # is required the day it lands -- scripts/check_charter_jobs.py fails when a
+  # job in this file is neither needed here nor listed there with a reason.
+  #
+  # `if: always()`, and this is the whole point of the job: without it, one
+  # failed need SKIPS this job, and a skipped required check does not block.
+  # With it the job runs on every CL, docs-only included, and reports its own
+  # failure. It has no matrix, so its name is reported as written (see the
+  # header comment on `change-scope` for why that matters).
+  #
+  # On a docs-only CL the build jobs below skip themselves; the script accepts
+  # `skipped` there and nowhere else. A rename of this job must be made in the
+  # ruleset in step.
+  charter:
+    name: Charter checks
+    if: always()
+    needs:
+      - change-scope
+      # Metadata checks: no toolchain, every CL.
+      - driver-cfg-coverage
+      - bin-declarations
+      - wasm-status-reporting
+      - cfg-encapsulation
+      - signatures
+      - platform-seams
+      - script-portability
+      - doc-paths
+      - intent
+      - provenance-journal-scope
+      - emit-boundary
+      - lfs-append-only
+      - author-docs
+      - benchmark-gate-tests
+      # Build checks: skipped on a docs-only CL.
+      - feature-matrix
+      - x11-display
+      - isa-matrix
+      - no-std
+      - bazel-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Check every charter job passed, and every job is accounted for
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: bash scripts/check-charter-jobs.sh

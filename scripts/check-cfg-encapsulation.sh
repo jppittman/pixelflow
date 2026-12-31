@@ -12,4 +12,5 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
-python3 scripts/check_cfg_encapsulation.py
+python3 -B scripts/test_baseline_ratchet.py
+exec python3 -B scripts/check_cfg_encapsulation.py "$@"
